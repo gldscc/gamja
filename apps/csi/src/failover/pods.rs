@@ -57,8 +57,14 @@ pub(super) fn valid_namespace(namespace: &str) -> bool {
     namespace.len() <= 63
         && worker_name(namespace)
         && !namespace.contains('.')
-        && namespace.as_bytes()[0].is_ascii_alphanumeric()
-        && namespace.as_bytes()[namespace.len() - 1].is_ascii_alphanumeric()
+        && namespace
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && namespace
+            .as_bytes()
+            .last()
+            .is_some_and(u8::is_ascii_alphanumeric)
 }
 
 fn recovery_pod<'a>(pod: &'a Value, namespace: &str, worker: &str) -> Option<RecoveryPod<'a>> {

@@ -197,7 +197,9 @@ impl Failover {
             if !attached.contains(name) {
                 continue;
             }
-            let worker = &self.workers[name];
+            let Some(worker) = self.workers.get(name) else {
+                continue;
+            };
             let node = match self.off_node(worker) {
                 Ok(Some(node)) => node,
                 Ok(None) => continue,

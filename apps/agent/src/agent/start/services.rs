@@ -242,10 +242,7 @@ pub(super) fn init_replication_and_shield(
         storage.owner.pool().blob(),
         data.catalog.clone(),
     ));
-    let shielded_user = shield.wrap_objects(data.branched_user.clone());
-    let user_objects: Arc<dyn ObjectService> = Arc::new(node::LocalObjects::new(Arc::new(
-        node::Owner::new(shielded_user),
-    )));
+    let user_objects: Arc<dyn ObjectService> = shield.wrap_objects(data.branched_user.clone());
     let object_services = ObjectServices::scoped()
         .with_scope("user", user_objects.clone())
         .with_scope("tenant:s3-parts", data.s3_parts.clone())

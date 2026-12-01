@@ -10,7 +10,6 @@ arc-swap = "1.9.5"
 auth = { path = "../../crates/auth" }
 contracts = { path = "../../crates/contracts" }
 model = { path = "../../crates/model" }
-node = { path = "../../crates/node" }
 s3 = { path = "../../crates/s3" }
 streaming = { path = "../../crates/streaming" }
 transport = { path = "../../crates/transport" }

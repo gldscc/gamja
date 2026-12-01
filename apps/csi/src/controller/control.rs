@@ -278,7 +278,11 @@ impl Control {
     ) -> model::Result<()> {
         let layout = self.verify(record)?;
         for route in &record.routes {
-            action(route, self.targets[&route.pool].admin.as_ref(), &layout)?;
+            let target = self
+                .targets
+                .get(&route.pool)
+                .ok_or_else(|| Error::Conflict("CSI route changed for a reserved volume".into()))?;
+            action(route, target.admin.as_ref(), &layout)?;
         }
         Ok(())
     }
