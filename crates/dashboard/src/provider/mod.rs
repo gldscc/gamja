@@ -5,6 +5,11 @@ pub use performance::Window as PerformanceWindow;
 use crate::model::Snapshot;
 use ::model::Result;
 
+/// Telemetry and management data provider backing the Gamja dashboard service.
+///
+/// Implementations must return fast, bounded [`Snapshot`] summaries without scanning
+/// chunk indexes or object manifests; optional placement preview and management command
+/// execution default to [`::model::Error::NotFound`].
 pub trait Provider: Send + Sync + 'static {
     fn snapshot(&self) -> Result<Snapshot>;
     fn preview_placement(&self, _bytes: &[u8]) -> Result<Vec<u8>> {

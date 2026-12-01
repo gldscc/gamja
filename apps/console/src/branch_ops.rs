@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Admin & tenant-scoped COW branch catalog service for `gamja-console`.
 //!
-//! Delegates persistence cleanly through [`BranchBackend`] (`StateStoreBranchBackend`
+//! Delegates persistence cleanly through `BranchBackend` (`StateStoreBranchBackend`
 //! for cluster/agent durable storage vs `InMemoryBranchBackend` for standalone/test runs).
 
 use crate::{

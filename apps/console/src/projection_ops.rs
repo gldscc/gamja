@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Admin & tenant-scoped unified projection catalog service for `gamja-console`.
 //!
-//! Delegates persistence through [`ProjectionBackend`] (`StateStoreProjectionBackend`
+//! Delegates persistence through `ProjectionBackend` (`StateStoreProjectionBackend`
 //! for cluster durable storage vs `InMemoryProjectionBackend` for standalone/test runs).
 
 use crate::{

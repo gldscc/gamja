@@ -2,6 +2,7 @@
 //! and `__gamja_table_branch` `StateStore` RPC dispatcher for remote `gamja-gw-table` routing.
 
 use super::TableRuntime;
+pub use contracts::table::BRANCH_TABLE_STATE_NS;
 use contracts::{
     StateMutation, StatePage, StateStore, StateValue,
     branch::{
@@ -10,6 +11,7 @@ use contracts::{
     },
     state::RecordVisit,
     table::{
+        BRANCH_STAGING_PREFIX, BranchRpcError, BranchTableRpcReq, BranchTableRpcResp,
         DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp,
         MultiVectorQueryReq, MultiVectorQueryResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
         ScanReq, ScanResp, TableBranchContext, UpdateItemReq, UpdateItemResp, VectorQueryReq,
@@ -18,15 +20,11 @@ use contracts::{
 };
 use model::{Error, MutexExt, Result};
 use pool::branch::BranchStore;
-use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
 
-/// State namespace exposing branch-qualified table & vector operations over `:7000`.
-pub const BRANCH_TABLE_STATE_NS: &str = "__gamja_table_branch";
-const BRANCH_STAGING_PREFIX: &str = "__br_stage/";
 const MAX_STAGED_REQUESTS: usize = 512;
 
 impl TableRuntime {
@@ -142,85 +140,6 @@ impl TableRuntime {
     ) -> Result<MultiVectorQueryResp> {
         self.engine.multi_vector_query_branch(req, ctx)
     }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-enum BranchTableRpcReq {
-    PutItem {
-        req: PutItemReq,
-        ctx: TableBranchContext,
-    },
-    GetItem {
-        req: GetItemReq,
-        ctx: TableBranchContext,
-    },
-    UpdateItem {
-        req: UpdateItemReq,
-        ctx: TableBranchContext,
-    },
-    DeleteItem {
-        req: DeleteItemReq,
-        ctx: TableBranchContext,
-    },
-    Query {
-        req: QueryReq,
-        ctx: TableBranchContext,
-    },
-    Scan {
-        req: ScanReq,
-        ctx: TableBranchContext,
-    },
-    VectorQuery {
-        req: VectorQueryReq,
-        ctx: TableBranchContext,
-    },
-    HybridQuery {
-        req: HybridQueryReq,
-        ctx: TableBranchContext,
-    },
-    MultiVectorQuery {
-        req: MultiVectorQueryReq,
-        ctx: TableBranchContext,
-    },
-}
-
-#[derive(Clone, Debug, Serialize)]
-struct BranchRpcError {
-    kind: String,
-    message: String,
-}
-
-impl BranchRpcError {
-    fn from_model(err: &Error) -> Self {
-        let kind = match err {
-            Error::InvalidArgument(_) | Error::InvalidInput(_) => "invalid_argument",
-            Error::NotFound => "not_found",
-            Error::Conflict(_) => "conflict",
-            Error::Unauthorized => "unauthorized",
-            Error::ResourceExhausted(_) => "resource_exhausted",
-            Error::Corruption(_) => "corruption",
-            Error::OutcomeUnknown(_) => "outcome_unknown",
-            _ => "internal",
-        };
-        Self {
-            kind: kind.to_owned(),
-            message: err.to_string(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Serialize)]
-enum BranchTableRpcResp {
-    PutItem(PutItemResp),
-    GetItem(GetItemResp),
-    UpdateItem(UpdateItemResp),
-    DeleteItem(DeleteItemResp),
-    Query(QueryResp),
-    Scan(ScanResp),
-    VectorQuery(VectorQueryResp),
-    HybridQuery(HybridQueryResp),
-    MultiVectorQuery(MultiVectorQueryResp),
-    Err(BranchRpcError),
 }
 
 /// [`StateStore`] adapter dispatching `__gamja_table_branch` requests to [`TableRuntime`].

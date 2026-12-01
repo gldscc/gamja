@@ -7,11 +7,10 @@ use super::{
 use contracts::replication::{
     ReplicaId, STRIPE_CHUNK_BYTES, ShardDigest, ShardKey, ShardMeta, ShardStore,
 };
-use model::{ChunkId, Error, Result};
+use model::{ChunkId, Error, Result, fs::sync_dir};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::DirBuilderExt,
     path::Path,
 };
 
@@ -280,33 +279,7 @@ fn read_full_or_eof(file: &mut File, mut buf: &mut [u8]) -> std::io::Result<usiz
 }
 
 pub(super) fn ensure_dir(dir: &Path) -> Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {
-            if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-                sync_dir(parent)?;
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            if !fs::symlink_metadata(dir)?.is_dir() {
-                return Err(Error::InvalidArgument(
-                    "shard store path is not a directory",
-                ));
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir)?;
-            sync_dir(dir)?;
-            Ok(())
-        }
-        Err(err) => Err(err.into()),
-    }
-}
-
-fn sync_dir(dir: &Path) -> Result<()> {
-    File::open(dir)?.sync_all()?;
-    Ok(())
+    model::fs::ensure_private_dir_durable(dir, "shard store path is not a directory")
 }
 
 pub(super) fn sweep_orphans(root: &Path) -> Result<()> {

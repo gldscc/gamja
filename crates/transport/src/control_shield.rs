@@ -5,7 +5,8 @@
 use crate::control::ControllerClient;
 use contracts::security_shield::{
     MAX_SHIELD_ID_BYTES, MAX_SHIELD_TEXT_BYTES, MAX_WORM_RETAIN_SECS, QuarantinedPrincipal,
-    ShieldPolicy, ShieldStatusReply, WormLockRecord,
+    ShieldPolicy, ShieldStatusReply, WormLockRecord, validate_identifier,
+    validate_non_empty_text as validate_text, validate_path_safe_id,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -204,40 +205,4 @@ impl ControllerClient {
         req.validate()?;
         self.post_json("/v1/ctrl/ops/shield/unquarantine", &req, None)
     }
-}
-
-fn validate_path_safe_id(value: &str, err: &'static str) -> Result<()> {
-    if value.is_empty()
-        || value.len() > MAX_SHIELD_ID_BYTES
-        || value == "."
-        || value == ".."
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(Error::InvalidArgument(err));
-    }
-    Ok(())
-}
-
-fn validate_identifier(value: &str, err: &'static str) -> Result<()> {
-    if value.is_empty()
-        || value.len() > MAX_SHIELD_ID_BYTES
-        || value == "."
-        || value == ".."
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
-    {
-        return Err(Error::InvalidArgument(err));
-    }
-    Ok(())
-}
-
-fn validate_text(value: &str, max_bytes: usize, err: &'static str) -> Result<()> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) {
-        return Err(Error::InvalidArgument(err));
-    }
-    Ok(())
 }

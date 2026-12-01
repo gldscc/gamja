@@ -18,13 +18,12 @@ use contracts::replication::{
     AutoSealStats, ErasureScheme, ReplicaGroupId, ReplicaId, STRIPE_CHUNK_BYTES, SegmentId,
     ShardStore, StripeManifest,
 };
-use model::{Error, Result, io};
+use model::{Error, Result, fs::ensure_private_dir as ensure_dir, io};
 use placement::{ClusterMap, PlacementPolicy};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
     io::Write,
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -474,18 +473,6 @@ pub(super) fn reclaim_redundant_local_shards(
         }
     }
     removed
-}
-
-fn ensure_dir(dir: &Path) -> Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir)?;
-            Ok(())
-        }
-        Err(err) => Err(err.into()),
-    }
 }
 
 #[cfg(test)]

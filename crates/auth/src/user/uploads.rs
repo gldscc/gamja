@@ -20,6 +20,11 @@ pub struct Command {
     pub after_part: Option<i32>,
     pub sha256: Option<String>,
 }
+/// Asynchronous resumable web-upload backend port delegated by the authentication authority.
+///
+/// Enforces per-upload byte caps via [`Uploads::max_bytes`], executes control commands
+/// (`init`, `status`, `complete`, `abort`), and streams SHA-256-checked part bodies under
+/// the authenticated `owner` principal.
 pub trait Uploads: Send + Sync {
     fn max_bytes(&self) -> u64;
     fn command(&self, owner: String, command: Command) -> Work<serde_json::Value>;

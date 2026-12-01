@@ -410,7 +410,7 @@ macro_rules! register_controller_commands {
                     .find(|meta| meta.cmd_name == cmd_name)
             }
 
-            /// Return the static [`CommandMetadata`] for this command.
+            /// Return the static `CommandMetadata` for this command.
             pub const fn metadata(&self) -> CommandMetadata {
                 register_controller_commands!(
                     @match_meta self; []

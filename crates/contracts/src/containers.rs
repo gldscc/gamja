@@ -36,6 +36,12 @@ pub struct Create {
     pub gid: Option<u32>,
     pub mode: Option<u32>,
 }
+/// Control and admission directory for buckets and file shares.
+///
+/// Implementations own lifecycle transactions, active-container bounds, and per-dataset
+/// lease tracking. Callers hold the guard returned by [`Directory::enter`] until request
+/// completion so closing or deleted containers reject new work cleanly, and lookups for
+/// missing containers return [`model::Error::NotFound`].
 pub trait Directory: Send + Sync {
     /// Bounded by the service's fixed active-container limit.
     fn containers(&self, kind: Kind) -> Result<Vec<Container>>;

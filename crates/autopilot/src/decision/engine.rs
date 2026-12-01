@@ -63,7 +63,7 @@ impl DecisionEngine {
         self.history.clone_list()
     }
 
-    /// Synchronize a [`DecisionPrescription`] status when its Tier-2 [`HumanApprovalCard`] is decided.
+    /// Synchronize a [`DecisionPrescription`] status when its Tier-2 [`crate::HumanApprovalCard`] is decided.
     pub fn sync_card_status(&mut self, card_id: &str, status: ApprovalCardStatus) {
         self.history.sync_card_status(card_id, status);
     }

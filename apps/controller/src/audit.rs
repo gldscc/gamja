@@ -11,7 +11,7 @@ use kv::{ReadOnlyTable, Table};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
-/// Unhashed deterministic audit event input carried inside a replicated [`ControllerCommand`].
+/// Unhashed deterministic audit event input carried inside a replicated [`crate::store::ControllerCommand`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuditInput {

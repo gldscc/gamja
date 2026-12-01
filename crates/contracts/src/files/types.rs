@@ -193,7 +193,7 @@ pub struct WriteOp {
     pub precondition: Option<WritePrecondition>,
 }
 
-/// Borrowed zero-copy write item for [`super::FilesPort::write_group_slices`].
+/// Borrowed zero-copy write item for [`super::FilesIoPort::write_group_slices`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WriteSlice<'a> {
     pub inode: u64,

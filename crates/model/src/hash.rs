@@ -13,6 +13,16 @@ use std::hash::{BuildHasherDefault, Hasher};
 /// Golden-ratio 64-bit mixing constant from Firefox / `rustc-hash` (FxHash64).
 const FX_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
+/// Deterministic SplitMix64 64-bit avalanche mixer for consistent hashing,
+/// cache sharding, and point filters.
+#[inline]
+pub const fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
 /// Fast, non-cryptographic multiply-rotate hasher optimized for trusted integer keys.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FxIntHasher {
@@ -202,5 +212,14 @@ mod tests {
         assert_eq!(signed_map.get(&-1), Some(&1));
         assert_eq!(signed_map.get(&0), Some(&2));
         assert_eq!(signed_map.get(&1), Some(&3));
+    }
+
+    #[test]
+    fn splitmix64_is_deterministic_and_bijective_over_sequential_inputs() {
+        assert_eq!(splitmix64(0), 0xe220_a839_7b1d_cdaf);
+        assert_eq!(splitmix64(0), splitmix64(0));
+        assert_ne!(splitmix64(0), splitmix64(1));
+        let unique: IntHashSet<u64> = (0..1024u64).map(splitmix64).collect();
+        assert_eq!(unique.len(), 1024);
     }
 }

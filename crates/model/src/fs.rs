@@ -1,6 +1,6 @@
 //! Crash-safe filesystem durability helpers (POSIX parent-directory `fsync` after rename).
 
-use crate::Result;
+use crate::{Error, Result};
 use std::{fs, path::Path};
 
 /// Return the parent directory to `fsync` for `dst`, falling back to `.` for
@@ -43,6 +43,55 @@ pub fn atomic_rename_durable(src: &Path, dst: &Path) -> Result<()> {
         sync_dir(parent_dir_for_sync(dst))?;
     }
     Ok(())
+}
+
+fn create_private_dir_once(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Ensure directory `dir` exists, creating it with mode `0o700` on Unix (or creating
+/// missing ancestors via `create_dir_all` when the parent does not yet exist).
+pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+    match create_private_dir_once(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Ensure directory `dir` exists durably with mode `0o700` on Unix, rejecting non-directory
+/// files at `dir` with `Error::InvalidArgument(not_dir_err)` and syncing directory metadata.
+pub fn ensure_private_dir_durable(dir: &Path, not_dir_err: &'static str) -> Result<()> {
+    match create_private_dir_once(dir) {
+        Ok(()) => {
+            if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+                sync_dir(parent)?;
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if !fs::symlink_metadata(dir)?.is_dir() {
+                return Err(Error::InvalidArgument(not_dir_err));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+            sync_dir(dir)?;
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 #[cfg(test)]
@@ -137,6 +186,29 @@ mod tests {
         match atomic_rename_durable(&dir.path().join("missing"), &dir.path().join("dst")) {
             Err(Error::Io(io_err)) => assert_eq!(io_err.kind(), ErrorKind::NotFound),
             other => panic!("expected Error::Io(NotFound), got {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ensure_private_dir_and_durable_handle_creation_idempotency_and_file_conflict() -> Result<()>
+    {
+        let dir = TempDirGuard::new("ensure-dir")?;
+        let nested = dir.path().join("a").join("b");
+        ensure_private_dir(&nested)?;
+        ensure_private_dir(&nested)?;
+        assert!(nested.is_dir());
+
+        let durable = dir.path().join("durable-sub");
+        ensure_private_dir_durable(&durable, "not a dir")?;
+        ensure_private_dir_durable(&durable, "not a dir")?;
+        assert!(durable.is_dir());
+
+        let file_path = dir.path().join("regular-file");
+        fs::write(&file_path, b"x")?;
+        match ensure_private_dir_durable(&file_path, "path is not a directory") {
+            Err(Error::InvalidArgument(msg)) => assert_eq!(msg, "path is not a directory"),
+            other => panic!("expected InvalidArgument, got {other:?}"),
         }
         Ok(())
     }

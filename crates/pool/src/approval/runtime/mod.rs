@@ -10,6 +10,7 @@ mod tests;
 mod types;
 
 pub use block::{Block, BlockWrite};
+pub use checkpoint::is_retryable_checkpoint_contention;
 pub use handles::{Completion, FileWrite, Put};
 pub use types::{DrainedShared, Outcome};
 

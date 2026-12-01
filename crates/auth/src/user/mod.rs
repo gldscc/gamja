@@ -21,6 +21,11 @@ pub struct Page {
 }
 mod cursor;
 pub(crate) mod listing;
+/// Read-only object bucket and key listing port for authenticated user browsing.
+///
+/// Adapters expose bucket names and cursor-paginated object [`Page`] results without
+/// inspecting identity claims or making authorization decisions, which remain in the
+/// authority layer.
 pub trait Catalog: Send + Sync {
     fn buckets(&self) -> Vec<String>;
     /// Ordered UTF-8 keys (max4KiB), strictly after the exclusive key cursor.

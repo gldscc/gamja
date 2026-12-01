@@ -55,6 +55,10 @@ pub struct Binding {
     pub id: String,
     pub lease: std::sync::Arc<dyn Send + Sync>,
 }
+/// Random-access byte reader for a version-pinned object or file opened via user storage.
+///
+/// Reads starting at `offset` into `output`, returning the number of bytes transferred
+/// (`0` at EOF). Thread-safe for concurrent range reads across async worker pools.
 pub trait Reader: Send + Sync {
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<usize>;
 }

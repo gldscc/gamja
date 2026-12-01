@@ -66,9 +66,9 @@ pub(crate) use registry::{CowMap, WriteLockShards, write_lock_shard_index};
 /// Embedded DynamoDB-compatible ordered NoSQL + SPFresh vector engine backed by `volume::Store`.
 ///
 /// Acts as a cohesive Facade over three internal subsystems:
-/// - [`SchemaCatalog`]: lock-free schema/name caches, DDL lock, and epoch validation
-/// - [`VectorIndexRegistry`]: lock-free SPFresh/payload/sparse/multivec caches, generations, delta trackers, and maintenance lock
-/// - [`ColdTierRuntime`]: Cold Tier 2 range-read port, S3-FIFO caches, and atomic vector perf counters
+/// - `SchemaCatalog`: lock-free schema/name caches, DDL lock, and epoch validation
+/// - `VectorIndexRegistry`: lock-free SPFresh/payload/sparse/multivec caches, generations, delta trackers, and maintenance lock
+/// - `ColdTierRuntime`: Cold Tier 2 range-read port, S3-FIFO caches, and atomic vector perf counters
 #[derive(Clone)]
 pub struct TableEngine {
     pub(crate) store: Arc<Store>,

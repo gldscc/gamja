@@ -204,6 +204,12 @@ pub trait ObjectPublication: Send + Sync {
     ) -> Result<ObjectInfo>;
 }
 
+/// Metadata-layer support for idempotent, durable object publication keyed by
+/// [`model::PublicationRequest`].
+///
+/// Implementations reserve deterministic [`UploadRequest`] handles and commit them with
+/// a verified [`PreparedReceipt`], allowing [`NamespacePort`] adapters to serve
+/// [`ObjectPublication`] without pinning overwritten or deleted object bodies.
 pub trait NamespacePublication: Send + Sync {
     fn lookup_publication(&self, request: &model::PublicationRequest)
     -> Result<Option<ObjectInfo>>;
@@ -216,6 +222,11 @@ pub trait NamespacePublication: Send + Sync {
     ) -> Result<CommittedObject>;
 }
 
+/// Object-namespace metadata port extending [`MetadataPort`] with key-level operations.
+///
+/// Owns operation allocation, conditional commits with opaque application metadata,
+/// object deletion, prefix-paginated listing, and atomic renames within a dataset.
+/// Conditional mismatches must surface [`model::Error::Conflict`] and missing keys [`model::Error::NotFound`].
 pub trait NamespacePort: MetadataPort {
     /// Latest namespace object and application attributes. Native backends may fuse the row read.
     fn describe_object(&self, dataset: DatasetId, key: &str) -> Result<(CommittedObject, Vec<u8>)> {
@@ -264,6 +275,11 @@ pub trait DecisionOutbox {
     fn acknowledge(&self, decision: &OperationDecision) -> Result<()>;
 }
 
+/// Authoritative upload-decision and object-head metadata contract.
+///
+/// Coordinates two-phase upload lifecycles (`PENDING` -> `COMMITTED` or `ABORTED`) with
+/// durable persistence and strictly ordered decision scans. Conflicting reuse of an
+/// [`OperationId`] returns [`model::Error::Conflict`], and `COMMITTED` decisions are irreversible.
 pub trait MetadataPort {
     fn decision_outbox(&self) -> Option<&dyn DecisionOutbox> {
         None
@@ -290,6 +306,11 @@ pub trait MetadataPort {
     ) -> Result<Vec<OperationDecision>>;
 }
 
+/// Content-addressed streaming blob store contract backing prepared object payloads.
+///
+/// Implementations stream data without whole-object buffering, persist durable immutable
+/// payloads before returning a [`PreparedReceipt`], validate byte ranges with checked
+/// arithmetic, and apply coordinator [`OperationDecision`] records idempotently.
 pub trait BlobPort {
     fn verified_frames(&self) -> Option<&dyn frames::VerifiedBlobSource> {
         None

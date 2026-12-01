@@ -4,6 +4,10 @@ use crate::{
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
     gateway::gateway_backend::LiveTableBackend,
 };
+pub use contracts::table::{
+    BRANCH_STAGING_PREFIX, BRANCH_TABLE_STATE_NS, BranchRpcError, BranchTableRpcReq,
+    BranchTableRpcResp,
+};
 use contracts::{
     StateStore,
     branch::BranchId,
@@ -15,15 +19,10 @@ use contracts::{
     },
 };
 use model::Error;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 use transport::AgentPool;
 
-/// State namespace registered on `apps/agent` for branch-qualified table & vector operations.
-pub const BRANCH_TABLE_STATE_NS: &str = "__gamja_table_branch";
-/// State key prefix used when staging payloads exceeding `MAX_STATE_KEY_BYTES`.
-pub const BRANCH_STAGING_PREFIX: &str = "__br_stage/";
 const INLINE_KEY_LIMIT: usize = 6 * 1024;
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -170,103 +169,21 @@ pub trait TableBranchPort: Send + Sync {
     ) -> Result<MultiVectorQueryResp, DynamoError>;
 }
 
-/// Wire request tunneled over [`BRANCH_TABLE_STATE_NS`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum BranchTableRpcReq {
-    PutItem {
-        req: PutItemReq,
-        ctx: TableBranchContext,
-    },
-    GetItem {
-        req: GetItemReq,
-        ctx: TableBranchContext,
-    },
-    UpdateItem {
-        req: UpdateItemReq,
-        ctx: TableBranchContext,
-    },
-    DeleteItem {
-        req: DeleteItemReq,
-        ctx: TableBranchContext,
-    },
-    Query {
-        req: QueryReq,
-        ctx: TableBranchContext,
-    },
-    Scan {
-        req: ScanReq,
-        ctx: TableBranchContext,
-    },
-    VectorQuery {
-        req: VectorQueryReq,
-        ctx: TableBranchContext,
-    },
-    HybridQuery {
-        req: HybridQueryReq,
-        ctx: TableBranchContext,
-    },
-    MultiVectorQuery {
-        req: MultiVectorQueryReq,
-        ctx: TableBranchContext,
-    },
-}
-
-/// Structured wire error preserving `model::Error` classification across the state channel.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BranchRpcError {
-    pub kind: String,
-    pub message: String,
-}
-
-impl BranchRpcError {
-    pub fn from_model(err: &Error) -> Self {
-        let kind = match err {
-            Error::InvalidArgument(_) | Error::InvalidInput(_) => "invalid_argument",
-            Error::NotFound => "not_found",
-            Error::Conflict(_) => "conflict",
-            Error::Unauthorized => "unauthorized",
-            Error::ResourceExhausted(_) => "resource_exhausted",
-            Error::Corruption(_) => "corruption",
-            Error::OutcomeUnknown(_) => "outcome_unknown",
-            _ => "internal",
-        };
-        Self {
-            kind: kind.to_owned(),
-            message: err.to_string(),
+fn branch_rpc_error_to_dynamo(err: BranchRpcError) -> DynamoError {
+    match err.kind.as_str() {
+        "invalid_argument" => DynamoError::validation(err.message),
+        "not_found" => DynamoError::not_found(err.message),
+        "conflict" => DynamoErrorMapper::from_model_error(Error::Conflict(err.message)),
+        "unauthorized" => DynamoErrorMapper::from_model_error(Error::Unauthorized),
+        "resource_exhausted" => {
+            DynamoErrorMapper::from_model_error(Error::ResourceExhausted(err.message))
         }
-    }
-
-    pub fn into_dynamo_error(self) -> DynamoError {
-        match self.kind.as_str() {
-            "invalid_argument" => DynamoError::validation(self.message),
-            "not_found" => DynamoError::not_found(self.message),
-            "conflict" => DynamoErrorMapper::from_model_error(Error::Conflict(self.message)),
-            "unauthorized" => DynamoErrorMapper::from_model_error(Error::Unauthorized),
-            "resource_exhausted" => {
-                DynamoErrorMapper::from_model_error(Error::ResourceExhausted(self.message))
-            }
-            "corruption" => DynamoErrorMapper::from_model_error(Error::Corruption(self.message)),
-            "outcome_unknown" => {
-                DynamoErrorMapper::from_model_error(Error::OutcomeUnknown(self.message))
-            }
-            _ => internal_err(self.message),
+        "corruption" => DynamoErrorMapper::from_model_error(Error::Corruption(err.message)),
+        "outcome_unknown" => {
+            DynamoErrorMapper::from_model_error(Error::OutcomeUnknown(err.message))
         }
+        _ => internal_err(err.message),
     }
-}
-
-/// Wire response tunneled over [`BRANCH_TABLE_STATE_NS`].
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub enum BranchTableRpcResp {
-    PutItem(PutItemResp),
-    GetItem(GetItemResp),
-    UpdateItem(UpdateItemResp),
-    DeleteItem(DeleteItemResp),
-    Query(QueryResp),
-    Scan(ScanResp),
-    VectorQuery(VectorQueryResp),
-    HybridQuery(HybridQueryResp),
-    MultiVectorQuery(MultiVectorQueryResp),
-    Err(BranchRpcError),
 }
 
 fn internal_err(msg: impl Into<String>) -> DynamoError {
@@ -305,7 +222,7 @@ pub(crate) fn send_branch_rpc(
     let resp: BranchTableRpcResp =
         serde_json::from_slice(&bytes).map_err(|e| internal_err(e.to_string()))?;
     if let BranchTableRpcResp::Err(err) = resp {
-        return Err(err.into_dynamo_error());
+        return Err(branch_rpc_error_to_dynamo(err));
     }
     Ok(resp)
 }

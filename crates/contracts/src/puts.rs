@@ -20,6 +20,10 @@ pub struct BufferedPut {
     guard: Option<Box<dyn BufferedPutGuard>>,
 }
 
+/// Final admission check attached to a [`BufferedPut`] prior to durable publication.
+///
+/// Invoked synchronously right before entering [`ObjectService::put_verified_buffered`]
+/// so route-level fencing or quota revocation can reject stale buffered uploads cleanly.
 pub trait BufferedPutGuard: Send {
     /// Check the admitted route immediately before entering its existing durable publisher.
     fn check(&self) -> Result<()>;
@@ -126,6 +130,10 @@ impl AsRef<[u8]> for VerifiedBufferedPut {
 pub type PutFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 pub type PutWork = Box<dyn FnOnce() + Send>;
 
+/// Bounded asynchronous executor used to offload blocking storage publish work.
+///
+/// Implementations bound concurrency and prevent synchronous storage I/O from stalling
+/// async protocol reactor threads during [`PreparingPut::publish`].
 pub trait PutWorker: Sync {
     fn run(&self, work: PutWork) -> PutFuture<'_, ()>;
 }
@@ -137,6 +145,11 @@ pub struct VerifiedPut {
     pub hold: Box<dyn Send>,
 }
 
+/// Incremental upload preparation state machine for streaming object ingest.
+///
+/// Protocol handlers feed incoming body slices via [`PreparingPut::feed`] (CPU-only
+/// hashing/framing) and invoke [`PreparingPut::publish`] once length, digest, and
+/// protocol preconditions succeed, handing blocking durability work to a [`PutWorker`].
 pub trait PreparingPut: Send {
     /// CPU-only preparation while receiving the body.
     fn feed(&mut self, bytes: &[u8]) -> Result<()>;

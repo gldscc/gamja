@@ -62,7 +62,8 @@ const fn default_worm_retain_secs() -> u64 {
     86_400
 }
 
-fn validate_identifier(value: &str, err: &'static str) -> Result<()> {
+/// Validate a shield identifier (`1..=MAX_SHIELD_ID_BYTES`, non-`.`/`..`, ASCII `[A-Za-z0-9._-:/]`).
+pub fn validate_identifier(value: &str, err: &'static str) -> Result<()> {
     if value.is_empty()
         || value.len() > MAX_SHIELD_ID_BYTES
         || value == "."
@@ -76,7 +77,8 @@ fn validate_identifier(value: &str, err: &'static str) -> Result<()> {
     Ok(())
 }
 
-fn validate_path_safe_id(value: &str, err: &'static str) -> Result<()> {
+/// Validate a path-safe shield identifier (`1..=MAX_SHIELD_ID_BYTES`, non-`.`/`..`, ASCII `[A-Za-z0-9._-]`).
+pub fn validate_path_safe_id(value: &str, err: &'static str) -> Result<()> {
     if value.is_empty()
         || value.len() > MAX_SHIELD_ID_BYTES
         || value == "."
@@ -90,7 +92,8 @@ fn validate_path_safe_id(value: &str, err: &'static str) -> Result<()> {
     Ok(())
 }
 
-fn validate_non_empty_text(value: &str, max_bytes: usize, err: &'static str) -> Result<()> {
+/// Validate non-empty printable text bounded to `max_bytes` without control characters.
+pub fn validate_non_empty_text(value: &str, max_bytes: usize, err: &'static str) -> Result<()> {
     let trimmed = value.trim();
     if trimmed.is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) {
         return Err(Error::InvalidArgument(err));
@@ -627,5 +630,22 @@ mod tests {
         }
         .validate()?;
         Ok(())
+    }
+
+    #[test]
+    fn shared_shield_validators_enforce_charset_bounds_and_control_chars() {
+        assert!(validate_identifier("inc:2026/01-a_b.1", "bad id").is_ok());
+        assert!(validate_identifier("", "bad id").is_err());
+        assert!(validate_identifier("..", "bad id").is_err());
+        assert!(validate_identifier("bad id!", "bad id").is_err());
+
+        assert!(validate_path_safe_id("worm_lock-01.snap", "bad path id").is_ok());
+        assert!(validate_path_safe_id("dir/escape", "bad path id").is_err());
+        assert!(validate_path_safe_id(".", "bad path id").is_err());
+
+        assert!(validate_non_empty_text("valid reason", 64, "bad text").is_ok());
+        assert!(validate_non_empty_text("   ", 64, "bad text").is_err());
+        assert!(validate_non_empty_text("line1\nline2", 64, "bad text").is_err());
+        assert!(validate_non_empty_text("too long", 4, "bad text").is_err());
     }
 }

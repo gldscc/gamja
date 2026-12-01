@@ -10,6 +10,7 @@ use contracts::{
     containers::{Directory, Kind as ContainerKind},
     events::CloudEvent,
     security_shield::{RANSOMWARE_SUSPECTED_EVENT_TYPE, ShieldStatusReply},
+    shield::estimate_compressed_bytes,
 };
 use model::{DatasetId, Error, MutexExt, ObjectInfo, ObjectReference, Result, time::unix_now_ms};
 use pool::{WormLockStore, blob::NativeBlob, shield::ShieldDetector};
@@ -267,52 +268,6 @@ fn committed_stored_bytes(blob: &NativeBlob, info: &ObjectInfo, sample: &[u8]) -
         estimate_compressed_bytes(info.size, sample)
     } else {
         stored
-    }
-}
-
-fn estimate_compressed_bytes(raw_bytes: u64, sample: &[u8]) -> u64 {
-    const SAMPLE_BYTES: usize = 1024;
-    if raw_bytes == 0 {
-        return 0;
-    }
-    let len = sample.len().min(SAMPLE_BYTES);
-    if len < 32 {
-        return raw_bytes / 2;
-    }
-    let slice = &sample[..len];
-    let mut words = [0u64; 256];
-    let mut repeats = 0u32;
-    for word in slice.as_chunks::<4>().0 {
-        let val = u32::from_le_bytes(*word);
-        let slot = ((val.wrapping_mul(0x9e37_79b9)) >> 24) as usize;
-        let entry = u64::from(val) + 1;
-        if words[slot] == entry {
-            repeats += 1;
-            if repeats >= 2 {
-                return (raw_bytes.saturating_mul(65)) / 100;
-            }
-        } else {
-            words[slot] = entry;
-        }
-    }
-    let mut counts = [0u16; 256];
-    for &b in slice {
-        counts[usize::from(b)] = counts[usize::from(b)].saturating_add(1);
-    }
-    let n = len as f64;
-    let mut entropy = 0.0f64;
-    for &c in &counts {
-        if c > 0 {
-            let p = f64::from(c) / n;
-            entropy -= p * p.log2();
-        }
-    }
-    let max_bits = (len.min(256) as f64).log2();
-    let threshold = (0.90 * max_bits).min(7.2);
-    if entropy >= threshold {
-        raw_bytes
-    } else {
-        (raw_bytes.saturating_mul(65)) / 100
     }
 }
 

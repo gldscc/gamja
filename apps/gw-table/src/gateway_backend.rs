@@ -13,29 +13,15 @@ use contracts::table::{
 };
 use model::{Error, ShardedClockCache};
 use std::sync::Arc;
+pub(crate) use transport::is_partition_retryable_error;
 use transport::{
     AgentPool, ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply,
     DeleteTableRequest, DescribeTableReply, DescribeTableRequest, DirectoryFetcher,
-    ListTablesReply, ListTablesRequest, PooledTableClient, is_partition_moved_error,
+    ListTablesReply, ListTablesRequest, PooledTableClient,
 };
 
 /// Default bounded cache capacity for on-demand table directories and schemas.
 pub const DEFAULT_LRU_CAP: usize = 4096;
-
-pub(crate) fn is_partition_retryable_error(error: &Error) -> bool {
-    if is_partition_moved_error(error) {
-        return true;
-    }
-    let Error::Conflict(msg) = error else {
-        return false;
-    };
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("partitionepochmismatch")
-        || lower.contains("partition_epoch_mismatch")
-        || lower.contains("partition epoch")
-        || lower.contains("epoch mismatch")
-        || lower.contains("split range")
-}
 
 /// Live cluster backend wiring `ControllerClient` + `AgentPool` + `PooledTableClient`
 /// with bounded on-demand CLOCK directory and schema caching.

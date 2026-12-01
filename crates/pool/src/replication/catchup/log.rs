@@ -5,12 +5,12 @@ use super::{
     codec::{decode_batch, frame_checksum, parse_frame_header},
 };
 use contracts::replication::{AuthorityTerm, ReplicatedBatch};
+pub(super) use model::fs::sync_dir;
 use model::{ChunkId, Error, Result};
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
 use volume::Store;
@@ -91,31 +91,7 @@ pub(super) fn poisoned() -> Error {
 }
 
 pub(super) fn ensure_dir(dir: &Path) -> Result<()> {
-    match fs::DirBuilder::new().mode(0o700).create(dir) {
-        Ok(()) => {
-            if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-                sync_dir(parent)?;
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            if !fs::symlink_metadata(dir)?.is_dir() {
-                return Err(Error::InvalidArgument("catchup path is not a directory"));
-            }
-            Ok(())
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir)?;
-            sync_dir(dir)?;
-            Ok(())
-        }
-        Err(err) => Err(err.into()),
-    }
-}
-
-pub(super) fn sync_dir(dir: &Path) -> Result<()> {
-    File::open(dir)?.sync_all()?;
-    Ok(())
+    model::fs::ensure_private_dir_durable(dir, "catchup path is not a directory")
 }
 
 pub(super) fn load_segments_from_dir(

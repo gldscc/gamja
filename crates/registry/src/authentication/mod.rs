@@ -10,6 +10,11 @@ pub enum Action {
     Delete,
     Catalog,
 }
+/// Asynchronous OCI Distribution v2 request authorizer and `WWW-Authenticate` challenger.
+///
+/// Evaluates client IP, HTTP headers, target repository, and [`Action`] fail-closed
+/// (`Ok(None)` denies without any implicit anonymous fallback) and formats RFC 7235
+/// challenge headers via [`Authorizer::challenge`].
 #[async_trait::async_trait]
 pub trait Authorizer: Send + Sync {
     /// Return a stable principal (1..=256 UTF8 bytes) or None to deny. No implicit anonymous grant.
