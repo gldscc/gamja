@@ -15,18 +15,21 @@ pub use middleware::{
     current_request_scope, with_request_scope_async, with_request_scope_sync,
 };
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 use contracts::ObjectService;
 use model::{
-    CachePadded, Result,
+    CachePadded, MutexExt, Result,
     io::{
         Class,
         trace::{Stage, with_trace},
     },
 };
 use s3s::S3Result;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard, Semaphore};
 
 pub(crate) use request::{hold as hold_request, trace as request_trace};
 pub(crate) use staging::{Quota, StagedBody};
@@ -57,6 +60,13 @@ pub(crate) fn storage_task<T: Send + 'static>(
     })
 }
 
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub(crate) struct CleanupCursors {
+    pub(crate) pending_intents: Option<String>,
+    pub(crate) gc_jobs: Option<String>,
+    pub(crate) ttl_uploads: Option<String>,
+}
+
 pub(crate) struct State {
     pub internal: bool,
     pub web_workers: Arc<Semaphore>,
@@ -67,11 +77,63 @@ pub(crate) struct State {
     pub workers: Arc<Semaphore>,
     pub read_workers: Arc<Semaphore>,
     md5_queue: md5_batch::Queue,
-    pub closing: std::sync::atomic::AtomicBool,
-    pub upload_locks: Vec<Arc<Mutex<CachePadded<()>>>>,
-    pub create_lock: Arc<Mutex<()>>,
-    pub cleanup_cursors: std::sync::Mutex<(Option<String>, Option<String>, Option<String>)>,
-    pub _workspace_lock: std::fs::File,
+    closing: AtomicBool,
+    upload_locks: Vec<Arc<Mutex<CachePadded<()>>>>,
+    create_lock: Arc<Mutex<()>>,
+    cleanup_cursors: std::sync::Mutex<CleanupCursors>,
+    _workspace_lock: std::fs::File,
+}
+
+impl State {
+    fn upload_stripe(upload_id: &str) -> usize {
+        upload_id.bytes().fold(0usize, |value, byte| {
+            value.wrapping_mul(31).wrapping_add(byte as usize)
+        }) % 64
+    }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn begin_closing(&self) {
+        self.closing.store(true, Ordering::Release);
+    }
+
+    pub(crate) async fn lock_upload(&self, upload_id: &str) -> OwnedMutexGuard<CachePadded<()>> {
+        self.upload_locks[Self::upload_stripe(upload_id)]
+            .clone()
+            .lock_owned()
+            .await
+    }
+
+    pub(crate) fn try_lock_upload(
+        &self,
+        upload_id: &str,
+    ) -> Option<MutexGuard<'_, CachePadded<()>>> {
+        self.upload_locks[Self::upload_stripe(upload_id)]
+            .try_lock()
+            .ok()
+    }
+
+    pub(crate) async fn lock_upload_creation(&self) -> MutexGuard<'_, ()> {
+        self.create_lock.lock().await
+    }
+
+    pub(crate) fn cleanup_cursors(&self) -> CleanupCursors {
+        self.cleanup_cursors.lock_or_recover().clone()
+    }
+
+    pub(crate) fn set_pending_intent_cursor(&self, cursor: Option<String>) {
+        self.cleanup_cursors.lock_or_recover().pending_intents = cursor;
+    }
+
+    pub(crate) fn set_gc_job_cursor(&self, cursor: Option<String>) {
+        self.cleanup_cursors.lock_or_recover().gc_jobs = cursor;
+    }
+
+    pub(crate) fn set_ttl_upload_cursor(&self, cursor: Option<String>) {
+        self.cleanup_cursors.lock_or_recover().ttl_uploads = cursor;
+    }
 }
 
 #[derive(Clone)]
@@ -128,12 +190,12 @@ impl Gateway {
                 workers,
                 read_workers,
                 md5_queue: md5_batch::Queue::default(),
-                closing: std::sync::atomic::AtomicBool::new(false),
+                closing: AtomicBool::new(false),
                 upload_locks: (0..64)
                     .map(|_| Arc::new(Mutex::new(CachePadded::new(()))))
                     .collect(),
                 create_lock: Arc::new(Mutex::new(())),
-                cleanup_cursors: std::sync::Mutex::new((None, None, None)),
+                cleanup_cursors: std::sync::Mutex::new(CleanupCursors::default()),
                 _workspace_lock: lock,
             }),
         })
@@ -170,5 +232,35 @@ mod tests {
     fn upload_locks_are_cache_line_padded() {
         assert!(std::mem::align_of::<Mutex<CachePadded<()>>>() >= model::CACHE_LINE_ALIGN);
         assert!(std::mem::size_of::<Mutex<CachePadded<()>>>() >= model::CACHE_LINE_ALIGN);
+    }
+
+    #[tokio::test]
+    async fn state_encapsulates_closing_locks_and_cleanup_cursors() {
+        let dir = tempfile::tempdir().unwrap();
+        let persistent = crate::test_support::in_memory_persistent_state();
+        let storage = persistent.parts.clone();
+        let cfg = Config::new(dir.path().to_owned(), persistent);
+        let gw = Gateway::build(storage, cfg, true).unwrap();
+
+        assert!(!gw.state.is_closing());
+        gw.state.begin_closing();
+        assert!(gw.state.is_closing());
+
+        let guard = gw.state.lock_upload("upload-1").await;
+        assert!(gw.state.try_lock_upload("upload-1").is_none());
+        drop(guard);
+        assert!(gw.state.try_lock_upload("upload-1").is_some());
+
+        gw.state.set_pending_intent_cursor(Some("q/1".into()));
+        gw.state.set_gc_job_cursor(Some("g/2".into()));
+        gw.state.set_ttl_upload_cursor(Some("t/3".into()));
+        assert_eq!(
+            gw.state.cleanup_cursors(),
+            CleanupCursors {
+                pending_intents: Some("q/1".into()),
+                gc_jobs: Some("g/2".into()),
+                ttl_uploads: Some("t/3".into()),
+            }
+        );
     }
 }

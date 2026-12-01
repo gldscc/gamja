@@ -151,11 +151,11 @@ impl Locks {
     }
 
     async fn scan_inner(&self, holding_mutation: bool) -> Result<Vec<Record>> {
-        let state = self.scope.state.clone();
+        let state = self.scope.state().clone();
         let prefix = self.prefix.clone();
         let (result, expired) = self
             .scope
-            .state
+            .state()
             .work(move || {
                 let mut result = Vec::new();
                 let mut expired = Vec::new();
@@ -190,12 +190,12 @@ impl Locks {
             })
             .await?;
         if !expired.is_empty()
-            && let Ok(serial) = self.scope.state.lock_mutation.clone().try_lock_owned()
+            && let Ok(serial) = self.scope.state().lock_mutation.clone().try_lock_owned()
         {
-            let state = self.scope.state.clone();
+            let state = self.scope.state().clone();
             let _ = self
                 .scope
-                .state
+                .state()
                 .work(move || {
                     let _serial = serial;
                     prune_expired(state.records.as_ref(), &expired)

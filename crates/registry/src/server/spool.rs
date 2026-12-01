@@ -169,11 +169,7 @@ impl StagedBody {
 
 impl Drop for StagedBody {
     fn drop(&mut self) {
-        if self.inflight_charged > 0 {
-            self.state
-                .inflight_bytes
-                .fetch_sub(self.inflight_charged, Ordering::AcqRel);
-        }
+        self.state.release_inflight(self.inflight_charged);
     }
 }
 
@@ -184,12 +180,7 @@ struct InflightCharge {
 
 impl InflightCharge {
     fn reserve(&mut self, size: u64, limit: u64) -> Result<()> {
-        self.state
-            .inflight_bytes
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                used.checked_add(size).filter(|next| *next <= limit)
-            })
-            .map_err(|_| Error::busy())?;
+        self.state.try_reserve_inflight(size, limit)?;
         self.charged += size;
         Ok(())
     }
@@ -203,11 +194,7 @@ impl InflightCharge {
 
 impl Drop for InflightCharge {
     fn drop(&mut self) {
-        if self.charged > 0 {
-            self.state
-                .inflight_bytes
-                .fetch_sub(self.charged, Ordering::AcqRel);
-        }
+        self.state.release_inflight(self.charged);
     }
 }
 
@@ -306,7 +293,7 @@ impl ActiveStream {
             intent_bytes,
         };
 
-        if state.closed.load(Ordering::Acquire) {
+        if state.is_closed() {
             cleanup_staged_intent(gateway, staged).await;
             return Err(Error::busy());
         }
@@ -314,7 +301,7 @@ impl ActiveStream {
             cleanup_staged_intent(gateway, staged).await;
             return Err(Error::busy());
         };
-        if state.closed.load(Ordering::Acquire) {
+        if state.is_closed() {
             drop(permit);
             cleanup_staged_intent(gateway, staged).await;
             return Err(Error::busy());

@@ -147,12 +147,6 @@ struct Loaded<T> {
     bytes: contracts::StateValue,
 }
 
-fn stripe(id: &str) -> usize {
-    id.bytes().fold(0usize, |value, byte| {
-        value.wrapping_mul(31).wrapping_add(byte as usize)
-    }) % 64
-}
-
 fn data_key(upload: &str, data: &str) -> String {
     format!("data/{upload}/{data}")
 }

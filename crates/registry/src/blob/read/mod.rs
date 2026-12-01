@@ -7,7 +7,7 @@ pub(crate) struct OpenedRead {
 }
 impl Gateway {
     pub(crate) async fn open_object(&self, key: String) -> Result<OpenedRead> {
-        if self.state.closed.load(std::sync::atomic::Ordering::Acquire) {
+        if self.state.is_closed() {
             return Err(Error::busy());
         }
         let permit = self
@@ -17,7 +17,7 @@ impl Gateway {
             .acquire_owned()
             .await
             .map_err(|_| Error::busy())?;
-        if self.state.closed.load(std::sync::atomic::Ordering::Acquire) {
+        if self.state.is_closed() {
             return Err(Error::busy());
         }
         let state = self.state.clone();

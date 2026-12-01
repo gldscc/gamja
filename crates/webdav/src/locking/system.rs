@@ -68,7 +68,7 @@ impl DavLockSystem for Locks {
         Box::pin(async move {
             let sentinel = sentinel_lock(
                 &dav_path,
-                locks.scope.auth.owner.clone(),
+                locks.scope.auth().owner.clone(),
                 now() + timeout,
                 shared,
                 deep,
@@ -76,7 +76,7 @@ impl DavLockSystem for Locks {
             if owner.as_ref().is_some_and(|s| s.len() > 2048) {
                 return Err(sentinel);
             }
-            let serial = Arc::new(locks.scope.state.lock_mutation.clone().lock_owned().await);
+            let serial = Arc::new(locks.scope.state().lock_mutation.clone().lock_owned().await);
             let existing = locks
                 .scan_serialized()
                 .await
@@ -90,13 +90,13 @@ impl DavLockSystem for Locks {
                     }
                 }
             }
-            let state = locks.scope.state.clone();
-            let owner_id = locks.scope.auth.owner.clone();
+            let state = locks.scope.state().clone();
+            let owner_id = locks.scope.auth().owner.clone();
             let prefix = locks.prefix.clone();
             let held = locks.scope.clone();
             locks
                 .scope
-                .state
+                .state()
                 .work(move || {
                     let _serial = serial;
                     let _held = held;
@@ -170,13 +170,13 @@ impl DavLockSystem for Locks {
         let path = relative(path);
         Box::pin(async move {
             let key = key.map_err(|_| ())?;
-            let serial = Arc::new(locks.scope.state.lock_mutation.clone().lock_owned().await);
-            let state = locks.scope.state.clone();
-            let owner = locks.scope.auth.owner.clone();
+            let serial = Arc::new(locks.scope.state().lock_mutation.clone().lock_owned().await);
+            let state = locks.scope.state().clone();
+            let owner = locks.scope.auth().owner.clone();
             let held = locks.scope.clone();
             locks
                 .scope
-                .state
+                .state()
                 .work(move || {
                     let _serial = serial;
                     let _held = held;
@@ -216,13 +216,13 @@ impl DavLockSystem for Locks {
             .clamp(1, 600);
         Box::pin(async move {
             let key = key.map_err(|_| ())?;
-            let serial = Arc::new(locks.scope.state.lock_mutation.clone().lock_owned().await);
-            let state = locks.scope.state.clone();
-            let owner = locks.scope.auth.owner.clone();
+            let serial = Arc::new(locks.scope.state().lock_mutation.clone().lock_owned().await);
+            let state = locks.scope.state().clone();
+            let owner = locks.scope.auth().owner.clone();
             let held = locks.scope.clone();
             locks
                 .scope
-                .state
+                .state()
                 .work(move || {
                     let _serial = serial;
                     let _held = held;
@@ -261,7 +261,7 @@ impl DavLockSystem for Locks {
                 .collect::<Vec<_>>();
             for lock in &applicable {
                 let valid = |r: &Record| {
-                    r.principal == locks.scope.auth.owner && tokens.iter().any(|t| t == &r.token)
+                    r.principal == locks.scope.auth().owner && tokens.iter().any(|t| t == &r.token)
                 };
                 if !lock.shared && !valid(lock) {
                     return Err(lock.dav().unwrap_or_else(|_| sentinel.clone()));
@@ -296,24 +296,19 @@ impl DavLockSystem for Locks {
         let locks = self.clone();
         let path = relative(path);
         Box::pin(async move {
-            if locks
-                .scope
-                .destination
-                .as_ref()
-                .is_some_and(|(p, node)| *p == path && node.is_some())
-            {
+            if locks.scope.is_deferred_lock_destination(&path) {
                 return Ok(());
             }
-            let serial = Arc::new(locks.scope.state.lock_mutation.clone().lock_owned().await);
+            let serial = Arc::new(locks.scope.state().lock_mutation.clone().lock_owned().await);
             let rows = locks.scan_serialized().await.map_err(|_| ())?;
             for record in rows.into_iter().filter(|r| covers(&path, &r.path, true)) {
                 let key = locks.key(&record.token).map_err(|_| ())?;
-                let state = locks.scope.state.clone();
+                let state = locks.scope.state().clone();
                 let serial = serial.clone();
                 let held = locks.scope.clone();
                 locks
                     .scope
-                    .state
+                    .state()
                     .work(move || {
                         let _serial = serial;
                         let _held = held;

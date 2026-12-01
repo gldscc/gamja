@@ -1,12 +1,12 @@
 use crate::Gateway;
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
 use s3s::S3Result;
-use std::{sync::atomic::Ordering, time::Duration};
+use std::time::Duration;
 use tokio::sync::OwnedSemaphorePermit;
 
 impl Gateway {
     pub(crate) async fn acquire_worker(&self, read: bool) -> S3Result<OwnedSemaphorePermit> {
-        if self.state.closing.load(Ordering::Acquire) {
+        if self.state.is_closing() {
             return Err(s3s::s3_error!(ServiceUnavailable));
         }
         let pool = if self.background && !read {
@@ -21,7 +21,7 @@ impl Gateway {
             .acquire_owned()
             .await
             .map_err(|_| s3s::s3_error!(ServiceUnavailable))?;
-        if self.state.closing.load(Ordering::Acquire) {
+        if self.state.is_closing() {
             return Err(s3s::s3_error!(ServiceUnavailable));
         }
         Ok(permit)
@@ -30,21 +30,9 @@ impl Gateway {
     /// Permanently stop new storage work and wait for actual blocking workers, including tasks
     /// whose HTTP futures were canceled. Call after listener shutdown; timeout keeps admission shut.
     pub async fn quiesce(&self, timeout: Duration) -> Result<()> {
-        self.state.closing.store(true, Ordering::Release);
+        self.state.begin_closing();
         tokio::time::timeout(timeout, async {
-            loop {
-                let changed = self.state.web_jobs.changed.notified();
-                if self.state.web_jobs.active.lock_or_recover().is_empty() {
-                    break;
-                }
-                changed.await;
-            }
-            let handles = std::mem::take(&mut *self.state.web_jobs.handles.lock_or_recover());
-            for task in handles {
-                task.await.map_err(|_| {
-                    Error::ResourceExhausted("upload completion task failed".into())
-                })?;
-            }
+            self.state.web_jobs.drain().await?;
             let _web_worker = self
                 .state
                 .web_workers

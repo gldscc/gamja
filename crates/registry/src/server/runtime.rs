@@ -84,7 +84,7 @@ impl Gateway {
     }
     /// Call after listener shutdown; started blocking work retains its worker lease on cancellation.
     pub async fn quiesce(&self, timeout: Duration) -> DomainResult<()> {
-        self.state.closed.store(true, Ordering::Release);
+        self.state.mark_closed();
         tokio::time::timeout(timeout, async {
             let _requests = self
                 .state
@@ -109,7 +109,7 @@ impl Gateway {
         deadline: tokio::time::Instant,
         lifetime: Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>,
     ) -> Reply {
-        if self.state.closed.load(Ordering::Acquire) {
+        if self.state.is_closed() {
             return Error::busy().response();
         }
         // HTTP/1 has one service future per accepted connection, so this FIFO has at most
@@ -125,7 +125,7 @@ impl Gateway {
                         .response();
                 }
             };
-        if self.state.closed.load(Ordering::Acquire) {
+        if self.state.is_closed() {
             return Error::busy().response();
         }
         *model::MutexExt::lock_or_recover(&*lifetime) = Some(permit);

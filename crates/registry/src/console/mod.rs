@@ -7,7 +7,7 @@ use crate::{
 };
 use contracts::registry::{Image, Manifest, Page, Registry};
 use model::{Error, Result};
-use std::sync::{Arc, Weak, atomic::Ordering};
+use std::sync::{Arc, Weak};
 #[derive(Clone)]
 pub struct Console {
     state: Weak<State>,
@@ -32,7 +32,7 @@ fn error(e: wire::Error) -> Error {
 impl Console {
     fn work<T>(&self, bytes: usize, f: impl FnOnce(&State) -> wire::Result<T>) -> Result<T> {
         let state = self.state.upgrade().ok_or(Error::NotFound)?;
-        if state.closed.load(Ordering::Acquire) {
+        if state.is_closed() {
             return Err(Error::ResourceExhausted("registry is draining".into()));
         }
         let _worker = state

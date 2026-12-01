@@ -27,7 +27,7 @@ pub(super) struct Hold {
 }
 impl Drop for Hold {
     fn drop(&mut self) {
-        self.scope.cancel.store(true, Ordering::Release);
+        self.scope.cancel();
     }
 }
 pub(super) struct Held {
@@ -52,7 +52,7 @@ struct Checked {
     seen: u64,
     expected: Option<u64>,
     max: u64,
-    complete: Arc<AtomicBool>,
+    scope: Arc<Scope>,
     failed: bool,
 }
 impl Body for Checked {
@@ -92,7 +92,7 @@ impl Body for Checked {
                         "incomplete DAV body",
                     ))))
                 } else {
-                    self.complete.store(true, Ordering::Release);
+                    let _ = self.scope.complete_body();
                     Poll::Ready(None)
                 }
             }
@@ -104,12 +104,11 @@ impl Body for Checked {
 }
 pub(super) async fn validated(
     request: Request<Incoming>,
-    complete: Arc<AtomicBool>,
-    put: bool,
+    scope: Arc<Scope>,
     max: u64,
 ) -> Result<Request<UnsyncBoxBody<Bytes, io::Error>>> {
     let (parts, body) = request.into_parts();
-    if put {
+    if scope.operation().is_put() {
         if parts.headers.contains_key("content-range") {
             return Err(Error::InvalidArgument("partial DAV PUT is unsupported"));
         }
@@ -128,7 +127,7 @@ pub(super) async fn validated(
             seen: 0,
             expected,
             max,
-            complete,
+            scope,
             failed: false,
         };
         Ok(Request::from_parts(parts, checked.boxed_unsync()))
@@ -147,7 +146,7 @@ pub(super) async fn validated(
                 "XML document declarations are forbidden",
             ));
         }
-        complete.store(true, Ordering::Release);
+        let _ = scope.complete_body();
         Ok(Request::from_parts(
             parts,
             Full::new(bytes).map_err(|e| match e {}).boxed_unsync(),
