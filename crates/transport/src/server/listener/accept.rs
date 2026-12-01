@@ -10,7 +10,7 @@ use std::{
     thread,
     time::Duration,
 };
-use tokio::sync::{Semaphore, oneshot};
+use tokio::sync::{Semaphore, oneshot, watch};
 
 pub(super) struct ServerLoopParams {
     pub(super) runtime: tokio::runtime::Runtime,
@@ -86,6 +86,7 @@ fn run_server_thread(params: ServerLoopParams, on_ready: impl FnOnce(Result<()>)
         shared_quic: params.shared_quic,
         state: params.state,
         stopped: params.stopped,
+        shutdown_timeout,
         checkpoint_interval: params.checkpoint_interval,
         has_catalog: params.has_catalog,
         is_http_controller: params.is_http_controller,
@@ -104,6 +105,7 @@ struct ServerLoopContext {
     shared_quic: Arc<ArcSwapOption<quinn::Endpoint>>,
     state: Arc<ServerState>,
     stopped: oneshot::Receiver<()>,
+    shutdown_timeout: Duration,
     checkpoint_interval: Option<Duration>,
     has_catalog: bool,
     is_http_controller: bool,
@@ -132,6 +134,7 @@ async fn run_server_loop(
 
     let listener = tokio::net::TcpListener::from_std(ctx.listener)?;
     let connections = Arc::new(Semaphore::new(ctx.state.config.max_connections));
+    let (stopping_tx, stopping_rx) = watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
     let mut background = None;
     let mut checkpoint_timer = ctx.checkpoint_interval.map(make_periodic_timer);
@@ -172,6 +175,7 @@ async fn run_server_loop(
                         incoming_quic,
                         &ctx.state,
                         ctx.allow_unauthenticated_client,
+                        stopping_rx.clone(),
                     );
                 }
             (stream, _) = streaming::net::accept_resilient(&listener) => {
@@ -183,13 +187,23 @@ async fn run_server_loop(
                     &ctx.state,
                     ctx.is_http_controller,
                     ctx.allow_unauthenticated_client,
+                    stopping_rx.clone(),
                 );
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
         }
     };
 
-    shutdown_server_loop(quic_endpoint, tasks, background, loop_result).await
+    drop(listener);
+    let _ = stopping_tx.send(true);
+    shutdown_server_loop(
+        quic_endpoint,
+        tasks,
+        background,
+        ctx.shutdown_timeout,
+        loop_result,
+    )
+    .await
 }
 
 fn init_quic_endpoint(
@@ -218,6 +232,7 @@ fn spawn_quic_connection(
     incoming: Option<quinn::Incoming>,
     state: &Arc<ServerState>,
     allow_unauthenticated_client: bool,
+    stopping: watch::Receiver<bool>,
 ) {
     while tasks.try_join_next().is_some() {}
     let Some(incoming) = incoming else {
@@ -229,10 +244,11 @@ fn spawn_quic_connection(
     let state = state.clone();
     tasks.spawn(async move {
         let _permit = permit;
-        quic::accept_connection(incoming, state, allow_unauthenticated_client).await;
+        quic::accept_connection(incoming, state, allow_unauthenticated_client, stopping).await;
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_tcp_connection(
     tasks: &mut tokio::task::JoinSet<()>,
     connections: &Arc<Semaphore>,
@@ -241,6 +257,7 @@ fn spawn_tcp_connection(
     state: &Arc<ServerState>,
     is_http_controller: bool,
     allow_unauthenticated_client: bool,
+    stopping: watch::Receiver<bool>,
 ) {
     while tasks.try_join_next().is_some() {}
     let Ok(permit) = connections.clone().try_acquire_owned() else {
@@ -256,6 +273,7 @@ fn spawn_tcp_connection(
             state,
             is_http_controller,
             allow_unauthenticated_client,
+            stopping,
         )
         .await;
     });
@@ -267,9 +285,10 @@ async fn serve_accepted_tcp(
     state: Arc<ServerState>,
     is_http_controller: bool,
     allow_unauthenticated_client: bool,
+    stopping: watch::Receiver<bool>,
 ) {
     let Some(tls) = acceptor else {
-        tcp_mux::serve_connection(stream, state, None).await;
+        tcp_mux::serve_connection(stream, state, None, stopping).await;
         return;
     };
     accept_tls_connection(
@@ -278,6 +297,7 @@ async fn serve_accepted_tcp(
         state,
         is_http_controller,
         allow_unauthenticated_client,
+        stopping,
     )
     .await;
 }
@@ -286,13 +306,21 @@ async fn shutdown_server_loop(
     quic_endpoint: Option<quinn::Endpoint>,
     mut tasks: tokio::task::JoinSet<()>,
     background: Option<tokio::task::JoinHandle<Result<()>>>,
+    shutdown_timeout: Duration,
     loop_result: Result<()>,
 ) -> Result<()> {
+    if tokio::time::timeout(shutdown_timeout, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
     if let Some(ep) = quic_endpoint {
         ep.close(0u32.into(), b"shutdown");
     }
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
     let Some(job) = background else {
         return loop_result;
     };

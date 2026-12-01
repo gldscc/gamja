@@ -10,6 +10,7 @@ pub mod control_shield;
 mod control_tables;
 pub mod gateway;
 pub mod gateway_defaults;
+pub mod http_server;
 pub mod metrics;
 pub mod net;
 pub mod pki;
@@ -53,6 +54,11 @@ pub use gateway_defaults::{
     default_stream_count, default_timeout_secs, default_true, default_workers, loopback_addr,
     parse_bool_env, read_bounded_utf8_config, resolve_relative_path, split_csv_entries,
     validate_distinct_metrics_port,
+};
+pub use http_server::{
+    COMPACT_HTTP1_MAX_BUF_SIZE, COMPACT_HTTP1_MAX_HEADERS, DEFAULT_HTTP1_HEADER_READ_TIMEOUT,
+    DEFAULT_HTTP1_MAX_BUF_SIZE, DEFAULT_HTTP1_MAX_HEADERS, hardened_http1_api_builder,
+    hardened_http1_builder, wait_for_shutdown_signal,
 };
 pub use metrics::{
     MAX_METRICS_REPLY_BYTES, MetricsServerHandle, MetricsSnapshot, MetricsSource,

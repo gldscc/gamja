@@ -125,7 +125,9 @@ impl BootstrapHandle {
     }
 
     fn stop_workers(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        // Release pairs with Acquire loads in background worker loops and `sleep_interruptible`
+        // so any state updates before shutdown happen-before workers observe `stop == true`.
+        self.stop.store(true, Ordering::Release);
         for handle in self.workers.drain(..) {
             let _ = handle.join();
         }
@@ -183,7 +185,8 @@ fn renew_and_reload(
 fn sleep_interruptible(stop: &AtomicBool, total: Duration) {
     let step = Duration::from_millis(50);
     let mut remaining = total;
-    while !remaining.is_zero() && !stop.load(Ordering::Relaxed) {
+    // Acquire pairs with `BootstrapHandle::stop_workers`'s Release store for happens-before visibility.
+    while !remaining.is_zero() && !stop.load(Ordering::Acquire) {
         let nap = remaining.min(step);
         // Dedicated OS-thread TLS bootstrap/rotation backoff loop.
         #[allow(clippy::disallowed_methods)]

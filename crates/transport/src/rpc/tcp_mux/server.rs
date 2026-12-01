@@ -18,7 +18,7 @@ use model::{Error, Result};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    sync::mpsc,
+    sync::{mpsc, watch},
 };
 
 /// Per-stream server ingress buffer capacity (`128 * 64 KiB = 8 MiB`, matching `MAX_WRITE_GROUP_BYTES`),
@@ -26,14 +26,18 @@ use tokio::{
 /// while still bounding per-stream memory and isolating genuinely stalled consumers.
 const SERVER_STREAM_CHANNEL_CAPACITY: usize = 128;
 
-/// Server-side `GJRPC01` multiplexed TCP connection loop.
+/// Server-side `GJRPC01` multiplexed TCP connection loop with graceful shutdown drain.
 pub(crate) async fn serve_connection<S>(
     stream: S,
     state: Arc<ServerState>,
     peer: Option<PeerConnection>,
+    mut stopping: watch::Receiver<bool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    if *stopping.borrow() {
+        return;
+    }
     let timeout = state.config.request_timeout;
     let (reader, writer) = tokio::io::split(stream);
     let sched = Arc::new(QosScheduler::<FrameParts>::new());
@@ -56,8 +60,12 @@ pub(crate) async fn serve_connection<S>(
         active_streams: ServerStreams::new(),
         request_tasks: tokio::task::JoinSet::new(),
     };
-    conn.run_reader_loop(reader, timeout).await;
-    conn.shutdown(writer_task).await;
+    let graceful = conn.run_reader_loop(reader, timeout, &mut stopping).await;
+    if graceful {
+        conn.drain_and_shutdown(writer_task, timeout).await;
+    } else {
+        conn.shutdown(writer_task).await;
+    }
 }
 
 #[derive(Clone)]
@@ -201,17 +209,32 @@ struct ServerMuxConn {
 }
 
 impl ServerMuxConn {
-    async fn run_reader_loop<R: AsyncRead + Unpin>(&mut self, mut reader: R, timeout: Duration) {
+    fn abort_open_streams(&mut self) {
+        for sink in self.active_streams.entries.values() {
+            if let StreamSink::Open { abort, .. } = sink {
+                abort.abort();
+            }
+        }
+    }
+
+    async fn run_reader_loop<R: AsyncRead + Unpin>(
+        &mut self,
+        mut reader: R,
+        timeout: Duration,
+        stopping: &mut watch::Receiver<bool>,
+    ) -> bool {
         let mut read_buf = BytesMut::new();
         loop {
             if !self.reap_finished_tasks() || self.sched.is_closed() {
-                break;
+                return false;
             }
             let frame = tokio::select! {
-                _ = self.sched.closed() => break,
+                biased;
+                _ = crate::http_server::wait_for_shutdown_signal(stopping) => return true,
+                _ = self.sched.closed() => return false,
                 res = read_frame(&mut reader, &mut read_buf, timeout) => match res {
                     Ok(frame) => frame,
-                    Err(_) => break,
+                    Err(_) => return false,
                 }
             };
             let (hdr, payload) = frame;
@@ -222,11 +245,11 @@ impl ServerMuxConn {
                 continue;
             }
             if hdr.is_response() {
-                break;
+                return false;
             }
             let Ok(lease) = self.credit_gate.try_reserve(payload.len()) else {
                 if !self.handle_window_exhausted(&hdr).await {
-                    break;
+                    return false;
                 }
                 continue;
             };
@@ -237,7 +260,7 @@ impl ServerMuxConn {
                 self.handle_new_stream_frame(hdr, payload, lease).await
             };
             if !keep_open {
-                break;
+                return false;
             }
         }
     }
@@ -451,6 +474,29 @@ impl ServerMuxConn {
             let response = dispatch::handle_rpc(rpc_req, state_c).await;
             push_response_frames(&sched_c, &gate_c, &hdr, response).await;
         })
+    }
+
+    async fn drain_and_shutdown(
+        mut self,
+        writer_task: tokio::task::JoinHandle<()>,
+        timeout: Duration,
+    ) {
+        // Abort incomplete streaming uploads first so they cannot observe a spurious clean EOF
+        // once senders are dropped, while allowing complete in-flight RPCs to flush responses.
+        self.abort_open_streams();
+        if !self.request_tasks.is_empty()
+            && tokio::time::timeout(timeout, async {
+                while self.request_tasks.join_next().await.is_some() {}
+            })
+            .await
+            .is_err()
+        {
+            self.request_tasks.abort_all();
+            while self.request_tasks.join_next().await.is_some() {}
+        }
+        self.active_streams.clear();
+        self.sched.close();
+        let _ = writer_task.await;
     }
 
     async fn shutdown(mut self, writer_task: tokio::task::JoinHandle<()>) {

@@ -9,7 +9,7 @@ use bytes::Bytes;
 use contracts::validation::{MAX_IDENTIFIER_BYTES, trim_non_empty_max_len, validate_identifier};
 use http::{Method, Request, Response, StatusCode};
 use hyper::{body::Incoming, service::service_fn};
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::TokioIo;
 use model::{Error, Result};
 use std::{convert::Infallible, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
@@ -78,19 +78,13 @@ pub async fn start_api_server(
                             let state = Arc::clone(&state);
                             async move { Ok::<_, Infallible>(state.handle(req).await) }
                         });
-                        let mut builder = hyper::server::conn::http1::Builder::new();
-                        builder
-                            .keep_alive(false)
-                            .max_buf_size(16 * 1024)
-                            .max_headers(32)
-                            .timer(TokioTimer::new())
-                            .header_read_timeout(Duration::from_secs(10));
+                        let builder = transport::hardened_http1_api_builder();
                         let conn = builder.serve_connection(TokioIo::new(stream), svc);
                         tokio::pin!(conn);
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_secs(120)) => {}
                             _ = conn.as_mut() => {}
-                            _ = conn_stop.changed() => {
+                            _ = transport::wait_for_shutdown_signal(&mut conn_stop) => {
                                 conn.as_mut().graceful_shutdown();
                                 let _ = tokio::time::timeout(drain_timeout, conn.as_mut()).await;
                             }

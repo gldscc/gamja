@@ -6,6 +6,7 @@ pub mod cache;
 pub mod cache_padded;
 pub mod crypto;
 pub mod encoding;
+pub mod fs;
 pub mod hash;
 pub mod hex;
 pub mod io;
