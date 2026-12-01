@@ -1,10 +1,8 @@
 //! Sharded CLOCK-evicted idempotency token cache and payload digest verification for 2PC.
 
-use crate::{
-    error::{DynamoError, DynamoErrorCode},
-    gateway::gateway_backend::ShardedClockCache,
-};
+use crate::error::{DynamoError, DynamoErrorCode};
 use contracts::table::{TransactWriteReq, TransactWriteResp};
+use model::ShardedClockCache;
 use sha2::{Digest, Sha256};
 
 pub(super) const MAX_TOKEN_CACHE: usize = 4096;

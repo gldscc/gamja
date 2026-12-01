@@ -12,10 +12,12 @@ pub mod lock_order;
 mod object;
 pub mod pattern;
 mod publication;
+pub mod ring;
 pub mod sync;
 pub mod time;
+pub mod token_bucket;
 pub use atomic::{AtomicPeak, ShardedCounter};
-pub use cache::ClockCache;
+pub use cache::{ClockCache, ShardedClockCache};
 pub use cache_padded::{CACHE_LINE_ALIGN, CachePadded};
 pub use lock_order::{
     LockDomain, OrderedMutex, OrderedMutexGuard, OrderedRwLock, OrderedRwLockReadGuard,
@@ -23,7 +25,9 @@ pub use lock_order::{
 };
 pub use object::*;
 pub use publication::*;
+pub use ring::BoundedRing;
 pub use sync::{LockExt, MutexExt, RwLockExt};
+pub use token_bucket::{AtomicTokenBucket, RateLimitDecision};
 
 use std::{error::Error as StdError, fmt, io as std_io};
 

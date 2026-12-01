@@ -17,8 +17,9 @@ use contracts::{
     ops::ClusterFeatureGate,
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
 };
+use model::BoundedRing;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet},
     sync::Arc,
 };
 use transport::control::Placement;
@@ -29,14 +30,14 @@ use transport::control::Placement;
 /// to KV storage and therefore starts empty when rebuilding a snapshot from disk.
 #[derive(Clone, Debug, Eq)]
 pub(in crate::store) struct EphemeralDeltaRing {
-    pub(in crate::store) entries: Arc<VecDeque<Arc<TopologyDelta>>>,
+    pub(in crate::store) entries: Arc<BoundedRing<Arc<TopologyDelta>>>,
     pub(in crate::store) max_entries: usize,
 }
 
 impl Default for EphemeralDeltaRing {
     fn default() -> Self {
         Self {
-            entries: Arc::new(VecDeque::new()),
+            entries: Arc::new(BoundedRing::new(MAX_DELTA_RING)),
             max_entries: MAX_DELTA_RING,
         }
     }
@@ -187,10 +188,10 @@ impl TopologySnapshot {
             };
             let max_ring = self.delta_ring.max_entries.max(1);
             let ring = Arc::make_mut(&mut self.delta_ring.entries);
-            ring.push_back(Arc::new(topo_delta));
-            while ring.len() > max_ring {
-                ring.pop_front();
+            if ring.capacity() != max_ring {
+                ring.set_capacity(max_ring);
             }
+            ring.push_back(Arc::new(topo_delta));
         }
     }
 

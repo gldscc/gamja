@@ -5,16 +5,13 @@ use contracts::{
     admission::{Credit, Credits},
     table::{ProvisionedThroughput, TableId},
 };
-use model::{CachePadded, MutexExt, io::Class};
+use model::{MutexExt, ShardedClockCache, io::Class};
 use std::{
-    collections::BTreeMap,
     sync::{Arc, Mutex},
     time::Instant,
 };
 
-const ADMISSION_SHARDS: usize = 16;
-
-type BucketShard = CachePadded<Mutex<BTreeMap<TableId, TableBucket>>>;
+const MAX_ADMISSION_BUCKETS: usize = 4096;
 
 #[derive(Clone, Debug)]
 struct TableBucket {
@@ -75,10 +72,11 @@ impl TableBucket {
     }
 }
 
-/// Admission guard combining `contracts::admission::Credits` and 16-sharded per-table RCU/WCU buckets.
+/// Admission guard combining `contracts::admission::Credits` and a sharded bounded CLOCK cache
+/// of per-table RCU/WCU buckets.
 pub struct TableAdmissionController {
     credits: Arc<Credits>,
-    shards: [BucketShard; ADMISSION_SHARDS],
+    buckets: ShardedClockCache<TableId, Arc<Mutex<TableBucket>>>,
     default_rcu: u64,
     default_wcu: u64,
     burst_seconds: u64,
@@ -100,16 +98,11 @@ impl TableAdmissionController {
         )?;
         Ok(Self {
             credits,
-            shards: std::array::from_fn(|_| CachePadded::new(Mutex::new(BTreeMap::new()))),
+            buckets: ShardedClockCache::new(MAX_ADMISSION_BUCKETS),
             default_rcu,
             default_wcu,
             burst_seconds: burst_seconds.max(1),
         })
-    }
-
-    #[inline]
-    fn shard_for(&self, table_id: TableId) -> &Mutex<BTreeMap<TableId, TableBucket>> {
-        &self.shards[(table_id.0 as usize) & (ADMISSION_SHARDS - 1)]
     }
 
     pub fn acquire_request_credit(&self, body_bytes: usize) -> Result<Credit, DynamoError> {
@@ -170,15 +163,20 @@ impl TableAdmissionController {
         if limit == 0 || cost <= 0.0 {
             return Ok(());
         }
-        let mut guard = self.shard_for(table_id).lock_or_recover();
-        let bucket = guard
-            .entry(table_id)
-            .or_insert_with(|| TableBucket::new(rcu, wcu, self.burst_seconds, now));
-        bucket.sync_rates(rcu, wcu, self.burst_seconds, now);
+        let bucket = self.buckets.get_or_insert_with(&table_id, || {
+            Arc::new(Mutex::new(TableBucket::new(
+                rcu,
+                wcu,
+                self.burst_seconds,
+                now,
+            )))
+        });
+        let mut guard = bucket.lock_or_recover();
+        guard.sync_rates(rcu, wcu, self.burst_seconds, now);
         let tokens = if is_write {
-            &mut bucket.wcu_tokens
+            &mut guard.wcu_tokens
         } else {
-            &mut bucket.rcu_tokens
+            &mut guard.rcu_tokens
         };
         if *tokens + 1e-9 < cost {
             let (op, unit) = if is_write {
@@ -195,8 +193,7 @@ impl TableAdmissionController {
     }
 
     pub fn invalidate(&self, table_id: TableId) {
-        let mut guard = self.shard_for(table_id).lock_or_recover();
-        guard.remove(&table_id);
+        self.buckets.remove(&table_id);
     }
 }
 
@@ -232,17 +229,16 @@ pub fn transact_cost_wcu(items: usize, total_bytes: usize) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        mem::{align_of, size_of},
-        sync::Barrier,
-    };
+    use std::sync::Barrier;
 
     #[test]
     fn sharded_buckets_are_cache_line_aligned_and_isolated() {
-        assert_eq!(align_of::<BucketShard>(), model::CACHE_LINE_ALIGN);
-        assert!(size_of::<BucketShard>() >= model::CACHE_LINE_ALIGN);
-
         let controller = TableAdmissionController::new(32, 1024 * 1024, 0, 0, 1).unwrap();
+        assert_eq!(
+            controller.buckets.shard_count(),
+            model::cache::DEFAULT_SHARDED_CACHE_SHARDS
+        );
+        assert_eq!(controller.buckets.capacity(), MAX_ADMISSION_BUCKETS);
         let tp = ProvisionedThroughput {
             read_capacity_units: 1,
             write_capacity_units: 1,

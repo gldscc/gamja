@@ -20,9 +20,9 @@ use contracts::{
     events::{CloudEvent, EventSeverity},
     replication::{ErasurePolicy, ReplicaId, quorum_size, resolve_auto_erasure_scheme},
 };
-use model::{Error, MutexExt, Result};
+use model::{BoundedRing, Error, MutexExt, Result};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::BTreeSet,
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -43,7 +43,7 @@ pub type ClusterPlacementPolicyRecord = PlacementPolicyRecord;
 /// Thread-safe bounded ring buffer of canonical `CloudEvent`s emitted by controller subsystems.
 pub struct EventRing {
     seq: AtomicU64,
-    events: Mutex<VecDeque<CloudEvent>>,
+    events: Mutex<BoundedRing<CloudEvent>>,
 }
 
 impl Default for EventRing {
@@ -56,7 +56,7 @@ impl EventRing {
     pub fn new() -> Self {
         Self {
             seq: AtomicU64::new(1),
-            events: Mutex::new(VecDeque::with_capacity(64)),
+            events: Mutex::new(BoundedRing::new(MAX_EVENT_RING)),
         }
     }
 
@@ -69,15 +69,11 @@ impl EventRing {
         if event.validate().is_err() {
             return;
         }
-        let mut guard = self.events.lock_or_recover();
-        guard.push_back(event);
-        while guard.len() > MAX_EVENT_RING {
-            guard.pop_front();
-        }
+        self.events.lock_or_recover().push_back(event);
     }
 
     pub fn list(&self) -> Vec<CloudEvent> {
-        self.events.lock_or_recover().iter().cloned().collect()
+        self.events.lock_or_recover().snapshot()
     }
 }
 
