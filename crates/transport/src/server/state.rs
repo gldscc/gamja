@@ -302,7 +302,9 @@ async fn handle_read_inline(
                 }
                 Ok(())
             })?;
-            output.write_all(&(results.len() as u32).to_le_bytes())?;
+            let result_count =
+                model::binary::checked_u32_len(results.len(), "state read_inline result count")?;
+            output.write_all(&result_count.to_le_bytes())?;
             for value in results {
                 match value {
                     None => output.write_all(&[0u8])?,
@@ -312,8 +314,10 @@ async fn handle_read_inline(
                                 "oversized inline protocol record".into(),
                             ));
                         }
+                        let val_len =
+                            model::binary::checked_u32_len(val.len(), "inline protocol record")?;
                         output.write_all(&[1u8])?;
-                        output.write_all(&(val.len() as u32).to_le_bytes())?;
+                        output.write_all(&val_len.to_le_bytes())?;
                         output.write_all(&val)?;
                     }
                 }

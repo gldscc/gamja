@@ -10,8 +10,10 @@ mod tests;
 
 use std::{
     cmp::{Ordering, Reverse},
-    collections::{BTreeMap, BinaryHeap, HashMap},
+    collections::{BTreeMap, BinaryHeap},
 };
+
+use model::IntHashMap;
 
 use super::bm25::{Bm25Params, PostingList, bm25_idf, bm25_tf};
 use crate::{Error, Result};
@@ -117,8 +119,8 @@ impl WandSearchScratch {
 pub struct BlockMaxWandIndex {
     pub(crate) params: Bm25Params,
     pub(crate) lists: BTreeMap<u32, PostingList>,
-    pub(crate) doc_lens: HashMap<u64, u32>,
-    pub(crate) doc_terms: HashMap<u64, Vec<u32>>,
+    pub(crate) doc_lens: IntHashMap<u64, u32>,
+    pub(crate) doc_terms: IntHashMap<u64, Vec<u32>>,
     pub(crate) total_doc_len: u64,
 }
 
@@ -135,8 +137,8 @@ impl BlockMaxWandIndex {
         Ok(Self {
             params,
             lists: BTreeMap::new(),
-            doc_lens: HashMap::new(),
-            doc_terms: HashMap::new(),
+            doc_lens: IntHashMap::default(),
+            doc_terms: IntHashMap::default(),
             total_doc_len: 0,
         })
     }
@@ -146,8 +148,8 @@ impl BlockMaxWandIndex {
         Self {
             params: Bm25Params::default(),
             lists: BTreeMap::new(),
-            doc_lens: HashMap::new(),
-            doc_terms: HashMap::new(),
+            doc_lens: IntHashMap::default(),
+            doc_terms: IntHashMap::default(),
             total_doc_len: 0,
         }
     }
@@ -254,7 +256,7 @@ impl BlockMaxWandIndex {
         merge_bm25_terms(query_terms, &mut merged);
         let n = self.doc_lens.len() as u64;
         let avg_dl = self.avg_doc_len();
-        let mut scores: HashMap<u64, f32> = HashMap::new();
+        let mut scores: IntHashMap<u64, f32> = IntHashMap::default();
         for (tid, qtf) in merged {
             let Some(list) = self.lists.get(&tid) else {
                 continue;
@@ -286,7 +288,7 @@ impl BlockMaxWandIndex {
         if top_k == 0 || self.doc_lens.is_empty() {
             return Ok(Vec::new());
         }
-        let mut scores: HashMap<u64, f32> = HashMap::new();
+        let mut scores: IntHashMap<u64, f32> = IntHashMap::default();
         for (tid, qw) in merged {
             let Some(list) = self.lists.get(&tid) else {
                 continue;
@@ -302,7 +304,7 @@ impl BlockMaxWandIndex {
 }
 
 fn collect_top_k<F: FnMut(u64) -> bool>(
-    scores: HashMap<u64, f32>,
+    scores: IntHashMap<u64, f32>,
     top_k: usize,
     filter: &mut F,
 ) -> Vec<(u64, f32)> {

@@ -10,6 +10,28 @@ fn corruption(message: &'static str) -> Error {
     Error::Corruption(message.into())
 }
 
+/// Convert a `usize` wire length to `u16`, failing closed with [`Error::InvalidInput`] on overflow.
+#[inline]
+pub fn checked_u16_len(len: usize, field: &'static str) -> Result<u16> {
+    u16::try_from(len).map_err(|_| {
+        Error::invalid_input(
+            field,
+            format!("length {len} exceeds u16::MAX ({})", u16::MAX),
+        )
+    })
+}
+
+/// Convert a `usize` wire length to `u32`, failing closed with [`Error::InvalidInput`] on overflow.
+#[inline]
+pub fn checked_u32_len(len: usize, field: &'static str) -> Result<u32> {
+    u32::try_from(len).map_err(|_| {
+        Error::invalid_input(
+            field,
+            format!("length {len} exceeds u32::MAX ({})", u32::MAX),
+        )
+    })
+}
+
 /// Seal `magic || body` with a trailing 32-byte BLAKE3 checksum over `magic || body`.
 pub fn seal_blake3_frame(magic: &[u8], body: &[u8]) -> Vec<u8> {
     let Ok(frame) = seal_blake3_frame_with::<std::convert::Infallible>(magic, body.len(), |out| {
@@ -315,6 +337,30 @@ mod tests {
                 verify_blake3_frame(&bad, magic, 0),
                 Err(Error::Corruption(_))
             ));
+        }
+    }
+
+    #[test]
+    fn checked_wire_lengths_succeed_within_bounds_and_fail_closed_on_overflow() {
+        assert_eq!(checked_u16_len(0, "entries").unwrap(), 0);
+        assert_eq!(
+            checked_u16_len(usize::from(u16::MAX), "entries").unwrap(),
+            u16::MAX
+        );
+        let u16_err = checked_u16_len(usize::from(u16::MAX) + 1, "entries").unwrap_err();
+        assert!(matches!(u16_err, Error::InvalidInput(_)));
+        assert!(u16_err.to_string().contains("entries"));
+
+        assert_eq!(checked_u32_len(0, "mutation").unwrap(), 0);
+        assert_eq!(checked_u32_len(4096, "mutation").unwrap(), 4096);
+        if usize::BITS > 32 {
+            assert_eq!(
+                checked_u32_len(u32::MAX as usize, "mutation").unwrap(),
+                u32::MAX
+            );
+            let u32_err = checked_u32_len((u32::MAX as usize) + 1, "mutation").unwrap_err();
+            assert!(matches!(u32_err, Error::InvalidInput(_)));
+            assert!(u32_err.to_string().contains("mutation"));
         }
     }
 }

@@ -136,7 +136,10 @@ fn dispatch(service: &dyn ObjectService, bytes: &[u8]) -> Result<Vec<u8>> {
                     "backend object batch exceeds contract".into(),
                 ));
             }
-            result.u16(page.objects.len() as u16);
+            result.u16(model::binary::checked_u16_len(
+                page.objects.len(),
+                "object list page count",
+            )?);
             for object in page.objects {
                 result.publication_result(&object)?;
             }

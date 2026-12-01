@@ -2,10 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::{
-    collections::{BinaryHeap, HashMap},
-    sync::Arc,
-};
+use std::{collections::BinaryHeap, sync::Arc};
+
+use model::IntHashMap;
 
 use super::{ApproxCandidate, RerankCandidate, ShortlistEntry, push_bounded};
 use crate::{
@@ -26,12 +25,12 @@ pub(crate) struct RerankContext<'a> {
     pub(crate) candidate_cap: usize,
     pub(crate) rabitq4: Option<&'a RaBitQ4Quantizer>,
     pub(crate) shared_prepared: &'a PreparedQuery,
-    pub(crate) loaded_lists: &'a HashMap<PostingListId, Arc<PostingList>>,
+    pub(crate) loaded_lists: &'a IntHashMap<PostingListId, Arc<PostingList>>,
 }
 
 /// Reusable mutable scratch buffers for [`rerank_with_early_stopping`].
 pub(crate) struct RerankScratch<'a> {
-    pub(crate) dedup_map: &'a mut HashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
+    pub(crate) dedup_map: &'a mut IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
     pub(crate) approx_heap: &'a mut BinaryHeap<ApproxCandidate>,
     pub(crate) shortlist: &'a mut Vec<ShortlistEntry>,
     pub(crate) rerank_targets: &'a mut Vec<(PostingListId, usize, VectorRecordId)>,

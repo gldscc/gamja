@@ -7,8 +7,10 @@ pub mod maxsim;
 
 use std::{
     cmp::{Ordering, Reverse},
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{BinaryHeap, HashSet},
 };
+
+use model::IntHashMap;
 
 pub use maxsim::{MultiVectorCompression, MultiVectorDoc, max_sim_exact, max_sim_metric_exact};
 
@@ -78,7 +80,7 @@ pub struct MultiVectorIndex {
     compression: MultiVectorCompression,
     metric: DistanceMetric,
     rabitq4: Option<RaBitQ4Quantizer>,
-    docs: HashMap<u64, MultiVectorDoc>,
+    docs: IntHashMap<u64, MultiVectorDoc>,
 }
 
 impl MultiVectorIndex {
@@ -119,7 +121,7 @@ impl MultiVectorIndex {
             compression,
             metric,
             rabitq4,
-            docs: HashMap::new(),
+            docs: IntHashMap::default(),
         })
     }
 

@@ -73,7 +73,7 @@ impl Encoder {
         if s.len() > MAX_STRING {
             return Err(Error::InvalidArgument("RPC string exceeds limit"));
         }
-        self.u32(s.len() as u32);
+        self.u32(model::binary::checked_u32_len(s.len(), "RPC string")?);
         self.bytes.extend_from_slice(s.as_bytes());
         Ok(())
     }
@@ -81,7 +81,10 @@ impl Encoder {
         if bytes.len() > super::MAX_METADATA {
             return Err(Error::InvalidArgument("RPC object metadata exceeds 16 KiB"));
         }
-        self.u32(bytes.len() as u32);
+        self.u32(model::binary::checked_u32_len(
+            bytes.len(),
+            "RPC object metadata",
+        )?);
         self.bytes.extend_from_slice(bytes);
         Ok(())
     }
@@ -112,7 +115,10 @@ impl Encoder {
     }
     pub fn publication_result(&mut self, object: &model::ObjectInfo) -> Result<()> {
         let bytes = model::encode_publication_result(object)?;
-        self.u32(bytes.len() as u32);
+        self.u32(model::binary::checked_u32_len(
+            bytes.len(),
+            "RPC publication result",
+        )?);
         self.bytes.extend(bytes);
         Ok(())
     }
@@ -162,7 +168,10 @@ impl Encoder {
                 "backend object batch exceeds contract".into(),
             ));
         }
-        self.u32(page.objects.len() as u32);
+        self.u32(model::binary::checked_u32_len(
+            page.objects.len(),
+            "RPC namespace page count",
+        )?);
         for object in &page.objects {
             self.object(object)?
         }

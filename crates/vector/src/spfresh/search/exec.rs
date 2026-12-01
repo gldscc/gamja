@@ -2,11 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::{
-    cell::RefCell,
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use std::{cell::RefCell, sync::Arc};
 
 use super::super::{
     CentroidDirectory, PostingListId,
@@ -93,8 +89,9 @@ where
     L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
 {
     let dim = dir.config.dim;
-    let loaded_lists: RefCell<HashMap<PostingListId, Arc<PostingList>>> =
-        RefCell::new(HashMap::with_capacity(params.nprobe.min(dir.entries.len())));
+    let loaded_lists: RefCell<model::IntHashMap<PostingListId, Arc<PostingList>>> = RefCell::new(
+        model::int_hash_map_with_capacity(params.nprobe.min(dir.entries.len())),
+    );
 
     search_spfresh_with_cascade(
         SpfreshSearchCtx {
@@ -498,7 +495,7 @@ pub(crate) fn select_candidate_centroids(
     nprobe: usize,
     candidate_lists: Option<&[PostingListId]>,
     centroid_dists: &mut Vec<(f32, PostingListId)>,
-    seen_list_ids: &mut HashSet<PostingListId>,
+    seen_list_ids: &mut model::IntHashSet<PostingListId>,
 ) -> Result<()> {
     match candidate_lists {
         None => {

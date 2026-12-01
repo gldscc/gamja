@@ -221,7 +221,10 @@ pub(crate) fn encode_json_request<T: Serialize>(cmd: u8, payload: &T) -> Result<
         return Err(Error::InvalidArgument("files RPC request exceeds limit"));
     }
     let mut enc = Encoder::request(cmd);
-    enc.u32(json.len() as u32);
+    enc.u32(model::binary::checked_u32_len(
+        json.len(),
+        "files RPC request JSON",
+    )?);
     // Append payload bytes directly via raw slices using Encoder helpers.
     encode_bytes_into(&mut enc, &json);
     Ok(enc)
@@ -250,7 +253,10 @@ pub(crate) fn encode_json_response<T: Serialize>(payload: &T) -> Result<Vec<u8>>
         ));
     }
     let mut enc = Encoder::response();
-    enc.u32(json.len() as u32);
+    enc.u32(model::binary::checked_u32_len(
+        json.len(),
+        "files RPC response JSON",
+    )?);
     encode_bytes_into(&mut enc, &json);
     enc.finish()
 }
@@ -298,8 +304,9 @@ pub(crate) fn write_upload_prefix<T: Serialize>(cmd: u8, header_dto: &T) -> Resu
     if header_bytes.len() > MAX_WRITE_HEADER_BYTES {
         return Err(Error::InvalidArgument("files write header exceeds limit"));
     }
+    let header_len = model::binary::checked_u32_len(header_bytes.len(), "files write header")?;
     let mut prefix = Vec::with_capacity(4 + header_bytes.len());
-    prefix.extend_from_slice(&(header_bytes.len() as u32).to_le_bytes());
+    prefix.extend_from_slice(&header_len.to_le_bytes());
     prefix.extend_from_slice(&header_bytes);
     Ok(prefix)
 }

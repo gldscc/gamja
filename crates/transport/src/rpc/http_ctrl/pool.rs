@@ -54,7 +54,7 @@ impl CtrlConnectionPool {
         port: u16,
     ) -> Result<http1::SendRequest<Full<Bytes>>> {
         let tcp = connect_tcp_async(origin, host, port).await?;
-        let _ = tcp.set_nodelay(true);
+        let _ = crate::net::configure_low_latency_tcp(&tcp);
 
         let server_name: ServerName<'static> = if let Ok(ip) = host.parse::<IpAddr>() {
             ServerName::IpAddress(ip.into())

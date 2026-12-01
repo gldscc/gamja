@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+
+use model::IntHashSet;
 
 use super::{LireOutcome, PostingStorage, VectorUpsert};
 use crate::{
@@ -259,7 +261,7 @@ fn normalize_in_place(v: &mut [f32]) {
 pub(super) fn verify_no_duplicate_live_ids(
     lists: &BTreeMap<PostingListId, PostingList>,
 ) -> Result<()> {
-    let mut seen = HashSet::new();
+    let mut seen = IntHashSet::default();
     for list in lists.values() {
         for &id in &list.record_ids {
             if !seen.insert(id) {

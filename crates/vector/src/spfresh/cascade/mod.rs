@@ -13,8 +13,10 @@ pub(crate) use stage1::{
 
 use std::{
     cmp::Ordering,
-    collections::{BinaryHeap, HashMap, hash_map::Entry},
+    collections::{BinaryHeap, hash_map::Entry},
 };
+
+use model::IntHashMap;
 
 use super::{PostingListId, VectorRecordId};
 use crate::{DistanceMetric, PreparedQuery};
@@ -134,7 +136,7 @@ pub(crate) struct CascadeListQuery<'a> {
 
 #[inline]
 pub(crate) fn record_latest_approx(
-    dedup_map: &mut HashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
+    dedup_map: &mut IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
     id: VectorRecordId,
     rec_ver: u64,
     approx_dist: f32,

@@ -167,7 +167,7 @@ pub(crate) fn pinned_https_post_json(
     let sock_addr = resolve_first_addr(&host, port)?;
     let tcp = TcpStream::connect_timeout(&sock_addr, timeout)
         .map_err(|e| Error::OutcomeUnknown(format!("controller connect failed: {e}")))?;
-    tcp.set_nodelay(true)?;
+    crate::net::configure_low_latency_tcp(&tcp)?;
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
 

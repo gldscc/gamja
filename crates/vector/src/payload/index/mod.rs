@@ -12,6 +12,8 @@ use std::{
     sync::Arc,
 };
 
+use model::IntHashMap;
+
 use super::{DocBitset, PayloadFieldType, PayloadValue};
 use crate::{Error, Result};
 
@@ -84,7 +86,7 @@ impl FieldIndex {
 pub struct PayloadIndex {
     pub(super) fields: HashMap<Arc<str>, FieldIndex>,
     pub(super) live_docs: DocBitset,
-    pub(super) doc_values: HashMap<u32, Vec<(Arc<str>, PayloadValue)>>,
+    pub(super) doc_values: IntHashMap<u32, Vec<(Arc<str>, PayloadValue)>>,
 }
 
 impl PayloadIndex {

@@ -300,13 +300,13 @@ async fn handle_http_request(
             call.await
         }
     });
-    let response = match tokio::time::timeout_at(token.at, async {
+    let response = match Box::pin(tokio::time::timeout_at(token.at, async {
         if let Some(io) = request_io {
             request::IO.scope(io, work).await
         } else {
             work.await
         }
-    })
+    }))
     .await
     {
         Ok(response) => response,

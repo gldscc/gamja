@@ -2,13 +2,15 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::{collections::HashMap, hash::BuildHasher};
+
+use model::IntHashMap;
 
 /// Default maximum `doc_id + 1` placed into the dense `Vec<u32>` fast-path (4 MiB).
 pub const DEFAULT_MAX_DENSE_DOCS: usize = 1 << 20;
 
 /// Document-length lookup table combining a zero-hash dense `Vec<u32>` fast-path
-/// with a `HashMap<u64, u32>` fallback for high or sparse document IDs.
+/// with an [`IntHashMap<u64, u32>`] fallback for high or sparse document IDs.
 ///
 /// Positive document lengths within the dense range are stored directly at
 /// `dense[doc_id]` (`0` indicates absence in the dense slice); any document ID
@@ -16,7 +18,7 @@ pub const DEFAULT_MAX_DENSE_DOCS: usize = 1 << 20;
 #[derive(Debug, Clone)]
 pub struct DocLenTable {
     dense: Vec<u32>,
-    sparse: HashMap<u64, u32>,
+    sparse: IntHashMap<u64, u32>,
     count: usize,
     max_dense_len: usize,
 }
@@ -48,19 +50,22 @@ impl DocLenTable {
     pub fn with_dense_limit(max_dense_len: usize) -> Self {
         Self {
             dense: Vec::new(),
-            sparse: HashMap::new(),
+            sparse: IntHashMap::default(),
             count: 0,
             max_dense_len,
         }
     }
 
-    /// Builds a [`DocLenTable`] from an existing `HashMap<u64, u32>`.
-    pub fn from_map(map: &HashMap<u64, u32>) -> Self {
+    /// Builds a [`DocLenTable`] from an existing `HashMap<u64, u32, S>`.
+    pub fn from_map<S: BuildHasher>(map: &HashMap<u64, u32, S>) -> Self {
         Self::from_map_with_dense_limit(map, DEFAULT_MAX_DENSE_DOCS)
     }
 
     /// Builds a [`DocLenTable`] from `map`, capping the dense slice at `max_dense_len` entries.
-    pub fn from_map_with_dense_limit(map: &HashMap<u64, u32>, max_dense_len: usize) -> Self {
+    pub fn from_map_with_dense_limit<S: BuildHasher>(
+        map: &HashMap<u64, u32, S>,
+        max_dense_len: usize,
+    ) -> Self {
         if map.is_empty() {
             return Self::with_dense_limit(max_dense_len);
         }
@@ -80,7 +85,7 @@ impl DocLenTable {
             Some(max_idx) => vec![0u32; max_idx + 1],
             None => Vec::new(),
         };
-        let mut sparse = HashMap::new();
+        let mut sparse = IntHashMap::default();
 
         for (&doc_id, &dl) in map {
             if dl > 0
@@ -232,8 +237,8 @@ impl DocLenTable {
     }
 }
 
-impl From<&HashMap<u64, u32>> for DocLenTable {
-    fn from(map: &HashMap<u64, u32>) -> Self {
+impl<S: BuildHasher> From<&HashMap<u64, u32, S>> for DocLenTable {
+    fn from(map: &HashMap<u64, u32, S>) -> Self {
         Self::from_map(map)
     }
 }

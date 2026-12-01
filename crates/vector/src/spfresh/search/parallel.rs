@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
+
+use model::{IntHashMap, int_hash_map_with_capacity};
 
 use super::super::{
     PostingListId, VectorRecordId,
@@ -158,7 +160,7 @@ fn run_stage1_chunk(
     Ok(out)
 }
 
-type DedupMap = HashMap<VectorRecordId, (u64, f32, PostingListId, usize)>;
+type DedupMap = IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>;
 
 struct Stage2WorkerOut {
     scored: usize,
@@ -173,7 +175,7 @@ fn run_stage2_chunk(
     stage1: &[ParallelListStage1],
 ) -> Stage2WorkerOut {
     let total_cap: usize = lists.iter().map(|(_, l)| l.len()).sum();
-    let mut dedup_map = HashMap::with_capacity(total_cap.min(4096));
+    let mut dedup_map = int_hash_map_with_capacity(total_cap.min(4096));
     let mut scored = 0usize;
     let mut no_filter: Option<&mut fn(u64) -> bool> = None;
 

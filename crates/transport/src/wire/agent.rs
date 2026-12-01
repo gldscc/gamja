@@ -31,7 +31,10 @@ pub(crate) fn encode_json_request<T: Serialize>(cmd: u8, payload: &T) -> Result<
         return Err(Error::InvalidArgument("agent RPC request exceeds limit"));
     }
     let mut enc = Encoder::request(cmd);
-    enc.u32(json.len() as u32);
+    enc.u32(model::binary::checked_u32_len(
+        json.len(),
+        "agent RPC request JSON",
+    )?);
     enc.raw_slice(&json);
     Ok(enc)
 }
@@ -54,7 +57,10 @@ pub(crate) fn encode_json_response<T: Serialize>(payload: &T) -> Result<Vec<u8>>
         ));
     }
     let mut enc = Encoder::response();
-    enc.u32(json.len() as u32);
+    enc.u32(model::binary::checked_u32_len(
+        json.len(),
+        "agent RPC response JSON",
+    )?);
     enc.raw_slice(&json);
     enc.finish()
 }

@@ -282,6 +282,7 @@ pub fn probe_loopback(url: &str) -> Result<()> {
             Ok(rem)
         };
         let mut socket = std::net::TcpStream::connect_timeout(&address, remaining()?)?;
+        let _ = crate::net::configure_low_latency_tcp(&socket);
         socket.set_write_timeout(Some(remaining()?))?;
         write!(
             socket,

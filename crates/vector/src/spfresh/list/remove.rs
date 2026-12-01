@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use model::IntHashSet;
 
 use super::super::VectorRecordId;
 use super::PostingList;
@@ -51,7 +51,7 @@ impl PostingList {
             return usize::from(self.remove_record_discard(ids[0]));
         }
 
-        let targets: HashSet<VectorRecordId> = ids.iter().copied().collect();
+        let targets: IntHashSet<VectorRecordId> = ids.iter().copied().collect();
         let strides = self.payload_strides();
         let is_rabitq4 = self.quantizer_kind == QuantizerKind::RaBitQ4;
 

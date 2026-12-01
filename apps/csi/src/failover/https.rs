@@ -109,6 +109,7 @@ impl Agent {
                 let tcp = TcpStream::connect((host.as_str(), port))
                     .await
                     .map_err(|_| unavailable(failure))?;
+                let _ = transport::net::configure_low_latency_tcp(&tcp);
                 let connector = TlsConnector::from(tls);
                 let stream = connector
                     .connect(server_name, tcp)

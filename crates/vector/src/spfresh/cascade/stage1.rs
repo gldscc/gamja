@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
+
+use model::IntHashMap;
 
 use super::{
     CascadeListQuery, OrderedF32, STAGE1_MIN_LIST_LEN, push_bounded, record_latest_approx,
@@ -190,7 +192,7 @@ pub(crate) fn score_block_lanes<F>(
     block: FastScanBlockSlice<'_>,
     query: CascadeListQuery<'_>,
     mut allow_id: Option<&mut F>,
-    dedup_map: &mut HashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
+    dedup_map: &mut IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
 ) -> usize
 where
     F: FnMut(u64) -> bool,
@@ -245,7 +247,7 @@ pub(crate) fn scan_rabitq4_list_blocks<F>(
     block_masks: &[u32],
     query: CascadeListQuery<'_>,
     mut allow_id: Option<&mut F>,
-    dedup_map: &mut HashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
+    dedup_map: &mut IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
 ) -> usize
 where
     F: FnMut(u64) -> bool,

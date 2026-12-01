@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use model::int_hash_set_with_capacity;
 
 use super::{
     CentroidDirectory, DIRECTORY_MAGIC, DirEntry, POSTING_MAGIC, PostingListId, SpfreshConfig,
@@ -140,7 +140,7 @@ impl CentroidDirectory {
         }
 
         let mut entries = Vec::with_capacity(entry_count);
-        let mut seen_ids = HashSet::with_capacity(entry_count);
+        let mut seen_ids = int_hash_set_with_capacity(entry_count);
         for _ in 0..entry_count {
             let list_id = cur.read_u32()?;
             if !seen_ids.insert(list_id) {

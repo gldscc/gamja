@@ -90,7 +90,10 @@ fn handle_scan_outbox(
         }
         previous = Some(cursor);
     }
-    e.u32(decisions.len() as u32);
+    e.u32(model::binary::checked_u32_len(
+        decisions.len(),
+        "metadata decision count",
+    )?);
     for decision in &decisions {
         e.decision(decision)?;
     }
@@ -206,7 +209,10 @@ fn handle_scan_decisions(
             "backend decision batch exceeds requested limit".into(),
         ));
     }
-    e.u32(decisions.len() as u32);
+    e.u32(model::binary::checked_u32_len(
+        decisions.len(),
+        "metadata decision count",
+    )?);
     for decision in &decisions {
         e.decision(decision)?;
     }
