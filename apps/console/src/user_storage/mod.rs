@@ -3,8 +3,6 @@
 //! (zero local `pool`, `volume`, `kv`, or `filesystem` dependencies).
 
 mod buckets;
-mod share_ops;
-mod share_storage;
 mod share_usage;
 mod shares;
 #[cfg(test)]

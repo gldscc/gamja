@@ -1,17 +1,18 @@
-//! `PropertyStorage` implementation for `RemoteFilesStorage`.
+//! `PropertyStorage` implementation for [`super::RemoteFilesStorage`].
 
 use super::{
     RemoteFilesStorage,
     io::{map_files_error, to_node},
+    policy::RemoteFilesPolicy,
 };
-use auth::user::storage::{Node, PropertyStorage};
+use crate::user::storage::{Node, PropertyStorage};
 use contracts::{
     FileProperty,
     files::{EntryCondition, PropertyChange},
 };
 use model::Result;
 
-impl PropertyStorage for RemoteFilesStorage {
+impl<P: RemoteFilesPolicy> PropertyStorage for RemoteFilesStorage<P> {
     fn properties(&self, share: &str, path: &str) -> Result<Vec<FileProperty>> {
         self.with_share(share, |a, _, _| {
             let inode = a.resolve(path)?;
@@ -37,9 +38,9 @@ impl PropertyStorage for RemoteFilesStorage {
             };
             let wire_changes: Vec<PropertyChange> = changes
                 .iter()
-                .map(|(set, prop)| PropertyChange {
+                .map(|(set, property)| PropertyChange {
                     set: *set,
-                    property: prop.clone(),
+                    property: property.clone(),
                 })
                 .collect();
             let next = a

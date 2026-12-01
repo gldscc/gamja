@@ -370,9 +370,9 @@ fn share_cache_export_info_and_usage_hardlink_dedup() {
     );
     st.invalidate_cache();
     assert_eq!(st.shares().len(), 1);
-    st.shares_cache.set_ttl(Duration::ZERO);
+    st.set_shares_ttl(Duration::ZERO);
     assert_eq!(st.stat("docs", "").unwrap().kind, "directory");
-    st.shares_cache.set_ttl(CONTAINER_CACHE_TTL);
+    st.set_shares_ttl(CONTAINER_CACHE_TTL);
     cat.shares
         .write_or_recover()
         .push(ctr(CK::Share, "media", 11, 2, false));

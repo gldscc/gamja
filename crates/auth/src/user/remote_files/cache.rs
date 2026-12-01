@@ -1,8 +1,10 @@
-//! Share-list and export-info caches (`ArcSwap`/`ArcSwapOption`) plus cache-backed share opening.
+//! Lock-free container-list and export-info caches (`ArcSwap`/`ArcSwapOption`)
+//! plus cache-backed share opening and stale-entry retry logic.
 
 use super::{
     RemoteFilesStorage,
     io::{SingleShareAdapter, map_files_error},
+    policy::RemoteFilesPolicy,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
@@ -19,23 +21,27 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) const SHARE_CACHE_TTL: Duration = Duration::from_secs(3);
+/// Default TTL for cached catalog container lists.
+pub const SHARE_CACHE_TTL: Duration = Duration::from_secs(3);
 
-struct CachedShares {
-    shares: Arc<[Container]>,
+struct CachedContainerList {
+    items: Arc<[Container]>,
     cached_at: Instant,
 }
 
-pub(super) struct SharesCache {
+/// Lock-free TTL cache for catalog container lists (`ArcSwapOption` on the hot read path).
+pub struct ContainerListCache {
+    kind: ContainerKind,
     ttl_ms: AtomicU64,
     epoch: AtomicU64,
-    entry: ArcSwapOption<CachedShares>,
+    entry: ArcSwapOption<CachedContainerList>,
     write_lock: Mutex<()>,
 }
 
-impl SharesCache {
-    pub(super) fn new(ttl: Duration) -> Self {
+impl ContainerListCache {
+    pub fn new(kind: ContainerKind, ttl: Duration) -> Self {
         Self {
+            kind,
             ttl_ms: AtomicU64::new(ttl.as_millis() as u64),
             epoch: AtomicU64::new(0),
             entry: ArcSwapOption::empty(),
@@ -43,37 +49,43 @@ impl SharesCache {
         }
     }
 
-    pub(super) fn get_or_load(
-        &self,
-        catalog: &dyn CatalogDirectory,
-    ) -> Result<(Arc<[Container]>, bool)> {
+    /// Returns `(containers, from_cache)` using a wait-free `ArcSwapOption` load when warm.
+    pub fn get_or_load(&self, catalog: &dyn CatalogDirectory) -> Result<(Arc<[Container]>, bool)> {
         let ttl = Duration::from_millis(self.ttl_ms.load(Ordering::Acquire));
         if !ttl.is_zero() {
             let guard = self.entry.load();
             if let Some(cached) = guard.as_ref().filter(|c| c.cached_at.elapsed() < ttl) {
-                return Ok((Arc::clone(&cached.shares), true));
+                return Ok((Arc::clone(&cached.items), true));
             }
         }
         let start_epoch = self.epoch.load(Ordering::Acquire);
-        let shares: Arc<[Container]> = catalog.containers(ContainerKind::Share)?.into();
+        let items: Arc<[Container]> = catalog.containers(self.kind)?.into();
         let _guard = self.write_lock.lock_or_recover();
         if self.epoch.load(Ordering::Acquire) == start_epoch {
-            self.entry.store(Some(Arc::new(CachedShares {
-                shares: Arc::clone(&shares),
+            self.entry.store(Some(Arc::new(CachedContainerList {
+                items: Arc::clone(&items),
                 cached_at: Instant::now(),
             })));
         }
-        Ok((shares, false))
+        Ok((items, false))
     }
 
-    pub(super) fn invalidate(&self) {
+    /// Invalidates the cached list and bumps the epoch so in-flight loads do not repopulate stale data.
+    pub fn invalidate(&self) {
         let _guard = self.write_lock.lock_or_recover();
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.entry.store(None);
     }
 
-    #[cfg(test)]
-    pub(super) fn set_ttl(&self, ttl: Duration) {
+    /// Invalidates and immediately reloads the container list from `catalog`.
+    pub fn refresh(&self, catalog: &dyn CatalogDirectory) -> Result<Arc<[Container]>> {
+        self.invalidate();
+        let (items, _) = self.get_or_load(catalog)?;
+        Ok(items)
+    }
+
+    /// Updates the cache TTL dynamically (for example in tests or runtime tuning).
+    pub fn set_ttl(&self, ttl: Duration) {
         self.ttl_ms.store(ttl.as_millis() as u64, Ordering::Release);
     }
 }
@@ -136,16 +148,19 @@ pub(super) struct OpenedShare {
     pub(super) adapter: SingleShareAdapter,
 }
 
-impl RemoteFilesStorage {
+impl<P: RemoteFilesPolicy> RemoteFilesStorage<P> {
     /// Invalidates the cached share list so the next lookup refreshes from the catalog.
     pub fn invalidate_cache(&self) {
         self.shares_cache.invalidate();
     }
 
+    /// Updates the share-list cache TTL.
+    pub fn set_cache_ttl(&self, ttl: Duration) {
+        self.shares_cache.set_ttl(ttl);
+    }
+
     pub(super) fn refresh_shares(&self) -> Result<Arc<[Container]>> {
-        self.shares_cache.invalidate();
-        let (shares, _) = self.shares_cache.get_or_load(self.catalog.as_ref())?;
-        Ok(shares)
+        self.shares_cache.refresh(self.catalog.as_ref())
     }
 
     fn lookup_share(&self, share: &str) -> Result<(Container, Arc<[Container]>, bool)> {
@@ -194,24 +209,31 @@ impl RemoteFilesStorage {
         }
     }
 
+    fn build_opened_share(
+        &self,
+        entered: EnteredShare,
+        files: Arc<dyn FilesPort>,
+        info: FilesExportInfo,
+    ) -> OpenedShare {
+        let read_only = self.policy.is_share_read_only(&entered.container);
+        OpenedShare {
+            container: entered.container,
+            shares: entered.shares,
+            _lease: entered.lease,
+            adapter: SingleShareAdapter {
+                files,
+                root: info.root,
+                read_only,
+            },
+        }
+    }
+
     fn open_share_adapter(&self, share: &str) -> Result<OpenedShare> {
         let entered = self.enter_share(share)?;
         let dataset = DatasetId(entered.container.dataset);
         let files = (self.open_files)(dataset);
         match self.export_info_cache.get_or_load(dataset, &files) {
-            Ok(info) => {
-                let read_only = self.read_only || entered.container.read_only;
-                Ok(OpenedShare {
-                    container: entered.container,
-                    shares: entered.shares,
-                    _lease: entered.lease,
-                    adapter: SingleShareAdapter {
-                        files,
-                        root: info.root,
-                        read_only,
-                    },
-                })
-            }
+            Ok(info) => Ok(self.build_opened_share(entered, files, info)),
             Err(Error::NotFound | Error::Conflict(_)) if entered.from_cache => {
                 drop(entered.lease);
                 self.export_info_cache.remove(dataset);
@@ -222,17 +244,7 @@ impl RemoteFilesStorage {
                 let info = self
                     .export_info_cache
                     .get_or_load(fresh_dataset, &fresh_files)?;
-                let read_only = self.read_only || fresh.container.read_only;
-                Ok(OpenedShare {
-                    container: fresh.container,
-                    shares: fresh.shares,
-                    _lease: fresh.lease,
-                    adapter: SingleShareAdapter {
-                        files: fresh_files,
-                        root: info.root,
-                        read_only,
-                    },
-                })
+                Ok(self.build_opened_share(fresh, fresh_files, info))
             }
             Err(err) => Err(err),
         }
@@ -257,18 +269,7 @@ impl RemoteFilesStorage {
         all_shares: &[Container],
         path: &str,
     ) -> Result<()> {
-        if self.read_only || current.read_only {
-            return Err(Error::Unauthorized);
-        }
-        if current.slot == 0 {
-            let first = path.split('/').next().unwrap_or("");
-            if !first.is_empty() && all_shares.iter().any(|s| s.slot != 0 && s.name == first) {
-                let fresh = self.refresh_shares()?;
-                if fresh.iter().any(|s| s.slot != 0 && s.name == first) {
-                    return Err(Error::Conflict("path is an NFS share mountpoint".into()));
-                }
-            }
-        }
-        Ok(())
+        self.policy
+            .check_writable_path(current, all_shares, path, &|| self.refresh_shares())
     }
 }
