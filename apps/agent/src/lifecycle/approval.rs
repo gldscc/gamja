@@ -1,20 +1,79 @@
 use super::capture;
-use model::{Error, Result, io};
+use model::{Error, MutexExt, Result, io};
 use pool::approval::{Owner, Runtime};
 use std::{
     sync::{
-        Arc,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use volume::budget::MemoryLease;
 
 const DISPATCH_WAIT: Duration = Duration::from_millis(50);
 const CHECKPOINT_WAIT: Duration = Duration::from_millis(250);
+const CHECKPOINT_STOPPING_BACKOFF: Duration = Duration::from_millis(1);
+const CHECKPOINT_CONTENTION_BACKOFF: Duration = Duration::from_millis(2);
+const CHECKPOINT_RESOURCE_BACKOFF: Duration = Duration::from_millis(5);
 const WORKER_STATE_BYTES: usize = 4096;
 const MAX_STOPPING_CONTENTION_RETRIES: usize = 200;
+
+#[derive(Default)]
+struct CheckpointSignalState {
+    stopped: bool,
+    failed: bool,
+}
+
+#[derive(Default)]
+struct CheckpointSignal {
+    state: Mutex<CheckpointSignalState>,
+    wakeup: Condvar,
+}
+
+impl CheckpointSignal {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.state.lock_or_recover().stopped
+    }
+
+    fn signal_stop(&self) {
+        let mut state = self.state.lock_or_recover();
+        state.stopped = true;
+        self.wakeup.notify_all();
+    }
+
+    fn signal_failed(&self) {
+        let mut state = self.state.lock_or_recover();
+        state.failed = true;
+        self.wakeup.notify_all();
+    }
+
+    fn wait_backoff(&self, duration: Duration, already_stopping: bool) {
+        let deadline = Instant::now() + duration;
+        let mut state = self.state.lock_or_recover();
+        loop {
+            if state.failed || (!already_stopping && state.stopped) {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            let (next, wait) = self
+                .wakeup
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state = next;
+            if wait.timed_out() {
+                return;
+            }
+        }
+    }
+}
 
 pub struct ApprovalWorkers {
     workers: Vec<RuntimeWorkers>,
@@ -23,7 +82,7 @@ pub struct ApprovalWorkers {
 
 struct RuntimeWorkers {
     runtime: Arc<Runtime>,
-    stop_checkpoint: Arc<AtomicBool>,
+    checkpoint_signal: Arc<CheckpointSignal>,
     dispatch: Vec<JoinHandle<()>>,
     checkpoint: Option<JoinHandle<()>>,
     _memory: MemoryLease,
@@ -32,14 +91,20 @@ struct RuntimeWorkers {
 struct PanicGuard<'a> {
     failed: &'a AtomicBool,
     runtime: &'a Runtime,
+    checkpoint_signal: &'a CheckpointSignal,
     armed: bool,
 }
 
 impl<'a> PanicGuard<'a> {
-    fn new(failed: &'a AtomicBool, runtime: &'a Runtime) -> Self {
+    fn new(
+        failed: &'a AtomicBool,
+        runtime: &'a Runtime,
+        checkpoint_signal: &'a CheckpointSignal,
+    ) -> Self {
         Self {
             failed,
             runtime,
+            checkpoint_signal,
             armed: true,
         }
     }
@@ -53,6 +118,7 @@ impl Drop for PanicGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             self.failed.store(true, Ordering::Release);
+            self.checkpoint_signal.signal_failed();
             self.runtime.notify_checkpoint();
         }
     }
@@ -72,20 +138,21 @@ impl ApprovalWorkers {
                 .pool()
                 .raw_store()
                 .reserve_memory(WORKER_STATE_BYTES * (dispatch_count + 1))?;
-            let stop_checkpoint = Arc::new(AtomicBool::new(false));
+            let checkpoint_signal = Arc::new(CheckpointSignal::new());
             let mut entry = RuntimeWorkers {
                 runtime: runtime.clone(),
-                stop_checkpoint: stop_checkpoint.clone(),
+                checkpoint_signal: checkpoint_signal.clone(),
                 dispatch: Vec::with_capacity(dispatch_count),
                 checkpoint: None,
                 _memory: memory,
             };
             for slot in 0..dispatch_count {
                 let worker_runtime = runtime.clone();
+                let worker_signal = checkpoint_signal.clone();
                 let worker_failed = failed.clone();
                 let handle = match thread::Builder::new()
                     .name(format!("gamja-apv-d-{index}-{slot}"))
-                    .spawn(move || dispatch_loop(worker_runtime, worker_failed))
+                    .spawn(move || dispatch_loop(worker_runtime, worker_signal, worker_failed))
                 {
                     Ok(handle) => handle,
                     Err(error) => {
@@ -99,7 +166,7 @@ impl ApprovalWorkers {
             let worker_failed = failed.clone();
             let handle = match thread::Builder::new()
                 .name(format!("gamja-apv-c-{index}"))
-                .spawn(move || checkpoint_loop(worker_runtime, stop_checkpoint, worker_failed))
+                .spawn(move || checkpoint_loop(worker_runtime, checkpoint_signal, worker_failed))
             {
                 Ok(handle) => handle,
                 Err(error) => {
@@ -144,7 +211,7 @@ impl ApprovalWorkers {
                     );
                 }
             }
-            worker.stop_checkpoint.store(true, Ordering::Release);
+            worker.checkpoint_signal.signal_stop();
             worker.runtime.notify_checkpoint();
             if let Some(handle) = worker.checkpoint.take()
                 && handle.join().is_err()
@@ -178,8 +245,12 @@ impl Drop for ApprovalWorkers {
     }
 }
 
-fn dispatch_loop(runtime: Arc<Runtime>, failed: Arc<AtomicBool>) {
-    let mut guard = PanicGuard::new(&failed, &runtime);
+fn dispatch_loop(
+    runtime: Arc<Runtime>,
+    checkpoint_signal: Arc<CheckpointSignal>,
+    failed: Arc<AtomicBool>,
+) {
+    let mut guard = PanicGuard::new(&failed, &runtime, &checkpoint_signal);
     loop {
         match runtime.dispatch_batch(DISPATCH_WAIT) {
             Ok(count) if count > 0 => continue,
@@ -195,12 +266,14 @@ fn dispatch_loop(runtime: Arc<Runtime>, failed: Arc<AtomicBool>) {
                 }
                 Err(_) => {
                     failed.store(true, Ordering::Release);
+                    checkpoint_signal.signal_failed();
                     runtime.notify_checkpoint();
                     break;
                 }
             },
             Err(_) => {
                 failed.store(true, Ordering::Release);
+                checkpoint_signal.signal_failed();
                 runtime.notify_checkpoint();
                 break;
             }
@@ -211,14 +284,14 @@ fn dispatch_loop(runtime: Arc<Runtime>, failed: Arc<AtomicBool>) {
 
 fn checkpoint_loop(
     runtime: Arc<Runtime>,
-    stop_checkpoint: Arc<AtomicBool>,
+    checkpoint_signal: Arc<CheckpointSignal>,
     failed: Arc<AtomicBool>,
 ) {
-    let mut guard = PanicGuard::new(&failed, &runtime);
+    let mut guard = PanicGuard::new(&failed, &runtime, &checkpoint_signal);
     let batch = runtime.checkpoint_batch_limit();
     let mut stopping_retries = 0usize;
     loop {
-        let stopping = stop_checkpoint.load(Ordering::Acquire);
+        let stopping = checkpoint_signal.is_stopped();
         let pending = match runtime.pending_status() {
             Ok(status) => status.total,
             Err(_) => {
@@ -245,22 +318,16 @@ fn checkpoint_loop(
                         if stopping_retries > MAX_STOPPING_CONTENTION_RETRIES {
                             break;
                         }
-                        // Dedicated OS-thread background journal checkpoint backoff.
-                        #[allow(clippy::disallowed_methods)]
-                        thread::sleep(Duration::from_millis(1));
+                        checkpoint_signal.wait_backoff(CHECKPOINT_STOPPING_BACKOFF, true);
                     } else {
-                        // Dedicated OS-thread background journal checkpoint backoff.
-                        #[allow(clippy::disallowed_methods)]
-                        thread::sleep(Duration::from_millis(2));
+                        checkpoint_signal.wait_backoff(CHECKPOINT_CONTENTION_BACKOFF, false);
                     }
                     continue;
                 }
                 Err(Error::ResourceExhausted(_))
                     if !stopping && runtime.require_healthy().is_ok() =>
                 {
-                    // Dedicated OS-thread background journal checkpoint backoff.
-                    #[allow(clippy::disallowed_methods)]
-                    thread::sleep(Duration::from_millis(5));
+                    checkpoint_signal.wait_backoff(CHECKPOINT_RESOURCE_BACKOFF, false);
                     continue;
                 }
                 Err(_) => {
@@ -293,4 +360,48 @@ fn is_retryable_checkpoint(message: &str) -> bool {
             | "raw writer waiter limit reached"
             | "writer admission ticket exhausted"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn checkpoint_signal_wait_backoff_wakes_immediately_on_stop() {
+        let signal = Arc::new(CheckpointSignal::new());
+        let entered = Arc::new(Barrier::new(2));
+        let start = Instant::now();
+        let waiter = {
+            let signal = signal.clone();
+            let entered = entered.clone();
+            thread::spawn(move || {
+                entered.wait();
+                signal.wait_backoff(Duration::from_secs(2), false);
+            })
+        };
+        entered.wait();
+        signal.signal_stop();
+        waiter.join().unwrap();
+        assert!(start.elapsed() < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn checkpoint_signal_wait_backoff_wakes_immediately_on_failure() {
+        let signal = Arc::new(CheckpointSignal::new());
+        let entered = Arc::new(Barrier::new(2));
+        let start = Instant::now();
+        let waiter = {
+            let signal = signal.clone();
+            let entered = entered.clone();
+            thread::spawn(move || {
+                entered.wait();
+                signal.wait_backoff(Duration::from_secs(2), true);
+            })
+        };
+        entered.wait();
+        signal.signal_failed();
+        waiter.join().unwrap();
+        assert!(start.elapsed() < Duration::from_millis(250));
+    }
 }

@@ -98,7 +98,9 @@ impl ConsensusEngine {
 
         let quorum = self.config.quorum();
         let total_peers = self.peers.len();
-        let (tx, rx) = std::sync::mpsc::channel();
+        // Bounded fan-out reply channel for OS-thread Raft RequestVote RPCs (1 reply per peer).
+        #[allow(clippy::disallowed_methods)]
+        let (tx, rx) = std::sync::mpsc::sync_channel(total_peers.max(1));
 
         for peer in self.peers.iter() {
             let peer = Arc::clone(peer);
@@ -114,7 +116,7 @@ impl ConsensusEngine {
                     &req,
                     Duration::from_millis(350),
                 );
-                let _ = tx.send((peer.replica_id, reply));
+                let _ = tx.try_send((peer.replica_id, reply));
             });
         }
         drop(tx);
@@ -202,7 +204,9 @@ impl ConsensusEngine {
         });
         let total_peers = self.peers.len();
         let quorum = self.config.quorum();
-        let (tx, rx) = std::sync::mpsc::channel();
+        // Bounded fan-out reply channel for OS-thread Raft leader heartbeats (1 reply per peer).
+        #[allow(clippy::disallowed_methods)]
+        let (tx, rx) = std::sync::mpsc::sync_channel(total_peers.max(1));
 
         for peer in self.peers.iter() {
             let peer = Arc::clone(peer);
@@ -218,7 +222,7 @@ impl ConsensusEngine {
                     &hb,
                     Duration::from_millis(300),
                 );
-                let _ = tx.send((peer, res));
+                let _ = tx.try_send((peer, res));
             });
         }
         drop(tx);

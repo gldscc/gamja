@@ -326,8 +326,10 @@ impl ConsensusEngine {
         batch: &Arc<ReplicatedBatch>,
     ) -> std::result::Result<(), ProposeError> {
         let quorum = self.config.quorum();
-        let (tx, rx) = std::sync::mpsc::channel();
         let total_peers = self.peers.len();
+        // Bounded fan-out reply channel for OS-thread Raft peer replication (1 reply per peer).
+        #[allow(clippy::disallowed_methods)]
+        let (tx, rx) = mpsc::sync_channel(total_peers.max(1));
 
         for peer in self.peers.iter() {
             let peer = Arc::clone(peer);
@@ -337,7 +339,7 @@ impl ConsensusEngine {
             let batch = Arc::clone(batch);
             let _ = thread::spawn(move || {
                 let res = replicate_to_single_peer(&peer, &tls, &store, &batch);
-                let _ = tx.send((peer.replica_id, res));
+                let _ = tx.try_send((peer.replica_id, res));
             });
         }
         drop(tx);
