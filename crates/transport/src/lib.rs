@@ -68,6 +68,10 @@ pub use pki::{
     renew_pop_message, unix_now_ms, unix_now_secs, verify_join_secret, verify_pop,
 };
 pub use replication::{ReplicationClient, start_replication, start_replication_tls};
+pub use rpc::http_json::{
+    self, BoxHttpBody, JSON_CONTENT_TYPE, apply_default_security_headers, encode_json_bytes,
+    json_response, parse_json_body, parse_optional_json_body, read_bounded_body, read_bounded_json,
+};
 pub use server::{
     AuthMode, BlockAdminPeer, BlockServices, CatalogServices, ControllerHandler,
     ControllerHttpRequest, ControllerHttpResponse, FilesAdmissionHook, FilesDatasetResolver,

@@ -21,17 +21,14 @@ pub(crate) fn require_roles<'a>(
 pub(crate) fn parse_json<T: DeserializeOwned>(
     body: &[u8],
 ) -> std::result::Result<T, ControllerHttpResponse> {
-    serde_json::from_slice(body).map_err(|_| error_json(400, "invalid controller request JSON"))
+    transport::parse_json_body(body).map_err(|_| error_json(400, "invalid controller request JSON"))
 }
 
 pub(crate) fn parse_optional_json<T: DeserializeOwned + Default>(
     body: &[u8],
 ) -> std::result::Result<T, ControllerHttpResponse> {
-    if body.is_empty() {
-        Ok(T::default())
-    } else {
-        parse_json(body)
-    }
+    transport::parse_optional_json_body(body)
+        .map_err(|_| error_json(400, "invalid controller request JSON"))
 }
 
 pub(crate) async fn run_blocking(
@@ -86,7 +83,7 @@ where
 }
 
 pub(crate) fn ok_json<T: Serialize>(value: &T) -> ControllerHttpResponse {
-    match serde_json::to_vec(value) {
+    match transport::encode_json_bytes(value) {
         Ok(bytes) => ControllerHttpResponse::json(200, bytes),
         Err(err) => error_json(500, &format!("failed to serialize reply: {err}")),
     }
@@ -106,7 +103,8 @@ pub(crate) fn ok_json_arcs<T: Serialize>(items: &[Arc<T>]) -> ControllerHttpResp
 }
 
 pub(crate) fn error_json(status: u16, msg: &str) -> ControllerHttpResponse {
-    let bytes = serde_json::to_vec(&serde_json::json!({ "error": msg })).unwrap_or_default();
+    let bytes =
+        transport::encode_json_bytes(&serde_json::json!({ "error": msg })).unwrap_or_default();
     ControllerHttpResponse::json(status, bytes)
 }
 
@@ -131,7 +129,7 @@ pub(crate) fn propose_error_response(err: ProposeError) -> ControllerHttpRespons
                 503
             };
             let hint = redirect.leader_addr.clone();
-            let bytes = serde_json::to_vec(&redirect).unwrap_or_default();
+            let bytes = transport::encode_json_bytes(&redirect).unwrap_or_default();
             ControllerHttpResponse::json(status, bytes).with_leader_hint(hint)
         }
         ProposeError::NoQuorum(message) => {
@@ -141,7 +139,7 @@ pub(crate) fn propose_error_response(err: ProposeError) -> ControllerHttpRespons
                 term: contracts::replication::AuthorityTerm::ZERO,
                 message,
             };
-            let bytes = serde_json::to_vec(&redirect).unwrap_or_default();
+            let bytes = transport::encode_json_bytes(&redirect).unwrap_or_default();
             ControllerHttpResponse::json(503, bytes)
         }
         ProposeError::Other(e) => error_response(e),

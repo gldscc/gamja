@@ -1,0 +1,325 @@
+//! Pool creation, opening, component wiring, outbox recovery, and device lifecycle operations.
+
+use crate::blob::NativeBlob;
+use metadata::MetadataStore;
+use model::{Error, Result};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use volume::{Limits, Store, device::Group};
+
+use super::{
+    MAX_REGISTERED_ENTRIES, Pool, ShardedWeakRegistry,
+    format::{self, FORMAT, FORMAT_KEY},
+    shared_approval,
+};
+
+impl Pool {
+    pub fn create_image(path: impl AsRef<Path>, capacity: u64, limits: Limits) -> Result<Self> {
+        Self::create_image_with_approval(path, capacity, None, limits)
+    }
+
+    pub fn create_image_with_approval(
+        path: impl AsRef<Path>,
+        capacity: u64,
+        approval_dir: Option<&Path>,
+        limits: Limits,
+    ) -> Result<Self> {
+        let explicit_approval_dir = approval_dir
+            .map(|dir| shared_approval::validate_explicit_approval_dir(dir, false))
+            .transpose()?;
+        Self::initialize(
+            Group::create_image(path, capacity)?,
+            explicit_approval_dir,
+            limits,
+        )
+    }
+
+    /// Destructive raw-device formatting is explicit; callers must obtain operator authorization.
+    pub fn format_device(
+        path: impl AsRef<Path>,
+        approval_dir: &Path,
+        limits: Limits,
+    ) -> Result<Self> {
+        let explicit_approval_dir = Some(shared_approval::validate_explicit_approval_dir(
+            approval_dir,
+            false,
+        )?);
+        Self::initialize(Group::format_raw(path)?, explicit_approval_dir, limits)
+    }
+
+    pub fn format_device_if_blank(
+        path: impl AsRef<Path>,
+        approval_dir: &Path,
+        limits: Limits,
+    ) -> Result<Self> {
+        let explicit_approval_dir = Some(shared_approval::validate_explicit_approval_dir(
+            approval_dir,
+            false,
+        )?);
+        Self::initialize(
+            Group::format_raw_if_blank(path)?,
+            explicit_approval_dir,
+            limits,
+        )
+    }
+
+    fn initialize(
+        group: Group,
+        explicit_approval_dir: Option<PathBuf>,
+        limits: Limits,
+    ) -> Result<Self> {
+        let pool = Self::initialize_store(group, explicit_approval_dir, limits)?;
+        let lanes = pool.bind_to_shared()?;
+        drop(lanes);
+        Ok(pool)
+    }
+
+    pub(crate) fn initialize_store(
+        group: Group,
+        explicit_approval_dir: Option<PathBuf>,
+        limits: Limits,
+    ) -> Result<Self> {
+        if group.root().is_some() {
+            return Err(Error::Conflict(
+                "volume already contains application data".into(),
+            ));
+        }
+        let store = Arc::new(Store::new(group, limits)?);
+        let blob = Arc::new(NativeBlob::initialize(Arc::clone(&store))?);
+        let allocator = Arc::clone(&blob) as Arc<dyn contracts::OperationAllocator>;
+        let metadata = Arc::new(
+            MetadataStore::initialize(kv::Database::raw(Arc::clone(&store), b"metadata")?)?
+                .with_operation_allocator(Arc::clone(&allocator)),
+        );
+        let system_metadata = Arc::new(
+            MetadataStore::initialize(kv::Database::raw(Arc::clone(&store), b"system_metadata")?)?
+                .with_operation_allocator(allocator),
+        );
+        store.transaction(|tx| tx.put(FORMAT_KEY, FORMAT))?;
+        Ok(Self::from_components(
+            store,
+            blob,
+            metadata,
+            system_metadata,
+            explicit_approval_dir,
+        ))
+    }
+
+    /// Open a settled regular-image Pool for direct COW tests and benchmarks.
+    /// Fails closed if `BINDING` is missing or any uncheckpointed approval remains.
+    pub fn open(paths: &[PathBuf], limits: Limits) -> Result<Self> {
+        Self::open_with_approval(paths, None, limits)
+    }
+
+    /// Open a settled Pool with an optional explicit approval directory.
+    /// Fails closed if `BINDING` is missing, approval lanes are missing, or approvals are unsettled.
+    pub fn open_with_approval(
+        paths: &[PathBuf],
+        approval_dir: Option<&Path>,
+        limits: Limits,
+    ) -> Result<Self> {
+        let store = Self::open_store(Group::open(paths)?, limits)?;
+        if !Self::has_shared_binding_in(&store)? {
+            return Err(Error::Conflict(
+                "Pool has no shared approval binding".into(),
+            ));
+        }
+        let pool = Self::from_open_store(store, approval_dir)?;
+        let instance = pool.shared_binding()?;
+        let lanes = pool.open_settled_lanes(instance)?;
+        drop(lanes);
+        pool.reconcile_publication_outbox()?;
+        Ok(pool)
+    }
+
+    pub(crate) fn open_store(group: Group, limits: Limits) -> Result<Arc<Store>> {
+        let store = Arc::new(Store::new(group, limits)?);
+        format::check(store.get(FORMAT_KEY)?.as_deref())?;
+        Ok(store)
+    }
+
+    pub(crate) fn from_open_store(store: Arc<Store>, approval_dir: Option<&Path>) -> Result<Self> {
+        let explicit_approval_dir = approval_dir
+            .map(|dir| shared_approval::validate_explicit_approval_dir(dir, true))
+            .transpose()?;
+        let blob = Arc::new(NativeBlob::open(Arc::clone(&store))?);
+        let allocator = Arc::clone(&blob) as Arc<dyn contracts::OperationAllocator>;
+        let metadata = Arc::new(
+            MetadataStore::open_database(kv::Database::raw(Arc::clone(&store), b"metadata")?)?
+                .with_operation_allocator(Arc::clone(&allocator)),
+        );
+        let system_metadata = Arc::new(
+            MetadataStore::open_database(kv::Database::raw(
+                Arc::clone(&store),
+                b"system_metadata",
+            )?)?
+            .with_operation_allocator(allocator),
+        );
+        Ok(Self::from_components(
+            store,
+            blob,
+            metadata,
+            system_metadata,
+            explicit_approval_dir,
+        ))
+    }
+
+    fn from_components(
+        store: Arc<Store>,
+        blob: Arc<NativeBlob>,
+        metadata: Arc<MetadataStore>,
+        system_metadata: Arc<MetadataStore>,
+        explicit_approval_dir: Option<PathBuf>,
+    ) -> Self {
+        let objects = Arc::new(storage::Storage::new(
+            Arc::clone(&metadata),
+            Arc::clone(&blob),
+        ));
+        let system_objects = Arc::new(storage::Storage::new(
+            Arc::clone(&system_metadata),
+            Arc::clone(&blob),
+        ));
+        let default_user_objects = Self::build_user_service(
+            &objects,
+            &metadata,
+            &blob,
+            crate::DEFAULT_SMALL_OBJECT_THRESHOLD_BYTES,
+        );
+        let zero_threshold_user_objects = Self::build_user_service(&objects, &metadata, &blob, 0);
+        let protocol_service: Arc<dyn contracts::ObjectService> =
+            Arc::new(crate::objects::SmallObjects::new(
+                Arc::clone(&system_objects),
+                system_metadata,
+                Arc::clone(&blob),
+                64 * 1024,
+                false,
+            ));
+        Self {
+            store,
+            metadata,
+            blob,
+            objects,
+            system_objects,
+            default_user_objects,
+            zero_threshold_user_objects,
+            protocol_service,
+            files: ShardedWeakRegistry::new(MAX_REGISTERED_ENTRIES),
+            files_approval: Mutex::new(None),
+            records: ShardedWeakRegistry::new(MAX_REGISTERED_ENTRIES),
+            explicit_approval_dir,
+        }
+    }
+
+    pub(crate) fn reconcile_publication_outbox(&self) -> Result<()> {
+        for role in [self.objects.as_ref(), self.system_objects.as_ref()] {
+            let mut recovered = 0usize;
+            loop {
+                let batch = role.reconcile_outbox(contracts::MAX_DECISION_BATCH)?;
+                if batch.scanned == 0 {
+                    break;
+                }
+                recovered = recovered.checked_add(batch.scanned).ok_or_else(|| {
+                    Error::Corruption("decision outbox recovery count overflow".into())
+                })?;
+                if recovered > contracts::MAX_DECISION_OUTBOX {
+                    return Err(Error::Corruption(
+                        "decision outbox recovery exceeded capacity".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn control_image_sidecar_path(
+        &self,
+        suffix: &str,
+        raw_device_error: &'static str,
+    ) -> Result<PathBuf> {
+        let control = self
+            .stats()?
+            .devices
+            .into_iter()
+            .find(|device| device.id == 0)
+            .ok_or_else(|| Error::Corruption("missing native Pool control member".into()))?;
+        if !control.image {
+            return Err(Error::InvalidArgument(raw_device_error));
+        }
+        let mut directory = control.path.canonicalize()?.into_os_string();
+        directory.push(suffix);
+        Ok(PathBuf::from(directory))
+    }
+
+    pub fn id(&self) -> [u8; 16] {
+        self.store.id()
+    }
+
+    pub fn raw_store(&self) -> Arc<Store> {
+        Arc::clone(&self.store)
+    }
+
+    pub fn metadata(&self) -> Arc<MetadataStore> {
+        Arc::clone(&self.metadata)
+    }
+
+    pub fn blob(&self) -> Arc<NativeBlob> {
+        Arc::clone(&self.blob)
+    }
+
+    pub fn checkpoint(&self) -> Result<u64> {
+        self.store.checkpoint()
+    }
+
+    pub fn drain(&self, timeout: Duration) -> Result<u64> {
+        self.store.drain(timeout)
+    }
+
+    pub fn join_image(&self, path: impl AsRef<Path>, capacity: u64) -> Result<u32> {
+        self.store.join_image(path, capacity)
+    }
+
+    pub fn join_device(&self, path: impl AsRef<Path>) -> Result<u32> {
+        self.store.join_device(path)
+    }
+
+    pub fn grow_image(&self, device: u32, capacity: u64) -> Result<u64> {
+        self.store.grow_image(device, capacity)
+    }
+
+    pub fn grow_device(&self, device: u32) -> Result<u64> {
+        self.store.grow_device(device)
+    }
+
+    pub fn stats(&self) -> Result<volume::device::Stats> {
+        self.store.stats()
+    }
+
+    pub fn validate_device_replacement(&self, device: u32) -> Result<()> {
+        if device == 0 && self.explicit_approval_dir.is_none() {
+            return Err(Error::Conflict(
+                "control member replacement requires an explicit approval_directory".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Replace a member after the Pool has drained. Path-bound roles still own their devices.
+    pub fn replace_device(
+        &self,
+        device: u32,
+        target: impl AsRef<Path>,
+        image_capacity: Option<u64>,
+        progress: impl FnMut(u64, u64) -> Result<()>,
+    ) -> Result<volume::device::ReplacementStats> {
+        self.validate_device_replacement(device)?;
+        self.store.maintenance(|maintenance| {
+            let _memory = maintenance.reserve_memory(3 * 1024 * 1024)?;
+            maintenance
+                .group()
+                .replace_device(device, target, image_capacity, progress)
+        })
+    }
+}

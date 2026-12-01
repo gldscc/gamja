@@ -42,7 +42,7 @@ pub(super) async fn collect_limited_body(
     body: Incoming,
     max_body_bytes: usize,
 ) -> Result<Bytes, DynamoError> {
-    streaming::http::collect_limited_body(body, max_body_bytes)
+    transport::read_bounded_body(body, max_body_bytes)
         .await
         .map_err(|_| {
             DynamoError::validation("request body exceeds max_body_bytes or stream failed")
@@ -106,6 +106,6 @@ pub(super) fn extract_amz_target(headers: &HeaderMap) -> Result<Arc<str>, Dynamo
 
 /// Parse a JSON request body from raw HTTP payload bytes.
 pub(super) fn parse_json_body(body_bytes: &[u8]) -> Result<Value, DynamoError> {
-    serde_json::from_slice(body_bytes)
+    transport::parse_json_body(body_bytes)
         .map_err(|_| DynamoError::validation("invalid JSON request body"))
 }

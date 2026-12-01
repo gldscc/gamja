@@ -6,7 +6,7 @@ use crate::service::{
 };
 use autopilot::SecretString;
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use http::{HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
@@ -17,9 +17,10 @@ use tokio::{
     sync::{Semaphore, watch},
     task::JoinHandle,
 };
-use transport::MetricsServerHandle;
-
-type BoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
+use transport::{
+    BoxHttpBody, MetricsServerHandle, apply_default_security_headers, json_response,
+    parse_json_body, parse_optional_json_body, read_bounded_body,
+};
 
 const MAX_JSON_BODY: usize = 64 * 1024;
 const MAX_CONNS: usize = 64;
@@ -123,14 +124,14 @@ struct ApiState {
 }
 
 impl ApiState {
-    async fn handle(&self, req: Request<Incoming>) -> Response<BoxBody> {
+    async fn handle(&self, req: Request<Incoming>) -> Response<BoxHttpBody> {
         if let Some(expected) = &self.api_token
             && !authorize_bearer(&req, expected.expose_secret())
         {
             return boxed_text(401, "unauthorized");
         }
         match self.dispatch(req).await {
-            Ok(val) => match json_response(&val) {
+            Ok(val) => match json_response(StatusCode::OK, &val) {
                 Ok(resp) => resp,
                 Err(err) => map_error_response(&err),
             },
@@ -151,27 +152,27 @@ impl ApiState {
             .map(str::to_owned);
 
         let body_bytes = if is_post {
-            read_json_body(req).await?
+            read_bounded_body(req.into_body(), MAX_JSON_BODY).await?
         } else {
             Bytes::new()
         };
 
         match (is_get, is_post, path.as_str()) {
             (false, true, "/v1/autopilot/tickets") => {
-                let payload: TicketIngestPayload = parse_json(&body_bytes)?;
+                let payload: TicketIngestPayload = parse_json_body(&body_bytes)?;
                 self.service.ingest_ticket(payload).await
             }
             (false, true, "/v1/autopilot/decide") => {
-                let req: DecideRequest = parse_optional_json(&body_bytes)?;
+                let req: DecideRequest = parse_optional_json_body(&body_bytes)?;
                 self.service.decide(req).await
             }
             (false, true, "/v1/autopilot/mode") => {
-                let req: SetModeRequest = parse_json(&body_bytes)?;
+                let req: SetModeRequest = parse_json_body(&body_bytes)?;
                 let reply = self.service.set_mode(req).await?;
                 serde_json::to_value(reply).map_err(|e| Error::Backend(Box::new(e)))
             }
             (false, true, "/v1/autopilot/ask") => {
-                let ask: AskRequest = parse_json(&body_bytes)?;
+                let ask: AskRequest = parse_json_body(&body_bytes)?;
                 self.service.ask_with_actor(ask, actor_hdr.as_deref()).await
             }
             (true, false, "/v1/autopilot/prescriptions") => {
@@ -186,12 +187,12 @@ impl ApiState {
                 let rest = p.strip_prefix("/v1/autopilot/approvals/").unwrap_or("");
                 if let Some(id) = rest.strip_suffix("/approve") {
                     validate_segment_id(id)?;
-                    let req: ApproveRequest = parse_optional_json(&body_bytes)?;
+                    let req: ApproveRequest = parse_optional_json_body(&body_bytes)?;
                     let actor = resolve_actor(req.actor, actor_hdr);
                     self.service.approve_card(id, &actor).await
                 } else if let Some(id) = rest.strip_suffix("/reject") {
                     validate_segment_id(id)?;
-                    let req: RejectRequest = parse_optional_json(&body_bytes)?;
+                    let req: RejectRequest = parse_optional_json_body(&body_bytes)?;
                     let actor = resolve_actor(req.actor, actor_hdr);
                     let reason = req
                         .reason
@@ -231,24 +232,6 @@ fn resolve_actor(body_actor: Option<String>, header_actor: Option<String>) -> St
         .unwrap_or_else(|| "autopilot-operator".to_owned())
 }
 
-async fn read_json_body(req: Request<Incoming>) -> Result<Bytes> {
-    streaming::http::collect_limited_body(req.into_body(), MAX_JSON_BODY)
-        .await
-        .map_err(|_| Error::InvalidArgument("body exceeds 64 KiB or incomplete"))
-}
-
-fn parse_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    serde_json::from_slice(bytes).map_err(|_| Error::InvalidArgument("invalid JSON request body"))
-}
-
-fn parse_optional_json<T: Default + serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    if bytes.is_empty() {
-        Ok(T::default())
-    } else {
-        parse_json(bytes)
-    }
-}
-
 fn validate_segment_id(id: &str) -> Result<()> {
     if id.is_empty()
         || id.len() > 128
@@ -261,22 +244,7 @@ fn validate_segment_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn json_response(val: &serde_json::Value) -> Result<Response<BoxBody>> {
-    let encoded = serde_json::to_vec(val).map_err(|e| Error::Backend(Box::new(e)))?;
-    let mut resp = Response::new(BoxBody::new(Full::new(Bytes::from(encoded))));
-    resp.headers_mut().insert(
-        http::header::CONTENT_TYPE,
-        HeaderValue::from_static("application/json; charset=utf-8"),
-    );
-    resp.headers_mut().insert(
-        http::header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
-    apply_security_headers(&mut resp);
-    Ok(resp)
-}
-
-fn boxed_text(status: u16, msg: &str) -> Response<BoxBody> {
+fn boxed_text(status: u16, msg: &str) -> Response<BoxHttpBody> {
     boxed_plain(status, "text/plain; charset=utf-8", msg, false)
 }
 
@@ -285,13 +253,13 @@ fn boxed_plain(
     content_type: &'static str,
     body: &str,
     head_only: bool,
-) -> Response<BoxBody> {
+) -> Response<BoxHttpBody> {
     let bytes = if head_only {
         Bytes::new()
     } else {
         Bytes::copy_from_slice(body.as_bytes())
     };
-    let mut resp = Response::new(BoxBody::new(Full::new(bytes)));
+    let mut resp = Response::new(BoxHttpBody::new(Full::new(bytes)));
     *resp.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     if let Ok(len_val) = HeaderValue::from_str(&body.len().to_string()) {
         resp.headers_mut()
@@ -305,11 +273,11 @@ fn boxed_plain(
         http::header::CACHE_CONTROL,
         HeaderValue::from_static("no-store"),
     );
-    apply_security_headers(&mut resp);
+    apply_default_security_headers(&mut resp);
     resp
 }
 
-fn map_error_response(err: &Error) -> Response<BoxBody> {
+fn map_error_response(err: &Error) -> Response<BoxHttpBody> {
     let status = err.http_status();
     let msg = if status == 503 {
         "service unavailable"
@@ -317,17 +285,4 @@ fn map_error_response(err: &Error) -> Response<BoxBody> {
         "request denied"
     };
     boxed_text(status, msg)
-}
-
-fn apply_security_headers<B>(response: &mut Response<B>) {
-    for (name, value) in [
-        ("x-content-type-options", "nosniff"),
-        ("referrer-policy", "no-referrer"),
-        ("x-frame-options", "DENY"),
-    ] {
-        response.headers_mut().insert(
-            HeaderName::from_static(name),
-            HeaderValue::from_static(value),
-        );
-    }
 }
