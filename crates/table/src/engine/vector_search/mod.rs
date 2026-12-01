@@ -3,7 +3,9 @@
 mod cache;
 mod delta;
 mod hybrid;
+mod list_cache;
 mod query;
+mod record_maps;
 mod rerank;
 
 pub(crate) use cache::{CachedSpfreshIndex, LoadedSearchList, SpfreshIndexGeneration};

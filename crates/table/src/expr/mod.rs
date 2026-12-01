@@ -3,8 +3,10 @@
 pub mod ast;
 mod decimal;
 pub mod eval;
+mod key_condition;
 pub mod lexer;
 pub mod parser;
+mod projection;
 pub mod update;
 
 #[cfg(test)]

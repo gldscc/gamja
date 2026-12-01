@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+mod merge;
 mod rebalance;
+mod split;
 
 use std::collections::{BTreeMap, BTreeSet};
 

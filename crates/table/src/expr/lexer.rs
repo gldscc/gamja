@@ -40,178 +40,146 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
             "expression string must be 1..=4096 UTF-8 bytes",
         ));
     }
-    let bytes = input.as_bytes();
+    let mut lexer = Lexer::new(input);
     let mut tokens = Vec::new();
-    let mut idx = 0usize;
-
-    while idx < bytes.len() {
-        let b = bytes[idx];
-        if b.is_ascii_whitespace() {
-            idx += 1;
-            continue;
-        }
-        let pos = idx;
-        match b {
-            b'.' => {
-                tokens.push(Token {
-                    kind: TokenKind::Dot,
-                    pos,
-                });
-                idx += 1;
-            }
-            b',' => {
-                tokens.push(Token {
-                    kind: TokenKind::Comma,
-                    pos,
-                });
-                idx += 1;
-            }
-            b'(' => {
-                tokens.push(Token {
-                    kind: TokenKind::LParen,
-                    pos,
-                });
-                idx += 1;
-            }
-            b')' => {
-                tokens.push(Token {
-                    kind: TokenKind::RParen,
-                    pos,
-                });
-                idx += 1;
-            }
-            b'[' => {
-                tokens.push(Token {
-                    kind: TokenKind::LBracket,
-                    pos,
-                });
-                idx += 1;
-            }
-            b']' => {
-                tokens.push(Token {
-                    kind: TokenKind::RBracket,
-                    pos,
-                });
-                idx += 1;
-            }
-            b'+' => {
-                tokens.push(Token {
-                    kind: TokenKind::Plus,
-                    pos,
-                });
-                idx += 1;
-            }
-            b'-' => {
-                tokens.push(Token {
-                    kind: TokenKind::Minus,
-                    pos,
-                });
-                idx += 1;
-            }
-            b'=' => {
-                tokens.push(Token {
-                    kind: TokenKind::Eq,
-                    pos,
-                });
-                idx += 1;
-            }
-            b'<' => {
-                if bytes.get(idx + 1) == Some(&b'=') {
-                    tokens.push(Token {
-                        kind: TokenKind::Le,
-                        pos,
-                    });
-                    idx += 2;
-                } else if bytes.get(idx + 1) == Some(&b'>') {
-                    tokens.push(Token {
-                        kind: TokenKind::Ne,
-                        pos,
-                    });
-                    idx += 2;
-                } else {
-                    tokens.push(Token {
-                        kind: TokenKind::Lt,
-                        pos,
-                    });
-                    idx += 1;
-                }
-            }
-            b'>' => {
-                if bytes.get(idx + 1) == Some(&b'=') {
-                    tokens.push(Token {
-                        kind: TokenKind::Ge,
-                        pos,
-                    });
-                    idx += 2;
-                } else {
-                    tokens.push(Token {
-                        kind: TokenKind::Gt,
-                        pos,
-                    });
-                    idx += 1;
-                }
-            }
-            b'#' | b':' => {
-                let is_name = b == b'#';
-                idx += 1;
-                let start = idx;
-                while idx < bytes.len() && is_ident_continue(bytes[idx]) {
-                    idx += 1;
-                }
-                if idx == start {
-                    return Err(Error::InvalidArgument(
-                        "empty expression attribute placeholder",
-                    ));
-                }
-                let full = input[pos..idx].to_owned();
-                tokens.push(Token {
-                    kind: if is_name {
-                        TokenKind::AttrName(full)
-                    } else {
-                        TokenKind::AttrValue(full)
-                    },
-                    pos,
-                });
-            }
-            b'0'..=b'9' => {
-                let start = idx;
-                while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-                    idx += 1;
-                }
-                if idx < bytes.len() && is_ident_continue(bytes[idx]) {
-                    return Err(Error::InvalidArgument(
-                        "identifier cannot start with an ASCII digit",
-                    ));
-                }
-                let val = input[start..idx]
-                    .parse::<usize>()
-                    .map_err(|_| Error::InvalidArgument("invalid list index integer"))?;
-                tokens.push(Token {
-                    kind: TokenKind::Int(val),
-                    pos,
-                });
-            }
-            _ if is_ident_start(b) => {
-                let start = idx;
-                idx += 1;
-                while idx < bytes.len() && is_ident_continue(bytes[idx]) {
-                    idx += 1;
-                }
-                tokens.push(Token {
-                    kind: TokenKind::Ident(input[start..idx].to_owned()),
-                    pos,
-                });
-            }
-            _ => {
-                return Err(Error::InvalidArgument("unexpected character in expression"));
-            }
-        }
+    while let Some(token) = lexer.next_token()? {
+        tokens.push(token);
     }
-
     if tokens.is_empty() {
         return Err(Error::InvalidArgument("expression contains no tokens"));
     }
     Ok(tokens)
+}
+
+struct Lexer<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
+    idx: usize,
+}
+
+impl<'a> Lexer<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            bytes: input.as_bytes(),
+            idx: 0,
+        }
+    }
+
+    fn skip_whitespace(&mut self) {
+        while self.idx < self.bytes.len() && self.bytes[self.idx].is_ascii_whitespace() {
+            self.idx += 1;
+        }
+    }
+
+    fn next_token(&mut self) -> Result<Option<Token>> {
+        self.skip_whitespace();
+        if self.idx >= self.bytes.len() {
+            return Ok(None);
+        }
+        let pos = self.idx;
+        let b = self.bytes[pos];
+        if let Some(kind) = single_char_token(b) {
+            self.idx += 1;
+            return Ok(Some(Token { kind, pos }));
+        }
+        let kind = match b {
+            b'<' => self.scan_lt(),
+            b'>' => self.scan_gt(),
+            b'#' | b':' => self.scan_placeholder(b == b'#')?,
+            b'0'..=b'9' => self.scan_integer()?,
+            _ if is_ident_start(b) => self.scan_ident(),
+            _ => return Err(Error::InvalidArgument("unexpected character in expression")),
+        };
+        Ok(Some(Token { kind, pos }))
+    }
+
+    fn scan_lt(&mut self) -> TokenKind {
+        match self.bytes.get(self.idx + 1) {
+            Some(&b'=') => {
+                self.idx += 2;
+                TokenKind::Le
+            }
+            Some(&b'>') => {
+                self.idx += 2;
+                TokenKind::Ne
+            }
+            _ => {
+                self.idx += 1;
+                TokenKind::Lt
+            }
+        }
+    }
+
+    fn scan_gt(&mut self) -> TokenKind {
+        if self.bytes.get(self.idx + 1) == Some(&b'=') {
+            self.idx += 2;
+            TokenKind::Ge
+        } else {
+            self.idx += 1;
+            TokenKind::Gt
+        }
+    }
+
+    fn scan_placeholder(&mut self, is_name: bool) -> Result<TokenKind> {
+        let pos = self.idx;
+        self.idx += 1;
+        let start = self.idx;
+        while self.idx < self.bytes.len() && is_ident_continue(self.bytes[self.idx]) {
+            self.idx += 1;
+        }
+        if self.idx == start {
+            return Err(Error::InvalidArgument(
+                "empty expression attribute placeholder",
+            ));
+        }
+        let full = self.input[pos..self.idx].to_owned();
+        Ok(if is_name {
+            TokenKind::AttrName(full)
+        } else {
+            TokenKind::AttrValue(full)
+        })
+    }
+
+    fn scan_integer(&mut self) -> Result<TokenKind> {
+        let start = self.idx;
+        while self.idx < self.bytes.len() && self.bytes[self.idx].is_ascii_digit() {
+            self.idx += 1;
+        }
+        if self.idx < self.bytes.len() && is_ident_continue(self.bytes[self.idx]) {
+            return Err(Error::InvalidArgument(
+                "identifier cannot start with an ASCII digit",
+            ));
+        }
+        let val = self.input[start..self.idx]
+            .parse::<usize>()
+            .map_err(|_| Error::InvalidArgument("invalid list index integer"))?;
+        Ok(TokenKind::Int(val))
+    }
+
+    fn scan_ident(&mut self) -> TokenKind {
+        let start = self.idx;
+        self.idx += 1;
+        while self.idx < self.bytes.len() && is_ident_continue(self.bytes[self.idx]) {
+            self.idx += 1;
+        }
+        TokenKind::Ident(self.input[start..self.idx].to_owned())
+    }
+}
+
+const fn single_char_token(b: u8) -> Option<TokenKind> {
+    match b {
+        b'.' => Some(TokenKind::Dot),
+        b',' => Some(TokenKind::Comma),
+        b'(' => Some(TokenKind::LParen),
+        b')' => Some(TokenKind::RParen),
+        b'[' => Some(TokenKind::LBracket),
+        b']' => Some(TokenKind::RBracket),
+        b'+' => Some(TokenKind::Plus),
+        b'-' => Some(TokenKind::Minus),
+        b'=' => Some(TokenKind::Eq),
+        _ => None,
+    }
 }
 
 const fn is_ident_start(b: u8) -> bool {
