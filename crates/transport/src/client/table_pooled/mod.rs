@@ -3,7 +3,6 @@
 //! transparent 1-hop `PartitionEpochMismatch` / `PartitionMoved` retry.
 
 mod cache;
-mod lru;
 mod ports;
 #[cfg(test)]
 mod tests;

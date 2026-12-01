@@ -33,34 +33,19 @@ impl PooledStateClient {
         })
     }
 
-    pub fn read_inline_batch(&self, keys: &[&str]) -> Result<Vec<Option<StateValue>>> {
-        self.current()?.read_inline_batch(keys)
+    delegate_pooled! {
+        pub fn read_inline_batch(&self, keys: &[&str]) -> Result<Vec<Option<StateValue>>>;
     }
 }
 
 impl StateStore for PooledStateClient {
-    fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        self.current()?.load(key)
-    }
-
-    fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()> {
-        self.current()?.read_inline(visit)
-    }
-
-    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        self.current()?.save(key, bytes)
-    }
-
-    fn remove(&self, key: &str) -> Result<()> {
-        self.current()?.remove(key)
-    }
-
-    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-        self.current()?.list(prefix, after, limit)
-    }
-
-    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        self.current()?.apply(changes)
+    delegate_pooled! {
+        fn load(&self, key: &str) -> Result<Option<StateValue>>;
+        fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()>;
+        fn save(&self, key: &str, bytes: &[u8]) -> Result<()>;
+        fn remove(&self, key: &str) -> Result<()>;
+        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage>;
+        fn apply(&self, changes: &[StateMutation]) -> Result<()>;
     }
 }
 
@@ -76,44 +61,29 @@ impl PooledCatalogClient {
         resolve_cached(&self.pool, &self.cached, || self.pool.catalog_client())
     }
 
-    pub fn resolve(&self, kind: ContainerKind, name: &str) -> Result<DatasetId> {
-        self.current()?.resolve(kind, name)
-    }
-
-    pub fn enter_with_ttl(&self, dataset: DatasetId, ttl_ms: u32) -> Result<RemoteCatalogLease> {
-        self.current()?.enter_with_ttl(dataset, ttl_ms)
-    }
-
-    pub fn enter_shared(&self, dataset: DatasetId) -> Result<SharedDatasetLease> {
-        self.current()?.enter_shared(dataset)
+    delegate_pooled! {
+        pub fn resolve(&self, kind: ContainerKind, name: &str) -> Result<DatasetId>;
+        pub fn enter_with_ttl(&self, dataset: DatasetId, ttl_ms: u32) -> Result<RemoteCatalogLease>;
+        pub fn enter_shared(&self, dataset: DatasetId) -> Result<SharedDatasetLease>;
     }
 }
 
 impl Directory for PooledCatalogClient {
-    fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
-        self.current()?.containers(kind)
-    }
-
-    fn create(&self, request: Create) -> Result<Container> {
-        self.current()?.create(request)
-    }
-
-    fn delete(&self, kind: ContainerKind, name: &str, revision: u64) -> Result<()> {
-        self.current()?.delete(kind, name, revision)
+    delegate_pooled! {
+        fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>>;
+        fn create(&self, request: Create) -> Result<Container>;
+        fn delete(&self, kind: ContainerKind, name: &str, revision: u64) -> Result<()>;
+        fn bucket(&self, name: &str) -> Result<DatasetId>;
     }
 
     fn enter(&self, dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
         Ok(Box::new(self.current()?.enter_shared(dataset)?))
     }
-
-    fn bucket(&self, name: &str) -> Result<DatasetId> {
-        self.current()?.bucket(name)
-    }
 }
 
 impl UploadActivity for PooledCatalogClient {
-    fn has_pending(&self, dataset: DatasetId) -> Result<bool> {
-        self.current()?.has_pending(dataset)
+    delegate_pooled! {
+        fn has_pending(&self, dataset: DatasetId) -> Result<bool>;
     }
 }
 
@@ -131,47 +101,17 @@ impl PooledAgentClient {
 }
 
 impl AgentAdmin for PooledAgentClient {
-    fn status(&self) -> Result<AgentStatus> {
-        self.current()?.status()
-    }
-
-    fn telemetry(&self) -> Result<AgentTelemetry> {
-        self.current()?.telemetry()
-    }
-
-    fn replication_status(&self) -> Result<Option<ReplicationStatus>> {
-        self.current()?.replication_status()
-    }
-
-    fn trigger_online_gc(&self, request: OnlineGcRequest) -> Result<OnlineGcReport> {
-        self.current()?.trigger_online_gc(request)
-    }
-
-    fn trigger_reconcile(&self) -> Result<ReconcileReport> {
-        self.current()?.trigger_reconcile()
-    }
-
-    fn set_node_state(&self, request: NodeStateRequest) -> Result<NodeState> {
-        self.current()?.set_node_state(request)
-    }
-
-    fn planned_step_down(&self, request: StepDownRequest) -> Result<StepDownReply> {
-        self.current()?.planned_step_down(request)
-    }
-
-    fn promote_term(&self, request: PromoteTermRequest) -> Result<PromoteTermReply> {
-        self.current()?.promote_term(request)
-    }
-
-    fn seal_segment(&self, request: SealSegmentRequest) -> Result<SealSegmentReport> {
-        self.current()?.seal_segment(request)
-    }
-
-    fn analyze_capacity(&self) -> Result<CapacityAnalysisDto> {
-        self.current()?.analyze_capacity()
-    }
-
-    fn device_op(&self, request: DeviceOpRequest) -> Result<DeviceOpOutcome> {
-        self.current()?.device_op(request)
+    delegate_pooled! {
+        fn status(&self) -> Result<AgentStatus>;
+        fn telemetry(&self) -> Result<AgentTelemetry>;
+        fn replication_status(&self) -> Result<Option<ReplicationStatus>>;
+        fn trigger_online_gc(&self, request: OnlineGcRequest) -> Result<OnlineGcReport>;
+        fn trigger_reconcile(&self) -> Result<ReconcileReport>;
+        fn set_node_state(&self, request: NodeStateRequest) -> Result<NodeState>;
+        fn planned_step_down(&self, request: StepDownRequest) -> Result<StepDownReply>;
+        fn promote_term(&self, request: PromoteTermRequest) -> Result<PromoteTermReply>;
+        fn seal_segment(&self, request: SealSegmentRequest) -> Result<SealSegmentReport>;
+        fn analyze_capacity(&self) -> Result<CapacityAnalysisDto>;
+        fn device_op(&self, request: DeviceOpRequest) -> Result<DeviceOpOutcome>;
     }
 }

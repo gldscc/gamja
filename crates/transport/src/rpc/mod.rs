@@ -37,8 +37,8 @@ use std::{
 
 enum ActiveSession {
     Quic {
-        #[allow(dead_code)]
-        endpoint: quinn::Endpoint,
+        /// Kept alive for the lifetime of `conn` so the QUIC UDP endpoint stays open.
+        _endpoint: quinn::Endpoint,
         conn: quinn::Connection,
         next_stream_id: Arc<AtomicU32>,
     },
@@ -132,7 +132,7 @@ impl RpcClient {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn is_quic_active(&self) -> bool {
         self.inner.lanes.iter().any(|lane| {
             matches!(
@@ -142,7 +142,7 @@ impl RpcClient {
         })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn is_tcp_mux_active(&self) -> bool {
         self.inner.lanes.iter().any(|lane| {
             matches!(
@@ -181,7 +181,7 @@ impl RpcClient {
                     {
                         Ok((endpoint, conn)) => {
                             return Ok(ActiveSession::Quic {
-                                endpoint,
+                                _endpoint: endpoint,
                                 conn,
                                 next_stream_id: Arc::new(AtomicU32::new(1)),
                             });
@@ -244,6 +244,7 @@ impl RpcClient {
                 let inline = Bytes::copy_from_slice(slice);
                 self.send_inline(lane_idx, session, opcode, qos, head_bytes, inline)
             }
+            #[cfg(test)]
             RpcRequestBody::Owned(inline) => {
                 let qos = tier_for_request(path, &inline);
                 self.send_inline(lane_idx, session, opcode, qos, head_bytes, inline)

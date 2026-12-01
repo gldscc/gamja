@@ -57,7 +57,7 @@ where
 
 pub(crate) enum RpcRequestBody<'a> {
     Bytes(&'a [u8]),
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     Owned(Bytes),
     Reader(&'a mut dyn Read),
 }

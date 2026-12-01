@@ -88,7 +88,7 @@ impl ServerStreams {
         self.open_count
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     fn discarding_len(&self) -> usize {
         self.discarding_count
     }

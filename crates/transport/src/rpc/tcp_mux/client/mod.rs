@@ -11,7 +11,9 @@ use crate::rpc::{
     qos::{CreditGate, QosScheduler},
 };
 use bytes::Bytes;
-use model::{CachePadded, MutexExt, Result};
+#[cfg(test)]
+use model::MutexExt;
+use model::{CachePadded, Result};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -108,7 +110,7 @@ impl TcpMuxClient {
         self.inner.closed.load(Ordering::Acquire) || self.inner.sched.is_closed()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn in_flight_len(&self) -> usize {
         self.inner
             .in_flight

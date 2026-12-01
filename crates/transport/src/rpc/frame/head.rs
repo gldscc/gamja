@@ -18,7 +18,7 @@ pub struct RequestHead {
 }
 
 impl RequestHead {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn from_parts(path: &str, declared_len: Option<u64>, headers: &HeaderMap) -> Result<Self> {
         validate_path(path)?;
         if headers.len() > limits::HEADER_COUNT {
@@ -56,7 +56,7 @@ impl RequestHead {
         )
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn encode(&self) -> Result<Vec<u8>> {
         validate_path(&self.path)?;
         if self.headers.len() > limits::HEADER_COUNT {
@@ -166,7 +166,7 @@ pub struct ResponseHead {
 }
 
 impl ResponseHead {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn from_parts(status: u16, headers: &HeaderMap) -> Result<Self> {
         if headers.len() > limits::HEADER_COUNT {
             return Err(Error::Corruption("too many RPC response headers".into()));
@@ -204,7 +204,7 @@ impl ResponseHead {
         )
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn encode(&self) -> Result<Vec<u8>> {
         if self.headers.len() > limits::HEADER_COUNT {
             return Err(Error::Corruption("too many RPC response headers".into()));
