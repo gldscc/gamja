@@ -78,6 +78,112 @@ pub struct StaticTableCredential {
 /// Minimal authority settings so `gamja-gw-table` can verify STS/OIDC/local-admin credentials.
 pub type AuthSettings = auth::OriginAuthFileSettings;
 
+/// Region, SigV4, IAM policy, and identity-authority domain settings for `gamja-gw-table`.
+#[derive(Clone, Debug)]
+pub struct TableAuthConfig {
+    pub region: String,
+    pub require_sigv4: bool,
+    pub static_credentials: Vec<StaticTableCredential>,
+    pub iam_policies: BTreeMap<String, String>,
+    pub use_identity_authority: bool,
+    pub auth: AuthSettings,
+    pub max_clock_skew_seconds: u64,
+}
+
+impl Default for TableAuthConfig {
+    fn default() -> Self {
+        Self {
+            region: default_region(),
+            require_sigv4: true,
+            static_credentials: Vec::new(),
+            iam_policies: BTreeMap::new(),
+            use_identity_authority: true,
+            auth: AuthSettings::default(),
+            max_clock_skew_seconds: default_clock_skew_secs(),
+        }
+    }
+}
+
+impl TableAuthConfig {
+    pub fn validate(&self) -> Result<()> {
+        validate_table_auth(
+            &self.region,
+            self.require_sigv4,
+            self.use_identity_authority,
+            &self.auth,
+            &self.static_credentials,
+        )
+    }
+}
+
+/// Connection, admission, body-size, RCU/WCU, burst, and directory-cache limits for `gamja-gw-table`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TableThroughputLimits {
+    pub max_connections: usize,
+    pub max_active_requests: usize,
+    pub max_body_bytes: usize,
+    pub request_timeout_seconds: u64,
+    pub default_rcu: u64,
+    pub default_wcu: u64,
+    pub burst_seconds: u64,
+    pub directory_cache_capacity: usize,
+}
+
+impl Default for TableThroughputLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: default_connections(),
+            max_active_requests: default_active_requests(),
+            max_body_bytes: default_max_body_bytes(),
+            request_timeout_seconds: default_timeout_secs(),
+            default_rcu: 0,
+            default_wcu: 0,
+            burst_seconds: default_burst_secs(),
+            directory_cache_capacity: default_directory_cache_capacity(),
+        }
+    }
+}
+
+impl TableThroughputLimits {
+    pub fn validate(&self, err_msg: &'static str) -> Result<()> {
+        if self.max_connections == 0
+            || self.max_connections > 512
+            || self.max_active_requests == 0
+            || self.max_active_requests > 256
+            || !(4096..=64 * 1024 * 1024).contains(&self.max_body_bytes)
+            || self.request_timeout_seconds == 0
+            || self.burst_seconds == 0
+            || self.burst_seconds > 300
+            || self.directory_cache_capacity == 0
+            || self.directory_cache_capacity > 1_048_576
+        {
+            return Err(Error::InvalidArgument(err_msg));
+        }
+        Ok(())
+    }
+}
+
+fn validate_table_auth(
+    region: &str,
+    require_sigv4: bool,
+    use_identity_authority: bool,
+    auth: &AuthSettings,
+    static_credentials: &[StaticTableCredential],
+) -> Result<()> {
+    if region.is_empty() || region.len() > 64 {
+        return Err(Error::InvalidArgument("invalid AWS region"));
+    }
+    if use_identity_authority {
+        auth.to_auth_config()?;
+    }
+    if require_sigv4 && !use_identity_authority && static_credentials.is_empty() {
+        return Err(Error::InvalidArgument(
+            "gamja-gw-table requires use_identity_authority or static_credentials",
+        ));
+    }
+    Ok(())
+}
+
 /// Top-level configuration for `gamja-gw-table`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -134,30 +240,32 @@ impl Default for TableGatewayConfig {
     fn default() -> Self {
         let base = GatewayBaseConfig::with_bind(default_bind());
         let runtime = GatewayRuntimeLimits::with_blocking_workers(default_blocking_workers());
+        let auth_cfg = TableAuthConfig::default();
+        let throughput = TableThroughputLimits::default();
         Self {
             bind: base.bind,
             metrics_bind: base.metrics_bind,
             work_directory: default_work_dir(),
-            region: default_region(),
-            require_sigv4: true,
-            static_credentials: Vec::new(),
-            iam_policies: BTreeMap::new(),
-            use_identity_authority: true,
-            auth: AuthSettings::default(),
+            region: auth_cfg.region,
+            require_sigv4: auth_cfg.require_sigv4,
+            static_credentials: auth_cfg.static_credentials,
+            iam_policies: auth_cfg.iam_policies,
+            use_identity_authority: auth_cfg.use_identity_authority,
+            auth: auth_cfg.auth,
             bootstrap: base.bootstrap,
-            max_connections: default_connections(),
-            max_active_requests: default_active_requests(),
+            max_connections: throughput.max_connections,
+            max_active_requests: throughput.max_active_requests,
             max_blocking_workers: runtime.max_blocking_workers,
             io_worker_threads: runtime.io_worker_threads,
-            max_body_bytes: default_max_body_bytes(),
-            request_timeout_seconds: default_timeout_secs(),
+            max_body_bytes: throughput.max_body_bytes,
+            request_timeout_seconds: throughput.request_timeout_seconds,
             drain_timeout_seconds: base.drain_timeout_seconds,
             agent_wait_seconds: base.agent_wait_seconds,
-            max_clock_skew_seconds: default_clock_skew_secs(),
-            default_rcu: 0,
-            default_wcu: 0,
-            burst_seconds: default_burst_secs(),
-            directory_cache_capacity: default_directory_cache_capacity(),
+            max_clock_skew_seconds: auth_cfg.max_clock_skew_seconds,
+            default_rcu: throughput.default_rcu,
+            default_wcu: throughput.default_wcu,
+            burst_seconds: throughput.burst_seconds,
+            directory_cache_capacity: throughput.directory_cache_capacity,
         }
     }
 }
@@ -182,6 +290,58 @@ impl TableGatewayConfig {
     /// Return the shared async runtime worker limits.
     pub const fn runtime_limits(&self) -> GatewayRuntimeLimits {
         GatewayRuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
+    }
+
+    /// Snapshot the region, SigV4, IAM policy, and identity-authority settings.
+    pub fn auth_config(&self) -> TableAuthConfig {
+        TableAuthConfig {
+            region: self.region.clone(),
+            require_sigv4: self.require_sigv4,
+            static_credentials: self.static_credentials.clone(),
+            iam_policies: self.iam_policies.clone(),
+            use_identity_authority: self.use_identity_authority,
+            auth: self.auth.clone(),
+            max_clock_skew_seconds: self.max_clock_skew_seconds,
+        }
+    }
+
+    /// Apply a cohesive [`TableAuthConfig`] block.
+    pub fn with_auth_config(mut self, auth_cfg: TableAuthConfig) -> Self {
+        self.region = auth_cfg.region;
+        self.require_sigv4 = auth_cfg.require_sigv4;
+        self.static_credentials = auth_cfg.static_credentials;
+        self.iam_policies = auth_cfg.iam_policies;
+        self.use_identity_authority = auth_cfg.use_identity_authority;
+        self.auth = auth_cfg.auth;
+        self.max_clock_skew_seconds = auth_cfg.max_clock_skew_seconds;
+        self
+    }
+
+    /// Snapshot the connection, body-size, RCU/WCU, burst, and cache-capacity limits.
+    pub const fn throughput_limits(&self) -> TableThroughputLimits {
+        TableThroughputLimits {
+            max_connections: self.max_connections,
+            max_active_requests: self.max_active_requests,
+            max_body_bytes: self.max_body_bytes,
+            request_timeout_seconds: self.request_timeout_seconds,
+            default_rcu: self.default_rcu,
+            default_wcu: self.default_wcu,
+            burst_seconds: self.burst_seconds,
+            directory_cache_capacity: self.directory_cache_capacity,
+        }
+    }
+
+    /// Apply a cohesive [`TableThroughputLimits`] block.
+    pub const fn with_throughput_limits(mut self, limits: TableThroughputLimits) -> Self {
+        self.max_connections = limits.max_connections;
+        self.max_active_requests = limits.max_active_requests;
+        self.max_body_bytes = limits.max_body_bytes;
+        self.request_timeout_seconds = limits.request_timeout_seconds;
+        self.default_rcu = limits.default_rcu;
+        self.default_wcu = limits.default_wcu;
+        self.burst_seconds = limits.burst_seconds;
+        self.directory_cache_capacity = limits.directory_cache_capacity;
+        self
     }
 
     fn base_mut(&mut self) -> GatewayBaseViewMut<'_> {
@@ -269,31 +429,15 @@ impl TableGatewayConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.region.is_empty() || self.region.len() > 64 {
-            return Err(Error::InvalidArgument("invalid AWS region"));
-        }
-        if self.use_identity_authority {
-            self.auth.to_auth_config()?;
-        }
-        if self.require_sigv4 && !self.use_identity_authority && self.static_credentials.is_empty()
-        {
-            return Err(Error::InvalidArgument(
-                "gamja-gw-table requires use_identity_authority or static_credentials",
-            ));
-        }
-        if self.max_connections == 0
-            || self.max_connections > 512
-            || self.max_active_requests == 0
-            || self.max_active_requests > 256
-            || !(4096..=64 * 1024 * 1024).contains(&self.max_body_bytes)
-            || self.request_timeout_seconds == 0
-            || self.burst_seconds == 0
-            || self.burst_seconds > 300
-            || self.directory_cache_capacity == 0
-            || self.directory_cache_capacity > 1_048_576
-        {
-            return Err(Error::InvalidArgument(BASE_SPEC.invalid_limits_err));
-        }
+        validate_table_auth(
+            &self.region,
+            self.require_sigv4,
+            self.use_identity_authority,
+            &self.auth,
+            &self.static_credentials,
+        )?;
+        self.throughput_limits()
+            .validate(BASE_SPEC.invalid_limits_err)?;
         self.runtime_limits()
             .validate(128, BASE_SPEC.invalid_limits_err)?;
         self.base().validate(&BASE_SPEC)
@@ -329,5 +473,29 @@ mod tests {
             };
             assert!(bad.validate().is_err());
         }
+    }
+
+    #[test]
+    fn table_domain_sub_configs_validate_and_round_trip() {
+        let mut limits = TableThroughputLimits::default();
+        limits.validate("bad").unwrap();
+        limits.burst_seconds = 0;
+        assert!(limits.validate("bad").is_err());
+
+        let custom = TableThroughputLimits {
+            max_connections: 64,
+            default_rcu: 100,
+            default_wcu: 50,
+            ..TableThroughputLimits::default()
+        };
+        let cfg = TableGatewayConfig::default().with_throughput_limits(custom);
+        assert_eq!(cfg.throughput_limits(), custom);
+        cfg.validate().unwrap();
+
+        let bad_auth = TableAuthConfig {
+            region: String::new(),
+            ..TableAuthConfig::default()
+        };
+        assert!(bad_auth.validate().is_err());
     }
 }

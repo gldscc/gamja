@@ -68,6 +68,111 @@ pub type BootstrapSettings = transport::BootstrapSettings;
 /// stored in `gamja-agent`'s shared `identity` namespace.
 pub type AuthSettings = auth::OriginAuthFileSettings;
 
+/// Identity authority, static SigV4 credentials, and seeded bucket-dataset mapping for `gamja-gw-s3`.
+#[derive(Clone, Debug)]
+pub struct S3AuthAccessConfig {
+    pub buckets: BTreeMap<String, u64>,
+    pub static_credentials: Vec<StaticCredential>,
+    pub use_identity_authority: bool,
+    pub auth: AuthSettings,
+}
+
+impl Default for S3AuthAccessConfig {
+    fn default() -> Self {
+        Self {
+            buckets: BTreeMap::new(),
+            static_credentials: Vec::new(),
+            use_identity_authority: true,
+            auth: AuthSettings::default(),
+        }
+    }
+}
+
+impl S3AuthAccessConfig {
+    pub fn validate(&self) -> Result<()> {
+        validate_s3_auth_access(
+            self.use_identity_authority,
+            &self.auth,
+            &self.static_credentials,
+        )
+    }
+}
+
+/// Connection, worker, stream-buffer, object-size, and multipart limits for `gamja-gw-s3`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct S3TransferLimits {
+    pub max_connections: usize,
+    pub max_active_requests: usize,
+    pub storage_workers: usize,
+    pub read_workers: usize,
+    pub stream_buffer_bytes: usize,
+    pub stream_buffer_count: usize,
+    pub max_object_bytes: u64,
+    pub max_spool_bytes: u64,
+    pub request_timeout_seconds: u64,
+    pub max_multipart_uploads: usize,
+    pub multipart_ttl_seconds: u64,
+}
+
+impl Default for S3TransferLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: default_connections(),
+            max_active_requests: default_active_requests(),
+            storage_workers: default_workers(),
+            read_workers: default_workers(),
+            stream_buffer_bytes: default_stream_bytes(),
+            stream_buffer_count: default_stream_count(),
+            max_object_bytes: default_object_bytes(),
+            max_spool_bytes: default_spool_bytes(),
+            request_timeout_seconds: default_timeout_secs(),
+            max_multipart_uploads: default_multipart_uploads(),
+            multipart_ttl_seconds: default_multipart_ttl_secs(),
+        }
+    }
+}
+
+impl S3TransferLimits {
+    pub fn validate(&self, err_msg: &'static str) -> Result<()> {
+        if self.max_connections == 0
+            || self.max_connections > 256
+            || self.max_active_requests == 0
+            || self.max_active_requests > 64
+            || self.storage_workers == 0
+            || self.storage_workers > 64
+            || self.read_workers == 0
+            || self.read_workers > 64
+            || !(4096..=256 * 1024).contains(&self.stream_buffer_bytes)
+            || !(1..=8).contains(&self.stream_buffer_count)
+            || self.max_object_bytes == 0
+            || self.max_spool_bytes < self.max_object_bytes
+            || self.request_timeout_seconds == 0
+            || self.max_multipart_uploads == 0
+            || self.max_multipart_uploads > 8192
+            || self.multipart_ttl_seconds == 0
+        {
+            return Err(Error::InvalidArgument(err_msg));
+        }
+        Ok(())
+    }
+}
+
+fn validate_s3_auth_access(
+    use_identity_authority: bool,
+    auth: &AuthSettings,
+    static_credentials: &[StaticCredential],
+) -> Result<()> {
+    if use_identity_authority {
+        auth.to_auth_config()?;
+    }
+    if !use_identity_authority && static_credentials.is_empty() {
+        return Err(Error::InvalidArgument(
+            "gamja-gw-s3 requires use_identity_authority or at least one static_credential",
+        ));
+    }
+    Ok(())
+}
+
 /// Top-level configuration for `gamja-gw-s3`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -124,29 +229,31 @@ impl Default for S3GatewayConfig {
     fn default() -> Self {
         let base = GatewayBaseConfig::with_bind(default_bind());
         let runtime = GatewayRuntimeLimits::default();
+        let auth_access = S3AuthAccessConfig::default();
+        let transfer = S3TransferLimits::default();
         Self {
             bind: base.bind,
             metrics_bind: base.metrics_bind,
             work_directory: default_work_dir(),
-            buckets: BTreeMap::new(),
-            static_credentials: Vec::new(),
-            use_identity_authority: true,
-            auth: AuthSettings::default(),
+            buckets: auth_access.buckets,
+            static_credentials: auth_access.static_credentials,
+            use_identity_authority: auth_access.use_identity_authority,
+            auth: auth_access.auth,
             bootstrap: base.bootstrap,
-            max_connections: default_connections(),
-            max_active_requests: default_active_requests(),
-            storage_workers: default_workers(),
-            read_workers: default_workers(),
+            max_connections: transfer.max_connections,
+            max_active_requests: transfer.max_active_requests,
+            storage_workers: transfer.storage_workers,
+            read_workers: transfer.read_workers,
             max_blocking_workers: runtime.max_blocking_workers,
             io_worker_threads: runtime.io_worker_threads,
-            stream_buffer_bytes: default_stream_bytes(),
-            stream_buffer_count: default_stream_count(),
-            max_object_bytes: default_object_bytes(),
-            max_spool_bytes: default_spool_bytes(),
-            request_timeout_seconds: default_timeout_secs(),
+            stream_buffer_bytes: transfer.stream_buffer_bytes,
+            stream_buffer_count: transfer.stream_buffer_count,
+            max_object_bytes: transfer.max_object_bytes,
+            max_spool_bytes: transfer.max_spool_bytes,
+            request_timeout_seconds: transfer.request_timeout_seconds,
             drain_timeout_seconds: base.drain_timeout_seconds,
-            max_multipart_uploads: default_multipart_uploads(),
-            multipart_ttl_seconds: default_multipart_ttl_secs(),
+            max_multipart_uploads: transfer.max_multipart_uploads,
+            multipart_ttl_seconds: transfer.multipart_ttl_seconds,
             agent_wait_seconds: base.agent_wait_seconds,
         }
     }
@@ -172,6 +279,58 @@ impl S3GatewayConfig {
     /// Return the shared async runtime worker limits.
     pub const fn runtime_limits(&self) -> GatewayRuntimeLimits {
         GatewayRuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
+    }
+
+    /// Snapshot the S3 identity authority, static credentials, and seeded bucket settings.
+    pub fn auth_access(&self) -> S3AuthAccessConfig {
+        S3AuthAccessConfig {
+            buckets: self.buckets.clone(),
+            static_credentials: self.static_credentials.clone(),
+            use_identity_authority: self.use_identity_authority,
+            auth: self.auth.clone(),
+        }
+    }
+
+    /// Apply a cohesive [`S3AuthAccessConfig`] block.
+    pub fn with_auth_access(mut self, auth_access: S3AuthAccessConfig) -> Self {
+        self.buckets = auth_access.buckets;
+        self.static_credentials = auth_access.static_credentials;
+        self.use_identity_authority = auth_access.use_identity_authority;
+        self.auth = auth_access.auth;
+        self
+    }
+
+    /// Snapshot the S3 connection, worker, buffer, object, and multipart limits.
+    pub const fn transfer_limits(&self) -> S3TransferLimits {
+        S3TransferLimits {
+            max_connections: self.max_connections,
+            max_active_requests: self.max_active_requests,
+            storage_workers: self.storage_workers,
+            read_workers: self.read_workers,
+            stream_buffer_bytes: self.stream_buffer_bytes,
+            stream_buffer_count: self.stream_buffer_count,
+            max_object_bytes: self.max_object_bytes,
+            max_spool_bytes: self.max_spool_bytes,
+            request_timeout_seconds: self.request_timeout_seconds,
+            max_multipart_uploads: self.max_multipart_uploads,
+            multipart_ttl_seconds: self.multipart_ttl_seconds,
+        }
+    }
+
+    /// Apply a cohesive [`S3TransferLimits`] block.
+    pub const fn with_transfer_limits(mut self, limits: S3TransferLimits) -> Self {
+        self.max_connections = limits.max_connections;
+        self.max_active_requests = limits.max_active_requests;
+        self.storage_workers = limits.storage_workers;
+        self.read_workers = limits.read_workers;
+        self.stream_buffer_bytes = limits.stream_buffer_bytes;
+        self.stream_buffer_count = limits.stream_buffer_count;
+        self.max_object_bytes = limits.max_object_bytes;
+        self.max_spool_bytes = limits.max_spool_bytes;
+        self.request_timeout_seconds = limits.request_timeout_seconds;
+        self.max_multipart_uploads = limits.max_multipart_uploads;
+        self.multipart_ttl_seconds = limits.multipart_ttl_seconds;
+        self
     }
 
     fn base_mut(&mut self) -> GatewayBaseViewMut<'_> {
@@ -252,33 +411,13 @@ impl S3GatewayConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.use_identity_authority {
-            self.auth.to_auth_config()?;
-        }
-        if !self.use_identity_authority && self.static_credentials.is_empty() {
-            return Err(Error::InvalidArgument(
-                "gamja-gw-s3 requires use_identity_authority or at least one static_credential",
-            ));
-        }
-        if self.max_connections == 0
-            || self.max_connections > 256
-            || self.max_active_requests == 0
-            || self.max_active_requests > 64
-            || self.storage_workers == 0
-            || self.storage_workers > 64
-            || self.read_workers == 0
-            || self.read_workers > 64
-            || !(4096..=256 * 1024).contains(&self.stream_buffer_bytes)
-            || !(1..=8).contains(&self.stream_buffer_count)
-            || self.max_object_bytes == 0
-            || self.max_spool_bytes < self.max_object_bytes
-            || self.request_timeout_seconds == 0
-            || self.max_multipart_uploads == 0
-            || self.max_multipart_uploads > 8192
-            || self.multipart_ttl_seconds == 0
-        {
-            return Err(Error::InvalidArgument(BASE_SPEC.invalid_limits_err));
-        }
+        validate_s3_auth_access(
+            self.use_identity_authority,
+            &self.auth,
+            &self.static_credentials,
+        )?;
+        self.transfer_limits()
+            .validate(BASE_SPEC.invalid_limits_err)?;
         self.runtime_limits()
             .validate(64, BASE_SPEC.invalid_limits_err)?;
         self.base().validate(&BASE_SPEC)
@@ -319,5 +458,28 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn s3_domain_sub_configs_validate_and_round_trip() {
+        let mut limits = S3TransferLimits::default();
+        limits.validate("bad").unwrap();
+        limits.max_connections = 0;
+        assert!(limits.validate("bad").is_err());
+
+        let custom = S3TransferLimits {
+            max_connections: 32,
+            max_active_requests: 8,
+            ..S3TransferLimits::default()
+        };
+        let cfg = S3GatewayConfig::default().with_transfer_limits(custom);
+        assert_eq!(cfg.transfer_limits(), custom);
+        cfg.validate().unwrap();
+
+        let no_auth = S3AuthAccessConfig {
+            use_identity_authority: false,
+            ..S3AuthAccessConfig::default()
+        };
+        assert!(no_auth.validate().is_err());
     }
 }

@@ -10,6 +10,10 @@ mod settings;
 #[cfg(test)]
 mod tests;
 
+pub use crate::tls::{
+    https_client_config_with_ca, https_client_config_with_verifier, parse_cert_chain,
+    parse_root_cert_store, parse_server_name, ring_crypto_provider,
+};
 pub use config::{BootstrapConfig, BootstrapMode};
 pub use pinned_tls::{PinnedCaVerifier, parse_direct_agent_endpoint, pinned_tls_client_config};
 pub(crate) use pinned_tls::{parse_https_origin, pinned_https_post_json, resolve_first_addr};

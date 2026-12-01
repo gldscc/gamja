@@ -121,7 +121,7 @@ impl ServerCertVerifier for PinnedCaVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
-        let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        let algs = crate::tls::ring_signature_algorithms();
         verify_tls12_signature(message, cert, dss, &algs)
     }
 
@@ -131,14 +131,12 @@ impl ServerCertVerifier for PinnedCaVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
-        let algs = rustls::crypto::ring::default_provider().signature_verification_algorithms;
+        let algs = crate::tls::ring_signature_algorithms();
         verify_tls13_signature(message, cert, dss, &algs)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
+        crate::tls::ring_signature_algorithms().supported_schemes()
     }
 }
 
@@ -147,20 +145,12 @@ pub fn pinned_tls_client_config(
     ca_sha256_pin: [u8; 32],
     require_controller_role: bool,
 ) -> Result<Arc<ClientConfig>> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
     let verifier = if require_controller_role {
         PinnedCaVerifier::new(ca_sha256_pin)
     } else {
         PinnedCaVerifier::without_role_check(ca_sha256_pin)
     };
-    let mut cfg = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|_| Error::InvalidArgument("failed to initialize pinned TLS config"))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth();
-    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Arc::new(cfg))
+    crate::tls::https_client_config_with_verifier(Arc::new(verifier))
 }
 
 /// Execute a single bounded HTTP/1.1 JSON `POST` over TLS verified strictly by [`PinnedCaVerifier`].
@@ -182,12 +172,7 @@ pub(crate) fn pinned_https_post_json(
     tcp.set_write_timeout(Some(timeout))?;
 
     let tls_cfg = pinned_tls_client_config(ca_sha256_pin, true)?;
-    let server_name: ServerName<'static> = if let Ok(ip) = host.parse::<IpAddr>() {
-        ServerName::IpAddress(ip.into())
-    } else {
-        ServerName::try_from(host.clone())
-            .map_err(|_| Error::InvalidArgument("invalid controller TLS server name"))?
-    };
+    let server_name = crate::tls::parse_server_name(&host)?;
     let conn = ClientConnection::new(tls_cfg, server_name)
         .map_err(|_| Error::InvalidArgument("invalid controller TLS client setup"))?;
     let mut stream = StreamOwned::new(conn, tcp);

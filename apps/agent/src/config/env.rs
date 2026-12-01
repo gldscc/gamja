@@ -1,11 +1,11 @@
 use super::{
-    AgentConfig, BlockConfig, ClusterConfig, EcSettings, GcSettings, MemoryLimits, NfsRootConfig,
-    StorageSettings, default_drain_secs, default_heartbeat_ms, default_metrics_bind,
-    default_node_id, default_rpc_bind, default_workers, helpers::parse_hex16,
+    AgentConfig, AgentDatasetConfig, AgentIdentityConfig, AgentNetworkConfig, AgentSecurityConfig,
+    BlockConfig, ClusterConfig, EcSettings, GcSettings, MemoryLimits, NfsRootConfig,
+    StorageSettings, helpers::parse_hex16,
 };
 use contracts::replication::ReplicaId;
 use model::{Error, Result};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::path::PathBuf;
 use transport::{BootstrapConfig, BootstrapMode, EnvReader};
 
 impl AgentConfig {
@@ -16,32 +16,36 @@ impl AgentConfig {
 
     /// Deterministic env-only constructor for unit testing.
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let identity = AgentIdentityConfig::default();
+        let network = AgentNetworkConfig::default();
+        let security = AgentSecurityConfig::default();
+        let datasets = AgentDatasetConfig::default();
         let mut cfg = Self {
-            node_id: default_node_id(),
-            rack: String::new(),
-            replica_id: None,
-            devices: Vec::new(),
-            approval_directory: None,
-            expected_pool_id: None,
-            rpc_bind: default_rpc_bind(),
-            advertise_addr: None,
-            metrics_bind: default_metrics_bind(),
-            heartbeat_interval_ms: default_heartbeat_ms(),
+            node_id: identity.node_id,
+            rack: identity.rack,
+            replica_id: identity.replica_id,
+            devices: datasets.devices,
+            approval_directory: datasets.approval_directory,
+            expected_pool_id: identity.expected_pool_id,
+            rpc_bind: network.rpc_bind,
+            advertise_addr: network.advertise_addr,
+            metrics_bind: network.metrics_bind,
+            heartbeat_interval_ms: network.heartbeat_interval_ms,
             limits: MemoryLimits::default(),
             storage: StorageSettings::default(),
             gc: GcSettings::default(),
             ec: EcSettings::default(),
-            max_blocking_workers: default_workers(),
-            drain_timeout_seconds: default_drain_secs(),
-            join_candidates: Vec::new(),
+            max_blocking_workers: network.max_blocking_workers,
+            drain_timeout_seconds: network.drain_timeout_seconds,
+            join_candidates: datasets.join_candidates,
             cluster: None,
-            tls_dir: None,
-            token: None,
-            token_file: None,
-            allow_console_admin: false,
-            buckets_enabled: true,
-            shares_enabled: true,
-            buckets: BTreeMap::new(),
+            tls_dir: security.tls_dir,
+            token: security.token,
+            token_file: security.token_file,
+            allow_console_admin: security.allow_console_admin,
+            buckets_enabled: datasets.buckets_enabled,
+            shares_enabled: datasets.shares_enabled,
+            buckets: datasets.buckets,
             nfs_root: None,
             block: Some(BlockConfig::default()),
             replication: None,

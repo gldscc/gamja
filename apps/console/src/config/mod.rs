@@ -1,16 +1,22 @@
 //! Configuration for stateless `gamja-console` (`:8080` HTTP + `:9090` probes/metrics).
 
 pub mod builders;
+pub mod domains;
 pub mod env;
 #[cfg(test)]
 mod tests;
 pub mod types;
 
+pub use domains::{
+    ConsoleEndpointsConfig, ConsoleOriginSecurityConfig, ConsoleTelemetryConfig,
+    ConsoleUploadLimits,
+};
 pub use types::{
     AuthSettings, BootstrapSettings, OidcSettings, RegistryRole, RepositoryGrant, SamlSettings,
     ScimSettings,
 };
 
+use domains::{validate_autopilot_settings, validate_upload_limits};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,14 +24,28 @@ use std::{
     path::{Path, PathBuf},
 };
 use transport::{
-    DEFAULT_CONFIG_BYTES, read_bounded_utf8_config, resolve_relative_path,
-    validate_distinct_metrics_port,
+    gateway::{
+        GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
+        load_gateway_config_from_env, read_gateway_config_file,
+    },
+    resolve_relative_path,
 };
 use types::{
     default_agent_wait_secs, default_bind, default_drain_secs, default_history_samples,
     default_interval_secs, default_max_pending_upload_bytes, default_max_upload_bytes,
     default_max_upload_sessions, default_metrics_bind, default_nfs_host, default_nfs_port,
     default_public_origin, default_upload_ttl_secs, default_upload_work_dir,
+};
+
+pub(super) const BASE_SPEC: GatewayBaseSpec = GatewayBaseSpec {
+    service_name: "gamja-console",
+    bind_env_key: "GAMJA_CONSOLE_BIND",
+    invalid_bind_err: "invalid GAMJA_CONSOLE_BIND",
+    config_too_large_err: "gamja-console config exceeds 128 KiB",
+    config_utf8_err: "gamja-console config must be UTF-8",
+    invalid_toml_err: "invalid gamja-console TOML config",
+    invalid_limits_err: "invalid gamja-console resource or sampling bounds",
+    port_collision_err: "console bind and metrics_bind cannot share a port",
 };
 
 /// Top-level configuration for stateless `gamja-console`.
@@ -93,56 +113,170 @@ pub struct ConsoleConfig {
 
 impl Default for ConsoleConfig {
     fn default() -> Self {
+        let base = GatewayBaseConfig::with_bind(default_bind());
+        let origin = ConsoleOriginSecurityConfig::default();
+        let endpoints = ConsoleEndpointsConfig::default();
+        let uploads = ConsoleUploadLimits::default();
+        let telemetry = ConsoleTelemetryConfig::default();
         Self {
-            bind: default_bind(),
-            metrics_bind: default_metrics_bind(),
-            public_origin: default_public_origin(),
-            allow_insecure_loopback: false,
-            trusted_proxy_ips: Vec::new(),
-            trusted_proxy_cidrs: Vec::new(),
-            s3_endpoint: None,
-            table_endpoint: None,
-            webdav_endpoint: None,
-            nfs_public_host: default_nfs_host(),
-            nfs_public_port: default_nfs_port(),
-            registry_endpoint: None,
+            bind: base.bind,
+            metrics_bind: base.metrics_bind,
+            public_origin: origin.public_origin,
+            allow_insecure_loopback: origin.allow_insecure_loopback,
+            trusted_proxy_ips: origin.trusted_proxy_ips,
+            trusted_proxy_cidrs: origin.trusted_proxy_cidrs,
+            s3_endpoint: endpoints.s3_endpoint,
+            table_endpoint: endpoints.table_endpoint,
+            webdav_endpoint: endpoints.webdav_endpoint,
+            nfs_public_host: endpoints.nfs_public_host,
+            nfs_public_port: endpoints.nfs_public_port,
+            registry_endpoint: endpoints.registry_endpoint,
             registry_roles: Vec::new(),
-            upload_work_directory: default_upload_work_dir(),
-            max_upload_bytes: default_max_upload_bytes(),
-            max_pending_upload_bytes: default_max_pending_upload_bytes(),
-            max_upload_sessions: default_max_upload_sessions(),
-            upload_ttl_seconds: default_upload_ttl_secs(),
-            interval_seconds: default_interval_secs(),
-            history_samples: default_history_samples(),
-            allow_direct_admin: false,
-            drain_timeout_seconds: default_drain_secs(),
-            agent_wait_seconds: default_agent_wait_secs(),
-            autopilot_url: None,
-            autopilot_api_token: None,
+            upload_work_directory: uploads.upload_work_directory,
+            max_upload_bytes: uploads.max_upload_bytes,
+            max_pending_upload_bytes: uploads.max_pending_upload_bytes,
+            max_upload_sessions: uploads.max_upload_sessions,
+            upload_ttl_seconds: uploads.upload_ttl_seconds,
+            interval_seconds: telemetry.interval_seconds,
+            history_samples: telemetry.history_samples,
+            allow_direct_admin: telemetry.allow_direct_admin,
+            drain_timeout_seconds: base.drain_timeout_seconds,
+            agent_wait_seconds: base.agent_wait_seconds,
+            autopilot_url: endpoints.autopilot_url,
+            autopilot_api_token: endpoints.autopilot_api_token,
             auth: AuthSettings::default(),
-            bootstrap: None,
+            bootstrap: base.bootstrap,
         }
     }
 }
 
 impl ConsoleConfig {
-    pub fn read(path: &Path) -> Result<Self> {
-        let text = read_bounded_utf8_config(
-            path,
-            DEFAULT_CONFIG_BYTES,
-            "gamja-console config exceeds 128 KiB",
-            "gamja-console config must be UTF-8",
-        )?;
-        let mut cfg: Self = toml::from_str(&text)
-            .map_err(|_| Error::InvalidArgument("invalid gamja-console TOML config"))?;
-        let base = path.parent().unwrap_or_else(|| Path::new("."));
-        resolve_relative_path(base, &mut cfg.upload_work_directory);
-        for mapping in &mut cfg.auth.mapping_files {
-            resolve_relative_path(base, mapping);
+    /// Borrow the shared base gateway settings (`bind`, metrics, drain, agent wait, bootstrap).
+    pub fn base(&self) -> GatewayBaseView<'_> {
+        GatewayBaseView {
+            bind: self.bind,
+            metrics_bind: self.metrics_bind,
+            drain_timeout_seconds: self.drain_timeout_seconds,
+            agent_wait_seconds: self.agent_wait_seconds,
+            bootstrap: self.bootstrap.as_ref(),
         }
-        cfg.apply_env_with(|k| std::env::var(k).ok())?;
-        cfg.validate()?;
-        Ok(cfg)
+    }
+
+    /// Materialize an owned [`GatewayBaseConfig`] snapshot of the shared base fields.
+    pub fn to_base_config(&self) -> GatewayBaseConfig {
+        self.base().to_owned_config()
+    }
+
+    pub(super) fn base_mut(&mut self) -> GatewayBaseViewMut<'_> {
+        GatewayBaseViewMut {
+            bind: &mut self.bind,
+            metrics_bind: &mut self.metrics_bind,
+            drain_timeout_seconds: &mut self.drain_timeout_seconds,
+            agent_wait_seconds: &mut self.agent_wait_seconds,
+            bootstrap: &mut self.bootstrap,
+        }
+    }
+
+    /// Snapshot the origin/TLS and trusted-proxy security domain settings.
+    pub fn origin_security(&self) -> ConsoleOriginSecurityConfig {
+        ConsoleOriginSecurityConfig {
+            public_origin: self.public_origin.clone(),
+            allow_insecure_loopback: self.allow_insecure_loopback,
+            trusted_proxy_ips: self.trusted_proxy_ips.clone(),
+            trusted_proxy_cidrs: self.trusted_proxy_cidrs.clone(),
+        }
+    }
+
+    /// Apply a cohesive [`ConsoleOriginSecurityConfig`] block.
+    pub fn with_origin_security(mut self, origin: ConsoleOriginSecurityConfig) -> Self {
+        self.public_origin = origin.public_origin;
+        self.allow_insecure_loopback = origin.allow_insecure_loopback;
+        self.trusted_proxy_ips = origin.trusted_proxy_ips;
+        self.trusted_proxy_cidrs = origin.trusted_proxy_cidrs;
+        self
+    }
+
+    /// Snapshot the advertised protocol gateway and Autopilot endpoints.
+    pub fn endpoints(&self) -> ConsoleEndpointsConfig {
+        ConsoleEndpointsConfig {
+            s3_endpoint: self.s3_endpoint.clone(),
+            table_endpoint: self.table_endpoint.clone(),
+            webdav_endpoint: self.webdav_endpoint.clone(),
+            nfs_public_host: self.nfs_public_host.clone(),
+            nfs_public_port: self.nfs_public_port,
+            registry_endpoint: self.registry_endpoint.clone(),
+            autopilot_url: self.autopilot_url.clone(),
+            autopilot_api_token: self.autopilot_api_token.clone(),
+        }
+    }
+
+    /// Apply a cohesive [`ConsoleEndpointsConfig`] block.
+    pub fn with_endpoints(mut self, endpoints: ConsoleEndpointsConfig) -> Self {
+        self.s3_endpoint = endpoints.s3_endpoint;
+        self.table_endpoint = endpoints.table_endpoint;
+        self.webdav_endpoint = endpoints.webdav_endpoint;
+        self.nfs_public_host = endpoints.nfs_public_host;
+        self.nfs_public_port = endpoints.nfs_public_port;
+        self.registry_endpoint = endpoints.registry_endpoint;
+        self.autopilot_url = endpoints.autopilot_url;
+        self.autopilot_api_token = endpoints.autopilot_api_token;
+        self
+    }
+
+    /// Snapshot the resumable upload spool and size/concurrency/TTL limits.
+    pub fn upload_limits(&self) -> ConsoleUploadLimits {
+        ConsoleUploadLimits {
+            upload_work_directory: self.upload_work_directory.clone(),
+            max_upload_bytes: self.max_upload_bytes,
+            max_pending_upload_bytes: self.max_pending_upload_bytes,
+            max_upload_sessions: self.max_upload_sessions,
+            upload_ttl_seconds: self.upload_ttl_seconds,
+        }
+    }
+
+    /// Apply a cohesive [`ConsoleUploadLimits`] block.
+    pub fn with_upload_limits(mut self, limits: ConsoleUploadLimits) -> Self {
+        self.upload_work_directory = limits.upload_work_directory;
+        self.max_upload_bytes = limits.max_upload_bytes;
+        self.max_pending_upload_bytes = limits.max_pending_upload_bytes;
+        self.max_upload_sessions = limits.max_upload_sessions;
+        self.upload_ttl_seconds = limits.upload_ttl_seconds;
+        self
+    }
+
+    /// Snapshot the telemetry sampling and direct-admin settings.
+    pub const fn telemetry(&self) -> ConsoleTelemetryConfig {
+        ConsoleTelemetryConfig {
+            interval_seconds: self.interval_seconds,
+            history_samples: self.history_samples,
+            allow_direct_admin: self.allow_direct_admin,
+        }
+    }
+
+    /// Apply a cohesive [`ConsoleTelemetryConfig`] block.
+    pub const fn with_telemetry(mut self, telemetry: ConsoleTelemetryConfig) -> Self {
+        self.interval_seconds = telemetry.interval_seconds;
+        self.history_samples = telemetry.history_samples;
+        self.allow_direct_admin = telemetry.allow_direct_admin;
+        self
+    }
+
+    pub fn read(path: &Path) -> Result<Self> {
+        read_gateway_config_file(
+            path,
+            &BASE_SPEC,
+            |text| {
+                toml::from_str(text).map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err))
+            },
+            |base, cfg| {
+                resolve_relative_path(base, &mut cfg.upload_work_directory);
+                for mapping in &mut cfg.auth.mapping_files {
+                    resolve_relative_path(base, mapping);
+                }
+            },
+            |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
+            Self::validate,
+        )
     }
 
     pub fn from_env() -> Result<Self> {
@@ -150,10 +284,7 @@ impl ConsoleConfig {
     }
 
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let mut cfg = Self::default();
-        cfg.apply_env_with(get)?;
-        cfg.validate()?;
-        Ok(cfg)
+        load_gateway_config_from_env(get, Self::apply_env_with, Self::validate)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -167,36 +298,17 @@ impl ConsoleConfig {
                 "non-loopback gamja-console requires HTTPS public_origin and trusted proxy networks",
             ));
         }
-        if !(1..=60).contains(&self.interval_seconds)
-            || !(1..=120).contains(&self.history_samples)
-            || self.max_upload_bytes == 0
-            || self.max_pending_upload_bytes < self.max_upload_bytes
-            || !(1..=8192).contains(&self.max_upload_sessions)
-            || !(60..=30 * 86_400).contains(&self.upload_ttl_seconds)
-            || !(5..=600).contains(&self.drain_timeout_seconds)
-        {
-            return Err(Error::InvalidArgument(
-                "invalid gamja-console resource or sampling bounds",
-            ));
-        }
-        validate_distinct_metrics_port(
-            self.bind,
-            self.metrics_bind,
-            "console bind and metrics_bind cannot share a port",
+        self.telemetry().validate()?;
+        validate_upload_limits(
+            self.max_upload_bytes,
+            self.max_pending_upload_bytes,
+            self.max_upload_sessions,
+            self.upload_ttl_seconds,
         )?;
-        if self.bootstrap.is_some() {
-            let _ = self.build_bootstrap_config()?;
-        }
-        if let Some(url) = &self.autopilot_url {
-            crate::autopilot_proxy::validate_autopilot_url(url)?;
-        }
-        if let Some(tok) = &self.autopilot_api_token
-            && tok.trim().is_empty()
-        {
-            return Err(Error::InvalidArgument(
-                "autopilot_api_token must not be empty when set",
-            ));
-        }
-        Ok(())
+        self.base().validate(&BASE_SPEC)?;
+        validate_autopilot_settings(
+            self.autopilot_url.as_deref(),
+            self.autopilot_api_token.as_deref(),
+        )
     }
 }

@@ -1,0 +1,204 @@
+use super::{
+    GatewayBaseConfig, GatewayBaseSpec, GatewayCliSpec, GatewayConfig, GatewayRuntime,
+    GatewayRuntimeLimits, capture_error, default_io_worker_threads, remaining_drain,
+    run_gateway_cli,
+    runtime::{
+        DEFAULT_IO_WORKER_MAX, DEFAULT_IO_WORKER_MIN, ENV_IO_WORKER_MAX, resolve_io_worker_threads,
+    },
+};
+use crate::EnvReader;
+use model::{Error, Result};
+use std::{
+    cell::Cell,
+    ffi::OsString,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+struct DummyCfg(bool);
+impl GatewayConfig for DummyCfg {
+    fn read(_: &Path) -> Result<Self> {
+        Ok(Self(true))
+    }
+    fn from_env() -> Result<Self> {
+        Ok(Self(false))
+    }
+    fn validate(&self) -> Result<()> {
+        if self.0 {
+            Ok(())
+        } else {
+            Err(Error::InvalidArgument("invalid"))
+        }
+    }
+}
+
+const SPEC: GatewayCliSpec =
+    GatewayCliSpec::new("dummy-gw", "usage: dummy-gw <serve|check-config|probe>");
+fn args(xs: &[&str]) -> Vec<OsString> {
+    xs.iter().map(OsString::from).collect()
+}
+
+#[test]
+fn cli_io_worker_threads_and_gateway_runtime() {
+    assert!(matches!(
+        run_gateway_cli::<DummyCfg, _>(&SPEC, &[], |_| Ok(())),
+        Err(Error::InvalidArgument(_))
+    ));
+    let hs = SPEC
+        .with_help_on_empty(true)
+        .with_check_config_ok_message("custom ok");
+    assert_eq!(hs.check_config_ok_message, Some("custom ok"));
+    for (sp, a) in [
+        (&hs, &[][..]),
+        (&hs, &["check-config", "t.toml"]),
+        (&SPEC, &["--help"]),
+        (&SPEC, &["check-config", "t.toml"]),
+    ] {
+        run_gateway_cli::<DummyCfg, _>(sp, &args(a), |_| Ok(())).unwrap();
+    }
+    assert!(matches!(
+        run_gateway_cli::<DummyCfg, _>(&SPEC, &args(&["check-config"]), |_| Ok(())),
+        Err(Error::InvalidArgument(_))
+    ));
+    let ran = Cell::new(false);
+    run_gateway_cli::<DummyCfg, _>(&SPEC, &args(&["serve", "t.toml"]), |c| {
+        assert!(c.0);
+        ran.set(true);
+        Ok(())
+    })
+    .unwrap();
+    assert!(ran.get());
+
+    let def = std::thread::available_parallelism()
+        .map_or(DEFAULT_IO_WORKER_MIN, |n| n.get())
+        .clamp(DEFAULT_IO_WORKER_MIN, DEFAULT_IO_WORKER_MAX);
+    for (inp, exp) in [
+        (None, def),
+        (Some("1"), 1),
+        (Some(" 6 "), 6),
+        (Some("64"), 64),
+        (Some("256"), ENV_IO_WORKER_MAX),
+        (Some("0"), def),
+        (Some("-4"), def),
+        (Some("bad"), def),
+        (Some(" "), def),
+    ] {
+        assert_eq!(resolve_io_worker_threads(inp), exp);
+    }
+    assert!((1..=ENV_IO_WORKER_MAX).contains(&default_io_worker_threads()));
+
+    let auto_rt = GatewayRuntime::auto_multi_thread(Some(4)).build().unwrap();
+    assert_eq!(
+        auto_rt.handle().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::MultiThread
+    );
+    let sum: usize = auto_rt.block_on(async {
+        let mut set = tokio::task::JoinSet::new();
+        for i in 1..=8usize {
+            set.spawn(async move { i });
+        }
+        let mut tot = 0;
+        while let Some(r) = set.join_next().await {
+            tot += r.unwrap();
+        }
+        tot
+    });
+    assert_eq!(sum, 36);
+    assert_eq!(
+        GatewayRuntime::multi_thread_with_blocking(3, Some(6))
+            .build()
+            .unwrap()
+            .metrics()
+            .num_workers(),
+        3
+    );
+    let mt = GatewayRuntime::multi_thread(2).with_shutdown_timeout(Duration::from_secs(7));
+    assert_eq!(mt.worker_threads(), 2);
+    assert_eq!(mt.max_blocking_workers(), None);
+    assert_eq!(mt.shutdown_timeout(), Duration::from_secs(7));
+    let built_mt = mt.build().unwrap();
+    assert_eq!(
+        built_mt.handle().runtime_flavor(),
+        tokio::runtime::RuntimeFlavor::MultiThread
+    );
+    assert_eq!(built_mt.metrics().num_workers(), 2);
+    assert_eq!(
+        GatewayRuntime::from_io_limits(Some(2), 4)
+            .build()
+            .unwrap()
+            .metrics()
+            .num_workers(),
+        2
+    );
+    assert!(
+        GatewayRuntime::from_io_limits(None, 4)
+            .build()
+            .unwrap()
+            .metrics()
+            .num_workers()
+            >= 1
+    );
+}
+
+#[test]
+fn base_config_and_runtime_limits_env_and_validation() {
+    let base_spec = GatewayBaseSpec {
+        service_name: "dummy-gw",
+        bind_env_key: "GAMJA_DUMMY_BIND",
+        invalid_bind_err: "bad bind",
+        config_too_large_err: "too large",
+        config_utf8_err: "bad utf8",
+        invalid_toml_err: "bad toml",
+        invalid_limits_err: "bad limits",
+        port_collision_err: "port clash",
+    };
+    let mut base = GatewayBaseConfig::with_bind(crate::loopback_addr(8123));
+    base.validate(&base_spec).unwrap();
+    let env = EnvReader::new(|k| match k {
+        "GAMJA_DUMMY_BIND" => Some("127.0.0.1:8124".into()),
+        "GAMJA_METRICS_BIND" => Some("off".into()),
+        "GAMJA_DRAIN_TIMEOUT_SECS" => Some("45".into()),
+        "GAMJA_AGENT_WAIT_SECS" => Some("12".into()),
+        _ => None,
+    });
+    base.apply_env(&env, &base_spec).unwrap();
+    assert_eq!(base.bind, crate::loopback_addr(8124));
+    assert_eq!(base.metrics_bind, None);
+    assert_eq!(base.drain_timeout_seconds, 45);
+    assert_eq!(base.agent_wait_seconds, 12);
+    base.validate(&base_spec).unwrap();
+
+    base.drain_timeout_seconds = 4;
+    assert!(matches!(
+        base.validate(&base_spec),
+        Err(Error::InvalidArgument("bad limits"))
+    ));
+    base.drain_timeout_seconds = 30;
+    base.metrics_bind = Some(crate::loopback_addr(8124));
+    assert!(matches!(
+        base.validate(&base_spec),
+        Err(Error::InvalidArgument("port clash"))
+    ));
+
+    let mut limits = GatewayRuntimeLimits::default();
+    limits.validate(64, "bad limits").unwrap();
+    assert_eq!(limits.into_runtime().max_blocking_workers(), Some(4));
+    limits.max_blocking_workers = 0;
+    assert!(limits.validate(64, "bad limits").is_err());
+    limits.max_blocking_workers = 4;
+    limits.io_worker_threads = Some(65);
+    assert!(limits.validate(64, "bad limits").is_err());
+}
+
+#[test]
+fn drain_budget_and_first_error_capture() {
+    let past = Instant::now() - Duration::from_secs(1);
+    assert_eq!(remaining_drain(past), Duration::from_millis(100));
+
+    let mut first = None;
+    capture_error(&mut first, Ok(()));
+    assert!(first.is_none());
+    capture_error(&mut first, Err(Error::InvalidArgument("first")));
+    capture_error(&mut first, Err(Error::InvalidArgument("second")));
+    assert!(matches!(first, Some(Error::InvalidArgument("first"))));
+}

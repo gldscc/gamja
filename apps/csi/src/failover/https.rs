@@ -4,13 +4,11 @@ use http::{Method, StatusCode, Uri, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use model::{Error, Result};
-use rustls::{
-    ClientConfig, RootCertStore,
-    pki_types::{CertificateDer, ServerName, pem::PemObject},
-};
+use rustls::ClientConfig;
 use std::{future::Future, path::Path, sync::Arc, time::Duration};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
+use transport::bootstrap::{https_client_config_with_ca, parse_server_name};
 use zeroize::Zeroizing;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -35,26 +33,8 @@ impl Drop for AbortOnDrop {
 
 pub(super) fn agent(ca: &Path) -> Result<Agent> {
     let pem = crate::config::read_file(ca, 128 * 1024)?;
-    let mut roots = RootCertStore::empty();
-    let mut count = 0usize;
-    for item in CertificateDer::pem_slice_iter(&pem) {
-        let cert = item.map_err(|_| Error::InvalidArgument("invalid failover CA"))?;
-        roots
-            .add(cert)
-            .map_err(|_| Error::InvalidArgument("invalid failover CA"))?;
-        count += 1;
-    }
-    if count == 0 {
-        return Err(Error::InvalidArgument("empty failover CA"));
-    }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut tls = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|_| Error::InvalidArgument("invalid failover TLS configuration"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Agent { tls: Arc::new(tls) })
+    let tls = https_client_config_with_ca(&pem)?;
+    Ok(Agent { tls })
 }
 
 impl Agent {
@@ -102,7 +82,7 @@ impl Agent {
             .unwrap_or(raw_host)
             .to_owned();
         let port = uri.port_u16().unwrap_or(443);
-        let server_name = ServerName::try_from(host.clone()).map_err(|_| unavailable(failure))?;
+        let server_name = parse_server_name(raw_host).map_err(|_| unavailable(failure))?;
         let path_and_query = uri
             .path_and_query()
             .map_or("/", http::uri::PathAndQuery::as_str);

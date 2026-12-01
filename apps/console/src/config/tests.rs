@@ -53,3 +53,35 @@ fn parses_and_validates_saml_scim_autopilot_and_workload_oidc_config() {
         );
     }
 }
+
+#[test]
+fn console_domain_sub_configs_validate_and_round_trip() {
+    let telemetry = ConsoleTelemetryConfig {
+        interval_seconds: 10,
+        history_samples: 60,
+        allow_direct_admin: true,
+    };
+    telemetry.validate().unwrap();
+    let bad_telemetry = ConsoleTelemetryConfig {
+        interval_seconds: 0,
+        ..telemetry
+    };
+    assert!(bad_telemetry.validate().is_err());
+
+    let uploads = ConsoleUploadLimits {
+        max_upload_bytes: 1024,
+        max_pending_upload_bytes: 2048,
+        max_upload_sessions: 16,
+        upload_ttl_seconds: 120,
+        ..ConsoleUploadLimits::default()
+    };
+    uploads.validate().unwrap();
+
+    let cfg = ConsoleConfig::default()
+        .with_telemetry(telemetry)
+        .with_upload_limits(uploads.clone());
+    assert_eq!(cfg.telemetry(), telemetry);
+    assert_eq!(cfg.upload_limits(), uploads);
+    assert_eq!(cfg.base().bind, cfg.bind);
+    cfg.validate().unwrap();
+}

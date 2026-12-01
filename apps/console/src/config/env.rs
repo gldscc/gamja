@@ -1,7 +1,7 @@
 //! Environment variable overrides for [`ConsoleConfig`].
 
 use super::{
-    ConsoleConfig,
+    BASE_SPEC, ConsoleConfig,
     types::{SamlSettings, ScimSettings},
 };
 use model::{Error, Result};
@@ -11,12 +11,7 @@ use transport::{EnvReader, split_csv_entries};
 impl ConsoleConfig {
     pub(super) fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        env.set_parsed(
-            "GAMJA_CONSOLE_BIND",
-            &mut self.bind,
-            "invalid GAMJA_CONSOLE_BIND",
-        )?;
-        env.set_metrics_bind(&mut self.metrics_bind)?;
+        self.base_mut().apply_env(&env, &BASE_SPEC)?;
         env.apply_origin_security_env(
             &["GAMJA_PUBLIC_ORIGIN"],
             &mut self.public_origin,
@@ -57,13 +52,9 @@ impl ConsoleConfig {
                 .map_err(|_| Error::InvalidArgument("invalid GAMJA_CONSOLE_REGISTRY_ROLES_JSON"))?;
         }
         self.apply_auth_env(&env)?;
-        env.apply_drain_and_agent_wait(
-            &mut self.drain_timeout_seconds,
-            &mut self.agent_wait_seconds,
-        )?;
         env.set_opt_str("GAMJA_AUTOPILOT_URL", &mut self.autopilot_url);
         env.set_opt_str("GAMJA_AUTOPILOT_API_TOKEN", &mut self.autopilot_api_token);
-        env.apply_bootstrap_settings(&mut self.bootstrap)
+        Ok(())
     }
 
     fn apply_auth_env<F: Fn(&str) -> Option<String>>(&mut self, env: &EnvReader<F>) -> Result<()> {
