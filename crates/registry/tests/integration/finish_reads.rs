@@ -5,12 +5,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-async fn counted_server(
-    p: &pool::Pool,
-    spool: &std::path::Path,
-    bytes: Arc<AtomicU64>,
-    fault: Arc<AtomicU64>,
-) -> Running {
+async fn counted_server(p: &pool::Pool, bytes: Arc<AtomicU64>, fault: Arc<AtomicU64>) -> Running {
     let mut h = HookObjects::new(p.tenant_protocol_objects("counted-registry").unwrap());
     h.on_read_before = Some(Box::new(move |o, n| {
         if o.key.starts_with("upload-data/") {
@@ -29,16 +24,16 @@ async fn counted_server(
         Ok(())
     }));
     let r = p.protocol_records("counted-registry-state").unwrap();
-    Running::with_stores(Arc::new(h), r, spool, |_| {}).await
+    Running::with_stores(Arc::new(h), r, |_| {}).await
 }
 
 #[tokio::test]
 async fn finalization_single_pass_producer_faults_and_digest_rejection() {
     let dir = tempfile::tempdir().unwrap();
-    let (img, spool) = (dir.path().join("parts.img"), dir.path().join("spool"));
+    let img = dir.path().join("parts.img");
     let p = pool(&img);
     let (bytes, fault) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-    let srv = counted_server(&p, &spool, bytes.clone(), fault.clone()).await;
+    let srv = counted_server(&p, bytes.clone(), fault.clone()).await;
 
     // 1. Producer error or panic after exact bytes is never clean EOF or visible blob.
     for mode in [1u64, 2] {
@@ -78,10 +73,9 @@ async fn finalization_single_pass_producer_faults_and_digest_rejection() {
     }
     srv.stop().await;
     drop(p);
-    std::fs::remove_dir_all(&spool).unwrap();
 
     let p = pool::Pool::open(&[img], volume::Limits::default()).unwrap();
-    let srv = counted_server(&p, &spool, bytes.clone(), fault).await;
+    let srv = counted_server(&p, bytes.clone(), fault).await;
     for (loc, payload) in sessions {
         bytes.store(0, Ordering::Relaxed);
         assert_eq!(

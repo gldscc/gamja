@@ -1,5 +1,8 @@
 use crate::{
-    server::{State, shard, spool::Spool},
+    server::{
+        State, shard,
+        spool::{StagedBody, StagedObject, StagedPayload},
+    },
     storage::{self, change, encoded},
     wire::{self, Error, Result},
 };
@@ -30,21 +33,20 @@ fn part_key(id: &str, part: u32) -> String {
     format!("part/{id}/{part:08}")
 }
 #[derive(Serialize, Deserialize)]
-struct Intent {
-    key: String,
-    bytes: u64,
-    id: String,
+pub(crate) struct Intent {
+    pub key: String,
+    pub bytes: u64,
+    pub id: String,
 }
 
-use std::sync::atomic::Ordering;
 mod append;
 mod cleanup;
 mod finish;
 mod preflight;
 mod start;
 pub(crate) use append::append;
-pub(crate) use cleanup::{cancel, cleanup};
-use cleanup::{cleanup_intent, cleanup_parts, terminal};
+pub(crate) use cleanup::{cancel, cleanup, cleanup_intent};
+use cleanup::{cleanup_parts, terminal};
 pub(crate) use finish::finish;
 pub(crate) use preflight::{validate_append, validate_start};
 pub(crate) use start::{create, get};

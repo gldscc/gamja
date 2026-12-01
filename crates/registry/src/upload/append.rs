@@ -1,10 +1,11 @@
 use super::*;
+
 pub(crate) fn append(
     state: &Arc<State>,
     repo: &str,
     id: &str,
     owner: &str,
-    spool: &mut Spool,
+    staged: &mut StagedBody,
     range: Option<&str>,
     finalizing: bool,
 ) -> Result<Upload> {
@@ -15,27 +16,50 @@ pub(crate) fn append(
     validate_append(
         &value,
         range,
-        Some(spool.bytes),
+        Some(staged.bytes),
         state.config.max_blob_bytes,
     )?;
-    if spool.bytes == 0 {
+    if staged.bytes == 0 {
         return Ok(value);
     }
+    match staged.take_payload() {
+        StagedPayload::Empty => Ok(value),
+        StagedPayload::Inline(bytes) => append_inline(state, id, value, &raw, &bytes, finalizing),
+        StagedPayload::Object(obj) => {
+            append_staged_object(state, repo, id, owner, staged, obj, range, finalizing)
+        }
+        StagedPayload::Committed => Err(Error::new(
+            500,
+            "UNKNOWN",
+            "staged upload body already consumed",
+        )),
+    }
+}
+
+fn append_inline(
+    state: &Arc<State>,
+    id: &str,
+    value: Upload,
+    raw: &[u8],
+    bytes: &[u8],
+    finalizing: bool,
+) -> Result<Upload> {
+    let byte_len = bytes.len() as u64;
     let nonce = wire::id()?;
     let object_key = format!("upload-data/{id}/{:08}-{nonce}", value.parts);
     let intent = Intent {
         key: object_key.clone(),
-        bytes: spool.bytes,
+        bytes: byte_len,
         id: id.into(),
     };
     let intent_key = format!("intent/{:020}/{id}/{nonce}", value.expires);
     let intent_bytes = encoded(&intent)?;
     let part = Part {
         key: object_key.clone(),
-        bytes: spool.bytes,
+        bytes: byte_len,
     };
     let mut next = value.clone();
-    next.bytes += spool.bytes;
+    next.bytes += byte_len;
     next.parts += 1;
     if finalizing {
         // The durable part and frozen offset become visible in the same CAS.
@@ -50,8 +74,8 @@ pub(crate) fn append(
             let (mut counters, counter) = storage::counters(state)?;
             counters.bytes = counters
                 .bytes
-                .checked_add(spool.bytes)
-                .filter(|bytes| *bytes <= state.config.max_spool_bytes)
+                .checked_add(byte_len)
+                .filter(|total| *total <= state.config.max_spool_bytes)
                 .ok_or_else(Error::busy)?;
             let changes = [
                 change("control".into(), Some(&counter), Some(encoded(&counters)?)),
@@ -65,7 +89,6 @@ pub(crate) fn append(
                 }
                 Err(model::Error::Conflict(_)) => continue,
                 Err(error @ model::Error::OutcomeUnknown(_)) => {
-                    spool.transfer();
                     if state.records.load(&intent_key)?.as_deref() == Some(&intent_bytes) {
                         reserved = true;
                         break;
@@ -79,19 +102,16 @@ pub(crate) fn append(
     if !reserved {
         return Err(Error::busy());
     }
-    // The durable intent owns the quota before any object namespace can be published.
-    spool.transfer();
     let changes = [
-        change(key(id), Some(&raw), Some(next_bytes)),
+        change(key(id), Some(raw), Some(next_bytes)),
         change(part_key(id, value.parts), None, Some(part_bytes)),
         change(intent_key.clone(), Some(&intent_bytes), None),
     ];
     storage::preflight(&changes)?;
-    let mut input = spool.reader()?;
-    if let Err(error) = state.objects.put_object(
+    if let Err(error) = state.objects.put_object_bytes(
         state.config.dataset,
         &object_key,
-        &mut input,
+        bytes,
         ObjectCondition::Missing,
         &[],
     ) {
@@ -116,4 +136,104 @@ pub(crate) fn append(
             Err(error.into())
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_staged_object(
+    state: &Arc<State>,
+    repo: &str,
+    id: &str,
+    owner: &str,
+    staged: &mut StagedBody,
+    obj: StagedObject,
+    range: Option<&str>,
+    finalizing: bool,
+) -> Result<Upload> {
+    let staged_bytes = staged.bytes;
+    let _counter = state.counter.lock().map_err(|_| Error::busy())?;
+    for _ in 0..8 {
+        let (value, raw) = match get(state, repo, id, owner) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                staged.restore_object(obj);
+                return Err(err);
+            }
+        };
+        if value.phase != "active" {
+            staged.restore_object(obj);
+            return Err(Error::unknown());
+        }
+        if let Err(err) = validate_append(
+            &value,
+            range,
+            Some(staged_bytes),
+            state.config.max_blob_bytes,
+        ) {
+            staged.restore_object(obj);
+            return Err(err);
+        }
+        let (mut counters, counter_raw) = match storage::counters(state) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                staged.restore_object(obj);
+                return Err(err);
+            }
+        };
+        let Some(next_total_bytes) = counters
+            .bytes
+            .checked_add(staged_bytes)
+            .filter(|total| *total <= state.config.max_spool_bytes)
+        else {
+            staged.restore_object(obj);
+            return Err(Error::busy());
+        };
+        counters.bytes = next_total_bytes;
+
+        let part = Part {
+            key: obj.object_key.clone(),
+            bytes: staged_bytes,
+        };
+        let mut next = value.clone();
+        next.bytes += staged_bytes;
+        next.parts += 1;
+        if finalizing {
+            // The durable part, quota charge, and frozen offset become visible in the same CAS.
+            next.phase = "finalizing".into();
+        }
+        let changes = match (encoded(&counters), encoded(&next), encoded(&part)) {
+            (Ok(c), Ok(n), Ok(p)) => [
+                change("control".into(), Some(&counter_raw), Some(c)),
+                change(key(id), Some(&raw), Some(n)),
+                change(part_key(id, value.parts), None, Some(p)),
+                change(obj.intent_key.clone(), Some(&obj.intent_bytes), None),
+            ],
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                staged.restore_object(obj);
+                return Err(e);
+            }
+        };
+        if let Err(err) = storage::preflight(&changes) {
+            staged.restore_object(obj);
+            return Err(err);
+        }
+        match state.records.apply(&changes) {
+            Ok(()) => return Ok(next),
+            Err(model::Error::Conflict(_)) => continue,
+            Err(error @ model::Error::OutcomeUnknown(_)) => {
+                // Keep `staged` consumed so uncommitted cleanup does not delete a live object.
+                if storage::load::<Part>(state, &part_key(id, value.parts))?
+                    .is_some_and(|(stored, _)| stored.key == obj.object_key)
+                {
+                    return Ok(next);
+                }
+                return Err(error.into());
+            }
+            Err(error) => {
+                staged.restore_object(obj);
+                return Err(error.into());
+            }
+        }
+    }
+    staged.restore_object(obj);
+    Err(Error::busy())
 }

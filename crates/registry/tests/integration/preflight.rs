@@ -1,5 +1,6 @@
 use crate::support::*;
-use std::{net::SocketAddr, path::Path, time::Duration};
+use contracts::StateStore;
+use std::{net::SocketAddr, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 async fn read_head(sock: &mut tokio::net::TcpStream) -> String {
@@ -32,21 +33,22 @@ async fn paused(
     (sock, head)
 }
 
-fn no_spools(p: &Path) {
-    assert_eq!(std::fs::read_dir(p.join("temporary")).unwrap().count(), 0);
+fn no_staging(srv: &Running, recs: &dyn StateStore) {
+    assert_eq!(srv.gateway.inflight_upload_bytes(), 0);
+    assert!(recs.list("intent/", None, 128).unwrap().keys.is_empty());
 }
 
 #[tokio::test]
-async fn preflight_rejects_invalid_headers_without_spooling_and_rechecks_concurrent_appends() {
+async fn preflight_rejects_invalid_headers_without_staging_and_rechecks_concurrent_appends() {
     let dir = tempfile::tempdir().unwrap();
-    let (p, spool) = (pool(&dir.path().join("pool.img")), dir.path().join("spool"));
-    let srv = Running::configured(&p, &spool, |c| {
+    let p = pool(&dir.path().join("pool.img"));
+    let srv = Running::configured(&p, |c| {
         (c.max_blob_bytes, c.max_patch_bytes, c.max_spool_bytes) = (1024, 64, 1024);
     })
     .await;
     let recs = p.protocol_records("registry-state").unwrap();
 
-    // 1. Invalid uploads reject paused Expect: 100-continue bodies without spooling or mutating control.
+    // 1. Invalid uploads reject paused Expect: 100-continue bodies without staging or mutating control.
     let loc = srv.begin("preflight").await;
     assert_eq!(
         srv.req("PATCH", &path(&loc), b"abc", &[], Some("writer"))
@@ -88,7 +90,7 @@ async fn preflight_rejects_invalid_headers_without_spooling_and_rechecks_concurr
         if let Some(sub) = sub {
             assert!(h.to_lowercase().contains(sub));
         }
-        no_spools(&spool);
+        no_staging(&srv, recs.as_ref());
     }
     assert_eq!(recs.load("control").unwrap(), c0);
 
@@ -109,7 +111,7 @@ async fn preflight_rejects_invalid_headers_without_spooling_and_rechecks_concurr
         let c0 = recs.load("control").unwrap();
         let (_s, h) = paused(srv.address, "PATCH", &path(&loc), "writer", 1, "").await;
         assert!(h.starts_with(&format!("HTTP/1.1 {want} ")) && !h.contains("100 Continue"));
-        no_spools(&spool);
+        no_staging(&srv, recs.as_ref());
         assert_eq!(recs.load("control").unwrap(), c0);
     }
     let c0 = recs.load("control").unwrap();
@@ -123,7 +125,7 @@ async fn preflight_rejects_invalid_headers_without_spooling_and_rechecks_concurr
     )
     .await;
     assert!(h.starts_with("HTTP/1.1 413 "));
-    no_spools(&spool);
+    no_staging(&srv, recs.as_ref());
     assert_eq!(
         (
             recs.load("control").unwrap(),
@@ -144,13 +146,13 @@ async fn preflight_rejects_invalid_headers_without_spooling_and_rechecks_concurr
     )
     .await;
     assert!(h.starts_with("HTTP/1.1 100 "));
-    no_spools(&spool);
+    no_staging(&srv, recs.as_ref());
     assert_eq!(srv.patch(&loc, b"b", Some("0-0")).await.status, 202);
     sock.write_all(b"a").await.unwrap();
     let rej = read_head(&mut sock).await;
     assert!(rej.starts_with("HTTP/1.1 416 ") && rej.to_lowercase().contains("range: 0-0\r\n"));
     drop(sock);
-    no_spools(&spool);
+    no_staging(&srv, recs.as_ref());
     let done = srv.put(&param(&loc, "digest", &digest(b"b")), &[]).await;
     assert_eq!(done.status, 201);
     assert_eq!(srv.get(&path(&done.location())).await.body, b"b");
@@ -174,6 +176,59 @@ async fn preflight_rejects_invalid_headers_without_spooling_and_rechecks_concurr
     sock.write_all(b"0\r\n\r\n").await.unwrap();
     assert!(read_head(&mut sock).await.starts_with("HTTP/1.1 404 "));
     drop(sock);
-    no_spools(&spool);
+    no_staging(&srv, recs.as_ref());
     srv.stop().await;
+
+    // 3. Streamed (> inline buffer) concurrent range conflict cleans up staged object and intent.
+    let objs = p.tenant_protocol_objects("stream-conflict-blobs").unwrap();
+    let srecs = p.protocol_records("stream-conflict-state").unwrap();
+    let ssrv = Running::with_stores(objs.clone(), srecs.clone(), |c| {
+        c.stream_buffer_bytes = 4096;
+        c.stream_buffer_count = 1;
+    })
+    .await;
+    let loc = ssrv.begin("stream-conflict").await;
+    let large = pattern(16 * 1024, 13);
+    let (mut sock, h) = paused(
+        ssrv.address,
+        "PATCH",
+        &path(&loc),
+        "writer",
+        large.len() as u64,
+        &format!("Content-Range: 0-{}\r\n", large.len() - 1),
+    )
+    .await;
+    assert!(h.starts_with("HTTP/1.1 100 "));
+    let winner = pattern(16 * 1024, 29);
+    assert_eq!(
+        ssrv.patch(&loc, &winner, Some(&format!("0-{}", winner.len() - 1)))
+            .await
+            .status,
+        202
+    );
+    sock.write_all(&large).await.unwrap();
+    let rej = read_head(&mut sock).await;
+    assert!(rej.starts_with("HTTP/1.1 416 "));
+    drop(sock);
+    no_staging(&ssrv, srecs.as_ref());
+    assert_eq!(
+        objs.list_objects(DATASET, "upload-data/", None, 128)
+            .unwrap()
+            .objects
+            .len(),
+        1
+    );
+    let done = ssrv
+        .put(&param(&loc, "digest", &digest(&winner)), &[])
+        .await;
+    assert_eq!(done.status, 201);
+    assert_eq!(ssrv.get(&path(&done.location())).await.body, winner);
+    assert_eq!(ctl(srecs.as_ref()), (0, 0));
+    assert!(
+        objs.list_objects(DATASET, "upload-data/", None, 128)
+            .unwrap()
+            .objects
+            .is_empty()
+    );
+    ssrv.stop().await;
 }

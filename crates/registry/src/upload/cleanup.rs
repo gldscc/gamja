@@ -1,5 +1,5 @@
 use super::*;
-pub(super) fn cleanup_intent(
+pub(crate) fn cleanup_intent(
     state: &State,
     intent_key: &str,
     intent: &Intent,
@@ -11,6 +11,27 @@ pub(super) fn cleanup_intent(
     {
         Ok(()) | Err(model::Error::NotFound) => {}
         Err(error) => return Err(error.into()),
+    }
+    if intent.bytes == 0 {
+        match state
+            .records
+            .apply(&[change(intent_key.into(), Some(raw), None)])
+        {
+            Ok(()) => return Ok(()),
+            Err(model::Error::Conflict(_)) => {
+                if state.records.load(intent_key)?.is_none() {
+                    return Ok(());
+                }
+                return Err(Error::busy());
+            }
+            Err(error @ model::Error::OutcomeUnknown(_)) => {
+                if state.records.load(intent_key)?.is_none() {
+                    return Ok(());
+                }
+                return Err(error.into());
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     let _counter = state.counter.lock().map_err(|_| Error::busy())?;
     for _ in 0..8 {
@@ -24,14 +45,15 @@ pub(super) fn cleanup_intent(
             change(intent_key.into(), Some(raw), None),
         ];
         match state.records.apply(&changes) {
-            Ok(()) => {
-                state.used.fetch_sub(intent.bytes, Ordering::AcqRel);
-                return Ok(());
+            Ok(()) => return Ok(()),
+            Err(model::Error::Conflict(_)) => {
+                if state.records.load(intent_key)?.is_none() {
+                    return Ok(());
+                }
+                continue;
             }
-            Err(model::Error::Conflict(_)) => continue,
             Err(error @ model::Error::OutcomeUnknown(_)) => {
                 if state.records.load(intent_key)?.is_none() {
-                    state.used.fetch_sub(intent.bytes, Ordering::AcqRel);
                     return Ok(());
                 }
                 return Err(error.into());
@@ -104,9 +126,19 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
     }
     let complete_at_entry = value.cleanup == value.parts;
     for index in value.cleanup..value.parts.min(value.cleanup + limit) {
+        if index < value.cleanup {
+            continue;
+        }
         let pkey = part_key(&value.id, index);
-        let (part, part_raw) = storage::load::<Part>(state, &pkey)?
-            .ok_or_else(|| Error::new(500, "UNKNOWN", "cleanup part record missing"))?;
+        let Some((part, part_raw)) = storage::load::<Part>(state, &pkey)? else {
+            if let Some((stored, _)) = storage::load::<Upload>(state, &key(&value.id))?
+                && stored.cleanup > index
+            {
+                *value = stored;
+                continue;
+            }
+            return Err(Error::new(500, "UNKNOWN", "cleanup part record missing"));
+        };
         match state
             .objects
             .delete_object(state.config.dataset, &part.key, ObjectCondition::Any)
@@ -141,16 +173,24 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
             ];
             match state.records.apply(&changes[..if last { 4 } else { 3 }]) {
                 Ok(()) => {
-                    state.used.fetch_sub(part.bytes, Ordering::AcqRel);
                     done = true;
                     break;
                 }
-                Err(model::Error::Conflict(_)) => continue,
-                Err(error @ model::Error::OutcomeUnknown(_)) => {
-                    if storage::load::<Upload>(state, &key(&value.id))?
-                        .is_some_and(|(stored, _)| stored.cleanup >= next.cleanup)
+                Err(model::Error::Conflict(_)) => {
+                    if let Some((stored, _)) = storage::load::<Upload>(state, &key(&value.id))?
+                        && stored.cleanup >= next.cleanup
                     {
-                        state.used.fetch_sub(part.bytes, Ordering::AcqRel);
+                        next = stored;
+                        done = true;
+                        break;
+                    }
+                    continue;
+                }
+                Err(error @ model::Error::OutcomeUnknown(_)) => {
+                    if let Some((stored, _)) = storage::load::<Upload>(state, &key(&value.id))?
+                        && stored.cleanup >= next.cleanup
+                    {
+                        next = stored;
                         done = true;
                         break;
                     }

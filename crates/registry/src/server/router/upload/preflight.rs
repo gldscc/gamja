@@ -73,20 +73,28 @@ impl Plan {
     pub fn check_start(&self, config: &Config) -> Result<()> {
         crate::upload::validate_start(self.range.as_deref(), self.length, config.max_blob_bytes)
     }
-    pub fn check(&self, state: &State, repo: &str, id: &str, owner: &str) -> Result<u64> {
+    pub fn check(
+        &self,
+        state: &State,
+        repo: &str,
+        id: &str,
+        owner: &str,
+    ) -> Result<(u64, u64, u64)> {
         let (value, _) = crate::upload::get(state, repo, id, owner)?;
         let limit = self.check_value(state, &value, self.length)?;
+        let (counters, _) = storage::counters(state)?;
+        let occupied = counters
+            .bytes
+            .saturating_add(state.inflight_bytes.load(Ordering::Acquire));
         if self.length.is_some_and(|length| {
             length > 0
-                && state
-                    .used
-                    .load(Ordering::Acquire)
+                && occupied
                     .checked_add(length)
                     .is_none_or(|used| used > state.config.max_spool_bytes)
         }) {
             return Err(Error::busy());
         }
-        Ok(limit)
+        Ok((limit, value.expires, counters.bytes))
     }
     pub fn check_value(
         &self,

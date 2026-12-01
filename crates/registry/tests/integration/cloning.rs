@@ -17,7 +17,6 @@ struct Counters {
 
 async fn start_clone(
     p: &pool::Pool,
-    spool: &std::path::Path,
     lost: bool,
 ) -> (
     Running,
@@ -47,19 +46,19 @@ async fn start_clone(
     }));
     let objs: Arc<dyn ObjectService> = Arc::new(h);
     let recs = p.protocol_records("clone-state").unwrap();
-    let srv = Running::with_stores(objs.clone(), recs.clone(), spool, |_| {}).await;
+    let srv = Running::with_stores(objs.clone(), recs.clone(), |_| {}).await;
     (srv, objs, recs, ctr)
 }
 
 #[tokio::test]
 async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupted_source() {
     let dir = tempfile::tempdir().unwrap();
-    let (img, spool) = (dir.path().join("pool.img"), dir.path().join("spool"));
+    let img = dir.path().join("pool.img");
     let body = pattern(128 * 1024, 17);
     let lost_target;
     {
         let p = pool(&img);
-        let (srv, objs, recs, ctr) = start_clone(&p, &spool, true).await;
+        let (srv, objs, recs, ctr) = start_clone(&p, true).await;
 
         // 1. Wrong digest fails SHA read before clone, without quota leak on cancel.
         let loc = srv.begin("wrong").await;
@@ -99,7 +98,7 @@ async fn native_clone_rejects_bad_digest_recovers_lost_reply_and_blocks_corrupte
 
     // 3. Reopen resolves lost clone reply on explicit retry and cleans source/quota/GC.
     let p = pool::Pool::open(std::slice::from_ref(&img), volume::Limits::default()).unwrap();
-    let (srv, objs, recs, ctr) = start_clone(&p, &spool, false).await;
+    let (srv, objs, recs, ctr) = start_clone(&p, false).await;
     let res = srv.put(&lost_target, &[]).await;
     assert_eq!(
         (res.status, ctr.reads.load(Ordering::Relaxed)),

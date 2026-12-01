@@ -143,35 +143,42 @@ async fn append_or_finish(
     let plan = preflight::Plan::new(&gateway.state.config, &headers, &fields, &body, closing)?;
     let check = plan.clone();
     let lookup = (repo.clone(), id.clone(), owner.clone());
-    let limit = gateway
+    let (limit, expires, durable_bytes) = gateway
         .work(move |state| check.check(&state, &lookup.0, &lookup.1, &lookup.2))
         .await?;
-    let mut spool = spool::Spool::receive(gateway.state.clone(), body, limit).await?;
+    let mut staged =
+        spool::StagedBody::receive(gateway, &id, expires, body, limit, durable_bytes).await?;
     let value = gateway
         .work(move |state| {
             let _guard = state.uploads[shard(&id)]
                 .lock()
                 .map_err(|_| Error::busy())?;
-            let (current, _) = crate::upload::get(&state, &repo, &id, &owner)?;
-            plan.check_value(&state, &current, Some(spool.bytes))?;
-            let current = if current.phase == "active" {
-                crate::upload::append(
-                    &state,
-                    &repo,
-                    &id,
-                    &owner,
-                    &mut spool,
-                    plan.range.as_deref(),
-                    plan.digest.is_some(),
-                )?
-            } else {
-                current
-            };
-            if let Some(digest) = plan.digest {
-                crate::upload::finish(&state, &repo, &id, &owner, &digest)
-            } else {
-                Ok(current)
+            let result = (|| {
+                let (current, _) = crate::upload::get(&state, &repo, &id, &owner)?;
+                plan.check_value(&state, &current, Some(staged.bytes))?;
+                let current = if current.phase == "active" {
+                    crate::upload::append(
+                        &state,
+                        &repo,
+                        &id,
+                        &owner,
+                        &mut staged,
+                        plan.range.as_deref(),
+                        plan.digest.is_some(),
+                    )?
+                } else {
+                    current
+                };
+                if let Some(digest) = plan.digest {
+                    crate::upload::finish(&state, &repo, &id, &owner, &digest)
+                } else {
+                    Ok(current)
+                }
+            })();
+            if result.is_err() {
+                staged.cleanup_uncommitted(&state);
             }
+            result
         })
         .await?;
     if value.phase == "complete" {

@@ -5,7 +5,7 @@ use contracts::registry::Registry;
 async fn manifests_referrers_tags_deletion_and_console_follow_distribution111() {
     let dir = tempfile::tempdir().unwrap();
     let p = pool(&dir.path().join("native.img"));
-    let srv = Running::start(&p, &dir.path().join("spool")).await;
+    let srv = Running::start(&p).await;
 
     // 1. Exact bytes, descriptor length validation, digest mismatch, and descriptor cap.
     let cfg = srv.blob("manifests", b"{}").await;

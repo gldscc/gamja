@@ -1,77 +1,448 @@
+//! Stateless upload body staging over bounded memory buffers and `ObjectService` streaming.
+//!
+//! Small upload bodies (up to `stream_buffer_bytes * stream_buffer_count`) stay strictly within
+//! the configured per-stream memory budget until commit; larger bodies spill directly into
+//! `ObjectService` under a durable `StateStore` staging intent without touching local disk.
+
 use super::*;
-use tokio::io::AsyncWriteExt;
-pub(crate) struct Spool {
-    file: Option<tempfile::NamedTempFile>,
-    pub bytes: u64,
-    state: Arc<State>,
-    charged: bool,
+use bytes::Bytes;
+use model::ObjectCondition;
+use std::io;
+use tokio::{sync::mpsc, task::JoinHandle};
+
+pub(crate) struct StagedObject {
+    pub object_key: String,
+    pub intent_key: String,
+    pub intent: crate::upload::Intent,
+    pub intent_bytes: Vec<u8>,
 }
-impl Spool {
-    pub async fn receive(state: Arc<State>, mut body: Incoming, limit: u64) -> Result<Self> {
-        let mut out = Self {
-            file: None,
-            bytes: 0,
-            state,
-            charged: true,
+
+pub(crate) enum StagedPayload {
+    Empty,
+    Inline(Vec<u8>),
+    Object(StagedObject),
+    Committed,
+}
+
+pub(crate) struct StagedBody {
+    pub bytes: u64,
+    payload: StagedPayload,
+    state: Arc<State>,
+    inflight_charged: u64,
+}
+
+impl StagedBody {
+    pub async fn receive(
+        gateway: &Gateway,
+        id: &str,
+        expires: u64,
+        mut body: Incoming,
+        limit: u64,
+        durable_bytes: u64,
+    ) -> Result<Self> {
+        let state = gateway.state.clone();
+        let chunk_size = state.config.stream_buffer_bytes;
+        let inline_limit = state
+            .config
+            .stream_buffer_bytes
+            .saturating_mul(state.config.stream_buffer_count);
+        let max_local_inflight = state.config.max_spool_bytes.saturating_sub(durable_bytes);
+
+        let mut charge = InflightCharge {
+            state: state.clone(),
+            charged: 0,
         };
-        let mut writer = None;
+        let mut bytes = 0u64;
+        let mut inline = Vec::new();
+        let mut active: Option<ActiveStream> = None;
+
         while let Some(frame) = body.frame().await {
-            let frame =
-                frame.map_err(|_| Error::new(400, "SIZE_INVALID", "incomplete upload body"))?;
-            if let Ok(data) = frame.into_data() {
-                let size = data.len() as u64;
-                if size == 0 {
-                    continue;
-                }
-                if out.bytes.checked_add(size).is_none_or(|size| size > limit) {
-                    return Err(Error::new(
-                        413,
-                        "SIZE_INVALID",
-                        "upload request exceeds configured limit",
-                    ));
-                }
-                out.state
-                    .used
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-                        used.checked_add(size)
-                            .filter(|used| *used <= out.state.config.max_spool_bytes)
-                    })
-                    .map_err(|_| Error::busy())?;
-                out.bytes += size;
-                let active_writer = match &mut writer {
-                    Some(writer) => writer,
-                    None => {
-                        let file = tempfile::NamedTempFile::new_in(
-                            out.state.config.spool_dir.join("temporary"),
-                        )?;
-                        let next = tokio::fs::File::from_std(file.reopen()?);
-                        out.file = Some(file);
-                        writer.insert(next)
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(_) => {
+                    if let Some(stream) = active.take() {
+                        stream
+                            .abort(
+                                gateway,
+                                io::Error::new(
+                                    io::ErrorKind::UnexpectedEof,
+                                    "incomplete upload body",
+                                ),
+                            )
+                            .await;
                     }
-                };
-                active_writer.write_all(&data).await?;
+                    return Err(Error::new(400, "SIZE_INVALID", "incomplete upload body"));
+                }
+            };
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            let size = data.len() as u64;
+            if size == 0 {
+                continue;
+            }
+            if bytes.checked_add(size).is_none_or(|next| next > limit) {
+                if let Some(stream) = active.take() {
+                    stream
+                        .abort(
+                            gateway,
+                            io::Error::other("upload request exceeds configured limit"),
+                        )
+                        .await;
+                }
+                return Err(Error::new(
+                    413,
+                    "SIZE_INVALID",
+                    "upload request exceeds configured limit",
+                ));
+            }
+            if let Err(err) = charge.reserve(size, max_local_inflight) {
+                if let Some(stream) = active.take() {
+                    stream
+                        .abort(gateway, io::Error::other("registry staging quota exceeded"))
+                        .await;
+                }
+                return Err(err);
+            }
+            bytes += size;
+
+            if active.is_none() && inline.len().saturating_add(data.len()) <= inline_limit {
+                inline.extend_from_slice(&data);
+                continue;
+            }
+
+            if active.is_none() {
+                let stream = ActiveStream::start(gateway, id, expires).await?;
+                let buffered = Bytes::from(std::mem::take(&mut inline));
+                if !buffered.is_empty() && !stream.send_chunked(buffered, chunk_size).await {
+                    return Err(stream.fail_after_early_exit(gateway).await);
+                }
+                active = Some(stream);
+            }
+
+            let failed = match active.as_ref() {
+                Some(stream) => !stream.send_chunked(data, chunk_size).await,
+                None => false,
+            };
+            if failed && let Some(stream) = active.take() {
+                return Err(stream.fail_after_early_exit(gateway).await);
             }
         }
-        if let Some(writer) = &mut writer {
-            writer.flush().await?;
+
+        let payload = if let Some(stream) = active.take() {
+            StagedPayload::Object(stream.finish(gateway, bytes).await?)
+        } else if bytes == 0 {
+            StagedPayload::Empty
+        } else {
+            StagedPayload::Inline(inline)
+        };
+
+        Ok(Self {
+            bytes,
+            payload,
+            state,
+            inflight_charged: charge.take(),
+        })
+    }
+
+    pub fn take_payload(&mut self) -> StagedPayload {
+        std::mem::replace(&mut self.payload, StagedPayload::Committed)
+    }
+
+    pub fn restore_object(&mut self, object: StagedObject) {
+        self.payload = StagedPayload::Object(object);
+    }
+
+    pub fn cleanup_uncommitted(&mut self, state: &State) {
+        if let StagedPayload::Object(obj) =
+            std::mem::replace(&mut self.payload, StagedPayload::Committed)
+        {
+            let _ = crate::upload::cleanup_intent(
+                state,
+                &obj.intent_key,
+                &obj.intent,
+                &obj.intent_bytes,
+            );
         }
-        drop(writer);
-        Ok(out)
-    }
-    pub fn transfer(&mut self) {
-        self.charged = false;
-    }
-    pub fn reader(&self) -> std::io::Result<std::fs::File> {
-        self.file
-            .as_ref()
-            .ok_or_else(|| std::io::Error::other("empty spool has no file"))?
-            .reopen()
     }
 }
-impl Drop for Spool {
+
+impl Drop for StagedBody {
     fn drop(&mut self) {
-        if self.charged {
-            self.state.used.fetch_sub(self.bytes, Ordering::AcqRel);
+        if self.inflight_charged > 0 {
+            self.state
+                .inflight_bytes
+                .fetch_sub(self.inflight_charged, Ordering::AcqRel);
         }
     }
+}
+
+struct InflightCharge {
+    state: Arc<State>,
+    charged: u64,
+}
+
+impl InflightCharge {
+    fn reserve(&mut self, size: u64, limit: u64) -> Result<()> {
+        self.state
+            .inflight_bytes
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                used.checked_add(size).filter(|next| *next <= limit)
+            })
+            .map_err(|_| Error::busy())?;
+        self.charged += size;
+        Ok(())
+    }
+
+    fn take(mut self) -> u64 {
+        let charged = self.charged;
+        self.charged = 0;
+        charged
+    }
+}
+
+impl Drop for InflightCharge {
+    fn drop(&mut self) {
+        if self.charged > 0 {
+            self.state
+                .inflight_bytes
+                .fetch_sub(self.charged, Ordering::AcqRel);
+        }
+    }
+}
+
+enum StreamMsg {
+    Data(Bytes),
+    Eof,
+    Abort(io::Error),
+}
+
+struct StreamReader {
+    rx: mpsc::Receiver<StreamMsg>,
+    current: Bytes,
+    done: bool,
+}
+
+impl StreamReader {
+    fn new(rx: mpsc::Receiver<StreamMsg>) -> Self {
+        Self {
+            rx,
+            current: Bytes::new(),
+            done: false,
+        }
+    }
+}
+
+impl io::Read for StreamReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() || self.done {
+            return Ok(0);
+        }
+        while self.current.is_empty() {
+            self.current = Bytes::new();
+            match self.rx.blocking_recv() {
+                Some(StreamMsg::Data(chunk)) if !chunk.is_empty() => {
+                    self.current = chunk;
+                }
+                Some(StreamMsg::Data(_)) => continue,
+                Some(StreamMsg::Eof) => {
+                    self.done = true;
+                    return Ok(0);
+                }
+                Some(StreamMsg::Abort(err)) => {
+                    self.done = true;
+                    return Err(err);
+                }
+                None => {
+                    self.done = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "registry upload stream aborted",
+                    ));
+                }
+            }
+        }
+        let take = out.len().min(self.current.len());
+        out[..take].copy_from_slice(&self.current[..take]);
+        let _ = self.current.split_to(take);
+        Ok(take)
+    }
+}
+
+struct ActiveStream {
+    tx: Option<mpsc::Sender<StreamMsg>>,
+    handle: JoinHandle<DomainResult<model::ObjectInfo>>,
+    staged: StagedObject,
+}
+
+impl ActiveStream {
+    async fn start(gateway: &Gateway, id: &str, expires: u64) -> Result<Self> {
+        let state = gateway.state.clone();
+        let nonce = wire::id()?;
+        let object_key = format!("upload-data/{id}/{nonce}");
+        let intent_key = format!("intent/{expires:020}/{id}/{nonce}");
+        let intent = crate::upload::Intent {
+            key: object_key.clone(),
+            bytes: 0,
+            id: id.to_owned(),
+        };
+        let intent_bytes = storage::encoded(&intent)?;
+
+        let ikey = intent_key.clone();
+        let ibytes = intent_bytes.clone();
+        gateway
+            .work(move |state| {
+                let changes = [storage::change(ikey, None, Some(ibytes))];
+                storage::preflight(&changes)?;
+                state.records.apply(&changes)?;
+                Ok(())
+            })
+            .await?;
+
+        let staged = StagedObject {
+            object_key: object_key.clone(),
+            intent_key,
+            intent,
+            intent_bytes,
+        };
+
+        if state.closed.load(Ordering::Acquire) {
+            cleanup_staged_intent(gateway, staged).await;
+            return Err(Error::busy());
+        }
+        let Ok(permit) = state.workers.clone().acquire_owned().await else {
+            cleanup_staged_intent(gateway, staged).await;
+            return Err(Error::busy());
+        };
+        if state.closed.load(Ordering::Acquire) {
+            drop(permit);
+            cleanup_staged_intent(gateway, staged).await;
+            return Err(Error::busy());
+        }
+
+        let memory = match &state.config.memory_reserve {
+            Some(reserve) => {
+                let charge = streaming::Config {
+                    buffer_bytes: state.config.stream_buffer_bytes,
+                    buffer_count: state.config.stream_buffer_count,
+                }
+                .reservation_bytes_for(u64::MAX)?;
+                match reserve(charge) {
+                    Ok(mem) => Some(mem),
+                    Err(err) => {
+                        drop(permit);
+                        cleanup_staged_intent(gateway, staged).await;
+                        return Err(err.into());
+                    }
+                }
+            }
+            None => None,
+        };
+
+        let (tx, rx) = mpsc::channel(state.config.stream_buffer_count.max(1));
+        let objects = state.objects.clone();
+        let dataset = state.config.dataset;
+        let handle = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _memory = memory;
+            let mut reader = StreamReader::new(rx);
+            objects.put_object(
+                dataset,
+                &object_key,
+                &mut reader,
+                ObjectCondition::Missing,
+                &[],
+            )
+        });
+
+        Ok(Self {
+            tx: Some(tx),
+            handle,
+            staged,
+        })
+    }
+
+    async fn send_chunked(&self, mut data: Bytes, chunk_size: usize) -> bool {
+        let Some(tx) = self.tx.as_ref() else {
+            return false;
+        };
+        while !data.is_empty() {
+            let take = data.len().min(chunk_size);
+            let piece = data.split_to(take);
+            if tx.send(StreamMsg::Data(piece)).await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    async fn abort(mut self, gateway: &Gateway, err: io::Error) {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.try_send(StreamMsg::Abort(err));
+            drop(tx);
+        }
+        let put_res = self.handle.await;
+        if !matches!(put_res, Ok(Err(model::Error::OutcomeUnknown(_)))) {
+            cleanup_staged_intent(gateway, self.staged).await;
+        }
+    }
+
+    async fn fail_after_early_exit(mut self, gateway: &Gateway) -> Error {
+        drop(self.tx.take());
+        let put_res = self.handle.await;
+        match put_res {
+            Ok(Err(error)) => {
+                if !matches!(error, model::Error::OutcomeUnknown(_)) {
+                    cleanup_staged_intent(gateway, self.staged).await;
+                }
+                error.into()
+            }
+            Ok(Ok(_)) => {
+                cleanup_staged_intent(gateway, self.staged).await;
+                Error::new(500, "UNKNOWN", "staged upload terminated unexpectedly")
+            }
+            Err(_) => {
+                cleanup_staged_intent(gateway, self.staged).await;
+                Error::new(500, "UNKNOWN", "staged upload worker failed")
+            }
+        }
+    }
+
+    async fn finish(mut self, gateway: &Gateway, expected_bytes: u64) -> Result<StagedObject> {
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(StreamMsg::Eof).await;
+            drop(tx);
+        }
+        let put_res = self.handle.await;
+        match put_res {
+            Ok(Ok(info)) if info.size == expected_bytes => Ok(self.staged),
+            Ok(Ok(_)) => {
+                cleanup_staged_intent(gateway, self.staged).await;
+                Err(Error::new(500, "UNKNOWN", "staged upload size mismatch"))
+            }
+            Ok(Err(error)) => {
+                if !matches!(error, model::Error::OutcomeUnknown(_)) {
+                    cleanup_staged_intent(gateway, self.staged).await;
+                }
+                Err(error.into())
+            }
+            Err(_) => {
+                cleanup_staged_intent(gateway, self.staged).await;
+                Err(Error::new(500, "UNKNOWN", "staged upload worker failed"))
+            }
+        }
+    }
+}
+
+async fn cleanup_staged_intent(gateway: &Gateway, staged: StagedObject) {
+    let _ = gateway
+        .work(move |state| {
+            crate::upload::cleanup_intent(
+                &state,
+                &staged.intent_key,
+                &staged.intent,
+                &staged.intent_bytes,
+            )
+        })
+        .await;
 }

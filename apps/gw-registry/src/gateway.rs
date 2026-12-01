@@ -49,7 +49,6 @@ impl RegistryGatewayNode {
         custom_authorizer: Option<Arc<dyn registry::Authorizer>>,
     ) -> Result<Self> {
         config.validate()?;
-        std::fs::create_dir_all(&config.work_directory)?;
 
         let boot_cfg = config.build_bootstrap_config()?;
         let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
@@ -69,7 +68,9 @@ impl RegistryGatewayNode {
         };
 
         let reg_cfg = config.build_registry_config();
-        let gateway = registry::Gateway::new(objects, records, reg_cfg, authorizer)?;
+        let persistent_state = registry::PersistentState::new(objects, records);
+        let gateway =
+            registry::Gateway::with_persistent_state(persistent_state, reg_cfg, authorizer)?;
 
         let listener = TcpListener::bind(config.bind).await?;
         let registry_addr = listener.local_addr()?;

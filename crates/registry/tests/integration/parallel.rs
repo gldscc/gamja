@@ -13,7 +13,7 @@ async fn parallel_eight_mib_uploads_fit_default_native_budget() {
     .unwrap();
     let recs = p.protocol_records("registry-state").unwrap();
     let objs = p.tenant_protocol_objects("registry-parallel").unwrap();
-    let srv = Running::with_stores(objs, recs.clone(), &dir.path().join("spool"), |_| {}).await;
+    let srv = Running::with_stores(objs, recs.clone(), |_| {}).await;
 
     let mut statuses = Vec::new();
     for round in 0..4u64 {
