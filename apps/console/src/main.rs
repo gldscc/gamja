@@ -20,7 +20,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("gamja-console: {error}");
+            model::log::error("gamja-console", &error.to_string(), &[]);
             ExitCode::FAILURE
         }
     }
@@ -36,9 +36,17 @@ fn serve(config: ConsoleConfig) -> Result<()> {
         GatewayRuntime::multi_thread(2),
         || async move {
             let node = ConsoleNode::start(config).await?;
-            eprintln!("gamja-console listening on http://{}", node.http_addr());
+            model::log::info(
+                "gamja-console",
+                &format!("listening on http://{}", node.http_addr()),
+                &[model::log::Field::display("http", &node.http_addr())],
+            );
             if let Some(metrics) = node.metrics_addr() {
-                eprintln!("gamja-console probes/metrics listening on http://{metrics}");
+                model::log::info(
+                    "gamja-console",
+                    &format!("probes/metrics listening on http://{metrics}"),
+                    &[model::log::Field::display("metrics", &metrics)],
+                );
             }
             Ok(node)
         },

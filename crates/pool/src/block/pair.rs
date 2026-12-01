@@ -197,9 +197,13 @@ pub(super) fn write_cow_offered(
             && model::io::trace::joint_cow_probe_enabled()
         {
             let request = model::io::trace::current().map_or(0, |trace| trace.id());
-            eprintln!(
-                "block_cow_pair request={request} cross_volume={}",
-                u8::from(cross_volume),
+            model::log::info(
+                "block_cow_pair",
+                "committed",
+                &[
+                    model::log::Field::u64("request", request),
+                    model::log::Field::u64("cross_volume", u64::from(cross_volume)),
+                ],
             );
         }
         Ok((first_result, second_result))

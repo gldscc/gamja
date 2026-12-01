@@ -360,9 +360,13 @@ impl Control {
         })?;
         record.attachment = Attachment::Active(node);
         self.ledger.save(record)?;
-        eprintln!(
-            "csi_writer granted volume={} generation={}",
-            record.id, record.generation
+        model::log::info(
+            "csi_writer",
+            "granted",
+            &[
+                model::log::Field::str("volume", &record.id),
+                model::log::Field::u64("generation", record.generation),
+            ],
         );
         Ok(())
     }
@@ -407,9 +411,13 @@ impl Control {
         self.revoke(&record, attachment)?;
         record.attachment = Attachment::Detached;
         self.ledger.save(&record)?;
-        eprintln!(
-            "csi_writer detached volume={} generation={}",
-            record.id, record.generation
+        model::log::info(
+            "csi_writer",
+            "detached",
+            &[
+                model::log::Field::str("volume", &record.id),
+                model::log::Field::u64("generation", record.generation),
+            ],
         );
         Ok(())
     }
@@ -417,9 +425,14 @@ impl Control {
     fn revoke(&self, record: &Volume, attachment: Grant) -> model::Result<()> {
         self.each(record, |route, owner, layout| {
             owner.revoke(layout.volume(), OwnerEpoch(route.epoch), attachment)?;
-            eprintln!(
-                "csi_writer owner_revoked volume={} generation={} shard={}",
-                record.id, record.generation, route.shard,
+            model::log::info(
+                "csi_writer",
+                "owner_revoked",
+                &[
+                    model::log::Field::str("volume", &record.id),
+                    model::log::Field::u64("generation", record.generation),
+                    model::log::Field::display("shard", &route.shard),
+                ],
             );
             Ok(())
         })

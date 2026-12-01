@@ -24,14 +24,19 @@ impl WriterProbe {
     }
 
     pub fn released(&self, store: [u8; 16], released_ns: u64) {
-        eprintln!(
-            "commit_writer pid={} store={:032x} class={} request={} queued_ns={} granted_ns={} released_ns={released_ns}",
-            std::process::id(),
-            u128::from_be_bytes(store),
-            self.class.name(),
-            self.request,
-            self.queued_ns,
-            self.granted_ns,
+        let store_hex = format!("{:032x}", u128::from_be_bytes(store));
+        model::log::info(
+            "commit_writer",
+            "released",
+            &[
+                model::log::Field::u64("pid", u64::from(std::process::id())),
+                model::log::Field::str("store", &store_hex),
+                model::log::Field::str("class", self.class.name()),
+                model::log::Field::u64("request", self.request),
+                model::log::Field::u64("queued_ns", self.queued_ns),
+                model::log::Field::u64("granted_ns", self.granted_ns),
+                model::log::Field::u64("released_ns", released_ns),
+            ],
         );
     }
 }

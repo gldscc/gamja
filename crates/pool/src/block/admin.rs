@@ -58,12 +58,15 @@ impl BlockAdmin for NativeBlockShard {
         if self.standalone_attachment_recovery.load(Ordering::Acquire) {
             let started = std::time::Instant::now();
             if let Some(stats) = crate::gc::try_sweep_indexed(&self.store, WRITE_WAIT)? {
-                eprintln!(
-                    "block_attachment_capacity_sweep shard={} generation={} reusable_segments={} elapsed_us={}",
-                    self.shard.0,
-                    stats.generation,
-                    stats.free_segments,
-                    started.elapsed().as_micros()
+                model::log::info(
+                    "block_attachment_capacity_sweep",
+                    "completed",
+                    &[
+                        model::log::Field::u64("shard", u64::from(self.shard.0)),
+                        model::log::Field::u64("generation", stats.generation),
+                        model::log::Field::u64("reusable_segments", stats.free_segments),
+                        model::log::Field::u128("elapsed_us", started.elapsed().as_micros()),
+                    ],
                 );
             }
         }

@@ -399,20 +399,37 @@ impl DeviceQueue {
                 .and_then(|file| file.metadata().ok())
                 .map_or((0, 0), |metadata| (metadata.dev(), metadata.ino()));
             #[cfg(target_os = "linux")]
-            let tid = rustix::thread::gettid().as_raw_pid();
+            let tid: i32 = rustix::thread::gettid().as_raw_pid();
             #[cfg(not(target_os = "linux"))]
-            let tid = 0;
+            let tid: i32 = 0;
             #[cfg(target_os = "linux")]
             let thread_cpu_ns = cpu_end.unwrap_or(0);
             #[cfg(not(target_os = "linux"))]
-            let thread_cpu_ns = 0;
-            eprintln!(
-                "journal_durable_phase pid={} class={} phase={} op={} domain={domain} dev={dev} inode={inode} ready_ns={ready_ns} granted_ns={granted_ns} done_ns={done_ns} guest_start_ns={guest_start_ns} guest_end_ns={guest_end_ns} tid={tid} thread_cpu_ns={thread_cpu_ns} request={request} bytes={bytes} completed_bytes={completed_bytes} commit_stage={commit_stage:?} ok={}",
-                std::process::id(),
-                class.name(),
-                trace.phase.name(),
-                op.name(),
-                u8::from(result.is_ok()),
+            let thread_cpu_ns: u64 = 0;
+            model::log::info(
+                "journal_durable_phase",
+                "recorded",
+                &[
+                    model::log::Field::u64("pid", u64::from(std::process::id())),
+                    model::log::Field::str("class", class.name()),
+                    model::log::Field::str("phase", trace.phase.name()),
+                    model::log::Field::str("op", op.name()),
+                    model::log::Field::u64("domain", domain),
+                    model::log::Field::u64("dev", dev),
+                    model::log::Field::u64("inode", inode),
+                    model::log::Field::u64("ready_ns", ready_ns),
+                    model::log::Field::u64("granted_ns", granted_ns),
+                    model::log::Field::u64("done_ns", done_ns),
+                    model::log::Field::u64("guest_start_ns", guest_start_ns),
+                    model::log::Field::u64("guest_end_ns", guest_end_ns),
+                    model::log::Field::i64("tid", i64::from(tid)),
+                    model::log::Field::u64("thread_cpu_ns", thread_cpu_ns),
+                    model::log::Field::u64("request", request),
+                    model::log::Field::usize("bytes", bytes),
+                    model::log::Field::usize("completed_bytes", completed_bytes),
+                    model::log::Field::debug("commit_stage", &commit_stage),
+                    model::log::Field::u64("ok", u64::from(result.is_ok())),
+                ],
             );
         }
         result

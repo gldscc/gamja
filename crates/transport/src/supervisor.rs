@@ -189,7 +189,11 @@ impl Drop for WorkerPanicGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             self.failed.store(true, Ordering::Release);
-            eprintln!("gamja: background worker '{}' panicked", self.name);
+            model::log::error(
+                "gamja",
+                "background worker panicked",
+                &[model::log::Field::str("worker", self.name)],
+            );
         }
         self.finished.store(true, Ordering::Release);
     }
@@ -241,7 +245,14 @@ impl SupervisedWorker {
             panic_guard.disarm();
             if let Err(err) = &result {
                 thread_failed.store(true, Ordering::Release);
-                eprintln!("gamja: background worker '{thread_name}' failed: {err}");
+                model::log::error(
+                    "gamja",
+                    "background worker failed",
+                    &[
+                        model::log::Field::str("worker", &thread_name),
+                        model::log::Field::display("error", err),
+                    ],
+                );
             }
             result
         })?;
@@ -279,7 +290,14 @@ impl SupervisedWorker {
         Self::spawn(name, move |signal| {
             while signal.wait_interval(interval) {
                 if let Err(err) = tick() {
-                    eprintln!("gamja: background worker '{log_name}' tick skipped: {err}");
+                    model::log::warn(
+                        "gamja",
+                        "background worker tick skipped",
+                        &[
+                            model::log::Field::str("worker", &log_name),
+                            model::log::Field::display("error", &err),
+                        ],
+                    );
                 }
             }
             Ok(())

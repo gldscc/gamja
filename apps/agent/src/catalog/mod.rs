@@ -192,7 +192,11 @@ impl Catalog {
                         }
                         if let Err(error) = this.initialize(&record) {
                             if capacity_error(&error) || matches!(error, Error::Conflict(_)) {
-                                eprintln!("gamja-agent: container creation awaiting capacity");
+                                model::log::warn(
+                                    "gamja-agent",
+                                    "container creation awaiting capacity",
+                                    &[model::log::Field::display("error", &error)],
+                                );
                                 continue;
                             }
                             return Err(error);

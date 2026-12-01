@@ -87,9 +87,13 @@ impl Session<'_> {
         )?;
         match response.status.as_u16() {
             200 | 202 => {
-                eprintln!(
-                    "csi_failover pod_eviction_completed namespace={:?} pod={}",
-                    pod.namespace, pod.name
+                model::log::info(
+                    "csi_failover",
+                    "pod_eviction_completed",
+                    &[
+                        model::log::Field::str("namespace", pod.namespace),
+                        model::log::Field::str("pod", pod.name),
+                    ],
                 );
                 Ok(false)
             }

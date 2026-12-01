@@ -59,17 +59,25 @@ fn resolve_initial_role(
         if let Some(meta) = existing_meta
             && meta.current_term > configured_term
         {
-            eprintln!(
-                "gamja-agent: durable term {} exceeds configured primary term {}; booting as Follower",
-                meta.current_term, configured_term
+            model::log::warn(
+                "gamja-agent",
+                "durable term exceeds configured primary term; booting as Follower",
+                &[
+                    model::log::Field::display("durable_term", &meta.current_term),
+                    model::log::Field::display("configured_term", &configured_term),
+                ],
             );
             live_role = ReplicationRole::Follower;
         } else if let Some(higher_term) =
             probe_higher_peer_term(config, peers, runtime.last_order())
         {
-            eprintln!(
-                "gamja-agent: startup ReadFence observed higher peer term {higher_term} (configured {}); stepping down to Follower",
-                configured_term
+            model::log::warn(
+                "gamja-agent",
+                "startup ReadFence observed higher peer term; stepping down to Follower",
+                &[
+                    model::log::Field::display("peer_term", &higher_term),
+                    model::log::Field::display("configured_term", &configured_term),
+                ],
             );
             state.ensure_meta(config.group_id, config.replica_id, higher_term)?;
             live_role = ReplicationRole::Follower;

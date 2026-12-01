@@ -126,10 +126,13 @@ impl Gateway {
         let waiting = super::put_trace().then(std::time::Instant::now);
         self.blocking(move || {
             if let Some(waiting) = waiting {
-                eprintln!(
-                    "s3_wire worker bytes={} wait_us={}",
-                    staged.bytes,
-                    waiting.elapsed().as_micros()
+                model::log::info(
+                    "s3_wire",
+                    "worker",
+                    &[
+                        model::log::Field::u64("bytes", staged.bytes),
+                        model::log::Field::u128("wait_us", waiting.elapsed().as_micros()),
+                    ],
                 );
             }
             if let Some(bytes) = staged.take_buffered() {

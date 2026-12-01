@@ -137,9 +137,13 @@ impl ConsensusEngine {
                     any_responded = true;
                     if reply.term.0 > new_term {
                         if let Err(err) = self.step_down_to_term(reply.term.0, None, None) {
-                            eprintln!(
-                                "gamja-controller: failed to persist higher term {} on vote reply: {err}",
-                                reply.term.0
+                            model::log::error(
+                                "gamja-controller",
+                                "failed to persist higher term on vote reply",
+                                &[
+                                    model::log::Field::u64("term", reply.term.0),
+                                    model::log::Field::display("error", &err),
+                                ],
                             );
                         }
                         return;
@@ -240,9 +244,13 @@ impl ConsensusEngine {
                 Ok((peer, Ok(reply))) => {
                     if reply.term.0 > term.0 {
                         if let Err(err) = self.step_down_to_term(reply.term.0, None, None) {
-                            eprintln!(
-                                "gamja-controller: failed to persist higher term {} on heartbeat reply: {err}",
-                                reply.term.0
+                            model::log::error(
+                                "gamja-controller",
+                                "failed to persist higher term on heartbeat reply",
+                                &[
+                                    model::log::Field::u64("term", reply.term.0),
+                                    model::log::Field::display("error", &err),
+                                ],
                             );
                         }
                         return;

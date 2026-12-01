@@ -395,7 +395,11 @@ fn serve(path: &Path) -> Result<()> {
 fn serve_ha(mut config: ControllerConfig) -> Result<()> {
     config.apply_env()?;
     let node = ControllerNode::start(config)?;
-    eprintln!("gamja-controller listening on {}", node.address());
+    model::log::info(
+        "gamja-controller",
+        &format!("listening on {}", node.address()),
+        &[model::log::Field::display("addr", &node.address())],
+    );
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

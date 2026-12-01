@@ -53,11 +53,14 @@ pub(crate) async fn put(
         trace.mark(model::io::trace::Stage::BodyReady);
     }
     if let Some(receiving) = receiving {
-        eprintln!(
-            "s3_wire receive request={} bytes={} receive_body_us={}",
-            trace.as_ref().map_or(0, |trace| trace.id()),
-            staged.bytes,
-            receiving.elapsed().as_micros()
+        model::log::info(
+            "s3_wire",
+            "receive",
+            &[
+                model::log::Field::u64("request", trace.as_ref().map_or(0, |trace| trace.id())),
+                model::log::Field::u64("bytes", staged.bytes),
+                model::log::Field::u128("receive_body_us", receiving.elapsed().as_micros()),
+            ],
         );
     }
     let etag = hex::encode(staged.md5);

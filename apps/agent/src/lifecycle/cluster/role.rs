@@ -86,12 +86,15 @@ impl ReplicationCluster {
             match self.applier.catch_up_from(peer.client.as_ref()) {
                 Ok(report) => {
                     if report.applied_entries > 0 {
-                        eprintln!(
-                            "gamja-agent: follower caught up from {}: entries={} order={} term={}",
-                            peer.config.node,
-                            report.applied_entries,
-                            report.durable_order,
-                            report.term
+                        model::log::info(
+                            "gamja-agent",
+                            "follower caught up",
+                            &[
+                                model::log::Field::str("peer", &peer.config.node),
+                                model::log::Field::display("entries", &report.applied_entries),
+                                model::log::Field::display("order", &report.durable_order),
+                                model::log::Field::display("term", &report.term),
+                            ],
                         );
                     }
                 }
