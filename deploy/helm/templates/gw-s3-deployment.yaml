@@ -7,7 +7,9 @@ metadata:
   labels:
     {{- include "gamja.componentLabels" (list . "gw-s3") | nindent 4 }}
 spec:
+  {{- if not .Values.s3.autoscaling.enabled }}
   replicas: {{ int .Values.s3.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "gamja.componentSelector" (list . "gw-s3") | nindent 6 }}
@@ -30,9 +32,13 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- with (default .Values.affinity .Values.s3.affinity) }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (default .Values.topologySpreadConstraints .Values.s3.topologySpreadConstraints) }}
+      topologySpreadConstraints:
+        {{- include "gamja.topologySpreadConstraints" (list $ "gw-s3" .) | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

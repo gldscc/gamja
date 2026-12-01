@@ -34,5 +34,7 @@ COPY --from=build /out/gamja-console /usr/local/bin/gamja-console
 USER 10001:10001
 EXPOSE 8080 9090
 STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=3 \
+    CMD ["/usr/local/bin/gamja-console", "probe", "http://127.0.0.1:9090/readyz"]
 ENTRYPOINT ["/usr/local/bin/gamja-console"]
 CMD ["serve"]

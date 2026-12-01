@@ -76,7 +76,46 @@ Standard Kubernetes workload Pod/Deployment configuration (see [`examples/k8s-ir
 - Set `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE=/var/run/secrets/gamja.io/serviceaccount/token` on the workload container.
 - Bind `k8s_namespace`, `k8s_service_account`, and `k8s_pod` claims in RBAC or match `system:serviceaccount:<ns>:<sa>` in `/auth/mapping` (`AssumeRoleWithWebIdentity` -> `GJAS...` temporary credentials, optional `Policy` narrowing and single-hop `AssumeRole`).
 
-## 5. Optional Prometheus Operator & Grafana Auto-Provisioning
+## 5. Production High Availability (PDB, HPA, Topology Spread, and Affinity)
+
+Production HA extensions are **opt-in (`enabled: false` by default)** so single-node or lightweight clusters stay minimal and non-breaking:
+
+- **PodDisruptionBudget (`policy/v1`)**: Enable `<component>.podDisruptionBudget.enabled: true` on `agent`, `console`, `autopilot`, `s3`, `table`, `nfs`, `registry`, or `webdav`. Defaults to `maxUnavailable: 1` when neither `minAvailable` nor `maxUnavailable` is set (both accept an integer or `"N%"` string, and are mutually exclusive).
+- **HorizontalPodAutoscaler (`autoscaling/v2`)**: Enable `<component>.autoscaling.enabled: true` on stateless gateways (`s3`, `table`, `nfs`, `registry`, `webdav`) or `console`. When enabled, `spec.replicas` is omitted from the target Deployment so Helm upgrades do not overwrite HPA-managed replica counts. Supports `minReplicas`, `maxReplicas`, `targetCPUUtilizationPercentage`, `targetMemoryUtilizationPercentage`, and `behavior`.
+- **Topology Spread & Affinity**: Configure global `topologySpreadConstraints` / `affinity` at the chart root or override per component (`<component>.topologySpreadConstraints`, `<component>.affinity`). If a `topologySpreadConstraints` entry omits `labelSelector`, the chart automatically injects the component's `matchLabels` so pods spread independently per component across zones or hosts.
+
+```yaml
+agent:
+  replicaCount: 3
+  podDisruptionBudget:
+    enabled: true
+    maxUnavailable: 1
+  topologySpreadConstraints:
+    - maxSkew: 1
+      topologyKey: topology.kubernetes.io/zone
+      whenUnsatisfiable: DoNotSchedule
+
+storage:
+  claimMode: template
+  storageClass: fast-block
+
+s3:
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: kubernetes.io/hostname
+    whenUnsatisfiable: ScheduleAnyway
+```
+
+## 6. Optional Prometheus Operator & Grafana Auto-Provisioning
 
 All components expose `:9090/metrics` internally. Opt in to `ServiceMonitor`, `PrometheusRule`, and Grafana sidecar dashboard `ConfigMap`s (all `enabled: false` by default so clusters without Prometheus Operator CRDs stay compatible):
 

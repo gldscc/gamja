@@ -7,7 +7,9 @@ metadata:
   labels:
     {{- include "gamja.componentLabels" (list . "console") | nindent 4 }}
 spec:
+  {{- if not .Values.console.autoscaling.enabled }}
   replicas: {{ int .Values.console.replicaCount }}
+  {{- end }}
   selector:
     matchLabels:
       {{- include "gamja.componentSelector" (list . "console") | nindent 6 }}
@@ -30,9 +32,13 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- with (default .Values.affinity .Values.console.affinity) }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (default .Values.topologySpreadConstraints .Values.console.topologySpreadConstraints) }}
+      topologySpreadConstraints:
+        {{- include "gamja.topologySpreadConstraints" (list $ "console" .) | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

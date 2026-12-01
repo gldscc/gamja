@@ -30,9 +30,13 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- with (default .Values.affinity .Values.autopilot.affinity) }}
       affinity:
         {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (default .Values.topologySpreadConstraints .Values.autopilot.topologySpreadConstraints) }}
+      topologySpreadConstraints:
+        {{- include "gamja.topologySpreadConstraints" (list $ "autopilot" .) | nindent 8 }}
       {{- end }}
       {{- with .Values.tolerations }}
       tolerations:

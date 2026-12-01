@@ -21,5 +21,7 @@ COPY --from=build /out/gamja-gw-nfs /usr/local/bin/gamja-gw-nfs
 USER 10001:10001
 EXPOSE 2049 9090
 STOPSIGNAL SIGTERM
+HEALTHCHECK --interval=10s --timeout=3s --start-period=20s --retries=3 \
+    CMD ["/usr/local/bin/gamja-gw-nfs", "probe", "http://127.0.0.1:9090/readyz"]
 ENTRYPOINT ["/usr/local/bin/gamja-gw-nfs"]
 CMD ["serve"]

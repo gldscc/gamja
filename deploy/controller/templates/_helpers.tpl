@@ -21,6 +21,24 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app.kubernetes.io/component: controller
 {{- end -}}
 
+{{- define "controller.intOrPercent" -}}
+{{- if kindIs "string" . -}}{{ . | quote }}{{- else -}}{{ int . }}{{- end -}}
+{{- end -}}
+
+{{- define "controller.topologySpreadConstraints" -}}
+{{- $root := index . 0 -}}
+{{- $constraints := index . 1 -}}
+{{- $out := list -}}
+{{- range $c := $constraints -}}
+  {{- $item := deepCopy $c -}}
+  {{- if not (hasKey $item "labelSelector") -}}
+    {{- $_ := set $item "labelSelector" (dict "matchLabels" (include "controller.selector" $root | fromYaml)) -}}
+  {{- end -}}
+  {{- $out = append $out $item -}}
+{{- end -}}
+{{- toYaml $out -}}
+{{- end -}}
+
 {{- define "controller.podHost" -}}
 {{- $root := index . 0 -}}
 {{- $idx := index . 1 -}}
@@ -54,6 +72,9 @@ app.kubernetes.io/component: controller
 {{- if empty .podLabels -}}
 {{- fail "every networkPolicy.ingressClients entry must specify non-empty podLabels" -}}
 {{- end -}}
+{{- end -}}
+{{- if and .Values.podDisruptionBudget (ne .Values.podDisruptionBudget.minAvailable nil) (ne .Values.podDisruptionBudget.maxUnavailable nil) -}}
+{{- fail "podDisruptionBudget cannot set both minAvailable and maxUnavailable" -}}
 {{- end -}}
 {{- end -}}
 

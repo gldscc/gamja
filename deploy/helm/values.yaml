@@ -105,7 +105,14 @@ agent:
   podAnnotations: {}
   nodeSelector: {}
   affinity: {}
+  topologySpreadConstraints: []
   tolerations: []
+  # Opt-in PodDisruptionBudget (defaults to maxUnavailable: 1 when enabled to preserve quorum).
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
 
 # Retained storage claims for `gamja-agent` (raw Block + Filesystem approval PVC, or Filesystem image).
 storage:
@@ -165,6 +172,20 @@ console:
       cpu: "1"
       memory: 128Mi
       ephemeral-storage: 5Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
 
 # Opt-in Standalone AI Ops Autopilot (`gamja-autopilot`, :8082 HTTP + :9090 probes/metrics).
 # Sole component holding GAMJA_AI_API_KEY and external 443/11434 LLM egress when enabled.
@@ -197,6 +218,13 @@ autopilot:
     limits:
       cpu: "1"
       memory: 128Mi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
 
 # Stateless S3 Gateway (`gamja-gw-s3`, :9000 HTTP + :9090 probes/metrics)
 s3:
@@ -229,6 +257,20 @@ s3:
       cpu: "2"
       memory: 192Mi
       ephemeral-storage: 22Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
 
 # Opt-in NFSv4.0 Gateway (`gamja-gw-nfs`, :2049 TCP + :9090 probes/metrics)
 nfs:
@@ -261,6 +303,20 @@ nfs:
     limits:
       cpu: "1"
       memory: 128Mi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
 
 # Opt-in OCI Registry Gateway (`gamja-gw-registry`, :5000 HTTP + :9090 probes/metrics)
 registry:
@@ -297,6 +353,20 @@ registry:
       cpu: "2"
       memory: 192Mi
       ephemeral-storage: 22Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
 
 # Opt-in WebDAV Gateway (`gamja-gw-webdav`, :8081 HTTP + :9090 probes/metrics)
 webdav:
@@ -315,6 +385,20 @@ webdav:
     limits:
       cpu: "1"
       memory: 128Mi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
 
 # Opt-in DynamoDB-compatible Table & Vector Gateway (`gamja-gw-table`, :8000 HTTP + :9090 probes/metrics)
 table:
@@ -341,6 +425,20 @@ table:
       cpu: "2"
       memory: 192Mi
       ephemeral-storage: 2Gi
+  affinity: {}
+  topologySpreadConstraints: []
+  podDisruptionBudget:
+    enabled: false
+    minAvailable: null
+    maxUnavailable: null
+    unhealthyPodEvictionPolicy: ""
+  autoscaling:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+    targetMemoryUtilizationPercentage: null
+    behavior: {}
 
 # Existing Secret references only (never renders Secret manifests or plaintext values).
 secrets:
@@ -366,6 +464,7 @@ probes:
 
 nodeSelector: {}
 affinity: {}
+topologySpreadConstraints: []
 tolerations: []
 
 # 2-Zone NetworkPolicy:

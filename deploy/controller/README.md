@@ -20,3 +20,27 @@ helm upgrade --install gamja-controller oci://ghcr.io/gldscc/charts/gamja-contro
 - `replicas` must be `1` or `3` (even counts are rejected by `values.schema.json`).
 - Single-node mode (`replicas: 1`) auto-generates its Root CA and controller certificate on first startup.
 - Three-node mode (`replicas: 3`) requires initializing the ensemble PKI once with `gamja-controller init` and placing the generated `/var/lib/gamja/controller/pki` files into each replica's PVC before starting.
+
+## Production HA & Prometheus Operator Observability
+
+Both HA disruption/placement controls and Prometheus Operator scraping are **opt-in (`enabled: false` by default)** so single-node clusters and clusters without Prometheus Operator CRDs stay compatible:
+
+- **PodDisruptionBudget (`policy/v1`)**: Set `podDisruptionBudget.enabled: true` (defaults to `maxUnavailable: 1`, protecting Raft quorum `q=2` during voluntary node drains; `minAvailable` and `maxUnavailable` accept integers or `"N%"` strings and are mutually exclusive).
+- **Topology Spread & Affinity**: Configure `topologySpreadConstraints` and `affinity` to place the 3 controller replicas across disjoint availability zones or hosts. If a `topologySpreadConstraints` entry omits `labelSelector`, the chart automatically injects the controller pod selector labels.
+- **ServiceMonitor (`monitoring.coreos.com/v1`)**: Set `observability.serviceMonitor.enabled: true` to scrape `:9090/metrics` on every replica via the headless Service (`gamja.io/metrics: "true"`), matching `deploy/helm` conventions.
+
+```yaml
+replicas: 3
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+topologySpreadConstraints:
+  - maxSkew: 1
+    topologyKey: topology.kubernetes.io/zone
+    whenUnsatisfiable: DoNotSchedule
+observability:
+  serviceMonitor:
+    enabled: true
+    additionalLabels:
+      release: kube-prometheus-stack
+```
