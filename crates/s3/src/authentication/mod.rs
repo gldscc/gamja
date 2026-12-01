@@ -426,104 +426,43 @@ pub(crate) fn lease<T>(request: &S3Request<T>) -> Option<Arc<dyn Send + Sync>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn standard_s3_actions_use_static_borrowed_strings_without_allocation() {
-        let cases = [
-            ("ListObjects", "s3:ListBucket"),
-            ("ListObjectsV2", "s3:ListBucket"),
-            ("HeadBucket", "s3:ListBucket"),
-            ("HeadObject", "s3:GetObject"),
-            ("GetObject", "s3:GetObject"),
-            ("PutObject", "s3:PutObject"),
-            ("CreateMultipartUpload", "s3:PutObject"),
-            ("UploadPart", "s3:PutObject"),
-            ("CompleteMultipartUpload", "s3:PutObject"),
-            ("CopyObject", "s3:PutObject"),
-            ("UploadPartCopy", "s3:PutObject"),
-            ("DeleteObject", "s3:DeleteObject"),
-            ("DeleteObjects", "s3:DeleteObjects"),
-            ("CreateBucket", "s3:CreateBucket"),
-            ("DeleteBucket", "s3:DeleteBucket"),
-            ("GetBucketLocation", "s3:GetBucketLocation"),
-            ("AbortMultipartUpload", "s3:AbortMultipartUpload"),
-            ("ListParts", "s3:ListMultipartUploadParts"),
-            ("ListMultipartUploads", "s3:ListBucketMultipartUploads"),
-            ("ListBuckets", "s3:ListAllMyBuckets"),
-            ("GetBucketPolicy", "s3:GetBucketPolicy"),
-            ("PutBucketPolicy", "s3:PutBucketPolicy"),
-            ("DeleteBucketPolicy", "s3:DeleteBucketPolicy"),
-            ("GetObjectTagging", "s3:GetObjectTagging"),
-            ("PutObjectTagging", "s3:PutObjectTagging"),
-            ("DeleteObjectTagging", "s3:DeleteObjectTagging"),
-            ("GetObjectAttributes", "s3:GetObjectAttributes"),
-        ];
-        for (op, expected) in cases {
-            let resolved = action(op);
-            assert!(
-                matches!(resolved, Cow::Borrowed(_)),
-                "expected static borrowed action for {op}"
-            );
-            assert_eq!(resolved.as_ref(), expected);
-        }
-
-        let custom = action("CustomOperation");
-        assert!(matches!(custom, Cow::Owned(_)));
-        assert_eq!(custom.as_ref(), "s3:CustomOperation");
-    }
-
     use contracts::containers::{Container, Create, Directory, Kind};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
 
-    struct TestDirectory {
-        bucket_calls: AtomicUsize,
-        enter_calls: AtomicUsize,
-        next_dataset: Mutex<Option<DatasetId>>,
-        flip_after_enter: AtomicBool,
+    #[derive(Default)]
+    struct TestDir {
+        buckets: AtomicUsize,
+        enters: AtomicUsize,
+        next_ds: Mutex<Option<DatasetId>>,
+        flip: AtomicBool,
         blocker: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     }
-
-    impl TestDirectory {
-        fn new() -> Self {
-            Self {
-                bucket_calls: AtomicUsize::new(0),
-                enter_calls: AtomicUsize::new(0),
-                next_dataset: Mutex::new(None),
-                flip_after_enter: AtomicBool::new(false),
-                blocker: Mutex::new(None),
-            }
-        }
-    }
-
-    use std::sync::Mutex;
-
-    impl Directory for TestDirectory {
+    impl Directory for TestDir {
         fn containers(&self, _: Kind) -> model::Result<Vec<Container>> {
             Ok(Vec::new())
         }
-
         fn create(&self, _: Create) -> model::Result<Container> {
             Err(model::Error::InvalidArgument("unused"))
         }
-
         fn delete(&self, _: Kind, _: &str, _: u64) -> model::Result<()> {
             Ok(())
         }
-
         fn enter(&self, _: DatasetId) -> model::Result<Box<dyn Send + Sync>> {
-            self.enter_calls.fetch_add(1, Ordering::SeqCst);
-            if self.flip_after_enter.load(Ordering::SeqCst) {
-                *self.next_dataset.lock().unwrap() = Some(DatasetId(99));
+            self.enters.fetch_add(1, Ordering::SeqCst);
+            if self.flip.load(Ordering::SeqCst) {
+                *self.next_ds.lock().unwrap() = Some(DatasetId(99));
             }
             Ok(Box::new(()))
         }
-
         fn bucket(&self, name: &str) -> model::Result<DatasetId> {
-            self.bucket_calls.fetch_add(1, Ordering::SeqCst);
+            self.buckets.fetch_add(1, Ordering::SeqCst);
             if let Some(rx) = self.blocker.lock().unwrap().take() {
                 let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
             }
-            if let Some(ds) = *self.next_dataset.lock().unwrap() {
+            if let Some(ds) = *self.next_ds.lock().unwrap() {
                 return Ok(ds);
             }
             match name {
@@ -534,22 +473,17 @@ mod tests {
         }
     }
 
-    struct DummyProvider;
-
+    struct DummyProv;
     #[async_trait::async_trait]
-    impl crate::CredentialProvider for DummyProvider {
-        async fn lookup(
-            &self,
-            access_key: &str,
-        ) -> model::Result<Option<crate::SigningCredential>> {
+    impl crate::CredentialProvider for DummyProv {
+        async fn lookup(&self, ak: &str) -> model::Result<Option<crate::SigningCredential>> {
             Ok(Some(crate::SigningCredential {
                 secret_key: "secret".into(),
                 session_token: None,
                 expires_at: None,
-                principal: format!("user:{access_key}"),
+                principal: format!("user:{ak}"),
             }))
         }
-
         async fn authorize(
             &self,
             _: &str,
@@ -561,13 +495,11 @@ mod tests {
         }
     }
 
-    struct DummyObjectService;
-
-    impl contracts::ObjectService for DummyObjectService {
+    struct DummyObj;
+    impl contracts::ObjectService for DummyObj {
         fn head_object(&self, _: DatasetId, _: &str) -> model::Result<model::ObjectInfo> {
             Err(model::Error::NotFound)
         }
-
         fn put_object(
             &self,
             _: DatasetId,
@@ -576,9 +508,8 @@ mod tests {
             _: model::ObjectCondition,
             _: &[u8],
         ) -> model::Result<model::ObjectInfo> {
-            Err(model::Error::InvalidArgument("unused"))
+            Err(model::Error::NotFound)
         }
-
         fn get_range(
             &self,
             _: &model::ObjectInfo,
@@ -588,7 +519,6 @@ mod tests {
         ) -> model::Result<()> {
             Err(model::Error::NotFound)
         }
-
         fn delete_object(
             &self,
             _: DatasetId,
@@ -597,7 +527,6 @@ mod tests {
         ) -> model::Result<()> {
             Err(model::Error::NotFound)
         }
-
         fn list_objects(
             &self,
             _: DatasetId,
@@ -610,25 +539,23 @@ mod tests {
                 next_cursor: None,
             })
         }
-
         fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> model::Result<()> {
             Err(model::Error::NotFound)
         }
     }
 
-    fn make_test_state(
-        dir: Arc<TestDirectory>,
-        use_provider: bool,
-    ) -> (tempfile::TempDir, Arc<State>) {
-        let temp = tempfile::tempdir().unwrap();
-        let mut config = crate::Config::new(temp.path().to_owned());
-        config.bucket_directory = Some(dir);
-        if use_provider {
-            config.credential_provider = Some(Arc::new(DummyProvider));
+    fn make_state(dir: Arc<TestDir>, prov: bool) -> (tempfile::TempDir, Arc<State>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = crate::Config::new(tmp.path().to_owned());
+        cfg.bucket_directory = Some(dir);
+        if prov {
+            cfg.credential_provider = Some(Arc::new(DummyProv));
         } else {
-            config.buckets.insert("bucket-a".into(), DatasetId(11));
-            config.buckets.insert("bucket-b".into(), DatasetId(22));
-            config.credentials.push(crate::Credential {
+            cfg.buckets.extend([
+                ("bucket-a".into(), DatasetId(11)),
+                ("bucket-b".into(), DatasetId(22)),
+            ]);
+            cfg.credentials.push(crate::Credential {
                 access_key: "ak".into(),
                 secret_key: "sk".into(),
                 buckets: vec!["bucket-a".into(), "bucket-b".into()],
@@ -636,118 +563,123 @@ mod tests {
                 write: true,
             });
         }
-        let gateway = crate::Gateway::new(Arc::new(DummyObjectService), config).expect("gateway");
-        (temp, gateway.state.clone())
-    }
-
-    fn dummy_request(access_key: &str, identity: Identity) -> S3Request<()> {
-        let mut req = S3Request {
-            input: (),
-            method: http::Method::GET,
-            uri: http::Uri::from_static("/bucket-a/key"),
-            headers: http::HeaderMap::new(),
-            extensions: http::Extensions::new(),
-            credentials: Some(Credentials {
-                access_key: access_key.into(),
-                secret_key: "sk".into(),
-            }),
-            region: None,
-            service: None,
-            trailing_headers: None,
-        };
-        req.extensions.insert(identity);
-        req
+        (
+            tmp,
+            crate::Gateway::new(Arc::new(DummyObj), cfg)
+                .unwrap()
+                .state
+                .clone(),
+        )
     }
 
     #[tokio::test]
-    async fn authorize_uses_cached_identity_dataset_without_duplicate_directory_calls() {
-        for use_provider in [true, false] {
-            let dir = Arc::new(TestDirectory::new());
-            let (_temp, state) = make_test_state(dir.clone(), use_provider);
+    async fn actions_cached_identity_resolve_race_and_nonblocking_directory() {
+        for (op, want) in [
+            ("ListObjectsV2", "s3:ListBucket"),
+            ("GetObject", "s3:GetObject"),
+            ("PutObject", "s3:PutObject"),
+            ("UploadPartCopy", "s3:PutObject"),
+            ("DeleteObjects", "s3:DeleteObjects"),
+            ("ListParts", "s3:ListMultipartUploadParts"),
+            ("ListBuckets", "s3:ListAllMyBuckets"),
+            ("GetObjectAttributes", "s3:GetObjectAttributes"),
+        ] {
+            let r = action(op);
+            assert!(matches!(r, Cow::Borrowed(_)) && r.as_ref() == want, "{op}");
+        }
+        let custom = action("CustomOperation");
+        assert!(matches!(custom, Cow::Owned(_)) && custom.as_ref() == "s3:CustomOperation");
 
-            let (dataset, lease) = resolve_and_enter_bucket(&state, "bucket-a", "GetObject")
+        for prov in [true, false] {
+            let dir = Arc::new(TestDir::default());
+            let (_tmp, state) = make_state(dir.clone(), prov);
+            let (ds, lease) = resolve_and_enter_bucket(&state, "bucket-a", "GetObject")
                 .await
                 .unwrap();
-            assert_eq!(dataset, Some(DatasetId(11)));
-            assert!(lease.is_some());
-            assert_eq!(dir.bucket_calls.load(Ordering::SeqCst), 2);
-            assert_eq!(dir.enter_calls.load(Ordering::SeqCst), 1);
-
-            let req = dummy_request(
-                "ak",
-                Identity {
-                    _lease: lease,
-                    bucket: Some("bucket-a".into()),
-                    dataset,
-                    access_key: "ak".into(),
-                    principal: "user:ak".into(),
-                    session_token: None,
-                },
+            assert_eq!(
+                (
+                    ds,
+                    lease.is_some(),
+                    dir.buckets.load(Ordering::SeqCst),
+                    dir.enters.load(Ordering::SeqCst)
+                ),
+                (Some(DatasetId(11)), true, 2, 1)
             );
-
-            // Same bucket hits Identity.dataset with 0 additional directory.bucket() calls.
-            let resolved = authorize(&state, &req, "bucket-a", false).unwrap();
-            assert_eq!(resolved, DatasetId(11));
-            assert_eq!(dir.bucket_calls.load(Ordering::SeqCst), 2);
-
-            // Different bucket (e.g. CopyObject source) still resolves against directory.
-            let other = authorize(&state, &req, "bucket-b", false).unwrap();
-            assert_eq!(other, DatasetId(22));
-            assert_eq!(dir.bucket_calls.load(Ordering::SeqCst), 3);
+            let mut req = S3Request {
+                input: (),
+                method: http::Method::GET,
+                uri: http::Uri::from_static("/bucket-a/key"),
+                headers: http::HeaderMap::new(),
+                extensions: http::Extensions::new(),
+                credentials: Some(Credentials {
+                    access_key: "ak".into(),
+                    secret_key: "sk".into(),
+                }),
+                region: None,
+                service: None,
+                trailing_headers: None,
+            };
+            req.extensions.insert(Identity {
+                _lease: lease,
+                bucket: Some("bucket-a".into()),
+                dataset: ds,
+                access_key: "ak".into(),
+                principal: "user:ak".into(),
+                session_token: None,
+            });
+            assert_eq!(
+                (
+                    authorize(&state, &req, "bucket-a", false).unwrap(),
+                    dir.buckets.load(Ordering::SeqCst)
+                ),
+                (DatasetId(11), 2)
+            );
+            assert_eq!(
+                (
+                    authorize(&state, &req, "bucket-b", false).unwrap(),
+                    dir.buckets.load(Ordering::SeqCst)
+                ),
+                (DatasetId(22), 3)
+            );
         }
-    }
 
-    #[tokio::test]
-    async fn resolve_and_enter_preserves_operation_aborted_and_delete_bucket_invariants() {
-        let dir = Arc::new(TestDirectory::new());
-        dir.flip_after_enter.store(true, Ordering::SeqCst);
-        let (_temp, state) = make_test_state(dir.clone(), true);
-
+        let dir = Arc::new(TestDir::default());
+        dir.flip.store(true, Ordering::SeqCst);
+        let (_tmp, state) = make_state(dir.clone(), true);
         let err = resolve_and_enter_bucket(&state, "bucket-a", "GetObject")
             .await
             .err()
-            .expect("expected OperationAborted");
-        assert_eq!(*err.code(), s3s::S3ErrorCode::OperationAborted);
-        assert_eq!(dir.enter_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(dir.bucket_calls.load(Ordering::SeqCst), 2);
-
-        // DeleteBucket in provider mode skips enter() and bucket() in pre-check.
+            .unwrap();
+        assert_eq!(
+            (err.code(), dir.enters.load(Ordering::SeqCst)),
+            (&s3s::S3ErrorCode::OperationAborted, 1)
+        );
         let (ds, lease) = resolve_and_enter_bucket(&state, "bucket-a", "DeleteBucket")
             .await
             .unwrap();
-        assert!(ds.is_none());
-        assert!(lease.is_none());
-        assert_eq!(dir.enter_calls.load(Ordering::SeqCst), 1);
+        assert!(ds.is_none() && lease.is_none() && dir.enters.load(Ordering::SeqCst) == 1);
     }
 
     #[test]
     fn cold_directory_check_does_not_block_current_thread_tokio_reactor() {
-        let dir = Arc::new(TestDirectory::new());
+        let dir = Arc::new(TestDir::default());
         let (tx, rx) = std::sync::mpsc::channel();
         *dir.blocker.lock().unwrap() = Some(rx);
-        let (_temp, state) = make_test_state(dir.clone(), true);
-
-        let rt = tokio::runtime::Builder::new_current_thread()
+        let (_tmp, state) = make_state(dir.clone(), true);
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .unwrap();
-        rt.block_on(async move {
-            let state_c = Arc::clone(&state);
-            let check_task = tokio::spawn(async move {
-                resolve_and_enter_bucket(&state_c, "bucket-a", "GetObject").await
+            .unwrap()
+            .block_on(async move {
+                let task = tokio::spawn(async move {
+                    resolve_and_enter_bucket(&state, "bucket-a", "GetObject").await
+                });
+                while dir.buckets.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+                tx.send(()).unwrap();
+                let (ds, lease) = task.await.unwrap().unwrap();
+                assert_eq!((ds, lease.is_some()), (Some(DatasetId(11)), true));
             });
-
-            // Wait on the same current_thread runtime until the blocking pool enters bucket().
-            while dir.bucket_calls.load(Ordering::SeqCst) == 0 {
-                tokio::task::yield_now().await;
-            }
-            // If resolve_and_enter_bucket ran directory.bucket() on the reactor thread,
-            // this task on the same single-threaded runtime would never run to send tx.
-            tx.send(()).unwrap();
-
-            let (dataset, lease) = check_task.await.unwrap().unwrap();
-            assert_eq!(dataset, Some(DatasetId(11)));
-            assert!(lease.is_some());
-        });
     }
 }

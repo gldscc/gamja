@@ -90,32 +90,24 @@ mod tests {
     use super::*;
     #[test]
     fn rejects_duplicate_and_conflicting_tokens_and_decodes_presigned_token() {
-        let mut headers = http::HeaderMap::new();
-        headers.append("x-amz-security-token", "same".parse().unwrap());
-        headers.append("x-amz-security-token", "same".parse().unwrap());
-        assert!(extract(&headers, &"/".parse().unwrap()).is_err());
-        headers.remove("x-amz-security-token");
-        headers.insert("x-amz-security-token", "one".parse().unwrap());
-        assert!(extract(&headers, &"/?X-Amz-Security-Token=two".parse().unwrap()).is_err());
-        headers.clear();
-        assert!(
-            extract(
-                &headers,
-                &"/?X-Amz-Security-Token=one&x-amz-security-token=one"
-                    .parse()
-                    .unwrap()
-            )
-            .is_err()
-        );
+        let mut h = http::HeaderMap::new();
+        h.append("x-amz-security-token", "same".parse().unwrap());
+        h.append("x-amz-security-token", "same".parse().unwrap());
+        assert!(extract(&h, &"/".parse().unwrap()).is_err());
+        h.insert("x-amz-security-token", "one".parse().unwrap());
+        assert!(extract(&h, &"/?X-Amz-Security-Token=two".parse().unwrap()).is_err());
+        h.clear();
+        for bad in [
+            "/?X-Amz-Security-Token=one&x-amz-security-token=one",
+            "/?X-Amz-Security-Token=%zz",
+        ] {
+            assert!(extract(&h, &bad.parse().unwrap()).is_err());
+        }
         assert_eq!(
-            extract(
-                &headers,
-                &"/?X-Amz-Security-Token=tok%2B%2F%3D".parse().unwrap()
-            )
-            .unwrap()
-            .as_deref(),
+            extract(&h, &"/?X-Amz-Security-Token=tok%2B%2F%3D".parse().unwrap())
+                .unwrap()
+                .as_deref(),
             Some("tok+/=")
         );
-        assert!(extract(&headers, &"/?X-Amz-Security-Token=%zz".parse().unwrap()).is_err());
     }
 }

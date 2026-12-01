@@ -1,223 +1,270 @@
-#![allow(clippy::unwrap_used)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_types
+)]
+#[path = "integration/shield_and_outbox.rs"]
+mod shield_and_outbox;
+#[path = "integration/sts_service_account.rs"]
+mod sts_service_account;
+
+use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use bytes::Bytes;
 use contracts::{
-    ObjectService, StateCondition, StateMutation, StatePage, StateStore, StateValue,
+    ObjectPublication, ObjectService, StateCondition, StateMutation, StatePage, StateStore,
+    StateValue,
     containers::{Container, Create, Directory, Kind as ContainerKind},
+    events::CloudEvent,
     state::RecordVisit,
 };
 use gamja_gw_s3::{
     S3GatewayConfig, S3GatewayNode,
     config::{BootstrapSettings, StaticCredential},
+    outbox::AUTO_RAG_STATE_NS,
 };
-use hmac::{Hmac, KeyInit, Mac};
-use model::{DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, Result};
-use sha2::{Digest, Sha256};
+use model::{
+    DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
+};
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use transport::{
-    CatalogServices, MultiplexServices, ObjectServices, ServerConfig, StateServices,
+    CatalogServices, MultiplexServices, ObjectServices, ServerConfig, ServerHandle, StateServices,
     start_multiplex,
 };
 
 const AGENT_TOKEN: &str = "gamja-gw-s3-integration-token-32bytes";
+const AK: &str = "AKTEST0001";
+const SK: &str = "SKTESTSECRET0001";
 
 type ObjectMap = BTreeMap<(u64, String), (ObjectInfo, Vec<u8>)>;
 
 #[derive(Default)]
 struct MemObjects {
     data: Mutex<ObjectMap>,
+    branch: Mutex<ObjectMap>,
+}
+
+impl MemObjects {
+    fn resolve<'a>(&'a self, key: &'a str) -> (&'a Mutex<ObjectMap>, String) {
+        if let Some(rest) = key.strip_prefix("\x1ebr\x1e")
+            && let Some((br, tail)) = rest.split_once('\x1e')
+            && let Some((as_of, inner)) = tail.split_once('\x1e')
+        {
+            if br == "main" && as_of.is_empty() {
+                return (&self.data, inner.to_owned());
+            }
+            return (&self.branch, format!("{br}\x1e{as_of}\x1e{inner}"));
+        }
+        (&self.data, key.to_owned())
+    }
 }
 
 impl ObjectService for MemObjects {
-    fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
-        self.data
-            .lock()
-            .unwrap()
-            .get(&(dataset.0, key.to_owned()))
-            .map(|(i, _)| i.clone())
-            .ok_or(Error::NotFound)
+    fn publication(&self) -> Option<&dyn ObjectPublication> {
+        Some(self)
     }
-
-    fn put_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &mut dyn Read,
-        _condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        let mut buf = Vec::new();
-        input.read_to_end(&mut buf)?;
-        self.put_object_bytes(dataset, key, &buf, ObjectCondition::Any, metadata)
-    }
-
-    fn put_object_bytes(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &[u8],
-        _condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        let hash = model::ChunkId::from_bytes(input);
-        let mut map = self.data.lock().unwrap();
-        let next_gen = map.len() as u64 + 1;
-        let info = ObjectInfo::from_file(
-            dataset,
-            key.to_owned(),
-            model::FileReference {
-                export_id: [1; 16],
-                inode: next_gen,
-                generation: next_gen,
-                change: next_gen,
-            },
-            input.len() as u64,
-            Some(hash),
-            metadata.to_vec(),
-            Some(1_700_000_000),
-        )?;
-        map.insert((dataset.0, key.to_owned()), (info.clone(), input.to_vec()));
-        Ok(info)
-    }
-
-    fn get_range(
-        &self,
-        object: &ObjectInfo,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> Result<()> {
-        let map = self.data.lock().unwrap();
-        let (_, bytes) = map
-            .get(&(object.dataset_id.0, object.key.clone()))
-            .ok_or(Error::NotFound)?;
-        let start = offset as usize;
-        let end = start + length as usize;
-        output.write_all(&bytes[start..end])?;
-        Ok(())
-    }
-
-    fn delete_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        _condition: ObjectCondition,
-    ) -> Result<()> {
-        self.data
-            .lock()
-            .unwrap()
-            .remove(&(dataset.0, key.to_owned()));
-        Ok(())
-    }
-
-    fn list_objects(
-        &self,
-        dataset: DatasetId,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<ObjectPage> {
-        let map = self.data.lock().unwrap();
-        let mut objects = Vec::new();
-        for ((ds, key), (info, _)) in map.iter() {
-            if *ds == dataset.0 && key.starts_with(prefix) && after.is_none_or(|a| key.as_str() > a)
-            {
-                objects.push(info.clone());
-                if objects.len() == limit {
-                    break;
-                }
+    fn head_object(&self, ds: DatasetId, key: &str) -> Result<ObjectInfo> {
+        let (map, k) = self.resolve(key);
+        if let Some((i, _)) = map.lock().unwrap().get(&(ds.0, k)) {
+            return Ok(i.clone());
+        }
+        if key.starts_with("\x1ebr\x1e") {
+            let inner = key.rsplit('\x1e').next().unwrap_or(key).to_owned();
+            if let Some((i, _)) = self.data.lock().unwrap().get(&(ds.0, inner)) {
+                let mut info = i.clone();
+                info.key = key.to_owned();
+                return Ok(info);
             }
         }
+        Err(Error::NotFound)
+    }
+    fn put_object(
+        &self,
+        ds: DatasetId,
+        k: &str,
+        r: &mut dyn Read,
+        c: ObjectCondition,
+        m: &[u8],
+    ) -> Result<ObjectInfo> {
+        let mut buf = Vec::new();
+        r.read_to_end(&mut buf)?;
+        self.put_object_bytes(ds, k, &buf, c, m)
+    }
+    fn put_object_bytes(
+        &self,
+        ds: DatasetId,
+        k: &str,
+        b: &[u8],
+        _: ObjectCondition,
+        m: &[u8],
+    ) -> Result<ObjectInfo> {
+        let (map, rk) = self.resolve(k);
+        let mut g = map.lock().unwrap();
+        let n = g.len() as u64 + 1;
+        let f = model::FileReference {
+            export_id: [1; 16],
+            inode: n,
+            generation: n,
+            change: n,
+        };
+        let info = ObjectInfo::from_file(
+            ds,
+            k.into(),
+            f,
+            b.len() as u64,
+            Some(model::ChunkId::from_bytes(b)),
+            m.to_vec(),
+            Some(1_700_000_000),
+        )?;
+        g.insert((ds.0, rk), (info.clone(), b.to_vec()));
+        Ok(info)
+    }
+    fn get_range(&self, obj: &ObjectInfo, off: u64, len: u64, out: &mut dyn Write) -> Result<()> {
+        let (_, k) = self.resolve(&obj.key);
+        let (s, e) = (off as usize, (off + len) as usize);
+        if let Some((_, b)) = self.branch.lock().unwrap().get(&(obj.dataset_id.0, k)) {
+            out.write_all(&b[s..e])?;
+            return Ok(());
+        }
+        let d = self.data.lock().unwrap();
+        let (_, b) = d
+            .get(&(obj.dataset_id.0, obj.key.clone()))
+            .ok_or(Error::NotFound)?;
+        out.write_all(&b[s..e])?;
+        Ok(())
+    }
+    fn delete_object(&self, ds: DatasetId, key: &str, _: ObjectCondition) -> Result<()> {
+        let (map, k) = self.resolve(key);
+        map.lock().unwrap().remove(&(ds.0, k));
+        Ok(())
+    }
+    fn list_objects(
+        &self,
+        ds: DatasetId,
+        pfx: &str,
+        after: Option<&str>,
+        lim: usize,
+    ) -> Result<ObjectPage> {
+        let m = self.data.lock().unwrap();
+        let objects = m
+            .iter()
+            .filter(|((d, k), _)| {
+                *d == ds.0 && k.starts_with(pfx) && after.is_none_or(|a| k.as_str() > a)
+            })
+            .take(lim)
+            .map(|(_, (i, _))| i.clone())
+            .collect();
         Ok(ObjectPage {
             objects,
             next_cursor: None,
         })
     }
-
-    fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
-        let mut map = self.data.lock().unwrap();
-        let (mut info, bytes) = map
-            .remove(&(dataset.0, source.to_owned()))
-            .ok_or(Error::NotFound)?;
-        info.key = destination.to_owned();
-        map.insert((dataset.0, destination.to_owned()), (info, bytes));
+    fn rename_object(&self, ds: DatasetId, src: &str, dst: &str) -> Result<()> {
+        let mut m = self.data.lock().unwrap();
+        let (mut i, b) = m.remove(&(ds.0, src.into())).ok_or(Error::NotFound)?;
+        i.key = dst.into();
+        m.insert((ds.0, dst.into()), (i, b));
         Ok(())
+    }
+}
+
+impl ObjectPublication for MemObjects {
+    fn lookup_publication(&self, _: &PublicationRequest) -> Result<Option<ObjectInfo>> {
+        Ok(None)
+    }
+    fn put_object_once(&self, r: &PublicationRequest, input: &mut dyn Read) -> Result<ObjectInfo> {
+        self.put_object(
+            r.dataset_id,
+            &r.key,
+            input,
+            r.condition,
+            &r.application_metadata,
+        )
     }
 }
 
 #[derive(Default)]
 struct MemState {
     map: Mutex<BTreeMap<String, Vec<u8>>>,
+    events: Mutex<Vec<CloudEvent>>,
+    save_delay: Duration,
+}
+
+impl MemState {
+    fn with_delay(save_delay: Duration) -> Self {
+        Self {
+            save_delay,
+            ..Default::default()
+        }
+    }
+    fn events(&self) -> Vec<CloudEvent> {
+        self.events.lock().unwrap().clone()
+    }
 }
 
 impl StateStore for MemState {
     fn load(&self, key: &str) -> Result<Option<StateValue>> {
         Ok(self.map.lock().unwrap().get(key).cloned().map(Bytes::from))
     }
-
     fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()> {
         visit(&|k| self.load(k))
     }
-
     fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        self.map
-            .lock()
-            .unwrap()
-            .insert(key.to_owned(), bytes.to_vec());
+        if !self.save_delay.is_zero() {
+            std::thread::sleep(self.save_delay);
+        }
+        if key.starts_with("event/") {
+            self.events
+                .lock()
+                .unwrap()
+                .push(CloudEvent::from_json_bytes(bytes)?);
+            return Ok(());
+        }
+        self.map.lock().unwrap().insert(key.into(), bytes.to_vec());
         Ok(())
     }
-
     fn remove(&self, key: &str) -> Result<()> {
         self.map.lock().unwrap().remove(key);
         Ok(())
     }
-
-    fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-        let map = self.map.lock().unwrap();
-        let mut keys = Vec::new();
-        for k in map.keys() {
-            if k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a) {
-                keys.push(k.clone());
-                if keys.len() == limit {
-                    break;
-                }
-            }
-        }
+    fn list(&self, pfx: &str, after: Option<&str>, lim: usize) -> Result<StatePage> {
+        let m = self.map.lock().unwrap();
+        let keys = m
+            .keys()
+            .filter(|k| k.starts_with(pfx) && after.is_none_or(|a| k.as_str() > a))
+            .take(lim)
+            .cloned()
+            .collect();
         Ok(StatePage {
             keys,
             next_cursor: None,
         })
     }
-
     fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        let mut map = self.map.lock().unwrap();
+        let mut m = self.map.lock().unwrap();
         for c in changes {
             match &c.condition {
-                StateCondition::Missing if map.contains_key(&c.key) => {
+                StateCondition::Missing if m.contains_key(&c.key) => {
                     return Err(Error::Conflict("exists".into()));
                 }
-                StateCondition::Revision(rev) => {
-                    let cur = map.get(&c.key).ok_or(Error::Conflict("missing".into()))?;
-                    if model::ChunkId::from_bytes(cur) != *rev {
-                        return Err(Error::Conflict("rev mismatch".into()));
-                    }
+                StateCondition::Revision(rev)
+                    if m.get(&c.key).map(|v| model::ChunkId::from_bytes(v)) != Some(*rev) =>
+                {
+                    return Err(Error::Conflict("rev".into()));
                 }
                 _ => {}
             }
         }
         for c in changes {
             match &c.value {
-                Some(v) => {
-                    map.insert(c.key.clone(), v.clone());
-                }
-                None => {
-                    map.remove(&c.key);
-                }
+                Some(v) => _ = m.insert(c.key.clone(), v.clone()),
+                None => _ = m.remove(&c.key),
             }
         }
         Ok(())
@@ -225,6 +272,25 @@ impl StateStore for MemState {
 }
 
 struct MemCatalog(Mutex<Vec<Container>>);
+
+impl MemCatalog {
+    fn buckets(names: &[&str]) -> Arc<Self> {
+        let list = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| Container {
+                kind: ContainerKind::Bucket,
+                name: (*n).into(),
+                id: (*n).into(),
+                dataset: 10 + i as u64,
+                revision: 1,
+                slot: i as u32,
+                read_only: false,
+            })
+            .collect();
+        Arc::new(Self(Mutex::new(list)))
+    }
+}
 
 impl Directory for MemCatalog {
     fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
@@ -237,111 +303,241 @@ impl Directory for MemCatalog {
             .cloned()
             .collect())
     }
-
-    fn create(&self, request: Create) -> Result<Container> {
-        let mut list = self.0.lock().unwrap();
+    fn create(&self, r: Create) -> Result<Container> {
+        let mut g = self.0.lock().unwrap();
         let c = Container {
-            kind: request.kind,
-            name: request.name.clone(),
-            id: request.name,
-            dataset: 100 + list.len() as u64,
+            kind: r.kind,
+            name: r.name.clone(),
+            id: r.name,
+            dataset: 100 + g.len() as u64,
             revision: 1,
             slot: 0,
-            read_only: request.read_only,
+            read_only: r.read_only,
         };
-        list.push(c.clone());
+        g.push(c.clone());
         Ok(c)
     }
-
-    fn delete(&self, kind: ContainerKind, name: &str, _revision: u64) -> Result<()> {
+    fn delete(&self, kind: ContainerKind, name: &str, _: u64) -> Result<()> {
         self.0
             .lock()
             .unwrap()
             .retain(|c| !(c.kind == kind && c.name == name));
         Ok(())
     }
-
-    fn enter(&self, _dataset: DatasetId) -> Result<Box<dyn Send + Sync>> {
+    fn enter(&self, _: DatasetId) -> Result<Box<dyn Send + Sync>> {
         Ok(Box::new(()))
     }
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).unwrap();
-    mac.update(data);
-    mac.finalize().into_bytes().to_vec()
-}
-
-fn utc_now_amz() -> (String, String) {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .unwrap()
-        .as_secs();
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    // Howard Hinnant's civil-from-days algorithm
+        .as_secs()
+}
+
+fn amz_date_now() -> String {
+    let s = now_secs();
+    let (days, rem) = ((s / 86_400) as i64, s % 86_400);
+    let (h, m, sc) = (rem / 3600, (rem % 3600) / 60, rem % 60);
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
-    let yr = y + i64::from(mo <= 2);
-    let date_stamp = format!("{yr:04}{mo:02}{d:02}");
-    let amz_date = format!("{date_stamp}T{h:02}{m:02}{s:02}Z");
-    (amz_date, date_stamp)
+    let (d, mo) = (
+        doy - (153 * mp + 2) / 5 + 1,
+        if mp < 10 { mp + 3 } else { mp - 9 },
+    );
+    let yr = yoe as i64 + era * 400 + i64::from(mo <= 2);
+    format!("{yr:04}{mo:02}{d:02}T{h:02}{m:02}{sc:02}Z")
 }
 
-fn sign_v4(
+fn xml_tag<'a>(xml: &'a str, tag: &str) -> &'a str {
+    let open = format!("<{tag}>");
+    let start = xml.find(&open).unwrap() + open.len();
+    &xml[start..start + xml[start..].find(&format!("</{tag}>")).unwrap()]
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_signed(
+    client: &reqwest::Client,
     method: &str,
-    host: &str,
+    addr: SocketAddr,
     path: &str,
+    query: &str,
     body: &[u8],
-    access_key: &str,
-    secret_key: &str,
-) -> (String, String, String) {
-    let (amz_date, date_stamp) = utc_now_amz();
-    let region = "us-east-1";
-    let service = "s3";
-    let payload_hash = hex_lower(&Sha256::digest(body));
-    let canonical_headers =
-        format!("host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n");
-    let signed_headers = "host;x-amz-content-sha256;x-amz-date";
-    let canonical_request =
-        format!("{method}\n{path}\n\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
-    let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
-        hex_lower(&Sha256::digest(canonical_request.as_bytes()))
-    );
-    let k_date = hmac_sha256(
-        format!("AWS4{secret_key}").as_bytes(),
-        date_stamp.as_bytes(),
-    );
-    let k_region = hmac_sha256(&k_date, region.as_bytes());
-    let k_service = hmac_sha256(&k_region, service.as_bytes());
-    let k_signing = hmac_sha256(&k_service, b"aws4_request");
-    let signature = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
-    let authorization = format!(
-        "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
-    );
-    (amz_date.to_owned(), payload_hash, authorization)
+    extra: &[(&str, &str)],
+    (ak, sk, tok): (&str, &str, Option<&str>),
+) -> reqwest::Response {
+    let host = addr.to_string();
+    let (date, hash) = (amz_date_now(), sha256_hex(body));
+    let mut hdrs = vec![
+        ("host", host.as_str()),
+        ("x-amz-content-sha256", &hash),
+        ("x-amz-date", &date),
+    ];
+    if let Some(t) = tok {
+        hdrs.push(("x-amz-security-token", t));
+    }
+    for (k, v) in extra {
+        if !k.starts_with("x-gamja-") && *k != "content-type" {
+            hdrs.push((k, v));
+        }
+    }
+    let creds = SigV4Credentials {
+        access_key: ak,
+        secret_key: sk,
+        region: "us-east-1",
+        service: "s3",
+    };
+    let authz = sign_v4(creds, method, path, query, &hdrs, &date, &hash);
+    let url = if query.is_empty() {
+        format!("http://{host}{path}")
+    } else {
+        format!("http://{host}{path}?{query}")
+    };
+    let mut req = client
+        .request(method.parse().unwrap(), url)
+        .header("host", &host)
+        .header("x-amz-date", &date)
+        .header("x-amz-content-sha256", &hash)
+        .header("authorization", authz)
+        .body(body.to_vec());
+    if let Some(t) = tok {
+        req = req.header("x-amz-security-token", t);
+    }
+    for (k, v) in extra {
+        req = req.header(*k, *v);
+    }
+    req.send().await.unwrap()
+}
+
+fn start_agent(
+    buckets: &[&str],
+    id: Arc<MemState>,
+    outbox: Arc<MemState>,
+    shield: Arc<MemState>,
+) -> Result<ServerHandle> {
+    let objs = ObjectServices::scoped()
+        .with_scope("user", Arc::new(MemObjects::default()))
+        .with_scope("tenant:s3-parts", Arc::new(MemObjects::default()));
+    let state = StateServices::new()
+        .with_namespace("s3-state", Arc::new(MemState::default()))
+        .with_namespace("identity", id)
+        .with_namespace(AUTO_RAG_STATE_NS, outbox)
+        .with_namespace("__gamja_shield", shield);
+    let svc = MultiplexServices::default()
+        .with_objects(objs)
+        .with_state(state)
+        .with_catalog(CatalogServices::new(MemCatalog::buckets(buckets)));
+    start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), svc)
+}
+
+struct Harness {
+    _dir: tempfile::TempDir,
+    agent: ServerHandle,
+    gw: S3GatewayNode,
+    client: reqwest::Client,
+    outbox: Arc<MemState>,
+    shield: Arc<MemState>,
+}
+
+impl Harness {
+    async fn start(
+        buckets: &[&str],
+        delay: Duration,
+        adjust: impl FnOnce(&mut S3GatewayConfig),
+    ) -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let (id, outbox, shield) = (
+            Arc::new(MemState::default()),
+            Arc::new(MemState::with_delay(delay)),
+            Arc::new(MemState::default()),
+        );
+        let agent = start_agent(buckets, id, outbox.clone(), shield.clone())?;
+        let mut cfg = base_cfg(&dir.path().join("spool"), agent.address());
+        adjust(&mut cfg);
+        let gw = S3GatewayNode::start(cfg).await?;
+        Ok(Self {
+            _dir: dir,
+            agent,
+            gw,
+            client: reqwest::Client::new(),
+            outbox,
+            shield,
+        })
+    }
+    async fn call(
+        &self,
+        m: &str,
+        p: &str,
+        q: &str,
+        b: &[u8],
+        h: &[(&str, &str)],
+    ) -> reqwest::Response {
+        send_signed(
+            &self.client,
+            m,
+            self.gw.s3_addr(),
+            p,
+            q,
+            b,
+            h,
+            (AK, SK, None),
+        )
+        .await
+    }
+    async fn put_ok(&self, p: &str, b: &[u8]) {
+        assert_eq!(self.call("PUT", p, "", b, &[]).await.status(), 200);
+    }
+    async fn put_status(&self, p: &str, b: &[u8]) -> u16 {
+        self.call("PUT", p, "", b, &[]).await.status().as_u16()
+    }
+    async fn del_status(&self, p: &str) -> u16 {
+        self.call("DELETE", p, "", b"", &[]).await.status().as_u16()
+    }
+    async fn shutdown(self) -> Result<()> {
+        self.gw.shutdown().await?;
+        self.agent.shutdown()?;
+        Ok(())
+    }
+}
+
+fn base_cfg(work_dir: &std::path::Path, agent_addr: SocketAddr) -> S3GatewayConfig {
+    let mut cfg = S3GatewayConfig {
+        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        metrics_bind: None,
+        work_directory: work_dir.to_path_buf(),
+        static_credentials: vec![StaticCredential {
+            access_key: AK.into(),
+            secret_key: SK.into(),
+            buckets: vec!["demo".into()],
+            read: true,
+            write: true,
+        }],
+        bootstrap: Some(BootstrapSettings {
+            controller_seeds: Vec::new(),
+            join_token: None,
+            pki_dir: None,
+            node_id: None,
+            agent_addr: Some(agent_addr.to_string()),
+            tls_dir: None,
+            agent_token: Some(AGENT_TOKEN.into()),
+            agent_token_file: None,
+        }),
+        ..S3GatewayConfig::default()
+    };
+    cfg.auth.public_origin = "http://127.0.0.1:9000".into();
+    cfg.auth.allow_insecure_loopback = true;
+    cfg
 }
 
 fn probe_status(addr: SocketAddr, path: &str) -> u16 {
     let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).unwrap();
-    s.write_all(
-        format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes(),
-    )
-    .unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes()).unwrap();
     let mut out = String::new();
     s.read_to_string(&mut out).unwrap();
     out.lines()
@@ -352,478 +548,65 @@ fn probe_status(addr: SocketAddr, path: &str) -> u16 {
 }
 
 #[tokio::test]
-async fn s3_gateway_serves_sigv4_put_get_delete_over_remote_agent_and_drains_cleanly() -> Result<()>
-{
-    let dir = tempfile::tempdir()?;
-    let user_obj = Arc::new(MemObjects::default());
-    let parts_obj = Arc::new(MemObjects::default());
-    let s3_state = Arc::new(MemState::default());
-    let id_state = Arc::new(MemState::default());
-    let catalog = Arc::new(MemCatalog(Mutex::new(vec![
-        Container {
-            kind: ContainerKind::Bucket,
-            name: "demo".into(),
-            id: "demo".into(),
-            dataset: 10,
-            revision: 1,
-            slot: 0,
-            read_only: false,
-        },
-        Container {
-            kind: ContainerKind::Bucket,
-            name: "other".into(),
-            id: "other".into(),
-            dataset: 11,
-            revision: 1,
-            slot: 1,
-            read_only: false,
-        },
-    ])));
-
-    let services = MultiplexServices::default()
-        .with_objects(
-            ObjectServices::scoped()
-                .with_scope("user", user_obj)
-                .with_scope("tenant:s3-parts", parts_obj),
-        )
-        .with_state(
-            StateServices::new()
-                .with_namespace("s3-state", s3_state)
-                .with_namespace("identity", id_state),
-        )
-        .with_catalog(CatalogServices::new(catalog));
-    let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), services)?;
-
-    let mut cfg = S3GatewayConfig {
-        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        metrics_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        work_directory: dir.path().join("spool"),
-        static_credentials: vec![StaticCredential {
-            access_key: "AKTEST0001".into(),
-            secret_key: "SKTESTSECRET0001".into(),
-            buckets: vec!["demo".into()],
-            read: true,
-            write: true,
-        }],
-        bootstrap: Some(BootstrapSettings {
-            controller_seeds: Vec::new(),
-            join_token: None,
-            pki_dir: None,
-            node_id: None,
-            agent_addr: Some(agent.address().to_string()),
-            tls_dir: None,
-            agent_token: Some(AGENT_TOKEN.into()),
-            agent_token_file: None,
-        }),
-        ..S3GatewayConfig::default()
+async fn s3_gateway_sigv4_probes_and_branch_isolation_rbac() -> Result<()> {
+    let cred = |ak: &str, sk: &str, b: &str, write: bool| StaticCredential {
+        access_key: ak.into(),
+        secret_key: sk.into(),
+        buckets: vec![b.into()],
+        read: true,
+        write,
     };
-    cfg.auth.public_origin = "http://127.0.0.1:9000".into();
-    cfg.auth.allow_insecure_loopback = true;
-
-    let gw = S3GatewayNode::start(cfg).await?;
-    let s3_addr = gw.s3_addr();
-    let metrics_addr = gw.metrics_addr().expect("metrics");
-
-    assert_eq!(probe_status(metrics_addr, "/livez"), 200);
-    assert_eq!(probe_status(metrics_addr, "/readyz"), 200);
-
-    let host = s3_addr.to_string();
-    let client = reqwest::Client::new();
-    let payload = b"stateless-s3-gateway-body";
-
-    let (date, hash, authz) = sign_v4(
-        "PUT",
-        &host,
-        "/demo/hello.txt",
-        payload,
-        "AKTEST0001",
-        "SKTESTSECRET0001",
+    let h = Harness::start(&["demo", "other"], Duration::ZERO, |c| {
+        c.metrics_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        c.static_credentials = vec![
+            cred(AK, SK, "demo", true),
+            cred("AKREAD01", "SKREAD01", "demo", false),
+            cred("AKOTHER01", "SKOTHER01", "other", true),
+        ];
+    })
+    .await?;
+    let m = h.gw.metrics_addr().expect("metrics");
+    assert_eq!(
+        (probe_status(m, "/livez"), probe_status(m, "/readyz")),
+        (200, 200)
     );
-    let put_res = client
-        .put(format!("http://{host}/demo/hello.txt"))
-        .header("x-amz-date", &date)
-        .header("x-amz-content-sha256", &hash)
-        .header("authorization", &authz)
-        .body(payload.to_vec())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(put_res.status(), 200);
 
-    let (date, hash, authz) = sign_v4(
-        "GET",
-        &host,
-        "/demo/hello.txt",
-        b"",
-        "AKTEST0001",
-        "SKTESTSECRET0001",
+    let addr = h.gw.s3_addr();
+    let (w, r, o) = (
+        (AK, SK, None),
+        ("AKREAD01", "SKREAD01", None),
+        ("AKOTHER01", "SKOTHER01", None),
     );
-    let get_res = client
-        .get(format!("http://{host}/demo/hello.txt"))
-        .header("x-amz-date", &date)
-        .header("x-amz-content-sha256", &hash)
-        .header("authorization", &authz)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(get_res.status(), 200);
-    assert_eq!(get_res.bytes().await.unwrap().as_ref(), payload);
+    let go = |m, b, hdrs, c| send_signed(&h.client, m, addr, "/demo/k.txt", "", b, hdrs, c);
 
-    gw.shutdown().await?;
-    agent.shutdown()?;
-    Ok(())
-}
-
-#[derive(Default)]
-struct BranchMemObjects {
-    inner: MemObjects,
-    branch: Mutex<ObjectMap>,
-}
-
-impl BranchMemObjects {
-    fn resolve_target<'a>(&'a self, key: &'a str) -> (&'a Mutex<ObjectMap>, String) {
-        if let Some(rest) = key.strip_prefix("\x1ebr\x1e")
-            && let Some((branch, tail)) = rest.split_once('\x1e')
-            && let Some((as_of, inner_key)) = tail.split_once('\x1e')
-        {
-            if branch == "main" && as_of.is_empty() {
-                return (&self.inner.data, inner_key.to_owned());
-            }
-            return (&self.branch, format!("{branch}\x1e{as_of}\x1e{inner_key}"));
-        }
-        (&self.inner.data, key.to_owned())
+    let bad_as_of = [
+        ("x-gamja-branch", "feat-a"),
+        ("x-gamja-as-of", "not-a-timestamp"),
+    ];
+    let ro_as_of = [("x-gamja-branch", "feat-a"), ("x-gamja-as-of", "1000")];
+    let feat = [("x-gamja-branch", "feat-a")];
+    for (m, b, hdrs, c, want) in [
+        ("PUT", b"main-v1".as_slice(), &[][..], w, 200),
+        ("GET", b"", &[("x-gamja-branch", "bad branch")][..], w, 400),
+        ("GET", b"", &bad_as_of[..], w, 400),
+        ("PUT", b"feat-v2", &feat[..], w, 200),
+        ("PUT", b"feat-v2", &ro_as_of[..], w, 400),
+        ("PUT", b"denied", &feat[..], r, 403),
+        ("GET", b"", &feat[..], o, 403),
+    ] {
+        assert_eq!(go(m, b, hdrs, c).await.status(), want);
     }
-}
-
-impl ObjectService for BranchMemObjects {
-    fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
-        let (map, resolved) = self.resolve_target(key);
-        if let Some((i, _)) = map.lock().unwrap().get(&(dataset.0, resolved)) {
-            return Ok(i.clone());
-        }
-        if key.starts_with("\x1ebr\x1e") {
-            let inner_key = key.rsplit('\x1e').next().unwrap_or(key);
-            let mut info = self.inner.head_object(dataset, inner_key)?;
-            info.key = key.to_owned();
-            return Ok(info);
-        }
-        Err(Error::NotFound)
+    let main_h = [("x-gamja-branch", "main"), ("x-gamja-as-of", "latest")];
+    for (hdrs, want) in [
+        (&[][..], b"main-v1".as_slice()),
+        (&main_h[..], b"main-v1"),
+        (&feat[..], b"feat-v2"),
+    ] {
+        let res = go("GET", b"", hdrs, r).await;
+        assert_eq!(
+            (res.status().as_u16(), res.bytes().await.unwrap().as_ref()),
+            (200, want)
+        );
     }
-
-    fn put_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &mut dyn Read,
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        let mut buf = Vec::new();
-        input.read_to_end(&mut buf)?;
-        self.put_object_bytes(dataset, key, &buf, condition, metadata)
-    }
-
-    fn put_object_bytes(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        input: &[u8],
-        _condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        let (map, resolved) = self.resolve_target(key);
-        let hash = model::ChunkId::from_bytes(input);
-        let mut guard = map.lock().unwrap();
-        let next_gen = guard.len() as u64 + 1;
-        let info = ObjectInfo::from_file(
-            dataset,
-            key.to_owned(),
-            model::FileReference {
-                export_id: [1; 16],
-                inode: next_gen,
-                generation: next_gen,
-                change: next_gen,
-            },
-            input.len() as u64,
-            Some(hash),
-            metadata.to_vec(),
-            Some(1_700_000_000),
-        )?;
-        guard.insert((dataset.0, resolved), (info.clone(), input.to_vec()));
-        Ok(info)
-    }
-
-    fn get_range(
-        &self,
-        object: &ObjectInfo,
-        offset: u64,
-        length: u64,
-        output: &mut dyn Write,
-    ) -> Result<()> {
-        let (_map, resolved) = self.resolve_target(&object.key);
-        if let Some((_, bytes)) = self
-            .branch
-            .lock()
-            .unwrap()
-            .get(&(object.dataset_id.0, resolved))
-        {
-            let start = offset as usize;
-            let end = start + length as usize;
-            output.write_all(&bytes[start..end])?;
-            return Ok(());
-        }
-        self.inner.get_range(object, offset, length, output)
-    }
-
-    fn delete_object(
-        &self,
-        dataset: DatasetId,
-        key: &str,
-        condition: ObjectCondition,
-    ) -> Result<()> {
-        let (map, resolved) = self.resolve_target(key);
-        map.lock().unwrap().remove(&(dataset.0, resolved));
-        let _ = condition;
-        Ok(())
-    }
-
-    fn list_objects(
-        &self,
-        dataset: DatasetId,
-        prefix: &str,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<ObjectPage> {
-        self.inner.list_objects(dataset, prefix, after, limit)
-    }
-
-    fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
-        self.inner.rename_object(dataset, source, destination)
-    }
-}
-
-#[tokio::test]
-async fn s3_gateway_branch_headers_validation_isolation_and_rbac() -> Result<()> {
-    let dir = tempfile::tempdir()?;
-    let user_obj = Arc::new(BranchMemObjects::default());
-    let parts_obj = Arc::new(MemObjects::default());
-    let s3_state = Arc::new(MemState::default());
-    let catalog = Arc::new(MemCatalog(Mutex::new(vec![
-        Container {
-            kind: ContainerKind::Bucket,
-            name: "demo".into(),
-            id: "demo".into(),
-            dataset: 10,
-            revision: 1,
-            slot: 0,
-            read_only: false,
-        },
-        Container {
-            kind: ContainerKind::Bucket,
-            name: "other".into(),
-            id: "other".into(),
-            dataset: 11,
-            revision: 1,
-            slot: 1,
-            read_only: false,
-        },
-    ])));
-
-    let services = MultiplexServices::default()
-        .with_objects(
-            ObjectServices::scoped()
-                .with_scope("user", user_obj)
-                .with_scope("tenant:s3-parts", parts_obj),
-        )
-        .with_state(StateServices::new().with_namespace("s3-state", s3_state))
-        .with_catalog(CatalogServices::new(catalog));
-    let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), services)?;
-
-    let cfg = S3GatewayConfig {
-        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        metrics_bind: None,
-        work_directory: dir.path().join("spool"),
-        static_credentials: vec![
-            StaticCredential {
-                access_key: "AKWRITE01".into(),
-                secret_key: "SKWRITE01".into(),
-                buckets: vec!["demo".into()],
-                read: true,
-                write: true,
-            },
-            StaticCredential {
-                access_key: "AKREAD01".into(),
-                secret_key: "SKREAD01".into(),
-                buckets: vec!["demo".into()],
-                read: true,
-                write: false,
-            },
-            StaticCredential {
-                access_key: "AKOTHER01".into(),
-                secret_key: "SKOTHER01".into(),
-                buckets: vec!["other".into()],
-                read: true,
-                write: true,
-            },
-        ],
-        bootstrap: Some(BootstrapSettings {
-            controller_seeds: Vec::new(),
-            join_token: None,
-            pki_dir: None,
-            node_id: None,
-            agent_addr: Some(agent.address().to_string()),
-            tls_dir: None,
-            agent_token: Some(AGENT_TOKEN.into()),
-            agent_token_file: None,
-        }),
-        ..S3GatewayConfig::default()
-    };
-
-    let gw = S3GatewayNode::start(cfg).await?;
-    let host = gw.s3_addr().to_string();
-    let client = reqwest::Client::new();
-
-    // 1. Put initial object on main (no x-gamja-branch header).
-    let (d, h, a) = sign_v4(
-        "PUT",
-        &host,
-        "/demo/k.txt",
-        b"main-v1",
-        "AKWRITE01",
-        "SKWRITE01",
-    );
-    let res = client
-        .put(format!("http://{host}/demo/k.txt"))
-        .header("x-amz-date", &d)
-        .header("x-amz-content-sha256", &h)
-        .header("authorization", &a)
-        .body(b"main-v1".to_vec())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(res.status(), 200);
-
-    // 2. Invalid x-gamja-branch -> 400 Bad Request.
-    let (d, h, a) = sign_v4("GET", &host, "/demo/k.txt", b"", "AKWRITE01", "SKWRITE01");
-    let bad_br = client
-        .get(format!("http://{host}/demo/k.txt"))
-        .header("x-amz-date", &d)
-        .header("x-amz-content-sha256", &h)
-        .header("authorization", &a)
-        .header("x-gamja-branch", "bad branch")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bad_br.status(), 400);
-
-    // 3. Invalid non-numeric x-gamja-as-of -> 400 Bad Request.
-    let bad_asof = client
-        .get(format!("http://{host}/demo/k.txt"))
-        .header("x-amz-date", &d)
-        .header("x-amz-content-sha256", &h)
-        .header("authorization", &a)
-        .header("x-gamja-branch", "feat-a")
-        .header("x-gamja-as-of", "not-a-timestamp")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(bad_asof.status(), 400);
-
-    // 4. Write to feature branch & reject historical write (`as_of` != latest).
-    let (d, h, a) = sign_v4(
-        "PUT",
-        &host,
-        "/demo/k.txt",
-        b"feat-v2",
-        "AKWRITE01",
-        "SKWRITE01",
-    );
-    let br_put = client
-        .put(format!("http://{host}/demo/k.txt"))
-        .header("x-amz-date", &d)
-        .header("x-amz-content-sha256", &h)
-        .header("authorization", &a)
-        .header("x-gamja-branch", "feat-a")
-        .body(b"feat-v2".to_vec())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(br_put.status(), 200);
-
-    let ro_hist_put = client
-        .put(format!("http://{host}/demo/k.txt"))
-        .header("x-amz-date", &d)
-        .header("x-amz-content-sha256", &h)
-        .header("authorization", &a)
-        .header("x-gamja-branch", "feat-a")
-        .header("x-gamja-as-of", "1000")
-        .body(b"feat-v2".to_vec())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(ro_hist_put.status(), 400);
-
-    // 5. Verify strict isolation: `main` still serves `main-v1`, `feat-a` serves `feat-v2`.
-    let (d, h, a) = sign_v4("GET", &host, "/demo/k.txt", b"", "AKREAD01", "SKREAD01");
-    let main_get = client
-        .get(format!("http://{host}/demo/k.txt"))
-        .header("x-amz-date", &d)
-        .header("x-amz-content-sha256", &h)
-        .header("authorization", &a)
-        .header("x-gamja-branch", "main")
-        .header("x-gamja-as-of", "latest")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(main_get.status(), 200);
-    assert_eq!(main_get.bytes().await.unwrap().as_ref(), b"main-v1");
-
-    let feat_get = client
-        .get(format!("http://{host}/demo/k.txt"))
-        .header("x-amz-date", &d)
-        .header("x-amz-content-sha256", &h)
-        .header("authorization", &a)
-        .header("x-gamja-branch", "feat-a")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(feat_get.status(), 200);
-    assert_eq!(feat_get.bytes().await.unwrap().as_ref(), b"feat-v2");
-
-    // 6. RBAC checks on branch requests.
-    let (d, h, a) = sign_v4(
-        "PUT",
-        &host,
-        "/demo/k.txt",
-        b"denied",
-        "AKREAD01",
-        "SKREAD01",
-    );
-    let ro_put = client
-        .put(format!("http://{host}/demo/k.txt"))
-        .header("x-amz-date", &d)
-        .header("x-amz-content-sha256", &h)
-        .header("authorization", &a)
-        .header("x-gamja-branch", "feat-a")
-        .body(b"denied".to_vec())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(ro_put.status(), 403);
-
-    let (d, h, a) = sign_v4("GET", &host, "/demo/k.txt", b"", "AKOTHER01", "SKOTHER01");
-    let cross_get = client
-        .get(format!("http://{host}/demo/k.txt"))
-        .header("x-amz-date", &d)
-        .header("x-amz-content-sha256", &h)
-        .header("authorization", &a)
-        .header("x-gamja-branch", "feat-a")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(cross_get.status(), 403);
-
-    gw.shutdown().await?;
-    agent.shutdown()?;
-    Ok(())
+    h.shutdown().await
 }

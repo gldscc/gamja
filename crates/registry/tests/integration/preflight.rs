@@ -1,162 +1,98 @@
-use crate::support::{Running, begin, client, pool};
+use crate::support::*;
 use std::{net::SocketAddr, path::Path, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-async fn read_headers(socket: &mut tokio::net::TcpStream) -> String {
-    let mut bytes = Vec::new();
+async fn read_head(sock: &mut tokio::net::TcpStream) -> String {
+    let mut b = Vec::new();
     tokio::time::timeout(Duration::from_secs(2), async {
-        while !bytes.ends_with(b"\r\n\r\n") {
-            assert!(bytes.len() < 16384);
-            bytes.push(socket.read_u8().await.unwrap());
+        while !b.ends_with(b"\r\n\r\n") {
+            assert!(b.len() < 16384);
+            b.push(sock.read_u8().await.unwrap());
         }
     })
     .await
-    .expect("server must decide from headers before requesting body bytes");
-    String::from_utf8(bytes).unwrap()
+    .expect("must decide from headers before body");
+    String::from_utf8(b).unwrap()
 }
+
 async fn paused(
-    address: SocketAddr,
-    method: &str,
-    target: &str,
-    principal: &str,
-    length: u64,
+    addr: SocketAddr,
+    m: &str,
+    tgt: &str,
+    who: &str,
+    len: u64,
     extra: &str,
 ) -> (tokio::net::TcpStream, String) {
-    let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
-    let header = format!(
-        "{method} {target} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {principal}\r\nContent-Length: {length}\r\nContent-Type: application/octet-stream\r\nExpect: 100-continue\r\nConnection: close\r\n{extra}\r\n"
+    let mut sock = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let raw = format!(
+        "{m} {tgt} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {who}\r\nContent-Length: {len}\r\nContent-Type: application/octet-stream\r\nExpect: 100-continue\r\nConnection: close\r\n{extra}\r\n"
     );
-    socket.write_all(header.as_bytes()).await.unwrap();
-    let response = read_headers(&mut socket).await;
-    (socket, response)
+    sock.write_all(raw.as_bytes()).await.unwrap();
+    let head = read_head(&mut sock).await;
+    (sock, head)
 }
-fn no_spool_files(path: &Path) {
-    assert_eq!(
-        std::fs::read_dir(path.join("temporary")).unwrap().count(),
-        0
-    );
-}
-async fn reject(
-    server: &Running,
-    spool: &Path,
-    target: &str,
-    principal: &str,
-    length: u64,
-    extra: &str,
-    expected: u16,
-) -> String {
-    let (socket, headers) = paused(server.address, "PATCH", target, principal, length, extra).await;
-    assert!(
-        headers.starts_with(&format!("HTTP/1.1 {expected} ")),
-        "unexpected response before body: {headers}"
-    );
-    assert!(!headers.contains("100 Continue"));
-    no_spool_files(spool);
-    drop(socket);
-    headers
-}
-fn mutate(
-    records: &dyn contracts::StateStore,
-    location: &str,
-    field: &str,
-    value: serde_json::Value,
-) {
-    let key = format!(
-        "upload/{}",
-        client::path(location).rsplit('/').next().unwrap()
-    );
-    let mut row: serde_json::Value =
-        serde_json::from_slice(&records.load(&key).unwrap().unwrap()).unwrap();
-    row[field] = value;
-    records
-        .save(&key, &serde_json::to_vec(&row).unwrap())
-        .unwrap();
+
+fn no_spools(p: &Path) {
+    assert_eq!(std::fs::read_dir(p.join("temporary")).unwrap().count(), 0);
 }
 
 #[tokio::test]
 async fn preflight_rejects_invalid_headers_without_spooling_and_rechecks_concurrent_appends() {
     let dir = tempfile::tempdir().unwrap();
-    let pool = pool(&dir.path().join("pool.img"));
-    let spool = dir.path().join("spool");
-    let server = Running::configured(&pool, &spool, |config| {
-        config.max_blob_bytes = 1024;
-        config.max_patch_bytes = 64;
-        config.max_spool_bytes = 1024;
+    let (p, spool) = (pool(&dir.path().join("pool.img")), dir.path().join("spool"));
+    let srv = Running::configured(&p, &spool, |c| {
+        (c.max_blob_bytes, c.max_patch_bytes, c.max_spool_bytes) = (1024, 64, 1024);
     })
     .await;
-    let records = pool.protocol_records("registry-state").unwrap();
+    let recs = p.protocol_records("registry-state").unwrap();
 
     // 1. Invalid uploads reject paused Expect: 100-continue bodies without spooling or mutating control.
-    let location = begin(server.address, "preflight", "writer").await;
+    let loc = srv.begin("preflight").await;
     assert_eq!(
-        client::call(
-            server.address,
-            "PATCH",
-            &client::path(&location),
-            b"abc",
-            &[],
-            Some("writer")
-        )
-        .await
-        .status,
+        srv.req("PATCH", &path(&loc), b"abc", &[], Some("writer"))
+            .await
+            .status,
         202
     );
-    let control = records.load("control").unwrap();
+    let c0 = recs.load("control").unwrap();
     let unknown = "/v2/preflight/blobs/uploads/00000000-0000-0000-0000-000000000000";
-    reject(&server, &spool, unknown, "writer", 1, "", 404).await;
-    reject(
-        &server,
-        &spool,
-        &client::path(&location),
-        "other",
-        1,
-        "",
-        404,
-    )
-    .await;
-    reject(
-        &server,
-        &spool,
-        &client::path(&location).replace("/preflight/", "/other/"),
-        "writer",
-        1,
-        "",
-        404,
-    )
-    .await;
-    let headers = reject(
-        &server,
-        &spool,
-        &client::path(&location),
-        "writer",
-        1,
-        "Content-Range: 0-0\r\n",
-        416,
-    )
-    .await;
-    assert!(headers.to_lowercase().contains("range: 0-2\r\n"));
-    reject(
-        &server,
-        &spool,
-        &client::path(&location),
-        "writer",
-        1,
-        "Content-Range: invalid\r\n",
-        416,
-    )
-    .await;
-    reject(
-        &server,
-        &spool,
-        &client::path(&location),
-        "writer",
-        65,
-        "",
-        413,
-    )
-    .await;
-    assert_eq!(records.load("control").unwrap(), control);
-    for (field, value, status) in [
+    let lp = path(&loc);
+    let wrong_repo = lp.replace("/preflight/", "/other/");
+    for (tgt, who, len, extra, want, sub) in [
+        (unknown, "writer", 1u64, "", 404u16, None),
+        (lp.as_str(), "other", 1, "", 404, None),
+        (wrong_repo.as_str(), "writer", 1, "", 404, None),
+        (
+            lp.as_str(),
+            "writer",
+            1,
+            "Content-Range: 0-0\r\n",
+            416,
+            Some("range: 0-2\r\n"),
+        ),
+        (
+            lp.as_str(),
+            "writer",
+            1,
+            "Content-Range: invalid\r\n",
+            416,
+            None,
+        ),
+        (lp.as_str(), "writer", 65, "", 413, None),
+    ] {
+        let (_s, h) = paused(srv.address, "PATCH", tgt, who, len, extra).await;
+        assert!(
+            h.starts_with(&format!("HTTP/1.1 {want} ")) && !h.contains("100 Continue"),
+            "{h}"
+        );
+        if let Some(sub) = sub {
+            assert!(h.to_lowercase().contains(sub));
+        }
+        no_spools(&spool);
+    }
+    assert_eq!(recs.load("control").unwrap(), c0);
+
+    for (field, val, want) in [
         ("expires", serde_json::json!(0), 404),
         ("parts", serde_json::json!(4096), 413),
         ("bytes", serde_json::json!(1024), 413),
@@ -164,24 +100,21 @@ async fn preflight_rejects_invalid_headers_without_spooling_and_rechecks_concurr
         ("phase", serde_json::json!("complete"), 404),
         ("phase", serde_json::json!("aborted"), 404),
     ] {
-        let location = begin(server.address, "preflight", "writer").await;
-        mutate(records.as_ref(), &location, field, value);
-        let control = records.load("control").unwrap();
-        reject(
-            &server,
-            &spool,
-            &client::path(&location),
-            "writer",
-            1,
-            "",
-            status,
-        )
-        .await;
-        assert_eq!(records.load("control").unwrap(), control);
+        let loc = srv.begin("preflight").await;
+        let key = format!("upload/{}", path(&loc).rsplit('/').next().unwrap());
+        let mut row: serde_json::Value =
+            serde_json::from_slice(&recs.load(&key).unwrap().unwrap()).unwrap();
+        row[field] = val;
+        recs.save(&key, &serde_json::to_vec(&row).unwrap()).unwrap();
+        let c0 = recs.load("control").unwrap();
+        let (_s, h) = paused(srv.address, "PATCH", &path(&loc), "writer", 1, "").await;
+        assert!(h.starts_with(&format!("HTTP/1.1 {want} ")) && !h.contains("100 Continue"));
+        no_spools(&spool);
+        assert_eq!(recs.load("control").unwrap(), c0);
     }
-    let control = records.load("control").unwrap();
-    let (socket, headers) = paused(
-        server.address,
+    let c0 = recs.load("control").unwrap();
+    let (_s, h) = paused(
+        srv.address,
         "POST",
         "/v2/preflight/blobs/uploads/",
         "writer",
@@ -189,95 +122,58 @@ async fn preflight_rejects_invalid_headers_without_spooling_and_rechecks_concurr
         "",
     )
     .await;
-    assert!(headers.starts_with("HTTP/1.1 413 "));
-    no_spool_files(&spool);
-    assert_eq!(records.load("control").unwrap(), control);
-    drop(socket);
-    assert_eq!(pool.blob().stats().unwrap().pending_operations, 0);
+    assert!(h.starts_with("HTTP/1.1 413 "));
+    no_spools(&spool);
+    assert_eq!(
+        (
+            recs.load("control").unwrap(),
+            p.blob().stats().unwrap().pending_operations
+        ),
+        (c0, 0)
+    );
 
     // 2. Concurrent append rechecks offset and phase after body without locking out siblings.
-    let location = begin(server.address, "concurrent", "writer").await;
-    let (mut socket, headers) = paused(
-        server.address,
+    let loc = srv.begin("concurrent").await;
+    let (mut sock, h) = paused(
+        srv.address,
         "PATCH",
-        &client::path(&location),
+        &path(&loc),
         "writer",
         1,
         "Content-Range: 0-0\r\n",
     )
     .await;
-    assert!(headers.starts_with("HTTP/1.1 100 "));
-    no_spool_files(&spool);
-    let winner = client::call(
-        server.address,
-        "PATCH",
-        &client::path(&location),
-        b"b",
-        &[("content-range", "0-0")],
-        Some("writer"),
-    )
-    .await;
-    assert_eq!(winner.status, 202);
-    socket.write_all(b"a").await.unwrap();
-    let rejected = read_headers(&mut socket).await;
-    assert!(rejected.starts_with("HTTP/1.1 416 "), "{rejected}");
-    assert!(rejected.to_lowercase().contains("range: 0-0\r\n"));
-    drop(socket);
-    no_spool_files(&spool);
-    let complete = client::call(
-        server.address,
-        "PUT",
-        &client::parameter(&location, "digest", &client::digest(b"b")),
-        &[],
-        &[],
-        Some("writer"),
-    )
-    .await;
-    assert_eq!(complete.status, 201);
-    let body = client::call(
-        server.address,
-        "GET",
-        &client::path(&complete.location()),
-        &[],
-        &[],
-        Some("reader"),
-    )
-    .await;
-    assert_eq!(body.body, b"b");
+    assert!(h.starts_with("HTTP/1.1 100 "));
+    no_spools(&spool);
+    assert_eq!(srv.patch(&loc, b"b", Some("0-0")).await.status, 202);
+    sock.write_all(b"a").await.unwrap();
+    let rej = read_head(&mut sock).await;
+    assert!(rej.starts_with("HTTP/1.1 416 ") && rej.to_lowercase().contains("range: 0-0\r\n"));
+    drop(sock);
+    no_spools(&spool);
+    let done = srv.put(&param(&loc, "digest", &digest(b"b")), &[]).await;
+    assert_eq!(done.status, 201);
+    assert_eq!(srv.get(&path(&done.location())).await.body, b"b");
 
-    // Empty chunked PATCH must still recheck session phase after concurrent finalization.
-    let location = begin(server.address, "concurrent", "writer").await;
-    let mut socket = tokio::net::TcpStream::connect(server.address)
-        .await
-        .unwrap();
-    socket
-        .write_all(
-            format!(
-                "PATCH {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer writer\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
-                client::path(&location),
-                server.address
-            )
-            .as_bytes(),
-        )
-        .await
-        .unwrap();
-    assert!(read_headers(&mut socket).await.starts_with("HTTP/1.1 100 "));
+    // Empty chunked PATCH rechecks session phase after concurrent finalization.
+    let loc = srv.begin("concurrent").await;
+    let mut sock = tokio::net::TcpStream::connect(srv.address).await.unwrap();
+    let raw = format!(
+        "PATCH {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer writer\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n",
+        path(&loc),
+        srv.address
+    );
+    sock.write_all(raw.as_bytes()).await.unwrap();
+    assert!(read_head(&mut sock).await.starts_with("HTTP/1.1 100 "));
     assert_eq!(
-        client::call(
-            server.address,
-            "PUT",
-            &client::parameter(&location, "digest", &client::digest(b"")),
-            &[],
-            &[],
-            Some("writer")
-        )
-        .await
-        .status,
+        srv.put(&param(&loc, "digest", &digest(b"")), &[])
+            .await
+            .status,
         201
     );
-    socket.write_all(b"0\r\n\r\n").await.unwrap();
-    assert!(read_headers(&mut socket).await.starts_with("HTTP/1.1 404 "));
-    drop(socket);
-    no_spool_files(&spool);
-    server.stop().await;
+    sock.write_all(b"0\r\n\r\n").await.unwrap();
+    assert!(read_head(&mut sock).await.starts_with("HTTP/1.1 404 "));
+    drop(sock);
+    no_spools(&spool);
+    srv.stop().await;
 }

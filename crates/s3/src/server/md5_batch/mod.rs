@@ -276,11 +276,11 @@ mod tests {
     #[tokio::test]
     async fn md5_batch_tracks_peers_fragment_independence_parallel_lanes_and_cancellation()
     -> io::Result<()> {
-        let queue = Queue::default();
-        let first = queue.begin_body();
+        let q = Queue::default();
+        let first = q.begin_body();
         assert!(!first.has_peer());
         {
-            let second = queue.begin_body();
+            let second = q.begin_body();
             assert!(first.has_peer() && second.has_peer());
         }
         assert!(!first.has_peer());
@@ -289,36 +289,31 @@ mod tests {
         let bytes: Vec<_> = (0..(2 * WINDOW + 57))
             .map(|i| (i * 13 % 253) as u8)
             .collect();
-        let expected: [u8; 16] = md5::Md5::digest(&bytes).into();
+        let want: [u8; 16] = md5::Md5::digest(&bytes).into();
         for step in [1, 2023, WINDOW, WINDOW + 1, bytes.len()] {
-            let mut calls = 0;
-            let mut batched = Batched::new(Box::new(()));
-            for fragment in bytes.chunks(step) {
-                batched
-                    .update(fragment, &queue, async { calls += 1 })
-                    .await?;
+            let (mut calls, mut b) = (0, Batched::new(Box::new(())));
+            for frag in bytes.chunks(step) {
+                b.update(frag, &q, async { calls += 1 }).await?;
             }
-            assert_eq!(calls, bytes.len().div_ceil(step));
-            assert_eq!(batched.finish()?.0, expected);
+            assert_eq!((calls, b.finish()?.0), (bytes.len().div_ceil(step), want));
         }
 
         for count in [2, 4] {
-            let bytes: Vec<_> = (0..count).map(|lane| vec![lane as u8; WINDOW]).collect();
-            let jobs: Vec<_> = bytes
+            let lanes: Vec<_> = (0..count).map(|l| vec![l as u8; WINDOW]).collect();
+            let jobs: Vec<_> = lanes
                 .iter()
-                .map(|bytes| {
-                    queue
-                        .register(Input {
-                            state: INITIAL_STATE,
-                            buffer: bytes.clone(),
-                            parallel_bytes: 0,
-                            _charge: Box::new(()),
-                        })
-                        .ok()
-                        .unwrap()
+                .map(|b| {
+                    q.register(Input {
+                        state: INITIAL_STATE,
+                        buffer: b.clone(),
+                        parallel_bytes: 0,
+                        _charge: Box::new(()),
+                    })
+                    .ok()
+                    .unwrap()
                 })
                 .collect();
-            for (job, bytes) in jobs.into_iter().zip(bytes) {
+            for (job, lane) in jobs.into_iter().zip(lanes) {
                 let mut input = job.resolve().await?;
                 assert_eq!(input.parallel_bytes, WINDOW);
                 input.buffer.clear();
@@ -328,16 +323,15 @@ mod tests {
                 }
                 .finish()?
                 .0;
-                let expected: [u8; 16] = md5::Md5::digest(bytes).into();
-                assert_eq!(got, expected);
+                assert_eq!(got, <[u8; 16]>::from(md5::Md5::digest(lane)));
             }
         }
         let mut input = Batched::new(Box::new(())).input.unwrap();
         input.buffer.resize(WINDOW, 0);
-        let registered = queue.register(input).ok().unwrap();
-        assert_eq!(queue.waiting.lock().unwrap().len(), 1);
-        drop(registered);
-        assert!(queue.waiting.lock().unwrap().is_empty());
+        let reg = q.register(input).ok().unwrap();
+        assert_eq!(q.waiting.lock().unwrap().len(), 1);
+        drop(reg);
+        assert!(q.waiting.lock().unwrap().is_empty());
         Ok(())
     }
 }
