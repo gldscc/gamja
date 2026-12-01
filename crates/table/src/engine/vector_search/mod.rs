@@ -64,7 +64,11 @@ impl TableEngine {
         vidx_id: u32,
     ) -> Result<Option<Arc<CachedSpfreshIndex>>> {
         let snap_gen = snap.generation();
-        if let Some(cached) = self.spfresh_indexes.load().get(&(table_id, vidx_id))
+        if let Some(cached) = self
+            .vector_registry
+            .spfresh_indexes()
+            .load()
+            .get(&(table_id, vidx_id))
             && cached.is_valid_for(snap_gen)
         {
             return Ok(Some(Arc::clone(cached)));
@@ -79,7 +83,7 @@ impl TableEngine {
             Arc::clone(&gen_state),
             gen_before,
             snap_gen,
-            Arc::clone(&self.vector_perf),
+            Arc::clone(self.cold_runtime.perf()),
         )?
         else {
             return Ok(None);
@@ -88,11 +92,11 @@ impl TableEngine {
         if snap_gen >= gen_state.min_store_gen.load(AtomicOrdering::Acquire)
             && gen_state.epoch.load(AtomicOrdering::Acquire) == gen_before
         {
-            let chosen =
-                self.spfresh_indexes
-                    .insert_unless((table_id, vidx_id), opened, |existing| {
-                        existing.is_valid_for(snap_gen)
-                    });
+            let chosen = self.vector_registry.spfresh_indexes().insert_unless(
+                (table_id, vidx_id),
+                opened,
+                |existing| existing.is_valid_for(snap_gen),
+            );
             return Ok(Some(chosen));
         }
         Ok(Some(opened))
@@ -311,9 +315,10 @@ impl TableEngine {
             },
         )?;
 
-        self.vector_perf.record_cascade(&cascade_stats);
+        let perf = self.cold_runtime.perf();
+        perf.record_cascade(&cascade_stats);
         if cached.directory.config.quantizer_kind == QuantizerKind::RaBitQ4 && probed > 0 {
-            self.vector_perf.rabitq4_fastscan_queries_total.inc();
+            perf.rabitq4_fastscan_queries_total.inc();
         }
         Ok((hits, probed))
     }

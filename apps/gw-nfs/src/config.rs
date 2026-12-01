@@ -8,9 +8,24 @@ use std::{
     path::Path,
 };
 use transport::{
-    BootstrapConfig, DEFAULT_CONFIG_BYTES, EnvReader, default_agent_wait_secs, default_drain_secs,
-    default_metrics_bind, default_true, loopback_addr, read_bounded_utf8_config,
-    validate_distinct_metrics_port,
+    BootstrapConfig, EnvReader, default_agent_wait_secs, default_drain_secs, default_metrics_bind,
+    default_true,
+    gateway::{
+        GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
+        load_gateway_config_from_env, read_gateway_config_file,
+    },
+    loopback_addr,
+};
+
+const BASE_SPEC: GatewayBaseSpec = GatewayBaseSpec {
+    service_name: "gamja-gw-nfs",
+    bind_env_key: "GAMJA_NFS_BIND",
+    invalid_bind_err: "invalid GAMJA_NFS_BIND",
+    config_too_large_err: "gamja-gw-nfs config exceeds 128 KiB",
+    config_utf8_err: "gamja-gw-nfs config must be UTF-8",
+    invalid_toml_err: "invalid gamja-gw-nfs TOML config",
+    invalid_limits_err: "invalid gamja-gw-nfs limits",
+    port_collision_err: "NFS bind and metrics_bind cannot share a port",
 };
 
 /// Parsed allowed peer lists: exact IP addresses and `(network, prefix_len)` CIDRs.
@@ -92,9 +107,10 @@ pub struct NfsGatewayConfig {
 
 impl Default for NfsGatewayConfig {
     fn default() -> Self {
+        let base = GatewayBaseConfig::with_bind(default_bind());
         Self {
-            bind: default_bind(),
-            metrics_bind: default_metrics_bind(),
+            bind: base.bind,
+            metrics_bind: base.metrics_bind,
             state_dataset: default_dataset(),
             root_dataset: None,
             allowed_peers: default_allowed_peers(),
@@ -107,26 +123,51 @@ impl Default for NfsGatewayConfig {
             max_io_bytes: default_io_bytes(),
             max_replay_bytes: default_replay_bytes(),
             lease_seconds: default_lease_secs(),
-            drain_timeout_seconds: default_drain_secs(),
-            agent_wait_seconds: default_agent_wait_secs(),
-            bootstrap: None,
+            drain_timeout_seconds: base.drain_timeout_seconds,
+            agent_wait_seconds: base.agent_wait_seconds,
+            bootstrap: base.bootstrap,
         }
     }
 }
 
 impl NfsGatewayConfig {
+    /// Borrow the shared base gateway settings (`bind`, metrics, drain, agent wait, bootstrap).
+    pub fn base(&self) -> GatewayBaseView<'_> {
+        GatewayBaseView {
+            bind: self.bind,
+            metrics_bind: self.metrics_bind,
+            drain_timeout_seconds: self.drain_timeout_seconds,
+            agent_wait_seconds: self.agent_wait_seconds,
+            bootstrap: self.bootstrap.as_ref(),
+        }
+    }
+
+    /// Materialize an owned [`GatewayBaseConfig`] snapshot of the shared base fields.
+    pub fn to_base_config(&self) -> GatewayBaseConfig {
+        self.base().to_owned_config()
+    }
+
+    fn base_mut(&mut self) -> GatewayBaseViewMut<'_> {
+        GatewayBaseViewMut {
+            bind: &mut self.bind,
+            metrics_bind: &mut self.metrics_bind,
+            drain_timeout_seconds: &mut self.drain_timeout_seconds,
+            agent_wait_seconds: &mut self.agent_wait_seconds,
+            bootstrap: &mut self.bootstrap,
+        }
+    }
+
     pub fn read(path: &Path) -> Result<Self> {
-        let text = read_bounded_utf8_config(
+        read_gateway_config_file(
             path,
-            DEFAULT_CONFIG_BYTES,
-            "gamja-gw-nfs config exceeds 128 KiB",
-            "gamja-gw-nfs config must be UTF-8",
-        )?;
-        let mut cfg: Self = toml::from_str(&text)
-            .map_err(|_| Error::InvalidArgument("invalid gamja-gw-nfs TOML config"))?;
-        cfg.apply_env_with(|k| std::env::var(k).ok())?;
-        cfg.validate()?;
-        Ok(cfg)
+            &BASE_SPEC,
+            |text| {
+                toml::from_str(text).map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err))
+            },
+            |_, _| {},
+            |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
+            Self::validate,
+        )
     }
 
     pub fn from_env() -> Result<Self> {
@@ -134,16 +175,12 @@ impl NfsGatewayConfig {
     }
 
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let mut cfg = Self::default();
-        cfg.apply_env_with(get)?;
-        cfg.validate()?;
-        Ok(cfg)
+        load_gateway_config_from_env(get, Self::apply_env_with, Self::validate)
     }
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        env.set_parsed("GAMJA_NFS_BIND", &mut self.bind, "invalid GAMJA_NFS_BIND")?;
-        env.set_metrics_bind(&mut self.metrics_bind)?;
+        self.base_mut().apply_env(&env, &BASE_SPEC)?;
         if let Some(ds) = env.parse::<u64>("GAMJA_NFS_DATASET", "invalid GAMJA_NFS_DATASET")? {
             self.state_dataset = ds;
             self.root_dataset = Some(ds);
@@ -160,12 +197,7 @@ impl NfsGatewayConfig {
             "GAMJA_NFS_LEASE_SECS",
             &mut self.lease_seconds,
             "invalid GAMJA_NFS_LEASE_SECS",
-        )?;
-        env.apply_drain_and_agent_wait(
-            &mut self.drain_timeout_seconds,
-            &mut self.agent_wait_seconds,
-        )?;
-        env.apply_bootstrap_settings(&mut self.bootstrap)
+        )
     }
 
     pub fn parse_allowed_peers(&self) -> Result<AllowedPeers> {
@@ -191,7 +223,7 @@ impl NfsGatewayConfig {
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        BootstrapSettings::resolve(self.bootstrap.as_ref(), "gamja-gw-nfs")
+        self.base().build_bootstrap_config(BASE_SPEC.service_name)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -209,18 +241,34 @@ impl NfsGatewayConfig {
             || self.max_replay_bytes > 16 * 1024 * 1024
             || self.lease_seconds == 0
             || self.lease_seconds > 3600
-            || !(5..=600).contains(&self.drain_timeout_seconds)
         {
-            return Err(Error::InvalidArgument("invalid gamja-gw-nfs limits"));
+            return Err(Error::InvalidArgument(BASE_SPEC.invalid_limits_err));
         }
-        validate_distinct_metrics_port(
-            self.bind,
-            self.metrics_bind,
-            "NFS bind and metrics_bind cannot share a port",
-        )?;
-        if self.bootstrap.is_some() {
-            let _ = self.build_bootstrap_config()?;
-        }
-        Ok(())
+        self.base().validate(&BASE_SPEC)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toml_defaults_env_overrides_and_base_validation() {
+        let legacy: NfsGatewayConfig = toml::from_str("").unwrap();
+        assert_eq!(legacy.bind, loopback_addr(2049));
+        assert_eq!(legacy.to_base_config().drain_timeout_seconds, 30);
+        legacy.validate().unwrap();
+        assert!(toml::from_str::<NfsGatewayConfig>("unknown_key = 1\n").is_err());
+
+        let from_env = NfsGatewayConfig::from_env_with(|k| match k {
+            "GAMJA_NFS_BIND" => Some("127.0.0.1:2050".into()),
+            "GAMJA_METRICS_BIND" => Some("off".into()),
+            "GAMJA_DRAIN_TIMEOUT_SECS" => Some("60".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(from_env.bind, loopback_addr(2050));
+        assert_eq!(from_env.metrics_bind, None);
+        assert_eq!(from_env.drain_timeout_seconds, 60);
     }
 }

@@ -8,11 +8,25 @@ use std::{
     path::{Path, PathBuf},
 };
 use transport::{
-    BootstrapConfig, DEFAULT_CONFIG_BYTES, EnvReader, default_agent_wait_secs, default_connections,
-    default_drain_secs, default_metrics_bind, default_spool_bytes, default_stream_bytes,
-    default_stream_count, default_timeout_secs, default_true, default_workers, loopback_addr,
-    read_bounded_utf8_config, resolve_relative_path, split_csv_entries,
-    validate_distinct_metrics_port,
+    BootstrapConfig, EnvReader, default_agent_wait_secs, default_connections, default_drain_secs,
+    default_metrics_bind, default_spool_bytes, default_stream_bytes, default_stream_count,
+    default_timeout_secs, default_true, default_workers,
+    gateway::{
+        GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
+        GatewayRuntimeLimits, load_gateway_config_from_env, read_gateway_config_file,
+    },
+    loopback_addr, resolve_relative_path, split_csv_entries,
+};
+
+const BASE_SPEC: GatewayBaseSpec = GatewayBaseSpec {
+    service_name: "gamja-gw-s3",
+    bind_env_key: "GAMJA_S3_BIND",
+    invalid_bind_err: "invalid GAMJA_S3_BIND",
+    config_too_large_err: "gamja-gw-s3 config exceeds 128 KiB",
+    config_utf8_err: "gamja-gw-s3 config must be UTF-8",
+    invalid_toml_err: "invalid gamja-gw-s3 TOML config",
+    invalid_limits_err: "invalid gamja-gw-s3 resource limits",
+    port_collision_err: "S3 bind and metrics_bind cannot share a port",
 };
 
 const fn default_bind() -> SocketAddr {
@@ -108,49 +122,79 @@ pub struct S3GatewayConfig {
 
 impl Default for S3GatewayConfig {
     fn default() -> Self {
+        let base = GatewayBaseConfig::with_bind(default_bind());
+        let runtime = GatewayRuntimeLimits::default();
         Self {
-            bind: default_bind(),
-            metrics_bind: default_metrics_bind(),
+            bind: base.bind,
+            metrics_bind: base.metrics_bind,
             work_directory: default_work_dir(),
             buckets: BTreeMap::new(),
             static_credentials: Vec::new(),
             use_identity_authority: true,
             auth: AuthSettings::default(),
-            bootstrap: None,
+            bootstrap: base.bootstrap,
             max_connections: default_connections(),
             max_active_requests: default_active_requests(),
             storage_workers: default_workers(),
             read_workers: default_workers(),
-            max_blocking_workers: default_workers(),
-            io_worker_threads: None,
+            max_blocking_workers: runtime.max_blocking_workers,
+            io_worker_threads: runtime.io_worker_threads,
             stream_buffer_bytes: default_stream_bytes(),
             stream_buffer_count: default_stream_count(),
             max_object_bytes: default_object_bytes(),
             max_spool_bytes: default_spool_bytes(),
             request_timeout_seconds: default_timeout_secs(),
-            drain_timeout_seconds: default_drain_secs(),
+            drain_timeout_seconds: base.drain_timeout_seconds,
             max_multipart_uploads: default_multipart_uploads(),
             multipart_ttl_seconds: default_multipart_ttl_secs(),
-            agent_wait_seconds: default_agent_wait_secs(),
+            agent_wait_seconds: base.agent_wait_seconds,
         }
     }
 }
 
 impl S3GatewayConfig {
+    /// Borrow the shared base gateway settings (`bind`, metrics, drain, agent wait, bootstrap).
+    pub fn base(&self) -> GatewayBaseView<'_> {
+        GatewayBaseView {
+            bind: self.bind,
+            metrics_bind: self.metrics_bind,
+            drain_timeout_seconds: self.drain_timeout_seconds,
+            agent_wait_seconds: self.agent_wait_seconds,
+            bootstrap: self.bootstrap.as_ref(),
+        }
+    }
+
+    /// Materialize an owned [`GatewayBaseConfig`] snapshot of the shared base fields.
+    pub fn to_base_config(&self) -> GatewayBaseConfig {
+        self.base().to_owned_config()
+    }
+
+    /// Return the shared async runtime worker limits.
+    pub const fn runtime_limits(&self) -> GatewayRuntimeLimits {
+        GatewayRuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
+    }
+
+    fn base_mut(&mut self) -> GatewayBaseViewMut<'_> {
+        GatewayBaseViewMut {
+            bind: &mut self.bind,
+            metrics_bind: &mut self.metrics_bind,
+            drain_timeout_seconds: &mut self.drain_timeout_seconds,
+            agent_wait_seconds: &mut self.agent_wait_seconds,
+            bootstrap: &mut self.bootstrap,
+        }
+    }
+
     pub fn read(path: &Path) -> Result<Self> {
-        let text = read_bounded_utf8_config(
+        read_gateway_config_file(
             path,
-            DEFAULT_CONFIG_BYTES,
-            "gamja-gw-s3 config exceeds 128 KiB",
-            "gamja-gw-s3 config must be UTF-8",
-        )?;
-        let mut cfg: Self = toml::from_str(&text)
-            .map_err(|_| Error::InvalidArgument("invalid gamja-gw-s3 TOML config"))?;
-        let base = path.parent().unwrap_or_else(|| Path::new("."));
-        resolve_relative_path(base, &mut cfg.work_directory);
-        cfg.apply_env_with(|k| std::env::var(k).ok())?;
-        cfg.validate()?;
-        Ok(cfg)
+            &BASE_SPEC,
+            |text| {
+                toml::from_str(text).map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err))
+            },
+            |base, cfg| resolve_relative_path(base, &mut cfg.work_directory),
+            |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
+            Self::validate,
+        )
     }
 
     pub fn from_env() -> Result<Self> {
@@ -158,16 +202,12 @@ impl S3GatewayConfig {
     }
 
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let mut cfg = Self::default();
-        cfg.apply_env_with(get)?;
-        cfg.validate()?;
-        Ok(cfg)
+        load_gateway_config_from_env(get, Self::apply_env_with, Self::validate)
     }
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        env.set_parsed("GAMJA_S3_BIND", &mut self.bind, "invalid GAMJA_S3_BIND")?;
-        env.set_metrics_bind(&mut self.metrics_bind)?;
+        self.base_mut().apply_env(&env, &BASE_SPEC)?;
         env.set_path("GAMJA_S3_WORK_DIR", &mut self.work_directory);
         env.apply_origin_security_env(
             &["GAMJA_PUBLIC_ORIGIN"],
@@ -187,10 +227,6 @@ impl S3GatewayConfig {
             "GAMJA_S3_BUCKETS entries must be <name>=<dataset_id>",
             "invalid bucket dataset id",
         )?;
-        env.apply_drain_and_agent_wait(
-            &mut self.drain_timeout_seconds,
-            &mut self.agent_wait_seconds,
-        )?;
         env.set_bool("GAMJA_S3_USE_IDENTITY", &mut self.use_identity_authority)?;
         if let (Some(ak), Some(sk)) = (
             env.get("GAMJA_S3_ACCESS_KEY"),
@@ -208,11 +244,11 @@ impl S3GatewayConfig {
                 write: true,
             });
         }
-        env.apply_bootstrap_settings(&mut self.bootstrap)
+        Ok(())
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        BootstrapSettings::resolve(self.bootstrap.as_ref(), "gamja-gw-s3")
+        self.base().build_bootstrap_config(BASE_SPEC.service_name)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -232,32 +268,20 @@ impl S3GatewayConfig {
             || self.storage_workers > 64
             || self.read_workers == 0
             || self.read_workers > 64
-            || self.max_blocking_workers == 0
-            || self.max_blocking_workers > 64
-            || self.io_worker_threads.is_some_and(|w| w == 0 || w > 64)
             || !(4096..=256 * 1024).contains(&self.stream_buffer_bytes)
             || !(1..=8).contains(&self.stream_buffer_count)
             || self.max_object_bytes == 0
             || self.max_spool_bytes < self.max_object_bytes
             || self.request_timeout_seconds == 0
-            || !(5..=600).contains(&self.drain_timeout_seconds)
             || self.max_multipart_uploads == 0
             || self.max_multipart_uploads > 8192
             || self.multipart_ttl_seconds == 0
         {
-            return Err(Error::InvalidArgument(
-                "invalid gamja-gw-s3 resource limits",
-            ));
+            return Err(Error::InvalidArgument(BASE_SPEC.invalid_limits_err));
         }
-        validate_distinct_metrics_port(
-            self.bind,
-            self.metrics_bind,
-            "S3 bind and metrics_bind cannot share a port",
-        )?;
-        if self.bootstrap.is_some() {
-            let _ = self.build_bootstrap_config()?;
-        }
-        Ok(())
+        self.runtime_limits()
+            .validate(64, BASE_SPEC.invalid_limits_err)?;
+        self.base().validate(&BASE_SPEC)
     }
 }
 

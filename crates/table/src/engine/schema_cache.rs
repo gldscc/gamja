@@ -1,4 +1,4 @@
-//! Lock-free epoch-validated table schema cache and schema lookup operations.
+//! Lock-free epoch-validated table schema catalog, DDL lock, and schema lookup operations.
 
 use crate::{
     engine::{TableEngine, WriteContext, WriteOpKind, codec, registry::CowMap, store_io},
@@ -6,6 +6,7 @@ use crate::{
 };
 use contracts::table::{TableId, TableName, TableSchema, decode_table_schema};
 use model::{Error, Result};
+use parking_lot::{Mutex, MutexGuard};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -18,11 +19,13 @@ struct CachedTableSchema {
     ddl_epoch: u64,
 }
 
-/// Shared lock-free schema & name-pointer cache with DDL epoch and generation validation.
+/// Cohesive schema catalog subsystem: lock-free schema/name caches, DDL serialization lock,
+/// and epoch/generation validation state.
 #[derive(Clone)]
-pub(super) struct SchemaCache {
+pub(super) struct SchemaCatalog {
     schemas: Arc<CowMap<TableId, CachedTableSchema>>,
     names: Arc<CowMap<String, TableId>>,
+    ddl_lock: Arc<Mutex<()>>,
     ddl_epoch: Arc<AtomicU64>,
     ddl_gen: Arc<AtomicU64>,
     known_gen: Arc<AtomicU64>,
@@ -30,17 +33,23 @@ pub(super) struct SchemaCache {
     snap_lookups: Arc<AtomicU64>,
 }
 
-impl SchemaCache {
+impl SchemaCatalog {
     pub(super) fn new() -> Self {
         Self {
             schemas: Arc::new(CowMap::new()),
             names: Arc::new(CowMap::new()),
+            ddl_lock: Arc::new(Mutex::new(())),
             ddl_epoch: Arc::new(AtomicU64::new(0)),
             ddl_gen: Arc::new(AtomicU64::new(0)),
             known_gen: Arc::new(AtomicU64::new(0)),
             #[cfg(test)]
             snap_lookups: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    #[inline]
+    pub(super) fn lock_ddl(&self) -> MutexGuard<'_, ()> {
+        self.ddl_lock.lock()
     }
 
     pub(super) fn record_created(&self, schema: &TableSchema, commit_gen: u64) {
@@ -75,6 +84,101 @@ impl SchemaCache {
         self.ddl_epoch.fetch_add(1, Ordering::AcqRel);
         self.schemas.remove(&table_id);
         self.names.remove(&table_name.to_owned());
+    }
+
+    pub(super) fn note_non_ddl_commit(&self, pre_gen: Option<u64>, post_gen: u64) {
+        let known = self.known_gen.load(Ordering::Acquire);
+        let safe_to_advance = if known == 0 {
+            pre_gen.is_some_and(|g| post_gen == g.saturating_add(1))
+        } else {
+            pre_gen.is_some_and(|g| g <= known) && post_gen >= known
+        };
+        if safe_to_advance {
+            self.known_gen.fetch_max(post_gen, Ordering::AcqRel);
+        }
+    }
+
+    pub(super) fn get_from_snap(
+        &self,
+        snap: &volume::Snapshot,
+        table_id: TableId,
+    ) -> Result<Arc<TableSchema>> {
+        table_id.validate()?;
+        let snap_gen = snap.generation();
+        let ddl_epoch = self.ddl_epoch.load(Ordering::Acquire);
+        let known_gen = self.known_gen.load(Ordering::Acquire);
+        let cached = {
+            let schemas = self.schemas.load();
+            if let Some(entry) = schemas.get(&table_id) {
+                if entry.ddl_epoch == ddl_epoch
+                    && snap_gen >= entry.verified_snap_gen
+                    && (snap_gen == entry.verified_snap_gen || snap_gen <= known_gen)
+                {
+                    return Ok(Arc::clone(&entry.schema));
+                }
+                Some(entry.clone())
+            } else {
+                None
+            }
+        };
+
+        let schema_key = keys::meta_key(table_id, b"schema")?;
+        #[cfg(test)]
+        self.snap_lookups.fetch_add(1, Ordering::AcqRel);
+        let Some(raw) = snap.get(&schema_key)? else {
+            // Only evict when the snapshot is at least as new as the cached entry;
+            // historical `as_of` snapshots before `create_table` must not evict live schemas.
+            if let Some(entry) = cached
+                && snap_gen >= entry.verified_snap_gen
+            {
+                self.schemas
+                    .remove_if(&table_id, |cur| cur.verified_snap_gen <= snap_gen);
+                self.names
+                    .remove_if(&entry.schema.name, |&cur_id| cur_id == table_id);
+            }
+            return Err(Error::NotFound);
+        };
+
+        let schema = Arc::new(decode_table_schema(&raw)?);
+        let is_live_epoch = self.ddl_epoch.load(Ordering::Acquire) == ddl_epoch
+            && snap_gen >= self.ddl_gen.load(Ordering::Acquire);
+        if is_live_epoch {
+            let inserted = self.schemas.update_if(
+                |schemas| {
+                    if self.ddl_epoch.load(Ordering::Acquire) != ddl_epoch {
+                        return false;
+                    }
+                    match schemas.get(&table_id) {
+                        Some(existing) if existing.ddl_epoch == ddl_epoch => {
+                            snap_gen >= existing.verified_snap_gen
+                        }
+                        _ => true,
+                    }
+                },
+                |schemas| {
+                    schemas.insert(
+                        table_id,
+                        CachedTableSchema {
+                            schema: Arc::clone(&schema),
+                            verified_snap_gen: snap_gen,
+                            ddl_epoch,
+                        },
+                    );
+                },
+            );
+            if inserted && self.ddl_epoch.load(Ordering::Acquire) == ddl_epoch {
+                self.names.insert(schema.name.clone(), table_id);
+            }
+        }
+        Ok(schema)
+    }
+
+    pub(super) fn cached_id_by_name(&self, name: &str) -> Option<TableId> {
+        self.names.load().get(name).copied()
+    }
+
+    pub(super) fn evict_name_if(&self, name: &str, expected_id: TableId) {
+        self.names.remove_if(name, |&cur_id| cur_id == expected_id);
     }
 
     #[cfg(test)]
@@ -115,17 +219,7 @@ impl TableEngine {
         let Ok(post_gen) = self.store.generation() else {
             return;
         };
-        let known = self.schema_cache.known_gen.load(Ordering::Acquire);
-        let safe_to_advance = if known == 0 {
-            pre_gen.is_some_and(|g| post_gen == g.saturating_add(1))
-        } else {
-            pre_gen.is_some_and(|g| g <= known) && post_gen >= known
-        };
-        if safe_to_advance {
-            self.schema_cache
-                .known_gen
-                .fetch_max(post_gen, Ordering::AcqRel);
-        }
+        self.schema_catalog.note_non_ddl_commit(pre_gen, post_gen);
     }
 
     pub(crate) fn get_table_schema_from_snap(
@@ -133,92 +227,16 @@ impl TableEngine {
         snap: &volume::Snapshot,
         table_id: TableId,
     ) -> Result<Arc<TableSchema>> {
-        table_id.validate()?;
-        let snap_gen = snap.generation();
-        let ddl_epoch = self.schema_cache.ddl_epoch.load(Ordering::Acquire);
-        let known_gen = self.schema_cache.known_gen.load(Ordering::Acquire);
-        let cached = {
-            let schemas = self.schema_cache.schemas.load();
-            if let Some(entry) = schemas.get(&table_id) {
-                if entry.ddl_epoch == ddl_epoch
-                    && snap_gen >= entry.verified_snap_gen
-                    && (snap_gen == entry.verified_snap_gen || snap_gen <= known_gen)
-                {
-                    return Ok(Arc::clone(&entry.schema));
-                }
-                Some(entry.clone())
-            } else {
-                None
-            }
-        };
-
-        let schema_key = keys::meta_key(table_id, b"schema")?;
-        #[cfg(test)]
-        self.schema_cache
-            .snap_lookups
-            .fetch_add(1, Ordering::AcqRel);
-        let Some(raw) = snap.get(&schema_key)? else {
-            // Only evict when the snapshot is at least as new as the cached entry;
-            // historical `as_of` snapshots before `create_table` must not evict live schemas.
-            if let Some(entry) = cached
-                && snap_gen >= entry.verified_snap_gen
-            {
-                self.schema_cache
-                    .schemas
-                    .remove_if(&table_id, |cur| cur.verified_snap_gen <= snap_gen);
-                self.schema_cache
-                    .names
-                    .remove_if(&entry.schema.name, |&cur_id| cur_id == table_id);
-            }
-            return Err(Error::NotFound);
-        };
-
-        let schema = Arc::new(decode_table_schema(&raw)?);
-        let is_live_epoch = self.schema_cache.ddl_epoch.load(Ordering::Acquire) == ddl_epoch
-            && snap_gen >= self.schema_cache.ddl_gen.load(Ordering::Acquire);
-        if is_live_epoch {
-            let inserted = self.schema_cache.schemas.update_if(
-                |schemas| {
-                    if self.schema_cache.ddl_epoch.load(Ordering::Acquire) != ddl_epoch {
-                        return false;
-                    }
-                    match schemas.get(&table_id) {
-                        Some(existing) if existing.ddl_epoch == ddl_epoch => {
-                            snap_gen >= existing.verified_snap_gen
-                        }
-                        _ => true,
-                    }
-                },
-                |schemas| {
-                    schemas.insert(
-                        table_id,
-                        CachedTableSchema {
-                            schema: Arc::clone(&schema),
-                            verified_snap_gen: snap_gen,
-                            ddl_epoch,
-                        },
-                    );
-                },
-            );
-            if inserted && self.schema_cache.ddl_epoch.load(Ordering::Acquire) == ddl_epoch {
-                self.schema_cache
-                    .names
-                    .insert(schema.name.clone(), table_id);
-            }
-        }
-        Ok(schema)
+        self.schema_catalog.get_from_snap(snap, table_id)
     }
 
     /// Looks up a table schema by validated `TableName`.
     pub fn get_table_schema_by_name(&self, name: &TableName) -> Result<Arc<TableSchema>> {
-        let cached_id = self.schema_cache.names.load().get(name.as_str()).copied();
-        if let Some(id) = cached_id {
+        if let Some(id) = self.schema_catalog.cached_id_by_name(name.as_str()) {
             match self.get_table_schema(id) {
                 Ok(schema) if schema.name == name.as_str() => return Ok(schema),
                 Ok(_) | Err(Error::NotFound) => {
-                    self.schema_cache
-                        .names
-                        .remove_if(name.as_str(), |&cur_id| cur_id == id);
+                    self.schema_catalog.evict_name_if(name.as_str(), id);
                 }
                 Err(err) => return Err(err),
             }

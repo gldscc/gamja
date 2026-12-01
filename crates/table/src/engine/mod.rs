@@ -7,6 +7,7 @@ pub mod bridge;
 pub mod codec;
 mod codec_meta;
 pub mod codec_tx_cdc;
+mod cold_runtime;
 mod ddl;
 pub mod hybrid_cache;
 pub mod hybrid_codec;
@@ -29,12 +30,10 @@ pub mod write_tx;
 
 use crate::{
     engine::{
-        hybrid_cache::{MultiVectorIndexCache, PayloadIndexCache, SparseIndexCache},
-        schema_cache::SchemaCache,
-        vector_tiering::{
-            AtomicVectorPerfMetrics, ColdPostingCache, ColdSparseCache, ColdVectorTierPort,
-            DEFAULT_COLD_CACHE_BYTES,
-        },
+        cold_runtime::ColdTierRuntime,
+        registry::VectorIndexRegistry,
+        schema_cache::SchemaCatalog,
+        vector_tiering::{AtomicVectorPerfMetrics, ColdVectorTierPort},
     },
     workers::{GsiApplier, SpfreshMaintainer},
 };
@@ -60,12 +59,16 @@ pub use bridge::{
     DurabilityBridge, NoopDurabilityBridge, StagedMutation, WriteContext, WriteOpKind,
 };
 pub(crate) use metrics::AtomicTableOps;
-pub(crate) use registry::{
-    CowMap, SpfreshGenMap, SpfreshIndexCache, VecDeltaTrackerMap, WriteLockShards,
-    write_lock_shard_index,
-};
+#[cfg(test)]
+use registry::SpfreshIndexCache;
+pub(crate) use registry::{CowMap, WriteLockShards, write_lock_shard_index};
 
 /// Embedded DynamoDB-compatible ordered NoSQL + SPFresh vector engine backed by `volume::Store`.
+///
+/// Acts as a cohesive Facade over three internal subsystems:
+/// - [`SchemaCatalog`]: lock-free schema/name caches, DDL lock, and epoch validation
+/// - [`VectorIndexRegistry`]: lock-free SPFresh/payload/sparse/multivec caches, generations, delta trackers, and maintenance lock
+/// - [`ColdTierRuntime`]: Cold Tier 2 range-read port, S3-FIFO caches, and atomic vector perf counters
 #[derive(Clone)]
 pub struct TableEngine {
     pub(crate) store: Arc<Store>,
@@ -74,20 +77,16 @@ pub struct TableEngine {
     pub(crate) write_timeout: Duration,
     pub(crate) now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) write_locks: Arc<WriteLockShards>,
-    pub(crate) ddl_lock: Arc<Mutex<()>>,
-    pub(crate) vector_maint_lock: Arc<Mutex<()>>,
-    schema_cache: SchemaCache,
     ops: Arc<CowMap<TableId, Arc<AtomicTableOps>>>,
-    pub(crate) spfresh_indexes: SpfreshIndexCache,
-    pub(crate) spfresh_gens: SpfreshGenMap,
-    pub(crate) vec_delta_trackers: VecDeltaTrackerMap,
-    pub(crate) payload_indexes: PayloadIndexCache,
-    pub(crate) sparse_indexes: SparseIndexCache,
-    pub(crate) multivec_indexes: MultiVectorIndexCache,
-    pub(crate) cold_tier: Option<Arc<dyn ColdVectorTierPort>>,
-    pub(crate) cold_cache: Arc<ColdPostingCache>,
-    pub(crate) cold_sparse_cache: Arc<ColdSparseCache>,
+    schema_catalog: SchemaCatalog,
+    vector_registry: VectorIndexRegistry,
+    cold_runtime: ColdTierRuntime,
+    /// Shared `Arc` aliases of subsystem internals kept for crate-sibling consumers outside
+    /// `engine/` (`workers::spfresh_maintainer` and crate-level tests).
+    pub(crate) vector_maint_lock: Arc<Mutex<()>>,
     pub(crate) vector_perf: Arc<AtomicVectorPerfMetrics>,
+    #[cfg(test)]
+    pub(crate) spfresh_indexes: SpfreshIndexCache,
 }
 
 impl TableEngine {
@@ -98,6 +97,13 @@ impl TableEngine {
 
     /// Opens a `TableEngine` atop `store` with a custom [`DurabilityBridge`].
     pub fn with_bridge(store: Arc<Store>, bridge: Arc<dyn DurabilityBridge>) -> Self {
+        let schema_catalog = SchemaCatalog::new();
+        let vector_registry = VectorIndexRegistry::new();
+        let cold_runtime = ColdTierRuntime::new();
+        let vector_maint_lock = Arc::clone(vector_registry.maint_lock_arc());
+        let vector_perf = Arc::clone(cold_runtime.perf());
+        #[cfg(test)]
+        let spfresh_indexes = Arc::clone(vector_registry.spfresh_indexes());
         Self {
             store,
             bridge,
@@ -105,39 +111,32 @@ impl TableEngine {
             write_timeout: Duration::from_secs(10),
             now_ms: Arc::new(system_now_ms),
             write_locks: Arc::new(std::array::from_fn(|_| CachePadded::new(Mutex::new(())))),
-            ddl_lock: Arc::new(Mutex::new(())),
-            vector_maint_lock: Arc::new(Mutex::new(())),
-            schema_cache: SchemaCache::new(),
             ops: Arc::new(CowMap::new()),
-            spfresh_indexes: Arc::new(CowMap::new()),
-            spfresh_gens: Arc::new(CowMap::new()),
-            vec_delta_trackers: Arc::new(CowMap::new()),
-            payload_indexes: Arc::new(CowMap::new()),
-            sparse_indexes: Arc::new(CowMap::new()),
-            multivec_indexes: Arc::new(CowMap::new()),
-            cold_tier: None,
-            cold_cache: Arc::new(ColdPostingCache::new(DEFAULT_COLD_CACHE_BYTES)),
-            cold_sparse_cache: Arc::new(ColdSparseCache::new(DEFAULT_COLD_CACHE_BYTES)),
-            vector_perf: Arc::new(AtomicVectorPerfMetrics::default()),
+            schema_catalog,
+            vector_registry,
+            cold_runtime,
+            vector_maint_lock,
+            vector_perf,
+            #[cfg(test)]
+            spfresh_indexes,
         }
     }
 
     /// Attaches a Cold Tier 2 `LRC(12,2,2)` range-read port for seamless Tier 2 vector queries.
     pub fn with_cold_tier(mut self, tier: Arc<dyn ColdVectorTierPort>) -> Self {
-        self.cold_tier = Some(tier);
+        self.cold_runtime.set_cold_tier(tier);
         self
     }
 
     /// Configures the byte budget for the bounded S3-FIFO Cold Tier 2 posting cache.
     pub fn with_cold_cache_bytes(mut self, max_bytes: usize) -> Self {
-        self.cold_cache = Arc::new(ColdPostingCache::new(max_bytes));
-        self.cold_sparse_cache = Arc::new(ColdSparseCache::new(max_bytes));
+        self.cold_runtime.set_cold_cache_bytes(max_bytes);
         self
     }
 
     /// Returns the attached Cold Tier 2 vector port, if any.
     pub fn cold_tier(&self) -> Option<&Arc<dyn ColdVectorTierPort>> {
-        self.cold_tier.as_ref()
+        self.cold_runtime.cold_tier()
     }
 
     /// Overrides the logical `PartitionId` stamped into emitted CDC events.
@@ -186,10 +185,7 @@ impl TableEngine {
         table_id: TableId,
         vidx_id: u32,
     ) -> Arc<vector_search::SpfreshIndexGeneration> {
-        self.spfresh_gens
-            .get_or_insert_with((table_id, vidx_id), || {
-                Arc::new(vector_search::SpfreshIndexGeneration::default())
-            })
+        self.vector_registry.spfresh_gen_state(table_id, vidx_id)
     }
 
     pub(crate) fn vec_delta_tracker(
@@ -197,17 +193,15 @@ impl TableEngine {
         table_id: TableId,
         vidx_id: u32,
     ) -> Arc<vector_search::VecDeltaTracker> {
-        self.vec_delta_trackers
-            .get_or_insert_with((table_id, vidx_id), || {
-                Arc::new(vector_search::VecDeltaTracker::new())
-            })
+        self.vector_registry.vec_delta_tracker(table_id, vidx_id)
     }
 
     pub(crate) fn invalidate_spfresh_index(&self, table_id: TableId, vidx_id: u32) {
         let store_gen = self.store.generation().unwrap_or(0);
-        self.spfresh_gen_state(table_id, vidx_id).bump_at(store_gen);
-        self.spfresh_indexes.remove(&(table_id, vidx_id));
-        self.cold_cache.invalidate_index(table_id, vidx_id);
+        self.vector_registry
+            .invalidate_spfresh(table_id, vidx_id, store_gen);
+        self.cold_runtime
+            .invalidate_spfresh_index(table_id, vidx_id);
     }
 }
 
@@ -324,7 +318,7 @@ mod tests {
         let snap_v1 = store.snapshot()?;
         let s1 = engine.get_table_schema_from_snap(&snap_v1, tid)?;
         assert_eq!(
-            (s1.name.as_str(), engine.schema_cache.snap_lookups()),
+            (s1.name.as_str(), engine.schema_catalog.snap_lookups()),
             ("orders-v1", 0)
         );
 
@@ -336,7 +330,7 @@ mod tests {
         let snap_put = store.snapshot()?;
         assert!(
             Arc::ptr_eq(&s1, &engine.get_table_schema_from_snap(&snap_put, tid)?)
-                && engine.schema_cache.snap_lookups() == 0
+                && engine.schema_catalog.snap_lookups() == 0
         );
         assert!(matches!(
             engine.get_table_schema_from_snap(&snap_before, tid),
@@ -344,7 +338,7 @@ mod tests {
         ));
         assert!(
             Arc::ptr_eq(&s1, &engine.get_table_schema_from_snap(&snap_put, tid)?)
-                && engine.schema_cache.snap_lookups() == 1
+                && engine.schema_catalog.snap_lookups() == 1
         );
 
         engine.delete_table(tid)?;
@@ -376,7 +370,16 @@ mod tests {
             reopened.get_table_schema_from_snap(&snap_v2, tid)?,
             reopened.get_table_schema_from_snap(&snap_v2, tid)?,
         );
-        assert!(Arc::ptr_eq(&re1, &re2) && reopened.schema_cache.snap_lookups() == 1);
+        assert!(Arc::ptr_eq(&re1, &re2) && reopened.schema_catalog.snap_lookups() == 1);
+        assert!(Arc::ptr_eq(
+            &engine.vector_maint_lock,
+            engine.vector_registry.maint_lock_arc()
+        ));
+        assert!(Arc::ptr_eq(
+            &engine.spfresh_indexes,
+            engine.vector_registry.spfresh_indexes()
+        ));
+        assert!(Arc::ptr_eq(&engine.vector_perf, engine.cold_runtime.perf()));
         engine.delete_table(tid)?;
         assert!(matches!(
             reopened.get_table_schema(tid),

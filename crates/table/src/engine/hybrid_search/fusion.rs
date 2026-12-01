@@ -346,7 +346,7 @@ fn hydrate_row_if_requested(
         return Ok(HydratedRow::Present(None));
     }
     let r_key = keys::row_key(table_id, key)?;
-    engine.vector_perf.record_item_hydration_read();
+    engine.cold_runtime.perf().record_item_hydration_read();
     match snap.get(&r_key)? {
         Some(raw) => Ok(HydratedRow::Present(Some(decode_row_from_snapshot(
             snap, &raw,

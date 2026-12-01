@@ -139,33 +139,40 @@ pub fn run_events(conn: &ConnectionFlags, args: &[OsString], format: OutputForma
 
     let ctrl = conn.connect_controller()?;
     let polls = if once { 1 } else { max_polls.max(1) };
+    let emitted = collect_outbox_events(
+        polls,
+        interval_ms,
+        since_seq,
+        limit,
+        min_severity,
+        type_prefix.as_deref(),
+        |cursor_seq, batch_limit| ctrl.list_outbox_events(cursor_seq, batch_limit),
+    )?;
+    format.present(&emitted)
+}
+
+fn collect_outbox_events(
+    polls: usize,
+    interval_ms: u64,
+    since_seq: u64,
+    limit: usize,
+    min_severity: Option<EventSeverity>,
+    type_prefix: Option<&str>,
+    mut fetch_outbox: impl FnMut(u64, usize) -> Result<Vec<contracts::events::OutboxEventRecord>>,
+) -> Result<Vec<contracts::events::OutboxEventRecord>> {
     let mut cursor_seq = since_seq;
     let mut emitted = Vec::new();
     poll_repeat(polls, interval_ms, || {
-        let records = match ctrl.list_outbox_events(cursor_seq, limit) {
-            Ok(recs) => recs,
-            Err(_) => {
-                // Fallback to ring list if outbox is not mounted on older peers.
-                ctrl.list_events()?
-                    .into_iter()
-                    .enumerate()
-                    .map(|(idx, event)| contracts::events::OutboxEventRecord {
-                        seq: (idx + 1) as u64,
-                        created_at_ms: event.time_ms,
-                        event,
-                    })
-                    .collect()
-            }
-        };
+        let records = fetch_outbox(cursor_seq, limit)?;
         for rec in records {
             cursor_seq = cursor_seq.max(rec.seq);
-            if event_matches(&rec.event, min_severity, type_prefix.as_deref()) {
+            if event_matches(&rec.event, min_severity, type_prefix) {
                 emitted.push(rec);
             }
         }
         Ok(())
     })?;
-    format.present(&emitted)
+    Ok(emitted)
 }
 
 pub fn run_hook(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
@@ -488,4 +495,68 @@ fn parse_hook_add_flags(args: &[OsString]) -> Result<HookUpsertRequest> {
     };
     req.validate()?;
     Ok(req)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::events::OutboxEventRecord;
+
+    #[test]
+    fn collect_outbox_events_propagates_errors_and_advances_cursor() {
+        let err = collect_outbox_events(1, 100, 10, 32, None, None, |_, _| {
+            Err(Error::Io(std::io::Error::other("outbox unavailable")))
+        })
+        .unwrap_err();
+        assert!(matches!(err, Error::Io(_)));
+
+        let mut seen_cursors = Vec::new();
+        let records = collect_outbox_events(
+            2,
+            100,
+            5,
+            16,
+            Some(EventSeverity::Warning),
+            Some("io.gamja.node."),
+            |since, _| {
+                seen_cursors.push(since);
+                if since == 5 {
+                    Ok(vec![
+                        OutboxEventRecord {
+                            seq: 7,
+                            created_at_ms: 100,
+                            event: CloudEvent::new(
+                                "e1",
+                                "ctrl",
+                                "io.gamja.node.down",
+                                100,
+                                "n1",
+                                EventSeverity::Critical,
+                                json!({}),
+                            ),
+                        },
+                        OutboxEventRecord {
+                            seq: 9,
+                            created_at_ms: 101,
+                            event: CloudEvent::new(
+                                "e2",
+                                "ctrl",
+                                "io.gamja.node.up",
+                                101,
+                                "n1",
+                                EventSeverity::Info,
+                                json!({}),
+                            ),
+                        },
+                    ])
+                } else {
+                    Ok(Vec::new())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(seen_cursors, vec![5, 9]);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].seq, 7);
+    }
 }

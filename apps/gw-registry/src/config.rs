@@ -9,10 +9,24 @@ use std::{
     time::Duration,
 };
 use transport::{
-    BootstrapConfig, DEFAULT_CONFIG_BYTES, EnvReader, default_agent_wait_secs, default_drain_secs,
-    default_metrics_bind, default_spool_bytes, default_stream_bytes, default_stream_count,
-    default_workers, loopback_addr, read_bounded_utf8_config, resolve_relative_path,
-    validate_distinct_metrics_port,
+    BootstrapConfig, EnvReader, default_agent_wait_secs, default_drain_secs, default_metrics_bind,
+    default_spool_bytes, default_stream_bytes, default_stream_count, default_workers,
+    gateway::{
+        GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
+        GatewayRuntimeLimits, load_gateway_config_from_env, read_gateway_config_file,
+    },
+    loopback_addr, resolve_relative_path,
+};
+
+const BASE_SPEC: GatewayBaseSpec = GatewayBaseSpec {
+    service_name: "gamja-gw-registry",
+    bind_env_key: "GAMJA_REGISTRY_BIND",
+    invalid_bind_err: "invalid GAMJA_REGISTRY_BIND",
+    config_too_large_err: "gamja-gw-registry config exceeds 128 KiB",
+    config_utf8_err: "gamja-gw-registry config must be UTF-8",
+    invalid_toml_err: "invalid gamja-gw-registry TOML config",
+    invalid_limits_err: "invalid gamja-gw-registry worker or drain limits",
+    port_collision_err: "registry bind and metrics_bind cannot share a port",
 };
 
 /// Matches `pool::SYSTEM_DATASET` (`DatasetId(u64::MAX)`) required by `protocol:registry` scope.
@@ -160,9 +174,11 @@ pub struct RegistryGatewayConfig {
 
 impl Default for RegistryGatewayConfig {
     fn default() -> Self {
+        let base = GatewayBaseConfig::with_bind(default_bind());
+        let runtime = GatewayRuntimeLimits::default();
         Self {
-            bind: default_bind(),
-            metrics_bind: default_metrics_bind(),
+            bind: base.bind,
+            metrics_bind: base.metrics_bind,
             public_origin: default_public_origin(),
             work_directory: default_work_dir(),
             allow_insecure_loopback: false,
@@ -170,16 +186,16 @@ impl Default for RegistryGatewayConfig {
             trusted_proxy_cidrs: Vec::new(),
             roles: Vec::new(),
             auth: AuthSettings::default(),
-            bootstrap: None,
+            bootstrap: base.bootstrap,
             max_connections: default_connections(),
             max_active_requests: default_active(),
             storage_workers: default_workers(),
-            max_blocking_workers: default_workers(),
-            io_worker_threads: None,
+            max_blocking_workers: runtime.max_blocking_workers,
+            io_worker_threads: runtime.io_worker_threads,
             stream_buffer_bytes: default_stream_bytes(),
             stream_buffer_count: default_stream_count(),
             request_timeout_seconds: default_timeout_secs(),
-            drain_timeout_seconds: default_drain_secs(),
+            drain_timeout_seconds: base.drain_timeout_seconds,
             max_blob_bytes: default_blob_bytes(),
             max_patch_bytes: default_patch_bytes(),
             max_manifest_bytes: default_manifest_bytes(),
@@ -187,27 +203,55 @@ impl Default for RegistryGatewayConfig {
             max_uploads: default_uploads(),
             max_spool_bytes: default_spool_bytes(),
             upload_ttl_seconds: default_ttl_secs(),
-            agent_wait_seconds: default_agent_wait_secs(),
+            agent_wait_seconds: base.agent_wait_seconds,
             cdc_dedup_min_bytes: default_cdc_dedup_min_bytes(),
         }
     }
 }
 
 impl RegistryGatewayConfig {
+    /// Borrow the shared base gateway settings (`bind`, metrics, drain, agent wait, bootstrap).
+    pub fn base(&self) -> GatewayBaseView<'_> {
+        GatewayBaseView {
+            bind: self.bind,
+            metrics_bind: self.metrics_bind,
+            drain_timeout_seconds: self.drain_timeout_seconds,
+            agent_wait_seconds: self.agent_wait_seconds,
+            bootstrap: self.bootstrap.as_ref(),
+        }
+    }
+
+    /// Materialize an owned [`GatewayBaseConfig`] snapshot of the shared base fields.
+    pub fn to_base_config(&self) -> GatewayBaseConfig {
+        self.base().to_owned_config()
+    }
+
+    /// Return the shared async runtime worker limits.
+    pub const fn runtime_limits(&self) -> GatewayRuntimeLimits {
+        GatewayRuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
+    }
+
+    fn base_mut(&mut self) -> GatewayBaseViewMut<'_> {
+        GatewayBaseViewMut {
+            bind: &mut self.bind,
+            metrics_bind: &mut self.metrics_bind,
+            drain_timeout_seconds: &mut self.drain_timeout_seconds,
+            agent_wait_seconds: &mut self.agent_wait_seconds,
+            bootstrap: &mut self.bootstrap,
+        }
+    }
+
     pub fn read(path: &Path) -> Result<Self> {
-        let text = read_bounded_utf8_config(
+        read_gateway_config_file(
             path,
-            DEFAULT_CONFIG_BYTES,
-            "gamja-gw-registry config exceeds 128 KiB",
-            "gamja-gw-registry config must be UTF-8",
-        )?;
-        let mut cfg: Self = toml::from_str(&text)
-            .map_err(|_| Error::InvalidArgument("invalid gamja-gw-registry TOML config"))?;
-        let base = path.parent().unwrap_or_else(|| Path::new("."));
-        resolve_relative_path(base, &mut cfg.work_directory);
-        cfg.apply_env_with(|k| std::env::var(k).ok())?;
-        cfg.validate()?;
-        Ok(cfg)
+            &BASE_SPEC,
+            |text| {
+                toml::from_str(text).map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err))
+            },
+            |base, cfg| resolve_relative_path(base, &mut cfg.work_directory),
+            |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
+            Self::validate,
+        )
     }
 
     pub fn from_env() -> Result<Self> {
@@ -215,20 +259,12 @@ impl RegistryGatewayConfig {
     }
 
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let mut cfg = Self::default();
-        cfg.apply_env_with(get)?;
-        cfg.validate()?;
-        Ok(cfg)
+        load_gateway_config_from_env(get, Self::apply_env_with, Self::validate)
     }
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        env.set_parsed(
-            "GAMJA_REGISTRY_BIND",
-            &mut self.bind,
-            "invalid GAMJA_REGISTRY_BIND",
-        )?;
-        env.set_metrics_bind(&mut self.metrics_bind)?;
+        self.base_mut().apply_env(&env, &BASE_SPEC)?;
         env.apply_origin_security_env(
             &["GAMJA_REGISTRY_PUBLIC_ORIGIN", "GAMJA_PUBLIC_ORIGIN"],
             &mut self.public_origin,
@@ -241,16 +277,11 @@ impl RegistryGatewayConfig {
             self.roles = serde_json::from_str(&v)
                 .map_err(|_| Error::InvalidArgument("invalid GAMJA_REGISTRY_ROLES_JSON"))?;
         }
-        env.apply_drain_and_agent_wait(
-            &mut self.drain_timeout_seconds,
-            &mut self.agent_wait_seconds,
-        )?;
         env.set_parsed(
             "GAMJA_REGISTRY_CDC_DEDUP_MIN_BYTES",
             &mut self.cdc_dedup_min_bytes,
             "invalid GAMJA_REGISTRY_CDC_DEDUP_MIN_BYTES",
-        )?;
-        env.apply_bootstrap_settings(&mut self.bootstrap)
+        )
     }
 
     pub fn origin(&self) -> Result<url::Url> {
@@ -312,7 +343,7 @@ impl RegistryGatewayConfig {
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        BootstrapSettings::resolve(self.bootstrap.as_ref(), "gamja-gw-registry")
+        self.base().build_bootstrap_config(BASE_SPEC.service_name)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -327,15 +358,10 @@ impl RegistryGatewayConfig {
                 "non-loopback gamja-gw-registry requires trusted_proxy_ips or trusted_proxy_cidrs",
             ));
         }
-        if self.max_blocking_workers == 0
-            || self.max_blocking_workers > 64
-            || self.io_worker_threads.is_some_and(|w| w == 0 || w > 64)
-            || !(5..=600).contains(&self.drain_timeout_seconds)
-        {
-            return Err(Error::InvalidArgument(
-                "invalid gamja-gw-registry worker or drain limits",
-            ));
-        }
+        self.runtime_limits()
+            .validate(64, BASE_SPEC.invalid_limits_err)?;
+        self.base()
+            .validate_drain_timeout(BASE_SPEC.invalid_limits_err)?;
         let mut names = BTreeSet::new();
         if self.roles.len() > 64 {
             return Err(Error::InvalidArgument("too many registry roles"));
@@ -367,15 +393,7 @@ impl RegistryGatewayConfig {
                 }
             }
         }
-        validate_distinct_metrics_port(
-            self.bind,
-            self.metrics_bind,
-            "registry bind and metrics_bind cannot share a port",
-        )?;
-        if self.bootstrap.is_some() {
-            let _ = self.build_bootstrap_config()?;
-        }
-        Ok(())
+        self.base().validate(&BASE_SPEC)
     }
 }
 

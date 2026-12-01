@@ -1,10 +1,14 @@
 //! Lock-free `ArcSwap`-backed CoW registries and cache-line-padded write-lock shards.
 
-use crate::engine::vector_search;
+use crate::engine::{
+    hybrid_cache::{MultiVectorIndexCache, PayloadIndexCache, SparseIndexCache},
+    vector_search,
+    vector_tiering::VectorPerfMetricsSnapshot,
+};
 use arc_swap::{ArcSwap, Guard};
 use contracts::table::TableId;
 use model::CachePadded;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use std::{borrow::Borrow, collections::BTreeMap, sync::Arc};
 
 /// Wait-free `ArcSwap<BTreeMap>` registry with serialized Copy-on-Write updates.
@@ -128,4 +132,138 @@ pub(crate) type WriteLockShards = [CachePadded<Mutex<()>>; WRITE_LOCK_SHARDS];
 #[inline]
 pub(crate) fn write_lock_shard_index(table_id: TableId) -> usize {
     (table_id.0 as usize) & (WRITE_LOCK_SHARDS - 1)
+}
+
+/// Cohesive vector & hybrid index registry subsystem owned by [`crate::engine::TableEngine`].
+///
+/// Groups all lock-free `CowMap` index caches, generation epochs, delta trackers, and the
+/// background maintenance mutex without altering lock ordering or wait-free read paths.
+#[derive(Clone)]
+pub(super) struct VectorIndexRegistry {
+    spfresh_indexes: SpfreshIndexCache,
+    spfresh_gens: SpfreshGenMap,
+    vec_delta_trackers: VecDeltaTrackerMap,
+    payload_indexes: PayloadIndexCache,
+    sparse_indexes: SparseIndexCache,
+    multivec_indexes: MultiVectorIndexCache,
+    maint_lock: Arc<Mutex<()>>,
+}
+
+impl VectorIndexRegistry {
+    pub(super) fn new() -> Self {
+        Self {
+            spfresh_indexes: Arc::new(CowMap::new()),
+            spfresh_gens: Arc::new(CowMap::new()),
+            vec_delta_trackers: Arc::new(CowMap::new()),
+            payload_indexes: Arc::new(CowMap::new()),
+            sparse_indexes: Arc::new(CowMap::new()),
+            multivec_indexes: Arc::new(CowMap::new()),
+            maint_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    #[inline]
+    pub(super) fn lock_maint(&self) -> MutexGuard<'_, ()> {
+        self.maint_lock.lock()
+    }
+
+    #[inline]
+    pub(super) fn maint_lock_arc(&self) -> &Arc<Mutex<()>> {
+        &self.maint_lock
+    }
+
+    #[inline]
+    pub(super) fn spfresh_indexes(&self) -> &SpfreshIndexCache {
+        &self.spfresh_indexes
+    }
+
+    #[inline]
+    pub(super) fn payload_indexes(&self) -> &PayloadIndexCache {
+        &self.payload_indexes
+    }
+
+    #[inline]
+    pub(super) fn sparse_indexes(&self) -> &SparseIndexCache {
+        &self.sparse_indexes
+    }
+
+    #[inline]
+    pub(super) fn multivec_indexes(&self) -> &MultiVectorIndexCache {
+        &self.multivec_indexes
+    }
+
+    pub(super) fn spfresh_gen_state(
+        &self,
+        table_id: TableId,
+        vidx_id: u32,
+    ) -> Arc<vector_search::SpfreshIndexGeneration> {
+        self.spfresh_gens
+            .get_or_insert_with((table_id, vidx_id), || {
+                Arc::new(vector_search::SpfreshIndexGeneration::default())
+            })
+    }
+
+    pub(super) fn vec_delta_tracker(
+        &self,
+        table_id: TableId,
+        vidx_id: u32,
+    ) -> Arc<vector_search::VecDeltaTracker> {
+        self.vec_delta_trackers
+            .get_or_insert_with((table_id, vidx_id), || {
+                Arc::new(vector_search::VecDeltaTracker::new())
+            })
+    }
+
+    pub(super) fn invalidate_spfresh(&self, table_id: TableId, vidx_id: u32, store_gen: u64) {
+        self.spfresh_gen_state(table_id, vidx_id).bump_at(store_gen);
+        self.spfresh_indexes.remove(&(table_id, vidx_id));
+    }
+
+    pub(super) fn invalidate_sparse(&self, table_id: TableId, sidx_id: u32) {
+        self.sparse_indexes.remove(&(table_id, sidx_id));
+    }
+
+    pub(super) fn purge_table(&self, table_id: TableId) {
+        self.spfresh_indexes.retain(|&(tid, _), _| tid != table_id);
+        self.spfresh_gens.update_if(
+            |gens| gens.keys().any(|&(tid, _)| tid == table_id),
+            |gens| {
+                for (&(tid, _), state) in gens.iter() {
+                    if tid == table_id {
+                        state.bump();
+                    }
+                }
+                gens.retain(|&(tid, _), _| tid != table_id);
+            },
+        );
+        self.vec_delta_trackers.update_if(
+            |trackers| trackers.keys().any(|&(tid, _)| tid == table_id),
+            |trackers| {
+                for (&(tid, _), tracker) in trackers.iter() {
+                    if tid == table_id {
+                        tracker.reset_unknown();
+                    }
+                }
+                trackers.retain(|&(tid, _), _| tid != table_id);
+            },
+        );
+        self.payload_indexes.remove(&table_id);
+        self.sparse_indexes.retain(|&(tid, _), _| tid != table_id);
+        self.multivec_indexes.retain(|&(tid, _), _| tid != table_id);
+    }
+
+    pub(super) fn accumulate_microbatch_stats(&self, snap: &mut VectorPerfMetricsSnapshot) {
+        for cached in self.spfresh_indexes.load().values() {
+            let ms = cached.microbatch.stats();
+            snap.microbatch_fused_batches_total = snap
+                .microbatch_fused_batches_total
+                .saturating_add(ms.fused_batches);
+            snap.microbatch_fused_queries_total = snap
+                .microbatch_fused_queries_total
+                .saturating_add(ms.fused_queries);
+            snap.microbatch_bypassed_total = snap
+                .microbatch_bypassed_total
+                .saturating_add(ms.bypassed_count);
+        }
+    }
 }
