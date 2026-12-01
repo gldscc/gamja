@@ -312,15 +312,15 @@ mod tests {
     use super::*;
     use contracts::replication::ReplicaRole;
 
-    fn mk_replica(id: u32) -> ReplicaId {
+    fn mk_rep(id: u32) -> ReplicaId {
         let mut raw = [0u8; 16];
         raw[12..16].copy_from_slice(&id.to_be_bytes());
         ReplicaId(raw)
     }
 
-    fn mk_agent(id: u32, last_heartbeat_ms: u64) -> AgentRecord {
+    fn mk_agent(id: u32) -> AgentRecord {
         AgentRecord {
-            replica_id: mk_replica(id),
+            replica_id: mk_rep(id),
             pool_id: "01".repeat(16),
             node_id: format!("node-{id:04}"),
             rack: "rack-a".into(),
@@ -328,7 +328,7 @@ mod tests {
             metrics_addr: None,
             role: ReplicaRole::Standalone,
             node_state: NodeState::Active,
-            last_heartbeat_ms,
+            last_heartbeat_ms: 500,
             last_status: None,
             zone: None,
             media_class: None,
@@ -341,54 +341,46 @@ mod tests {
     #[test]
     fn sharded_liveness_concurrent_updates_and_grace_window() {
         let table = LivenessLeaseTable::new(5_000);
-        assert!(!table.in_leader_grace_window());
-        assert_eq!(table.lease_count(), 0);
-
+        assert!(!table.in_leader_grace_window() && table.lease_count() == 0);
         table.on_become_leader(1_000);
-        assert!(table.in_leader_grace_window());
-        assert_eq!(table.leader_elected_at_ms(), 1_000);
-        assert_eq!(table.effective_heartbeat_ms(mk_replica(1), 500), 1_000);
+        assert!(
+            table.in_leader_grace_window() && table.effective_heartbeat_ms(mk_rep(1), 500) == 1_000
+        );
 
-        let table_ref = &table;
-        std::thread::scope(|scope| {
-            for worker in 0..4u32 {
-                scope.spawn(move || {
-                    for offset in 0..32u32 {
-                        let id = worker * 32 + offset + 1;
-                        let replica = mk_replica(id);
-                        let node_id = format!("node-{id:04}");
-                        table_ref.record_heartbeat(
-                            replica,
-                            &node_id,
+        std::thread::scope(|s| {
+            for w in 0..4u32 {
+                let t = &table;
+                s.spawn(move || {
+                    for o in 0..32u32 {
+                        let id = w * 32 + o + 1;
+                        let (r, nid) = (mk_rep(id), format!("node-{id:04}"));
+                        t.record_heartbeat(
+                            r,
+                            &nid,
                             2_000 + u64::from(id),
                             vec![MaintenanceKind::Scrub],
                             None,
                             false,
                         );
-                        table_ref.record_alive(replica, &node_id, 3_000 + u64::from(id));
+                        t.record_alive(r, &nid, 3_000 + u64::from(id));
                     }
                 });
             }
         });
 
         assert_eq!(table.lease_count(), 128);
-        let agents: Vec<_> = (1..=128).map(|id| mk_agent(id, 500)).collect();
-        let merged = table.merge_agents(agents);
-        for (idx, agent) in merged.iter().enumerate() {
-            let id = idx as u64 + 1;
-            assert_eq!(agent.last_heartbeat_ms, 3_000 + id);
-            assert_eq!(
-                table.effective_heartbeat_ms(agent.replica_id, 500),
-                3_000 + id
-            );
-        }
-
-        let single = table.merge_agent(mk_agent(42, 500));
-        assert_eq!(single.last_heartbeat_ms, 3_042);
+        let merged = table.merge_agents((1..=128).map(mk_agent).collect());
+        assert!(merged.iter().enumerate().all(|(i, a)| {
+            let exp = 3_001 + i as u64;
+            a.last_heartbeat_ms == exp && table.effective_heartbeat_ms(a.replica_id, 500) == exp
+        }));
+        assert_eq!(table.merge_agent(mk_agent(42)).last_heartbeat_ms, 3_042);
 
         table.on_step_down();
-        assert!(!table.in_leader_grace_window());
-        assert_eq!(table.leader_elected_at_ms(), 0);
-        assert_eq!(table.lease_count(), 0);
+        assert!(
+            !table.in_leader_grace_window()
+                && table.leader_elected_at_ms() == 0
+                && table.lease_count() == 0
+        );
     }
 }

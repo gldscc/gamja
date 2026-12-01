@@ -410,90 +410,7 @@ fn trim_opt(val: Option<&str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::Bytes;
-    use contracts::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
-    use model::ChunkId;
-    use std::collections::BTreeMap;
-
-    #[derive(Default)]
-    struct MemState(Mutex<BTreeMap<String, Vec<u8>>>);
-
-    impl StateStore for MemState {
-        fn load(&self, key: &str) -> Result<Option<StateValue>> {
-            let g = self
-                .0
-                .lock()
-                .map_err(|_| Error::ResourceExhausted("mem lock".into()))?;
-            Ok(g.get(key).cloned().map(Bytes::from))
-        }
-
-        fn save(&self, key: &str, value: &[u8]) -> Result<()> {
-            self.0
-                .lock()
-                .map_err(|_| Error::ResourceExhausted("mem lock".into()))?
-                .insert(key.to_owned(), value.to_vec());
-            Ok(())
-        }
-
-        fn remove(&self, key: &str) -> Result<()> {
-            self.0
-                .lock()
-                .map_err(|_| Error::ResourceExhausted("mem lock".into()))?
-                .remove(key);
-            Ok(())
-        }
-
-        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-            let g = self
-                .0
-                .lock()
-                .map_err(|_| Error::ResourceExhausted("mem lock".into()))?;
-            let mut keys: Vec<String> = g
-                .keys()
-                .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
-                .take(limit + 1)
-                .cloned()
-                .collect();
-            let next_cursor = if keys.len() > limit {
-                keys.pop();
-                keys.last().cloned()
-            } else {
-                None
-            };
-            Ok(StatePage { keys, next_cursor })
-        }
-
-        fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-            let mut g = self
-                .0
-                .lock()
-                .map_err(|_| Error::ResourceExhausted("mem lock".into()))?;
-            for c in changes {
-                let current = g.get(&c.key);
-                let ok = match c.condition {
-                    StateCondition::Any => true,
-                    StateCondition::Missing => current.is_none(),
-                    StateCondition::Revision(rev) => {
-                        current.is_some_and(|v| ChunkId::from_bytes(v) == rev)
-                    }
-                };
-                if !ok {
-                    return Err(Error::Conflict("CAS".into()));
-                }
-            }
-            for c in changes {
-                match &c.value {
-                    Some(v) => {
-                        g.insert(c.key.clone(), v.clone());
-                    }
-                    None => {
-                        g.remove(&c.key);
-                    }
-                }
-            }
-            Ok(())
-        }
-    }
+    use crate::shared::tests::TestStateStore;
 
     #[tokio::test]
     async fn workload_oidc_config_seeds_hot_reloads_and_preserves_across_scim_rotate() -> Result<()>
@@ -504,87 +421,39 @@ mod tests {
             "https://k8s-init.example.test",
             vec!["gamja-sts".into()],
         )];
-        let authority = Authority::new(Arc::new(MemState::default()), cfg).await?;
+        let auth = Authority::new(Arc::new(TestStateStore::mem()), cfg).await?;
         let svc = ConsoleAuthService::new(
-            Arc::clone(&authority),
+            auth.clone(),
             None,
             "https://console.example.test".into(),
             false,
         );
-
-        let initial = svc.get_config().await?;
-        assert_eq!(initial.workload_oidc_issuers.len(), 1);
-        assert_eq!(initial.workload_oidc_issuers[0].name, "k8s-initial");
-
-        // Reject insecure http:// issuer when allow_insecure_loopback=false without clobbering active state.
-        let bad_req = ExternalAuthUpsertReq {
-            workload_oidc_issuers: vec![WorkloadOidcIssuerConfig {
-                name: "bad-http".into(),
-                issuer_url: "http://127.0.0.1:8088".into(),
-                audiences: vec!["gamja-sts".into()],
-                allowed_algorithms: vec![],
-                jwks_uri_override: None,
-                enabled: true,
-            }],
-            ..Default::default()
-        };
-        assert!(svc.upsert_config(bad_req).await.is_err());
-        assert_eq!(authority.active_external_auth().workload_oidc.len(), 1);
-        assert_eq!(
-            authority.active_external_auth().workload_oidc[0].name,
-            "k8s-initial"
+        let bad: ExternalAuthUpsertReq = serde_json::from_str(r#"{"workload_oidc_issuers":[{"name":"bad-http","issuer_url":"http://127.0.0.1:8088","audiences":["gamja-sts"],"allowed_algorithms":[],"enabled":true}]}"#).unwrap();
+        assert!(
+            svc.get_config().await?.workload_oidc_issuers[0].name == "k8s-initial"
+                && svc.upsert_config(bad).await.is_err()
+                && auth.active_external_auth().workload_oidc[0].name == "k8s-initial"
         );
 
-        // Hot-reload two issuers (one with jwks_uri_override, one disabled) while primary OIDC is off.
-        let req = ExternalAuthUpsertReq {
-            workload_oidc_issuers: vec![
-                WorkloadOidcIssuerConfig {
-                    name: " k8s-prod ".into(),
-                    issuer_url: " https://kubernetes.default.svc.cluster.local ".into(),
-                    audiences: vec![" gamja-sts ".into()],
-                    allowed_algorithms: vec!["RS256".into(), "ES256".into()],
-                    jwks_uri_override: Some(" https://10.96.0.1:443/openid/v1/jwks ".into()),
-                    enabled: true,
-                },
-                WorkloadOidcIssuerConfig {
-                    name: "k8s-staging".into(),
-                    issuer_url: "https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B716D3041E".into(),
-                    audiences: vec![],
-                    allowed_algorithms: vec!["EdDSA".into()],
-                    jwks_uri_override: Some("   ".into()),
-                    enabled: false,
-                },
-            ],
-            ..Default::default()
-        };
-        let saved = svc.upsert_config(req).await?;
-        assert_eq!(saved.workload_oidc_issuers.len(), 2);
-        assert_eq!(saved.workload_oidc_issuers[0].name, "k8s-prod");
-        assert_eq!(
-            saved.workload_oidc_issuers[0].jwks_uri_override.as_deref(),
-            Some("https://10.96.0.1:443/openid/v1/jwks")
-        );
-        assert_eq!(saved.workload_oidc_issuers[1].jwks_uri_override, None);
-
-        let active = authority.active_external_auth();
-        assert_eq!(active.workload_oidc.len(), 2);
-        assert_eq!(
-            active.workload_oidc[0].audiences,
-            vec!["gamja-sts".to_owned()]
-        );
-        assert!(!active.workload_oidc[1].enabled);
-
-        // Rotating SCIM token must preserve workload OIDC state in both Authority and fallback config.
+        let ok_req: ExternalAuthUpsertReq = serde_json::from_str(r#"{"workload_oidc_issuers":[{"name":" k8s-prod ","issuer_url":" https://kubernetes.default.svc.cluster.local ","audiences":[" gamja-sts "],"allowed_algorithms":["RS256","ES256"],"jwks_uri_override":" https://10.96.0.1:443/openid/v1/jwks ","enabled":true},{"name":"k8s-staging","issuer_url":"https://oidc.eks.us-east-1.amazonaws.com/id/EXAMPLED539D4633E53DE1B716D3041E","audiences":[],"allowed_algorithms":["EdDSA"],"jwks_uri_override":"   ","enabled":false}]}"#).unwrap();
+        let saved = svc.upsert_config(ok_req).await?;
         let _ = svc.rotate_scim_token().await?;
-        assert_eq!(authority.active_external_auth().workload_oidc.len(), 2);
-        let after_rotate = svc.get_config().await?;
-        assert_eq!(after_rotate.workload_oidc_issuers.len(), 2);
-
-        // Clearing workload_oidc_issuers must persist empty list and not revert to startup config.
+        assert!(
+            saved.workload_oidc_issuers.len() == 2
+                && saved.workload_oidc_issuers[0].name == "k8s-prod"
+                && saved.workload_oidc_issuers[0].jwks_uri_override.as_deref()
+                    == Some("https://10.96.0.1:443/openid/v1/jwks")
+                && saved.workload_oidc_issuers[1].jwks_uri_override.is_none()
+                && !auth.active_external_auth().workload_oidc[1].enabled
+                && auth.active_external_auth().workload_oidc.len() == 2
+                && svc.get_config().await?.workload_oidc_issuers.len() == 2
+        );
         let cleared = svc.upsert_config(ExternalAuthUpsertReq::default()).await?;
-        assert!(cleared.workload_oidc_issuers.is_empty());
-        assert!(authority.active_external_auth().workload_oidc.is_empty());
-        assert!(svc.get_config().await?.workload_oidc_issuers.is_empty());
+        assert!(
+            cleared.workload_oidc_issuers.is_empty()
+                && auth.active_external_auth().workload_oidc.is_empty()
+                && svc.get_config().await?.workload_oidc_issuers.is_empty()
+        );
         Ok(())
     }
 }

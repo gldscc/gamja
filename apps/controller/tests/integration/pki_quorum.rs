@@ -1,0 +1,468 @@
+use super::common::{
+    MockAgentAdmin, audit_verified, build_single_node_cluster, build_three_node_cluster, de,
+    enroll_peer, free_port, group_id, http_get_plain, mk_admin, mk_agent_record, mk_group, rep_u16,
+    replica_id, sample_agent_status, sample_heartbeat, start_three_nodes, wait_for_leader,
+    watch_req,
+};
+use contracts::{
+    agent::{AgentAdmin, NodeState},
+    controller::{AdminOpKind, AdminOpRequest, DiscoverRequest, JoinTokenSpec, PeerRole},
+    replication::{ErasureScheme, ReplicaRole},
+    table::{PartitionDirectorySnapshot, TableId, TableSchema},
+};
+use gamja_controller::{ControllerNode, store::ControllerCommand as Cmd};
+use model::{Error, Result};
+use std::{
+    fs,
+    net::{Ipv4Addr, SocketAddr},
+    process::Command,
+    sync::{
+        Arc, Barrier,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use transport::{
+    ActiveBootstrapMode, AgentClient, BootstrapConfig, BootstrapMode, ClientConfig,
+    ControllerClient, DescribeTableRequest, MultiplexServices, ServerConfig, TableDirectoryRequest,
+    bootstrap,
+    control::Placement,
+    pki::{JoinToken, cert_pem_sha256_pin, extract_peer_principal_from_pem},
+    start_multiplex, start_multiplex_tls,
+};
+use zeroize::Zeroizing;
+
+fn tok_spec(role: PeerRole, hint: Option<&str>) -> JoinTokenSpec {
+    JoinTokenSpec {
+        role,
+        node_hint: hint.map(str::to_owned),
+        ttl_secs: 3600,
+        max_uses: 1,
+    }
+}
+
+#[test]
+fn pki_enroll_mitm_replay_renewal_bootstrap_and_direct_bypass() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let dual = BootstrapConfig::from_env_with(|k| match k {
+        "GAMJA_CONTROLLER" => Some("https://127.0.0.1:7443".into()),
+        "GAMJA_AGENT" => Some("127.0.0.1:7000".into()),
+        _ => None,
+    });
+    assert!(dual.is_err() && BootstrapConfig::from_env_with(|_| None).is_err());
+
+    let (cfg, init) = build_single_node_cluster(dir.path(), "pki-boot-cluster")?;
+    let seeds = vec![cfg.advertise_addr.clone()];
+    let node = ControllerNode::start(cfg)?;
+    let admin = mk_admin(seeds.clone(), &init)?;
+
+    let (dns, ips) = (
+        vec!["agent-pki-1.gamja.local".into(), "localhost".into()],
+        vec!["127.0.0.1".into(), "::1".into()],
+    );
+    let enroll = |t: &JoinToken, id: &str| {
+        ControllerClient::enroll_with_token(&seeds, t, id, dns.clone(), ips.clone())
+    };
+    let tok = JoinToken::parse(
+        &admin
+            .issue_join_token(&tok_spec(PeerRole::Agent, Some("agent-pki-1")))?
+            .token,
+    )?;
+    let mut bad_pin = tok.clone();
+    bad_pin.ca_sha256_pin[0] ^= 1;
+    assert!(
+        tok.ca_sha256_pin == init.ca_sha256_pin
+            && matches!(enroll(&bad_pin, "agent-pki-1"), Err(Error::Unauthorized))
+            && admin.list_join_tokens()?[0].used_count == 0
+            && matches!(enroll(&tok, "impostor"), Err(Error::Unauthorized))
+    );
+
+    let (enr, kp) = enroll(&tok, "agent-pki-1")?;
+    let pr = extract_peer_principal_from_pem(enr.cert_pem.as_bytes())?;
+    let rev = JoinToken::parse(
+        &admin
+            .issue_join_token(&tok_spec(PeerRole::GatewayS3, Some("gw-rev")))?
+            .token,
+    )?;
+    admin.revoke_join_token(rev.token_id)?;
+    assert!(
+        cert_pem_sha256_pin(enr.ca_cert_pem.as_bytes())? == init.ca_sha256_pin
+            && pr.role == PeerRole::Agent
+            && pr.node_id == "agent-pki-1"
+            && matches!(enroll(&tok, "agent-pki-1"), Err(Error::Conflict(_)))
+            && matches!(enroll(&rev, "gw-rev"), Err(Error::Unauthorized))
+    );
+
+    let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()));
+    let mock = MockAgentAdmin::new(replica_id(9), "agent-pki-1", &bind.to_string());
+    let srv = start_multiplex_tls(
+        ServerConfig::mtls(bind),
+        MultiplexServices::default().with_agent_admin(mock.clone()),
+        enr.cert_pem.as_bytes(),
+        kp.key_pem.as_bytes(),
+        enr.ca_cert_pem.as_bytes(),
+    )?;
+    mock.set_rpc_addr(srv.address());
+    let (cc, ckp, _) = enroll_peer(&admin, &seeds, PeerRole::Console, "console-pki-1")?;
+    let rpc = AgentClient::with_tls(
+        ClientConfig::mtls(srv.address()),
+        cc.ca_cert_pem.as_bytes(),
+        cc.cert_pem.as_bytes(),
+        ckp.key_pem.as_bytes(),
+    )?;
+    let actrl = ControllerClient::connect_mtls(
+        seeds.clone(),
+        enr.ca_cert_pem.as_bytes(),
+        enr.cert_pem.as_bytes(),
+        kp.key_pem.as_bytes(),
+    )?;
+    let (ren, rkp) = actrl.renew(dns, ips)?;
+    srv.reload_tls(
+        ren.cert_pem.as_bytes(),
+        rkp.key_pem.as_bytes(),
+        ren.ca_cert_pem.as_bytes(),
+    )?;
+    assert!(ren.serial > enr.serial && rpc.status()?.node_id == "agent-pki-1");
+
+    if Command::new("openssl").arg("version").output().is_ok() {
+        let tmp = dir.path().join("openssl");
+        fs::create_dir_all(&tmp)?;
+        let (ca_p, l2_p, k2_p) = (tmp.join("ca.crt"), tmp.join("l2.crt"), tmp.join("l2.key"));
+        for (p, c) in [(&ca_p, &enr.ca_cert_pem), (&l2_p, &ren.cert_pem)] {
+            fs::write(p, c)?;
+        }
+        fs::write(&k2_p, rkp.key_pem.as_str())?;
+        assert!(
+            Command::new("openssl")
+                .args(["verify", "-CAfile"])
+                .arg(&ca_p)
+                .arg(&l2_p)
+                .output()?
+                .status
+                .success()
+                && Command::new("openssl")
+                    .args(["pkey", "-in"])
+                    .arg(&k2_p)
+                    .args(["-noout", "-check"])
+                    .output()?
+                    .status
+                    .success()
+        );
+        let txt = String::from_utf8_lossy(
+            &Command::new("openssl")
+                .args(["x509", "-in"])
+                .arg(&l2_p)
+                .args(["-noout", "-text"])
+                .output()?
+                .stdout,
+        )
+        .into_owned();
+        for pat in [
+            "CA:FALSE",
+            "DNS:agent-pki-1.gamja.local",
+            "IP Address:127.0.0.1",
+            "URI:spiffe://gamja.local/role/agent/id/agent-pki-1",
+            "TLS Web Server Authentication",
+            "TLS Web Client Authentication",
+        ] {
+            assert!(txt.contains(pat), "missing {pat}");
+        }
+    }
+
+    let (pki_dir, reloads) = (
+        dir.path().join("console-pki"),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let rcb = reloads.clone();
+    let bcfg = |t: Option<String>| BootstrapConfig {
+        mode: BootstrapMode::Cluster {
+            controller_seeds: seeds.clone(),
+            join_token: t.map(Zeroizing::new),
+            pki_dir: pki_dir.clone(),
+            node_id: "console-boot-1".into(),
+            dns_names: vec!["localhost".into()],
+            ip_addrs: vec!["127.0.0.1".into()],
+            renew_before_secs: 60,
+            discover_wait_ms: 400,
+            background_poll_interval: Duration::from_millis(200),
+        },
+    };
+    let h = bootstrap(
+        bcfg(Some(
+            admin
+                .issue_join_token(&tok_spec(PeerRole::Console, Some("console-boot-1")))?
+                .token,
+        )),
+        Some(Arc::new(move |_, _, _| {
+            rcb.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        })),
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(pki_dir.join("tls.key"))?.permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let daddr = SocketAddr::from((Ipv4Addr::LOCALHOST, 17055));
+    actrl.heartbeat(&sample_heartbeat(sample_agent_status(
+        replica_id(9),
+        "agent-pki-1",
+        daddr,
+        ReplicaRole::Primary,
+        NodeState::Active,
+    )))?;
+    let dl = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < dl && h.agent_pool().endpoints().is_empty() {
+        thread::sleep(Duration::from_millis(50));
+    }
+    let (eps, prev) = (h.agent_pool().endpoints(), h.pki().unwrap().cert_pem);
+    assert!(
+        h.mode() == ActiveBootstrapMode::Cluster
+            && eps.len() == 1
+            && eps[0].node_id == "agent-pki-1"
+            && eps[0].address == daddr
+            && eps[0].is_primary
+            && eps[0].ready
+            && h.renew_now()?.cert_pem != prev
+            && reloads.load(Ordering::Relaxed) == 1
+    );
+    h.shutdown();
+    let h2 = bootstrap(bcfg(None), None)?;
+    assert_eq!(h2.agent_pool().endpoints().len(), 1);
+    h2.shutdown();
+    srv.shutdown()?;
+    node.shutdown()?;
+
+    let (dp, dt) = (free_port(), "direct-single-node-bearer-token-32b");
+    let md = MockAgentAdmin::new(replica_id(44), "direct-agent-1", &format!("127.0.0.1:{dp}"));
+    let ds = start_multiplex(
+        ServerConfig::loopback(dp, dt),
+        MultiplexServices::default().with_agent_admin(md.clone()),
+    )?;
+    md.set_rpc_addr(ds.address());
+    let dh = bootstrap(
+        BootstrapConfig::from_env_with(|k| match k {
+            "GAMJA_AGENT" => Some(ds.address().to_string()),
+            "GAMJA_AGENT_TOKEN" => Some(dt.into()),
+            _ => None,
+        })?,
+        None,
+    )?;
+    assert!(
+        dh.mode() == ActiveBootstrapMode::DirectAgent
+            && dh.controller().is_none()
+            && dh.agent_pool().agent_client()?.status()?.node_id == "direct-agent-1"
+    );
+    dh.shutdown();
+    ds.shutdown()
+}
+
+#[test]
+fn three_node_group_commit_follower_reads_failover_under_3s_and_two_down_fails_closed() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let (configs, init) = build_three_node_cluster(dir.path(), "ha-quorum-cluster")?;
+    let (mut nodes, ldr, seeds, fseeds) = start_three_nodes(&configs)?;
+    let (fol, admin) = ((ldr + 1) % 3, mk_admin(fseeds.clone(), &init)?);
+
+    // 1. Concurrent group commit (12 writers -> <=3 WAL fsyncs) + Table creation + 3-node follower reads.
+    let (lc, n) = (nodes[ldr].as_ref().unwrap().consensus().clone(), 12usize);
+    let (wal0, bar) = (lc.store().wal_sync_count(), Arc::new(Barrier::new(n)));
+    let hs: Vec<_> = (0..n)
+        .map(|i| {
+            let (c, b) = (lc.clone(), bar.clone());
+            thread::spawn(move || {
+                b.wait();
+                c.propose(Cmd::UpsertAgent {
+                    record: Box::new(mk_agent_record(
+                        rep_u16((i + 1) as u16),
+                        format!("gc-node-{i:02}"),
+                        "rack-1",
+                        22_000 + i as u16,
+                        ReplicaRole::Standalone,
+                        None,
+                    )),
+                })
+            })
+        })
+        .collect();
+    for h in hs {
+        h.join().unwrap().unwrap().into_result()?;
+    }
+    let wd = lc.store().wal_sync_count() - wal0;
+    assert!(wd < n as u64 && wd <= 3, "got {wd}");
+
+    let (tgid, schema) = (
+        group_id(77),
+        de::<TableSchema>(
+            r#"{"id":77,"name":"follower_read_tbl","key_schema":{"partition_key":{"name":"pk","kind":"String"},"sort_key":null},"lsis":[],"gsis":[],"vector_indexes":[],"sparse_indexes":[],"payload_indexes":[],"multi_vector_indexes":[],"ttl":null,"throughput":{"read_capacity_units":0,"write_capacity_units":0},"created_at_ms":1000}"#,
+        ),
+    );
+    let dir77: PartitionDirectorySnapshot = de(&format!(
+        r#"{{"table_id":77,"epoch":1,"partitions":[{{"id":1,"table_id":77,"start_key":[],"end_key":null,"group_id":"{}","epoch":1}}]}}"#,
+        tgid.to_hex()
+    ));
+    lc.propose(Cmd::CreateTable {
+        schema: Box::new(schema),
+        directory: dir77,
+        replica_groups: vec![mk_group(
+            tgid,
+            rep_u16(1),
+            vec![rep_u16(1), rep_u16(2), rep_u16(3)],
+        )],
+        audit: None,
+    })
+    .unwrap()
+    .into_result()?;
+    drop(lc);
+    let (fstore, dl) = (
+        nodes[fol].as_ref().unwrap().store(),
+        Instant::now() + Duration::from_secs(3),
+    );
+    while Instant::now() < dl
+        && (fstore.get_table_by_name("follower_read_tbl")?.is_none()
+            || fstore.list_agents()?.len() != n)
+    {
+        thread::sleep(Duration::from_millis(25));
+    }
+    let fcli = mk_admin(vec![seeds[fol].clone()], &init)?;
+    let ec = fcli.get_erasure_status()?;
+    assert!(
+        !nodes[fol].as_ref().unwrap().is_leader()
+            && fcli.discover(&DiscoverRequest::default())?.agents.len() == n
+            && fcli
+                .watch_topology_delta(&watch_req(0))?
+                .full_snapshot
+                .is_some()
+            && fcli
+                .describe_table(&DescribeTableRequest::by_name("follower_read_tbl"))?
+                .schema
+                .id
+                == TableId(77)
+            && fcli.list_tables(&Default::default())?.tables.len() == 1
+            && fcli
+                .table_directory(&TableDirectoryRequest::by_id(TableId(77)))?
+                .table_id
+                == TableId(77)
+            && fcli.tree_position(Some("gc-node-00"))?.cluster_size == n
+            && ec.healthy_nodes == n
+            && ec.resolution.tier2_scheme == Some(ErasureScheme::RS_8_2)
+    );
+
+    // 2. Metrics/readyz, enroll, placement, admin audit, then kill leader -> <3s failover with zero state loss.
+    let lm = nodes[ldr].as_ref().unwrap().metrics_address().unwrap();
+    let (mc, mb) = http_get_plain(lm, "/metrics");
+    assert!(
+        http_get_plain(lm, "/readyz").0 == 200
+            && mc == 200
+            && mb.contains("gamja_rpc_requests_total")
+    );
+
+    let tok1 = JoinToken::parse(
+        &admin
+            .issue_join_token(&tok_spec(PeerRole::Agent, Some("agent-ha-1")))?
+            .token,
+    )?;
+    let (e1, kp1) = ControllerClient::enroll_with_token(
+        &fseeds,
+        &tok1,
+        "agent-ha-1",
+        vec!["agent-ha-1.gamja.local".into()],
+        vec!["127.0.0.1".into()],
+    )?;
+    let acli = ControllerClient::connect_mtls(
+        fseeds,
+        e1.ca_cert_pem.as_bytes(),
+        e1.cert_pem.as_bytes(),
+        kp1.key_pem.as_bytes(),
+    )?;
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 17001));
+    acli.heartbeat(&sample_heartbeat(sample_agent_status(
+        replica_id(99),
+        "agent-ha-1",
+        addr,
+        ReplicaRole::Primary,
+        NodeState::Active,
+    )))?;
+    let pl: Placement = de(
+        r#"{"gateway_pool":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"shard":1,"owner":{"pool":[34,34,34,34,34,34,34,34,34,34,34,34,34,34,34,34],"address":"127.0.0.1:17001","epoch":1,"dataset":23,"start":"m","end":null}}"#,
+    );
+    admin.register_owner(&pl.owner)?;
+    admin.create_placement(&pl)?;
+    admin.authorize_placement(&pl)?;
+    assert!(
+        admin
+            .admin_execute(&AdminOpRequest {
+                actor: "ops@example.com".into(),
+                confirmation_digest: "sha256:pre-01".into(),
+                op: AdminOpKind::IssueJoinToken(tok_spec(PeerRole::Console, Some("c1")))
+            })?
+            .ok
+    );
+    let pre = audit_verified(&admin)?;
+
+    let t0 = Instant::now();
+    drop(nodes[ldr].take().unwrap());
+    let nl = wait_for_leader(&nodes, Duration::from_secs(3)).expect("new leader");
+    assert!(
+        nl != ldr
+            && t0.elapsed() < Duration::from_secs(3)
+            && matches!(
+                ControllerClient::enroll_with_token(
+                    &seeds,
+                    &tok1,
+                    "agent-ha-1",
+                    vec![],
+                    vec!["127.0.0.1".into()]
+                ),
+                Err(Error::Conflict(_))
+            )
+    );
+    let (e2, _, _) = enroll_peer(&admin, &seeds, PeerRole::Agent, "agent-ha-2")?;
+    admin.authorize_placement(&pl)?;
+    let post = audit_verified(&admin)?;
+    assert!(
+        e2.serial > e1.serial
+            && e2.ca_cert_pem == e1.ca_cert_pem
+            && admin
+                .discover(&DiscoverRequest::default())?
+                .agents
+                .iter()
+                .any(|a| a.node_id == "agent-ha-1")
+            && post.head_seq > pre.head_seq
+    );
+
+    // 3. Kill 2nd node -> 1-of-3 fails closed (503 write + /readyz 503), then restart -> quorum restored.
+    let surv = (0..3).find(|&i| i != ldr && i != nl).unwrap();
+    drop(nodes[nl].take().unwrap());
+    admin.with_timeout(Duration::from_millis(800))?;
+    assert!(matches!(
+        admin
+            .issue_join_token(&tok_spec(PeerRole::GatewayS3, None))
+            .unwrap_err(),
+        Error::ResourceExhausted(_) | Error::OutcomeUnknown(_)
+    ));
+    let (sm, dl) = (
+        nodes[surv].as_ref().unwrap().metrics_address().unwrap(),
+        Instant::now() + Duration::from_secs(4),
+    );
+    while Instant::now() < dl && http_get_plain(sm, "/readyz").0 != 503 {
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(http_get_plain(sm, "/readyz").0, 503);
+
+    nodes[ldr] = Some(ControllerNode::start(configs[ldr].clone())?);
+    wait_for_leader(&nodes, Duration::from_secs(5)).expect("quorum restored");
+    admin.with_timeout(Duration::from_secs(5))?;
+    let snap = admin.cluster_snapshot()?;
+    assert!(snap.agents.len() == n + 1 && snap.quorum_size == 2);
+    audit_verified(&admin)?;
+    for s in nodes.into_iter().flatten() {
+        s.shutdown()?;
+    }
+    Ok(())
+}

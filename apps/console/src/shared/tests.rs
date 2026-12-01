@@ -4,7 +4,7 @@ use super::{
         check_owner_or_admin, ct_eq, eval_effective_rules, glob_match, request_cookie,
         rules_can_attempt, verify_mutation_csrf, verify_mutation_origin,
     },
-    error_mapper::{ConsoleErrorMapper, UserApiError},
+    error_mapper::{ConsoleErrorMapper as M, UserApiError},
     proxy_transport::ProxyTransport,
     response_helpers::{
         parse_bounded_limit, parse_optional_json, parse_query, parse_seq_limit_query, query_param,
@@ -13,13 +13,16 @@ use super::{
 };
 use auth::rbac::range::EffectiveRule;
 use bytes::Bytes;
-use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
+use contracts::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode as S};
 use http_body_util::{BodyExt, Full};
-use model::Error;
+use model::{ChunkId, Error, Result};
 use serde::Deserialize;
 use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -30,175 +33,110 @@ use tokio::{
     sync::Notify,
 };
 
-#[test]
-fn console_error_mapper_maps_core_and_user_errors_consistently() {
-    assert_eq!(
-        ConsoleErrorMapper::status_code(&Error::Unauthorized),
-        StatusCode::UNAUTHORIZED
-    );
-    assert_eq!(
-        ConsoleErrorMapper::status_code(&Error::NotFound),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        ConsoleErrorMapper::status_code(&Error::InvalidArgument("bad")),
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        ConsoleErrorMapper::status_code(&Error::Conflict("dup".into())),
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        ConsoleErrorMapper::status_code(&Error::ResourceExhausted("busy".into())),
-        StatusCode::TOO_MANY_REQUESTS
-    );
-    assert_eq!(
-        ConsoleErrorMapper::status_code(&Error::Io(std::io::Error::other("io"))),
-        StatusCode::SERVICE_UNAVAILABLE
-    );
-
-    let forbidden = ConsoleErrorMapper::user_to_response(&UserApiError::Forbidden("nope"));
-    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
-    assert_eq!(
-        forbidden.headers().get("x-frame-options").unwrap(),
-        &HeaderValue::from_static("DENY")
-    );
-
-    let core_err = ConsoleErrorMapper::user_to_response(&UserApiError::Core(Error::NotFound));
-    assert_eq!(core_err.status(), StatusCode::NOT_FOUND);
-
-    assert!(ConsoleErrorMapper::map_authority_status(StatusCode::OK).is_ok());
-    assert!(matches!(
-        ConsoleErrorMapper::map_authority_status(StatusCode::FORBIDDEN),
-        Err(UserApiError::Forbidden(_))
-    ));
-    assert!(matches!(
-        ConsoleErrorMapper::map_authority_status(StatusCode::NOT_FOUND),
-        Err(UserApiError::Core(Error::NotFound))
-    ));
-    assert!(matches!(
-        ConsoleErrorMapper::map_authority_status(StatusCode::TOO_MANY_REQUESTS),
-        Err(UserApiError::Core(Error::ResourceExhausted(_)))
-    ));
+pub(crate) struct TestStateStore {
+    allow_saves: Option<usize>,
+    saves: AtomicUsize,
+    fail_removes: bool,
+    data: Mutex<BTreeMap<String, Vec<u8>>>,
 }
-
-#[test]
-fn query_pagination_and_segment_helpers_enforce_bounds() {
-    let params = parse_query("since_seq=42&limit=25&bucket=logs&empty=");
-    assert_eq!(parse_seq_limit_query(&params, 50), (42, 25));
-    assert_eq!(query_param(&params, "bucket"), Some("logs"));
-    assert_eq!(query_param(&params, "empty"), None);
-    assert_eq!(query_param(&params, "missing"), None);
-
-    let fallback_params = parse_query("since_seq=bad&limit=nope");
-    assert_eq!(parse_seq_limit_query(&fallback_params, 50), (0, 50));
-
-    assert_eq!(
-        parse_bounded_limit(None, 100, 1024, "limit must be within 1..=1024").unwrap(),
-        100
-    );
-    assert!(parse_bounded_limit(Some(0), 100, 1024, "limit must be within 1..=1024").is_err());
-    assert!(parse_bounded_limit(Some(1025), 100, 1024, "limit must be within 1..=1024").is_err());
-
-    assert!(validate_segment_id("valid-id_1.0").is_ok());
-    assert!(validate_segment_id("").is_err());
-    assert!(validate_segment_id("bad/id").is_err());
-
-    #[derive(Default, Deserialize, PartialEq, Debug)]
-    struct Opt {
-        flag: bool,
+impl TestStateStore {
+    pub(crate) fn mem() -> Self {
+        Self {
+            allow_saves: None,
+            saves: 0.into(),
+            fail_removes: false,
+            data: Default::default(),
+        }
     }
-    assert_eq!(
-        parse_optional_json::<Opt>(b"   \n").unwrap(),
-        Opt { flag: false }
-    );
-    assert_eq!(
-        parse_optional_json::<Opt>(br#"{"flag":true}"#).unwrap(),
-        Opt { flag: true }
-    );
+    pub(crate) fn failing() -> Self {
+        Self::fail_after_saves(0)
+    }
+    pub(crate) fn fail_after_saves(n: usize) -> Self {
+        Self {
+            allow_saves: Some(n),
+            saves: 0.into(),
+            fail_removes: true,
+            data: Default::default(),
+        }
+    }
+}
+impl StateStore for TestStateStore {
+    fn load(&self, k: &str) -> Result<Option<StateValue>> {
+        Ok(self.data.lock().unwrap().get(k).cloned().map(Bytes::from))
+    }
+    fn save(&self, k: &str, b: &[u8]) -> Result<()> {
+        if self
+            .allow_saves
+            .is_some_and(|l| self.saves.fetch_add(1, Ordering::SeqCst) >= l)
+        {
+            return Err(Error::Io(std::io::Error::other("injected save failure")));
+        }
+        self.data.lock().unwrap().insert(k.into(), b.to_vec());
+        Ok(())
+    }
+    fn remove(&self, k: &str) -> Result<()> {
+        if self.fail_removes {
+            return Err(Error::Io(std::io::Error::other("injected remove failure")));
+        }
+        self.data.lock().unwrap().remove(k);
+        Ok(())
+    }
+    fn list(&self, pfx: &str, after: Option<&str>, lim: usize) -> Result<StatePage> {
+        let g = self.data.lock().unwrap();
+        let mut keys: Vec<_> = g
+            .keys()
+            .filter(|k| k.starts_with(pfx) && after.is_none_or(|a| k.as_str() > a))
+            .take(lim.saturating_add(1))
+            .cloned()
+            .collect();
+        let next_cursor = (keys.len() > lim)
+            .then(|| {
+                keys.pop();
+                keys.last().cloned()
+            })
+            .flatten();
+        Ok(StatePage { keys, next_cursor })
+    }
+    fn apply(&self, changes: &[StateMutation]) -> Result<()> {
+        if self.allow_saves.is_some() {
+            return Err(Error::Io(std::io::Error::other("injected apply failure")));
+        }
+        let mut g = self.data.lock().unwrap();
+        for c in changes {
+            let cur = g.get(&c.key);
+            let ok = match c.condition {
+                StateCondition::Any => true,
+                StateCondition::Missing => cur.is_none(),
+                StateCondition::Revision(r) => cur.is_some_and(|v| ChunkId::from_bytes(v) == r),
+            };
+            if !ok {
+                return Err(Error::Conflict("CAS".into()));
+            }
+        }
+        for c in changes {
+            if let Some(v) = &c.value {
+                g.insert(c.key.clone(), v.clone());
+            } else {
+                g.remove(&c.key);
+            }
+        }
+        Ok(())
+    }
 }
 
-#[test]
-fn auth_gate_and_rbac_helpers_enforce_boundaries() {
-    let mut headers = HeaderMap::new();
-    headers.insert("origin", HeaderValue::from_static("https://console.local"));
-    headers.insert(
-        "cookie",
-        HeaderValue::from_static("other=1; gamja_session=tok123"),
-    );
-    headers.insert("x-csrf-token", HeaderValue::from_static("csrf-abc"));
-
-    assert_eq!(
-        request_cookie(&headers, "gamja_session").as_deref(),
-        Some("tok123")
-    );
-    assert!(verify_mutation_origin(&Method::POST, &headers, "https://console.local").is_ok());
-    assert!(verify_mutation_origin(&Method::POST, &headers, "https://evil.local").is_err());
-    assert!(verify_mutation_origin(&Method::GET, &headers, "https://evil.local").is_ok());
-    assert!(verify_mutation_csrf(&Method::POST, &headers, "csrf-abc").is_ok());
-    assert!(verify_mutation_csrf(&Method::POST, &headers, "csrf-wrong").is_err());
-    assert!(ct_eq(b"secret", b"secret"));
-    assert!(!ct_eq(b"secret", b"secrex"));
-
-    assert!(check_owner_or_admin(false, "alice", "alice", "denied").is_ok());
-    assert!(check_owner_or_admin(true, "bob", "alice", "denied").is_ok());
-    assert!(matches!(
-        check_owner_or_admin(false, "bob", "alice", "denied"),
-        Err(UserApiError::Forbidden("denied"))
-    ));
-
-    let rules = vec![
-        EffectiveRule {
-            effect: "allow".into(),
-            resource: "tables".into(),
-            action: "*".into(),
-            object: "app-*".into(),
-            source: "role:dev".into(),
-        },
-        EffectiveRule {
-            effect: "deny".into(),
-            resource: "tables".into(),
-            action: "delete".into(),
-            object: "app-prod".into(),
-            source: "role:dev".into(),
-        },
-    ];
-    assert!(glob_match("app-*", "app-dev"));
-    assert!(eval_effective_rules(&rules, "tables", "query", "app-prod"));
-    assert!(!eval_effective_rules(
-        &rules, "tables", "delete", "app-prod"
-    ));
-    assert!(rules_can_attempt(&rules, "tables", "create"));
-}
-
-#[tokio::test]
-async fn proxy_transport_forwards_buffered_http1_requests() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
-        let svc = hyper::service::service_fn(|req: Request<hyper::body::Incoming>| async move {
-            let body = req.into_body().collect().await.unwrap().to_bytes();
-            let mut resp = Response::new(Full::new(body));
-            resp.headers_mut().insert(
-                http::header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            );
-            Ok::<_, std::convert::Infallible>(resp)
-        });
-        let _ = hyper::server::conn::http1::Builder::new()
-            .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
-            .await;
-    });
-
+async fn send_buf(
+    addr: SocketAddr,
+    m: Method,
+    uri: &str,
+    body: &'static [u8],
+) -> (S, HeaderValue, Bytes) {
     let req = Request::builder()
-        .method(Method::POST)
-        .uri("/ping")
+        .method(m)
+        .uri(uri)
         .header(http::header::HOST, "127.0.0.1")
-        .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+        .body(Full::new(Bytes::from_static(body)))
         .unwrap();
-    let (status, ct, body) = ProxyTransport::send_buffered_tcp(
+    ProxyTransport::send_buffered_tcp(
         addr,
         Some(Duration::from_secs(2)),
         Duration::from_secs(2),
@@ -206,29 +144,128 @@ async fn proxy_transport_forwards_buffered_http1_requests() {
         1024,
     )
     .await
-    .unwrap();
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(ct, HeaderValue::from_static("application/json"));
-    assert_eq!(body.as_ref(), br#"{"ok":true}"#);
+    .unwrap()
+}
 
-    server.abort();
+#[test]
+fn error_mapper_query_and_auth_gate_helpers_enforce_boundaries() {
+    for (err, code) in [
+        (Error::Unauthorized, S::UNAUTHORIZED),
+        (Error::NotFound, S::NOT_FOUND),
+        (Error::InvalidArgument("bad"), S::BAD_REQUEST),
+        (Error::Conflict("dup".into()), S::CONFLICT),
+        (
+            Error::ResourceExhausted("busy".into()),
+            S::TOO_MANY_REQUESTS,
+        ),
+        (
+            Error::Io(std::io::Error::other("io")),
+            S::SERVICE_UNAVAILABLE,
+        ),
+    ] {
+        assert_eq!(M::status_code(&err), code);
+    }
+    let forb = M::user_to_response(&UserApiError::Forbidden("nope"));
+    assert!(
+        forb.status() == S::FORBIDDEN
+            && forb.headers().get("x-frame-options") == Some(&HeaderValue::from_static("DENY"))
+            && M::user_to_response(&UserApiError::Core(Error::NotFound)).status() == S::NOT_FOUND
+            && M::map_authority_status(S::OK).is_ok()
+            && matches!(
+                M::map_authority_status(S::FORBIDDEN),
+                Err(UserApiError::Forbidden(_))
+            )
+            && matches!(
+                M::map_authority_status(S::NOT_FOUND),
+                Err(UserApiError::Core(Error::NotFound))
+            )
+            && matches!(
+                M::map_authority_status(S::TOO_MANY_REQUESTS),
+                Err(UserApiError::Core(Error::ResourceExhausted(_)))
+            )
+    );
+
+    let p = parse_query("since_seq=42&limit=25&bucket=logs&empty=");
+    #[derive(Default, Deserialize, PartialEq, Debug)]
+    struct Opt {
+        flag: bool,
+    }
+    assert!(
+        parse_seq_limit_query(&p, 50) == (42, 25)
+            && query_param(&p, "bucket") == Some("logs")
+            && query_param(&p, "empty").is_none()
+            && query_param(&p, "missing").is_none()
+            && parse_seq_limit_query(&parse_query("since_seq=bad&limit=nope"), 50) == (0, 50)
+            && parse_bounded_limit(None, 100, 1024, "b").unwrap() == 100
+            && parse_bounded_limit(Some(0), 100, 1024, "b").is_err()
+            && parse_bounded_limit(Some(1025), 100, 1024, "b").is_err()
+            && validate_segment_id("valid-id_1.0").is_ok()
+            && validate_segment_id("").is_err()
+            && validate_segment_id("bad/id").is_err()
+            && parse_optional_json::<Opt>(b" \n").unwrap() == Opt { flag: false }
+            && parse_optional_json::<Opt>(br#"{"flag":true}"#).unwrap() == Opt { flag: true }
+    );
+
+    let mut hdr = HeaderMap::new();
+    for (k, v) in [
+        ("origin", "https://console.local"),
+        ("cookie", "other=1; gamja_session=tok123"),
+        ("x-csrf-token", "csrf-abc"),
+    ] {
+        hdr.insert(k, HeaderValue::from_static(v));
+    }
+    let r = |e: &str, a: &str, o: &str| EffectiveRule {
+        effect: e.into(),
+        resource: "tables".into(),
+        action: a.into(),
+        object: o.into(),
+        source: "role:dev".into(),
+    };
+    let rules = vec![r("allow", "*", "app-*"), r("deny", "delete", "app-prod")];
+    assert!(
+        request_cookie(&hdr, "gamja_session").as_deref() == Some("tok123")
+            && verify_mutation_origin(&Method::POST, &hdr, "https://console.local").is_ok()
+            && verify_mutation_origin(&Method::POST, &hdr, "https://evil.local").is_err()
+            && verify_mutation_origin(&Method::GET, &hdr, "https://evil.local").is_ok()
+            && verify_mutation_csrf(&Method::POST, &hdr, "csrf-abc").is_ok()
+            && verify_mutation_csrf(&Method::POST, &hdr, "bad").is_err()
+            && ct_eq(b"secret", b"secret")
+            && !ct_eq(b"secret", b"secrex")
+            && check_owner_or_admin(false, "a", "a", "d").is_ok()
+            && check_owner_or_admin(true, "b", "a", "d").is_ok()
+            && matches!(
+                check_owner_or_admin(false, "b", "a", "d"),
+                Err(UserApiError::Forbidden("d"))
+            )
+            && glob_match("app-*", "app-dev")
+            && eval_effective_rules(&rules, "tables", "query", "app-prod")
+            && !eval_effective_rules(&rules, "tables", "delete", "app-prod")
+            && rules_can_attempt(&rules, "tables", "create")
+    );
 }
 
 #[tokio::test]
-async fn send_buffered_tcp_reuses_pooled_http1_connection_across_requests() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let accept_count = Arc::new(AtomicUsize::new(0));
-    let accept_count_srv = Arc::clone(&accept_count);
-
-    let server = tokio::spawn(async move {
-        while let Ok((stream, _)) = listener.accept().await {
-            accept_count_srv.fetch_add(1, Ordering::SeqCst);
-            let svc =
-                hyper::service::service_fn(|req: Request<hyper::body::Incoming>| async move {
+async fn proxy_transport_pools_reuses_retries_stale_and_times_out_504() {
+    let (l, acc, stop) = (
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(Notify::new()),
+    );
+    let (addr, acc_s, sw) = (l.local_addr().unwrap(), Arc::clone(&acc), Arc::clone(&stop));
+    let srv = tokio::spawn(async move {
+        while let Ok((stream, _)) = l.accept().await {
+            acc_s.fetch_add(1, Ordering::SeqCst);
+            let sw = Arc::clone(&sw);
+            let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                let sw = Arc::clone(&sw);
+                async move {
+                    if req.uri().path() == "/stalled" {
+                        sw.notified().await;
+                    }
                     let close = req.uri().path() == "/close";
-                    let body = req.into_body().collect().await.unwrap().to_bytes();
-                    let mut resp = Response::new(Full::new(body));
+                    let mut resp = Response::new(Full::new(
+                        req.into_body().collect().await.unwrap().to_bytes(),
+                    ));
                     resp.headers_mut().insert(
                         http::header::CONTENT_TYPE,
                         HeaderValue::from_static("application/json"),
@@ -238,7 +275,8 @@ async fn send_buffered_tcp_reuses_pooled_http1_connection_across_requests() {
                             .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
                     }
                     Ok::<_, std::convert::Infallible>(resp)
-                });
+                }
+            });
             tokio::spawn(async move {
                 let _ = hyper::server::conn::http1::Builder::new()
                     .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
@@ -246,195 +284,77 @@ async fn send_buffered_tcp_reuses_pooled_http1_connection_across_requests() {
             });
         }
     });
-
-    for payload in [br#"{"seq":1}"#.as_slice(), br#"{"seq":2}"#.as_slice()] {
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri("/echo")
-            .header(http::header::HOST, "127.0.0.1")
-            .body(Full::new(Bytes::copy_from_slice(payload)))
-            .unwrap();
-        let (status, _, body) = ProxyTransport::send_buffered_tcp(
-            addr,
-            Some(Duration::from_secs(2)),
-            Duration::from_secs(2),
-            req,
-            1024,
-        )
-        .await
-        .unwrap();
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(body.as_ref(), payload);
+    for p in [br#"{"seq":1}"#.as_slice(), br#"{"seq":2}"#.as_slice()] {
+        let (st, ct, body) = send_buf(addr, Method::POST, "/echo", p).await;
+        assert!(st == S::OK && ct == "application/json" && body.as_ref() == p);
     }
-    assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+    assert!(
+        acc.load(Ordering::SeqCst) == 1
+            && send_buf(addr, Method::POST, "/close", b"3")
+                .await
+                .2
+                .as_ref()
+                == b"3"
+            && acc.load(Ordering::SeqCst) == 1
+            && send_buf(addr, Method::POST, "/echo", b"4").await.2.as_ref() == b"4"
+            && acc.load(Ordering::SeqCst) == 2
+    );
 
-    // Server sending `Connection: close` prevents returning the connection to the pool.
-    let close_req = Request::builder()
-        .method(Method::POST)
-        .uri("/close")
-        .header(http::header::HOST, "127.0.0.1")
-        .body(Full::new(Bytes::from_static(br#"{"seq":3}"#)))
-        .unwrap();
-    let (status, _, body) = ProxyTransport::send_buffered_tcp(
-        addr,
-        Some(Duration::from_secs(2)),
-        Duration::from_secs(2),
-        close_req,
-        1024,
-    )
-    .await
-    .unwrap();
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body.as_ref(), br#"{"seq":3}"#);
-    assert_eq!(accept_count.load(Ordering::SeqCst), 1);
-
-    let after_close_req = Request::builder()
-        .method(Method::POST)
-        .uri("/echo")
-        .header(http::header::HOST, "127.0.0.1")
-        .body(Full::new(Bytes::from_static(br#"{"seq":4}"#)))
-        .unwrap();
-    let (status, _, body) = ProxyTransport::send_buffered_tcp(
-        addr,
-        Some(Duration::from_secs(2)),
-        Duration::from_secs(2),
-        after_close_req,
-        1024,
-    )
-    .await
-    .unwrap();
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body.as_ref(), br#"{"seq":4}"#);
-    assert_eq!(accept_count.load(Ordering::SeqCst), 2);
-
-    server.abort();
-}
-
-#[tokio::test]
-async fn send_buffered_tcp_retries_once_on_stale_pooled_connection() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let accept_count = Arc::new(AtomicUsize::new(0));
-    let accept_count_srv = Arc::clone(&accept_count);
-
-    let server = tokio::spawn(async move {
-        // 1st connection: serve 1st request with keep-alive, then drop immediately when 2nd request arrives.
-        let (mut stream1, _) = listener.accept().await.unwrap();
-        accept_count_srv.fetch_add(1, Ordering::SeqCst);
-        let mut buf = [0u8; 4096];
-        let _ = stream1.read(&mut buf).await.unwrap();
-        stream1
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nfirst",
-            )
-            .await
-            .unwrap();
-        let _ = stream1.read(&mut buf).await;
-        drop(stream1);
-
-        // 2nd connection: serve the retried 2nd request cleanly.
-        let (mut stream2, _) = listener.accept().await.unwrap();
-        accept_count_srv.fetch_add(1, Ordering::SeqCst);
-        let _ = stream2.read(&mut buf).await.unwrap();
-        stream2
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nretry",
-            )
-            .await
-            .unwrap();
-        let _ = stream2.shutdown().await;
-    });
-
-    let req1 = Request::builder()
-        .method(Method::POST)
-        .uri("/one")
-        .header(http::header::HOST, "127.0.0.1")
-        .body(Full::new(Bytes::from_static(b"payload-1")))
-        .unwrap();
-    let (status1, _, body1) = ProxyTransport::send_buffered_tcp(
-        addr,
-        Some(Duration::from_secs(2)),
-        Duration::from_secs(2),
-        req1,
-        1024,
-    )
-    .await
-    .unwrap();
-    assert_eq!(status1, StatusCode::OK);
-    assert_eq!(body1.as_ref(), b"first");
-
-    let req2 = Request::builder()
-        .method(Method::POST)
-        .uri("/two")
-        .header(http::header::HOST, "127.0.0.1")
-        .body(Full::new(Bytes::from_static(b"payload-2")))
-        .unwrap();
-    let (status2, _, body2) = ProxyTransport::send_buffered_tcp(
-        addr,
-        Some(Duration::from_secs(2)),
-        Duration::from_secs(2),
-        req2,
-        1024,
-    )
-    .await
-    .unwrap();
-    assert_eq!(status2, StatusCode::OK);
-    assert_eq!(body2.as_ref(), b"retry");
-    assert_eq!(accept_count.load(Ordering::SeqCst), 2);
-
-    let _ = server.await;
-}
-
-#[tokio::test]
-async fn forward_incoming_times_out_with_504_on_stalled_upstream() {
-    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let upstream_addr = upstream_listener.local_addr().unwrap();
-    let stop_upstream = Arc::new(Notify::new());
-    let stop_wait = Arc::clone(&stop_upstream);
-    let upstream_task = tokio::spawn(async move {
-        let (_stream, _) = upstream_listener.accept().await.unwrap();
-        stop_wait.notified().await;
-    });
-
-    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy_listener.local_addr().unwrap();
-    let proxy_task = tokio::spawn(async move {
-        let (stream, _) = proxy_listener.accept().await.unwrap();
+    // Forwarded request to stalled upstream returns 504.
+    let px = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let px_addr = px.local_addr().unwrap();
+    let px_task = tokio::spawn(async move {
+        let (stream, _) = px.accept().await.unwrap();
         let svc =
             hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| async move {
-                let resp = ProxyTransport::forward_incoming_with_timeouts(
-                    upstream_addr,
-                    req,
-                    Duration::from_millis(200),
-                    Duration::from_millis(200),
-                    Duration::from_millis(150),
+                let d = Duration::from_millis(150);
+                Ok::<_, std::convert::Infallible>(
+                    ProxyTransport::forward_incoming_with_timeouts(addr, req, d, d, d).await,
                 )
-                .await;
-                Ok::<_, std::convert::Infallible>(resp)
             });
         let _ = hyper::server::conn::http1::Builder::new()
             .serve_connection(hyper_util::rt::TokioIo::new(stream), svc)
             .await;
     });
+    assert_eq!(
+        send_buf(px_addr, Method::GET, "/stalled", b"").await.0,
+        S::GATEWAY_TIMEOUT
+    );
+    stop.notify_waiters();
+    px_task.abort();
+    srv.abort();
 
-    let req = Request::builder()
-        .method(Method::GET)
-        .uri("/stalled")
-        .header(http::header::HOST, "127.0.0.1")
-        .body(Full::new(Bytes::new()))
-        .unwrap();
-    let (status, _, _) = ProxyTransport::send_buffered_tcp(
-        proxy_addr,
-        Some(Duration::from_secs(2)),
-        Duration::from_secs(2),
-        req,
-        1024,
-    )
-    .await
-    .unwrap();
-    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
-
-    stop_upstream.notify_one();
-    proxy_task.abort();
-    let _ = upstream_task.await;
+    // Retry once on stale pooled connection.
+    let (l2, ac2) = (
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (a2, ac2_s) = (l2.local_addr().unwrap(), Arc::clone(&ac2));
+    let s2 = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        for (i, rep) in [
+            (
+                0,
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nfirst",
+            ),
+            (
+                1,
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\r\nretry",
+            ),
+        ] {
+            let (mut st, _) = l2.accept().await.unwrap();
+            ac2_s.fetch_add(1, Ordering::SeqCst);
+            let _ = st.read(&mut buf).await.unwrap();
+            st.write_all(rep).await.unwrap();
+            if i == 0 {
+                let _ = st.read(&mut buf).await;
+            }
+        }
+    });
+    assert!(
+        send_buf(a2, Method::POST, "/one", b"p1").await.2.as_ref() == b"first"
+            && send_buf(a2, Method::POST, "/two", b"p2").await.2.as_ref() == b"retry"
+            && ac2.load(Ordering::SeqCst) == 2
+    );
+    let _ = s2.await;
 }
