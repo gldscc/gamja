@@ -1,4 +1,8 @@
-//! Backend port trait and Controller / InMemory strategies for `OpsProxyService`.
+//! Controller and in-memory implementations of the segregated [`OpsBackend`] sub-traits.
+
+pub use super::ports::{
+    OpsBackend, OpsEventsBackend, OpsFuture, OpsHooksBackend, OpsPolicyBackend, OpsTelemetryBackend,
+};
 
 use super::{
     ErasureSummaryReply,
@@ -22,37 +26,11 @@ use contracts::{
 use model::{Error, Result};
 use std::{
     collections::{BTreeMap, VecDeque},
-    future::Future,
-    pin::Pin,
     sync::{Arc, Mutex},
 };
 use transport::ControllerClient;
 
 const MAX_INMEMORY_OUTBOX: usize = 512;
-
-pub type OpsFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
-
-/// Domain port abstracting cluster Controller RPCs vs standalone in-memory ops state.
-pub trait OpsBackend: Send + Sync {
-    fn list_quotas(&self) -> Result<Vec<TenantQuota>>;
-    fn upsert_quota(&self, quota: TenantQuota) -> Result<TenantQuota>;
-    fn list_ilm(&self) -> Result<Vec<IlmPolicy>>;
-    fn upsert_ilm(&self, policy: IlmPolicy) -> Result<IlmPolicy>;
-    fn list_backup_schedules(&self) -> Result<Vec<SnapshotSchedule>>;
-    fn upsert_backup_schedule(&self, schedule: SnapshotSchedule) -> Result<SnapshotSchedule>;
-    fn list_outbox(&self, since_seq: u64, limit: usize) -> Result<Vec<OutboxEventRecord>>;
-    fn record_synthetic_event(&self, event: CloudEvent);
-    fn list_hooks(&self) -> Result<Vec<HookConfig>>;
-    fn upsert_hook(&self, req: &HookUpsertRequest) -> Result<HookConfig>;
-    fn delete_hook(&self, hook_id: &str) -> Result<()>;
-    fn resolve_hook_for_test(&self, hook_id: &str) -> Result<Option<HookUpsertRequest>>;
-    fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>>;
-    fn replay_hook_dlq<'a>(&'a self, entry_id: &'a str) -> OpsFuture<'a, HookDeliveryRecord>;
-    fn telemetry(&self, window: RollupWindow) -> Result<ClusterTelemetrySummary>;
-    fn doctor(&self) -> Result<DoctorReport>;
-    fn preflight(&self) -> Result<PreflightReport>;
-    fn erasure_summary(&self) -> Result<ErasureSummaryReply>;
-}
 
 /// Controller-backed ops strategy forwarding control-plane ops to `ControllerClient`.
 pub struct ControllerOpsBackend {
@@ -69,7 +47,7 @@ impl ControllerOpsBackend {
     }
 }
 
-impl OpsBackend for ControllerOpsBackend {
+impl OpsPolicyBackend for ControllerOpsBackend {
     fn list_quotas(&self) -> Result<Vec<TenantQuota>> {
         self.controller.list_tenant_quotas()
     }
@@ -93,13 +71,17 @@ impl OpsBackend for ControllerOpsBackend {
     fn upsert_backup_schedule(&self, schedule: SnapshotSchedule) -> Result<SnapshotSchedule> {
         self.controller.upsert_snapshot_schedule(&schedule)
     }
+}
 
+impl OpsEventsBackend for ControllerOpsBackend {
     fn list_outbox(&self, since_seq: u64, limit: usize) -> Result<Vec<OutboxEventRecord>> {
         self.controller.list_outbox_events(since_seq, limit)
     }
 
     fn record_synthetic_event(&self, _event: CloudEvent) {}
+}
 
+impl OpsHooksBackend for ControllerOpsBackend {
     fn list_hooks(&self) -> Result<Vec<HookConfig>> {
         self.controller.list_hooks()
     }
@@ -145,7 +127,9 @@ impl OpsBackend for ControllerOpsBackend {
             .await
         })
     }
+}
 
+impl OpsTelemetryBackend for ControllerOpsBackend {
     fn telemetry(&self, window: RollupWindow) -> Result<ClusterTelemetrySummary> {
         let view = self.provider.cluster_view().ok();
         if let Ok(mut summary) = self.controller.cluster_telemetry(window) {
@@ -216,7 +200,7 @@ impl InMemoryOpsBackend {
     }
 }
 
-impl OpsBackend for InMemoryOpsBackend {
+impl OpsPolicyBackend for InMemoryOpsBackend {
     fn list_quotas(&self) -> Result<Vec<TenantQuota>> {
         Ok(self
             .lock_state("quota lock poisoned")?
@@ -264,7 +248,9 @@ impl OpsBackend for InMemoryOpsBackend {
             .insert(schedule.schedule_id.clone(), schedule.clone());
         Ok(schedule)
     }
+}
 
+impl OpsEventsBackend for InMemoryOpsBackend {
     fn list_outbox(&self, since_seq: u64, limit: usize) -> Result<Vec<OutboxEventRecord>> {
         let guard = self.lock_state("outbox lock poisoned")?;
         Ok(guard
@@ -290,7 +276,9 @@ impl OpsBackend for InMemoryOpsBackend {
             }
         }
     }
+}
 
+impl OpsHooksBackend for InMemoryOpsBackend {
     fn list_hooks(&self) -> Result<Vec<HookConfig>> {
         Ok(self.hook_engine.list_hooks())
     }
@@ -323,7 +311,9 @@ impl OpsBackend for InMemoryOpsBackend {
                 .map_err(|_| Error::NotFound)
         })
     }
+}
 
+impl OpsTelemetryBackend for InMemoryOpsBackend {
     fn telemetry(&self, window: RollupWindow) -> Result<ClusterTelemetrySummary> {
         derive_telemetry_from_provider(&self.provider, window, None)
     }
