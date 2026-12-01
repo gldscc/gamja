@@ -1,0 +1,301 @@
+use super::BranchExecCtx;
+use crate::{
+    engine::{
+        codec::{SpfreshMapEntry, decode_vec_delta_into, to_vector_metric},
+        hybrid_cache::{CachedPayloadIndex, resolve_doc_key_from_snap},
+        hybrid_search::fusion::{DenseBranchHits, FilterConstraint, FilterStage},
+        vector_search::{CachedSpfreshIndex, DenseHybridQuery, LoadedSearchList},
+    },
+    keys,
+};
+use contracts::table::VectorIndexSpec;
+use model::Result;
+use std::{collections::HashMap, sync::Arc};
+use vector::{
+    DistanceMetric,
+    spfresh::{PostingListId, VectorRecordId},
+};
+
+pub(super) struct DenseBranchInput<'a> {
+    pub(super) spec: &'a VectorIndexSpec,
+    pub(super) query: &'a [f32],
+    pub(super) leg_k: usize,
+    pub(super) nprobe: Option<usize>,
+    pub(super) oversample: usize,
+    pub(super) needs_doc_ids: bool,
+}
+
+struct DensePrefilterInput<'a> {
+    vidx: &'a VectorIndexSpec,
+    query: &'a [f32],
+    matched_ids: &'a [u32],
+    p_cache: &'a CachedPayloadIndex,
+    cap: usize,
+}
+
+pub(super) fn run_dense_branch(
+    ctx: &BranchExecCtx<'_>,
+    input: DenseBranchInput<'_>,
+    filter: &FilterStage,
+    vec_buf: &mut Vec<f32>,
+) -> Result<DenseBranchHits> {
+    match filter {
+        FilterStage::Filtered(state) => match &state.constraint {
+            FilterConstraint::ExactIds(matched_ids) => {
+                Ok(DenseBranchHits::Mapped(score_dense_prefilter_exact(
+                    ctx,
+                    DensePrefilterInput {
+                        vidx: input.spec,
+                        query: input.query,
+                        matched_ids,
+                        p_cache: &state.cache,
+                        cap: input.leg_k,
+                    },
+                    vec_buf,
+                )?))
+            }
+            FilterConstraint::Bitmap(bitset) => Ok(DenseBranchHits::Mapped(
+                ctx.engine.search_dense_doc_ids_for_hybrid(
+                    ctx.snap,
+                    DenseHybridQuery {
+                        table_id: ctx.table_id,
+                        vidx: input.spec,
+                        query: input.query,
+                        top_k: input.leg_k,
+                        nprobe: input.nprobe,
+                        oversample: input.oversample,
+                        bitset: Some(Arc::clone(bitset)),
+                    },
+                    Some(&state.cache),
+                )?,
+            )),
+        },
+        FilterStage::Unfiltered => {
+            let dense_req = DenseHybridQuery {
+                table_id: ctx.table_id,
+                vidx: input.spec,
+                query: input.query,
+                top_k: input.leg_k,
+                nprobe: input.nprobe,
+                oversample: input.oversample,
+                bitset: None,
+            };
+            if input.needs_doc_ids {
+                Ok(DenseBranchHits::Mapped(
+                    ctx.engine
+                        .search_dense_doc_ids_for_hybrid(ctx.snap, dense_req, None)?,
+                ))
+            } else {
+                let raw = ctx.engine.search_dense_for_hybrid(ctx.snap, dense_req)?;
+                Ok(DenseBranchHits::Unmapped(raw))
+            }
+        }
+    }
+}
+
+/// Scores pre-filtered `matched_ids` directly from `vec_delta` and SPFresh raw extents,
+/// guaranteeing zero primary row (`row_key`) reads.
+fn score_dense_prefilter_exact(
+    ctx: &BranchExecCtx<'_>,
+    input: DensePrefilterInput<'_>,
+    vec_buf: &mut Vec<f32>,
+) -> Result<Vec<(u64, f32)>> {
+    let vidx_id = keys::deterministic_index_id(&input.vidx.name);
+    let dim = input.vidx.dimension as usize;
+    let metric = to_vector_metric(input.vidx.metric);
+    let spfresh_opt = ctx
+        .engine
+        .get_or_open_spfresh_index(ctx.snap, ctx.table_id, vidx_id)?;
+    let check_vec_delta = !ctx
+        .engine
+        .vec_delta_tracker(ctx.table_id, vidx_id)
+        .is_clean_empty_at(ctx.snap.generation());
+    let mut scored: Vec<(u64, f32)> = Vec::with_capacity(input.matched_ids.len());
+    let mut spfresh_pending: Vec<(u64, PostingListId, VectorRecordId)> = if spfresh_opt.is_some() {
+        Vec::with_capacity(input.matched_ids.len())
+    } else {
+        Vec::new()
+    };
+
+    for &doc_id in input.matched_ids {
+        let key = match input.p_cache.doc_to_key.get(&doc_id) {
+            Some(k) => k.clone(),
+            None => match resolve_doc_key_from_snap(ctx.snap, ctx.table_id, doc_id)? {
+                Some(k) => k,
+                None => continue,
+            },
+        };
+        if check_vec_delta {
+            let vd_key = keys::vec_delta_key(ctx.table_id, vidx_id, &key)?;
+            if let Some(raw_vd) = ctx.snap.get(&vd_key)? {
+                if decode_vec_delta_into(&raw_vd, dim, vec_buf)? {
+                    scored.push((u64::from(doc_id), metric.distance(input.query, vec_buf)));
+                }
+                continue;
+            }
+        }
+        if spfresh_opt.is_some() {
+            let comp_key = key.encode_composite_key()?;
+            let map_key = keys::spfresh_map_key(ctx.table_id, vidx_id, &comp_key)?;
+            if let Some(raw_map) = ctx.snap.get(&map_key)? {
+                let entry = SpfreshMapEntry::decode(&raw_map)?;
+                spfresh_pending.push((u64::from(doc_id), entry.list_id, entry.record_id));
+            }
+        }
+    }
+
+    if !spfresh_pending.is_empty()
+        && let Some(cached) = spfresh_opt.as_ref()
+    {
+        score_spfresh_pending(
+            ctx,
+            cached,
+            SpfreshPendingSpec {
+                vidx_id,
+                dim,
+                metric,
+                query: input.query,
+            },
+            &mut spfresh_pending,
+            &mut scored,
+        )?;
+    }
+
+    scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    scored.truncate(input.cap);
+    Ok(scored)
+}
+
+struct SpfreshPendingSpec<'a> {
+    vidx_id: u32,
+    dim: usize,
+    metric: DistanceMetric,
+    query: &'a [f32],
+}
+
+fn score_spfresh_pending(
+    ctx: &BranchExecCtx<'_>,
+    cached: &CachedSpfreshIndex,
+    spec: SpfreshPendingSpec<'_>,
+    spfresh_pending: &mut [(u64, PostingListId, VectorRecordId)],
+    scored: &mut Vec<(u64, f32)>,
+) -> Result<()> {
+    spfresh_pending.sort_unstable_by_key(|&(_, list_id, _)| list_id);
+    let mut unique_lists: Vec<PostingListId> =
+        Vec::with_capacity(spfresh_pending.len().min(cached.directory.entries.len()));
+    for &(_, list_id, _) in spfresh_pending.iter() {
+        if unique_lists.last().copied() != Some(list_id) {
+            unique_lists.push(list_id);
+        }
+    }
+    cached.prefetch_hot_entries(ctx.snap, ctx.table_id, spec.vidx_id, &unique_lists)?;
+
+    let mut loaded_meta: HashMap<PostingListId, LoadedSearchList> =
+        HashMap::with_capacity(unique_lists.len());
+    let mut targets: Vec<(PostingListId, usize, VectorRecordId)> =
+        Vec::with_capacity(spfresh_pending.len());
+    let mut target_doc_ids: Vec<u64> = Vec::with_capacity(spfresh_pending.len());
+    let mut match_scratch = GroupMatchScratch::default();
+
+    let mut group_start = 0;
+    while group_start < spfresh_pending.len() {
+        let list_id = spfresh_pending[group_start].1;
+        let mut group_end = group_start + 1;
+        while group_end < spfresh_pending.len() && spfresh_pending[group_end].1 == list_id {
+            group_end += 1;
+        }
+        let group = &spfresh_pending[group_start..group_end];
+        let list = ctx.engine.load_search_list_meta(
+            ctx.snap,
+            cached,
+            ctx.table_id,
+            spec.vidx_id,
+            list_id,
+            &mut loaded_meta,
+        )?;
+        match_list_group_candidates(
+            group,
+            &list.record_ids,
+            &mut match_scratch,
+            &mut targets,
+            &mut target_doc_ids,
+        );
+        group_start = group_end;
+    }
+
+    if !targets.is_empty() {
+        let mut raw_f32 = vec![0.0f32; targets.len() * spec.dim];
+        ctx.engine.fetch_raw_rerank_vectors(
+            ctx.snap,
+            cached,
+            &loaded_meta,
+            &targets,
+            &mut raw_f32,
+        )?;
+        for (&doc_u64, vec_slice) in target_doc_ids.iter().zip(raw_f32.chunks_exact(spec.dim)) {
+            scored.push((doc_u64, spec.metric.distance(spec.query, vec_slice)));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct GroupMatchScratch {
+    head: HashMap<VectorRecordId, usize>,
+    next_same: Vec<usize>,
+    slots: Vec<usize>,
+}
+
+const GROUP_LINEAR_MATCH_THRESHOLD: usize = 4;
+
+pub(super) fn match_list_group_candidates(
+    group: &[(u64, PostingListId, VectorRecordId)],
+    list_record_ids: &[VectorRecordId],
+    scratch: &mut GroupMatchScratch,
+    targets: &mut Vec<(PostingListId, usize, VectorRecordId)>,
+    target_doc_ids: &mut Vec<u64>,
+) {
+    if group.len() < GROUP_LINEAR_MATCH_THRESHOLD {
+        for &(doc_u64, list_id, record_id) in group {
+            if let Some(slot) = list_record_ids.iter().position(|&id| id == record_id) {
+                targets.push((list_id, slot, record_id));
+                target_doc_ids.push(doc_u64);
+            }
+        }
+        return;
+    }
+
+    scratch.head.clear();
+    scratch.head.reserve(group.len());
+    scratch.next_same.clear();
+    scratch.next_same.resize(group.len(), usize::MAX);
+    scratch.slots.clear();
+    scratch.slots.resize(group.len(), usize::MAX);
+
+    for (idx, &(_, _, record_id)) in group.iter().enumerate() {
+        if let Some(prev_head) = scratch.head.insert(record_id, idx) {
+            scratch.next_same[idx] = prev_head;
+        }
+    }
+
+    let mut remaining = scratch.head.len();
+    for (slot, &rid) in list_record_ids.iter().enumerate() {
+        if let Some(mut idx) = scratch.head.remove(&rid) {
+            while idx != usize::MAX {
+                scratch.slots[idx] = slot;
+                idx = scratch.next_same[idx];
+            }
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+        }
+    }
+
+    for (&(doc_u64, list_id, record_id), &slot) in group.iter().zip(scratch.slots.iter()) {
+        if slot != usize::MAX {
+            targets.push((list_id, slot, record_id));
+            target_doc_ids.push(doc_u64);
+        }
+    }
+}

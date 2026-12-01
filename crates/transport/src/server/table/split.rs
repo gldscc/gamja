@@ -1,0 +1,98 @@
+use super::{TableServices, elapsed_ns_since};
+use crate::{
+    metrics::RpcMetrics,
+    server::{ResponseBody, ServerState, dispatch::RpcRequest, reply_error, work},
+    wire::table as table_wire,
+};
+use hyper::Response;
+use model::{Error, Result, io::Class};
+use std::{sync::Arc, time::Instant};
+
+pub(in crate::server) async fn split(
+    request: RpcRequest,
+    state: &Arc<ServerState>,
+) -> Response<ResponseBody> {
+    let max_bytes =
+        (state.config.max_stream_bytes).min(table_wire::MAX_SPLIT_FRAME_BYTES as u64) as usize;
+    let (prepared, bytes) = match work::prepare_message_bounded(
+        request.into_body(),
+        state,
+        Class::Background,
+        max_bytes,
+    )
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err(error) => return reply_error(error),
+    };
+    let state_c = Arc::clone(state);
+    work::run_message(prepared, move || {
+        let Some(services) = &state_c.services.table else {
+            return Err(Error::InvalidArgument("unknown RPC service path"));
+        };
+        dispatch_split(services, &bytes, &state_c.rpc_metrics)
+    })
+    .await
+}
+
+fn dispatch_split(services: &TableServices, bytes: &[u8], metrics: &RpcMetrics) -> Result<Vec<u8>> {
+    let split = services
+        .split
+        .as_ref()
+        .ok_or(Error::InvalidArgument("table split service is not mounted"))?;
+    let req = table_wire::decode_split_request(bytes)?;
+    let start = Instant::now();
+    let (is_seal, res) = match req {
+        table_wire::TableSplitRequest::FindMedianSplitKey {
+            table_id,
+            start_pk,
+            end_pk,
+        } => (
+            false,
+            split
+                .find_median_split_key(table_id, &start_pk, end_pk.as_deref())
+                .map(table_wire::TableSplitResponse::MedianSplitKey),
+        ),
+        table_wire::TableSplitRequest::ExportRangeSnapshot {
+            table_id,
+            start_pk,
+            end_pk,
+        } => (
+            false,
+            split
+                .export_range_snapshot(table_id, &start_pk, end_pk.as_deref())
+                .map(table_wire::TableSplitResponse::RangeSnapshot),
+        ),
+        table_wire::TableSplitRequest::ImportRangeSnapshot { bytes } => (
+            false,
+            split
+                .import_range_snapshot(&bytes)
+                .map(|rows| table_wire::TableSplitResponse::ImportedRows(rows as u64)),
+        ),
+        table_wire::TableSplitRequest::SealSplitRange {
+            table_id,
+            start_pk,
+            end_pk,
+        } => (
+            true,
+            split
+                .seal_split_range(table_id, &start_pk, end_pk.as_deref())
+                .map(table_wire::TableSplitResponse::SealedEpoch),
+        ),
+        table_wire::TableSplitRequest::SyncTableSchema { schema } => (
+            false,
+            model::io::with_class(Class::Control, || split.sync_table_schema(&schema))
+                .map(|()| table_wire::TableSplitResponse::Ack),
+        ),
+        table_wire::TableSplitRequest::DropTableSchema { table_id } => (
+            false,
+            model::io::with_class(Class::Control, || split.drop_table_schema(table_id))
+                .map(|()| table_wire::TableSplitResponse::Ack),
+        ),
+    };
+    let elapsed_ns = elapsed_ns_since(start);
+    metrics
+        .table()
+        .record_split(res.is_ok(), is_seal, elapsed_ns);
+    table_wire::encode_split_response(&res?)
+}
