@@ -356,95 +356,140 @@ fn mk_create(kind: ContainerKind, name: &str) -> Create {
     }
 }
 
-#[test]
-fn single_port_mtls_multiplex_spiffe_rbac_tls_reload_and_remote_files() -> Result<()> {
-    let (pki, pki2) = (TestCerts::new("Gamja-5A-CA")?, TestCerts::new("CA-v2")?);
-    let srv_c = pki.issue(PeerRole::Agent, "agent-1")?;
-    let (srv2, ctrl2) = (
-        pki2.issue(PeerRole::Agent, "agent-2")?,
-        pki2.issue(PeerRole::Controller, "ctrl-1")?,
-    );
-    let csi_node = pki.issue(PeerRole::CsiNode, "node-1")?;
-    let csi_ctrl = pki.issue(PeerRole::CsiController, "ctrl-csi-1")?;
-    let peer_ag = pki.issue(PeerRole::Agent, "agent-2")?;
-    let gw_s3 = pki.issue(PeerRole::GatewayS3, "gw-s3-1")?;
-    let gw_nfs = pki.issue(PeerRole::GatewayNfs, "gw-nfs-1")?;
-    let gw_reg = pki.issue(PeerRole::GatewayRegistry, "gw-reg-1")?;
-    let gw_dav = pki.issue(PeerRole::GatewayWebdav, "gw-dav-1")?;
-    let console = pki.issue(PeerRole::Console, "console-1")?;
-    let ctrl = pki.issue(PeerRole::Controller, "ctrl-1")?;
-    let no_spiffe = pki.issue_no_spiffe("legacy-client")?;
+struct MtlsAgentFixture {
+    _work: tempfile::TempDir,
+    img: std::path::PathBuf,
+    pki: TestCerts,
+    srv_cert: super::common::CertBundle,
+    pool: Arc<Pool>,
+    sid: ShardId,
+    vid: VolumeId,
+    ep: OwnerEpoch,
+    bo: Arc<pool::block::NativeBlockShard>,
+    cat: Arc<MockCatalog>,
+    admin: Arc<MockAdmin>,
+    server: transport::ServerHandle,
+}
 
-    let work = tempfile::tempdir()?;
-    let img = work.path().join("agent.img");
-    let pool = Arc::new(Pool::create_image(
-        &img,
-        128 << 20,
-        volume::Limits::default(),
-    )?);
-    let (sid, vid, ep) = (ShardId(7), VolumeId(id16(5)), OwnerEpoch(3));
-    let bo = Arc::new(pool.block_owner(sid));
-    let att = Attachment {
-        generation: 1,
-        writer: peer_writer_identity(&csi_node.cert_pem)?,
-    };
-    bo.create(vid, ep, (SECTOR_BYTES * 8) as u64)?;
-    bo.grant(vid, ep, att)?;
+impl MtlsAgentFixture {
+    fn start() -> Result<Self> {
+        let pki = TestCerts::new("Gamja-5A-CA")?;
+        let srv_cert = pki.issue(PeerRole::Agent, "agent-1")?;
+        let work = tempfile::tempdir()?;
+        let img = work.path().join("agent.img");
+        let pool = Arc::new(Pool::create_image(
+            &img,
+            128 << 20,
+            volume::Limits::default(),
+        )?);
+        let (sid, vid, ep) = (ShardId(7), VolumeId(id16(5)), OwnerEpoch(3));
+        let bo = Arc::new(pool.block_owner(sid));
+        bo.create(vid, ep, (SECTOR_BYTES * 8) as u64)?;
 
-    let sp = pool.clone();
-    let cat = Arc::new(MockCatalog::new(vec![
-        share("shared", 10, 1, false),
-        share("roshare", 11, 2, true),
-    ]));
-    cat.pending.store(10, Ordering::SeqCst);
-    let admin = Arc::new(MockAdmin::new());
-    let svcs = MultiplexServices::default()
-        .with_block(BlockServices {
-            owner: bo.clone(),
-            local_writer: None,
+        let sp = pool.clone();
+        let cat = Arc::new(MockCatalog::new(vec![
+            share("shared", 10, 1, false),
+            share("roshare", 11, 2, true),
+        ]));
+        cat.pending.store(10, Ordering::SeqCst);
+        let admin = Arc::new(MockAdmin::new());
+        let svcs = MultiplexServices::default()
+            .with_block(BlockServices {
+                owner: bo.clone(),
+                local_writer: None,
+            })
+            .with_block_admin(BlockAdminPeer::role_authorized(bo.clone(), false))
+            .with_quorum(Arc::new(MockQuorum(ReplicaId(id16(1)), AtomicU64::new(0))))
+            .with_shards(Arc::new(MockShards(ReplicaId(id16(1)), Mutex::default())))
+            .with_objects(
+                ObjectServices::scoped()
+                    .with_scope("user", pool.user_objects())
+                    .with_scope("tenant:s3-parts", pool.tenant_protocol_objects("s3-parts")?)
+                    .with_scope("protocol:registry", pool.protocol_objects("registry")?)
+                    .with_scope(
+                        "tenant:web-multipart-parts",
+                        pool.tenant_protocol_objects("web-multipart-parts")?,
+                    ),
+            )
+            .with_state(
+                StateServices::new().with_resolver(Arc::new(move |ns| sp.protocol_records(ns))),
+            )
+            .with_files(
+                FilesServices::new()
+                    .with_dataset(DatasetId(10), pool.files_port(DatasetId(10), true)?)
+                    .with_dataset(DatasetId(11), pool.files_port(DatasetId(11), true)?),
+            )
+            .with_catalog(CatalogServices::new(cat.clone()).with_upload_activity(cat.clone()))
+            .with_agent_admin(admin.clone());
+
+        let mut cfg = ServerConfig::mtls(mtls_addr());
+        cfg.max_workers = 8;
+        let server = srv_cert.serve(cfg, svcs)?;
+        Ok(Self {
+            _work: work,
+            img,
+            pki,
+            srv_cert,
+            pool,
+            sid,
+            vid,
+            ep,
+            bo,
+            cat,
+            admin,
+            server,
         })
-        .with_block_admin(BlockAdminPeer::role_authorized(bo.clone(), false))
-        .with_quorum(Arc::new(MockQuorum(ReplicaId(id16(1)), AtomicU64::new(0))))
-        .with_shards(Arc::new(MockShards(ReplicaId(id16(1)), Mutex::default())))
-        .with_objects(
-            ObjectServices::scoped()
-                .with_scope("user", pool.user_objects())
-                .with_scope("tenant:s3-parts", pool.tenant_protocol_objects("s3-parts")?)
-                .with_scope("protocol:registry", pool.protocol_objects("registry")?)
-                .with_scope(
-                    "tenant:web-multipart-parts",
-                    pool.tenant_protocol_objects("web-multipart-parts")?,
-                ),
-        )
-        .with_state(StateServices::new().with_resolver(Arc::new(move |ns| sp.protocol_records(ns))))
-        .with_files(
-            FilesServices::new()
-                .with_dataset(DatasetId(10), pool.files_port(DatasetId(10), true)?)
-                .with_dataset(DatasetId(11), pool.files_port(DatasetId(11), true)?),
-        )
-        .with_catalog(CatalogServices::new(cat.clone()).with_upload_activity(cat.clone()))
-        .with_agent_admin(admin.clone());
+    }
 
-    let mut cfg = ServerConfig::mtls(mtls_addr());
-    cfg.max_workers = 8;
-    let server = srv_c.serve(cfg, svcs)?;
-    let a = server.address();
+    fn server(&self) -> &transport::ServerHandle {
+        &self.server
+    }
 
-    // 1. No-SPIFFE rejected.
+    fn addr(&self) -> std::net::SocketAddr {
+        self.server.address()
+    }
+
+    fn shutdown(self) -> Result<(tempfile::TempDir, std::path::PathBuf)> {
+        self.server.shutdown()?;
+        drop((self.bo, self.pool));
+        Ok((self._work, self.img))
+    }
+}
+
+#[test]
+fn mtls_rejects_client_certificate_without_spiffe_san() -> Result<()> {
+    let fx = MtlsAgentFixture::start()?;
+    let no_spiffe = fx.pki.issue_no_spiffe("legacy-client")?;
     assert!(matches!(
-        no_spiffe.agent(a)?.status(),
+        no_spiffe.agent(fx.addr())?.status(),
         Err(Error::Unauthorized)
     ));
     assert!(matches!(
         extract_peer_principal_from_pem(&no_spiffe.cert_pem),
         Err(Error::Unauthorized)
     ));
+    fx.shutdown()?;
+    Ok(())
+}
 
-    // 2. Block & BlockAdmin RBAC.
+#[test]
+fn mtls_block_and_block_admin_spiffe_rbac() -> Result<()> {
+    let fx = MtlsAgentFixture::start()?;
+    let csi_node = fx.pki.issue(PeerRole::CsiNode, "node-1")?;
+    let csi_ctrl = fx.pki.issue(PeerRole::CsiController, "ctrl-csi-1")?;
+    let gw_s3 = fx.pki.issue(PeerRole::GatewayS3, "gw-s3-1")?;
+
+    let att = Attachment {
+        generation: 1,
+        writer: peer_writer_identity(&csi_node.cert_pem)?,
+    };
+    fx.bo.grant(fx.vid, fx.ep, att)?;
+
+    let a = fx.addr();
     let access = Access {
-        volume: vid,
-        shard: sid,
-        owner_epoch: ep,
+        volume: fx.vid,
+        shard: fx.sid,
+        owner_epoch: fx.ep,
         attachment: att,
     };
     let sec = vec![0x5Au8; SECTOR_BYTES];
@@ -454,16 +499,30 @@ fn single_port_mtls_multiplex_spiffe_rbac_tls_reload_and_remote_files() -> Resul
     blk.read(access, 0, &mut got)?;
     assert_eq!(got, sec);
     assert!(matches!(gw_s3.blk(a), Err(Error::Unauthorized)));
+
     let vol2 = VolumeId(id16(6));
-    csi_ctrl
-        .blk_admin(a, sid, bo.pool_id())?
-        .create(vol2, ep, (SECTOR_BYTES * 4) as u64)?;
+    csi_ctrl.blk_admin(a, fx.sid, fx.bo.pool_id())?.create(
+        vol2,
+        fx.ep,
+        (SECTOR_BYTES * 4) as u64,
+    )?;
     assert!(matches!(
-        csi_node.blk_admin(a, sid, bo.pool_id())?.delete(vol2, ep),
+        csi_node
+            .blk_admin(a, fx.sid, fx.bo.pool_id())?
+            .delete(vol2, fx.ep),
         Err(Error::Unauthorized)
     ));
+    fx.shutdown()?;
+    Ok(())
+}
 
-    // 3. Replication RBAC.
+#[test]
+fn mtls_replication_quorum_and_shard_store_spiffe_rbac() -> Result<()> {
+    let fx = MtlsAgentFixture::start()?;
+    let peer_ag = fx.pki.issue(PeerRole::Agent, "agent-2")?;
+    let gw_s3 = fx.pki.issue(PeerRole::GatewayS3, "gw-s3-1")?;
+    let a = fx.addr();
+
     let rid = ReplicaId(id16(1));
     let repl = peer_ag.repl(a, rid)?;
     let pl = b"replicated-entry".to_vec();
@@ -509,8 +568,18 @@ fn single_port_mtls_multiplex_spiffe_rbac_tls_reload_and_remote_files() -> Resul
         gw_s3.repl(a, rid)?.head_shard(sk, false),
         Err(Error::Unauthorized)
     ));
+    fx.shutdown()?;
+    Ok(())
+}
 
-    // 4. Objects + cloning + scope RBAC.
+#[test]
+fn mtls_objects_cloning_and_scope_spiffe_rbac() -> Result<()> {
+    let fx = MtlsAgentFixture::start()?;
+    let gw_s3 = fx.pki.issue(PeerRole::GatewayS3, "gw-s3-1")?;
+    let gw_reg = fx.pki.issue(PeerRole::GatewayRegistry, "gw-reg-1")?;
+    let console = fx.pki.issue(PeerRole::Console, "console-1")?;
+    let a = fx.addr();
+
     let ds10 = DatasetId(10);
     let s3u = gw_s3.obj(a, "user")?;
     let obj = s3u.put_object_bytes(
@@ -531,6 +600,7 @@ fn single_port_mtls_multiplex_spiffe_rbac_tls_reload_and_remote_files() -> Resul
     let mut co = vec![];
     s3u.get_range(&cloned, 0, cloned.size, &mut co)?;
     assert_eq!(co, b"hello-clone");
+
     gw_s3.obj(a, "tenant:s3-parts")?.put_object_bytes(
         ds10,
         "p1",
@@ -548,19 +618,30 @@ fn single_port_mtls_multiplex_spiffe_rbac_tls_reload_and_remote_files() -> Resul
     console
         .obj(a, "tenant:web-multipart-parts")?
         .put_object_bytes(ds10, "u1", b"w", ObjectCondition::Any, &[])?;
-    for (b, sc) in [
+    for (bundle, scope) in [
         (&gw_s3, "protocol:registry"),
         (&gw_s3, "tenant:web-multipart-parts"),
         (&gw_reg, "user"),
         (&console, "tenant:s3-parts"),
     ] {
         assert!(matches!(
-            b.obj(a, sc)?.list_objects(ds10, "", None, 10),
+            bundle.obj(a, scope)?.list_objects(ds10, "", None, 10),
             Err(Error::Unauthorized)
         ));
     }
+    fx.shutdown()?;
+    Ok(())
+}
 
-    // 5. State namespaces + >60KiB + CAS + Console RO registry.
+#[test]
+fn mtls_state_namespaces_large_values_cas_and_console_readonly_registry() -> Result<()> {
+    let fx = MtlsAgentFixture::start()?;
+    let gw_s3 = fx.pki.issue(PeerRole::GatewayS3, "gw-s3-1")?;
+    let gw_nfs = fx.pki.issue(PeerRole::GatewayNfs, "gw-nfs-1")?;
+    let gw_reg = fx.pki.issue(PeerRole::GatewayRegistry, "gw-reg-1")?;
+    let console = fx.pki.issue(PeerRole::Console, "console-1")?;
+    let a = fx.addr();
+
     let s3s = gw_s3.state(a, "s3-state")?;
     let big = vec![0xABu8; 96 * 1024];
     s3s.save("big", &big)?;
@@ -597,8 +678,19 @@ fn single_port_mtls_multiplex_spiffe_rbac_tls_reload_and_remote_files() -> Resul
         gw_nfs.state(a, "identity")?.load("u"),
         Err(Error::Unauthorized)
     ));
+    fx.shutdown()?;
+    Ok(())
+}
 
-    // 6. Files streaming replace + RBAC + RemoteMountRouter over AgentPool.
+#[test]
+fn mtls_files_streaming_replace_rbac_remote_mount_router_and_durable_reopen() -> Result<()> {
+    let fx = MtlsAgentFixture::start()?;
+    let gw_dav = fx.pki.issue(PeerRole::GatewayWebdav, "gw-dav-1")?;
+    let gw_s3 = fx.pki.issue(PeerRole::GatewayS3, "gw-s3-1")?;
+    let gw_nfs = fx.pki.issue(PeerRole::GatewayNfs, "gw-nfs-1")?;
+    let a = fx.addr();
+    let ds10 = DatasetId(10);
+
     let fc = gw_dav.files(a, Some(ds10))?;
     let root = fc.export_info().unwrap().root;
     let payload: Vec<u8> = (0..160 * 1024).map(|i| ((i * 31) & 0xff) as u8).collect();
@@ -632,7 +724,29 @@ fn single_port_mtls_multiplex_spiffe_rbac_tls_reload_and_remote_files() -> Resul
         Arc::new(move |ds| Ok(Arc::new(nfs_ap_c.files_client(Some(ds))?) as Arc<dyn FilesPort>)),
     )?;
 
-    // 7. Catalog RBAC & leases.
+    let (_work, img) = fx.shutdown()?;
+    let lf = Pool::open(&[img], volume::Limits::default())?.files_port(ds10, false)?;
+    let mut dur = vec![];
+    lf.read_stream(
+        lf.lookup(1, "s.bin").unwrap(),
+        None,
+        0,
+        payload.len() as u64,
+        &mut dur,
+    )
+    .unwrap();
+    assert_eq!(dur, payload);
+    Ok(())
+}
+
+#[test]
+fn mtls_catalog_spiffe_rbac_and_dataset_leases() -> Result<()> {
+    let fx = MtlsAgentFixture::start()?;
+    let gw_s3 = fx.pki.issue(PeerRole::GatewayS3, "gw-s3-1")?;
+    let gw_nfs = fx.pki.issue(PeerRole::GatewayNfs, "gw-nfs-1")?;
+    let a = fx.addr();
+    let ds10 = DatasetId(10);
+
     let (cat_s3, cat_nfs) = (gw_s3.cat(a)?, gw_nfs.cat(a)?);
     let bkt = cat_s3.create(mk_create(ContainerKind::Bucket, "b1"))?;
     assert_eq!(cat_s3.bucket("b1")?, DatasetId(bkt.dataset));
@@ -644,15 +758,24 @@ fn single_port_mtls_multiplex_spiffe_rbac_tls_reload_and_remote_files() -> Resul
     assert!(cat_nfs.has_pending(ds10)? && !cat_nfs.has_pending(DatasetId(99))?);
     {
         let _l = cat_nfs.enter(ds10)?;
-        assert_eq!(cat.leases.load(Ordering::SeqCst), 1);
+        assert_eq!(fx.cat.leases.load(Ordering::SeqCst), 1);
     }
-    assert_eq!(cat.leases.load(Ordering::SeqCst), 0);
+    assert_eq!(fx.cat.leases.load(Ordering::SeqCst), 0);
     assert!(matches!(
         cat_nfs.create(mk_create(ContainerKind::Bucket, "no")),
         Err(Error::Unauthorized)
     ));
+    fx.shutdown()?;
+    Ok(())
+}
 
-    // 8. AgentAdmin RBAC + MtlsAndBearer + Live TLS Reload + pool endpoint replacement.
+#[test]
+fn mtls_agent_admin_spiffe_rbac() -> Result<()> {
+    let fx = MtlsAgentFixture::start()?;
+    let console = fx.pki.issue(PeerRole::Console, "console-1")?;
+    let ctrl = fx.pki.issue(PeerRole::Controller, "ctrl-1")?;
+    let a = fx.addr();
+
     let (ac, actrl) = (console.agent(a)?, ctrl.agent(a)?);
     assert_eq!(ac.status()?.node_id, "agent-1");
     assert!(matches!(
@@ -686,13 +809,28 @@ fn single_port_mtls_multiplex_spiffe_rbac_tls_reload_and_remote_files() -> Resul
             .segments_sealed,
         1
     );
+    fx.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn mtls_live_tls_reload_dual_auth_endpoint_replacement_and_invalid_server_configs() -> Result<()> {
+    let fx = MtlsAgentFixture::start()?;
+    let pki2 = TestCerts::new("CA-v2")?;
+    let (srv2, ctrl2) = (
+        pki2.issue(PeerRole::Agent, "agent-2")?,
+        pki2.issue(PeerRole::Controller, "ctrl-1")?,
+    );
+    let ctrl = fx.pki.issue(PeerRole::Controller, "ctrl-1")?;
+    let a = fx.addr();
 
     let ap = AgentPool::direct(
         AgentEndpoint::direct(a),
         AgentPoolConfig::mtls(&ctrl.ca_pem, &ctrl.cert_pem, &ctrl.key_pem)?,
     )?;
-    assert!(server.reload_tls(b"bad", b"bad", b"bad").is_err());
-    server.reload_tls(&srv2.cert_pem, &srv2.key_pem, &srv2.ca_pem)?;
+    assert!(fx.server().reload_tls(b"bad", b"bad", b"bad").is_err());
+    fx.server()
+        .reload_tls(&srv2.cert_pem, &srv2.key_pem, &srv2.ca_pem)?;
     assert!(ctrl.agent(a)?.status().is_err());
     ap.reload_tls(&ctrl2.ca_pem, &ctrl2.cert_pem, &ctrl2.key_pem)?;
     assert_eq!(ap.agent_client()?.status()?.node_id, "agent-1");
@@ -701,7 +839,7 @@ fn single_port_mtls_multiplex_spiffe_rbac_tls_reload_and_remote_files() -> Resul
     (both.auth_mode, both.token) = (AuthMode::MtlsAndBearer, BEARER.into());
     let bsrv = srv2.serve(
         both,
-        MultiplexServices::default().with_agent_admin(admin.clone()),
+        MultiplexServices::default().with_agent_admin(fx.admin.clone()),
     )?;
     assert!(matches!(
         ctrl2.agent(bsrv.address())?.status(),
@@ -730,84 +868,95 @@ fn single_port_mtls_multiplex_spiffe_rbac_tls_reload_and_remote_files() -> Resul
     )?;
     assert_eq!(ap.agent_client_for("b")?.status()?.node_id, "agent-1");
     bsrv.shutdown()?;
+
     assert!(matches!(
-        srv_c.serve(
+        fx.srv_cert.serve(
             ServerConfig::loopback(0, BEARER),
-            MultiplexServices::default().with_agent_admin(admin.clone())
+            MultiplexServices::default().with_agent_admin(fx.admin.clone())
         ),
         Err(Error::InvalidArgument(_))
     ));
     assert!(matches!(
         start_multiplex(
             ServerConfig::mtls(mtls_addr()),
-            MultiplexServices::default().with_agent_admin(admin)
+            MultiplexServices::default().with_agent_admin(fx.admin.clone())
         ),
         Err(Error::InvalidArgument(_))
     ));
-    server.shutdown()?;
-    drop((bo, pool));
-
-    // Durable reopen verifies remote FilesClient write persisted to disk.
-    let lf = Pool::open(&[img], volume::Limits::default())?.files_port(ds10, false)?;
-    let mut dur = vec![];
-    lf.read_stream(
-        lf.lookup(1, "s.bin").unwrap(),
-        None,
-        0,
-        payload.len() as u64,
-        &mut dur,
-    )
-    .unwrap();
-    assert_eq!(dur, payload);
+    fx.shutdown()?;
     Ok(())
 }
 
+struct LoopbackServerFixture {
+    _work: tempfile::TempDir,
+    ss: Arc<dyn StateStore>,
+    admin: Arc<MockAdmin>,
+    denials: Arc<AtomicUsize>,
+    credits: Arc<Credits>,
+    server: transport::ServerHandle,
+}
+
+impl LoopbackServerFixture {
+    fn start() -> Result<Self> {
+        let work = tempfile::tempdir()?;
+        let sp = Arc::new(Pool::create_image(
+            work.path().join("bp.img"),
+            128 << 20,
+            volume::Limits::default(),
+        )?);
+        let (fp, ss, uo, admin) = (
+            sp.files_port(DatasetId(12), true)?,
+            sp.protocol_records("s3-state")?,
+            sp.user_objects(),
+            Arc::new(MockAdmin::new()),
+        );
+        let (denials, credits) = (
+            Arc::new(AtomicUsize::new(0)),
+            Credits::new(16, 16 << 20, 1 << 20, [true, true, true])?,
+        );
+        let dc = denials.clone();
+        let mut cfg = ServerConfig::loopback(0, BEARER);
+        cfg.node_credits = Some(credits.clone());
+        cfg.memory_reserve = Some(Arc::new(move |b| {
+            if b > 512 * 1024 {
+                dc.fetch_add(1, Ordering::SeqCst);
+                Err(Error::ResourceExhausted("cap".into()))
+            } else {
+                Ok(Box::new(()))
+            }
+        }));
+        let server = start_multiplex(
+            cfg,
+            MultiplexServices::default()
+                .with_objects(ObjectServices::single(uo, NonZeroU64::new(1).unwrap()))
+                .with_state(StateServices::new().with_namespace("s3-state", ss.clone()))
+                .with_files(FilesServices::single(fp))
+                .with_agent_admin(admin.clone()),
+        )?;
+        Ok(Self {
+            _work: work,
+            ss,
+            admin,
+            denials,
+            credits,
+            server,
+        })
+    }
+}
+
 #[test]
-fn backpressure_credits_memory_reserve_and_metrics_9090() -> Result<()> {
-    let work = tempfile::tempdir()?;
-    let sp = Arc::new(Pool::create_image(
-        work.path().join("bp.img"),
-        128 << 20,
-        volume::Limits::default(),
-    )?);
-    let (fp, ss, uo, admin) = (
-        sp.files_port(DatasetId(12), true)?,
-        sp.protocol_records("s3-state")?,
-        sp.user_objects(),
-        Arc::new(MockAdmin::new()),
-    );
-    let (denials, credits) = (
-        Arc::new(AtomicUsize::new(0)),
-        Credits::new(16, 16 << 20, 1 << 20, [true, true, true])?,
-    );
-    let dc = denials.clone();
-    let mut cfg = ServerConfig::loopback(0, BEARER);
-    cfg.node_credits = Some(credits.clone());
-    cfg.memory_reserve = Some(Arc::new(move |b| {
-        if b > 512 * 1024 {
-            dc.fetch_add(1, Ordering::SeqCst);
-            Err(Error::ResourceExhausted("cap".into()))
-        } else {
-            Ok(Box::new(()))
-        }
-    }));
-    let bp = start_multiplex(
-        cfg,
-        MultiplexServices::default()
-            .with_objects(ObjectServices::single(uo, NonZeroU64::new(1).unwrap()))
-            .with_state(StateServices::new().with_namespace("s3-state", ss.clone()))
-            .with_files(FilesServices::single(fp))
-            .with_agent_admin(admin.clone()),
-    )?;
+fn backpressure_memory_reserve_streaming_bypass_and_qos_credits() -> Result<()> {
+    let fx = LoopbackServerFixture::start()?;
+    let addr = fx.server.address();
     let (sc, fc, oc) = (
-        StateClient::with_config(ClientConfig::new(bp.address(), BEARER), "s3-state")?,
-        FilesClient::with_config(ClientConfig::new(bp.address(), BEARER), None)?,
-        ObjectClient::with_config(ClientConfig::new(bp.address(), BEARER), 1)?,
+        StateClient::with_config(ClientConfig::new(addr, BEARER), "s3-state")?,
+        FilesClient::with_config(ClientConfig::new(addr, BEARER), None)?,
+        ObjectClient::with_config(ClientConfig::new(addr, BEARER), 1)?,
     );
     assert!(
         sc.save("over", &vec![0x11; 600 * 1024]).is_err()
-            && denials.load(Ordering::SeqCst) >= 1
-            && ss.load("over")?.is_none()
+            && fx.denials.load(Ordering::SeqCst) >= 1
+            && fx.ss.load("over")?.is_none()
     );
     let root = fc.export_info().unwrap().root;
     let sdata = vec![0x42u8; 768 * 1024];
@@ -836,29 +985,35 @@ fn backpressure_credits_memory_reserve_and_metrics_9090() -> Result<()> {
         ObjectCondition::Missing,
         &[],
     )?;
-    let cs = credits.stats();
+    let cs = fx.credits.stats();
     assert!(
         cs.classes[Class::Control as usize].accepted >= 2
             && cs.classes[Class::Nfs as usize].accepted >= 1
             && cs.classes[Class::S3 as usize].accepted >= 1
     );
+    fx.server.shutdown()
+}
 
-    let rpc_m = bp.rpc_metrics();
+#[test]
+fn loopback_bearer_auth_and_prometheus_metrics_health_endpoints() -> Result<()> {
+    let fx = LoopbackServerFixture::start()?;
+    let addr = fx.server.address();
+    let rpc_m = fx.server.rpc_metrics();
     assert_eq!(
-        AgentClient::with_config(ClientConfig::new(bp.address(), BEARER))?
+        AgentClient::with_config(ClientConfig::new(addr, BEARER))?
             .status()?
             .node_id,
         "agent-1"
     );
     assert!(matches!(
         AgentClient::with_config(ClientConfig::new(
-            bp.address(),
+            addr,
             "wrong-token-of-at-least-thirty-two-bytes"
         ))?
         .status(),
         Err(Error::Unauthorized)
     ));
-    let (fenced, ac) = (Arc::new(AtomicBool::new(false)), admin);
+    let (fenced, ac) = (Arc::new(AtomicBool::new(false)), fx.admin.clone());
     let fc2 = fenced.clone();
     let msrv = start_metrics_server(
         mtls_addr(),
@@ -904,5 +1059,5 @@ fn backpressure_credits_memory_reserve_and_metrics_9090() -> Result<()> {
         assert!(body.contains(req), "missing {req}");
     }
     msrv.shutdown()?;
-    bp.shutdown()
+    fx.server.shutdown()
 }

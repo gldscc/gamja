@@ -324,16 +324,19 @@ mod tests {
     };
     use bytes::Bytes;
     use contracts::{
-        block::{BlockOwner, SECTOR_BYTES},
+        block::{Access as BlockAccess, BlockOwner, SECTOR_BYTES},
         replication::{ErasureScheme, ShardDigest, ShardPlacement, StripeManifest, StripeState},
         routing::ShardId,
     };
     use filesystem::BLOCK_BYTES;
-    use model::{DatasetId, ObjectCondition};
+    use model::{DatasetId, ObjectCondition, ObjectVersion};
     use std::{
-        sync::atomic::{AtomicBool, AtomicU64},
+        sync::{
+            Barrier,
+            atomic::{AtomicBool, AtomicU64},
+        },
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
     use volume::{
         Limits,
@@ -345,6 +348,22 @@ mod tests {
             },
         },
     };
+
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+    const FILES_DS: DatasetId = DatasetId(41);
+    const S3_DS: DatasetId = DatasetId(42);
+    const S3_KEY: &str = "concurrent/obj";
+
+    fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool, what: &str) {
+        let deadline = Instant::now() + timeout;
+        while !cond() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out after {timeout:?} waiting for {what}"
+            );
+            thread::yield_now();
+        }
+    }
 
     #[derive(Clone)]
     struct TestRow {
@@ -361,46 +380,54 @@ mod tests {
         }
     }
 
-    #[test]
-    fn slot_window_fast_path_insert_replace_and_retire() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let store = Arc::new(Store::new(
-            Group::create_image(dir.path().join("pool"), 64 << 20)?,
-            Limits::default(),
-        )?);
-        let other = Arc::new(Store::new(
-            Group::create_image(dir.path().join("other"), 64 << 20)?,
-            Limits::default(),
-        )?);
-        let journal = ApprovalJournal::recover(
-            [
-                Shard::create_segmented(&dir.path().join("a"), store.clone(), 0)?,
-                Shard::create_segmented(&dir.path().join("b"), store.clone(), 1)?,
-            ],
-            |_, _, _| unreachable!("fresh journal"),
-        )?;
-        let executor = Executor::<Footprint, u64, 4>::new(journal)?;
-        let eager = SlotWindow::<Arc<TestRow>>::new(store.clone(), "eager")?;
-        let lazy = SlotWindow::<Arc<TestRow>>::lazy(store.clone(), "lazy");
-        let wrong = SlotWindow::<Arc<TestRow>>::new(other, "wrong")?;
+    struct SlotWindowFixture {
+        _dir: tempfile::TempDir,
+        executor: Executor<Footprint, u64, 4>,
+        eager: SlotWindow<Arc<TestRow>>,
+        lazy: SlotWindow<Arc<TestRow>>,
+        wrong: SlotWindow<Arc<TestRow>>,
+    }
 
-        assert_eq!((eager.occupied_count(), lazy.occupied_count()), (0, 0));
-        assert!(!eager.any(|_| unreachable!())? && !lazy.any(|_| unreachable!())?);
-        assert_eq!(lazy.read_slots(|| 99usize, |_| unreachable!())?, 99);
-        assert_eq!(
-            lazy.snapshot_and_read(|| 42usize, |_| unreachable!())?.1,
-            42
-        );
+    impl SlotWindowFixture {
+        fn new() -> Result<Self> {
+            let dir = tempfile::tempdir()?;
+            let store = Arc::new(Store::new(
+                Group::create_image(dir.path().join("pool"), 64 << 20)?,
+                Limits::default(),
+            )?);
+            let other = Arc::new(Store::new(
+                Group::create_image(dir.path().join("other"), 64 << 20)?,
+                Limits::default(),
+            )?);
+            let journal = ApprovalJournal::recover(
+                [
+                    Shard::create_segmented(&dir.path().join("a"), store.clone(), 0)?,
+                    Shard::create_segmented(&dir.path().join("b"), store.clone(), 1)?,
+                ],
+                |_, _, _| unreachable!("fresh journal"),
+            )?;
+            let executor = Executor::<Footprint, u64, 4>::new(journal)?;
+            let eager = SlotWindow::<Arc<TestRow>>::new(store.clone(), "eager")?;
+            let lazy = SlotWindow::<Arc<TestRow>>::lazy(store, "lazy");
+            let wrong = SlotWindow::<Arc<TestRow>>::new(other, "wrong")?;
+            Ok(Self {
+                _dir: dir,
+                executor,
+                eager,
+                lazy,
+                wrong,
+            })
+        }
 
-        let commit_tag = |key_idx: u64, tag: u64| -> Result<()> {
-            let r = executor.register(Footprint::Single([Access {
+        fn commit_tag(&self, key_idx: u64, tag: u64, check_wrong: bool) -> Result<()> {
+            let r = self.executor.register(Footprint::Single([Access {
                 resource: Resource::TableKv(key_idx),
                 start: 0,
                 end: 1,
                 write: true,
             }]))?;
-            executor.prepared(r, tag)?;
-            executor
+            self.executor.prepared(r, tag)?;
+            self.executor
                 .dispatch_batch(Duration::ZERO, |work| match work {
                     Work::Mutations(items, pub_) => {
                         let (rec, tag) = items.into_iter().next().unwrap();
@@ -420,12 +447,14 @@ mod tests {
                                     sequence: record.sequence(),
                                     tag,
                                 });
-                                assert!(matches!(
-                                    wrong.insert(&payload, record, row.clone()),
-                                    Err(Error::Corruption(_))
-                                ));
-                                eager.insert(&payload, record, row.clone())?;
-                                lazy.insert(&payload, record, row)
+                                if check_wrong {
+                                    assert!(matches!(
+                                        self.wrong.insert(&payload, record, row.clone()),
+                                        Err(Error::Corruption(_))
+                                    ));
+                                }
+                                self.eager.insert(&payload, record, row.clone())?;
+                                self.lazy.insert(&payload, record, row)
                             })
                             .map(|_| ());
                         BatchOutcomes::single((rec, res))
@@ -437,40 +466,76 @@ mod tests {
                 .next()
                 .unwrap()
                 .1
-        };
-
-        for k in 0..3u64 {
-            commit_tag(k, k + 1)?;
         }
-        assert_eq!((eager.occupied_count(), lazy.occupied_count()), (3, 3));
-        assert!(eager.any(|r| r.tag == 2)? && lazy.any(|r| r.tag == 3)?);
 
-        let retire_both = |n: usize, check_wrong: bool| {
-            executor.checkpoint_prepared(
+        fn retire_both(&self, n: usize, check_wrong: bool) -> Result<usize> {
+            let summary = self.executor.checkpoint_prepared(
                 n,
                 |_| Ok(()),
                 |_, tx, _, _, _| Ok((tx, true)),
                 |cut| {
                     if check_wrong {
-                        assert!(matches!(wrong.retire(cut), Err(Error::Conflict(_))));
+                        assert!(matches!(self.wrong.retire(cut), Err(Error::Conflict(_))));
                     }
-                    eager.retire(cut)?;
-                    lazy.retire(cut)
+                    self.eager.retire(cut)?;
+                    self.lazy.retire(cut)
                 },
-            )
-        };
-        assert_eq!(retire_both(3, true)?.count(), 3);
-        assert_eq!((eager.occupied_count(), lazy.occupied_count()), (0, 0));
-        assert!(!eager.any(|_| unreachable!())? && !lazy.any(|_| unreachable!())?);
+            )?;
+            Ok(summary.count())
+        }
+    }
 
+    #[test]
+    fn slot_window_idle_fast_path_skips_scan() -> Result<()> {
+        let fx = SlotWindowFixture::new()?;
+        assert_eq!(
+            (fx.eager.occupied_count(), fx.lazy.occupied_count()),
+            (0, 0)
+        );
+        assert!(!fx.eager.any(|_| unreachable!())? && !fx.lazy.any(|_| unreachable!())?);
+        assert_eq!(fx.lazy.read_slots(|| 99usize, |_| unreachable!())?, 99);
+        assert_eq!(
+            fx.lazy.snapshot_and_read(|| 42usize, |_| unreachable!())?.1,
+            42
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn slot_window_insert_rejects_foreign_store_and_retires_to_idle() -> Result<()> {
+        let fx = SlotWindowFixture::new()?;
+        for k in 0..3u64 {
+            fx.commit_tag(k, k + 1, true)?;
+        }
+        assert_eq!(
+            (fx.eager.occupied_count(), fx.lazy.occupied_count()),
+            (3, 3)
+        );
+        assert!(fx.eager.any(|r| r.tag == 2)? && fx.lazy.any(|r| r.tag == 3)?);
+
+        assert_eq!(fx.retire_both(3, true)?, 3);
+        assert_eq!(
+            (fx.eager.occupied_count(), fx.lazy.occupied_count()),
+            (0, 0)
+        );
+        assert!(!fx.eager.any(|_| unreachable!())? && !fx.lazy.any(|_| unreachable!())?);
+        Ok(())
+    }
+
+    #[test]
+    fn slot_window_wraparound_replaces_and_retires_across_slot_cycles() -> Result<()> {
+        let fx = SlotWindowFixture::new()?;
         for round in 0..(SLOTS + 10) {
-            commit_tag(round % 2, round + 4)?;
+            fx.commit_tag(round % 2, round + 4, false)?;
             if round % (SLOTS / 2) == (SLOTS / 2) - 1 {
-                retire_both((SLOTS / 2) as usize, false)?;
+                fx.retire_both((SLOTS / 2) as usize, false)?;
             }
         }
-        assert!(retire_both(SLOTS as usize, false)?.count() > 0);
-        assert_eq!((eager.occupied_count(), lazy.occupied_count()), (0, 0));
+        assert!(fx.retire_both(SLOTS as usize, false)? > 0);
+        assert_eq!(
+            (fx.eager.occupied_count(), fx.lazy.occupied_count()),
+            (0, 0)
+        );
         Ok(())
     }
 
@@ -498,111 +563,141 @@ mod tests {
         }
     }
 
-    #[test]
-    fn concurrent_multithread_reads_project_and_retire_all_4_views() -> Result<()> {
-        const FILES_DS: DatasetId = DatasetId(41);
-        const S3_DS: DatasetId = DatasetId(42);
-        const S3_KEY: &str = "concurrent/obj";
-        enum Cmd {
-            Block(crate::block::approval::Mutation),
-            Files(Box<files_approval::Mutation>),
-            S3(Box<object_approval::Mutation>),
-            Manifest(Box<StripeManifest>, Option<u64>),
+    enum ViewCmd {
+        Block(crate::block::approval::Mutation),
+        Files(Box<files_approval::Mutation>),
+        S3(Box<object_approval::Mutation>),
+        Manifest(Box<StripeManifest>, Option<u64>),
+    }
+
+    struct StopOnDrop<'a>(&'a AtomicBool);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
+    struct SharedViewsHarness {
+        _dir: tempfile::TempDir,
+        bound: crate::SharedPool<ViewCmd, 4>,
+        files: Arc<crate::Files>,
+        block_owner: crate::block::NativeBlockShard,
+        inode: u64,
+        block_access: BlockAccess,
+        seg: contracts::replication::SegmentId,
+    }
+
+    impl SharedViewsHarness {
+        fn open() -> Result<Self> {
+            let dir = tempfile::tempdir()?;
+            let image = create_image(dir.path(), "pool", 128 << 20, Limits::default())?;
+            let (inode, block_access) = {
+                let pool = Pool::open(std::slice::from_ref(&image), Limits::default())?;
+                let inode = create_file_inode(&pool, FILES_DS, "file")?;
+                pool.filesystem(FILES_DS, false)?
+                    .write(inode, 0, &[0u8; BLOCK_BYTES])
+                    .unwrap();
+                let (blk, access) =
+                    setup_block_vol(&pool, ShardId(2), 21, 3, 1, 22, (4 * SECTOR_BYTES) as u64)?;
+                blk.write(access, 0, &[0u8; 2 * SECTOR_BYTES])?;
+                (inode, access)
+            };
+            let bound = Pool::open_shared::<ViewCmd, 4>(
+                std::slice::from_ref(&image),
+                None,
+                Limits::default(),
+            )?;
+            let files = bound.pool.filesystem(FILES_DS, false)?;
+            let block_owner =
+                crate::block::NativeBlockShard::new(bound.pool.store.clone(), ShardId(2));
+            let seg = make_manifest(1, 1).segment;
+            Ok(Self {
+                _dir: dir,
+                bound,
+                files,
+                block_owner,
+                inode,
+                block_access,
+                seg,
+            })
         }
 
-        let dir = tempfile::tempdir()?;
-        let image = create_image(dir.path(), "pool", 128 << 20, Limits::default())?;
-        let (inode, block_access) = {
-            let pool = Pool::open(std::slice::from_ref(&image), Limits::default())?;
-            let inode = create_file_inode(&pool, FILES_DS, "file")?;
-            pool.filesystem(FILES_DS, false)?
-                .write(inode, 0, &[0u8; BLOCK_BYTES])
-                .unwrap();
-            let (blk, access) =
-                setup_block_vol(&pool, ShardId(2), 21, 3, 1, 22, (4 * SECTOR_BYTES) as u64)?;
-            blk.write(access, 0, &[0u8; 2 * SECTOR_BYTES])?;
-            (inode, access)
-        };
-
-        let bound =
-            Pool::open_shared::<Cmd, 4>(std::slice::from_ref(&image), None, Limits::default())?;
-        let (pool, shared) = (&bound.pool, &bound.shared);
-        let files = pool.filesystem(FILES_DS, false)?;
-        let block_owner = crate::block::NativeBlockShard::new(pool.store.clone(), ShardId(2));
-        let seg = make_manifest(1, 1).segment;
-
-        let dispatch = |s3_version: &mut Option<model::ObjectVersion>| -> Result<()> {
+        fn dispatch(&self, s3_version: &mut Option<ObjectVersion>) -> Result<()> {
+            let (pool, shared) = (&self.bound.pool, &self.bound.shared);
             let outcomes = shared
                 .executor
                 .dispatch_batch(Duration::ZERO, |work| {
                     let Work::Mutations(items, pub_) = work else {
                         unreachable!()
                     };
+                    enum Stage {
+                        Block(crate::block::approval::PreparedStage),
+                        Files(Box<files_approval::PreparedStage>),
+                        S3(Box<object_approval::PreparedStage>),
+                        Manifest(crate::replication::ManifestPreparedStage),
+                    }
+                    enum Context {
+                        Block(crate::block::approval::PreparedContext),
+                        Files(files_approval::PreparedContext),
+                        S3(object_approval::PreparedContext),
+                        Manifest(crate::replication::ManifestPreparedContext),
+                    }
                     let mut receipts = Vec::with_capacity(items.len());
-                    let mut contexts = Vec::with_capacity(items.len());
-                    enum St {
-                        B(crate::block::approval::PreparedStage),
-                        F(Box<files_approval::PreparedStage>),
-                        S(Box<object_approval::PreparedStage>),
-                        M(crate::replication::ManifestPreparedStage),
-                    }
-                    enum Cx {
-                        B(crate::block::approval::PreparedContext),
-                        F(files_approval::PreparedContext),
-                        S(object_approval::PreparedContext),
-                        M(crate::replication::ManifestPreparedContext),
-                    }
                     let mut stages = Vec::with_capacity(items.len());
+                    let mut contexts = Vec::with_capacity(items.len());
                     for (rec, cmd) in items {
                         receipts.push(rec);
                         let b_idx = stages.len();
-                        let (st, cx) = match cmd {
-                            Cmd::Block(m) => {
-                                let (s, c) =
-                                    m.prepare_batch(&block_owner, &shared.block, &pub_).unwrap();
-                                (St::B(s), Cx::B(c))
-                            }
-                            Cmd::Files(m) => {
+                        let (stage, ctx) = match cmd {
+                            ViewCmd::Block(m) => {
                                 let (s, c) = m
-                                    .prepare_batch(pool, &files, &shared.files, &pub_, |_| Ok(()))
+                                    .prepare_batch(&self.block_owner, &shared.block, &pub_)
                                     .unwrap();
-                                (St::F(Box::new(s)), Cx::F(c))
+                                (Stage::Block(s), Context::Block(c))
                             }
-                            Cmd::S3(m) => {
+                            ViewCmd::Files(m) => {
+                                let (s, c) = m
+                                    .prepare_batch(pool, &self.files, &shared.files, &pub_, |_| {
+                                        Ok(())
+                                    })
+                                    .unwrap();
+                                (Stage::Files(Box::new(s)), Context::Files(c))
+                            }
+                            ViewCmd::S3(m) => {
                                 let (s, c) = m
                                     .prepare_batch(pool, &shared.objects, &pub_, b_idx, || Ok(1))
                                     .unwrap();
-                                (St::S(Box::new(s)), Cx::S(c))
+                                (Stage::S3(Box::new(s)), Context::S3(c))
                             }
-                            Cmd::Manifest(m, exp) => {
+                            ViewCmd::Manifest(m, exp) => {
                                 let (s, c) = shared.manifests.prepare_batch(&m, exp).unwrap();
-                                (St::M(s), Cx::M(c))
+                                (Stage::Manifest(s), Context::Manifest(c))
                             }
                         };
-                        stages.push(st);
-                        contexts.push(cx);
+                        stages.push(stage);
+                        contexts.push(ctx);
                     }
                     let (mut bf, mut ff, mut sf, mut mf) =
                         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
                     let mut parts = Vec::with_capacity(stages.len());
                     for (idx, st) in stages.iter_mut().enumerate() {
                         match st {
-                            St::B(s) => {
+                            Stage::Block(s) => {
                                 let (ep, enc, b) = s.batch_parts();
                                 bf = vec![b];
                                 parts.push((idx, ep, enc, &[][..], 0u8));
                             }
-                            St::F(s) => {
+                            Stage::Files(s) => {
                                 let (ep, enc, b) = s.batch_parts();
                                 ff = vec![b];
                                 parts.push((idx, ep, enc, &[][..], 1u8));
                             }
-                            St::S(s) => {
+                            Stage::S3(s) => {
                                 let (ep, enc, d, it) = s.batch_parts();
                                 sf = it.collect();
                                 parts.push((idx, ep, enc, d, 2u8));
                             }
-                            St::M(s) => {
+                            Stage::Manifest(s) => {
                                 let (ep, enc, b) = s.batch_parts();
                                 mf = vec![b];
                                 parts.push((idx, ep, enc, &[][..], 3u8));
@@ -611,38 +706,40 @@ mod tests {
                     }
                     let mut records: Vec<_> = parts
                         .into_iter()
-                        .map(|(batch_index, epoch, encoded, descriptor, k)| BatchRecord {
-                            batch_index,
-                            epoch,
-                            encoded,
-                            descriptor,
-                            frames: match k {
-                                0 => &bf,
-                                1 => &ff,
-                                2 => &sf,
-                                _ => &mf,
+                        .map(
+                            |(batch_index, epoch, encoded, descriptor, kind)| BatchRecord {
+                                batch_index,
+                                epoch,
+                                encoded,
+                                descriptor,
+                                frames: match kind {
+                                    0 => &bf,
+                                    1 => &ff,
+                                    2 => &sf,
+                                    _ => &mf,
+                                },
                             },
-                        })
+                        )
                         .collect();
                     let res =
                         pub_.commit_batch(&mut records, |idx, payload, record| match &mut contexts
                             [idx]
                         {
-                            Cx::B(c) => c.project(&shared.block, payload, record),
-                            Cx::F(c) => c.project(&shared.files, payload, record),
-                            Cx::S(c) => c.project(&shared.objects, payload, record),
-                            Cx::M(c) => c.project(&shared.manifests, payload, record),
+                            Context::Block(c) => c.project(&shared.block, payload, record),
+                            Context::Files(c) => c.project(&shared.files, payload, record),
+                            Context::S3(c) => c.project(&shared.objects, payload, record),
+                            Context::Manifest(c) => c.project(&shared.manifests, payload, record),
                         });
                     let mut out = BatchOutcomes::new();
                     for (idx, rec) in receipts.into_iter().enumerate() {
                         let r = match &res {
                             Ok(_) => match &mut contexts[idx] {
-                                Cx::B(c) => {
-                                    c.record_access(&block_owner);
+                                Context::Block(c) => {
+                                    c.record_access(&self.block_owner);
                                     Ok(())
                                 }
-                                Cx::F(..) | Cx::M(..) => Ok(()),
-                                Cx::S(c) => c.take_object().map(|o| {
+                                Context::Files(..) | Context::Manifest(..) => Ok(()),
+                                Context::S3(c) => c.take_object().map(|o| {
                                     *s3_version = Some(o.version);
                                 }),
                             },
@@ -657,215 +754,353 @@ mod tests {
                 r?;
             }
             Ok(())
-        };
-
-        let mut s3_version = None;
-        let put = object_approval::Request::new(
-            pool,
-            S3_DS,
-            S3_KEY.into(),
-            ObjectCondition::Missing,
-            vec![1],
-        )?;
-        let r = shared.executor.register(put.footprint())?;
-        shared.executor.prepared(
-            r,
-            Cmd::S3(Box::new(put.prepare(pool, &Bytes::from(vec![1u8; 4096]))?)),
-        )?;
-        dispatch(&mut s3_version)?;
-
-        let stop = AtomicBool::new(false);
-        let observed_reads = AtomicU64::new(0);
-        struct StopOnDrop<'a>(&'a AtomicBool);
-        impl Drop for StopOnDrop<'_> {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
         }
 
-        thread::scope(|scope| -> Result<()> {
-            let _guard = StopOnDrop(&stop);
-            let readers: Vec<_> = (0..8usize)
-                .map(|wid| {
-                    scope.spawn({
-                        let (files, block_owner, stop, observed_reads) =
-                            (&files, &block_owner, &stop, &observed_reads);
-                        move || -> Result<()> {
-                            let (mut buf, mut fbuf, mut last_s3, mut last_m) =
-                                ([0u8; 2 * SECTOR_BYTES], [0u8; 512], 0u64, 0u64);
-                            while !stop.load(Ordering::Acquire) {
-                                match wid % 4 {
-                                    0 => {
-                                        let info = shared.objects.head(pool, S3_DS, S3_KEY)?;
-                                        assert!(info.generation >= last_s3);
-                                        match shared.objects.open_read(pool, S3_DS, S3_KEY) {
-                                            Ok(reply) => {
-                                                last_s3 = reply.object.generation;
-                                                let mut rbuf = Vec::new();
-                                                reply.body.copy(0, 64, &mut rbuf)?;
-                                                assert_eq!(
-                                                    rbuf,
-                                                    vec![reply.object.application_metadata[0]; 64]
-                                                );
-                                            }
-                                            Err(Error::ResourceExhausted(_)) => {
-                                                last_s3 = info.generation;
-                                                thread::yield_now();
-                                            }
-                                            Err(e) => return Err(e),
-                                        }
-                                        assert_eq!(
-                                            shared
-                                                .objects
-                                                .list_objects(pool, S3_DS, "", None, 10)?
-                                                .objects
-                                                .len(),
-                                            1
-                                        );
-                                        let _ = shared.objects.has_pending_key(S3_DS, S3_KEY)?;
-                                    }
-                                    1 => {
-                                        assert_eq!(
-                                            shared.files.read(
-                                                files,
-                                                inode,
-                                                0,
-                                                &mut fbuf,
-                                                |_| Ok(())
-                                            )?,
-                                            fbuf.len()
-                                        );
-                                        assert!(fbuf.iter().all(|&b| b == fbuf[0]));
-                                        let _ = (
-                                            shared.files.pending_dataset_count(FILES_DS)?,
-                                            shared.files.has_pending_inode(FILES_DS, inode)?,
-                                        );
-                                    }
-                                    2 => {
-                                        shared.block.read(
-                                            block_owner,
-                                            block_access,
-                                            0,
-                                            &mut buf,
-                                        )?;
-                                        assert!(buf.iter().all(|&b| b == buf[0]));
-                                        let _ = shared
-                                            .block
-                                            .has_pending_volume(ShardId(2), block_access.volume)?;
-                                    }
-                                    _ => {
-                                        if let Some(m) = shared.manifests.get(seg)? {
-                                            assert!(
-                                                m.manifest_epoch >= last_m
-                                                    && shared.manifests.list(None, 16)?.len() == 1
-                                                    && shared.manifests.count()? >= 1
-                                            );
-                                            last_m = m.manifest_epoch;
-                                        }
-                                    }
-                                }
-                                observed_reads.fetch_add(1, Ordering::Relaxed);
-                            }
-                            Ok(())
-                        }
-                    })
-                })
-                .collect();
+        fn seed_s3(&self) -> Result<Option<ObjectVersion>> {
+            let (pool, shared) = (&self.bound.pool, &self.bound.shared);
+            let mut s3_version = None;
+            let put = object_approval::Request::new(
+                pool,
+                S3_DS,
+                S3_KEY.into(),
+                ObjectCondition::Missing,
+                vec![1],
+            )?;
+            let r = shared.executor.register(put.footprint())?;
+            shared.executor.prepared(
+                r,
+                ViewCmd::S3(Box::new(put.prepare(pool, &Bytes::from(vec![1u8; 4096]))?)),
+            )?;
+            self.dispatch(&mut s3_version)?;
+            Ok(s3_version)
+        }
 
-            for round in 2..=25u64 {
-                let byte = round as u8;
-                let b_req =
-                    crate::block::approval::Request::new(block_access, 0, 2 * SECTOR_BYTES)?;
-                let b_r = shared.executor.register(b_req.footprint())?;
-                shared.executor.prepared(
-                    b_r,
-                    Cmd::Block(b_req.prepare(
-                        &block_owner,
-                        Some(Bytes::from(vec![byte; 2 * SECTOR_BYTES])),
-                    )?),
-                )?;
+        fn enqueue_block(&self, byte: u8) -> Result<()> {
+            let req = crate::block::approval::Request::new(self.block_access, 0, 2 * SECTOR_BYTES)?;
+            let receipt = self.bound.shared.executor.register(req.footprint())?;
+            self.bound.shared.executor.prepared(
+                receipt,
+                ViewCmd::Block(req.prepare(
+                    &self.block_owner,
+                    Some(Bytes::from(vec![byte; 2 * SECTOR_BYTES])),
+                )?),
+            )
+        }
 
-                let f_req = files_approval::Request::new(FILES_DS, inode, 0, BLOCK_BYTES)?;
-                let f_r = shared.executor.register(f_req.footprint())?;
-                shared.executor.prepared(
-                    f_r,
-                    Cmd::Files(Box::new(
-                        f_req.prepare(Bytes::from(vec![byte; BLOCK_BYTES]))?,
-                    )),
-                )?;
+        fn enqueue_files(&self, byte: u8) -> Result<()> {
+            let req = files_approval::Request::new(FILES_DS, self.inode, 0, BLOCK_BYTES)?;
+            let receipt = self.bound.shared.executor.register(req.footprint())?;
+            self.bound.shared.executor.prepared(
+                receipt,
+                ViewCmd::Files(Box::new(req.prepare(Bytes::from(vec![byte; BLOCK_BYTES]))?)),
+            )
+        }
 
-                let cond = ObjectCondition::Version(s3_version.unwrap());
-                let s_req =
-                    object_approval::Request::new(pool, S3_DS, S3_KEY.into(), cond, vec![byte])?;
-                let s_r = shared.executor.register(s_req.footprint())?;
-                let s_body = Bytes::from(vec![byte; 4096]);
-                let s_mut = loop {
-                    match object_approval::Request::new(
-                        pool,
-                        S3_DS,
-                        S3_KEY.into(),
-                        cond,
-                        vec![byte],
-                    )?
-                    .prepare(pool, &s_body)
-                    {
-                        Ok(m) => break m,
-                        Err(Error::ResourceExhausted(_)) => thread::yield_now(),
-                        Err(e) => return Err(e),
+        fn enqueue_s3(&self, cond: ObjectCondition, byte: u8) -> Result<()> {
+            let (pool, shared) = (&self.bound.pool, &self.bound.shared);
+            let probe =
+                object_approval::Request::new(pool, S3_DS, S3_KEY.into(), cond, vec![byte])?;
+            let receipt = shared.executor.register(probe.footprint())?;
+            drop(probe);
+            let body = Bytes::from(vec![byte; 4096]);
+            let deadline = Instant::now() + WAIT_TIMEOUT;
+            let mutation = loop {
+                match object_approval::Request::new(pool, S3_DS, S3_KEY.into(), cond, vec![byte])?
+                    .prepare(pool, &body)
+                {
+                    Ok(m) => break m,
+                    Err(Error::ResourceExhausted(_)) => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "timed out waiting for S3 prepare memory budget"
+                        );
+                        thread::yield_now();
                     }
-                };
-                drop(s_req);
-                shared.executor.prepared(s_r, Cmd::S3(Box::new(s_mut)))?;
+                    Err(e) => return Err(e),
+                }
+            };
+            shared
+                .executor
+                .prepared(receipt, ViewCmd::S3(Box::new(mutation)))
+        }
 
-                let mepoch = round - 1;
-                let m_r = shared.executor.register(Footprint::Single([Access {
-                    resource: Resource::StripeManifest(seg.0),
+        fn enqueue_manifest(&self, mepoch: u64) -> Result<()> {
+            let receipt = self
+                .bound
+                .shared
+                .executor
+                .register(Footprint::Single([Access {
+                    resource: Resource::StripeManifest(self.seg.0),
                     start: 0,
                     end: 1,
                     write: true,
                 }]))?;
-                shared.executor.prepared(
-                    m_r,
-                    Cmd::Manifest(
-                        Box::new(make_manifest(1, mepoch)),
-                        (mepoch > 1).then_some(mepoch - 1),
-                    ),
-                )?;
+            self.bound.shared.executor.prepared(
+                receipt,
+                ViewCmd::Manifest(
+                    Box::new(make_manifest(1, mepoch)),
+                    (mepoch > 1).then_some(mepoch - 1),
+                ),
+            )
+        }
 
-                dispatch(&mut s3_version)?;
-                if round % 3 == 0 {
-                    let _ = shared.checkpoint(pool, 16)?;
+        fn read_s3_step(&self, last_s3: &mut u64) -> Result<()> {
+            let (pool, shared) = (&self.bound.pool, &self.bound.shared);
+            let info = shared.objects.head(pool, S3_DS, S3_KEY)?;
+            assert!(info.generation >= *last_s3);
+            match shared.objects.open_read(pool, S3_DS, S3_KEY) {
+                Ok(reply) => {
+                    *last_s3 = reply.object.generation;
+                    let mut rbuf = Vec::new();
+                    reply.body.copy(0, 64, &mut rbuf)?;
+                    assert_eq!(rbuf, vec![reply.object.application_metadata[0]; 64]);
                 }
+                Err(Error::ResourceExhausted(_)) => {
+                    *last_s3 = info.generation;
+                    thread::yield_now();
+                }
+                Err(e) => return Err(e),
             }
+            assert_eq!(
+                shared
+                    .objects
+                    .list_objects(pool, S3_DS, "", None, 10)?
+                    .objects
+                    .len(),
+                1
+            );
+            let _ = shared.objects.has_pending_key(S3_DS, S3_KEY)?;
+            Ok(())
+        }
 
-            let _ = shared.checkpoint(pool, 128)?;
-            let after = observed_reads.load(Ordering::Relaxed);
-            while observed_reads.load(Ordering::Relaxed) < after + 64 {
-                thread::yield_now();
+        fn read_files_step(&self, fbuf: &mut [u8; 512]) -> Result<()> {
+            let shared = &self.bound.shared;
+            assert_eq!(
+                shared
+                    .files
+                    .read(&self.files, self.inode, 0, fbuf, |_| Ok(()))?,
+                fbuf.len()
+            );
+            assert!(fbuf.iter().all(|&b| b == fbuf[0]));
+            let _ = (
+                shared.files.pending_dataset_count(FILES_DS)?,
+                shared.files.has_pending_inode(FILES_DS, self.inode)?,
+            );
+            Ok(())
+        }
+
+        fn read_block_step(&self, buf: &mut [u8; 2 * SECTOR_BYTES]) -> Result<()> {
+            let shared = &self.bound.shared;
+            shared
+                .block
+                .read(&self.block_owner, self.block_access, 0, buf)?;
+            assert!(buf.iter().all(|&b| b == buf[0]));
+            let _ = shared
+                .block
+                .has_pending_volume(ShardId(2), self.block_access.volume)?;
+            Ok(())
+        }
+
+        fn read_manifest_step(&self, last_m: &mut u64) -> Result<()> {
+            let shared = &self.bound.shared;
+            if let Some(m) = shared.manifests.get(self.seg)? {
+                assert!(
+                    m.manifest_epoch >= *last_m
+                        && shared.manifests.list(None, 16)?.len() == 1
+                        && shared.manifests.count()? >= 1
+                );
+                *last_m = m.manifest_epoch;
             }
-            stop.store(true, Ordering::Release);
-            for h in readers {
-                h.join().unwrap()?;
+            Ok(())
+        }
+
+        fn run_with_readers(
+            &self,
+            reader_kinds: &[u8],
+            mut drive_writers: impl FnMut() -> Result<()>,
+        ) -> Result<u64> {
+            let stop = AtomicBool::new(false);
+            let observed_reads = AtomicU64::new(0);
+            let ready = Barrier::new(reader_kinds.len() + 1);
+            thread::scope(|scope| -> Result<()> {
+                let _guard = StopOnDrop(&stop);
+                let readers: Vec<_> = reader_kinds
+                    .iter()
+                    .copied()
+                    .map(|kind| {
+                        let (stop, observed_reads, ready) = (&stop, &observed_reads, &ready);
+                        scope.spawn(move || -> Result<()> {
+                            let (mut buf, mut fbuf, mut last_s3, mut last_m) =
+                                ([0u8; 2 * SECTOR_BYTES], [0u8; 512], 0u64, 0u64);
+                            ready.wait();
+                            while !stop.load(Ordering::Acquire) {
+                                match kind {
+                                    0 => self.read_s3_step(&mut last_s3)?,
+                                    1 => self.read_files_step(&mut fbuf)?,
+                                    2 => self.read_block_step(&mut buf)?,
+                                    _ => self.read_manifest_step(&mut last_m)?,
+                                }
+                                observed_reads.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Ok(())
+                        })
+                    })
+                    .collect();
+
+                ready.wait();
+                drive_writers()?;
+                let _ = self.bound.shared.checkpoint(&self.bound.pool, 128)?;
+                let after = observed_reads.load(Ordering::Relaxed);
+                wait_until(
+                    WAIT_TIMEOUT,
+                    || observed_reads.load(Ordering::Relaxed) >= after + 64,
+                    "post-checkpoint reader observations",
+                );
+                stop.store(true, Ordering::Release);
+                for h in readers {
+                    h.join().unwrap()?;
+                }
+                Ok(())
+            })?;
+            Ok(observed_reads.load(Ordering::Relaxed))
+        }
+    }
+
+    #[test]
+    fn concurrent_s3_object_projection_reads_and_retirement() -> Result<()> {
+        let fx = SharedViewsHarness::open()?;
+        let mut s3_version = fx.seed_s3()?;
+        let reads = fx.run_with_readers(&[0, 0], || {
+            for round in 2..=25u64 {
+                fx.enqueue_s3(ObjectCondition::Version(s3_version.unwrap()), round as u8)?;
+                fx.dispatch(&mut s3_version)?;
+                if round % 3 == 0 {
+                    let _ = fx.bound.shared.checkpoint(&fx.bound.pool, 16)?;
+                }
             }
             Ok(())
         })?;
-
-        assert!(observed_reads.load(Ordering::Relaxed) > 0);
-        assert!(
-            !shared.objects.has_pending_key(S3_DS, S3_KEY)?
-                && !shared.files.has_pending_inode(FILES_DS, inode)?
-                && !shared
-                    .block
-                    .has_pending_volume(ShardId(2), block_access.volume)?
-        );
+        assert!(reads > 0);
+        assert!(!fx.bound.shared.objects.has_pending_key(S3_DS, S3_KEY)?);
         assert_eq!(
-            shared
+            fx.bound
+                .shared
                 .objects
-                .head(pool, S3_DS, S3_KEY)?
+                .head(&fx.bound.pool, S3_DS, S3_KEY)?
                 .application_metadata,
             [25u8]
         );
-        assert_eq!(shared.manifests.get(seg)?.unwrap().manifest_epoch, 24);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_files_and_block_projection_reads_and_retirement() -> Result<()> {
+        let fx = SharedViewsHarness::open()?;
+        let mut s3_version = None;
+        let reads = fx.run_with_readers(&[1, 1, 2, 2], || {
+            for round in 2..=25u64 {
+                let byte = round as u8;
+                fx.enqueue_block(byte)?;
+                fx.enqueue_files(byte)?;
+                fx.dispatch(&mut s3_version)?;
+                if round % 3 == 0 {
+                    let _ = fx.bound.shared.checkpoint(&fx.bound.pool, 16)?;
+                }
+            }
+            Ok(())
+        })?;
+        assert!(reads > 0);
+        assert!(
+            !fx.bound
+                .shared
+                .files
+                .has_pending_inode(FILES_DS, fx.inode)?
+        );
+        assert!(
+            !fx.bound
+                .shared
+                .block
+                .has_pending_volume(ShardId(2), fx.block_access.volume)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_manifest_projection_reads_and_retirement() -> Result<()> {
+        let fx = SharedViewsHarness::open()?;
+        let mut s3_version = None;
+        let reads = fx.run_with_readers(&[3, 3], || {
+            for round in 2..=25u64 {
+                fx.enqueue_manifest(round - 1)?;
+                fx.dispatch(&mut s3_version)?;
+                if round % 3 == 0 {
+                    let _ = fx.bound.shared.checkpoint(&fx.bound.pool, 16)?;
+                }
+            }
+            Ok(())
+        })?;
+        assert!(reads > 0);
+        assert_eq!(
+            fx.bound
+                .shared
+                .manifests
+                .get(fx.seg)?
+                .unwrap()
+                .manifest_epoch,
+            24
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_all_4_views_batched_commit_and_retire() -> Result<()> {
+        let fx = SharedViewsHarness::open()?;
+        let mut s3_version = fx.seed_s3()?;
+        let reads = fx.run_with_readers(&[0, 1, 2, 3, 0, 1, 2, 3], || {
+            for round in 2..=25u64 {
+                let byte = round as u8;
+                fx.enqueue_block(byte)?;
+                fx.enqueue_files(byte)?;
+                fx.enqueue_s3(ObjectCondition::Version(s3_version.unwrap()), byte)?;
+                fx.enqueue_manifest(round - 1)?;
+                fx.dispatch(&mut s3_version)?;
+                if round % 3 == 0 {
+                    let _ = fx.bound.shared.checkpoint(&fx.bound.pool, 16)?;
+                }
+            }
+            Ok(())
+        })?;
+        assert!(reads > 0);
+        assert!(
+            !fx.bound.shared.objects.has_pending_key(S3_DS, S3_KEY)?
+                && !fx
+                    .bound
+                    .shared
+                    .files
+                    .has_pending_inode(FILES_DS, fx.inode)?
+                && !fx
+                    .bound
+                    .shared
+                    .block
+                    .has_pending_volume(ShardId(2), fx.block_access.volume)?
+        );
+        assert_eq!(
+            fx.bound
+                .shared
+                .objects
+                .head(&fx.bound.pool, S3_DS, S3_KEY)?
+                .application_metadata,
+            [25u8]
+        );
+        assert_eq!(
+            fx.bound
+                .shared
+                .manifests
+                .get(fx.seg)?
+                .unwrap()
+                .manifest_epoch,
+            24
+        );
         Ok(())
     }
 }
