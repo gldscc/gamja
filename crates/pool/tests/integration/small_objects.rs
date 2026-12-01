@@ -67,12 +67,40 @@ fn small_objects_publish_payload_namespace_and_terminal_decision_in_one_root() {
     );
 }
 
-#[test]
-fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
-    let (_dir, path, pool) = create("small.img", 32 << 20);
-    let (_fdir, _fpath, foreign_pool) = create("small.img", 32 << 20);
-    let pool = Arc::new(pool);
+struct ErrorAfter(Cursor<Vec<u8>>);
+impl Read for ErrorAfter {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        if self.0.position() == self.0.get_ref().len() as u64 {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "terminal source error",
+            ))
+        } else {
+            self.0.read(output)
+        }
+    }
+}
 
+struct Gate {
+    input: Cursor<Vec<u8>>,
+    entered: Arc<std::sync::Barrier>,
+    release: Arc<std::sync::Barrier>,
+    first: bool,
+}
+impl Read for Gate {
+    fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+        if self.first {
+            self.first = false;
+            self.entered.wait();
+            self.release.wait();
+        }
+        self.input.read(output)
+    }
+}
+
+#[test]
+fn protocol_system_and_tenant_scopes_isolate_namespaces_and_enforce_64k_boundary() {
+    let (_dir, _path, pool) = create("small.img", 32 << 20);
     let (system, other, tenant) = (
         pool.protocol_objects("protocol-a").unwrap(),
         pool.protocol_objects("protocol-b").unwrap(),
@@ -134,20 +162,12 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
             )
             .is_err()
     );
+}
 
-    struct ErrorAfter(Cursor<Vec<u8>>);
-    impl Read for ErrorAfter {
-        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
-            if self.0.position() == self.0.get_ref().len() as u64 {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "terminal source error",
-                ))
-            } else {
-                self.0.read(output)
-            }
-        }
-    }
+#[test]
+fn protocol_put_terminal_source_error_leaves_store_generation_unchanged() {
+    let (_dir, _path, pool) = create("small.img", 32 << 20);
+    let system = pool.protocol_objects("protocol-a").unwrap();
     let before = pool.raw_store().generation().unwrap();
     assert!(
         system
@@ -161,7 +181,12 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
             .is_err()
     );
     assert_eq!(pool.raw_store().generation().unwrap(), before);
+}
 
+#[test]
+fn protocol_publication_put_object_once_is_idempotent_and_durable_across_reopen() {
+    let (_dir, path, pool) = create("small.img", 32 << 20);
+    let system = pool.protocol_objects("protocol-a").unwrap();
     let request = PublicationRequest {
         dataset_id: pool::SYSTEM_DATASET,
         key: "published".into(),
@@ -183,7 +208,24 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
             .unwrap(),
         pub_obj
     );
+    drop((system, pool));
 
+    let reopened = Pool::open(&[path], volume::Limits::default()).unwrap();
+    assert_eq!(
+        reopened
+            .protocol_objects("protocol-a")
+            .unwrap()
+            .publication()
+            .unwrap()
+            .lookup_publication(&request)
+            .unwrap(),
+        Some(pub_obj)
+    );
+}
+
+#[test]
+fn user_objects_configurable_thresholds_enforce_commit_boundaries() {
+    let (_dir, _path, pool) = create("small.img", 32 << 20);
     assert!(
         pool.user_objects_with_threshold(pool::blob::MAX_SMALL_BYTES + 1)
             .is_err()
@@ -221,7 +263,12 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
             });
         }
     }
+}
 
+#[test]
+fn verified_buffered_put_accepts_owned_or_foreign_lease_rejects_conflict_and_persists() {
+    let (_dir, path, pool) = create("small.img", 32 << 20);
+    let (_fdir, _fpath, foreign_pool) = create("small.img", 32 << 20);
     let (service, store, foreign) = (
         pool.user_objects(),
         pool.raw_store(),
@@ -232,6 +279,7 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
         .update(b"verified buffered small object")
         .finalize_xof()
         .fill(&mut buf_bytes);
+
     let publish_buf = |key, reserved_by: &volume::Store| {
         let lease = reserved_by.reserve_memory(buf_bytes.len()).unwrap();
         assert_eq!(
@@ -261,7 +309,27 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
         matches!(publish_buf("owned-buffer", &store), Err(Error::Conflict(_)))
             && store.generation().unwrap() == before
     );
+    drop((service, store, pool));
 
+    let reopened = Pool::open(&[path], volume::Limits::default()).unwrap();
+    let user = reopened.user_objects();
+    for expected in [own, borrowed] {
+        let obj = user.head_object(DatasetId(2), &expected.key).unwrap();
+        assert_eq!(
+            (
+                obj.version,
+                obj.application_metadata.as_slice(),
+                read(user.as_ref(), &obj)
+            ),
+            (expected.version, b"verified".as_slice(), buf_bytes.clone())
+        );
+    }
+}
+
+#[test]
+fn user_objects_reject_system_dataset_preserve_manual_pending_upload_and_enforce_cas_versions() {
+    let (_dir, _path, pool) = create("small.img", 32 << 20);
+    let service = pool.user_objects();
     assert!(
         service
             .put_object(
@@ -273,6 +341,7 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
             )
             .is_err()
     );
+
     let manual = UploadRequest {
         dataset_id: DatasetId(2),
         operation_id: OperationId((1u128 << 127) | 1),
@@ -335,23 +404,12 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
                 )
                 .is_err()
     );
+}
 
-    struct Gate {
-        input: Cursor<Vec<u8>>,
-        entered: Arc<std::sync::Barrier>,
-        release: Arc<std::sync::Barrier>,
-        first: bool,
-    }
-    impl Read for Gate {
-        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
-            if self.first {
-                self.first = false;
-                self.entered.wait();
-                self.release.wait();
-            }
-            self.input.read(output)
-        }
-    }
+#[test]
+fn concurrent_version_cas_put_conflicts_when_key_is_recreated_mid_stream() {
+    let (_dir, _path, pool) = create("small.img", 32 << 20);
+    let service = pool.user_objects();
     let race_v1 = service
         .put_object(
             DatasetId(2),
@@ -403,7 +461,12 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
         matches!(racer.join().unwrap(), Err(Error::Conflict(_)))
             && read(service.as_ref(), &race_v2) == b"recreated"
     );
+}
 
+#[test]
+fn concurrent_four_workers_publish_small_objects_without_interference() {
+    let (_dir, _path, pool) = create("small.img", 32 << 20);
+    let pool = Arc::new(pool);
     let barrier = Arc::new(std::sync::Barrier::new(4));
     std::thread::scope(|scope| {
         for worker in 0..4u8 {
@@ -427,8 +490,12 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
             });
         }
     });
+}
 
-    let blob = pool.blob();
+#[test]
+fn commit_native_object_rolls_back_on_callback_error_and_rejects_foreign_owner() {
+    let (_dir, _path, pool) = create("small.img", 32 << 20);
+    let (store, blob) = (pool.raw_store(), pool.blob());
     let (unique_before, encoded, gen_before) = (
         blob.stats().unwrap().unique_chunks,
         blob.encode_small(DatasetId(99), b"must rollback unique chunk")
@@ -469,31 +536,6 @@ fn protocol_roles_thresholds_buffered_put_cas_races_and_callback_rollback() {
             )
             .is_err()
     );
-
-    drop((blob, service, store, system, other, tenant, pool));
-    let reopened = Pool::open(&[path], volume::Limits::default()).unwrap();
-    assert_eq!(
-        reopened
-            .protocol_objects("protocol-a")
-            .unwrap()
-            .publication()
-            .unwrap()
-            .lookup_publication(&request)
-            .unwrap(),
-        Some(pub_obj)
-    );
-    let user = reopened.user_objects();
-    for expected in [own, borrowed] {
-        let obj = user.head_object(DatasetId(2), &expected.key).unwrap();
-        assert_eq!(
-            (
-                obj.version,
-                obj.application_metadata.as_slice(),
-                read(user.as_ref(), &obj)
-            ),
-            (expected.version, b"verified".as_slice(), buf_bytes.clone())
-        );
-    }
 }
 
 #[test]
