@@ -34,6 +34,17 @@ pub(crate) fn rpc_runtime() -> Result<&'static tokio::runtime::Runtime> {
         .map_err(|msg| Error::OutcomeUnknown(msg.clone()))
 }
 
+/// Run a blocking closure inside `tokio::task::block_in_place` when invoked on a
+/// multi-thread Tokio runtime, or run it directly on non-Tokio / current-thread runtimes.
+pub(super) fn run_in_place_if_multithread<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 /// Execute an async RPC future safely from either a sync thread or inside an existing Tokio runtime.
 pub(crate) fn block_on_rpc<F, T>(fut: F) -> Result<T>
 where
@@ -41,17 +52,22 @@ where
     T: Send + 'static,
 {
     let rt = rpc_runtime()?;
-    if tokio::runtime::Handle::try_current().is_ok() {
-        // Sync-to-async bridge onto dedicated RPC_RUNTIME when invoked from sync traits.
-        #[allow(clippy::disallowed_methods)]
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        rt.spawn(async move {
-            let _ = tx.send(fut.await);
-        });
-        rx.recv()
-            .map_err(|_| Error::OutcomeUnknown("GJRPC01 runtime task dropped".into()))?
-    } else {
-        rt.block_on(fut)
+    match tokio::runtime::Handle::try_current() {
+        Err(_) => rt.block_on(fut),
+        Ok(handle) => {
+            // Sync-to-async bridge onto dedicated RPC_RUNTIME when invoked from sync traits.
+            #[allow(clippy::disallowed_methods)]
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            rt.spawn(async move {
+                let _ = tx.send(fut.await);
+            });
+            let recv = if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| rx.recv())
+            } else {
+                rx.recv()
+            };
+            recv.map_err(|_| Error::OutcomeUnknown("GJRPC01 runtime task dropped".into()))?
+        }
     }
 }
 
@@ -260,5 +276,45 @@ mod tests {
         let mut collected = Vec::new();
         body.read_to_end(&mut collected).unwrap();
         assert_eq!(collected, b"hello stream");
+    }
+
+    #[test]
+    fn block_on_rpc_does_not_starve_multithread_workers_or_nested_rpc_runtime() -> Result<()> {
+        // 1. Multi-thread caller runtime with fewer workers than concurrent block_on_rpc tasks.
+        let mt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        mt.block_on(async {
+            let mut set = tokio::task::JoinSet::new();
+            for i in 0..8usize {
+                set.spawn(async move {
+                    block_on_rpc(async move {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        Ok(i * 2)
+                    })
+                });
+            }
+            let mut values = Vec::new();
+            while let Some(res) = set.join_next().await {
+                values.push(res.unwrap().unwrap());
+            }
+            values.sort_unstable();
+            assert_eq!(values, vec![0, 2, 4, 6, 8, 10, 12, 14]);
+        });
+
+        // 2. Current-thread caller runtime still bridges cleanly onto RPC_RUNTIME.
+        let ct = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let val = ct.block_on(async { block_on_rpc(async { Ok(99usize) }) })?;
+        assert_eq!(val, 99);
+
+        // 3. Nested invocation from inside RPC_RUNTIME itself completes without deadlock.
+        let nested = block_on_rpc(async { block_on_rpc(async { Ok(7usize) }) })?;
+        assert_eq!(nested, 7);
+        Ok(())
     }
 }

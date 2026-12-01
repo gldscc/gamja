@@ -251,63 +251,67 @@ impl HttpChunkEmbedder {
         let timeout = self.timeout;
 
         run_embed_future(async move {
-            let mut req = client
-                .post(&endpoint_url)
-                .timeout(timeout)
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .header(reqwest::header::ACCEPT, "application/json")
-                .body(body);
-            if let Some(token) = &api_key {
-                req = req.bearer_auth(token.as_str());
-            }
+            tokio::time::timeout(timeout, async move {
+                let mut req = client
+                    .post(&endpoint_url)
+                    .timeout(timeout)
+                    .header(reqwest::header::CONTENT_TYPE, "application/json")
+                    .header(reqwest::header::ACCEPT, "application/json")
+                    .body(body);
+                if let Some(token) = &api_key {
+                    req = req.bearer_auth(token.as_str());
+                }
 
-            let mut resp = req.send().await.map_err(|e| {
-                Error::Backend(
-                    scrub_secret_with(&api_key, format!("embed request failed: {e}")).into(),
-                )
-            })?;
-            let status = resp.status();
-            if resp
-                .content_length()
-                .is_some_and(|len| len > MAX_EMBED_RESPONSE_BYTES as u64)
-            {
-                return Err(Error::ResourceExhausted(
-                    "embedding response exceeded 16 MiB cap".into(),
-                ));
-            }
-
-            let mut resp_bytes = Vec::new();
-            while let Some(chunk) = resp.chunk().await.map_err(|e| {
-                Error::Backend(
-                    scrub_secret_with(&api_key, format!("embed read failed: {e}")).into(),
-                )
-            })? {
-                if resp_bytes
-                    .len()
-                    .checked_add(chunk.len())
-                    .is_none_or(|total| total > MAX_EMBED_RESPONSE_BYTES)
+                let mut resp = req.send().await.map_err(|e| {
+                    Error::Backend(
+                        scrub_secret_with(&api_key, format!("embed request failed: {e}")).into(),
+                    )
+                })?;
+                let status = resp.status();
+                if resp
+                    .content_length()
+                    .is_some_and(|len| len > MAX_EMBED_RESPONSE_BYTES as u64)
                 {
                     return Err(Error::ResourceExhausted(
                         "embedding response exceeded 16 MiB cap".into(),
                     ));
                 }
-                resp_bytes.extend_from_slice(&chunk);
-            }
 
-            if !status.is_success() {
-                let preview = String::from_utf8_lossy(&resp_bytes[..resp_bytes.len().min(256)]);
-                return Err(Error::Backend(
-                    scrub_secret_with(
-                        &api_key,
-                        format!(
-                            "embed endpoint returned HTTP {}: {preview}",
-                            status.as_u16()
-                        ),
+                let mut resp_bytes = Vec::new();
+                while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                    Error::Backend(
+                        scrub_secret_with(&api_key, format!("embed read failed: {e}")).into(),
                     )
-                    .into(),
-                ));
-            }
-            Ok(resp_bytes)
+                })? {
+                    if resp_bytes
+                        .len()
+                        .checked_add(chunk.len())
+                        .is_none_or(|total| total > MAX_EMBED_RESPONSE_BYTES)
+                    {
+                        return Err(Error::ResourceExhausted(
+                            "embedding response exceeded 16 MiB cap".into(),
+                        ));
+                    }
+                    resp_bytes.extend_from_slice(&chunk);
+                }
+
+                if !status.is_success() {
+                    let preview = String::from_utf8_lossy(&resp_bytes[..resp_bytes.len().min(256)]);
+                    return Err(Error::Backend(
+                        scrub_secret_with(
+                            &api_key,
+                            format!(
+                                "embed endpoint returned HTTP {}: {preview}",
+                                status.as_u16()
+                            ),
+                        )
+                        .into(),
+                    ));
+                }
+                Ok(resp_bytes)
+            })
+            .await
+            .map_err(|_| Error::Backend("embed request timed out".into()))?
         })
     }
 }
@@ -445,3 +449,35 @@ fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod runtime_hygiene_tests {
+    use super::*;
+
+    #[test]
+    fn run_embed_future_does_not_starve_multithread_tokio_workers() -> Result<()> {
+        let mt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        mt.block_on(async {
+            let mut set = tokio::task::JoinSet::new();
+            for i in 0..8usize {
+                set.spawn(async move {
+                    run_embed_future(async move {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        Ok(i + 1)
+                    })
+                });
+            }
+            let mut out = Vec::new();
+            while let Some(res) = set.join_next().await {
+                out.push(res.unwrap().unwrap());
+            }
+            out.sort_unstable();
+            assert_eq!(out, vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        });
+        Ok(())
+    }
+}

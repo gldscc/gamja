@@ -11,6 +11,7 @@ use power::Redfish;
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -18,6 +19,13 @@ use std::{
 
 const POD_RECOVERY_LABEL: &str = "storage.gamja.io/fast-failover";
 const OUT_OF_SERVICE: &str = "node.kubernetes.io/out-of-service";
+const POD_RECOVERY_BACKOFF_MS: [u64; 5] = [0, 25, 50, 100, 200];
+
+struct PendingPodRecovery {
+    worker: String,
+    namespace: String,
+    newly_tainted: bool,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -148,12 +156,37 @@ impl Failover {
                     // Share one timer across candidates; healthy nodes keep the usual poll rate.
                     tokio::time::sleep(self.confirm_delay).await;
                     let this = self.clone();
-                    if tokio::task::spawn_blocking(move || this.confirm_workers(candidates))
-                        .await
-                        .is_err()
+                    let pending = match tokio::task::spawn_blocking(move || {
+                        this.confirm_and_taint_workers(candidates)
+                    })
+                    .await
                     {
-                        model::log::warn("csi_failover", "confirmation_failed", &[]);
-                    }
+                        Ok(pending) => pending,
+                        Err(_) => {
+                            model::log::warn("csi_failover", "confirmation_failed", &[]);
+                            Vec::new()
+                        }
+                    };
+                    // Taint eviction is asynchronous. Revisit just the opted-in scopes with
+                    // a Pod still waiting to terminate using cancellation-aware async sleeps,
+                    // then hand off to regular reconciliation.
+                    run_pod_recovery_backoff(pending, |batch| {
+                        let this = self.clone();
+                        async move {
+                            match tokio::task::spawn_blocking(move || {
+                                this.recover_pending_pods(batch)
+                            })
+                            .await
+                            {
+                                Ok(remaining) => remaining,
+                                Err(_) => {
+                                    model::log::warn("csi_failover", "confirmation_failed", &[]);
+                                    Vec::new()
+                                }
+                            }
+                        }
+                    })
+                    .await;
                 }
                 Ok(Ok(_)) => {}
                 _ => model::log::warn("csi_failover", "observation_failed", &[]),
@@ -199,10 +232,10 @@ impl Failover {
         Ok(Some(node))
     }
 
-    fn confirm_workers(&self, candidates: Vec<String>) {
+    fn confirm_and_taint_workers(&self, candidates: Vec<String>) -> Vec<PendingPodRecovery> {
         let Ok(attached) = self.api.attached_nodes() else {
             model::log::warn("csi_failover", "confirmation_failed", &[]);
-            return;
+            return Vec::new();
         };
         let mut pending = Vec::new();
         for name in &candidates {
@@ -251,35 +284,56 @@ impl Failover {
             pending.extend(
                 self.fast_pod_recovery_namespaces
                     .iter()
-                    .map(|ns| (worker, ns, newly_tainted)),
+                    .map(|ns| PendingPodRecovery {
+                        worker: worker.name.clone(),
+                        namespace: ns.clone(),
+                        newly_tainted,
+                    }),
             );
         }
-        // Taint eviction is asynchronous. Revisit just the opted-in scopes with
-        // a Pod still waiting to terminate, then hand off to regular reconciliation.
-        for delay in [0, 25, 50, 100, 200] {
-            if pending.is_empty() {
-                break;
-            }
-            // Dedicated OS-thread CSI failover reconciliation backoff loop.
-            #[allow(clippy::disallowed_methods)]
-            std::thread::sleep(Duration::from_millis(delay));
-            pending.retain(|(worker, namespace, newly_tainted)| {
-                match self.recover_pods(worker, namespace) {
-                    Ok(waiting_for_eviction) => *newly_tainted && waiting_for_eviction,
-                    Err(_) => {
-                        model::log::warn(
-                            "csi_failover",
-                            "pod_recovery_retry",
-                            &[
-                                model::log::Field::str("node", &worker.name),
-                                model::log::Field::str("namespace", namespace),
-                            ],
-                        );
-                        false
-                    }
+        pending
+    }
+
+    fn recover_pending_pods(
+        &self,
+        mut pending: Vec<PendingPodRecovery>,
+    ) -> Vec<PendingPodRecovery> {
+        pending.retain(|item| {
+            let Some(worker) = self.workers.get(&item.worker) else {
+                return false;
+            };
+            match self.recover_pods(worker, &item.namespace) {
+                Ok(waiting_for_eviction) => item.newly_tainted && waiting_for_eviction,
+                Err(_) => {
+                    model::log::warn(
+                        "csi_failover",
+                        "pod_recovery_retry",
+                        &[
+                            model::log::Field::str("node", &worker.name),
+                            model::log::Field::str("namespace", &item.namespace),
+                        ],
+                    );
+                    false
                 }
-            });
+            }
+        });
+        pending
+    }
+}
+
+async fn run_pod_recovery_backoff<F, Fut>(mut pending: Vec<PendingPodRecovery>, mut step: F)
+where
+    F: FnMut(Vec<PendingPodRecovery>) -> Fut,
+    Fut: Future<Output = Vec<PendingPodRecovery>>,
+{
+    for delay_ms in POD_RECOVERY_BACKOFF_MS {
+        if pending.is_empty() {
+            break;
         }
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        pending = step(pending).await;
     }
 }
 
@@ -301,4 +355,60 @@ fn uuid(id: &str) -> bool {
             }
         })
         && id.bytes().any(|byte| byte != b'-' && byte != b'0')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn pod_recovery_backoff_stops_early_and_is_immediately_cancellable() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = calls.clone();
+        run_pod_recovery_backoff(
+            vec![PendingPodRecovery {
+                worker: "worker-a".into(),
+                namespace: "default".into(),
+                newly_tainted: true,
+            }],
+            move |batch| {
+                let calls = calls_ref.clone();
+                async move {
+                    if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        batch
+                    } else {
+                        Vec::new()
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // Verify mid-backoff async sleep cancels promptly on task abort.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let mut started_tx = Some(started_tx);
+        let handle = tokio::spawn(async move {
+            run_pod_recovery_backoff(
+                vec![PendingPodRecovery {
+                    worker: "worker-b".into(),
+                    namespace: "default".into(),
+                    newly_tainted: true,
+                }],
+                move |batch| {
+                    if let Some(tx) = started_tx.take() {
+                        let _ = tx.send(());
+                    }
+                    async move { batch }
+                },
+            )
+            .await;
+        });
+        started_rx.await.unwrap();
+        let started_abort = std::time::Instant::now();
+        handle.abort();
+        assert!(handle.await.unwrap_err().is_cancelled());
+        assert!(started_abort.elapsed() < Duration::from_millis(200));
+    }
 }

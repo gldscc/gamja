@@ -32,6 +32,7 @@ use transport::{
 
 const LIVE_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const PROMOTE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_PEER_PROBES: usize = 8;
 
 struct ProbedMember {
     replica_id: ReplicaId,
@@ -310,7 +311,8 @@ pub fn execute_force_recover(
     let target_status = target_client.status()?;
 
     // Probe any other group members so surviving reachable peers join the recovered group.
-    let (probed, unreachable_or_fenced) = probe_manual_recover_peers(consensus, &group, &agents);
+    let (probed, unreachable_or_fenced) =
+        probe_manual_recover_peers(consensus, &group, &agents, req.target_replica);
     let mut surviving_members = vec![req.target_replica];
     let mut promote_peers = Vec::new();
     for p in &probed {
@@ -452,63 +454,77 @@ fn probe_manual_recover_peers(
     consensus: &ConsensusEngine,
     group: &ReplicaGroupRecord,
     agents: &BTreeMap<ReplicaId, AgentRecord>,
+    target_replica: ReplicaId,
 ) -> (Vec<ProbedMember>, Vec<ReplicaId>) {
-    let results: Vec<(ReplicaId, Option<ProbedMember>)> = thread::scope(|scope| {
-        let handles: Vec<_> = group
-            .members
-            .iter()
-            .copied()
-            .map(|member_id| {
-                let agent = agents.get(&member_id).cloned();
-                scope.spawn(move || {
-                    let Some(agent) = agent else {
-                        return (member_id, None);
-                    };
-                    if matches!(agent.node_state, NodeState::Maintenance) {
-                        return (member_id, None);
-                    }
-                    let Ok(addr) = parse_agent_addr(&agent.rpc_addr) else {
-                        return (member_id, None);
-                    };
-                    let Ok(client) =
-                        build_agent_client_with_timeout(consensus, addr, LIVE_PROBE_TIMEOUT)
-                    else {
-                        return (member_id, None);
-                    };
-                    match client.status() {
-                        Ok(status)
-                            if !matches!(
-                                status.node_state,
-                                NodeState::Fenced | NodeState::Maintenance
-                            ) && !status.replication.as_ref().is_some_and(|r| r.fenced) =>
-                        {
-                            (
-                                member_id,
-                                Some(ProbedMember {
-                                    replica_id: member_id,
-                                    agent,
-                                    status,
-                                }),
+    let peers: Vec<ReplicaId> = group
+        .members
+        .iter()
+        .copied()
+        .filter(|member_id| *member_id != target_replica)
+        .collect();
+    let run_probes = || {
+        let mut results = Vec::with_capacity(peers.len());
+        for chunk in peers.chunks(MAX_CONCURRENT_PEER_PROBES) {
+            thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .copied()
+                    .map(|member_id| {
+                        let agent = agents.get(&member_id).cloned();
+                        let handle = scope.spawn(move || {
+                            let agent = agent?;
+                            if matches!(agent.node_state, NodeState::Maintenance) {
+                                return None;
+                            }
+                            let addr = parse_agent_addr(&agent.rpc_addr).ok()?;
+                            let client = build_agent_client_with_timeout(
+                                consensus,
+                                addr,
+                                LIVE_PROBE_TIMEOUT,
                             )
-                        }
-                        _ => (member_id, None),
-                    }
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().unwrap_or((ReplicaId([0; 16]), None)))
-            .collect()
-    });
+                            .ok()?;
+                            match client.status() {
+                                Ok(status)
+                                    if !matches!(
+                                        status.node_state,
+                                        NodeState::Fenced | NodeState::Maintenance
+                                    ) && !status
+                                        .replication
+                                        .as_ref()
+                                        .is_some_and(|r| r.fenced) =>
+                                {
+                                    Some(ProbedMember {
+                                        replica_id: member_id,
+                                        agent,
+                                        status,
+                                    })
+                                }
+                                _ => None,
+                            }
+                        });
+                        (member_id, handle)
+                    })
+                    .collect();
+                for (member_id, handle) in handles {
+                    results.push((member_id, handle.join().unwrap_or(None)));
+                }
+            });
+        }
+        results
+    };
+    let results = match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(run_probes)
+        }
+        _ => run_probes(),
+    };
 
     let mut probed = Vec::new();
     let mut unreachable_or_fenced = Vec::new();
     for (id, maybe) in results {
         match maybe {
             Some(p) => probed.push(p),
-            None if id != ReplicaId([0; 16]) => unreachable_or_fenced.push(id),
-            None => {}
+            None => unreachable_or_fenced.push(id),
         }
     }
     (probed, unreachable_or_fenced)

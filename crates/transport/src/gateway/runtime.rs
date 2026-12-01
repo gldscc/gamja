@@ -179,6 +179,7 @@ where
     let result = runtime.block_on(async move {
         let mut node = start().await?;
         let signal_result = tokio::select! {
+            biased;
             res = wait_shutdown_signal() => res,
             res = wait_exit(&mut node) => res,
         };
@@ -197,9 +198,16 @@ where
     Shutdown: FnOnce(N) -> Result<()>,
 {
     let node = start()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?;
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let _ = shutdown(node);
+            return Err(err.into());
+        }
+    };
     let signal_result = runtime.block_on(wait_shutdown_signal());
     runtime.shutdown_timeout(Duration::from_secs(5));
     let shutdown_result = shutdown(node);

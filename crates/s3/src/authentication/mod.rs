@@ -316,6 +316,24 @@ fn static_authorize_request<T>(
     }
     resolve_bucket(state, bucket)
 }
+
+async fn static_authorize_request_async<T>(
+    state: &State,
+    request: &S3Request<T>,
+    credentials: &Credentials,
+    bucket: &str,
+    write: bool,
+) -> S3Result<DatasetId> {
+    check_static_grant(state, credentials, bucket, write)?;
+    if let Some(identity) = request.extensions.get::<Identity>()
+        && identity.access_key == credentials.access_key
+        && identity.bucket.as_deref() == Some(bucket)
+        && let Some(dataset) = identity.dataset
+    {
+        return Ok(dataset);
+    }
+    resolve_bucket_async(state, bucket).await
+}
 fn validated_identity<T>(request: &S3Request<T>) -> S3Result<&Identity> {
     let identity = request
         .extensions
@@ -374,13 +392,14 @@ pub(crate) async fn allowed<T>(
             return Ok(false);
         }
     } else if let Some(bucket) = bucket
-        && static_authorize_request(
+        && static_authorize_request_async(
             state,
             request,
             credentials,
             bucket,
             action != "s3:GetObject" && action != "s3:ListBucket",
         )
+        .await
         .is_err()
     {
         return Ok(false);
@@ -395,12 +414,42 @@ pub(crate) fn provider_error(error: model::Error) -> s3s::S3Error {
     }
 }
 
+async fn resolve_bucket_async(state: &State, bucket: &str) -> S3Result<DatasetId> {
+    if let Some(directory) = &state.config.bucket_directory {
+        let directory = Arc::clone(directory);
+        let bucket_name = bucket.to_owned();
+        tokio::task::spawn_blocking(move || {
+            directory.bucket(&bucket_name).map_err(|e| match e {
+                model::Error::NotFound => s3s::s3_error!(NoSuchBucket),
+                e => crate::object::storage_error(e),
+            })
+        })
+        .await
+        .map_err(|_| s3s::s3_error!(ServiceUnavailable))?
+    } else {
+        state
+            .config
+            .buckets
+            .get(bucket)
+            .copied()
+            .ok_or_else(|| s3s::s3_error!(NoSuchBucket))
+    }
+}
+
 pub(crate) fn resolve_bucket(state: &State, bucket: &str) -> S3Result<DatasetId> {
     if let Some(directory) = &state.config.bucket_directory {
-        directory.bucket(bucket).map_err(|e| match e {
-            model::Error::NotFound => s3s::s3_error!(NoSuchBucket),
-            e => crate::object::storage_error(e),
-        })
+        let lookup = || {
+            directory.bucket(bucket).map_err(|e| match e {
+                model::Error::NotFound => s3s::s3_error!(NoSuchBucket),
+                e => crate::object::storage_error(e),
+            })
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(lookup)
+            }
+            _ => lookup(),
+        }
     } else {
         state
             .config
@@ -683,6 +732,42 @@ mod tests {
                 tx.send(()).unwrap();
                 let (ds, lease) = task.await.unwrap().unwrap();
                 assert_eq!((ds, lease.is_some()), (Some(DatasetId(11)), true));
+            });
+    }
+
+    #[test]
+    fn static_allowed_bucket_lookup_does_not_block_current_thread_tokio_reactor() {
+        let dir = Arc::new(TestDir::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        *dir.blocker.lock().unwrap() = Some(rx);
+        let (_tmp, state) = make_state(dir.clone(), false);
+        let req = S3Request {
+            input: (),
+            method: http::Method::GET,
+            uri: http::Uri::from_static("/bucket-a/key"),
+            headers: http::HeaderMap::new(),
+            extensions: http::Extensions::new(),
+            credentials: Some(Credentials {
+                access_key: "ak".into(),
+                secret_key: "sk".into(),
+            }),
+            region: None,
+            service: None,
+            trailing_headers: None,
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let task = tokio::spawn(async move {
+                    allowed(&state, &req, "s3:GetObject", Some("bucket-b"), Some("key")).await
+                });
+                while dir.buckets.load(Ordering::SeqCst) == 0 {
+                    tokio::task::yield_now().await;
+                }
+                tx.send(()).unwrap();
+                assert!(task.await.unwrap().unwrap());
             });
     }
 }

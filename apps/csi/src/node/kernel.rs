@@ -67,6 +67,45 @@ fn device_ready_backoff(attempt: usize) -> Duration {
     Duration::from_millis(millis)
 }
 
+fn sleep_device_ready(delay: Duration) {
+    // Runs inside `Serial::run`'s `spawn_blocking` pool; wrap in `block_in_place`
+    // if ever invoked on a multi-thread Tokio worker so async tasks never stall.
+    let do_sleep = || {
+        #[allow(clippy::disallowed_methods)]
+        std::thread::sleep(delay);
+    };
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(do_sleep);
+        }
+        _ => do_sleep(),
+    }
+}
+
+fn wait_for_device_ready_with<F>(deadline: Instant, mut probe: F) -> io::Result<()>
+where
+    F: FnMut() -> io::Result<bool>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match probe() {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                return Err(io::Error::other("kernel Block path is not a block device"));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                sleep_device_ready(device_ready_backoff(attempt).min(remaining));
+                attempt = attempt.saturating_add(1);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 impl Device {
     fn from_output(operation: &str, output: Output) -> io::Result<Self> {
         if !output.status.success() {
@@ -103,24 +142,10 @@ impl Device {
             .output()?;
         let device = Self::from_output("open", output)?;
         let deadline = Instant::now() + Duration::from_secs(3);
-        let mut attempt = 0;
-        loop {
-            match fs::metadata(&device.path) {
-                Ok(metadata) if metadata.file_type().is_block_device() => return Ok(device),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Err(error);
-                    }
-                    // Dedicated sync CSI node device-readiness backoff loop.
-                    #[allow(clippy::disallowed_methods)]
-                    std::thread::sleep(device_ready_backoff(attempt).min(remaining));
-                    attempt = attempt.saturating_add(1);
-                }
-                Err(error) => return Err(error),
-                Ok(_) => return Err(io::Error::other("kernel Block path is not a block device")),
-            }
-        }
+        wait_for_device_ready_with(deadline, || {
+            fs::metadata(&device.path).map(|metadata| metadata.file_type().is_block_device())
+        })?;
+        Ok(device)
     }
 
     pub(super) fn adopt(
@@ -247,5 +272,31 @@ mod tests {
             Duration::from_millis(20),
         ];
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn wait_for_device_ready_retries_and_handles_non_block_and_timeout() {
+        let mut polls = 0usize;
+        wait_for_device_ready_with(Instant::now() + Duration::from_millis(200), || {
+            polls += 1;
+            if polls < 3 {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            } else {
+                Ok(true)
+            }
+        })
+        .unwrap();
+        assert_eq!(polls, 3);
+
+        let not_block =
+            wait_for_device_ready_with(Instant::now() + Duration::from_millis(50), || Ok(false))
+                .unwrap_err();
+        assert_eq!(not_block.kind(), io::ErrorKind::Other);
+
+        let expired = wait_for_device_ready_with(Instant::now(), || {
+            Err(io::Error::from(io::ErrorKind::NotFound))
+        })
+        .unwrap_err();
+        assert_eq!(expired.kind(), io::ErrorKind::NotFound);
     }
 }

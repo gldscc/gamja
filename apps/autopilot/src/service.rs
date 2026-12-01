@@ -14,7 +14,7 @@ use autopilot::{
     scrub_outbound, unix_now_ms,
 };
 use contracts::events::EventSeverity;
-use model::{Error, Result};
+use model::{Error, MutexExt, Result};
 use std::{
     collections::HashMap,
     sync::{Arc, atomic::Ordering},
@@ -62,31 +62,26 @@ impl AutopilotService {
     }
 
     fn record_card_windows(&self, engine: &AutopilotEngine) {
-        if let Ok(mut windows) = self.card_windows.lock() {
-            let now = Instant::now();
-            let now_ms = unix_now_ms();
-            let window_ms = u128::from(CONVERSATIONAL_CONFIRM_WINDOW_MS);
-            for card in engine.pending_cards() {
-                if now_ms.saturating_sub(card.created_at_ms) <= CONVERSATIONAL_CONFIRM_WINDOW_MS {
-                    windows.entry(card.card_id.clone()).or_insert(now);
-                }
+        let mut windows = self.card_windows.lock_or_recover();
+        let now = Instant::now();
+        let now_ms = unix_now_ms();
+        let window_ms = u128::from(CONVERSATIONAL_CONFIRM_WINDOW_MS);
+        for card in engine.pending_cards() {
+            if now_ms.saturating_sub(card.created_at_ms) <= CONVERSATIONAL_CONFIRM_WINDOW_MS {
+                windows.entry(card.card_id.clone()).or_insert(now);
             }
-            windows.retain(|_, issued_at| {
-                now.saturating_duration_since(*issued_at).as_millis() <= window_ms
-            });
         }
+        windows.retain(|_, issued_at| {
+            now.saturating_duration_since(*issued_at).as_millis() <= window_ms
+        });
     }
 
     fn remove_card_window(&self, card_id: &str) {
-        if let Ok(mut windows) = self.card_windows.lock() {
-            windows.remove(card_id);
-        }
+        self.card_windows.lock_or_recover().remove(card_id);
     }
 
     pub(crate) fn is_card_window_valid(&self, card: &HumanApprovalCard, now_ms: u64) -> bool {
-        if let Ok(windows) = self.card_windows.lock()
-            && let Some(issued_at) = windows.get(&card.card_id)
-        {
+        if let Some(issued_at) = self.card_windows.lock_or_recover().get(&card.card_id) {
             return issued_at.elapsed().as_millis() <= u128::from(CONVERSATIONAL_CONFIRM_WINDOW_MS);
         }
         now_ms.saturating_sub(card.created_at_ms) <= CONVERSATIONAL_CONFIRM_WINDOW_MS
@@ -95,10 +90,10 @@ impl AutopilotService {
     /// Shifts a pending card's conversational confirmation window into the past for tests.
     #[doc(hidden)]
     pub fn backdate_card_window_for_test(&self, card_id: &str, age: std::time::Duration) {
-        if let Ok(mut windows) = self.card_windows.lock()
-            && let Some(ts) = Instant::now().checked_sub(age)
-        {
-            windows.insert(card_id.to_owned(), ts);
+        if let Some(ts) = Instant::now().checked_sub(age) {
+            self.card_windows
+                .lock_or_recover()
+                .insert(card_id.to_owned(), ts);
         }
     }
 
@@ -107,14 +102,7 @@ impl AutopilotService {
     }
 
     pub(crate) fn sync_backend_decision_ai_actor(&self, engine: &AutopilotEngine) {
-        if engine.tier2_approval_mode() == Tier2ApprovalMode::AutoApprove && engine.is_llm_enabled()
-        {
-            let cfg = engine.config();
-            self.backend
-                .set_active_actor(AuditLog::decision_ai_actor(cfg.provider, &cfg.deep_model));
-        } else {
-            self.backend.set_active_actor("decision-ai:native");
-        }
+        self.backend.set_active_actor(decision_ai_actor(engine));
     }
 
     pub async fn set_mode(&self, req: SetModeRequest) -> Result<SetModeReply> {
@@ -182,8 +170,7 @@ impl AutopilotService {
                 .fetch_add(1, Ordering::Relaxed);
         }
         self.record_card_windows(&engine);
-        self.sync_after_card_decision(&engine);
-        let chain_valid = engine.audit_log().verify_chain().is_ok();
+        let chain_valid = self.sync_after_card_decision(&engine);
         let pending_count = engine.pending_cards().len();
         let prescriptions_count = engine.prescriptions().len();
 
@@ -395,7 +382,7 @@ impl AutopilotService {
         serde_json::to_value(resp).map_err(|e| Error::Backend(Box::new(e)))
     }
 
-    pub(crate) fn sync_after_card_decision(&self, engine: &AutopilotEngine) {
+    pub(crate) fn sync_after_card_decision(&self, engine: &AutopilotEngine) -> bool {
         let pending_count = engine.pending_cards().len();
         let chain_valid = engine.audit_log().verify_chain().is_ok();
         self.metrics
@@ -404,6 +391,7 @@ impl AutopilotService {
         self.metrics
             .audit_chain_valid
             .store(chain_valid, Ordering::Release);
+        chain_valid
     }
 
     pub async fn status(&self) -> Result<AutopilotStatusReply> {
@@ -457,15 +445,18 @@ impl AutopilotService {
 
     pub async fn approve_card(&self, card_id: &str, actor: &str) -> Result<serde_json::Value> {
         let mut engine = self.engine.lock().await;
+        // Restore the decision-AI backend actor even if approval fails or is cancelled mid-await.
+        let _restore_actor = ActorRestoreGuard {
+            backend: &self.backend,
+            restore_actor: decision_ai_actor(&engine),
+        };
         self.set_backend_human_actor(actor);
         let exec = engine
             .approve_card(card_id, actor, unix_now_ms())
             .await
             .map_err(map_autopilot_err)?;
         self.remove_card_window(card_id);
-        self.sync_backend_decision_ai_actor(&engine);
-        self.sync_after_card_decision(&engine);
-        let chain_valid = engine.audit_log().verify_chain().is_ok();
+        let chain_valid = self.sync_after_card_decision(&engine);
         Ok(serde_json::json!({
             "card": exec.card,
             "execution_result": exec.execution_result,
@@ -484,12 +475,31 @@ impl AutopilotService {
             .reject_card(card_id, actor, reason, unix_now_ms())
             .map_err(map_autopilot_err)?;
         self.remove_card_window(card_id);
-        self.sync_after_card_decision(&engine);
-        let chain_valid = engine.audit_log().verify_chain().is_ok();
+        let chain_valid = self.sync_after_card_decision(&engine);
         Ok(serde_json::json!({
             "card": card,
             "chain_valid": chain_valid,
         }))
+    }
+}
+
+fn decision_ai_actor(engine: &AutopilotEngine) -> String {
+    if engine.tier2_approval_mode() == Tier2ApprovalMode::AutoApprove && engine.is_llm_enabled() {
+        let cfg = engine.config();
+        AuditLog::decision_ai_actor(cfg.provider, &cfg.deep_model)
+    } else {
+        "decision-ai:native".to_owned()
+    }
+}
+
+struct ActorRestoreGuard<'a> {
+    backend: &'a AutopilotControllerBackend,
+    restore_actor: String,
+}
+
+impl Drop for ActorRestoreGuard<'_> {
+    fn drop(&mut self) {
+        self.backend.set_active_actor(self.restore_actor.as_str());
     }
 }
 
@@ -587,5 +597,14 @@ mod tests {
         }
         svc.reject_card(&c4, "bob", "cleanup").await.unwrap();
         assert!(svc.card_windows.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn approve_card_restores_decision_ai_actor_on_error() {
+        let backend = Arc::new(AutopilotControllerBackend::new(None));
+        let svc = AutopilotService::new(AutopilotConfig::default(), backend.clone()).unwrap();
+        let err = svc.approve_card("missing-card", "alice").await.unwrap_err();
+        assert!(matches!(err, Error::NotFound));
+        assert_eq!(backend.active_actor(), "decision-ai:native");
     }
 }

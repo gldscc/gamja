@@ -21,6 +21,15 @@ const MAX_HEADER: usize = 4096;
 const MAX_CONNECTIONS: usize = 16;
 const TIMEOUT: Duration = Duration::from_secs(2);
 
+fn run_in_place_if_multithread<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
 /// Handle to a running `:9090` plain-text probe & Prometheus metrics server.
 pub struct MetricsServerHandle {
     address: SocketAddr,
@@ -40,12 +49,16 @@ impl MetricsServerHandle {
     }
 
     pub fn shutdown(mut self) -> Result<()> {
+        self.stop_and_join()
+    }
+
+    fn stop_and_join(&mut self) -> Result<()> {
         self.set_ready(false);
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
         if let Some(thread) = self.thread.take() {
-            thread.join().map_err(|_| {
+            run_in_place_if_multithread(|| thread.join()).map_err(|_| {
                 Error::Backend(Box::new(io::Error::other("metrics server thread failed")))
             })??;
         }
@@ -55,13 +68,7 @@ impl MetricsServerHandle {
 
 impl Drop for MetricsServerHandle {
     fn drop(&mut self) {
-        self.set_ready(false);
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        let _ = self.stop_and_join();
     }
 }
 
@@ -73,20 +80,33 @@ pub fn start_metrics_server(
     let listener = TcpListener::bind(bind)?;
     listener.set_nonblocking(true)?;
     let address = listener.local_addr()?;
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
     let ready_override = Arc::new(AtomicBool::new(true));
     let gate = ready_override.clone();
     let (stop, mut stopped) = oneshot::channel();
+    // Sync startup handshake so the dedicated current-thread Tokio runtime is constructed and
+    // dropped strictly on `gamja-metrics`, never on an async caller thread.
+    #[allow(clippy::disallowed_methods)]
+    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
     let thread = thread::Builder::new()
         .name("gamja-metrics".into())
         .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    let _ = init_tx.send(Err(err.into()));
+                    return Ok(());
+                }
+            };
+            let _ = init_tx.send(Ok(()));
             let result = runtime.block_on(async move {
                 let listener = tokio::net::TcpListener::from_std(listener)?;
                 let mut connections = JoinSet::new();
                 loop {
                     tokio::select! {
+                        biased;
                         _ = &mut stopped => break,
                         (socket, _) = streaming::net::accept_resilient(&listener), if connections.len() < MAX_CONNECTIONS => {
                             let source = source.clone();
@@ -108,12 +128,24 @@ pub fn start_metrics_server(
             runtime.shutdown_timeout(TIMEOUT);
             result
         })?;
-    Ok(MetricsServerHandle {
-        address,
-        ready_override,
-        stop: Some(stop),
-        thread: Some(thread),
-    })
+    match run_in_place_if_multithread(|| init_rx.recv()) {
+        Ok(Ok(())) => Ok(MetricsServerHandle {
+            address,
+            ready_override,
+            stop: Some(stop),
+            thread: Some(thread),
+        }),
+        Ok(Err(err)) => {
+            let _ = run_in_place_if_multithread(|| thread.join());
+            Err(err)
+        }
+        Err(_) => {
+            let _ = run_in_place_if_multithread(|| thread.join());
+            Err(Error::Backend(Box::new(io::Error::other(
+                "metrics server failed during runtime initialization",
+            ))))
+        }
+    }
 }
 
 async fn respond(
@@ -240,44 +272,71 @@ pub fn probe_loopback(url: &str) -> Result<()> {
             "probe supports only loopback /livez and /readyz",
         ));
     }
-    let deadline = Instant::now() + TIMEOUT;
-    let remaining = || -> Result<Duration> {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        if rem.is_zero() {
-            return Err(Error::ResourceExhausted("process probe timed out".into()));
-        }
-        Ok(rem)
-    };
-    let mut socket = std::net::TcpStream::connect_timeout(&address, remaining()?)?;
-    socket.set_write_timeout(Some(remaining()?))?;
-    write!(
-        socket,
-        "GET /{route} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
-    )?;
-    let mut line = [0u8; 129];
-    let mut used = 0;
-    let end = loop {
-        socket.set_read_timeout(Some(remaining()?))?;
-        let read = socket.read(&mut line[used..])?;
-        if read == 0 {
+    run_in_place_if_multithread(|| {
+        let deadline = Instant::now() + TIMEOUT;
+        let remaining = || -> Result<Duration> {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(Error::ResourceExhausted("process probe timed out".into()));
+            }
+            Ok(rem)
+        };
+        let mut socket = std::net::TcpStream::connect_timeout(&address, remaining()?)?;
+        socket.set_write_timeout(Some(remaining()?))?;
+        write!(
+            socket,
+            "GET /{route} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut line = [0u8; 129];
+        let mut used = 0;
+        let end = loop {
+            socket.set_read_timeout(Some(remaining()?))?;
+            let read = socket.read(&mut line[used..])?;
+            if read == 0 {
+                return Err(Error::ResourceExhausted(
+                    "incomplete process probe response".into(),
+                ));
+            }
+            used += read;
+            if let Some(end) = line[..used].iter().position(|b| *b == b'\n') {
+                break end + 1;
+            }
+            if used == line.len() {
+                return Err(Error::ResourceExhausted(
+                    "oversized process probe response".into(),
+                ));
+            }
+        };
+        if end > 128 || !line[..end].starts_with(b"HTTP/1.1 200 ") {
             return Err(Error::ResourceExhausted(
-                "incomplete process probe response".into(),
+                "process probe is not healthy".into(),
             ));
         }
-        used += read;
-        if let Some(end) = line[..used].iter().position(|b| *b == b'\n') {
-            break end + 1;
-        }
-        if used == line.len() {
-            return Err(Error::ResourceExhausted(
-                "oversized process probe response".into(),
-            ));
-        }
-    };
-    if end > 128 || !line[..end].starts_with(b"HTTP/1.1 200 ") {
-        return Err(Error::ResourceExhausted(
-            "process probe is not healthy".into(),
-        ));
+        Ok(())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MetricsSnapshot;
+    use std::net::Ipv4Addr;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn metrics_server_starts_probes_and_shuts_down_cleanly_inside_multithread_tokio() {
+        let handle = start_metrics_server(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            Arc::new(|| MetricsSnapshot {
+                ready: true,
+                ..MetricsSnapshot::default()
+            }),
+        )
+        .unwrap();
+        let addr = handle.address();
+        probe_loopback(&format!("http://{addr}/livez")).unwrap();
+        probe_loopback(&format!("http://{addr}/readyz")).unwrap();
+        handle.set_ready(false);
+        assert!(probe_loopback(&format!("http://{addr}/readyz")).is_err());
+        handle.shutdown().unwrap();
     }
-    Ok(())
 }
