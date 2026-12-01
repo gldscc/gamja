@@ -108,19 +108,11 @@ pub(crate) fn ok_json_arcs<T: Serialize>(items: &[Arc<T>]) -> ControllerHttpResp
 }
 
 pub(crate) fn error_json(status: u16, msg: &str) -> ControllerHttpResponse {
-    json_status_response(status, &serde_json::json!({ "error": msg }))
+    ControllerHttpResponse::json(status, http_json::encode_json_error_bytes(msg))
 }
 
 pub(crate) fn error_response(error: Error) -> ControllerHttpResponse {
-    let status = match &error {
-        Error::Unauthorized => 401,
-        Error::InvalidArgument(_) => 400,
-        Error::NotFound => 404,
-        Error::Conflict(_) => 409,
-        Error::ResourceExhausted(_) | Error::OutcomeUnknown(_) => 503,
-        Error::Corruption(_) | Error::Io(_) | Error::Backend(_) => 500,
-    };
-    error_json(status, &error.to_string())
+    error_json(http_json::rpc_error_status(&error), &error.to_string())
 }
 
 pub(crate) fn propose_error_response(err: ProposeError) -> ControllerHttpResponse {

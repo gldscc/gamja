@@ -441,44 +441,15 @@ fn has_full_bucket_access(auth: &UserHttpAuth, bucket: &str) -> bool {
 }
 
 fn validate_bucket_name(bucket: &str) -> Result<()> {
-    if bucket.is_empty()
-        || bucket.len() > 63
-        || !bucket
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
-    {
-        return Err(Error::InvalidArgument("invalid bucket name"));
-    }
-    Ok(())
+    contracts::validation::validate_bucket_label(bucket, "invalid bucket name")
 }
 
 fn validate_object_key(key: &str) -> Result<()> {
-    if key.is_empty()
-        || key.len() > 4096
-        || key.contains('\0')
-        || key.split('/').any(|seg| seg == "..")
-    {
-        return Err(Error::InvalidArgument("invalid object key"));
-    }
-    Ok(())
+    contracts::validation::validate_object_key_no_traversal(key, "invalid object key")
 }
 
 fn validate_repo_name(repo: &str) -> Result<()> {
-    if repo.is_empty()
-        || repo.len() > 255
-        || repo.starts_with('/')
-        || repo.ends_with('/')
-        || repo.contains("//")
-        || repo
-            .split('/')
-            .any(|s| s.is_empty() || s == "." || s == "..")
-        || !repo.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'/')
-        })
-    {
-        return Err(Error::InvalidArgument("invalid OCI repository name"));
-    }
-    Ok(())
+    contracts::validation::validate_oci_repository_name(repo)
 }
 
 #[cfg(test)]

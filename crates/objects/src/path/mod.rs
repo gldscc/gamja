@@ -1,24 +1,11 @@
-use contracts::{BlobPort, NamespacePort};
+use contracts::{BlobPort, NamespacePort, validation::validate_posix_object_key};
 use filesystem::model::{Kind, SetAttributes};
 use model::{Error, Result};
 
 use crate::{FileObjects, map_error};
 
 pub(crate) fn validate_key(key: &str) -> Result<()> {
-    if key.is_empty()
-        || key.len() > 4096
-        || key.split('/').any(|component| {
-            component.is_empty()
-                || component.len() > 255
-                || matches!(component, "." | "..")
-                || component.contains('\0')
-        })
-    {
-        return Err(Error::InvalidArgument(
-            "shared keys require nonempty POSIX components, each <=255 bytes, total <=4096",
-        ));
-    }
-    Ok(())
+    validate_posix_object_key(key)
 }
 
 impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B> {

@@ -6,6 +6,10 @@ pub use crate::auto_rag_ssrf::validate_embed_endpoint_url;
 use crate::{
     events::{CloudEvent, mask_secret},
     table::{MAX_VECTOR_DIMENSION, TableName},
+    validation::{
+        MAX_OBJECT_KEY_BYTES, validate_identifier, validate_no_control_chars,
+        validate_non_empty_no_control_chars, validate_source_bucket,
+    },
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -69,35 +73,15 @@ fn zeroize_string(secret: &mut String) {
 }
 
 fn validate_rag_id(id: &str, err: &'static str) -> Result<()> {
-    if id.is_empty()
-        || id.len() > MAX_AUTO_RAG_ID_BYTES
-        || id == "."
-        || id == ".."
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(Error::InvalidArgument(err));
-    }
-    Ok(())
+    validate_identifier(id, MAX_AUTO_RAG_ID_BYTES, err)
 }
 
 fn validate_bucket_name(bucket: &str) -> Result<()> {
-    if bucket.is_empty()
-        || bucket.len() > 256
-        || bucket.contains('/')
-        || bucket.chars().any(char::is_control)
-    {
-        return Err(Error::InvalidArgument("invalid Auto-RAG source_bucket"));
-    }
-    Ok(())
+    validate_source_bucket(bucket, 256, "invalid Auto-RAG source_bucket")
 }
 
 fn validate_object_key(key: &str) -> Result<()> {
-    if key.is_empty() || key.len() > 4096 || key.chars().any(char::is_control) {
-        return Err(Error::InvalidArgument("invalid Auto-RAG object_key"));
-    }
-    Ok(())
+    validate_non_empty_no_control_chars(key, MAX_OBJECT_KEY_BYTES, "invalid Auto-RAG object_key")
 }
 
 /// Optional external HTTP embedding service configuration with SSRF validation and zeroized secret.
@@ -117,23 +101,18 @@ impl EmbedEndpointConfig {
     /// Validate endpoint URL (SSRF), model name, vector dimensionality, and optional API key.
     pub fn validate(&self) -> Result<()> {
         validate_embed_endpoint_url(&self.endpoint_url, self.allow_local_loopback)?;
-        if self.model.is_empty()
-            || self.model.len() > 256
-            || self.model.chars().any(char::is_control)
-        {
-            return Err(Error::InvalidArgument("invalid embed model name"));
-        }
+        validate_non_empty_no_control_chars(&self.model, 256, "invalid embed model name")?;
         if self.dimensions == 0 || self.dimensions > MAX_VECTOR_DIMENSION as usize {
             return Err(Error::InvalidArgument(
                 "embed dimensions must be within 1..=16384",
             ));
         }
-        if let Some(key) = &self.api_key
-            && (key.is_empty() || key.len() > 4096 || key.chars().any(char::is_control))
-        {
-            return Err(Error::InvalidArgument(
+        if let Some(key) = &self.api_key {
+            validate_non_empty_no_control_chars(
+                key,
+                MAX_OBJECT_KEY_BYTES,
                 "embed api_key must be 1..=4096 non-control bytes",
-            ));
+            )?;
         }
         Ok(())
     }
@@ -199,9 +178,11 @@ impl AutoRagPolicy {
     pub fn validate(&self) -> Result<()> {
         validate_rag_id(&self.policy_id, "invalid Auto-RAG policy_id")?;
         validate_bucket_name(&self.source_bucket)?;
-        if self.prefix_filter.len() > 4096 || self.prefix_filter.chars().any(char::is_control) {
-            return Err(Error::InvalidArgument("invalid Auto-RAG prefix_filter"));
-        }
+        validate_no_control_chars(
+            &self.prefix_filter,
+            MAX_OBJECT_KEY_BYTES,
+            "invalid Auto-RAG prefix_filter",
+        )?;
         TableName::validate_str(&self.target_table)?;
         if let Some(vidx) = &self.vector_index_name {
             TableName::validate_str(vidx).map_err(|_| {

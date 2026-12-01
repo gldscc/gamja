@@ -1,6 +1,11 @@
-//! Canonical hexagonal [`Clock`] port and UNIX wall-clock helpers.
+//! Canonical hexagonal [`Clock`] port, UNIX wall-clock helpers, and proleptic
+//! Gregorian UTC calendar conversions.
 
+use crate::{Error, Result};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Number of seconds in a standard UTC calendar day.
+pub const SECONDS_PER_DAY: u64 = 86_400;
 
 /// Current UNIX timestamp in milliseconds.
 pub fn unix_now_ms() -> u64 {
@@ -19,6 +24,201 @@ pub fn unix_now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// Returns `true` when `year` is a leap year in the proleptic Gregorian calendar.
+pub const fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// Returns the number of calendar days in `(year, month)` (`1..=12`), or `0` for invalid months.
+pub const fn days_in_month(year: i64, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Convert days since Unix epoch (`1970-01-01 = 0`) to a proleptic Gregorian `(year, month, day)`.
+///
+/// Uses Howard Hinnant's civil-from-days algorithm in `i128` intermediate arithmetic so every
+/// `i64` day offset converts without overflow.
+pub const fn civil_from_days(days_since_epoch: i64) -> (i64, u8, u8) {
+    let z = (days_since_epoch as i128) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i128) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
+    let year = (y + if month <= 2 { 1 } else { 0 }) as i64;
+    (year, month, day)
+}
+
+/// Convert a validated proleptic Gregorian `(year, month, day)` to days since `1970-01-01`.
+///
+/// Returns `None` if `month` or `day` is out of range for `year` (including non-leap Feb 29)
+/// or if the day offset does not fit in `i64`.
+pub const fn days_from_civil(year: i64, month: u8, day: u8) -> Option<i64> {
+    if month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    let y = (year as i128) - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = month as u64;
+    let d = day as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i128) - 719_468;
+    if days < i64::MIN as i128 || days > i64::MAX as i128 {
+        return None;
+    }
+    Some(days as i64)
+}
+
+/// Broken-down UTC calendar timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UtcDateTime {
+    pub year: i64,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+}
+
+impl UtcDateTime {
+    /// Decompose Unix epoch seconds into a [`UtcDateTime`].
+    pub const fn from_unix_secs(unix_secs: u64) -> Self {
+        let days = (unix_secs / SECONDS_PER_DAY) as i64;
+        let (year, month, day) = civil_from_days(days);
+        let secs = unix_secs % SECONDS_PER_DAY;
+        Self {
+            year,
+            month,
+            day,
+            hour: (secs / 3_600) as u8,
+            minute: ((secs / 60) % 60) as u8,
+            second: (secs % 60) as u8,
+        }
+    }
+
+    /// Convert a validated [`UtcDateTime`] on or after `1970-01-01T00:00:00Z` to Unix seconds.
+    pub const fn to_unix_secs(self) -> Option<u64> {
+        if self.hour > 23 || self.minute > 59 || self.second > 59 {
+            return None;
+        }
+        let Some(days) = days_from_civil(self.year, self.month, self.day) else {
+            return None;
+        };
+        if days < 0 {
+            return None;
+        }
+        let day_secs = match (days as u64).checked_mul(SECONDS_PER_DAY) {
+            Some(v) => v,
+            None => return None,
+        };
+        let time_secs =
+            (self.hour as u64) * 3_600 + (self.minute as u64) * 60 + (self.second as u64);
+        day_secs.checked_add(time_secs)
+    }
+}
+
+/// Format Unix epoch seconds as an RFC 3339 / ISO 8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_rfc3339_utc(unix_secs: u64) -> String {
+    let dt = UtcDateTime::from_unix_secs(unix_secs);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    )
+}
+
+/// Format Unix epoch seconds as an AWS SigV4 timestamp (`YYYYMMDDTHHMMSSZ`).
+pub fn format_amz_date(unix_secs: u64) -> String {
+    let dt = UtcDateTime::from_unix_secs(unix_secs);
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}Z",
+        dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second
+    )
+}
+
+fn parse_ascii_digits_u64(raw: &str, err: &'static str) -> Result<u64> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::InvalidArgument(err));
+    }
+    raw.parse::<u64>().map_err(|_| Error::InvalidArgument(err))
+}
+
+fn parse_ascii_digits_u8(raw: &str, err: &'static str) -> Result<u8> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(Error::InvalidArgument(err));
+    }
+    raw.parse::<u8>().map_err(|_| Error::InvalidArgument(err))
+}
+
+/// Parse an AWS SigV4 UTC timestamp (`YYYYMMDDTHHMMSSZ`) into Unix epoch seconds.
+pub fn parse_amz_date_utc(raw: &str) -> Result<u64> {
+    const ERR: &str = "invalid SigV4 UTC timestamp";
+    let b = raw.as_bytes();
+    if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
+        return Err(Error::InvalidArgument(ERR));
+    }
+    let dt = UtcDateTime {
+        year: parse_ascii_digits_u64(&raw[0..4], ERR)? as i64,
+        month: parse_ascii_digits_u8(&raw[4..6], ERR)?,
+        day: parse_ascii_digits_u8(&raw[6..8], ERR)?,
+        hour: parse_ascii_digits_u8(&raw[9..11], ERR)?,
+        minute: parse_ascii_digits_u8(&raw[11..13], ERR)?,
+        second: parse_ascii_digits_u8(&raw[13..15], ERR)?,
+    };
+    dt.to_unix_secs().ok_or(Error::InvalidArgument(ERR))
+}
+
+/// Parse an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fff...]Z`) into Unix epoch seconds.
+pub fn parse_rfc3339_utc(raw: &str) -> Result<u64> {
+    const ERR: &str = "invalid RFC 3339 UTC timestamp";
+    let Some(stem) = raw.strip_suffix('Z') else {
+        return Err(Error::InvalidArgument(ERR));
+    };
+    let core = match stem.split_once('.') {
+        Some((head, frac)) => {
+            if frac.is_empty() || frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Error::InvalidArgument(ERR));
+            }
+            head
+        }
+        None => stem,
+    };
+    let b = core.as_bytes();
+    if b.len() != 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return Err(Error::InvalidArgument(ERR));
+    }
+    let dt = UtcDateTime {
+        year: parse_ascii_digits_u64(&core[0..4], ERR)? as i64,
+        month: parse_ascii_digits_u8(&core[5..7], ERR)?,
+        day: parse_ascii_digits_u8(&core[8..10], ERR)?,
+        hour: parse_ascii_digits_u8(&core[11..13], ERR)?,
+        minute: parse_ascii_digits_u8(&core[14..16], ERR)?,
+        second: parse_ascii_digits_u8(&core[17..19], ERR)?,
+    };
+    dt.to_unix_secs().ok_or(Error::InvalidArgument(ERR))
 }
 
 /// Hexagonal time port enabling deterministic unit tests without wall-clock sleeps.
@@ -82,5 +282,110 @@ mod tests {
         let clock = FixedClock(1_700_000_123_999);
         assert_eq!(clock.now_ms(), 1_700_000_123_999);
         assert_eq!(clock.now_secs(), 1_700_000_123);
+    }
+
+    #[test]
+    fn leap_year_and_days_in_month_cover_century_boundaries() {
+        assert!(is_leap_year(2000));
+        assert!(is_leap_year(2024));
+        assert!(is_leap_year(2400));
+        assert!(!is_leap_year(1900));
+        assert!(!is_leap_year(2100));
+        assert!(!is_leap_year(2023));
+
+        assert_eq!(days_in_month(2000, 2), 29);
+        assert_eq!(days_in_month(2024, 2), 29);
+        assert_eq!(days_in_month(1900, 2), 28);
+        assert_eq!(days_in_month(2100, 2), 28);
+        assert_eq!(days_in_month(2024, 4), 30);
+        assert_eq!(days_in_month(2024, 12), 31);
+        assert_eq!(days_in_month(2024, 0), 0);
+        assert_eq!(days_in_month(2024, 13), 0);
+    }
+
+    #[test]
+    fn civil_and_days_roundtrip_across_epoch_and_leap_boundaries() {
+        let cases = [
+            (-719_528_i64, (0, 1, 1)),
+            (-25_567, (1900, 1, 1)),
+            (-1, (1969, 12, 31)),
+            (0, (1970, 1, 1)),
+            (1, (1970, 1, 2)),
+            (789, (1972, 2, 29)),
+            (11_016, (2000, 2, 29)),
+            (11_017, (2000, 3, 1)),
+            (19_782, (2024, 2, 29)),
+            (19_783, (2024, 3, 1)),
+            (47_540, (2100, 2, 28)),
+            (47_541, (2100, 3, 1)),
+            (2_932_896, (9999, 12, 31)),
+        ];
+        for (days, (y, m, d)) in cases {
+            assert_eq!(civil_from_days(days), (y, m, d), "days={days}");
+            assert_eq!(days_from_civil(y, m, d), Some(days), "date={y}-{m}-{d}");
+        }
+
+        // Invalid dates must be rejected.
+        assert_eq!(days_from_civil(2023, 2, 29), None);
+        assert_eq!(days_from_civil(1900, 2, 29), None);
+        assert_eq!(days_from_civil(2100, 2, 29), None);
+        assert_eq!(days_from_civil(2024, 0, 1), None);
+        assert_eq!(days_from_civil(2024, 13, 1), None);
+        assert_eq!(days_from_civil(2024, 4, 31), None);
+        assert_eq!(days_from_civil(2024, 1, 0), None);
+    }
+
+    #[test]
+    fn format_and_parse_utc_timestamps_roundtrip_and_reject_invalid() {
+        let samples = [
+            (0_u64, "1970-01-01T00:00:00Z", "19700101T000000Z"),
+            (86_399, "1970-01-01T23:59:59Z", "19700101T235959Z"),
+            (951_782_400, "2000-02-29T00:00:00Z", "20000229T000000Z"),
+            (1_709_164_800, "2024-02-29T00:00:00Z", "20240229T000000Z"),
+            (1_709_251_199, "2024-02-29T23:59:59Z", "20240229T235959Z"),
+            (4_102_444_799, "2099-12-31T23:59:59Z", "20991231T235959Z"),
+        ];
+        for (ts, rfc, amz) in samples {
+            assert_eq!(format_rfc3339_utc(ts), rfc);
+            assert_eq!(format_amz_date(ts), amz);
+            assert_eq!(parse_rfc3339_utc(rfc).unwrap(), ts);
+            assert_eq!(parse_amz_date_utc(amz).unwrap(), ts);
+        }
+
+        // Fractional seconds in RFC 3339 are accepted up to 9 digits.
+        assert_eq!(
+            parse_rfc3339_utc("2024-02-29T00:00:00.123456Z").unwrap(),
+            1_709_164_800
+        );
+
+        for bad_rfc in [
+            "",
+            "1969-12-31T23:59:59Z",
+            "2023-02-29T00:00:00Z",
+            "2100-02-29T00:00:00Z",
+            "2024-02-29T24:00:00Z",
+            "2024-02-29T00:60:00Z",
+            "2024-02-29T00:00:60Z",
+            "2024-02-29T00:00:00",
+            "2024-02-29T00:00:00.Z",
+            "2024-02-29T00:00:00.1234567890Z",
+            "2024/02/29T00:00:00Z",
+        ] {
+            assert!(parse_rfc3339_utc(bad_rfc).is_err(), "bad_rfc={bad_rfc}");
+        }
+
+        for bad_amz in [
+            "",
+            "19691231T235959Z",
+            "20230229T000000Z",
+            "21000229T000000Z",
+            "20240229T240000Z",
+            "20240229T006000Z",
+            "20240229T000060Z",
+            "20240229X000000Z",
+            "20240229T000000+",
+        ] {
+            assert!(parse_amz_date_utc(bad_amz).is_err(), "bad_amz={bad_amz}");
+        }
     }
 }
