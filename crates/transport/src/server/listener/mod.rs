@@ -287,8 +287,9 @@ fn start_multiplex_internal_opts(
         ));
     }
     config.validate(&services, tls.is_some())?;
-    let is_http_controller = services.controller_api.is_some();
+    let is_http_controller = services.control.controller_api.is_some();
     let pairing = services
+        .data
         .block
         .as_ref()
         .map_or(ReadySectorPairing::Disabled, |b| {
@@ -311,15 +312,18 @@ fn start_multiplex_internal_opts(
         .build()?;
     let shutdown_timeout = config.request_timeout;
     let checkpoint_interval = services
+        .data
         .block
         .as_ref()
         .and_then(|b| b.owner.background_checkpoint_interval());
     let block_checkpoint = services
+        .data
         .block
         .as_ref()
         .is_some_and(|b| b.owner.has_background_checkpoint())
         .then(|| Arc::new(Notify::new()));
     let attachment_recovery = services
+        .control
         .block_admin
         .as_ref()
         .or(config.block_admin.as_ref())
@@ -327,7 +331,7 @@ fn start_multiplex_internal_opts(
         .then(|| Arc::new(Notify::new()));
     let block_ready =
         (pairing != ReadySectorPairing::Disabled).then(|| Arc::new(block::ReadyLane::default()));
-    let has_catalog = services.catalog.is_some();
+    let has_catalog = services.data.catalog.is_some();
     let keep_alive = services.wants_keep_alive();
     let rpc_metrics = RpcMetrics::new();
     let shared_tls = tls.map(|t| Arc::new(ArcSwap::from_pointee(t)));

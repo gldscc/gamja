@@ -6,6 +6,7 @@ mod config;
 mod pinned_tls;
 mod pki_files;
 mod settings;
+mod strategy;
 
 #[cfg(test)]
 mod tests;
@@ -17,19 +18,13 @@ pub use crate::tls::{
 pub use config::{BootstrapConfig, BootstrapMode};
 pub use pinned_tls::{PinnedCaVerifier, parse_direct_agent_endpoint, pinned_tls_client_config};
 pub(crate) use pinned_tls::{parse_https_origin, pinned_https_post_json, resolve_first_addr};
-use pki_files::load_existing_pki;
 pub use pki_files::{PkiMaterial, write_pki_files_atomic};
 pub use settings::BootstrapSettings;
 
-use crate::{
-    AgentEndpoint, AgentPool, AgentPoolConfig,
-    control::{ControllerClient, read_file},
-    pki::{JoinToken, cert_pem_sha256_pin, unix_now_secs},
-};
-use constant_time_eq::constant_time_eq_32;
+use crate::{AgentEndpoint, AgentPool, control::ControllerClient};
 use contracts::{
     agent::NodeState,
-    controller::{AgentRecord, DiscoverRequest, MAX_DISCOVER_WAIT_MS, ReplicaGroupRecord},
+    controller::{AgentRecord, DiscoverRequest, ReplicaGroupRecord},
     replication::ReplicaRole,
 };
 use model::{Error, Result, RwLockExt};
@@ -149,208 +144,7 @@ pub fn bootstrap(
     config: BootstrapConfig,
     on_tls_reload: Option<TlsReloadCallback>,
 ) -> Result<BootstrapHandle> {
-    match config.mode {
-        BootstrapMode::DirectAgent {
-            agent_addr,
-            tls_dir,
-            bearer_token,
-        } => {
-            let resolved_addr = if let Ok(addr) = agent_addr.parse::<SocketAddr>() {
-                addr
-            } else {
-                let (h, p) = parse_direct_agent_endpoint(&agent_addr)?;
-                resolve_first_addr(&h, p)?
-            };
-            let pool_cfg = if let Some(dir) = tls_dir {
-                let ca = read_file(&dir.join("ca.crt"), 128 * 1024)?;
-                let cert = read_file(&dir.join("tls.crt"), 128 * 1024)?;
-                let key = read_file(&dir.join("tls.key"), 128 * 1024)?;
-                let mut cfg = AgentPoolConfig::mtls(&ca, &cert, &key)?;
-                if let Some(tok) = bearer_token {
-                    cfg = cfg.with_token(tok.as_str());
-                }
-                cfg
-            } else {
-                let token = bearer_token.ok_or(Error::InvalidArgument(
-                    "loopback GAMJA_AGENT without GAMJA_TLS_DIR requires GAMJA_AGENT_TOKEN",
-                ))?;
-                AgentPoolConfig::loopback(token.as_str())
-            };
-            let agent_pool = AgentPool::direct(AgentEndpoint::direct(resolved_addr), pool_cfg)?;
-            Ok(BootstrapHandle {
-                mode: ActiveBootstrapMode::DirectAgent,
-                agent_pool,
-                controller: None,
-                pki: None,
-                dns_names: Vec::new(),
-                ip_addrs: Vec::new(),
-                on_tls_reload: None,
-                stop: Arc::new(AtomicBool::new(false)),
-                workers: Vec::new(),
-            })
-        }
-        BootstrapMode::Cluster {
-            controller_seeds,
-            join_token,
-            pki_dir,
-            node_id,
-            dns_names,
-            ip_addrs,
-            renew_before_secs,
-            discover_wait_ms,
-            background_poll_interval,
-        } => {
-            let pki_material = match load_existing_pki(&pki_dir)? {
-                Some(existing) => existing,
-                None => {
-                    let raw_token = join_token.ok_or(Error::InvalidArgument(
-                        "missing persisted PKI files in GAMJA_PKI_DIR and no GAMJA_JOIN_TOKEN provided",
-                    ))?;
-                    let parsed = JoinToken::parse(&raw_token)?;
-                    let (reply, keypair) = ControllerClient::enroll_with_token(
-                        &controller_seeds,
-                        &parsed,
-                        &node_id,
-                        dns_names.clone(),
-                        ip_addrs.clone(),
-                    )?;
-                    // Double-check returned CA bundle matches the token's SHA-256 pin before persisting.
-                    let returned_pin = cert_pem_sha256_pin(reply.ca_cert_pem.as_bytes())?;
-                    if !constant_time_eq_32(&returned_pin, &parsed.ca_sha256_pin) {
-                        return Err(Error::Unauthorized);
-                    }
-                    write_pki_files_atomic(
-                        &pki_dir,
-                        reply.ca_cert_pem.as_bytes(),
-                        reply.cert_pem.as_bytes(),
-                        keypair.key_pem.as_bytes(),
-                    )?;
-                    PkiMaterial {
-                        pki_dir: pki_dir.clone(),
-                        ca_pem: reply.ca_cert_pem.into_bytes(),
-                        cert_pem: reply.cert_pem.into_bytes(),
-                        key_pem: Zeroizing::new(keypair.key_pem.as_bytes().to_vec()),
-                        expires_at_secs: reply.expires_at_ms / 1_000,
-                    }
-                }
-            };
-
-            let controller = ControllerClient::connect_mtls(
-                controller_seeds,
-                &pki_material.ca_pem,
-                &pki_material.cert_pem,
-                &pki_material.key_pem,
-            )?;
-            let pool_cfg = AgentPoolConfig::mtls(
-                &pki_material.ca_pem,
-                &pki_material.cert_pem,
-                &pki_material.key_pem,
-            )?;
-
-            // Initial non-blocking discovery snapshot to populate AgentPool immediately.
-            let initial_reply = controller.discover(&DiscoverRequest {
-                since_revision: 0,
-                wait_timeout_ms: 0,
-            })?;
-            let initial_endpoints = agents_to_endpoints_with_groups(
-                &initial_reply.agents,
-                &initial_reply.replica_groups,
-            );
-            let agent_pool = AgentPool::new(initial_endpoints.clone(), pool_cfg)?;
-            if initial_reply.revision > 0 || !initial_reply.replica_groups.is_empty() {
-                let _ = agent_pool.replace_topology(
-                    initial_reply.revision,
-                    initial_endpoints,
-                    &initial_reply.replica_groups,
-                );
-            }
-
-            let pki_slot = Arc::new(RwLock::new(pki_material));
-            let stop = Arc::new(AtomicBool::new(false));
-            let mut workers = Vec::with_capacity(2);
-
-            // Background dynamic discovery watcher thread.
-            {
-                let stop = stop.clone();
-                let ctrl = controller.clone();
-                let pool = agent_pool.clone();
-                let mut rev = initial_reply.revision;
-                let wait_ms = discover_wait_ms.min(MAX_DISCOVER_WAIT_MS);
-                let handle =
-                    thread::Builder::new()
-                        .name("gamja-discover".into())
-                        .spawn(move || {
-                            while !stop.load(Ordering::Relaxed) {
-                                let step_wait = wait_ms.min(500);
-                                match ctrl.discover(&DiscoverRequest {
-                                    since_revision: rev,
-                                    wait_timeout_ms: step_wait,
-                                }) {
-                                    Ok(reply) => {
-                                        if reply.revision > rev {
-                                            rev = reply.revision;
-                                            let eps = agents_to_endpoints_with_groups(
-                                                &reply.agents,
-                                                &reply.replica_groups,
-                                            );
-                                            let _ = pool.replace_topology(
-                                                rev,
-                                                eps,
-                                                &reply.replica_groups,
-                                            );
-                                        }
-                                    }
-                                    Err(_) => {
-                                        sleep_interruptible(&stop, Duration::from_millis(250));
-                                    }
-                                }
-                            }
-                        })?;
-                workers.push(handle);
-            }
-
-            // Background certificate renewal thread.
-            {
-                let stop = stop.clone();
-                let ctrl = controller.clone();
-                let pool = agent_pool.clone();
-                let pki = pki_slot.clone();
-                let dns = dns_names.clone();
-                let ips = ip_addrs.clone();
-                let cb = on_tls_reload.clone();
-                let poll = background_poll_interval.max(Duration::from_millis(100));
-                let handle = thread::Builder::new()
-                    .name("gamja-pki-renew".into())
-                    .spawn(move || {
-                        while !stop.load(Ordering::Relaxed) {
-                            let needs_renew = {
-                                let guard = pki.read_or_recover();
-                                let now = unix_now_secs();
-                                guard.expires_at_secs.saturating_sub(now) <= renew_before_secs
-                            };
-                            if needs_renew {
-                                let _ =
-                                    renew_and_reload(&ctrl, &pki, &pool, &dns, &ips, cb.as_ref());
-                            }
-                            sleep_interruptible(&stop, poll);
-                        }
-                    })?;
-                workers.push(handle);
-            }
-
-            Ok(BootstrapHandle {
-                mode: ActiveBootstrapMode::Cluster,
-                agent_pool,
-                controller: Some(controller),
-                pki: Some(pki_slot),
-                dns_names,
-                ip_addrs,
-                on_tls_reload,
-                stop,
-                workers,
-            })
-        }
-    }
+    strategy::execute_mode(config.mode, on_tls_reload)
 }
 
 fn renew_and_reload(

@@ -73,9 +73,10 @@ pub use rpc::http_json::{
     json_response, parse_json_body, parse_optional_json_body, read_bounded_body, read_bounded_json,
 };
 pub use server::{
-    AuthMode, BlockAdminPeer, BlockServices, CatalogServices, ControllerHandler,
-    ControllerHttpRequest, ControllerHttpResponse, FilesAdmissionHook, FilesDatasetResolver,
-    FilesServices, MemoryReserve, MultiplexServices, ObjectScopeResolver, ObjectServices,
+    AuthMode, BlockAdminPeer, BlockServices, CatalogServices, ControlPlaneServices,
+    ControllerHandler, ControllerHttpRequest, ControllerHttpResponse, DataPlaneServices,
+    FilesAdmissionHook, FilesDatasetResolver, FilesServices, MemoryReserve, MultiplexServices,
+    MultiplexServicesBuilder, ObjectScopeResolver, ObjectServices, ReplicationPlaneServices,
     ServerConfig, ServerHandle, StateNamespaceResolver, StateServices, TableServices,
     TableSplitPort, start_blob, start_block, start_block_tls, start_controller_tls, start_metadata,
     start_multiplex, start_multiplex_tls, start_objects, start_objects_tls,

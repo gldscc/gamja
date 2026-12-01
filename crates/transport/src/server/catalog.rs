@@ -83,7 +83,7 @@ pub(super) async fn handle(
 ) -> Response<ResponseBody> {
     let state_c = Arc::clone(state);
     work::message_class(request.into_body(), state, Class::Control, move |bytes| {
-        let Some(cat_cfg) = &state_c.services.catalog else {
+        let Some(cat_cfg) = &state_c.services.data.catalog else {
             return Err(Error::InvalidArgument("unknown RPC service path"));
         };
         dispatch(

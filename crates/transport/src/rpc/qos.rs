@@ -2,7 +2,7 @@
 //! credit flow control for `GJRPC01` connections.
 
 use super::frame::{CREDIT_UNIT_BYTES, QosTier, opcode};
-use crate::server::MemoryReserve;
+use crate::server::{MemoryReserve, routes};
 use crate::wire::{self, agent as agent_wire};
 use model::{CachePadded, Error, MutexExt, Result};
 use std::{
@@ -15,51 +15,14 @@ use std::{
 };
 use tokio::sync::Notify;
 
-/// Deterministically map a `:7000` route path to its `GJRPC01` opcode.
+/// Deterministically map a `:7000` route path to its `GJRPC01` opcode via [`routes::ROUTE_TABLE`].
 pub fn opcode_for_route(path: &str) -> u8 {
-    match path {
-        "/v1/repl/quorum/replicate" => opcode::QUORUM_REPLICATE,
-        "/v1/repl/quorum/fence" => opcode::QUORUM_FENCE,
-        "/v1/repl/quorum/fetch" => opcode::QUORUM_FETCH,
-        "/v1/agent/status" => opcode::AGENT_STATUS,
-        "/v1/agent/admin" => opcode::AGENT_ADMIN,
-        "/v1/control" => opcode::CONTROL,
-
-        "/v1/block" => opcode::BLOCK,
-        "/v1/block/read" => opcode::BLOCK_READ,
-        "/v1/block/admin" => opcode::BLOCK_ADMIN,
-        "/v1/objects" => opcode::OBJECTS,
-        "/v1/objects/read" => opcode::OBJECTS_READ,
-        "/v1/objects/write" => opcode::OBJECTS_WRITE,
-        "/v1/objects/activation" => opcode::OBJECTS_ACTIVATION,
-        "/v1/objects/clone" => opcode::OBJECTS_CLONE,
-        "/v1/files" => opcode::FILES,
-        "/v1/files/read" => opcode::FILES_READ,
-        "/v1/files/write" => opcode::FILES_WRITE,
-        "/v1/state" => opcode::STATE,
-        "/v1/catalog" => opcode::CATALOG,
-        "/v1/metadata" => opcode::METADATA,
-        "/v1/blob/prepare" => opcode::BLOB_PREPARE,
-        "/v1/blob/read" => opcode::BLOB_READ,
-        "/v1/blob/apply" => opcode::BLOB_APPLY,
-        "/v1/table/op" => opcode::TABLE_OP,
-        "/v1/table/split" => opcode::TABLE_SPLIT,
-
-        "/v1/repl/shard/put" => opcode::SHARD_PUT,
-        "/v1/repl/shard/get" => opcode::SHARD_GET,
-        "/v1/repl/shard/get_range" => opcode::SHARD_GET_RANGE,
-        "/v1/repl/shard/head" => opcode::SHARD_HEAD,
-        "/v1/repl/shard/delete" => opcode::SHARD_DELETE,
-        "/v1/agent/telemetry" => opcode::AGENT_TELEMETRY,
-        "/v1/table/admin" => opcode::TABLE_ADMIN,
-
-        _ => opcode::CUSTOM_PATH,
-    }
+    routes::lookup_by_path(path).map_or(opcode::CUSTOM_PATH, |route| route.opcode)
 }
 
 /// Deterministically map a `:7000` route path to its QoS tier (`P0` / `P1` / `P2`).
 pub fn tier_for_route(path: &str) -> QosTier {
-    tier_for_opcode(opcode_for_route(path))
+    routes::lookup_by_path(path).map_or(QosTier::P1, |route| route.qos)
 }
 
 /// Deterministically map a `:7000` route + optional request wire prefix to its QoS tier.
@@ -85,25 +48,10 @@ pub fn tier_for_request(path: &str, wire_prefix: &[u8]) -> QosTier {
 
 /// Deterministically map a `GJRPC01` opcode to its QoS tier (`P0` / `P1` / `P2`).
 pub fn tier_for_opcode(op: u8) -> QosTier {
-    match op {
-        opcode::CREDIT
-        | opcode::QUORUM_REPLICATE
-        | opcode::QUORUM_FENCE
-        | opcode::QUORUM_FETCH
-        | opcode::AGENT_STATUS
-        | opcode::AGENT_ADMIN
-        | opcode::CONTROL => QosTier::P0,
-
-        opcode::SHARD_PUT
-        | opcode::SHARD_GET
-        | opcode::SHARD_GET_RANGE
-        | opcode::SHARD_HEAD
-        | opcode::SHARD_DELETE
-        | opcode::AGENT_TELEMETRY
-        | opcode::TABLE_ADMIN => QosTier::P2,
-
-        _ => QosTier::P1,
+    if op == opcode::CREDIT {
+        return QosTier::P0;
     }
+    routes::lookup_by_opcode(op).map_or(QosTier::P1, |route| route.qos)
 }
 
 /// Maximum buffered frames per non-critical QoS data tier (`P1`, `P2`) before shedding load.

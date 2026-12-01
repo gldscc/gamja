@@ -2,9 +2,14 @@ use super::{
     ControllerHandler, ControllerHttpRequest, PeerConnection, ResponseBody, ServerState, agent,
     blob, block, catalog, files,
     limits::{self, InboundBody},
-    metadata, objects, rbac, state as state_handler, table, work,
+    metadata, objects, rbac,
+    routes::{
+        self, AgentRoute, BlobRoute, BlockRoute, DispatchTarget, FilesRoute, ObjectRoute,
+        TableRoute,
+    },
+    state as state_handler, table, work,
 };
-use crate::{metrics::RpcRoute, wire};
+use crate::{metrics::RpcRoute as MetricsRpcRoute, wire};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{
@@ -20,22 +25,6 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Maximum JSON request body accepted by `/v1/ctrl/*` controller API routes (256 KiB).
 const MAX_CONTROLLER_JSON_BODY: usize = 256 * 1024;
-
-#[derive(Clone, Copy)]
-enum ObjectRoute {
-    Call,
-    Read,
-    Write,
-    Activation,
-    Clone,
-}
-
-#[derive(Clone, Copy)]
-enum FilesRoute {
-    Call,
-    Read,
-    Write,
-}
 
 pub(crate) struct RpcRequest {
     pub(crate) path: String,
@@ -122,7 +111,7 @@ pub(crate) async fn handle_rpc(
     request: RpcRequest,
     state: Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    let route = RpcRoute::from_path(request.path());
+    let route = MetricsRpcRoute::from_path(request.path());
     let guard = state.rpc_metrics.enter(route);
     let resp = dispatch_request(request, &state).await;
     guard.finish_status(resp.status().as_u16());
@@ -152,7 +141,7 @@ async fn dispatch_request(request: RpcRequest, state: &Arc<ServerState>) -> Resp
         return reply_error(error);
     }
     if is_controller_json_path(request.path())
-        && let Some(controller_api) = &state.services.controller_api
+        && let Some(controller_api) = &state.services.control.controller_api
     {
         return dispatch_controller_json(request, state, controller_api.as_ref()).await;
     }
@@ -162,9 +151,12 @@ async fn dispatch_request(request: RpcRequest, state: &Arc<ServerState>) -> Resp
         return reply_error(Error::InvalidArgument("invalid RPC content type"));
     }
 
+    let Some(route) = routes::lookup_by_path(request.path()) else {
+        return reply_error(Error::InvalidArgument("unknown RPC service path"));
+    };
     let principal = request.peer().map(|p| &p.principal);
-    let authorized = match rbac::authorize_route(
-        request.path(),
+    let authorized = match rbac::authorize_resolved_route(
+        route,
         request.headers(),
         state.config.enforces_role_rbac(),
         principal,
@@ -174,46 +166,32 @@ async fn dispatch_request(request: RpcRequest, state: &Arc<ServerState>) -> Resp
         Err(error) => return reply_error(error),
     };
 
-    dispatch_authorized_route(request, authorized, state).await
+    dispatch_authorized_route(route.target, request, authorized, state).await
 }
 
 async fn dispatch_authorized_route(
+    target: DispatchTarget,
     request: RpcRequest,
     authorized: rbac::AuthorizedScope,
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    match request.path() {
-        crate::control::PATH => dispatch_control(request, state).await,
-        "/v1/metadata" => dispatch_metadata(request, state).await,
-        "/v1/blob/prepare" | "/v1/blob/read" | "/v1/blob/apply" => {
-            dispatch_blob(request, state).await
-        }
-        "/v1/objects"
-        | "/v1/objects/read"
-        | "/v1/objects/write"
-        | wire::OBJECT_ACTIVATION_PATH
-        | wire::OBJECT_CLONE_PATH => dispatch_objects(request, authorized, state).await,
-        wire::state::PATH => dispatch_state(request, authorized, state).await,
-        wire::files::PATH | wire::files::PATH_READ | wire::files::PATH_WRITE => {
-            dispatch_files(request, authorized, state).await
-        }
-        wire::catalog::PATH => dispatch_catalog(request, authorized, state).await,
-        "/v1/block" | "/v1/block/read" | "/v1/block/admin" => {
-            dispatch_block(request, authorized, state).await
-        }
-        p if p.starts_with("/v1/repl/") => dispatch_replication(request, state).await,
-        wire::agent::PATH_STATUS | wire::agent::PATH_TELEMETRY | wire::agent::PATH_ADMIN => {
-            dispatch_agent(request, state).await
-        }
-        wire::table::PATH_OP | wire::table::PATH_ADMIN | wire::table::PATH_SPLIT => {
-            dispatch_table(request, authorized, state).await
-        }
-        _ => reply_error(Error::InvalidArgument("unknown RPC service path")),
+    match target {
+        DispatchTarget::Control => dispatch_control(request, state).await,
+        DispatchTarget::Metadata => dispatch_metadata(request, state).await,
+        DispatchTarget::Blob(route) => dispatch_blob(route, request, state).await,
+        DispatchTarget::Objects(route) => dispatch_objects(route, request, authorized, state).await,
+        DispatchTarget::State => dispatch_state(request, authorized, state).await,
+        DispatchTarget::Files(route) => dispatch_files(route, request, authorized, state).await,
+        DispatchTarget::Catalog => dispatch_catalog(request, authorized, state).await,
+        DispatchTarget::Block(route) => dispatch_block(route, request, authorized, state).await,
+        DispatchTarget::Replication => dispatch_replication(request, state).await,
+        DispatchTarget::Agent(route) => dispatch_agent(route, request, state).await,
+        DispatchTarget::Table(route) => dispatch_table(route, request, authorized, state).await,
     }
 }
 
 async fn dispatch_control(request: RpcRequest, state: &ServerState) -> Response<ResponseBody> {
-    let Some(handler) = state.services.control.clone() else {
+    let Some(handler) = state.services.control.control.clone() else {
         return reply_error(Error::InvalidArgument("unknown RPC service path"));
     };
     work::message_class(request.into_body(), state, Class::Other, move |bytes| {
@@ -223,7 +201,7 @@ async fn dispatch_control(request: RpcRequest, state: &ServerState) -> Response<
 }
 
 async fn dispatch_metadata(request: RpcRequest, state: &ServerState) -> Response<ResponseBody> {
-    let Some(service) = state.services.metadata.clone() else {
+    let Some(service) = state.services.data.metadata.clone() else {
         return reply_error(Error::InvalidArgument("unknown RPC service path"));
     };
     work::message_class(request.into_body(), state, Class::Other, move |bytes| {
@@ -232,15 +210,18 @@ async fn dispatch_metadata(request: RpcRequest, state: &ServerState) -> Response
     .await
 }
 
-async fn dispatch_blob(request: RpcRequest, state: &ServerState) -> Response<ResponseBody> {
-    let Some(service) = state.services.blob.clone() else {
+async fn dispatch_blob(
+    route: BlobRoute,
+    request: RpcRequest,
+    state: &ServerState,
+) -> Response<ResponseBody> {
+    let Some(service) = state.services.data.blob.clone() else {
         return reply_error(Error::InvalidArgument("unknown RPC service path"));
     };
-    match request.path() {
-        "/v1/blob/prepare" => blob::prepare(request, service, state).await,
-        "/v1/blob/read" => blob::read(request, service, state).await,
-        "/v1/blob/apply" => blob::apply(request, service, state).await,
-        _ => unreachable!(),
+    match route {
+        BlobRoute::Prepare => blob::prepare(request, service, state).await,
+        BlobRoute::Read => blob::read(request, service, state).await,
+        BlobRoute::Apply => blob::apply(request, service, state).await,
     }
 }
 
@@ -249,7 +230,7 @@ async fn dispatch_state(
     authorized: rbac::AuthorizedScope,
     state: &ServerState,
 ) -> Response<ResponseBody> {
-    let Some(state_cfg) = &state.services.state else {
+    let Some(state_cfg) = &state.services.data.state else {
         return reply_error(Error::InvalidArgument("unknown RPC service path"));
     };
     let rbac::AuthorizedScope::State {
@@ -271,7 +252,7 @@ async fn dispatch_catalog(
     authorized: rbac::AuthorizedScope,
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    if state.services.catalog.is_none() {
+    if state.services.data.catalog.is_none() {
         return reply_error(Error::InvalidArgument("unknown RPC service path"));
     }
     let rbac::AuthorizedScope::Catalog { role } = authorized else {
@@ -281,11 +262,12 @@ async fn dispatch_catalog(
 }
 
 async fn dispatch_block(
+    route: BlockRoute,
     request: RpcRequest,
     authorized: rbac::AuthorizedScope,
     state: &ServerState,
 ) -> Response<ResponseBody> {
-    if request.path() == "/v1/block/admin" {
+    if matches!(route, BlockRoute::Admin) {
         if state.block_admin().is_none() {
             return reply_error(Error::InvalidArgument("unknown RPC service path"));
         }
@@ -294,14 +276,14 @@ async fn dispatch_block(
         };
         return block::admin(request, role, state).await;
     }
-    let Some(block_cfg) = &state.services.block else {
+    let Some(block_cfg) = &state.services.data.block else {
         return reply_error(Error::InvalidArgument("unknown RPC service path"));
     };
     let owner = block_cfg.owner.clone();
-    match request.path() {
-        "/v1/block" => block::call(request, owner, block_cfg.local_writer, state).await,
-        "/v1/block/read" => block::read(request, owner, block_cfg.local_writer, state).await,
-        _ => unreachable!(),
+    match route {
+        BlockRoute::Call => block::call(request, owner, block_cfg.local_writer, state).await,
+        BlockRoute::Read => block::read(request, owner, block_cfg.local_writer, state).await,
+        BlockRoute::Admin => unreachable!(),
     }
 }
 
@@ -309,11 +291,11 @@ async fn dispatch_replication(
     request: RpcRequest,
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    if state.services.quorum.is_none() && state.services.shards.is_none() {
+    if state.services.replication.is_empty() {
         return reply_error(Error::InvalidArgument("unknown RPC service path"));
     }
     let principal = request.peer().map(|p| &p.principal);
-    if state.services.controller_api.is_some()
+    if state.services.control.controller_api.is_some()
         && state.config.enforces_role_rbac()
         && principal.is_none_or(|p| p.role != crate::pki::PeerRole::Controller)
     {
@@ -322,52 +304,48 @@ async fn dispatch_replication(
     crate::replication::server::handle(request, state).await
 }
 
-async fn dispatch_agent(request: RpcRequest, state: &ServerState) -> Response<ResponseBody> {
-    let Some(agent) = state.services.agent_admin.clone() else {
+async fn dispatch_agent(
+    route: AgentRoute,
+    request: RpcRequest,
+    state: &ServerState,
+) -> Response<ResponseBody> {
+    let Some(agent) = state.services.control.agent_admin.clone() else {
         return reply_error(Error::InvalidArgument("unknown RPC service path"));
     };
-    if request.path() == wire::agent::PATH_ADMIN {
-        agent::admin(request, agent, state).await
-    } else {
-        agent::read_only(request, agent, state).await
+    match route {
+        AgentRoute::Admin => agent::admin(request, agent, state).await,
+        AgentRoute::ReadOnly => agent::read_only(request, agent, state).await,
     }
 }
 
 async fn dispatch_table(
+    route: TableRoute,
     request: RpcRequest,
     authorized: rbac::AuthorizedScope,
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
-    if state.services.table.is_none() {
+    if state.services.data.table.is_none() {
         return reply_error(Error::InvalidArgument("unknown RPC service path"));
     }
-    match request.path() {
-        wire::table::PATH_OP => {
+    match route {
+        TableRoute::Op => {
             let rbac::AuthorizedScope::Table { role } = authorized else {
                 return reply_error(Error::Unauthorized);
             };
             table::op(request, role, state).await
         }
-        wire::table::PATH_ADMIN => table::admin(request, state).await,
-        wire::table::PATH_SPLIT => table::split(request, state).await,
-        _ => unreachable!(),
+        TableRoute::Admin => table::admin(request, state).await,
+        TableRoute::Split => table::split(request, state).await,
     }
 }
 
 async fn dispatch_objects(
+    route: ObjectRoute,
     request: RpcRequest,
     authorized: rbac::AuthorizedScope,
     state: &ServerState,
 ) -> Response<ResponseBody> {
-    let route = match request.path() {
-        "/v1/objects" => ObjectRoute::Call,
-        "/v1/objects/read" => ObjectRoute::Read,
-        "/v1/objects/write" => ObjectRoute::Write,
-        wire::OBJECT_ACTIVATION_PATH => ObjectRoute::Activation,
-        wire::OBJECT_CLONE_PATH => ObjectRoute::Clone,
-        _ => unreachable!(),
-    };
-    let Some(objects_cfg) = &state.services.objects else {
+    let Some(objects_cfg) = &state.services.data.objects else {
         return reply_error(Error::InvalidArgument("unknown RPC service path"));
     };
     if let Some(expected_epoch) = objects_cfg.epoch
@@ -395,17 +373,12 @@ async fn dispatch_objects(
 }
 
 async fn dispatch_files(
+    route: FilesRoute,
     request: RpcRequest,
     authorized: rbac::AuthorizedScope,
     state: &ServerState,
 ) -> Response<ResponseBody> {
-    let route = match request.path() {
-        wire::files::PATH => FilesRoute::Call,
-        wire::files::PATH_READ => FilesRoute::Read,
-        wire::files::PATH_WRITE => FilesRoute::Write,
-        _ => unreachable!(),
-    };
-    let Some(files_cfg) = &state.services.files else {
+    let Some(files_cfg) = &state.services.data.files else {
         return reply_error(Error::InvalidArgument("unknown RPC service path"));
     };
     let rbac::AuthorizedScope::Files { dataset } = authorized else {
