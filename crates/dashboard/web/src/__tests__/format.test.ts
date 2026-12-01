@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   MISSING_VALUE,
   byteText,
+  bytes,
   compact,
   duration,
   formatKeyScalar,
@@ -9,9 +10,12 @@ import {
   formatUnixUtc,
   formatUsageBytes,
   formatUsageCount,
+  latency,
+  number,
   percent,
   statusLabel,
   statusTone,
+  timeLabel,
   utcTimestamp,
 } from '@/lib/format';
 import { formatTableKey as reExportedVectorFormatTableKey } from '@/components/shared/vectorQuery';
@@ -103,6 +107,93 @@ describe('lib/format.ts SSOT formatters', () => {
       expect(statusTone('fenced')).toBe('danger');
       expect(statusTone('degraded')).toBe('warn');
       expect(statusTone(null)).toBe('outline');
+    });
+
+    it('handles number() and latency() precision and non-finite edge cases', () => {
+      expect(number(null)).toBe(MISSING_VALUE);
+      expect(number(undefined)).toBe(MISSING_VALUE);
+      expect(number(Number.NaN)).toBe(MISSING_VALUE);
+      expect(number(Number.POSITIVE_INFINITY)).toBe(MISSING_VALUE);
+      expect(number(12345.678, 2)).toBe('12,345.68');
+      expect(number(0, 1)).toBe('0.0');
+
+      expect(latency(null)).toBe(MISSING_VALUE);
+      expect(latency(Number.NaN)).toBe(MISSING_VALUE);
+      expect(latency(0.456)).toBe('0.46');
+      expect(latency(9.99)).toBe('9.99');
+      expect(latency(10)).toBe('10.0');
+      expect(latency(125.67)).toBe('125.7');
+    });
+
+    it('scales bytes() across binary and decimal units up to PiB/PB', () => {
+      expect(bytes(0)).toEqual({ value: '0', unit: 'B' });
+      expect(bytes(512)).toEqual({ value: '512', unit: 'B' });
+      expect(bytes(1536)).toEqual({ value: '1.50', unit: 'KiB' });
+      expect(bytes(10 * 1024)).toEqual({ value: '10.0', unit: 'KiB' });
+      expect(bytes(120 * 1024)).toEqual({ value: '120', unit: 'KiB' });
+      expect(bytes(1024 ** 5)).toEqual({ value: '1.0', unit: 'PiB' });
+      expect(bytes(1000 ** 5, true)).toEqual({ value: '1.0', unit: 'PB' });
+      expect(bytes(Number.NaN)).toEqual({ value: MISSING_VALUE, unit: '' });
+      expect(bytes(null)).toEqual({ value: MISSING_VALUE, unit: '' });
+      expect(byteText(undefined)).toBe(MISSING_VALUE);
+    });
+
+    it('formats duration() boundaries across seconds, minutes, hours, and days', () => {
+      expect(duration(0)).toBe('0s');
+      expect(duration(59.9)).toBe('59s');
+      expect(duration(60)).toBe('1m');
+      expect(duration(3599)).toBe('59m');
+      expect(duration(3600)).toBe('1h 0m');
+      expect(duration(86399)).toBe('23h 59m');
+      expect(duration(86400)).toBe('1d 0h');
+      expect(duration(90000)).toBe('1d 1h');
+    });
+
+    it('handles compact(), percent(), timeLabel(), and usage formatter boundaries', () => {
+      expect(compact(null)).toBe(MISSING_VALUE);
+      expect(compact(Number.NaN)).toBe(MISSING_VALUE);
+      expect(compact(0)).toBe('0');
+      expect(compact(999)).toBe('999');
+      expect(compact(1000)).toBe('1.0k');
+      expect(compact(9999)).toBe('10.0k');
+      expect(compact(10000)).toBe('10k');
+      expect(compact(1_000_000)).toBe('1.0m');
+
+      expect(percent(-5, 100)).toBe(0);
+      expect(percent(null, 100)).toBe(0);
+      expect(percent(10, -5)).toBe(0);
+      expect(percent(10, Number.POSITIVE_INFINITY)).toBe(0);
+
+      expect(formatUsageBytes(-1)).toBe(MISSING_VALUE);
+      expect(formatUsageBytes(null)).toBe(MISSING_VALUE);
+      expect(formatUsageBytes(1024, false)).toBe('1.0 KiB');
+      expect(formatUsageCount(-1)).toBe(MISSING_VALUE);
+      expect(formatUsageCount(undefined)).toBe(MISSING_VALUE);
+      expect(formatUsageCount(42, false)).toBe('42');
+
+      expect(timeLabel(1_700_000_000_000)).toMatch(/^\d{2}:\d{2}$/);
+    });
+
+    it('maps all statusLabel() and statusTone() categories including fallbacks', () => {
+      expect(statusLabel(null)).toBe('Unknown');
+      expect(statusLabel('')).toBe('Unknown');
+      expect(statusLabel('sub_quorum_fail_closed')).toBe('Sub-quorum fail-closed');
+      expect(statusLabel('custom_phase')).toBe('custom_phase');
+
+      for (const state of ['failed', 'unreachable', 'pin_expired', 'tampered', 'error']) {
+        expect(statusTone(state)).toBe('danger');
+      }
+      for (const state of ['draining', 'cordoned', 'maintenance', 'pin_warning', 'pending']) {
+        expect(statusTone(state)).toBe('warn');
+      }
+      for (const state of ['unavailable', 'disabled', 'not_supported', 'manual', 'unknown']) {
+        expect(statusTone(state)).toBe('outline');
+      }
+      for (const state of ['active', 'online', 'verified', 'ok']) {
+        expect(statusTone(state)).toBe('solid');
+      }
+      expect(statusTone('running')).toBe('neutral');
+      expect(statusTone('custom_phase')).toBe('neutral');
     });
   });
 });

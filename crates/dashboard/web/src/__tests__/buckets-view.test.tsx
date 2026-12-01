@@ -1,0 +1,323 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ToastProvider } from '@/components/shared/ToastProvider';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import * as api from '@/lib/api';
+import { BucketsView } from '@/views/user/BucketsView';
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api')>();
+  return {
+    ...actual,
+    getCatalog: vi.fn(),
+    getUserUsage: vi.fn(),
+    containerCommand: vi.fn(),
+    getBucketQuotaIlmSummary: vi.fn(),
+    listUserBranches: vi.fn(),
+    listUserProjections: vi.fn(),
+    listUserAutoRag: vi.fn(),
+    uploadCommand: vi.fn(),
+    uploadFile: vi.fn(),
+  };
+});
+
+function wrap(ui: React.ReactNode) {
+  return render(
+    <TooltipProvider>
+      <ToastProvider>{ui}</ToastProvider>
+    </TooltipProvider>,
+  );
+}
+
+describe('BucketsView interactive flows, validation, pagination, and error banners', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.getUserUsage).mockResolvedValue({ spaces: [], summary: null });
+    vi.mocked(api.listUserBranches).mockResolvedValue([]);
+    vi.mocked(api.listUserProjections).mockResolvedValue([]);
+    vi.mocked(api.listUserAutoRag).mockResolvedValue([]);
+    vi.mocked(api.getBucketQuotaIlmSummary).mockResolvedValue({ bucket: 'ml-data', ilm_rules: [] });
+  });
+
+  it('filters buckets, paginates >10 buckets, and calls onSelectBucket on click', async () => {
+    const user = userEvent.setup();
+    const onSelectBucket = vi.fn();
+    const bucketNames = Array.from({ length: 12 }, (_, i) => `bucket-${String(i + 1).padStart(2, '0')}`);
+
+    vi.mocked(api.getCatalog).mockResolvedValue({
+      buckets: bucketNames,
+      prefixes: [],
+      objects: [],
+      s3_endpoint: 'https://s3.gamja.local',
+    });
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: true });
+
+    wrap(
+      <BucketsView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedBucket={null}
+        onSelectBucket={onSelectBucket}
+      />,
+    );
+
+    expect(await screen.findByText('bucket-01')).toBeInTheDocument();
+    expect(screen.queryByText('bucket-11')).not.toBeInTheDocument();
+
+    // Navigate to page 2 of Buckets pagination
+    const pagination = screen.getByRole('navigation', { name: 'Buckets pagination' });
+    await user.click(within(pagination).getByRole('button', { name: 'Next page' }));
+    expect(screen.getByText('bucket-11')).toBeInTheDocument();
+    expect(screen.getByText('bucket-12')).toBeInTheDocument();
+
+    // Filter resets back to page 1 and narrows results
+    await user.type(screen.getByLabelText('Filter buckets'), 'bucket-05');
+    expect(screen.getByText('bucket-05')).toBeInTheDocument();
+    expect(screen.queryByText('bucket-11')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'bucket-05' }));
+    expect(onSelectBucket).toHaveBeenCalledWith('bucket-05');
+  });
+
+  it('maps create-bucket 409, 403, and generic validation errors to inline banners before succeeding', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getCatalog).mockResolvedValue({
+      buckets: ['ml-data'],
+      prefixes: [],
+      objects: [],
+    });
+    vi.mocked(api.containerCommand)
+      .mockResolvedValueOnce({ containers: [], can_create: true }) // initial list
+      .mockRejectedValueOnce(new api.ApiError(409))
+      .mockRejectedValueOnce(new api.ApiError(403))
+      .mockRejectedValueOnce(new api.ApiError(400))
+      .mockResolvedValueOnce({ ok: true }) // create succeeds
+      .mockResolvedValueOnce({ containers: [], can_create: true }); // reload list
+
+    wrap(
+      <BucketsView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedBucket={null}
+        onSelectBucket={vi.fn()}
+      />,
+    );
+
+    await user.click(await screen.findByRole('button', { name: 'New bucket' }));
+    const dialog = await screen.findByRole('dialog');
+    const createBtn = within(dialog).getByRole('button', { name: 'Create' });
+    expect(createBtn).toBeDisabled();
+
+    const input = within(dialog).getByPlaceholderText('project-data');
+    await user.type(input, 'dup-bucket');
+    expect(createBtn).toBeEnabled();
+
+    await user.click(createBtn);
+    expect(await within(dialog).findByText('Bucket already exists.')).toBeInTheDocument();
+
+    await user.click(createBtn);
+    expect(await within(dialog).findByText('Access denied for this bucket name.')).toBeInTheDocument();
+
+    await user.click(createBtn);
+    expect(
+      await within(dialog).findByText('Check bucket name (3-63 lowercase alphanumeric or hyphen).'),
+    ).toBeInTheDocument();
+
+    await user.click(createBtn);
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(await screen.findByText('Bucket dup-bucket created.')).toBeInTheDocument();
+  });
+
+  it('confirms bucket deletion via AlertDialog and surfaces 409 conflict toast', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getCatalog).mockResolvedValue({
+      buckets: ['temp-data'],
+      prefixes: [],
+      objects: [],
+    });
+    vi.mocked(api.containerCommand)
+      .mockResolvedValueOnce({
+        containers: [{ kind: 'bucket', name: 'temp-data', revision: 7, can_delete: true }],
+        can_create: true,
+      })
+      .mockRejectedValueOnce(new api.ApiError(409))
+      .mockResolvedValueOnce({ ok: true })
+      .mockResolvedValueOnce({ containers: [], can_create: true });
+
+    wrap(
+      <BucketsView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedBucket={null}
+        onSelectBucket={vi.fn()}
+      />,
+    );
+
+    await user.click(await screen.findByRole('button', { name: 'Delete bucket temp-data' }));
+    const alertDlg = await screen.findByRole('alertdialog');
+    await user.click(within(alertDlg).getByRole('button', { name: 'Delete' }));
+    expect(
+      await screen.findByText('Bucket is not empty or has unfinished uploads.'),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Delete bucket temp-data' }));
+    const secondAlert = await screen.findByRole('alertdialog');
+    await user.click(within(secondAlert).getByRole('button', { name: 'Delete' }));
+    await waitFor(() =>
+      expect(api.containerCommand).toHaveBeenCalledWith(
+        { operation: 'delete', kind: 'bucket', name: 'temp-data', revision: 7 },
+        'csrf-user',
+      ),
+    );
+    expect(await screen.findByText('Bucket temp-data deleted.')).toBeInTheDocument();
+  });
+
+  it('navigates folders, prefix search form, and breadcrumbs inside a selected bucket', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: false });
+    vi.mocked(api.getCatalog).mockImplementation(async (params) => {
+      if (!params?.bucket) {
+        return { buckets: ['ml-data'], prefixes: [], objects: [] };
+      }
+      if (params.prefix === 'datasets/') {
+        return {
+          buckets: ['ml-data'],
+          prefixes: [],
+          objects: [
+            { key: 'datasets/train.parquet', size: 4096, modified_unix_seconds: 1_700_000_000 },
+          ],
+        };
+      }
+      return {
+        buckets: ['ml-data'],
+        prefixes: ['datasets/'],
+        objects: [{ key: 'README.md', size: 128, modified_unix_seconds: 1_700_000_000 }],
+      };
+    });
+
+    wrap(
+      <BucketsView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedBucket="ml-data"
+        onSelectBucket={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('README.md')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'datasets/' }));
+    expect(await screen.findByText('train.parquet')).toBeInTheDocument();
+
+    // Navigate back to root via bucket breadcrumb
+    await user.click(screen.getByRole('button', { name: 'ml-data' }));
+    expect(await screen.findByText('README.md')).toBeInTheDocument();
+
+    // Search prefix via input form
+    const prefixInput = screen.getByLabelText('Key prefix');
+    await user.type(prefixInput, 'datasets/');
+    await user.click(screen.getByRole('button', { name: 'Search' }));
+    expect(await screen.findByText('train.parquet')).toBeInTheDocument();
+  });
+
+  it('shows access-denied toast on 403 and generic error toast on 500 when loading bucket objects', async () => {
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: false });
+    vi.mocked(api.getCatalog).mockImplementation(async (params) => {
+      if (!params?.bucket) return { buckets: ['secret-bucket'], prefixes: [], objects: [] };
+      throw new api.ApiError(403);
+    });
+
+    const { rerender } = wrap(
+      <BucketsView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedBucket="secret-bucket"
+        onSelectBucket={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('Access denied for bucket.')).toBeInTheDocument();
+
+    vi.mocked(api.getCatalog).mockImplementation(async (params) => {
+      if (!params?.bucket) return { buckets: ['broken-bucket'], prefixes: [], objects: [] };
+      throw new api.ApiError(500);
+    });
+
+    rerender(
+      <TooltipProvider>
+        <ToastProvider>
+          <BucketsView
+            csrfToken="csrf-user"
+            locale="en"
+            selectedBucket="broken-bucket"
+            onSelectBucket={vi.fn()}
+          />
+        </ToastProvider>
+      </TooltipProvider>,
+    );
+
+    expect(await screen.findByText('Failed to load bucket objects.')).toBeInTheDocument();
+  });
+
+  it('lists unfinished resumable uploads, discards a session, and enforces max_upload_bytes guard', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: false });
+    vi.mocked(api.getCatalog).mockImplementation(async (params) => {
+      if (!params?.bucket) return { buckets: ['ml-data'], prefixes: [], objects: [] };
+      return {
+        buckets: ['ml-data'],
+        prefixes: [],
+        objects: [],
+        resumable: true,
+        can_upload: true,
+        max_upload_bytes: 100,
+      };
+    });
+    vi.mocked(api.uploadCommand)
+      .mockResolvedValueOnce({
+        sessions: [
+          {
+            id: 'up-pending-1',
+            path: 'big-model.bin',
+            status: 'active',
+            part_bytes: 1024,
+            expires_at: 1_900_000_000,
+            source: { name: 'big-model.bin', size: 2048, modified: 1_700_000_000, fingerprint: 'abc' },
+          },
+        ],
+      } as unknown as Awaited<ReturnType<typeof api.uploadCommand>>)
+      .mockResolvedValueOnce({ ok: true } as unknown as Awaited<ReturnType<typeof api.uploadCommand>>)
+      .mockResolvedValueOnce({ sessions: [] } as unknown as Awaited<ReturnType<typeof api.uploadCommand>>);
+
+    const { container } = wrap(
+      <BucketsView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedBucket="ml-data"
+        onSelectBucket={vi.fn()}
+      />,
+    );
+
+    expect(await screen.findByText('Unfinished Uploads')).toBeInTheDocument();
+    expect(screen.getByText('big-model.bin')).toBeInTheDocument();
+
+    // Discard pending upload
+    await user.click(screen.getByRole('button', { name: 'Discard upload big-model.bin' }));
+    await waitFor(() =>
+      expect(api.uploadCommand).toHaveBeenCalledWith(
+        { csrf: 'csrf-user', kind: 'objects', share: 'ml-data', path: 'big-model.bin' },
+        'abort',
+        { id: 'up-pending-1' },
+      ),
+    );
+    expect(await screen.findByText('Discarded unfinished upload.')).toBeInTheDocument();
+
+    // Attempt uploading file larger than max_upload_bytes (100 B)
+    const fileInput = container.querySelector('input[type="file"]') as HTMLInputElement;
+    const oversized = new File([new Uint8Array(256)], 'huge.bin', { type: 'application/octet-stream' });
+    fireEvent.change(fileInput, { target: { files: [oversized] } });
+
+    expect(await screen.findByText(/huge\.bin exceeds max upload size/)).toBeInTheDocument();
+    expect(api.uploadFile).not.toHaveBeenCalled();
+  });
+});

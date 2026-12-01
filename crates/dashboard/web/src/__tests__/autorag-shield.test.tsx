@@ -1,0 +1,375 @@
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ShieldSection } from '@/components/admin/ShieldSection';
+import {
+  DEFAULT_SHIELD_POLICY,
+  buildShieldGuardedPreview,
+  normalizeShieldPolicy,
+  parseExemptList,
+} from '@/components/admin/shield/shieldTypes';
+import { AutoRagPanel } from '@/components/shared/AutoRagPanel';
+import {
+  buildAutoRagPolicyPayload,
+  createInitialAutoRagForm,
+  filterAutoRagPolicies,
+} from '@/components/shared/auto-rag/autoRagForm';
+import { ToastProvider } from '@/components/shared/ToastProvider';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import * as api from '@/lib/api';
+import { t } from '@/lib/i18n';
+import type { AutoRagStatusReply, QuarantinedPrincipal, WormLockRecord } from '@/lib/types';
+
+vi.mock('@/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api')>();
+  return {
+    ...actual,
+    listAdminAutoRag: vi.fn(),
+    upsertAdminAutoRag: vi.fn(),
+    deleteAdminAutoRag: vi.fn(),
+    replayAdminAutoRagDlq: vi.fn(),
+    listUserAutoRag: vi.fn(),
+    upsertUserAutoRag: vi.fn(),
+    deleteUserAutoRag: vi.fn(),
+    replayUserAutoRagDlq: vi.fn(),
+    getShieldStatus: vi.fn(),
+    updateShieldPolicy: vi.fn(),
+    restoreShieldWorm: vi.fn(),
+    unquarantineShieldPrincipal: vi.fn(),
+  };
+});
+
+function wrap(ui: React.ReactNode) {
+  return render(
+    <TooltipProvider>
+      <ToastProvider>{ui}</ToastProvider>
+    </TooltipProvider>,
+  );
+}
+
+function makeAutoRagItem(
+  policyId: string,
+  bucket: string,
+  hybrid: boolean,
+  dlqCount = 0,
+): AutoRagStatusReply {
+  return {
+    policy: {
+      policy_id: policyId,
+      source_bucket: bucket,
+      prefix_filter: 'docs/',
+      target_table: `${policyId.replace(/-/g, '_')}_tbl`,
+      sparse_index_name: 'rag_bm25',
+      vector_index_name: hybrid ? 'rag_vec' : null,
+      chunk_tokens: 512,
+      chunk_overlap: 64,
+      sparse_bm25: true,
+      dense_embed: hybrid
+        ? {
+            endpoint_url: 'https://embed.example.com/v1/embeddings',
+            model: 'text-embedding-3-small',
+            dimensions: 1536,
+            allow_local_loopback: false,
+          }
+        : null,
+      max_object_bytes: 16_777_216,
+      enabled: true,
+      created_at_ms: 1_700_000_000_000,
+      updated_at_ms: 1_700_000_000_000,
+    },
+    stats: {
+      policy_id: policyId,
+      indexed_objects: 2,
+      indexed_chunks: 10,
+      skipped_unchanged_chunks: 4,
+      deleted_objects: 0,
+      failed_events: dlqCount,
+      dlq_count: dlqCount,
+      last_sync_ms: 1_700_000_000_000,
+      last_error: dlqCount > 0 ? 'embed timeout' : null,
+    },
+    dlq_entries: [],
+  };
+}
+
+describe('AutoRagPanel & autoRagForm helpers', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(api.listAdminAutoRag).mockResolvedValue([]);
+    vi.mocked(api.listUserAutoRag).mockResolvedValue([]);
+  });
+
+  it('autoRagForm sanitizes bucket defaults, clamps numeric fields, and filters by bucket and mode', () => {
+    const form = createInitialAutoRagForm('team.ml/docs!', []);
+    expect(form.policyId).toBe('rag-team-ml-docs');
+    expect(form.targetTable).toBe('team_ml_docs_rag');
+    expect(form.sourceBucket).toBe('team.ml/docs!');
+
+    const fallbackForm = createInitialAutoRagForm(null, []);
+    expect(fallbackForm.policyId).toBe('docs-rag');
+    expect(fallbackForm.targetTable).toBe('rag_chunks');
+
+    const bm25Payload = buildAutoRagPolicyPayload({
+      ...form,
+      chunkTokens: '4',
+      chunkOverlap: '-10',
+      ragMode: 'bm25',
+    });
+    expect(bm25Payload.chunk_tokens).toBe(16);
+    expect(bm25Payload.chunk_overlap).toBe(0);
+    expect(bm25Payload.dense_embed).toBeNull();
+
+    const hybridPayload = buildAutoRagPolicyPayload({
+      ...form,
+      ragMode: 'hybrid',
+      embedUrl: '  http://127.0.0.1:8080/v1/embeddings  ',
+      embedModel: '  bge-small  ',
+      embedDims: '0',
+      embedKey: '   ',
+      allowLoopback: true,
+    });
+    expect(hybridPayload.dense_embed).toEqual({
+      endpoint_url: 'http://127.0.0.1:8080/v1/embeddings',
+      model: 'bge-small',
+      dimensions: 1536,
+      allow_local_loopback: true,
+    });
+
+    const policies = [
+      makeAutoRagItem('p1', 'b1', false),
+      makeAutoRagItem('p2', 'b1', true),
+      makeAutoRagItem('p3', 'b2', true),
+    ];
+    expect(filterAutoRagPolicies(policies, 'b1', 'all').map((p) => p.policy.policy_id)).toEqual([
+      'p1',
+      'p2',
+    ]);
+    expect(filterAutoRagPolicies(policies, 'b1', 'bm25').map((p) => p.policy.policy_id)).toEqual([
+      'p1',
+    ]);
+    expect(filterAutoRagPolicies(policies, null, 'hybrid').map((p) => p.policy.policy_id)).toEqual([
+      'p2',
+      'p3',
+    ]);
+  });
+
+  it('creates Hybrid policy with dense embed fields and maps 403/500 save errors without closing sheet', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.upsertAdminAutoRag)
+      .mockRejectedValueOnce(new api.ApiError(403))
+      .mockRejectedValueOnce(new api.ApiError(500))
+      .mockResolvedValueOnce(makeAutoRagItem('kb-hybrid', 'ml-data', true));
+
+    wrap(
+      <AutoRagPanel
+        scope="admin"
+        csrfToken="csrf-admin"
+        defaultBucket="ml-data"
+        availableBuckets={['ml-data']}
+      />,
+    );
+
+    await user.click(await screen.findByRole('button', { name: 'New Auto-RAG Policy' }));
+    const dialog = await screen.findByRole('dialog');
+
+    // Switch mode inside sheet to Hybrid
+    await user.click(within(dialog).getByRole('combobox', { name: 'Indexing Mode' }));
+    await user.click(await screen.findByRole('option', { name: 'Hybrid (BM25 + Vector)' }));
+
+    // Dense embed inputs appear
+    await user.type(
+      within(dialog).getByPlaceholderText('https://api.example.com/v1/embeddings'),
+      'http://127.0.0.1:11434/v1/embeddings',
+    );
+    await user.type(within(dialog).getByPlaceholderText('text-embedding-3-small'), 'nomic-embed');
+    await user.type(within(dialog).getByPlaceholderText('sk-...'), 'sk-secret');
+    await user.click(within(dialog).getByRole('switch', { name: 'Allow local loopback' }));
+
+    // 403 keeps sheet open
+    await user.click(within(dialog).getByRole('button', { name: 'Save Policy' }));
+    expect(await screen.findByText('Access denied for bucket or target table.')).toBeInTheDocument();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    // 500 keeps sheet open
+    await user.click(within(dialog).getByRole('button', { name: 'Save Policy' }));
+    expect(await screen.findByText('Auto-RAG policy save failed (500)')).toBeInTheDocument();
+
+    // Retry succeeds and closes sheet
+    await user.click(within(dialog).getByRole('button', { name: 'Save Policy' }));
+    await waitFor(() =>
+      expect(api.upsertAdminAutoRag).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          source_bucket: 'ml-data',
+          dense_embed: expect.objectContaining({
+            endpoint_url: 'http://127.0.0.1:11434/v1/embeddings',
+            model: 'nomic-embed',
+            api_key: 'sk-secret',
+            allow_local_loopback: true,
+          }),
+        }),
+        'csrf-admin',
+      ),
+    );
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+  });
+
+  it('paginates >5 policies, resets to page 1 on filter change, and handles delete/replay API errors', async () => {
+    const user = userEvent.setup();
+    const items = [
+      makeAutoRagItem('pol-1', 'b1', false, 1),
+      makeAutoRagItem('pol-2', 'b1', false, 0),
+      makeAutoRagItem('pol-3', 'b1', false, 0),
+      makeAutoRagItem('pol-4', 'b1', false, 0),
+      makeAutoRagItem('pol-5', 'b1', false, 0),
+      makeAutoRagItem('pol-6', 'b1', true, 0),
+    ];
+    vi.mocked(api.listUserAutoRag).mockResolvedValue(items);
+    vi.mocked(api.replayUserAutoRagDlq).mockRejectedValueOnce(new api.ApiError(502));
+    vi.mocked(api.deleteUserAutoRag).mockRejectedValueOnce(new api.ApiError(403));
+
+    wrap(<AutoRagPanel scope="user" csrfToken="csrf-user" />);
+
+    expect(await screen.findByText('pol-1')).toBeInTheDocument();
+    expect(screen.queryByText('pol-6')).not.toBeInTheDocument();
+
+    // Replay DLQ error toast
+    await user.click(screen.getByRole('button', { name: 'Replay DLQ pol-1' }));
+    expect(await screen.findByText('DLQ replay failed (502)')).toBeInTheDocument();
+
+    // Delete 403 error toast
+    await user.click(screen.getByRole('button', { name: 'Delete pol-1' }));
+    expect(await screen.findByText('Access denied for Auto-RAG policy delete.')).toBeInTheDocument();
+
+    // Move to page 2 -> see pol-6
+    await user.click(screen.getByRole('button', { name: 'Next page' }));
+    expect(screen.getByText('pol-6')).toBeInTheDocument();
+
+    // Switching mode filter resets page to 1 and shows matching policy
+    await user.click(screen.getByRole('combobox', { name: 'Auto-RAG mode filter' }));
+    await user.click(await screen.findByRole('option', { name: 'Hybrid (BM25 + Vector)' }));
+    await waitFor(() => {
+      expect(screen.getByText('pol-6')).toBeInTheDocument();
+      expect(screen.queryByText('pol-1')).not.toBeInTheDocument();
+    });
+  });
+
+  it('handles listAdminAutoRag rejection gracefully by showing empty state', async () => {
+    vi.mocked(api.listAdminAutoRag).mockRejectedValueOnce(new api.ApiError(503));
+    wrap(<AutoRagPanel scope="admin" csrfToken="csrf-admin" />);
+
+    expect(await screen.findByText('Auto-RAG Pipelines')).toBeInTheDocument();
+    expect(await screen.findByText(t('autorag.empty', undefined, 'en'))).toBeInTheDocument();
+  });
+});
+
+describe('ShieldSection & shieldTypes helpers', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('parseExemptList deduplicates comma/newline entries, normalizeShieldPolicy fills arrays, and buildShieldGuardedPreview builds previews', () => {
+    expect(parseExemptList(' svc:a, svc:b\nsvc:a ,  , svc:c\n')).toEqual(['svc:a', 'svc:b', 'svc:c']);
+
+    const normalized = normalizeShieldPolicy({
+      ...DEFAULT_SHIELD_POLICY,
+      exempt_principals: undefined as unknown as string[],
+      exempt_buckets: undefined as unknown as string[],
+    });
+    expect(normalized.exempt_principals).toEqual([]);
+    expect(normalized.exempt_buckets).toEqual([]);
+
+    expect(buildShieldGuardedPreview(null)).toBeNull();
+
+    const lock: WormLockRecord = {
+      lock_id: 'lock-99',
+      scope: 'bucket:ledger',
+      snapshot_id: 'snap-99',
+      branch_id: null,
+      base_generation: 99,
+      retain_until_ms: 1_800_000_000_000,
+      sealed_at_ms: 1_700_000_000_000,
+      reason: 'spike',
+      principal_id: 'user:eve',
+      sealed_by: 'engine',
+    };
+    const restorePrev = buildShieldGuardedPreview({ kind: 'restore_worm', lock });
+    expect(restorePrev?.action).toBe('RestoreWormSnapshot');
+    expect(restorePrev?.expected_confirmation).toBe('lock-99');
+
+    const principal: QuarantinedPrincipal = {
+      principal_id: 'user:eve',
+      reason: 'burst',
+      incident_id: 'inc-9',
+      worm_lock_id: 'lock-99',
+      quarantined_at_ms: 1_700_000_000_000,
+      quarantined_by: 'engine',
+    };
+    const releasePrev = buildShieldGuardedPreview({ kind: 'release_quarantine', principal });
+    expect(releasePrev?.action).toBe('UnquarantinePrincipal');
+    expect(releasePrev?.expected_confirmation).toBe('user:eve');
+  });
+
+  it('edits Shield numeric thresholds, toggles switches, and reports save error toast on failure', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getShieldStatus).mockRejectedValueOnce(new api.ApiError(503));
+    vi.mocked(api.updateShieldPolicy)
+      .mockRejectedValueOnce(new api.ApiError(500))
+      .mockImplementationOnce(async (p) => p);
+
+    wrap(<ShieldSection csrfToken="csrf-admin" />);
+
+    // Falls back to defaults when getShieldStatus fails
+    const minOpsInput = await screen.findByLabelText('Min Burst Ops');
+    expect(minOpsInput).toHaveValue(32);
+
+    fireEvent.change(minOpsInput, { target: { value: '64' } });
+    await user.click(screen.getByRole('switch', { name: 'Auto Quarantine Principal' }));
+
+    await user.click(screen.getByRole('button', { name: 'Save Shield Policy' }));
+    expect(await screen.findByText('Save failed (500)')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Save Shield Policy' }));
+    await waitFor(() =>
+      expect(api.updateShieldPolicy).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          min_burst_ops: 64,
+          auto_quarantine_principal: false,
+        }),
+        'csrf-admin',
+      ),
+    );
+    expect(await screen.findByText('Saved Ransomware Shield policy')).toBeInTheDocument();
+  });
+
+  it('cancelling GuardedAdminDialog closes dialog without invoking restoreShieldWorm', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getShieldStatus).mockResolvedValueOnce({
+      policy: DEFAULT_SHIELD_POLICY,
+      active_worm_locks: [
+        {
+          lock_id: 'lock-cancel',
+          scope: 'bucket:ops',
+          snapshot_id: 'snap-1',
+          branch_id: null,
+          base_generation: 5,
+          retain_until_ms: 1_800_000_000_000,
+          sealed_at_ms: 1_700_000_000_000,
+          reason: 'test',
+          principal_id: 'user:ops',
+          sealed_by: 'admin',
+        },
+      ],
+      quarantined_principals: [],
+      suspected_alerts_total: 1,
+    });
+
+    wrap(<ShieldSection csrfToken="csrf-admin" />);
+
+    await user.click(await screen.findByRole('button', { name: 'Restore' }));
+    const alertDlg = await screen.findByRole('alertdialog');
+    await user.click(within(alertDlg).getByRole('button', { name: 'Cancel' }));
+
+    await waitFor(() => expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument());
+    expect(api.restoreShieldWorm).not.toHaveBeenCalled();
+  });
+});
