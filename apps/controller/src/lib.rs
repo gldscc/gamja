@@ -171,20 +171,28 @@ impl ControllerNode {
     }
 
     fn stop_inner(&mut self) -> Result<()> {
-        if let Some(failover) = self.failover.take() {
-            failover.shutdown();
+        let mut stop_all = || -> Result<()> {
+            if let Some(failover) = self.failover.take() {
+                failover.shutdown();
+            }
+            if let Some(hooks_worker) = self.hooks_worker.take() {
+                let _ = hooks_worker.shutdown();
+            }
+            self.consensus.shutdown();
+            if let Some(metrics) = self.metrics.take() {
+                let _ = metrics.shutdown();
+            }
+            if let Some(server) = self.server.take() {
+                server.shutdown()?;
+            }
+            Ok(())
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(stop_all)
+            }
+            _ => stop_all(),
         }
-        if let Some(hooks_worker) = self.hooks_worker.take() {
-            let _ = hooks_worker.shutdown();
-        }
-        self.consensus.shutdown();
-        if let Some(metrics) = self.metrics.take() {
-            let _ = metrics.shutdown();
-        }
-        if let Some(server) = self.server.take() {
-            server.shutdown()?;
-        }
-        Ok(())
     }
 }
 
@@ -400,24 +408,38 @@ fn serve_ha(mut config: ControllerConfig) -> Result<()> {
         &format!("listening on {}", node.address()),
         &[model::log::Field::display("addr", &node.address())],
     );
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?;
-    runtime.block_on(async {
-        let shutdown = transport::wait_shutdown_signal();
-        tokio::pin!(shutdown);
-        loop {
-            tokio::select! {
-                result = &mut shutdown => { result?; break; }
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                    if node.is_finished() {
-                        return node.shutdown().and(Err(Error::OutcomeUnknown("controller listener stopped".into())));
-                    }
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let _ = node.shutdown();
+            return Err(err.into());
+        }
+    };
+    let signal_result = runtime.block_on(wait_for_controller_shutdown(&node));
+    runtime.shutdown_timeout(Duration::from_secs(5));
+    let shutdown_result = node.shutdown();
+    shutdown_result.and(signal_result)
+}
+
+async fn wait_for_controller_shutdown(node: &ControllerNode) -> Result<()> {
+    let mut watch = tokio::time::interval(Duration::from_secs(1));
+    watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let shutdown = transport::wait_shutdown_signal();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut shutdown => return result,
+            _ = watch.tick() => {
+                if node.is_finished() {
+                    return Err(Error::OutcomeUnknown("controller listener stopped".into()));
                 }
             }
         }
-        node.shutdown()
-    })
+    }
 }
 
 #[cfg(test)]

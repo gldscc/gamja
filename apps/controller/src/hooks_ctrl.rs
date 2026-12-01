@@ -10,8 +10,8 @@ use contracts::events::{
 };
 use hooks::{HookDispatcherConfig, HookEngine, HookError};
 use model::{Error, Result};
-use std::{collections::BTreeSet, sync::Arc, time::Duration};
-use transport::{SupervisedWorker, pki::unix_now_ms};
+use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
+use transport::{ShutdownSignal, SupervisedWorker, pki::unix_now_ms};
 
 /// Thread-safe wrapper synchronizing `crates/hooks::HookEngine` with Raft-persisted hook configs & DLQ.
 pub struct ControllerHooks {
@@ -191,6 +191,33 @@ impl ControllerHooks {
     }
 }
 
+async fn run_outbox_dispatch_loop<F, Fut>(
+    rx: &mut tokio::sync::broadcast::Receiver<OutboxEventRecord>,
+    signal: &ShutdownSignal,
+    mut on_record: F,
+) where
+    F: FnMut(OutboxEventRecord) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    while !signal.is_stopped() {
+        tokio::select! {
+            biased;
+            _ = signal.wait_shutdown_async() => break,
+            recv = rx.recv() => match recv {
+                Ok(record) => {
+                    tokio::select! {
+                        biased;
+                        _ = signal.wait_shutdown_async() => break,
+                        _ = on_record(record) => {}
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    }
+}
+
 /// Start background leader-only outbox-to-webhook dispatcher worker.
 pub fn start_outbox_dispatcher(consensus: Arc<ConsensusEngine>) -> Result<SupervisedWorker> {
     let node_id = consensus.config().node_id.clone();
@@ -200,22 +227,20 @@ pub fn start_outbox_dispatcher(consensus: Arc<ConsensusEngine>) -> Result<Superv
             .enable_all()
             .build()?;
         rt.block_on(async move {
-            while !signal.is_stopped() {
-                match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
-                    Ok(Ok(record)) => {
-                        if consensus.is_leader() && consensus.has_active_quorum() {
-                            let _ = consensus
-                                .hooks()
-                                .dispatch_outbox_records(&consensus, &[record], None)
-                                .await;
-                        }
+            run_outbox_dispatch_loop(&mut rx, &signal, |record| {
+                let consensus = consensus.clone();
+                async move {
+                    if consensus.is_leader() && consensus.has_active_quorum() {
+                        let _ = consensus
+                            .hooks()
+                            .dispatch_outbox_records(&consensus, &[record], None)
+                            .await;
                     }
-                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
-                    Err(_) => continue,
                 }
-            }
+            })
+            .await;
         });
+        rt.shutdown_timeout(Duration::from_secs(2));
         Ok(())
     })
 }
@@ -261,5 +286,65 @@ fn map_hook_error(err: HookError) -> Error {
         HookError::CircuitOpen(msg) => Error::ResourceExhausted(msg),
         HookError::Http(msg) => Error::Backend(Box::new(std::io::Error::other(msg))),
         HookError::Internal(msg) => Error::OutcomeUnknown(msg),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn outbox_dispatch_loop_exits_immediately_on_shutdown_and_cancels_inflight() {
+        // 1. Idle receiver exits immediately on ShutdownSignal without 250ms timeout polling.
+        let (_tx, mut rx) = tokio::sync::broadcast::channel::<OutboxEventRecord>(4);
+        let signal = ShutdownSignal::new();
+        let signal_task = signal.clone();
+        let task = tokio::spawn(async move {
+            run_outbox_dispatch_loop(&mut rx, &signal_task, |_| async {}).await;
+        });
+        tokio::task::yield_now().await;
+        let t0 = std::time::Instant::now();
+        signal.notify_shutdown();
+        task.await.unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(100));
+
+        // 2. Slow in-flight webhook dispatch is cancelled promptly when shutdown arrives.
+        let (tx2, mut rx2) = tokio::sync::broadcast::channel::<OutboxEventRecord>(4);
+        let signal2 = ShutdownSignal::new();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let mut entered_tx = Some(entered_tx);
+        let signal2_task = signal2.clone();
+        let task2 = tokio::spawn(async move {
+            run_outbox_dispatch_loop(&mut rx2, &signal2_task, move |_| {
+                let tx = entered_tx.take();
+                async move {
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    std::future::pending::<()>().await;
+                }
+            })
+            .await;
+        });
+        let event = CloudEvent::new(
+            "evt-1",
+            "ctrl",
+            "io.gamja.test",
+            1,
+            "subj",
+            EventSeverity::Info,
+            serde_json::json!({}),
+        );
+        tx2.send(OutboxEventRecord {
+            seq: 1,
+            created_at_ms: 1,
+            event,
+        })
+        .unwrap();
+        entered_rx.await.unwrap();
+        let t1 = std::time::Instant::now();
+        signal2.notify_shutdown();
+        task2.await.unwrap();
+        assert!(t1.elapsed() < Duration::from_millis(100));
     }
 }

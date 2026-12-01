@@ -17,7 +17,7 @@ use self::{
     protocol::alloc_stream_id,
     qos::{opcode_for_route, tier_for_request},
     quic::QuicConnectFailure,
-    runtime::pump_reader_chunks,
+    runtime::{pump_reader_chunks, run_in_place_if_multithread},
     tcp_mux::TcpMuxClient,
 };
 use crate::tls::ClientTlsConfig;
@@ -213,17 +213,19 @@ impl RpcClient {
             return Ok(session);
         }
 
-        let _guard = lane.connect_lock.lock_or_recover();
-        if let Some(session) = lane.session.load_full() {
-            if !session.is_closed() {
-                return Ok(session);
+        run_in_place_if_multithread(|| {
+            let _guard = lane.connect_lock.lock_or_recover();
+            if let Some(session) = lane.session.load_full() {
+                if !session.is_closed() {
+                    return Ok(session);
+                }
+                lane.session.store(None);
             }
-            lane.session.store(None);
-        }
 
-        let connected = Arc::new(self.connect_session()?);
-        lane.session.store(Some(Arc::clone(&connected)));
-        Ok(connected)
+            let connected = Arc::new(self.connect_session()?);
+            lane.session.store(Some(Arc::clone(&connected)));
+            Ok(connected)
+        })
     }
 
     pub(crate) fn send(
@@ -348,28 +350,39 @@ impl RpcClient {
             let _ = done_tx.send(res);
         });
 
-        // Outside Tokio we can pump directly via blocking_send without spawning a bridge task.
-        if tokio::runtime::Handle::try_current().is_err() {
-            pump_reader_chunks(reader, |item| tokio_tx.blocking_send(item).is_ok());
-            drop(tokio_tx);
-        } else {
-            // Sync `&mut dyn Read` caller-thread bridge into RPC_RUNTIME when inside Tokio.
-            #[allow(clippy::disallowed_methods)]
-            let (std_tx, std_rx) = std::sync::mpsc::sync_channel::<Result<Bytes>>(4);
-            rt.spawn_blocking(move || {
-                while let Ok(item) = std_rx.recv() {
-                    if tokio_tx.blocking_send(item).is_err() {
-                        return;
+        let res = match tokio::runtime::Handle::try_current() {
+            Err(_) => {
+                // Outside Tokio we can pump directly via blocking_send without spawning a bridge task.
+                pump_reader_chunks(reader, |item| tokio_tx.blocking_send(item).is_ok());
+                drop(tokio_tx);
+                done_rx.recv()
+            }
+            Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                // On multi-thread Tokio runtimes, use `block_in_place` so neither reader I/O,
+                // channel backpressure, nor waiting for the RPC reply stalls an async worker.
+                tokio::task::block_in_place(|| {
+                    pump_reader_chunks(reader, |item| tokio_tx.blocking_send(item).is_ok());
+                    drop(tokio_tx);
+                    done_rx.recv()
+                })
+            }
+            Ok(_) => {
+                // Sync `&mut dyn Read` caller-thread bridge into RPC_RUNTIME on CurrentThread runtimes.
+                #[allow(clippy::disallowed_methods)]
+                let (std_tx, std_rx) = std::sync::mpsc::sync_channel::<Result<Bytes>>(4);
+                rt.spawn_blocking(move || {
+                    while let Ok(item) = std_rx.recv() {
+                        if tokio_tx.blocking_send(item).is_err() {
+                            return;
+                        }
                     }
-                }
-            });
-            pump_reader_chunks(reader, |item| std_tx.send(item).is_ok());
-            drop(std_tx);
+                });
+                pump_reader_chunks(reader, |item| std_tx.send(item).is_ok());
+                drop(std_tx);
+                done_rx.recv()
+            }
         }
-
-        let res = done_rx.recv().map_err(|_| {
-            Error::OutcomeUnknown("GJRPC01 upload task terminated unexpectedly".into())
-        })?;
+        .map_err(|_| Error::OutcomeUnknown("GJRPC01 upload task terminated unexpectedly".into()))?;
         if let Err(Error::OutcomeUnknown(_)) = &res {
             self.clear_if_closed(lane_idx, &session);
         }
@@ -657,8 +670,19 @@ mod tests {
         send4(0)?;
         assert_eq!(accepts.load(Ordering::Acquire), 4);
         assert!(rpc.is_tcp_mux_active());
-        #[allow(clippy::disallowed_methods)]
-        std::thread::sleep(Duration::from_millis(40));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !rpc.inner.lanes[0]
+            .session
+            .load()
+            .as_deref()
+            .is_some_and(ActiveSession::is_closed)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "lane 0 did not observe server close"
+            );
+            std::thread::yield_now();
+        }
         send4(4)?;
         assert_eq!(accepts.load(Ordering::Acquire), 5);
         send4(8)?;

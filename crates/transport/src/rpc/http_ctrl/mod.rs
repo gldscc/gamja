@@ -126,7 +126,6 @@ impl HttpCtrlClient {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 mod tests {
     use super::*;
     use crate::PeerRole;
@@ -170,7 +169,8 @@ mod tests {
             let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = l.local_addr().unwrap().port();
             tokio::spawn(async move {
-                while let Ok((s, _)) = l.accept().await {
+                loop {
+                    let (s, _) = streaming::net::accept_resilient(&l).await;
                     let cid = ac.fetch_add(1, Ordering::SeqCst) + 1;
                     let (a, c) = (acc.clone(), cb.clone());
                     tokio::spawn(async move {
@@ -342,6 +342,30 @@ mod tests {
             cli.get(&o4, "/v1/ctrl/snapshot", 512, t),
             Err(Error::Corruption(_))
         ));
+        // 5. Invoking HttpCtrlClient from MultiThread and CurrentThread Tokio runtimes does not stall or panic.
+        let cli_mt = cli.clone();
+        let o4_mt = o4.clone();
+        rt.block_on(async move {
+            let mut set = tokio::task::JoinSet::new();
+            for _ in 0..4 {
+                let (c, o) = (cli_mt.clone(), o4_mt.clone());
+                set.spawn(async move { c.get(&o, "/v1/ctrl/snapshot", 4096, t) });
+            }
+            while let Some(res) = set.join_next().await {
+                assert_eq!(res.unwrap().unwrap().body.len(), 1024);
+            }
+        });
+        let rt_ct = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert_eq!(
+            rt_ct
+                .block_on(async { cli.get(&o4, "/v1/ctrl/snapshot", 4096, t) })?
+                .body
+                .len(),
+            1024
+        );
         Ok(())
     }
 }

@@ -140,6 +140,9 @@ pub(super) fn heartbeat_loop(
             tree_state.sync_from_agents(&reply.agents);
         }
 
+        if signal.is_stopped() {
+            break;
+        }
         if let Ok(status) = admin.status() {
             let req = admin.build_heartbeat_request(status);
             match tree_state.select_heartbeat_target() {
@@ -150,11 +153,17 @@ pub(super) fn heartbeat_loop(
                     if !probe_parent_reachable(&rpc_addr) {
                         tree_state.mark_parent_failed(&node_id);
                     }
+                    if signal.is_stopped() {
+                        break;
+                    }
                     sync_heartbeat_reply(&controller, &admin, &req, &mut last_limits_revision);
                 }
                 HeartbeatTarget::FallbackParent { node_id, rpc_addr } => {
                     if !probe_parent_reachable(&rpc_addr) {
                         tree_state.mark_parent_failed(&node_id);
+                    }
+                    if signal.is_stopped() {
+                        break;
                     }
                     sync_heartbeat_reply(&controller, &admin, &req, &mut last_limits_revision);
                 }
@@ -188,6 +197,7 @@ fn sync_heartbeat_reply(
     }
 }
 
+/// Bounded TCP reachability probe invoked exclusively from the dedicated `gamja-agent-hb` OS thread.
 fn probe_parent_reachable(rpc_addr: &str) -> bool {
     let Ok(addr) = rpc_addr.parse::<std::net::SocketAddr>() else {
         return false;
@@ -222,6 +232,9 @@ pub(super) fn maintenance_loop(
                     }
                 }
             }
+        }
+        if signal.is_stopped() {
+            break;
         }
         if let Some(root) = &root_files {
             let _ = root.reconcile();

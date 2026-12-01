@@ -66,9 +66,16 @@ fn serve_blocking(config: AgentConfig) -> Result<()> {
             model::log::Field::debug("metrics", &metrics_addr),
         ],
     );
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
-        .build()?;
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            let _ = node.shutdown();
+            return Err(err.into());
+        }
+    };
     let signal_result = runtime.block_on(wait_for_shutdown_signal(&node));
     runtime.shutdown_timeout(Duration::from_secs(5));
     let shutdown_result = node.shutdown();
@@ -77,10 +84,12 @@ fn serve_blocking(config: AgentConfig) -> Result<()> {
 
 async fn wait_for_shutdown_signal(node: &AgentNode) -> Result<()> {
     let mut watch = tokio::time::interval(Duration::from_secs(1));
+    watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let shutdown = transport::wait_shutdown_signal();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {
+            biased;
             res = &mut shutdown => return res,
             _ = watch.tick() => {
                 if let Some(reason) = node.fatal_error() {
