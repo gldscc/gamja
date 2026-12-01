@@ -1,0 +1,149 @@
+import * as React from 'react';
+import type { DetailNodeAction, DetailTarget } from '@/components/shared/DetailSheet';
+import type { ToastTone } from '@/components/shared/ToastProvider';
+import { ApiError, previewAdminOp } from '@/lib/api';
+import type {
+  AdminOpPreviewReply,
+  AutopilotContext,
+  ConsoleAdminOp,
+  Session,
+  TableOverviewView,
+} from '@/lib/types';
+import type { AdminOverlayController } from './types';
+
+export function buildAdminOpFromDetail(action: DetailNodeAction, targetId: string): ConsoleAdminOp {
+  switch (action) {
+    case 'node_drain':
+      return { action: 'node_drain', target_node_id: targetId, reason: 'operator action' };
+    case 'node_cordon':
+      return { action: 'node_cordon', target_node_id: targetId, reason: 'operator action' };
+    case 'node_uncordon':
+      return { action: 'node_uncordon', target_node_id: targetId, reason: 'operator action' };
+    case 'gc_trigger':
+      return { action: 'gc_trigger', target_node_id: targetId, mark_timeout_ms: 5000, dry_run: false };
+    case 'scrub':
+      return { action: 'repl_reconcile', target_node_id: targetId };
+  }
+}
+
+export function useAdminOverlays({
+  session,
+  enabled,
+  onToast,
+}: {
+  session: Session | null;
+  enabled: boolean;
+  onToast: (message: string, tone?: ToastTone) => void;
+}): AdminOverlayController {
+  const [quickOpen, setQuickOpen] = React.useState(false);
+  const [doctorOpen, setDoctorOpen] = React.useState(false);
+  const [detailTarget, setDetailTarget] = React.useState<DetailTarget | null>(null);
+  const [detailOpen, setDetailOpen] = React.useState(false);
+  const [pendingOp, setPendingOp] = React.useState<ConsoleAdminOp | null>(null);
+  const [pendingPreview, setPendingPreview] = React.useState<AdminOpPreviewReply | null>(null);
+  const [guardedOpen, setGuardedOpen] = React.useState(false);
+  const [pilotOpen, setPilotOpen] = React.useState(false);
+  const [attachedPilotTarget, setAttachedPilotTarget] = React.useState<AutopilotContext | null>(null);
+
+  React.useEffect(() => {
+    if (!enabled) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && (event.key ?? '').toLowerCase() === 'k') {
+        event.preventDefault();
+        setQuickOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [enabled]);
+
+  const triggerAdminOp = React.useCallback(
+    async (op: ConsoleAdminOp) => {
+      if (!session) return;
+      try {
+        const preview = await previewAdminOp(op, session.csrf_token);
+        setPendingOp(op);
+        setPendingPreview(preview);
+        setGuardedOpen(true);
+      } catch (err) {
+        onToast(
+          err instanceof ApiError && (err.status === 401 || err.status === 403)
+            ? 'Administrator authorization required.'
+            : 'Failed to prepare operation preview.',
+          'error',
+        );
+      }
+    },
+    [onToast, session],
+  );
+
+  const openDetail = React.useCallback((target: DetailTarget) => {
+    setDetailTarget(target);
+    setDetailOpen(true);
+  }, []);
+
+  const handleDetailNodeAction = React.useCallback(
+    (action: DetailNodeAction, targetId: string) => {
+      setDetailOpen(false);
+      void triggerAdminOp(buildAdminOpFromDetail(action, targetId));
+    },
+    [triggerAdminOp],
+  );
+
+  const handleDetailTableAction = React.useCallback(
+    (action: 'table_split_partition' | 'table_compact_vectors', table: TableOverviewView) => {
+      setDetailOpen(false);
+      void triggerAdminOp(
+        action === 'table_split_partition'
+          ? {
+              action: 'table_split_partition',
+              table: table.name,
+              partition_id: table.partitions[0]?.partition_id ?? 0,
+              expected_epoch: table.directory_epoch,
+            }
+          : {
+              action: 'table_compact_vectors',
+              table: table.name,
+              index_name: table.vector_indexes[0]?.name ?? '',
+            },
+      );
+    },
+    [triggerAdminOp],
+  );
+
+  const handleAskPilotFromDetail = React.useCallback((context: AutopilotContext) => {
+    setDetailOpen(false);
+    setAttachedPilotTarget(context);
+    setPilotOpen(true);
+  }, []);
+
+  const clearAttachedPilotTarget = React.useCallback(() => setAttachedPilotTarget(null), []);
+  const resetPilotOverlays = React.useCallback(() => {
+    setPilotOpen(false);
+    setAttachedPilotTarget(null);
+  }, []);
+
+  return {
+    quickOpen,
+    setQuickOpen,
+    doctorOpen,
+    setDoctorOpen,
+    detailTarget,
+    detailOpen,
+    setDetailOpen,
+    guardedOpen,
+    setGuardedOpen,
+    pendingOp,
+    pendingPreview,
+    pilotOpen,
+    setPilotOpen,
+    attachedPilotTarget,
+    clearAttachedPilotTarget,
+    resetPilotOverlays,
+    openDetail,
+    triggerAdminOp,
+    handleDetailNodeAction,
+    handleDetailTableAction,
+    handleAskPilotFromDetail,
+  };
+}

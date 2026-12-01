@@ -1,0 +1,151 @@
+import * as React from 'react';
+import { FormField } from '@/components/shared/FormField';
+import { Button } from '@/components/ui/button';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { t } from '@/lib/i18n';
+import type { BranchRef, BranchScopeKind } from '@/lib/types';
+import type { CreateBranchInput } from './useAdminBranches';
+
+export interface BranchCreateDialogProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  defaultScopeKind: BranchScopeKind;
+  branches: BranchRef[];
+  busy: boolean;
+  onSubmit: (input: CreateBranchInput) => Promise<boolean>;
+}
+
+export function BranchCreateDialog({
+  open,
+  onOpenChange,
+  defaultScopeKind,
+  branches,
+  busy,
+  onSubmit,
+}: BranchCreateDialogProps) {
+  const [branchId, setBranchId] = React.useState('');
+  const [parentBranch, setParentBranch] = React.useState('main');
+  const [scopeKind, setScopeKind] = React.useState<BranchScopeKind>(defaultScopeKind);
+  const [scopeTarget, setScopeTarget] = React.useState('');
+  const [asOfRaw, setAsOfRaw] = React.useState('');
+
+  async function handleSubmit(event: React.FormEvent) {
+    event.preventDefault();
+    const ok = await onSubmit({
+      branchId,
+      parentBranch,
+      scopeKind,
+      scopeTarget,
+      asOfRaw,
+    });
+    if (ok) {
+      onOpenChange(false);
+      setBranchId('');
+      setScopeTarget('');
+      setAsOfRaw('');
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>{t('branches.create_title')}</DialogTitle>
+          <DialogDescription>Create an isolated zero-copy COW branch.</DialogDescription>
+        </DialogHeader>
+        <form onSubmit={handleSubmit} className="space-y-3">
+          <FormField label={t('branches.branch_id')} className="space-y-1">
+            <Input
+              required
+              value={branchId}
+              onChange={(e) => setBranchId(e.target.value)}
+              placeholder="exp/rag-v2"
+              className="font-mono-gamja text-xs"
+            />
+          </FormField>
+
+          <div className="grid grid-cols-2 gap-3">
+            <FormField label={t('branches.scope_kind')} className="space-y-1">
+              <Select value={scopeKind} onValueChange={(v) => setScopeKind(v as BranchScopeKind)}>
+                <SelectTrigger aria-label="New branch scope kind">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="table">Table</SelectItem>
+                  <SelectItem value="bucket">Bucket</SelectItem>
+                  <SelectItem value="volume">Volume</SelectItem>
+                  <SelectItem value="namespace">Namespace</SelectItem>
+                </SelectContent>
+              </Select>
+            </FormField>
+            <FormField label={t('branches.scope_target')} className="space-y-1">
+              <Input
+                required
+                value={scopeTarget}
+                onChange={(e) => setScopeTarget(e.target.value)}
+                placeholder="docs_rag"
+                className="font-mono-gamja text-xs"
+              />
+            </FormField>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <FormField label={t('branches.parent')} className="space-y-1">
+              <Select value={parentBranch} onValueChange={setParentBranch}>
+                <SelectTrigger aria-label="New branch parent">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="main">main</SelectItem>
+                  {branches
+                    .filter((b) => b.status === 'active')
+                    .map((b) => (
+                      <SelectItem key={b.branch_id} value={b.branch_id}>
+                        {b.branch_id}
+                      </SelectItem>
+                    ))}
+                </SelectContent>
+              </Select>
+            </FormField>
+            <FormField label={t('branches.as_of')} className="space-y-1">
+              <Input
+                value={asOfRaw}
+                onChange={(e) => setAsOfRaw(e.target.value)}
+                placeholder={t('branches.as_of_placeholder')}
+                className="font-mono-gamja text-xs tabular-nums"
+              />
+            </FormField>
+          </div>
+
+          <DialogFooter>
+            <Button type="button" variant="secondary" onClick={() => onOpenChange(false)}>
+              {t('op.cancel')}
+            </Button>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={busy || !branchId.trim() || !scopeTarget.trim()}
+            >
+              {t('user.create')}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
