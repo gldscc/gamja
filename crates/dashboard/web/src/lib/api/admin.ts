@@ -9,19 +9,18 @@ import type {
   HookConfig,
   HookDlqEntry,
   HookUpsertRequest,
-  ManagementCommand,
   OutboxEventRecord,
   PreflightReport,
   RollupWindow,
   Snapshot,
 } from '../types';
-import { jsonPost, request, type RequestOptions } from './client';
+import { fetchJson, jsonPost, type RequestOptions } from './client';
 
 // Snapshots & 4-Layer Guarded Admin Ops
 export const getSnapshot = (options?: RequestOptions) =>
-  request<Snapshot>('/console/api/snapshot', options);
+  fetchJson<Snapshot>('/console/api/snapshot', options);
 export const getClusterSnapshot = (options?: RequestOptions) =>
-  request<ClusterSnapshot>('/console/api/cluster/snapshot', options);
+  fetchJson<ClusterSnapshot>('/console/api/cluster/snapshot', options);
 
 export const previewAdminOp = (op: ConsoleAdminOp, csrf: string, options?: RequestOptions) =>
   jsonPost<AdminOpPreviewReply>('/console/api/admin/ops/preview', { op }, csrf, options);
@@ -44,50 +43,28 @@ export const executeAdminOp = (
     options,
   );
 
-export const operate = (
-  command: ManagementCommand,
-  confirmation: string,
-  csrf: string,
-  options?: RequestOptions,
-) =>
-  jsonPost<{ id: number; name: string; state: string; progress: number | null; detail: string }>(
-    '/console/api/operations',
-    { command, confirmation },
-    csrf,
-    options,
-  );
-
-export const previewPlacement = (file: BodyInit, csrf: string, options?: RequestOptions) =>
-  request<string>('/console/api/placement/preview', {
-    ...options,
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf },
-    body: file,
-    responseType: 'text',
-  });
-
 // Ops Telemetry, Erasure, Doctor & Preflight
 export const getErasureStatus = (options?: RequestOptions) =>
-  request<ErasureStatus>('/console/api/ops/erasure', options);
+  fetchJson<ErasureStatus>('/console/api/ops/erasure', options);
 
 export const getOpsTelemetry = (window: RollupWindow = '1m', options?: RequestOptions) =>
-  request<ClusterTelemetrySummary>(
+  fetchJson<ClusterTelemetrySummary>(
     `/console/api/ops/telemetry?${new URLSearchParams({ window })}`,
     options,
   );
 
 export const getOpsDoctor = (options?: RequestOptions) =>
-  request<DoctorReport>('/console/api/ops/doctor', options);
+  fetchJson<DoctorReport>('/console/api/ops/doctor', options);
 
 export const getOpsPreflight = (options?: RequestOptions) =>
-  request<PreflightReport>('/console/api/ops/preflight', options);
+  fetchJson<PreflightReport>('/console/api/ops/preflight', options);
 
 // Outbox Events & Alert Hooks + DLQ
 export const getOutboxEvents = (
   { since_seq = 0, limit = 50 }: { since_seq?: number; limit?: number } = {},
   options: RequestOptions = {},
 ) =>
-  request<{ events: OutboxEventRecord[] }>(
+  fetchJson<{ events: OutboxEventRecord[] }>(
     `/console/api/events/outbox?${new URLSearchParams({
       since_seq: String(since_seq),
       limit: String(limit),
@@ -117,7 +94,7 @@ export function subscribeOutboxStream(
 }
 
 export const getHooks = (options?: RequestOptions) =>
-  request<{ hooks: HookConfig[] }>('/console/api/hooks', options);
+  fetchJson<{ hooks: HookConfig[] }>('/console/api/hooks', options);
 
 export const upsertHook = (hook: HookUpsertRequest, csrf: string, options?: RequestOptions) =>
   jsonPost<HookConfig>('/console/api/hooks', hook, csrf, options);
@@ -129,7 +106,7 @@ export const testHook = (payload: { hook_id: string }, csrf: string, options?: R
   jsonPost<{ ok: boolean }>('/console/api/hooks/test', payload, csrf, options);
 
 export const getHookDlq = (options?: RequestOptions) =>
-  request<{ entries: HookDlqEntry[] }>('/console/api/hooks/dlq', options);
+  fetchJson<{ entries: HookDlqEntry[] }>('/console/api/hooks/dlq', options);
 
 export const replayHookDlq = (id: string, csrf: string, options?: RequestOptions) =>
   jsonPost<unknown>(`/console/api/hooks/dlq/${encodeURIComponent(id)}/replay`, {}, csrf, options);

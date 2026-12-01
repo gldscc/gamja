@@ -77,6 +77,10 @@ export async function request<T = unknown>(
   }
 }
 
+export function fetchJson<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  return request<T>(path, { ...options, responseType: 'json' });
+}
+
 export function jsonRequest<T>(
   method: 'POST' | 'PUT',
   path: string,
@@ -84,7 +88,7 @@ export function jsonRequest<T>(
   csrf: string,
   options: RequestOptions = {},
 ): Promise<T> {
-  return request<T>(path, {
+  return fetchJson<T>(path, {
     ...options,
     method,
     headers: {
@@ -112,4 +116,18 @@ export function jsonPut<T>(
   options: RequestOptions = {},
 ): Promise<T> {
   return jsonRequest<T>('PUT', path, body, csrf, options);
+}
+
+export async function withNotFoundFallback<T>(
+  primary: () => Promise<T>,
+  fallback: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await primary();
+  } catch (err) {
+    if (err instanceof ApiError && (err.status === 404 || err.status === 405)) {
+      return fallback();
+    }
+    throw err;
+  }
 }

@@ -134,55 +134,6 @@ export interface ScimRotateTokenResp {
   token_masked: string;
 }
 
-export interface RbacSettings {
-  scopes: string[];
-  default_role: string | null;
-  policy_csv: string;
-}
-
-export interface RbacPolicy {
-  configured: boolean;
-  revision?: string;
-  settings?: RbacSettings;
-}
-
-export interface ScimUser {
-  id: string;
-  user_name: string;
-  display_name?: string;
-  email?: string;
-  active: boolean;
-  groups: string[];
-}
-
-export interface ScimGroup {
-  id: string;
-  display_name: string;
-  members: string[];
-}
-
-export interface ScimToken {
-  id: string;
-  name: string;
-  prefix: string;
-  revoked: boolean;
-  created_at?: number;
-}
-
-export interface IssuedScimToken {
-  id: string;
-  name: string;
-  token: string;
-  prefix: string;
-}
-
-export interface ScimDirectory {
-  scim_enabled: boolean;
-  users: ScimUser[];
-  groups: ScimGroup[];
-  tokens: ScimToken[];
-}
-
 export interface AuditEntry {
   seq: number;
   timestamp_ms: number;

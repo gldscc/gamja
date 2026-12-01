@@ -1,6 +1,5 @@
 import * as React from 'react';
 import {
-  Activity,
   Database,
   Disc,
   FolderOpen,
@@ -387,5 +386,3 @@ export function ConsoleShell({
     </div>
   );
 }
-
-export const SHELL_ICONS = { Activity };
