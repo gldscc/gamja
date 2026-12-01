@@ -18,9 +18,7 @@ use contracts::{
         ReplicaGroupRecord,
     },
     events::{CloudEvent, EventSeverity},
-    replication::{
-        ErasurePolicy, ErasureScheme, ReplicaId, quorum_size, resolve_auto_erasure_scheme,
-    },
+    replication::{ErasurePolicy, ReplicaId, quorum_size, resolve_auto_erasure_scheme},
 };
 use model::{Error, MutexExt, Result};
 use std::{
@@ -539,10 +537,4 @@ pub(crate) fn handle_list_events(consensus: &ConsensusEngine) -> ControllerHttpR
         return propose_error_response(err);
     }
     ok_json(&consensus.events().list())
-}
-
-/// Helper to check whether an `ErasureScheme` is currently active in any group.
-#[allow(dead_code)]
-fn _scheme_is_present(groups: &[ReplicaGroupRecord], scheme: ErasureScheme) -> bool {
-    groups.iter().any(|g| g.erasure == Some(scheme))
 }

@@ -68,11 +68,6 @@ pub(super) async fn handle_events_sse(
     }
 }
 
-/// Format [`OutboxEventRecord`]s as an RFC/WHATWG Server-Sent Events (`text/event-stream`) payload.
-pub fn format_sse_stream(records: &[OutboxEventRecord], include_keepalive: bool) -> Vec<u8> {
-    format_sse_stream_iter(records.iter(), include_keepalive)
-}
-
 fn format_sse_stream_iter<'a>(
     records: impl IntoIterator<Item = &'a OutboxEventRecord>,
     include_keepalive: bool,

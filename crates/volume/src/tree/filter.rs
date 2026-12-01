@@ -7,11 +7,7 @@
 //!   longest-common-prefix deduplication in O(L) rolling hash time; longer query prefixes probe
 //!   their 64-byte necessary prefix.
 
-use super::{
-    Mutation, Tree, codec,
-    node::{Key, KeyData},
-    overflow,
-};
+use super::{Mutation, Tree, codec, node::KeyData, overflow};
 use crate::{Limits, Result, page::PageRead};
 
 pub(crate) const MAX_INDEXED_PREFIX_LEN: usize = 64;
@@ -456,38 +452,6 @@ impl PrefixFilter {
                 next_points,
                 next_prefixes,
             )?;
-        }
-        Ok(())
-    }
-}
-
-/// Convenience helper for rebuilding/updating `PrefixFilter` through the store's S3-FIFO page cache.
-impl PrefixFilter {
-    #[allow(dead_code)]
-    pub(crate) fn note_tree_key(&mut self, key: &Key, reader: &impl PageRead) -> Result<()> {
-        match key {
-            KeyData::Inline(bytes) => {
-                let slice = bytes.as_slice();
-                let _ = self.points.insert_hash(point_hash(slice));
-                let _ = self.insert_prefixes_lcp(slice, &[]);
-            }
-            KeyData::External {
-                length,
-                digest,
-                first,
-            } => {
-                let _ = self
-                    .points
-                    .insert_hash(point_hash_external(*length, digest));
-                let prefix = overflow::read_prefix(
-                    reader,
-                    *first,
-                    *length,
-                    codec::KEY_BLOB,
-                    MAX_INDEXED_PREFIX_LEN,
-                )?;
-                let _ = self.insert_prefixes_lcp(&prefix, &[]);
-            }
         }
         Ok(())
     }

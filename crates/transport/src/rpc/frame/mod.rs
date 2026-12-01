@@ -225,7 +225,6 @@ impl FrameHeader {
         (self.flags & FLAG_RESPONSE) != 0
     }
 
-    #[allow(dead_code)]
     pub fn is_error(&self) -> bool {
         (self.flags & FLAG_ERROR) != 0
     }

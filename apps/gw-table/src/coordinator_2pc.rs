@@ -9,7 +9,7 @@ use contracts::table::{
     PrepareTransactReq, TableId, TableKey, TablePort, TableSchema, TransactId, TransactWriteAction,
     TransactWriteReq, TransactWriteResp,
 };
-use model::{Result, time::unix_now_ms};
+use model::time::unix_now_ms;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -554,10 +554,6 @@ fn request_digest(req: &TransactWriteReq) -> std::result::Result<[u8; 32], Dynam
     Ok(Sha256::digest(&bytes).into())
 }
 
-pub fn prepare_result_check(res: Result<()>) -> Result<()> {
-    res
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -566,7 +562,7 @@ mod tests {
         split_dir,
     };
     use contracts::table::{AttributeValue, ConditionExpr, KeyScalar, PrepareTransactResp};
-    use model::Error as ModelError;
+    use model::{Error as ModelError, Result};
     use std::{
         collections::BTreeMap,
         sync::{

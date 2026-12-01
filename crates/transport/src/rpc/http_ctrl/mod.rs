@@ -43,7 +43,7 @@ impl HttpCtrlClient {
         self.request(Method::POST, origin, path, body, max_reply_bytes, timeout)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn get(
         &self,
         origin: &str,
