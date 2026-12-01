@@ -24,6 +24,7 @@ impl ObjectService for UserObjects {
     contracts::delegate_object_service!(
         self, dataset => guard user(dataset) => self.0;
         open_read,
+        verified_frames_as_self,
         head_object,
         put_object,
         prepare_put,
@@ -34,50 +35,19 @@ impl ObjectService for UserObjects {
         list_objects,
         rename_object,
     );
-
-    fn verified_frames(
-        &self,
-        object: &ObjectInfo,
-    ) -> Option<&dyn contracts::frames::VerifiedFrameSource> {
-        user(object.dataset_id).ok()?;
-        self.0
-            .verified_frames(object)
-            .map(|_| self as &dyn contracts::frames::VerifiedFrameSource)
-    }
 }
 impl ObjectCloning for UserObjects {
     contracts::delegate_object_cloning!(self => self.0; domain_id, max_bytes);
-
-    fn clone_object(
-        &self,
-        domain: [u8; 16],
-        source: &ObjectInfo,
-        target: &str,
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        user(source.dataset_id)?;
-        self.0
-            .cloning()
-            .ok_or(Error::InvalidArgument("clone receiver unavailable"))?
-            .clone_object(domain, source, target, condition, metadata)
-    }
+    contracts::delegate_object_cloning!(
+        self, dataset => guard user(dataset) => self.0, "clone receiver unavailable";
+        clone_object,
+    );
 }
 impl ObjectPublication for UserObjects {
-    fn lookup_publication(&self, r: &PublicationRequest) -> Result<Option<ObjectInfo>> {
-        user(r.dataset_id)?;
-        self.0
-            .publication()
-            .ok_or(Error::InvalidArgument("publication receiver unavailable"))?
-            .lookup_publication(r)
-    }
-    fn put_object_once(&self, r: &PublicationRequest, input: &mut dyn Read) -> Result<ObjectInfo> {
-        user(r.dataset_id)?;
-        self.0
-            .publication()
-            .ok_or(Error::InvalidArgument("publication receiver unavailable"))?
-            .put_object_once(r, input)
-    }
+    contracts::delegate_object_publication!(
+        self, dataset => guard user(dataset) => self.0, "publication receiver unavailable";
+        all,
+    );
 }
 
 pub struct ScopedObjects {
@@ -273,19 +243,9 @@ impl ObjectPublication for ScopedObjects {
 }
 
 impl contracts::frames::VerifiedFrameSource for UserObjects {
-    fn get_range_frames(
-        &self,
-        o: &ObjectInfo,
-        p: u64,
-        n: u64,
-        sink: &mut dyn contracts::frames::FrameSink,
-    ) -> Result<()> {
-        user(o.dataset_id)?;
-        self.0
-            .verified_frames(o)
-            .ok_or(Error::InvalidArgument("verified receiver unavailable"))?
-            .get_range_frames(o, p, n, sink)
-    }
+    contracts::delegate_verified_frame_source!(
+        self, dataset => guard user(dataset) => self.0, "verified receiver unavailable"
+    );
 }
 impl contracts::frames::VerifiedFrameSource for ScopedObjects {
     fn get_range_frames(

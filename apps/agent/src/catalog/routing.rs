@@ -1,15 +1,12 @@
 use super::{AdmissionLease, Catalog};
 use contracts::{
     ObjectPublication, ObjectService,
-    frames::{CopyWriter, FrameSink, VerifiedFrameSource},
+    frames::{FrameSink, VerifiedFrameSource},
     puts::{BufferedPutGuard, PreparingPut, PutFuture, PutPreparation, PutWorker, VerifiedPut},
     shard::{ReadBody, ReadReply, ReadRequest, open_local},
 };
-use model::{DatasetId, Error, ObjectInfo, PublicationRequest, Result};
-use std::{
-    io::{Read, Write},
-    sync::Arc,
-};
+use model::{DatasetId, Error, ObjectInfo, Result};
+use std::{io::Write, sync::Arc};
 
 /// Routes ordinary bucket objects and shared NFS root filesystem objects.
 pub struct UserObjectRouter {
@@ -29,6 +26,7 @@ impl UserObjectRouter {
 }
 
 impl ObjectService for UserObjectRouter {
+    contracts::delegate_object_service!(self => always_self; verified_frames, publication);
     contracts::delegate_object_service!(
         self, dataset => self.route(dataset);
         open_read,
@@ -42,51 +40,17 @@ impl ObjectService for UserObjectRouter {
         list_objects,
         rename_object,
     );
-
-    fn verified_frames(&self, _object: &ObjectInfo) -> Option<&dyn VerifiedFrameSource> {
-        Some(self)
-    }
-
-    fn publication(&self) -> Option<&dyn ObjectPublication> {
-        Some(self)
-    }
 }
 
 impl ObjectPublication for UserObjectRouter {
-    fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
-        self.route(request.dataset_id)
-            .publication()
-            .ok_or(Error::InvalidArgument("publication unavailable"))?
-            .lookup_publication(request)
-    }
-
-    fn put_object_once(
-        &self,
-        request: &PublicationRequest,
-        input: &mut dyn Read,
-    ) -> Result<ObjectInfo> {
-        self.route(request.dataset_id)
-            .publication()
-            .ok_or(Error::InvalidArgument("publication unavailable"))?
-            .put_object_once(request, input)
-    }
+    contracts::delegate_object_publication!(
+        self, dataset => self.route(dataset), "publication unavailable";
+        all,
+    );
 }
 
 impl VerifiedFrameSource for UserObjectRouter {
-    fn get_range_frames(
-        &self,
-        object: &ObjectInfo,
-        offset: u64,
-        length: u64,
-        sink: &mut dyn FrameSink,
-    ) -> Result<()> {
-        let service = self.route(object.dataset_id);
-        if let Some(source) = service.verified_frames(object) {
-            source.get_range_frames(object, offset, length, sink)
-        } else {
-            service.get_range(object, offset, length, &mut CopyWriter(sink))
-        }
-    }
+    contracts::delegate_verified_frame_source!(self, dataset => self.route(dataset), fallback_copy);
 }
 
 /// Catalog-admitted object service wrapper enforcing admission leases and mountpoint collision guards.
@@ -166,6 +130,7 @@ impl AdmittedObjects {
 }
 
 impl ObjectService for AdmittedObjects {
+    contracts::delegate_object_service!(self => always_self; verified_frames, publication);
     contracts::delegate_object_service!(
         self, dataset => enter self.enter_route(dataset);
         head_object,
@@ -199,14 +164,6 @@ impl ObjectService for AdmittedObjects {
         })())
     }
 
-    fn verified_frames(&self, _object: &ObjectInfo) -> Option<&dyn VerifiedFrameSource> {
-        Some(self)
-    }
-
-    fn publication(&self) -> Option<&dyn ObjectPublication> {
-        Some(self)
-    }
-
     fn prepare_put(
         self: Arc<Self>,
         dataset: DatasetId,
@@ -238,37 +195,18 @@ impl ObjectService for AdmittedObjects {
 }
 
 impl ObjectPublication for AdmittedObjects {
-    fn lookup_publication(&self, r: &PublicationRequest) -> Result<Option<ObjectInfo>> {
-        let (_lease, service) = self.enter_route(r.dataset_id)?;
-        service
-            .publication()
-            .ok_or(Error::InvalidArgument("publication unavailable"))?
-            .lookup_publication(r)
-    }
-
-    fn put_object_once(&self, r: &PublicationRequest, input: &mut dyn Read) -> Result<ObjectInfo> {
-        let (_lease, service) = self.enter_route(r.dataset_id)?;
-        self.check_key(r.dataset_id, &r.key)?;
-        service
-            .publication()
-            .ok_or(Error::InvalidArgument("publication unavailable"))?
-            .put_object_once(r, input)
-    }
+    contracts::delegate_object_publication!(
+        self, dataset => enter self.enter_route(dataset), "publication unavailable";
+        lookup_publication,
+    );
+    contracts::delegate_object_publication!(
+        self, dataset, key => enter self.enter_route(dataset), check self.check_key(dataset, key), "publication unavailable";
+        put_object_once,
+    );
 }
 
 impl VerifiedFrameSource for AdmittedObjects {
-    fn get_range_frames(
-        &self,
-        object: &ObjectInfo,
-        offset: u64,
-        length: u64,
-        sink: &mut dyn FrameSink,
-    ) -> Result<()> {
-        let (_lease, service) = self.enter_route(object.dataset_id)?;
-        if let Some(source) = service.verified_frames(object) {
-            source.get_range_frames(object, offset, length, sink)
-        } else {
-            service.get_range(object, offset, length, &mut CopyWriter(sink))
-        }
-    }
+    contracts::delegate_verified_frame_source!(
+        self, dataset => enter self.enter_route(dataset), fallback_copy
+    );
 }

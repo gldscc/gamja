@@ -76,6 +76,10 @@ pub trait ShardService: Send + Sync {
 }
 
 /// Local capability/fallback resolution. No namespace lookup is repeated by the returned body.
+///
+/// Backends that do not override [`crate::ObjectService::open_read`] (such as remote
+/// `transport::ObjectClient` / `PooledObjectClient`, generic `storage::Storage`, and test fakes)
+/// resolve metadata once via `head_object` and stream ranges via `RangeFallbackBody`.
 pub fn open_local(
     objects: &std::sync::Arc<dyn crate::ObjectService>,
     request: ReadRequest<'_>,
@@ -85,7 +89,7 @@ pub fn open_local(
         None => {
             let object = objects.head_object(request.dataset, request.key)?;
             let frames = objects.verified_frames(&object).is_some();
-            let body = Box::new(LegacyBody {
+            let body = Box::new(RangeFallbackBody {
                 objects: objects.clone(),
                 object: object.clone(),
                 frames,
@@ -120,12 +124,15 @@ pub fn read(
     }
 }
 
-struct LegacyBody {
+/// Range-based [`ReadBody`] adapter for [`crate::ObjectService`] backends that return `None` from
+/// `open_read` (e.g. remote `ObjectClient` / `PooledObjectClient` using `get_range`, and
+/// `storage::Storage` exposing `verified_frames` without a single-shot `open_read` handle).
+struct RangeFallbackBody {
     objects: std::sync::Arc<dyn crate::ObjectService>,
     object: ObjectInfo,
     frames: bool,
 }
-impl ReadBody for LegacyBody {
+impl ReadBody for RangeFallbackBody {
     fn copy(self: Box<Self>, offset: u64, length: u64, output: &mut dyn Write) -> Result<()> {
         self.objects.get_range(&self.object, offset, length, output)
     }
@@ -139,5 +146,165 @@ impl ReadBody for LegacyBody {
                 "verified read receiver unavailable",
             ))?
             .get_range_frames(&self.object, offset, length, sink)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ObjectService,
+        frames::{FrameCredit, VerifiedFrameSource},
+    };
+    use bytes::Bytes;
+    use model::{Error, FileReference, ObjectReference};
+    use std::sync::Arc;
+
+    struct RangeOnlyBackend {
+        payload: Vec<u8>,
+        with_frames: bool,
+    }
+
+    impl VerifiedFrameSource for RangeOnlyBackend {
+        fn get_range_frames(
+            &self,
+            _object: &ObjectInfo,
+            offset: u64,
+            length: u64,
+            sink: &mut dyn FrameSink,
+        ) -> Result<()> {
+            let start = offset as usize;
+            let end = start + length as usize;
+            let credit = sink.reserve_credit()?;
+            sink.push(credit, Bytes::copy_from_slice(&self.payload[start..end]))
+        }
+    }
+
+    impl ObjectService for RangeOnlyBackend {
+        fn verified_frames(&self, _object: &ObjectInfo) -> Option<&dyn VerifiedFrameSource> {
+            self.with_frames.then_some(self as &dyn VerifiedFrameSource)
+        }
+        fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
+            Ok(ObjectInfo {
+                dataset_id: dataset,
+                key: key.to_owned(),
+                generation: 1,
+                size: self.payload.len() as u64,
+                version: ObjectVersion([0xAB; 32]),
+                content_hash: None,
+                reference: ObjectReference::File(FileReference {
+                    export_id: [1; 16],
+                    inode: 1,
+                    generation: 1,
+                    change: 1,
+                }),
+                modified_unix_seconds: None,
+                application_metadata: Vec::new(),
+            })
+        }
+        fn put_object(
+            &self,
+            _dataset: DatasetId,
+            _key: &str,
+            _input: &mut dyn Read,
+            _condition: ObjectCondition,
+            _application_metadata: &[u8],
+        ) -> Result<ObjectInfo> {
+            Err(Error::InvalidArgument("unused"))
+        }
+        fn get_range(
+            &self,
+            _object: &ObjectInfo,
+            offset: u64,
+            length: u64,
+            output: &mut dyn Write,
+        ) -> Result<()> {
+            let start = offset as usize;
+            let end = start + length as usize;
+            output.write_all(&self.payload[start..end])?;
+            Ok(())
+        }
+        fn delete_object(
+            &self,
+            _dataset: DatasetId,
+            _key: &str,
+            _condition: ObjectCondition,
+        ) -> Result<()> {
+            Err(Error::InvalidArgument("unused"))
+        }
+        fn list_objects(
+            &self,
+            _dataset: DatasetId,
+            _prefix: &str,
+            _after: Option<&str>,
+            _limit: usize,
+        ) -> Result<ObjectPage> {
+            Err(Error::InvalidArgument("unused"))
+        }
+        fn rename_object(&self, _dataset: DatasetId, _src: &str, _dst: &str) -> Result<()> {
+            Err(Error::InvalidArgument("unused"))
+        }
+    }
+
+    struct CaptureSink(Vec<u8>);
+    impl FrameSink for CaptureSink {
+        fn frame_bytes(&self) -> usize {
+            64
+        }
+        fn reserve_credit(&mut self) -> Result<FrameCredit> {
+            Ok(Box::new(()))
+        }
+        fn push(&mut self, _credit: FrameCredit, bytes: Bytes) -> Result<()> {
+            self.0.extend_from_slice(&bytes);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn range_fallback_body_supports_copy_and_optional_frames() -> Result<()> {
+        let remote_like: Arc<dyn ObjectService> = Arc::new(RangeOnlyBackend {
+            payload: b"hello world".to_vec(),
+            with_frames: false,
+        });
+        let reply = read(
+            &remote_like,
+            ReadRequest {
+                dataset: DatasetId(5),
+                key: "k.txt",
+                expected_version: Some(ObjectVersion([0xAB; 32])),
+            },
+        )?;
+        assert!(!reply.body.supports_frames());
+        let mut out = Vec::new();
+        reply.body.copy(6, 5, &mut out)?;
+        assert_eq!(out, b"world");
+
+        let conflict = read(
+            &remote_like,
+            ReadRequest {
+                dataset: DatasetId(5),
+                key: "k.txt",
+                expected_version: Some(ObjectVersion([0x00; 32])),
+            },
+        );
+        assert!(matches!(conflict, Err(Error::Conflict(_))));
+
+        let frame_backed: Arc<dyn ObjectService> = Arc::new(RangeOnlyBackend {
+            payload: b"hello world".to_vec(),
+            with_frames: true,
+        });
+        let frame_reply = read(
+            &frame_backed,
+            ReadRequest {
+                dataset: DatasetId(5),
+                key: "k.txt",
+                expected_version: None,
+            },
+        )?;
+        assert!(frame_reply.body.supports_frames());
+        let mut sink = CaptureSink(Vec::new());
+        frame_reply.body.frames(0, 5, &mut sink)?;
+        assert_eq!(sink.0, b"hello");
+        Ok(())
     }
 }

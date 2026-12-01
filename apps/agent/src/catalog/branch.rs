@@ -3,8 +3,7 @@
 use contracts::{
     ObjectService,
     branch::{AsOfPoint, BranchId, BranchSelector},
-    frames::VerifiedFrameSource,
-    puts::{PutPreparation, VerifiedBufferedPut},
+    puts::VerifiedBufferedPut,
     shard::ReadReply,
 };
 use model::{DatasetId, ObjectCondition, ObjectInfo, ObjectPage, PreparedReceipt, Result};
@@ -118,6 +117,11 @@ impl BranchObjectRouter {
 
 impl ObjectService for BranchObjectRouter {
     contracts::delegate_object_service!(self => self.inner; publication);
+    contracts::delegate_object_service!(
+        self, key => when !key.starts_with(BRANCH_ENVELOPE_PREFIX) => self.inner;
+        verified_frames,
+        prepare_put,
+    );
 
     fn open_read(&self, dataset: DatasetId, key: &str) -> Option<Result<ReadReply>> {
         if !key.starts_with(BRANCH_ENVELOPE_PREFIX) {
@@ -136,13 +140,6 @@ impl ObjectService for BranchObjectRouter {
             Ok(None) => self.inner.open_read(dataset, key),
             Err(e) => Some(Err(e)),
         }
-    }
-
-    fn verified_frames(&self, object: &ObjectInfo) -> Option<&dyn VerifiedFrameSource> {
-        if object.key.starts_with(BRANCH_ENVELOPE_PREFIX) {
-            return None;
-        }
-        self.inner.verified_frames(object)
     }
 
     fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
@@ -183,18 +180,6 @@ impl ObjectService for BranchObjectRouter {
                 .inner
                 .put_object(dataset, key, input, condition, metadata),
         }
-    }
-
-    fn prepare_put(
-        self: Arc<Self>,
-        dataset: DatasetId,
-        key: &str,
-        bytes: usize,
-    ) -> Result<Option<PutPreparation>> {
-        if key.starts_with(BRANCH_ENVELOPE_PREFIX) {
-            return Ok(None);
-        }
-        Arc::clone(&self.inner).prepare_put(dataset, key, bytes)
     }
 
     fn put_object_bytes(

@@ -6,7 +6,7 @@ use contracts::{
     ObjectCloning, ObjectPublication, ObjectService, StateMutation, StatePage, StateStore,
     StateValue,
     events::CloudEvent,
-    frames::{CopyWriter, FrameSink, VerifiedFrameSource},
+    frames::VerifiedFrameSource,
     puts::{PreparingPut, PutFuture, PutPreparation, PutWorker, VerifiedBufferedPut, VerifiedPut},
     security_shield::{QuarantinedPrincipal, ShieldPolicy},
     state::RecordVisit,
@@ -135,14 +135,14 @@ impl ObjectService for ShieldObjectService {
         publication_as_self,
     );
     contracts::delegate_object_service!(
-        self, dataset => guard self.check_read() => self.inner;
+        self => guard self.check_read() => self.inner;
         open_read,
         head_object,
         get_range,
         list_objects,
     );
     contracts::delegate_object_service!(
-        self, dataset => guard self.check_write() => self.inner;
+        self => guard self.check_write() => self.inner;
         rename_object,
     );
 
@@ -258,21 +258,10 @@ impl ObjectService for ShieldObjectService {
 
 impl ObjectCloning for ShieldObjectService {
     contracts::delegate_object_cloning!(self => self.inner; domain_id, max_bytes);
-
-    fn clone_object(
-        &self,
-        domain: [u8; 16],
-        source: &ObjectInfo,
-        target: &str,
-        condition: ObjectCondition,
-        metadata: &[u8],
-    ) -> Result<ObjectInfo> {
-        let _principal = self.check_write()?;
-        self.inner
-            .cloning()
-            .ok_or(Error::InvalidArgument("object cloning unavailable"))?
-            .clone_object(domain, source, target, condition, metadata)
-    }
+    contracts::delegate_object_cloning!(
+        self => guard self.check_write() => self.inner, "object cloning unavailable";
+        clone_object,
+    );
 }
 
 impl ObjectPublication for ShieldObjectService {
@@ -306,21 +295,9 @@ impl ObjectPublication for ShieldObjectService {
 }
 
 impl VerifiedFrameSource for ShieldObjectService {
-    fn get_range_frames(
-        &self,
-        object: &ObjectInfo,
-        offset: u64,
-        length: u64,
-        sink: &mut dyn FrameSink,
-    ) -> Result<()> {
-        self.check_read()?;
-        if let Some(source) = self.inner.verified_frames(object) {
-            source.get_range_frames(object, offset, length, sink)
-        } else {
-            self.inner
-                .get_range(object, offset, length, &mut CopyWriter(sink))
-        }
-    }
+    contracts::delegate_verified_frame_source!(
+        self => guard self.check_read() => self.inner, fallback_copy
+    );
 }
 
 /// [`StateStore`] adapter exposing `__gamja_shield` over `:7000` for gateways and ops.
