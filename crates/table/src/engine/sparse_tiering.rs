@@ -70,7 +70,7 @@ impl TableEngine {
         term_ids: Option<&[u32]>,
         tier: &dyn ColdVectorTierPort,
     ) -> Result<ColdSealReport> {
-        let _maint_guard = self.vector_maint_lock.lock();
+        let _maint_guard = self.vector_registry.lock_maint();
         let schema = self.get_table_schema(table_id)?;
         let _sidx = schema
             .sparse_indexes
@@ -204,10 +204,9 @@ impl TableEngine {
 
         self.bridge.after_commit(&ctx, self.store.generation()?)?;
         self.invalidate_sparse_index(table_id, sidx_id);
-        self.vector_perf
-            .adjust_hot_extent_bytes(0, deleted_hot_bytes);
-        self.vector_perf
-            .cold_lrc_segment_bytes
+        let perf = self.cold_runtime.perf();
+        perf.adjust_hot_extent_bytes(0, deleted_hot_bytes);
+        perf.cold_lrc_segment_bytes
             .store(segment_bytes, Ordering::Relaxed);
 
         Ok(ColdSealReport {
@@ -227,31 +226,31 @@ impl TableEngine {
     ) -> Result<Arc<BTreeMap<u32, Arc<PostingList>>>> {
         let version = manifest.stripe_manifest.manifest_epoch;
         let cache_key = (table_id, sidx_id, bucket_id, version);
-        if let Some(hit) = self.cold_sparse_cache.get(&cache_key) {
-            self.vector_perf.cold_cache_hits_total.inc();
+        let perf = self.cold_runtime.perf();
+        if let Some(hit) = self.cold_runtime.cold_sparse_cache().get(&cache_key) {
+            perf.cold_cache_hits_total.inc();
             return Ok(hit);
         }
 
-        self.vector_perf.cold_cache_misses_total.inc();
-        let tier = self.cold_tier.as_deref().ok_or(Error::InvalidArgument(
-            "cold vector tier port not configured on TableEngine",
-        ))?;
+        perf.cold_cache_misses_total.inc();
+        let tier = self.cold_runtime.require_cold_tier()?;
         let (decoded, fetched) = load_cold_sparse_bucket_direct(tier, manifest, bucket_id)?;
-        self.vector_perf.cold_lrc_range_bytes_total.add(fetched);
+        perf.cold_lrc_range_bytes_total.add(fetched);
         let approx = approx_sparse_bucket_mem_bytes(&decoded);
         let wrapped: BTreeMap<u32, Arc<PostingList>> = decoded
             .into_iter()
             .map(|(tid, list)| (tid, Arc::new(list)))
             .collect();
         let arc = Arc::new(wrapped);
-        self.cold_sparse_cache
+        self.cold_runtime
+            .cold_sparse_cache()
             .insert(cache_key, Arc::clone(&arc), approx);
         Ok(arc)
     }
 
     pub(crate) fn invalidate_sparse_index(&self, table_id: TableId, sidx_id: u32) {
-        self.sparse_indexes.remove(&(table_id, sidx_id));
-        self.cold_sparse_cache.invalidate_index(table_id, sidx_id);
+        self.vector_registry.invalidate_sparse(table_id, sidx_id);
+        self.cold_runtime.invalidate_sparse_index(table_id, sidx_id);
     }
 }
 

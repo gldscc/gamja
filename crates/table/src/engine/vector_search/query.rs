@@ -177,7 +177,7 @@ impl TableEngine {
                 continue;
             }
             let r_key = keys::row_key(req.table_id, &key)?;
-            self.vector_perf.record_item_hydration_read();
+            self.cold_runtime.perf().record_item_hydration_read();
             let Some(raw_row) = snap.get(&r_key)? else {
                 continue;
             };

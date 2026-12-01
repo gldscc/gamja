@@ -47,7 +47,7 @@ impl TableEngine {
         let commit_gen = {
             // Serialize global schema directory / name-pointer DDL across all tables while
             // acquiring the target table's write shard inside `execute_write_tx` (`ddl_lock` -> shard).
-            let _ddl_guard = self.ddl_lock.lock();
+            let _ddl_guard = self.schema_catalog.lock_ddl();
             self.execute_write_tx(schema.id, &ctx, |tx| {
                 if tx.get(&global_id_key)?.is_some() || tx.get(&global_name_key)?.is_some() {
                     return Err(Error::Conflict("table id or name already exists".into()));
@@ -62,7 +62,7 @@ impl TableEngine {
                 Ok(())
             })?;
             let commit_gen = self.store.generation()?;
-            self.schema_cache.record_created(schema, commit_gen);
+            self.schema_catalog.record_created(schema, commit_gen);
             commit_gen
         };
         self.bridge.after_commit(&ctx, commit_gen)?;
@@ -84,11 +84,12 @@ impl TableEngine {
         self.bridge.before_write(&ctx)?;
 
         {
-            let _ddl_guard = self.ddl_lock.lock();
+            let _ddl_guard = self.schema_catalog.lock_ddl();
             let _write_guard = self.lock_write_shard(table_id);
             let plan = self.plan_table_delete(table_id)?;
             self.execute_table_delete_batches(table_id, &ctx, &plan)?;
-            self.vector_perf
+            self.cold_runtime
+                .perf()
                 .adjust_hot_extent_bytes(0, plan.deleted_extent_bytes);
         }
 
@@ -173,12 +174,12 @@ impl TableEngine {
                 wtx.delete(&plan.local_schema_key)?;
                 wtx.delete(&plan.global_id_key)?;
                 wtx.delete(&plan.global_name_key)?;
-                self.schema_cache.begin_delete(table_id);
+                self.schema_catalog.begin_delete(table_id);
             }
             self.commit_write_tx_locked(table_id, ctx, wtx)?;
             if is_final_batch {
                 let commit_gen = self.store.generation()?;
-                self.schema_cache
+                self.schema_catalog
                     .finish_delete(table_id, &plan.schema_name, commit_gen);
                 break;
             }
@@ -188,33 +189,7 @@ impl TableEngine {
 
     fn purge_table_caches(&self, table_id: TableId) {
         self.ops.remove(&table_id);
-        self.spfresh_indexes.retain(|&(tid, _), _| tid != table_id);
-        self.spfresh_gens.update_if(
-            |gens| gens.keys().any(|&(tid, _)| tid == table_id),
-            |gens| {
-                for (&(tid, _), state) in gens.iter() {
-                    if tid == table_id {
-                        state.bump();
-                    }
-                }
-                gens.retain(|&(tid, _), _| tid != table_id);
-            },
-        );
-        self.vec_delta_trackers.update_if(
-            |trackers| trackers.keys().any(|&(tid, _)| tid == table_id),
-            |trackers| {
-                for (&(tid, _), tracker) in trackers.iter() {
-                    if tid == table_id {
-                        tracker.reset_unknown();
-                    }
-                }
-                trackers.retain(|&(tid, _), _| tid != table_id);
-            },
-        );
-        self.payload_indexes.remove(&table_id);
-        self.sparse_indexes.retain(|&(tid, _), _| tid != table_id);
-        self.multivec_indexes.retain(|&(tid, _), _| tid != table_id);
-        self.cold_cache.invalidate_table(table_id);
-        self.cold_sparse_cache.invalidate_table(table_id);
+        self.vector_registry.purge_table(table_id);
+        self.cold_runtime.invalidate_table(table_id);
     }
 }

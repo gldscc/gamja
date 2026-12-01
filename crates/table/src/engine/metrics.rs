@@ -22,25 +22,14 @@ pub(crate) struct AtomicTableOps {
 impl TableEngine {
     /// Returns lock-free atomic vector performance counters for this engine.
     pub fn atomic_vector_perf_metrics(&self) -> &Arc<AtomicVectorPerfMetrics> {
-        &self.vector_perf
+        self.cold_runtime.perf()
     }
 
     /// Captures a point-in-time snapshot of all vector performance counters, including
     /// active per-index `MicroBatchFusion` counters.
     pub fn vector_perf_metrics(&self) -> VectorPerfMetricsSnapshot {
-        let mut snap = self.vector_perf.snapshot();
-        for cached in self.spfresh_indexes.load().values() {
-            let ms = cached.microbatch.stats();
-            snap.microbatch_fused_batches_total = snap
-                .microbatch_fused_batches_total
-                .saturating_add(ms.fused_batches);
-            snap.microbatch_fused_queries_total = snap
-                .microbatch_fused_queries_total
-                .saturating_add(ms.fused_queries);
-            snap.microbatch_bypassed_total = snap
-                .microbatch_bypassed_total
-                .saturating_add(ms.bypassed_count);
-        }
+        let mut snap = self.cold_runtime.perf().snapshot();
+        self.vector_registry.accumulate_microbatch_stats(&mut snap);
         snap
     }
 

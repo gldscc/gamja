@@ -269,7 +269,7 @@ impl TableEngine {
         list_ids: Option<&[PostingListId]>,
         tier: &dyn ColdVectorTierPort,
     ) -> Result<ColdSealReport> {
-        let _maint_guard = self.vector_maint_lock.lock();
+        let _maint_guard = self.vector_registry.lock_maint();
         let schema = self.get_table_schema(table_id)?;
         let _vidx = schema
             .vector_indexes
@@ -397,10 +397,9 @@ impl TableEngine {
 
         self.bridge.after_commit(&ctx, self.store.generation()?)?;
         self.invalidate_spfresh_index(table_id, vidx_id);
-        self.vector_perf
-            .adjust_hot_extent_bytes(0, deleted_hot_bytes);
-        self.vector_perf
-            .cold_lrc_segment_bytes
+        let perf = self.cold_runtime.perf();
+        perf.adjust_hot_extent_bytes(0, deleted_hot_bytes);
+        perf.cold_lrc_segment_bytes
             .store(segment_bytes, Ordering::Relaxed);
 
         Ok(ColdSealReport {
@@ -421,15 +420,14 @@ impl TableEngine {
         let entry = manifest.lists.get(&list_id).ok_or(Error::NotFound)?;
         let version = manifest.stripe_manifest.manifest_epoch;
         let cache_key = (table_id, vidx_id, list_id, version);
-        if let Some(hit) = self.cold_cache.get(&cache_key) {
-            self.vector_perf.cold_cache_hits_total.inc();
+        let perf = self.cold_runtime.perf();
+        if let Some(hit) = self.cold_runtime.cold_cache().get(&cache_key) {
+            perf.cold_cache_hits_total.inc();
             return Ok(hit);
         }
 
-        self.vector_perf.cold_cache_misses_total.inc();
-        let tier = self.cold_tier.as_deref().ok_or(Error::InvalidArgument(
-            "cold vector tier port not configured on TableEngine",
-        ))?;
+        perf.cold_cache_misses_total.inc();
+        let tier = self.cold_runtime.require_cold_tier()?;
         let mut buf = Vec::with_capacity(entry.byte_len as usize);
         let fetched = tier.read_range_direct(
             &manifest.stripe_manifest,
@@ -438,7 +436,7 @@ impl TableEngine {
             Some(entry.digest),
             &mut buf,
         )?;
-        self.vector_perf.cold_lrc_range_bytes_total.add(fetched);
+        perf.cold_lrc_range_bytes_total.add(fetched);
         if buf.len() != entry.byte_len as usize {
             return Err(corrupt("Cold Tier 2 posting list range length mismatch"));
         }
@@ -447,7 +445,9 @@ impl TableEngine {
         list.raw_vecs.shrink_to_fit();
         let approx = approx_posting_list_mem_bytes(&list);
         let arc = Arc::new(list);
-        self.cold_cache.insert(cache_key, Arc::clone(&arc), approx);
+        self.cold_runtime
+            .cold_cache()
+            .insert(cache_key, Arc::clone(&arc), approx);
         Ok(arc)
     }
 
@@ -462,9 +462,7 @@ impl TableEngine {
         if targets.is_empty() {
             return Ok(());
         }
-        let tier = self.cold_tier.as_deref().ok_or(Error::InvalidArgument(
-            "cold vector tier port not configured on TableEngine",
-        ))?;
+        let tier = self.cold_runtime.require_cold_tier()?;
         let raw_stride = raw_encoding.bytes_per_vec(dim);
 
         // Targets arrive sorted by (list_id, slot); coalesce contiguous spans per list.
@@ -496,7 +494,10 @@ impl TableEngine {
                 None,
                 &mut span_buf,
             )?;
-            self.vector_perf.cold_lrc_range_bytes_total.add(fetched);
+            self.cold_runtime
+                .perf()
+                .cold_lrc_range_bytes_total
+                .add(fetched);
             if span_buf.len() != span_len {
                 return Err(corrupt("Cold Tier 2 raw vector range length mismatch"));
             }

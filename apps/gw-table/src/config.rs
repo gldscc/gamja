@@ -8,10 +8,24 @@ use std::{
     path::{Path, PathBuf},
 };
 use transport::{
-    BootstrapConfig, DEFAULT_CONFIG_BYTES, EnvReader, default_agent_wait_secs, default_connections,
-    default_drain_secs, default_metrics_bind, default_timeout_secs, default_true, loopback_addr,
-    read_bounded_utf8_config, resolve_relative_path, split_csv_entries,
-    validate_distinct_metrics_port,
+    BootstrapConfig, EnvReader, default_agent_wait_secs, default_connections, default_drain_secs,
+    default_metrics_bind, default_timeout_secs, default_true,
+    gateway::{
+        GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
+        GatewayRuntimeLimits, load_gateway_config_from_env, read_gateway_config_file,
+    },
+    loopback_addr, resolve_relative_path, split_csv_entries,
+};
+
+const BASE_SPEC: GatewayBaseSpec = GatewayBaseSpec {
+    service_name: "gamja-gw-table",
+    bind_env_key: "GAMJA_TABLE_BIND",
+    invalid_bind_err: "invalid GAMJA_TABLE_BIND",
+    config_too_large_err: "gamja-gw-table config exceeds 128 KiB",
+    config_utf8_err: "gamja-gw-table config must be UTF-8",
+    invalid_toml_err: "invalid gamja-gw-table TOML config",
+    invalid_limits_err: "invalid gamja-gw-table resource limits",
+    port_collision_err: "table gateway bind and metrics_bind cannot share a port",
 };
 
 /// Optional TOML bootstrap block (env `GAMJA_CONTROLLER` / `GAMJA_AGENT` takes precedence).
@@ -118,9 +132,11 @@ pub struct TableGatewayConfig {
 
 impl Default for TableGatewayConfig {
     fn default() -> Self {
+        let base = GatewayBaseConfig::with_bind(default_bind());
+        let runtime = GatewayRuntimeLimits::with_blocking_workers(default_blocking_workers());
         Self {
-            bind: default_bind(),
-            metrics_bind: default_metrics_bind(),
+            bind: base.bind,
+            metrics_bind: base.metrics_bind,
             work_directory: default_work_dir(),
             region: default_region(),
             require_sigv4: true,
@@ -128,15 +144,15 @@ impl Default for TableGatewayConfig {
             iam_policies: BTreeMap::new(),
             use_identity_authority: true,
             auth: AuthSettings::default(),
-            bootstrap: None,
+            bootstrap: base.bootstrap,
             max_connections: default_connections(),
             max_active_requests: default_active_requests(),
-            max_blocking_workers: default_blocking_workers(),
-            io_worker_threads: None,
+            max_blocking_workers: runtime.max_blocking_workers,
+            io_worker_threads: runtime.io_worker_threads,
             max_body_bytes: default_max_body_bytes(),
             request_timeout_seconds: default_timeout_secs(),
-            drain_timeout_seconds: default_drain_secs(),
-            agent_wait_seconds: default_agent_wait_secs(),
+            drain_timeout_seconds: base.drain_timeout_seconds,
+            agent_wait_seconds: base.agent_wait_seconds,
             max_clock_skew_seconds: default_clock_skew_secs(),
             default_rcu: 0,
             default_wcu: 0,
@@ -147,20 +163,48 @@ impl Default for TableGatewayConfig {
 }
 
 impl TableGatewayConfig {
+    /// Borrow the shared base gateway settings (`bind`, metrics, drain, agent wait, bootstrap).
+    pub fn base(&self) -> GatewayBaseView<'_> {
+        GatewayBaseView {
+            bind: self.bind,
+            metrics_bind: self.metrics_bind,
+            drain_timeout_seconds: self.drain_timeout_seconds,
+            agent_wait_seconds: self.agent_wait_seconds,
+            bootstrap: self.bootstrap.as_ref(),
+        }
+    }
+
+    /// Materialize an owned [`GatewayBaseConfig`] snapshot of the shared base fields.
+    pub fn to_base_config(&self) -> GatewayBaseConfig {
+        self.base().to_owned_config()
+    }
+
+    /// Return the shared async runtime worker limits.
+    pub const fn runtime_limits(&self) -> GatewayRuntimeLimits {
+        GatewayRuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
+    }
+
+    fn base_mut(&mut self) -> GatewayBaseViewMut<'_> {
+        GatewayBaseViewMut {
+            bind: &mut self.bind,
+            metrics_bind: &mut self.metrics_bind,
+            drain_timeout_seconds: &mut self.drain_timeout_seconds,
+            agent_wait_seconds: &mut self.agent_wait_seconds,
+            bootstrap: &mut self.bootstrap,
+        }
+    }
+
     pub fn read(path: &Path) -> Result<Self> {
-        let text = read_bounded_utf8_config(
+        read_gateway_config_file(
             path,
-            DEFAULT_CONFIG_BYTES,
-            "gamja-gw-table config exceeds 128 KiB",
-            "gamja-gw-table config must be UTF-8",
-        )?;
-        let mut cfg: Self = toml::from_str(&text)
-            .map_err(|_| Error::InvalidArgument("invalid gamja-gw-table TOML config"))?;
-        let base = path.parent().unwrap_or_else(|| Path::new("."));
-        resolve_relative_path(base, &mut cfg.work_directory);
-        cfg.apply_env_with(|k| std::env::var(k).ok())?;
-        cfg.validate()?;
-        Ok(cfg)
+            &BASE_SPEC,
+            |text| {
+                toml::from_str(text).map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err))
+            },
+            |base, cfg| resolve_relative_path(base, &mut cfg.work_directory),
+            |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
+            Self::validate,
+        )
     }
 
     pub fn from_env() -> Result<Self> {
@@ -168,20 +212,12 @@ impl TableGatewayConfig {
     }
 
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let mut cfg = Self::default();
-        cfg.apply_env_with(get)?;
-        cfg.validate()?;
-        Ok(cfg)
+        load_gateway_config_from_env(get, Self::apply_env_with, Self::validate)
     }
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        env.set_parsed(
-            "GAMJA_TABLE_BIND",
-            &mut self.bind,
-            "invalid GAMJA_TABLE_BIND",
-        )?;
-        env.set_metrics_bind(&mut self.metrics_bind)?;
+        self.base_mut().apply_env(&env, &BASE_SPEC)?;
         env.set_path("GAMJA_TABLE_WORK_DIR", &mut self.work_directory);
         env.set_str("GAMJA_TABLE_REGION", &mut self.region);
         env.apply_origin_security_env(
@@ -200,10 +236,6 @@ impl TableGatewayConfig {
             "GAMJA_TABLE_MAX_BLOCKING_WORKERS",
             &mut self.max_blocking_workers,
             "invalid GAMJA_TABLE_MAX_BLOCKING_WORKERS",
-        )?;
-        env.apply_drain_and_agent_wait(
-            &mut self.drain_timeout_seconds,
-            &mut self.agent_wait_seconds,
         )?;
         env.set_bool("GAMJA_TABLE_USE_IDENTITY", &mut self.use_identity_authority)?;
         env.set_bool("GAMJA_TABLE_REQUIRE_SIGV4", &mut self.require_sigv4)?;
@@ -229,11 +261,11 @@ impl TableGatewayConfig {
                 policy_json: None,
             });
         }
-        env.apply_bootstrap_settings(&mut self.bootstrap)
+        Ok(())
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        BootstrapSettings::resolve(self.bootstrap.as_ref(), "gamja-gw-table")
+        self.base().build_bootstrap_config(BASE_SPEC.service_name)
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -253,30 +285,18 @@ impl TableGatewayConfig {
             || self.max_connections > 512
             || self.max_active_requests == 0
             || self.max_active_requests > 256
-            || self.max_blocking_workers == 0
-            || self.max_blocking_workers > 128
-            || self.io_worker_threads.is_some_and(|w| w == 0 || w > 64)
             || !(4096..=64 * 1024 * 1024).contains(&self.max_body_bytes)
             || self.request_timeout_seconds == 0
-            || !(5..=600).contains(&self.drain_timeout_seconds)
             || self.burst_seconds == 0
             || self.burst_seconds > 300
             || self.directory_cache_capacity == 0
             || self.directory_cache_capacity > 1_048_576
         {
-            return Err(Error::InvalidArgument(
-                "invalid gamja-gw-table resource limits",
-            ));
+            return Err(Error::InvalidArgument(BASE_SPEC.invalid_limits_err));
         }
-        validate_distinct_metrics_port(
-            self.bind,
-            self.metrics_bind,
-            "table gateway bind and metrics_bind cannot share a port",
-        )?;
-        if self.bootstrap.is_some() {
-            let _ = self.build_bootstrap_config()?;
-        }
-        Ok(())
+        self.runtime_limits()
+            .validate(128, BASE_SPEC.invalid_limits_err)?;
+        self.base().validate(&BASE_SPEC)
     }
 }
 

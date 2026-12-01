@@ -208,7 +208,11 @@ impl TableEngine {
             Some(_) => return Err(corrupt("invalid payload_ver length")),
             None => 0,
         };
-        if let Some(cached) = self.payload_indexes.load().get(&schema.id)
+        if let Some(cached) = self
+            .vector_registry
+            .payload_indexes()
+            .load()
+            .get(&schema.id)
             && cached.version == disk_ver
         {
             return Ok(Arc::clone(cached));
@@ -255,7 +259,8 @@ impl TableEngine {
             key_to_doc,
         });
         Ok(self
-            .payload_indexes
+            .vector_registry
+            .payload_indexes()
             .insert_unless(schema.id, opened, |existing| existing.version == disk_ver))
     }
 
@@ -271,7 +276,11 @@ impl TableEngine {
             Some(raw) => SparseIndexMeta::decode(&raw)?,
             None => SparseIndexMeta::default(),
         };
-        if let Some(cached) = self.sparse_indexes.load().get(&(table_id, sidx_id))
+        if let Some(cached) = self
+            .vector_registry
+            .sparse_indexes()
+            .load()
+            .get(&(table_id, sidx_id))
             && cached.version == meta.version
         {
             return Ok(Arc::clone(cached));
@@ -298,11 +307,11 @@ impl TableEngine {
             cold_manifest,
             hot_buckets: HotSparseBuckets::new(),
         });
-        Ok(self
-            .sparse_indexes
-            .insert_unless((table_id, sidx_id), opened, |existing| {
-                existing.version == meta.version
-            }))
+        Ok(self.vector_registry.sparse_indexes().insert_unless(
+            (table_id, sidx_id),
+            opened,
+            |existing| existing.version == meta.version,
+        ))
     }
 
     pub(crate) fn get_or_open_multivec_index(
@@ -318,7 +327,11 @@ impl TableEngine {
             Some(_) => return Err(corrupt("invalid mv_ver length")),
             None => 0,
         };
-        if let Some(cached) = self.multivec_indexes.load().get(&(table_id, mv_id))
+        if let Some(cached) = self
+            .vector_registry
+            .multivec_indexes()
+            .load()
+            .get(&(table_id, mv_id))
             && cached.version == disk_ver
         {
             return Ok(Arc::clone(cached));
@@ -341,11 +354,11 @@ impl TableEngine {
             version: disk_ver,
             index,
         });
-        Ok(self
-            .multivec_indexes
-            .insert_unless((table_id, mv_id), opened, |existing| {
-                existing.version == disk_ver
-            }))
+        Ok(self.vector_registry.multivec_indexes().insert_unless(
+            (table_id, mv_id),
+            opened,
+            |existing| existing.version == disk_ver,
+        ))
     }
 }
 

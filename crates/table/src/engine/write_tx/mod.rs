@@ -389,7 +389,7 @@ impl TableEngine {
     ) -> Result<T> {
         let _guard = self.lock_write_shard(table_id);
         let snap = self.store.snapshot()?;
-        let mut wtx = TableWriteTx::new(snap).with_cold_tier(self.cold_tier.clone());
+        let mut wtx = TableWriteTx::new(snap).with_cold_tier(self.cold_runtime.cold_tier_cloned());
         let out = f(&mut wtx)?;
         self.commit_write_tx_locked(table_id, ctx, wtx)?;
         Ok(out)
@@ -422,7 +422,8 @@ impl TableEngine {
         self.note_local_write_commit(ctx, pre_gen);
         delta_guard.finish(self.store.generation().unwrap_or(0));
         if hybrid_added > 0 || hybrid_removed > 0 {
-            self.vector_perf
+            self.cold_runtime
+                .perf()
                 .adjust_hot_extent_bytes(hybrid_added, hybrid_removed);
         }
         Ok(())
