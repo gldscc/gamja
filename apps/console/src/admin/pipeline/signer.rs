@@ -3,7 +3,7 @@
 use super::super::ops::CONFIRMATION_TTL_SECS;
 use crate::shared::now_secs;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use model::{Error, Result};
 use sha2::Sha256;
 use zeroize::Zeroizing;

@@ -15,7 +15,7 @@ use gamja_gw_s3::{
     config::{BootstrapSettings, StaticCredential},
     outbox::AUTO_RAG_STATE_NS,
 };
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use model::{
     DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
 };

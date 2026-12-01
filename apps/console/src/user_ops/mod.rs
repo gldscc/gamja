@@ -24,7 +24,7 @@ use crate::{
 use auth::Authority;
 use bytes::Bytes;
 use contracts::StateStore;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use http::{HeaderValue, Method, Request};
 use http_body_util::Full;
 use model::{Error, Result};

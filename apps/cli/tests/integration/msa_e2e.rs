@@ -21,7 +21,7 @@ use contracts::{
     },
 };
 use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use model::{DatasetId, MutexExt, ObjectCondition};
 use nfs_v4::{
     ArgOp, CompoundArgs, CompoundRes, CreateMode4, LockOwner4, LockType4, Locker4, OpenClaim4,
