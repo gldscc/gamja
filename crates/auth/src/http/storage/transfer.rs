@@ -8,7 +8,7 @@ pub(crate) fn boxed(response: Response<Full<Bytes>>) -> Reply {
 }
 fn denied(error: Error) -> Reply {
     if crate::quarantine::QuarantineSet::is_quarantine_error(&error) {
-        return boxed(text(403, contracts::QUARANTINED_PRINCIPAL_MESSAGE));
+        return boxed(text(403, contracts::QUARANTINED_MSG));
     }
     boxed(text(error.http_status(), "file request denied"))
 }

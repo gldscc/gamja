@@ -7,10 +7,7 @@ use crate::{
     blob::{NativeBlob, journal::Frame},
 };
 use contracts::shard::{ReadBody, ReadReply};
-use model::{
-    DatasetId, Error, MAX_APPLICATION_METADATA_BYTES, ObjectInfo, ObjectPage, ObjectReference,
-    Result,
-};
+use model::{DatasetId, Error, MAX_META_BYTES, ObjectInfo, ObjectPage, ObjectReference, Result};
 use std::{cmp::Ordering, io::Write, ops::Range, sync::Arc};
 use volume::{
     Address, Snapshot, Store,
@@ -184,9 +181,7 @@ impl View {
             });
             return Ok(ReadReply { object, body });
         }
-        let mut memory = pool
-            .store
-            .reserve_memory(MAX_APPLICATION_METADATA_BYTES + 4 * 4096)?;
+        let mut memory = pool.store.reserve_memory(MAX_META_BYTES + 4 * 4096)?;
         let (object, metadata, snapshot) = pool.metadata.describe_at(snapshot, dataset, key)?;
         let object = ObjectInfo::from_blob(object, metadata)?;
         let retained = object.key.capacity()

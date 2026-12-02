@@ -13,7 +13,7 @@ use contracts::{
     },
 };
 use model::{Error, Result};
-use pki::unix_now_ms;
+use pki::now_ms;
 use transport::{
     QuarantineRequest, RestoreWormReply, RestoreWormRequest, SealWormRequest, UnquarantineReply,
 };
@@ -44,7 +44,7 @@ impl<'a> ShieldService<'a> {
     pub fn update_policy(&self, policy: &ShieldPolicy) -> Result<ShieldPolicy> {
         policy.validate()?;
         self.ctx.require_leader()?;
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let audit = self.ctx.audit(
             now_ms,
             "shield_policy_update",
@@ -66,7 +66,7 @@ impl<'a> ShieldService<'a> {
     pub fn seal_worm_snapshot(&self, req: &SealWormRequest) -> Result<WormLockRecord> {
         req.validate()?;
         self.ctx.require_leader()?;
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let sealed_at_ms = req.sealed_at_ms.unwrap_or(now_ms);
         let retain_until_ms = match req.retain_until_ms {
             Some(ts) => ts,
@@ -134,7 +134,7 @@ impl<'a> ShieldService<'a> {
             .reason
             .clone()
             .unwrap_or_else(|| "operator-approved WORM snapshot restore".to_owned());
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let audit = self.ctx.audit(
             now_ms,
             "shield_worm_restore",
@@ -167,7 +167,7 @@ impl<'a> ShieldService<'a> {
     pub fn delete_worm_lock(&self, lock_id: &str) -> Result<WormLockRecord> {
         self.ctx.require_leader()?;
         let prior = (*self.ctx.store().get_worm_lock(lock_id)?).clone();
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let audit = self.ctx.audit(
             now_ms,
             "shield_worm_delete",
@@ -187,7 +187,7 @@ impl<'a> ShieldService<'a> {
     pub fn quarantine_principal(&self, req: &QuarantineRequest) -> Result<QuarantinedPrincipal> {
         req.validate()?;
         self.ctx.require_leader()?;
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let incident_id = req
             .incident_id
             .clone()
@@ -232,7 +232,7 @@ impl<'a> ShieldService<'a> {
             .get_quarantined_principal(principal_id)
             .ok_or(Error::NotFound)?)
         .clone();
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let audit = self.ctx.audit(
             now_ms,
             "shield_unquarantine",

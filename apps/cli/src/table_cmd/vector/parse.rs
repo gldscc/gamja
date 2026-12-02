@@ -76,7 +76,7 @@ pub(in crate::table_cmd) fn build_create_table_request(
         }
     }
 
-    let now_ms = model::time::unix_now_ms().max(1);
+    let now_ms = model::time::now_ms().max(1);
     let schema = TableSchema {
         id: table_id,
         name: table.to_owned(),

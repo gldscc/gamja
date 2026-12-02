@@ -14,7 +14,7 @@ use gamja_controller::{
 };
 use model::Result;
 use parking_lot::Mutex;
-use pki::{GeneratedKeypair, JoinToken, PeerPrincipal, unix_now_ms};
+use pki::{GeneratedKeypair, JoinToken, PeerPrincipal, now_ms};
 use serde_json::Value;
 use std::{
     io::{Read, Write},
@@ -268,7 +268,7 @@ pub fn mk_agent_record(
 ) -> AgentRecord {
     let mut rec: AgentRecord = serde_json::from_str(&format!(
         r#"{{"replica_id":"{}","pool_id":"{}","node_id":{},"rack":{},"rpc_addr":"127.0.0.1:{port}","role":{},"node_state":"active","last_heartbeat_ms":{}}}"#,
-        rep.to_hex(), rep.to_hex(), serde_json::to_string(&node_id.into()).unwrap(), serde_json::to_string(&rack.into()).unwrap(), serde_json::to_string(&role).unwrap(), unix_now_ms()
+        rep.to_hex(), rep.to_hex(), serde_json::to_string(&node_id.into()).unwrap(), serde_json::to_string(&rack.into()).unwrap(), serde_json::to_string(&role).unwrap(), now_ms()
     )).unwrap();
     rec.last_status = last_status;
     rec

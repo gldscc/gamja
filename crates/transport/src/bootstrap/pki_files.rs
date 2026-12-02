@@ -1,7 +1,7 @@
 use crate::control::read_file;
 use model::{
     Error, Result,
-    fs::{ensure_private_dir_durable, write_file_atomic_durable},
+    fs::{atomic_write, ensure_dir},
 };
 use pki::{cert_not_after_unix_secs, parse_cert_chain};
 use std::path::{Path, PathBuf};
@@ -33,10 +33,10 @@ pub fn write_pki_files_atomic(
     cert_pem: &[u8],
     key_pem: &[u8],
 ) -> Result<()> {
-    ensure_private_dir_durable(pki_dir, "pki directory path is not a directory")?;
-    write_file_atomic_durable(&pki_dir.join("ca.crt"), ca_pem, Some(0o644))?;
-    write_file_atomic_durable(&pki_dir.join("tls.crt"), cert_pem, Some(0o644))?;
-    write_file_atomic_durable(&pki_dir.join("tls.key"), key_pem, Some(0o600))?;
+    ensure_dir(pki_dir, "pki directory path is not a directory")?;
+    atomic_write(&pki_dir.join("ca.crt"), ca_pem, Some(0o644))?;
+    atomic_write(&pki_dir.join("tls.crt"), cert_pem, Some(0o644))?;
+    atomic_write(&pki_dir.join("tls.key"), key_pem, Some(0o600))?;
     Ok(())
 }
 

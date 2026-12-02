@@ -109,7 +109,7 @@ pub fn sync_dir(dir: &Path) -> Result<()> {
 ///
 /// Callers remain responsible for calling `sync_data`/`sync_all` on `src` (and `sync_dir`
 /// on `src` when renaming a newly populated directory) prior to invoking this function.
-pub fn atomic_rename_durable(src: &Path, dst: &Path) -> Result<()> {
+pub fn atomic_rename(src: &Path, dst: &Path) -> Result<()> {
     fs::rename(src, dst)?;
     #[cfg(unix)]
     {
@@ -122,7 +122,7 @@ pub fn atomic_rename_durable(src: &Path, dst: &Path) -> Result<()> {
 /// enforcing optional Unix `mode` fail-closed via `fchmod`, `fsync`ing the file, and durably
 /// renaming it onto `path` (including parent-directory `fsync`). Any failure removes the
 /// temporary file before returning.
-pub fn write_file_atomic_durable_with(
+pub fn atomic_write_with(
     path: &Path,
     mode: Option<u32>,
     write: impl FnOnce(&mut File) -> Result<()>,
@@ -145,15 +145,15 @@ pub fn write_file_atomic_durable_with(
     write(&mut file)?;
     file.sync_all()?;
     drop(file);
-    atomic_rename_durable(&tmp_path, path)?;
+    atomic_rename(&tmp_path, path)?;
     guard.disarm();
     Ok(())
 }
 
 /// Atomically write `bytes` to `path` with optional Unix `mode` enforcement and full durability
 /// (`fsync` temp file + `fs::rename` + parent-directory `fsync`).
-pub fn write_file_atomic_durable(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
-    write_file_atomic_durable_with(path, mode, |file| {
+pub fn atomic_write(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+    atomic_write_with(path, mode, |file| {
         file.write_all(bytes)?;
         Ok(())
     })
@@ -171,7 +171,7 @@ fn create_private_dir_once(dir: &Path) -> std::io::Result<()> {
 
 /// Ensure directory `dir` exists, creating it with mode `0o700` on Unix (or creating
 /// missing ancestors via `create_dir_all` when the parent does not yet exist).
-pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+pub fn private_dir(dir: &Path) -> Result<()> {
     match create_private_dir_once(dir) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
@@ -185,7 +185,7 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
 
 /// Ensure directory `dir` exists durably with mode `0o700` on Unix, rejecting non-directory
 /// files at `dir` with `Error::InvalidArgument(not_dir_err)` and syncing directory metadata.
-pub fn ensure_private_dir_durable(dir: &Path, not_dir_err: &'static str) -> Result<()> {
+pub fn ensure_dir(dir: &Path, not_dir_err: &'static str) -> Result<()> {
     match create_private_dir_once(dir) {
         Ok(()) => {
             if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -259,7 +259,7 @@ mod tests {
     }
 
     #[test]
-    fn atomic_rename_durable_replaces_existing_file() -> Result<()> {
+    fn atomic_rename_replaces_existing_file() -> Result<()> {
         let dir = TempDirGuard::new("file-replace")?;
         let src = dir.path().join("config.toml.tmp");
         let dst = dir.path().join("config.toml");
@@ -270,14 +270,14 @@ mod tests {
         file.sync_all()?;
         drop(file);
 
-        atomic_rename_durable(&src, &dst)?;
+        atomic_rename(&src, &dst)?;
         assert!(!src.exists());
         assert_eq!(fs::read(&dst)?, b"new-content");
         Ok(())
     }
 
     #[test]
-    fn atomic_rename_durable_moves_directory_with_contents() -> Result<()> {
+    fn atomic_rename_moves_directory_with_contents() -> Result<()> {
         let dir = TempDirGuard::new("dir-move")?;
         let tmp_snap = dir.path().join(".tmp-snap-1");
         let final_snap = dir.path().join("snap-1");
@@ -285,7 +285,7 @@ mod tests {
         fs::write(tmp_snap.join("manifest.json"), b"{\"version\":1}")?;
         sync_dir(&tmp_snap)?;
 
-        atomic_rename_durable(&tmp_snap, &final_snap)?;
+        atomic_rename(&tmp_snap, &final_snap)?;
         assert!(!tmp_snap.exists());
         assert_eq!(
             fs::read(final_snap.join("manifest.json"))?,
@@ -295,9 +295,9 @@ mod tests {
     }
 
     #[test]
-    fn atomic_rename_durable_propagates_not_found_error() -> Result<()> {
+    fn atomic_rename_propagates_not_found_error() -> Result<()> {
         let dir = TempDirGuard::new("missing-src")?;
-        match atomic_rename_durable(&dir.path().join("missing"), &dir.path().join("dst")) {
+        match atomic_rename(&dir.path().join("missing"), &dir.path().join("dst")) {
             Err(Error::Io(io_err)) => assert_eq!(io_err.kind(), ErrorKind::NotFound),
             other => panic!("expected Error::Io(NotFound), got {other:?}"),
         }
@@ -305,22 +305,21 @@ mod tests {
     }
 
     #[test]
-    fn ensure_private_dir_and_durable_handle_creation_idempotency_and_file_conflict() -> Result<()>
-    {
+    fn private_dir_and_ensure_dir_handle_creation_idempotency_and_file_conflict() -> Result<()> {
         let dir = TempDirGuard::new("ensure-dir")?;
         let nested = dir.path().join("a").join("b");
-        ensure_private_dir(&nested)?;
-        ensure_private_dir(&nested)?;
+        private_dir(&nested)?;
+        private_dir(&nested)?;
         assert!(nested.is_dir());
 
         let durable = dir.path().join("durable-sub");
-        ensure_private_dir_durable(&durable, "not a dir")?;
-        ensure_private_dir_durable(&durable, "not a dir")?;
+        ensure_dir(&durable, "not a dir")?;
+        ensure_dir(&durable, "not a dir")?;
         assert!(durable.is_dir());
 
         let file_path = dir.path().join("regular-file");
         fs::write(&file_path, b"x")?;
-        match ensure_private_dir_durable(&file_path, "path is not a directory") {
+        match ensure_dir(&file_path, "path is not a directory") {
             Err(Error::InvalidArgument(msg)) => assert_eq!(msg, "path is not a directory"),
             other => panic!("expected InvalidArgument, got {other:?}"),
         }
@@ -328,14 +327,14 @@ mod tests {
     }
 
     #[test]
-    fn write_file_atomic_durable_creates_and_overwrites_without_leftovers() -> Result<()> {
+    fn atomic_write_creates_and_overwrites_without_leftovers() -> Result<()> {
         let dir = TempDirGuard::new("atomic-overwrite")?;
         let target = dir.path().join("config.json");
 
-        write_file_atomic_durable(&target, b"first-version", None)?;
+        atomic_write(&target, b"first-version", None)?;
         assert_eq!(fs::read(&target)?, b"first-version");
 
-        write_file_atomic_durable(&target, b"second-version", Some(0o644))?;
+        atomic_write(&target, b"second-version", Some(0o644))?;
         assert_eq!(fs::read(&target)?, b"second-version");
 
         let entries: Vec<_> = fs::read_dir(dir.path())?.collect::<std::io::Result<Vec<_>>>()?;
@@ -346,27 +345,27 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn write_file_atomic_durable_enforces_unix_mode_0600() -> Result<()> {
+    fn atomic_write_enforces_unix_mode_0600() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = TempDirGuard::new("mode-0600")?;
         let secret = dir.path().join("tls.key");
 
-        write_file_atomic_durable(&secret, b"secret-v1", Some(0o600))?;
+        atomic_write(&secret, b"secret-v1", Some(0o600))?;
         assert_eq!(fs::metadata(&secret)?.permissions().mode() & 0o777, 0o600);
 
-        write_file_atomic_durable(&secret, b"secret-v2", Some(0o600))?;
+        atomic_write(&secret, b"secret-v2", Some(0o600))?;
         assert_eq!(fs::metadata(&secret)?.permissions().mode() & 0o777, 0o600);
         assert_eq!(fs::read(&secret)?, b"secret-v2");
         Ok(())
     }
 
     #[test]
-    fn write_file_atomic_durable_cleans_up_temp_file_on_error() -> Result<()> {
+    fn atomic_write_cleans_up_temp_file_on_error() -> Result<()> {
         let dir = TempDirGuard::new("error-cleanup")?;
         let missing_target = dir.path().join("absent.bin");
 
-        let err = write_file_atomic_durable_with(&missing_target, Some(0o600), |file| {
+        let err = atomic_write_with(&missing_target, Some(0o600), |file| {
             file.write_all(b"partial")?;
             Err(Error::InvalidArgument("injected write failure"))
         })
@@ -379,8 +378,8 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path())?.count(), 0);
 
         let existing_target = dir.path().join("existing.bin");
-        write_file_atomic_durable(&existing_target, b"intact", Some(0o600))?;
-        let err = write_file_atomic_durable_with(&existing_target, Some(0o600), |file| {
+        atomic_write(&existing_target, b"intact", Some(0o600))?;
+        let err = atomic_write_with(&existing_target, Some(0o600), |file| {
             file.write_all(b"corrupt")?;
             Err(Error::InvalidArgument("injected overwrite failure"))
         })
@@ -395,10 +394,10 @@ mod tests {
     }
 
     #[test]
-    fn write_file_atomic_durable_rejects_paths_without_filename() {
+    fn atomic_write_rejects_paths_without_filename() {
         for bad in [Path::new(""), Path::new("/"), Path::new("..")] {
             assert!(matches!(
-                write_file_atomic_durable(bad, b"x", None),
+                atomic_write(bad, b"x", None),
                 Err(Error::InvalidArgument(_))
             ));
         }

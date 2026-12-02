@@ -6,9 +6,7 @@ use crate::{
     projection::{ProjectionMountContext, UnifiedExports},
 };
 use contracts::{QuarantineSet, files::FilesPort, security_shield::QuarantinedPrincipal};
-use gateway_kit::{
-    bootstrap_gateway_sync, capture_error, shutdown_bootstrap_and_metrics, start_gateway_metrics,
-};
+use gateway_kit::{bootstrap_gateway_sync, capture_error, shutdown_all, start_gateway_metrics};
 use model::{DatasetId, Error, LockExt, MutexExt, Result};
 use nfs::remote::RemoteMountRouter;
 use std::{
@@ -208,7 +206,7 @@ impl NfsGatewayNode {
             }
             capture_error(&mut failure, server.shutdown().map_err(Error::Io));
         }
-        shutdown_bootstrap_and_metrics(self.bootstrap.take(), self.metrics.take(), &mut failure);
+        shutdown_all(self.bootstrap.take(), self.metrics.take(), &mut failure);
         match failure {
             Some(err) => Err(err),
             None => Ok(token),

@@ -1,6 +1,6 @@
 //! Bounded CLOCK (Second-Chance) cache with monotonic [`Instant`] per-entry TTL.
 
-use super::{ClockCache, DEFAULT_SHARDED_CACHE_SHARDS, shard_index};
+use super::{ClockCache, DEFAULT_SHARDS, shard_index};
 use crate::CachePadded;
 use parking_lot::RwLock;
 use std::{
@@ -25,12 +25,12 @@ fn add_ttl(base: Instant, ttl: Duration) -> Instant {
 /// Bounded-capacity CLOCK cache with per-entry monotonic [`Instant`] TTL,
 /// lazy read-path expiry, and explicit [`Self::purge_expired`] compaction.
 #[derive(Debug)]
-pub struct TtlClockCache<K, V> {
+pub struct TtlCache<K, V> {
     inner: ClockCache<K, TtlEntry<V>>,
     ttl: Duration,
 }
 
-impl<K: Eq + Hash, V> TtlClockCache<K, V> {
+impl<K: Eq + Hash, V> TtlCache<K, V> {
     /// Creates a bounded TTL CLOCK cache retaining at most `capacity.max(1)` entries
     /// with default per-entry `ttl`.
     pub fn new(capacity: usize, ttl: Duration) -> Self {
@@ -181,9 +181,9 @@ impl<K: Eq + Hash, V> TtlClockCache<K, V> {
     }
 }
 
-type TtlShard<K, V> = CachePadded<RwLock<TtlClockCache<K, V>>>;
+type TtlShard<K, V> = CachePadded<RwLock<TtlCache<K, V>>>;
 
-/// Cache-line-padded sharded [`TtlClockCache`] for concurrent read-mostly TTL workloads.
+/// Cache-line-padded sharded [`TtlCache`] for concurrent read-mostly TTL workloads.
 pub struct ShardedTtlClockCache<K, V> {
     shard_mask: usize,
     shards: Box<[TtlShard<K, V>]>,
@@ -200,9 +200,9 @@ impl<K: Eq + Hash, V> fmt::Debug for ShardedTtlClockCache<K, V> {
 }
 
 impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
-    /// Creates a sharded TTL CLOCK cache with [`DEFAULT_SHARDED_CACHE_SHARDS`] shards.
+    /// Creates a sharded TTL CLOCK cache with [`DEFAULT_SHARDS`] shards.
     pub fn new(capacity: usize, ttl: Duration) -> Self {
-        Self::with_shards(capacity, DEFAULT_SHARDED_CACHE_SHARDS, ttl)
+        Self::with_shards(capacity, DEFAULT_SHARDS, ttl)
     }
 
     /// Creates a sharded TTL CLOCK cache with `shard_count` rounded up to a power of two
@@ -216,7 +216,7 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
         let rem = cap % actual_shards;
         let shards = (0..actual_shards)
             .map(|idx| {
-                CachePadded::new(RwLock::new(TtlClockCache::new(
+                CachePadded::new(RwLock::new(TtlCache::new(
                     base + usize::from(idx < rem),
                     ttl,
                 )))
@@ -316,7 +316,7 @@ mod tests {
     #[test]
     fn ttl_clock_cache_lazy_expiry_purge_and_clock_eviction() {
         let t0 = Instant::now();
-        let mut cache = TtlClockCache::new(2, Duration::from_secs(10));
+        let mut cache = TtlCache::new(2, Duration::from_secs(10));
         assert_eq!(cache.insert_at("a", 1, t0), None);
         assert_eq!(
             cache.insert_with_ttl_at("b", 2, Duration::from_secs(3), t0),
@@ -377,7 +377,7 @@ mod tests {
             ShardedTtlClockCache::new(64, Duration::from_secs(30));
         assert_eq!(
             (cache.shard_count(), cache.capacity()),
-            (DEFAULT_SHARDED_CACHE_SHARDS, 64)
+            (DEFAULT_SHARDS, 64)
         );
 
         let barrier = Arc::new(Barrier::new(8));

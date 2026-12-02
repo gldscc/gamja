@@ -1,7 +1,7 @@
 //! Publication results survive unlink/replacement. These rows never pin data extents for GC.
 use crate::{FileSystem, format::*, model::*};
 use ::model::{
-    ChunkId, FileReference, MAX_PUBLICATION_RESULT_BYTES, ObjectInfo, PublicationRequest,
+    ChunkId, FileReference, MAX_RESULT_BYTES, ObjectInfo, PublicationRequest,
     decode_publication_result, encode_publication_result,
 };
 use contracts::files::FileAttributes;
@@ -11,7 +11,7 @@ use kv::WriteTransaction;
 pub(crate) const OBJECT_OPERATIONS: kv::TableDefinition<&[u8], &[u8]> =
     kv::TableDefinition::new("object_operations");
 fn decode(bytes: &[u8], request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
-    if bytes.len() < 34 || bytes.len() > 34 + MAX_PUBLICATION_RESULT_BYTES || bytes[0] != 1 {
+    if bytes.len() < 34 || bytes.len() > 34 + MAX_RESULT_BYTES || bytes[0] != 1 {
         return Err(corrupt("invalid object publication ledger"));
     }
     if bytes[1..33] != request.fingerprint()?.0 {

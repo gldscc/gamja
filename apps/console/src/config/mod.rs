@@ -14,9 +14,8 @@ use contracts::registry::RegistryRole;
 
 use domains::{validate_autopilot_settings, validate_upload_limits};
 use gateway_kit::{
-    GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut, OriginSecurityConfig,
-    OriginSecurityView, OriginSecurityViewMut, load_gateway_config_from_env,
-    read_gateway_config_file, resolve_relative_path,
+    BaseConfig, BaseSpec, BaseView, BaseViewMut, OriginSecurity, OriginSecurityView,
+    OriginSecurityViewMut, load_env, read_config, resolve_relative_path,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -31,7 +30,7 @@ use types::{
     default_public_origin, default_upload_ttl_secs, default_upload_work_dir,
 };
 
-pub(super) const BASE_SPEC: GatewayBaseSpec = GatewayBaseSpec {
+pub(super) const BASE_SPEC: BaseSpec = BaseSpec {
     service_name: "gamja-console",
     bind_env_key: "GAMJA_CONSOLE_BIND",
     invalid_bind_err: "invalid GAMJA_CONSOLE_BIND",
@@ -107,8 +106,8 @@ pub struct ConsoleConfig {
 
 impl Default for ConsoleConfig {
     fn default() -> Self {
-        let base = GatewayBaseConfig::with_bind(default_bind());
-        let origin = OriginSecurityConfig::default();
+        let base = BaseConfig::with_bind(default_bind());
+        let origin = OriginSecurity::default();
         let endpoints = ConsoleEndpointsConfig::default();
         let uploads = ConsoleUploadLimits::default();
         let telemetry = ConsoleTelemetryConfig::default();
@@ -146,8 +145,8 @@ impl Default for ConsoleConfig {
 
 impl ConsoleConfig {
     /// Borrow the shared base gateway settings (`bind`, metrics, drain, agent wait, bootstrap).
-    pub fn base(&self) -> GatewayBaseView<'_> {
-        GatewayBaseView {
+    pub fn base(&self) -> BaseView<'_> {
+        BaseView {
             bind: self.bind,
             metrics_bind: self.metrics_bind,
             drain_timeout_seconds: self.drain_timeout_seconds,
@@ -156,13 +155,13 @@ impl ConsoleConfig {
         }
     }
 
-    /// Materialize an owned [`GatewayBaseConfig`] snapshot of the shared base fields.
-    pub fn to_base_config(&self) -> GatewayBaseConfig {
+    /// Materialize an owned [`BaseConfig`] snapshot of the shared base fields.
+    pub fn to_base_config(&self) -> BaseConfig {
         self.base().to_owned_config()
     }
 
-    pub(super) fn base_mut(&mut self) -> GatewayBaseViewMut<'_> {
-        GatewayBaseViewMut {
+    pub(super) fn base_mut(&mut self) -> BaseViewMut<'_> {
+        BaseViewMut {
             bind: &mut self.bind,
             metrics_bind: &mut self.metrics_bind,
             drain_timeout_seconds: &mut self.drain_timeout_seconds,
@@ -191,12 +190,12 @@ impl ConsoleConfig {
     }
 
     /// Snapshot the origin/TLS and trusted-proxy security domain settings.
-    pub fn origin_security(&self) -> OriginSecurityConfig {
+    pub fn origin_security(&self) -> OriginSecurity {
         self.origin_view().to_owned_config()
     }
 
-    /// Apply a cohesive [`OriginSecurityConfig`] block.
-    pub fn with_origin_security(mut self, origin: OriginSecurityConfig) -> Self {
+    /// Apply a cohesive [`OriginSecurity`] block.
+    pub fn with_origin_security(mut self, origin: OriginSecurity) -> Self {
         self.public_origin = origin.public_origin;
         self.allow_insecure_loopback = origin.allow_insecure_loopback;
         self.trusted_proxy_ips = origin.trusted_proxy_ips;
@@ -270,7 +269,7 @@ impl ConsoleConfig {
     }
 
     pub fn read(path: &Path) -> Result<Self> {
-        read_gateway_config_file(
+        read_config(
             path,
             &BASE_SPEC,
             |text| {
@@ -293,12 +292,12 @@ impl ConsoleConfig {
     }
 
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        load_gateway_config_from_env(get, Self::apply_env_with, Self::validate)
+        load_env(get, Self::apply_env_with, Self::validate)
     }
 
     pub fn validate(&self) -> Result<()> {
         let _ = self.build_auth_config()?;
-        self.origin_view().validate_non_loopback_https_proxy(
+        self.origin_view().check_https_proxy(
             self.bind,
             "non-loopback gamja-console requires HTTPS public_origin and trusted proxy networks",
         )?;

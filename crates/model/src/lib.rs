@@ -15,9 +15,9 @@ pub mod hex;
 pub mod io;
 pub mod lock_order;
 pub mod log;
-mod object;
+pub mod object;
 pub mod pattern;
-mod publication;
+pub mod publication;
 pub mod ring;
 pub mod sync;
 pub mod time;
@@ -26,8 +26,8 @@ pub use atomic::{AtomicPeak, ShardedCounter};
 pub use backoff::ExponentialBackoff;
 pub use bandwidth::BandwidthBucket;
 pub use cache::{
-    ClockCache, ShardedClockCache, ShardedTtlClockCache, ShardedWeightedClockCache, TtlClockCache,
-    WeightedClockCache,
+    ClockCache, ShardedCache, ShardedTtlClockCache, ShardedWeightedClockCache, TtlCache,
+    WeightedCache,
 };
 pub use cache_padded::{CACHE_LINE_ALIGN, CachePadded};
 pub use hash::{
@@ -144,7 +144,7 @@ impl Error {
         Self::ResourceExhausted(Self::SEGMENT_RESERVE_MESSAGE.into())
     }
 
-    pub fn is_segment_reserve_exhausted(&self) -> bool {
+    pub fn is_reserve_exhausted(&self) -> bool {
         matches!(self, Self::ResourceExhausted(message) if message == Self::SEGMENT_RESERVE_MESSAGE)
     }
 

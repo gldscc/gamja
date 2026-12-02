@@ -150,7 +150,7 @@ pub fn pinned_tls_client_config(
     } else {
         PinnedCaVerifier::without_role_check(ca_sha256_pin)
     };
-    pki::tls::https_client_config_with_verifier(Arc::new(verifier))
+    pki::tls::client_tls_with(Arc::new(verifier))
 }
 
 /// Execute a single bounded HTTP/1.1 JSON `POST` over TLS verified strictly by [`PinnedCaVerifier`].

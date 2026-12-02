@@ -11,7 +11,7 @@ use contracts::{
     controller::PeerRole,
 };
 use model::{Error, Result};
-use pki::unix_now_ms;
+use pki::now_ms;
 use std::sync::Arc;
 
 /// Synchronous control-plane branch catalog service implementing [`BranchPort`].
@@ -50,7 +50,7 @@ impl BranchPort for BranchService<'_> {
     fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
         req.validate()?;
         self.ctx.require_leader()?;
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let audit = self.ctx.audit(
             now_ms,
             "branch_create",
@@ -79,7 +79,7 @@ impl BranchPort for BranchService<'_> {
     fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
         req.validate()?;
         self.ctx.require_leader()?;
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let audit = self.ctx.audit(
             now_ms,
             "branch_delete",
@@ -123,7 +123,7 @@ impl BranchPort for BranchService<'_> {
                 )));
             }
         }
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let audit = self.ctx.audit(
             now_ms,
             "branch_merge",

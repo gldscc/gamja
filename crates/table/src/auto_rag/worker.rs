@@ -26,7 +26,7 @@ use contracts::{
     },
     events::CloudEvent,
 };
-use model::{Error, Result, cdc::FastCdcParams, io, time::unix_now_ms};
+use model::{Error, Result, cdc::FastCdcParams, io, time::now_ms};
 use std::{
     sync::{
         Arc,
@@ -275,7 +275,7 @@ impl AutoRagWorker {
                         report.still_failing += 1;
                         rec.entry.retry_count = rec.entry.retry_count.saturating_add(1);
                         rec.entry.error = err.to_string();
-                        rec.entry.failed_at_ms = unix_now_ms();
+                        rec.entry.failed_at_ms = now_ms();
                         let ext_key = ext_dlq_key(&rec.entry.policy_id, &rec.entry.entry_id);
                         let raw_rec = encode_dlq_record(&rec)?;
                         let pid = rec.entry.policy_id.clone();
@@ -325,7 +325,7 @@ impl AutoRagWorker {
                         object_key: event.object_key.clone(),
                         error: err_str.clone(),
                         retry_count: 0,
-                        failed_at_ms: unix_now_ms(),
+                        failed_at_ms: now_ms(),
                     },
                     event: event.clone(),
                 };
@@ -379,7 +379,7 @@ impl AutoRagWorker {
                     payload: event.payload.as_deref().unwrap_or(&[]),
                     exact_source_chunks: event.source_chunks.as_deref(),
                     prev_record: prev.as_ref(),
-                    now_ms: event.timestamp_ms.max(unix_now_ms()),
+                    now_ms: event.timestamp_ms.max(now_ms()),
                 })?;
                 Ok(ExecutedOutcome {
                     new_record: Some(res.record),
@@ -419,7 +419,7 @@ impl AutoRagWorker {
             .as_ref()
             .map(encode_chunk_index)
             .transpose()?;
-        let sync_ms = event.timestamp_ms.max(unix_now_ms());
+        let sync_ms = event.timestamp_ms.max(now_ms());
 
         self.engine.store().transaction_wait(self.tx_timeout, |tx| {
             match &encoded_rec {

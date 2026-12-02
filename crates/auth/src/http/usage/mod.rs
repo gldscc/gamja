@@ -8,7 +8,7 @@ mod scan;
 use super::{Authority, Bytes, Error, Full, Response, Result, catalog_json};
 use collect::{UsageCollectContext, collect_usage_report, unavailable_usage_report};
 use contracts::usage::UsageScope;
-use model::time::unix_now_ms;
+use model::time::now_ms;
 use std::collections::BTreeMap;
 
 pub(super) const PAGE_LIMIT: usize = 64;
@@ -22,7 +22,7 @@ impl Authority {
         let (access, identity, range) = self.session_access_with_context(cookie, None).await?;
 
         let Some(usage_provider) = self.config.user_usage.clone() else {
-            return catalog_json(&unavailable_usage_report(unix_now_ms()));
+            return catalog_json(&unavailable_usage_report(now_ms()));
         };
 
         let bucket_read_only: BTreeMap<String, bool> = range

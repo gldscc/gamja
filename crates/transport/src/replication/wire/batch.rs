@@ -8,9 +8,8 @@ use super::{
 use crate::server::MemoryReserve;
 use bytes::Bytes;
 use contracts::replication::{
-    AuthorityTerm, MAX_REPLICATED_BATCH_ENTRIES, MAX_REPLICATED_BATCH_PAYLOAD_BYTES,
-    MAX_REPLICATED_ENTRY_MUTATION_BYTES, ReplicaGroupId, ReplicaId, ReplicatedBatch,
-    ReplicatedEntry,
+    AuthorityTerm, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_ENTRY_BYTES, ReplicaGroupId, ReplicaId,
+    ReplicatedBatch, ReplicatedEntry,
 };
 use model::{
     ChunkId, Error, Result,
@@ -217,7 +216,7 @@ pub(crate) fn read_batch_body(
     group.validate()?;
     term.validate()?;
     leader.validate()?;
-    if entry_count == 0 || entry_count > MAX_REPLICATED_BATCH_ENTRIES {
+    if entry_count == 0 || entry_count > MAX_BATCH_ENTRIES {
         return Err(Error::InvalidArgument(
             "replicated batch entry count outside bound",
         ));
@@ -234,7 +233,7 @@ pub(crate) fn read_batch_body(
         let origin_incarnation: [u8; 16] = mcur.read_bytes()?;
         let origin_sequence = mcur.read_u64_le()?;
         let mut_len = mcur.read_u32_le()? as usize;
-        if mut_len == 0 || mut_len > MAX_REPLICATED_ENTRY_MUTATION_BYTES {
+        if mut_len == 0 || mut_len > MAX_ENTRY_BYTES {
             return Err(Error::InvalidArgument(
                 "replicated entry mutation length outside bound",
             ));
@@ -251,7 +250,7 @@ pub(crate) fn read_batch_body(
         let payload_len = pcur.read_u64_le()?;
         let payload_hash = ChunkId(pcur.read_bytes()?);
 
-        if payload_len > MAX_REPLICATED_BATCH_PAYLOAD_BYTES as u64 {
+        if payload_len > MAX_BATCH_BYTES as u64 {
             return Err(Error::ResourceExhausted(
                 "replicated entry payload exceeds contract limit".into(),
             ));
@@ -259,7 +258,7 @@ pub(crate) fn read_batch_body(
         let next_total = total_payload
             .checked_add(payload_len)
             .ok_or(Error::InvalidArgument("replicated batch payload overflow"))?;
-        if next_total > MAX_REPLICATED_BATCH_PAYLOAD_BYTES as u64 {
+        if next_total > MAX_BATCH_BYTES as u64 {
             return Err(Error::ResourceExhausted(
                 "replicated batch payload exceeds 8 MiB limit".into(),
             ));

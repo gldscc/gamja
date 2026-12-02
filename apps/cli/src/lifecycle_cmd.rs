@@ -2,7 +2,7 @@
 
 use crate::{ArgCursor, output::OutputFormat, remote::ConnectionFlags, text};
 use contracts::ops::{IlmAction, IlmPolicy, IlmRule, QuotaRule, SnapshotSchedule, TenantQuota};
-use model::{Error, Result, time::unix_now_ms};
+use model::{Error, Result, time::now_ms};
 use pool::{
     BackupObjectInput, IncrementalBackupEngine, PitrTarget, backup::DEFAULT_BACKUP_BLOCK_SIZE,
 };
@@ -72,8 +72,7 @@ fn cmd_backup_run(args: &[OsString], format: OutputFormat) -> Result<()> {
     let input_dir = input_dir.ok_or(Error::InvalidArgument("backup run requires --input"))?;
     let objects = collect_backup_objects(&input_dir, dataset_id)?;
     let engine = IncrementalBackupEngine::open(&backup_dir, block_size)?;
-    let manifest =
-        engine.create_backup(&snapshot_id, base_id.as_deref(), unix_now_ms(), &objects)?;
+    let manifest = engine.create_backup(&snapshot_id, base_id.as_deref(), now_ms(), &objects)?;
     format.present(&manifest)
 }
 
@@ -293,7 +292,7 @@ pub fn run_ilm(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
                     policy_id,
                     dataset: dataset.ok_or(Error::InvalidArgument("ilm set requires --dataset"))?,
                     rules,
-                    updated_at_ms: unix_now_ms(),
+                    updated_at_ms: now_ms(),
                 }
             };
             policy.validate()?;

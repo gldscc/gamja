@@ -1,10 +1,10 @@
 //! Bounded 16-shard short-TTL cache for verified STS signing sessions,
-//! backed by [`model::cache::ShardedClockCache`].
+//! backed by [`model::cache::ShardedCache`].
 
 use super::{DEFAULT_ACCOUNT_ID, assume};
 use crate::{identity::Identity, policy::Policy};
 use arc_swap::ArcSwap;
-use model::cache::ShardedClockCache;
+use model::cache::ShardedCache;
 #[cfg(test)]
 use model::time::Clock;
 use parking_lot::RwLock;
@@ -86,7 +86,7 @@ struct CachedSessionEntry {
 
 /// Bounded 16-shard short-TTL cache of verified STS credentials and pre-compiled policies.
 pub(crate) struct StsSessionCache {
-    cache: ShardedClockCache<String, CachedSessionEntry>,
+    cache: ShardedCache<String, CachedSessionEntry>,
     epoch: AtomicU64,
     /// Per-role invalidation generations read lock-free on the hot `get` path.
     role_epochs: ArcSwap<HashMap<String, u64>>,
@@ -104,7 +104,7 @@ impl StsSessionCache {
             MAX_STS_SESSION_CACHE_CAPACITY,
         );
         Self {
-            cache: ShardedClockCache::with_ttl(total_capacity, STS_SESSION_CACHE_TTL),
+            cache: ShardedCache::with_ttl(total_capacity, STS_SESSION_CACHE_TTL),
             epoch: AtomicU64::new(0),
             role_epochs: ArcSwap::from_pointee(HashMap::new()),
             invalidation_gate: RwLock::new(()),
@@ -120,7 +120,7 @@ impl StsSessionCache {
             MAX_STS_SESSION_CACHE_CAPACITY,
         );
         Self {
-            cache: ShardedClockCache::with_ttl_and_clock(total_capacity, ttl, clock),
+            cache: ShardedCache::with_ttl_and_clock(total_capacity, ttl, clock),
             epoch: AtomicU64::new(0),
             role_epochs: ArcSwap::from_pointee(HashMap::new()),
             invalidation_gate: RwLock::new(()),
@@ -222,7 +222,7 @@ impl StsSessionCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use model::cache::DEFAULT_SHARDED_CACHE_SHARDS;
+    use model::cache::DEFAULT_SHARDS;
 
     struct AtomicClock(AtomicU64);
 
@@ -246,7 +246,7 @@ mod tests {
     fn sharded_sts_cache_concurrent_hits_invalidation_epoch_and_ttl() {
         let min = StsSessionCache::new(1);
         assert_eq!(min.capacity(), MIN_STS_SESSION_CACHE_CAPACITY);
-        assert_eq!(min.cache.shard_count(), DEFAULT_SHARDED_CACHE_SHARDS);
+        assert_eq!(min.cache.shard_count(), DEFAULT_SHARDS);
 
         let pol = Arc::new(Policy::parse(r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#).unwrap());
         let mk = |ak: &str, role: &str| {
@@ -324,7 +324,7 @@ mod tests {
         }
         assert!(cache.len() <= cache.capacity());
 
-        // Deterministic TTL expiration backed by ShardedClockCache::with_ttl_and_clock.
+        // Deterministic TTL expiration backed by ShardedCache::with_ttl_and_clock.
         let clock = AtomicClock::new(10_000);
         let ttl_cache =
             StsSessionCache::with_ttl_and_clock(64, Duration::from_millis(500), clock.clone());

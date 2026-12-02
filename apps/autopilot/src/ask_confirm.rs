@@ -3,7 +3,7 @@
 use crate::service::{AutopilotService, map_autopilot_err};
 use autopilot::{
     ApprovalCardStatus, AutopilotEngine, DecisionPrescription, HumanApprovalCard, PolicyDecision,
-    PolicyGate, ScrubReport, Tier2Action, unix_now_ms,
+    PolicyGate, ScrubReport, Tier2Action, now_ms,
 };
 use model::{Error, Result};
 use serde::Serialize;
@@ -242,7 +242,7 @@ pub(crate) async fn execute_conversational_directive(
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 128)
         .unwrap_or("autopilot-operator");
-    let now_ms = unix_now_ms();
+    let now_ms = now_ms();
 
     let target_id = match &directive {
         ConversationalDirective::Confirm { target_id }

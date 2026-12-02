@@ -36,10 +36,7 @@ impl Authority {
             Ok(response) => response,
             Err(error) => {
                 if crate::quarantine::QuarantineSet::is_quarantine_error(&error) {
-                    return storage::transfer::boxed(text(
-                        403,
-                        contracts::QUARANTINED_PRINCIPAL_MESSAGE,
-                    ));
+                    return storage::transfer::boxed(text(403, contracts::QUARANTINED_MSG));
                 }
                 let status = match error {
                     Error::Conflict(_) | Error::ResourceExhausted(_) => 503,

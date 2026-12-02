@@ -2,7 +2,7 @@
 //! Streaming k-way overlay, COW pre-image history, and base snapshot range scanners.
 
 use crate::keys::{
-    self, BRANCH_HIST_PREFIX, OverlayEntry, decode_branch_hist_key, decode_overlay_value,
+    self, HIST, OverlayEntry, decode_branch_hist_key, decode_overlay_value,
     decode_overlay_value_owner, is_internal_branch_key,
 };
 use bytes::Bytes;
@@ -249,13 +249,13 @@ impl<'a> PagedCursor<'a> {
 }
 
 /// Streaming scanner over a single branch's `\x82br/<branch_id>\0` overlay entries.
-pub struct OverlayRangeScanner<'a> {
+pub struct RangeScanner<'a> {
     branch_prefix: Vec<u8>,
     pager: PagedCursor<'a>,
     initial: Option<Option<Bytes>>,
 }
 
-impl<'a> OverlayRangeScanner<'a> {
+impl<'a> RangeScanner<'a> {
     /// Open a streaming overlay scanner for `branch_id` across `range`.
     pub fn new(snap: &'a Snapshot, branch_id: &BranchId, range: ScanRange<'a>) -> Result<Self> {
         let branch_prefix = keys::branch_overlay_prefix(branch_id);
@@ -344,18 +344,16 @@ pub struct HistoryIter<'a> {
 impl<'a> HistoryIter<'a> {
     /// Open a streaming COW pre-image history scanner pinned to `as_of_gen`.
     pub fn new(snap: &'a Snapshot, as_of_gen: u64, range: ScanRange<'a>) -> Result<Self> {
-        let hist_start = prefixed_key(BRANCH_HIST_PREFIX, range.start_inclusive);
-        let hist_end = range
-            .end_exclusive
-            .map(|e| prefixed_key(BRANCH_HIST_PREFIX, e));
+        let hist_start = prefixed_key(HIST, range.start_inclusive);
+        let hist_end = range.end_exclusive.map(|e| prefixed_key(HIST, e));
 
-        let mut exhausted = range.is_empty() || !snap.may_contain_prefix(BRANCH_HIST_PREFIX);
+        let mut exhausted = range.is_empty() || !snap.may_contain_prefix(HIST);
         let mut cursor = None;
         if !exhausted {
             if range.forward {
                 let seek = match range.after_exclusive {
                     Some(a) if a >= range.start_inclusive => {
-                        let v = prefixed_key(BRANCH_HIST_PREFIX, a);
+                        let v = prefixed_key(HIST, a);
                         clamp_forward_cursor(&v)
                     }
                     _ => clamp_forward_cursor(&hist_start),
@@ -368,11 +366,10 @@ impl<'a> HistoryIter<'a> {
                 } else {
                     cursor = match eff_end {
                         Some(e) => {
-                            let v = prefixed_key(BRANCH_HIST_PREFIX, e);
-                            clamp_reverse_cursor(&v)
-                                .or_else(|| keys::prefix_end(BRANCH_HIST_PREFIX))
+                            let v = prefixed_key(HIST, e);
+                            clamp_reverse_cursor(&v).or_else(|| keys::prefix_end(HIST))
                         }
-                        None => keys::prefix_end(BRANCH_HIST_PREFIX),
+                        None => keys::prefix_end(HIST),
                     };
                 }
             }
@@ -424,7 +421,7 @@ impl<'a> HistoryIter<'a> {
             }
             for (hk, hv) in &page.entries {
                 if self.range.forward {
-                    if !hk.starts_with(BRANCH_HIST_PREFIX)
+                    if !hk.starts_with(HIST)
                         || self
                             .hist_end
                             .as_deref()
@@ -450,9 +447,7 @@ impl<'a> HistoryIter<'a> {
                         self.current_emitted = true;
                     }
                 } else {
-                    if !hk.starts_with(BRANCH_HIST_PREFIX)
-                        || hk.as_slice() < self.hist_start.as_slice()
-                    {
+                    if !hk.starts_with(HIST) || hk.as_slice() < self.hist_start.as_slice() {
                         self.exhausted = true;
                         break;
                     }
@@ -567,7 +562,7 @@ impl<'a> BaseRangeScanner<'a> {
 }
 
 enum MergeLayer<'a> {
-    Overlay(OverlayRangeScanner<'a>),
+    Overlay(RangeScanner<'a>),
     History(HistoryIter<'a>),
     Base(BaseRangeScanner<'a>),
 }
@@ -622,17 +617,14 @@ pub(crate) fn scan_merged_layers(
     // Ordered from highest precedence (`chain[0]`) to lowest (`base`).
     let mut layers: Vec<MergeLayer<'_>> = Vec::with_capacity(chain.len() + 2);
     for bid in chain {
-        let scanner = OverlayRangeScanner::new(snap, bid, range)?;
+        let scanner = RangeScanner::new(snap, bid, range)?;
         if !scanner.is_exhausted() {
             layers.push(MergeLayer::Overlay(scanner));
         }
     }
 
     let pinned_base = base_snapshot.filter(|b| b.generation() == as_of_gen);
-    if pinned_base.is_none()
-        && snap.generation() != as_of_gen
-        && snap.may_contain_prefix(BRANCH_HIST_PREFIX)
-    {
+    if pinned_base.is_none() && snap.generation() != as_of_gen && snap.may_contain_prefix(HIST) {
         let history = HistoryIter::new(snap, as_of_gen, range)?;
         if !history.is_exhausted() {
             layers.push(MergeLayer::History(history));

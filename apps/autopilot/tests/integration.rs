@@ -15,9 +15,7 @@ use contracts::{
         PeerRole, ReplicaGroupRecord, verify_audit_chain,
     },
     events::{CloudEvent, EventSeverity, OutboxEventRecord},
-    replication::{
-        ErasurePolicy, ReplicaGroupId, ReplicaId, ReplicaRole, resolve_auto_erasure_scheme,
-    },
+    replication::{ErasurePolicy, ReplicaGroupId, ReplicaId, ReplicaRole, resolve_scheme},
     security_shield::{QuarantinedPrincipal, RansomwareAlertPayload, WormLockRecord},
 };
 use gamja_autopilot::{AutopilotAppConfig, AutopilotNode, ControllerBackend};
@@ -27,8 +25,8 @@ use hyper::{Response, service::service_fn};
 use hyper_util::rt::TokioIo;
 use model::Result;
 use pki::{
-    CaAuthority, JoinToken, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop,
-    unix_now_ms, unix_now_secs,
+    CaAuthority, JoinToken, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, now_ms,
+    now_secs,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -234,7 +232,7 @@ fn mk_agent(id: u8, node: &str, rack: &str, role: ReplicaRole) -> AgentRecord {
         grp(9).to_hex(),
         format!("127.0.0.1:{}", 7100 + usize::from(id)),
         to_j(&role),
-        unix_now_ms(),
+        now_ms(),
     );
     de(&format!(
         r#"{{"replica_id":"{rid}","pool_id":"pool-0","node_id":"{node}","rack":"{rack}","rpc_addr":"{rpc}","role":{rstr},"node_state":"active","last_heartbeat_ms":{now},"zone":"az-a","last_status":{{"replica_id":"{rid}","pool_id":"pool-0","node_id":"{node}","rack":"{rack}","node_state":"active","role":{rstr},"group_id":"{gid}","last_term":2,"last_order":200,"committed_order":200,"applied_order":200,"generation":7,"uptime_secs":900,"version":"0.1.0","rpc_addr":"{rpc}","disk":{{"capacity_bytes":1000000000,"committed_bytes":400000000,"reusable_bytes":0,"unallocated_bytes":0,"append_only":false,"oldest_pinned_snapshot_age_secs":0,"pending_free_segments":0,"gc_runs_total":0,"gc_reclaimed_bytes_total":0,"gc_adaptive_threshold_percent":0}},"memory":{{"budget_bytes":512000000,"used_bytes":128000000,"peak_bytes":0,"cache_bytes":0,"rss_bytes":0,"s3_fifo_small_entries":0,"s3_fifo_main_entries":0,"s3_fifo_ghost_entries":0,"s3_fifo_hits_total":0,"s3_fifo_misses_total":0,"s3_fifo_promotions_total":0,"elastic_reclaims_total":0,"elastic_reclaimed_bytes_total":0,"memory_denials_total":0}},"activity":{{"transactions":0,"journal_appends":0,"journal_waiters":0,"read_views":0,"write_waiters":0,"draining":false}}}}}}"#
@@ -270,7 +268,7 @@ impl MockCtrl {
         }
     }
     fn push_evt(&self, seq: u64, etype: &str, subj: &str, sev: EventSeverity, data: Value) {
-        let now = unix_now_ms();
+        let now = now_ms();
         self.s.lock().unwrap().outbox.push(OutboxEventRecord {
             seq,
             created_at_ms: now,
@@ -296,7 +294,7 @@ fn start_mock_controller(
     ServerHandle,
     Arc<MockCtrl>,
 ) {
-    let now = unix_now_secs();
+    let now = now_secs();
     let (_, ca) = CaAuthority::generate("autopilot-test", now).unwrap();
     let sign = |serial, role, node_id: &str| {
         let kp = generate_keypair_and_pop(|pk| pk.to_vec()).unwrap();
@@ -367,11 +365,11 @@ fn start_mock_controller(
     let handler: Arc<transport::ControllerHandler> = Arc::new(move |req: ControllerHttpRequest| {
         let (ca, st) = (ca_h.clone(), st_h.clone());
         Box::pin(async move {
-            let (now_ms, raw_ok) = (unix_now_ms(), |s: String| Chr::json(200, s.into_bytes()));
+            let (now_ms, raw_ok) = (now_ms(), |s: String| Chr::json(200, s.into_bytes()));
             let mut g = st.s.lock().unwrap();
             match req.path.as_str() {
                 "/v1/ctrl/enroll" => {
-                    let (p, s): (EnrollRequest, u64) = (serde_json::from_slice(&req.body).unwrap(), unix_now_secs());
+                    let (p, s): (EnrollRequest, u64) = (serde_json::from_slice(&req.body).unwrap(), now_secs());
                     let leaf = ca.sign_leaf(&LeafCertSpec { serial: 10, role: PeerRole::Console, node_id: &p.node_id, dns_names: &p.dns_names, ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)], pubkey_sec1: &p.pubkey_sec1, ttl_secs: LEAF_CERT_TTL_SECS, now_unix_secs: s }).unwrap();
                     raw_ok(format!(r#"{{"cluster_id":{},"role":"console","node_id":{},"serial":10,"ca_cert_pem":{},"cert_pem":{},"issued_at_ms":{},"expires_at_ms":{}}}"#, to_j(&ca.cluster_id()), to_j(&p.node_id), to_j(&st.ca_pem), to_j(&leaf.cert_pem), s * 1000, (s + LEAF_CERT_TTL_SECS) * 1000))
                 }
@@ -384,7 +382,7 @@ fn start_mock_controller(
                 "/v1/ctrl/events/outbox" => { let v: Value = serde_json::from_slice(&req.body).unwrap_or_default(); ok(&g.outbox.iter().filter(|r| r.seq > v["since_seq"].as_u64().unwrap_or(0)).take(v["limit"].as_u64().unwrap_or(128) as usize).cloned().collect::<Vec<_>>()) }
                 "/v1/ctrl/ops/preflight" => Chr::json(200, br#"{"generated_at_ms":1,"ready":true,"checks":[{"id":"preflight.quorum","category":"consensus","status":"pass","summary":"active","remediation":null}],"limits":null}"#.to_vec()),
                 "/v1/ctrl/ops/runtime-limits" => raw_ok(format!(r#"{{"scrub_iops_limits":{},"rebalance_throttles":{}}}"#, to_j(&g.scrub_limits), to_j(&g.throttle_limits))),
-                "/v1/ctrl/erasure-status" => raw_ok(format!(r#"{{"healthy_nodes":2,"policy":"auto","resolution":{},"active_policy_id":"default"}}"#, to_j(&resolve_auto_erasure_scheme(ErasurePolicy::Auto, 2, 1, false, None)))),
+                "/v1/ctrl/erasure-status" => raw_ok(format!(r#"{{"healthy_nodes":2,"policy":"auto","resolution":{},"active_policy_id":"default"}}"#, to_j(&resolve_scheme(ErasurePolicy::Auto, 2, 1, false, None)))),
                 "/v1/ctrl/audit" => {
                     let r: AuditListRequest = serde_json::from_slice(&req.body).unwrap_or_default();
                     let (hs, hh) = (g.audit.last().map_or(0, |e| e.seq), hex32(g.audit.last().map_or([0; 32], |e| e.entry_hash)));
@@ -734,7 +732,7 @@ async fn headless_subscriber_approvals_maintenance_and_conversational_ops() -> R
     run_cases(api, None, &format!(r#"
 POST /v1/autopilot/tickets | 200 | {{"event_id":"e2","cluster":"prod-kr","zone":"az-b","subject":"node-02","event_type":"io.gamja.disk.io_slow","severity":"warning","timestamp_ms":1700000030000,"summary":"dup"}} | {{"outcome":{{"CoalescedDuplicate":{{"suppressed_duplicates":1}}}}}}
 POST /v1/autopilot/tickets | 200 | {{"event_id":"em","cluster":"prod-kr","zone":"az-a","subject":"node-maint","event_type":"io.gamja.disk.io_slow","severity":"warning","timestamp_ms":{},"summary":"scrub"}} | {{"outcome":{{"SuppressedByMaintenance":{{}}}}}}
-"#, unix_now_ms())).await;
+"#, now_ms())).await;
     assert!(cap.lock().unwrap().is_empty());
 
     let d1 = decide(api, "node-01", "io.gamja.node_degraded", "deg").await;
@@ -867,17 +865,17 @@ async fn keyless_two_plane_and_ransomware_shield_e2e() -> Result<()> {
     let mk_rw = |p: &str, b: &str, g: u64, k: &str, ow: u32, ext: u32| -> RansomwareAlertPayload {
         de(&format!(
             r#"{{"principal_id":"{p}","bucket":"{b}","burst_ops":64,"burst_bytes":4194304,"observed_ratio_pct":99,"window_secs":30,"pre_infection_generation":{g},"sample_keys":["{k}"],"detected_at_ms":{},"overwrite_ops":{ow},"delete_ops":0,"extension_mutated_ops":{ext},"ransom_note_detected":false}}"#,
-            unix_now_ms()
+            now_ms()
         ))
     };
     let (rw, non_rw) = (
         mk_rw("user:mallory", "finance", 42, "a.locked", 32, 32),
         mk_rw("user:restic", "backups", 50, "repo/aa", 0, 0),
     );
-    assert!(rw.has_definite_ransomware_signal() && !non_rw.has_definite_ransomware_signal());
+    assert!(rw.has_ransomware_signal() && !non_rw.has_ransomware_signal());
     st.s.lock().unwrap().outbox.push(OutboxEventRecord {
         seq: 5,
-        created_at_ms: unix_now_ms(),
+        created_at_ms: now_ms(),
         event: rw.to_cloud_event("evt-rw", "gamja-gw-s3/n1").unwrap(),
     });
     let rcid = poll(api, "/v1/autopilot/status", |v| {
@@ -899,7 +897,7 @@ async fn keyless_two_plane_and_ransomware_shield_e2e() -> Result<()> {
 
     st.s.lock().unwrap().outbox.push(OutboxEventRecord {
         seq: 6,
-        created_at_ms: unix_now_ms(),
+        created_at_ms: now_ms(),
         event: non_rw
             .to_cloud_event("evt-non-rw", "gamja-gw-s3/n2")
             .unwrap(),

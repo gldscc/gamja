@@ -205,7 +205,7 @@ impl SplitPartitionRequest {
         self.table_id.validate()?;
         self.partition_id.validate()?;
         if let Some(key) = &self.split_key
-            && (key.is_empty() || key.len() > contracts::table::MAX_PARTITION_BOUNDARY_BYTES)
+            && (key.is_empty() || key.len() > contracts::table::MAX_BOUNDARY_BYTES)
         {
             return Err(Error::InvalidArgument(
                 "split_key must be within 1..=2048 bytes",

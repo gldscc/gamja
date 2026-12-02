@@ -16,7 +16,7 @@ use gamja_controller::{
     svc::autopilot::{evaluate_gray_failure_brake, isolate_gray_failure_candidates},
 };
 use model::{Error, Result};
-use pki::unix_now_ms;
+use pki::now_ms;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     ops::RangeInclusive,
@@ -203,7 +203,7 @@ fn one_commit_epoch_failover_across_55_groups_in_single_raft_commit() -> Result<
     propose_ok(&node, Cmd::Batch { commands: cmds })?;
 
     thread::sleep(Duration::from_millis(320));
-    let now = unix_now_ms();
+    let now = now_ms();
     node.ephemeral().record_alive(r2, "epoch-agent-2", now);
     node.ephemeral().record_alive(r3, "epoch-agent-3", now);
     let (wal0, ord0) = (
@@ -244,7 +244,7 @@ fn one_commit_epoch_failover_across_55_groups_in_single_raft_commit() -> Result<
         epoch: 2,
         reporter_node_id: "epoch-agent-3".into(),
         promotions: proms,
-        reported_at_ms: unix_now_ms(),
+        reported_at_ms: now_ms(),
     })?;
     assert!(
         rep.recorded_promotions == 55
@@ -353,7 +353,7 @@ fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() 
     let w_al = node.store().wal_sync_count();
     let lr = parent.report_liveness_delta(&AggregatedLivenessReport {
         reporter_node_id: "node-0001".into(),
-        reported_at_ms: unix_now_ms(),
+        reported_at_ms: now_ms(),
         dead_nodes: vec![],
         alive_nodes: vec!["node-0002".into(), "node-0003".into()],
         degraded_nodes: vec![],
@@ -496,7 +496,7 @@ fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() 
         );
         let lr = acli.report_liveness_delta(&AggregatedLivenessReport {
             reporter_node_id: "storm-live-agent".into(),
-            reported_at_ms: unix_now_ms(),
+            reported_at_ms: now_ms(),
             dead_nodes: vec![],
             alive_nodes: alive.clone(),
             degraded_nodes: vec![],

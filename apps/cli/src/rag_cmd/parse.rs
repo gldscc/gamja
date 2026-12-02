@@ -4,8 +4,8 @@ use crate::{
     ArgCursor, branch::http::BackendFlags, output::OutputFormat, remote::ConnectionFlags, text,
 };
 use contracts::auto_rag::{
-    CreateAutoRagPolicyReq, DEFAULT_AUTO_RAG_CHUNK_OVERLAP, DEFAULT_AUTO_RAG_CHUNK_TOKENS,
-    DEFAULT_AUTO_RAG_MAX_OBJECT_BYTES, EmbedEndpointConfig, MAX_AUTO_RAG_ID_BYTES,
+    CreateAutoRagPolicyReq, DEFAULT_CHUNK_TOKENS, DEFAULT_MAX_BYTES, DEFAULT_OVERLAP,
+    EmbedEndpointConfig, MAX_AUTO_RAG_ID_BYTES,
 };
 use model::{Error, Result};
 use std::ffi::OsString;
@@ -101,15 +101,15 @@ fn parse_create(
     let mut bucket_raw: Option<String> = None;
     let mut table_raw: Option<String> = None;
     let mut prefix_filter = String::new();
-    let mut chunk_tokens = DEFAULT_AUTO_RAG_CHUNK_TOKENS;
-    let mut chunk_overlap = DEFAULT_AUTO_RAG_CHUNK_OVERLAP;
+    let mut chunk_tokens = DEFAULT_CHUNK_TOKENS;
+    let mut chunk_overlap = DEFAULT_OVERLAP;
     let mut embed_url: Option<String> = None;
     let mut embed_model: Option<String> = None;
     let mut embed_dims = DEFAULT_EMBED_DIMS;
     let mut embed_key: Option<String> = None;
     let mut allow_local_loopback = false;
     let mut sparse_bm25 = true;
-    let mut max_object_bytes = DEFAULT_AUTO_RAG_MAX_OBJECT_BYTES;
+    let mut max_object_bytes = DEFAULT_MAX_BYTES;
     let mut enabled = true;
 
     let mut cursor = ArgCursor::new(args);

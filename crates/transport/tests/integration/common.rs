@@ -1,5 +1,5 @@
 use model::{Error, Result};
-use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop, unix_now_secs};
+use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs};
 use std::{
     fs,
     io::{Read, Write},
@@ -127,7 +127,7 @@ pub struct TestCerts {
 
 impl TestCerts {
     pub fn new(cn: &str) -> Result<Self> {
-        let (mat, ca) = CaAuthority::generate(cn, unix_now_secs())?;
+        let (mat, ca) = CaAuthority::generate(cn, now_secs())?;
         Ok(Self {
             ca_pem: mat.cert_pem.into_bytes(),
             ca_key_pem: mat.key_pem.as_bytes().to_vec(),
@@ -148,7 +148,7 @@ impl TestCerts {
             dns_names: &dns,
             ip_addrs: &ips,
             pubkey_sec1: &kp.pubkey_sec1,
-            now_unix_secs: unix_now_secs(),
+            now_unix_secs: now_secs(),
             ttl_secs: 3600,
         })?;
         Ok(CertBundle {

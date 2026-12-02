@@ -3,7 +3,7 @@
 
 use crate::outbox::S3OutboxEmitter;
 use contracts::security_shield::{RansomwareAlertPayload, ShieldPolicy};
-use contracts::shield::{SHIELD_COMPRESS_SAMPLE_BYTES, ShieldDetector, estimate_compressed_bytes};
+use contracts::shield::{COMPRESS_SAMPLE_BYTES, ShieldDetector, estimate_compressed_bytes};
 use model::{CachePadded, DatasetId, Result};
 use parking_lot::Mutex;
 use std::{
@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SAMPLE_BYTES: usize = SHIELD_COMPRESS_SAMPLE_BYTES;
+const SAMPLE_BYTES: usize = COMPRESS_SAMPLE_BYTES;
 const WRITER_SHARDS: usize = 16;
 const MAX_WRITER_CACHE: usize = 4096;
 const MAX_WRITERS_PER_SHARD: usize = MAX_WRITER_CACHE / WRITER_SHARDS;
@@ -350,7 +350,7 @@ impl ShieldOutboxHook {
     pub fn on_delete(&self, emitter: &S3OutboxEmitter, dataset: DatasetId, key: &str) {
         let bucket = emitter.bucket_name(dataset);
         let principal = self.writers.take_or_fallback(&bucket, key);
-        let now_ms = model::time::unix_now_ms();
+        let now_ms = model::time::now_ms();
         self.detector
             .record_delete(&principal, &bucket, key, now_ms);
     }
@@ -358,7 +358,7 @@ impl ShieldOutboxHook {
     fn record(&self, emitter: &S3OutboxEmitter, req: OutboxRecordRequest<'_>) {
         let bucket = emitter.bucket_name(req.dataset);
         let principal = self.writers.take_or_fallback(&bucket, req.key);
-        let now_ms = model::time::unix_now_ms();
+        let now_ms = model::time::now_ms();
         if let Some(alert) = self
             .detector
             .record_write(contracts::shield::WriteObservation {

@@ -11,9 +11,7 @@ use contracts::{
         ClusterTelemetrySummary, DoctorCheckItem, DoctorCheckStatus, DoctorReport,
         NodeTelemetrySnapshot, PreflightReport, RollupWindow, compute_zero_knob_limits,
     },
-    replication::{
-        AutoSchemeResolution, ErasurePolicy, ErasureScheme, resolve_auto_erasure_scheme,
-    },
+    replication::{AutoSchemeResolution, ErasurePolicy, ErasureScheme, resolve_scheme},
 };
 use model::Result;
 
@@ -149,7 +147,7 @@ pub(super) fn derive_erasure_from_provider(
         .filter(|a| matches!(a.node_state, NodeState::Active | NodeState::Cordoned))
         .count();
     let single_devices = view.agents.first().map_or(0, |a| a.devices.len());
-    let resolution = resolve_auto_erasure_scheme(
+    let resolution = resolve_scheme(
         ErasurePolicy::Auto,
         healthy_nodes,
         single_devices,

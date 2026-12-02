@@ -15,9 +15,7 @@ use autopilot::{
 };
 use contracts::{
     events::EventSeverity,
-    security_shield::{
-        RANSOMWARE_SUSPECTED_EVENT_TYPE, RansomwareAlertPayload, WormLockRecord, WormLockTarget,
-    },
+    security_shield::{RANSOMWARE_EVENT, RansomwareAlertPayload, WormLockRecord, WormLockTarget},
 };
 use serde_json::{Value, json};
 use std::{
@@ -908,7 +906,7 @@ async fn ransomware_killswitch_definite_vs_advisory_signals() {
     let ce1 = mk_p("user:mallory", "finance", 42, 2_000_000, 16, 0, 16, false)
         .to_cloud_event("rw1", "gamja-pool/node-01")
         .unwrap();
-    assert_eq!(ce1.event_type, RANSOMWARE_SUSPECTED_EVENT_TYPE);
+    assert_eq!(ce1.event_type, RANSOMWARE_EVENT);
     let d1 = run_done(&mut eng, AlertEvent::from_cloud_event(&ce1, "prod", "az-a")).await;
     assert_eq!(d1.t1, ["SealWormSnapshot", "QuarantinePrincipal"]);
     assert_eq!(d1.ev.unwrap().playbook, PlaybookKind::RansomwareSuspected);
@@ -968,7 +966,7 @@ async fn ransomware_killswitch_definite_vs_advisory_signals() {
         ),
         ("adv3", legacy),
     ] {
-        assert!(!p.has_definite_ransomware_signal());
+        assert!(!p.has_ransomware_signal());
         let ce = p.to_cloud_event(id, "gamja-gw-s3/node-03").unwrap();
         let d = run_done(&mut eng, AlertEvent::from_cloud_event(&ce, "prod", "az-a")).await;
         assert!(

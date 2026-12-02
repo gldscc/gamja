@@ -23,7 +23,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Method, Response, service::service_fn};
 use hyper_util::rt::TokioIo;
 use model::{ChunkId, DatasetId, Error, Result};
-use pki::{CaAuthority, LeafCertSpec, generate_keypair_and_pop, unix_now_secs};
+use pki::{CaAuthority, LeafCertSpec, generate_keypair_and_pop, now_secs};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -779,7 +779,7 @@ pub async fn start_mock_oidc_idp(
                 }
                 "/token" => {
                     let _ = req.into_body().collect().await;
-                    let (now, s) = (unix_now_secs(), mode.lock().unwrap());
+                    let (now, s) = (now_secs(), mode.lock().unwrap());
                     let claims = format!(r#"{{"iss":"{iss}","sub":"{}","aud":"console-client","iat":{},"exp":{},"nonce":"{}","gamja_role":"{}","email":"{}@example.com"}}"#, s.sub, now - 1, now + 600, s.nonce.as_deref().unwrap_or(""), s.gamja_role, s.sub);
                     json_http(200, format!(r#"{{"id_token":"{}"}}"#, rs256::sign_jwt(&claims, "rsa-test-1")))
                 }
@@ -1107,7 +1107,7 @@ impl TlsClusterHarness {
         with_ep: bool,
     ) -> Result<Self> {
         let dir = tempfile::tempdir().unwrap();
-        let (ca_mat, ca) = CaAuthority::generate("test-ca", unix_now_secs())?;
+        let (ca_mat, ca) = CaAuthority::generate("test-ca", now_secs())?;
         let (ca_pem, mut serial) = (ca_mat.cert_pem.into_bytes(), 100u64);
         let mut sign = |role, node_id| -> Result<(Vec<u8>, Vec<u8>)> {
             let kp = generate_keypair_and_pop(|_| b"pop".to_vec())?;
@@ -1119,7 +1119,7 @@ impl TlsClusterHarness {
                 dns_names: &["localhost".into()],
                 ip_addrs: &[IpAddr::V4(Ipv4Addr::LOCALHOST)],
                 pubkey_sec1: &kp.pubkey_sec1,
-                now_unix_secs: unix_now_secs(),
+                now_unix_secs: now_secs(),
                 ttl_secs: 3600,
             };
             Ok((

@@ -338,7 +338,7 @@ impl ClusterTelemetrySummary {
 }
 
 /// Compute `(p50_ms, p99_ms)` from a 64-bucket power-of-two nanosecond histogram.
-pub fn compute_latency_percentiles_ms(histogram: &[u64]) -> (f64, f64) {
+pub fn latency_percentiles_ms(histogram: &[u64]) -> (f64, f64) {
     let total: u64 = histogram.iter().copied().sum();
     if total == 0 {
         return (0.0, 0.0);

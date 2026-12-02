@@ -4,7 +4,7 @@
 use super::BranchStore;
 use crate::SCAN_PAGE;
 use branch::{
-    codec::{BranchInternalState, decode_branch_ref},
+    codec::{State, decode_ref},
     keys,
     view::{get_branch_from_snapshot, resolve_as_of_snapshot},
 };
@@ -36,21 +36,21 @@ pub(super) fn list_branches_from_snapshot(
     snap: &Snapshot,
     scope: Option<&BranchScope>,
 ) -> Result<Vec<BranchRef>> {
-    if !snap.may_contain_prefix(keys::BRANCH_PREFIX) {
+    if !snap.may_contain_prefix(keys::META) {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
     let mut cursor: Option<Vec<u8>> = None;
     loop {
-        let page = snap.scan_prefix(keys::BRANCH_PREFIX, cursor.as_deref(), SCAN_PAGE)?;
+        let page = snap.scan_prefix(keys::META, cursor.as_deref(), SCAN_PAGE)?;
         if page.entries.is_empty() {
             break;
         }
         for (key, value) in &page.entries {
-            if !key.starts_with(keys::BRANCH_PREFIX) {
+            if !key.starts_with(keys::META) {
                 return Ok(out);
             }
-            let item = decode_branch_ref(value)?;
+            let item = decode_ref(value)?;
             if scope.is_none_or(|wanted| &item.scope == wanted) {
                 out.push(item);
             }
@@ -71,25 +71,25 @@ pub(in crate::branch) fn get_branch_in_tx(
     let Some(raw) = tx.get(&key)? else {
         return Err(Error::NotFound);
     };
-    decode_branch_ref(&raw)
+    decode_ref(&raw)
 }
 
 pub(in crate::branch) fn read_internal_state_tx(
     tx: &mut Transaction<'_>,
     branch_id: &BranchId,
     base_generation: u64,
-) -> Result<BranchInternalState> {
+) -> Result<State> {
     if let Some(raw) = tx.get(&keys::branch_state_key(branch_id))? {
-        return BranchInternalState::decode(&raw);
+        return State::decode(&raw);
     }
     if let Some(raw) = tx.get(&keys::branch_pin_key(base_generation, branch_id))? {
-        return BranchInternalState::decode(&raw);
+        return State::decode(&raw);
     }
-    Ok(BranchInternalState::default())
+    Ok(State::default())
 }
 
 pub(in crate::branch) fn read_main_last_write_gen_tx(tx: &mut Transaction<'_>) -> Result<u64> {
-    match tx.get(keys::BRANCH_MAIN_LAST_GEN_KEY)? {
+    match tx.get(keys::MAIN_LAST_GEN)? {
         Some(raw) if raw.len() == 8 => model::binary::read_u64_be(&raw),
         Some(_) => Err(Error::Corruption("invalid main last_write_gen".into())),
         None => Ok(0),
@@ -97,9 +97,9 @@ pub(in crate::branch) fn read_main_last_write_gen_tx(tx: &mut Transaction<'_>) -
 }
 
 pub(super) fn has_any_branch_pins_tx(tx: &mut Transaction<'_>) -> Result<bool> {
-    let scan = tx.scan(Some(keys::BRANCH_PIN_PREFIX), 1)?;
+    let scan = tx.scan(Some(keys::PIN), 1)?;
     Ok(scan
         .entries
         .first()
-        .is_some_and(|(k, _)| k.starts_with(keys::BRANCH_PIN_PREFIX)))
+        .is_some_and(|(k, _)| k.starts_with(keys::PIN)))
 }

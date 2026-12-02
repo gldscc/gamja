@@ -1,5 +1,5 @@
 use crate::{FileSystem, directory::common::save_node, format::*, model::*};
-use ::model::{ChunkId, validate_application_metadata};
+use ::model::{ChunkId, validate_meta};
 use contracts::files::{EntryCondition, FileAttributes, FileKind, FileTime};
 use contracts::{BlobPort, NamespacePort};
 use std::{
@@ -193,7 +193,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         ),
     ) -> Result<super::StageOutcome> {
         let (publication, properties) = extra;
-        validate_application_metadata(metadata)?;
+        validate_meta(metadata)?;
         name_key(parent, name)?;
         self.require_approval_healthy()?;
         self.lifecycle

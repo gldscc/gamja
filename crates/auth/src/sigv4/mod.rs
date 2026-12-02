@@ -11,7 +11,7 @@ pub use crypto::{hex_decode_32, sha256_hex};
 pub use model::hex::encode as hex_encode_lower;
 pub use presign::{MAX_PRESIGN_EXPIRES_SECS, SigV4PresignRequest, format_amz_date, presign_v4};
 
-use canonical::{build_string_to_sign, parse_authorization, unix_now_secs, verify_payload_hash};
+use canonical::{build_string_to_sign, now_secs, parse_authorization, verify_payload_hash};
 use crypto::hmac_sha256;
 use http::HeaderMap;
 use model::crypto::ct_eq_32;
@@ -175,7 +175,7 @@ impl SigV4Verifier {
         &self,
         request: SigV4Request<'a>,
     ) -> Result<ValidatedRequest<'a>, SigV4Error> {
-        self.parse_and_validate_at(request, unix_now_secs())
+        self.parse_and_validate_at(request, now_secs())
     }
 
     /// Deterministic timestamp variant of [`Self::parse_and_validate`].
@@ -243,7 +243,7 @@ impl SigV4Verifier {
         secret_key: &str,
         request: SigV4Request<'_>,
     ) -> Result<VerifiedRequest, SigV4Error> {
-        self.verify_at(secret_key, request, unix_now_secs())
+        self.verify_at(secret_key, request, now_secs())
     }
 
     /// One-shot SigV4 verification at an explicit Unix epoch timestamp.

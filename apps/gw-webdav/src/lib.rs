@@ -14,7 +14,7 @@ pub use config::WebdavGatewayConfig;
 pub use gateway::WebdavGatewayNode;
 pub use storage::RemoteFilesStorage;
 
-use gateway_kit::{GatewayCliSpec, GatewayConfig, GatewayRuntime};
+use gateway_kit::{CliSpec, GatewayConfig, GatewayRuntime};
 use model::Result;
 use std::{ffi::OsString, path::Path};
 
@@ -32,7 +32,7 @@ impl GatewayConfig for WebdavGatewayConfig {
     }
 }
 
-const CLI_SPEC: GatewayCliSpec = GatewayCliSpec::new(
+const CLI_SPEC: CliSpec = CliSpec::new(
     "gamja-gw-webdav",
     "usage: gamja-gw-webdav <serve [config.toml] | check-config [config.toml] | probe <url>>",
 )
@@ -44,7 +44,7 @@ const CLI_SPEC: GatewayCliSpec = GatewayCliSpec::new(
 
 /// Execute the `gamja-gw-webdav` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
 pub fn run(args: &[OsString]) -> Result<()> {
-    gateway_kit::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
+    gateway_kit::run_cli(&CLI_SPEC, args, serve_blocking)
 }
 
 fn runtime_for_config(config: &WebdavGatewayConfig) -> GatewayRuntime {

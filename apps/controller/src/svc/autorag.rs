@@ -13,7 +13,7 @@ use contracts::{
     controller::PeerRole,
 };
 use model::{Error, Result};
-use pki::unix_now_ms;
+use pki::now_ms;
 use serde::{Deserialize, Serialize};
 
 /// Summary returned after replaying pending Auto-RAG DLQ entries.
@@ -45,7 +45,7 @@ impl<'a> AutoRagService<'a> {
     pub fn upsert_policy(&self, req: &CreateAutoRagPolicyReq) -> Result<AutoRagStatusReply> {
         req.validate()?;
         self.ctx.require_leader()?;
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let audit = self.ctx.audit(
             now_ms,
             "autorag_upsert",
@@ -87,7 +87,7 @@ impl<'a> AutoRagService<'a> {
     /// Delete an Auto-RAG policy, its stats, and its DLQ entries across controller quorum.
     pub fn delete_policy(&self, policy_id: &str) -> Result<()> {
         self.ctx.require_leader()?;
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let audit = self.ctx.audit(
             now_ms,
             "autorag_delete",
@@ -121,7 +121,7 @@ impl<'a> AutoRagService<'a> {
             .or_else(|| upsert_dlq.first().map(|e| e.policy_id.as_str()))
             .unwrap_or("autorag");
         let audit = self.ctx.audit(
-            unix_now_ms(),
+            now_ms(),
             "autorag_status_record",
             target,
             format!("dlq_items={}", upsert_dlq.len()),
@@ -154,7 +154,7 @@ impl<'a> AutoRagService<'a> {
             .map(|e| e.entry_id)
             .collect();
 
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let audit = self.ctx.audit(
             now_ms,
             "autorag_dlq_replay",

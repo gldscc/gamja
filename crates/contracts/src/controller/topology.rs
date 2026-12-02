@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Maximum entries accepted in a single aggregated liveness report.
-pub const MAX_AGGREGATED_LIVENESS_NODES: usize = 65_536;
+pub const MAX_LIVENESS_NODES: usize = 65_536;
 
 /// Maximum drain timeout accepted for `DrainNodeRequest` (1 hour).
 pub const MAX_DRAIN_NODE_TIMEOUT_MS: u64 = 3_600_000;
@@ -391,7 +391,7 @@ impl AggregatedLivenessReport {
     pub fn validate(&self) -> Result<()> {
         validate_node_id(&self.reporter_node_id)?;
         let total = self.dead_nodes.len() + self.alive_nodes.len() + self.degraded_nodes.len();
-        if total > MAX_AGGREGATED_LIVENESS_NODES {
+        if total > MAX_LIVENESS_NODES {
             return Err(Error::InvalidArgument(
                 "aggregated liveness report exceeds node cap",
             ));

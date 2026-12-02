@@ -7,7 +7,7 @@ use contracts::auto_rag::{
     AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, AutoRagStatusReply, CreateAutoRagPolicyReq,
     codec::{decode_dlq_record, decode_policy, decode_stats, encode_policy, encode_stats},
 };
-use model::{Error, Result, time::unix_now_ms};
+use model::{Error, Result, time::now_ms};
 use serde_json::json;
 use std::time::Duration;
 use volume::{Snapshot, Store, extent::ExtentRef, tree::MAX_SCAN};
@@ -185,7 +185,7 @@ fn build_status_reply(snap: &Snapshot, policy: AutoRagPolicy) -> Result<AutoRagS
 }
 
 fn local_upsert_policy(store: &Store, req: CreateAutoRagPolicyReq) -> Result<AutoRagStatusReply> {
-    let policy = req.into_policy(unix_now_ms())?;
+    let policy = req.into_policy(now_ms())?;
     let p_key = policy_key(&policy.policy_id);
     let s_key = stats_key(&policy.policy_id);
     let p_bytes = encode_policy(&policy)?;

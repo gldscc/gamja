@@ -4,7 +4,7 @@ use http::{Method, StatusCode, Uri, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use model::{Error, Result};
-use pki::{https_client_config_with_ca, parse_server_name};
+use pki::{client_tls_ca, parse_server_name};
 use rustls::ClientConfig;
 use std::{future::Future, path::Path, sync::Arc, time::Duration};
 use tokio::net::TcpStream;
@@ -33,7 +33,7 @@ impl Drop for AbortOnDrop {
 
 pub(super) fn agent(ca: &Path) -> Result<Agent> {
     let pem = crate::config::read_file(ca, 128 * 1024)?;
-    let tls = https_client_config_with_ca(&pem)?;
+    let tls = client_tls_ca(&pem)?;
     Ok(Agent { tls })
 }
 

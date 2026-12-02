@@ -347,4 +347,4 @@ fn days_in_month(year: i64, month: u32) -> u32 {
     }
 }
 
-pub(super) use model::time::unix_now_secs;
+pub(super) use model::time::now_secs;

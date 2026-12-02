@@ -22,7 +22,7 @@ pub const MAX_BATCH_WRITE_ITEMS: usize = 25;
 pub const MAX_TRANSACT_WRITE_ITEMS: usize = 100;
 
 /// Maximum byte length of an idempotency `client_request_token`.
-pub const MAX_CLIENT_REQUEST_TOKEN_BYTES: usize = 64;
+pub const MAX_REQ_TOKEN_BYTES: usize = 64;
 
 /// Maximum `top_k` candidates returned by a vector search query.
 pub const MAX_VECTOR_TOP_K: usize = 1024;
@@ -249,7 +249,7 @@ pub struct TransactWriteReq {
 impl TransactWriteReq {
     pub fn validate(&self) -> Result<()> {
         if let Some(token) = &self.client_request_token
-            && (token.is_empty() || token.len() > MAX_CLIENT_REQUEST_TOKEN_BYTES)
+            && (token.is_empty() || token.len() > MAX_REQ_TOKEN_BYTES)
         {
             return Err(Error::InvalidArgument(
                 "client request token must be 1..=64 bytes",

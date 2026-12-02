@@ -32,7 +32,7 @@ fn put_branch_meta(
         overlay_key_count: 0,
         status,
     };
-    let encoded = codec::encode_branch_ref(&meta).expect("encode branch ref");
+    let encoded = codec::encode_ref(&meta).expect("encode branch ref");
     store
         .transaction_wait(Duration::from_secs(5), |tx| {
             tx.put(&keys::branch_meta_key(&bid), &encoded)
@@ -125,7 +125,7 @@ fn keyspace_round_trips_and_internal_key_classification() {
         ts.to_vec(),
         okey,
         hkey,
-        keys::BRANCH_MAIN_LAST_GEN_KEY.to_vec(),
+        keys::MAIN_LAST_GEN.to_vec(),
     ] {
         assert!(keys::is_internal_branch_key(&internal));
     }
@@ -182,44 +182,41 @@ fn gjbr01_codec_round_trips_and_rejects_corruption_and_legacy_json() {
         },
     ];
     for meta in &samples {
-        let encoded = codec::encode_branch_ref(meta).unwrap();
-        assert!(encoded.starts_with(codec::BRANCH_REF_MAGIC));
-        assert_eq!(codec::decode_branch_ref(&encoded).unwrap(), *meta);
+        let encoded = codec::encode_ref(meta).unwrap();
+        assert!(encoded.starts_with(codec::REF_MAGIC));
+        assert_eq!(codec::decode_ref(&encoded).unwrap(), *meta);
     }
 
-    let valid = codec::encode_branch_ref(&samples[0]).unwrap();
+    let valid = codec::encode_ref(&samples[0]).unwrap();
     let mut bitflip = valid.clone();
     let mid = bitflip.len() / 2;
     bitflip[mid] ^= 0x55;
     assert!(matches!(
-        codec::decode_branch_ref(&bitflip),
+        codec::decode_ref(&bitflip),
         Err(Error::Corruption(_))
     ));
 
     let mut bad_magic = valid.clone();
     bad_magic[..6].copy_from_slice(b"NOPE01");
     assert!(matches!(
-        codec::decode_branch_ref(&bad_magic),
+        codec::decode_ref(&bad_magic),
         Err(Error::Corruption(_))
     ));
 
     let legacy_json = serde_json::to_vec(&samples[0]).unwrap();
     assert!(matches!(
-        codec::decode_branch_ref(&legacy_json),
+        codec::decode_ref(&legacy_json),
         Err(Error::Corruption(_))
     ));
 
-    let state = codec::BranchInternalState {
+    let state = codec::State {
         base_main_write_gen: 11,
         base_target_overlay_gen: 22,
         last_overlay_gen: 33,
     };
-    assert_eq!(
-        codec::BranchInternalState::decode(&state.encode()).unwrap(),
-        state
-    );
+    assert_eq!(codec::State::decode(&state.encode()).unwrap(), state);
     assert!(matches!(
-        codec::BranchInternalState::decode(&[0u8; 8]),
+        codec::State::decode(&[0u8; 8]),
         Err(Error::Corruption(_))
     ));
 }
@@ -284,7 +281,7 @@ fn ancestor_resolution_as_of_depth_limit_and_main_fast_path() {
     put_branch_meta(&store, "deleted-b", None, 1, BranchStatus::Deleted);
     let snap = store.snapshot().unwrap();
     assert!(matches!(
-        ResolvedBranchView::open(
+        View::open(
             &snap,
             &BranchSelector {
                 branch_name: Some("deleted-b".into()),
@@ -303,7 +300,7 @@ fn ancestor_resolution_as_of_depth_limit_and_main_fast_path() {
     }
     let snap = store.snapshot().unwrap();
     assert!(matches!(
-        ResolvedBranchView::open(
+        View::open(
             &snap,
             &BranchSelector {
                 branch_name: prev,
@@ -382,7 +379,7 @@ fn overlay_precedence_tombstones_cow_history_and_multipage_scans() {
         .unwrap();
 
     let snap = store.snapshot().unwrap();
-    let view = ResolvedBranchView::open(
+    let view = View::open(
         &snap,
         &BranchSelector {
             branch_name: Some("child".into()),
@@ -475,8 +472,8 @@ fn overlay_precedence_tombstones_cow_history_and_multipage_scans() {
         ]
     );
 
-    // Verify BranchOverlayView::scan_merged & MainFast scan_prefix filtering.
-    let overlay_view = BranchOverlayView::open(Arc::clone(&store), &child, None).unwrap();
+    // Verify OverlayView::scan_merged & MainFast scan_prefix filtering.
+    let overlay_view = OverlayView::open(Arc::clone(&store), &child, None).unwrap();
     assert_eq!(
         overlay_view.scan_merged(b"u/", None, 64).unwrap(),
         reference.into_iter().collect::<Vec<_>>()

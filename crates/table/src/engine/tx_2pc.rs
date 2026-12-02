@@ -14,7 +14,7 @@ use crate::{
     keys,
 };
 use contracts::table::{
-    AbortTransactReq, CommitTransactReq, MAX_CLIENT_REQUEST_TOKEN_BYTES, MAX_TRANSACT_WRITE_ITEMS,
+    AbortTransactReq, CommitTransactReq, MAX_REQ_TOKEN_BYTES, MAX_TRANSACT_WRITE_ITEMS,
     MAX_WIRE_FRAME_BYTES, PartitionId, PrepareTransactReq, PrepareTransactResp, ReturnValues,
     TableId, TableKey, TableSchema, TransactId, TransactWriteAction, TransactWriteReq,
     TransactWriteResp, encode_transact_action_into,
@@ -34,7 +34,7 @@ pub(crate) fn hash_transact_write_req(req: &TransactWriteReq) -> Result<blake3::
     writer.write_bytes(TX_REQ_HASH_MAGIC);
     writer.write_opt_str_u16(
         req.client_request_token.as_deref(),
-        MAX_CLIENT_REQUEST_TOKEN_BYTES,
+        MAX_REQ_TOKEN_BYTES,
         "client_request_token",
         Endian::Big,
     )?;

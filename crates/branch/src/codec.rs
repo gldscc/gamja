@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Single Source of Truth (SSOT) for `GJBR01` BLAKE3-sealed [`BranchRef`] binary frames
-//! and [`BranchInternalState`] persistence encoding.
+//! and [`State`] persistence encoding.
 
 use contracts::branch::{
     BranchId, BranchRef, BranchScope, BranchStatus, MAX_BRANCH_ID_BYTES, MAX_BRANCH_SCOPE_BYTES,
@@ -11,18 +11,18 @@ use model::{
 };
 
 /// Canonical magic header for BLAKE3-sealed [`BranchRef`] catalog entries.
-pub const BRANCH_REF_MAGIC: &[u8; 6] = b"GJBR01";
+pub const REF_MAGIC: &[u8; 6] = b"GJBR01";
 /// Current binary wire format version for `GJBR01` frames.
-pub const BRANCH_REF_VERSION: u16 = 1;
+pub const REF_VERSION: u16 = 1;
 const BRANCH_REF_MIN_BODY_BYTES: usize = 2 + 2 + 1 + 1 + 2 + 8 * 4 + 1;
 
 /// Encodes a [`BranchRef`] into the canonical `GJBR01` BLAKE3-sealed binary frame.
-pub fn encode_branch_ref(meta: &BranchRef) -> Result<Vec<u8>> {
+pub fn encode_ref(meta: &BranchRef) -> Result<Vec<u8>> {
     meta.scope.validate()?;
-    seal_blake3_frame_with(BRANCH_REF_MAGIC, 96, |out| {
+    seal_blake3_frame_with(REF_MAGIC, 96, |out| {
         let mut w = BinaryWriter::from_vec(std::mem::take(out));
         let res = (|| -> Result<()> {
-            w.write_u16_be(BRANCH_REF_VERSION);
+            w.write_u16_be(REF_VERSION);
             w.write_str_u16(
                 meta.branch_id.as_str(),
                 MAX_BRANCH_ID_BYTES,
@@ -65,11 +65,11 @@ pub fn encode_branch_ref(meta: &BranchRef) -> Result<Vec<u8>> {
 }
 
 /// Decodes and BLAKE3-verifies a `GJBR01` [`BranchRef`] frame (hard-cut: rejects legacy JSON).
-pub fn decode_branch_ref(bytes: &[u8]) -> Result<BranchRef> {
-    let body = verify_blake3_frame(bytes, BRANCH_REF_MAGIC, BRANCH_REF_MIN_BODY_BYTES)?;
+pub fn decode_ref(bytes: &[u8]) -> Result<BranchRef> {
+    let body = verify_blake3_frame(bytes, REF_MAGIC, BRANCH_REF_MIN_BODY_BYTES)?;
     let mut r = BinaryReader::new(body, "BranchRef");
     let version = r.read_u16_be()?;
-    if version != BRANCH_REF_VERSION {
+    if version != REF_VERSION {
         return Err(Error::Corruption(format!(
             "corrupt BranchRef: unsupported version {version}"
         )));
@@ -131,14 +131,14 @@ pub fn decode_branch_ref(bytes: &[u8]) -> Result<BranchRef> {
 
 /// Fixed-width 24-byte per-branch lineage/mutation generation counters stored at `\x82branch_state/<id>`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BranchInternalState {
+pub struct State {
     pub base_main_write_gen: u64,
     pub base_target_overlay_gen: u64,
     pub last_overlay_gen: u64,
 }
 
-impl BranchInternalState {
-    /// Fixed serialized byte width of [`BranchInternalState`].
+impl State {
+    /// Fixed serialized byte width of [`State`].
     pub const ENCODED_BYTES: usize = 24;
 
     /// Encode into 24 big-endian bytes.

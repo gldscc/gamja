@@ -102,7 +102,7 @@ pub fn resolve_relative_path(base: &Path, path: &mut PathBuf) {
 }
 
 /// Reject configurations where `bind` and `metrics_bind` collide on the same IP/port.
-pub fn validate_distinct_metrics_port(
+pub fn check_distinct_port(
     bind: SocketAddr,
     metrics_bind: Option<SocketAddr>,
     err_msg: &'static str,
@@ -491,9 +491,9 @@ mod tests {
             read_bounded_utf8_config(tmp.path(), 4, "big", "utf8"),
             Err(Error::InvalidArgument("big"))
         ));
-        validate_distinct_metrics_port(loopback_addr(9000), default_metrics_bind(), "clash")?;
+        check_distinct_port(loopback_addr(9000), default_metrics_bind(), "clash")?;
         assert!(matches!(
-            validate_distinct_metrics_port(loopback_addr(9090), default_metrics_bind(), "clash"),
+            check_distinct_port(loopback_addr(9090), default_metrics_bind(), "clash"),
             Err(Error::InvalidArgument("clash"))
         ));
         Ok(())

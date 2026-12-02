@@ -101,7 +101,7 @@ impl TableEngine {
             bridge,
             default_partition_id: PartitionId(1),
             write_timeout: Duration::from_secs(10),
-            now_ms: Arc::new(model::time::unix_now_ms),
+            now_ms: Arc::new(model::time::now_ms),
             write_locks: Arc::new(std::array::from_fn(|_| CachePadded::new(Mutex::new(())))),
             ops: Arc::new(CowMap::new()),
             schema_catalog,

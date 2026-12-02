@@ -5,7 +5,7 @@ use contracts::{
     admission::{Credit, Credits},
     table::{ProvisionedThroughput, TableId},
 };
-use model::{ShardedClockCache, io::Class};
+use model::{ShardedCache, io::Class};
 use parking_lot::Mutex;
 use std::{sync::Arc, time::Instant};
 
@@ -74,7 +74,7 @@ impl TableBucket {
 /// of per-table RCU/WCU buckets.
 pub struct TableAdmissionController {
     credits: Arc<Credits>,
-    buckets: ShardedClockCache<TableId, Arc<Mutex<TableBucket>>>,
+    buckets: ShardedCache<TableId, Arc<Mutex<TableBucket>>>,
     default_rcu: u64,
     default_wcu: u64,
     burst_seconds: u64,
@@ -96,7 +96,7 @@ impl TableAdmissionController {
         )?;
         Ok(Self {
             credits,
-            buckets: ShardedClockCache::new(MAX_ADMISSION_BUCKETS),
+            buckets: ShardedCache::new(MAX_ADMISSION_BUCKETS),
             default_rcu,
             default_wcu,
             burst_seconds: burst_seconds.max(1),
@@ -234,7 +234,7 @@ mod tests {
         let controller = TableAdmissionController::new(32, 1024 * 1024, 0, 0, 1).unwrap();
         assert_eq!(
             controller.buckets.shard_count(),
-            model::cache::DEFAULT_SHARDED_CACHE_SHARDS
+            model::cache::DEFAULT_SHARDS
         );
         assert_eq!(controller.buckets.capacity(), MAX_ADMISSION_BUCKETS);
         let tp = ProvisionedThroughput {

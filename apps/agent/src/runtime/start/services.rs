@@ -20,7 +20,7 @@ use contracts::{
     replication::{ReplicaGroupId, ReplicaId},
     routing::ShardId,
 };
-use model::{Result, ShardedClockCache};
+use model::{Result, ShardedCache};
 use parking_lot::Mutex;
 use std::{sync::Arc, time::Instant};
 use transport::{
@@ -309,7 +309,7 @@ fn build_state_services(
     let shield_state: Arc<dyn StateStore> = Arc::new(ShieldStateHandler::new(shield.clone()));
 
     let state_owner = storage.owner.clone();
-    let state_cache = Arc::new(ShardedClockCache::<String, Arc<dyn StateStore>>::new(
+    let state_cache = Arc::new(ShardedCache::<String, Arc<dyn StateStore>>::new(
         MAX_CACHED_STATE_NAMESPACES,
     ));
     StateServices::new().with_resolver(Arc::new(move |ns: &str| {
@@ -327,7 +327,7 @@ fn build_state_services(
 }
 
 fn resolve_cached_namespace(
-    state_cache: &ShardedClockCache<String, Arc<dyn StateStore>>,
+    state_cache: &ShardedCache<String, Arc<dyn StateStore>>,
     ns: &str,
     open: impl FnOnce(&str) -> Result<Arc<dyn StateStore>>,
 ) -> Result<Arc<dyn StateStore>> {
@@ -368,7 +368,7 @@ mod tests {
     #[test]
     fn state_cache_rwlock_concurrent_reads_writes_and_eviction() -> Result<()> {
         let (cache, opens) = (
-            Arc::new(ShardedClockCache::<String, Arc<dyn StateStore>>::new(
+            Arc::new(ShardedCache::<String, Arc<dyn StateStore>>::new(
                 MAX_CACHED_STATE_NAMESPACES,
             )),
             Arc::new(AtomicUsize::new(0)),

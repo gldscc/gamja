@@ -147,7 +147,7 @@ impl OperationRecord {
         };
         let application_metadata = {
             let len = u32::from_be_bytes(decoder.take()?) as usize;
-            if len > MAX_APPLICATION_METADATA_BYTES {
+            if len > MAX_META_BYTES {
                 return Err(corrupt("oversized application metadata"));
             }
             decoder.bytes(len)?.to_vec()

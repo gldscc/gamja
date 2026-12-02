@@ -1,11 +1,10 @@
 //! Configuration for stateless `gamja-gw-webdav` (TOML + environment overrides).
 
 use gateway_kit::{
-    EnvReader, GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
-    GatewayRuntimeLimits, OriginSecurityConfig, OriginSecurityView, OriginSecurityViewMut,
-    default_agent_wait_secs, default_drain_secs, default_metrics_bind, default_nfs_host,
-    default_nfs_port, default_public_origin, default_workers, load_gateway_config_from_env,
-    loopback_addr, read_gateway_config_file,
+    BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, OriginSecurity, OriginSecurityView,
+    OriginSecurityViewMut, RuntimeLimits, default_agent_wait_secs, default_drain_secs,
+    default_metrics_bind, default_nfs_host, default_nfs_port, default_public_origin,
+    default_workers, load_env, loopback_addr, read_config,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -15,7 +14,7 @@ use std::{
 };
 use transport::BootstrapConfig;
 
-const BASE_SPEC: GatewayBaseSpec = GatewayBaseSpec {
+const BASE_SPEC: BaseSpec = BaseSpec {
     service_name: "gamja-gw-webdav",
     bind_env_key: "GAMJA_WEBDAV_BIND",
     invalid_bind_err: "invalid GAMJA_WEBDAV_BIND",
@@ -79,9 +78,9 @@ pub struct WebdavGatewayConfig {
 
 impl Default for WebdavGatewayConfig {
     fn default() -> Self {
-        let base = GatewayBaseConfig::with_bind(default_bind());
-        let runtime = GatewayRuntimeLimits::default();
-        let origin = OriginSecurityConfig::default();
+        let base = BaseConfig::with_bind(default_bind());
+        let runtime = RuntimeLimits::default();
+        let origin = OriginSecurity::default();
         Self {
             bind: base.bind,
             metrics_bind: base.metrics_bind,
@@ -105,8 +104,8 @@ impl Default for WebdavGatewayConfig {
 
 impl WebdavGatewayConfig {
     /// Borrow the shared base gateway settings (`bind`, metrics, drain, agent wait, bootstrap).
-    pub fn base(&self) -> GatewayBaseView<'_> {
-        GatewayBaseView {
+    pub fn base(&self) -> BaseView<'_> {
+        BaseView {
             bind: self.bind,
             metrics_bind: self.metrics_bind,
             drain_timeout_seconds: self.drain_timeout_seconds,
@@ -115,14 +114,14 @@ impl WebdavGatewayConfig {
         }
     }
 
-    /// Materialize an owned [`GatewayBaseConfig`] snapshot of the shared base fields.
-    pub fn to_base_config(&self) -> GatewayBaseConfig {
+    /// Materialize an owned [`BaseConfig`] snapshot of the shared base fields.
+    pub fn to_base_config(&self) -> BaseConfig {
         self.base().to_owned_config()
     }
 
     /// Return the shared async runtime worker limits.
-    pub const fn runtime_limits(&self) -> GatewayRuntimeLimits {
-        GatewayRuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
+    pub const fn runtime_limits(&self) -> RuntimeLimits {
+        RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
     }
 
     /// Borrow the shared origin/TLS and trusted-proxy security fields.
@@ -136,12 +135,12 @@ impl WebdavGatewayConfig {
     }
 
     /// Snapshot the origin/TLS and trusted-proxy security domain settings.
-    pub fn origin_security(&self) -> OriginSecurityConfig {
+    pub fn origin_security(&self) -> OriginSecurity {
         self.origin_view().to_owned_config()
     }
 
-    /// Apply a cohesive [`OriginSecurityConfig`] block.
-    pub fn with_origin_security(mut self, origin: OriginSecurityConfig) -> Self {
+    /// Apply a cohesive [`OriginSecurity`] block.
+    pub fn with_origin_security(mut self, origin: OriginSecurity) -> Self {
         self.public_origin = origin.public_origin;
         self.allow_insecure_loopback = origin.allow_insecure_loopback;
         self.trusted_proxy_ips = origin.trusted_proxy_ips;
@@ -149,8 +148,8 @@ impl WebdavGatewayConfig {
         self
     }
 
-    fn base_mut(&mut self) -> GatewayBaseViewMut<'_> {
-        GatewayBaseViewMut {
+    fn base_mut(&mut self) -> BaseViewMut<'_> {
+        BaseViewMut {
             bind: &mut self.bind,
             metrics_bind: &mut self.metrics_bind,
             drain_timeout_seconds: &mut self.drain_timeout_seconds,
@@ -169,7 +168,7 @@ impl WebdavGatewayConfig {
     }
 
     pub fn read(path: &Path) -> Result<Self> {
-        read_gateway_config_file(
+        read_config(
             path,
             &BASE_SPEC,
             |text| {
@@ -186,7 +185,7 @@ impl WebdavGatewayConfig {
     }
 
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        load_gateway_config_from_env(get, Self::apply_env_with, Self::validate)
+        load_env(get, Self::apply_env_with, Self::validate)
     }
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
@@ -219,7 +218,7 @@ impl WebdavGatewayConfig {
 
     pub fn validate(&self) -> Result<()> {
         self.build_auth_config()?;
-        self.origin_view().validate_non_loopback_https_proxy(
+        self.origin_view().check_https_proxy(
             self.bind,
             "non-loopback gamja-gw-webdav requires HTTPS public_origin and trusted proxy networks",
         )?;

@@ -2,7 +2,7 @@
 //! Mode 2 OpenAI-compatible `/v1/embeddings` HTTP/HTTPS client with SSRF guards,
 //! custom DNS pinning, HTTP keep-alive connection pooling, and `Zeroizing` credential redaction.
 
-use contracts::auto_rag::{EmbedEndpointConfig, validate_embed_endpoint_url};
+use contracts::auto_rag::{EmbedEndpointConfig, validate_embed_url};
 use model::{Error, Result};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::{Deserialize, Serialize};
@@ -341,7 +341,7 @@ impl ChunkEmbedder for HttpChunkEmbedder {
         if texts.is_empty() {
             return Ok(Vec::new());
         }
-        validate_embed_endpoint_url(&self.endpoint_url, self.allow_local_loopback)?;
+        validate_embed_url(&self.endpoint_url, self.allow_local_loopback)?;
         let req_bytes = serde_json::to_vec(&OpenAiEmbedRequest {
             model: &self.model,
             input: texts,

@@ -124,7 +124,7 @@ impl RemoteBucketStorage {
 
 fn copy_object_metadata(source: &ObjectInfo) -> Result<Vec<u8>> {
     let mut attributes = object_meta::decode_object(source)?;
-    attributes.modified = model::time::unix_now_secs();
+    attributes.modified = model::time::now_secs();
     object_meta::encode(&attributes)
 }
 

@@ -15,7 +15,7 @@ use contracts::{
 };
 use gamja_agent::{AgentConfig, AgentNode, config::EcSettings};
 use model::{DatasetId, Error, ObjectCondition, Result};
-use pki::{CaAuthority, PeerRole, unix_now_secs};
+use pki::{CaAuthority, PeerRole, now_secs};
 use pool::{
     Pool,
     approval::{Owner, Runtime},
@@ -372,7 +372,7 @@ pub(crate) fn flip_shard_byte(path: &Path, off: u64) {
 #[test]
 fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
     let dir = tempfile::tempdir().unwrap();
-    let now = unix_now_secs();
+    let now = now_secs();
     let (_, ca) = CaAuthority::generate("repl-test-ca", now).unwrap();
     let ca_pem = ca.cert_pem().as_bytes().to_vec();
     let ndirs: Vec<_> = (1..=3usize)

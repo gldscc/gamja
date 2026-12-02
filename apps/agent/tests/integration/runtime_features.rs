@@ -14,8 +14,7 @@ use contracts::{
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
     routing::{OwnerEpoch, ShardId},
     security_shield::{
-        QUARANTINED_PRINCIPAL_MESSAGE, RANSOMWARE_SUSPECTED_EVENT_TYPE, RansomwareAlertPayload,
-        ShieldStatusReply,
+        QUARANTINED_MSG, RANSOMWARE_EVENT, RansomwareAlertPayload, ShieldStatusReply,
     },
     table::{
         AttributeValue, FusionStrategy, HybridQueryReq, KeyScalar, PutItemReq, ReturnValues,
@@ -605,15 +604,15 @@ fn agent_shield_detector_zero_fp_boundaries_cloudevent_and_quarantine() -> Resul
     let em = sink.0.lock().clone();
     let alert = RansomwareAlertPayload::from_cloud_event(&em[0])?;
     assert!(
-        em[0].event_type == RANSOMWARE_SUSPECTED_EVENT_TYPE
+        em[0].event_type == RANSOMWARE_EVENT
             && em[0].severity == EventSeverity::Critical
             && alert.bucket == "finance"
             && alert.delete_ops == 6
             && alert.extension_mutated_ops == 6
-            && alert.has_definite_ransomware_signal()
+            && alert.has_ransomware_signal()
     );
     assert!(
-        rx.try_recv().unwrap().event_type == RANSOMWARE_SUSPECTED_EVENT_TYPE
+        rx.try_recv().unwrap().event_type == RANSOMWARE_EVENT
             && serde_json::from_slice::<ShieldStatusReply>(&sh_st.load("status")?.unwrap())
                 .unwrap()
                 .suspected_alerts_total
@@ -628,16 +627,16 @@ fn agent_shield_detector_zero_fp_boundaries_cloudevent_and_quarantine() -> Resul
     sh_st.save("quarantine", qjson("user:mallory").as_bytes())?;
     assert!(node.is_quarantined("user:mallory"));
     assert!(
-        matches!(with_shield_principal("user:mallory", || node.shield_runtime().check_write_allowed("user:mallory")), Err(Error::Conflict(ref m)) if m == QUARANTINED_PRINCIPAL_MESSAGE)
+        matches!(with_shield_principal("user:mallory", || node.shield_runtime().check_write_allowed("user:mallory")), Err(Error::Conflict(ref m)) if m == QUARANTINED_MSG)
     );
     node.shield_runtime().quarantine().set_block_reads(true);
     assert!(
-        matches!(node.shield_runtime().check_read_allowed("user:mallory"), Err(Error::Conflict(ref m)) if m == QUARANTINED_PRINCIPAL_MESSAGE)
+        matches!(node.shield_runtime().check_read_allowed("user:mallory"), Err(Error::Conflict(ref m)) if m == QUARANTINED_MSG)
     );
     node.shield_runtime().quarantine().set_block_reads(false);
     sh_st.save("quarantine", qjson("agent:data-plane").as_bytes())?;
     assert!(
-        matches!(objs.put_object(DatasetId(10), "docs/blk.csv", &mut Cursor::new(b"no"), ObjectCondition::Any, b"text/csv"), Err(Error::Conflict(ref m)) if m == QUARANTINED_PRINCIPAL_MESSAGE)
+        matches!(objs.put_object(DatasetId(10), "docs/blk.csv", &mut Cursor::new(b"no"), ObjectCondition::Any, b"text/csv"), Err(Error::Conflict(ref m)) if m == QUARANTINED_MSG)
     );
     sh_st.remove("quarantine/agent:data-plane")?;
     put("docs/ok.csv", b"ok", b"text/csv")?;

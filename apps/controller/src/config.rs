@@ -6,7 +6,7 @@ use contracts::{
     replication::{ReplicaGroupId, ReplicaId, quorum_size},
 };
 use model::{Error, Result};
-use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, unix_now_secs};
+use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, now_secs};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -259,7 +259,7 @@ pub fn init_cluster(configs: &[ControllerConfig]) -> Result<ClusterInitOutput> {
         }
     }
 
-    let now = unix_now_secs();
+    let now = now_secs();
     let (ca_mat, ca_auth) = CaAuthority::generate(cluster_id, now)?;
     let mut next_serial: u64 = 2;
 
@@ -365,9 +365,9 @@ pub fn ensure_single_node_pki(cfg: &ControllerConfig) -> Result<Option<ClusterIn
 
 fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        model::fs::ensure_private_dir_durable(parent, "secret parent path is not a directory")?;
+        model::fs::ensure_dir(parent, "secret parent path is not a directory")?;
     }
-    model::fs::write_file_atomic_durable(path, bytes, Some(0o600))
+    model::fs::atomic_write(path, bytes, Some(0o600))
 }
 
 #[cfg(test)]

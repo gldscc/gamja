@@ -2,7 +2,7 @@
 //! and `_gamja_ops` (`b"\x82ops/{1m,5m,1h}/..."`) rollups without blocking P0/P1 I/O.
 
 use crate::config::AgentConfig;
-use model::{Result, time::unix_now_ms};
+use model::{Result, time::now_ms};
 use pool::{DownsampleReport, TelemetryRingBuffer, TelemetryRollupStore, TelemetrySample};
 use std::{
     path::{Path, PathBuf},
@@ -45,7 +45,7 @@ impl AgentTelemetryEngine {
 
     /// Sample non-blocking store/memory metrics and flush/downsample into `_gamja_ops` or `telemetry.ring`.
     pub fn sample_once(&self) -> Result<DownsampleReport> {
-        self.sample_at(unix_now_ms())
+        self.sample_at(now_ms())
     }
 
     /// Deterministic sampling entry point at caller-provided `now_ms`.

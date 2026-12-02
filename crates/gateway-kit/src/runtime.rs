@@ -161,7 +161,7 @@ where
 }
 
 /// Run an async gateway lifecycle that also monitors an unexpected listener/node exit future.
-pub fn run_async_gateway_with_exit<N, Start, StartFut, WaitExit, ExitFut, Shutdown, ShutFut>(
+pub fn run_async<N, Start, StartFut, WaitExit, ExitFut, Shutdown, ShutFut>(
     runtime_spec: GatewayRuntime,
     start: Start,
     wait_exit: WaitExit,

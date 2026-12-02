@@ -6,10 +6,7 @@ use contracts::replication::{
 };
 use model::{
     Error, Result,
-    binary::framed_log::{
-        FrameScanStep, TailRecoveryPolicy, encode_magic_frame, magic_frame_header_len,
-        scan_magic_frame_slice, truncate_file_durable,
-    },
+    binary::frame::{self, FrameScanStep, TailPolicy},
 };
 use std::{
     collections::BTreeMap,
@@ -23,7 +20,7 @@ use std::{
 };
 
 const FRAME_MAGIC: &[u8; 8] = b"GJCC0001";
-const FRAME_HEADER_BYTES: usize = magic_frame_header_len(FRAME_MAGIC.len());
+const FRAME_HEADER_BYTES: usize = frame::header_len(FRAME_MAGIC.len());
 
 /// Hard ceiling on `catchup.log` file size read into memory on replay (`4 * MAX_CATCHUP_LOG_BYTES`,
 /// 16 MiB) to defend against corrupted or externally bloated log files causing unbounded OOM.
@@ -61,7 +58,7 @@ fn encode_frame(batch: &ReplicatedBatch) -> Result<Bytes> {
             "single replicated batch exceeds 4 MiB catch-up log bound".into(),
         ));
     }
-    let frame = encode_magic_frame(FRAME_MAGIC, &body, max_body_bytes, "catchup_batch")?;
+    let frame = frame::encode(FRAME_MAGIC, &body, max_body_bytes, "catchup_batch")?;
     Ok(Bytes::from(frame))
 }
 
@@ -93,13 +90,7 @@ fn replay_log_file_bounded(path: &Path, max_bytes: usize) -> Result<(BatchMap, u
     let mut valid_end = 0usize;
     let max_body_bytes = MAX_CATCHUP_LOG_BYTES.saturating_sub(FRAME_HEADER_BYTES);
     while pos < raw.len() {
-        match scan_magic_frame_slice(
-            &raw,
-            pos,
-            FRAME_MAGIC,
-            max_body_bytes,
-            TailRecoveryPolicy::TruncateTornTail,
-        )? {
+        match frame::scan(&raw, pos, FRAME_MAGIC, max_body_bytes, TailPolicy::Truncate)? {
             FrameScanStep::TruncateTail { .. } => break,
             FrameScanStep::Frame {
                 header: body,
@@ -120,7 +111,7 @@ fn replay_log_file_bounded(path: &Path, max_bytes: usize) -> Result<(BatchMap, u
     }
     if valid_end < raw.len() {
         let file = OpenOptions::new().write(true).open(path)?;
-        truncate_file_durable(&file, valid_end as u64)?;
+        frame::truncate(&file, valid_end as u64)?;
     }
     Ok((batches, approx_bytes))
 }

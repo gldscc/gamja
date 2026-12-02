@@ -16,7 +16,7 @@ impl PublicationRequest {
         if self.key.is_empty() || self.key.len() > 4096 {
             return Err(Error::InvalidArgument("invalid publication key"));
         }
-        validate_application_metadata(&self.application_metadata)
+        validate_meta(&self.application_metadata)
     }
     pub fn fingerprint(&self) -> Result<ChunkId> {
         self.validate()?;
@@ -47,7 +47,7 @@ impl PublicationRequest {
 
 /// Bounded versioned result encoding for receiver ledgers; it is not a root for body GC.
 pub fn encode_publication_result(object: &ObjectInfo) -> Result<Vec<u8>> {
-    validate_application_metadata(&object.application_metadata)?;
+    validate_meta(&object.application_metadata)?;
     if object.key.is_empty() || object.key.len() > 4096 {
         return Err(Error::InvalidArgument("invalid publication result key"));
     }
@@ -93,12 +93,12 @@ pub fn encode_publication_result(object: &ObjectInfo) -> Result<Vec<u8>> {
     bytes.extend(&object.application_metadata);
     Ok(bytes)
 }
-pub const MAX_PUBLICATION_RESULT_BYTES: usize = 256 + 4096 + MAX_APPLICATION_METADATA_BYTES;
+pub const MAX_RESULT_BYTES: usize = 256 + 4096 + MAX_META_BYTES;
 pub fn decode_publication_result(bytes: &[u8]) -> Result<ObjectInfo> {
     fn corrupt() -> Error {
         Error::Corruption("invalid publication result".into())
     }
-    if bytes.len() > MAX_PUBLICATION_RESULT_BYTES {
+    if bytes.len() > MAX_RESULT_BYTES {
         return Err(corrupt());
     }
     let mut cursor = crate::binary::ByteCursor::new(bytes);
@@ -140,7 +140,7 @@ pub fn decode_publication_result(bytes: &[u8]) -> Result<ObjectInfo> {
         _ => return Err(corrupt()),
     };
     let length = cursor.read_u32_be()? as usize;
-    if length > MAX_APPLICATION_METADATA_BYTES {
+    if length > MAX_META_BYTES {
         return Err(corrupt());
     }
     let metadata = cursor.read_slice(length)?.to_vec();
@@ -204,7 +204,7 @@ mod tests {
         let mut corrupted = encoded.clone();
         corrupted[0] = 2;
         assert!(decode_publication_result(&corrupted).is_err());
-        assert!(decode_publication_result(&vec![0; MAX_PUBLICATION_RESULT_BYTES + 1]).is_err());
+        assert!(decode_publication_result(&vec![0; MAX_RESULT_BYTES + 1]).is_err());
         let original = PublicationRequest {
             dataset_id: DatasetId(7),
             key: "dir/key".into(),

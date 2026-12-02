@@ -6,6 +6,6 @@ mod scheme;
 mod shard;
 
 pub use manifest::{ShardPlacement, StripeManifest, StripeState};
-pub use policy::{AutoSchemeResolution, ErasurePolicy, resolve_auto_erasure_scheme};
+pub use policy::{AutoSchemeResolution, ErasurePolicy, resolve_scheme};
 pub use scheme::ErasureScheme;
 pub use shard::{ShardDigest, ShardKey, ShardMeta, ShardStore};

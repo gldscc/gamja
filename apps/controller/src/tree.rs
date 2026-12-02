@@ -18,7 +18,7 @@ use contracts::{
     replication::ReplicaId,
 };
 use model::Result;
-use pki::{PeerPrincipal, unix_now_ms};
+use pki::{PeerPrincipal, now_ms};
 use std::collections::BTreeMap;
 use transport::{
     ControllerHttpResponse, control::LivenessDeltaReply, control::TreePositionReply,
@@ -109,7 +109,7 @@ pub(crate) fn handle_liveness_delta(
     }
 
     let store = consensus.store();
-    let now_ms = unix_now_ms();
+    let now_ms = now_ms();
     let agents = store.list_agents_arc();
     let by_node: BTreeMap<&str, &AgentRecord> = agents
         .iter()

@@ -22,7 +22,7 @@ use contracts::{
     table::{PartitionDirectorySnapshot, PartitionRange},
 };
 use model::{Error, Result};
-use pki::{PeerPrincipal, unix_now_ms};
+use pki::{PeerPrincipal, now_ms};
 use placement::{
     MediaClass, TierRole, default_primary_affinity,
     replication::{ReplicaTarget, plan_quorum_group},
@@ -195,7 +195,7 @@ pub(crate) fn execute_split_partition(
     };
     validate_split_key(&source_range, &split_key)?;
 
-    let now_ms = unix_now_ms();
+    let now_ms = now_ms();
     let target_group = allocate_replica_group(store, now_ms, &source_group.members)?;
     let target_clients =
         resolve_group_clients(consensus, store, &target_group, source_group.leader_replica)?;
@@ -390,7 +390,7 @@ pub(crate) fn build_table_client(
 }
 
 fn validate_split_key(range: &PartitionRange, split_key: &[u8]) -> Result<()> {
-    if split_key.is_empty() || split_key.len() > contracts::table::MAX_PARTITION_BOUNDARY_BYTES {
+    if split_key.is_empty() || split_key.len() > contracts::table::MAX_BOUNDARY_BYTES {
         return Err(Error::InvalidArgument(
             "split_key must be within 1..=2048 bytes",
         ));

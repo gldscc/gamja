@@ -243,7 +243,7 @@ impl IncrementalBackupEngine {
         );
         match result {
             Ok(manifest) => {
-                model::fs::atomic_rename_durable(&tmp_dir, &snap_dir)?;
+                model::fs::atomic_rename(&tmp_dir, &snap_dir)?;
                 Ok(manifest)
             }
             Err(err) => {

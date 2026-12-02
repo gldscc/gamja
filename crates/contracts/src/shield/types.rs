@@ -9,10 +9,10 @@ use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 /// Canonical CloudEvents 1.0 type emitted when a write burst indicates suspected ransomware encryption.
-pub const RANSOMWARE_SUSPECTED_EVENT_TYPE: &str = "io.gamja.security.ransomware_suspected";
+pub const RANSOMWARE_EVENT: &str = "io.gamja.security.ransomware_suspected";
 
 /// Canonical HTTP 403 message returned when a quarantined principal attempts a write/mutation/STS call.
-pub const QUARANTINED_PRINCIPAL_MESSAGE: &str = "principal quarantined by ransomware shield";
+pub const QUARANTINED_MSG: &str = "principal quarantined by ransomware shield";
 
 /// State namespace exposing security shield status, policy, events, and quarantine list over `:7000`.
 pub const SHIELD_STATE_NS: &str = "__gamja_shield";
@@ -403,7 +403,7 @@ impl RansomwareAlertPayload {
     ///
     /// Normal overwrite bursts (`overwrite_ops > 0`, `delete_ops == 0`,
     /// `extension_mutated_ops == 0`, `!ransom_note_detected`) return `false`.
-    pub const fn has_definite_ransomware_signal(&self) -> bool {
+    pub const fn has_ransomware_signal(&self) -> bool {
         self.ransom_note_detected
             || (self.extension_mutated_ops > 0 && (self.overwrite_ops > 0 || self.delete_ops > 0))
     }
@@ -455,7 +455,7 @@ impl RansomwareAlertPayload {
         let evt = CloudEvent::new(
             event_id,
             source,
-            RANSOMWARE_SUSPECTED_EVENT_TYPE,
+            RANSOMWARE_EVENT,
             self.detected_at_ms,
             self.principal_id.clone(),
             EventSeverity::Critical,
@@ -468,7 +468,7 @@ impl RansomwareAlertPayload {
     /// Extract and validate a [`RansomwareAlertPayload`] from a [`CloudEvent`].
     pub fn from_cloud_event(event: &CloudEvent) -> Result<Self> {
         event.validate()?;
-        if event.event_type != RANSOMWARE_SUSPECTED_EVENT_TYPE {
+        if event.event_type != RANSOMWARE_EVENT {
             return Err(Error::InvalidArgument(
                 "CloudEvent type is not io.gamja.security.ransomware_suspected",
             ));
@@ -626,7 +626,7 @@ mod tests {
             ),
             (0, 0, 0, false)
         );
-        assert!(!minimal_alert.has_definite_ransomware_signal());
+        assert!(!minimal_alert.has_ransomware_signal());
         Ok(())
     }
 
@@ -713,7 +713,7 @@ mod tests {
                 ransom_note_detected: note,
                 ..base.clone()
             };
-            assert_eq!(p.has_definite_ransomware_signal(), definite);
+            assert_eq!(p.has_ransomware_signal(), definite);
         }
 
         let payload = RansomwareAlertPayload {
@@ -722,7 +722,7 @@ mod tests {
             ..base
         };
         let evt = payload.to_cloud_event("evt-rw-1", "gamja-pool")?;
-        assert_eq!(evt.event_type, RANSOMWARE_SUSPECTED_EVENT_TYPE);
+        assert_eq!(evt.event_type, RANSOMWARE_EVENT);
         assert_eq!(RansomwareAlertPayload::from_cloud_event(&evt)?, payload);
 
         let qp = QuarantinedPrincipal {

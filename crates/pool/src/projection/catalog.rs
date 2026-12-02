@@ -16,7 +16,7 @@ use contracts::{
         ProjectionRef,
     },
 };
-use model::{Error, Result, time::unix_now_ms};
+use model::{Error, Result, time::now_ms};
 use std::{
     io::Write,
     sync::{Arc, Mutex},
@@ -43,7 +43,7 @@ impl ProjectionStore {
             store,
             blob: blob_port,
             allocator,
-            clock_ms: Arc::new(unix_now_ms),
+            clock_ms: Arc::new(now_ms),
             overlay_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -58,7 +58,7 @@ impl ProjectionStore {
             store,
             blob,
             allocator,
-            clock_ms: Arc::new(unix_now_ms),
+            clock_ms: Arc::new(now_ms),
             overlay_lock: Arc::new(Mutex::new(())),
         }
     }

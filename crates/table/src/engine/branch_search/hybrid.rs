@@ -11,7 +11,7 @@ use crate::{
     },
     keys,
 };
-use branch::ResolvedBranchView;
+use branch::View;
 use contracts::{
     branch::BranchSelector,
     table::{
@@ -76,7 +76,7 @@ pub(super) fn execute_hybrid_query_selector(
         .map(|p| convert_payload_predicate(p, &schema))
         .transpose()?;
 
-    let view = ResolvedBranchView::open(&snap, sel)?;
+    let view = View::open(&snap, sel)?;
     let rows = collect_merged_rows(&snap, &view, req.table_id)?;
 
     let mut filtered_rows: Vec<(usize, &TableKey, &Item)> = Vec::new();
@@ -165,7 +165,7 @@ pub(super) fn execute_hybrid_query_selector(
 
 fn collect_merged_rows(
     snap: &Snapshot,
-    view: &ResolvedBranchView,
+    view: &View,
     table_id: TableId,
 ) -> Result<Vec<(TableKey, Item)>> {
     let row_pfx = keys::row_prefix(table_id)?;

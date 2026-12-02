@@ -597,11 +597,7 @@ mod tests {
             sts.assume(c1, HOP2, "blk", &[]).await,
         ] {
             assert!(
-                r.status() == 403
-                    && r.text()
-                        .await
-                        .unwrap()
-                        .contains(contracts::QUARANTINED_PRINCIPAL_MESSAGE)
+                r.status() == 403 && r.text().await.unwrap().contains(contracts::QUARANTINED_MSG)
             );
         }
         assert!(

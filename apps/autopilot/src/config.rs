@@ -6,8 +6,8 @@ use autopilot::{
 };
 use contracts::validation::MAX_CONFIG_BYTES;
 use gateway_kit::{
-    EnvReader, default_metrics_bind, loopback_addr, parse_bool_env, read_bounded_utf8_config,
-    resolve_relative_path, validate_distinct_metrics_port,
+    EnvReader, check_distinct_port, default_metrics_bind, loopback_addr, parse_bool_env,
+    read_bounded_utf8_config, resolve_relative_path,
 };
 use model::{Error, Result};
 use pki::{DEFAULT_RENEW_BEFORE_SECS, JoinToken, validate_node_id};
@@ -193,7 +193,7 @@ impl AutopilotAppConfig {
             ));
         }
         validate_node_id(&self.node_id)?;
-        validate_distinct_metrics_port(
+        check_distinct_port(
             self.listen_addr,
             self.metrics_addr,
             "autopilot listen_addr and metrics_addr cannot share a port",

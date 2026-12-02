@@ -19,7 +19,7 @@ use contracts::{
     table::TableTelemetrySummary,
 };
 use model::{DatasetId, Result};
-use pki::unix_now_secs;
+use pki::now_secs;
 use serde_json::Value;
 use std::{
     net::{Ipv4Addr, SocketAddr},
@@ -934,7 +934,7 @@ POST /console/api/admin/shield/worm/restore | 200 | {{"lock_id":"worm-42","targe
                 .text()
                 .await
                 .unwrap()
-                .contains(contracts::QUARANTINED_PRINCIPAL_MESSAGE)
+                .contains(contracts::QUARANTINED_MSG)
             && authority
                 .signing_session(&s3_ak)
                 .await?
@@ -964,7 +964,7 @@ POST /console/api/admin/shield/worm/restore | 200 | {{"lock_id":"worm-42","targe
 #[tokio::test]
 async fn console_workload_oidc_k8s_irsa_and_managed_service_accounts() -> Result<()> {
     let fx = TenantClusterFixture::start().await?;
-    let now = unix_now_secs();
+    let now = now_secs();
     let jwt = rs256::sign_jwt(
         &format!(
             r#"{{"iss":"{}","sub":"system:serviceaccount:prod-apps:worker","aud":["gamja-sts"],"iat":{},"nbf":{},"exp":{},"kubernetes.io":{{"namespace":"prod-apps","serviceaccount":{{"name":"worker","uid":"sa-1"}},"pod":{{"name":"worker-0","uid":"pod-1"}}}}}}"#,

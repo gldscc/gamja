@@ -1,10 +1,10 @@
 //! Shared gateway configuration contracts, base settings, views, runtime limits, and loaders.
 
 use crate::{
-    EnvReader, default_agent_wait_secs, default_connections, default_drain_secs,
-    default_metrics_bind, default_public_origin, default_spool_bytes, default_stream_bytes,
-    default_stream_count, default_timeout_secs, default_workers, read_bounded_utf8_config,
-    runtime::GatewayRuntime, validate_distinct_metrics_port,
+    EnvReader, check_distinct_port, default_agent_wait_secs, default_connections,
+    default_drain_secs, default_metrics_bind, default_public_origin, default_spool_bytes,
+    default_stream_bytes, default_stream_count, default_timeout_secs, default_workers,
+    read_bounded_utf8_config, runtime::GatewayRuntime,
 };
 use contracts::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};
@@ -24,7 +24,7 @@ pub const MAX_IO_WORKER_THREADS: usize = 64;
 
 /// Static descriptor capturing a gateway's shared config metadata, env keys, and error strings.
 #[derive(Clone, Copy, Debug)]
-pub struct GatewayBaseSpec {
+pub struct BaseSpec {
     pub service_name: &'static str,
     pub bind_env_key: &'static str,
     pub invalid_bind_err: &'static str,
@@ -40,7 +40,7 @@ pub struct GatewayBaseSpec {
 /// initial agent readiness wait, and optional cluster/direct bootstrap settings.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct GatewayBaseConfig {
+pub struct BaseConfig {
     pub bind: SocketAddr,
     #[serde(default = "default_metrics_bind")]
     pub metrics_bind: Option<SocketAddr>,
@@ -52,7 +52,7 @@ pub struct GatewayBaseConfig {
     pub bootstrap: Option<BootstrapSettings>,
 }
 
-impl GatewayBaseConfig {
+impl BaseConfig {
     /// Construct default gateway base settings bound to `bind`.
     pub const fn with_bind(bind: SocketAddr) -> Self {
         Self {
@@ -64,9 +64,9 @@ impl GatewayBaseConfig {
         }
     }
 
-    /// Borrow these base fields as a read-only [`GatewayBaseView`].
-    pub fn as_view(&self) -> GatewayBaseView<'_> {
-        GatewayBaseView {
+    /// Borrow these base fields as a read-only [`BaseView`].
+    pub fn as_view(&self) -> BaseView<'_> {
+        BaseView {
             bind: self.bind,
             metrics_bind: self.metrics_bind,
             drain_timeout_seconds: self.drain_timeout_seconds,
@@ -75,9 +75,9 @@ impl GatewayBaseConfig {
         }
     }
 
-    /// Borrow these base fields mutably as a [`GatewayBaseViewMut`].
-    pub fn as_view_mut(&mut self) -> GatewayBaseViewMut<'_> {
-        GatewayBaseViewMut {
+    /// Borrow these base fields mutably as a [`BaseViewMut`].
+    pub fn as_view_mut(&mut self) -> BaseViewMut<'_> {
+        BaseViewMut {
             bind: &mut self.bind,
             metrics_bind: &mut self.metrics_bind,
             drain_timeout_seconds: &mut self.drain_timeout_seconds,
@@ -92,7 +92,7 @@ impl GatewayBaseConfig {
     }
 
     /// Apply shared gateway environment overrides (`bind`, metrics, drain/agent wait, bootstrap).
-    pub fn apply_env<F>(&mut self, env: &EnvReader<F>, spec: &GatewayBaseSpec) -> Result<()>
+    pub fn apply_env<F>(&mut self, env: &EnvReader<F>, spec: &BaseSpec) -> Result<()>
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -100,14 +100,14 @@ impl GatewayBaseConfig {
     }
 
     /// Validate shared drain timeout, distinct metrics port, and optional bootstrap config.
-    pub fn validate(&self, spec: &GatewayBaseSpec) -> Result<()> {
+    pub fn validate(&self, spec: &BaseSpec) -> Result<()> {
         self.as_view().validate(spec)
     }
 }
 
-/// Zero-copy borrowed view of a gateway's shared [`GatewayBaseConfig`] fields.
+/// Zero-copy borrowed view of a gateway's shared [`BaseConfig`] fields.
 #[derive(Clone, Copy, Debug)]
-pub struct GatewayBaseView<'a> {
+pub struct BaseView<'a> {
     pub bind: SocketAddr,
     pub metrics_bind: Option<SocketAddr>,
     pub drain_timeout_seconds: u64,
@@ -115,10 +115,10 @@ pub struct GatewayBaseView<'a> {
     pub bootstrap: Option<&'a BootstrapSettings>,
 }
 
-impl GatewayBaseView<'_> {
-    /// Materialize an owned [`GatewayBaseConfig`] snapshot.
-    pub fn to_owned_config(&self) -> GatewayBaseConfig {
-        GatewayBaseConfig {
+impl BaseView<'_> {
+    /// Materialize an owned [`BaseConfig`] snapshot.
+    pub fn to_owned_config(&self) -> BaseConfig {
+        BaseConfig {
             bind: self.bind,
             metrics_bind: self.metrics_bind,
             drain_timeout_seconds: self.drain_timeout_seconds,
@@ -142,9 +142,9 @@ impl GatewayBaseView<'_> {
     }
 
     /// Validate shared drain timeout, distinct listener/metrics ports, and optional bootstrap config.
-    pub fn validate(&self, spec: &GatewayBaseSpec) -> Result<()> {
+    pub fn validate(&self, spec: &BaseSpec) -> Result<()> {
         self.validate_drain_timeout(spec.invalid_limits_err)?;
-        validate_distinct_metrics_port(self.bind, self.metrics_bind, spec.port_collision_err)?;
+        check_distinct_port(self.bind, self.metrics_bind, spec.port_collision_err)?;
         if self.bootstrap.is_some() {
             let _ = self.build_bootstrap_config(spec.service_name)?;
         }
@@ -152,8 +152,8 @@ impl GatewayBaseView<'_> {
     }
 }
 
-/// Mutable borrowed view of a gateway's shared [`GatewayBaseConfig`] fields for env overrides.
-pub struct GatewayBaseViewMut<'a> {
+/// Mutable borrowed view of a gateway's shared [`BaseConfig`] fields for env overrides.
+pub struct BaseViewMut<'a> {
     pub bind: &'a mut SocketAddr,
     pub metrics_bind: &'a mut Option<SocketAddr>,
     pub drain_timeout_seconds: &'a mut u64,
@@ -161,9 +161,9 @@ pub struct GatewayBaseViewMut<'a> {
     pub bootstrap: &'a mut Option<BootstrapSettings>,
 }
 
-impl GatewayBaseViewMut<'_> {
+impl BaseViewMut<'_> {
     /// Apply shared gateway environment overrides (`bind`, metrics, drain/agent wait, bootstrap).
-    pub fn apply_env<F>(&mut self, env: &EnvReader<F>, spec: &GatewayBaseSpec) -> Result<()>
+    pub fn apply_env<F>(&mut self, env: &EnvReader<F>, spec: &BaseSpec) -> Result<()>
     where
         F: Fn(&str) -> Option<String>,
     {
@@ -177,20 +177,20 @@ impl GatewayBaseViewMut<'_> {
 /// Shared async runtime concurrency limits (`max_blocking_workers` and optional `io_worker_threads`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct GatewayRuntimeLimits {
+pub struct RuntimeLimits {
     #[serde(default = "default_workers")]
     pub max_blocking_workers: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_worker_threads: Option<usize>,
 }
 
-impl Default for GatewayRuntimeLimits {
+impl Default for RuntimeLimits {
     fn default() -> Self {
         Self::with_blocking_workers(default_workers())
     }
 }
 
-impl GatewayRuntimeLimits {
+impl RuntimeLimits {
     /// Construct runtime limits with an explicit blocking-worker default and auto I/O workers.
     pub const fn with_blocking_workers(max_blocking_workers: usize) -> Self {
         Self {
@@ -243,7 +243,7 @@ const fn default_active_requests() -> usize {
 /// composed by HTTP-facing gateways and the management console.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct OriginSecurityConfig {
+pub struct OriginSecurity {
     #[serde(default = "default_public_origin")]
     pub public_origin: String,
     #[serde(default)]
@@ -254,7 +254,7 @@ pub struct OriginSecurityConfig {
     pub trusted_proxy_cidrs: Vec<String>,
 }
 
-impl Default for OriginSecurityConfig {
+impl Default for OriginSecurity {
     fn default() -> Self {
         Self {
             public_origin: default_public_origin(),
@@ -265,7 +265,7 @@ impl Default for OriginSecurityConfig {
     }
 }
 
-impl OriginSecurityConfig {
+impl OriginSecurity {
     /// Borrow these origin/proxy fields as a read-only [`OriginSecurityView`].
     pub fn as_view(&self) -> OriginSecurityView<'_> {
         OriginSecurityView {
@@ -303,19 +303,9 @@ impl OriginSecurityConfig {
     pub fn validate_proxy_exposure(&self, bind: SocketAddr, err_msg: &'static str) -> Result<()> {
         self.as_view().validate_proxy_exposure(bind, err_msg)
     }
-
-    /// Reject non-loopback listener bindings without both HTTPS `public_origin` and trusted proxies.
-    pub fn validate_non_loopback_https_proxy(
-        &self,
-        bind: SocketAddr,
-        err_msg: &'static str,
-    ) -> Result<()> {
-        self.as_view()
-            .validate_non_loopback_https_proxy(bind, err_msg)
-    }
 }
 
-/// Zero-copy borrowed view of [`OriginSecurityConfig`] fields.
+/// Zero-copy borrowed view of [`OriginSecurity`] fields.
 #[derive(Clone, Copy, Debug)]
 pub struct OriginSecurityView<'a> {
     pub public_origin: &'a str,
@@ -325,9 +315,9 @@ pub struct OriginSecurityView<'a> {
 }
 
 impl OriginSecurityView<'_> {
-    /// Materialize an owned [`OriginSecurityConfig`] snapshot.
-    pub fn to_owned_config(&self) -> OriginSecurityConfig {
-        OriginSecurityConfig {
+    /// Materialize an owned [`OriginSecurity`] snapshot.
+    pub fn to_owned_config(&self) -> OriginSecurity {
+        OriginSecurity {
             public_origin: self.public_origin.to_owned(),
             allow_insecure_loopback: self.allow_insecure_loopback,
             trusted_proxy_ips: self.trusted_proxy_ips.to_vec(),
@@ -376,25 +366,20 @@ impl OriginSecurityView<'_> {
     }
 
     /// Reject non-loopback listener bindings without both HTTPS `public_origin` and trusted proxies.
-    pub fn validate_non_loopback_https_proxy(
-        &self,
-        bind: SocketAddr,
-        err_msg: &'static str,
-    ) -> Result<()> {
+    pub fn check_https_proxy(&self, bind: SocketAddr, err_msg: &'static str) -> Result<()> {
         if !bind.ip().is_loopback() {
             let origin = url::Url::parse(self.public_origin)
                 .map_err(|_| Error::InvalidArgument("invalid public_origin URL"))?;
-            if origin.scheme() != "https"
-                || (self.trusted_proxy_ips.is_empty() && self.trusted_proxy_cidrs.is_empty())
-            {
+            if origin.scheme() != "https" {
                 return Err(Error::InvalidArgument(err_msg));
             }
+            self.validate_proxy_exposure(bind, err_msg)?;
         }
         Ok(())
     }
 }
 
-/// Mutable borrowed view of [`OriginSecurityConfig`] fields for env overrides.
+/// Mutable borrowed view of [`OriginSecurity`] fields for env overrides.
 pub struct OriginSecurityViewMut<'a> {
     pub public_origin: &'a mut String,
     pub allow_insecure_loopback: &'a mut bool,
@@ -418,9 +403,9 @@ impl OriginSecurityViewMut<'_> {
     }
 }
 
-/// Inclusive validation bounds for [`StreamTransferLimits::validate`].
+/// Inclusive validation bounds for [`TransferLimits::validate`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StreamTransferBounds {
+pub struct TransferBounds {
     pub max_connections: usize,
     pub max_active_requests: usize,
     pub max_storage_workers: usize,
@@ -433,7 +418,7 @@ pub struct StreamTransferBounds {
     pub max_spool_bytes: u64,
 }
 
-impl StreamTransferBounds {
+impl TransferBounds {
     /// Construct bounds using the workspace-standard streaming buffer ranges (`4 KiB..=256 KiB`, `1..=8`).
     pub const fn standard(
         max_connections: usize,
@@ -461,7 +446,7 @@ impl StreamTransferBounds {
 /// Shared connection, request-concurrency, worker, streaming-buffer, timeout, and spool limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct StreamTransferLimits {
+pub struct TransferLimits {
     #[serde(default = "default_connections")]
     pub max_connections: usize,
     #[serde(default = "default_active_requests")]
@@ -478,7 +463,7 @@ pub struct StreamTransferLimits {
     pub max_spool_bytes: u64,
 }
 
-impl Default for StreamTransferLimits {
+impl Default for TransferLimits {
     fn default() -> Self {
         Self {
             max_connections: default_connections(),
@@ -492,9 +477,9 @@ impl Default for StreamTransferLimits {
     }
 }
 
-impl StreamTransferLimits {
+impl TransferLimits {
     /// Validate all streaming connection, concurrency, buffer, timeout, and spool bounds.
-    pub fn validate(&self, bounds: &StreamTransferBounds, err_msg: &'static str) -> Result<()> {
+    pub fn validate(&self, bounds: &TransferBounds, err_msg: &'static str) -> Result<()> {
         if !(1..=bounds.max_connections).contains(&self.max_connections)
             || !(1..=bounds.max_active_requests).contains(&self.max_active_requests)
             || !(1..=bounds.max_storage_workers).contains(&self.storage_workers)
@@ -513,9 +498,9 @@ impl StreamTransferLimits {
 
 /// Read a bounded UTF-8 gateway config file, parse it, run post-parse path normalization,
 /// apply environment overrides, and validate the resulting config.
-pub fn read_gateway_config_file<C>(
+pub fn read_config<C>(
     path: &Path,
-    spec: &GatewayBaseSpec,
+    spec: &BaseSpec,
     parse: impl FnOnce(&str) -> Result<C>,
     after_parse: impl FnOnce(&Path, &mut C),
     apply_env: impl FnOnce(&mut C) -> Result<()>,
@@ -536,7 +521,7 @@ pub fn read_gateway_config_file<C>(
 }
 
 /// Build a gateway config from `Default`, apply environment overrides via `get`, and validate it.
-pub fn load_gateway_config_from_env<C, F>(
+pub fn load_env<C, F>(
     get: F,
     apply_env: impl FnOnce(&mut C, F) -> Result<()>,
     validate: impl FnOnce(&C) -> Result<()>,

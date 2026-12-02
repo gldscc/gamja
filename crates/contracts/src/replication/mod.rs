@@ -18,7 +18,7 @@ mod reconcile;
 
 pub use erasure::{
     AutoSchemeResolution, ErasurePolicy, ErasureScheme, ShardDigest, ShardKey, ShardMeta,
-    ShardPlacement, ShardStore, StripeManifest, StripeState, resolve_auto_erasure_scheme,
+    ShardPlacement, ShardStore, StripeManifest, StripeState, resolve_scheme,
 };
 pub use quorum::{
     FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply, ReadFenceRequest,
@@ -39,13 +39,13 @@ use std::fmt;
 pub const MAX_REPLICAS_PER_GROUP: usize = 7;
 
 /// Maximum approval records carried in one Tier 1 replicated batch (matches `approval::MAX_BATCH`).
-pub const MAX_REPLICATED_BATCH_ENTRIES: usize = 8;
+pub const MAX_BATCH_ENTRIES: usize = 8;
 
 /// Maximum logical mutation descriptor bytes per replicated entry (matches one 4 KiB page).
-pub const MAX_REPLICATED_ENTRY_MUTATION_BYTES: usize = 4096;
+pub const MAX_ENTRY_BYTES: usize = 4096;
 
 /// Maximum aggregate payload bytes across all entries in one replicated batch (8 * 1 MiB).
-pub const MAX_REPLICATED_BATCH_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 /// Maximum batches returned in one `FetchLog` response.
 pub const MAX_FETCH_LOG_ENTRIES: usize = 64;
@@ -332,7 +332,7 @@ mod tests {
         use ErasurePolicy as P;
         use ErasureScheme as E;
         let chk = |pol, n, d, ec, cur, t1, t2: Option<E>, sdec, blk, hint: &str| {
-            let r = resolve_auto_erasure_scheme(pol, n, d, ec, cur);
+            let r = resolve_scheme(pol, n, d, ec, cur);
             assert_eq!(r.tier1_replicas, t1);
             assert_eq!(r.tier2_scheme, t2);
             assert_eq!(r.single_node_disk_ec, sdec);

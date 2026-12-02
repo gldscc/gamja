@@ -8,10 +8,7 @@ use std::{
 
 use model::binary::{
     ByteCursor, checked_u32_len,
-    framed_log::{
-        FrameScanStep, TailRecoveryPolicy, decide_tail_action, frame_blake3_checksum,
-        verify_frame_blake3,
-    },
+    frame::{self, FrameScanStep, TailPolicy},
     read_bytes, read_u32_le, read_u64_le,
 };
 
@@ -312,7 +309,7 @@ impl OverlayWal {
             debug_assert_eq!(pos, FRAME_HEADER_BYTES + body_len);
             frame[pos..padded_len].fill(0);
 
-            let checksum = frame_blake3_checksum(&frame[0..28], &frame[FRAME_HEADER_BYTES..pos]);
+            let checksum = frame::checksum(&frame[0..28], &frame[FRAME_HEADER_BYTES..pos]);
             frame[28..60].copy_from_slice(&checksum);
         }
 
@@ -374,8 +371,8 @@ fn scan_next_wal_frame(
     body: &mut Vec<u8>,
 ) -> Result<FrameScanStep<usize>> {
     if offset + FRAME_HEADER_BYTES as u64 > len {
-        return decide_tail_action(
-            TailRecoveryPolicy::TruncateTornTail,
+        return frame::on_tail(
+            TailPolicy::Truncate,
             offset,
             "truncated delta overlay WAL frame header",
         );
@@ -383,8 +380,8 @@ fn scan_next_wal_frame(
     let mut header_buf = [0u8; FRAME_HEADER_BYTES];
     file.read_exact_at(&mut header_buf, offset)?;
     if header_buf[0..4] == [0; 4] {
-        return decide_tail_action(
-            TailRecoveryPolicy::TruncateTornTail,
+        return frame::on_tail(
+            TailPolicy::Truncate,
             offset,
             "zeroed delta overlay WAL tail",
         );
@@ -401,8 +398,8 @@ fn scan_next_wal_frame(
     let expected_digest: [u8; 32] = read_bytes(&header_buf[28..60])?;
     if frame_ckpt < checkpoint_seq {
         // Interrupted checkpoint truncate after header advance.
-        return decide_tail_action(
-            TailRecoveryPolicy::TruncateTornTail,
+        return frame::on_tail(
+            TailPolicy::Truncate,
             PAGE_BYTES as u64,
             "interrupted delta overlay WAL checkpoint",
         );
@@ -426,17 +423,17 @@ fn scan_next_wal_frame(
     let frame_end = body_offset + body_len as u64;
     if frame_end > len {
         // Torn un-acknowledged trailing frame: truncate cleanly to last valid frame.
-        return decide_tail_action(
-            TailRecoveryPolicy::TruncateTornTail,
+        return frame::on_tail(
+            TailPolicy::Truncate,
             offset,
             "truncated delta overlay WAL frame body",
         );
     }
     body.resize(body_len, 0);
     file.read_exact_at(body, body_offset)?;
-    if !verify_frame_blake3(&header_buf[0..28], body, &expected_digest) {
-        return decide_tail_action(
-            TailRecoveryPolicy::StrictSealed,
+    if !frame::verify(&header_buf[0..28], body, &expected_digest) {
+        return frame::on_tail(
+            TailPolicy::Strict,
             offset,
             "delta overlay WAL frame checksum mismatch",
         );

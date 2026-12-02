@@ -23,16 +23,16 @@ pub const MAX_LSIS_PER_TABLE: usize = 5;
 pub const MAX_GSIS_PER_TABLE: usize = 20;
 
 /// Maximum vector indexes per table.
-pub const MAX_VECTOR_INDEXES_PER_TABLE: usize = 8;
+pub const MAX_VECTOR_IDX: usize = 8;
 
 /// Maximum sparse indexes per table.
-pub const MAX_SPARSE_INDEXES_PER_TABLE: usize = 8;
+pub const MAX_SPARSE_IDX: usize = 8;
 
 /// Maximum payload inverted indexes per table.
-pub const MAX_PAYLOAD_INDEXES_PER_TABLE: usize = 32;
+pub const MAX_PAYLOAD_IDX: usize = 32;
 
 /// Maximum multi-vector indexes per table.
-pub const MAX_MULTI_VECTOR_INDEXES_PER_TABLE: usize = 8;
+pub const MAX_MULTIVEC_IDX: usize = 8;
 
 /// Maximum vector embedding dimensionality supported by a vector index.
 pub const MAX_VECTOR_DIMENSION: u16 = 16_384;
@@ -44,7 +44,7 @@ pub const MAX_MULTI_VECTOR_DIMENSION: u16 = 4096;
 pub const MAX_VECTOR_NLIST: u16 = 16_384;
 
 /// Maximum encoded partition boundary key length in bytes.
-pub const MAX_PARTITION_BOUNDARY_BYTES: usize = 2048;
+pub const MAX_BOUNDARY_BYTES: usize = 2048;
 
 /// Maximum partitions tracked in a single table directory snapshot.
 pub const MAX_PARTITIONS_PER_TABLE: usize = 4096;

@@ -106,7 +106,7 @@ fn parse_authority_host(authority: &str) -> Result<&str> {
 }
 
 /// Validate an embedding endpoint URL against SSRF vectors.
-pub fn validate_embed_endpoint_url(url: &str, allow_local_loopback: bool) -> Result<()> {
+pub fn validate_embed_url(url: &str, allow_local_loopback: bool) -> Result<()> {
     if url.is_empty()
         || url.len() > 2048
         || url.chars().any(|c| c.is_control() || c.is_whitespace())

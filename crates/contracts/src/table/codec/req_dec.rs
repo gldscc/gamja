@@ -15,7 +15,7 @@ use crate::table::{
     },
     item::AttributeValue,
     partition::PartitionId,
-    schema::{MAX_PARTITION_BOUNDARY_BYTES, MAX_VECTOR_DIMENSION, TableId, TableName},
+    schema::{MAX_BOUNDARY_BYTES, MAX_VECTOR_DIMENSION, TableId, TableName},
 };
 use model::Result;
 use std::collections::BTreeMap;
@@ -372,7 +372,7 @@ impl<'a> Reader<'a> {
                 table_id.validate()?;
                 Ok(TableRpcRequest::RouteKey {
                     table_id,
-                    pk_bytes: self.bytes(MAX_PARTITION_BOUNDARY_BYTES)?,
+                    pk_bytes: self.bytes(MAX_BOUNDARY_BYTES)?,
                 })
             }
             20 => {

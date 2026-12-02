@@ -2,9 +2,8 @@
 
 use super::{
     identifiers::{
-        MAX_GSIS_PER_TABLE, MAX_LSIS_PER_TABLE, MAX_MULTI_VECTOR_INDEXES_PER_TABLE,
-        MAX_PAYLOAD_INDEXES_PER_TABLE, MAX_SPARSE_INDEXES_PER_TABLE, MAX_VECTOR_INDEXES_PER_TABLE,
-        TableId, TableName, validate_schema_attr_name,
+        MAX_GSIS_PER_TABLE, MAX_LSIS_PER_TABLE, MAX_MULTIVEC_IDX, MAX_PAYLOAD_IDX, MAX_SPARSE_IDX,
+        MAX_VECTOR_IDX, TableId, TableName, validate_schema_attr_name,
     },
     indexes::{MultiVectorIndexSpec, PayloadIndexSpec, SparseIndexSpec, VectorIndexSpec},
     keys::{GlobalSecondaryIndex, KeySchema, LocalSecondaryIndex},
@@ -82,22 +81,22 @@ impl TableSchema {
         if self.gsis.len() > MAX_GSIS_PER_TABLE {
             return Err(Error::InvalidArgument("table exceeds maximum of 20 GSIs"));
         }
-        if self.vector_indexes.len() > MAX_VECTOR_INDEXES_PER_TABLE {
+        if self.vector_indexes.len() > MAX_VECTOR_IDX {
             return Err(Error::InvalidArgument(
                 "table exceeds maximum of 8 vector indexes",
             ));
         }
-        if self.sparse_indexes.len() > MAX_SPARSE_INDEXES_PER_TABLE {
+        if self.sparse_indexes.len() > MAX_SPARSE_IDX {
             return Err(Error::InvalidArgument(
                 "table exceeds maximum of 8 sparse indexes",
             ));
         }
-        if self.payload_indexes.len() > MAX_PAYLOAD_INDEXES_PER_TABLE {
+        if self.payload_indexes.len() > MAX_PAYLOAD_IDX {
             return Err(Error::InvalidArgument(
                 "table exceeds maximum of 32 payload indexes",
             ));
         }
-        if self.multi_vector_indexes.len() > MAX_MULTI_VECTOR_INDEXES_PER_TABLE {
+        if self.multi_vector_indexes.len() > MAX_MULTIVEC_IDX {
             return Err(Error::InvalidArgument(
                 "table exceeds maximum of 8 multi-vector indexes",
             ));

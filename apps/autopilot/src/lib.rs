@@ -13,7 +13,7 @@ pub use backend::ControllerBackend;
 pub use config::AutopilotAppConfig;
 pub use service::AutopilotService;
 
-use gateway_kit::{GatewayCliSpec, GatewayConfig, GatewayRuntime};
+use gateway_kit::{CliSpec, GatewayConfig, GatewayRuntime};
 use model::{Error, Result};
 use server::{AutopilotHttpServer, start_api_server, start_ops_server};
 use std::{ffi::OsString, net::SocketAddr, path::Path, sync::Arc, time::Duration};
@@ -28,7 +28,7 @@ const USAGE: &str = "Usage:
 Standalone Gamja AI Ops Autopilot (:8082 HTTP API + :9090 OpenMetrics/probes).
 Sole component holding GAMJA_AI_API_KEY and external LLM egress.";
 
-const CLI_SPEC: GatewayCliSpec = GatewayCliSpec::new("gamja-autopilot", USAGE)
+const CLI_SPEC: CliSpec = CliSpec::new("gamja-autopilot", USAGE)
     .with_subcommand_usages(
         "usage: gamja-autopilot serve [config.toml|config.json]",
         "usage: gamja-autopilot check-config [config.toml|config.json]",
@@ -52,7 +52,7 @@ impl GatewayConfig for AutopilotAppConfig {
 
 /// Execute the `gamja-autopilot` CLI (`serve` | `check-config` | `probe`).
 pub fn run(args: &[OsString]) -> Result<()> {
-    gateway_kit::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
+    gateway_kit::run_cli(&CLI_SPEC, args, serve_blocking)
 }
 
 fn serve_blocking(config: AutopilotAppConfig) -> Result<()> {

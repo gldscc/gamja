@@ -1,8 +1,6 @@
 use contracts::{
     events::{CloudEvent, EventSeverity},
-    replication::{
-        AutoSchemeResolution, ErasurePolicy, ErasureScheme, resolve_auto_erasure_scheme,
-    },
+    replication::{AutoSchemeResolution, ErasurePolicy, ErasureScheme, resolve_scheme},
 };
 use model::Result;
 use placement::replication::ReplicaTarget;
@@ -71,7 +69,7 @@ pub(super) fn resolve_auto_seal_scheme(
         0
     };
 
-    let resolution = resolve_auto_erasure_scheme(
+    let resolution = resolve_scheme(
         policy,
         healthy_nodes,
         single_node_backing_devices,
@@ -97,7 +95,7 @@ fn build_resolution_events(
     single_node_disk_ec: bool,
     current_tier2_floor: Option<ErasureScheme>,
 ) -> Result<Vec<CloudEvent>> {
-    let now_ms = model::time::unix_now_ms();
+    let now_ms = model::time::now_ms();
     let mut events = Vec::new();
     if let Some(reason) = &resolution.upgrade_blocked_reason {
         let seq = SEAL_EVENT_SEQ.fetch_add(1, Ordering::Relaxed);

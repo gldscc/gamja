@@ -10,7 +10,7 @@ pub(crate) mod state_store;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use model::time::{unix_now_ms as now_ms, unix_now_secs as now_secs};
+pub(crate) use model::time::{now_ms, now_secs};
 use model::{Error, Result};
 
 pub(crate) fn validate_segment(val: &str, msg: &'static str) -> Result<()> {

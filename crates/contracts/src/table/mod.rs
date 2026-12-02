@@ -41,11 +41,11 @@ pub use dto::{
     AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchGetTableItems, BatchGetTableKeys,
     BatchWriteOp, BatchWriteReq, BatchWriteResp, BatchWriteTableOps, CdcEvent, CdcEventKind,
     CommitTransactReq, CompactVectorsReq, CompactVectorsResp, MAX_BATCH_GET_ITEMS,
-    MAX_BATCH_WRITE_ITEMS, MAX_CDC_POLL_LIMIT, MAX_CLIENT_REQUEST_TOKEN_BYTES,
-    MAX_TRANSACT_WRITE_ITEMS, MAX_VECTOR_NPROBE, MAX_VECTOR_OVERSAMPLE, MAX_VECTOR_TOP_K,
-    PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp, TableBranchContext,
-    TableBranchRequest, TableMetricsSnapshot, TableStreamRecord, TransactId, TransactWriteAction,
-    TransactWriteReq, TransactWriteResp, VectorQueryReq, VectorQueryResp, VectorSearchHit,
+    MAX_BATCH_WRITE_ITEMS, MAX_CDC_POLL_LIMIT, MAX_REQ_TOKEN_BYTES, MAX_TRANSACT_WRITE_ITEMS,
+    MAX_VECTOR_NPROBE, MAX_VECTOR_OVERSAMPLE, MAX_VECTOR_TOP_K, PollCdcReq, PollCdcResp,
+    PrepareTransactReq, PrepareTransactResp, TableBranchContext, TableBranchRequest,
+    TableMetricsSnapshot, TableStreamRecord, TransactId, TransactWriteAction, TransactWriteReq,
+    TransactWriteResp, VectorQueryReq, VectorQueryResp, VectorSearchHit,
 };
 pub use dto_hybrid::{
     ExecutionPath, FusionStrategy, HybridQueryReq, HybridQueryResp, HybridScoredItem,
@@ -69,13 +69,12 @@ pub use partition::{PartitionDirectorySnapshot, PartitionId, PartitionRange, Rep
 pub use ports::{PartitionDirectoryPort, StreamConsumerPort, TablePort, VectorSearchPort};
 pub use schema::{
     AttributeType, DistanceMetric, GlobalSecondaryIndex, KeyAttribute, KeySchema,
-    LocalSecondaryIndex, MAX_GSIS_PER_TABLE, MAX_LSIS_PER_TABLE, MAX_MULTI_VECTOR_DIMENSION,
-    MAX_MULTI_VECTOR_INDEXES_PER_TABLE, MAX_PARTITION_BOUNDARY_BYTES, MAX_PARTITIONS_PER_TABLE,
-    MAX_PAYLOAD_INDEXES_PER_TABLE, MAX_PROJECTION_ATTRS, MAX_SCHEMA_ATTR_NAME_BYTES,
-    MAX_SPARSE_INDEXES_PER_TABLE, MAX_TABLE_NAME_BYTES, MAX_VECTOR_DIMENSION,
-    MAX_VECTOR_INDEXES_PER_TABLE, MAX_VECTOR_NLIST, MIN_TABLE_NAME_BYTES, MultiVectorIndexSpec,
-    PayloadFieldType, PayloadIndexSpec, Projection, ProvisionedThroughput, QuantizationKind,
-    SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableId, TableName, TableSchema, TtlSpec,
-    VectorCompression, VectorIndexSpec,
+    LocalSecondaryIndex, MAX_BOUNDARY_BYTES, MAX_GSIS_PER_TABLE, MAX_LSIS_PER_TABLE,
+    MAX_MULTI_VECTOR_DIMENSION, MAX_MULTIVEC_IDX, MAX_PARTITIONS_PER_TABLE, MAX_PAYLOAD_IDX,
+    MAX_PROJECTION_ATTRS, MAX_SCHEMA_ATTR_NAME_BYTES, MAX_SPARSE_IDX, MAX_TABLE_NAME_BYTES,
+    MAX_VECTOR_DIMENSION, MAX_VECTOR_IDX, MAX_VECTOR_NLIST, MIN_TABLE_NAME_BYTES,
+    MultiVectorIndexSpec, PayloadFieldType, PayloadIndexSpec, Projection, ProvisionedThroughput,
+    QuantizationKind, SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableId, TableName,
+    TableSchema, TtlSpec, VectorCompression, VectorIndexSpec,
 };
 pub use telemetry::TableTelemetrySummary;

@@ -13,7 +13,7 @@ use crate::{
     },
     keys,
 };
-use branch::ResolvedBranchView;
+use branch::View;
 use bytes::Bytes;
 use contracts::{
     branch::{BranchSelector, MAIN_BRANCH},
@@ -41,12 +41,12 @@ pub fn is_main_latest_context(ctx: Option<&TableBranchContext>) -> bool {
     })
 }
 
-/// Table-specific row decoding extension for [`branch::ResolvedBranchView`].
+/// Table-specific row decoding extension for [`branch::View`].
 pub(crate) trait TableBranchViewExt {
     fn decode_row(&self, snap: &Snapshot, raw: &[u8]) -> Result<Item>;
 }
 
-impl TableBranchViewExt for ResolvedBranchView {
+impl TableBranchViewExt for View {
     fn decode_row(&self, snap: &Snapshot, raw: &[u8]) -> Result<Item> {
         decode_branch_row(
             &mut (self, snap),

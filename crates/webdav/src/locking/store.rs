@@ -48,7 +48,7 @@ impl Record {
 }
 
 pub(super) fn now() -> u64 {
-    model::time::unix_now_secs()
+    model::time::now_secs()
 }
 
 pub(super) fn mutation(key: String, value: Option<Vec<u8>>) -> contracts::StateMutation {

@@ -9,7 +9,7 @@ pub use executor::PartitionExecutor;
 use crate::{error::DynamoError, gateway::gateway_backend::is_partition_retryable_error};
 use contracts::table::{PartitionId, TableId, TransactId, TransactWriteReq, TransactWriteResp};
 use executor::resolve_actions;
-use model::time::unix_now_ms;
+use model::time::now_ms;
 use phases::{ExecOutcome, commit_prepared, map_single_tx_error, prepare_parallel};
 use sha2::{Digest, Sha256};
 use std::{
@@ -100,13 +100,13 @@ impl TransactCoordinator {
         commit_prepared(&prepared)?;
 
         Ok(TransactWriteResp {
-            committed_at_ms: unix_now_ms(),
+            committed_at_ms: now_ms(),
         })
     }
 
     fn allocate_tx_id(&self) -> TransactId {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let now = unix_now_ms();
+        let now = now_ms();
         let mut hasher = Sha256::new();
         hasher.update(now.to_be_bytes());
         hasher.update(seq.to_be_bytes());

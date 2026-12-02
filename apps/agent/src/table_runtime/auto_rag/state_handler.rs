@@ -48,7 +48,7 @@ impl AutoRagStateHandler {
 
     fn save_cloud_event(&self, bytes: &[u8]) -> Result<()> {
         let event = CloudEvent::from_json_bytes(bytes)?;
-        if event.event_type == contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE {
+        if event.event_type == contracts::security_shield::RANSOMWARE_EVENT {
             if let Some(hook) = &self.shield_hook {
                 hook(event)?;
             }

@@ -94,10 +94,7 @@ impl LocalShardStore {
                     continue;
                 }
                 let file_bytes = metadata.len();
-                let mtime_unix_ms = metadata
-                    .modified()
-                    .ok()
-                    .map_or(0, model::time::system_time_to_unix_ms);
+                let mtime_unix_ms = metadata.modified().ok().map_or(0, model::time::to_unix_ms);
                 let (payload_bytes, digest, manifest_epoch) =
                     match read_header_and_check_len(&mut file, key) {
                         Ok(hdr) => (hdr.len, Some(hdr.digest), Some(hdr.manifest_epoch)),

@@ -445,11 +445,11 @@ fn validate_bucket_name(bucket: &str) -> Result<()> {
 }
 
 fn validate_object_key(key: &str) -> Result<()> {
-    contracts::validation::validate_object_key_no_traversal(key, "invalid object key")
+    contracts::validation::object_key(key, "invalid object key")
 }
 
 fn validate_repo_name(repo: &str) -> Result<()> {
-    contracts::validation::validate_oci_repository_name(repo)
+    contracts::validation::oci_repo(repo)
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use contracts::controller::{
     ClusterSnapshot, DiscoverReply, DiscoverRequest, WatchTopologyDeltaReply,
     WatchTopologyDeltaRequest,
 };
-use pki::unix_now_ms;
+use pki::now_ms;
 use std::{sync::Arc, time::Duration};
 use transport::ControllerHttpResponse;
 
@@ -122,7 +122,7 @@ pub(super) fn handle_cluster_snapshot(state: &ApiState) -> ControllerHttpRespons
         Ok(v) => v,
         Err(err) => return propose_error_response(err),
     };
-    let now_ms = unix_now_ms();
+    let now_ms = now_ms();
     let store = state.consensus.store();
     let meta = store.raft_meta();
     let ca_pin = match store.get_ca_root() {

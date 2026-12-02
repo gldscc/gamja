@@ -6,7 +6,7 @@ use super::{
     tier2_executed_response, tier2_standalone_response,
 };
 use crate::backend::shield::restore_worm_snapshot_blocking;
-use autopilot::{Tier2Action, unix_now_ms};
+use autopilot::{Tier2Action, now_ms};
 use contracts::{
     agent::{NodeState, NodeStateRequest},
     controller::{AdminOpKind, PlacementPolicyRecord},
@@ -205,7 +205,7 @@ impl ActionCommand for ChangeErasurePolicyCommand<'_> {
             required_zone: None,
             preferred_media_class: None,
             single_node_disk_ec: false,
-            updated_at_ms: unix_now_ms(),
+            updated_at_ms: now_ms(),
         };
         let saved = ctrl.upsert_placement_policy(&record)?;
         Ok(serde_json::json!({

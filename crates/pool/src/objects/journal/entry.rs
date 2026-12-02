@@ -6,8 +6,7 @@ use model::*;
 use volume::{Store, budget::MemoryLease, journal::Record};
 
 pub(super) const MUTATION_BYTES: usize = 4 + 32 + 4 + 32;
-pub(super) const MAX_DESCRIPTOR_BYTES: usize =
-    4 + MAX_PUBLICATION_RESULT_BYTES + MAX_FRAMES * FRAME_BYTES;
+pub(super) const MAX_DESCRIPTOR_BYTES: usize = 4 + MAX_RESULT_BYTES + MAX_FRAMES * FRAME_BYTES;
 pub(super) const DESCRIPTOR_MEMORY: usize = 2 * MAX_DESCRIPTOR_BYTES + 1024;
 
 pub(super) fn key_hash(dataset: DatasetId, key: &str) -> [u8; 32] {
@@ -51,7 +50,7 @@ pub(super) fn descriptor_parts(bytes: &[u8]) -> Result<(&[u8], &[[u8; FRAME_BYTE
     let size = u32::from_be_bytes(*size) as usize;
     let (object, frame_bytes) = contents
         .split_at_checked(size)
-        .filter(|_| size <= MAX_PUBLICATION_RESULT_BYTES)
+        .filter(|_| size <= MAX_RESULT_BYTES)
         .ok_or_else(|| corrupt("Native S3 journal object descriptor length differs"))?;
     let (specs, remainder) = frame_bytes.as_chunks::<FRAME_BYTES>();
     if !remainder.is_empty() || specs.len() > MAX_FRAMES {

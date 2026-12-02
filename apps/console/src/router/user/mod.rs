@@ -127,9 +127,7 @@ impl RouterState {
                 .check_write_allowed(&auth.principal, None)
                 .is_err()
         {
-            return Err(UserApiError::Forbidden(
-                contracts::QUARANTINED_PRINCIPAL_MESSAGE,
-            ));
+            return Err(UserApiError::Forbidden(contracts::QUARANTINED_MSG));
         }
 
         let path = req.uri().path().to_owned();

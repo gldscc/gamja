@@ -8,36 +8,36 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const SECONDS_PER_DAY: u64 = 86_400;
 
 /// Convert a [`SystemTime`] to seconds since `UNIX_EPOCH`, saturating pre-epoch timestamps to `0`.
-pub fn system_time_to_unix_secs(t: SystemTime) -> u64 {
+pub fn to_unix_secs(t: SystemTime) -> u64 {
     t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
 /// Convert a [`SystemTime`] to milliseconds since `UNIX_EPOCH`, saturating pre-epoch timestamps
 /// to `0` and values exceeding `u64::MAX` to `u64::MAX`.
-pub fn system_time_to_unix_ms(t: SystemTime) -> u64 {
+pub fn to_unix_ms(t: SystemTime) -> u64 {
     u64::try_from(t.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Convert a [`SystemTime`] to `(seconds, subsec_nanos)` since `UNIX_EPOCH`,
 /// saturating pre-epoch timestamps to `(0, 0)`.
-pub fn system_time_to_unix_parts(t: SystemTime) -> (u64, u32) {
+pub fn to_unix_parts(t: SystemTime) -> (u64, u32) {
     let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
     (d.as_secs(), d.subsec_nanos())
 }
 
 /// Current UNIX timestamp in milliseconds.
-pub fn unix_now_ms() -> u64 {
-    system_time_to_unix_ms(SystemTime::now())
+pub fn now_ms() -> u64 {
+    to_unix_ms(SystemTime::now())
 }
 
 /// Current UNIX timestamp in seconds.
-pub fn unix_now_secs() -> u64 {
-    system_time_to_unix_secs(SystemTime::now())
+pub fn now_secs() -> u64 {
+    to_unix_secs(SystemTime::now())
 }
 
 /// Current UNIX timestamp as `(seconds, subsec_nanos)`.
-pub fn unix_now_parts() -> (u64, u32) {
-    system_time_to_unix_parts(SystemTime::now())
+pub fn now_parts() -> (u64, u32) {
+    to_unix_parts(SystemTime::now())
 }
 
 /// Returns `true` when `year` is a leap year in the proleptic Gregorian calendar.
@@ -252,7 +252,7 @@ pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_ms(&self) -> u64 {
-        unix_now_ms()
+        now_ms()
     }
 }
 
@@ -270,9 +270,9 @@ mod tests {
 
     #[test]
     fn unix_now_helpers_return_consistent_epoch_timestamps() {
-        let secs_before = unix_now_secs();
-        let ms = unix_now_ms();
-        let secs_after = unix_now_secs();
+        let secs_before = now_secs();
+        let ms = now_ms();
+        let secs_after = now_secs();
 
         assert!(ms > 0);
         assert!(secs_before > 0);
@@ -284,22 +284,22 @@ mod tests {
     fn system_time_conversions_handle_epoch_pre_epoch_and_parts() {
         use std::time::Duration;
 
-        assert_eq!(system_time_to_unix_secs(UNIX_EPOCH), 0);
-        assert_eq!(system_time_to_unix_ms(UNIX_EPOCH), 0);
-        assert_eq!(system_time_to_unix_parts(UNIX_EPOCH), (0, 0));
+        assert_eq!(to_unix_secs(UNIX_EPOCH), 0);
+        assert_eq!(to_unix_ms(UNIX_EPOCH), 0);
+        assert_eq!(to_unix_parts(UNIX_EPOCH), (0, 0));
 
         let ts = UNIX_EPOCH + Duration::new(1_700_000_123, 456_789_000);
-        assert_eq!(system_time_to_unix_secs(ts), 1_700_000_123);
-        assert_eq!(system_time_to_unix_ms(ts), 1_700_000_123_456);
-        assert_eq!(system_time_to_unix_parts(ts), (1_700_000_123, 456_789_000));
+        assert_eq!(to_unix_secs(ts), 1_700_000_123);
+        assert_eq!(to_unix_ms(ts), 1_700_000_123_456);
+        assert_eq!(to_unix_parts(ts), (1_700_000_123, 456_789_000));
 
         if let Some(pre) = UNIX_EPOCH.checked_sub(Duration::from_secs(10)) {
-            assert_eq!(system_time_to_unix_secs(pre), 0);
-            assert_eq!(system_time_to_unix_ms(pre), 0);
-            assert_eq!(system_time_to_unix_parts(pre), (0, 0));
+            assert_eq!(to_unix_secs(pre), 0);
+            assert_eq!(to_unix_ms(pre), 0);
+            assert_eq!(to_unix_parts(pre), (0, 0));
         }
 
-        let (now_s, now_ns) = unix_now_parts();
+        let (now_s, now_ns) = now_parts();
         assert!(now_s > 0);
         assert!(now_ns < 1_000_000_000);
     }

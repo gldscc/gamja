@@ -1,4 +1,4 @@
-//! TTL-bounded container-list and export-info caches backed by [`model::TtlClockCache`],
+//! TTL-bounded container-list and export-info caches backed by [`model::TtlCache`],
 //! plus cache-backed share opening and stale-entry retry logic.
 
 use super::{
@@ -10,7 +10,7 @@ use contracts::{
     containers::{Container, Directory as CatalogDirectory, Kind as ContainerKind},
     files::{FilesExportInfo, FilesPort},
 };
-use model::{DatasetId, Error, Result, TtlClockCache};
+use model::{DatasetId, Error, Result, TtlCache};
 use parking_lot::{Mutex, RwLock};
 use std::{
     sync::{
@@ -25,12 +25,12 @@ pub const SHARE_CACHE_TTL: Duration = Duration::from_secs(3);
 const EXPORT_INFO_CACHE_CAP: usize = 1024;
 const EXPORT_INFO_CACHE_TTL: Duration = Duration::from_secs(3600);
 
-/// TTL cache for catalog container lists backed by [`TtlClockCache`].
+/// TTL cache for catalog container lists backed by [`TtlCache`].
 pub struct ContainerListCache {
     kind: ContainerKind,
     ttl_ms: AtomicU64,
     epoch: AtomicU64,
-    cache: RwLock<TtlClockCache<(), Arc<[Container]>>>,
+    cache: RwLock<TtlCache<(), Arc<[Container]>>>,
     write_lock: Mutex<()>,
 }
 
@@ -40,7 +40,7 @@ impl ContainerListCache {
             kind,
             ttl_ms: AtomicU64::new(ttl.as_millis() as u64),
             epoch: AtomicU64::new(0),
-            cache: RwLock::new(TtlClockCache::new(1, ttl)),
+            cache: RwLock::new(TtlCache::new(1, ttl)),
             write_lock: Mutex::new(()),
         }
     }
@@ -83,17 +83,14 @@ impl ContainerListCache {
 }
 
 pub(super) struct ExportInfoCache {
-    cache: RwLock<TtlClockCache<DatasetId, FilesExportInfo>>,
+    cache: RwLock<TtlCache<DatasetId, FilesExportInfo>>,
     write_lock: Mutex<()>,
 }
 
 impl ExportInfoCache {
     pub(super) fn new() -> Self {
         Self {
-            cache: RwLock::new(TtlClockCache::new(
-                EXPORT_INFO_CACHE_CAP,
-                EXPORT_INFO_CACHE_TTL,
-            )),
+            cache: RwLock::new(TtlCache::new(EXPORT_INFO_CACHE_CAP, EXPORT_INFO_CACHE_TTL)),
             write_lock: Mutex::new(()),
         }
     }

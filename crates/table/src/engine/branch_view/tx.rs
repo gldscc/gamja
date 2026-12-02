@@ -6,7 +6,7 @@ use crate::{
     keys,
 };
 use branch::{
-    codec::{BranchInternalState, decode_branch_ref, encode_branch_ref},
+    codec::{State, decode_ref, encode_ref},
     keys::{
         self as br_keys, OverlayEntry, branch_hist_key, branch_hist_prefix, branch_meta_key,
         branch_overlay_key, branch_state_key, decode_overlay_value, decode_overlay_value_owner,
@@ -112,7 +112,7 @@ pub(crate) fn apply_branch_transition(
     let meta_raw = tx
         .get(&branch_meta_key(branch_id))?
         .ok_or(Error::NotFound)?;
-    let mut meta = decode_branch_ref(&meta_raw)?;
+    let mut meta = decode_ref(&meta_raw)?;
     if meta.status != BranchStatus::Active {
         return Err(Error::Conflict(format!(
             "branch '{}' is not active",
@@ -191,14 +191,12 @@ pub(crate) fn apply_branch_transition(
     }
 
     meta.overlay_key_count = meta.overlay_key_count.saturating_add(added);
-    let encoded_meta = encode_branch_ref(&meta)?;
+    let encoded_meta = encode_ref(&meta)?;
     tx.put(&branch_meta_key(branch_id), &encoded_meta)?;
     let state_key = branch_state_key(branch_id);
     let mut state = match tx.get(&state_key)? {
-        Some(existing) if existing.len() == BranchInternalState::ENCODED_BYTES => {
-            BranchInternalState::decode(&existing)?
-        }
-        _ => BranchInternalState::default(),
+        Some(existing) if existing.len() == State::ENCODED_BYTES => State::decode(&existing)?,
+        _ => State::default(),
     };
     state.last_overlay_gen = write_gen;
     tx.put(&state_key, &state.encode())?;

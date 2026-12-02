@@ -55,7 +55,7 @@ pub(crate) fn publish_object(
 }
 
 pub(crate) fn now() -> u64 {
-    model::time::unix_now_secs()
+    model::time::now_secs()
 }
 pub(crate) fn timestamp(seconds: u64) -> Timestamp {
     (UNIX_EPOCH + std::time::Duration::from_secs(seconds)).into()

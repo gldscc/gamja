@@ -7,9 +7,7 @@ use contracts::{
     },
     controller::PeerRole,
     events::EventSeverity,
-    security_shield::{
-        RANSOMWARE_SUSPECTED_EVENT_TYPE, RansomwareAlertPayload, ShieldPolicy, ShieldStatusReply,
-    },
+    security_shield::{RANSOMWARE_EVENT, RansomwareAlertPayload, ShieldPolicy, ShieldStatusReply},
     unified_view::{CreateProjectionReq, ProjectionId},
 };
 use gamja_controller::{
@@ -102,10 +100,7 @@ fn branches_projections_autorag_and_shield_lifecycle_reopen_and_rbac() -> Result
 "#,
     );
     let evt = de::<RansomwareAlertPayload>(r#"{"principal_id":"user:mallory","bucket":"finance","burst_ops":40,"burst_bytes":2097152,"observed_ratio_pct":99,"window_secs":30,"pre_infection_generation":42,"sample_keys":["ledger.csv.locked"],"detected_at_ms":1700000000000,"overwrite_ops":20,"delete_ops":0,"extension_mutated_ops":20,"ransom_note_detected":false}"#).to_cloud_event("evt-rw-1", "gamja-gw-s3/node-1")?;
-    assert!(
-        evt.event_type == RANSOMWARE_SUSPECTED_EVENT_TYPE
-            && evt.severity == EventSeverity::Critical
-    );
+    assert!(evt.event_type == RANSOMWARE_EVENT && evt.severity == EventSeverity::Critical);
     node.consensus()
         .propose(ControllerCommand::RecordOutboxEvent {
             event: Box::new(evt),

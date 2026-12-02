@@ -18,7 +18,7 @@ use crate::{
 use bytes::Bytes;
 use model::{
     CommittedObject, DatasetId, Error, ObjectCondition, ObjectInfo, ObjectReference, OperationId,
-    PreparedReceipt, Result, validate_application_metadata,
+    PreparedReceipt, Result, validate_meta,
 };
 use volume::{
     Transaction,
@@ -48,7 +48,7 @@ impl Request {
         metadata: Vec<u8>,
     ) -> Result<Self> {
         validate_key(&key)?;
-        validate_application_metadata(&metadata)?;
+        validate_meta(&metadata)?;
         if dataset == crate::SYSTEM_DATASET {
             return Err(Error::InvalidArgument(
                 "dataset is reserved for protocol state",

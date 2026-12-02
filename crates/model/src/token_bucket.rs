@@ -6,7 +6,7 @@
 
 use crate::{
     Error, Result,
-    time::{Clock, unix_now_ms},
+    time::{Clock, now_ms},
 };
 use std::{
     fmt,
@@ -182,7 +182,7 @@ impl AtomicTokenBucket {
     fn current_ms(&self) -> u64 {
         match &self.clock {
             Some(clock) => clock.now_ms(),
-            None => unix_now_ms(),
+            None => now_ms(),
         }
     }
 

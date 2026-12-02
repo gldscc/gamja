@@ -24,7 +24,7 @@ use contracts::{
 use gateway_kit::{ShutdownSignal, SupervisedWorker};
 use model::Result;
 use parking_lot::{Mutex, MutexGuard};
-use pki::unix_now_ms;
+use pki::now_ms;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -104,7 +104,7 @@ impl ConsensusEngine {
         let (revision_tx, _) = watch::channel(meta.revision);
         let election_deadline = now + random_election_timeout(&config);
         if is_single {
-            ephemeral.on_become_leader(unix_now_ms());
+            ephemeral.on_become_leader(now_ms());
         }
 
         let engine = Arc::new(Self {

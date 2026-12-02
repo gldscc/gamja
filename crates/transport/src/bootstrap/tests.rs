@@ -1,7 +1,6 @@
 use super::*;
 use pki::{
-    CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop,
-    unix_now_secs,
+    CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
 };
 use rustls::{
     client::danger::ServerCertVerifier,
@@ -61,7 +60,7 @@ fn bootstrap_config_pinned_verifier_and_group_endpoints() -> Result<()> {
         BootstrapMode::DirectAgent { .. }
     ));
 
-    let now = unix_now_secs();
+    let now = now_secs();
     let ((_, real_ca), (_, rogue_ca)) = (
         CaAuthority::generate("prod-cluster", now)?,
         CaAuthority::generate("rogue-cluster", now)?,

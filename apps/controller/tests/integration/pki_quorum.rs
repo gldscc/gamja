@@ -12,7 +12,7 @@ use contracts::{
 };
 use gamja_controller::{ControllerNode, store::ControllerCommand as Cmd};
 use model::{Error, Result};
-use pki::{JoinToken, cert_pem_sha256_pin, extract_peer_principal_from_pem};
+use pki::{JoinToken, cert_pem_sha256_pin, peer_principal};
 use std::{
     fs,
     net::{Ipv4Addr, SocketAddr},
@@ -77,7 +77,7 @@ fn pki_enroll_mitm_replay_renewal_bootstrap_and_direct_bypass() -> Result<()> {
     );
 
     let (enr, kp) = enroll(&tok, "agent-pki-1")?;
-    let pr = extract_peer_principal_from_pem(enr.cert_pem.as_bytes())?;
+    let pr = peer_principal(enr.cert_pem.as_bytes())?;
     let rev = JoinToken::parse(
         &admin
             .issue_join_token(&tok_spec(PeerRole::GatewayS3, Some("gw-rev")))?

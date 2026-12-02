@@ -17,8 +17,8 @@ use contracts::replication::{
     AutoSealStats, ErasureScheme, ReplicaGroupId, ReplicaId, SegmentId, ShardStore, StripeManifest,
 };
 use model::{
-    BandwidthBucket, CachePadded, Error, Result, STRIPE_CHUNK_BYTES,
-    fs::ensure_private_dir as ensure_dir, io,
+    BandwidthBucket, CachePadded, Error, Result, STRIPE_CHUNK_BYTES, fs::private_dir as ensure_dir,
+    io,
 };
 use parking_lot::Mutex;
 use placement::{ClusterMap, PlacementPolicy};
@@ -360,7 +360,7 @@ impl AutoSealer {
     pub(super) fn record_sealed(&self, bytes: u64) {
         self.sealed_segments_total.fetch_add(1, Ordering::Relaxed);
         self.sealed_bytes_total.fetch_add(bytes, Ordering::Relaxed);
-        let now_unix_ms = model::time::unix_now_ms();
+        let now_unix_ms = model::time::now_ms();
         self.last_seal_unix_ms
             .fetch_max(now_unix_ms, Ordering::Relaxed);
     }

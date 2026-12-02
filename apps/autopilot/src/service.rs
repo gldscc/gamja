@@ -11,7 +11,7 @@ use crate::{
 use autopilot::{
     AlertEvent, ApprovalCardStatus, AuditLog, AutopilotConfig, AutopilotEngine, AutopilotError,
     CoalescedIncident, DecisionPrescription, HumanApprovalCard, TicketOutcome, Tier2ApprovalMode,
-    scrub_outbound, unix_now_ms,
+    now_ms, scrub_outbound,
 };
 use contracts::events::EventSeverity;
 use model::{Error, Result};
@@ -64,7 +64,7 @@ impl AutopilotService {
     fn record_card_windows(&self, engine: &AutopilotEngine) {
         let mut windows = self.card_windows.lock();
         let now = Instant::now();
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let window_ms = u128::from(CONVERSATIONAL_CONFIRM_WINDOW_MS);
         for card in engine.pending_cards() {
             if now_ms.saturating_sub(card.created_at_ms) <= CONVERSATIONAL_CONFIRM_WINDOW_MS {
@@ -236,7 +236,7 @@ impl AutopilotService {
                 .await
                 .map_err(|_| Error::ResourceExhausted("snapshot worker failed".into()))?;
 
-        let ts = req.timestamp_ms.unwrap_or_else(unix_now_ms);
+        let ts = req.timestamp_ms.unwrap_or_else(now_ms);
         let has_custom_signal = req.kind.is_some()
             || req.event_type.is_some()
             || req.summary.is_some()
@@ -339,7 +339,7 @@ impl AutopilotService {
         let llm_enabled = engine.is_llm_enabled();
 
         let ans = engine
-            .ask_operator(question, &context, unix_now_ms())
+            .ask_operator(question, &context, now_ms())
             .await
             .map_err(map_autopilot_err)?;
         self.record_card_windows(&engine);
@@ -450,7 +450,7 @@ impl AutopilotService {
         };
         self.set_backend_human_actor(actor);
         let exec = engine
-            .approve_card(card_id, actor, unix_now_ms())
+            .approve_card(card_id, actor, now_ms())
             .await
             .map_err(map_autopilot_err)?;
         self.remove_card_window(card_id);
@@ -470,7 +470,7 @@ impl AutopilotService {
     ) -> Result<serde_json::Value> {
         let mut engine = self.engine.lock().await;
         let card = engine
-            .reject_card(card_id, actor, reason, unix_now_ms())
+            .reject_card(card_id, actor, reason, now_ms())
             .map_err(map_autopilot_err)?;
         self.remove_card_window(card_id);
         let chain_valid = self.sync_after_card_decision(&engine);
@@ -543,7 +543,7 @@ mod tests {
             subject: s.into(),
             event_type: "io.gamja.cluster.node_degraded".into(),
             severity: EventSeverity::Critical,
-            timestamp_ms: unix_now_ms(),
+            timestamp_ms: now_ms(),
             summary: s.into(),
             details: serde_json::json!({"offline_nodes":1}),
         }

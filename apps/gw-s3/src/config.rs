@@ -1,12 +1,11 @@
 //! Configuration for stateless `gamja-gw-s3` (TOML + environment overrides).
 
 use gateway_kit::{
-    EnvReader, GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
-    GatewayRuntimeLimits, OriginSecurityConfig, OriginSecurityView, OriginSecurityViewMut,
-    StreamTransferBounds, StreamTransferLimits, default_agent_wait_secs, default_connections,
-    default_drain_secs, default_metrics_bind, default_spool_bytes, default_stream_bytes,
-    default_stream_count, default_timeout_secs, default_true, default_workers,
-    load_gateway_config_from_env, loopback_addr, read_gateway_config_file, resolve_relative_path,
+    BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, OriginSecurity, OriginSecurityView,
+    OriginSecurityViewMut, RuntimeLimits, TransferBounds, TransferLimits, default_agent_wait_secs,
+    default_connections, default_drain_secs, default_metrics_bind, default_spool_bytes,
+    default_stream_bytes, default_stream_count, default_timeout_secs, default_true,
+    default_workers, load_env, loopback_addr, read_config, resolve_relative_path,
     split_csv_entries,
 };
 use model::{Error, Result};
@@ -18,7 +17,7 @@ use std::{
 };
 use transport::BootstrapConfig;
 
-const BASE_SPEC: GatewayBaseSpec = GatewayBaseSpec {
+const BASE_SPEC: BaseSpec = BaseSpec {
     service_name: "gamja-gw-s3",
     bind_env_key: "GAMJA_S3_BIND",
     invalid_bind_err: "invalid GAMJA_S3_BIND",
@@ -88,7 +87,7 @@ impl S3AuthAccessConfig {
 /// Connection, worker, stream-buffer, object-size, and multipart limits for `gamja-gw-s3`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct S3TransferLimits {
-    pub stream: StreamTransferLimits,
+    pub stream: TransferLimits,
     pub read_workers: usize,
     pub max_object_bytes: u64,
     pub max_multipart_uploads: usize,
@@ -98,9 +97,9 @@ pub struct S3TransferLimits {
 impl Default for S3TransferLimits {
     fn default() -> Self {
         Self {
-            stream: StreamTransferLimits {
+            stream: TransferLimits {
                 max_active_requests: default_active_requests(),
-                ..StreamTransferLimits::default()
+                ..TransferLimits::default()
             },
             read_workers: default_workers(),
             max_object_bytes: default_object_bytes(),
@@ -113,7 +112,7 @@ impl Default for S3TransferLimits {
 impl S3TransferLimits {
     pub fn validate(&self, err_msg: &'static str) -> Result<()> {
         let bounds =
-            StreamTransferBounds::standard(256, 64, 64, u64::MAX, self.max_object_bytes, u64::MAX);
+            TransferBounds::standard(256, 64, 64, u64::MAX, self.max_object_bytes, u64::MAX);
         self.stream.validate(&bounds, err_msg)?;
         if !(1..=64).contains(&self.read_workers)
             || self.max_object_bytes == 0
@@ -196,8 +195,8 @@ pub struct S3GatewayConfig {
 
 impl Default for S3GatewayConfig {
     fn default() -> Self {
-        let base = GatewayBaseConfig::with_bind(default_bind());
-        let runtime = GatewayRuntimeLimits::default();
+        let base = BaseConfig::with_bind(default_bind());
+        let runtime = RuntimeLimits::default();
         let auth_access = S3AuthAccessConfig::default();
         let transfer = S3TransferLimits::default();
         Self {
@@ -230,8 +229,8 @@ impl Default for S3GatewayConfig {
 
 impl S3GatewayConfig {
     /// Borrow the shared base gateway settings (`bind`, metrics, drain, agent wait, bootstrap).
-    pub fn base(&self) -> GatewayBaseView<'_> {
-        GatewayBaseView {
+    pub fn base(&self) -> BaseView<'_> {
+        BaseView {
             bind: self.bind,
             metrics_bind: self.metrics_bind,
             drain_timeout_seconds: self.drain_timeout_seconds,
@@ -240,14 +239,14 @@ impl S3GatewayConfig {
         }
     }
 
-    /// Materialize an owned [`GatewayBaseConfig`] snapshot of the shared base fields.
-    pub fn to_base_config(&self) -> GatewayBaseConfig {
+    /// Materialize an owned [`BaseConfig`] snapshot of the shared base fields.
+    pub fn to_base_config(&self) -> BaseConfig {
         self.base().to_owned_config()
     }
 
     /// Return the shared async runtime worker limits.
-    pub const fn runtime_limits(&self) -> GatewayRuntimeLimits {
-        GatewayRuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
+    pub const fn runtime_limits(&self) -> RuntimeLimits {
+        RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
     }
 
     /// Snapshot the S3 identity authority, static credentials, and seeded bucket settings.
@@ -280,12 +279,12 @@ impl S3GatewayConfig {
     }
 
     /// Snapshot the origin/TLS and trusted-proxy security domain settings.
-    pub fn origin_security(&self) -> OriginSecurityConfig {
+    pub fn origin_security(&self) -> OriginSecurity {
         self.origin_view().to_owned_config()
     }
 
-    /// Apply a cohesive [`OriginSecurityConfig`] block to `[auth]`.
-    pub fn with_origin_security(mut self, origin: OriginSecurityConfig) -> Self {
+    /// Apply a cohesive [`OriginSecurity`] block to `[auth]`.
+    pub fn with_origin_security(mut self, origin: OriginSecurity) -> Self {
         self.auth.public_origin = origin.public_origin;
         self.auth.allow_insecure_loopback = origin.allow_insecure_loopback;
         self.auth.trusted_proxy_ips = origin.trusted_proxy_ips;
@@ -294,8 +293,8 @@ impl S3GatewayConfig {
     }
 
     /// Snapshot the shared streaming connection, worker, buffer, timeout, and spool limits.
-    pub const fn stream_limits(&self) -> StreamTransferLimits {
-        StreamTransferLimits {
+    pub const fn stream_limits(&self) -> TransferLimits {
+        TransferLimits {
             max_connections: self.max_connections,
             max_active_requests: self.max_active_requests,
             storage_workers: self.storage_workers,
@@ -333,8 +332,8 @@ impl S3GatewayConfig {
         self
     }
 
-    fn base_mut(&mut self) -> GatewayBaseViewMut<'_> {
-        GatewayBaseViewMut {
+    fn base_mut(&mut self) -> BaseViewMut<'_> {
+        BaseViewMut {
             bind: &mut self.bind,
             metrics_bind: &mut self.metrics_bind,
             drain_timeout_seconds: &mut self.drain_timeout_seconds,
@@ -353,7 +352,7 @@ impl S3GatewayConfig {
     }
 
     pub fn read(path: &Path) -> Result<Self> {
-        read_gateway_config_file(
+        read_config(
             path,
             &BASE_SPEC,
             |text| {
@@ -370,7 +369,7 @@ impl S3GatewayConfig {
     }
 
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        load_gateway_config_from_env(get, Self::apply_env_with, Self::validate)
+        load_env(get, Self::apply_env_with, Self::validate)
     }
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
@@ -472,10 +471,10 @@ mod tests {
         assert!(limits.validate("bad").is_err());
 
         let custom = S3TransferLimits {
-            stream: StreamTransferLimits {
+            stream: TransferLimits {
                 max_connections: 32,
                 max_active_requests: 8,
-                ..StreamTransferLimits::default()
+                ..TransferLimits::default()
             },
             ..S3TransferLimits::default()
         };

@@ -9,8 +9,8 @@ use contracts::controller::{EnrollReply, EnrollRequest, RenewReply, RenewRequest
 use model::{Error, Result};
 use parking_lot::RwLock;
 use pki::{
-    GeneratedKeypair, JoinToken, enroll_pop_message, extract_peer_principal_from_pem,
-    generate_keypair_and_pop, renew_pop_message,
+    GeneratedKeypair, JoinToken, enroll_pop_message, generate_keypair_and_pop, peer_principal,
+    renew_pop_message,
 };
 use std::{path::Path, sync::Arc, time::Duration};
 
@@ -104,7 +104,7 @@ impl ControllerClient {
         let seeds = normalize_seeds(&seeds)?;
         let timeout = DEFAULT_CTRL_TIMEOUT;
         let http = build_mtls_http_client(ca_pem, cert_pem, key_pem)?;
-        let spiffe_uri = extract_peer_principal_from_pem(cert_pem)
+        let spiffe_uri = peer_principal(cert_pem)
             .ok()
             .and_then(|p| p.role.spiffe_uri(&p.node_id).ok());
         Ok(Self {
@@ -140,7 +140,7 @@ impl ControllerClient {
     /// Atomically replace mTLS client credentials after live certificate renewal.
     pub fn reload_tls(&self, ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8]) -> Result<()> {
         let next_http = build_mtls_http_client(ca_pem, cert_pem, key_pem)?;
-        let spiffe_uri = extract_peer_principal_from_pem(cert_pem)
+        let spiffe_uri = peer_principal(cert_pem)
             .ok()
             .and_then(|p| p.role.spiffe_uri(&p.node_id).ok());
         let mut guard = self.inner.write();

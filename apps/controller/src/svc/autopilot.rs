@@ -18,11 +18,11 @@ use contracts::{
         ReplicaGroupRecord,
     },
     events::{CloudEvent, EventSeverity},
-    replication::{ErasurePolicy, ReplicaId, quorum_size, resolve_auto_erasure_scheme},
+    replication::{ErasurePolicy, ReplicaId, quorum_size, resolve_scheme},
 };
 use model::{BoundedRing, Error, Result};
 use parking_lot::Mutex;
-use pki::{PeerPrincipal, unix_now_ms};
+use pki::{PeerPrincipal, now_ms};
 use std::{
     collections::BTreeSet,
     sync::{
@@ -99,7 +99,7 @@ pub fn evaluate_gray_failure_brake(
     candidates: &[ReplicaId],
     reason: &str,
 ) -> GrayFailureDecision {
-    let now_ms = unix_now_ms();
+    let now_ms = now_ms();
     let source = format!("gamja-controller/{}", consensus.config().node_id);
 
     let healthy_set: BTreeSet<ReplicaId> = agents
@@ -228,7 +228,7 @@ pub fn isolate_gray_failure_candidates(
     let decision = evaluate_gray_failure_brake(consensus, &agents, &groups, candidates, reason);
 
     if !decision.allowed.is_empty() {
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let updates: Vec<(ReplicaId, NodeState)> = decision
             .allowed
             .iter()
@@ -336,7 +336,7 @@ pub(crate) fn handle_drain(
     }
 
     // Plan leadership evacuation for multi-replica groups led by target_agent.
-    let now_ms = unix_now_ms();
+    let now_ms = now_ms();
     let mut cmds = Vec::new();
     let mut evacuated = 0u64;
     for grp in &affected_groups {
@@ -513,7 +513,7 @@ pub(crate) fn handle_erasure_status(consensus: &ConsensusEngine) -> ControllerHt
 
     let single_node_backing_devices = if healthy_nodes == 1 { 1usize } else { 0usize };
 
-    let resolution = resolve_auto_erasure_scheme(
+    let resolution = resolve_scheme(
         active_policy.erasure_policy,
         healthy_nodes,
         single_node_backing_devices,

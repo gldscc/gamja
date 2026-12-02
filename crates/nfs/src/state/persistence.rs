@@ -243,7 +243,7 @@ fn read_file(path: &Path, max: usize) -> Result<Option<StateValue>> {
     }
 }
 fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    model::fs::write_file_atomic_durable(path, bytes, Some(0o600)).map_err(error)
+    model::fs::atomic_write(path, bytes, Some(0o600)).map_err(error)
 }
 fn sync_parent(path: &Path) -> Result<()> {
     let parent = path

@@ -63,7 +63,7 @@ pub(crate) const WRITE_OBJECT_ONCE: u8 = 24;
 pub(crate) const CLONE_OBJECT: u8 = 25;
 pub(crate) const MAX_OBJECT_WRITE_HEADER: usize = MAX_STRING + MAX_METADATA + 256;
 pub(crate) const MAX_WIRE_OBJECT_BATCH: usize =
-    (MAX_MESSAGE - MAX_STRING - 64) / (model::MAX_PUBLICATION_RESULT_BYTES + 4);
+    (MAX_MESSAGE - MAX_STRING - 64) / (model::MAX_RESULT_BYTES + 4);
 
 /// Validate terminal identities before invoking an acknowledgement receiver.
 pub(crate) fn terminal_cursor(

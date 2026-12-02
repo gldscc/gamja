@@ -24,4 +24,4 @@ pub trait Provider: Send + Sync + 'static {
     }
 }
 
-pub use ::model::time::unix_now_ms as now_ms;
+pub use ::model::time::now_ms;

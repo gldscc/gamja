@@ -4,7 +4,7 @@ use contracts::{
     files::{DirEntry, FileKind},
 };
 use filesystem::{NativeListing, NativeListingNode, model::Error as FilesError};
-use model::{Error, MAX_APPLICATION_METADATA_BYTES, ObjectInfo, ObjectPage, Result};
+use model::{Error, MAX_META_BYTES, ObjectInfo, ObjectPage, Result};
 
 const KEY_BYTES: usize = 4096;
 const NAME_BYTES: usize = 255;
@@ -61,8 +61,7 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
         let mut work = Work(4 * (limit + 1) + MAX_OBJECT_BATCH);
         let frontier =
             work.0 * (2 * size_of::<Frame>() + 2 * size_of::<DirEntry>() + 4 * (NAME_BYTES + 1));
-        let results =
-            limit * (size_of::<ObjectInfo>() + KEY_BYTES + MAX_APPLICATION_METADATA_BYTES + 128);
+        let results = limit * (size_of::<ObjectInfo>() + KEY_BYTES + MAX_META_BYTES + 128);
         let _memory = match self
             .filesystem
             .reserve_read_plan(frontier + results + 2 * KEY_BYTES)

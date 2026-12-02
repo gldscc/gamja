@@ -174,7 +174,7 @@ impl ClusterFeatureVector {
                 contracts::security_shield::RansomwareAlertPayload,
             >(value.clone())
         {
-            self.definite_ransomware_signal |= payload.has_definite_ransomware_signal();
+            self.definite_ransomware_signal |= payload.has_ransomware_signal();
         }
         self.definite_ransomware_signal |= self.ransom_note_detected
             || (self.extension_mutated_ops > 0 && (self.overwrite_ops > 0 || self.delete_ops > 0));
@@ -412,7 +412,7 @@ mod tests {
             ("node-03", EventSeverity::Critical, "io.gamja.disk.io_slow")
         );
 
-        let rw = contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE;
+        let rw = contracts::security_shield::RANSOMWARE_EVENT;
         let leg = ClusterFeatureVector::extract(
             &mk_alert(
                 "user:b",

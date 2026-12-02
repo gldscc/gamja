@@ -14,7 +14,7 @@ pub use config::NfsGatewayConfig;
 pub use gateway::NfsGatewayNode;
 pub use projection::ProjectionMountContext;
 
-use gateway_kit::{GatewayCliSpec, GatewayConfig};
+use gateway_kit::{CliSpec, GatewayConfig};
 use model::Result;
 use std::{ffi::OsString, path::Path};
 
@@ -32,7 +32,7 @@ impl GatewayConfig for NfsGatewayConfig {
     }
 }
 
-const CLI_SPEC: GatewayCliSpec = GatewayCliSpec::new(
+const CLI_SPEC: CliSpec = CliSpec::new(
     "gamja-gw-nfs",
     "usage: gamja-gw-nfs <serve [config.toml] | check-config [config.toml] | probe <url>>",
 )
@@ -44,7 +44,7 @@ const CLI_SPEC: GatewayCliSpec = GatewayCliSpec::new(
 
 /// Execute the `gamja-gw-nfs` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
 pub fn run(args: &[OsString]) -> Result<()> {
-    gateway_kit::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
+    gateway_kit::run_cli(&CLI_SPEC, args, serve_blocking)
 }
 
 fn serve_blocking(config: NfsGatewayConfig) -> Result<()> {

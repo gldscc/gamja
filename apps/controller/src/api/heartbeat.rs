@@ -11,7 +11,7 @@ use contracts::{
     controller::{AgentRecord, HeartbeatReply, HeartbeatRequest, PeerRole, ReplicaGroupRecord},
     replication::ReplicaRole,
 };
-use pki::{PeerPrincipal, unix_now_ms};
+use pki::{PeerPrincipal, now_ms};
 use std::sync::Arc;
 use transport::ControllerHttpResponse;
 
@@ -33,7 +33,7 @@ pub(super) fn handle_agent_heartbeat(
         );
     }
 
-    let now_ms = unix_now_ms();
+    let now_ms = now_ms();
     let store = state.consensus.store();
     let existing = store
         .find_agent_by_node_id(&req.status.node_id)

@@ -8,7 +8,7 @@ use contracts::{
     ops::{
         CapacityWaterfall, ElasticMemorySummary, LATENCY_HISTOGRAM_BUCKETS, MAX_MICRO_STORE_CELLS,
         MicroStoreCell, OverviewTelemetryBands, QosPipeStats, ReadWritePoint, ReadWriteSeries,
-        WorkloadMix, compute_latency_percentiles_ms, default_latency_histogram,
+        WorkloadMix, default_latency_histogram, latency_percentiles_ms,
     },
     usage::StorageUsageSummary,
 };
@@ -28,7 +28,7 @@ pub(crate) struct TelemetryInputs<'a> {
 
 pub(crate) fn build_overview_telemetry_bands(inp: TelemetryInputs<'_>) -> OverviewTelemetryBands {
     let io = aggregate_live_io(inp.live_io);
-    let (p50_ms, p99_ms) = compute_latency_percentiles_ms(&io.latency_histogram);
+    let (p50_ms, p99_ms) = latency_percentiles_ms(&io.latency_histogram);
     let agents = aggregate_agent_band(inp.agents, inp.live_io, p99_ms);
 
     let read_write_series = build_read_write_series(&inp, &io);
@@ -174,7 +174,7 @@ fn append_agent_micro_stores(
 ) {
     let live = live_io.iter().find(|t| t.status.node_id == agent.node_id);
     let agent_live_p99 = live
-        .map(|t| compute_latency_percentiles_ms(&t.io.latency).1)
+        .map(|t| latency_percentiles_ms(&t.io.latency).1)
         .unwrap_or(fallback_p99_ms);
     let agent_maint: Vec<String> = live
         .map(|t| {

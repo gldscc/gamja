@@ -2,7 +2,7 @@
 //! and helper constants for `/v1/table/*` routes.
 
 use contracts::table::{
-    MAX_PARTITION_BOUNDARY_BYTES, MAX_WIRE_FRAME_BYTES, TableId, TableSchema, decode_table_schema,
+    MAX_BOUNDARY_BYTES, MAX_WIRE_FRAME_BYTES, TableId, TableSchema, decode_table_schema,
     encode_table_schema,
 };
 use model::{Error, Result};
@@ -252,7 +252,7 @@ pub(crate) fn decode_split_response(bytes: &[u8]) -> Result<TableSplitResponse> 
             let key = match present {
                 0 => None,
                 1 => {
-                    let k = read_bytes_u32(&mut cur, MAX_PARTITION_BOUNDARY_BYTES)?;
+                    let k = read_bytes_u32(&mut cur, MAX_BOUNDARY_BYTES)?;
                     Some(k)
                 }
                 _ => return Err(Error::Corruption("invalid split key option tag".into())),
@@ -277,7 +277,7 @@ pub(crate) fn decode_split_response(bytes: &[u8]) -> Result<TableSplitResponse> 
 }
 
 fn validate_boundary(key: &[u8]) -> Result<()> {
-    if key.len() > MAX_PARTITION_BOUNDARY_BYTES {
+    if key.len() > MAX_BOUNDARY_BYTES {
         return Err(Error::InvalidArgument(
             "partition boundary exceeds 2048 bytes",
         ));
@@ -316,10 +316,10 @@ fn write_range(
 fn read_range(cur: &mut &[u8]) -> Result<(TableId, Vec<u8>, Option<Vec<u8>>)> {
     let table_id = TableId(take_u64(cur)?);
     table_id.validate()?;
-    let start_pk = read_bytes_u32(cur, MAX_PARTITION_BOUNDARY_BYTES)?;
+    let start_pk = read_bytes_u32(cur, MAX_BOUNDARY_BYTES)?;
     let end_pk = match take_u8(cur)? {
         0 => None,
-        1 => Some(read_bytes_u32(cur, MAX_PARTITION_BOUNDARY_BYTES)?),
+        1 => Some(read_bytes_u32(cur, MAX_BOUNDARY_BYTES)?),
         _ => return Err(Error::Corruption("invalid split end_pk tag".into())),
     };
     if let Some(end) = &end_pk
