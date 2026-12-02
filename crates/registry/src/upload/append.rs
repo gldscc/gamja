@@ -25,9 +25,18 @@ pub(crate) fn append(
     match staged.take_payload() {
         StagedPayload::Empty => Ok(value),
         StagedPayload::Inline(bytes) => append_inline(state, id, value, &raw, &bytes, finalizing),
-        StagedPayload::Object(obj) => {
-            append_staged_object(state, repo, id, owner, staged, obj, range, finalizing)
-        }
+        StagedPayload::Object(obj) => append_staged_object(
+            state,
+            &AppendStageReq {
+                repo,
+                id,
+                owner,
+                range,
+                finalizing,
+            },
+            staged,
+            obj,
+        ),
         StagedPayload::Committed => Err(Error::new(
             500,
             "UNKNOWN",
@@ -138,21 +147,24 @@ fn append_inline(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct AppendStageReq<'a> {
+    repo: &'a str,
+    id: &'a str,
+    owner: &'a str,
+    range: Option<&'a str>,
+    finalizing: bool,
+}
+
 fn append_staged_object(
     state: &Arc<State>,
-    repo: &str,
-    id: &str,
-    owner: &str,
+    req: &AppendStageReq<'_>,
     staged: &mut StagedBody,
     obj: StagedObject,
-    range: Option<&str>,
-    finalizing: bool,
 ) -> Result<Upload> {
     let staged_bytes = staged.bytes;
     let _counter = state.lock_counter();
     for _ in 0..8 {
-        let (value, raw) = match get(state, repo, id, owner) {
+        let (value, raw) = match get(state, req.repo, req.id, req.owner) {
             Ok(loaded) => loaded,
             Err(err) => {
                 staged.restore_object(obj);
@@ -165,7 +177,7 @@ fn append_staged_object(
         }
         if let Err(err) = validate_append(
             &value,
-            range,
+            req.range,
             Some(staged_bytes),
             state.config.max_blob_bytes,
         ) {
@@ -196,15 +208,15 @@ fn append_staged_object(
         let mut next = value.clone();
         next.bytes += staged_bytes;
         next.parts += 1;
-        if finalizing {
+        if req.finalizing {
             // The durable part, quota charge, and frozen offset become visible in the same CAS.
             next.phase = "finalizing".into();
         }
         let changes = match (encoded(&counters), encoded(&next), encoded(&part)) {
             (Ok(c), Ok(n), Ok(p)) => [
                 change("control".into(), Some(&counter_raw), Some(c)),
-                change(key(id), Some(&raw), Some(n)),
-                change(part_key(id, value.parts), None, Some(p)),
+                change(key(req.id), Some(&raw), Some(n)),
+                change(part_key(req.id, value.parts), None, Some(p)),
                 change(obj.intent_key.clone(), Some(&obj.intent_bytes), None),
             ],
             (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
@@ -221,7 +233,7 @@ fn append_staged_object(
             Err(model::Error::Conflict(_)) => continue,
             Err(error @ model::Error::OutcomeUnknown(_)) => {
                 // Keep `staged` consumed so uncommitted cleanup does not delete a live object.
-                if storage::load::<Part>(state, &part_key(id, value.parts))?
+                if storage::load::<Part>(state, &part_key(req.id, value.parts))?
                     .is_some_and(|(stored, _)| stored.key == obj.object_key)
                 {
                     return Ok(next);

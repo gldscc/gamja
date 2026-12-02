@@ -5,7 +5,9 @@ mod catalog;
 mod items;
 
 pub use crate::user_table_codec::CreateUserTableRequest;
-pub use catalog::{create_user_table, delete_user_table, list_scoped_tables, resolve_table};
+pub use catalog::{
+    ScopedTableQuery, create_user_table, delete_user_table, list_scoped_tables, resolve_table,
+};
 pub use items::{delete_table_item, put_table_item, query_table_items, update_table_item};
 
 use crate::shared::auth_gate;

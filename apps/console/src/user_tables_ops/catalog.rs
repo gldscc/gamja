@@ -18,33 +18,37 @@ use transport::{
     AgentPool, ControllerClient, CreateTableRequest, DeleteTableRequest, DescribeTableRequest,
 };
 
-pub fn list_scoped_tables(
-    pool: &AgentPool,
-    controller: Option<&ControllerClient>,
-    principal: &str,
-    is_admin: bool,
-    rbac_configured: bool,
-    rules: &[EffectiveRule],
-    owners: &BTreeMap<String, String>,
-) -> UserTablesResponse {
-    let (mut tables, _) = collect_table_observability(pool, controller, &[], &BTreeMap::new());
+/// Query scope and RBAC context for [`list_scoped_tables`].
+pub struct ScopedTableQuery<'a> {
+    pub pool: &'a AgentPool,
+    pub controller: Option<&'a ControllerClient>,
+    pub principal: &'a str,
+    pub is_admin: bool,
+    pub rbac_configured: bool,
+    pub rules: &'a [EffectiveRule],
+    pub owners: &'a BTreeMap<String, String>,
+}
+
+pub fn list_scoped_tables(query: &ScopedTableQuery<'_>) -> UserTablesResponse {
+    let (mut tables, _) =
+        collect_table_observability(query.pool, query.controller, &[], &BTreeMap::new());
     tables.retain(|t| {
-        let owner = owners.get(&t.name).map(String::as_str);
+        let owner = query.owners.get(&t.name).map(String::as_str);
         authorize_table_access(
-            principal,
-            is_admin,
-            rbac_configured,
-            rules,
+            query.principal,
+            query.is_admin,
+            query.rbac_configured,
+            query.rules,
             &t.name,
             "get",
             owner,
         )
         .is_ok()
     });
-    let can_create = controller.is_some()
-        && (is_admin
-            || (rbac_configured && rules_can_attempt(rules, "tables", "create"))
-            || !rbac_configured);
+    let can_create = query.controller.is_some()
+        && (query.is_admin
+            || (query.rbac_configured && rules_can_attempt(query.rules, "tables", "create"))
+            || !query.rbac_configured);
     UserTablesResponse { tables, can_create }
 }
 

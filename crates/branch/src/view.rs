@@ -206,41 +206,42 @@ impl View {
     ) -> Result<()> {
         self.scan_with_base(
             snap,
-            None,
-            start_inclusive,
-            end_exclusive,
-            after_exclusive,
-            forward,
+            ScanArgs {
+                base_snapshot: None,
+                range: ScanRange {
+                    start_inclusive,
+                    end_exclusive,
+                    after_exclusive,
+                    forward,
+                },
+            },
             visit,
         )
     }
 
     /// Streaming k-way merged range scan with an optional pinned `base_snapshot`.
-    #[allow(clippy::too_many_arguments)]
     pub fn scan_with_base(
         &self,
         snap: &Snapshot,
-        base_snapshot: Option<&Snapshot>,
-        start_inclusive: &[u8],
-        end_exclusive: Option<&[u8]>,
-        after_exclusive: Option<&[u8]>,
-        forward: bool,
+        args: ScanArgs<'_>,
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
         scan_merged_layers(
             snap,
-            base_snapshot,
+            args.base_snapshot,
             &self.chain,
             self.as_of_gen,
-            ScanRange {
-                start_inclusive,
-                end_exclusive,
-                after_exclusive,
-                forward,
-            },
+            args.range,
             visit,
         )
     }
+}
+
+/// Parameters for [`View::scan_with_base`].
+#[derive(Clone, Copy)]
+pub struct ScanArgs<'a> {
+    pub base_snapshot: Option<&'a Snapshot>,
+    pub range: ScanRange<'a>,
 }
 
 /// Zero-overhead dispatch view: `main` + `Latest` bypasses directly to `&Snapshot` (0ns).
@@ -383,11 +384,15 @@ impl OverlayView {
         let mut out = Vec::with_capacity(limit.min(volume::tree::MAX_SCAN));
         self.resolved.scan_with_base(
             &snap,
-            self.base_snapshot.as_deref(),
-            prefix,
-            end.as_deref(),
-            after,
-            true,
+            ScanArgs {
+                base_snapshot: self.base_snapshot.as_deref(),
+                range: ScanRange {
+                    start_inclusive: prefix,
+                    end_exclusive: end.as_deref(),
+                    after_exclusive: after,
+                    forward: true,
+                },
+            },
             |k, v| {
                 out.push((k.to_vec(), v.to_vec()));
                 Ok(out.len() < limit)

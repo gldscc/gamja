@@ -140,33 +140,39 @@ pub fn run_events(conn: &ConnectionFlags, args: &[OsString], format: OutputForma
     let ctrl = conn.connect_controller()?;
     let polls = if once { 1 } else { max_polls.max(1) };
     let emitted = collect_outbox_events(
-        polls,
-        interval_ms,
-        since_seq,
-        limit,
-        min_severity,
-        type_prefix.as_deref(),
+        &OutboxQuery {
+            polls,
+            interval_ms,
+            since_seq,
+            limit,
+            min_severity,
+            type_prefix: type_prefix.as_deref(),
+        },
         |cursor_seq, batch_limit| ctrl.list_outbox_events(cursor_seq, batch_limit),
     )?;
     format.present(&emitted)
 }
 
-fn collect_outbox_events(
+struct OutboxQuery<'a> {
     polls: usize,
     interval_ms: u64,
     since_seq: u64,
     limit: usize,
     min_severity: Option<EventSeverity>,
-    type_prefix: Option<&str>,
+    type_prefix: Option<&'a str>,
+}
+
+fn collect_outbox_events(
+    query: &OutboxQuery<'_>,
     mut fetch_outbox: impl FnMut(u64, usize) -> Result<Vec<contracts::events::OutboxEventRecord>>,
 ) -> Result<Vec<contracts::events::OutboxEventRecord>> {
-    let mut cursor_seq = since_seq;
+    let mut cursor_seq = query.since_seq;
     let mut emitted = Vec::new();
-    poll_repeat(polls, interval_ms, || {
-        let records = fetch_outbox(cursor_seq, limit)?;
+    poll_repeat(query.polls, query.interval_ms, || {
+        let records = fetch_outbox(cursor_seq, query.limit)?;
         for rec in records {
             cursor_seq = cursor_seq.max(rec.seq);
-            if event_matches(&rec.event, min_severity, type_prefix) {
+            if event_matches(&rec.event, query.min_severity, query.type_prefix) {
                 emitted.push(rec);
             }
         }
@@ -504,20 +510,30 @@ mod tests {
 
     #[test]
     fn collect_outbox_events_propagates_errors_and_advances_cursor() {
-        let err = collect_outbox_events(1, 100, 10, 32, None, None, |_, _| {
-            Err(Error::Io(std::io::Error::other("outbox unavailable")))
-        })
+        let err = collect_outbox_events(
+            &OutboxQuery {
+                polls: 1,
+                interval_ms: 100,
+                since_seq: 10,
+                limit: 32,
+                min_severity: None,
+                type_prefix: None,
+            },
+            |_, _| Err(Error::Io(std::io::Error::other("outbox unavailable"))),
+        )
         .unwrap_err();
         assert!(matches!(err, Error::Io(_)));
 
         let mut seen_cursors = Vec::new();
         let records = collect_outbox_events(
-            2,
-            100,
-            5,
-            16,
-            Some(EventSeverity::Warning),
-            Some("io.gamja.node."),
+            &OutboxQuery {
+                polls: 2,
+                interval_ms: 100,
+                since_seq: 5,
+                limit: 16,
+                min_severity: Some(EventSeverity::Warning),
+                type_prefix: Some("io.gamja.node."),
+            },
             |since, _| {
                 seen_cursors.push(since);
                 if since == 5 {

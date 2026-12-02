@@ -1,0 +1,165 @@
+use crate::{
+    EnvReader, check_distinct_port, default_agent_wait_secs, default_drain_secs,
+    default_metrics_bind,
+};
+use model::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
+use transport::{BootstrapConfig, BootstrapSettings};
+
+/// Minimum graceful drain timeout (seconds) shared by stateless gateways.
+pub const MIN_DRAIN_TIMEOUT_SECS: u64 = 5;
+/// Maximum graceful drain timeout (seconds) shared by stateless gateways.
+pub const MAX_DRAIN_TIMEOUT_SECS: u64 = 600;
+
+/// Static descriptor capturing a gateway's shared config metadata, env keys, and error strings.
+#[derive(Clone, Copy, Debug)]
+pub struct BaseSpec {
+    pub service_name: &'static str,
+    pub bind_env_key: &'static str,
+    pub invalid_bind_err: &'static str,
+    pub config_too_large_err: &'static str,
+    pub config_utf8_err: &'static str,
+    pub invalid_toml_err: &'static str,
+    pub invalid_limits_err: &'static str,
+    pub port_collision_err: &'static str,
+}
+
+/// Shared base configuration fields common to all stateless Gamja gateways:
+/// listener bind, optional Prometheus metrics bind, graceful drain timeout,
+/// initial agent readiness wait, and optional cluster/direct bootstrap settings.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseConfig {
+    pub bind: SocketAddr,
+    #[serde(default = "default_metrics_bind")]
+    pub metrics_bind: Option<SocketAddr>,
+    #[serde(default = "default_drain_secs")]
+    pub drain_timeout_seconds: u64,
+    #[serde(default = "default_agent_wait_secs")]
+    pub agent_wait_seconds: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap: Option<BootstrapSettings>,
+}
+
+impl BaseConfig {
+    /// Construct default gateway base settings bound to `bind`.
+    pub const fn with_bind(bind: SocketAddr) -> Self {
+        Self {
+            bind,
+            metrics_bind: default_metrics_bind(),
+            drain_timeout_seconds: default_drain_secs(),
+            agent_wait_seconds: default_agent_wait_secs(),
+            bootstrap: None,
+        }
+    }
+
+    /// Borrow these base fields as a read-only [`BaseView`].
+    pub fn as_view(&self) -> BaseView<'_> {
+        BaseView {
+            bind: self.bind,
+            metrics_bind: self.metrics_bind,
+            drain_timeout_seconds: self.drain_timeout_seconds,
+            agent_wait_seconds: self.agent_wait_seconds,
+            bootstrap: self.bootstrap.as_ref(),
+        }
+    }
+
+    /// Borrow these base fields mutably as a [`BaseViewMut`].
+    pub fn as_view_mut(&mut self) -> BaseViewMut<'_> {
+        BaseViewMut {
+            bind: &mut self.bind,
+            metrics_bind: &mut self.metrics_bind,
+            drain_timeout_seconds: &mut self.drain_timeout_seconds,
+            agent_wait_seconds: &mut self.agent_wait_seconds,
+            bootstrap: &mut self.bootstrap,
+        }
+    }
+
+    /// Resolve cluster or direct bootstrap settings for `service_name`.
+    pub fn build_bootstrap_config(&self, service_name: &str) -> Result<BootstrapConfig> {
+        self.as_view().build_bootstrap_config(service_name)
+    }
+
+    /// Apply shared gateway environment overrides (`bind`, metrics, drain/agent wait, bootstrap).
+    pub fn apply_env<F>(&mut self, env: &EnvReader<F>, spec: &BaseSpec) -> Result<()>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        self.as_view_mut().apply_env(env, spec)
+    }
+
+    /// Validate shared drain timeout, distinct metrics port, and optional bootstrap config.
+    pub fn validate(&self, spec: &BaseSpec) -> Result<()> {
+        self.as_view().validate(spec)
+    }
+}
+
+/// Zero-copy borrowed view of a gateway's shared [`BaseConfig`] fields.
+#[derive(Clone, Copy, Debug)]
+pub struct BaseView<'a> {
+    pub bind: SocketAddr,
+    pub metrics_bind: Option<SocketAddr>,
+    pub drain_timeout_seconds: u64,
+    pub agent_wait_seconds: u64,
+    pub bootstrap: Option<&'a BootstrapSettings>,
+}
+
+impl BaseView<'_> {
+    /// Materialize an owned [`BaseConfig`] snapshot.
+    pub fn to_owned_config(&self) -> BaseConfig {
+        BaseConfig {
+            bind: self.bind,
+            metrics_bind: self.metrics_bind,
+            drain_timeout_seconds: self.drain_timeout_seconds,
+            agent_wait_seconds: self.agent_wait_seconds,
+            bootstrap: self.bootstrap.cloned(),
+        }
+    }
+
+    /// Resolve cluster or direct bootstrap settings for `service_name`.
+    pub fn build_bootstrap_config(&self, service_name: &str) -> Result<BootstrapConfig> {
+        BootstrapSettings::resolve(self.bootstrap, service_name)
+    }
+
+    /// Validate shared drain timeout bounds (`5..=600` seconds).
+    pub fn validate_drain_timeout(&self, err_msg: &'static str) -> Result<()> {
+        if !(MIN_DRAIN_TIMEOUT_SECS..=MAX_DRAIN_TIMEOUT_SECS).contains(&self.drain_timeout_seconds)
+        {
+            return Err(Error::InvalidArgument(err_msg));
+        }
+        Ok(())
+    }
+
+    /// Validate shared drain timeout, distinct listener/metrics ports, and optional bootstrap config.
+    pub fn validate(&self, spec: &BaseSpec) -> Result<()> {
+        self.validate_drain_timeout(spec.invalid_limits_err)?;
+        check_distinct_port(self.bind, self.metrics_bind, spec.port_collision_err)?;
+        if self.bootstrap.is_some() {
+            let _ = self.build_bootstrap_config(spec.service_name)?;
+        }
+        Ok(())
+    }
+}
+
+/// Mutable borrowed view of a gateway's shared [`BaseConfig`] fields for env overrides.
+pub struct BaseViewMut<'a> {
+    pub bind: &'a mut SocketAddr,
+    pub metrics_bind: &'a mut Option<SocketAddr>,
+    pub drain_timeout_seconds: &'a mut u64,
+    pub agent_wait_seconds: &'a mut u64,
+    pub bootstrap: &'a mut Option<BootstrapSettings>,
+}
+
+impl BaseViewMut<'_> {
+    /// Apply shared gateway environment overrides (`bind`, metrics, drain/agent wait, bootstrap).
+    pub fn apply_env<F>(&mut self, env: &EnvReader<F>, spec: &BaseSpec) -> Result<()>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        env.set_parsed(spec.bind_env_key, self.bind, spec.invalid_bind_err)?;
+        env.set_metrics_bind(self.metrics_bind)?;
+        env.apply_drain_and_agent_wait(self.drain_timeout_seconds, self.agent_wait_seconds)?;
+        env.apply_bootstrap_settings(self.bootstrap)
+    }
+}

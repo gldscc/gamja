@@ -1,0 +1,142 @@
+#![forbid(unsafe_code)]
+//! Streaming k-way overlay, COW pre-image history, and base snapshot range scanners.
+
+mod history;
+mod overlay;
+mod range;
+
+pub use history::HistoryIter;
+pub use overlay::{BaseRangeScanner, RangeScanner};
+pub use range::ScanRange;
+
+use crate::keys::HIST;
+use contracts::branch::BranchId;
+use model::Result;
+use volume::Snapshot;
+
+enum MergeLayer<'a> {
+    Overlay(RangeScanner<'a>),
+    History(HistoryIter<'a>),
+    Base(BaseRangeScanner<'a>),
+}
+
+impl MergeLayer<'_> {
+    fn ensure_buffered(&mut self) -> Result<()> {
+        match self {
+            Self::Overlay(s) => s.ensure_buffered(),
+            Self::History(s) => s.ensure_buffered(),
+            Self::Base(s) => s.ensure_buffered(),
+        }
+    }
+
+    fn head_key(&self) -> Option<&[u8]> {
+        match self {
+            Self::Overlay(s) => s.head_key(),
+            Self::History(s) => s.head_key(),
+            Self::Base(s) => s.head_key(),
+        }
+    }
+
+    fn head_entry(&self) -> Option<(&[u8], Option<&[u8]>)> {
+        match self {
+            Self::Overlay(s) => s.head_entry(),
+            Self::History(s) => s.head_entry(),
+            Self::Base(s) => s.head_entry(),
+        }
+    }
+
+    fn discard_head(&mut self) {
+        match self {
+            Self::Overlay(s) => s.discard_head(),
+            Self::History(s) => s.discard_head(),
+            Self::Base(s) => s.discard_head(),
+        }
+    }
+}
+
+/// Execute a k-way merged scan across `chain` overlays, optional `as_of_gen` history, and base snapshot.
+pub(crate) fn scan_merged_layers(
+    snap: &Snapshot,
+    base_snapshot: Option<&Snapshot>,
+    chain: &[BranchId],
+    as_of_gen: u64,
+    range: ScanRange<'_>,
+    mut visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
+) -> Result<()> {
+    if range.is_empty() {
+        return Ok(());
+    }
+
+    // Ordered from highest precedence (`chain[0]`) to lowest (`base`).
+    let mut layers: Vec<MergeLayer<'_>> = Vec::with_capacity(chain.len() + 2);
+    for bid in chain {
+        let scanner = RangeScanner::new(snap, bid, range)?;
+        if !scanner.is_exhausted() {
+            layers.push(MergeLayer::Overlay(scanner));
+        }
+    }
+
+    let pinned_base = base_snapshot.filter(|b| b.generation() == as_of_gen);
+    if pinned_base.is_none() && snap.generation() != as_of_gen && snap.may_contain_prefix(HIST) {
+        let history = HistoryIter::new(snap, as_of_gen, range)?;
+        if !history.is_exhausted() {
+            layers.push(MergeLayer::History(history));
+        }
+    }
+    let base_snap = pinned_base.unwrap_or(snap);
+    let base = BaseRangeScanner::new(base_snap, range)?;
+    if !base.is_exhausted() {
+        layers.push(MergeLayer::Base(base));
+    }
+
+    loop {
+        for layer in &mut layers {
+            layer.ensure_buffered()?;
+        }
+        let mut best_idx: Option<usize> = None;
+        let mut best_key: Option<&[u8]> = None;
+        for (idx, layer) in layers.iter().enumerate() {
+            let Some(k) = layer.head_key() else {
+                continue;
+            };
+            let is_better = match best_key {
+                None => true,
+                Some(bk) => {
+                    if range.forward {
+                        k < bk
+                    } else {
+                        k > bk
+                    }
+                }
+            };
+            if is_better {
+                best_idx = Some(idx);
+                best_key = Some(k);
+            }
+        }
+        let Some(chosen_idx) = best_idx else {
+            break;
+        };
+        let (left, right) = layers.split_at_mut(chosen_idx + 1);
+        let chosen = &mut left[chosen_idx];
+        let should_continue = {
+            let Some((chosen_key, resolved_val)) = chosen.head_entry() else {
+                break;
+            };
+            for layer in right {
+                if layer.head_key() == Some(chosen_key) {
+                    layer.discard_head();
+                }
+            }
+            match resolved_val {
+                Some(live_val) => visit(chosen_key, live_val)?,
+                None => true,
+            }
+        };
+        chosen.discard_head();
+        if !should_continue {
+            break;
+        }
+    }
+    Ok(())
+}

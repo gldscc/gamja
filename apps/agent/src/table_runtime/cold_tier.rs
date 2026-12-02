@@ -99,20 +99,23 @@ pub struct PoolColdVectorTier {
     manifests: Arc<dyn ManifestStore>,
 }
 
+/// Construction parameters for [`PoolColdVectorTier::new`].
+pub struct ColdTierArgs {
+    pub store: Arc<Store>,
+    pub scratch_root: PathBuf,
+    pub group: ReplicaGroupId,
+    pub configured_scheme: Option<ErasureScheme>,
+    pub targets: Vec<ReplicaTarget>,
+    pub stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>>,
+    pub manifests: Option<Arc<dyn ManifestStore>>,
+}
+
 impl PoolColdVectorTier {
     /// Creates a new `PoolColdVectorTier` backed by `SegmentSealer` and `ErasureReader`.
-    pub fn new(
-        store: Arc<Store>,
-        scratch_root: PathBuf,
-        group: ReplicaGroupId,
-        configured_scheme: Option<ErasureScheme>,
-        targets: Vec<ReplicaTarget>,
-        stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>>,
-        manifests: Option<Arc<dyn ManifestStore>>,
-    ) -> Result<Self> {
-        group.validate()?;
-        let eligible_domains = count_eligible_domains(&targets);
-        let scheme = match configured_scheme {
+    pub fn new(args: ColdTierArgs) -> Result<Self> {
+        args.group.validate()?;
+        let eligible_domains = count_eligible_domains(&args.targets);
+        let scheme = match args.configured_scheme {
             Some(s) => s,
             None if eligible_domains >= ErasureScheme::LRC_12_2_2.total_shards() => {
                 ErasureScheme::LRC_12_2_2
@@ -123,16 +126,18 @@ impl PoolColdVectorTier {
             None => ErasureScheme::RS_2_1,
         };
         scheme.validate()?;
-        let sealer = Arc::new(SegmentSealer::new(store.clone(), scratch_root)?);
-        let reader = ErasureReader::new(store, stores.clone());
-        let manifests = manifests.unwrap_or_else(|| Arc::new(InMemoryManifestStore::default()));
+        let sealer = Arc::new(SegmentSealer::new(args.store.clone(), args.scratch_root)?);
+        let reader = ErasureReader::new(args.store, args.stores.clone());
+        let manifests = args
+            .manifests
+            .unwrap_or_else(|| Arc::new(InMemoryManifestStore::default()));
         Ok(Self {
             sealer,
             reader,
-            group,
+            group: args.group,
             scheme,
-            targets,
-            stores,
+            targets: args.targets,
+            stores: args.stores,
             manifests,
         })
     }

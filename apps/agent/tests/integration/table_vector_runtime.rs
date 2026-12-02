@@ -21,7 +21,9 @@ use contracts::{
 };
 use gamja_agent::{
     AgentNode,
-    table_runtime::{GsiRecordSink, PoolColdVectorTier, TableRuntime, TableRuntimeConfig},
+    table_runtime::{
+        ColdTierArgs, GsiRecordSink, PoolColdVectorTier, TableRuntime, TableRuntimeConfig,
+    },
 };
 use gateway_kit::TaskSupervisor;
 use model::{Error, Result};
@@ -776,15 +778,15 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
         counts.push(c.clone());
         stores.insert(rid(i), c);
     }
-    let cold = Arc::new(PoolColdVectorTier::new(
-        store.clone(),
-        dir.path().join("scr"),
-        gid(66),
-        None,
+    let cold = Arc::new(PoolColdVectorTier::new(ColdTierArgs {
+        store: store.clone(),
+        scratch_root: dir.path().join("scr"),
+        group: gid(66),
+        configured_scheme: None,
         targets,
         stores,
-        None,
-    )?);
+        manifests: None,
+    })?);
     assert_eq!(cold.scheme(), ErasureScheme::LRC_12_2_2);
 
     let engine = TableEngine::new(store.clone()).with_cold_tier(cold.clone());

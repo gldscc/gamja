@@ -273,15 +273,12 @@ impl Request {
 
     fn validate_and_reserve_units<'a>(
         &'a self,
-        units: &[Unit],
-        pools: &BTreeMap<&'a str, &'a Target>,
-        usage: &mut BTreeMap<&'a str, u64>,
-        nodes: &mut BTreeMap<&'a str, NodeCapacity>,
+        req: ReserveUnitsReq<'a, '_>,
     ) -> Result<BTreeMap<String, scope::StripeReservations<'a>>> {
         let mut seen = BTreeSet::new();
         let mut lanes = BTreeSet::new();
         let mut stripes = BTreeMap::<String, scope::StripeReservations<'a>>::new();
-        for unit in units {
+        for unit in req.units {
             if !valid_id(&unit.id.resource) || unit.bytes == 0 || !seen.insert(&unit.id) {
                 return Err(Error::InvalidArgument(
                     "invalid or duplicate placement unit",
@@ -305,7 +302,8 @@ impl Request {
                 ));
             }
             if let Some(current) = &unit.current {
-                let target = pools
+                let target = req
+                    .pools
                     .get(current.pool.as_str())
                     .filter(|pool| pool.protocols.contains(&unit.id.kind))
                     .ok_or(Error::InvalidArgument(
@@ -321,7 +319,7 @@ impl Request {
                     return Err(Error::InvalidArgument("owner epoch must be nonzero"));
                 }
                 let reserved =
-                    usage
+                    req.usage
                         .get_mut(target.pool.as_str())
                         .ok_or(Error::InvalidArgument(
                             "current owner is absent or incompatible",
@@ -336,12 +334,13 @@ impl Request {
         }
         for pool in &self.pools {
             // Every Pool's reservation is bounded by its share of this capacity.
-            let node = nodes
+            let node = req
+                .nodes
                 .get_mut(pool.node.as_str())
                 .ok_or(Error::InvalidArgument(
                     "invalid or duplicate placement Pool",
                 ))?;
-            node.reserved += usage.get(pool.pool.as_str()).copied().unwrap_or(0);
+            node.reserved += req.usage.get(pool.pool.as_str()).copied().unwrap_or(0);
         }
         Ok(stripes)
     }
@@ -366,7 +365,12 @@ impl Request {
         } = self.validate_pools()?;
         let draining_stores = scope::stores(&pools, &nodes, &self.drain_nodes, &self.drain_stores)?;
         let joining_stores = self.resolve_joining_stores(&pools, &nodes, &draining_stores)?;
-        let stripes = self.validate_and_reserve_units(&units, &pools, &mut usage, &mut nodes)?;
+        let stripes = self.validate_and_reserve_units(ReserveUnitsReq {
+            units: &units,
+            pools: &pools,
+            usage: &mut usage,
+            nodes: &mut nodes,
+        })?;
 
         // Place large reservations first. The stable ID order makes retries deterministic.
         units.sort_unstable_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.id.cmp(&b.id)));
@@ -398,6 +402,13 @@ impl Request {
             growth: self.growth.is_some(),
         })
     }
+}
+
+struct ReserveUnitsReq<'a, 'b> {
+    units: &'b [Unit],
+    pools: &'b BTreeMap<&'a str, &'a Target>,
+    usage: &'b mut BTreeMap<&'a str, u64>,
+    nodes: &'b mut BTreeMap<&'a str, NodeCapacity>,
 }
 
 fn fraction_cmp(a: u64, a_total: u64, b: u64, b_total: u64) -> std::cmp::Ordering {
