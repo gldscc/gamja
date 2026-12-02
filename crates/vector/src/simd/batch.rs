@@ -4,7 +4,9 @@
 
 #[cfg(target_arch = "aarch64")]
 use super::neon;
-use super::{fastscan32_lut_blocks, fastscan32_lut_blocks_batch_scalar, validate_fastscan_luts};
+use super::{
+    fastscan32_lut_blocks, scalar::fastscan32_lut_blocks_batch_scalar, validate_fastscan_luts,
+};
 use crate::fastscan::AlignedBlock32;
 
 /// Scores a batch of `M` queries simultaneously against one `AlignedBlock32` slice.

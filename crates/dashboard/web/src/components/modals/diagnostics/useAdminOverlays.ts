@@ -11,7 +11,7 @@ import type {
 } from '@/lib/types';
 import type { AdminOverlayController } from './types';
 
-export function buildAdminOpFromDetail(action: DetailNodeAction, targetId: string): ConsoleAdminOp {
+function buildAdminOpFromDetail(action: DetailNodeAction, targetId: string): ConsoleAdminOp {
   switch (action) {
     case 'node_drain':
       return { action: 'node_drain', target_node_id: targetId, reason: 'operator action' };

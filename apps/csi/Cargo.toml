@@ -23,7 +23,6 @@ transport = { path = "../../crates/transport" }
 prost = "0.14"
 prost-types = "0.14"
 rustls = { workspace = true, features = ["std", "ring"] }
-rustls-pki-types = "1"
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tempfile.workspace = true

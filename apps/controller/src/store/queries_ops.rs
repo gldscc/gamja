@@ -326,16 +326,6 @@ impl ControllerStore {
             .ok_or(Error::NotFound)
     }
 
-    pub fn list_worm_locks(&self) -> Vec<Arc<WormLockRecord>> {
-        self.snapshot
-            .load()
-            .security
-            .worm_locks
-            .values()
-            .cloned()
-            .collect()
-    }
-
     pub fn get_quarantined_principal(
         &self,
         principal_id: &str,

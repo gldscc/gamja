@@ -1,7 +1,7 @@
-import { formatKeyScalar, formatTableKey, type FormatTableKeyOptions } from '@/lib/format';
+import { formatTableKey } from '@/lib/format';
 import type { PayloadFilter } from '@/lib/types';
 
-export { formatKeyScalar, formatTableKey, type FormatTableKeyOptions };
+export { formatTableKey };
 
 export type PayloadOpKind = 'none' | 'eq' | 'range' | 'booleq' | 'tag';
 

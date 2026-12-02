@@ -1,30 +1,24 @@
 //! Standalone AI Ops Autopilot MSA service (`gamja-autopilot`, `:8082` API + `:9090` probes/metrics).
 #![forbid(unsafe_code)]
 
-pub mod ask_confirm;
-pub mod backend;
+mod ask_confirm;
+mod backend;
 mod backend_ops;
 mod backend_shield;
-pub mod config;
-pub mod dto;
-pub mod server;
-pub mod service;
-pub mod subscriber;
-
-pub use ask_confirm::AskResponse;
+mod config;
+mod dto;
+mod server;
+mod service;
+mod subscriber;
 
 pub use backend::AutopilotControllerBackend;
 pub use config::AutopilotAppConfig;
-pub use server::{AutopilotHttpServer, start_api_server, start_ops_server};
-pub use service::{
-    ApproveRequest, AskRequest, AutopilotMetrics, AutopilotService, AutopilotStatusReply,
-    DecideRequest, PrescriptionsReply, RejectRequest, SetModeReply, SetModeRequest,
-    TicketIngestPayload,
-};
-pub use subscriber::EventSubscriberHandle;
+pub use service::AutopilotService;
 
 use model::{Error, Result};
+use server::{AutopilotHttpServer, start_api_server, start_ops_server};
 use std::{ffi::OsString, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use subscriber::EventSubscriberHandle;
 use transport::{
     BootstrapHandle, ControllerClient, GatewayCliSpec, GatewayConfig, GatewayRuntime,
     MetricsServerHandle, bootstrap,

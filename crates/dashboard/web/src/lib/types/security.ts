@@ -215,17 +215,6 @@ export interface ShieldStatusReply {
   suspected_alerts_total: number;
 }
 
-export interface SealWormRequest {
-  lock_id?: string | null;
-  scope: string;
-  snapshot_id: string;
-  branch_id?: string | null;
-  base_generation: number;
-  retain_secs: number;
-  principal_id: string;
-  reason: string;
-}
-
 export interface RestoreWormRequest {
   lock_id: string;
   target_scope?: string | null;
@@ -239,13 +228,6 @@ export interface RestoreWormReply {
   target_scope: string;
   target_generation: number;
   restored_at_ms: number;
-}
-
-export interface QuarantineRequest {
-  principal_id: string;
-  reason: string;
-  incident_id?: string | null;
-  worm_lock_id?: string | null;
 }
 
 export interface UnquarantineReply {

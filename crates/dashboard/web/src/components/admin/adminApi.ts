@@ -34,7 +34,7 @@ function coercePreset(raw: unknown): OidcPreset {
   return 'custom';
 }
 
-export function normalizeExternalAuth(
+function normalizeExternalAuth(
   ext: ExternalAuthConfig | null | undefined,
   authStatus: AuthStatus | null | undefined,
 ): NormalizedExternalAuthState {

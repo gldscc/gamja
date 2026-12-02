@@ -3,8 +3,6 @@
 mod exec;
 mod parse;
 
-pub use parse::RAG_USAGE;
-
 use crate::{output::OutputFormat, remote::ConnectionFlags};
 use model::Result;
 use std::ffi::OsString;

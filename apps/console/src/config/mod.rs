@@ -1,20 +1,18 @@
 //! Configuration for stateless `gamja-console` (`:8080` HTTP + `:9090` probes/metrics).
 
-pub mod builders;
-pub mod domains;
-pub mod env;
+mod builders;
+mod domains;
+mod env;
 #[cfg(test)]
 mod tests;
-pub mod types;
+mod types;
 
 pub use domains::{
     ConsoleEndpointsConfig, ConsoleOriginSecurityConfig, ConsoleTelemetryConfig,
     ConsoleUploadLimits,
 };
-pub use types::{
-    AuthSettings, BootstrapSettings, OidcSettings, RegistryRole, RepositoryGrant, SamlSettings,
-    ScimSettings,
-};
+pub(crate) use types::RegistryRole;
+pub use types::{AuthSettings, BootstrapSettings};
 
 use domains::{validate_autopilot_settings, validate_upload_limits};
 use model::{Error, Result};

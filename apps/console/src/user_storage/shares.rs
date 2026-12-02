@@ -41,6 +41,7 @@ impl RemoteFileShareStorage {
     }
 
     /// Invalidates cached share metadata so the next lookup refreshes from the catalog.
+    #[cfg(test)]
     pub fn invalidate_cache(&self) {
         self.inner.invalidate_cache();
     }

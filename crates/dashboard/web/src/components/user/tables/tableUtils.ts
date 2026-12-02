@@ -5,7 +5,7 @@ import {
   parseVectorInput,
   type PayloadOpKind,
 } from '@/components/shared/vectorQuery';
-import { formatKeyScalar, formatTableKey, type FormatTableKeyOptions } from '@/lib/format';
+import { formatTableKey, type FormatTableKeyOptions } from '@/lib/format';
 import type { TableItemRecord, TableOverviewView } from '@/lib/types';
 
 export type VectorMode = 'dense_rabitq4' | 'bm25_rrf' | 'colbert_maxsim';
@@ -18,11 +18,9 @@ export const USER_TABLE_KEY_FORMAT: FormatTableKeyOptions = {
 export {
   buildPayloadFilter,
   clampTopK,
-  formatKeyScalar,
   formatTableKey,
   parseMultiVectorInput,
   parseVectorInput,
-  type FormatTableKeyOptions,
   type PayloadOpKind,
 };
 

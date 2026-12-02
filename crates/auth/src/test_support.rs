@@ -1,7 +1,6 @@
-#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 use crate::{
-    Authority, Config, Mapping, OidcConfig,
-    identity::Identity,
+    Config, Mapping, OidcConfig,
     oidc::JwtAlgorithm,
     sigv4::{SigV4Credentials, sha256_hex, sign_v4},
 };
@@ -18,7 +17,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -27,27 +26,18 @@ use std::{
 #[derive(Default)]
 pub(crate) struct MemState {
     pub data: Mutex<BTreeMap<String, Vec<u8>>>,
-    pub loads: AtomicUsize,
-    pub saves: AtomicUsize,
     pub read_inline_calls: AtomicUsize,
     pub fail_next_apply: AtomicBool,
 }
 
 impl MemState {
-    pub fn loads(&self) -> usize {
-        self.loads.load(Ordering::SeqCst)
-    }
     pub fn inline_calls(&self) -> usize {
         self.read_inline_calls.load(Ordering::Acquire)
-    }
-    pub fn reset_loads(&self) {
-        self.loads.store(0, Ordering::SeqCst);
     }
 }
 
 impl StateStore for MemState {
     fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        self.loads.fetch_add(1, Ordering::SeqCst);
         Ok(self
             .data
             .lock_or_recover()
@@ -60,7 +50,6 @@ impl StateStore for MemState {
         visit(&|k| self.load(k))
     }
     fn save(&self, key: &str, value: &[u8]) -> Result<()> {
-        self.saves.fetch_add(1, Ordering::SeqCst);
         self.data.lock_or_recover().insert(key.into(), value.into());
         Ok(())
     }
@@ -133,16 +122,6 @@ pub(crate) fn make_mapping(role_arn: &str, policy_json: &str) -> Mapping {
         policy_json: policy_json.into(),
         trusted_principals: Vec::new(),
         external_id: None,
-    }
-}
-
-pub(crate) fn ext_identity(sub: &str, groups: &[&str]) -> Identity {
-    Identity {
-        issuer: "https://idp.example".into(),
-        subject: sub.into(),
-        groups: groups.iter().map(|s| (*s).into()).collect(),
-        roles: Vec::new(),
-        ..Default::default()
     }
 }
 
@@ -285,10 +264,4 @@ impl MockOidcIdp {
         c.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
         c
     }
-}
-
-pub(crate) async fn make_authority(store: Arc<MemState>, mappings: Vec<Mapping>) -> Arc<Authority> {
-    let mut cfg = loopback_cfg();
-    cfg.initial_mappings = mappings;
-    Authority::new(store, cfg).await.unwrap()
 }

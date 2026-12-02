@@ -138,10 +138,6 @@ impl RegistryGatewayNode {
         })
     }
 
-    pub async fn wait_exit(&mut self) -> Result<()> {
-        self.exit_future().await
-    }
-
     /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener, quiesce Registry & Authority.
     pub async fn shutdown(mut self) -> Result<()> {
         let deadline = Instant::now() + self.drain_timeout;

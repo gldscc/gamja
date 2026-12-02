@@ -10,10 +10,10 @@ import type {
   UserInventoryData,
   UserSelectionState,
 } from './diagnostics/types';
-import { buildAdminOpFromDetail, useAdminOverlays } from './diagnostics/useAdminOverlays';
+import { useAdminOverlays } from './diagnostics/useAdminOverlays';
 
-export type { AdminOverlayController, UserInventoryData, UserSelectionState };
-export { buildAdminOpFromDetail, DoctorDialog, useAdminOverlays };
+export type { UserSelectionState };
+export { useAdminOverlays };
 
 export interface DiagnosticsModalsProps {
   session: Session;

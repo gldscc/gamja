@@ -1,7 +1,6 @@
 use super::{
     buckets::RemoteBucketStorage,
-    shares::{CONTAINER_CACHE_TTL, RemoteFileShareStorage},
-    *,
+    shares::{CONTAINER_CACHE_TTL, FilesPortFactory, RemoteFileShareStorage},
 };
 use auth::user::{Catalog as UserCatalog, storage::Storage};
 use contracts::{

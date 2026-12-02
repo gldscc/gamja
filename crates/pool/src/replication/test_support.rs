@@ -1,7 +1,7 @@
-#![allow(dead_code, clippy::disallowed_methods, clippy::disallowed_types)]
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::*;
 use crate::approval::Runtime;
-use crate::test_support::{create_image, grp_id, make_target, open_shared_runtime, rep_id};
+use crate::test_support::{create_image, make_target, open_shared_runtime, rep_id};
 use contracts::replication::{
     AuthorityTerm, ErasureScheme, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply,
     ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch, SegmentId,
@@ -396,8 +396,4 @@ pub(crate) fn dummy_batch(
             payload,
         }],
     }
-}
-
-pub(crate) fn test_group(n: u8) -> ReplicaGroupId {
-    grp_id(n)
 }

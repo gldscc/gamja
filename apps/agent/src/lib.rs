@@ -6,8 +6,8 @@
 //! `AgentAdmin` observability & operator RPCs — with ZERO protocol gateway or UI dependencies.
 
 pub mod agent;
-pub mod block;
-pub mod catalog;
+mod block;
+mod catalog;
 pub mod config;
 pub mod lifecycle;
 pub mod table_runtime;

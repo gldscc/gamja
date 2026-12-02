@@ -4,8 +4,10 @@ mod builder;
 
 pub use builder::{
     ConsoleHybridSearchRequest, ConsoleHybridSearchResponse, ConsoleMultiVecSearchRequest,
-    ConsoleMultiVecSearchResponse, parse_fusion_value, parse_payload_predicate,
+    ConsoleMultiVecSearchResponse,
 };
+#[cfg(test)]
+pub use builder::{parse_fusion_value, parse_payload_predicate};
 
 use builder::{build_hybrid_query_req, build_multivec_query_req};
 use contracts::table::{

@@ -14,7 +14,6 @@ model = { path = "../model" }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 argon2 = { version = "0.6", features = ["zeroize"] }
 zeroize.workspace = true
-hmac.workspace = true
 sha2.workspace = true
 base64.workspace = true
 getrandom.workspace = true

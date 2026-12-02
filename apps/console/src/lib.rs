@@ -6,31 +6,31 @@
 //! S3/Files/Registry browsers & resumable uploads over `:7000` mTLS RPCs, and enforces 4-layer
 //! guarded administrative operations.
 
-pub mod admin;
-pub mod auth_ops;
-pub mod autopilot_proxy;
-pub mod autorag_ops;
-pub mod branch_ops;
+mod admin;
+mod auth_ops;
+mod autopilot_proxy;
+mod autorag_ops;
+mod branch_ops;
 pub mod config;
-pub mod console;
-pub mod http_router;
-pub mod ops_proxy;
-pub mod projection_ops;
-pub mod provider;
-pub mod registry_view;
+mod console;
+mod http_router;
+mod ops_proxy;
+mod projection_ops;
+mod provider;
+mod registry_view;
 pub(crate) mod shared;
-pub mod table_admin;
-pub mod table_view;
-pub mod uploads;
-pub mod user_autorag;
-pub mod user_branches;
-pub mod user_ops;
-pub mod user_projections;
-pub mod user_storage;
-pub mod user_storage_ops;
-pub mod user_table_codec;
-pub mod user_tables_ops;
-pub mod user_volumes_hooks;
+mod table_admin;
+mod table_view;
+mod uploads;
+mod user_autorag;
+mod user_branches;
+mod user_ops;
+mod user_projections;
+mod user_storage;
+mod user_storage_ops;
+mod user_table_codec;
+mod user_tables_ops;
+mod user_volumes_hooks;
 
 pub use config::ConsoleConfig;
 pub use console::ConsoleNode;

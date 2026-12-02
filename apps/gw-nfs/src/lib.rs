@@ -7,11 +7,10 @@
 //! `allowed_peers` enforcement and ZERO `pool`/`volume`/`kv`/`filesystem`/`s3`/`auth` deps.
 
 pub mod config;
-pub mod gateway;
-pub mod projection;
+mod gateway;
+mod projection;
 
 pub use config::NfsGatewayConfig;
-pub use contracts::QuarantineSet;
 pub use gateway::NfsGatewayNode;
 pub use projection::ProjectionMountContext;
 

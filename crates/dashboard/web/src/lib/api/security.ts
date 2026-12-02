@@ -5,12 +5,9 @@ import type {
   ExternalAuthConfig,
   ExternalAuthUpsertReq,
   OidcDiscoveryTestResp,
-  QuarantinedPrincipal,
-  QuarantineRequest,
   RestoreWormReply,
   RestoreWormRequest,
   ScimRotateTokenResp,
-  SealWormRequest,
   Session,
   ShieldPolicy,
   ShieldStatusReply,
@@ -18,7 +15,6 @@ import type {
   StsCredentialsResponse,
   UnquarantineReply,
   UserEndpointsResponse,
-  WormLockRecord,
 } from '../types';
 import { fetchJson, jsonPost, jsonPut, request, type RequestOptions } from './client';
 
@@ -101,23 +97,11 @@ export const updateShieldPolicy = (
   options?: RequestOptions,
 ) => jsonPost<ShieldPolicy>('/console/api/admin/shield/policy', policy, csrf, options);
 
-export const sealShieldWorm = (
-  req: SealWormRequest,
-  csrf: string,
-  options?: RequestOptions,
-) => jsonPost<WormLockRecord>('/console/api/admin/shield/worm/seal', req, csrf, options);
-
 export const restoreShieldWorm = (
   req: RestoreWormRequest,
   csrf: string,
   options?: RequestOptions,
 ) => jsonPost<RestoreWormReply>('/console/api/admin/shield/worm/restore', req, csrf, options);
-
-export const quarantineShieldPrincipal = (
-  req: QuarantineRequest,
-  csrf: string,
-  options?: RequestOptions,
-) => jsonPost<QuarantinedPrincipal>('/console/api/admin/shield/quarantine', req, csrf, options);
 
 export const unquarantineShieldPrincipal = (
   principalId: string,

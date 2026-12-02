@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 use std::{path::Path, sync::Arc};
 use volume::{Limits, PAGE_BYTES, Store, device::Group};
 

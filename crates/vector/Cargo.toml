@@ -10,8 +10,5 @@ blake3.workspace = true
 bytes.workspace = true
 model = { path = "../model" }
 
-[dev-dependencies]
-tempfile.workspace = true
-
 [lints]
 workspace = true

@@ -81,7 +81,7 @@ export function fetchJson<T>(path: string, options: RequestOptions = {}): Promis
   return request<T>(path, { ...options, responseType: 'json' });
 }
 
-export function jsonRequest<T>(
+function jsonRequest<T>(
   method: 'POST' | 'PUT',
   path: string,
   body: unknown,

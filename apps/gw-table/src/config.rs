@@ -119,6 +119,7 @@ impl Default for TableAuthConfig {
     }
 }
 
+#[cfg(test)]
 impl TableAuthConfig {
     pub fn validate(&self) -> Result<()> {
         validate_table_auth(
@@ -297,39 +298,9 @@ impl TableGatewayConfig {
         }
     }
 
-    /// Materialize an owned [`GatewayBaseConfig`] snapshot of the shared base fields.
-    pub fn to_base_config(&self) -> GatewayBaseConfig {
-        self.base().to_owned_config()
-    }
-
     /// Return the shared async runtime worker limits.
     pub const fn runtime_limits(&self) -> GatewayRuntimeLimits {
         GatewayRuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
-    }
-
-    /// Snapshot the region, SigV4, IAM policy, and identity-authority settings.
-    pub fn auth_config(&self) -> TableAuthConfig {
-        TableAuthConfig {
-            region: self.region.clone(),
-            require_sigv4: self.require_sigv4,
-            static_credentials: self.static_credentials.clone(),
-            iam_policies: self.iam_policies.clone(),
-            use_identity_authority: self.use_identity_authority,
-            auth: self.auth.clone(),
-            max_clock_skew_seconds: self.max_clock_skew_seconds,
-        }
-    }
-
-    /// Apply a cohesive [`TableAuthConfig`] block.
-    pub fn with_auth_config(mut self, auth_cfg: TableAuthConfig) -> Self {
-        self.region = auth_cfg.region;
-        self.require_sigv4 = auth_cfg.require_sigv4;
-        self.static_credentials = auth_cfg.static_credentials;
-        self.iam_policies = auth_cfg.iam_policies;
-        self.use_identity_authority = auth_cfg.use_identity_authority;
-        self.auth = auth_cfg.auth;
-        self.max_clock_skew_seconds = auth_cfg.max_clock_skew_seconds;
-        self
     }
 
     /// Snapshot the connection, body-size, RCU/WCU, burst, and cache-capacity limits.
@@ -347,6 +318,7 @@ impl TableGatewayConfig {
     }
 
     /// Apply a cohesive [`TableThroughputLimits`] block.
+    #[cfg(test)]
     pub const fn with_throughput_limits(mut self, limits: TableThroughputLimits) -> Self {
         self.max_connections = limits.max_connections;
         self.max_active_requests = limits.max_active_requests;

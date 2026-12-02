@@ -20,12 +20,7 @@ mod avx2;
 mod tests;
 
 use crate::galois::gf_mul_table;
-
-#[allow(unused_imports)]
-pub(crate) use scalar::xor_slices_scalar;
-#[cfg(test)]
-#[allow(unused_imports)]
-pub(crate) use scalar::{gf_mul_add_scalar, gf_mul_slice_scalar};
+use scalar::xor_slices_scalar;
 
 /// Computes `dst[i] ^= src[i]` for every byte in `dst` and `src`.
 ///

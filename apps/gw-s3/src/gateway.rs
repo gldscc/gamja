@@ -314,10 +314,6 @@ impl S3GatewayNode {
         &self.shield
     }
 
-    pub fn quarantine_set(&self) -> &Arc<auth::QuarantineSet> {
-        &self.quarantine
-    }
-
     pub fn authority(&self) -> Option<&Arc<auth::Authority>> {
         self.authority.as_ref()
     }
@@ -381,10 +377,6 @@ impl S3GatewayNode {
                 "S3 listener stopped unexpectedly".into(),
             ))
         })
-    }
-
-    pub async fn wait_exit(&mut self) -> Result<()> {
-        self.exit_future().await
     }
 
     /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener, quiesce S3 & Authority, stop probes.

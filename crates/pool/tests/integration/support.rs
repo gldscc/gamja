@@ -1,17 +1,10 @@
-#![allow(dead_code)]
 use bytes::Bytes;
 use contracts::{
     ObjectService,
-    block::Access,
     frames::{FrameCredit, FrameSink},
 };
-use filesystem::model::{Kind, SetAttributes};
-use model::{DatasetId, Error, ObjectInfo, Result};
-use pool::{
-    Pool,
-    approval::{Owner, Runtime},
-    block::NativeBlockShard,
-};
+use model::{Error, ObjectInfo, Result};
+use pool::{Pool, approval::Runtime};
 use std::{
     io::{Cursor, Read},
     path::{Path, PathBuf},
@@ -143,33 +136,4 @@ impl Workers {
         }
         Ok(())
     }
-}
-
-pub fn setup_runtime_with_vol_and_file(
-    dir: &Path,
-    name: &str,
-    limits: Limits,
-    files_ds: DatasetId,
-    access: Access,
-    vol_bytes: u64,
-) -> Result<(PathBuf, std::sync::Arc<Runtime>, u64)> {
-    let image = create_image(dir, name, 32 << 20, limits.clone())?;
-    let pool = Pool::open(std::slice::from_ref(&image), limits.clone())?;
-    let files = pool.filesystem(files_ds, true)?;
-    let inode = files
-        .create_node(
-            files.root(),
-            "file",
-            Kind::File,
-            &SetAttributes::default(),
-            None,
-        )
-        .map_err(|e| Error::Backend(Box::new(e)))?;
-    let native = NativeBlockShard::new(pool.raw_store(), access.shard);
-    native.create_volume(access.volume, access.owner_epoch, vol_bytes)?;
-    native.attach(access.volume, access.owner_epoch, access.attachment)?;
-    drop((files, native, pool));
-    let runtime =
-        Owner::open_for_serving(std::slice::from_ref(&image), None, limits)?.into_runtime();
-    Ok((image, runtime, inode))
 }

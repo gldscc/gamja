@@ -4,10 +4,10 @@ import { PilotDecisionBar, PilotHeader } from './PilotHeader';
 import { PilotInputBar } from './PilotInputBar';
 import { PilotMessageList } from './PilotMessageList';
 import { PilotPrescriptionsSection } from './PilotPrescriptionsSection';
-import { isAutopilotActive, type PilotMessage, type PilotWidgetProps } from './pilotTypes';
+import { isAutopilotActive, type PilotWidgetProps } from './pilotTypes';
 import { usePilotSession } from './usePilotSession';
 
-export { isAutopilotActive, type PilotMessage, type PilotWidgetProps };
+export { isAutopilotActive };
 
 export function PilotWidget(props: PilotWidgetProps) {
   const {

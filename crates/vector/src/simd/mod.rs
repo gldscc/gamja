@@ -25,13 +25,21 @@ mod avx512;
 
 use crate::fastscan::AlignedBlock32;
 
-#[allow(unused_imports)]
+pub(crate) use scalar::finish_cosine_distance;
+#[cfg(test)]
 pub(crate) use scalar::{
     cosine_distance_f16_scalar, cosine_distance_f32_scalar, dot_f16_scalar, dot_f32_scalar,
     dot_i8_scalar, fastscan32_lut_blocks_batch_scalar, fastscan32_lut_blocks_scalar,
-    fastscan32_lut_scalar, fastscan64_lut_blocks_scalar, fastscan64_lut_scalar,
-    finish_cosine_distance, hamming_binary_scalar, l2_squared_f16_scalar, l2_squared_f32_scalar,
+    fastscan64_lut_blocks_scalar, hamming_binary_scalar, l2_squared_f16_scalar,
+    l2_squared_f32_scalar,
 };
+#[cfg(not(test))]
+use scalar::{
+    cosine_distance_f16_scalar, cosine_distance_f32_scalar, dot_f16_scalar, dot_f32_scalar,
+    dot_i8_scalar, fastscan32_lut_blocks_scalar, fastscan64_lut_blocks_scalar,
+    hamming_binary_scalar, l2_squared_f16_scalar, l2_squared_f32_scalar,
+};
+use scalar::{fastscan32_lut_scalar, fastscan64_lut_scalar};
 
 /// Computes squared L2 distance `sum((a[i] - b[i])^2)` between `a` and `b`.
 ///

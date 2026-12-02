@@ -17,7 +17,6 @@ tokio-util = "0.7"
 hyper = { workspace = true, features = ["http1", "server", "client"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 http.workspace = true
-http-body-util.workspace = true
 futures-util.workspace = true
 bytes.workspace = true
 tempfile.workspace = true
@@ -33,6 +32,7 @@ constant_time_eq.workspace = true
 
 [dev-dependencies]
 hmac.workspace = true
+http-body-util.workspace = true
 objects = { path = "../objects" }
 filesystem = { path = "../filesystem" }
 pool = { path = "../pool" }

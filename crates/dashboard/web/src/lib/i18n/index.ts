@@ -2,9 +2,7 @@ import type { Locale } from '../types';
 import { en, type TranslationKey } from './en';
 import { ko } from './ko';
 
-export { en, ko };
 export type { Locale, TranslationKey };
-export type I18nKey = TranslationKey;
 
 const STORAGE_KEY = 'gamja.locale';
 

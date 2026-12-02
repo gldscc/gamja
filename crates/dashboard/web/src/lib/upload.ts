@@ -2,7 +2,7 @@ import { sha256 } from '@noble/hashes/sha2.js';
 import { sendUploadPart, uploadCommand, type UploadContext } from './api';
 import type { UploadSession, UploadSource, UploadStatusResponse } from './types';
 
-export const HASH_CHUNK_BYTES = 1024 * 1024;
+const HASH_CHUNK_BYTES = 1024 * 1024;
 
 export class SourceMismatchError extends Error {
   constructor(message = 'Select the original file.') {
@@ -11,7 +11,7 @@ export class SourceMismatchError extends Error {
   }
 }
 
-export function base64(bytes: Uint8Array): string {
+function base64(bytes: Uint8Array): string {
   let bin = '';
   for (let i = 0; i < bytes.length; i++) {
     bin += String.fromCharCode(bytes[i]);
@@ -19,7 +19,7 @@ export function base64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
-export function hex(bytes: Uint8Array): string {
+function hex(bytes: Uint8Array): string {
   let out = '';
   for (let i = 0; i < bytes.length; i++) {
     out += bytes[i].toString(16).padStart(2, '0');

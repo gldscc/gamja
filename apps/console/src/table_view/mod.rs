@@ -9,14 +9,10 @@ pub mod query;
 #[cfg(test)]
 mod tests;
 
-pub use models::{
-    TableClusterTelemetry, TableKeyAttrView, TableMetricsView, TableMultiVectorIndexView,
-    TableOverviewView, TablePartitionView, TablePayloadIndexView, TableSecondaryIndexView,
-    TableSparseIndexView, TableVectorIndexView,
-};
+pub use models::{TableClusterTelemetry, TableOverviewView};
 pub use query::{
-    ConsoleHybridSearchRequest, ConsoleHybridSearchResponse, ConsoleMultiVecSearchRequest,
-    ConsoleMultiVecSearchResponse, execute_hybrid_search, execute_multivec_search,
+    ConsoleHybridSearchRequest, ConsoleMultiVecSearchRequest, execute_hybrid_search,
+    execute_multivec_search,
 };
 
 use contracts::{

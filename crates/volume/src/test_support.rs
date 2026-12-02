@@ -1,4 +1,4 @@
-#![allow(dead_code, clippy::disallowed_methods, clippy::disallowed_types)]
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use crate::{Limits, Store, device::Group};
 use std::{path::Path, sync::Arc};
 

@@ -46,8 +46,8 @@ pub struct TableItemsQueryRequest {
     pub cursor: Option<String>,
     #[serde(default)]
     pub branch_name: Option<String>,
-    #[serde(default)]
-    pub as_of_ms: Option<u64>,
+    #[serde(default, rename = "as_of_ms")]
+    pub _as_of_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -63,8 +63,8 @@ pub struct PutUserTableItemRequest {
     pub item: Value,
     #[serde(default)]
     pub branch_name: Option<String>,
-    #[serde(default)]
-    pub as_of_ms: Option<u64>,
+    #[serde(default, rename = "as_of_ms")]
+    pub _as_of_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -74,8 +74,8 @@ pub struct UpdateUserTableItemRequest {
     pub updates: Value,
     #[serde(default)]
     pub branch_name: Option<String>,
-    #[serde(default)]
-    pub as_of_ms: Option<u64>,
+    #[serde(default, rename = "as_of_ms")]
+    pub _as_of_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -84,8 +84,8 @@ pub struct DeleteUserTableItemRequest {
     pub key: Value,
     #[serde(default)]
     pub branch_name: Option<String>,
-    #[serde(default)]
-    pub as_of_ms: Option<u64>,
+    #[serde(default, rename = "as_of_ms")]
+    pub _as_of_ms: Option<u64>,
 }
 
 pub fn eval_effective_rules(
@@ -99,10 +99,6 @@ pub fn eval_effective_rules(
 
 pub fn rules_can_attempt(rules: &[EffectiveRule], resource: &str, action: &str) -> bool {
     auth_gate::rules_can_attempt(rules, resource, action)
-}
-
-pub fn glob_match(pattern: &str, value: &str) -> bool {
-    auth_gate::glob_match(pattern, value)
 }
 
 pub fn authorize_table_access(

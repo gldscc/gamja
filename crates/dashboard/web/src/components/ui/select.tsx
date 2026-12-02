@@ -20,7 +20,6 @@ export function Select({ tone = 'light', ...props }: SelectProps) {
   );
 }
 
-export const SelectGroup = SelectPrimitive.Group;
 export const SelectValue = SelectPrimitive.Value;
 
 export const SelectTrigger = React.forwardRef<
@@ -97,25 +96,6 @@ export const SelectContent = React.forwardRef<
 });
 SelectContent.displayName = SelectPrimitive.Content.displayName;
 
-export const SelectLabel = React.forwardRef<
-  React.ElementRef<typeof SelectPrimitive.Label>,
-  React.ComponentPropsWithoutRef<typeof SelectPrimitive.Label>
->(({ className, ...props }, ref) => {
-  const tone = React.useContext(SelectToneContext);
-  return (
-    <SelectPrimitive.Label
-      ref={ref}
-      className={cn(
-        'px-2 py-1 text-[10px] font-semibold tracking-wider uppercase',
-        tone === 'obsidian' ? 'text-[#b3b3b3]' : 'text-[#595959]',
-        className,
-      )}
-      {...props}
-    />
-  );
-});
-SelectLabel.displayName = SelectPrimitive.Label.displayName;
-
 export const SelectItem = React.forwardRef<
   React.ElementRef<typeof SelectPrimitive.Item>,
   React.ComponentPropsWithoutRef<typeof SelectPrimitive.Item>
@@ -145,22 +125,3 @@ export const SelectItem = React.forwardRef<
   );
 });
 SelectItem.displayName = SelectPrimitive.Item.displayName;
-
-export const SelectSeparator = React.forwardRef<
-  React.ElementRef<typeof SelectPrimitive.Separator>,
-  React.ComponentPropsWithoutRef<typeof SelectPrimitive.Separator>
->(({ className, ...props }, ref) => {
-  const tone = React.useContext(SelectToneContext);
-  return (
-    <SelectPrimitive.Separator
-      ref={ref}
-      className={cn(
-        '-mx-1 my-1 h-px',
-        tone === 'obsidian' ? 'bg-[#3a3a3a]' : 'bg-[#efefef]',
-        className,
-      )}
-      {...props}
-    />
-  );
-});
-SelectSeparator.displayName = SelectPrimitive.Separator.displayName;

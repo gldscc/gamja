@@ -4,7 +4,9 @@
 #[path = "iam_policy.rs"]
 mod iam_policy;
 
-pub use auth::sigv4::{SigV4Credentials, SigV4Request, sha256_hex};
+pub use auth::sigv4::SigV4Request;
+#[cfg(test)]
+pub use auth::sigv4::{SigV4Credentials, sha256_hex};
 use contracts::{iam_policy::GlobMatcher, secret::SecretString};
 pub use iam_policy::IamPolicy;
 
@@ -295,6 +297,7 @@ fn map_sigv4_error(err: SigV4Error) -> DynamoError {
 }
 
 /// Sign an HTTP request with AWS SigV4 (used by tests and client helpers).
+#[cfg(test)]
 pub fn sign_v4(
     credentials: SigV4Credentials<'_>,
     method: &str,
