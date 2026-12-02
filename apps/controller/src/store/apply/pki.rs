@@ -44,7 +44,7 @@ pub(super) fn apply_issue_join_token(
         return Err(ApplyRejection::resource_exhausted("join_tokens table limit reached").into());
     }
     let bytes = encode(&record)?;
-    tbl.insert(record.token_id.as_slice(), bytes.as_slice())?;
+    tbl.insert(record.summary.token_id.as_slice(), bytes.as_slice())?;
     drop(tbl);
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
     let entry = append_audit_entry(
@@ -82,7 +82,7 @@ pub(super) fn apply_revoke_join_token(
         "corrupt join_tokens record",
     )?
     .ok_or_else(|| ApplyRejection::not_found("join token not found"))?;
-    rec.revoked = true;
+    rec.summary.revoked = true;
     let bytes = encode(&rec)?;
     tbl.insert(token_id.as_slice(), bytes.as_slice())?;
     drop(tbl);
@@ -124,13 +124,13 @@ pub(super) fn apply_enroll_cert(
         "corrupt join_tokens record",
     )?
     .ok_or_else(|| ApplyRejection::unauthorized("join token not found"))?;
-    if tok.revoked || now_ms >= tok.expires_at_ms {
+    if tok.summary.revoked || now_ms >= tok.summary.expires_at_ms {
         return Err(ApplyRejection::unauthorized("join token revoked or expired").into());
     }
-    if tok.used_count >= tok.max_uses {
+    if tok.summary.used_count >= tok.summary.max_uses {
         return Err(ApplyRejection::conflict("join token already consumed").into());
     }
-    tok.used_count = tok.used_count.saturating_add(1);
+    tok.summary.used_count = tok.summary.used_count.saturating_add(1);
     let tok_bytes = encode(&tok)?;
     tok_tbl.insert(token_id.as_slice(), tok_bytes.as_slice())?;
     drop(tok_tbl);

@@ -145,7 +145,7 @@ fn load_topology_snapshot(
         tx,
         JOIN_TOKENS,
         "corrupt join_tokens record",
-        |rec: &JoinTokenRecord| rec.token_id,
+        |rec: &JoinTokenRecord| rec.summary.token_id,
     )?;
     let agents_by_replica =
         load_btree_map(tx, AGENTS, "corrupt agents record", |rec: &AgentRecord| {
@@ -382,7 +382,7 @@ fn load_ops_state(tx: &ReadTransaction) -> Result<LoadedOpsState> {
                 &mut quarantined_principals,
                 val_bytes,
                 "corrupt ops_state quarantine record",
-                |rec: &QuarantinedPrincipal| rec.principal_id.clone(),
+                |rec: &QuarantinedPrincipal| rec.target.principal_id.clone(),
             )?;
         } else if key_bytes.starts_with(OPS_SCRUB_IOPS_PREFIX) {
             insert_ops_entry(

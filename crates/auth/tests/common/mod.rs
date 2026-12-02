@@ -665,17 +665,13 @@ impl TestSaml {
         }
     }
     pub fn saml_config(&self, issuer: &str, sp_entity_id: Option<String>) -> SamlConfig {
+        let mut core = auth::SamlCore::new(issuer, "https://idp.corp.local/sso");
+        core.sp_entity_id = sp_entity_id;
+        core.label = Some("Corp SAML".into());
         SamlConfig {
-            entity_id: issuer.into(),
-            sso_url: "https://idp.corp.local/sso".into(),
-            sp_entity_id,
+            core,
             idp_certificate_pem: self.cert_pem.clone(),
-            groups_attribute: "groups".into(),
-            roles_attribute: "roles".into(),
-            email_attribute: "email".into(),
-            name_attribute: "displayName".into(),
             clock_skew_secs: 60,
-            label: Some("Corp SAML".into()),
         }
     }
     pub fn sign_element(&self, c14n: &str, id: &str) -> String {

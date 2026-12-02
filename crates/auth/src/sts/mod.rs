@@ -407,10 +407,12 @@ mod tests {
 
         // Live quarantine & block_reads enforced on cache hit without extra StateStore reads.
         auth.quarantine_principal(QuarantinedPrincipal {
-            principal_id: "alice".into(),
-            reason: "ransomware".into(),
+            target: contracts::security_shield::QuarantineTarget {
+                principal_id: "alice".into(),
+                reason: "ransomware".into(),
+                worm_lock_id: None,
+            },
             incident_id: "inc-1".into(),
-            worm_lock_id: None,
             quarantined_at_ms: 1_000,
             quarantined_by: "test".into(),
         })?;

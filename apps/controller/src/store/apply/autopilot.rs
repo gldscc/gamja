@@ -412,8 +412,8 @@ pub(super) fn apply_gc_expired_state(
             let (_, val) = row?;
             let rec: JoinTokenRecord = serde_json::from_slice(val.value())
                 .map_err(|_| model::Error::Corruption("corrupt join_tokens record".into()))?;
-            if now_ms >= rec.expires_at_ms {
-                expired.push(rec.token_id);
+            if now_ms >= rec.summary.expires_at_ms {
+                expired.push(rec.summary.token_id);
             }
         }
         for tok_id in expired {

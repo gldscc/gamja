@@ -90,18 +90,26 @@ impl ConsoleConfig {
             env.get("GAMJA_SAML_ENTITY_ID"),
             env.get("GAMJA_SAML_SSO_URL"),
         ) {
+            let mut core = auth::SamlCore::new(entity_id, sso_url);
+            core.sp_entity_id = env.get("GAMJA_SAML_SP_ENTITY_ID");
+            if let Some(v) = env.get("GAMJA_SAML_GROUPS_ATTR") {
+                core.groups_attribute = v;
+            }
+            if let Some(v) = env.get("GAMJA_SAML_ROLES_ATTR") {
+                core.roles_attribute = v;
+            }
+            if let Some(v) = env.get("GAMJA_SAML_EMAIL_ATTR") {
+                core.email_attribute = v;
+            }
+            if let Some(v) = env.get("GAMJA_SAML_NAME_ATTR") {
+                core.name_attribute = v;
+            }
+            core.label = env.get("GAMJA_SAML_LABEL");
             self.auth.saml = Some(SamlSettings {
-                entity_id,
-                sso_url,
-                sp_entity_id: env.get("GAMJA_SAML_SP_ENTITY_ID"),
+                core,
                 idp_certificate_pem: env.get("GAMJA_SAML_IDP_CERT_PEM"),
                 idp_certificate_file: env.get("GAMJA_SAML_IDP_CERT_FILE").map(PathBuf::from),
-                groups_attribute: env.get("GAMJA_SAML_GROUPS_ATTR"),
-                roles_attribute: env.get("GAMJA_SAML_ROLES_ATTR"),
-                email_attribute: env.get("GAMJA_SAML_EMAIL_ATTR"),
-                name_attribute: env.get("GAMJA_SAML_NAME_ATTR"),
                 clock_skew_seconds: None,
-                label: env.get("GAMJA_SAML_LABEL"),
             });
         }
         if let Some(enabled) = env.get_bool("GAMJA_SCIM_ENABLED")? {

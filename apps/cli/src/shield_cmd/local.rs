@@ -66,13 +66,11 @@ pub(super) fn local_quarantine(
 ) -> Result<QuarantinedPrincipal> {
     let ts = now_ms();
     let rec = QuarantinedPrincipal {
-        principal_id: req.principal_id.clone(),
-        reason: req.reason.clone(),
+        target: req.target.clone(),
         incident_id: req
             .incident_id
             .clone()
             .unwrap_or_else(|| format!("inc-{ts}")),
-        worm_lock_id: req.worm_lock_id.clone(),
         quarantined_at_ms: ts,
         quarantined_by: req
             .quarantined_by
@@ -80,9 +78,9 @@ pub(super) fn local_quarantine(
             .unwrap_or_else(|| "gamja-cli".to_owned()),
     };
     rec.validate()?;
-    let mut key = Vec::with_capacity(QUARANTINE_PREFIX.len() + rec.principal_id.len());
+    let mut key = Vec::with_capacity(QUARANTINE_PREFIX.len() + rec.target.principal_id.len());
     key.extend_from_slice(QUARANTINE_PREFIX);
-    key.extend_from_slice(rec.principal_id.as_bytes());
+    key.extend_from_slice(rec.target.principal_id.as_bytes());
     let encoded = serde_json::to_vec(&rec).map_err(|e| Error::Backend(Box::new(e)))?;
     store.transaction_wait(WRITE_WAIT, |tx| tx.put(&key, &encoded))?;
     Ok(rec)
@@ -126,20 +124,17 @@ pub(super) fn local_worm_seal(
     out_fmt: OutputFormat,
 ) -> Result<()> {
     let worm = WormLockStore::new(store);
-    let lid = req
-        .lock_id
-        .clone()
-        .unwrap_or_else(|| format!("worm-{}-{}", req.base_generation, req.snapshot_id));
+    let lid = req.lock_id.clone().unwrap_or_else(|| {
+        format!(
+            "worm-{}-{}",
+            req.target.base_generation, req.target.snapshot_id
+        )
+    });
     let lock = worm.seal_worm_snapshot(&SealWormSnapshotReq {
         lock_id: lid,
-        scope: req.scope,
-        snapshot_id: req.snapshot_id,
-        branch_id: req.branch_id,
-        base_generation: req.base_generation,
+        target: req.target,
         sealed_at_ms: ts,
         retain_secs: req.retain_secs,
-        reason: req.reason,
-        principal_id: req.principal_id,
         sealed_by: req.sealed_by.unwrap_or(fallback_actor),
         objects: Vec::new(),
         pinned_receipts: Vec::new(),

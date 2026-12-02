@@ -5,7 +5,7 @@ use crate::{
     http_client::{console_login, http_post_json, http_request, origin_of},
     output::env_non_empty,
 };
-use contracts::secret::REDACTED;
+use contracts::{secret::REDACTED, validation::MAX_CONFIG_BYTES};
 use model::{Error, Result};
 use pool::{blob::NativeBlob, branch::BranchStore, projection::ProjectionStore};
 use serde::{Deserialize, Serialize};
@@ -19,8 +19,6 @@ use std::{
     time::Duration,
 };
 use volume::{Limits, Store, device::Group};
-
-const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -727,10 +727,12 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
     assert_eq!(ro_check, &c0[10..21]);
 
     let q = vec![QuarantinedPrincipal {
-        principal_id: "alice".into(),
-        reason: "ransomware".into(),
+        target: contracts::security_shield::QuarantineTarget {
+            principal_id: "alice".into(),
+            reason: "ransomware".into(),
+            worm_lock_id: None,
+        },
         incident_id: "inc-1".into(),
-        worm_lock_id: None,
         quarantined_at_ms: 1,
         quarantined_by: "engine".into(),
     }];

@@ -4,33 +4,58 @@
 
 use crate::control::ControllerClient;
 use contracts::security_shield::{
-    MAX_SHIELD_ID_BYTES, MAX_SHIELD_TEXT_BYTES, MAX_WORM_RETAIN_SECS, QuarantinedPrincipal,
-    ShieldPolicy, ShieldStatusReply, WormLockRecord, validate_identifier,
-    validate_non_empty_text as validate_text, validate_path_safe_id,
+    MAX_SHIELD_ID_BYTES, MAX_SHIELD_TEXT_BYTES, MAX_WORM_RETAIN_SECS, QuarantineTarget,
+    QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply, WormLockRecord, WormLockTarget,
+    validate_identifier, validate_non_empty_text as validate_text, validate_path_safe_id,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 /// Request payload for `POST /v1/ctrl/ops/shield/worm/seal`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "SealWormRequestWire")]
 pub struct SealWormRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lock_id: Option<String>,
-    pub scope: String,
-    pub snapshot_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch_id: Option<String>,
-    pub base_generation: u64,
+    #[serde(flatten)]
+    pub target: WormLockTarget,
     pub retain_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retain_until_ms: Option<u64>,
-    pub principal_id: String,
-    pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_by: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SealWormRequestWire {
+    #[serde(default)]
+    lock_id: Option<String>,
+    #[serde(flatten)]
+    target: WormLockTarget,
+    retain_secs: u64,
+    #[serde(default)]
+    sealed_at_ms: Option<u64>,
+    #[serde(default)]
+    retain_until_ms: Option<u64>,
+    #[serde(default)]
+    sealed_by: Option<String>,
+    #[serde(flatten)]
+    _deny_unknown: contracts::validation::RejectUnknownFields,
+}
+
+impl From<SealWormRequestWire> for SealWormRequest {
+    fn from(w: SealWormRequestWire) -> Self {
+        Self {
+            lock_id: w.lock_id,
+            target: w.target,
+            retain_secs: w.retain_secs,
+            sealed_at_ms: w.sealed_at_ms,
+            retain_until_ms: w.retain_until_ms,
+            sealed_by: w.sealed_by,
+        }
+    }
 }
 
 impl SealWormRequest {
@@ -38,22 +63,12 @@ impl SealWormRequest {
         if let Some(lock_id) = &self.lock_id {
             validate_path_safe_id(lock_id, "invalid worm lock_id")?;
         }
-        validate_text(&self.scope, MAX_SHIELD_TEXT_BYTES, "invalid worm scope")?;
-        validate_path_safe_id(&self.snapshot_id, "invalid worm snapshot_id")?;
-        if let Some(branch_id) = &self.branch_id {
-            contracts::branch::BranchId::validate_str(branch_id)?;
-        }
+        self.target.validate()?;
         if self.retain_secs == 0 || self.retain_secs > MAX_WORM_RETAIN_SECS {
             return Err(Error::InvalidArgument(
                 "worm retain_secs must be within 1..=315360000",
             ));
         }
-        validate_text(
-            &self.principal_id,
-            MAX_SHIELD_ID_BYTES,
-            "invalid worm principal_id",
-        )?;
-        validate_text(&self.reason, MAX_SHIELD_TEXT_BYTES, "invalid worm reason")?;
         if let Some(sealed_by) = &self.sealed_by {
             validate_text(sealed_by, MAX_SHIELD_ID_BYTES, "invalid worm sealed_by")?;
         }
@@ -112,35 +127,43 @@ impl DeleteWormRequest {
 
 /// Request payload for `POST /v1/ctrl/ops/shield/quarantine`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "QuarantineRequestWire")]
 pub struct QuarantineRequest {
-    pub principal_id: String,
-    pub reason: String,
+    #[serde(flatten)]
+    pub target: QuarantineTarget,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incident_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub worm_lock_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quarantined_by: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct QuarantineRequestWire {
+    #[serde(flatten)]
+    target: QuarantineTarget,
+    #[serde(default)]
+    incident_id: Option<String>,
+    #[serde(default)]
+    quarantined_by: Option<String>,
+    #[serde(flatten)]
+    _deny_unknown: contracts::validation::RejectUnknownFields,
+}
+
+impl From<QuarantineRequestWire> for QuarantineRequest {
+    fn from(w: QuarantineRequestWire) -> Self {
+        Self {
+            target: w.target,
+            incident_id: w.incident_id,
+            quarantined_by: w.quarantined_by,
+        }
+    }
+}
+
 impl QuarantineRequest {
     pub fn validate(&self) -> Result<()> {
-        validate_text(
-            &self.principal_id,
-            MAX_SHIELD_ID_BYTES,
-            "invalid quarantined principal_id",
-        )?;
-        validate_text(
-            &self.reason,
-            MAX_SHIELD_TEXT_BYTES,
-            "invalid quarantine reason",
-        )?;
+        self.target.validate()?;
         if let Some(incident_id) = &self.incident_id {
             validate_identifier(incident_id, "invalid quarantine incident_id")?;
-        }
-        if let Some(lock_id) = &self.worm_lock_id {
-            validate_path_safe_id(lock_id, "invalid quarantine worm_lock_id")?;
         }
         if let Some(by) = &self.quarantined_by {
             validate_text(by, MAX_SHIELD_ID_BYTES, "invalid quarantined_by")?;
@@ -204,5 +227,53 @@ impl ControllerClient {
         };
         req.validate()?;
         self.post_json("/v1/ctrl/ops/shield/unquarantine", &req, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seal_worm_and_quarantine_requests_preserve_flat_wire_json_and_reject_unknown_fields() {
+        let seal_raw = serde_json::json!({
+            "lock_id": "worm-1",
+            "scope": "bucket:finance",
+            "snapshot_id": "snap-42",
+            "branch_id": "recovery/gen-42",
+            "base_generation": 42,
+            "retain_secs": 86_400,
+            "principal_id": "user:mallory",
+            "reason": "ransomware burst",
+            "sealed_by": "console"
+        });
+        let seal: SealWormRequest = serde_json::from_value(seal_raw.clone()).unwrap();
+        seal.validate().unwrap();
+        assert_eq!(serde_json::to_value(&seal).unwrap(), seal_raw);
+
+        let mut bad_seal = seal_raw;
+        bad_seal
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_field".into(), serde_json::json!(true));
+        assert!(serde_json::from_value::<SealWormRequest>(bad_seal).is_err());
+
+        let q_raw = serde_json::json!({
+            "principal_id": "user:mallory",
+            "reason": "ransomware burst",
+            "incident_id": "inc-001",
+            "worm_lock_id": "worm-1",
+            "quarantined_by": "console"
+        });
+        let q: QuarantineRequest = serde_json::from_value(q_raw.clone()).unwrap();
+        q.validate().unwrap();
+        assert_eq!(serde_json::to_value(&q).unwrap(), q_raw);
+
+        let mut bad_q = q_raw;
+        bad_q
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown_field".into(), serde_json::json!(1));
+        assert!(serde_json::from_value::<QuarantineRequest>(bad_q).is_err());
     }
 }

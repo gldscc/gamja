@@ -115,7 +115,7 @@ pub fn is_branch_worm_locked(source: &Snapshot, branch_id: &str) -> Result<bool>
     let locks = list_worm_locks_from_snapshot(source)?;
     Ok(locks
         .iter()
-        .any(|lock| lock.branch_id.as_deref() == Some(branch_id)))
+        .any(|lock| lock.target.branch_id.as_deref() == Some(branch_id)))
 }
 
 pub(super) fn list_worm_locks_from_snapshot(snap: &Snapshot) -> Result<Vec<WormLockRecord>> {

@@ -373,10 +373,12 @@ mod tests {
 
         // QuarantineSet immediately blocks write actions on cached session AND blocks new issuance.
         auth.quarantine_principal(QuarantinedPrincipal {
-            principal_id: "alice".into(),
-            reason: "burst".into(),
+            target: contracts::security_shield::QuarantineTarget {
+                principal_id: "alice".into(),
+                reason: "burst".into(),
+                worm_lock_id: None,
+            },
             incident_id: "inc-user-sts".into(),
-            worm_lock_id: None,
             quarantined_at_ms: 1_000,
             quarantined_by: "admin".into(),
         })?;

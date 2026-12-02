@@ -188,7 +188,10 @@ impl ShieldBackend for InMemoryShieldBackend {
                 sealed_at_ms.saturating_add(req.retain_secs.saturating_mul(1_000))
             });
             let lock_id = req.lock_id.clone().unwrap_or_else(|| {
-                let raw = format!("worm-{}-{}", req.base_generation, req.snapshot_id);
+                let raw = format!(
+                    "worm-{}-{}",
+                    req.target.base_generation, req.target.snapshot_id
+                );
                 if raw.len() <= MAX_SHIELD_ID_BYTES {
                     raw
                 } else {
@@ -197,14 +200,9 @@ impl ShieldBackend for InMemoryShieldBackend {
             });
             let record = WormLockRecord {
                 lock_id: lock_id.clone(),
-                scope: req.scope,
-                snapshot_id: req.snapshot_id,
-                branch_id: req.branch_id,
-                base_generation: req.base_generation,
+                target: req.target,
                 retain_until_ms,
                 sealed_at_ms,
-                reason: req.reason,
-                principal_id: req.principal_id,
                 sealed_by: req.sealed_by.unwrap_or(actor),
             };
             record.validate()?;
@@ -228,8 +226,10 @@ impl ShieldBackend for InMemoryShieldBackend {
                 .get(&req.lock_id)
                 .cloned()
                 .ok_or(Error::NotFound)?;
-            let target_scope = req.target_scope.unwrap_or_else(|| lock.scope.clone());
-            let target_generation = req.target_generation.unwrap_or(lock.base_generation);
+            let target_scope = req
+                .target_scope
+                .unwrap_or_else(|| lock.target.scope.clone());
+            let target_generation = req.target_generation.unwrap_or(lock.target.base_generation);
             Ok(RestoreWormReply {
                 restored: true,
                 lock,
@@ -249,10 +249,8 @@ impl ShieldBackend for InMemoryShieldBackend {
         let res = (|| {
             let ts = now_ms();
             let record = QuarantinedPrincipal {
-                principal_id: req.principal_id.clone(),
-                reason: req.reason,
+                target: req.target,
                 incident_id: req.incident_id.unwrap_or_else(|| format!("inc-{ts}")),
-                worm_lock_id: req.worm_lock_id,
                 quarantined_at_ms: ts,
                 quarantined_by: req.quarantined_by.unwrap_or(actor),
             };
@@ -260,7 +258,7 @@ impl ShieldBackend for InMemoryShieldBackend {
             let mut guard = self.lock_state()?;
             guard
                 .quarantined
-                .insert(record.principal_id.clone(), record.clone());
+                .insert(record.target.principal_id.clone(), record.clone());
             let list = guard.quarantined.values().cloned().collect();
             Ok((record, list))
         })();

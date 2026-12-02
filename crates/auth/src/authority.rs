@@ -298,8 +298,8 @@ impl Authority {
             oidc_configured: ext.oidc.is_some(),
             oidc_issuer: ext.oidc.as_ref().map(|o| o.issuer.clone()),
             saml_configured: ext.saml.is_some(),
-            saml_label: ext.saml.as_ref().and_then(|s| s.label.clone()),
-            saml_entity_id: ext.saml.as_ref().map(|s| s.entity_id.clone()),
+            saml_label: ext.saml.as_ref().and_then(|s| s.core.label.clone()),
+            saml_entity_id: ext.saml.as_ref().map(|s| s.core.entity_id.clone()),
             scim_configured: ext.scim.enabled,
             rbac_configured: rbac.is_some(),
             rbac_scopes: rbac

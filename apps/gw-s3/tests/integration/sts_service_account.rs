@@ -455,10 +455,12 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
     );
 
     let q = vec![QuarantinedPrincipal {
-        principal_id: p_ak.clone(),
-        reason: "e2e".into(),
+        target: contracts::security_shield::QuarantineTarget {
+            principal_id: p_ak.clone(),
+            reason: "e2e".into(),
+            worm_lock_id: None,
+        },
         incident_id: "inc-1".into(),
-        worm_lock_id: None,
         quarantined_at_ms: now * 1000,
         quarantined_by: "admin".into(),
     }];

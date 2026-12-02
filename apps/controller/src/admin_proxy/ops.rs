@@ -55,9 +55,8 @@ pub(super) fn handle_issue_join_token(
     let expires_at_ms = meta
         .now_ms
         .saturating_add(spec.ttl_secs.saturating_mul(1_000));
-    let record = JoinTokenRecord {
+    let summary = contracts::controller::JoinTokenSummary {
         token_id: token.token_id,
-        secret_hash: token.secret_hash(),
         role: spec.role,
         node_hint: spec.node_hint.clone(),
         created_by: meta.actor.clone(),
@@ -67,7 +66,10 @@ pub(super) fn handle_issue_join_token(
         used_count: 0,
         revoked: false,
     };
-    let summary = record.summary();
+    let record = JoinTokenRecord {
+        summary: summary.clone(),
+        secret_hash: token.secret_hash(),
+    };
     let audit = meta.audit(
         "ok",
         format!("issued join token for role={}", spec.role.as_str()),

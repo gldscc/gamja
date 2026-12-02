@@ -213,6 +213,19 @@ pub struct LeafCertSpec<'a> {
     pub now_unix_secs: u64,
 }
 
+impl LeafCertSpec<'_> {
+    /// Parse string IP SAN entries into [`IpAddr`] values for [`Self::ip_addrs`].
+    pub fn parse_ip_sans(ip_addrs: &[String]) -> Result<Vec<IpAddr>> {
+        ip_addrs
+            .iter()
+            .map(|s| {
+                s.parse::<IpAddr>()
+                    .map_err(|_| Error::InvalidArgument("invalid IP SAN"))
+            })
+            .collect()
+    }
+}
+
 /// Signed leaf certificate returned by [`CaAuthority::sign_leaf`].
 #[derive(Clone, Debug)]
 pub struct SignedLeafCert {

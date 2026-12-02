@@ -1,7 +1,7 @@
 //! Lifecycle & governance CLI commands: `backup`, `quota`, `ilm`, and `upgrade`.
 
 use crate::{ArgCursor, output::OutputFormat, remote::ConnectionFlags, text};
-use contracts::ops::{IlmAction, IlmPolicy, IlmRule, SnapshotSchedule, TenantQuota};
+use contracts::ops::{IlmAction, IlmPolicy, IlmRule, QuotaRule, SnapshotSchedule, TenantQuota};
 use model::{Error, Result, time::unix_now_ms};
 use pool::{
     BackupObjectInput, IncrementalBackupEngine, PitrTarget, backup::DEFAULT_BACKUP_BLOCK_SIZE,
@@ -243,11 +243,13 @@ pub fn run_quota(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat
                 hard_bytes.ok_or(Error::InvalidArgument("quota set requires --hard-bytes"))?;
             let quota = TenantQuota {
                 tenant_id,
-                soft_bytes: soft_bytes.unwrap_or((hard / 100) * u64::from(warn_at_pct)),
-                hard_bytes: hard,
-                max_iops,
-                max_bandwidth_bps,
-                warn_at_pct,
+                limits: QuotaRule {
+                    soft_bytes: soft_bytes.unwrap_or((hard / 100) * u64::from(warn_at_pct)),
+                    hard_bytes: hard,
+                    max_iops,
+                    max_bandwidth_bps,
+                    warn_at_pct,
+                },
             };
             quota.validate()?;
             format.present(&ctrl.upsert_tenant_quota(&quota)?)

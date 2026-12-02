@@ -308,7 +308,7 @@ mod tests {
     use super::*;
     use crate::projection::state::tests::StubProjectionPort;
     use contracts::{
-        security_shield::QuarantinedPrincipal,
+        security_shield::{QuarantineTarget, QuarantinedPrincipal},
         unified_view::{ProjectedFilesAdapter, ProjectionId},
     };
 
@@ -328,10 +328,12 @@ mod tests {
         assert_eq!(d.readdir(1, 0, 8).unwrap().entries.len(), 1);
 
         q.quarantine(QuarantinedPrincipal {
-            principal_id: "mallory".into(),
-            reason: "ransomware".into(),
+            target: QuarantineTarget {
+                principal_id: "mallory".into(),
+                reason: "ransomware".into(),
+                worm_lock_id: None,
+            },
             incident_id: "inc-1".into(),
-            worm_lock_id: None,
             quarantined_at_ms: 1,
             quarantined_by: "engine".into(),
         })

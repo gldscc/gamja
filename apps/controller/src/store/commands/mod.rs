@@ -144,7 +144,7 @@ mod tests {
                 r#"{{"cmd":"init_ca","root":{{"cluster_id":"c1","root_cert_pem":"pem","root_key_pkcs8_der":[1,2,3],"ski":{arr20},"ca_sha256_pin":{arr32},"next_serial":1}}}}"#
             ),
             format!(
-                r#"{{"cmd":"issue_join_token","record":{{"token_id":{arr16},"secret_hash":{arr32},"role":"agent","node_hint":"n1","created_by":"admin","created_at_ms":1,"expires_at_ms":2,"max_uses":1,"used_count":0,"revoked":false}},"audit":{audit}}}"#
+                r#"{{"cmd":"issue_join_token","record":{{"token_id":"{id16}","secret_hash":{arr32},"role":"agent","node_hint":"n1","created_by":"admin","created_at_ms":1,"expires_at_ms":2,"max_uses":1,"used_count":0,"revoked":false}},"audit":{audit}}}"#
             ),
             format!(r#"{{"cmd":"revoke_join_token","token_id":{arr16},"audit":{audit}}}"#),
             format!(

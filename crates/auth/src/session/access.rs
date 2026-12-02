@@ -100,7 +100,7 @@ impl Authority {
                     IdentityProvider::Saml => ext
                         .saml
                         .as_ref()
-                        .is_some_and(|s| s.entity_id == identity.issuer),
+                        .is_some_and(|s| s.core.entity_id == identity.issuer),
                     IdentityProvider::Scim | IdentityProvider::Local => false,
                 });
                 if !issuer_ok {

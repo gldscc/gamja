@@ -3,10 +3,10 @@
 use crate::encode_hex;
 use contracts::table::{
     KeyAttribute, MultiVectorIndexSpec, PartitionDirectorySnapshot, PayloadIndexSpec, Projection,
-    SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableMetricsSnapshot, TableSchema,
+    SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableId, TableMetricsSnapshot, TableSchema,
     TableTelemetrySummary, VectorIndexSpec,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeStruct};
 
 const MAX_PARTITIONS_PER_VIEW: usize = 64;
 
@@ -46,15 +46,59 @@ pub struct TablePartitionView {
     pub end_key_hex: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TableMetricsView {
-    pub item_count: Option<u64>,
-    pub total_bytes: Option<u64>,
-    pub read_ops_total: Option<u64>,
-    pub write_ops_total: Option<u64>,
-    pub vector_queries_total: Option<u64>,
-    pub cdc_events_pending: Option<u64>,
-    pub captured_at_ms: Option<u64>,
+/// Console table metrics view wrapping [`Option<TableMetricsSnapshot>`] while preserving
+/// the 7-field nullable Dashboard Web JSON object shape (omitting `table_id`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TableMetricsView(pub Option<TableMetricsSnapshot>);
+
+impl Serialize for TableMetricsView {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("TableMetricsView", 7)?;
+        s.serialize_field("item_count", &self.0.map(|m| m.item_count))?;
+        s.serialize_field("total_bytes", &self.0.map(|m| m.total_bytes))?;
+        s.serialize_field("read_ops_total", &self.0.map(|m| m.read_ops_total))?;
+        s.serialize_field("write_ops_total", &self.0.map(|m| m.write_ops_total))?;
+        s.serialize_field(
+            "vector_queries_total",
+            &self.0.map(|m| m.vector_queries_total),
+        )?;
+        s.serialize_field("cdc_events_pending", &self.0.map(|m| m.cdc_events_pending))?;
+        s.serialize_field("captured_at_ms", &self.0.map(|m| m.captured_at_ms))?;
+        s.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for TableMetricsView {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            item_count: Option<u64>,
+            total_bytes: Option<u64>,
+            read_ops_total: Option<u64>,
+            write_ops_total: Option<u64>,
+            vector_queries_total: Option<u64>,
+            cdc_events_pending: Option<u64>,
+            captured_at_ms: Option<u64>,
+        }
+        let w = Wire::deserialize(deserializer)?;
+        let any = w.item_count.is_some()
+            || w.total_bytes.is_some()
+            || w.read_ops_total.is_some()
+            || w.write_ops_total.is_some()
+            || w.vector_queries_total.is_some()
+            || w.cdc_events_pending.is_some()
+            || w.captured_at_ms.is_some();
+        Ok(Self(any.then(|| TableMetricsSnapshot {
+            table_id: TableId(0),
+            item_count: w.item_count.unwrap_or(0),
+            total_bytes: w.total_bytes.unwrap_or(0),
+            read_ops_total: w.read_ops_total.unwrap_or(0),
+            write_ops_total: w.write_ops_total.unwrap_or(0),
+            vector_queries_total: w.vector_queries_total.unwrap_or(0),
+            cdc_events_pending: w.cdc_events_pending.unwrap_or(0),
+            captured_at_ms: w.captured_at_ms.unwrap_or(0),
+        })))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,18 +184,7 @@ pub(crate) fn build_table_view(
         None => (0, 0, Vec::new()),
     };
 
-    let metrics_view = match metrics {
-        Some(m) => TableMetricsView {
-            item_count: Some(m.item_count),
-            total_bytes: Some(m.total_bytes),
-            read_ops_total: Some(m.read_ops_total),
-            write_ops_total: Some(m.write_ops_total),
-            vector_queries_total: Some(m.vector_queries_total),
-            cdc_events_pending: Some(m.cdc_events_pending),
-            captured_at_ms: Some(m.captured_at_ms),
-        },
-        None => TableMetricsView::default(),
-    };
+    let metrics_view = TableMetricsView(metrics);
 
     TableOverviewView {
         table_id: schema.id.get(),

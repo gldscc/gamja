@@ -383,7 +383,7 @@ impl StateStore for ShieldStateHandler {
             .quarantine()
             .list()
             .into_iter()
-            .map(|r| format!("quarantine/{}", r.principal_id))
+            .map(|r| format!("quarantine/{}", r.target.principal_id))
             .collect();
         Ok(StatePage {
             keys,

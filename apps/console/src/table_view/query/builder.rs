@@ -1,125 +1,87 @@
 //! Filter, fusion, and search request builders for Console Hybrid and Multi-Vector queries.
 
 use contracts::table::{
-    FusionStrategy, HybridQueryReq, HybridScoredItem, MAX_PAYLOAD_PREDICATE_DEPTH,
-    MultiVectorQueryReq, PayloadPredicate, PayloadValue, QueryPlanInfo, ScoredTableItem, TableId,
+    FusionStrategy, HybridQueryReq, HybridQueryResp, MAX_PAYLOAD_PREDICATE_DEPTH,
+    MultiVectorQueryReq, MultiVectorQueryResp, PayloadPredicate, PayloadValue, TableId,
 };
 use model::{Error, Result};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de};
 use serde_json::{Map, Value};
 
-const fn default_top_k() -> usize {
-    10
+/// Console HTTP hybrid search request backed directly by [`HybridQueryReq`],
+/// accepting flexible Dashboard Web `fusion` / `payload_filter` JSON shapes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HybridSearchReq(pub HybridQueryReq);
+
+impl<'de> Deserialize<'de> for HybridSearchReq {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut obj = Map::<String, Value>::deserialize(deserializer)?;
+        let raw_fusion = obj.remove("fusion");
+        let raw_filter = obj.remove("payload_filter");
+        obj.entry("explain").or_insert(Value::Bool(true));
+        let mut req: HybridQueryReq =
+            serde_json::from_value(Value::Object(obj)).map_err(de::Error::custom)?;
+        req.dense_index = req.dense_index.filter(|s| !s.trim().is_empty());
+        req.sparse_index = req.sparse_index.filter(|s| !s.trim().is_empty());
+        req.text_query = req.text_query.filter(|s| !s.trim().is_empty());
+        req.fusion = match raw_fusion {
+            Some(v) if !v.is_null() => parse_fusion_value(&v).map_err(de::Error::custom)?,
+            _ => FusionStrategy::Rrf { k: 60 },
+        };
+        req.payload_filter =
+            parse_optional_filter(raw_filter.as_ref()).map_err(de::Error::custom)?;
+        Ok(Self(req))
+    }
 }
 
-const fn default_true() -> bool {
-    true
-}
+/// Console HTTP multi-vector search request backed directly by [`MultiVectorQueryReq`],
+/// accepting flexible Dashboard Web `payload_filter` JSON shapes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiVecSearchReq(pub MultiVectorQueryReq);
 
-#[derive(Clone, Debug, Deserialize)]
-pub struct HybridSearchReq {
-    #[serde(default)]
-    pub dense_index: Option<String>,
-    #[serde(default)]
-    pub dense_vector: Option<Vec<f32>>,
-    #[serde(default)]
-    pub sparse_index: Option<String>,
-    #[serde(default)]
-    pub sparse_vector: Option<Vec<(u32, f32)>>,
-    #[serde(default)]
-    pub text_query: Option<String>,
-    #[serde(default)]
-    pub fusion: Option<Value>,
-    #[serde(default)]
-    pub payload_filter: Option<Value>,
-    #[serde(default = "default_top_k")]
-    pub top_k: usize,
-    #[serde(default)]
-    pub nprobe: Option<usize>,
-    #[serde(default)]
-    pub ef_search: Option<usize>,
-    #[serde(default)]
-    pub consistent_read: bool,
-    #[serde(default = "default_true")]
-    pub include_item: bool,
-    #[serde(default = "default_true")]
-    pub explain: bool,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct MultiVecSearchReq {
-    pub index_name: String,
-    pub query_vectors: Vec<Vec<f32>>,
-    #[serde(default)]
-    pub payload_filter: Option<Value>,
-    #[serde(default = "default_top_k")]
-    pub top_k: usize,
-    #[serde(default)]
-    pub consistent_read: bool,
-    #[serde(default = "default_true")]
-    pub include_item: bool,
-    #[serde(default = "default_true")]
-    pub explain: bool,
+impl<'de> Deserialize<'de> for MultiVecSearchReq {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let mut obj = Map::<String, Value>::deserialize(deserializer)?;
+        let raw_filter = obj.remove("payload_filter");
+        obj.entry("explain").or_insert(Value::Bool(true));
+        let mut req: MultiVectorQueryReq =
+            serde_json::from_value(Value::Object(obj)).map_err(de::Error::custom)?;
+        req.payload_filter =
+            parse_optional_filter(raw_filter.as_ref()).map_err(de::Error::custom)?;
+        Ok(Self(req))
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct HybridSearchResp {
     pub table: String,
     pub table_id: u64,
-    pub items: Vec<HybridScoredItem>,
-    pub plan: Option<QueryPlanInfo>,
+    #[serde(flatten)]
+    pub result: HybridQueryResp,
 }
 
 #[derive(Clone, Debug, Serialize)]
 pub struct MultiVecSearchResp {
     pub table: String,
     pub table_id: u64,
-    pub items: Vec<ScoredTableItem>,
-    pub plan: Option<QueryPlanInfo>,
+    #[serde(flatten)]
+    pub result: MultiVectorQueryResp,
 }
 
 pub(super) fn build_hybrid_query_req(
     table_id: TableId,
-    input: HybridSearchReq,
+    mut input: HybridSearchReq,
 ) -> Result<HybridQueryReq> {
-    let fusion = match &input.fusion {
-        Some(v) if !v.is_null() => parse_fusion_value(v)?,
-        _ => FusionStrategy::Rrf { k: 60 },
-    };
-    let payload_filter = parse_optional_filter(input.payload_filter.as_ref())?;
-    Ok(HybridQueryReq {
-        table_id,
-        dense_index: input.dense_index.filter(|s| !s.trim().is_empty()),
-        dense_vector: input.dense_vector,
-        sparse_index: input.sparse_index.filter(|s| !s.trim().is_empty()),
-        sparse_vector: input.sparse_vector,
-        text_query: input.text_query.filter(|s| !s.trim().is_empty()),
-        fusion,
-        payload_filter,
-        top_k: input.top_k,
-        nprobe: input.nprobe,
-        ef_search: input.ef_search,
-        consistent_read: input.consistent_read,
-        include_item: input.include_item,
-        explain: input.explain,
-    })
+    input.0.table_id = table_id;
+    Ok(input.0)
 }
 
 pub(super) fn build_multivec_query_req(
     table_id: TableId,
-    input: MultiVecSearchReq,
+    mut input: MultiVecSearchReq,
 ) -> Result<MultiVectorQueryReq> {
-    let payload_filter = parse_optional_filter(input.payload_filter.as_ref())?;
-    Ok(MultiVectorQueryReq {
-        table_id,
-        index_name: input.index_name,
-        query_vectors: input.query_vectors,
-        payload_filter,
-        top_k: input.top_k,
-        consistent_read: input.consistent_read,
-        include_item: input.include_item,
-        explain: input.explain,
-    })
+    input.0.table_id = table_id;
+    Ok(input.0)
 }
 
 fn parse_optional_filter(val: Option<&Value>) -> Result<Option<PayloadPredicate>> {

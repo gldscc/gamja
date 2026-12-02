@@ -12,29 +12,75 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use model::{Error, Result};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Shared SAML 2.0 IdP endpoint, attribute-mapping, and display metadata composed by both
+/// [`SamlConfig`] and [`crate::SamlFileSettings`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SamlConfig {
+pub struct SamlCore {
     pub entity_id: String,
     pub sso_url: String,
     #[serde(default)]
     pub sp_entity_id: Option<String>,
-    pub idp_certificate_pem: String,
-    #[serde(default = "default_groups_attr")]
+    #[serde(default = "default_groups_attr", deserialize_with = "de_groups_attr")]
     pub groups_attribute: String,
-    #[serde(default = "default_roles_attr")]
+    #[serde(default = "default_roles_attr", deserialize_with = "de_roles_attr")]
     pub roles_attribute: String,
-    #[serde(default = "default_email_attr")]
+    #[serde(default = "default_email_attr", deserialize_with = "de_email_attr")]
     pub email_attribute: String,
-    #[serde(default = "default_name_attr")]
+    #[serde(default = "default_name_attr", deserialize_with = "de_name_attr")]
     pub name_attribute: String,
-    #[serde(default = "default_skew")]
-    pub clock_skew_secs: u64,
     #[serde(default)]
     pub label: Option<String>,
+}
+
+impl SamlCore {
+    /// Construct a [`SamlCore`] with canonical default attribute names.
+    pub fn new(entity_id: impl Into<String>, sso_url: impl Into<String>) -> Self {
+        Self {
+            entity_id: entity_id.into(),
+            sso_url: sso_url.into(),
+            sp_entity_id: None,
+            groups_attribute: default_groups_attr(),
+            roles_attribute: default_roles_attr(),
+            email_attribute: default_email_attr(),
+            name_attribute: default_name_attr(),
+            label: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SamlConfigWire")]
+pub struct SamlConfig {
+    #[serde(flatten)]
+    pub core: SamlCore,
+    pub idp_certificate_pem: String,
+    #[serde(default = "default_skew")]
+    pub clock_skew_secs: u64,
+}
+
+#[derive(Deserialize)]
+struct SamlConfigWire {
+    #[serde(flatten)]
+    core: SamlCore,
+    idp_certificate_pem: String,
+    #[serde(default = "default_skew")]
+    clock_skew_secs: u64,
+    #[serde(flatten)]
+    _deny_unknown: contracts::validation::RejectUnknownFields,
+}
+
+impl From<SamlConfigWire> for SamlConfig {
+    fn from(w: SamlConfigWire) -> Self {
+        Self {
+            core: w.core,
+            idp_certificate_pem: w.idp_certificate_pem,
+            clock_skew_secs: w.clock_skew_secs,
+        }
+    }
 }
 
 fn default_groups_attr() -> String {
@@ -49,24 +95,44 @@ fn default_email_attr() -> String {
 fn default_name_attr() -> String {
     "displayName".into()
 }
+fn de_or_default<'de, D: Deserializer<'de>>(
+    d: D,
+    fallback: fn() -> String,
+) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_else(fallback))
+}
+fn de_groups_attr<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    de_or_default(d, default_groups_attr)
+}
+fn de_roles_attr<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    de_or_default(d, default_roles_attr)
+}
+fn de_email_attr<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    de_or_default(d, default_email_attr)
+}
+fn de_name_attr<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    de_or_default(d, default_name_attr)
+}
 const fn default_skew() -> u64 {
     60
 }
 
 impl SamlConfig {
     pub fn validate(&self, allow_http: bool) -> Result<()> {
-        let sso = url::Url::parse(&self.sso_url)
+        let sso = url::Url::parse(&self.core.sso_url)
             .map_err(|e| Error::invalid_input("invalid SAML sso_url", e))?;
-        if self.entity_id.is_empty()
-            || self.entity_id.len() > 2048
-            || self.sso_url.len() > 2048
+        if self.core.entity_id.is_empty()
+            || self.core.entity_id.len() > 2048
+            || self.core.sso_url.len() > 2048
             || !crate::secure_url(&sso, allow_http)
             || self
+                .core
                 .sp_entity_id
                 .as_ref()
                 .is_some_and(|v| v.is_empty() || v.len() > 2048)
             || self.clock_skew_secs > 300
             || self
+                .core
                 .label
                 .as_ref()
                 .is_some_and(|v| v.is_empty() || v.len() > 64 || v.chars().any(char::is_control))
@@ -78,7 +144,7 @@ impl SamlConfig {
     }
 
     pub fn resolved_sp_entity_id(&self, public_origin: &url::Url) -> String {
-        self.sp_entity_id.clone().unwrap_or_else(|| {
+        self.core.sp_entity_id.clone().unwrap_or_else(|| {
             public_origin.join("auth/saml/metadata").map_or_else(
                 |_| {
                     format!(
@@ -152,12 +218,13 @@ AssertionConsumerServiceURL=\"{}\">\
 </samlp:AuthnRequest>",
             xml::escape_xml_attr(&request_id),
             xml::escape_xml_attr(&issue_instant),
-            xml::escape_xml_attr(&config.sso_url),
+            xml::escape_xml_attr(&config.core.sso_url),
             xml::escape_xml_attr(acs.as_str()),
             xml::escape_xml_text(&sp_id),
         );
         let encoded_req = STANDARD.encode(authn_request.as_bytes());
-        let mut redirect = url::Url::parse(&config.sso_url).map_err(|_| Error::Unauthorized)?;
+        let mut redirect =
+            url::Url::parse(&config.core.sso_url).map_err(|_| Error::Unauthorized)?;
         redirect
             .query_pairs_mut()
             .append_pair("SAMLRequest", &encoded_req)
@@ -322,18 +389,18 @@ AssertionConsumerServiceURL=\"{}\">\
     ) -> Result<(Identity, String)> {
         let attrs = extract_saml_attributes(assertion);
         let groups = attrs
-            .get(&config.groups_attribute)
+            .get(&config.core.groups_attribute)
             .cloned()
             .unwrap_or_default();
         let roles = attrs
-            .get(&config.roles_attribute)
+            .get(&config.core.roles_attribute)
             .cloned()
             .unwrap_or_default();
         let email = attrs
-            .get(&config.email_attribute)
+            .get(&config.core.email_attribute)
             .and_then(|v| v.first().cloned());
         let display_name = attrs
-            .get(&config.name_attribute)
+            .get(&config.core.name_attribute)
             .and_then(|v| v.first().cloned());
 
         let mut claims = BTreeMap::new();
@@ -446,7 +513,7 @@ fn verify_saml_signature_and_issuer<'a>(
     }
     .map(|el| el.text().trim().to_owned())
     .unwrap_or_default();
-    if issuer != config.entity_id {
+    if issuer != config.core.entity_id {
         return Err(Error::Unauthorized);
     }
     Ok((assertion, issuer))

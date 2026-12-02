@@ -29,8 +29,7 @@ pub fn execute_hybrid_search(
     Ok(HybridSearchResp {
         table: schema.name,
         table_id: schema.id.get(),
-        items: resp.items,
-        plan: resp.plan,
+        result: resp,
     })
 }
 
@@ -47,8 +46,7 @@ pub fn execute_multivec_search(
     Ok(MultiVecSearchResp {
         table: schema.name,
         table_id: schema.id.get(),
-        items: resp.items,
-        plan: resp.plan,
+        result: resp,
     })
 }
 

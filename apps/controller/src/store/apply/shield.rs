@@ -187,11 +187,11 @@ fn apply_seal_worm_snapshot(
         EventSeverity::Warning,
         serde_json::json!({
             "lock_id": lock.lock_id,
-            "scope": lock.scope,
-            "snapshot_id": lock.snapshot_id,
-            "base_generation": lock.base_generation,
+            "scope": lock.target.scope,
+            "snapshot_id": lock.target.snapshot_id,
+            "base_generation": lock.target.base_generation,
             "retain_until_ms": lock.retain_until_ms,
-            "principal_id": lock.principal_id,
+            "principal_id": lock.target.principal_id,
         }),
     );
     let ts = audit.timestamp_ms;
@@ -286,7 +286,7 @@ fn apply_restore_worm_snapshot(
         EventSeverity::Warning,
         serde_json::json!({
             "lock_id": lock.lock_id,
-            "snapshot_id": lock.snapshot_id,
+            "snapshot_id": lock.target.snapshot_id,
             "target_scope": target_scope,
             "target_generation": target_generation,
             "reason": reason,
@@ -303,7 +303,7 @@ fn apply_quarantine_principal(
 ) -> ApplyResult {
     record.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
-    let key = quarantine_ops_key(&record.principal_id);
+    let key = quarantine_ops_key(&record.target.principal_id);
     let bytes = encode(&record)?;
     tbl.insert(key.as_slice(), bytes.as_slice())?;
     drop(tbl);
@@ -321,13 +321,13 @@ fn apply_quarantine_principal(
         format!("gamja-controller/{}", audit.actor),
         "io.gamja.security.principal_quarantined",
         record.quarantined_at_ms,
-        record.principal_id.clone(),
+        record.target.principal_id.clone(),
         EventSeverity::Critical,
         serde_json::json!({
-            "principal_id": record.principal_id,
+            "principal_id": record.target.principal_id,
             "incident_id": record.incident_id,
-            "worm_lock_id": record.worm_lock_id,
-            "reason": record.reason,
+            "worm_lock_id": record.target.worm_lock_id,
+            "reason": record.target.reason,
         }),
     );
     let ts = audit.timestamp_ms;
@@ -372,7 +372,7 @@ fn apply_unquarantine_principal(
         principal_id,
         EventSeverity::Info,
         serde_json::json!({
-            "principal_id": prior.principal_id,
+            "principal_id": prior.target.principal_id,
             "incident_id": prior.incident_id,
             "released_at_ms": now_ms,
         }),

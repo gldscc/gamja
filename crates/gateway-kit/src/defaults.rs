@@ -12,9 +12,6 @@ use std::{
 };
 use transport::{BootstrapConfig, BootstrapSettings};
 
-/// Default maximum config file size (128 KiB) shared by stateless gateways and console/autopilot.
-pub const DEFAULT_CONFIG_BYTES: usize = 128 * 1024;
-
 /// Default Prometheus metrics / health-probe port (`127.0.0.1:9090`).
 pub const DEFAULT_METRICS_PORT: u16 = 9090;
 

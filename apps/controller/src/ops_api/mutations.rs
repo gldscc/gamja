@@ -172,7 +172,7 @@ pub(super) fn handle_upsert_quota(
             let audit = ctx.audit(
                 "quota_upsert",
                 q.tenant_id.clone(),
-                format!("soft={} hard={}", q.soft_bytes, q.hard_bytes),
+                format!("soft={} hard={}", q.limits.soft_bytes, q.limits.hard_bytes),
             );
             Ok(GuardedMutation::new(
                 ControllerCommand::UpsertTenantQuota {

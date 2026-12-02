@@ -105,10 +105,12 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_with_403_and_allows_
 
     // Quarantine `mallory` -> SigV4 writes, STS, file/container mutations all 403; reads allowed until block_reads=true.
     auth.quarantine_principal(QuarantinedPrincipal {
-        principal_id: "mallory".into(),
-        reason: "ransomware".into(),
+        target: contracts::security_shield::QuarantineTarget {
+            principal_id: "mallory".into(),
+            reason: "ransomware".into(),
+            worm_lock_id: Some("worm-42".into()),
+        },
         incident_id: "inc-42".into(),
-        worm_lock_id: Some("worm-42".into()),
         quarantined_at_ms: 2_000_000,
         quarantined_by: "shield".into(),
     })?;

@@ -1,5 +1,6 @@
 use super::token_bucket::{AtomicTokenBucket, RateLimitDecision};
 use crate::PoolStorageAccess;
+pub use contracts::ops::QuotaRule;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -29,42 +30,6 @@ impl QuotaScope {
 
     pub fn volume(id: impl Into<String>) -> Self {
         Self::Volume(id.into())
-    }
-}
-
-/// Capacity and rate-limit quota rule for a tenant, bucket, or volume.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuotaRule {
-    pub soft_bytes: Option<u64>,
-    pub hard_bytes: Option<u64>,
-    pub max_iops: Option<u64>,
-    pub max_bandwidth_bps: Option<u64>,
-    pub warn_at_pct: u8,
-}
-
-impl QuotaRule {
-    pub fn validate(&self) -> Result<()> {
-        if self.warn_at_pct == 0 || self.warn_at_pct > 100 {
-            return Err(Error::InvalidArgument(
-                "quota warn_at_pct must be in 1..=100",
-            ));
-        }
-        if let (Some(soft), Some(hard)) = (self.soft_bytes, self.hard_bytes)
-            && soft > hard
-        {
-            return Err(Error::InvalidArgument(
-                "quota soft_bytes cannot exceed hard_bytes",
-            ));
-        }
-        if self.max_iops == Some(0) {
-            return Err(Error::InvalidArgument("quota max_iops must be >= 1"));
-        }
-        if self.max_bandwidth_bps == Some(0) {
-            return Err(Error::InvalidArgument(
-                "quota max_bandwidth_bps must be >= 1",
-            ));
-        }
-        Ok(())
     }
 }
 

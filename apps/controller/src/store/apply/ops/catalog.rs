@@ -124,7 +124,7 @@ pub(super) fn apply_upsert_tenant_quota(
         },
         ..SnapshotDelta::default()
     };
-    let sev = if quota.hard_bytes > 0 && quota.warn_at_pct >= 95 {
+    let sev = if quota.limits.hard_bytes > 0 && quota.limits.warn_at_pct >= 95 {
         EventSeverity::Warning
     } else {
         EventSeverity::Info
@@ -138,11 +138,11 @@ pub(super) fn apply_upsert_tenant_quota(
         sev,
         serde_json::json!({
             "tenant_id": quota.tenant_id,
-            "soft_bytes": quota.soft_bytes,
-            "hard_bytes": quota.hard_bytes,
-            "max_iops": quota.max_iops,
-            "max_bandwidth_bps": quota.max_bandwidth_bps,
-            "warn_at_pct": quota.warn_at_pct,
+            "soft_bytes": quota.limits.soft_bytes,
+            "hard_bytes": quota.limits.hard_bytes,
+            "max_iops": quota.limits.max_iops,
+            "max_bandwidth_bps": quota.limits.max_bandwidth_bps,
+            "warn_at_pct": quota.limits.warn_at_pct,
         }),
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;

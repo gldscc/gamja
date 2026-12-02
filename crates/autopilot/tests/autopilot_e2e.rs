@@ -15,7 +15,9 @@ use autopilot::{
 };
 use contracts::{
     events::EventSeverity,
-    security_shield::{RANSOMWARE_SUSPECTED_EVENT_TYPE, RansomwareAlertPayload, WormLockRecord},
+    security_shield::{
+        RANSOMWARE_SUSPECTED_EVENT_TYPE, RansomwareAlertPayload, WormLockRecord, WormLockTarget,
+    },
 };
 use serde_json::{Value, json};
 use std::{
@@ -253,14 +255,16 @@ impl ClusterBackend for TestBackend {
             let lock_id = format!("worm-lock-{base_generation}");
             self.sealed_locks.lock().unwrap().push(WormLockRecord {
                 lock_id: lock_id.clone(),
-                scope: scope.clone(),
-                snapshot_id: snapshot_id.clone(),
-                branch_id: None,
-                base_generation: *base_generation,
+                target: WormLockTarget {
+                    scope: scope.clone(),
+                    snapshot_id: snapshot_id.clone(),
+                    branch_id: None,
+                    base_generation: *base_generation,
+                    principal_id: principal_id.clone(),
+                    reason: reason.clone(),
+                },
                 retain_until_ms: 2_000_000 + retain_secs * 1000,
                 sealed_at_ms: 2_000_000,
-                reason: reason.clone(),
-                principal_id: principal_id.clone(),
                 sealed_by: "native-decision-engine".into(),
             });
             Ok(json!({"sealed": true, "lock_id": lock_id}))

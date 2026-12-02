@@ -67,10 +67,10 @@ fn schema_json(id: u64, name: &str) -> String {
     )
 }
 fn tok_json(id: u8, exp: u64) -> String {
-    let tid = format!("[{}]", vec![id.to_string(); 16].join(","));
+    let tid = format!("{id:02x}").repeat(16);
     let h = format!("[{}]", vec!["5"; 32].join(","));
     format!(
-        r#"{{"token_id":{tid},"secret_hash":{h},"role":"agent","node_hint":"node-1","created_by":"admin","created_at_ms":100,"expires_at_ms":{exp},"max_uses":2,"used_count":0,"revoked":false}}"#
+        r#"{{"token_id":"{tid}","secret_hash":{h},"role":"agent","node_hint":"node-1","created_by":"admin","created_at_ms":100,"expires_at_ms":{exp},"max_uses":2,"used_count":0,"revoked":false}}"#
     )
 }
 fn cert_json(serial: u64, fp: u8, iss: u64, exp: u64) -> String {
@@ -174,7 +174,14 @@ fn store_dedups_group_wait_free_reads_and_poisoned_mutex_fail_closed() {
         &store,
         &format!(r#"{{"cmd":"revoke_join_token","token_id":{tid_j},"audit":{AUD}}}"#),
     );
-    assert!(store.get_join_token(&[4; 16]).unwrap().unwrap().revoked);
+    assert!(
+        store
+            .get_join_token(&[4; 16])
+            .unwrap()
+            .unwrap()
+            .summary
+            .revoked
+    );
 
     let owner = r#"{"pool":[17,17,17,17,17,17,17,17,17,17,17,17,17,17,17,17],"address":"127.0.0.1:7100","epoch":1,"dataset":42,"start":"a","end":"z"}"#;
     let pl_raw = format!(

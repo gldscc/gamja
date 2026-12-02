@@ -5,11 +5,10 @@ use contracts::controller::{
 };
 use model::{Error, Result};
 use pki::{
-    CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, SignedLeafCert, enroll_pop_message,
-    renew_pop_message, verify_join_secret, verify_pop,
+    CaAuthority, LeafCertSpec, SignedLeafCert, enroll_pop_message, renew_pop_message,
+    verify_join_secret, verify_pop,
 };
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
 
 /// Quorum-replicated Root CA state stored under `ca_state["root"]`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,40 +52,43 @@ pub struct IssuedCertRecord {
 
 /// Quorum-replicated join-token record (`join_tokens[token_id]`).
 ///
-/// Stores ONLY the domain-separated BLAKE3 `secret_hash` — never the plaintext secret.
+/// Composes [`JoinTokenSummary`] (flattened on the wire) with the domain-separated BLAKE3
+/// `secret_hash` — never the plaintext secret.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "JoinTokenRecordWire")]
 pub struct JoinTokenRecord {
-    pub token_id: [u8; 16],
+    #[serde(flatten)]
+    pub summary: JoinTokenSummary,
     pub secret_hash: [u8; 32],
-    pub role: PeerRole,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node_hint: Option<String>,
-    pub created_by: String,
-    pub created_at_ms: u64,
-    pub expires_at_ms: u64,
-    pub max_uses: u32,
-    pub used_count: u32,
-    pub revoked: bool,
+}
+
+#[derive(Deserialize)]
+struct JoinTokenRecordWire {
+    #[serde(flatten)]
+    summary: JoinTokenSummary,
+    secret_hash: [u8; 32],
+    #[serde(flatten)]
+    _deny_unknown: contracts::validation::RejectUnknownFields,
+}
+
+impl From<JoinTokenRecordWire> for JoinTokenRecord {
+    fn from(w: JoinTokenRecordWire) -> Self {
+        Self {
+            summary: w.summary,
+            secret_hash: w.secret_hash,
+        }
+    }
 }
 
 impl JoinTokenRecord {
     pub fn summary(&self) -> JoinTokenSummary {
-        JoinTokenSummary {
-            token_id: self.token_id,
-            role: self.role,
-            node_hint: self.node_hint.clone(),
-            created_by: self.created_by.clone(),
-            created_at_ms: self.created_at_ms,
-            expires_at_ms: self.expires_at_ms,
-            max_uses: self.max_uses,
-            used_count: self.used_count,
-            revoked: self.revoked,
-        }
+        self.summary.clone()
     }
 
     pub fn is_active(&self, now_ms: u64) -> bool {
-        !self.revoked && self.used_count < self.max_uses && now_ms < self.expires_at_ms
+        !self.summary.revoked
+            && self.summary.used_count < self.summary.max_uses
+            && now_ms < self.summary.expires_at_ms
     }
 }
 
@@ -97,24 +99,24 @@ pub fn verify_enrollment_request(
     now_ms: u64,
 ) -> Result<()> {
     req.validate()?;
-    if token_record.token_id != req.token_id {
+    if token_record.summary.token_id != req.token_id {
         return Err(Error::Unauthorized);
     }
     if !verify_join_secret(&token_record.secret_hash, &req.secret) {
         return Err(Error::Unauthorized);
     }
-    if token_record.revoked {
+    if token_record.summary.revoked {
         return Err(Error::Unauthorized);
     }
-    if now_ms >= token_record.expires_at_ms {
+    if now_ms >= token_record.summary.expires_at_ms {
         return Err(Error::Unauthorized);
     }
-    if token_record.used_count >= token_record.max_uses {
+    if token_record.summary.used_count >= token_record.summary.max_uses {
         return Err(Error::Conflict(
             "join token has already been consumed (one-time replay rejected)".into(),
         ));
     }
-    if let Some(hint) = &token_record.node_hint
+    if let Some(hint) = &token_record.summary.node_hint
         && hint != &req.node_id
     {
         return Err(Error::Unauthorized);
@@ -134,59 +136,72 @@ pub fn verify_renewal_request(role: PeerRole, node_id: &str, req: &RenewRequest)
     Ok(())
 }
 
-/// Parameters for [`sign_workload_leaf`].
-pub struct WorkloadLeafSpec<'a> {
-    pub serial: u64,
-    pub role: PeerRole,
-    pub node_id: &'a str,
-    pub dns_names: &'a [String],
-    pub ip_addrs: &'a [String],
-    pub pubkey_sec1: &'a [u8],
-    pub now_unix_secs: u64,
-}
-
-/// Sign a 30-day leaf certificate from the persisted Root CA state.
+/// Sign a leaf certificate from the persisted Root CA state and build its [`IssuedCertRecord`].
 pub fn sign_workload_leaf(
     ca: &CaRootRecord,
-    spec: &WorkloadLeafSpec<'_>,
+    spec: &LeafCertSpec<'_>,
 ) -> Result<(SignedLeafCert, IssuedCertRecord)> {
-    let WorkloadLeafSpec {
-        serial,
-        role,
-        node_id,
-        dns_names,
-        ip_addrs,
-        pubkey_sec1,
-        now_unix_secs,
-    } = *spec;
     let authority = ca.authority()?;
-    let parsed_ips = ip_addrs
-        .iter()
-        .map(|s| {
-            s.parse::<IpAddr>()
-                .map_err(|_| Error::InvalidArgument("invalid IP SAN"))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let signed = authority.sign_leaf(&LeafCertSpec {
-        serial,
-        role,
-        node_id,
-        dns_names,
-        ip_addrs: &parsed_ips,
-        pubkey_sec1,
-        ttl_secs: LEAF_CERT_TTL_SECS,
-        now_unix_secs,
-    })?;
+    let signed = authority.sign_leaf(spec)?;
     let record = IssuedCertRecord {
         serial: signed.serial,
         fingerprint: signed.fingerprint,
-        role,
-        node_id: node_id.to_owned(),
-        dns_names: dns_names.to_vec(),
-        ip_addrs: ip_addrs.to_vec(),
+        role: spec.role,
+        node_id: spec.node_id.to_owned(),
+        dns_names: spec.dns_names.to_vec(),
+        ip_addrs: spec.ip_addrs.iter().map(ToString::to_string).collect(),
         issued_at_ms: signed.issued_at_ms,
         expires_at_ms: signed.expires_at_ms,
         revoked: false,
     };
     Ok((signed, record))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn join_token_record_flattens_summary_wire_shape_and_rejects_unknown_fields() {
+        let rec = JoinTokenRecord {
+            summary: JoinTokenSummary {
+                token_id: [0x11; 16],
+                role: PeerRole::Agent,
+                node_hint: Some("node-01".into()),
+                created_by: "admin".into(),
+                created_at_ms: 100,
+                expires_at_ms: 200,
+                max_uses: 2,
+                used_count: 1,
+                revoked: false,
+            },
+            secret_hash: [0x22; 32],
+        };
+        let encoded = serde_json::to_value(&rec).unwrap();
+        let obj = encoded.as_object().unwrap();
+        assert!(obj.get("summary").is_none());
+        assert_eq!(obj["token_id"], "11111111111111111111111111111111");
+        assert_eq!(obj["role"], "agent");
+        assert_eq!(obj["node_hint"], "node-01");
+        assert_eq!(obj["created_by"], "admin");
+        assert_eq!(obj["created_at_ms"], 100);
+        assert_eq!(obj["expires_at_ms"], 200);
+        assert_eq!(obj["max_uses"], 2);
+        assert_eq!(obj["used_count"], 1);
+        assert_eq!(obj["revoked"], false);
+        assert_eq!(obj["secret_hash"].as_array().unwrap().len(), 32);
+
+        let decoded: JoinTokenRecord = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(decoded, rec);
+        assert_eq!(decoded.summary(), rec.summary);
+        assert!(decoded.is_active(150));
+        assert!(!decoded.is_active(200));
+
+        let mut with_extra = encoded;
+        with_extra
+            .as_object_mut()
+            .unwrap()
+            .insert("unexpected".into(), serde_json::json!(true));
+        assert!(serde_json::from_value::<JoinTokenRecord>(with_extra).is_err());
+    }
 }

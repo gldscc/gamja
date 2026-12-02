@@ -4,9 +4,10 @@ use autopilot::{
     AutopilotConfig, DEFAULT_DEEP_MODEL, DEFAULT_FAST_MODEL, DEFAULT_OPENAI_COMPAT_BASE_URL,
     DEFAULT_OPENROUTER_BASE_URL, LlmProvider, SecretString, is_explicit_local_url,
 };
+use contracts::validation::MAX_CONFIG_BYTES;
 use gateway_kit::{
-    DEFAULT_CONFIG_BYTES, EnvReader, default_metrics_bind, loopback_addr, parse_bool_env,
-    read_bounded_utf8_config, resolve_relative_path, validate_distinct_metrics_port,
+    EnvReader, default_metrics_bind, loopback_addr, parse_bool_env, read_bounded_utf8_config,
+    resolve_relative_path, validate_distinct_metrics_port,
 };
 use model::{Error, Result};
 use pki::{DEFAULT_RENEW_BEFORE_SECS, JoinToken, validate_node_id};
@@ -91,8 +92,8 @@ impl AutopilotAppConfig {
     pub fn read(path: &Path) -> Result<Self> {
         let text = read_bounded_utf8_config(
             path,
-            DEFAULT_CONFIG_BYTES,
-            "gamja-autopilot config exceeds 128 KiB",
+            MAX_CONFIG_BYTES,
+            "gamja-autopilot config exceeds 256 KiB",
             "gamja-autopilot config must be UTF-8",
         )?;
         let mut cfg = Self::parse_str(&text)?;
