@@ -10,6 +10,7 @@ mod dto;
 mod dto_hybrid;
 pub mod expr;
 pub mod item;
+pub mod merge;
 mod number;
 mod partition;
 pub mod ports;

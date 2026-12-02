@@ -8,7 +8,9 @@ use super::{
         encode_multivec_resp_with_pushdown,
     },
     http::{VectorGatewayBackend, extract_table_name_field},
-    pushdown::{PushdownStats, hydrate_missing_items, scatter_gather_partitions},
+    pushdown::{
+        PushdownStats, canonical_key_bytes, hydrate_missing_items, scatter_gather_partitions,
+    },
 };
 use crate::{
     admission::{TableAdmissionController, read_cost_rcu},
@@ -17,12 +19,11 @@ use crate::{
     gateway::gateway_backend::is_partition_retryable_error,
 };
 use contracts::table::{
-    AttributeValue, FusionStrategy, HybridQueryReq, HybridQueryResp, HybridScoredItem,
-    MultiVectorQueryReq, MultiVectorQueryResp, QueryPlanInfo, ScoredTableItem, TableKey,
+    AttributeValue, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp,
     TableSchema,
+    merge::{merge_hybrid_responses, merge_multivec_responses},
 };
 use serde_json::Value;
-use std::{cmp::Ordering, collections::HashMap};
 
 /// Handle REST `POST /v1/vector/hybrid` or `POST /v1/tables/{table}/vectors/hybrid`.
 pub fn handle_rest_hybrid_search(
@@ -233,7 +234,7 @@ pub(crate) fn execute_hybrid_query_with_stats(
                 hydrate_missing_items(schema, &missing_keys, req.consistent_read, None, executor)?;
             for hit in &mut merged.items {
                 if hit.item.is_none()
-                    && let Some(item) = hydrated.remove(&canonical_key_bytes(&hit.key))
+                    && let Some(item) = hydrated.remove(&canonical_key_bytes(&hit.key)?)
                 {
                     hit.item = Some(item);
                     hydrated_items += 1;
@@ -315,7 +316,7 @@ pub(crate) fn execute_multivec_query_with_stats(
                 hydrate_missing_items(schema, &missing_keys, req.consistent_read, None, executor)?;
             for hit in &mut merged.items {
                 if hit.item.is_none()
-                    && let Some(item) = hydrated.remove(&canonical_key_bytes(&hit.key))
+                    && let Some(item) = hydrated.remove(&canonical_key_bytes(&hit.key)?)
                 {
                     hit.item = Some(item);
                     hydrated_items += 1;
@@ -357,183 +358,4 @@ fn exec_single_partition_vector<T>(
         }
         Err(err) => Err(DynamoErrorMapper::from_model_error(err)),
     }
-}
-
-/// Stateless global scatter-gather merge for `HybridQueryResp` across partitions.
-pub(crate) fn merge_hybrid_responses(
-    resps: Vec<HybridQueryResp>,
-    fusion: FusionStrategy,
-    top_k: usize,
-) -> HybridQueryResp {
-    let mut plans = Vec::with_capacity(resps.len());
-    let mut dedup: HashMap<Vec<u8>, HybridScoredItem> = HashMap::new();
-
-    for resp in resps {
-        if let Some(p) = resp.plan {
-            plans.push(p);
-        }
-        for hit in resp.items {
-            let kbytes = canonical_key_bytes(&hit.key);
-            if let Some(existing) = dedup.get_mut(&kbytes) {
-                if hit.score.total_cmp(&existing.score) == Ordering::Greater {
-                    existing.score = hit.score;
-                }
-                if existing.item.is_none() && hit.item.is_some() {
-                    existing.item = hit.item;
-                }
-                existing.dense_rank = min_opt_rank(existing.dense_rank, hit.dense_rank);
-                existing.sparse_rank = min_opt_rank(existing.sparse_rank, hit.sparse_rank);
-            } else {
-                dedup.insert(kbytes, hit);
-            }
-        }
-    }
-
-    let mut entries: Vec<(HybridScoredItem, Vec<u8>)> =
-        dedup.into_iter().map(|(k, h)| (h, k)).collect();
-    if let FusionStrategy::Rrf { k } = fusion {
-        apply_global_rrf(&mut entries, k);
-    }
-
-    entries.sort_by(|(a, ak), (b, bk)| b.score.total_cmp(&a.score).then_with(|| ak.cmp(bk)));
-    entries.truncate(top_k);
-    HybridQueryResp {
-        items: entries.into_iter().map(|(h, _)| h).collect(),
-        plan: aggregate_query_plans(&plans),
-    }
-}
-
-fn apply_global_rrf(entries: &mut [(HybridScoredItem, Vec<u8>)], k: u32) {
-    let mut dense_order: Vec<usize> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(i, (h, _))| h.dense_rank.map(|_| i))
-        .collect();
-    dense_order.sort_by(|&ia, &ib| {
-        let (a, ak) = &entries[ia];
-        let (b, bk) = &entries[ib];
-        a.dense_rank
-            .cmp(&b.dense_rank)
-            .then_with(|| b.score.total_cmp(&a.score))
-            .then_with(|| ak.cmp(bk))
-    });
-    for (pos, idx) in dense_order.into_iter().enumerate() {
-        entries[idx].0.dense_rank = Some((pos as u32).saturating_add(1));
-    }
-
-    let mut sparse_order: Vec<usize> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(i, (h, _))| h.sparse_rank.map(|_| i))
-        .collect();
-    sparse_order.sort_by(|&ia, &ib| {
-        let (a, ak) = &entries[ia];
-        let (b, bk) = &entries[ib];
-        a.sparse_rank
-            .cmp(&b.sparse_rank)
-            .then_with(|| b.score.total_cmp(&a.score))
-            .then_with(|| ak.cmp(bk))
-    });
-    for (pos, idx) in sparse_order.into_iter().enumerate() {
-        entries[idx].0.sparse_rank = Some((pos as u32).saturating_add(1));
-    }
-
-    let k_f64 = f64::from(k);
-    for (item, _) in entries.iter_mut() {
-        if item.dense_rank.is_some() || item.sparse_rank.is_some() {
-            let mut score = 0.0_f64;
-            if let Some(dr) = item.dense_rank {
-                score += 1.0 / (k_f64 + f64::from(dr));
-            }
-            if let Some(sr) = item.sparse_rank {
-                score += 1.0 / (k_f64 + f64::from(sr));
-            }
-            item.score = score as f32;
-        }
-    }
-}
-
-/// Stateless global scatter-gather merge for `MultiVectorQueryResp` (`MaxSim`) across partitions.
-pub(crate) fn merge_multivec_responses(
-    resps: Vec<MultiVectorQueryResp>,
-    top_k: usize,
-) -> MultiVectorQueryResp {
-    let mut plans = Vec::with_capacity(resps.len());
-    let mut dedup: HashMap<Vec<u8>, ScoredTableItem> = HashMap::new();
-
-    for resp in resps {
-        if let Some(p) = resp.plan {
-            plans.push(p);
-        }
-        for hit in resp.items {
-            let kbytes = canonical_key_bytes(&hit.key);
-            if let Some(existing) = dedup.get_mut(&kbytes) {
-                if hit.score.total_cmp(&existing.score) == Ordering::Greater {
-                    existing.score = hit.score;
-                    if hit.item.is_some() {
-                        existing.item = hit.item;
-                    }
-                } else if existing.item.is_none() && hit.item.is_some() {
-                    existing.item = hit.item;
-                }
-            } else {
-                dedup.insert(kbytes, hit);
-            }
-        }
-    }
-
-    let mut entries: Vec<(ScoredTableItem, Vec<u8>)> =
-        dedup.into_iter().map(|(k, h)| (h, k)).collect();
-    entries.sort_by(|(a, ak), (b, bk)| b.score.total_cmp(&a.score).then_with(|| ak.cmp(bk)));
-    entries.truncate(top_k);
-    MultiVectorQueryResp {
-        items: entries.into_iter().map(|(h, _)| h).collect(),
-        plan: aggregate_query_plans(&plans),
-    }
-}
-
-fn aggregate_query_plans(plans: &[QueryPlanInfo]) -> Option<QueryPlanInfo> {
-    let first = plans.first()?;
-    let mut total_candidates = 0u64;
-    let mut weighted_sel = 0u128;
-    let mut sum_sel = 0u64;
-    let mut best_path = first.execution_path;
-    let mut best_candidates = 0u64;
-
-    for plan in plans {
-        total_candidates = total_candidates.saturating_add(plan.estimated_candidates);
-        weighted_sel = weighted_sel.saturating_add(
-            u128::from(plan.estimated_candidates) * u128::from(plan.selectivity_bps),
-        );
-        sum_sel = sum_sel.saturating_add(u64::from(plan.selectivity_bps));
-        if plan.estimated_candidates >= best_candidates {
-            best_candidates = plan.estimated_candidates;
-            best_path = plan.execution_path;
-        }
-    }
-
-    let selectivity_bps = if total_candidates > 0 {
-        (weighted_sel / u128::from(total_candidates)).min(10_000) as u16
-    } else {
-        (sum_sel / (plans.len() as u64)).min(10_000) as u16
-    };
-
-    Some(QueryPlanInfo {
-        execution_path: best_path,
-        estimated_candidates: total_candidates,
-        selectivity_bps,
-    })
-}
-
-fn min_opt_rank(a: Option<u32>, b: Option<u32>) -> Option<u32> {
-    match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (Some(x), None) | (None, Some(x)) => Some(x),
-        (None, None) => None,
-    }
-}
-
-fn canonical_key_bytes(key: &TableKey) -> Vec<u8> {
-    key.encode_composite_key()
-        .unwrap_or_else(|_| format!("{key:?}").into_bytes())
 }

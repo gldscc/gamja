@@ -1,6 +1,7 @@
 //! CSI management of kernel-owned devices. The helper exits after handing off sockets.
 use crate::{config::Credentials, kernel_map, protocol::PublishGrant};
 use contracts::block::VolumeId;
+use model::ExponentialBackoff;
 use std::{
     fs::{self, OpenOptions},
     io::{self, Write},
@@ -57,15 +58,7 @@ fn helper_error(operation: &str, output: &Output) -> io::Error {
     ))
 }
 
-fn device_ready_backoff(attempt: usize) -> Duration {
-    let millis = match attempt {
-        0 => 2,
-        1 => 5,
-        2 => 10,
-        _ => 20,
-    };
-    Duration::from_millis(millis)
-}
+const DEVICE_READY_BACKOFF: ExponentialBackoff = ExponentialBackoff::from_millis(2, 20);
 
 fn sleep_device_ready(delay: Duration) {
     // Runs inside `Serial::run`'s `spawn_blocking` pool; wrap in `block_in_place`
@@ -86,7 +79,7 @@ fn wait_for_device_ready_with<F>(deadline: Instant, mut probe: F) -> io::Result<
 where
     F: FnMut() -> io::Result<bool>,
 {
-    let mut attempt = 0usize;
+    let mut backoff = DEVICE_READY_BACKOFF;
     loop {
         match probe() {
             Ok(true) => return Ok(()),
@@ -98,8 +91,7 @@ where
                 if remaining.is_zero() {
                     return Err(error);
                 }
-                sleep_device_ready(device_ready_backoff(attempt).min(remaining));
-                attempt = attempt.saturating_add(1);
+                sleep_device_ready(backoff.next_delay().min(remaining));
             }
             Err(error) => return Err(error),
         }
@@ -263,11 +255,13 @@ mod tests {
 
     #[test]
     fn device_ready_backoff_progresses_and_clamps() {
-        let actual: Vec<Duration> = (0..5).map(device_ready_backoff).collect();
+        let mut backoff = DEVICE_READY_BACKOFF;
+        let actual: Vec<Duration> = (0..6).map(|_| backoff.next_delay()).collect();
         let expected = vec![
             Duration::from_millis(2),
-            Duration::from_millis(5),
-            Duration::from_millis(10),
+            Duration::from_millis(4),
+            Duration::from_millis(8),
+            Duration::from_millis(16),
             Duration::from_millis(20),
             Duration::from_millis(20),
         ];

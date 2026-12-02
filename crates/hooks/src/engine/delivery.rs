@@ -7,7 +7,8 @@ use crate::{
     secret::{GAMJA_SIGNATURE_HEADER, HookSecret, sign_hmac_sha256},
 };
 use contracts::events::{CloudEvent, HookConfig};
-use std::{sync::atomic::Ordering, time::Duration};
+use model::ExponentialBackoff;
+use std::sync::atomic::Ordering;
 
 enum HookGateOutcome {
     Deliver(HookConfig, Option<HookSecret>),
@@ -100,6 +101,10 @@ impl HookEngine {
         signature: Option<&str>,
     ) -> DeliveryOutcome {
         let total_attempts = self.config.max_retries.saturating_add(1);
+        let mut backoff = ExponentialBackoff::from_millis(
+            self.config.base_backoff_ms,
+            self.config.max_backoff_ms,
+        );
         let mut last_http_status = None;
         let mut last_error = String::new();
         let mut delivered = false;
@@ -135,9 +140,9 @@ impl HookEngine {
             }
 
             if attempt < total_attempts {
-                let backoff = self.retry_backoff_ms(attempt);
-                if backoff > 0 {
-                    tokio::time::sleep(Duration::from_millis(backoff)).await;
+                let delay = backoff.next_delay();
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
                 }
             }
         }
@@ -148,14 +153,6 @@ impl HookEngine {
             last_http_status,
             last_error,
         }
-    }
-
-    fn retry_backoff_ms(&self, attempt: u32) -> u64 {
-        let shift = (attempt - 1).min(16);
-        self.config
-            .base_backoff_ms
-            .saturating_mul(1u64 << shift)
-            .min(self.config.max_backoff_ms)
     }
 }
 

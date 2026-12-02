@@ -6,7 +6,7 @@ mod power;
 
 use crate::config;
 use kubernetes::Kubernetes;
-use model::{Error, Result};
+use model::{Error, ExponentialBackoff, Result};
 use power::Redfish;
 use serde::Deserialize;
 use std::{
@@ -19,7 +19,8 @@ use std::{
 
 const POD_RECOVERY_LABEL: &str = "storage.gamja.io/fast-failover";
 const OUT_OF_SERVICE: &str = "node.kubernetes.io/out-of-service";
-const POD_RECOVERY_BACKOFF_MS: [u64; 5] = [0, 25, 50, 100, 200];
+const POD_RECOVERY_MAX_ATTEMPTS: usize = 5;
+const POD_RECOVERY_BACKOFF: ExponentialBackoff = ExponentialBackoff::from_millis(25, 200);
 
 struct PendingPodRecovery {
     worker: String,
@@ -326,12 +327,13 @@ where
     F: FnMut(Vec<PendingPodRecovery>) -> Fut,
     Fut: Future<Output = Vec<PendingPodRecovery>>,
 {
-    for delay_ms in POD_RECOVERY_BACKOFF_MS {
+    let mut backoff = POD_RECOVERY_BACKOFF;
+    for attempt in 0..POD_RECOVERY_MAX_ATTEMPTS {
         if pending.is_empty() {
             break;
         }
-        if delay_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        if attempt > 0 {
+            tokio::time::sleep(backoff.next_delay()).await;
         }
         pending = step(pending).await;
     }
