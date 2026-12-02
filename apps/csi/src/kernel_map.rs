@@ -103,7 +103,7 @@ mod tests {
                 .arg(drv.join("map.c"))
                 .arg("-I")
                 .arg(&drv)
-                .arg(ws.join("dev/benchmarks/block-csi/kernel-map/map_check.c"))
+                .arg(ws.join("drivers/block/tests/map_check.c"))
                 .status()
                 .unwrap()
                 .success()

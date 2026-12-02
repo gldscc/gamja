@@ -83,13 +83,13 @@ validate_target() {
   case "$1" in
     [a-z]*) ;;
     *)
-      echo "error: invalid target '$1' (run 'bash dev/checks/run.sh --help' for usage)" >&2
+      echo "error: invalid target '$1' (run 'bash scripts/ci/run.sh --help' for usage)" >&2
       exit 2
       ;;
   esac
   case "$1" in
     *[!a-z0-9_-]*)
-      echo "error: invalid target '$1' (run 'bash dev/checks/run.sh --help' for usage)" >&2
+      echo "error: invalid target '$1' (run 'bash scripts/ci/run.sh --help' for usage)" >&2
       exit 2
       ;;
   esac
@@ -181,10 +181,10 @@ dispatch_build() {
       build_msa_bins ${1+"$@"}
       ;;
     affected)
-      exec python3 dev/checks/affected.py build ${1+"$@"}
+      exec python3 scripts/ci/affected.py build ${1+"$@"}
       ;;
     changed)
-      exec python3 dev/checks/affected.py build --changed-only ${1+"$@"}
+      exec python3 scripts/ci/affected.py build --changed-only ${1+"$@"}
       ;;
     web)
       exec npm --prefix crates/dashboard/web run build ${1+"$@"}
@@ -207,7 +207,7 @@ dispatch_build() {
 
 dispatch_test() {
   if [[ $# -eq 0 ]]; then
-    exec python3 dev/checks/affected.py test
+    exec python3 scripts/ci/affected.py test
   fi
 
   case "$1" in
@@ -216,7 +216,7 @@ dispatch_test() {
       exit 0
       ;;
     -*)
-      exec python3 dev/checks/affected.py test "$@"
+      exec python3 scripts/ci/affected.py test "$@"
       ;;
   esac
 
@@ -224,10 +224,10 @@ dispatch_test() {
   shift
   case "${target}" in
     affected)
-      exec python3 dev/checks/affected.py test ${1+"$@"}
+      exec python3 scripts/ci/affected.py test ${1+"$@"}
       ;;
     changed)
-      exec python3 dev/checks/affected.py test --changed-only ${1+"$@"}
+      exec python3 scripts/ci/affected.py test --changed-only ${1+"$@"}
       ;;
     web)
       ensure_console_web_dist
@@ -235,23 +235,23 @@ dispatch_test() {
       ;;
     e2e)
       build_msa_bins
-      exec env GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file dev/nextest.toml --locked -p gamja --profile e2e ${1+"$@"}
+      exec env GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file .config/nextest.toml --locked -p gamja --profile e2e ${1+"$@"}
       ;;
     fast)
       build_msa_bins
-      exec env GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile fast ${1+"$@"}
+      exec env GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile fast ${1+"$@"}
       ;;
     durability)
       build_msa_bins
-      exec env GAMJA_TEST_FAST_SYNC=0 cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile durability ${1+"$@"}
+      exec env GAMJA_TEST_FAST_SYNC=0 cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile durability ${1+"$@"}
       ;;
     heavy)
-      exec env GAMJA_TEST_FAST_SYNC=0 cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile heavy --run-ignored only ${1+"$@"}
+      exec env GAMJA_TEST_FAST_SYNC=0 cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile heavy --run-ignored only ${1+"$@"}
       ;;
     all)
       build_msa_bins
-      env GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile fast ${1+"$@"}
-      exec env GAMJA_TEST_FAST_SYNC=0 cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile durability ${1+"$@"}
+      env GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile fast ${1+"$@"}
+      exec env GAMJA_TEST_FAST_SYNC=0 cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile durability ${1+"$@"}
       ;;
     *)
       validate_target "${target}"
@@ -260,7 +260,7 @@ dispatch_test() {
       if [[ "${pkg}" == "gamja" ]]; then
         build_msa_bins
       fi
-      exec env GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file dev/nextest.toml --locked -p "${pkg}" --profile fast ${1+"$@"}
+      exec env GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file .config/nextest.toml --locked -p "${pkg}" --profile fast ${1+"$@"}
       ;;
   esac
 }
@@ -268,7 +268,7 @@ dispatch_test() {
 dispatch_check() {
   if [[ $# -eq 0 ]]; then
     cargo fmt --all --check
-    exec python3 dev/checks/affected.py lint
+    exec python3 scripts/ci/affected.py lint
   fi
 
   case "$1" in
@@ -278,7 +278,7 @@ dispatch_check() {
       ;;
     -*)
       cargo fmt --all --check
-      exec python3 dev/checks/affected.py lint "$@"
+      exec python3 scripts/ci/affected.py lint "$@"
       ;;
   esac
 
@@ -287,18 +287,18 @@ dispatch_check() {
   case "${target}" in
     affected)
       cargo fmt --all --check
-      exec python3 dev/checks/affected.py lint ${1+"$@"}
+      exec python3 scripts/ci/affected.py lint ${1+"$@"}
       ;;
     changed)
       cargo fmt --all --check
-      exec python3 dev/checks/affected.py lint --changed-only ${1+"$@"}
+      exec python3 scripts/ci/affected.py lint --changed-only ${1+"$@"}
       ;;
     fmt)
       exec cargo fmt --all --check ${1+"$@"}
       ;;
     lint)
       ensure_console_web_dist
-      bash dev/checks/dag.sh
+      bash scripts/ci/dag.sh
       exec cargo clippy --locked --workspace --all-targets ${1+"$@"} -- -D warnings
       ;;
     web)
@@ -308,15 +308,15 @@ dispatch_check() {
       ;;
     deploy)
       build_msa_bins
-      exec python3 dev/checks/deploy.py ${1+"$@"}
+      exec python3 scripts/ci/deploy.py ${1+"$@"}
       ;;
     all)
       cargo fmt --all --check
       ensure_console_web_dist
-      bash dev/checks/dag.sh
+      bash scripts/ci/dag.sh
       cargo clippy --locked --workspace --all-targets -- -D warnings
       build_msa_bins
-      exec python3 dev/checks/deploy.py
+      exec python3 scripts/ci/deploy.py
       ;;
     docker|helm)
       echo "error: use 'mise run check deploy ${target}' instead of 'mise run check ${target}'" >&2

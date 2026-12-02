@@ -299,7 +299,7 @@ def check_helm(bin_dir: Path):
     if not shutil.which("helm") or not shutil.which("ruby"):
         raise SystemExit("Helm and Ruby's standard YAML parser are required for chart validation")
     environment = dict(os.environ, GAMJA_BIN_DIR=str(bin_dir))
-    output = run([sys.executable, str(ROOT / "dev/helm/tests/check.py")], environment=environment)
+    output = run([sys.executable, str(ROOT / "deploy/helm/tests/check.py")], environment=environment)
     print(output.strip())
     check_helm_autopilot(bin_dir)
 

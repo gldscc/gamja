@@ -511,7 +511,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shield_policy_validation_exemptions_and_legacy_compat() -> Result<()> {
+    fn shield_policy_validation_exemptions_and_defaults() -> Result<()> {
         let mut p = ShieldPolicy::default();
         p.validate()?;
         assert!(p.enabled && (p.compression_ratio_floor - 0.96).abs() < f64::EPSILON);
@@ -598,33 +598,35 @@ mod tests {
             assert_eq!(p.is_exempt(pr, bk), ok);
         }
 
-        let leg_p: ShieldPolicy = serde_json::from_value(serde_json::json!({
+        let minimal_policy: ShieldPolicy = serde_json::from_value(serde_json::json!({
             "enabled": true, "compression_ratio_floor": 0.96, "min_burst_ops": 32,
             "min_burst_bytes": 1048576, "window_secs": 30, "auto_worm_freeze": true,
             "auto_quarantine_principal": true, "worm_retain_secs": 86400
         }))
         .map_err(|_| Error::InvalidArgument("policy json decode"))?;
-        leg_p.validate()?;
-        assert!(leg_p.exempt_principals.is_empty() && leg_p.exempt_buckets.is_empty());
+        minimal_policy.validate()?;
+        assert!(
+            minimal_policy.exempt_principals.is_empty() && minimal_policy.exempt_buckets.is_empty()
+        );
 
-        let leg_a: RansomwareAlertPayload = serde_json::from_value(serde_json::json!({
+        let minimal_alert: RansomwareAlertPayload = serde_json::from_value(serde_json::json!({
             "principal_id": "user:alice", "bucket": "docs", "burst_ops": 32,
             "burst_bytes": 2097152, "observed_ratio_pct": 98, "window_secs": 30,
             "pre_infection_generation": 10, "sample_keys": ["report.json"],
             "detected_at_ms": 1700000000000u64
         }))
         .map_err(|_| Error::InvalidArgument("alert json decode"))?;
-        leg_a.validate()?;
+        minimal_alert.validate()?;
         assert_eq!(
             (
-                leg_a.overwrite_ops,
-                leg_a.delete_ops,
-                leg_a.extension_mutated_ops,
-                leg_a.ransom_note_detected
+                minimal_alert.overwrite_ops,
+                minimal_alert.delete_ops,
+                minimal_alert.extension_mutated_ops,
+                minimal_alert.ransom_note_detected
             ),
             (0, 0, 0, false)
         );
-        assert!(!leg_a.has_definite_ransomware_signal());
+        assert!(!minimal_alert.has_definite_ransomware_signal());
         Ok(())
     }
 
@@ -650,7 +652,7 @@ mod tests {
                 && lock.can_expire_at(2_000_000)
                 && lock.can_expire_at(2_500_000)
         );
-        // Verify flattened wire JSON matches Dashboard Web & legacy persisted shape exactly.
+        // Verify flattened wire JSON matches Dashboard Web persisted shape exactly.
         let lock_json = serde_json::to_value(&lock).unwrap();
         assert_eq!(
             lock_json,

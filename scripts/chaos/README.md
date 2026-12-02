@@ -1,7 +1,7 @@
-# Deterministic Chaos & Fault-Injection Harness (`dev/chaos`)
+# Deterministic Chaos & Fault-Injection Harness (`scripts/chaos`)
 
-Reproducible fault-injection scenarios and runner harness for PR #29 (`events-hooks-telemetry-autopilot-chaos`).
-All scenarios declare explicit resource bounds, deterministic fault parameters, recovery SLOs, and strict **RPO = 0** verification checks aligned with [AGENTS.md](../../AGENTS.md) and [dev/checks/README.md](../checks/README.md).
+Reproducible fault-injection scenarios and runner harness.
+All scenarios declare explicit resource bounds, deterministic fault parameters, recovery SLOs, and strict **RPO = 0** verification checks aligned with [AGENTS.md](../../AGENTS.md) and [scripts/ci/README.md](../ci/README.md).
 
 ## Files
 
@@ -24,7 +24,7 @@ All scenarios declare explicit resource bounds, deterministic fault parameters, 
 
 ## Resource Limits & Execution Modes
 
-`run_chaos.sh` supports two bounded profiles defined in [scenarios.json](scenarios.json) and aligned with [dev/benchmarks/environment.example](../benchmarks/environment.example) and [dev/nextest.toml](../nextest.toml):
+`run_chaos.sh` supports two bounded profiles defined in [scenarios.json](scenarios.json) and aligned with [.config/nextest.toml](../../.config/nextest.toml):
 
 | Mode | Flag | `GAMJA_TEST_FAST_SYNC` | Nextest Profile | Envelope Bounds | Intended Use |
 | --- | --- | --- | --- | --- | --- |
@@ -39,16 +39,16 @@ All scenarios declare explicit resource bounds, deterministic fault parameters, 
 
 ```sh
 # 1. Validate scenarios.json and list all configured scenarios
-./dev/chaos/run_chaos.sh --list
+./scripts/chaos/run_chaos.sh --list
 
 # 2. Preview exact nextest commands, resource bounds, and cleanup plan without running
-./dev/chaos/run_chaos.sh --dry-run --quick --scenario leader_kill
+./scripts/chaos/run_chaos.sh --dry-run --quick --scenario leader_kill
 
 # 3. Run a single scenario in fast deterministic mode
-./dev/chaos/run_chaos.sh --quick --scenario bit_rot_corrupt_shard
+./scripts/chaos/run_chaos.sh --quick --scenario bit_rot_corrupt_shard
 
 # 4. Run the full suite in quick mode
-./dev/chaos/run_chaos.sh --quick
+./scripts/chaos/run_chaos.sh --quick
 ```
 
 ### CI / Durability Gate (`GAMJA_TEST_FAST_SYNC=0`)
@@ -57,10 +57,10 @@ In Linux CI (or an isolated Colima Linux ARM64 VM with `4` vCPUs and `6 GiB` RAM
 
 ```sh
 # Require the wired chaos_nemesis integration target and run full durability checks
-./dev/chaos/run_chaos.sh --lab --require-target
+./scripts/chaos/run_chaos.sh --lab --require-target
 
 # Or run an individual scenario in lab durability mode
-./dev/chaos/run_chaos.sh --lab --scenario leader_kill --require-target
+./scripts/chaos/run_chaos.sh --lab --scenario leader_kill --require-target
 ```
 
 When `chaos_nemesis` is not yet wired in Cargo workspace metadata (pre-Wave 2), `run_chaos.sh` validates `scenarios.json`, checks prerequisites (`cargo`, `cargo-nextest`, `python3`), and exits cleanly after printing the pre-check summary unless `--require-target` is passed.

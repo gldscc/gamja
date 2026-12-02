@@ -212,15 +212,21 @@ mod tests {
         );
         assert!(Policy::parse_session_policy(&oversized).is_err());
 
-        let legacy_json = r#"{
-            "role_arn": "arn:aws:iam::123456789012:role/reader",
-            "issuer": "https://idp.example.test",
-            "enabled": true,
-            "policy_json": "{\"Statement\":[{\"Effect\":\"Allow\",\"Action\":\"s3:GetObject\",\"Resource\":\"*\"}]}"
-        }"#;
-        let mut mapping: Mapping = serde_json::from_str(legacy_json).unwrap();
-        assert!(mapping.trusted_principals.is_empty());
-        assert!(mapping.external_id.is_none());
+        let mut mapping = Mapping {
+            role_arn: "arn:aws:iam::123456789012:role/reader".into(),
+            issuer: "https://idp.example.test".into(),
+            subjects_any: Vec::new(),
+            groups_any: Vec::new(),
+            roles_any: Vec::new(),
+            allow_any_authenticated: false,
+            console_admin: false,
+            enabled: true,
+            policy_json:
+                r#"{"Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#
+                    .into(),
+            trusted_principals: Vec::new(),
+            external_id: None,
+        };
         assert!(mapping.trusts_principal(&["oidc:any"]));
         assert!(mapping.verify_external_id(None));
 
