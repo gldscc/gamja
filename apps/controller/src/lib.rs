@@ -15,12 +15,18 @@ pub mod failover;
 pub mod liveness;
 mod ops_api;
 mod ops_telemetry;
+pub mod planes;
 mod service_ctx;
 pub mod store;
 pub mod svc;
 mod table_api;
 mod table_split;
 mod tree;
+
+pub use planes::{
+    DurableControlPlane, EphemeralControlPlane, EphemeralRuntime, PeerHealth, PeerHealthTable,
+    SelfReplicaView,
+};
 
 use config::{ControllerConfig, ensure_single_node_pki, init_cluster};
 use consensus::{ConsensusEngine, ConsensusRole};
@@ -43,6 +49,7 @@ use transport::{
 pub struct ControllerNode {
     config: ControllerConfig,
     store: Arc<ControllerStore>,
+    ephemeral: Arc<EphemeralRuntime>,
     consensus: Arc<ConsensusEngine>,
     failover: Option<FailoverReconciler>,
     hooks_worker: Option<SupervisedWorker>,
@@ -67,9 +74,17 @@ impl ControllerNode {
             config.replica_id,
             config.state_capacity_bytes,
         )?);
-        let consensus = ConsensusEngine::new(
+        let leader_grace_ms = config.heartbeat_interval_ms.saturating_mul(2);
+        let ephemeral = Arc::new(EphemeralRuntime::new(
+            leader_grace_ms,
+            &config.peers,
+            &store,
+        )?);
+        let ephemeral_port: Arc<dyn EphemeralControlPlane> = ephemeral.clone();
+        let consensus = ConsensusEngine::with_ephemeral(
             config.clone(),
             store.clone(),
+            ephemeral_port,
             ca_pem.clone(),
             cert_pem.clone(),
             key_pem.clone(),
@@ -115,6 +130,7 @@ impl ControllerNode {
         Ok(Self {
             config,
             store,
+            ephemeral,
             consensus,
             failover,
             hooks_worker,
@@ -155,6 +171,21 @@ impl ControllerNode {
 
     pub fn consensus(&self) -> &Arc<ConsensusEngine> {
         &self.consensus
+    }
+
+    /// Explicit [`DurableControlPlane`] facade for Raft-replicated state and proposals.
+    pub fn durable(&self) -> &dyn DurableControlPlane {
+        self.consensus.as_ref()
+    }
+
+    /// Explicit [`EphemeralControlPlane`] facade for volatile heartbeats, peer health, and telemetry.
+    pub fn ephemeral(&self) -> &dyn EphemeralControlPlane {
+        self.ephemeral.as_ref()
+    }
+
+    /// Access the concrete in-memory [`EphemeralRuntime`] owned by this controller node.
+    pub fn ephemeral_runtime(&self) -> &Arc<EphemeralRuntime> {
+        &self.ephemeral
     }
 
     pub fn is_finished(&self) -> bool {

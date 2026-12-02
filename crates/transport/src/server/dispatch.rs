@@ -3,6 +3,7 @@ use super::{
     blob, block, catalog, files,
     limits::{self, InboundBody},
     metadata, objects, rbac,
+    registry::{ExtensionContext, ExtensionRoute},
     routes::{
         self, AgentRoute, BlobRoute, BlockRoute, DispatchTarget, FilesRoute, ObjectRoute,
         TableRoute,
@@ -169,22 +170,84 @@ async fn dispatch_request(request: RpcRequest, state: &Arc<ServerState>) -> Resp
         return reply_error(Error::InvalidArgument("invalid RPC content type"));
     }
 
-    let Some(route) = routes::lookup_by_path(request.path()) else {
-        return reply_error(Error::InvalidArgument("unknown RPC service path"));
-    };
     let principal = request.peer().map(|p| &p.principal);
-    let authorized = match rbac::authorize_resolved_route(
-        route,
-        request.headers(),
-        state.config.enforces_role_rbac(),
-        principal,
-        state.config.allow_console_admin,
-    ) {
-        Ok(scope) => scope,
-        Err(error) => return reply_error(error),
-    };
+    if let Some(route) = routes::lookup_by_path(request.path()) {
+        let authorized = match rbac::authorize_resolved_route(
+            route,
+            request.headers(),
+            state.config.enforces_role_rbac(),
+            principal,
+            state.config.allow_console_admin,
+        ) {
+            Ok(scope) => scope,
+            Err(error) => return reply_error(error),
+        };
+        return dispatch_authorized_route(route.target, request, authorized, state).await;
+    }
 
-    dispatch_authorized_route(route.target, request, authorized, state).await
+    if let Some(extension_route) = state.services.extensions.get(request.path()) {
+        if let Err(error) = rbac::authorize_extension_route(
+            extension_route.rbac(),
+            state.config.enforces_role_rbac(),
+            principal,
+        ) {
+            return reply_error(error);
+        }
+        return dispatch_extension_route(extension_route, request, state).await;
+    }
+
+    reply_error(Error::InvalidArgument("unknown RPC service path"))
+}
+
+async fn dispatch_extension_route(
+    route: &ExtensionRoute,
+    request: RpcRequest,
+    state: &ServerState,
+) -> Response<ResponseBody> {
+    let RpcRequest {
+        path,
+        headers,
+        peer,
+        body,
+    } = request;
+    let (mut prepared, payload) =
+        match work::prepare_message_bytes(body, state, route.io_class(), route.max_body_bytes())
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => return reply_error(error),
+        };
+    let (peer, fingerprint) = match peer {
+        Some(p) => {
+            let fp = p.fingerprint;
+            let principal = Arc::try_unwrap(p)
+                .map_or_else(|arc| arc.principal.clone(), |owned| owned.principal);
+            (Some(principal), Some(fp))
+        }
+        None => (None, None),
+    };
+    let trace = prepared.trace().cloned();
+    prepared.observe_worker_start();
+    let ctx = ExtensionContext {
+        path,
+        headers,
+        peer,
+        fingerprint,
+        body: payload,
+    };
+    let outcome =
+        tokio::time::timeout(state.config.request_timeout, route.handler().handle(ctx)).await;
+    prepared.observe_worker_done();
+    drop(prepared);
+
+    let resp = match outcome {
+        Ok(Ok(bytes)) => response(200, bytes),
+        Ok(Err(error)) => reply_error(error),
+        Err(_) => reply_error(Error::OutcomeUnknown(
+            "RPC extension handler timed out".into(),
+        )),
+    };
+    work::observed_reply(resp, trace.as_ref())
 }
 
 async fn dispatch_authorized_route(
@@ -413,7 +476,7 @@ async fn dispatch_files(
     }
 }
 
-fn is_controller_json_path(path: &str) -> bool {
+pub(super) fn is_controller_json_path(path: &str) -> bool {
     path.starts_with("/v1/ctrl/")
         || matches!(path, "/v1/owners" | "/v1/placements" | "/v1/authorize")
 }

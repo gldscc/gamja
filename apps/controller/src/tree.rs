@@ -5,6 +5,7 @@ use crate::{
     api::{error_response, ok_json, propose_error_response},
     audit::AuditInput,
     consensus::ConsensusEngine,
+    planes::{DurableControlPlane, EphemeralControlPlane},
     store::ControllerCommand,
     svc::autopilot,
 };
@@ -36,11 +37,19 @@ pub fn compute_sorted_live_nodes(agents: &[AgentRecord]) -> Vec<String> {
     nodes
 }
 
-/// Build the current epoch-stamped `ClusterMapEpoch` merged with Leader's `LivenessLeaseTable`.
+/// Build the current epoch-stamped `ClusterMapEpoch` merged with ephemeral liveness leases.
 pub fn build_cluster_map_epoch(consensus: &ConsensusEngine) -> Result<ClusterMapEpoch> {
-    let store = consensus.store();
+    consensus.ephemeral().cluster_map_epoch(consensus)
+}
+
+/// Build the current epoch-stamped `ClusterMapEpoch` strictly from the durable and ephemeral plane ports.
+pub(crate) fn build_cluster_map_epoch_from_planes(
+    durable: &dyn DurableControlPlane,
+    ephemeral: &dyn EphemeralControlPlane,
+) -> Result<ClusterMapEpoch> {
+    let store = durable.store();
     let meta = store.raft_meta();
-    let agents = consensus.liveness().merge_agents(store.list_agents()?);
+    let agents = ephemeral.merge_agents(store.list_agents()?);
     let unavailable_replicas: Vec<ReplicaId> = agents
         .iter()
         .filter(|a| matches!(a.node_state, NodeState::Fenced | NodeState::Maintenance))
@@ -111,14 +120,14 @@ pub(crate) fn handle_liveness_delta(
     let mut accepted_alive = 0usize;
     if let Some(reporter) = by_node.get(req.reporter_node_id.as_str()) {
         consensus
-            .liveness()
+            .ephemeral()
             .record_alive(reporter.replica_id, &reporter.node_id, now_ms);
     }
     let mut recover_to_active = Vec::new();
     for node_id in &req.alive_nodes {
         if let Some(agent) = by_node.get(node_id.as_str()) {
             consensus
-                .liveness()
+                .ephemeral()
                 .record_alive(agent.replica_id, node_id, now_ms);
             accepted_alive += 1;
             if agent.node_state == NodeState::Degraded {
@@ -181,7 +190,7 @@ pub(crate) fn handle_liveness_delta(
     }
 
     // Evaluate genuine Alive -> Dead reports via 1-commit AdvanceClusterEpoch (skipping during leader_grace_window).
-    if !consensus.liveness().in_leader_grace_window() {
+    if !consensus.ephemeral().in_leader_grace_window() {
         let mut dead_replicas: Vec<ReplicaId> = req
             .dead_nodes
             .iter()

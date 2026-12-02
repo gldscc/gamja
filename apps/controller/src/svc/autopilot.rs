@@ -131,7 +131,7 @@ pub fn evaluate_gray_failure_brake(
     let max_concurrent = (healthy_nodes / 10).max(1);
     if already_isolated_count.saturating_add(unique_candidates.len()) > max_concurrent {
         let evt = CloudEvent::new(
-            consensus.events().next_event_id("brake"),
+            consensus.ephemeral().next_event_id("brake"),
             source,
             "node.gray_failure_brake_triggered",
             now_ms,
@@ -146,7 +146,7 @@ pub fn evaluate_gray_failure_brake(
                 "max_concurrent_limit": max_concurrent,
             }),
         );
-        consensus.events().emit(evt.clone());
+        consensus.ephemeral().emit_event(evt.clone());
         return GrayFailureDecision {
             allowed: Vec::new(),
             blocked: unique_candidates,
@@ -185,7 +185,7 @@ pub fn evaluate_gray_failure_brake(
         if let Some((gid, remaining, quorum)) = breaks_group {
             blocked.push(cand);
             let evt = CloudEvent::new(
-                consensus.events().next_event_id("brake"),
+                consensus.ephemeral().next_event_id("brake"),
                 source.clone(),
                 "node.gray_failure_brake_triggered",
                 now_ms,
@@ -199,7 +199,7 @@ pub fn evaluate_gray_failure_brake(
                     "quorum_size": quorum,
                 }),
             );
-            consensus.events().emit(evt.clone());
+            consensus.ephemeral().emit_event(evt.clone());
             events.push(evt);
         } else {
             projected_isolated.insert(cand);
@@ -222,7 +222,7 @@ pub fn isolate_gray_failure_candidates(
     reason: &str,
 ) -> Result<GrayFailureDecision> {
     let store = consensus.store();
-    let agents = consensus.liveness().merge_agents(store.list_agents()?);
+    let agents = consensus.ephemeral().merge_agents(store.list_agents()?);
     let groups = store.list_replica_groups()?;
     let decision = evaluate_gray_failure_brake(consensus, &agents, &groups, candidates, reason);
 
@@ -284,7 +284,7 @@ pub(crate) fn handle_drain(
     }
     let store = consensus.store();
     let agents = match store.list_agents() {
-        Ok(a) => consensus.liveness().merge_agents(a),
+        Ok(a) => consensus.ephemeral().merge_agents(a),
         Err(err) => return error_response(err),
     };
     let Some(target_agent) = agents
@@ -474,7 +474,7 @@ pub(crate) fn handle_erasure_status(consensus: &ConsensusEngine) -> ControllerHt
     }
     let store = consensus.store();
     let agents = match store.list_agents() {
-        Ok(a) => consensus.liveness().merge_agents(a),
+        Ok(a) => consensus.ephemeral().merge_agents(a),
         Err(err) => return error_response(err),
     };
     let groups = match store.list_replica_groups_arc() {
@@ -531,5 +531,5 @@ pub(crate) fn handle_list_events(consensus: &ConsensusEngine) -> ControllerHttpR
     if let Err(err) = consensus.require_readable_quorum() {
         return propose_error_response(err);
     }
-    ok_json(&consensus.events().list())
+    ok_json(&consensus.ephemeral().list_events())
 }

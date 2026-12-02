@@ -233,6 +233,7 @@ pub fn start_outbox_dispatcher(consensus: Arc<ConsensusEngine>) -> Result<Superv
                 async move {
                     if consensus.is_leader() && consensus.has_active_quorum() {
                         let _ = consensus
+                            .ephemeral()
                             .hooks()
                             .dispatch_outbox_records(&consensus, &[record], None)
                             .await;

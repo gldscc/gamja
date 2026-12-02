@@ -5,7 +5,7 @@ use crate::{
 use contracts::{controller::LeaderRedirect, replication::ReplicaId};
 use model::Error;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
@@ -31,12 +31,6 @@ pub enum ConsensusRole {
     Leader,
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct PeerProgress {
-    pub(super) reachable: bool,
-    pub(super) durable_order: u64,
-}
-
 pub(super) struct ConsensusState {
     pub(super) role: ConsensusRole,
     pub(super) current_term: u64,
@@ -45,7 +39,6 @@ pub(super) struct ConsensusState {
     pub(super) election_deadline: Instant,
     pub(super) last_quorum_ack: Instant,
     pub(super) last_leader_contact: Instant,
-    pub(super) peer_progress: BTreeMap<ReplicaId, PeerProgress>,
     pub(super) ca_initialized: bool,
 }
 

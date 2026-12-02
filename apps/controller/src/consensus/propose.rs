@@ -1,7 +1,7 @@
 use super::{
     ConsensusEngine,
     peers::{PeerReplicateResult, replicate_to_single_peer},
-    types::{ConsensusRole, PeerProgress, PendingProposal, ProposeError},
+    types::{ConsensusRole, PendingProposal, ProposeError},
 };
 use crate::{
     ca::CaRootRecord,
@@ -357,16 +357,9 @@ impl ConsensusEngine {
                 Ok((peer_id, PeerReplicateResult::Accepted { durable_order })) => {
                     received += 1;
                     acks += 1;
-                    let mut st = self.state.lock_or_recover();
-                    st.peer_progress.insert(
-                        peer_id,
-                        PeerProgress {
-                            reachable: true,
-                            durable_order,
-                        },
-                    );
+                    self.ephemeral.record_peer_reachable(peer_id, durable_order);
                     if acks >= quorum {
-                        st.last_quorum_ack = Instant::now();
+                        self.state.lock_or_recover().last_quorum_ack = Instant::now();
                         return Ok(());
                     }
                 }
@@ -379,10 +372,7 @@ impl ConsensusEngine {
                 }
                 Ok((peer_id, PeerReplicateResult::Unavailable)) => {
                     received += 1;
-                    let mut st = self.state.lock_or_recover();
-                    if let Some(p) = st.peer_progress.get_mut(&peer_id) {
-                        p.reachable = false;
-                    }
+                    self.ephemeral.record_peer_unreachable(peer_id);
                 }
                 Err(_) => break,
             }

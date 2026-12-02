@@ -1,0 +1,417 @@
+use super::*;
+use crate::{
+    config::{
+        ControllerConfig, ControllerPeerConfig, DEFAULT_ELECTION_TIMEOUT_MAX_MS,
+        DEFAULT_ELECTION_TIMEOUT_MIN_MS, DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
+        DEFAULT_FAILOVER_GRACE_MS, DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_STATE_CAPACITY_BYTES,
+    },
+    consensus::{ConsensusEngine, ConsensusRole},
+    store::{ControllerCommand, ControllerStore},
+    svc::hooks::ControllerHooks,
+};
+use contracts::{
+    agent::{
+        AgentStatus, DiskGcStats, ElasticMemoryStats, MaintenanceKind, NodeState, StoreActivity,
+    },
+    controller::{AgentRecord, ClusterMapEpoch, ControllerPeerStatus, TopologyDelta},
+    events::{CloudEvent, EventSeverity},
+    ops::{ClusterTelemetrySummary, RollupWindow},
+    replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole},
+};
+use model::Result;
+use std::{
+    collections::BTreeMap,
+    net::{Ipv4Addr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+};
+use tempfile::tempdir;
+use zeroize::Zeroizing;
+
+fn mk_rep(byte: u8) -> ReplicaId {
+    ReplicaId([byte; 16])
+}
+
+fn mk_config(
+    dir: &std::path::Path,
+    gid: ReplicaGroupId,
+    rid: ReplicaId,
+    peers: Vec<ControllerPeerConfig>,
+) -> ControllerConfig {
+    ControllerConfig {
+        cluster_id: "plane-split-test".into(),
+        group_id: gid,
+        replica_id: rid,
+        node_id: "ctrl-1".into(),
+        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 7443)),
+        advertise_addr: "https://127.0.0.1:7443".into(),
+        metrics_bind: None,
+        state_dir: dir.to_path_buf(),
+        peers,
+        cert_dns_names: vec![],
+        cert_ip_addrs: vec![],
+        heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+        election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+        election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
+        failover_grace_ms: DEFAULT_FAILOVER_GRACE_MS,
+        failover_check_interval_ms: DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
+        state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
+    }
+}
+
+fn mk_agent(rid: ReplicaId, node_id: &str) -> AgentRecord {
+    AgentRecord {
+        replica_id: rid,
+        pool_id: "11".repeat(16),
+        node_id: node_id.to_owned(),
+        rack: "rack-a".into(),
+        rpc_addr: "10.0.0.1:7000".into(),
+        metrics_addr: None,
+        role: ReplicaRole::Standalone,
+        node_state: NodeState::Active,
+        last_heartbeat_ms: 1_000,
+        last_status: None,
+        zone: None,
+        media_class: None,
+        tier_role: None,
+        labels: BTreeMap::new(),
+        primary_affinity: None,
+    }
+}
+
+#[test]
+fn peer_health_table_tracks_reachability_and_preserves_last_durable_order() {
+    let p2 = ControllerPeerConfig {
+        replica_id: mk_rep(2),
+        node_id: "ctrl-2".into(),
+        addr: "https://127.0.0.1:7444".into(),
+    };
+    let p3 = ControllerPeerConfig {
+        replica_id: mk_rep(3),
+        node_id: "ctrl-3".into(),
+        addr: "https://127.0.0.1:7445".into(),
+    };
+    let table = PeerHealthTable::from_peers(&[p2.clone(), p3.clone()]);
+    assert_eq!(table.get(p2.replica_id), PeerHealth::default());
+
+    table.record_reachable(p2.replica_id, 42);
+    table.record_reachable(p3.replica_id, 40);
+    assert_eq!(
+        table.get(p2.replica_id),
+        PeerHealth {
+            reachable: true,
+            durable_order: 42
+        }
+    );
+
+    table.record_unreachable(p3.replica_id);
+    assert_eq!(
+        table.get(p3.replica_id),
+        PeerHealth {
+            reachable: false,
+            durable_order: 40
+        }
+    );
+
+    let peer_arcs = vec![Arc::new(p2), Arc::new(p3)];
+    let statuses = table.build_statuses(
+        SelfReplicaView {
+            replica_id: mk_rep(1),
+            node_id: "ctrl-1",
+            addr: "https://127.0.0.1:7443",
+            durable_order: 45,
+            is_leader: true,
+            leader_id: Some(mk_rep(1)),
+        },
+        &peer_arcs,
+    );
+    assert_eq!(statuses.len(), 3);
+    assert_eq!(statuses[0].node_id, "ctrl-1");
+    assert!(statuses[0].is_leader && statuses[0].reachable && statuses[0].durable_order == 45);
+    assert_eq!(statuses[1].node_id, "ctrl-2");
+    assert!(!statuses[1].is_leader && statuses[1].reachable && statuses[1].durable_order == 42);
+    assert_eq!(statuses[2].node_id, "ctrl-3");
+    assert!(!statuses[2].is_leader && !statuses[2].reachable && statuses[2].durable_order == 40);
+}
+
+#[test]
+fn ephemeral_plane_absorbs_heartbeats_events_and_telemetry_with_zero_raft_wal_syncs() -> Result<()>
+{
+    let dir = tempdir()?;
+    let (gid, rid) = (ReplicaGroupId([9; 16]), mk_rep(1));
+    let store = Arc::new(ControllerStore::open(dir.path(), gid, rid)?);
+    let cfg = mk_config(dir.path(), gid, rid, vec![]);
+    let ephemeral = Arc::new(EphemeralRuntime::new(5_000, &cfg.peers, &store)?);
+    let engine = ConsensusEngine::with_ephemeral(
+        cfg,
+        store.clone(),
+        ephemeral.clone(),
+        vec![],
+        vec![],
+        Zeroizing::new(vec![]),
+    )?;
+
+    let durable: &dyn DurableControlPlane = engine.as_ref();
+    let runtime: &dyn EphemeralControlPlane = ephemeral.as_ref();
+
+    assert_eq!(durable.role(), ConsensusRole::Leader);
+    assert!(durable.is_leader() && durable.has_active_quorum());
+    assert!(runtime.in_leader_grace_window());
+
+    let agent_rid = mk_rep(10);
+    durable
+        .propose(ControllerCommand::UpsertAgent {
+            record: Box::new(mk_agent(agent_rid, "agent-10")),
+        })
+        .unwrap()
+        .into_result()?;
+
+    let wal_before = durable.store().wal_sync_count();
+    let rev_before = durable.store().raft_meta().revision;
+
+    // High-churn volatile heartbeats + alive pings + ephemeral CloudEvents: 0 WAL fsyncs!
+    for i in 0..50u64 {
+        let st = AgentStatus {
+            replica_id: agent_rid,
+            pool_id: "11".repeat(16),
+            node_id: "agent-10".into(),
+            rack: "rack-a".into(),
+            node_state: NodeState::Active,
+            role: ReplicaRole::Standalone,
+            group_id: None,
+            last_term: AuthorityTerm(1),
+            last_order: i,
+            committed_order: i,
+            applied_order: i,
+            generation: 1,
+            uptime_secs: 60,
+            version: "0.3.0".into(),
+            disk: DiskGcStats {
+                capacity_bytes: 1024 * 1024,
+                committed_bytes: 4096 * (i + 1),
+                ..Default::default()
+            },
+            memory: ElasticMemoryStats::default(),
+            replication: None,
+            activity: StoreActivity::default(),
+            rpc_addr: "10.0.0.1:7000".into(),
+            metrics_addr: None,
+            in_flight_maintenance: vec![MaintenanceKind::Scrub],
+        };
+        runtime.record_heartbeat(
+            agent_rid,
+            "agent-10",
+            10_000 + i,
+            vec![MaintenanceKind::Scrub],
+            Some(st),
+            false,
+        );
+        runtime.record_alive(agent_rid, "agent-10", 20_000 + i);
+    }
+    let evt_id = runtime.next_event_id("plane-test");
+    runtime.emit_event(CloudEvent::new(
+        evt_id,
+        "gamja-controller/ctrl-1",
+        "cluster.ephemeral_probe",
+        25_000,
+        "agent-10",
+        EventSeverity::Info,
+        serde_json::json!({"ok": true}),
+    ));
+
+    assert_eq!(durable.store().wal_sync_count(), wal_before);
+    assert_eq!(durable.store().raft_meta().revision, rev_before);
+    assert_eq!(runtime.lease_count(), 1);
+    assert_eq!(runtime.list_events().len(), 1);
+
+    let epoch_map = runtime.cluster_map_epoch(durable)?;
+    assert_eq!(epoch_map.agents.len(), 1);
+    assert_eq!(epoch_map.agents[0].last_heartbeat_ms, 20_049);
+
+    let telemetry = runtime.cluster_telemetry(durable, RollupWindow::OneMin)?;
+    assert_eq!(telemetry.total_nodes, 1);
+    assert_eq!(telemetry.healthy_nodes, 1);
+    assert_eq!(telemetry.total_capacity_bytes, 1024 * 1024);
+
+    let (rev, _epoch, delta, full) = runtime.watch_topology_delta(durable, 0, None)?;
+    assert_eq!(rev, rev_before);
+    assert!(delta.is_some() && full.is_some());
+    assert_eq!(full.unwrap().agents[0].last_heartbeat_ms, 20_049);
+
+    Ok(())
+}
+
+struct SpyEphemeralPlane {
+    become_leader_calls: AtomicUsize,
+    step_down_calls: AtomicUsize,
+    last_elected_ms: AtomicU64,
+    hooks: Arc<ControllerHooks>,
+    peers: PeerHealthTable,
+}
+
+impl SpyEphemeralPlane {
+    fn new() -> Self {
+        Self {
+            become_leader_calls: AtomicUsize::new(0),
+            step_down_calls: AtomicUsize::new(0),
+            last_elected_ms: AtomicU64::new(0),
+            hooks: Arc::new(ControllerHooks::new().unwrap()),
+            peers: PeerHealthTable::default(),
+        }
+    }
+}
+
+impl EphemeralControlPlane for SpyEphemeralPlane {
+    fn on_become_leader(&self, now_ms: u64) {
+        self.become_leader_calls.fetch_add(1, Ordering::SeqCst);
+        self.last_elected_ms.store(now_ms, Ordering::SeqCst);
+    }
+
+    fn on_step_down(&self) {
+        self.step_down_calls.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn leader_grace_window_ms(&self) -> u64 {
+        0
+    }
+
+    fn leader_elected_at_ms(&self) -> u64 {
+        self.last_elected_ms.load(Ordering::SeqCst)
+    }
+
+    fn in_leader_grace_window(&self) -> bool {
+        false
+    }
+
+    fn record_heartbeat(
+        &self,
+        _replica_id: ReplicaId,
+        _node_id: &str,
+        _now_ms: u64,
+        _in_flight_maintenance: Vec<MaintenanceKind>,
+        _last_status: Option<AgentStatus>,
+        _reported_degraded: bool,
+    ) {
+    }
+
+    fn record_alive(&self, _replica_id: ReplicaId, _node_id: &str, _now_ms: u64) {}
+
+    fn lease_count(&self) -> usize {
+        0
+    }
+
+    fn effective_heartbeat_ms(
+        &self,
+        _replica_id: ReplicaId,
+        durable_last_heartbeat_ms: u64,
+    ) -> u64 {
+        durable_last_heartbeat_ms
+    }
+
+    fn merge_agents(&self, agents: Vec<AgentRecord>) -> Vec<AgentRecord> {
+        agents
+    }
+
+    fn merge_agent(&self, agent: AgentRecord) -> AgentRecord {
+        agent
+    }
+
+    fn record_peer_reachable(&self, replica_id: ReplicaId, durable_order: u64) {
+        self.peers.record_reachable(replica_id, durable_order);
+    }
+
+    fn record_peer_unreachable(&self, replica_id: ReplicaId) {
+        self.peers.record_unreachable(replica_id);
+    }
+
+    fn peer_health(&self, replica_id: ReplicaId) -> PeerHealth {
+        self.peers.get(replica_id)
+    }
+
+    fn controller_statuses(
+        &self,
+        local: SelfReplicaView<'_>,
+        peers: &[Arc<ControllerPeerConfig>],
+    ) -> Vec<ControllerPeerStatus> {
+        self.peers.build_statuses(local, peers)
+    }
+
+    fn next_event_id(&self, prefix: &str) -> String {
+        format!("{prefix}-spy")
+    }
+
+    fn emit_event(&self, _event: CloudEvent) {}
+
+    fn list_events(&self) -> Vec<CloudEvent> {
+        Vec::new()
+    }
+
+    fn watch_topology_delta(
+        &self,
+        durable: &dyn DurableControlPlane,
+        since_revision: u64,
+        max_delta_entries: Option<usize>,
+    ) -> Result<(u64, u64, Option<TopologyDelta>, Option<ClusterMapEpoch>)> {
+        let agents = durable.store().list_agents()?;
+        Ok(durable
+            .store()
+            .watch_topology_delta(since_revision, max_delta_entries, &agents))
+    }
+
+    fn cluster_map_epoch(&self, durable: &dyn DurableControlPlane) -> Result<ClusterMapEpoch> {
+        crate::tree::build_cluster_map_epoch_from_planes(durable, self)
+    }
+
+    fn cluster_telemetry(
+        &self,
+        durable: &dyn DurableControlPlane,
+        window: RollupWindow,
+    ) -> Result<ClusterTelemetrySummary> {
+        crate::ops_telemetry::build_cluster_telemetry_from_planes(durable, self, window)
+    }
+
+    fn hooks(&self) -> &Arc<ControllerHooks> {
+        &self.hooks
+    }
+}
+
+#[test]
+fn consensus_engine_delegates_lifecycle_and_peer_health_strictly_through_ephemeral_port()
+-> Result<()> {
+    let dir = tempdir()?;
+    let (gid, rid) = (ReplicaGroupId([8; 16]), mk_rep(1));
+    let store = Arc::new(ControllerStore::open(dir.path(), gid, rid)?);
+    let cfg = mk_config(dir.path(), gid, rid, vec![]);
+    let spy = Arc::new(SpyEphemeralPlane::new());
+
+    let engine = ConsensusEngine::with_ephemeral(
+        cfg,
+        store,
+        spy.clone(),
+        vec![],
+        vec![],
+        Zeroizing::new(vec![]),
+    )?;
+    assert_eq!(spy.become_leader_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(spy.step_down_calls.load(Ordering::SeqCst), 0);
+
+    let peer = mk_rep(2);
+    engine.ephemeral().record_peer_reachable(peer, 77);
+    assert_eq!(
+        spy.peer_health(peer),
+        PeerHealth {
+            reachable: true,
+            durable_order: 77
+        }
+    );
+
+    let statuses = engine.controller_statuses();
+    assert_eq!(statuses.len(), 1);
+    assert!(statuses[0].is_leader);
+
+    engine.step_down_to_term(5, Some(peer), None)?;
+    assert_eq!(spy.step_down_calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}

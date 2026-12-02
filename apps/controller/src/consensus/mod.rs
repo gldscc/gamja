@@ -14,9 +14,8 @@ pub use types::{ConsensusRole, ProposeError};
 
 use crate::{
     config::{ControllerConfig, ControllerPeerConfig},
-    liveness::LivenessLeaseTable,
+    planes::{EphemeralControlPlane, EphemeralRuntime, SelfReplicaView},
     store::ControllerStore,
-    svc::{autopilot::EventRing, hooks::ControllerHooks},
 };
 use contracts::{
     controller::{ControllerPeerStatus, LeaderRedirect},
@@ -26,15 +25,18 @@ use gateway_kit::{ShutdownSignal, SupervisedWorker};
 use model::{MutexExt, Result};
 use pki::unix_now_ms;
 use std::{
-    collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
-use types::{ConsensusState, PeerProgress, ProposeQueue, random_election_timeout};
+use types::{ConsensusState, ProposeQueue, random_election_timeout};
 use zeroize::Zeroizing;
 
 /// Thread-safe Raft-lite consensus & quorum replication coordinator for `gamja-controller`.
+///
+/// Implements [`crate::planes::DurableControlPlane`] for strongly consistent Raft state while
+/// delegating high-churn volatile runtime state (agent liveness, peer health, ephemeral events,
+/// and webhook caches) to an injected [`EphemeralControlPlane`].
 pub struct ConsensusEngine {
     pub(in crate::consensus) config: ControllerConfig,
     pub(in crate::consensus) advertise_addr: Arc<str>,
@@ -44,9 +46,7 @@ pub struct ConsensusEngine {
     pub(in crate::consensus) state: Mutex<ConsensusState>,
     pub(in crate::consensus) propose_lock: Mutex<()>,
     pub(in crate::consensus) propose_queue: Mutex<ProposeQueue>,
-    pub(in crate::consensus) liveness: Arc<LivenessLeaseTable>,
-    pub(in crate::consensus) events: Arc<EventRing>,
-    pub(in crate::consensus) hooks: Arc<ControllerHooks>,
+    pub(in crate::consensus) ephemeral: Arc<dyn EphemeralControlPlane>,
     pub(in crate::consensus) revision_tx: watch::Sender<u64>,
     pub(in crate::consensus) shutdown_signal: ShutdownSignal,
     pub(in crate::consensus) worker: Mutex<Option<SupervisedWorker>>,
@@ -60,23 +60,30 @@ impl ConsensusEngine {
         cert_pem: Vec<u8>,
         key_pem: Zeroizing<Vec<u8>>,
     ) -> Result<Arc<Self>> {
+        let leader_grace_ms = config.heartbeat_interval_ms.saturating_mul(2);
+        let ephemeral: Arc<dyn EphemeralControlPlane> = Arc::new(EphemeralRuntime::new(
+            leader_grace_ms,
+            &config.peers,
+            &store,
+        )?);
+        Self::with_ephemeral(config, store, ephemeral, ca_pem, cert_pem, key_pem)
+    }
+
+    /// Construct a [`ConsensusEngine`] wired to an explicit [`EphemeralControlPlane`] port.
+    pub fn with_ephemeral(
+        config: ControllerConfig,
+        store: Arc<ControllerStore>,
+        ephemeral: Arc<dyn EphemeralControlPlane>,
+        ca_pem: Vec<u8>,
+        cert_pem: Vec<u8>,
+        key_pem: Zeroizing<Vec<u8>>,
+    ) -> Result<Arc<Self>> {
         let mut meta = store.raft_meta();
         let now = Instant::now();
         let is_single = config.peers.is_empty();
 
         if is_single && meta.current_term == 0 {
             meta = store.persist_term_and_vote(1, Some(config.replica_id))?;
-        }
-
-        let mut peer_progress = BTreeMap::new();
-        for peer in &config.peers {
-            peer_progress.insert(
-                peer.replica_id,
-                PeerProgress {
-                    reachable: false,
-                    durable_order: 0,
-                },
-            );
         }
 
         let initial_role = if is_single {
@@ -95,14 +102,9 @@ impl ConsensusEngine {
         let ca_initialized = store.get_ca_root()?.is_some();
         let (revision_tx, _) = watch::channel(meta.revision);
         let election_deadline = now + random_election_timeout(&config);
-        let leader_grace_ms = config.heartbeat_interval_ms.saturating_mul(2);
-        let liveness = Arc::new(LivenessLeaseTable::new(leader_grace_ms));
         if is_single {
-            liveness.on_become_leader(unix_now_ms());
+            ephemeral.on_become_leader(unix_now_ms());
         }
-        let events = Arc::new(EventRing::new());
-        let hooks = Arc::new(ControllerHooks::new()?);
-        hooks.sync_from_store(&store)?;
 
         let engine = Arc::new(Self {
             config,
@@ -122,14 +124,11 @@ impl ConsensusEngine {
                 election_deadline,
                 last_quorum_ack: now,
                 last_leader_contact: now,
-                peer_progress,
                 ca_initialized,
             }),
             propose_lock: Mutex::new(()),
             propose_queue: Mutex::new(ProposeQueue::default()),
-            liveness,
-            events,
-            hooks,
+            ephemeral,
             revision_tx,
             shutdown_signal: ShutdownSignal::new(),
             worker: Mutex::new(None),
@@ -180,16 +179,9 @@ impl ConsensusEngine {
         &self.store
     }
 
-    pub fn liveness(&self) -> &Arc<LivenessLeaseTable> {
-        &self.liveness
-    }
-
-    pub fn events(&self) -> &Arc<EventRing> {
-        &self.events
-    }
-
-    pub fn hooks(&self) -> &Arc<ControllerHooks> {
-        &self.hooks
+    /// Access the decoupled [`EphemeralControlPlane`] port for volatile runtime state.
+    pub fn ephemeral(&self) -> &Arc<dyn EphemeralControlPlane> {
+        &self.ephemeral
     }
 
     pub(crate) fn tls(&self) -> &ControllerTlsMaterial {
@@ -236,30 +228,22 @@ impl ConsensusEngine {
 
     /// Return current status of all controller replicas (self + peers) for `ClusterSnapshot`.
     pub fn controller_statuses(&self) -> Vec<ControllerPeerStatus> {
-        let st = self.state.lock_or_recover();
+        let (is_leader, leader_id) = {
+            let st = self.state.lock_or_recover();
+            (st.role == ConsensusRole::Leader, st.leader_id)
+        };
         let (self_order, _) = self.store.last_log_cursor();
-        let mut out = Vec::with_capacity(1 + self.config.peers.len());
-        out.push(ControllerPeerStatus {
-            replica_id: self.config.replica_id,
-            node_id: self.config.node_id.clone(),
-            addr: self.config.advertise_addr.clone(),
-            is_leader: st.role == ConsensusRole::Leader,
-            reachable: true,
-            durable_order: self_order,
-        });
-        for peer in &self.config.peers {
-            let progress = st.peer_progress.get(&peer.replica_id);
-            out.push(ControllerPeerStatus {
-                replica_id: peer.replica_id,
-                node_id: peer.node_id.clone(),
-                addr: peer.addr.clone(),
-                is_leader: st.leader_id == Some(peer.replica_id),
-                reachable: progress.is_some_and(|p| p.reachable),
-                durable_order: progress.map_or(0, |p| p.durable_order),
-            });
-        }
-        out.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-        out
+        self.ephemeral.controller_statuses(
+            SelfReplicaView {
+                replica_id: self.config.replica_id,
+                node_id: &self.config.node_id,
+                addr: &self.config.advertise_addr,
+                durable_order: self_order,
+                is_leader,
+                leader_id,
+            },
+            &self.peers,
+        )
     }
 
     fn demote_locked(
@@ -273,7 +257,7 @@ impl ConsensusEngine {
         st.leader_addr = leader_addr;
         st.election_deadline = Instant::now() + random_election_timeout(&self.config);
         drop(st);
-        self.liveness.on_step_down();
+        self.ephemeral.on_step_down();
     }
 
     pub(super) fn step_down_to_term(

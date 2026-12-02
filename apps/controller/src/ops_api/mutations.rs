@@ -115,7 +115,11 @@ pub(super) fn handle_upsert_hook(
             ))
         },
         |ctx, _| {
-            let _ = ctx.consensus.hooks().sync_from_store(ctx.consensus.store());
+            let _ = ctx
+                .consensus
+                .ephemeral()
+                .hooks()
+                .sync_from_store(ctx.consensus.store());
         },
     )
 }
@@ -146,7 +150,11 @@ pub(super) fn handle_delete_hook(
             ))
         },
         |ctx, _| {
-            let _ = ctx.consensus.hooks().sync_from_store(ctx.consensus.store());
+            let _ = ctx
+                .consensus
+                .ephemeral()
+                .hooks()
+                .sync_from_store(ctx.consensus.store());
         },
     )
 }

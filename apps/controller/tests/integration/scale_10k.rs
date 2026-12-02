@@ -204,12 +204,8 @@ fn one_commit_epoch_failover_across_55_groups_in_single_raft_commit() -> Result<
 
     thread::sleep(Duration::from_millis(320));
     let now = unix_now_ms();
-    node.consensus()
-        .liveness()
-        .record_alive(r2, "epoch-agent-2", now);
-    node.consensus()
-        .liveness()
-        .record_alive(r3, "epoch-agent-3", now);
+    node.ephemeral().record_alive(r2, "epoch-agent-2", now);
+    node.ephemeral().record_alive(r3, "epoch-agent-3", now);
     let (wal0, ord0) = (
         node.store().wal_sync_count(),
         node.store().raft_meta().applied_order,

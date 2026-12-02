@@ -56,10 +56,11 @@ pub(super) async fn handle_discover(
         Err(err) => return propose_error_response(err),
     };
     let consensus = state.consensus.clone();
+    let ephemeral = state.ephemeral.clone();
     run_blocking("discover worker failed", move || {
         let meta = consensus.store().raft_meta();
         let agents = match consensus.store().list_agents() {
-            Ok(a) => consensus.liveness().merge_agents(a),
+            Ok(a) => ephemeral.merge_agents(a),
             Err(err) => return error_response(err),
         };
         let replica_groups = match consensus.store().list_replica_groups() {
@@ -94,16 +95,16 @@ pub(super) async fn handle_watch_delta(
         Err(err) => return propose_error_response(err),
     };
     let consensus = state.consensus.clone();
+    let ephemeral = state.ephemeral.clone();
     run_blocking("watch-delta worker failed", move || {
-        let agents = match consensus.store().list_agents() {
-            Ok(a) => consensus.liveness().merge_agents(a),
-            Err(err) => return error_response(err),
-        };
-        let (revision, epoch, delta, full_snapshot) = consensus.store().watch_topology_delta(
+        let (revision, epoch, delta, full_snapshot) = match ephemeral.watch_topology_delta(
+            consensus.as_ref(),
             req.since_revision,
             req.max_delta_entries,
-            &agents,
-        );
+        ) {
+            Ok(res) => res,
+            Err(err) => return error_response(err),
+        };
         ok_json(&WatchTopologyDeltaReply {
             revision,
             epoch,
@@ -130,7 +131,7 @@ pub(super) fn handle_cluster_snapshot(state: &ApiState) -> ControllerHttpRespons
         Err(err) => return error_response(err),
     };
     let agents = match store.list_agents() {
-        Ok(a) => state.consensus.liveness().merge_agents(a),
+        Ok(a) => state.ephemeral.merge_agents(a),
         Err(err) => return error_response(err),
     };
     let replica_groups = match store.list_replica_groups() {

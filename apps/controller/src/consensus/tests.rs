@@ -69,7 +69,7 @@ fn step_down_vote_and_heartbeat_fail_closed_on_persist_term_failure() {
         eng.step_down_to_term(5, Some(peer), Some(Arc::clone(&paddr)))
             .is_err()
     );
-    assert!(!eng.liveness().in_leader_grace_window());
+    assert!(!eng.ephemeral().in_leader_grace_window());
     assert_demoted_term1();
 
     assert!(

@@ -177,6 +177,7 @@ async fn handle_events_routes(
             if body.hook_id.is_some()
                 && consensus.is_leader()
                 && let Err(err) = consensus
+                    .ephemeral()
                     .hooks()
                     .dispatch_outbox_records(consensus, &records, body.hook_id.as_deref())
                     .await
@@ -254,6 +255,7 @@ async fn handle_hooks_routes(
                 return error_response(err);
             }
             match consensus
+                .ephemeral()
                 .hooks()
                 .replay_dlq(consensus, &body.entry_id)
                 .await
@@ -280,6 +282,7 @@ async fn handle_hooks_routes(
                 return error_response(err);
             }
             match consensus
+                .ephemeral()
                 .hooks()
                 .test_hook(consensus, &body.hook_id, body.event)
                 .await

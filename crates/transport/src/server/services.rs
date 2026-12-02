@@ -1,4 +1,7 @@
-use super::{BlockAdminPeer, ControllerHandler, TableServices};
+use super::{
+    BlockAdminPeer, ControllerHandler, ExtensionRoute, MultiplexRouter, RpcServiceExtension,
+    TableServices,
+};
 use contracts::{
     BlobPort, NamespacePort, ObjectService, StateStore,
     agent::AgentAdmin,
@@ -340,12 +343,13 @@ impl ControlPlaneServices {
 }
 
 /// Multiplexed service registry mounted on a single `:7000` (or `:7443`) mTLS listener,
-/// organized into cohesive data, replication, and control domain planes.
+/// organized into cohesive data, replication, control, and dynamic extension planes.
 #[derive(Clone, Default)]
 pub struct MultiplexServices {
     pub data: DataPlaneServices,
     pub replication: ReplicationPlaneServices,
     pub control: ControlPlaneServices,
+    pub extensions: MultiplexRouter,
 }
 
 impl MultiplexServices {
@@ -354,7 +358,10 @@ impl MultiplexServices {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.data.is_empty() && self.replication.is_empty() && self.control.is_empty()
+        self.data.is_empty()
+            && self.replication.is_empty()
+            && self.control.is_empty()
+            && self.extensions.is_empty()
     }
 
     pub fn with_data_plane(mut self, data: DataPlaneServices) -> Self {
@@ -442,10 +449,32 @@ impl MultiplexServices {
         self
     }
 
+    /// Merge a pre-built [`MultiplexRouter`] into this listener's dynamic extension registry.
+    pub fn with_router(mut self, router: MultiplexRouter) -> Result<Self> {
+        self.extensions.merge(router)?;
+        Ok(self)
+    }
+
+    /// Register a single custom [`ExtensionRoute`] onto this `:7000` listener.
+    pub fn with_route(mut self, route: ExtensionRoute) -> Result<Self> {
+        self.extensions.register(route)?;
+        Ok(self)
+    }
+
+    /// Register an [`RpcServiceExtension`] plugin onto this `:7000` listener.
+    pub fn with_extension<E: RpcServiceExtension + ?Sized>(
+        mut self,
+        extension: &E,
+    ) -> Result<Self> {
+        self.extensions.register_extension(extension)?;
+        Ok(self)
+    }
+
     pub(super) fn wants_keep_alive(&self) -> bool {
         self.data.wants_keep_alive()
             || self.replication.wants_keep_alive()
             || self.control.wants_keep_alive()
+            || !self.extensions.is_empty()
     }
 }
 
@@ -543,6 +572,27 @@ impl MultiplexServicesBuilder {
     pub fn with_controller_api(mut self, controller_api: Arc<ControllerHandler>) -> Self {
         self.services = self.services.with_controller_api(controller_api);
         self
+    }
+
+    /// Merge a pre-built [`MultiplexRouter`] into the builder's extension registry.
+    pub fn with_router(mut self, router: MultiplexRouter) -> Result<Self> {
+        self.services = self.services.with_router(router)?;
+        Ok(self)
+    }
+
+    /// Register a single custom [`ExtensionRoute`] into the builder's extension registry.
+    pub fn with_route(mut self, route: ExtensionRoute) -> Result<Self> {
+        self.services = self.services.with_route(route)?;
+        Ok(self)
+    }
+
+    /// Register an [`RpcServiceExtension`] plugin into the builder's extension registry.
+    pub fn with_extension<E: RpcServiceExtension + ?Sized>(
+        mut self,
+        extension: &E,
+    ) -> Result<Self> {
+        self.services = self.services.with_extension(extension)?;
+        Ok(self)
     }
 
     pub fn build(self) -> MultiplexServices {

@@ -96,14 +96,14 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
         return Ok(());
     }
     // Enforce leader_grace_window (2 * heartbeat_interval) so newly elected leaders rebuild
-    // LivenessLeaseTable from re-heartbeats with 0 false failovers.
-    if consensus.liveness().in_leader_grace_window() {
+    // volatile liveness leases from re-heartbeats with 0 false failovers.
+    if consensus.ephemeral().in_leader_grace_window() {
         return Ok(());
     }
 
     let store = consensus.store();
     let groups = store.list_replica_groups_arc()?;
-    let agents = consensus.liveness().merge_agents(store.list_agents()?);
+    let agents = consensus.ephemeral().merge_agents(store.list_agents()?);
     if agents.is_empty() {
         return Ok(());
     }
@@ -114,7 +114,7 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
         .filter(|a| !matches!(a.node_state, NodeState::Fenced | NodeState::Maintenance))
         .filter(|a| {
             let eff_hb = consensus
-                .liveness()
+                .ephemeral()
                 .effective_heartbeat_ms(a.replica_id, a.last_heartbeat_ms);
             now_ms.saturating_sub(eff_hb) > grace_ms
         })
@@ -152,7 +152,7 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
             Ok(outcome) => {
                 let (revision, _) = outcome.into_result()?;
                 let new_epoch = store.raft_meta().cluster_epoch.max(1);
-                consensus.events().emit(CloudEvent::new(
+                consensus.ephemeral().emit_event(CloudEvent::new(
                     format!("epoch-{new_epoch}-{now_ms}"),
                     format!("gamja-controller/{}", consensus.config().node_id),
                     "cluster.epoch_advanced",
