@@ -1,9 +1,9 @@
 use super::refresh_chunk;
+use crate::blob::compression;
 use crate::blob::{
     encoded::{Chunk, Payload},
     format::{Locator, corrupt},
 };
-use ::blob::compression;
 use model::{ChunkId, Error, Result, cdc};
 use volume::{Snapshot, Store};
 

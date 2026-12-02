@@ -29,7 +29,6 @@ futures-util.workspace = true
 pool = { path = "../pool" }
 volume = { path = "../volume", features = ["test-fast-sync"] }
 metadata = { path = "../metadata" }
-storage = { path = "../storage" }
 tempfile.workspace = true
 
 [lints]

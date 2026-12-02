@@ -24,7 +24,10 @@ use plan::LocalXorStep;
 use crate::{
     RecoveryReport,
     galois::{GF_EXP, gf_pow},
-    rs::{borrow_dst_src, for_each_stripe_partition, stripe_worker_ranges},
+    rs::{
+        borrow_dst_src, for_each_stripe_partition, gf_mul_acc_indexed, gf_mul_acc_parity,
+        gf_mul_acc_slices, stripe_worker_ranges,
+    },
     simd,
 };
 
@@ -223,11 +226,12 @@ impl LocalReconstructionCode {
 
                 for (i, global_parity) in parity[self.local_parities..].iter_mut().enumerate() {
                     let row = self.global_row(i);
-                    let dst = &mut global_parity.as_mut()[offset..end];
-                    simd::gf_mul_slice(dst, &data[0].as_ref()[offset..end], row[0]);
-                    for (j, data_shard) in data.iter().enumerate().skip(1) {
-                        simd::gf_mul_add(dst, &data_shard.as_ref()[offset..end], row[j]);
-                    }
+                    gf_mul_acc_slices(
+                        &mut global_parity.as_mut()[offset..end],
+                        data,
+                        row,
+                        offset..end,
+                    );
                 }
             }
             return Ok(());
@@ -255,11 +259,12 @@ impl LocalReconstructionCode {
                 for (i, global_parity) in parity_part[self.local_parities..].iter_mut().enumerate()
                 {
                     let row = self.global_row(i);
-                    let dst = &mut global_parity[local_offset..local_end];
-                    simd::gf_mul_slice(dst, &data_slices[0][g_start..g_end], row[0]);
-                    for (j, data_shard) in data_slices.iter().enumerate().skip(1) {
-                        simd::gf_mul_add(dst, &data_shard[g_start..g_end], row[j]);
-                    }
+                    gf_mul_acc_slices(
+                        &mut global_parity[local_offset..local_end],
+                        &data_slices,
+                        row,
+                        g_start..g_end,
+                    );
                 }
             }
         })
@@ -478,23 +483,8 @@ impl LocalReconstructionCode {
             if let Some(step) = &plan.matrix_step {
                 let src_count = step.sources.len();
                 for (a, &dst_idx) in step.targets.iter().enumerate() {
-                    let mut initialized = false;
-                    for (col, &src_idx) in step.sources.iter().enumerate() {
-                        let coeff = step.coeffs[a * src_count + col];
-                        if coeff == 0 {
-                            continue;
-                        }
-                        let (dst, src) = borrow_dst_src(shards, dst_idx, src_idx);
-                        if !initialized {
-                            simd::gf_mul_slice(&mut dst[offset..end], &src[offset..end], coeff);
-                            initialized = true;
-                        } else {
-                            simd::gf_mul_add(&mut dst[offset..end], &src[offset..end], coeff);
-                        }
-                    }
-                    if !initialized {
-                        shards[dst_idx].as_mut()[offset..end].fill(0);
-                    }
+                    let row = &step.coeffs[a * src_count..(a + 1) * src_count];
+                    gf_mul_acc_indexed(shards, dst_idx, &step.sources, row, offset, end);
                 }
             }
 
@@ -506,13 +496,7 @@ impl LocalReconstructionCode {
             // Pass 3b: Re-encode missing global parities.
             for &global_idx in &plan.missing_global {
                 let dst_idx = self.data_shards + self.local_parities + global_idx;
-                let row = self.global_row(global_idx);
-                let (dst, src) = borrow_dst_src(shards, dst_idx, 0);
-                simd::gf_mul_slice(&mut dst[offset..end], &src[offset..end], row[0]);
-                for (j, &coeff) in row.iter().enumerate().skip(1) {
-                    let (dst, src) = borrow_dst_src(shards, dst_idx, j);
-                    simd::gf_mul_add(&mut dst[offset..end], &src[offset..end], coeff);
-                }
+                gf_mul_acc_parity(shards, dst_idx, self.global_row(global_idx), offset, end);
             }
         }
     }

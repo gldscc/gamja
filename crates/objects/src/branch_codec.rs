@@ -8,7 +8,9 @@ use model::{
 use std::{io::Write, sync::Arc};
 
 use super::branch::is_main_latest_selector;
-use contracts::branch::{BRANCH_ENVELOPE_PREFIX, BranchId, BranchSelector, MAIN_BRANCH};
+use contracts::branch::{
+    BRANCH_ENVELOPE_PREFIX, BRANCH_RECEIPT_MAGIC, BranchId, BranchSelector, MAIN_BRANCH,
+};
 
 const BRANCH_OBJ_PREFIX: &[u8] = b"\x82obj/";
 const BRANCH_OBJ_RECORD_MAGIC: &[u8; 8] = b"\x82BROBJ1\0";
@@ -209,12 +211,11 @@ pub(crate) fn encode_receipt_entry_meta(
 }
 
 fn decode_receipt_payload_bytes(raw: &[u8]) -> Result<Option<(PreparedReceipt, &[u8])>> {
-    const MAGIC: &[u8] = b"\x82BR_RCPT\0";
-    const HEADER: usize = 9 + 8 + 16 + 32 + 8;
-    let Some(rest) = raw.strip_prefix(MAGIC) else {
+    const HEADER: usize = BRANCH_RECEIPT_MAGIC.len() + 8 + 16 + 32 + 8;
+    let Some(rest) = raw.strip_prefix(BRANCH_RECEIPT_MAGIC) else {
         return Ok(None);
     };
-    if rest.len() < HEADER - MAGIC.len() {
+    if rest.len() < HEADER - BRANCH_RECEIPT_MAGIC.len() {
         return Err(Error::Corruption("truncated branch receipt payload".into()));
     }
     let dataset_id = DatasetId(model::binary::read_u64_be(&rest[..8])?);

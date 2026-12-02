@@ -175,11 +175,11 @@ impl Pool {
         system_metadata: Arc<MetadataStore>,
         explicit_approval_dir: Option<PathBuf>,
     ) -> Self {
-        let objects = Arc::new(storage::Storage::new(
+        let objects = Arc::new(crate::storage::Storage::new(
             Arc::clone(&metadata),
             Arc::clone(&blob),
         ));
-        let system_objects = Arc::new(storage::Storage::new(
+        let system_objects = Arc::new(crate::storage::Storage::new(
             Arc::clone(&system_metadata),
             Arc::clone(&blob),
         ));

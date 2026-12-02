@@ -86,19 +86,28 @@ impl fmt::Display for AuditIntegrityError {
 impl std::error::Error for AuditIntegrityError {}
 
 /// Append-only BLAKE3 hash-chained audit log with a bounded in-memory sliding window.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditLog {
     entries: Vec<AuditEntry>,
-    #[serde(default)]
     base_seq: u64,
-    #[serde(default)]
     base_prev_hash: Option<String>,
-    #[serde(default)]
     next_seq: u64,
-    #[serde(default)]
     head_hash: Option<String>,
     #[serde(skip)]
     max_entries: Option<usize>,
+}
+
+impl Default for AuditLog {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            base_seq: 0,
+            base_prev_hash: None,
+            next_seq: 1,
+            head_hash: None,
+            max_entries: None,
+        }
+    }
 }
 
 impl AuditLog {
@@ -139,10 +148,8 @@ impl AuditLog {
     }
 
     pub fn head_hash(&self) -> &str {
-        self.entries
-            .last()
-            .map(|e| e.entry_hash.as_str())
-            .or(self.head_hash.as_deref())
+        self.head_hash
+            .as_deref()
             .or(self.base_prev_hash.as_deref())
             .unwrap_or(GENESIS_PREV_HASH)
     }
@@ -195,13 +202,7 @@ impl AuditLog {
         status: impl Into<String>,
         detail: Option<String>,
     ) -> &AuditEntry {
-        let seq = if self.next_seq > 0 {
-            self.next_seq
-        } else {
-            self.entries
-                .last()
-                .map_or(self.base_seq.saturating_add(1), |e| e.seq.saturating_add(1))
-        };
+        let seq = self.next_seq;
         let prev_hash = self.head_hash().to_owned();
         let actor = actor.into();
         let action = action.into();
@@ -347,7 +348,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn audit_chain_detail_tampering_rollover_and_legacy_json() {
+    fn audit_chain_detail_tampering_and_rollover() {
         let mut log = AuditLog::new();
         let actor =
             AuditLog::decision_ai_actor(LlmProvider::OpenRouter, "anthropic/claude-sonnet-4");
@@ -429,38 +430,5 @@ mod tests {
         assert!(
             matches!(t2.verify_chain(), Err(AuditIntegrityError::PrevHashMismatch { seq, .. }) if seq == seq0)
         );
-
-        let mut leg_src = AuditLog::new();
-        leg_src.append(
-            1,
-            AuditLog::autopilot_actor("n"),
-            ActionTier::Tier0ReadOnly,
-            "probe",
-            "ok",
-        );
-        leg_src.append(
-            2,
-            AuditLog::autopilot_actor("n"),
-            ActionTier::Tier0ReadOnly,
-            "scrub",
-            "ok",
-        );
-        let mut legacy: AuditLog =
-            serde_json::from_str(&serde_json::json!({"entries": leg_src.entries()}).to_string())
-                .unwrap();
-        assert!(legacy.head_hash() == leg_src.head_hash() && legacy.verify_chain().is_ok());
-        assert_eq!(
-            legacy
-                .append(
-                    3,
-                    AuditLog::human_actor("bob"),
-                    ActionTier::Tier0ReadOnly,
-                    "verify",
-                    "ok"
-                )
-                .seq,
-            3
-        );
-        assert!(legacy.verify_chain().is_ok());
     }
 }

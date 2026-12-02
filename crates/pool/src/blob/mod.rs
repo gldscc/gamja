@@ -1,8 +1,10 @@
 //! Native compressed chunks and short-handle manifests in the Volume's authoritative COW root.
 mod atomic;
 mod batch;
+pub mod chunking;
 mod clone;
 mod compressibility;
+pub mod compression;
 mod encoded;
 pub(crate) mod format;
 pub(crate) mod gc;

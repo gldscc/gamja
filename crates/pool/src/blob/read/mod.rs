@@ -5,7 +5,7 @@ use super::{
     format::{self, Block, Locator, ManifestId},
     keys,
 };
-use ::blob::compression;
+use crate::blob::compression;
 #[cfg(test)]
 use model::OperationId;
 use model::{ChunkId, DatasetId, Error, PreparedReceipt, Result};

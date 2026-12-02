@@ -43,7 +43,7 @@ check_forbidden gamja-console     all    pool replication volume kv filesystem e
 check_forbidden gamja-autopilot   all    pool replication volume kv filesystem erasure table vector s3 nfs registry webdav auth dashboard tonic hooks
 check_forbidden gamja-csi         normal pool replication table vector s3 nfs registry webdav auth dashboard hooks autopilot gateway-kit
 check_forbidden gamja             all    table vector s3 nfs registry webdav auth dashboard tonic gamja-controller hooks autopilot gateway-kit
-check_forbidden gamja             direct table vector s3 nfs registry webdav auth dashboard filesystem objects metadata kv erasure storage blob hooks autopilot gateway-kit replication
+check_forbidden gamja             direct table vector s3 nfs registry webdav auth dashboard filesystem objects metadata kv erasure hooks autopilot gateway-kit replication
 check_forbidden pki               all    transport gateway-kit hyper quinn
 check_forbidden transport         all    gateway-kit
 check_forbidden replication       all    pool s3 nfs registry webdav auth dashboard tonic hooks autopilot

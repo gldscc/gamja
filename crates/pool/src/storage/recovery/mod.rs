@@ -1,4 +1,4 @@
-use crate::{Finalization, ReconcileBatch, Storage, validation::decision_cursor};
+use super::{Finalization, ReconcileBatch, Storage, validation::decision_cursor};
 use contracts::{BlobPort, MAX_DECISION_BATCH, MetadataPort};
 use model::{Error, OperationCursor, OperationDecision, Result};
 

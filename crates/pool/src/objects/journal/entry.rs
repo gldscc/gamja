@@ -62,7 +62,7 @@ pub(super) fn descriptor_parts(bytes: &[u8]) -> Result<(&[u8], &[[u8; FRAME_BYTE
 impl Entry {
     pub fn mutation(key: [u8; 32], description: &[u8]) -> [u8; MUTATION_BYTES] {
         let mut mutation = [0; MUTATION_BYTES];
-        mutation[..4].copy_from_slice(b"OBJ2");
+        mutation[..4].copy_from_slice(super::OBJ2_MAGIC);
         mutation[4..36].copy_from_slice(&key);
         mutation[36..40].copy_from_slice(&(description.len() as u32).to_be_bytes());
         mutation[40..].copy_from_slice(blake3::hash(description).as_bytes());
@@ -71,7 +71,7 @@ impl Entry {
 
     pub(super) fn decode_shared(record: &Record, mutation: &[u8]) -> Result<Self> {
         let bytes = record.payload_bytes();
-        if mutation.len() != MUTATION_BYTES || &mutation[..4] != b"OBJ2" {
+        if mutation.len() != MUTATION_BYTES || &mutation[..4] != super::OBJ2_MAGIC {
             return Err(corrupt("unknown Native S3 publication record"));
         }
         let description_bytes = model::binary::read_u32_be(&mutation[36..40])? as usize;

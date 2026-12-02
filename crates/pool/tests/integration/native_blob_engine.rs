@@ -40,7 +40,7 @@ fn native_blob_atomic_dedup_decisions_budget_and_interrupted_prefix_resume() -> 
         for (length, expected_chunks) in [(0, 0), (65536, 1), (model::cdc::MAX_BYTES + 1, 2)] {
             let bytes = vec![0; length];
             let mut chunks = 0;
-            blob::chunking::slice(&bytes, |_| {
+            pool::blob::chunking::slice(&bytes, |_| {
                 chunks += 1;
                 Ok(())
             })?;

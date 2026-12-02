@@ -1,6 +1,9 @@
-//! Shared synchronous I/O ownership tags.
+//! Shared synchronous I/O ownership tags and streaming adapters.
 use std::cell::Cell;
+pub mod hash_sink;
 pub mod trace;
+
+pub use hash_sink::Blake3Sink;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(usize)]

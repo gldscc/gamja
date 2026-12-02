@@ -4,6 +4,33 @@ use contracts::{BlobPort, NamespacePort};
 use std::sync::atomic::Ordering;
 
 const MAX_OPENED_INODES: usize = 4096;
+pub(crate) const BLOCK_DELETE_BATCH: usize = 128;
+
+/// Collect up to `limit` block keys belonging to `inode` starting at `start_block` for bounded
+/// prefix deletion inside a write transaction.
+pub(crate) fn collect_inode_block_keys(
+    tx: &kv::WriteTransaction<'_>,
+    inode: u64,
+    start_block: u64,
+    limit: usize,
+) -> Result<Vec<Vec<u8>>> {
+    let table = tx.open_table(BLOCKS).map_err(backend)?;
+    let prefix = inode.to_be_bytes();
+    let start = block_key(inode, start_block);
+    let mut keys = Vec::new();
+    for row in table
+        .range(start.as_slice()..)
+        .map_err(backend)?
+        .take(limit)
+    {
+        let (k, _) = row.map_err(backend)?;
+        if !k.value().starts_with(&prefix) {
+            break;
+        }
+        keys.push(k.value().to_vec());
+    }
+    Ok(keys)
+}
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn has_active_references(&self) -> Result<bool> {
@@ -176,19 +203,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         }
         loop {
             let tx = self.begin_write()?;
-            let keys = {
-                let table = tx.open_table(BLOCKS).map_err(backend)?;
-                let start = block_key(inode, 0);
-                let mut keys = Vec::new();
-                for row in table.range(start.as_slice()..).map_err(backend)?.take(128) {
-                    let (k, _) = row.map_err(backend)?;
-                    if !k.value().starts_with(&inode.to_be_bytes()) {
-                        break;
-                    }
-                    keys.push(k.value().to_vec());
-                }
-                keys
-            };
+            let keys = collect_inode_block_keys(&tx, inode, 0, BLOCK_DELETE_BATCH)?;
             if keys.is_empty() {
                 let owner = tx
                     .open_table(TREE_OWNERS)

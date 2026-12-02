@@ -1,8 +1,8 @@
+use super::compression;
 use super::{
     format::{self, Locator},
     read,
 };
-use ::blob::compression;
 use model::{ChunkId, Error, Result};
 use std::ops::Range;
 use volume::{Snapshot, Store, budget::MemoryLease};

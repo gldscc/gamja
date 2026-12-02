@@ -99,12 +99,8 @@ impl HealBuffer {
                 _lease: lease,
             });
         }
-        let mut nonce = [0u8; 8];
-        getrandom::fill(&mut nonce).map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
-        let path = std::env::temp_dir().join(format!(
-            "gamja-tier2-heal-{:016x}.tmp",
-            u64::from_be_bytes(nonce)
-        ));
+        let nonce = crate::sealer::random_nonce_u64()?;
+        let path = std::env::temp_dir().join(format!("gamja-tier2-heal-{nonce:016x}.tmp"));
         let file = OpenOptions::new()
             .create_new(true)
             .read(true)

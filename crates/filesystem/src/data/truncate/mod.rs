@@ -1,4 +1,9 @@
-use crate::{FileSystem, format::*, model::*};
+use crate::{
+    FileSystem,
+    format::*,
+    lifecycle::{BLOCK_DELETE_BATCH, collect_inode_block_keys},
+    model::*,
+};
 use contracts::files::{FileKind, FileSetAttributes};
 use contracts::{BlobPort, NamespacePort};
 
@@ -68,19 +73,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             let Some(boundary) = boundary else {
                 return Ok(());
             };
-            let keys = {
-                let table = tx.open_table(BLOCKS).map_err(backend)?;
-                let start = block_key(inode, boundary);
-                let mut keys = Vec::new();
-                for row in table.range(start.as_slice()..).map_err(backend)?.take(128) {
-                    let (k, _) = row.map_err(backend)?;
-                    if !k.value().starts_with(&inode.to_be_bytes()) {
-                        break;
-                    }
-                    keys.push(k.value().to_vec());
-                }
-                keys
-            };
+            let keys = collect_inode_block_keys(&tx, inode, boundary, BLOCK_DELETE_BATCH)?;
             if keys.is_empty() {
                 tx.open_table(TRUNCATES)
                     .map_err(backend)?

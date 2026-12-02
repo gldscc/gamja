@@ -66,6 +66,79 @@ fn corrupt(message: &str) -> Error {
     Error::Corruption(message.into())
 }
 
+/// Prefix-scan all native blob `LOCATOR` rows in `source`, invoking `check` every `check_every`
+/// rows (when `check_every > 0`) and passing each decoded `(dataset, handle, locator)` to `visit`.
+pub(super) fn for_each_native_locator(
+    source: &Snapshot,
+    check_every: u64,
+    check: &dyn Fn() -> Result<()>,
+    mut visit: impl FnMut(model::DatasetId, u64, native::Locator) -> Result<()>,
+) -> Result<()> {
+    let prefix = native::kind_prefix(native::LOCATOR);
+    let mut rows = source.try_clone()?.export(Some(&prefix))?;
+    let mut seen = 0u64;
+    while let Some(row) = rows.next_row()? {
+        if check_every > 0 && seen.is_multiple_of(check_every) {
+            check()?;
+        }
+        seen += 1;
+        if !row.key().starts_with(&prefix) {
+            break;
+        }
+        let (dataset, handle) = native::decode_locator(row.key())?;
+        let location = native::Locator::decode(dataset, handle, row.value())?;
+        visit(dataset, handle, location)?;
+    }
+    Ok(())
+}
+
+/// Validate a root receipt against native blob stage/retired state and classify whether it retains
+/// its operation body (`Some`) or is a non-retaining [`crate::roots::RootReason::DecisionReplay`]
+/// entry (`None`).
+pub(super) fn resolve_live_root_stage(
+    source: &Snapshot,
+    root: crate::roots::RootReference,
+) -> Result<Option<(model::DatasetId, model::OperationId, native::Stage)>> {
+    let receipt = root.receipt;
+    let dataset = receipt.dataset_id;
+    let id = receipt.operation_id;
+    if let Some(retired) = native::retired(source, dataset, id)? {
+        if retired != receipt {
+            return Err(corrupt("retired replay receipt differs"));
+        }
+        return if root.reason == crate::roots::RootReason::DecisionReplay {
+            Ok(None)
+        } else {
+            Err(corrupt("live root references collected body"))
+        };
+    }
+    let Some(stage_bytes) = source.get(&native::stage(dataset, id))? else {
+        return if root.reason == crate::roots::RootReason::DecisionReplay {
+            Ok(None)
+        } else {
+            Err(corrupt("live root references missing native operation"))
+        };
+    };
+    let stage = native::Stage::decode(&stage_bytes)?;
+    if stage.kind == native::StageKind::Aborted {
+        return if root.reason == crate::roots::RootReason::DecisionReplay {
+            Ok(None)
+        } else {
+            Err(corrupt("live root references aborted operation"))
+        };
+    }
+    if stage.kind == native::StageKind::Pending || stage.receipt(dataset, id)? != receipt {
+        return Err(corrupt(
+            "root receipt differs from native prepared identity",
+        ));
+    }
+    // Replay notifications alone never extend body retention. Pending/Prepared stages below do.
+    if root.reason == crate::roots::RootReason::DecisionReplay {
+        return Ok(None);
+    }
+    Ok(Some((dataset, id, stage)))
+}
+
 /// Requires successful Pool::drain and closed protocol admission. The owner remains drained.
 /// Any failure before root publication rolls back unacknowledged output; ambiguous I/O fences it.
 pub fn collect(pool: &Pool, options: Options) -> Result<Stats> {

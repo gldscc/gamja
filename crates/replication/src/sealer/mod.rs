@@ -10,11 +10,11 @@ mod policy;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use codec::Codec;
+pub(crate) use codec::{Codec, TempDirGuard, random_nonce_u64};
 pub use policy::AutoSealDecision;
 
 use super::ManifestStore;
-use codec::{TempDirGuard, ensure_dir, hash_file_blake3};
+use codec::{ensure_dir, hash_file_blake3};
 use contracts::replication::{
     ErasurePolicy, ErasureScheme, MAX_SEGMENT_BYTES, ReplicaGroupId, ReplicaId, SegmentId,
     ShardStore, StripeManifest,

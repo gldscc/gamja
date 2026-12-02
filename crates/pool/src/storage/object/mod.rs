@@ -1,4 +1,4 @@
-use crate::Storage;
+use super::Storage;
 use contracts::{BlobPort, NamespacePort, NamespacePublication, ObjectPublication, ObjectService};
 use model::*;
 use std::io::{Read, Write};

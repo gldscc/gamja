@@ -88,7 +88,7 @@ pub(crate) fn decode_index_key(key: &[u8]) -> Result<(DatasetId, ChunkId)> {
 pub(crate) fn encoded_chunk(source: &Snapshot, location: Locator) -> Result<Vec<u8>> {
     let mut encoded = vec![0; location.stored_bytes as usize];
     source.read_bytes(location.address, &mut encoded)?;
-    let raw = ::blob::compression::decode_borrowed(
+    let raw = super::compression::decode_borrowed(
         location.codec,
         &encoded,
         location.logical_bytes as usize,

@@ -30,7 +30,6 @@ serde_json.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-storage = { path = "../storage" }
 metadata = { path = "../metadata" }
 nfs = { path = "../nfs" }
 pool = { path = "../pool" }

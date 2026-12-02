@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Keyspace encodings and payload codecs for `\x82branch*` and `\x82br/` COW records.
 
-use contracts::branch::BranchId;
+use contracts::branch::{BRANCH_RECEIPT_MAGIC, BranchId};
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
 
 /// Catalog metadata key prefix: `\x82branch/<branch_id>`.
@@ -24,9 +24,7 @@ pub const OVERLAY_TOMBSTONE: u8 = 0x00;
 /// Overlay live payload marker byte (`0x01 || value`).
 pub const OVERLAY_LIVE: u8 = 0x01;
 
-/// Self-describing magic tag for receipt-backed branch overlay values.
-pub const BRANCH_RECEIPT_MAGIC: &[u8] = b"\x82BR_RCPT\0";
-const RECEIPT_HEADER_BYTES: usize = 9 + 8 + 16 + 32 + 8;
+const RECEIPT_HEADER_BYTES: usize = BRANCH_RECEIPT_MAGIC.len() + 8 + 16 + 32 + 8;
 
 /// Decoded branch overlay entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

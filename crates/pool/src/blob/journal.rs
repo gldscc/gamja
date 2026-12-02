@@ -1,11 +1,11 @@
 //! Bounded journal form of an already encoded native chunk plan.
+use super::compression;
 use super::{
     EncodedBlob, NativeBlob,
     encoded::{Chunk, JournalFrame, Payload},
     format::corrupt,
     read,
 };
-use ::blob::compression;
 use model::{ChunkId, DatasetId, Error, PreparedReceipt, Result, cdc};
 use std::{io::Write, ops::Range};
 use volume::{Snapshot, budget::WriteCost};
