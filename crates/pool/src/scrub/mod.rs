@@ -61,6 +61,106 @@ impl ScrubConfig {
     }
 }
 
+/// Scope and summary counters for a completed bounded bit-rot scrub pass.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "scope", rename_all = "snake_case")]
+pub enum ScrubPassSummary {
+    Extents {
+        extents_checked: u64,
+        corruptions_detected: u64,
+    },
+    Tier2Stripes {
+        shards_checked: u64,
+        corruptions_detected: u64,
+        corruptions_repaired: u64,
+    },
+}
+
+/// Strongly typed diagnostic finding emitted by [`BitRotScrubber`].
+///
+/// Serializes into the canonical CloudEvents `data` JSON object while keeping internal scrub
+/// reporting type-safe.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum ScrubFinding {
+    ExtentCorruption {
+        device: u32,
+        segment: u64,
+        generation: u64,
+        offset: u32,
+        bytes: u64,
+        detail: String,
+    },
+    LocatorCorruption {
+        dataset: u64,
+        handle: u64,
+        hash: String,
+        detail: String,
+    },
+    Tier2ShardRepaired {
+        segment: String,
+        shard_index: u8,
+        replica: String,
+        node: String,
+        digest: String,
+        shard_bytes: u64,
+    },
+    PassCompleted(ScrubPassSummary),
+}
+
+impl ScrubFinding {
+    /// CloudEvents `type` string for this scrub finding.
+    pub const fn event_type(&self) -> &'static str {
+        match self {
+            Self::ExtentCorruption { .. } | Self::LocatorCorruption { .. } => {
+                "scrub.corruption_detected"
+            }
+            Self::Tier2ShardRepaired { .. } => "scrub.corruption_repaired",
+            Self::PassCompleted(_) => "scrub.pass_completed",
+        }
+    }
+
+    /// CloudEvents severity classification for this scrub finding.
+    pub const fn severity(&self) -> EventSeverity {
+        match self {
+            Self::ExtentCorruption { .. }
+            | Self::LocatorCorruption { .. }
+            | Self::Tier2ShardRepaired { .. } => EventSeverity::Warning,
+            Self::PassCompleted(_) => EventSeverity::Info,
+        }
+    }
+
+    /// CloudEvents `subject` string identifying the scrubbed target.
+    pub fn subject(&self) -> String {
+        match self {
+            Self::ExtentCorruption {
+                device,
+                segment,
+                offset,
+                ..
+            } => format!("extent:{device}:{segment}:{offset}"),
+            Self::LocatorCorruption {
+                dataset, handle, ..
+            } => format!("locator:{dataset}:{handle}"),
+            Self::Tier2ShardRepaired {
+                segment,
+                shard_index,
+                ..
+            } => format!("{segment}:{shard_index}"),
+            Self::PassCompleted(ScrubPassSummary::Extents { .. }) => "local-extents".to_owned(),
+            Self::PassCompleted(ScrubPassSummary::Tier2Stripes { .. }) => {
+                "tier2-stripes".to_owned()
+            }
+        }
+    }
+
+    /// Serialize this finding into the external JSON payload carried by [`CloudEvent::data`].
+    pub fn to_json_value(&self) -> Result<serde_json::Value> {
+        serde_json::to_value(self)
+            .map_err(|err| Error::Corruption(format!("failed to serialize ScrubFinding: {err}")))
+    }
+}
+
 /// Summary returned by one bounded [`BitRotScrubber`] tick.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScrubReport {
@@ -68,6 +168,7 @@ pub struct ScrubReport {
     pub shards_checked: u64,
     pub corruptions_detected: u64,
     pub corruptions_repaired: u64,
+    pub findings: Vec<ScrubFinding>,
     pub events: Vec<CloudEvent>,
 }
 
@@ -150,29 +251,34 @@ impl BitRotScrubber {
             combined.corruptions_repaired = combined
                 .corruptions_repaired
                 .saturating_add(tier2.corruptions_repaired);
+            combined.findings.extend(tier2.findings);
             combined.events.extend(tier2.events);
         }
         Ok(combined)
     }
 
-    fn make_event(
+    pub(super) fn record_finding(
         &self,
-        event_type: &str,
-        severity: EventSeverity,
-        subject: impl Into<String>,
-        data: serde_json::Value,
-    ) -> CloudEvent {
+        report: &mut ScrubReport,
+        finding: ScrubFinding,
+    ) -> Result<()> {
+        report.events.push(self.make_event(&finding)?);
+        report.findings.push(finding);
+        Ok(())
+    }
+
+    fn make_event(&self, finding: &ScrubFinding) -> Result<CloudEvent> {
         let now_ms = current_unix_ms();
         let seq = self.event_seq.fetch_add(1, Ordering::Relaxed);
-        CloudEvent::new(
+        Ok(CloudEvent::new(
             format!("scrub-{now_ms}-{seq}"),
             self.config.source.clone(),
-            event_type,
+            finding.event_type(),
             now_ms,
-            subject,
-            severity,
-            data,
-        )
+            finding.subject(),
+            finding.severity(),
+            finding.to_json_value()?,
+        ))
     }
 }
 

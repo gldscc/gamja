@@ -14,12 +14,49 @@ use crate::{
     keys,
 };
 use contracts::table::{
-    AbortTransactReq, CommitTransactReq, PartitionId, PrepareTransactReq, PrepareTransactResp,
-    ReturnValues, TableId, TableKey, TableSchema, TransactId, TransactWriteAction,
-    TransactWriteReq, TransactWriteResp,
+    AbortTransactReq, CommitTransactReq, MAX_CLIENT_REQUEST_TOKEN_BYTES, MAX_TRANSACT_WRITE_ITEMS,
+    MAX_WIRE_FRAME_BYTES, PartitionId, PrepareTransactReq, PrepareTransactResp, ReturnValues,
+    TableId, TableKey, TableSchema, TransactId, TransactWriteAction, TransactWriteReq,
+    TransactWriteResp, encode_transact_action_into,
 };
-use model::{Error, Result};
+use model::{
+    Error, Result,
+    binary::{BinaryWriter, Endian},
+};
 use std::{borrow::Cow, collections::BTreeSet};
+
+const TX_REQ_HASH_MAGIC: &[u8; 6] = b"GJTXH1";
+
+/// Computes a canonical, deterministic BLAKE3 digest over a [`TransactWriteReq`] using
+/// length-prefixed `GJTB01` binary action frames instead of JSON serialization.
+pub(crate) fn hash_transact_write_req(req: &TransactWriteReq) -> Result<blake3::Hash> {
+    let mut writer = BinaryWriter::with_capacity(128 + req.items.len() * 64);
+    writer.write_bytes(TX_REQ_HASH_MAGIC);
+    writer.write_opt_str_u16(
+        req.client_request_token.as_deref(),
+        MAX_CLIENT_REQUEST_TOKEN_BYTES,
+        "client_request_token",
+        Endian::Big,
+    )?;
+    writer.write_len_u32(
+        req.items.len(),
+        MAX_TRANSACT_WRITE_ITEMS,
+        "transact_write_items",
+        Endian::Big,
+    )?;
+    let mut action_buf = Vec::with_capacity(128);
+    for action in &req.items {
+        action_buf.clear();
+        encode_transact_action_into(action, &mut action_buf)?;
+        writer.write_bytes_u32(
+            &action_buf,
+            MAX_WIRE_FRAME_BYTES,
+            "transact_write_action",
+            Endian::Big,
+        )?;
+    }
+    Ok(blake3::hash(writer.as_bytes()))
+}
 
 impl TableEngine {
     pub(crate) fn transact_write_impl(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
@@ -31,12 +68,12 @@ impl TableEngine {
             })?;
         }
 
-        let req_digest =
-            blake3::hash(&serde_json::to_vec(req).map_err(|e| Error::Corruption(e.to_string()))?);
-        let token_key = req
+        let token_entry = req
             .client_request_token
             .as_deref()
-            .map(tx_token_key)
+            .map(|token| -> Result<(Vec<u8>, blake3::Hash)> {
+                Ok((tx_token_key(token)?, hash_transact_write_req(req)?))
+            })
             .transpose()?;
         let now_ms = (self.now_ms)();
         let primary_tid = req.items[0].table_id();
@@ -52,7 +89,7 @@ impl TableEngine {
             .collect();
         let committed_at_ms =
             self.execute_write_tx_multi(&table_ids, primary_tid, &primary_ctx, |tx| {
-                if let Some(tk) = &token_key
+                if let Some((tk, req_digest)) = &token_entry
                     && let Some(ts) = tx.with_value(tk, |raw| {
                         if raw.len() != 40 {
                             return Err(corrupt("invalid client_request_token record"));
@@ -89,7 +126,7 @@ impl TableEngine {
                     )?;
                 }
 
-                if let Some(tk) = &token_key {
+                if let Some((tk, req_digest)) = &token_entry {
                     let mut val = Vec::with_capacity(40);
                     val.extend_from_slice(req_digest.as_bytes());
                     val.extend_from_slice(&now_ms.to_be_bytes());
@@ -485,4 +522,67 @@ fn tx_done_key(tx_id: TransactId, partition_id: PartitionId) -> Result<Vec<u8>> 
     suffix.extend_from_slice(&tx_id.0);
     suffix.extend_from_slice(&partition_id.get().to_be_bytes());
     keys::global_meta_key(&suffix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::table::{AttributeValue, ConditionExpr, Item, KeyScalar};
+    use std::collections::BTreeMap;
+
+    fn sample_req(token: Option<&str>, count_val: &str, reverse_insert: bool) -> TransactWriteReq {
+        let mut item = Item::new();
+        if reverse_insert {
+            item.insert("count".into(), AttributeValue::N(count_val.into()));
+            item.insert("pk".into(), AttributeValue::S("user-1".into()));
+        } else {
+            item.insert("pk".into(), AttributeValue::S("user-1".into()));
+            item.insert("count".into(), AttributeValue::N(count_val.into()));
+        }
+        let mut cond_vals = BTreeMap::new();
+        cond_vals.insert(":min".into(), AttributeValue::N("0".into()));
+        TransactWriteReq {
+            client_request_token: token.map(str::to_owned),
+            items: vec![
+                TransactWriteAction::Put {
+                    table_id: TableId(7),
+                    item,
+                    condition: Some(ConditionExpr {
+                        expression: "count >= :min".into(),
+                        expr_attr_names: BTreeMap::new(),
+                        expr_attr_values: cond_vals,
+                    }),
+                },
+                TransactWriteAction::Delete {
+                    table_id: TableId(7),
+                    key: TableKey {
+                        pk: KeyScalar::String("user-2".into()),
+                        sk: None,
+                    },
+                    condition: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn canonical_binary_2pc_request_hash_is_deterministic_and_sensitive() -> Result<()> {
+        let req_a = sample_req(Some("tok-1"), "42", false);
+        let req_b = sample_req(Some("tok-1"), "42", true);
+        let h_a = hash_transact_write_req(&req_a)?;
+        let h_b = hash_transact_write_req(&req_b)?;
+        assert_eq!(h_a, h_b);
+
+        // Distinct payload, token, or action order must yield a distinct canonical digest.
+        let diff_payload = sample_req(Some("tok-1"), "43", false);
+        let diff_token = sample_req(Some("tok-2"), "42", false);
+        let no_token = sample_req(None, "42", false);
+        let mut reordered = sample_req(Some("tok-1"), "42", false);
+        reordered.items.reverse();
+        assert_ne!(h_a, hash_transact_write_req(&diff_payload)?);
+        assert_ne!(h_a, hash_transact_write_req(&diff_token)?);
+        assert_ne!(h_a, hash_transact_write_req(&no_token)?);
+        assert_ne!(h_a, hash_transact_write_req(&reordered)?);
+        Ok(())
+    }
 }

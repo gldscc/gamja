@@ -1,26 +1,33 @@
 //! Staged key-value write overlay (`TKV1`) for atomic `TableEngine` mutations.
 
+mod codec;
+mod exec;
+
 #[cfg(test)]
 mod tests;
 
-use crate::engine::{
-    StagedMutation, TableEngine, WriteContext, vector_tiering::ColdVectorTierPort,
+use self::codec::{
+    entry_wire_len, entry_wire_len_parts, validate_extent_key, validate_extent_payload,
+    validate_table_key, validate_table_or_extent_key,
 };
-use contracts::table::{TABLE_KEY_PREFIX, TKV1_MAGIC, TableId};
+#[cfg(test)]
+use crate::engine::TableEngine;
+use crate::engine::{StagedMutation, vector_tiering::ColdVectorTierPort};
+use contracts::table::TableId;
 use model::{Error, Result};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+#[cfg(test)]
+use std::time::Duration;
+use std::{collections::BTreeMap, sync::Arc};
 use volume::{
-    Address, PAGE_BYTES, SEGMENT_BYTES, Snapshot, Store,
-    extent::{EXTENT_REF_ENCODED_BYTES, EXTENT_REF_PREFIX, ExtentRef},
-    tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES},
+    Address, Snapshot,
+    extent::{EXTENT_REF_PREFIX, ExtentRef},
+    tree::MAX_VALUE_BYTES,
 };
-
-const TKV1_OP_PUT: u8 = 1;
-const TKV1_OP_DELETE: u8 = 2;
-const TKV1_OP_EXTENT_PUT: u8 = 3;
+#[cfg(test)]
+use volume::{Store, extent::EXTENT_REF_ENCODED_BYTES};
 
 #[derive(Clone, Debug)]
-enum StagedValue {
+pub(super) enum StagedValue {
     Put(Vec<u8>),
     ExtentPut { payload: Vec<u8>, flags: u32 },
     Delete,
@@ -66,8 +73,8 @@ pub fn load_extent_snap(snap: &Snapshot, key: &[u8]) -> Result<(ExtentRef, Vec<u
 pub struct TableWriteTx {
     snapshot: Option<Snapshot>,
     cold_tier: Option<Arc<dyn ColdVectorTierPort>>,
-    staged: BTreeMap<Vec<u8>, StagedValue>,
-    estimated_bytes: usize,
+    pub(super) staged: BTreeMap<Vec<u8>, StagedValue>,
+    pub(super) estimated_bytes: usize,
     tx_ops: usize,
     hybrid_extent_added: u64,
     hybrid_extent_removed: u64,
@@ -355,248 +362,5 @@ impl TableWriteTx {
                 value: val.as_slice(),
             })
             .collect()
-    }
-
-    pub fn encode_tkv1(&self) -> Result<Vec<u8>> {
-        let count = u32::try_from(self.staged.len())
-            .map_err(|_| Error::InvalidArgument("TKV1 batch operation count exceeds u32"))?;
-        let mut out = Vec::with_capacity(self.estimated_bytes);
-        out.extend_from_slice(TKV1_MAGIC);
-        out.extend_from_slice(&count.to_be_bytes());
-        for (key, val) in &self.staged {
-            let klen = u32::try_from(key.len())
-                .map_err(|_| Error::InvalidArgument("TKV1 key length exceeds u32"))?;
-            match val {
-                StagedValue::Put(bytes) => {
-                    out.push(TKV1_OP_PUT);
-                    out.extend_from_slice(&klen.to_be_bytes());
-                    out.extend_from_slice(key);
-                    let vlen = u32::try_from(bytes.len())
-                        .map_err(|_| Error::InvalidArgument("TKV1 value length exceeds u32"))?;
-                    out.extend_from_slice(&vlen.to_be_bytes());
-                    out.extend_from_slice(bytes);
-                }
-                StagedValue::ExtentPut { payload, flags } => {
-                    out.push(TKV1_OP_EXTENT_PUT);
-                    out.extend_from_slice(&klen.to_be_bytes());
-                    out.extend_from_slice(key);
-                    let plen = u32::try_from(payload.len())
-                        .map_err(|_| Error::InvalidArgument("TKV1 extent length exceeds u32"))?;
-                    out.extend_from_slice(&flags.to_be_bytes());
-                    out.extend_from_slice(&plen.to_be_bytes());
-                    out.extend_from_slice(payload);
-                }
-                StagedValue::Delete => {
-                    out.push(TKV1_OP_DELETE);
-                    out.extend_from_slice(&klen.to_be_bytes());
-                    out.extend_from_slice(key);
-                }
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn apply_to_store(&self, store: &Store, timeout: Duration) -> Result<()> {
-        if self.staged.is_empty() {
-            return Ok(());
-        }
-        store.transaction_wait(timeout, |tx| {
-            for (key, val) in &self.staged {
-                match val {
-                    StagedValue::Put(bytes) => tx.put(key, bytes)?,
-                    StagedValue::ExtentPut { payload, flags } => {
-                        let addr = tx.append_bytes(payload)?;
-                        let ext = ExtentRef {
-                            address: addr,
-                            byte_len: payload.len() as u32,
-                            flags: *flags,
-                        };
-                        tx.put(key, &ext.encode())?;
-                    }
-                    StagedValue::Delete => tx.delete(key)?,
-                }
-            }
-            Ok(())
-        })
-    }
-}
-
-fn validate_table_key(key: &[u8]) -> Result<()> {
-    if !key.starts_with(TABLE_KEY_PREFIX) {
-        return Err(Error::InvalidArgument(
-            "table write key must start with \\x82tbl/ prefix",
-        ));
-    }
-    if key.len() > MAX_KEY_BYTES {
-        return Err(Error::InvalidArgument(
-            "table write key exceeds volume max key bytes",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_extent_key(key: &[u8]) -> Result<()> {
-    if !key.starts_with(EXTENT_REF_PREFIX) {
-        return Err(Error::InvalidArgument(
-            "table extent key must start with \\x82ext/ prefix",
-        ));
-    }
-    if key.len() > MAX_KEY_BYTES {
-        return Err(Error::InvalidArgument(
-            "table extent key exceeds volume max key bytes",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_table_or_extent_key(key: &[u8]) -> Result<()> {
-    if !key.starts_with(TABLE_KEY_PREFIX) && !key.starts_with(EXTENT_REF_PREFIX) {
-        return Err(Error::InvalidArgument(
-            "table delete key must start with \\x82tbl/ or \\x82ext/ prefix",
-        ));
-    }
-    if key.len() > MAX_KEY_BYTES {
-        return Err(Error::InvalidArgument(
-            "table write key exceeds volume max key bytes",
-        ));
-    }
-    Ok(())
-}
-
-fn validate_extent_payload(payload: &[u8]) -> Result<()> {
-    if payload.is_empty() {
-        return Err(Error::InvalidArgument(
-            "table extent payload must be non-empty",
-        ));
-    }
-    if (payload.len() as u64) > SEGMENT_BYTES - PAGE_BYTES as u64
-        || u32::try_from(payload.len()).is_err()
-    {
-        return Err(Error::InvalidArgument(
-            "table extent payload exceeds segment capacity",
-        ));
-    }
-    Ok(())
-}
-
-fn entry_wire_len(key: &[u8], value: &StagedValue) -> usize {
-    entry_wire_len_parts(key.len(), value)
-}
-
-fn entry_wire_len_parts(key_len: usize, value: &StagedValue) -> usize {
-    match value {
-        StagedValue::Put(v) => 1 + 4 + key_len + 4 + v.len(),
-        StagedValue::ExtentPut { payload, .. } => {
-            1 + 4 + key_len + 4 + 4 + payload.len() + EXTENT_REF_ENCODED_BYTES
-        }
-        StagedValue::Delete => 1 + 4 + key_len,
-    }
-}
-
-impl TableEngine {
-    pub(crate) fn execute_write_tx<T>(
-        &self,
-        table_id: TableId,
-        ctx: &WriteContext,
-        f: impl FnOnce(&mut TableWriteTx) -> Result<T>,
-    ) -> Result<T> {
-        let _guard = self.lock_write_shard(table_id);
-        self.run_write_tx_locked(table_id, ctx, f)
-    }
-
-    pub(crate) fn execute_write_tx_multi<T>(
-        &self,
-        table_ids: &[TableId],
-        primary_tid: TableId,
-        ctx: &WriteContext,
-        f: impl FnOnce(&mut TableWriteTx) -> Result<T>,
-    ) -> Result<T> {
-        let _guards = self.lock_write_shards(table_ids);
-        self.run_write_tx_locked(primary_tid, ctx, f)
-    }
-
-    fn run_write_tx_locked<T>(
-        &self,
-        table_id: TableId,
-        ctx: &WriteContext,
-        f: impl FnOnce(&mut TableWriteTx) -> Result<T>,
-    ) -> Result<T> {
-        let snap = self.store.snapshot()?;
-        let mut wtx = TableWriteTx::new(snap).with_cold_tier(self.cold_runtime.cold_tier_cloned());
-        let out = f(&mut wtx)?;
-        self.commit_write_tx_locked(table_id, ctx, wtx)?;
-        Ok(out)
-    }
-
-    pub(crate) fn commit_write_tx_locked(
-        &self,
-        table_id: TableId,
-        ctx: &WriteContext,
-        mut wtx: TableWriteTx,
-    ) -> Result<()> {
-        if wtx.is_empty() {
-            return Ok(());
-        }
-        let (hybrid_added, hybrid_removed) = wtx.take_hybrid_extent_delta();
-        let touched_deltas = wtx.take_touched_vec_deltas();
-        let mut delta_guard = VecDeltaWriteGuard::enter(self, &touched_deltas);
-        let mutations = wtx.staged_mutations();
-        self.bridge.on_tx_staged(ctx, &mutations)?;
-        let pre_gen = wtx.snapshot_ref().map(|s| s.generation());
-        if let Some(snap) = wtx.snapshot_ref() {
-            self.record_main_preimages_if_branched(snap, &mutations)?;
-        }
-        drop(mutations);
-        let encoded = wtx.encode_tkv1()?;
-        wtx.drop_snapshot();
-        if !self.bridge.commit_kv_ops(table_id, &encoded)? {
-            wtx.apply_to_store(&self.store, self.write_timeout)?;
-        }
-        self.note_local_write_commit(ctx, pre_gen);
-        delta_guard.finish(self.store.generation().unwrap_or(0));
-        if hybrid_added > 0 || hybrid_removed > 0 {
-            self.cold_runtime
-                .perf()
-                .adjust_hot_extent_bytes(hybrid_added, hybrid_removed);
-        }
-        Ok(())
-    }
-}
-
-struct VecDeltaWriteGuard {
-    trackers: Vec<Arc<crate::engine::vector_search::VecDeltaTracker>>,
-    finished: bool,
-}
-
-impl VecDeltaWriteGuard {
-    fn enter(engine: &TableEngine, touched: &[(TableId, u32)]) -> Self {
-        let mut trackers = Vec::with_capacity(touched.len());
-        for &(tid, vidx_id) in touched {
-            let tracker = engine.vec_delta_tracker(tid, vidx_id);
-            tracker.begin_write();
-            trackers.push(tracker);
-        }
-        Self {
-            trackers,
-            finished: false,
-        }
-    }
-
-    fn finish(&mut self, store_gen: u64) {
-        if self.finished {
-            return;
-        }
-        self.finished = true;
-        for tracker in &self.trackers {
-            tracker.end_write(store_gen);
-        }
-    }
-}
-
-impl Drop for VecDeltaWriteGuard {
-    fn drop(&mut self) {
-        if !self.finished {
-            self.finish(0);
-        }
     }
 }

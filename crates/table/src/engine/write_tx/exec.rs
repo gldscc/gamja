@@ -1,0 +1,115 @@
+//! Sharded write-transaction execution and commit orchestration for [`TableEngine`].
+
+use super::TableWriteTx;
+use crate::engine::{TableEngine, WriteContext};
+use contracts::table::TableId;
+use model::Result;
+use std::sync::Arc;
+
+impl TableEngine {
+    pub(crate) fn execute_write_tx<T>(
+        &self,
+        table_id: TableId,
+        ctx: &WriteContext,
+        f: impl FnOnce(&mut TableWriteTx) -> Result<T>,
+    ) -> Result<T> {
+        let _guard = self.lock_write_shard(table_id);
+        self.run_write_tx_locked(table_id, ctx, f)
+    }
+
+    pub(crate) fn execute_write_tx_multi<T>(
+        &self,
+        table_ids: &[TableId],
+        primary_tid: TableId,
+        ctx: &WriteContext,
+        f: impl FnOnce(&mut TableWriteTx) -> Result<T>,
+    ) -> Result<T> {
+        let _guards = self.lock_write_shards(table_ids);
+        self.run_write_tx_locked(primary_tid, ctx, f)
+    }
+
+    fn run_write_tx_locked<T>(
+        &self,
+        table_id: TableId,
+        ctx: &WriteContext,
+        f: impl FnOnce(&mut TableWriteTx) -> Result<T>,
+    ) -> Result<T> {
+        let snap = self.store.snapshot()?;
+        let mut wtx = TableWriteTx::new(snap).with_cold_tier(self.cold_runtime.cold_tier_cloned());
+        let out = f(&mut wtx)?;
+        self.commit_write_tx_locked(table_id, ctx, wtx)?;
+        Ok(out)
+    }
+
+    pub(crate) fn commit_write_tx_locked(
+        &self,
+        table_id: TableId,
+        ctx: &WriteContext,
+        mut wtx: TableWriteTx,
+    ) -> Result<()> {
+        if wtx.is_empty() {
+            return Ok(());
+        }
+        let (hybrid_added, hybrid_removed) = wtx.take_hybrid_extent_delta();
+        let touched_deltas = wtx.take_touched_vec_deltas();
+        let mut delta_guard = VecDeltaWriteGuard::enter(self, &touched_deltas);
+        let mutations = wtx.staged_mutations();
+        self.bridge.on_tx_staged(ctx, &mutations)?;
+        let pre_gen = wtx.snapshot_ref().map(|s| s.generation());
+        if let Some(snap) = wtx.snapshot_ref() {
+            self.record_main_preimages_if_branched(snap, &mutations)?;
+        }
+        drop(mutations);
+        let encoded = wtx.encode_tkv1()?;
+        wtx.drop_snapshot();
+        if !self.bridge.commit_kv_ops(table_id, &encoded)? {
+            wtx.apply_to_store(&self.store, self.write_timeout)?;
+        }
+        self.note_local_write_commit(ctx, pre_gen);
+        delta_guard.finish(self.store.generation().unwrap_or(0));
+        if hybrid_added > 0 || hybrid_removed > 0 {
+            self.cold_runtime
+                .perf()
+                .adjust_hot_extent_bytes(hybrid_added, hybrid_removed);
+        }
+        Ok(())
+    }
+}
+
+struct VecDeltaWriteGuard {
+    trackers: Vec<Arc<crate::engine::vector_search::VecDeltaTracker>>,
+    finished: bool,
+}
+
+impl VecDeltaWriteGuard {
+    fn enter(engine: &TableEngine, touched: &[(TableId, u32)]) -> Self {
+        let mut trackers = Vec::with_capacity(touched.len());
+        for &(tid, vidx_id) in touched {
+            let tracker = engine.vec_delta_tracker(tid, vidx_id);
+            tracker.begin_write();
+            trackers.push(tracker);
+        }
+        Self {
+            trackers,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self, store_gen: u64) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        for tracker in &self.trackers {
+            tracker.end_write(store_gen);
+        }
+    }
+}
+
+impl Drop for VecDeltaWriteGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finish(0);
+        }
+    }
+}

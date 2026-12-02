@@ -159,3 +159,90 @@ fn bitrot_scrubber_and_worm_store_accept_arc_pool_via_storage_access_port() -> R
     assert_eq!(rollups.flush_pending()?.flushed_to_store, 1);
     Ok(())
 }
+
+#[test]
+fn typed_scrub_finding_preserves_external_json_schema_and_roundtrips() -> Result<()> {
+    let cases = [
+        (
+            ScrubFinding::ExtentCorruption {
+                device: 1,
+                segment: 2,
+                generation: 3,
+                offset: 4096,
+                bytes: 8192,
+                detail: "crc mismatch".into(),
+            },
+            "scrub.corruption_detected",
+            EventSeverity::Warning,
+            "extent:1:2:4096",
+            r#"{"bytes":8192,"detail":"crc mismatch","device":1,"generation":3,"offset":4096,"segment":2}"#,
+        ),
+        (
+            ScrubFinding::LocatorCorruption {
+                dataset: 9,
+                handle: 42,
+                hash: "aa".repeat(32),
+                detail: "digest mismatch".into(),
+            },
+            "scrub.corruption_detected",
+            EventSeverity::Warning,
+            "locator:9:42",
+            &format!(
+                r#"{{"dataset":9,"detail":"digest mismatch","handle":42,"hash":"{}"}}"#,
+                "aa".repeat(32)
+            ),
+        ),
+        (
+            ScrubFinding::Tier2ShardRepaired {
+                segment: "bb".repeat(16),
+                shard_index: 3,
+                replica: "cc".repeat(16),
+                node: "node-03".into(),
+                digest: "dd".repeat(32),
+                shard_bytes: 65536,
+            },
+            "scrub.corruption_repaired",
+            EventSeverity::Warning,
+            &format!("{}:3", "bb".repeat(16)),
+            &format!(
+                r#"{{"digest":"{}","node":"node-03","replica":"{}","segment":"{}","shard_bytes":65536,"shard_index":3}}"#,
+                "dd".repeat(32),
+                "cc".repeat(16),
+                "bb".repeat(16)
+            ),
+        ),
+        (
+            ScrubFinding::PassCompleted(ScrubPassSummary::Extents {
+                extents_checked: 12,
+                corruptions_detected: 1,
+            }),
+            "scrub.pass_completed",
+            EventSeverity::Info,
+            "local-extents",
+            r#"{"corruptions_detected":1,"extents_checked":12,"scope":"extents"}"#,
+        ),
+        (
+            ScrubFinding::PassCompleted(ScrubPassSummary::Tier2Stripes {
+                shards_checked: 16,
+                corruptions_detected: 2,
+                corruptions_repaired: 2,
+            }),
+            "scrub.pass_completed",
+            EventSeverity::Info,
+            "tier2-stripes",
+            r#"{"corruptions_detected":2,"corruptions_repaired":2,"scope":"tier2_stripes","shards_checked":16}"#,
+        ),
+    ];
+
+    for (finding, exp_type, exp_sev, exp_subj, exp_json) in cases {
+        assert_eq!(finding.event_type(), exp_type);
+        assert_eq!(finding.severity(), exp_sev);
+        assert_eq!(finding.subject(), exp_subj);
+        let value = finding.to_json_value()?;
+        let expected: serde_json::Value = serde_json::from_str(exp_json).unwrap();
+        assert_eq!(value, expected);
+        let decoded: ScrubFinding = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded, finding);
+    }
+    Ok(())
+}

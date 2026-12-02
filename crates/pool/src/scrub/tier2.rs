@@ -1,8 +1,9 @@
-use super::{BitRotScrubber, MAX_IN_MEMORY_REPAIR_BYTES, ScrubReport};
+use super::{
+    BitRotScrubber, MAX_IN_MEMORY_REPAIR_BYTES, ScrubFinding, ScrubPassSummary, ScrubReport,
+};
 use crate::PoolStorageAccess;
-use contracts::{
-    events::EventSeverity,
-    replication::{ReplicaId, ShardDigest, ShardKey, ShardStore, StripeManifest, StripeState},
+use contracts::replication::{
+    ReplicaId, ShardDigest, ShardKey, ShardStore, StripeManifest, StripeState,
 };
 use model::{ChunkId, Error, Result, STRIPE_CHUNK_BYTES};
 use replication::{ErasureReader, ManifestStore};
@@ -62,17 +63,12 @@ impl BitRotScrubber {
         }
 
         if pass_finished {
-            report.events.push(self.make_event(
-                "scrub.pass_completed",
-                EventSeverity::Info,
-                "tier2-stripes",
-                serde_json::json!({
-                    "scope": "tier2_stripes",
-                    "shards_checked": report.shards_checked,
-                    "corruptions_detected": report.corruptions_detected,
-                    "corruptions_repaired": report.corruptions_repaired,
-                }),
-            ));
+            let finding = ScrubFinding::PassCompleted(ScrubPassSummary::Tier2Stripes {
+                shards_checked: report.shards_checked,
+                corruptions_detected: report.corruptions_detected,
+                corruptions_repaired: report.corruptions_repaired,
+            });
+            self.record_finding(&mut report, finding)?;
         }
 
         Ok(report)
@@ -162,19 +158,17 @@ impl BitRotScrubber {
             if verified_head && verified_read {
                 bad_shards.remove(&shard_idx);
                 report.corruptions_repaired += 1;
-                report.events.push(self.make_event(
-                    "scrub.corruption_repaired",
-                    EventSeverity::Warning,
-                    format!("{}:{}", manifest.segment, shard_idx),
-                    serde_json::json!({
-                        "segment": manifest.segment.to_hex(),
-                        "shard_index": shard_idx,
-                        "replica": placement.replica.to_string(),
-                        "node": placement.node,
-                        "digest": placement.digest.to_hex(),
-                        "shard_bytes": manifest.shard_bytes,
-                    }),
-                ));
+                self.record_finding(
+                    report,
+                    ScrubFinding::Tier2ShardRepaired {
+                        segment: manifest.segment.to_hex(),
+                        shard_index: shard_idx,
+                        replica: placement.replica.to_string(),
+                        node: placement.node.clone(),
+                        digest: placement.digest.to_hex(),
+                        shard_bytes: manifest.shard_bytes,
+                    },
+                )?;
             }
         }
 

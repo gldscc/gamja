@@ -4,7 +4,7 @@ use super::BranchOverlayView;
 use crate::{
     WRITE_WAIT,
     branch::{
-        catalog::{get_branch_in_tx, read_internal_state_tx},
+        catalog::{encode_branch_ref, get_branch_in_tx, read_internal_state_tx},
         keys,
     },
 };
@@ -77,8 +77,7 @@ impl BranchOverlayView {
                 }
             }
             meta.overlay_key_count = meta.overlay_key_count.saturating_add(added_keys);
-            let encoded_meta =
-                serde_json::to_vec(&meta).map_err(|e| Error::Backend(Box::new(e)))?;
+            let encoded_meta = encode_branch_ref(&meta)?;
             tx.put(&keys::branch_meta_key(&branch_id), &encoded_meta)?;
 
             let mut state = read_internal_state_tx(tx, &branch_id, meta.base_generation)?;

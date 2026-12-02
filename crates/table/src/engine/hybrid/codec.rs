@@ -1,6 +1,9 @@
 //! Binary codecs and schema/predicate adapters for sparse, payload, and multi-vector indexes.
 
-use crate::engine::codec::corrupt;
+use crate::engine::{
+    codec::corrupt,
+    vector_tiering::codec::{read_stripe_manifest, write_stripe_manifest},
+};
 use contracts::{
     replication::{SegmentId, StripeManifest},
     table::{
@@ -9,7 +12,12 @@ use contracts::{
         SparseMetric, TableId, TableSchema,
     },
 };
-use model::{Error, Result, binary::ByteCursor};
+use model::{
+    Error, Result,
+    binary::{
+        BinaryReader, BinaryWriter, ByteCursor, Endian, seal_blake3_frame_with, verify_blake3_frame,
+    },
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use vector::{
@@ -21,7 +29,10 @@ use vector::{
 const SPARSE_META_MAGIC: &[u8; 6] = b"GJSM01";
 const SPARSE_DOC_MAGIC: &[u8; 6] = b"GJSD01";
 const SPARSE_BUCKET_MAGIC: &[u8; 6] = b"GJSB01";
-const COLD_SPARSE_MAGIC: &[u8; 6] = b"GJSCS1";
+const COLD_SPARSE_MAGIC: &[u8; 6] = b"GJSCS2";
+const COLD_SPARSE_VERSION: u16 = 1;
+const MAX_COLD_BUCKETS: usize = 1_000_000;
+const COLD_SPARSE_EXTENT_BYTES: usize = 4 + 8 + 4 + 32;
 const PAYLOAD_DOC_MAGIC: &[u8; 6] = b"GJPD01";
 const MV_DOC_MAGIC: &[u8; 6] = b"GJMV01";
 
@@ -164,16 +175,79 @@ impl ColdSparseManifest {
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {
-        let json = serde_json::to_vec(self).map_err(|e| {
-            Error::Corruption(format!("failed to serialize ColdSparseManifest: {e}"))
-        })?;
-        Ok(model::binary::seal_blake3_frame(COLD_SPARSE_MAGIC, &json))
+        self.segment_id.validate()?;
+        let body_hint =
+            2 + 16 + 256 + 4 + self.buckets.len().saturating_mul(COLD_SPARSE_EXTENT_BYTES);
+        seal_blake3_frame_with(COLD_SPARSE_MAGIC, body_hint, |out| {
+            let mut w = BinaryWriter::from_vec(std::mem::take(out));
+            let res = (|| -> Result<()> {
+                w.write_u16_le(COLD_SPARSE_VERSION);
+                w.write_bytes(&self.segment_id.0);
+                write_stripe_manifest(&mut w, &self.stripe_manifest)?;
+                w.write_len_u32(
+                    self.buckets.len(),
+                    MAX_COLD_BUCKETS,
+                    "cold_sparse_buckets",
+                    Endian::Little,
+                )?;
+                for (&bucket_id, extent) in &self.buckets {
+                    w.write_u32_le(bucket_id);
+                    w.write_u64_le(extent.offset);
+                    w.write_u32_le(extent.byte_len);
+                    w.write_bytes(&extent.digest);
+                }
+                Ok(())
+            })();
+            *out = w.into_bytes();
+            res
+        })
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let body = model::binary::verify_blake3_frame(bytes, COLD_SPARSE_MAGIC, 0)?;
-        serde_json::from_slice(body)
-            .map_err(|e| Error::Corruption(format!("failed to decode ColdSparseManifest: {e}")))
+        let body = verify_blake3_frame(bytes, COLD_SPARSE_MAGIC, 2 + 16 + 4)?;
+        let mut r = BinaryReader::new(body, "ColdSparseManifest");
+        let version = r.read_u16_le()?;
+        if version != COLD_SPARSE_VERSION {
+            return Err(Error::Corruption(format!(
+                "corrupt ColdSparseManifest: unsupported version {version}"
+            )));
+        }
+        let segment_id = SegmentId(r.read_bytes::<16>()?);
+        segment_id
+            .validate()
+            .map_err(|_| Error::Corruption("corrupt ColdSparseManifest: zero segment_id".into()))?;
+        let stripe_manifest = read_stripe_manifest(&mut r)?;
+        let bucket_count = r.read_len_u32(MAX_COLD_BUCKETS, "buckets", Endian::Little)?;
+        let min_remaining = bucket_count
+            .checked_mul(COLD_SPARSE_EXTENT_BYTES)
+            .ok_or_else(|| {
+                Error::Corruption("corrupt ColdSparseManifest: bucket count overflow".into())
+            })?;
+        if r.len() < min_remaining {
+            return Err(Error::Corruption(
+                "corrupt ColdSparseManifest: truncated buckets payload".into(),
+            ));
+        }
+        let mut buckets = BTreeMap::new();
+        for _ in 0..bucket_count {
+            let bucket_id = r.read_u32_le()?;
+            let extent = ColdSparseExtent {
+                offset: r.read_u64_le()?,
+                byte_len: r.read_u32_le()?,
+                digest: r.read_bytes::<32>()?,
+            };
+            if buckets.insert(bucket_id, extent).is_some() {
+                return Err(Error::Corruption(
+                    "corrupt ColdSparseManifest: duplicate bucket_id".into(),
+                ));
+            }
+        }
+        r.finish()?;
+        Ok(Self {
+            segment_id,
+            stripe_manifest,
+            buckets,
+        })
     }
 }
 
@@ -527,5 +601,61 @@ fn convert_query_value(
         _ => Err(Error::InvalidArgument(
             "payload predicate value type does not match PayloadIndexSpec",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::dummy_stripe_manifest;
+
+    #[test]
+    fn cold_sparse_manifest_binary_roundtrip_and_hardcut_rejections() -> Result<()> {
+        let seg = SegmentId([0x24u8; 16]);
+        let payload = vec![0x5Au8; 128];
+        let mut buckets = BTreeMap::new();
+        buckets.insert(
+            3,
+            ColdSparseExtent {
+                offset: 0,
+                byte_len: 128,
+                digest: *blake3::hash(&payload).as_bytes(),
+            },
+        );
+        let manifest = ColdSparseManifest {
+            segment_id: seg,
+            stripe_manifest: dummy_stripe_manifest(seg, 128, 64, &payload),
+            buckets,
+        };
+        let encoded = manifest.encode()?;
+        assert!(encoded.starts_with(COLD_SPARSE_MAGIC));
+        assert_eq!(ColdSparseManifest::decode(&encoded)?, manifest);
+
+        let mut flipped = encoded.clone();
+        let mid = encoded.len() / 2;
+        flipped[mid] ^= 0x80;
+        assert!(matches!(
+            ColdSparseManifest::decode(&flipped),
+            Err(Error::Corruption(_))
+        ));
+
+        let mut bad_magic = encoded.clone();
+        bad_magic[..6].copy_from_slice(b"BADMAG");
+        assert!(matches!(
+            ColdSparseManifest::decode(&bad_magic),
+            Err(Error::Corruption(_))
+        ));
+
+        let legacy_json = serde_json::to_vec(&manifest).unwrap();
+        assert!(matches!(
+            ColdSparseManifest::decode(&legacy_json),
+            Err(Error::Corruption(_))
+        ));
+        let legacy_v1 = model::binary::seal_blake3_frame(b"GJSCS1", &legacy_json);
+        assert!(matches!(
+            ColdSparseManifest::decode(&legacy_v1),
+            Err(Error::Corruption(_))
+        ));
+        Ok(())
     }
 }
