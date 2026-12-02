@@ -2,8 +2,8 @@
 
 use crate::service::{AutopilotService, map_autopilot_err};
 use autopilot::{
-    ApprovalCardStatus, DecisionPrescription, HumanApprovalCard, PolicyDecision, PolicyGate,
-    ScrubReport, Tier2Action, unix_now_ms,
+    ApprovalCardStatus, AutopilotEngine, DecisionPrescription, HumanApprovalCard, PolicyDecision,
+    PolicyGate, ScrubReport, Tier2Action, unix_now_ms,
 };
 use model::{Error, Result};
 use serde::Serialize;
@@ -238,12 +238,6 @@ pub(crate) async fn execute_conversational_directive(
 ) -> Result<serde_json::Value> {
     let mut engine = service.engine_lock().await;
     service.record_ask_metric();
-    let llm_enabled = engine.is_llm_enabled();
-    let mode = if llm_enabled {
-        "assisted"
-    } else {
-        "native_only"
-    };
     let actor_name = actor
         .map(str::trim)
         .filter(|s| !s.is_empty() && s.len() <= 128)
@@ -254,142 +248,125 @@ pub(crate) async fn execute_conversational_directive(
         ConversationalDirective::Confirm { target_id }
         | ConversationalDirective::Reject { target_id, .. } => target_id.clone(),
     };
-    let matched = find_matching_pending_card(engine.approval_cards(), &target_id).cloned();
-    let Some(card) = matched else {
-        let pending = engine.pending_cards();
-        let rx_list = engine.prescriptions();
-        let resp = AskResponse {
-            configured: true,
-            native_decision_enabled: true,
-            llm_enabled,
-            mode,
-            answer: format!("No pending Tier 2 approval card matched '{target_id}'."),
-            model_used: None,
-            escalated_to_deep: false,
-            steps_taken: 0,
-            step_cap_reached: false,
-            blocked_cards: Vec::new(),
-            rejected_forbidden_tools: Vec::new(),
-            scrub_report: Default::default(),
-            suggested_prompts: build_suggested_prompts(&pending, rx_list, llm_enabled),
-            prescriptions_referenced: collect_referenced_prescriptions(rx_list, &target_id, ""),
-            audit_seq: None,
-            decision_status: Some("not_found"),
-            card: None,
-            execution_result: None,
-        };
-        return serde_json::to_value(resp).map_err(|e| Error::Backend(Box::new(e)));
+    let Some(card) = find_matching_pending_card(engine.approval_cards(), &target_id).cloned()
+    else {
+        return directive_not_found_response(&engine, &target_id);
     };
 
-    if let ConversationalDirective::Confirm { .. } = &directive {
-        if !service.is_card_window_valid(&card, now_ms) {
-            let expired_card = engine
-                .reject_card(
-                    &card.card_id,
-                    actor_name,
-                    "60s confirmation window expired",
-                    now_ms,
-                )
-                .map_err(map_autopilot_err)?;
-            service.sync_after_card_decision(&engine);
-            let audit_seq = engine.audit_log().entries().last().map(|e| e.seq);
-            let pending = engine.pending_cards();
-            let rx_list = engine.prescriptions();
-            let resp = AskResponse {
-                configured: true,
-                native_decision_enabled: true,
-                llm_enabled,
-                mode,
-                answer: format!(
-                    "Confirmation window (60s) expired for '{}' ({}). Card closed and audited (#{}).",
-                    card.card_id,
-                    card.action_name,
-                    audit_seq.unwrap_or(0)
-                ),
-                model_used: None,
-                escalated_to_deep: false,
-                steps_taken: 0,
-                step_cap_reached: false,
-                blocked_cards: Vec::new(),
-                rejected_forbidden_tools: Vec::new(),
-                scrub_report: Default::default(),
-                suggested_prompts: build_suggested_prompts(&pending, rx_list, llm_enabled),
-                prescriptions_referenced: card_prescriptions(rx_list, &card.card_id),
-                audit_seq,
-                decision_status: Some("expired"),
-                card: Some(expired_card),
-                execution_result: None,
-            };
-            return serde_json::to_value(resp).map_err(|e| Error::Backend(Box::new(e)));
+    match directive {
+        ConversationalDirective::Confirm { .. } => {
+            execute_confirm_directive(service, &mut engine, &card, actor_name, now_ms).await
         }
-        if let Err(reason) = verify_tier2_policy_gate(&card.action) {
-            return Err(Error::Conflict(reason));
+        ConversationalDirective::Reject { reason, .. } => {
+            execute_reject_directive(service, &mut engine, &card, actor_name, &reason, now_ms)
         }
-        service.set_backend_human_actor(actor_name);
-        let exec = engine
-            .approve_card(&card.card_id, actor_name, now_ms)
-            .await
+    }
+}
+
+async fn execute_confirm_directive(
+    service: &AutopilotService,
+    engine: &mut AutopilotEngine,
+    card: &HumanApprovalCard,
+    actor_name: &str,
+    now_ms: u64,
+) -> Result<serde_json::Value> {
+    if !service.is_card_window_valid(card, now_ms) {
+        let expired_card = engine
+            .reject_card(
+                &card.card_id,
+                actor_name,
+                "60s confirmation window expired",
+                now_ms,
+            )
             .map_err(map_autopilot_err)?;
-        service.sync_backend_decision_ai_actor(&engine);
-        service.sync_after_card_decision(&engine);
-        let local_seq = engine.audit_log().entries().last().map(|e| e.seq);
-        let ctrl_seq = exec
-            .execution_result
-            .get("audit_seq")
-            .and_then(|v| v.as_u64());
-        let audit_seq = ctrl_seq.or(local_seq);
-        let pending = engine.pending_cards();
-        let rx_list = engine.prescriptions();
-        let resp = AskResponse {
-            configured: true,
-            native_decision_enabled: true,
-            llm_enabled,
-            mode,
-            answer: format!(
-                "Approved and executed Tier 2 action '{}' for '{}' (audit #{}).",
-                exec.card.action_name,
-                exec.card.card_id,
+        service.sync_after_card_decision(engine);
+        let audit_seq = engine.audit_log().entries().last().map(|e| e.seq);
+        return build_directive_response(
+            engine,
+            format!(
+                "Confirmation window (60s) expired for '{}' ({}). Card closed and audited (#{}).",
+                card.card_id,
+                card.action_name,
                 audit_seq.unwrap_or(0)
             ),
-            model_used: None,
-            escalated_to_deep: false,
-            steps_taken: 0,
-            step_cap_reached: false,
-            blocked_cards: Vec::new(),
-            rejected_forbidden_tools: Vec::new(),
-            scrub_report: Default::default(),
-            suggested_prompts: build_suggested_prompts(&pending, rx_list, llm_enabled),
-            prescriptions_referenced: card_prescriptions(rx_list, &exec.card.card_id),
+            "expired",
+            Some(expired_card),
+            None,
             audit_seq,
-            decision_status: Some("approved"),
-            card: Some(exec.card),
-            execution_result: Some(exec.execution_result),
-        };
-        return serde_json::to_value(resp).map_err(|e| Error::Backend(Box::new(e)));
+        );
     }
-
-    let reason = match directive {
-        ConversationalDirective::Reject { reason, .. } => reason,
-        ConversationalDirective::Confirm { .. } => String::new(),
-    };
-    let rejected = engine
-        .reject_card(&card.card_id, actor_name, &reason, now_ms)
+    if let Err(reason) = verify_tier2_policy_gate(&card.action) {
+        return Err(Error::Conflict(reason));
+    }
+    service.set_backend_human_actor(actor_name);
+    let exec = engine
+        .approve_card(&card.card_id, actor_name, now_ms)
+        .await
         .map_err(map_autopilot_err)?;
-    service.sync_after_card_decision(&engine);
+    service.sync_backend_decision_ai_actor(engine);
+    service.sync_after_card_decision(engine);
+    let local_seq = engine.audit_log().entries().last().map(|e| e.seq);
+    let ctrl_seq = exec
+        .execution_result
+        .get("audit_seq")
+        .and_then(|v| v.as_u64());
+    let audit_seq = ctrl_seq.or(local_seq);
+    build_directive_response(
+        engine,
+        format!(
+            "Approved and executed Tier 2 action '{}' for '{}' (audit #{}).",
+            exec.card.action_name,
+            exec.card.card_id,
+            audit_seq.unwrap_or(0)
+        ),
+        "approved",
+        Some(exec.card),
+        Some(exec.execution_result),
+        audit_seq,
+    )
+}
+
+fn execute_reject_directive(
+    service: &AutopilotService,
+    engine: &mut AutopilotEngine,
+    card: &HumanApprovalCard,
+    actor_name: &str,
+    reason: &str,
+    now_ms: u64,
+) -> Result<serde_json::Value> {
+    let rejected = engine
+        .reject_card(&card.card_id, actor_name, reason, now_ms)
+        .map_err(map_autopilot_err)?;
+    service.sync_after_card_decision(engine);
     let audit_seq = engine.audit_log().entries().last().map(|e| e.seq);
+    build_directive_response(
+        engine,
+        format!(
+            "Rejected Tier 2 action '{}' for '{}' (audit #{}).",
+            rejected.action_name,
+            rejected.card_id,
+            audit_seq.unwrap_or(0)
+        ),
+        "rejected",
+        Some(rejected),
+        None,
+        audit_seq,
+    )
+}
+
+fn directive_not_found_response(
+    engine: &AutopilotEngine,
+    target_id: &str,
+) -> Result<serde_json::Value> {
+    let llm_enabled = engine.is_llm_enabled();
     let pending = engine.pending_cards();
     let rx_list = engine.prescriptions();
     let resp = AskResponse {
         configured: true,
         native_decision_enabled: true,
         llm_enabled,
-        mode,
-        answer: format!(
-            "Rejected Tier 2 action '{}' for '{}' (audit #{}).",
-            rejected.action_name,
-            rejected.card_id,
-            audit_seq.unwrap_or(0)
-        ),
+        mode: directive_mode(llm_enabled),
+        answer: format!("No pending Tier 2 approval card matched '{target_id}'."),
         model_used: None,
         escalated_to_deep: false,
         steps_taken: 0,
@@ -398,13 +375,59 @@ pub(crate) async fn execute_conversational_directive(
         rejected_forbidden_tools: Vec::new(),
         scrub_report: Default::default(),
         suggested_prompts: build_suggested_prompts(&pending, rx_list, llm_enabled),
-        prescriptions_referenced: card_prescriptions(rx_list, &rejected.card_id),
-        audit_seq,
-        decision_status: Some("rejected"),
-        card: Some(rejected),
+        prescriptions_referenced: collect_referenced_prescriptions(rx_list, target_id, ""),
+        audit_seq: None,
+        decision_status: Some("not_found"),
+        card: None,
         execution_result: None,
     };
     serde_json::to_value(resp).map_err(|e| Error::Backend(Box::new(e)))
+}
+
+fn build_directive_response(
+    engine: &AutopilotEngine,
+    answer: String,
+    decision_status: &'static str,
+    card: Option<HumanApprovalCard>,
+    execution_result: Option<serde_json::Value>,
+    audit_seq: Option<u64>,
+) -> Result<serde_json::Value> {
+    let llm_enabled = engine.is_llm_enabled();
+    let pending = engine.pending_cards();
+    let rx_list = engine.prescriptions();
+    let prescriptions_referenced = card
+        .as_ref()
+        .map(|c| card_prescriptions(rx_list, &c.card_id))
+        .unwrap_or_default();
+    let resp = AskResponse {
+        configured: true,
+        native_decision_enabled: true,
+        llm_enabled,
+        mode: directive_mode(llm_enabled),
+        answer,
+        model_used: None,
+        escalated_to_deep: false,
+        steps_taken: 0,
+        step_cap_reached: false,
+        blocked_cards: Vec::new(),
+        rejected_forbidden_tools: Vec::new(),
+        scrub_report: Default::default(),
+        suggested_prompts: build_suggested_prompts(&pending, rx_list, llm_enabled),
+        prescriptions_referenced,
+        audit_seq,
+        decision_status: Some(decision_status),
+        card,
+        execution_result,
+    };
+    serde_json::to_value(resp).map_err(|e| Error::Backend(Box::new(e)))
+}
+
+const fn directive_mode(llm_enabled: bool) -> &'static str {
+    if llm_enabled {
+        "assisted"
+    } else {
+        "native_only"
+    }
 }
 
 #[cfg(test)]

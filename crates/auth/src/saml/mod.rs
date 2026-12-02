@@ -1,9 +1,11 @@
 //! SAML 2.0 Service Provider: SP metadata, AuthnRequest SSO redirect, and signed Assertion ACS.
+
+mod assertion;
+mod verify;
 pub(crate) mod xml;
 
 use crate::{
     Authority, LoginStart,
-    identity::{Identity, IdentityProvider},
     records::Kind,
     session::{FLOWS, Flow, Principal},
 };
@@ -13,7 +15,6 @@ use base64::{
 };
 use model::{Error, Result};
 use serde::{Deserialize, Deserializer, Serialize};
-use std::collections::BTreeMap;
 
 /// Shared SAML 2.0 IdP endpoint, attribute-mapping, and display metadata composed by both
 /// [`SamlConfig`] and [`crate::SamlFileSettings`].
@@ -159,7 +160,7 @@ impl SamlConfig {
 }
 
 impl Authority {
-    fn saml_acs_url(&self) -> Result<url::Url> {
+    pub(super) fn saml_acs_url(&self) -> Result<url::Url> {
         self.config
             .public_origin
             .join("auth/saml/acs")
@@ -244,11 +245,11 @@ AssertionConsumerServiceURL=\"{}\">\
         let _permit = self.enter()?;
         let ext = self.active_external_auth();
         let config = ext.saml.as_ref().ok_or(Error::Unauthorized)?;
-        let response_el = decode_saml_response(saml_response_b64, pending_cookie)?;
+        let response_el = verify::decode_saml_response(saml_response_b64, pending_cookie)?;
         let in_response_to = self
             .consume_saml_flow(&response_el, relay_state, pending_cookie)
             .await?;
-        let (assertion, issuer) = verify_saml_signature_and_issuer(config, &response_el)?;
+        let (assertion, issuer) = verify::verify_saml_signature_and_issuer(config, &response_el)?;
         let subject =
             self.validate_saml_conditions_and_subject(config, assertion, &in_response_to)?;
         let (identity, role_arn) =
@@ -256,351 +257,6 @@ AssertionConsumerServiceURL=\"{}\">\
         self.create_session(Principal::External { identity, role_arn })
             .await
     }
-
-    async fn consume_saml_flow(
-        &self,
-        response_el: &xml::Element,
-        relay_state: Option<&str>,
-        pending_cookie: &str,
-    ) -> Result<String> {
-        let in_response_to = response_el
-            .attr("InResponseTo")
-            .ok_or(Error::Unauthorized)?;
-        let state = in_response_to
-            .strip_prefix('_')
-            .ok_or(Error::Unauthorized)?;
-        if state.len() != 43 {
-            return Err(Error::Unauthorized);
-        }
-        if let Some(rs) = relay_state
-            && !rs.is_empty()
-            && rs != state
-        {
-            return Err(Error::Unauthorized);
-        }
-        let flow_key = format!("{FLOWS}{state}");
-        let (flow, raw_flow) = self
-            .json::<Flow>(flow_key.clone())
-            .await?
-            .ok_or(Error::Unauthorized)?;
-        let binding = URL_SAFE_NO_PAD
-            .decode(&flow.binding)
-            .map_err(|_| Error::Unauthorized)?;
-        if flow.expires <= crate::now()?
-            || flow.nonce != in_response_to
-            || !self.verify_signature("saml-browser", pending_cookie.as_bytes(), &binding)
-        {
-            return Err(Error::Unauthorized);
-        }
-        self.delete_counted(Kind::Flow, &flow_key, &raw_flow)
-            .await?;
-        if let Some(dest) = response_el.attr("Destination")
-            && dest != self.saml_acs_url()?.as_str()
-        {
-            return Err(Error::Unauthorized);
-        }
-        let status_code = response_el
-            .find_local("Status")
-            .and_then(|s| s.find_local("StatusCode"))
-            .and_then(|sc| sc.attr("Value"))
-            .ok_or(Error::Unauthorized)?;
-        if status_code != "urn:oasis:names:tc:SAML:2.0:status:Success" {
-            return Err(Error::Unauthorized);
-        }
-        Ok(in_response_to.to_owned())
-    }
-
-    fn validate_saml_conditions_and_subject(
-        &self,
-        config: &SamlConfig,
-        assertion: &xml::Element,
-        in_response_to: &str,
-    ) -> Result<String> {
-        let now = crate::now()?;
-        let skew = config.clock_skew_secs;
-        let conditions = assertion
-            .find_local("Conditions")
-            .ok_or(Error::Unauthorized)?;
-        if let Some(not_before) = conditions.attr("NotBefore") {
-            let nb = parse_saml_iso8601(not_before)?;
-            if now.saturating_add(skew) < nb {
-                return Err(Error::Unauthorized);
-            }
-        }
-        let not_on_or_after = conditions.attr("NotOnOrAfter").ok_or(Error::Unauthorized)?;
-        let noa = parse_saml_iso8601(not_on_or_after)?;
-        if now >= noa.saturating_add(skew) {
-            return Err(Error::Unauthorized);
-        }
-        let sp_id = config.resolved_sp_entity_id(&self.config.public_origin);
-        let audience_ok = conditions
-            .children_elements()
-            .filter(|el| el.local == "AudienceRestriction")
-            .any(|ar| {
-                ar.children_elements()
-                    .filter(|el| el.local == "Audience")
-                    .any(|a| a.text().trim() == sp_id)
-            });
-        if !audience_ok {
-            return Err(Error::Unauthorized);
-        }
-
-        let subject_el = assertion.find_local("Subject").ok_or(Error::Unauthorized)?;
-        let subject = subject_el
-            .find_local("NameID")
-            .map(|el| el.text().trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .ok_or(Error::Unauthorized)?;
-        let acs_url = self.saml_acs_url()?;
-        if subject_el.count_children_local("SubjectConfirmation") != 1 {
-            return Err(Error::Unauthorized);
-        }
-        let sc = subject_el
-            .find_local("SubjectConfirmation")
-            .ok_or(Error::Unauthorized)?;
-        if sc.count_children_local("SubjectConfirmationData") != 1 {
-            return Err(Error::Unauthorized);
-        }
-        let scd = sc
-            .find_local("SubjectConfirmationData")
-            .ok_or(Error::Unauthorized)?;
-        let irt = scd.attr("InResponseTo").ok_or(Error::Unauthorized)?;
-        if irt != in_response_to {
-            return Err(Error::Unauthorized);
-        }
-        let recipient = scd.attr("Recipient").ok_or(Error::Unauthorized)?;
-        if recipient != acs_url.as_str() {
-            return Err(Error::Unauthorized);
-        }
-        let noa_s = scd.attr("NotOnOrAfter").ok_or(Error::Unauthorized)?;
-        if now >= parse_saml_iso8601(noa_s)?.saturating_add(skew) {
-            return Err(Error::Unauthorized);
-        }
-        Ok(subject)
-    }
-
-    fn build_saml_identity(
-        &self,
-        config: &SamlConfig,
-        ext: &crate::external::ExternalAuthState,
-        assertion: &xml::Element,
-        issuer: String,
-        subject: String,
-    ) -> Result<(Identity, String)> {
-        let attrs = extract_saml_attributes(assertion);
-        let groups = attrs
-            .get(&config.core.groups_attribute)
-            .cloned()
-            .unwrap_or_default();
-        let roles = attrs
-            .get(&config.core.roles_attribute)
-            .cloned()
-            .unwrap_or_default();
-        let email = attrs
-            .get(&config.core.email_attribute)
-            .and_then(|v| v.first().cloned());
-        let display_name = attrs
-            .get(&config.core.name_attribute)
-            .and_then(|v| v.first().cloned());
-
-        let mut claims = BTreeMap::new();
-        let has_rbac = self.with_rbac(|rbac| {
-            let Some(policy) = rbac else {
-                return false;
-            };
-            for scope in policy.scopes() {
-                if matches!(scope.as_str(), "groups" | "roles" | "sub") {
-                    continue;
-                }
-                if let Some(values) = attrs.get(scope) {
-                    claims.insert(scope.clone(), values.clone());
-                } else if scope == "email"
-                    && let Some(em) = &email
-                {
-                    claims.insert(scope.clone(), vec![em.clone()]);
-                }
-            }
-            true
-        });
-        if let Some((claim, _)) = &ext.admin_claim
-            && !matches!(claim.as_str(), "groups" | "roles" | "sub")
-            && !claims.contains_key(claim)
-            && let Some(values) = attrs.get(claim)
-        {
-            claims.insert(claim.clone(), values.clone());
-        }
-
-        let identity = Identity {
-            provider: IdentityProvider::Saml,
-            issuer,
-            subject,
-            email,
-            display_name,
-            groups,
-            roles,
-            claims,
-        };
-        identity.validate()?;
-        let admin_match = crate::external::matches_admin_claim(&identity, ext.admin_claim.as_ref());
-        if !has_rbac && !admin_match {
-            return Err(Error::Unauthorized);
-        }
-        let role_arn = if has_rbac {
-            "saml:rbac".into()
-        } else {
-            "saml:admin_claim".into()
-        };
-        Ok((identity, role_arn))
-    }
-}
-
-fn decode_saml_response(saml_response_b64: &str, pending_cookie: &str) -> Result<xml::Element> {
-    if pending_cookie.len() != 43
-        || saml_response_b64.is_empty()
-        || saml_response_b64.len() > 64 * 1024
-    {
-        return Err(Error::Unauthorized);
-    }
-    let cleaned_b64: String = saml_response_b64
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    let raw_xml = STANDARD
-        .decode(cleaned_b64)
-        .map_err(|_| Error::Unauthorized)?;
-    let xml_str = std::str::from_utf8(&raw_xml).map_err(|_| Error::Unauthorized)?;
-    let response_el = xml::parse_xml(xml_str)?;
-    if response_el.local != "Response" {
-        return Err(Error::Unauthorized);
-    }
-    Ok(response_el)
-}
-
-fn verify_saml_signature_and_issuer<'a>(
-    config: &SamlConfig,
-    response_el: &'a xml::Element,
-) -> Result<(&'a xml::Element, String)> {
-    let cert_key = xml::parse_x509_pem(&config.idp_certificate_pem)?;
-    if response_el.count_descendants_local("Assertion") != 1 {
-        return Err(Error::Unauthorized);
-    }
-    let assertion = response_el
-        .find_local("Assertion")
-        .ok_or(Error::Unauthorized)?;
-    let assertion_sigs = assertion.count_children_local("Signature");
-    let response_sigs = response_el.count_children_local("Signature");
-    if assertion_sigs > 1
-        || response_sigs > 1
-        || response_el.count_descendants_local("Signature") != assertion_sigs + response_sigs
-    {
-        return Err(Error::Unauthorized);
-    }
-    let (assertion_signed, response_signed) = if assertion_sigs == 1 {
-        xml::verify_signed_element(assertion, &cert_key)?;
-        (true, false)
-    } else if response_sigs == 1 {
-        xml::verify_signed_element(response_el, &cert_key)?;
-        (false, true)
-    } else {
-        return Err(Error::Unauthorized);
-    };
-    let issuer = match (assertion_signed, response_signed) {
-        (true, false) => assertion.find_local("Issuer"),
-        (_, true) => assertion
-            .find_local("Issuer")
-            .or_else(|| response_el.find_local("Issuer")),
-        (false, false) => return Err(Error::Unauthorized),
-    }
-    .map(|el| el.text().trim().to_owned())
-    .unwrap_or_default();
-    if issuer != config.core.entity_id {
-        return Err(Error::Unauthorized);
-    }
-    Ok((assertion, issuer))
-}
-
-fn extract_saml_attributes(assertion: &xml::Element) -> BTreeMap<String, Vec<String>> {
-    let mut attrs: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let Some(stmt) = assertion.find_local("AttributeStatement") else {
-        return attrs;
-    };
-    for attr in stmt
-        .children_elements()
-        .filter(|el| el.local == "Attribute")
-    {
-        let Some(name) = attr.attr("Name") else {
-            continue;
-        };
-        if name.is_empty() || name.len() > 128 {
-            continue;
-        }
-        let values: Vec<String> = attr
-            .children_elements()
-            .filter(|v| v.local == "AttributeValue")
-            .map(|v| v.text().trim().to_owned())
-            .filter(|v| !v.is_empty() && v.len() <= 256)
-            .take(64)
-            .collect();
-        if !values.is_empty() {
-            attrs.insert(name.to_owned(), values);
-        }
-    }
-    attrs
-}
-
-/// Parse UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ` or fractional seconds / `+00:00`) into unix seconds.
-pub(crate) fn parse_saml_iso8601(raw: &str) -> Result<u64> {
-    let s = raw.trim();
-    let s = s
-        .strip_suffix('Z')
-        .or_else(|| s.strip_suffix("+00:00"))
-        .ok_or(Error::Unauthorized)?;
-    let (date_part, time_part) = s.split_once('T').ok_or(Error::Unauthorized)?;
-    let time_main = time_part.split('.').next().unwrap_or(time_part);
-    let mut d = date_part.split('-');
-    let year: i64 = d
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or(Error::Unauthorized)?;
-    let month: i64 = d
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or(Error::Unauthorized)?;
-    let day: i64 = d
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or(Error::Unauthorized)?;
-    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return Err(Error::Unauthorized);
-    }
-    let mut t = time_main.split(':');
-    let hour: i64 = t
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or(Error::Unauthorized)?;
-    let min: i64 = t
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or(Error::Unauthorized)?;
-    let sec: i64 = t
-        .next()
-        .and_then(|v| v.parse().ok())
-        .ok_or(Error::Unauthorized)?;
-    if t.next().is_some()
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&min)
-        || !(0..=60).contains(&sec)
-    {
-        return Err(Error::Unauthorized);
-    }
-    let y = year - i64::from(month <= 2);
-    let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400);
-    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    let total = days * 86400 + hour * 3600 + min * 60 + sec;
-    u64::try_from(total).map_err(|_| Error::Unauthorized)
 }
 
 #[cfg(test)]
