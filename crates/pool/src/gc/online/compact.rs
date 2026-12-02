@@ -2,9 +2,10 @@
 
 use super::engine::OnlineGcEngine;
 use crate::gc::{
-    for_each_native_locator,
-    mark::{self, OnlineMarks},
+    Stats, for_each_native_locator,
+    mark::OnlineMarks,
     native,
+    prune::{LocatorAction, classify_locator},
 };
 pub(crate) use model::BandwidthBucket as TokenBucket;
 use model::{DatasetId, Result};
@@ -13,8 +14,7 @@ use volume::{SegmentRef, Snapshot};
 
 #[derive(Default)]
 pub(super) struct CompactStats {
-    pub(super) moved: u64,
-    pub(super) bytes: u64,
+    pub(super) gc: Stats,
     pub(super) skipped: u64,
 }
 
@@ -51,7 +51,7 @@ pub(super) fn relocate_candidates(
         if !candidate_set.contains(&seg) {
             return Ok(());
         }
-        if marks.get(&mark::chunk(dataset, handle))?.is_none() {
+        if classify_locator(marks, dataset, handle, loc, true)? != LocatorAction::Relocate {
             return Ok(());
         }
         let encoded = native::encoded_chunk(snap_mark, loc)?;
@@ -61,9 +61,7 @@ pub(super) fn relocate_candidates(
                 || live_batch_bytes.saturating_add(len) > max_batch_bytes)
         {
             bucket.acquire(live_batch_bytes as u64, deadline, &engine.stop)?;
-            let (moved, bytes, skipped) = commit_relocate_batch(engine, &live_batch)?;
-            stats.moved = stats.moved.saturating_add(moved);
-            stats.bytes = stats.bytes.saturating_add(bytes);
+            let skipped = commit_relocate_batch(engine, &live_batch, &mut stats.gc)?;
             stats.skipped = stats.skipped.saturating_add(skipped);
             live_batch.clear();
             live_batch_bytes = 0;
@@ -74,9 +72,7 @@ pub(super) fn relocate_candidates(
     })?;
     if !live_batch.is_empty() {
         bucket.acquire(live_batch_bytes as u64, deadline, &engine.stop)?;
-        let (moved, bytes, skipped) = commit_relocate_batch(engine, &live_batch)?;
-        stats.moved = stats.moved.saturating_add(moved);
-        stats.bytes = stats.bytes.saturating_add(bytes);
+        let skipped = commit_relocate_batch(engine, &live_batch, &mut stats.gc)?;
         stats.skipped = stats.skipped.saturating_add(skipped);
     }
     Ok(stats)
@@ -86,12 +82,12 @@ pub(super) fn relocate_candidates(
 pub(super) fn commit_relocate_batch(
     engine: &OnlineGcEngine,
     batch: &[(DatasetId, u64, native::Locator, Vec<u8>)],
-) -> Result<(u64, u64, u64)> {
+    gc_stats: &mut Stats,
+) -> Result<u64> {
     let mut tx = engine
         .store
         .begin_write_wait(engine.config.tx_wait_timeout)?;
-    let mut moved = 0u64;
-    let mut bytes = 0u64;
+    let mut moved: Vec<u64> = Vec::new();
     let mut skipped = 0u64;
     for (dataset, handle, old_loc, encoded) in batch {
         let key = native::locator(*dataset, *handle);
@@ -102,8 +98,7 @@ pub(super) fn commit_relocate_batch(
                 let mut new_loc = *old_loc;
                 new_loc.address = new_addr;
                 tx.put(&key, &new_loc.encode())?;
-                moved += 1;
-                bytes = bytes.saturating_add(encoded.len() as u64);
+                moved.push(encoded.len() as u64);
             }
             _ => {
                 skipped += 1;
@@ -111,5 +106,8 @@ pub(super) fn commit_relocate_batch(
         }
     }
     tx.commit()?;
-    Ok((moved, bytes, skipped))
+    for bytes in moved {
+        gc_stats.record_copied_chunk(bytes)?;
+    }
+    Ok(skipped)
 }

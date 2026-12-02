@@ -1,10 +1,19 @@
-use super::*;
+use super::{
+    prune::{
+        LocatorAction, classify_locator, index_is_live, is_dead_committed_stage,
+        manifest_block_is_live, retired_record, shared_manifest_is_live,
+    },
+    *,
+};
+use mark::MarkRead;
 use volume::{
     Export,
     device::Group,
     tree::{BulkBuilder, Tree},
 };
+
 type Entry = (Vec<u8>, Vec<u8>);
+
 pub(super) fn run(
     source: &Snapshot,
     marks: &mark::Marks,
@@ -12,6 +21,7 @@ pub(super) fn run(
     candidate: Option<volume::Address>,
     stats: &mut Stats,
 ) -> Result<Tree> {
+    let mut marks = mark::ReadOnlyMarks(marks);
     let mut rows = source.try_clone()?.export(None)?;
     let stage_prefix = native::kind_prefix(native::STAGE);
     let mut stages = source.try_clone()?.export(Some(&stage_prefix))?;
@@ -27,11 +37,11 @@ pub(super) fn run(
     let mut builder = BulkBuilder::new();
     loop {
         if left.is_none() && !left_done {
-            left = next_kept(&mut rows, source, marks, group, candidate, stats)?;
+            left = next_kept(&mut rows, source, &mut marks, group, candidate, stats)?;
             left_done = left.is_none();
         }
         if right.is_none() && !right_done {
-            right = next_retired(&mut stages, &stage_prefix, source, marks, stats)?;
+            right = next_retired(&mut stages, &stage_prefix, source, &mut marks, stats)?;
             right_done = right.is_none();
         }
         if cursor.as_ref().is_some_and(|entry| {
@@ -40,7 +50,7 @@ pub(super) fn run(
         }) && let Some(row) = cursor.take()
         {
             builder.push(group, &row.0, &row.1)?;
-            add(&mut stats.output_rows, 1)?;
+            stats.record_output_row()?;
             continue;
         }
         let row = match (&left, &right) {
@@ -59,15 +69,16 @@ pub(super) fn run(
             break;
         };
         builder.push(group, &row.0, &row.1)?;
-        add(&mut stats.output_rows, 1)?;
+        stats.record_output_row()?;
     }
     builder.finish(group)
 }
+
 fn next_retired(
     rows: &mut Export,
     prefix: &[u8],
     source: &Snapshot,
-    marks: &mark::Marks,
+    marks: &mut impl MarkRead,
     stats: &mut Stats,
 ) -> Result<Option<Entry>> {
     while let Some(row) = rows.next_row()? {
@@ -76,25 +87,20 @@ fn next_retired(
         }
         let (dataset, operation) = native::decode_stage(row.key())?;
         let stage = native::Stage::decode(row.value())?;
-        if stage.kind != native::StageKind::Committed
-            || marks.get(&mark::operation(dataset, operation))?.is_some()
-            || native::retired(source, dataset, operation)?.is_some()
-        {
+        if !is_dead_committed_stage(source, marks, dataset, operation, &stage)? {
             continue;
         }
-        let receipt = stage.receipt(dataset, operation)?;
-        add(&mut stats.retired_operations, 1)?;
-        return Ok(Some((
-            native::retired_key(dataset, operation).to_vec(),
-            native::encode_retired(&receipt).to_vec(),
-        )));
+        let (key, value) = retired_record(dataset, operation, &stage)?;
+        stats.record_retired_operation()?;
+        return Ok(Some((key.to_vec(), value.to_vec())));
     }
     Ok(None)
 }
+
 fn next_kept(
     rows: &mut Export,
     source: &Snapshot,
-    marks: &mark::Marks,
+    marks: &mut impl MarkRead,
     group: &mut Group,
     candidate: Option<volume::Address>,
     stats: &mut Stats,
@@ -117,29 +123,15 @@ fn next_kept(
             native::SHARED_MANIFEST => {
                 let (dataset, body) = native::decode_shared_manifest_key(row.key())?;
                 native::SharedManifest::decode(row.value())?;
-                if marks.get(&mark::manifest(dataset, body))?.is_none() {
-                    add(&mut stats.pruned_shared_manifests, 1)?;
+                if !shared_manifest_is_live(marks, dataset, body)? {
+                    stats.record_pruned_shared_manifest()?;
                     continue;
                 }
             }
             native::MANIFEST => {
                 let (dataset, operation, _) = native::decode_manifest_key(row.key())?;
-                let body = native::ManifestId(operation.0);
-                let keep =
-                    if let Some(header) = source.get(&native::shared_manifest(dataset, body))? {
-                        native::SharedManifest::decode(&header)?;
-                        marks.get(&mark::manifest(dataset, body))?.is_some()
-                    } else {
-                        let stage = source
-                            .get(&native::stage(dataset, operation))?
-                            .ok_or_else(|| corrupt("native Manifest has no stage identity"))?;
-                        if native::Stage::decode(&stage)?.shared.is_some() {
-                            return Err(corrupt("canonical Manifest has no independent header"));
-                        }
-                        marks.get(&mark::operation(dataset, operation))?.is_some()
-                    };
-                if !keep {
-                    add(&mut stats.pruned_manifest_blocks, 1)?;
+                if !manifest_block_is_live(source, marks, dataset, operation)? {
+                    stats.record_pruned_manifest_block()?;
                     continue;
                 }
             }
@@ -148,33 +140,28 @@ fn next_kept(
                 let mut location = native::Locator::decode(dataset, handle, row.value())?;
                 let selected = candidate
                     .is_some_and(|candidate| trace::same_segment(location.address, candidate));
-                if marks.get(&mark::chunk(dataset, handle))?.is_none() {
-                    if selected
-                        || volume::journal::is_segment_address(location.address)
-                        || marks.get(&mark::segment(location.address))?.is_none()
-                    {
-                        add(&mut stats.pruned_locators, 1)?;
+                match classify_locator(marks, dataset, handle, location, selected)? {
+                    LocatorAction::Prune => {
+                        stats.record_pruned_locator()?;
                         continue;
                     }
-                    return Ok(Some((row.key().to_vec(), row.value().to_vec())));
-                }
-                if selected {
-                    let encoded = native::encoded_chunk(source, location)?;
-                    location.address = group.append_bytes(&encoded)?;
-                    add(&mut stats.copied_chunks, 1)?;
-                    add(&mut stats.copied_bytes, encoded.len() as u64)?;
-                    return Ok(Some((row.key().to_vec(), location.encode().to_vec())));
+                    LocatorAction::Keep => {
+                        return Ok(Some((row.key().to_vec(), row.value().to_vec())));
+                    }
+                    LocatorAction::Relocate => {
+                        let encoded = native::encoded_chunk(source, location)?;
+                        location.address = group.append_bytes(&encoded)?;
+                        stats.record_copied_chunk(encoded.len() as u64)?;
+                        return Ok(Some((row.key().to_vec(), location.encode().to_vec())));
+                    }
                 }
             }
             native::INDEX => {
                 let (dataset, hash) = native::decode_index_key(row.key())?;
                 let handle = native::handle(row.value())?;
-                if marks.get(&mark::chunk(dataset, handle))?.is_none() {
-                    add(&mut stats.pruned_hash_entries, 1)?;
+                if !index_is_live(source, marks, dataset, hash, handle, true)? {
+                    stats.record_pruned_hash_entry()?;
                     continue;
-                }
-                if native::read_locator(source, dataset, handle)?.hash != hash {
-                    return Err(corrupt("marked index hash differs from locator"));
                 }
             }
             native::STAGE => {
@@ -183,7 +170,9 @@ fn next_kept(
                 if matches!(
                     stage.kind,
                     native::StageKind::Pending | native::StageKind::Prepared
-                ) && marks.get(&mark::operation(dataset, operation))?.is_none()
+                ) && marks
+                    .get_mark(&mark::operation(dataset, operation))?
+                    .is_none()
                 {
                     return Err(corrupt("pending/prepared stage not marked"));
                 }

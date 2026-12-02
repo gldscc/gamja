@@ -6,25 +6,31 @@ use std::{
     path::{Path, PathBuf},
 };
 use volume::{PAGE_BYTES, Store, budget::MemoryLease, device::Group, space::ScratchPages};
+
 const HEADER: usize = 64;
 const SLOT: usize = 32;
 const PER_PAGE: usize = (PAGE_BYTES - HEADER) / SLOT;
 const MAX_VALUE: u64 = (1u64 << 48) - 1;
 pub(crate) type Key = [u8; 25];
 
-pub(crate) struct Marks {
-    pages: ScratchPages,
+/// Read-only lookup against an exact 25-byte GC mark table.
+pub(crate) trait MarkRead {
+    fn get_mark(&mut self, key: &Key) -> Result<Option<u64>>;
+}
+
+/// Read-write operations against an exact 25-byte GC mark table.
+pub(crate) trait MarkTable: MarkRead {
+    fn insert_mark(&mut self, key: &Key, value: u64) -> Result<bool>;
+    fn add_mark(&mut self, key: &Key, value: u64) -> Result<u64>;
+}
+
+struct ProbeLayout {
     slots: u64,
     probes: u64,
 }
-impl Marks {
-    pub(crate) fn pages_for(items: u64) -> Result<u64> {
-        items
-            .checked_mul(2)
-            .ok_or(Error::InvalidArgument("GC mark capacity overflow"))
-            .map(|slots| slots.max(1).div_ceil(PER_PAGE as u64))
-    }
-    pub(crate) fn create(group: &mut Group, pages: u64, max_probes: u64) -> Result<Self> {
+
+impl ProbeLayout {
+    fn new(pages: u64, max_probes: u64) -> Result<Self> {
         let slots = pages
             .checked_mul(PER_PAGE as u64)
             .ok_or(Error::InvalidArgument("GC mark capacity overflow"))?;
@@ -33,24 +39,26 @@ impl Marks {
                 "invalid GC mark capacity/probe limit",
             ));
         }
-        let pages = group.scratch_pages(pages, |ordinal| {
-            let mut page = [0; PAGE_BYTES];
-            page[..8].copy_from_slice(b"GCMARK01");
-            page[8..16].copy_from_slice(&ordinal.to_be_bytes());
-            page[16..24].copy_from_slice(&slots.to_be_bytes());
-            seal(&mut page);
-            Ok(page)
-        })?;
         Ok(Self {
-            pages,
             slots,
             probes: max_probes.min(slots),
         })
     }
-    pub(crate) fn get(&self, key: &Key) -> Result<Option<u64>> {
-        self.find(key).map(|found| found.1)
+
+    fn init_page(&self, ordinal: u64) -> [u8; PAGE_BYTES] {
+        let mut page = [0u8; PAGE_BYTES];
+        page[..8].copy_from_slice(b"GCMARK01");
+        page[8..16].copy_from_slice(&ordinal.to_be_bytes());
+        page[16..24].copy_from_slice(&self.slots.to_be_bytes());
+        seal(&mut page);
+        page
     }
-    fn find(&self, key: &Key) -> Result<(u64, Option<u64>)> {
+
+    fn find(
+        &self,
+        key: &Key,
+        mut read_page: impl FnMut(u64) -> Result<[u8; PAGE_BYTES]>,
+    ) -> Result<(u64, Option<u64>)> {
         let hash = blake3::hash(key);
         let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *hash.as_bytes();
         let start = u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]) % self.slots;
@@ -60,8 +68,7 @@ impl Marks {
             let slot = (start + probe) % self.slots;
             let wanted = slot / PER_PAGE as u64;
             if wanted != ordinal {
-                page = self.pages.read_page(wanted)?;
-                verify(&page, wanted, self.slots)?;
+                page = read_page(wanted)?;
                 ordinal = wanted;
             }
             let offset = HEADER + (slot % PER_PAGE as u64) as usize * SLOT;
@@ -87,45 +94,163 @@ impl Marks {
             "GC exact mark probe budget exhausted".into(),
         ))
     }
-    pub(crate) fn insert(&mut self, group: &mut Group, key: &Key, value: u64) -> Result<bool> {
-        let (slot, old) = self.find(key)?;
-        if old.is_some() {
-            return Ok(false);
-        }
-        self.write(group, slot, key, value)?;
-        Ok(true)
-    }
-    pub(crate) fn add(&mut self, group: &mut Group, key: &Key, value: u64) -> Result<u64> {
-        let (slot, old) = self.find(key)?;
-        let value = old
-            .unwrap_or(0)
-            .checked_add(value)
-            .filter(|value| *value <= MAX_VALUE)
-            .ok_or_else(|| Error::Corruption("GC mark counter overflow".into()))?;
-        self.write(group, slot, key, value)?;
-        Ok(value)
-    }
-    fn write(&self, group: &mut Group, slot: u64, key: &Key, value: u64) -> Result<()> {
+
+    fn write_slot(&self, slot: u64, key: &Key, value: u64, io: &mut impl MarkPageIo) -> Result<()> {
         if value > MAX_VALUE {
             return Err(Error::InvalidArgument("GC mark value exceeds 48 bits"));
         }
         let ordinal = slot / PER_PAGE as u64;
-        let mut page = self.pages.read_page(ordinal)?;
-        verify(&page, ordinal, self.slots)?;
+        let mut page = io.read_page(ordinal, self.slots)?;
         let offset = HEADER + (slot % PER_PAGE as u64) as usize * SLOT;
         page[offset] = 1;
         page[offset + 1..offset + 26].copy_from_slice(key);
         page[offset + 26..offset + SLOT].copy_from_slice(&value.to_be_bytes()[2..]);
         seal(&mut page);
-        self.pages.write_page(group, ordinal, &page)
+        io.write_page(ordinal, &page)
+    }
+
+    fn checked_add(old: Option<u64>, value: u64) -> Result<u64> {
+        old.unwrap_or(0)
+            .checked_add(value)
+            .filter(|sum| *sum <= MAX_VALUE)
+            .ok_or_else(|| Error::Corruption("GC mark counter overflow".into()))
     }
 }
+
+trait MarkPageIo {
+    fn read_page(&mut self, ordinal: u64, slots: u64) -> Result<[u8; PAGE_BYTES]>;
+    fn write_page(&mut self, ordinal: u64, page: &[u8; PAGE_BYTES]) -> Result<()>;
+}
+
+struct ScratchPageIo<'a> {
+    pages: &'a ScratchPages,
+    group: &'a mut Group,
+}
+
+impl MarkPageIo for ScratchPageIo<'_> {
+    fn read_page(&mut self, ordinal: u64, slots: u64) -> Result<[u8; PAGE_BYTES]> {
+        let page = self.pages.read_page(ordinal)?;
+        verify(&page, ordinal, slots)?;
+        Ok(page)
+    }
+
+    fn write_page(&mut self, ordinal: u64, page: &[u8; PAGE_BYTES]) -> Result<()> {
+        self.pages.write_page(self.group, ordinal, page)
+    }
+}
+
+struct FilePageIo<'a>(&'a mut File);
+
+impl MarkPageIo for FilePageIo<'_> {
+    fn read_page(&mut self, ordinal: u64, slots: u64) -> Result<[u8; PAGE_BYTES]> {
+        read_file_page(self.0, ordinal, slots)
+    }
+
+    fn write_page(&mut self, ordinal: u64, page: &[u8; PAGE_BYTES]) -> Result<()> {
+        write_file_page(self.0, ordinal, page)
+    }
+}
+
+pub(crate) struct Marks {
+    pages: ScratchPages,
+    layout: ProbeLayout,
+}
+
+impl Marks {
+    pub(crate) fn pages_for(items: u64) -> Result<u64> {
+        items
+            .checked_mul(2)
+            .ok_or(Error::InvalidArgument("GC mark capacity overflow"))
+            .map(|slots| slots.max(1).div_ceil(PER_PAGE as u64))
+    }
+
+    pub(crate) fn create(group: &mut Group, pages: u64, max_probes: u64) -> Result<Self> {
+        let layout = ProbeLayout::new(pages, max_probes)?;
+        let pages = group.scratch_pages(pages, |ordinal| Ok(layout.init_page(ordinal)))?;
+        Ok(Self { pages, layout })
+    }
+
+    fn read_verified(&self, ordinal: u64) -> Result<[u8; PAGE_BYTES]> {
+        let page = self.pages.read_page(ordinal)?;
+        verify(&page, ordinal, self.layout.slots)?;
+        Ok(page)
+    }
+
+    pub(crate) fn get(&self, key: &Key) -> Result<Option<u64>> {
+        self.layout
+            .find(key, |ordinal| self.read_verified(ordinal))
+            .map(|found| found.1)
+    }
+
+    pub(crate) fn insert(&mut self, group: &mut Group, key: &Key, value: u64) -> Result<bool> {
+        let mut io = ScratchPageIo {
+            pages: &self.pages,
+            group,
+        };
+        let slots = self.layout.slots;
+        let (slot, old) = self
+            .layout
+            .find(key, |ordinal| io.read_page(ordinal, slots))?;
+        if old.is_some() {
+            return Ok(false);
+        }
+        self.layout.write_slot(slot, key, value, &mut io)?;
+        Ok(true)
+    }
+
+    pub(crate) fn add(&mut self, group: &mut Group, key: &Key, value: u64) -> Result<u64> {
+        let mut io = ScratchPageIo {
+            pages: &self.pages,
+            group,
+        };
+        let slots = self.layout.slots;
+        let (slot, old) = self
+            .layout
+            .find(key, |ordinal| io.read_page(ordinal, slots))?;
+        let next = ProbeLayout::checked_add(old, value)?;
+        self.layout.write_slot(slot, key, next, &mut io)?;
+        Ok(next)
+    }
+}
+
+/// Read-only adapter over [`Marks`] so rewrite passes can query marks while borrowing `Group` mutably.
+pub(crate) struct ReadOnlyMarks<'a>(pub(crate) &'a Marks);
+
+impl MarkRead for ReadOnlyMarks<'_> {
+    fn get_mark(&mut self, key: &Key) -> Result<Option<u64>> {
+        self.0.get(key)
+    }
+}
+
+/// Read-write adapter pairing [`Marks`] with `&mut Group` for shared tracing.
+pub(crate) struct OfflineMarks<'a> {
+    pub(crate) marks: &'a mut Marks,
+    pub(crate) group: &'a mut Group,
+}
+
+impl MarkRead for OfflineMarks<'_> {
+    fn get_mark(&mut self, key: &Key) -> Result<Option<u64>> {
+        self.marks.get(key)
+    }
+}
+
+impl MarkTable for OfflineMarks<'_> {
+    fn insert_mark(&mut self, key: &Key, value: u64) -> Result<bool> {
+        self.marks.insert(self.group, key, value)
+    }
+
+    fn add_mark(&mut self, key: &Key, value: u64) -> Result<u64> {
+        self.marks.add(self.group, key, value)
+    }
+}
+
 fn seal(page: &mut [u8; PAGE_BYTES]) {
     let mut hash = blake3::Hasher::new();
     hash.update(&page[..32]);
     hash.update(&page[HEADER..]);
     page[32..HEADER].copy_from_slice(hash.finalize().as_bytes());
 }
+
 fn verify(page: &[u8; PAGE_BYTES], ordinal: u64, slots: u64) -> Result<()> {
     let mut hash = blake3::Hasher::new();
     hash.update(&page[..32]);
@@ -140,6 +265,7 @@ fn verify(page: &[u8; PAGE_BYTES], ordinal: u64, slots: u64) -> Result<()> {
     }
     Ok(())
 }
+
 pub(crate) fn operation(dataset: model::DatasetId, operation: model::OperationId) -> Key {
     let mut key = [0; 25];
     key[0] = 1;
@@ -147,11 +273,13 @@ pub(crate) fn operation(dataset: model::DatasetId, operation: model::OperationId
     key[9..].copy_from_slice(&operation.0.to_be_bytes());
     key
 }
+
 pub(crate) fn manifest(dataset: model::DatasetId, manifest: super::native::ManifestId) -> Key {
     let mut key = operation(dataset, model::OperationId(manifest.0));
     key[0] = 5;
     key
 }
+
 pub(crate) fn chunk(dataset: model::DatasetId, handle: u64) -> Key {
     let mut key = [0; 25];
     key[0] = 2;
@@ -159,6 +287,7 @@ pub(crate) fn chunk(dataset: model::DatasetId, handle: u64) -> Key {
     key[9..17].copy_from_slice(&handle.to_be_bytes());
     key
 }
+
 pub(crate) fn segment(address: volume::Address) -> Key {
     let mut key = [0; 25];
     key[0] = 3;
@@ -167,6 +296,7 @@ pub(crate) fn segment(address: volume::Address) -> Key {
     key[13..21].copy_from_slice(&address.generation.to_be_bytes());
     key
 }
+
 pub(crate) fn segment_total(address: volume::Address) -> Key {
     let mut key = segment(address);
     key[0] = 4;
@@ -191,8 +321,7 @@ pub(crate) fn tree_segment(address: volume::Address) -> Key {
 pub(crate) struct OnlineMarks {
     file: File,
     cleanup_path: Option<PathBuf>,
-    slots: u64,
-    probes: u64,
+    layout: ProbeLayout,
     _memory: MemoryLease,
 }
 
@@ -211,14 +340,7 @@ impl OnlineMarks {
         max_probes: u64,
         scratch_dir: Option<&Path>,
     ) -> Result<Self> {
-        let slots = pages
-            .checked_mul(PER_PAGE as u64)
-            .ok_or(Error::InvalidArgument("GC mark capacity overflow"))?;
-        if slots == 0 || max_probes == 0 {
-            return Err(Error::InvalidArgument(
-                "invalid GC mark capacity/probe limit",
-            ));
-        }
+        let layout = ProbeLayout::new(pages, max_probes)?;
         let memory = store.reserve_memory(2 * PAGE_BYTES)?;
         let dir = scratch_dir
             .map(Path::to_path_buf)
@@ -233,119 +355,86 @@ impl OnlineMarks {
         #[cfg(not(unix))]
         let cleanup_path = Some(path);
 
-        let mut page = [0u8; PAGE_BYTES];
         for ordinal in 0..pages {
-            page.fill(0);
-            page[..8].copy_from_slice(b"GCMARK01");
-            page[8..16].copy_from_slice(&ordinal.to_be_bytes());
-            page[16..24].copy_from_slice(&slots.to_be_bytes());
-            seal(&mut page);
+            let page = layout.init_page(ordinal);
             file.write_all(&page)?;
         }
 
         Ok(Self {
             file,
             cleanup_path,
-            slots,
-            probes: max_probes.min(slots),
+            layout,
             _memory: memory,
         })
     }
 
-    fn read_page(&mut self, ordinal: u64) -> Result<[u8; PAGE_BYTES]> {
-        let offset = ordinal
-            .checked_mul(PAGE_BYTES as u64)
-            .ok_or(Error::InvalidArgument("GC mark page offset overflow"))?;
-        self.file.seek(SeekFrom::Start(offset))?;
-        let mut page = [0u8; PAGE_BYTES];
-        self.file.read_exact(&mut page)?;
-        verify(&page, ordinal, self.slots)?;
-        Ok(page)
-    }
-
-    fn write_page(&mut self, ordinal: u64, page: &[u8; PAGE_BYTES]) -> Result<()> {
-        let offset = ordinal
-            .checked_mul(PAGE_BYTES as u64)
-            .ok_or(Error::InvalidArgument("GC mark page offset overflow"))?;
-        self.file.seek(SeekFrom::Start(offset))?;
-        self.file.write_all(page)?;
-        Ok(())
-    }
-
     pub(crate) fn get(&mut self, key: &Key) -> Result<Option<u64>> {
-        self.find(key).map(|found| found.1)
-    }
-
-    fn find(&mut self, key: &Key) -> Result<(u64, Option<u64>)> {
-        let hash = blake3::hash(key);
-        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *hash.as_bytes();
-        let start = u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7]) % self.slots;
-        let mut ordinal = u64::MAX;
-        let mut page = [0u8; PAGE_BYTES];
-        for probe in 0..self.probes {
-            let slot = (start + probe) % self.slots;
-            let wanted = slot / PER_PAGE as u64;
-            if wanted != ordinal {
-                page = self.read_page(wanted)?;
-                ordinal = wanted;
-            }
-            let offset = HEADER + (slot % PER_PAGE as u64) as usize * SLOT;
-            let stored = &page[offset..offset + SLOT];
-            match stored[0] {
-                0 => {
-                    if stored[1..].iter().any(|byte| *byte != 0) {
-                        return Err(Error::Corruption("nonzero empty GC mark slot".into()));
-                    }
-                    return Ok((slot, None));
-                }
-                1 => {
-                    if stored[1..26] == key[..] {
-                        let mut bytes = [0u8; 8];
-                        bytes[2..].copy_from_slice(&stored[26..]);
-                        return Ok((slot, Some(u64::from_be_bytes(bytes))));
-                    }
-                }
-                _ => return Err(Error::Corruption("unknown GC mark slot state".into())),
-            }
-        }
-        Err(Error::ResourceExhausted(
-            "GC exact mark probe budget exhausted".into(),
-        ))
+        self.layout
+            .find(key, |ordinal| {
+                read_file_page(&mut self.file, ordinal, self.layout.slots)
+            })
+            .map(|found| found.1)
     }
 
     pub(crate) fn insert(&mut self, key: &Key, value: u64) -> Result<bool> {
-        let (slot, old) = self.find(key)?;
+        let mut io = FilePageIo(&mut self.file);
+        let slots = self.layout.slots;
+        let (slot, old) = self
+            .layout
+            .find(key, |ordinal| io.read_page(ordinal, slots))?;
         if old.is_some() {
             return Ok(false);
         }
-        self.write_slot(slot, key, value)?;
+        self.layout.write_slot(slot, key, value, &mut io)?;
         Ok(true)
     }
 
     pub(crate) fn add(&mut self, key: &Key, value: u64) -> Result<u64> {
-        let (slot, old) = self.find(key)?;
-        let value = old
-            .unwrap_or(0)
-            .checked_add(value)
-            .filter(|value| *value <= MAX_VALUE)
-            .ok_or_else(|| Error::Corruption("GC mark counter overflow".into()))?;
-        self.write_slot(slot, key, value)?;
-        Ok(value)
+        let mut io = FilePageIo(&mut self.file);
+        let slots = self.layout.slots;
+        let (slot, old) = self
+            .layout
+            .find(key, |ordinal| io.read_page(ordinal, slots))?;
+        let next = ProbeLayout::checked_add(old, value)?;
+        self.layout.write_slot(slot, key, next, &mut io)?;
+        Ok(next)
+    }
+}
+
+impl MarkRead for OnlineMarks {
+    fn get_mark(&mut self, key: &Key) -> Result<Option<u64>> {
+        self.get(key)
+    }
+}
+
+impl MarkTable for OnlineMarks {
+    fn insert_mark(&mut self, key: &Key, value: u64) -> Result<bool> {
+        self.insert(key, value)
     }
 
-    fn write_slot(&mut self, slot: u64, key: &Key, value: u64) -> Result<()> {
-        if value > MAX_VALUE {
-            return Err(Error::InvalidArgument("GC mark value exceeds 48 bits"));
-        }
-        let ordinal = slot / PER_PAGE as u64;
-        let mut page = self.read_page(ordinal)?;
-        let offset = HEADER + (slot % PER_PAGE as u64) as usize * SLOT;
-        page[offset] = 1;
-        page[offset + 1..offset + 26].copy_from_slice(key);
-        page[offset + 26..offset + SLOT].copy_from_slice(&value.to_be_bytes()[2..]);
-        seal(&mut page);
-        self.write_page(ordinal, &page)
+    fn add_mark(&mut self, key: &Key, value: u64) -> Result<u64> {
+        self.add(key, value)
     }
+}
+
+fn read_file_page(file: &mut File, ordinal: u64, slots: u64) -> Result<[u8; PAGE_BYTES]> {
+    let offset = ordinal
+        .checked_mul(PAGE_BYTES as u64)
+        .ok_or(Error::InvalidArgument("GC mark page offset overflow"))?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut page = [0u8; PAGE_BYTES];
+    file.read_exact(&mut page)?;
+    verify(&page, ordinal, slots)?;
+    Ok(page)
+}
+
+fn write_file_page(file: &mut File, ordinal: u64, page: &[u8; PAGE_BYTES]) -> Result<()> {
+    let offset = ordinal
+        .checked_mul(PAGE_BYTES as u64)
+        .ok_or(Error::InvalidArgument("GC mark page offset overflow"))?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.write_all(page)?;
+    Ok(())
 }
 
 fn create_unique_scratch_file(dir: &Path) -> Result<(File, PathBuf)> {
