@@ -3,7 +3,7 @@ use crate::{Error, Result, request};
 use contracts::StateStore;
 use dav_server::{davpath::DavPath, ls::DavLock};
 use serde::{Deserialize, Serialize};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 use xmltree::Element;
 
 pub(super) const MAX_LOCKS: u64 = 256;
@@ -48,10 +48,7 @@ impl Record {
 }
 
 pub(super) fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    model::time::unix_now_secs()
 }
 
 pub(super) fn mutation(key: String, value: Option<Vec<u8>>) -> contracts::StateMutation {

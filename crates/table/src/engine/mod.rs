@@ -44,10 +44,7 @@ use contracts::table::{
 };
 use model::{CachePadded, Result};
 use parking_lot::{Mutex, MutexGuard};
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{sync::Arc, time::Duration};
 use volume::Store;
 
 pub use bridge::{
@@ -104,7 +101,7 @@ impl TableEngine {
             bridge,
             default_partition_id: PartitionId(1),
             write_timeout: Duration::from_secs(10),
-            now_ms: Arc::new(system_now_ms),
+            now_ms: Arc::new(model::time::unix_now_ms),
             write_locks: Arc::new(std::array::from_fn(|_| CachePadded::new(Mutex::new(())))),
             ops: Arc::new(CowMap::new()),
             schema_catalog,
@@ -280,13 +277,6 @@ impl StreamConsumerPort for TableEngine {
     fn ack_cdc(&self, req: &AckCdcReq) -> Result<()> {
         GsiApplier::new(self).ack_cdc(req)
     }
-}
-
-fn system_now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 #[cfg(test)]

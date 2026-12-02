@@ -18,7 +18,6 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     sync::Arc,
-    time::UNIX_EPOCH,
 };
 use volume::Store;
 
@@ -98,8 +97,7 @@ impl LocalShardStore {
                 let mtime_unix_ms = metadata
                     .modified()
                     .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64);
+                    .map_or(0, model::time::system_time_to_unix_ms);
                 let (payload_bytes, digest, manifest_epoch) =
                     match read_header_and_check_len(&mut file, key) {
                         Ok(hdr) => (hdr.len, Some(hdr.digest), Some(hdr.manifest_epoch)),

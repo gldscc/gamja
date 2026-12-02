@@ -9,10 +9,7 @@ use contracts::table::{
     PayloadPredicate, ProvisionedThroughput, TableId, TableName, TableSchema,
 };
 use model::{Error, Result};
-use std::{
-    ffi::OsString,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::ffi::OsString;
 use transport::CreateTableRequest;
 
 pub(in crate::table_cmd) fn build_create_table_request(
@@ -79,9 +76,7 @@ pub(in crate::table_cmd) fn build_create_table_request(
         }
     }
 
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(1, |d| d.as_millis() as u64);
+    let now_ms = model::time::unix_now_ms().max(1);
     let schema = TableSchema {
         id: table_id,
         name: table.to_owned(),

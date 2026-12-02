@@ -3624,7 +3624,6 @@ dependencies = [
  "bytes",
  "constant_time_eq 0.6.2",
  "contracts",
- "getrandom 0.4.3",
  "http-body-util",
  "hyper",
  "hyper-util",

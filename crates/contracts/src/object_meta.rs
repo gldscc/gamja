@@ -1,11 +1,8 @@
 //! Shared `GAMJA_S3_META\0` object application-metadata wire codec.
 
-use model::{Error, ObjectInfo, Result, validate_application_metadata};
+use model::{Error, ObjectInfo, Result, time::unix_now_secs, validate_application_metadata};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::collections::BTreeMap;
 
 /// Wire prefix identifying JSON-encoded S3/WebDAV object application metadata.
 pub const S3_METADATA_MAGIC: &[u8] = b"GAMJA_S3_META\0";
@@ -104,10 +101,7 @@ pub fn encode_upload_metadata(content_type: &str) -> Result<Vec<u8>> {
     let mut tag = [0u8; 16];
     getrandom::fill(&mut tag).map_err(|error| Error::Backend(Box::new(error)))?;
     let hex = model::hex::encode(&tag);
-    let modified = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    let modified = unix_now_secs();
     let meta = ObjectMeta {
         checksums: BTreeMap::new(),
         content_encoding: None,

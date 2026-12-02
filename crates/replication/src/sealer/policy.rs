@@ -10,7 +10,6 @@ use serde::Serialize;
 use std::{
     collections::BTreeSet,
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 static SEAL_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -98,11 +97,7 @@ fn build_resolution_events(
     single_node_disk_ec: bool,
     current_tier2_floor: Option<ErasureScheme>,
 ) -> Result<Vec<CloudEvent>> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64;
+    let now_ms = model::time::unix_now_ms();
     let mut events = Vec::new();
     if let Some(reason) = &resolution.upgrade_blocked_reason {
         let seq = SEAL_EVENT_SEQ.fetch_add(1, Ordering::Relaxed);

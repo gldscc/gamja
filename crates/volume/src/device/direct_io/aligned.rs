@@ -25,6 +25,7 @@ impl AlignedPage {
         Self([0; PAGE_BYTES])
     }
 
+    #[cfg(test)]
     pub(crate) const fn from_array(bytes: [u8; PAGE_BYTES]) -> Self {
         Self(bytes)
     }

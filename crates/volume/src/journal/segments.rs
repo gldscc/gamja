@@ -1,6 +1,6 @@
 //! Canonical shard payload. Segment ordinals and offsets are never recycled.
 use super::{Identity, corrupt, format::HEADER, open_file, page_at};
-use crate::device::{AlignedPage, DeviceIoStats, IoFile, IoLimits};
+use crate::device::{DeviceIoStats, IoFile, IoLimits};
 use crate::format::FIRST_JOURNAL_DEVICE;
 pub(crate) use crate::format::JOURNAL_DEVICE_SLOTS as DEVICES;
 use crate::{Address, Error, PAGE_BYTES, Result, SEGMENT_BYTES, Store};
@@ -16,7 +16,6 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"GJSEG001";
-const TEMPORARY_NAME: &str = ".new-payload";
 type CachedSegment = Option<(u64, Arc<IoFile>)>;
 
 fn index(device: u32) -> usize {
@@ -123,16 +122,9 @@ impl Segments {
             Err(error)
                 if create && matches!(&error, Error::Io(e) if e.kind() == ErrorKind::NotFound) =>
             {
-                // A crash can only leave the temporary file or a complete, bound header.
-                let temp = self.directory.join(TEMPORARY_NAME);
-                remove_if_present(&temp)?;
-                let file = open_file(&temp, true, &self.sync)?;
-                let header = AlignedPage::from_array(self.header(segment));
-                file.write_all_at(header.as_slice(), 0)?;
-                file.sync_data()?;
-                fs::rename(temp, path)?;
-                self.sync.sync_all()?;
-                file
+                // A crash can only leave a `.tmp-*` staging file or a complete, bound header.
+                model::fs::write_file_atomic_durable(&path, &self.header(segment), None)?;
+                open_file(&path, false, &self.sync)?
             }
             Err(e) => return Err(e),
         };
@@ -177,7 +169,7 @@ impl Segments {
             Err(e) => return Err(e),
         }
         let removed = remove_if_present(&self.path(segment + 1))?;
-        let temporary = remove_if_present(&self.directory.join(TEMPORARY_NAME))?;
+        let temporary = sweep_temp_files(&self.directory)?;
         if removed || temporary {
             self.sync.sync_all()?;
         }
@@ -258,6 +250,23 @@ fn remove_if_present(path: &Path) -> Result<bool> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e.into()),
     }
+}
+
+fn sweep_temp_files(directory: &Path) -> Result<bool> {
+    let mut removed = false;
+    for row in fs::read_dir(directory)? {
+        let row = row?;
+        if row
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with(".tmp-"))
+            && row.file_type()?.is_file()
+        {
+            fs::remove_file(row.path())?;
+            removed = true;
+        }
+    }
+    Ok(removed)
 }
 
 impl Store {

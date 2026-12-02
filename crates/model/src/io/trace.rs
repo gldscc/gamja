@@ -206,10 +206,11 @@ impl Trace {
                 xid: 0.into(),
                 status: 0.into(),
                 start,
-                wall_ns: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos() as u64,
+                wall_ns: {
+                    let (secs, nanos) = crate::time::unix_now_parts();
+                    secs.saturating_mul(1_000_000_000)
+                        .saturating_add(u64::from(nanos))
+                },
                 monotonic_start_ns: monotonic_at(start),
                 marks: Default::default(),
                 times: Default::default(),

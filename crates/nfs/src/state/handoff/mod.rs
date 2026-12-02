@@ -8,10 +8,7 @@ use crate::{filesystem::FileSystem, replay_log::ReplayLog, server::Config, wire:
 use contracts::secret::{REDACTED, ct_eq};
 use decode::decode;
 use encode::{Writer, serialize};
-use std::{
-    fmt,
-    time::{Instant, SystemTime, UNIX_EPOCH},
-};
+use std::{fmt, time::Instant};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct HandoffToken {
@@ -273,13 +270,7 @@ pub(super) fn age(now: Instant, touched: Instant) -> u64 {
 }
 
 pub(super) fn wall() -> Result<u64> {
-    u64::try_from(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| NfsError(SERVERFAULT))?
-            .as_millis(),
-    )
-    .map_err(|_| NfsError(RESOURCE))
+    Ok(model::time::unix_now_ms())
 }
 
 #[cfg(test)]

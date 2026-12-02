@@ -17,11 +17,7 @@ use crate::{
 use auth::sigv4::{SigV4Error, SigV4ErrorKind};
 use constant_time_eq::constant_time_eq;
 use http::HeaderMap;
-use std::{
-    collections::BTreeMap,
-    sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 const ALLOWED_SERVICES: &[&str] = &["dynamodb", "gamjavector"];
 
@@ -108,7 +104,7 @@ impl SigV4Verifier {
         table_name: Option<&str>,
         is_write: bool,
     ) -> Result<AuthIdentity, DynamoError> {
-        let now_secs = unix_now_secs();
+        let now_secs = model::time::unix_now_secs();
         self.verify_and_authorize_at(request, action, table_name, is_write, now_secs)
             .await
     }
@@ -341,12 +337,6 @@ fn header_str(
     val.to_str()
         .map(Some)
         .map_err(|_| DynamoError::validation("non-ASCII request header"))
-}
-
-fn unix_now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 #[cfg(test)]

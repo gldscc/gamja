@@ -7,7 +7,7 @@ use super::{
 use contracts::replication::{ReplicaId, ShardDigest, ShardKey, ShardMeta, ShardStore};
 use model::{ChunkId, Error, Result, STRIPE_CHUNK_BYTES, fs::sync_dir};
 use std::{
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{Read, Seek, SeekFrom, Write},
     path::Path,
 };
@@ -108,21 +108,8 @@ impl ShardStore for LocalShardStore {
 
         ensure_dir(bucket_dir)?;
 
-        let mut nonce = [0u8; 8];
-        getrandom::fill(&mut nonce).map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
-        let nonce_val = u64::from_be_bytes(nonce);
-        let tmp_path = bucket_dir.join(format!(
-            ".tmp-{}-{:02x}-{nonce_val:016x}.shard",
-            meta.key.segment.to_hex(),
-            meta.key.shard_index
-        ));
-
-        let write_result: Result<()> = (|| {
-            let _mem = self.store.reserve_memory(STRIPE_CHUNK_BYTES)?;
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&tmp_path)?;
+        let _mem = self.store.reserve_memory(STRIPE_CHUNK_BYTES)?;
+        model::fs::write_file_atomic_durable_with(&final_path, None, |file| {
             let header = encode_header(&meta);
             file.write_all(&header)?;
 
@@ -153,17 +140,8 @@ impl ShardStore for LocalShardStore {
                     "PutShard payload failed BLAKE3 integrity verification".into(),
                 ));
             }
-            file.sync_data()?;
-            drop(file);
-            fs::rename(&tmp_path, &final_path)?;
-            sync_dir(bucket_dir)?;
             Ok(())
-        })();
-
-        if write_result.is_err() {
-            let _ = fs::remove_file(&tmp_path);
-        }
-        write_result
+        })
     }
 
     fn get_shard(&self, key: ShardKey, output: &mut dyn Write) -> Result<ShardMeta> {

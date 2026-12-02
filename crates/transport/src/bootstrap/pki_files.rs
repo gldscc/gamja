@@ -1,11 +1,10 @@
 use crate::control::read_file;
-use model::{Error, Result};
-use pki::{cert_not_after_unix_secs, parse_cert_chain};
-use std::{
-    fs::{self, OpenOptions},
-    io::Write,
-    path::{Path, PathBuf},
+use model::{
+    Error, Result,
+    fs::{ensure_private_dir_durable, write_file_atomic_durable},
 };
+use pki::{cert_not_after_unix_secs, parse_cert_chain};
+use std::path::{Path, PathBuf};
 use zeroize::Zeroizing;
 
 /// Loaded or enrolled mTLS PKI material held in memory and persisted on disk.
@@ -34,44 +33,10 @@ pub fn write_pki_files_atomic(
     cert_pem: &[u8],
     key_pem: &[u8],
 ) -> Result<()> {
-    fs::create_dir_all(pki_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(pki_dir, fs::Permissions::from_mode(0o700));
-    }
-    write_atomic_file(&pki_dir.join("ca.crt"), ca_pem, 0o644)?;
-    write_atomic_file(&pki_dir.join("tls.crt"), cert_pem, 0o644)?;
-    write_atomic_file(&pki_dir.join("tls.key"), key_pem, 0o600)?;
-    if let Ok(dir) = fs::File::open(pki_dir) {
-        let _ = dir.sync_all();
-    }
-    Ok(())
-}
-
-fn write_atomic_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
-    let mut rand = [0u8; 8];
-    let _ = getrandom::fill(&mut rand);
-    let suffix = model::hex::encode(&rand);
-    let tmp = path.with_extension(format!("tmp.{suffix}"));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(mode);
-    }
-    let mut file = opts.open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
-    }
-    fs::rename(&tmp, path)?;
+    ensure_private_dir_durable(pki_dir, "pki directory path is not a directory")?;
+    write_file_atomic_durable(&pki_dir.join("ca.crt"), ca_pem, Some(0o644))?;
+    write_file_atomic_durable(&pki_dir.join("tls.crt"), cert_pem, Some(0o644))?;
+    write_file_atomic_durable(&pki_dir.join("tls.key"), key_pem, Some(0o600))?;
     Ok(())
 }
 

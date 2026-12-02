@@ -31,7 +31,6 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 use volume::{Address, PAGE_BYTES, SegmentRef, Snapshot, Store};
 
@@ -361,11 +360,7 @@ impl AutoSealer {
     pub(super) fn record_sealed(&self, bytes: u64) {
         self.sealed_segments_total.fetch_add(1, Ordering::Relaxed);
         self.sealed_bytes_total.fetch_add(bytes, Ordering::Relaxed);
-        let now_unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .min(u128::from(u64::MAX)) as u64;
+        let now_unix_ms = model::time::unix_now_ms();
         self.last_seal_unix_ms
             .fetch_max(now_unix_ms, Ordering::Relaxed);
     }
