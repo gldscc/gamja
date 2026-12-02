@@ -1,6 +1,9 @@
 //! Domain DTOs, contexts, and outcomes for [`super::DecisionEngine`].
 
-use super::{dossier::Tier2EvidenceDossier, features::ClusterFeatureVector, review::Tier2AiReview};
+use super::{
+    dossier::Tier2EvidenceDossier, features::ClusterFeatureVector, review::Tier2AiReview,
+    rules::DecisionRule,
+};
 use crate::{
     audit::AuditLog,
     coalescer::{AlertEvent, IncidentCoalescer, MaintenanceConflictGuard, MaintenanceKind},
@@ -129,6 +132,46 @@ pub struct EvaluateAlertContext<'a> {
     pub next_card_seq: &'a mut u64,
 }
 
+/// Shared evaluation envelope passed across matched-rule execution, Tier-1 verification,
+/// and Tier-2 approval card issuance.
+pub(super) struct RuleEvalContext<'a> {
+    pub rule: &'a DecisionRule,
+    pub alert: &'a AlertEvent,
+    pub incident_id: &'a str,
+    pub features: &'a ClusterFeatureVector,
+    pub evidence: Option<&'a EvidenceBundle>,
+    pub maintenance: &'a MaintenanceConflictGuard,
+    pub maintenance_active: bool,
+    pub backend: &'a dyn ClusterBackend,
+    pub audit: &'a mut AuditLog,
+    pub actor: &'a str,
+    pub now_ms: u64,
+    pub cards: &'a mut Vec<HumanApprovalCard>,
+    pub next_card_seq: &'a mut u64,
+}
+
+impl RuleEvalContext<'_> {
+    pub(super) fn append_audit(
+        &mut self,
+        tier: ActionTier,
+        action: impl Into<String>,
+        status: impl Into<String>,
+    ) -> u64 {
+        self.audit
+            .append(self.now_ms, self.actor, tier, action, status)
+            .seq
+    }
+
+    pub(super) fn rollback_hint_or(&self, fallback: impl FnOnce() -> String) -> String {
+        if !self.rule.rollback_hint.is_empty() {
+            self.rule.rollback_hint.clone()
+        } else {
+            fallback()
+        }
+    }
+}
+
+/// Canonical owned execution outcome shared by Tier-1, Tier-2, combined, and advisory rules.
 pub(super) struct RuleExecOutcome {
     pub recommended_action: String,
     pub rollback_hint: String,

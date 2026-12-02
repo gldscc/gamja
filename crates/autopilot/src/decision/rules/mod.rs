@@ -3,5 +3,5 @@
 mod catalog;
 mod eval;
 
-pub use catalog::{DecisionRule, RuleActionSpec, RuleSet, Tier1Template, Tier2Template};
+pub use catalog::{DecisionRule, RuleActionSpec, RuleSet, Tier2Template};
 pub use eval::{CompareOp, FeatureMetric, RuleCondition};
