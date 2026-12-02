@@ -1,4 +1,9 @@
 //! Table creation request DTOs and `TableSchema` builder/validators.
+//!
+//! Note: `UserTable*Spec` input DTOs intentionally stay separate from `contracts::table::*Spec`
+//! because Dashboard Web (`CreateTableSheet.tsx`) sends lowercase/alias tokens (e.g. `"cosine"`,
+//! `"rabitq4"`, `"f32"`, `"maxsim_cosine"`, `"S"`) and omits optional defaulted fields
+//! (`nlist`, `compression`, `tokenizer`) that are required PascalCase fields on canonical contract specs.
 
 use crate::shared::now_ms;
 use contracts::table::{
@@ -235,5 +240,89 @@ fn parse_quantization(raw: &str) -> Result<QuantizationKind> {
         "f16" | "float16" => Ok(QuantizationKind::Float16),
         "int8" | "int8scalar" => Ok(QuantizationKind::Int8Scalar),
         _ => Err(Error::InvalidArgument("unsupported vector quantization")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_web_create_table_payload_builds_canonical_schema_with_defaults() {
+        // Mirrors Dashboard Web `CreateTableSheet.tsx` exact wire JSON (lowercase aliases + omitted nlist).
+        let req: CreateUserTableRequest = serde_json::from_str(
+            r#"{
+                "name": "docs_rag",
+                "partition_key": {"name": "pk", "kind": "S"},
+                "sort_key": {"name": "sk", "kind": "N"},
+                "read_capacity_units": 100,
+                "write_capacity_units": 100,
+                "vector_indexes": [{
+                    "name": "vec_idx",
+                    "vector_attr": "embedding",
+                    "dimension": 384,
+                    "metric": "cosine",
+                    "quantization": "rabitq4"
+                }],
+                "sparse_indexes": [{
+                    "name": "bm25_idx",
+                    "attribute": "body",
+                    "metric": "bm25"
+                }],
+                "payload_indexes": [{
+                    "name": "tenant_idx",
+                    "attribute": "tenant",
+                    "field_type": "keyword"
+                }],
+                "multi_vector_indexes": [{
+                    "name": "colbert_idx",
+                    "attribute": "tokens",
+                    "dimensions": 128,
+                    "metric": "maxsim_cosine"
+                }]
+            }"#,
+        )
+        .unwrap();
+        let schema = build_schema_from_req(req).unwrap();
+        assert_eq!(schema.vector_indexes.len(), 1);
+        assert_eq!(
+            schema.vector_indexes[0],
+            VectorIndexSpec {
+                name: "vec_idx".into(),
+                vector_attr: "embedding".into(),
+                dimension: 384,
+                metric: DistanceMetric::Cosine,
+                quantization: QuantizationKind::RaBitQ4,
+                nlist: 16,
+            }
+        );
+        assert_eq!(
+            schema.multi_vector_indexes[0],
+            MultiVectorIndexSpec {
+                name: "colbert_idx".into(),
+                attribute: "tokens".into(),
+                dimensions: 128,
+                metric: DistanceMetric::Cosine,
+                compression: QuantizationKind::RaBitQ4,
+            }
+        );
+        // Reject unknown fields on vector/multi-vector specs.
+        assert!(
+            serde_json::from_str::<CreateUserTableRequest>(
+                r#"{
+                    "name": "bad_tbl",
+                    "partition_key": {"name": "pk", "kind": "S"},
+                    "vector_indexes": [{
+                        "name": "v1",
+                        "vector_attr": "e",
+                        "dimension": 8,
+                        "metric": "cosine",
+                        "quantization": "f32",
+                        "unknown_field": true
+                    }]
+                }"#
+            )
+            .is_err()
+        );
     }
 }

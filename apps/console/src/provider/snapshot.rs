@@ -98,7 +98,7 @@ impl ClusterProvider {
             history: Vec::new(),
             history_hour: Vec::new(),
             history_six_hours: Vec::new(),
-            analysis: self.analysis.lock_or_recover().clone(),
+            analysis: *self.analysis.lock_or_recover(),
             management,
             candidates: Vec::new(),
             candidate_states: Vec::new(),

@@ -1,5 +1,6 @@
 //! One real blocking operation at a time, with a bounded process-local result history.
-use crate::model::{CapacityAnalysis, Job};
+use crate::model::Job;
+use contracts::agent::CapacityAnalysisDto;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -51,7 +52,7 @@ pub struct Request {
 #[derive(Default)]
 pub struct Outcome {
     pub detail: String,
-    pub analysis: Option<CapacityAnalysis>,
+    pub analysis: Option<CapacityAnalysisDto>,
     pub submitted: bool,
 }
 #[derive(Default)]

@@ -11,9 +11,8 @@ use crate::{
 use contracts::{
     StateStore,
     unified_view::{
-        CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedSourceObject,
-        ProjectionId, ProjectionMode, ProjectionRbacScope, ProjectionRef, ProjectionSource,
-        normalize_relative_path,
+        CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectionId,
+        ProjectionMode, ProjectionRbacScope, ProjectionRef, normalize_relative_path,
     },
 };
 use model::{Error, Result};
@@ -33,59 +32,56 @@ pub(crate) struct StoredConsoleProjection {
     pub owner: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct FlatCreateProjectionRequest {
-    pub projection_id: ProjectionId,
-    pub export_path: String,
-    pub source: ProjectionSource,
-    #[serde(default)]
-    pub mode: ProjectionMode,
-    #[serde(default)]
-    pub rbac: Option<ProjectionRbacScope>,
-    #[serde(default)]
-    pub entries: Vec<ProjectedSourceObject>,
+fn default_projection_rbac(default_owner: &str) -> ProjectionRbacScope {
+    ProjectionRbacScope {
+        owner_principal: default_owner.to_owned(),
+        allowed_principals: Vec::new(),
+        allow_read_roles: Vec::new(),
+        allow_write_roles: Vec::new(),
+        read_only_for_non_owners: true,
+    }
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(untagged)]
-enum ProjectionCreatePayload {
-    Contract(CreateProjectionReq),
-    Flat(FlatCreateProjectionRequest),
-}
-
+/// Parses either a canonical [`CreateProjectionReq`] (`{"spec": MountProjectionSpec}`)
+/// or a flat [`MountProjectionSpec`] payload (with optional `mode`/`rbac` defaults)
+/// directly into `(CreateProjectionReq, explicit_rbac)`.
 pub(crate) fn parse_create_projection_payload(
     body_bytes: &[u8],
     default_owner: &str,
 ) -> Result<(CreateProjectionReq, bool)> {
-    let payload: ProjectionCreatePayload = serde_json::from_slice(body_bytes)
+    let raw: serde_json::Value = serde_json::from_slice(body_bytes)
         .map_err(|_| Error::InvalidArgument("invalid projection create JSON payload"))?;
-    match payload {
-        ProjectionCreatePayload::Contract(req) => {
-            req.validate()?;
-            Ok((req, true))
-        }
-        ProjectionCreatePayload::Flat(flat) => {
-            let explicit_rbac = flat.rbac.is_some();
-            let rbac = flat.rbac.unwrap_or(ProjectionRbacScope {
-                owner_principal: default_owner.to_owned(),
-                allowed_principals: Vec::new(),
-                allow_read_roles: Vec::new(),
-                allow_write_roles: Vec::new(),
-                read_only_for_non_owners: true,
-            });
-            let req = CreateProjectionReq::new(MountProjectionSpec {
-                projection_id: flat.projection_id,
-                export_path: flat.export_path,
-                source: flat.source,
-                mode: flat.mode,
-                rbac,
-                entries: flat.entries,
-            });
-            req.validate()?;
-            Ok((req, explicit_rbac))
-        }
+    let serde_json::Value::Object(mut map) = raw else {
+        return Err(Error::InvalidArgument(
+            "invalid projection create JSON payload",
+        ));
+    };
+    if map.contains_key("spec") {
+        let req: CreateProjectionReq = serde_json::from_value(serde_json::Value::Object(map))
+            .map_err(|_| Error::InvalidArgument("invalid projection create JSON payload"))?;
+        req.validate()?;
+        return Ok((req, true));
     }
+    let explicit_rbac = matches!(map.get("rbac"), Some(v) if !v.is_null());
+    if !explicit_rbac {
+        map.insert(
+            "rbac".to_owned(),
+            serde_json::to_value(default_projection_rbac(default_owner))
+                .map_err(|e| Error::Backend(Box::new(e)))?,
+        );
+    }
+    if !map.contains_key("mode") {
+        map.insert(
+            "mode".to_owned(),
+            serde_json::to_value(ProjectionMode::default())
+                .map_err(|e| Error::Backend(Box::new(e)))?,
+        );
+    }
+    let spec: MountProjectionSpec = serde_json::from_value(serde_json::Value::Object(map))
+        .map_err(|_| Error::InvalidArgument("invalid projection create JSON payload"))?;
+    let req = CreateProjectionReq::new(spec);
+    req.validate()?;
+    Ok((req, explicit_rbac))
 }
 
 /// Persistence port for [`ProjectionCatalogService`].
@@ -315,6 +311,63 @@ mod tests {
             })?;
             assert!(svc.load_all()?.is_empty());
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parse_create_projection_payload_accepts_flat_and_canonical_mount_specs() -> Result<()> {
+        // Dashboard Web `CreateProjectionRequest` flat payload (explicit mode, omitted rbac).
+        let (web_req, web_explicit) = parse_create_projection_payload(
+            br#"{"projection_id":"proj-s3-lake","export_path":"/s3/lake","source":{"kind":"s3_bucket","bucket":"lake","prefix":"ml/"},"mode":{"kind":"read_only"}}"#,
+            "alice",
+        )?;
+        assert!(!web_explicit);
+        assert_eq!(web_req.spec.projection_id.as_str(), "proj-s3-lake");
+        assert_eq!(web_req.spec.rbac.owner_principal, "alice");
+        assert!(web_req.spec.rbac.read_only_for_non_owners);
+        assert!(web_req.spec.mode.is_read_only());
+
+        // Minimal flat payload omitting both mode and rbac defaults to ReadOnly + owner rbac.
+        let (min_req, min_explicit) = parse_create_projection_payload(
+            br#"{"projection_id":"proj-min","export_path":"/s3/min","source":{"kind":"s3_bucket","bucket":"min","prefix":""}}"#,
+            "bob",
+        )?;
+        assert!(!min_explicit);
+        assert!(min_req.spec.mode.is_read_only());
+        assert_eq!(min_req.spec.rbac.owner_principal, "bob");
+
+        // Flat payload with explicit rbac preserves explicit_rbac = true.
+        let (rbac_req, rbac_explicit) = parse_create_projection_payload(
+            br#"{"projection_id":"proj-rbac","export_path":"/s3/r","source":{"kind":"s3_bucket","bucket":"r","prefix":""},"rbac":{"owner_principal":"carol","allowed_principals":["dave"],"allow_read_roles":[],"allow_write_roles":[],"read_only_for_non_owners":true}}"#,
+            "bob",
+        )?;
+        assert!(rbac_explicit);
+        assert_eq!(rbac_req.spec.rbac.owner_principal, "carol");
+
+        // Flat payload with `"rbac": null` falls back to default owner rbac with explicit_rbac = false.
+        let (null_rbac_req, null_explicit) = parse_create_projection_payload(
+            br#"{"projection_id":"proj-null-rbac","export_path":"/s3/n","source":{"kind":"s3_bucket","bucket":"n","prefix":""},"rbac":null}"#,
+            "eve",
+        )?;
+        assert!(!null_explicit);
+        assert_eq!(null_rbac_req.spec.rbac.owner_principal, "eve");
+
+        // Canonical `CreateProjectionReq` wrapper round-trips cleanly.
+        let canonical_bytes = serde_json::to_vec(&web_req).unwrap();
+        let (canon_req, canon_explicit) = parse_create_projection_payload(&canonical_bytes, "zoe")?;
+        assert!(canon_explicit);
+        assert_eq!(canon_req, web_req);
+
+        // Unknown fields must still be rejected by `MountProjectionSpec`'s `deny_unknown_fields`.
+        assert!(
+            parse_create_projection_payload(
+                br#"{"projection_id":"proj-bad","export_path":"/s3/bad","source":{"kind":"s3_bucket","bucket":"b","prefix":""},"unexpected":1}"#,
+                "alice",
+            )
+            .is_err()
+        );
+        // Non-object JSON must be rejected.
+        assert!(parse_create_projection_payload(br#"[]"#, "alice").is_err());
         Ok(())
     }
 }

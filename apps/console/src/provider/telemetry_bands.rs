@@ -4,7 +4,7 @@
 use crate::provider::AgentCardView;
 use crate::table_view::TableClusterTelemetry;
 use contracts::{
-    agent::{AgentTelemetry, NodeState},
+    agent::{AgentTelemetry, CapacityAnalysisDto, NodeState},
     ops::{
         CapacityWaterfall, ElasticMemorySummary, LATENCY_HISTOGRAM_BUCKETS, MAX_MICRO_STORE_CELLS,
         MicroStoreCell, OverviewTelemetryBands, QosPipeStats, ReadWritePoint, ReadWriteSeries,
@@ -12,12 +12,12 @@ use contracts::{
     },
     usage::StorageUsageSummary,
 };
-use dashboard::model::{CapacityAnalysis, Sample};
+use dashboard::model::Sample;
 
 pub(crate) struct TelemetryInputs<'a> {
     pub agents: &'a [AgentCardView],
     pub live_io: &'a [AgentTelemetry],
-    pub analysis: Option<&'a CapacityAnalysis>,
+    pub analysis: Option<&'a CapacityAnalysisDto>,
     pub table_telemetry: Option<&'a TableClusterTelemetry>,
     pub usage: Option<&'a StorageUsageSummary>,
     pub history_15m: &'a [Sample],
@@ -231,7 +231,7 @@ fn build_read_write_series(inp: &TelemetryInputs<'_>, io: &LiveIoAggregate) -> R
 }
 
 fn build_capacity_waterfall(
-    analysis: Option<&CapacityAnalysis>,
+    analysis: Option<&CapacityAnalysisDto>,
     usage: Option<&StorageUsageSummary>,
     disk_committed: u64,
 ) -> CapacityWaterfall {
