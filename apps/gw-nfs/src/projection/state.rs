@@ -12,16 +12,14 @@ use contracts::{
         files_adapter::{ProjectedFilesAdapter, map_proj_error},
     },
 };
-use model::{Error, MutexExt};
+use model::Error;
 use nfs::{
     FileSystem,
     remote::RemoteExport,
     wire::{NfsError, RESOURCE, Result as NfsResult, STALE},
 };
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+use parking_lot::Mutex;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// RBAC context and [`ProjectionPort`] backing `/proj/<id>` exports in `gamja-gw-nfs`.
 #[derive(Clone)]
@@ -102,7 +100,7 @@ impl ProjectionExportsState {
             }
         }
         let export = self.build_export(id)?;
-        let _mount = self.mount_lock.lock_or_recover();
+        let _mount = self.mount_lock.lock();
         let current = self.slots.load();
         if let Some((shard, existing)) = current.by_id.get(id) {
             return Ok((*shard, Arc::clone(existing)));

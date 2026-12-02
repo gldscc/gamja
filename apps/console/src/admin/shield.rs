@@ -12,12 +12,8 @@ use contracts::security_shield::{
     MAX_SHIELD_ID_BYTES, QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply, WormLockRecord,
 };
 use model::{Error, Result};
-use std::{
-    collections::BTreeMap,
-    future::Future,
-    pin::Pin,
-    sync::{Arc, Mutex},
-};
+use parking_lot::Mutex;
+use std::{collections::BTreeMap, future::Future, pin::Pin, sync::Arc};
 use transport::{
     ControllerClient, QuarantineRequest, RestoreWormReply, RestoreWormRequest, SealWormRequest,
     UnquarantineReply, UnquarantineRequest,
@@ -154,17 +150,10 @@ pub struct InMemoryShieldBackend {
     state: Mutex<InMemoryShieldState>,
 }
 
-impl InMemoryShieldBackend {
-    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, InMemoryShieldState>> {
-        self.state
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("shield state lock poisoned".into()))
-    }
-}
-
 impl ShieldBackend for InMemoryShieldBackend {
     fn status(&self) -> ShieldFuture<'_, ShieldStatusReply> {
-        let res = self.lock_state().map(|guard| ShieldStatusReply {
+        let guard = self.state.lock();
+        let res = Ok(ShieldStatusReply {
             policy: guard.policy.clone(),
             active_worm_locks: guard.worm_locks.values().cloned().collect(),
             quarantined_principals: guard.quarantined.values().cloned().collect(),
@@ -174,11 +163,9 @@ impl ShieldBackend for InMemoryShieldBackend {
     }
 
     fn update_policy(&self, policy: ShieldPolicy) -> ShieldFuture<'_, ShieldPolicy> {
-        let res = self.lock_state().map(|mut guard| {
-            guard.policy = policy.clone();
-            policy
-        });
-        Box::pin(async move { res })
+        let mut guard = self.state.lock();
+        guard.policy = policy.clone();
+        Box::pin(async move { Ok(policy) })
     }
 
     fn seal_worm(&self, req: SealWormRequest, actor: String) -> ShieldFuture<'_, WormLockRecord> {
@@ -206,7 +193,7 @@ impl ShieldBackend for InMemoryShieldBackend {
                 sealed_by: req.sealed_by.unwrap_or(actor),
             };
             record.validate()?;
-            let mut guard = self.lock_state()?;
+            let mut guard = self.state.lock();
             if guard.worm_locks.contains_key(&lock_id) {
                 return Err(Error::Conflict(format!(
                     "WORM lock '{lock_id}' already exists and is immutable"
@@ -220,7 +207,7 @@ impl ShieldBackend for InMemoryShieldBackend {
 
     fn restore_worm(&self, req: RestoreWormRequest) -> ShieldFuture<'_, RestoreWormReply> {
         let res = (|| {
-            let guard = self.lock_state()?;
+            let guard = self.state.lock();
             let lock = guard
                 .worm_locks
                 .get(&req.lock_id)
@@ -255,7 +242,7 @@ impl ShieldBackend for InMemoryShieldBackend {
                 quarantined_by: req.quarantined_by.unwrap_or(actor),
             };
             record.validate()?;
-            let mut guard = self.lock_state()?;
+            let mut guard = self.state.lock();
             guard
                 .quarantined
                 .insert(record.target.principal_id.clone(), record.clone());
@@ -270,7 +257,7 @@ impl ShieldBackend for InMemoryShieldBackend {
         req: UnquarantineRequest,
     ) -> ShieldFuture<'_, (UnquarantineReply, Option<Vec<QuarantinedPrincipal>>)> {
         let res = (|| {
-            let mut guard = self.lock_state()?;
+            let mut guard = self.state.lock();
             let prior = guard
                 .quarantined
                 .remove(&req.principal_id)

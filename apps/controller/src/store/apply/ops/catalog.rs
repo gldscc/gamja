@@ -1,10 +1,13 @@
 use super::{append_outbox_event_in_tx, finish_audited_op};
 use crate::audit::AuditInput;
 use crate::store::{
-    HOOK_CONFIGS, HOOK_DLQ, ILM_POLICIES, SNAPSHOT_SCHEDULES, TENANT_QUOTAS,
-    apply::{ApplyRejection, ApplyResult},
+    HOOK_CONFIGS_TABLE, HOOK_DLQ_TABLE, ILM_POLICIES_TABLE, SNAPSHOT_SCHEDULES_TABLE,
+    TENANT_QUOTAS_TABLE,
+    apply::{
+        ApplyRejection, ApplyResult,
+        events::{QuotaUpdatedPayload, encode_event_data},
+    },
     commands::{ApplyOutcome, RaftMeta},
-    encode,
     snapshot::{OpsSnapshotDelta, SnapshotDelta},
 };
 use contracts::{
@@ -19,10 +22,7 @@ pub(super) fn apply_upsert_hook(
     audit: AuditInput,
 ) -> ApplyResult {
     hook.validate().map_err(ApplyRejection::invalid)?;
-    let mut tbl = tx.open_table(HOOK_CONFIGS)?;
-    let bytes = encode(&hook)?;
-    tbl.insert(hook.id.as_bytes(), bytes.as_slice())?;
-    drop(tbl);
+    HOOK_CONFIGS_TABLE.put(tx, hook.id.as_bytes(), &hook)?;
 
     let delta = SnapshotDelta {
         ops: OpsSnapshotDelta {
@@ -40,11 +40,9 @@ pub(super) fn apply_delete_hook(
     hook_id: String,
     audit: AuditInput,
 ) -> ApplyResult {
-    let mut tbl = tx.open_table(HOOK_CONFIGS)?;
-    if tbl.remove(hook_id.as_bytes())?.is_none() {
+    if !HOOK_CONFIGS_TABLE.delete(tx, hook_id.as_bytes())? {
         return Err(ApplyRejection::not_found("hook not found").into());
     }
-    drop(tbl);
 
     let delta = SnapshotDelta {
         ops: OpsSnapshotDelta {
@@ -61,9 +59,7 @@ pub(super) fn apply_upsert_hook_dlq(
     meta: &mut RaftMeta,
     entry: HookDlqEntry,
 ) -> ApplyResult {
-    let mut tbl = tx.open_table(HOOK_DLQ)?;
-    let bytes = encode(&entry)?;
-    tbl.insert(entry.entry_id.as_bytes(), bytes.as_slice())?;
+    HOOK_DLQ_TABLE.put(tx, entry.entry_id.as_bytes(), &entry)?;
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
         ops: OpsSnapshotDelta {
@@ -86,8 +82,7 @@ pub(super) fn apply_remove_hook_dlq(
     meta: &mut RaftMeta,
     entry_id: String,
 ) -> ApplyResult {
-    let mut tbl = tx.open_table(HOOK_DLQ)?;
-    let _ = tbl.remove(entry_id.as_bytes())?;
+    let _ = HOOK_DLQ_TABLE.delete(tx, entry_id.as_bytes())?;
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
         ops: OpsSnapshotDelta {
@@ -112,10 +107,7 @@ pub(super) fn apply_upsert_tenant_quota(
     audit: AuditInput,
 ) -> ApplyResult {
     quota.validate().map_err(ApplyRejection::invalid)?;
-    let mut tbl = tx.open_table(TENANT_QUOTAS)?;
-    let bytes = encode(&quota)?;
-    tbl.insert(quota.tenant_id.as_bytes(), bytes.as_slice())?;
-    drop(tbl);
+    TENANT_QUOTAS_TABLE.put(tx, quota.tenant_id.as_bytes(), &quota)?;
 
     let mut delta = SnapshotDelta {
         ops: OpsSnapshotDelta {
@@ -136,14 +128,14 @@ pub(super) fn apply_upsert_tenant_quota(
         audit.timestamp_ms,
         quota.tenant_id.clone(),
         sev,
-        serde_json::json!({
-            "tenant_id": quota.tenant_id,
-            "soft_bytes": quota.limits.soft_bytes,
-            "hard_bytes": quota.limits.hard_bytes,
-            "max_iops": quota.limits.max_iops,
-            "max_bandwidth_bps": quota.limits.max_bandwidth_bps,
-            "warn_at_pct": quota.limits.warn_at_pct,
-        }),
+        encode_event_data(&QuotaUpdatedPayload {
+            tenant_id: &quota.tenant_id,
+            soft_bytes: quota.limits.soft_bytes,
+            hard_bytes: quota.limits.hard_bytes,
+            max_iops: quota.limits.max_iops,
+            max_bandwidth_bps: quota.limits.max_bandwidth_bps,
+            warn_at_pct: quota.limits.warn_at_pct,
+        })?,
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
 
@@ -157,10 +149,7 @@ pub(super) fn apply_upsert_ilm_policy(
     audit: AuditInput,
 ) -> ApplyResult {
     policy.validate().map_err(ApplyRejection::invalid)?;
-    let mut tbl = tx.open_table(ILM_POLICIES)?;
-    let bytes = encode(&policy)?;
-    tbl.insert(policy.policy_id.as_bytes(), bytes.as_slice())?;
-    drop(tbl);
+    ILM_POLICIES_TABLE.put(tx, policy.policy_id.as_bytes(), &policy)?;
 
     let delta = SnapshotDelta {
         ops: OpsSnapshotDelta {
@@ -179,10 +168,7 @@ pub(super) fn apply_upsert_snapshot_schedule(
     audit: AuditInput,
 ) -> ApplyResult {
     schedule.validate().map_err(ApplyRejection::invalid)?;
-    let mut tbl = tx.open_table(SNAPSHOT_SCHEDULES)?;
-    let bytes = encode(&schedule)?;
-    tbl.insert(schedule.schedule_id.as_bytes(), bytes.as_slice())?;
-    drop(tbl);
+    SNAPSHOT_SCHEDULES_TABLE.put(tx, schedule.schedule_id.as_bytes(), &schedule)?;
 
     let delta = SnapshotDelta {
         ops: OpsSnapshotDelta {

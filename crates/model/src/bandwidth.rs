@@ -10,10 +10,11 @@ use crate::{
     time::Clock,
     token_bucket::{AtomicTokenBucket, MonotonicClock, RateLimitDecision},
 };
+use parking_lot::Mutex;
 use std::{
     fmt,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -192,16 +193,9 @@ impl BandwidthBucket {
         stop: &AtomicBool,
     ) -> Result<bool> {
         Self::acquire_interruptible_with(bytes, stop, |rem| {
-            Ok(bucket
-                .lock()
-                .map_err(|_| poisoned())?
-                .try_consume_bounded(rem))
+            Ok(bucket.lock().try_consume_bounded(rem))
         })
     }
-}
-
-fn poisoned() -> Error {
-    Error::OutcomeUnknown("bandwidth throttle mutex poisoned".into())
 }
 
 #[cfg(test)]

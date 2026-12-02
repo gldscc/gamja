@@ -22,10 +22,11 @@ use contracts::{
     replication::{AuthorityTerm, ReplicaId},
 };
 use gateway_kit::{ShutdownSignal, SupervisedWorker};
-use model::{MutexExt, Result};
+use model::Result;
+use parking_lot::{Mutex, MutexGuard};
 use pki::unix_now_ms;
 use std::{
-    sync::{Arc, Mutex, MutexGuard},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
@@ -147,7 +148,7 @@ impl ConsensusEngine {
         if self.config.peers.is_empty() {
             return Ok(());
         }
-        let mut slot = self.worker.lock_or_recover();
+        let mut slot = self.worker.lock();
         if slot.is_some() {
             return Ok(());
         }
@@ -166,7 +167,7 @@ impl ConsensusEngine {
 
     pub fn shutdown(&self) {
         self.shutdown_signal.notify_shutdown();
-        if let Some(worker) = self.worker.lock_or_recover().take() {
+        if let Some(worker) = self.worker.lock().take() {
             let _ = worker.shutdown();
         }
     }
@@ -193,7 +194,7 @@ impl ConsensusEngine {
     }
 
     pub fn role(&self) -> ConsensusRole {
-        self.state.lock_or_recover().role
+        self.state.lock().role
     }
 
     pub fn is_leader(&self) -> bool {
@@ -205,7 +206,7 @@ impl ConsensusEngine {
         if self.config.peers.is_empty() {
             return true;
         }
-        let st = self.state.lock_or_recover();
+        let st = self.state.lock();
         let lease_window = Duration::from_millis(self.config.election_timeout_max_ms);
         match st.role {
             ConsensusRole::Leader => st.last_quorum_ack.elapsed() <= lease_window,
@@ -217,7 +218,7 @@ impl ConsensusEngine {
     }
 
     pub fn leader_redirect(&self, message: &str) -> LeaderRedirect {
-        let st = self.state.lock_or_recover();
+        let st = self.state.lock();
         LeaderRedirect {
             leader_id: st.leader_id,
             leader_addr: st.leader_addr.as_deref().map(str::to_owned),
@@ -229,7 +230,7 @@ impl ConsensusEngine {
     /// Return current status of all controller replicas (self + peers) for `ClusterSnapshot`.
     pub fn controller_statuses(&self) -> Vec<ControllerPeerStatus> {
         let (is_leader, leader_id) = {
-            let st = self.state.lock_or_recover();
+            let st = self.state.lock();
             (st.role == ConsensusRole::Leader, st.leader_id)
         };
         let (self_order, _) = self.store.last_log_cursor();
@@ -266,7 +267,7 @@ impl ConsensusEngine {
         leader_id: Option<ReplicaId>,
         leader_addr: Option<Arc<str>>,
     ) -> Result<()> {
-        let mut st = self.state.lock_or_recover();
+        let mut st = self.state.lock();
         if higher_term > st.current_term {
             if let Err(err) = self.store.persist_term_and_vote(higher_term, None) {
                 self.demote_locked(st, None, None);
@@ -279,7 +280,7 @@ impl ConsensusEngine {
     }
 
     pub(super) fn step_down_quorum_lost(&self) {
-        let st = self.state.lock_or_recover();
+        let st = self.state.lock();
         self.demote_locked(st, None, None);
     }
 }

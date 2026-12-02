@@ -13,12 +13,13 @@ use contracts::{
     table::TableTelemetrySummary,
 };
 use gateway_kit::ShutdownSignal;
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
+use parking_lot::Mutex;
 use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU32, Ordering},
     },
     time::Instant,
@@ -74,7 +75,7 @@ impl AgentAdminService {
 
     pub fn set_state_local(&self, state: NodeState) {
         {
-            let _guard = self.node_state_lock.lock_or_recover();
+            let _guard = self.node_state_lock.lock();
             self.node_state.store(Arc::new(state));
         }
         self.wake_heartbeat();
@@ -87,7 +88,7 @@ impl AgentAdminService {
         if **self.node_state.load() == desired {
             return;
         }
-        let _guard = self.node_state_lock.lock_or_recover();
+        let _guard = self.node_state_lock.lock();
         if **self.node_state.load() != desired {
             self.node_state.store(Arc::new(desired));
         }
@@ -360,7 +361,7 @@ impl AgentAdmin for AgentAdminService {
             .ok_or(Error::InvalidArgument("replication is not configured"))?;
         let reply = repl.promote_term(request)?;
         if !self.store.is_fenced() && self.current_node_state() == NodeState::Fenced {
-            let _guard = self.node_state_lock.lock_or_recover();
+            let _guard = self.node_state_lock.lock();
             if !self.store.is_fenced() && **self.node_state.load() == NodeState::Fenced {
                 self.node_state.store(Arc::new(NodeState::Active));
             }

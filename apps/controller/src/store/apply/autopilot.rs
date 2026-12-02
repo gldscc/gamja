@@ -1,17 +1,18 @@
 use super::{ApplyRejection, ApplyResult, ops::append_outbox_event_in_tx};
+use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
-    AGENTS, AUDIT_LOG, ISSUED_CERTS, JOIN_TOKENS, PLACEMENT_POLICIES, REPLICA_GROUPS,
+    AGENTS_TABLE, AUDIT_LOG, ISSUED_CERTS_TABLE, JOIN_TOKENS_TABLE, PLACEMENT_POLICIES_TABLE,
+    REPLICA_GROUPS_TABLE,
+    apply::events::{
+        AdminAgentStatePayload, AgentStateUpdatedPayload, ClusterEpochAdvancedPayload,
+        PromotionRecordedPayload, encode_event_data,
+    },
     commands::{ApplyOutcome, RaftMeta},
-    decode_guard, encode,
     snapshot::{SnapshotDelta, TopologySnapshotDelta},
-};
-use crate::{
-    audit::{AuditInput, append_audit_entry},
-    ca::{IssuedCertRecord, JoinTokenRecord},
 };
 use contracts::{
     agent::NodeState,
-    controller::{AgentRecord, PlacementPolicyRecord, ReplicaGroupRecord},
+    controller::{PlacementPolicyRecord, ReplicaGroupRecord},
     events::{CloudEvent, EventSeverity},
     replication::{AuthorityTerm, ReplicaId, ReplicaRole, quorum_size},
 };
@@ -34,14 +35,8 @@ pub(super) fn apply_advance_cluster_epoch(
     // 1. Mark all newly failed agents Fenced in AGENTS in one pass, and build live unavailable set.
     let mut unavailable_set = BTreeSet::new();
     {
-        let mut agents_tbl = tx.open_table(AGENTS)?;
-        let mut all_agents = Vec::new();
-        for row in agents_tbl.iter()? {
-            let (_, val) = row?;
-            let rec: AgentRecord = serde_json::from_slice(val.value())
-                .map_err(|_| model::Error::Corruption("corrupt agents record".into()))?;
-            all_agents.push(rec);
-        }
+        let mut agents_tbl = tx.open_table(AGENTS_TABLE.def())?;
+        let all_agents = AGENTS_TABLE.scan(&agents_tbl)?;
         for mut rec in all_agents {
             if failed_set.contains(&rec.replica_id) {
                 if rec.node_state != NodeState::Fenced || rec.role == ReplicaRole::Primary {
@@ -53,8 +48,11 @@ pub(super) fn apply_advance_cluster_epoch(
                         st.node_state = NodeState::Fenced;
                         st.role = rec.role;
                     }
-                    let bytes = encode(&rec)?;
-                    agents_tbl.insert(rec.replica_id.as_bytes().as_slice(), bytes.as_slice())?;
+                    AGENTS_TABLE.put_into(
+                        &mut agents_tbl,
+                        rec.replica_id.as_bytes().as_slice(),
+                        &rec,
+                    )?;
                     delta.topology.agents.push(rec.clone());
                 }
                 unavailable_set.insert(rec.replica_id);
@@ -68,14 +66,8 @@ pub(super) fn apply_advance_cluster_epoch(
     // 2. Scan ALL ReplicaGroupRecords in this single transaction, updating affected groups at min_term = E+1
     //    or marking sub-quorum groups fail-closed (0 serial probes, 1 Raft commit for 50+ groups).
     {
-        let mut grp_tbl = tx.open_table(REPLICA_GROUPS)?;
-        let mut groups = Vec::new();
-        for row in grp_tbl.iter()? {
-            let (_, val) = row?;
-            let grp: ReplicaGroupRecord = serde_json::from_slice(val.value())
-                .map_err(|_| model::Error::Corruption("corrupt replica_groups record".into()))?;
-            groups.push(grp);
-        }
+        let mut grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
+        let groups = REPLICA_GROUPS_TABLE.scan(&grp_tbl)?;
         for mut grp in groups {
             if grp.members.len() <= 1 {
                 continue;
@@ -109,13 +101,17 @@ pub(super) fn apply_advance_cluster_epoch(
             }
 
             if changed {
-                let bytes = encode(&grp)?;
-                grp_tbl.insert(grp.group_id.as_bytes().as_slice(), bytes.as_slice())?;
+                REPLICA_GROUPS_TABLE.put_into(
+                    &mut grp_tbl,
+                    grp.group_id.as_bytes().as_slice(),
+                    &grp,
+                )?;
                 delta.topology.replica_groups.push(grp);
             }
         }
     }
 
+    let failed_hex: Vec<String> = failed_agents.iter().map(|id| id.to_hex()).collect();
     let epoch_evt = CloudEvent::new(
         format!("epoch-{}-{now_ms}", meta.cluster_epoch),
         format!("gamja-controller/{}", audit.actor),
@@ -123,12 +119,12 @@ pub(super) fn apply_advance_cluster_epoch(
         now_ms,
         format!("epoch-{}", meta.cluster_epoch),
         EventSeverity::Warning,
-        serde_json::json!({
-            "epoch": meta.cluster_epoch,
-            "min_term": meta.cluster_epoch.max(1),
-            "failed_agents": failed_agents.iter().map(|id| id.to_hex()).collect::<Vec<_>>(),
-            "reason": reason,
-        }),
+        encode_event_data(&ClusterEpochAdvancedPayload {
+            epoch: meta.cluster_epoch,
+            min_term: meta.cluster_epoch.max(1),
+            failed_agents: failed_hex,
+            reason: &reason,
+        })?,
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, epoch_evt, now_ms)?;
 
@@ -163,12 +159,10 @@ pub(super) fn apply_record_promotion_audit(
         std::collections::BTreeMap::new();
 
     {
-        let mut grp_tbl = tx.open_table(REPLICA_GROUPS)?;
+        let mut grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
         for promo in promotions {
-            let Some(mut grp) = decode_guard::<ReplicaGroupRecord>(
-                grp_tbl.get(promo.group_id.as_bytes().as_slice())?,
-                "corrupt replica_groups record",
-            )?
+            let Some(mut grp) =
+                REPLICA_GROUPS_TABLE.get_from(&grp_tbl, promo.group_id.as_bytes().as_slice())?
             else {
                 continue;
             };
@@ -191,8 +185,11 @@ pub(super) fn apply_record_promotion_audit(
             grp.term = promo.term;
             grp.last_promotion_ms = reported_at_ms.max(grp.last_promotion_ms).max(1);
             grp.sub_quorum_fail_closed = false;
-            let bytes = encode(&grp)?;
-            grp_tbl.insert(grp.group_id.as_bytes().as_slice(), bytes.as_slice())?;
+            REPLICA_GROUPS_TABLE.put_into(
+                &mut grp_tbl,
+                grp.group_id.as_bytes().as_slice(),
+                &grp,
+            )?;
 
             agent_roles.insert(
                 promo.new_leader,
@@ -212,12 +209,11 @@ pub(super) fn apply_record_promotion_audit(
     }
 
     if !agent_roles.is_empty() {
-        let mut agents_tbl = tx.open_table(AGENTS)?;
+        let mut agents_tbl = tx.open_table(AGENTS_TABLE.def())?;
         for (replica_id, (role, term, ord)) in agent_roles {
-            if let Some(mut rec) = decode_guard::<AgentRecord>(
-                agents_tbl.get(replica_id.as_bytes().as_slice())?,
-                "corrupt agents record",
-            )? {
+            if let Some(mut rec) =
+                AGENTS_TABLE.get_from(&agents_tbl, replica_id.as_bytes().as_slice())?
+            {
                 rec.role = role;
                 if role == ReplicaRole::Primary {
                     rec.node_state = NodeState::Active;
@@ -236,8 +232,7 @@ pub(super) fn apply_record_promotion_audit(
                         repl.term = repl.term.max(term);
                     }
                 }
-                let bytes = encode(&rec)?;
-                agents_tbl.insert(replica_id.as_bytes().as_slice(), bytes.as_slice())?;
+                AGENTS_TABLE.put_into(&mut agents_tbl, replica_id.as_bytes().as_slice(), &rec)?;
                 delta.topology.agents.push(rec);
             }
         }
@@ -250,10 +245,10 @@ pub(super) fn apply_record_promotion_audit(
         reported_at_ms,
         format!("epoch-{epoch}"),
         EventSeverity::Info,
-        serde_json::json!({
-            "epoch": epoch,
-            "promoted_groups": delta.topology.replica_groups.len(),
-        }),
+        encode_event_data(&PromotionRecordedPayload {
+            epoch,
+            promoted_groups: delta.topology.replica_groups.len(),
+        })?,
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, promo_evt, reported_at_ms)?;
 
@@ -281,10 +276,7 @@ pub(super) fn apply_upsert_placement_policy(
     audit: AuditInput,
 ) -> ApplyResult {
     policy.validate().map_err(ApplyRejection::invalid)?;
-    let mut tbl = tx.open_table(PLACEMENT_POLICIES)?;
-    let bytes = encode(&policy)?;
-    tbl.insert(policy.policy_id.as_bytes(), bytes.as_slice())?;
-    drop(tbl);
+    PLACEMENT_POLICIES_TABLE.put(tx, policy.policy_id.as_bytes(), &policy)?;
 
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
     let entry = append_audit_entry(
@@ -317,19 +309,17 @@ pub(super) fn apply_set_agents_state(
     audit: Option<AuditInput>,
 ) -> ApplyResult {
     let mut delta = SnapshotDelta::default();
-    let mut agents_tbl = tx.open_table(AGENTS)?;
+    let mut agents_tbl = tx.open_table(AGENTS_TABLE.def())?;
     for (replica_id, new_state) in updates {
-        if let Some(mut rec) = decode_guard::<AgentRecord>(
-            agents_tbl.get(replica_id.as_bytes().as_slice())?,
-            "corrupt agents record",
-        )? && rec.node_state != new_state
+        if let Some(mut rec) =
+            AGENTS_TABLE.get_from(&agents_tbl, replica_id.as_bytes().as_slice())?
+            && rec.node_state != new_state
         {
             rec.node_state = new_state;
             if let Some(st) = rec.last_status.as_mut() {
                 st.node_state = new_state;
             }
-            let bytes = encode(&rec)?;
-            agents_tbl.insert(replica_id.as_bytes().as_slice(), bytes.as_slice())?;
+            AGENTS_TABLE.put_into(&mut agents_tbl, replica_id.as_bytes().as_slice(), &rec)?;
             if matches!(new_state, NodeState::Fenced | NodeState::Maintenance) {
                 delta.topology.unavailable_replicas.push(replica_id);
             }
@@ -365,10 +355,10 @@ pub(super) fn apply_set_agents_state(
             ts,
             rec.node_id.clone(),
             sev,
-            serde_json::json!({
-                "replica_id": rec.replica_id.to_hex(),
-                "state": rec.node_state.as_str(),
-            }),
+            encode_event_data(&AgentStateUpdatedPayload {
+                replica_id: rec.replica_id.to_hex(),
+                state: rec.node_state.as_str(),
+            })?,
         );
         let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, ts)?;
     }
@@ -406,16 +396,13 @@ pub(super) fn apply_gc_expired_state(
 
     // Evict expired join tokens.
     {
-        let mut tok_tbl = tx.open_table(JOIN_TOKENS)?;
-        let mut expired = Vec::new();
-        for row in tok_tbl.iter()? {
-            let (_, val) = row?;
-            let rec: JoinTokenRecord = serde_json::from_slice(val.value())
-                .map_err(|_| model::Error::Corruption("corrupt join_tokens record".into()))?;
-            if now_ms >= rec.summary.expires_at_ms {
-                expired.push(rec.summary.token_id);
-            }
-        }
+        let mut tok_tbl = tx.open_table(JOIN_TOKENS_TABLE.def())?;
+        let expired: Vec<_> = JOIN_TOKENS_TABLE
+            .scan(&tok_tbl)?
+            .into_iter()
+            .filter(|rec| now_ms >= rec.summary.expires_at_ms)
+            .map(|rec| rec.summary.token_id)
+            .collect();
         for tok_id in expired {
             let _ = tok_tbl.remove(tok_id.as_slice())?;
             delta.topology.evicted_tokens.push(tok_id);
@@ -424,16 +411,13 @@ pub(super) fn apply_gc_expired_state(
 
     // Evict expired issued certificates.
     {
-        let mut cert_tbl = tx.open_table(ISSUED_CERTS)?;
-        let mut expired_serials = Vec::new();
-        for row in cert_tbl.iter()? {
-            let (_, val) = row?;
-            let rec: IssuedCertRecord = serde_json::from_slice(val.value())
-                .map_err(|_| model::Error::Corruption("corrupt issued_certs record".into()))?;
-            if now_ms >= rec.expires_at_ms {
-                expired_serials.push(rec.serial);
-            }
-        }
+        let mut cert_tbl = tx.open_table(ISSUED_CERTS_TABLE.def())?;
+        let expired_serials: Vec<_> = ISSUED_CERTS_TABLE
+            .scan(&cert_tbl)?
+            .into_iter()
+            .filter(|rec| now_ms >= rec.expires_at_ms)
+            .map(|rec| rec.serial)
+            .collect();
         if !expired_serials.is_empty() {
             for serial in expired_serials {
                 let _ = cert_tbl.remove(serial.to_be_bytes().as_slice())?;
@@ -460,17 +444,13 @@ pub(super) fn apply_admin_audit_and_state(
 ) -> ApplyResult {
     let mut delta = SnapshotDelta::default();
     if let Some((replica_id, new_state)) = agent_state_update {
-        let mut tbl = tx.open_table(AGENTS)?;
-        if let Some(mut rec) = decode_guard::<AgentRecord>(
-            tbl.get(replica_id.as_bytes().as_slice())?,
-            "corrupt agents record",
-        )? {
+        let mut tbl = tx.open_table(AGENTS_TABLE.def())?;
+        if let Some(mut rec) = AGENTS_TABLE.get_from(&tbl, replica_id.as_bytes().as_slice())? {
             rec.node_state = new_state;
             if let Some(st) = rec.last_status.as_mut() {
                 st.node_state = new_state;
             }
-            let bytes = encode(&rec)?;
-            tbl.insert(replica_id.as_bytes().as_slice(), bytes.as_slice())?;
+            AGENTS_TABLE.put_into(&mut tbl, replica_id.as_bytes().as_slice(), &rec)?;
             delta.topology.agents.push(rec.clone());
             let sev = match new_state {
                 NodeState::Fenced | NodeState::Degraded => EventSeverity::Warning,
@@ -493,19 +473,17 @@ pub(super) fn apply_admin_audit_and_state(
                 audit.timestamp_ms,
                 rec.node_id,
                 sev,
-                serde_json::json!({
-                    "replica_id": replica_id.to_hex(),
-                    "state": new_state.as_str(),
-                    "action": audit.action,
-                }),
+                encode_event_data(&AdminAgentStatePayload {
+                    replica_id: replica_id.to_hex(),
+                    state: new_state.as_str(),
+                    action: &audit.action,
+                })?,
             );
             let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
         }
     }
     if let Some(group) = group_update {
-        let mut tbl = tx.open_table(REPLICA_GROUPS)?;
-        let bytes = encode(&group)?;
-        tbl.insert(group.group_id.as_bytes().as_slice(), bytes.as_slice())?;
+        REPLICA_GROUPS_TABLE.put(tx, group.group_id.as_bytes().as_slice(), &group)?;
         delta.topology.replica_groups.push(group);
     }
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;

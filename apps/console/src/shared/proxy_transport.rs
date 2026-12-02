@@ -5,11 +5,12 @@ use http::{HeaderValue, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::client::conn::http1::SendRequest;
 use hyper_util::rt::TokioIo;
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
+use parking_lot::Mutex;
 use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddr,
-    sync::{Mutex, OnceLock},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 use tokio::net::TcpStream;
@@ -52,7 +53,7 @@ fn response_requests_close<B>(resp: &Response<B>) -> bool {
 }
 
 fn checkout_pooled_conn(addrs: &[SocketAddr]) -> Option<(SendRequest<Full<Bytes>>, SocketAddr)> {
-    let mut pool = http1_pool().lock_or_recover();
+    let mut pool = http1_pool().lock();
     let now = Instant::now();
     for &addr in addrs {
         let mut remove_entry = false;
@@ -88,7 +89,7 @@ fn checkin_pooled_conn(addr: SocketAddr, sender: SendRequest<Full<Bytes>>) {
     if sender.is_closed() || !sender.is_ready() {
         return;
     }
-    let mut pool = http1_pool().lock_or_recover();
+    let mut pool = http1_pool().lock();
     let now = Instant::now();
     if !pool.contains_key(&addr) && pool.len() >= MAX_POOL_TARGETS {
         pool.retain(|_, q| {

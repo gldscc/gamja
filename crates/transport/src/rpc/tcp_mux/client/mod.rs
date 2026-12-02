@@ -11,14 +11,13 @@ use crate::rpc::{
     qos::{CreditGate, QosScheduler},
 };
 use bytes::Bytes;
-#[cfg(test)]
-use model::MutexExt;
 use model::{CachePadded, Result};
+use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     },
     time::Duration,
@@ -115,7 +114,7 @@ impl TcpMuxClient {
         self.inner
             .in_flight
             .iter()
-            .map(|shard| shard.lock_or_recover().len())
+            .map(|shard| shard.lock().len())
             .sum()
     }
 
@@ -516,12 +515,7 @@ mod tests {
             .collect();
         seen_rx.await.unwrap();
         assert_eq!(cli.in_flight_len(), N);
-        assert!(
-            cli.inner
-                .in_flight
-                .iter()
-                .all(|s| !s.lock_or_recover().is_empty())
-        );
+        assert!(cli.inner.in_flight.iter().all(|s| !s.lock().is_empty()));
         let _ = close_tx.send(());
         drain.await.unwrap();
         for h in pending {
@@ -534,11 +528,6 @@ mod tests {
             ));
         }
         assert_eq!(cli.in_flight_len(), 0);
-        assert!(
-            cli.inner
-                .in_flight
-                .iter()
-                .all(|s| s.lock_or_recover().is_empty())
-        );
+        assert!(cli.inner.in_flight.iter().all(|s| s.lock().is_empty()));
     }
 }

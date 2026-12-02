@@ -1,9 +1,9 @@
 use super::{Class, Record};
-use crate::{LockExt, MutexExt};
+use parking_lot::{Condvar, Mutex};
 use std::{
     collections::VecDeque,
     io::{self, Write},
-    sync::{Condvar, Mutex, Once, OnceLock, TryLockError},
+    sync::{Once, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -102,10 +102,8 @@ impl Recorder {
     }
 
     fn record(&self, record: Record, threshold: u64, now: Instant) -> bool {
-        let mut state = match self.state.try_lock() {
-            Ok(state) => state,
-            Err(TryLockError::WouldBlock) => return false,
-            Err(TryLockError::Poisoned(error)) => error.into_inner(),
+        let Some(mut state) = self.state.try_lock() else {
+            return false;
         };
         if let Some(capture) = state.push(record, threshold, now) {
             state.queued = Some(capture);
@@ -117,16 +115,16 @@ impl Recorder {
     }
 
     fn write_one(&self, write: impl FnOnce(&Capture)) {
-        let mut state = self.state.lock_or_recover();
+        let mut state = self.state.lock();
         let capture = loop {
             if let Some(capture) = state.queued.take() {
                 break capture;
             }
-            state = self.ready.wait(state).recover();
+            self.ready.wait(&mut state);
         };
         drop(state);
         write(&capture);
-        self.state.lock_or_recover().recycle(capture);
+        self.state.lock().recycle(capture);
     }
 }
 
@@ -241,7 +239,7 @@ mod tests {
                 for id in 2..=200 {
                     recorder.record(slow(id, Class::Nfs, 1000 - id), 100, now + COOLDOWN);
                 }
-                let state = recorder.state.lock().unwrap();
+                let state = recorder.state.lock();
                 completed
                     .send((
                         state.recent.len(),

@@ -1,7 +1,7 @@
 use super::{ActiveRoleState, PeerEndpoint, ReplicationCluster};
 use crate::config::ReplicationRole;
 use contracts::replication::{AuthorityTerm, PeerStatus, ReplicationStatus};
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
 use replication::QuorumCoordinator;
 use std::sync::Arc;
 
@@ -25,9 +25,7 @@ fn non_quorum_peer_status(peer: &PeerEndpoint) -> PeerStatus {
 impl ReplicationCluster {
     pub(in crate::lifecycle) fn retire_coordinator(&self, coord: Arc<QuorumCoordinator>) {
         coord.close_queues();
-        if let Ok(mut retired) = self.retired_coordinators.lock() {
-            retired.push(coord);
-        }
+        self.retired_coordinators.lock().push(coord);
     }
 
     pub(in crate::lifecycle) fn demote_to_follower_on_higher_term(
@@ -38,7 +36,7 @@ impl ReplicationCluster {
             return;
         }
         let detached = {
-            let _write = self.role_state_lock.lock_or_recover();
+            let _write = self.role_state_lock.lock();
             let current = self.role_state.load();
             if !should_demote_primary(&current, higher_term) {
                 return;
@@ -174,7 +172,7 @@ impl ReplicationCluster {
 
     pub fn shutdown_coordinator(&self) {
         let active = {
-            let _write = self.role_state_lock.lock_or_recover();
+            let _write = self.role_state_lock.lock();
             let current = self.role_state.load();
             if current.coordinator.is_some() {
                 let mut next = (**current).clone();
@@ -189,7 +187,7 @@ impl ReplicationCluster {
             coord.shutdown();
         }
         let retired = {
-            let mut guard = self.retired_coordinators.lock_or_recover();
+            let mut guard = self.retired_coordinators.lock();
             std::mem::take(&mut *guard)
         };
         for coord in retired {

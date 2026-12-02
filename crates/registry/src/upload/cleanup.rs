@@ -33,7 +33,7 @@ pub(crate) fn cleanup_intent(
             Err(error) => return Err(error.into()),
         }
     }
-    let _counter = state.lock_counter()?;
+    let _counter = state.lock_counter();
     for _ in 0..8 {
         let (mut counter, old) = storage::counters(state)?;
         counter.bytes = counter
@@ -65,7 +65,7 @@ pub(crate) fn cleanup_intent(
 }
 
 pub(super) fn terminal(state: &State, value: &Upload, raw: &[u8]) -> Result<()> {
-    let _counter = state.lock_counter()?;
+    let _counter = state.lock_counter();
     for _ in 0..8 {
         let (mut counters, counter) = storage::counters(state)?;
         counters.uploads = counters
@@ -146,7 +146,7 @@ pub(super) fn cleanup_parts(state: &State, value: &mut Upload, limit: u32) -> Re
             Ok(()) | Err(model::Error::NotFound) => {}
             Err(error) => return Err(error.into()),
         }
-        let _counter = state.lock_counter()?;
+        let _counter = state.lock_counter();
         let old = encoded(value)?;
         let mut next = value.clone();
         next.cleanup = index + 1;
@@ -224,14 +224,14 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
             break;
         }
         if let Some((intent, raw)) = storage::load::<Intent>(state, &entry)? {
-            let _guard = state.lock_upload(&intent.id)?;
+            let _guard = state.lock_upload(&intent.id);
             cleanup_intent(state, &entry, &intent, &raw)?;
         }
     }
 
     for entry in state.records.list("gc/", None, limit)?.keys {
         let id = entry.strip_prefix("gc/").ok_or_else(Error::unknown)?;
-        let _guard = state.lock_upload(id)?;
+        let _guard = state.lock_upload(id);
         if let Some((mut value, _)) = storage::load::<Upload>(state, &key(id))? {
             cleanup_parts(state, &mut value, 32)?;
         } else {
@@ -252,7 +252,7 @@ pub(crate) fn cleanup(state: &Arc<State>, limit: usize) -> Result<()> {
         if expiry > storage::now() {
             break;
         }
-        let _guard = state.lock_upload(id)?;
+        let _guard = state.lock_upload(id);
         let Some((mut value, raw)) = storage::load::<Upload>(state, &key(id))? else {
             state.records.remove(&entry)?;
             continue;

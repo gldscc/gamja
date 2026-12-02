@@ -1,12 +1,12 @@
 //! Bounded CLOCK (Second-Chance) cache with monotonic [`Instant`] per-entry TTL.
 
 use super::{ClockCache, DEFAULT_SHARDED_CACHE_SHARDS, shard_index};
-use crate::{CachePadded, RwLockExt};
+use crate::CachePadded;
+use parking_lot::RwLock;
 use std::{
     borrow::Borrow,
     fmt,
     hash::Hash,
-    sync::RwLock,
     time::{Duration, Instant},
 };
 
@@ -232,14 +232,11 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
     }
 
     pub fn capacity(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|s| s.read_or_recover().capacity())
-            .sum()
+        self.shards.iter().map(|s| s.read().capacity()).sum()
     }
 
     pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.read_or_recover().len()).sum()
+        self.shards.iter().map(|s| s.read().len()).sum()
     }
 
     #[inline]
@@ -248,7 +245,7 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
     }
 
     pub fn shard_len(&self, index: usize) -> Option<usize> {
-        self.shards.get(index).map(|s| s.read_or_recover().len())
+        self.shards.get(index).map(|s| s.read().len())
     }
 
     /// Looks up `key` under a shared shard read lock, lazily removing an expired entry if seen.
@@ -261,7 +258,7 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
         let idx = shard_index(key, self.shard_mask);
         let now = Instant::now();
         {
-            let shard = self.shards[idx].read_or_recover();
+            let shard = self.shards[idx].read();
             if !shard.inner.contains_key(key) {
                 return None;
             }
@@ -269,7 +266,7 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
                 return Some(val.clone());
             }
         }
-        let mut shard = self.shards[idx].write_or_recover();
+        let mut shard = self.shards[idx].write();
         if let Some(val) = shard.get_at(key, now) {
             return Some(val.clone());
         }
@@ -282,7 +279,7 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
         K: Clone,
     {
         self.shards[shard_index(&key, self.shard_mask)]
-            .write_or_recover()
+            .write()
             .insert(key, value)
     }
 
@@ -292,7 +289,7 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
         Q: Eq + Hash + ?Sized,
     {
         self.shards[shard_index(key, self.shard_mask)]
-            .write_or_recover()
+            .write()
             .remove(key)
     }
 
@@ -300,13 +297,13 @@ impl<K: Eq + Hash, V> ShardedTtlClockCache<K, V> {
         let now = Instant::now();
         self.shards
             .iter()
-            .map(|s| s.write_or_recover().purge_expired_at(now))
+            .map(|s| s.write().purge_expired_at(now))
             .sum()
     }
 
     pub fn clear(&self) {
         for shard in &self.shards {
-            shard.write_or_recover().clear();
+            shard.write().clear();
         }
     }
 }

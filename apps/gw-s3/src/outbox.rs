@@ -11,11 +11,12 @@ use contracts::{
     object_meta,
 };
 use model::{DatasetId, ObjectInfo, Result, time::unix_now_ms};
+use parking_lot::Mutex;
 use serde_json::json;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -145,7 +146,7 @@ impl BucketNameCache {
             .await
             .ok()?
             .ok()?;
-        let _guard = self.write_lock.lock().ok()?;
+        let _guard = self.write_lock.lock();
         let current = self.buckets.load();
         if let Some(name) = current.get(&dataset) {
             return Some(name.clone());
@@ -172,7 +173,7 @@ pub struct S3OutboxEmitter {
     delivery_errors_total: Arc<AtomicU64>,
     queue_len: Arc<AtomicUsize>,
     stop: watch::Sender<bool>,
-    task: std::sync::Mutex<Option<JoinHandle<()>>>,
+    task: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl S3OutboxEmitter {
@@ -217,7 +218,7 @@ impl S3OutboxEmitter {
             delivery_errors_total,
             queue_len,
             stop,
-            task: std::sync::Mutex::new(Some(handle)),
+            task: Mutex::new(Some(handle)),
         })
     }
 
@@ -226,13 +227,12 @@ impl S3OutboxEmitter {
         if buckets.is_empty() {
             return;
         }
-        if let Ok(_guard) = self.buckets.write_lock.lock() {
-            let mut next = (**self.buckets.buckets.load()).clone();
-            for (name, &ds) in buckets {
-                next.insert(ds, name.clone());
-            }
-            self.buckets.buckets.store(Arc::new(next));
+        let _guard = self.buckets.write_lock.lock();
+        let mut next = (**self.buckets.buckets.load()).clone();
+        for (name, &ds) in buckets {
+            next.insert(ds, name.clone());
         }
+        self.buckets.buckets.store(Arc::new(next));
     }
 
     /// Non-blocking `try_send` for `PutObject`, `CopyObject`, and `CompleteMultipartUpload`.
@@ -319,7 +319,7 @@ impl S3OutboxEmitter {
     /// Stop the background drain worker within `timeout`.
     pub async fn shutdown(&self, timeout: Duration) {
         let _ = self.stop.send(true);
-        let handle = self.task.lock().ok().and_then(|mut guard| guard.take());
+        let handle = self.task.lock().take();
         if let Some(mut handle) = handle
             && tokio::time::timeout(timeout, &mut handle).await.is_err()
         {

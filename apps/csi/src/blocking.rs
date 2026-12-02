@@ -1,5 +1,6 @@
 //! One in-flight blocking operation per CSI service.
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tonic::{Response, Status};
 
@@ -32,9 +33,7 @@ impl<T: Send + 'static> Serial<T> {
         tokio::task::spawn_blocking(move || {
             // The operation owns admission even if the RPC that started it is cancelled.
             let _permit = permit;
-            let mut state = state
-                .lock()
-                .map_err(|_| Status::internal("CSI state lock poisoned"))?;
+            let mut state = state.lock();
             call(&mut state)
         })
         .await

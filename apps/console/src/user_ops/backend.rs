@@ -6,10 +6,11 @@ use crate::{
 };
 use contracts::StateStore;
 use model::{Error, Result};
+use parking_lot::Mutex;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -137,58 +138,35 @@ pub(crate) struct InMemoryUserStateBackend {
     next_snap_seq: AtomicU64,
 }
 
-impl InMemoryUserStateBackend {
-    fn lock_state(
-        &self,
-        msg: &'static str,
-    ) -> Result<std::sync::MutexGuard<'_, InMemoryUserState>> {
-        self.state
-            .lock()
-            .map_err(|_| Error::ResourceExhausted(msg.into()))
-    }
-}
-
 impl UserStateBackend for InMemoryUserStateBackend {
     fn load_table_owners(&self) -> Result<BTreeMap<String, String>> {
-        Ok(self
-            .lock_state("table owner lock poisoned")?
-            .table_owners
-            .clone())
+        Ok(self.state.lock().table_owners.clone())
     }
 
     fn save_table_owner(&self, table: &str, owner: &str) -> Result<()> {
-        self.lock_state("table owner lock poisoned")?
+        self.state
+            .lock()
             .table_owners
             .insert(table.to_owned(), owner.to_owned());
         Ok(())
     }
 
     fn remove_table_owner(&self, table: &str) -> Result<()> {
-        self.lock_state("table owner lock poisoned")?
-            .table_owners
-            .remove(table);
+        self.state.lock().table_owners.remove(table);
         Ok(())
     }
 
     fn load_volumes(&self) -> Result<Vec<StoredVolumeRecord>> {
-        Ok(self
-            .lock_state("volume lock poisoned")?
-            .volumes
-            .values()
-            .cloned()
-            .collect())
+        Ok(self.state.lock().volumes.values().cloned().collect())
     }
 
     fn find_volume(&self, volume_id: &str) -> Result<Option<StoredVolumeRecord>> {
-        Ok(self
-            .lock_state("volume lock poisoned")?
-            .volumes
-            .get(volume_id)
-            .cloned())
+        Ok(self.state.lock().volumes.get(volume_id).cloned())
     }
 
     fn save_volume(&self, rec: &StoredVolumeRecord) -> Result<()> {
-        self.lock_state("volume lock poisoned")?
+        self.state
+            .lock()
             .volumes
             .insert(rec.volume.id.clone(), rec.clone());
         Ok(())
@@ -196,7 +174,8 @@ impl UserStateBackend for InMemoryUserStateBackend {
 
     fn load_snapshots(&self, volume_id: &str) -> Result<Vec<VolumeSnapshot>> {
         let mut list: Vec<VolumeSnapshot> = self
-            .lock_state("snapshot lock poisoned")?
+            .state
+            .lock()
             .snapshots
             .get(volume_id)
             .map(|m| m.values().cloned().collect())
@@ -206,7 +185,8 @@ impl UserStateBackend for InMemoryUserStateBackend {
     }
 
     fn save_snapshot(&self, snap: &VolumeSnapshot) -> Result<()> {
-        self.lock_state("snapshot lock poisoned")?
+        self.state
+            .lock()
             .snapshots
             .entry(snap.volume_id.clone())
             .or_default()

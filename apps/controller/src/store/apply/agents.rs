@@ -1,9 +1,9 @@
 use super::{ApplyResult, ops::append_outbox_event_in_tx};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
-    AGENTS, AUDIT_LOG, MAX_RECORDS, REPLICA_GROUPS,
+    AGENTS_TABLE, AUDIT_LOG, MAX_RECORDS, REPLICA_GROUPS_TABLE,
+    apply::events::{AgentStateChangePayload, FailoverCompletedPayload, encode_event_data},
     commands::{AgentRoleUpdate, ApplyOutcome, RaftMeta, RejectedKind},
-    decode_guard, encode,
     snapshot::SnapshotDelta,
 };
 use contracts::{
@@ -22,12 +22,10 @@ pub(super) fn apply_upsert_agent(
     let mut delta = SnapshotDelta::default();
     reconcile_agent_replica_group(tx, &mut record, &mut delta)?;
 
-    let mut tbl = tx.open_table(AGENTS)?;
-    let prev_state = decode_guard::<AgentRecord>(
-        tbl.get(record.replica_id.as_bytes().as_slice())?,
-        "corrupt agents record",
-    )?
-    .map(|r| r.node_state);
+    let mut tbl = tx.open_table(AGENTS_TABLE.def())?;
+    let prev_state = AGENTS_TABLE
+        .get_from(&tbl, record.replica_id.as_bytes().as_slice())?
+        .map(|r| r.node_state);
     if prev_state.is_none() && tbl.len()? >= MAX_RECORDS {
         return Ok((
             ApplyOutcome::Rejected {
@@ -37,8 +35,7 @@ pub(super) fn apply_upsert_agent(
             delta,
         ));
     }
-    let bytes = encode(&record)?;
-    tbl.insert(record.replica_id.as_bytes().as_slice(), bytes.as_slice())?;
+    AGENTS_TABLE.put_into(&mut tbl, record.replica_id.as_bytes().as_slice(), &record)?;
     drop(tbl);
 
     if let Some(prev) = prev_state {
@@ -123,11 +120,8 @@ fn load_replica_group(
     tx: &kv::WriteTransaction<'_>,
     gid: ReplicaGroupId,
 ) -> model::Result<Option<ReplicaGroupRecord>> {
-    let grp_tbl = tx.open_table(REPLICA_GROUPS)?;
-    decode_guard(
-        grp_tbl.get(gid.as_bytes().as_slice())?,
-        "corrupt replica_groups record",
-    )
+    let grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
+    REPLICA_GROUPS_TABLE.get_from(&grp_tbl, gid.as_bytes().as_slice())
 }
 
 fn persist_replica_group(
@@ -135,9 +129,7 @@ fn persist_replica_group(
     delta: &mut SnapshotDelta,
     group: ReplicaGroupRecord,
 ) -> model::Result<()> {
-    let mut grp_tbl = tx.open_table(REPLICA_GROUPS)?;
-    let grp_bytes = encode(&group)?;
-    grp_tbl.insert(group.group_id.as_bytes().as_slice(), grp_bytes.as_slice())?;
+    REPLICA_GROUPS_TABLE.put(tx, group.group_id.as_bytes().as_slice(), &group)?;
     delta.topology.replica_groups.push(group);
     Ok(())
 }
@@ -217,10 +209,9 @@ fn reconcile_equal_term_primary(
 }
 
 fn is_agent_follower(tx: &kv::WriteTransaction<'_>, replica_id: ReplicaId) -> model::Result<bool> {
-    let agents_tbl = tx.open_table(AGENTS)?;
-    Ok(agents_tbl
-        .get(replica_id.as_bytes().as_slice())?
-        .and_then(|g| serde_json::from_slice::<AgentRecord>(g.value()).ok())
+    let agents_tbl = tx.open_table(AGENTS_TABLE.def())?;
+    Ok(AGENTS_TABLE
+        .get_from(&agents_tbl, replica_id.as_bytes().as_slice())?
         .is_some_and(|a| a.role == ReplicaRole::Follower))
 }
 
@@ -257,15 +248,13 @@ fn collect_group_members(
 ) -> model::Result<Vec<ReplicaId>> {
     let mut members = vec![leader_id];
     let mut seen = HashSet::from([leader_id]);
-    let agents_tbl = tx.open_table(AGENTS)?;
+    let agents_tbl = tx.open_table(AGENTS_TABLE.def())?;
     for row in agents_tbl.iter()? {
         if members.len() >= MAX_REPLICAS_PER_GROUP {
             break;
         }
         let (_, val) = row?;
-        let Ok(existing) = serde_json::from_slice::<AgentRecord>(val.value()) else {
-            continue;
-        };
+        let existing = AGENTS_TABLE.codec().decode(val.value())?;
         if existing.last_status.as_ref().and_then(|s| s.group_id) == Some(gid)
             && seen.insert(existing.replica_id)
         {
@@ -309,11 +298,11 @@ fn emit_agent_state_change_event(
         record.last_heartbeat_ms,
         record.node_id.clone(),
         sev,
-        serde_json::json!({
-            "replica_id": record.replica_id.to_hex(),
-            "from": prev.as_str(),
-            "to": record.node_state.as_str(),
-        }),
+        encode_event_data(&AgentStateChangePayload {
+            replica_id: record.replica_id.to_hex(),
+            from: prev.as_str(),
+            to: record.node_state.as_str(),
+        })?,
     );
     let _ = append_outbox_event_in_tx(tx, meta, delta, evt, record.last_heartbeat_ms)?;
     Ok(())
@@ -324,18 +313,14 @@ fn apply_agent_role_updates(
     delta: &mut SnapshotDelta,
     agent_updates: Vec<AgentRoleUpdate>,
 ) -> model::Result<()> {
-    let mut tbl = tx.open_table(AGENTS)?;
+    let mut tbl = tx.open_table(AGENTS_TABLE.def())?;
     for upd in agent_updates {
-        let Some(mut rec) = decode_guard::<AgentRecord>(
-            tbl.get(upd.replica_id.as_bytes().as_slice())?,
-            "corrupt agents record",
-        )?
+        let Some(mut rec) = AGENTS_TABLE.get_from(&tbl, upd.replica_id.as_bytes().as_slice())?
         else {
             continue;
         };
         apply_role_update_to_record(&mut rec, &upd);
-        let bytes = encode(&rec)?;
-        tbl.insert(upd.replica_id.as_bytes().as_slice(), bytes.as_slice())?;
+        AGENTS_TABLE.put_into(&mut tbl, upd.replica_id.as_bytes().as_slice(), &rec)?;
         delta.topology.agents.push(rec);
     }
     Ok(())
@@ -389,12 +374,12 @@ fn record_failover_audit(
             audit_input.timestamp_ms,
             grp.group_id.to_hex(),
             EventSeverity::Warning,
-            serde_json::json!({
-                "group_id": grp.group_id.to_hex(),
-                "leader_replica": grp.leader_replica.to_hex(),
-                "term": grp.term.0,
-                "sub_quorum_fail_closed": grp.sub_quorum_fail_closed,
-            }),
+            encode_event_data(&FailoverCompletedPayload {
+                group_id: grp.group_id.to_hex(),
+                leader_replica: grp.leader_replica.to_hex(),
+                term: grp.term.0,
+                sub_quorum_fail_closed: grp.sub_quorum_fail_closed,
+            })?,
         );
         let _ = append_outbox_event_in_tx(tx, meta, delta, evt, audit_input.timestamp_ms)?;
     }

@@ -16,11 +16,9 @@ use contracts::{
     },
 };
 use model::{Error, Result};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+use std::{collections::BTreeMap, sync::Arc};
 use transport::PooledStateClient;
 
 type LoadedCatalog = (
@@ -171,10 +169,7 @@ impl Default for InMemoryBranchBackend {
 
 impl BranchBackend for InMemoryBranchBackend {
     fn load_all(&self) -> Result<LoadedCatalog> {
-        let guard = self
-            .state
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("branch state lock poisoned".into()))?;
+        let guard = self.state.lock();
         Ok((
             guard.next_gen.max(1),
             guard.branches.clone(),
@@ -183,10 +178,7 @@ impl BranchBackend for InMemoryBranchBackend {
     }
 
     fn persist_branch(&self, rec: &StoredConsoleBranch, next_gen: u64, ts_ms: u64) -> Result<()> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("branch state lock poisoned".into()))?;
+        let mut guard = self.state.lock();
         guard.next_gen = guard.next_gen.max(next_gen);
         guard
             .branches
@@ -200,10 +192,7 @@ impl BranchBackend for InMemoryBranchBackend {
     }
 
     fn remove_branch(&self, branch_id: &BranchId) -> Result<()> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("branch state lock poisoned".into()))?;
+        let mut guard = self.state.lock();
         guard.branches.remove(branch_id.as_str());
         Ok(())
     }

@@ -4,12 +4,13 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
+use parking_lot::Mutex;
 use rustls::pki_types::ServerName;
 use std::{
     collections::BTreeMap,
     net::{IpAddr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
@@ -86,12 +87,12 @@ impl CtrlConnectionPool {
     }
 
     fn pop_idle(&self, origin: &str) -> Option<http1::SendRequest<Full<Bytes>>> {
-        let mut guard = self.idle.lock_or_recover();
+        let mut guard = self.idle.lock();
         guard.get_mut(origin).and_then(Vec::pop)
     }
 
     pub(super) fn checkin(&self, origin: &str, sender: http1::SendRequest<Full<Bytes>>) {
-        let mut guard = self.idle.lock_or_recover();
+        let mut guard = self.idle.lock();
         let entry = guard.entry(origin.to_owned()).or_default();
         if entry.len() < MAX_IDLE_PER_ORIGIN {
             entry.push(sender);

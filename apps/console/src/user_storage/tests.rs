@@ -10,13 +10,13 @@ use contracts::{
 };
 use model::{
     ChunkId, DatasetId, Error, FileReference, ObjectCondition, ObjectInfo, ObjectPage, Result,
-    RwLockExt,
 };
+use parking_lot::RwLock;
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     sync::{
-        Arc, RwLock,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -60,26 +60,26 @@ impl ContainerDirectory for StubCatalog {
         Ok(match kind {
             CK::Bucket => {
                 self.b_calls.fetch_add(1, Ordering::AcqRel);
-                self.buckets.read_or_recover().clone()
+                self.buckets.read().clone()
             }
             CK::Share => {
                 self.s_calls.fetch_add(1, Ordering::AcqRel);
-                self.shares.read_or_recover().clone()
+                self.shares.read().clone()
             }
         })
     }
     stub_err! { Error::Unauthorized; fn create(Create) -> Result<Container>; fn delete(CK, &str, u64) -> Result<()>; }
     fn enter(&self, ds: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        if self.fail_enter.read_or_recover().contains(&ds.0) {
+        if self.fail_enter.read().contains(&ds.0) {
             return Err(Error::ResourceExhausted("busy".into()));
         }
-        if self.conflict_enter.read_or_recover().contains(&ds.0) {
+        if self.conflict_enter.read().contains(&ds.0) {
             return Err(Error::Conflict("closing".into()));
         }
         self.buckets
-            .read_or_recover()
+            .read()
             .iter()
-            .chain(self.shares.read_or_recover().iter())
+            .chain(self.shares.read().iter())
             .any(|c| c.dataset == ds.0)
             .then(|| Box::new(()) as Box<dyn Send + Sync>)
             .ok_or(Error::NotFound)
@@ -257,13 +257,13 @@ fn bucket_cache_and_usage_scan_cap_null_vs_zero() {
     assert!(st.buckets().len() == 1 && cat.calls().0 == 3);
     st.set_buckets_ttl(CONTAINER_CACHE_TTL);
     cat.buckets
-        .write_or_recover()
+        .write()
         .push(ctr(CK::Bucket, "beta", 2, 1, false));
     assert_eq!(st.stat("beta", "new.txt").unwrap().name, "new.txt");
-    cat.conflict_enter.write_or_recover().insert(2);
-    cat.buckets.write_or_recover()[1] = ctr(CK::Bucket, "beta", 3, 1, false);
+    cat.conflict_enter.write().insert(2);
+    cat.buckets.write()[1] = ctr(CK::Bucket, "beta", 3, 1, false);
     assert_eq!(st.stat("beta", "moved.txt").unwrap().name, "moved.txt");
-    cat.buckets.write_or_recover().retain(|b| b.name != "beta");
+    cat.buckets.write().retain(|b| b.name != "beta");
     assert!(matches!(st.stat("beta", "moved.txt"), Err(Error::NotFound)) && cat.calls().0 == 6);
 
     let cat2 = Arc::new(StubCatalog::new(
@@ -274,7 +274,7 @@ fn bucket_cache_and_usage_scan_cap_null_vs_zero() {
         ],
         vec![],
     ));
-    cat2.fail_enter.write_or_recover().insert(3);
+    cat2.fail_enter.write().insert(3);
     let rows2 = BTreeMap::from([
         (1, vec![]),
         (
@@ -373,16 +373,14 @@ fn share_cache_export_info_and_usage_hardlink_dedup() {
     assert_eq!(st.stat("docs", "").unwrap().kind, "directory");
     st.set_shares_ttl(CONTAINER_CACHE_TTL);
     cat.shares
-        .write_or_recover()
+        .write()
         .push(ctr(CK::Share, "media", 11, 2, false));
     assert_eq!(st.stat("media", "").unwrap().kind, "directory");
-    cat.conflict_enter.write_or_recover().insert(11);
-    cat.shares.write_or_recover().retain(|c| c.name != "media");
+    cat.conflict_enter.write().insert(11);
+    cat.shares.write().retain(|c| c.name != "media");
     assert!(matches!(st.stat("media", ""), Err(Error::NotFound)) && cat.calls().1 == 5);
 
-    cat.shares
-        .write_or_recover()
-        .push(ctr(CK::Share, "down", 12, 3, true));
+    cat.shares.write().push(ctr(CK::Share, "down", 12, 3, true));
     st.invalidate_cache();
     let (full, _) = st.collect_usage(None, 64, 16).unwrap();
     let (docs, down) = (

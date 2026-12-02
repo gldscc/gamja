@@ -18,9 +18,10 @@ use dashboard::{
     model::*,
     provider::{PerformanceWindow, Provider, now_ms},
 };
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
+use parking_lot::Mutex;
 use std::{
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 use transport::{AgentPool, ControllerClient};
@@ -80,7 +81,7 @@ impl ClusterProvider {
     pub(super) fn cached_usage(&self) -> Option<StorageUsageReport> {
         let provider = self.usage.as_ref()?;
         {
-            let guard = self.usage_cache.lock_or_recover();
+            let guard = self.usage_cache.lock();
             if let Some((at, report)) = guard.as_ref()
                 && at.elapsed() < USAGE_CACHE_TTL
             {
@@ -88,7 +89,7 @@ impl ClusterProvider {
             }
         }
         let report = provider.collect_usage(&UsageScope::all()).ok()?;
-        *self.usage_cache.lock_or_recover() = Some((Instant::now(), report.clone()));
+        *self.usage_cache.lock() = Some((Instant::now(), report.clone()));
         Some(report)
     }
 }
@@ -109,7 +110,7 @@ impl Provider for ClusterProvider {
         match command {
             Command::Analyze => {
                 let analysis = client.analyze_capacity()?;
-                *self.analysis.lock_or_recover() = Some(analysis);
+                *self.analysis.lock() = Some(analysis);
                 Ok(Outcome {
                     detail: format!("Capacity analyzed at generation {}", analysis.generation),
                     analysis: Some(analysis),

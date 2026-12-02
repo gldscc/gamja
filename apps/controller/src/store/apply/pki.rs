@@ -1,8 +1,7 @@
 use super::{ApplyRejection, ApplyResult, autopilot::apply_gc_expired_state};
 use crate::store::{
-    AUDIT_LOG, CA_ROOT_KEY, CA_STATE, ISSUED_CERTS, JOIN_TOKENS, MAX_RECORDS,
+    AUDIT_LOG, CA_ROOT_KEY, CA_STATE_TABLE, ISSUED_CERTS_TABLE, JOIN_TOKENS_TABLE, MAX_RECORDS,
     commands::{ApplyOutcome, ControllerCommand, RaftMeta},
-    decode_guard, encode,
     snapshot::{SnapshotDelta, TopologySnapshotDelta},
 };
 use crate::{
@@ -17,10 +16,9 @@ pub(super) fn apply_init_ca(
     root: CaRootRecord,
 ) -> ApplyResult {
     let mut delta = SnapshotDelta::default();
-    let mut ca_tbl = tx.open_table(CA_STATE)?;
+    let mut ca_tbl = tx.open_table(CA_STATE_TABLE.def())?;
     if ca_tbl.get(CA_ROOT_KEY)?.is_none() {
-        let bytes = encode(&root)?;
-        ca_tbl.insert(CA_ROOT_KEY, bytes.as_slice())?;
+        CA_STATE_TABLE.put_into(&mut ca_tbl, CA_ROOT_KEY, &root)?;
         meta.revision = meta.revision.saturating_add(1);
         delta.topology.ca_root = Some(root);
     }
@@ -39,12 +37,11 @@ pub(super) fn apply_issue_join_token(
     record: JoinTokenRecord,
     audit: AuditInput,
 ) -> ApplyResult {
-    let mut tbl = tx.open_table(JOIN_TOKENS)?;
+    let mut tbl = tx.open_table(JOIN_TOKENS_TABLE.def())?;
     if tbl.len()? >= MAX_RECORDS {
         return Err(ApplyRejection::resource_exhausted("join_tokens table limit reached").into());
     }
-    let bytes = encode(&record)?;
-    tbl.insert(record.summary.token_id.as_slice(), bytes.as_slice())?;
+    JOIN_TOKENS_TABLE.put_into(&mut tbl, record.summary.token_id.as_slice(), &record)?;
     drop(tbl);
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
     let entry = append_audit_entry(
@@ -76,15 +73,12 @@ pub(super) fn apply_revoke_join_token(
     token_id: [u8; 16],
     audit: AuditInput,
 ) -> ApplyResult {
-    let mut tbl = tx.open_table(JOIN_TOKENS)?;
-    let mut rec = decode_guard::<JoinTokenRecord>(
-        tbl.get(token_id.as_slice())?,
-        "corrupt join_tokens record",
-    )?
-    .ok_or_else(|| ApplyRejection::not_found("join token not found"))?;
+    let mut tbl = tx.open_table(JOIN_TOKENS_TABLE.def())?;
+    let mut rec = JOIN_TOKENS_TABLE
+        .get_from(&tbl, token_id.as_slice())?
+        .ok_or_else(|| ApplyRejection::not_found("join token not found"))?;
     rec.summary.revoked = true;
-    let bytes = encode(&rec)?;
-    tbl.insert(token_id.as_slice(), bytes.as_slice())?;
+    JOIN_TOKENS_TABLE.put_into(&mut tbl, token_id.as_slice(), &rec)?;
     drop(tbl);
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
     let entry = append_audit_entry(
@@ -118,12 +112,10 @@ pub(super) fn apply_enroll_cert(
     cert_record: IssuedCertRecord,
     audit: AuditInput,
 ) -> ApplyResult {
-    let mut tok_tbl = tx.open_table(JOIN_TOKENS)?;
-    let mut tok = decode_guard::<JoinTokenRecord>(
-        tok_tbl.get(token_id.as_slice())?,
-        "corrupt join_tokens record",
-    )?
-    .ok_or_else(|| ApplyRejection::unauthorized("join token not found"))?;
+    let mut tok_tbl = tx.open_table(JOIN_TOKENS_TABLE.def())?;
+    let mut tok = JOIN_TOKENS_TABLE
+        .get_from(&tok_tbl, token_id.as_slice())?
+        .ok_or_else(|| ApplyRejection::unauthorized("join token not found"))?;
     if tok.summary.revoked || now_ms >= tok.summary.expires_at_ms {
         return Err(ApplyRejection::unauthorized("join token revoked or expired").into());
     }
@@ -131,8 +123,7 @@ pub(super) fn apply_enroll_cert(
         return Err(ApplyRejection::conflict("join token already consumed").into());
     }
     tok.summary.used_count = tok.summary.used_count.saturating_add(1);
-    let tok_bytes = encode(&tok)?;
-    tok_tbl.insert(token_id.as_slice(), tok_bytes.as_slice())?;
+    JOIN_TOKENS_TABLE.put_into(&mut tok_tbl, token_id.as_slice(), &tok)?;
     drop(tok_tbl);
 
     record_issued_cert_in_tx(
@@ -169,21 +160,21 @@ fn record_issued_cert_in_tx(
     consumed_token: Option<JoinTokenRecord>,
     missing_ca_msg: &'static str,
 ) -> ApplyResult {
-    let mut ca_tbl = tx.open_table(CA_STATE)?;
-    let mut ca = decode_guard::<CaRootRecord>(ca_tbl.get(CA_ROOT_KEY)?, "corrupt ca_state root")?
+    let mut ca_tbl = tx.open_table(CA_STATE_TABLE.def())?;
+    let mut ca = CA_STATE_TABLE
+        .get_from(&ca_tbl, CA_ROOT_KEY)?
         .ok_or_else(|| Error::Corruption(missing_ca_msg.into()))?;
     if cert_record.serial >= ca.next_serial {
         ca.next_serial = cert_record.serial.saturating_add(1);
-        let ca_bytes = encode(&ca)?;
-        ca_tbl.insert(CA_ROOT_KEY, ca_bytes.as_slice())?;
+        CA_STATE_TABLE.put_into(&mut ca_tbl, CA_ROOT_KEY, &ca)?;
     }
     drop(ca_tbl);
 
-    let mut cert_tbl = tx.open_table(ISSUED_CERTS)?;
-    let cert_bytes = encode(&cert_record)?;
-    cert_tbl.insert(
+    let mut cert_tbl = tx.open_table(ISSUED_CERTS_TABLE.def())?;
+    ISSUED_CERTS_TABLE.put_into(
+        &mut cert_tbl,
         cert_record.serial.to_be_bytes().as_slice(),
-        cert_bytes.as_slice(),
+        &cert_record,
     )?;
     let issued_certs_count = cert_tbl.len()? as usize;
     drop(cert_tbl);

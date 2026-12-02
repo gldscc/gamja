@@ -11,11 +11,12 @@ use contracts::{
 };
 use gateway_kit::ShutdownSignal;
 use model::{DatasetId, Error, Result, cdc::FastCdcParams, io};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, VecDeque},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -146,10 +147,7 @@ impl AutoRagRuntime {
         if limit == 0 {
             return Err(Error::InvalidArgument("replay_dlq limit must be >= 1"));
         }
-        let _guard = self
-            .process_lock
-            .lock()
-            .map_err(|_| Error::Conflict("auto-rag lock poisoned".into()))?;
+        let _guard = self.process_lock.lock();
         io::with_class(io::Class::Background, || {
             if let Some(pid) = policy_id {
                 let policy = self.get_policy(pid)?.ok_or(Error::NotFound)?;
@@ -202,7 +200,7 @@ impl AutoRagRuntime {
             payload,
             dataset_hint,
         };
-        let enqueued = self.try_push_queue(item)?;
+        let enqueued = self.try_push_queue(item);
         if enqueued {
             self.enqueued_total.fetch_add(1, Ordering::Relaxed);
             self.wake_signal.wake();
@@ -212,44 +210,35 @@ impl AutoRagRuntime {
         Ok(enqueued)
     }
 
-    fn try_push_queue(&self, item: QueuedAutoRagItem) -> Result<bool> {
-        let mut guard = self
-            .queue
-            .lock()
-            .map_err(|_| Error::Conflict("auto-rag queue lock poisoned".into()))?;
+    fn try_push_queue(&self, item: QueuedAutoRagItem) -> bool {
+        let mut guard = self.queue.lock();
         if guard.len() >= self.queue_capacity {
-            return Ok(false);
+            return false;
         }
         guard.push_back(item);
-        Ok(true)
+        true
     }
 
-    fn pop_batch(&self, max_items: usize) -> Result<Vec<QueuedAutoRagItem>> {
+    fn pop_batch(&self, max_items: usize) -> Vec<QueuedAutoRagItem> {
         let mut batch = Vec::new();
-        let mut guard = self
-            .queue
-            .lock()
-            .map_err(|_| Error::Conflict("auto-rag queue lock poisoned".into()))?;
+        let mut guard = self.queue.lock();
         for _ in 0..max_items {
             let Some(item) = guard.pop_front() else {
                 break;
             };
             batch.push(item);
         }
-        Ok(batch)
+        batch
     }
 
     /// Drain up to `limit` queued events under `io::Class::Background` (P2).
     pub fn step_once(&self, limit: usize) -> Result<usize> {
-        let batch = self.pop_batch(limit.max(1))?;
+        let batch = self.pop_batch(limit.max(1));
         if batch.is_empty() {
             return Ok(0);
         }
 
-        let _guard = self
-            .process_lock
-            .lock()
-            .map_err(|_| Error::Conflict("auto-rag lock poisoned".into()))?;
+        let _guard = self.process_lock.lock();
         let mut processed = 0usize;
         for item in batch {
             match self.process_item_locked(&item.event, item.payload, item.dataset_hint) {
@@ -284,7 +273,7 @@ impl AutoRagRuntime {
     }
 
     pub fn queue_stats(&self) -> AutoRagQueueStats {
-        let queue_len = self.queue.lock().map(|g| g.len()).unwrap_or(0);
+        let queue_len = self.queue.lock().len();
         AutoRagQueueStats {
             enqueued_total: self.enqueued_total.load(Ordering::Relaxed),
             dropped_full_total: self.dropped_full_total.load(Ordering::Relaxed),

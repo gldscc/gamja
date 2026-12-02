@@ -10,10 +10,10 @@ use contracts::{
     },
     replication::ReplicaId,
 };
-use model::MutexExt;
+use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 /// Selected upstream heartbeat target for one `gamja-agent` node.
@@ -106,7 +106,7 @@ impl TreeSyncState {
         live_ids.dedup();
 
         let pos = compute_tree_position(&live_ids, &self.self_node_id);
-        let _write = self.write_lock.lock_or_recover();
+        let _write = self.write_lock.lock();
         let current = self.inner.load();
         if let Some(ep) = epoch_num
             && ep < current.last_epoch
@@ -179,7 +179,7 @@ impl TreeSyncState {
         if self.inner.load().failed_parents.contains(parent_node_id) {
             return;
         }
-        let _write = self.write_lock.lock_or_recover();
+        let _write = self.write_lock.lock();
         let current = self.inner.load();
         if current.failed_parents.contains(parent_node_id) {
             return;
@@ -196,7 +196,7 @@ impl TreeSyncState {
         state: NodeState,
         observed_at_ms: u64,
     ) {
-        let _write = self.write_lock.lock_or_recover();
+        let _write = self.write_lock.lock();
         let mut next = (**self.inner.load()).clone();
         next.child_liveness.insert(
             child_node_id.to_owned(),

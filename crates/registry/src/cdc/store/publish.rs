@@ -100,7 +100,7 @@ fn publish_single_chunk(ctx: &mut ChunkPublishContext<'_>, chunk: &[u8]) -> Resu
     let meta_key = chunk_meta_key(&chunk_hex);
     let use_key = chunk_use_key(&chunk_hex, repo, digest);
 
-    let _guard = state.lock_cdc_chunk(&chunk_hex)?;
+    let _guard = state.lock_cdc_chunk(&chunk_hex);
     let exists = match storage::load::<CdcChunkMeta>(state, &meta_key)? {
         Some((meta, _)) if meta.size == len => state
             .objects
@@ -189,7 +189,7 @@ fn cleanup_unreferenced_chunk(
     use_key: &str,
     ignore_delete_error: bool,
 ) -> Result<()> {
-    let _guard = state.lock_cdc_chunk(chunk_hex)?;
+    let _guard = state.lock_cdc_chunk(chunk_hex);
     state
         .records
         .apply(&[storage::any(use_key.to_owned(), None)])?;
@@ -238,7 +238,7 @@ pub(crate) fn mount_blob(
     let unique: BTreeSet<&str> = spans.iter().map(|s| s.chunk_sha256.as_str()).collect();
     let chunk_list: Vec<&str> = unique.into_iter().collect();
     for batch in chunk_list.chunks(STATE_BATCH_LIMIT) {
-        let _guards = state.lock_cdc_chunks(batch)?;
+        let _guards = state.lock_cdc_chunks(batch);
 
         let mut mutations = Vec::with_capacity(batch.len());
         for chunk_hex in batch {

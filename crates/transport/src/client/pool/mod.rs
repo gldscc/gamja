@@ -21,7 +21,7 @@ use contracts::{
     controller::ReplicaGroupRecord,
     replication::{ReplicaGroupId, ReplicaId},
 };
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -116,7 +116,7 @@ struct PoolState {
 
 struct PoolInner {
     state: ArcSwap<PoolState>,
-    write_lock: Mutex<()>,
+    write_lock: parking_lot::Mutex<()>,
     changed_lock: Mutex<u64>,
     changed: Condvar,
 }
@@ -145,7 +145,7 @@ impl AgentPool {
                     group_leaders: BTreeMap::new(),
                     config,
                 }),
-                write_lock: Mutex::new(()),
+                write_lock: parking_lot::Mutex::new(()),
                 changed_lock: Mutex::new(1),
                 changed: Condvar::new(),
             }),
@@ -190,7 +190,7 @@ impl AgentPool {
         replica_groups: Option<&[ReplicaGroupRecord]>,
     ) -> Result<()> {
         let next_gen = {
-            let _write = self.inner.write_lock.lock_or_recover();
+            let _write = self.inner.write_lock.lock();
             let current = self.inner.state.load();
             if let Some(ref eps) = endpoints {
                 validate_endpoints(eps, current.config.tls.is_some())?;
@@ -245,7 +245,7 @@ impl AgentPool {
     ) -> Result<()> {
         let next_tls = pki::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
         let next_gen = {
-            let _write = self.inner.write_lock.lock_or_recover();
+            let _write = self.inner.write_lock.lock();
             let mut next = (**self.inner.state.load()).clone();
             next.config.tls = Some(next_tls);
             next.generation = next.generation.saturating_add(1);

@@ -38,7 +38,6 @@ impl BlockOwner for WaitingForWriter {
         self.entered.send(()).unwrap();
         self.release
             .lock()
-            .unwrap()
             .recv_timeout(Duration::from_secs(3))
             .unwrap();
         let peer = take().unwrap();
@@ -109,15 +108,7 @@ async fn writer_offer_accepts_an_admitted_peer_after_the_leader_starts() -> Resu
         }
     }
     assert_eq!(credits.stats().classes[Class::Block as usize].requests, 2);
-    assert!(
-        lane.offered
-            .lock()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .second
-            .is_some()
-    );
+    assert!(lane.offered.lock().as_ref().unwrap().second.is_some());
     rel.send(()).unwrap();
     let [first, second] = replies.try_into().ok().unwrap();
     tokio::time::timeout(Duration::from_secs(3), first)
@@ -132,6 +123,6 @@ async fn writer_offer_accepts_an_admitted_peer_after_the_leader_starts() -> Resu
         Err(Error::Unauthorized)
     ));
     assert_eq!(credits.stats().classes[Class::Block as usize].requests, 0);
-    assert!(lane.offered.lock().unwrap().is_none());
+    assert!(lane.offered.lock().is_none());
     Ok(())
 }

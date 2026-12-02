@@ -6,12 +6,13 @@ use super::{ResponseBody, ServerState, dispatch::RpcRequest, rbac, work};
 use crate::wire::{Decoder, Encoder, catalog as cat_wire};
 use contracts::containers::{Directory, UploadActivity};
 use hyper::Response;
-use model::{Error, MutexExt, Result, io::Class};
+use model::{Error, Result, io::Class};
+use parking_lot::Mutex;
 use pki::PeerRole;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -42,13 +43,13 @@ impl Default for LeaseTable {
 impl LeaseTable {
     pub(crate) fn prune_expired(&self) {
         let now = Instant::now();
-        let mut table = self.leases.lock_or_recover();
+        let mut table = self.leases.lock();
         table.retain(|_, lease| lease.expires_at > now);
     }
 
     fn insert(&self, guard: Box<dyn Send + Sync>, ttl: Duration) -> Result<u64> {
         let now = Instant::now();
-        let mut table = self.leases.lock_or_recover();
+        let mut table = self.leases.lock();
         if table.len() >= MAX_ACTIVE_LEASES {
             table.retain(|_, lease| lease.expires_at > now);
             if table.len() >= MAX_ACTIVE_LEASES {
@@ -69,7 +70,7 @@ impl LeaseTable {
     }
 
     fn release(&self, lease_id: u64) {
-        let removed = self.leases.lock_or_recover().remove(&lease_id);
+        let removed = self.leases.lock().remove(&lease_id);
         drop(removed);
     }
 }

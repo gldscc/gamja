@@ -9,7 +9,7 @@ use dashboard::{
     model::*,
     provider::{PerformanceWindow, now_ms},
 };
-use model::{Error, MutexExt, Result};
+use model::Result;
 
 const MAX_SNAPSHOT_USAGE_BYTES: usize = 18 * 1024;
 
@@ -29,10 +29,7 @@ impl ClusterProvider {
         let notices = build_notices(&s, sub_quorum_groups);
 
         let performance = {
-            let mut guard = self
-                .performance
-                .lock()
-                .map_err(|_| Error::ResourceExhausted("performance window unavailable".into()))?;
+            let mut guard = self.performance.lock();
             match guard.as_mut() {
                 Some(window) => window.sample(telemetry.io),
                 None => {
@@ -98,7 +95,7 @@ impl ClusterProvider {
             history: Vec::new(),
             history_hour: Vec::new(),
             history_six_hours: Vec::new(),
-            analysis: *self.analysis.lock_or_recover(),
+            analysis: *self.analysis.lock(),
             management,
             candidates: Vec::new(),
             candidate_states: Vec::new(),

@@ -143,15 +143,16 @@ mod tests {
     use super::*;
     use contracts::puts::{PutFuture, PutWorker, VerifiedPut};
     use model::{Error, ObjectInfo, Result};
+    use parking_lot::Mutex;
     use std::sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     };
 
     struct Input(Arc<Mutex<Vec<u8>>>);
     impl PreparingPut for Input {
         fn feed(&mut self, b: &[u8]) -> Result<()> {
-            self.0.lock().unwrap().extend(b);
+            self.0.lock().extend(b);
             Ok(())
         }
         fn publish<'a>(
@@ -179,7 +180,7 @@ mod tests {
         p.feed(&large).await?;
         assert!(p.finish().await?.2);
         {
-            let data = got.lock().unwrap();
+            let data = got.lock();
             assert_eq!(
                 (&data[..11], &data[11..]),
                 (b"firstsecond".as_slice(), large.as_ref())

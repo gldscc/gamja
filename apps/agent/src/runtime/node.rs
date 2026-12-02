@@ -16,13 +16,14 @@ use contracts::{
     replication::{ErasureScheme, ReplicaId, SegmentId, StripeManifest},
 };
 use gateway_kit::TaskSupervisor;
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
+use parking_lot::Mutex;
 use pool::{
     BitRotScrubber, DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard, ScrubReport,
 };
 use std::{
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use transport::{BootstrapHandle, MetricsServerHandle, ServerHandle};
@@ -292,7 +293,7 @@ impl AgentNode {
         if let Some(router) = self.data.microstore.load().as_ref() {
             return router.add_disk(disk);
         }
-        let _init = self.data.microstore_init.lock_or_recover();
+        let _init = self.data.microstore_init.lock();
         if let Some(router) = self.data.microstore.load().as_ref() {
             return router.add_disk(disk);
         }
@@ -329,8 +330,12 @@ impl AgentNode {
                 "shared approval worker stopped; reopen the Store".into(),
             ));
         }
-        if let Ok(guard) = self.runtime.server_slot.lock()
-            && guard.as_ref().is_some_and(ServerHandle::is_finished)
+        if self
+            .runtime
+            .server_slot
+            .lock()
+            .as_ref()
+            .is_some_and(ServerHandle::is_finished)
         {
             return Some(Error::ResourceExhausted(
                 "agent multiplexed RPC server stopped unexpectedly".into(),
@@ -371,7 +376,7 @@ impl AgentNode {
         capture(&mut failure, self.runtime.workers.shutdown());
 
         // Stop :7000 multiplexed RPC server so no new operations enter the Pool.
-        let server = self.runtime.server_slot.lock_or_recover().take();
+        let server = self.runtime.server_slot.lock().take();
         if let Some(server) = server {
             capture(&mut failure, server.shutdown());
         }

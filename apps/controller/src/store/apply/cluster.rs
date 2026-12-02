@@ -1,9 +1,9 @@
 use super::{ApplyRejection, ApplyResult};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
-    AUDIT_LOG, CLAIMS, MAX_RECORDS, OWNERS, PLACEMENTS, REPLICA_GROUPS,
+    AUDIT_LOG, CLAIMS, MAX_RECORDS, OWNERS_TABLE, PLACEMENTS_TABLE, REPLICA_GROUPS_TABLE,
     commands::{ApplyOutcome, RaftMeta},
-    encode, insert_bounded, placement_key,
+    insert_bounded, placement_key,
     snapshot::{SnapshotDelta, TopologySnapshotDelta},
 };
 use contracts::controller::ReplicaGroupRecord;
@@ -14,9 +14,7 @@ pub(super) fn apply_upsert_replica_group(
     meta: &mut RaftMeta,
     record: ReplicaGroupRecord,
 ) -> ApplyResult {
-    let mut tbl = tx.open_table(REPLICA_GROUPS)?;
-    let bytes = encode(&record)?;
-    tbl.insert(record.group_id.as_bytes().as_slice(), bytes.as_slice())?;
+    REPLICA_GROUPS_TABLE.put(tx, record.group_id.as_bytes().as_slice(), &record)?;
     meta.revision = meta.revision.saturating_add(1);
     let delta = SnapshotDelta {
         topology: TopologySnapshotDelta {
@@ -40,8 +38,8 @@ pub(super) fn apply_register_owner(
     owner: Owner,
     audit: AuditInput,
 ) -> ApplyResult {
-    let mut tbl = tx.open_table(OWNERS)?;
-    let bytes = encode(&owner)?;
+    let mut tbl = tx.open_table(OWNERS_TABLE.def())?;
+    let bytes = OWNERS_TABLE.codec().encode(&owner)?;
     if let Err(err) = insert_bounded(&mut tbl, &owner.pool, &bytes, MAX_RECORDS) {
         return Ok(ApplyOutcome::from_model_error(err));
     }
@@ -70,8 +68,8 @@ pub(super) fn apply_create_placement(
     audit: AuditInput,
 ) -> ApplyResult {
     {
-        let owners = tx.open_table(OWNERS)?;
-        let expected = encode(&placement.owner)?;
+        let owners = tx.open_table(OWNERS_TABLE.def())?;
+        let expected = OWNERS_TABLE.codec().encode(&placement.owner)?;
         if owners
             .get(placement.owner.pool.as_slice())?
             .as_ref()
@@ -91,8 +89,8 @@ pub(super) fn apply_create_placement(
             .map_err(ApplyRejection::from_model_error)?;
     }
     {
-        let mut placements = tx.open_table(PLACEMENTS)?;
-        let bytes = encode(&placement)?;
+        let mut placements = tx.open_table(PLACEMENTS_TABLE.def())?;
+        let bytes = PLACEMENTS_TABLE.codec().encode(&placement)?;
         insert_bounded(&mut placements, &key, &bytes, MAX_RECORDS)
             .map_err(ApplyRejection::from_model_error)?;
     }

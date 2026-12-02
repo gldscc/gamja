@@ -4,10 +4,11 @@
 //! interruptible `Condvar` (and async `Notify`) waits, deterministic LIFO teardown,
 //! idempotent `shutdown()` / `Drop`, and panic/error observability.
 
-use model::{Error, LockExt, MutexExt, Result};
+use model::{Error, Result};
+use parking_lot::{Condvar, Mutex};
 use std::{
     sync::{
-        Arc, Condvar, Mutex, Once,
+        Arc, Once,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -81,7 +82,7 @@ impl ShutdownSignal {
     pub fn notify_shutdown(&self) {
         self.inner.stop.store(true, Ordering::Release);
         {
-            let mut state = self.inner.state.lock_or_recover();
+            let mut state = self.inner.state.lock();
             state.stopped = true;
         }
         self.inner.cvar.notify_all();
@@ -91,7 +92,7 @@ impl ShutdownSignal {
     /// Wake a sleeping worker early without requesting shutdown.
     pub fn wake(&self) {
         {
-            let mut state = self.inner.state.lock_or_recover();
+            let mut state = self.inner.state.lock();
             state.woken = true;
         }
         self.inner.cvar.notify_all();
@@ -106,7 +107,7 @@ impl ShutdownSignal {
             return WaitOutcome::Shutdown;
         }
         let deadline = Instant::now() + timeout;
-        let mut guard = self.inner.state.lock_or_recover();
+        let mut guard = self.inner.state.lock();
         loop {
             if guard.stopped || self.is_stopped() {
                 return WaitOutcome::Shutdown;
@@ -119,9 +120,7 @@ impl ShutdownSignal {
             if now >= deadline {
                 return WaitOutcome::TimedOut;
             }
-            let remaining = deadline.saturating_duration_since(now);
-            let (next_guard, wait_res) = self.inner.cvar.wait_timeout(guard, remaining).recover();
-            guard = next_guard;
+            let wait_res = self.inner.cvar.wait_until(&mut guard, deadline);
             if guard.stopped || self.is_stopped() {
                 return WaitOutcome::Shutdown;
             }
@@ -352,7 +351,7 @@ impl SupervisedWorker {
     /// already been joined return `Ok(())`.
     pub fn shutdown(&self) -> Result<()> {
         self.notify_shutdown();
-        let handle = self.handle.lock_or_recover().take();
+        let handle = self.handle.lock().take();
         let Some(handle) = handle else {
             return Ok(());
         };
@@ -393,7 +392,7 @@ impl TaskSupervisor {
 
     /// Register an already-spawned [`SupervisedWorker`] under this supervisor.
     pub fn register(&self, worker: SupervisedWorker) {
-        self.workers.lock_or_recover().push(worker);
+        self.workers.lock().push(worker);
     }
 
     /// Spawn and register a named closure worker, returning its [`ShutdownSignal`].
@@ -448,7 +447,7 @@ impl TaskSupervisor {
 
     /// Number of currently registered workers not yet drained by [`Self::shutdown`].
     pub fn len(&self) -> usize {
-        self.workers.lock_or_recover().len()
+        self.workers.lock().len()
     }
 
     /// Returns `true` when no workers are awaiting shutdown.
@@ -458,15 +457,12 @@ impl TaskSupervisor {
 
     /// Returns `true` if any registered worker has returned an error or panicked.
     pub fn has_failed(&self) -> bool {
-        self.workers
-            .lock_or_recover()
-            .iter()
-            .any(SupervisedWorker::has_failed)
+        self.workers.lock().iter().any(SupervisedWorker::has_failed)
     }
 
     /// Signal cooperative shutdown to all registered workers without joining yet.
     pub fn notify_shutdown(&self) {
-        let workers = self.workers.lock_or_recover();
+        let workers = self.workers.lock();
         for worker in workers.iter().rev() {
             worker.notify_shutdown();
         }
@@ -478,7 +474,7 @@ impl TaskSupervisor {
     /// returning the first observed error. Safe and idempotent to call multiple times.
     pub fn shutdown(&self) -> Result<()> {
         let mut workers = {
-            let mut guard = self.workers.lock_or_recover();
+            let mut guard = self.workers.lock();
             std::mem::take(&mut *guard)
         };
         let mut failure = None;
@@ -544,7 +540,7 @@ mod tests {
             let o = order.clone();
             sup.spawn(format!("w-{lbl}"), move |s| {
                 while !s.is_stopped() && s.wait_interval(Duration::from_secs(30)) {}
-                o.lock().unwrap().push(lbl);
+                o.lock().push(lbl);
                 Ok(())
             })
             .unwrap();
@@ -552,7 +548,7 @@ mod tests {
         assert_eq!(sup.len(), 3);
         sup.shutdown().unwrap();
         sup.shutdown().unwrap();
-        assert!(sup.is_empty() && *order.lock().unwrap() == vec!["third", "second", "first"]);
+        assert!(sup.is_empty() && *order.lock() == vec!["third", "second", "first"]);
 
         let hooks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let hc = hooks.clone();

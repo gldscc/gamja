@@ -6,16 +6,17 @@
 
 use super::shard_index;
 use crate::{
-    CachePadded, RwLockExt,
+    CachePadded,
     time::{Clock, SystemClock},
 };
+use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::{
     borrow::Borrow,
     collections::HashMap,
     fmt,
     hash::Hash,
     sync::{
-        Arc, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -346,7 +347,7 @@ impl<K: Eq + Hash, V> ShardedClockCache<K, V> {
         &self,
         key: &Q,
     ) -> RwLockReadGuard<'_, ClockCache<K, CacheEntry<V>>> {
-        self.shards[shard_index(key, self.shard_mask)].read_or_recover()
+        self.shards[shard_index(key, self.shard_mask)].read()
     }
 
     #[inline]
@@ -354,7 +355,7 @@ impl<K: Eq + Hash, V> ShardedClockCache<K, V> {
         &self,
         key: &Q,
     ) -> RwLockWriteGuard<'_, ClockCache<K, CacheEntry<V>>> {
-        self.shards[shard_index(key, self.shard_mask)].write_or_recover()
+        self.shards[shard_index(key, self.shard_mask)].write()
     }
 
     #[inline]
@@ -389,7 +390,7 @@ impl<K: Eq + Hash, V> ShardedClockCache<K, V> {
     pub fn capacity(&self) -> usize {
         self.shards
             .iter()
-            .map(|shard| shard.read_or_recover().capacity())
+            .map(|shard| shard.read().capacity())
             .sum()
     }
 
@@ -401,10 +402,7 @@ impl<K: Eq + Hash, V> ShardedClockCache<K, V> {
 
     /// Returns the current number of cached entries summed across all shards.
     pub fn len(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|shard| shard.read_or_recover().len())
-            .sum()
+        self.shards.iter().map(|shard| shard.read().len()).sum()
     }
 
     /// Returns `true` when all shards are empty.
@@ -415,7 +413,7 @@ impl<K: Eq + Hash, V> ShardedClockCache<K, V> {
 
     /// Returns the current entry count of shard `index`, or `None` if out of bounds.
     pub fn shard_len(&self, index: usize) -> Option<usize> {
-        self.shards.get(index).map(|s| s.read_or_recover().len())
+        self.shards.get(index).map(|s| s.read().len())
     }
 
     /// Looks up `key` under a shared shard read lock, lazily evicting expired TTL entries.
@@ -522,7 +520,7 @@ impl<K: Eq + Hash, V> ShardedClockCache<K, V> {
     /// Clears all entries from every shard.
     pub fn clear(&self) {
         for shard in &self.shards {
-            shard.write_or_recover().clear();
+            shard.write().clear();
         }
     }
 }
@@ -530,7 +528,7 @@ impl<K: Eq + Hash, V> ShardedClockCache<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Barrier, RwLock};
+    use std::sync::{Arc, Barrier};
 
     #[test]
     fn clock_cache_crud_eviction_clamp_slot_reuse_and_concurrent_pin() {
@@ -588,7 +586,7 @@ mod tests {
 
         let rw = RwLock::new(ClockCache::new(4));
         {
-            let mut w = rw.write().unwrap();
+            let mut w = rw.write();
             for (k, v) in [("hot1", 10), ("cold1", 20), ("hot2", 30), ("cold2", 40)] {
                 w.insert(k, v);
             }
@@ -599,12 +597,12 @@ mod tests {
                 let (b, r) = (Arc::clone(&bar), &rw);
                 s.spawn(move || {
                     b.wait();
-                    let g = r.read().unwrap();
+                    let g = r.read();
                     assert_eq!((g.get("hot1"), g.get("hot2")), (Some(&10), Some(&30)));
                 });
             }
         });
-        let mut w = rw.write().unwrap();
+        let mut w = rw.write();
         w.insert("new1", 50);
         w.insert("new2", 60);
         assert_eq!(

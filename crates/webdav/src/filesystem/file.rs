@@ -1,9 +1,7 @@
 use super::*;
 use bytes::Buf;
-use std::{
-    io::{self, Read, SeekFrom},
-    sync::Mutex,
-};
+use parking_lot::Mutex;
+use std::io::{self, Read, SeekFrom};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot};
 type Memory = Arc<Mutex<Option<Box<dyn Send>>>>;
 enum Frame {

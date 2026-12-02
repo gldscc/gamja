@@ -116,7 +116,8 @@ fn prefix_upper_bound(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use parking_lot::Mutex;
+    use std::sync::Arc;
     struct Rows {
         rows: Vec<String>,
         calls: Mutex<Vec<Option<String>>>,
@@ -126,7 +127,7 @@ mod tests {
             vec!["data".into()]
         }
         fn list(&self, _: &str, prefix: &str, after: Option<&str>, limit: usize) -> Result<Page> {
-            self.calls.lock().unwrap().push(after.map(str::to_owned));
+            self.calls.lock().push(after.map(str::to_owned));
             let mut keys: Vec<_> = self
                 .rows
                 .iter()
@@ -210,7 +211,7 @@ mod tests {
         assert!(next.prefixes.is_empty());
         assert_eq!(next.objects[0].key, "z.txt");
         assert!(next.next_cursor.is_none());
-        assert_eq!(catalog.calls.lock().unwrap().len(), 2);
+        assert_eq!(catalog.calls.lock().len(), 2);
         let inside = list(&catalog, &access, "data", "docs/", None, 20, true).unwrap();
         assert_eq!(inside.objects.len(), 20);
         assert!(inside.prefixes.is_empty());
@@ -222,6 +223,6 @@ mod tests {
         let page = list(&denied_only, &access, "data", "", None, 20, true).unwrap();
         assert!(page.objects.is_empty() && page.prefixes.is_empty());
         assert!(page.next_cursor.is_some());
-        assert_eq!(denied_only.calls.lock().unwrap().len(), 4);
+        assert_eq!(denied_only.calls.lock().len(), 4);
     }
 }

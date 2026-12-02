@@ -10,8 +10,9 @@ use contracts::{
     test_support::MemFiles,
 };
 use model::DatasetId;
+use parking_lot::Mutex;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicU64, Ordering},
 };
 
@@ -72,7 +73,7 @@ impl FilesIoPort for MemFilesPort {
                 eg: o.precondition.and_then(|p| p.expected_generation),
             })
             .collect();
-        self.slice_calls.lock().unwrap().push(recs);
+        self.slice_calls.lock().push(recs);
         self.inner.write_group_slices(ops)
     }
 }
@@ -198,7 +199,7 @@ fn remote_export_and_mount_router_roundtrip_and_zero_copy_slices() {
     );
 
     assert_eq!(spy.wg_calls.load(Ordering::Relaxed), 0);
-    let calls = spy.slice_calls.lock().unwrap();
+    let calls = spy.slice_calls.lock();
     for (ci, si, inode, off, buf, eg) in [
         (0, 0, fa, 0, p0, None),
         (0, 1, fa, 10, p1, None),

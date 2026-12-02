@@ -3,8 +3,9 @@ use super::{Encoder, Operation, ResponseBody, reply_error, work};
 use bytes::Bytes;
 use contracts::block::{Access, BlockOwner, BufferedSectorWrite, SECTOR_BYTES};
 use hyper::Response;
-use model::{Error, MutexExt, Result};
-use std::sync::{Arc, Mutex};
+use model::{Error, Result};
+use parking_lot::Mutex;
+use std::sync::Arc;
 use tokio::sync::{Notify, oneshot};
 
 #[derive(Default)]
@@ -78,7 +79,7 @@ impl ReadyLane {
         owner: Arc<dyn BlockOwner>,
         checkpoint: Option<Arc<Notify>>,
     ) {
-        let mut slot = self.offered.lock_or_recover();
+        let mut slot = self.offered.lock();
         if let Some(batch) = slot.as_mut() {
             if batch.second.is_none() && batch.access == job.access && batch.offset != job.offset {
                 job.mark_ready(false);
@@ -118,7 +119,7 @@ struct WriterOffer(Option<Arc<ReadyLane>>);
 impl WriterOffer {
     fn take(&mut self) -> Option<Job> {
         let lane = self.0.take()?;
-        let offer = lane.offered.lock_or_recover().take();
+        let offer = lane.offered.lock().take();
         offer.and_then(|offer| offer.second)
     }
 }

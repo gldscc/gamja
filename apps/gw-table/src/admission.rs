@@ -5,11 +5,9 @@ use contracts::{
     admission::{Credit, Credits},
     table::{ProvisionedThroughput, TableId},
 };
-use model::{MutexExt, ShardedClockCache, io::Class};
-use std::{
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use model::{ShardedClockCache, io::Class};
+use parking_lot::Mutex;
+use std::{sync::Arc, time::Instant};
 
 const MAX_ADMISSION_BUCKETS: usize = 4096;
 
@@ -171,7 +169,7 @@ impl TableAdmissionController {
                 now,
             )))
         });
-        let mut guard = bucket.lock_or_recover();
+        let mut guard = bucket.lock();
         guard.sync_rates(rcu, wcu, self.burst_seconds, now);
         let tokens = if is_write {
             &mut guard.wcu_tokens

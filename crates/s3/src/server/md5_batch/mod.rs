@@ -1,16 +1,13 @@
 //! Bounded MD5 batching across independent upload streams.
 mod lanes;
 
-use model::MutexExt;
+use parking_lot::Mutex;
 use std::{
     array::from_fn,
     collections::VecDeque,
     future::Future,
     io,
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use tokio::sync::oneshot;
 
@@ -68,7 +65,7 @@ impl Drop for Registered<'_> {
     fn drop(&mut self) {
         let Some(ticket) = self.ticket else { return };
         let canceled = {
-            let mut waiting = self.queue.waiting.lock_or_recover();
+            let mut waiting = self.queue.waiting.lock();
             waiting
                 .iter()
                 .position(|job| job.ticket == ticket)
@@ -80,7 +77,7 @@ impl Drop for Registered<'_> {
 
 impl Registered<'_> {
     fn take_batch(&self, take_solo: bool) -> Option<[Option<Waiting>; LANES]> {
-        let mut waiting = self.queue.waiting.lock_or_recover();
+        let mut waiting = self.queue.waiting.lock();
         if !take_solo
             && waiting.len() == 1
             && waiting
@@ -127,7 +124,7 @@ impl Queue {
     }
 
     fn register(&self, input: Input) -> Result<Registered<'_>, Input> {
-        let mut waiting = self.waiting.lock_or_recover();
+        let mut waiting = self.waiting.lock();
         if waiting.len() == LANES {
             return Err(input);
         }
@@ -329,9 +326,9 @@ mod tests {
         let mut input = Batched::new(Box::new(())).input.unwrap();
         input.buffer.resize(WINDOW, 0);
         let reg = q.register(input).ok().unwrap();
-        assert_eq!(q.waiting.lock().unwrap().len(), 1);
+        assert_eq!(q.waiting.lock().len(), 1);
         drop(reg);
-        assert!(q.waiting.lock().unwrap().is_empty());
+        assert!(q.waiting.lock().is_empty());
         Ok(())
     }
 }

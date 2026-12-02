@@ -20,12 +20,13 @@ use contracts::{
     events::{CloudEvent, EventSeverity},
     replication::{ErasurePolicy, ReplicaId, quorum_size, resolve_auto_erasure_scheme},
 };
-use model::{BoundedRing, Error, MutexExt, Result};
+use model::{BoundedRing, Error, Result};
+use parking_lot::Mutex;
 use pki::{PeerPrincipal, unix_now_ms};
 use std::{
     collections::BTreeSet,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -68,11 +69,11 @@ impl EventRing {
         if event.validate().is_err() {
             return;
         }
-        self.events.lock_or_recover().push_back(event);
+        self.events.lock().push_back(event);
     }
 
     pub fn list(&self) -> Vec<CloudEvent> {
-        self.events.lock_or_recover().snapshot()
+        self.events.lock().snapshot()
     }
 }
 

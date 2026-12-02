@@ -17,12 +17,13 @@ use contracts::{StateCondition, StateMutation, StatePage, StateStore, StateValue
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode as S};
 use http_body_util::{BodyExt, Full};
 use model::{ChunkId, Error, Result};
+use parking_lot::Mutex;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -61,7 +62,7 @@ impl TestStateStore {
 }
 impl StateStore for TestStateStore {
     fn load(&self, k: &str) -> Result<Option<StateValue>> {
-        Ok(self.data.lock().unwrap().get(k).cloned().map(Bytes::from))
+        Ok(self.data.lock().get(k).cloned().map(Bytes::from))
     }
     fn save(&self, k: &str, b: &[u8]) -> Result<()> {
         if self
@@ -70,18 +71,18 @@ impl StateStore for TestStateStore {
         {
             return Err(Error::Io(std::io::Error::other("injected save failure")));
         }
-        self.data.lock().unwrap().insert(k.into(), b.to_vec());
+        self.data.lock().insert(k.into(), b.to_vec());
         Ok(())
     }
     fn remove(&self, k: &str) -> Result<()> {
         if self.fail_removes {
             return Err(Error::Io(std::io::Error::other("injected remove failure")));
         }
-        self.data.lock().unwrap().remove(k);
+        self.data.lock().remove(k);
         Ok(())
     }
     fn list(&self, pfx: &str, after: Option<&str>, lim: usize) -> Result<StatePage> {
-        let g = self.data.lock().unwrap();
+        let g = self.data.lock();
         let mut keys: Vec<_> = g
             .keys()
             .filter(|k| k.starts_with(pfx) && after.is_none_or(|a| k.as_str() > a))
@@ -100,7 +101,7 @@ impl StateStore for TestStateStore {
         if self.allow_saves.is_some() {
             return Err(Error::Io(std::io::Error::other("injected apply failure")));
         }
-        let mut g = self.data.lock().unwrap();
+        let mut g = self.data.lock();
         for c in changes {
             let cur = g.get(&c.key);
             let ok = match c.condition {

@@ -43,7 +43,7 @@ pub(crate) fn finish(
         raw = encoded(&value)?.into();
     }
     if value.bytes >= state.config.cdc_dedup_min_bytes {
-        let _repo = state.lock_repository(repo)?;
+        let _repo = state.lock_repository(repo);
         let Some(published_bytes) = crate::cdc::publish_upload(state, &value, repo, digest)? else {
             return Err(digest_failure(state, &mut value, &raw)?);
         };
@@ -63,7 +63,7 @@ pub(crate) fn finish(
         }
         result => result?,
     };
-    let _repo = state.lock_repository(repo)?;
+    let _repo = state.lock_repository(repo);
     let object = if let Some(source) = source {
         let capability = state.objects.cloning().ok_or_else(Error::busy)?;
         capability.clone_object(

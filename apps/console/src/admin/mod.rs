@@ -13,9 +13,9 @@ pub use ops::{AdminOpExecuteRequest, AdminOpPreviewReply, AdminOpPreviewRequest}
 pub use pipeline::authorize_admin_http;
 
 use contracts::controller::{AdminOpReply, AuditListReply, AuditListRequest};
-use model::{Error, Result};
+use model::Result;
+use parking_lot::Mutex;
 use pipeline::{ConfirmationSigner, DirectAuditRing, GuardedOpPipeline};
-use std::sync::Mutex;
 use transport::{AgentPool, ControllerClient};
 
 /// 2-step confirmation signer/verifier and audited admin executor for `gamja-console`.
@@ -80,10 +80,7 @@ impl AdminGuard {
         if let Some(controller) = &self.controller {
             return controller.list_audit(&req);
         }
-        let guard = self
-            .direct_audit
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("direct audit log unavailable".into()))?;
+        let guard = self.direct_audit.lock();
         Ok(guard.list(after_seq, limit))
     }
 }

@@ -28,7 +28,7 @@ pub(crate) fn remove(
     reference: &str,
     expected: Option<&str>,
 ) -> Result<()> {
-    let _guard = state.lock_repository(repo)?;
+    let _guard = state.lock_repository(repo);
     if wire::tag(reference) {
         return remove_tag(state, repo, reference, expected);
     }
@@ -92,7 +92,7 @@ fn cleanup_orphan(state: &State, entry: String) -> Result<()> {
     let Some((orphan, raw)) = load::<Orphan>(state, &entry)? else {
         return Ok(());
     };
-    let _guard = state.lock_repository(&orphan.repo)?;
+    let _guard = state.lock_repository(&orphan.repo);
     match by_digest(state, &orphan.repo, &orphan.digest) {
         Ok(_) => {}
         Err(error) if error.status == 404 => delete_orphan_object(state, &orphan.key)?,

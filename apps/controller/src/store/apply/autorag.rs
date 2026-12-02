@@ -1,13 +1,16 @@
 use super::{ApplyRejection, ApplyResult, ops::append_outbox_event_in_tx};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
-    AUDIT_LOG, OPS_STATE,
+    AUDIT_LOG, AUTORAG_DLQ_CODEC, AUTORAG_POLICY_CODEC, AUTORAG_STATS_CODEC, OPS_STATE,
+    apply::events::{
+        AutoRagDlqReplayedPayload, AutoRagPolicyDeletedPayload, AutoRagPolicyUpsertedPayload,
+        encode_event_data,
+    },
     commands::{ApplyOutcome, ControllerCommand, RaftMeta, validate_autorag_id},
-    decode_guard, encode,
     snapshot::{OpsSnapshotDelta, SnapshotDelta},
 };
 use contracts::{
-    auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, CreateAutoRagPolicyReq},
+    auto_rag::{AutoRagDlqEntry, AutoRagStats, CreateAutoRagPolicyReq},
     events::{CloudEvent, EventSeverity},
 };
 
@@ -54,10 +57,7 @@ pub(super) fn apply_upsert_autorag_policy(
 
     let mut tbl = tx.open_table(OPS_STATE)?;
     let p_key = autorag_policy_key(&policy.policy_id);
-    if let Some(existing) = decode_guard::<AutoRagPolicy>(
-        tbl.get(p_key.as_slice())?,
-        "corrupt ops_state autorag policy record",
-    )? {
+    if let Some(existing) = AUTORAG_POLICY_CODEC.get_from(&tbl, p_key.as_slice())? {
         policy.created_at_ms = existing.created_at_ms;
         if let (Some(next_dense), Some(prev_dense)) =
             (policy.dense_embed.as_mut(), existing.dense_embed.as_ref())
@@ -74,8 +74,7 @@ pub(super) fn apply_upsert_autorag_policy(
     }
     policy.validate().map_err(ApplyRejection::invalid)?;
 
-    let p_bytes = encode(&policy)?;
-    tbl.insert(p_key.as_slice(), p_bytes.as_slice())?;
+    AUTORAG_POLICY_CODEC.put_into(&mut tbl, p_key.as_slice(), &policy)?;
 
     let mut delta = SnapshotDelta {
         ops: OpsSnapshotDelta {
@@ -91,8 +90,7 @@ pub(super) fn apply_upsert_autorag_policy(
             policy_id: policy.policy_id.clone(),
             ..AutoRagStats::default()
         };
-        let s_bytes = encode(&init_stats)?;
-        tbl.insert(s_key.as_slice(), s_bytes.as_slice())?;
+        AUTORAG_STATS_CODEC.put_into(&mut tbl, s_key.as_slice(), &init_stats)?;
         delta.ops.upsert_autorag_stats.push(init_stats);
     }
     drop(tbl);
@@ -105,13 +103,17 @@ pub(super) fn apply_upsert_autorag_policy(
         now_ms,
         policy.policy_id.clone(),
         EventSeverity::Info,
-        serde_json::json!({
-            "policy_id": policy.policy_id,
-            "source_bucket": policy.source_bucket,
-            "target_table": policy.target_table,
-            "enabled": policy.enabled,
-            "mode": if policy.dense_embed.is_some() { "hybrid" } else { "bm25" },
-        }),
+        encode_event_data(&AutoRagPolicyUpsertedPayload {
+            policy_id: &policy.policy_id,
+            source_bucket: &policy.source_bucket,
+            target_table: &policy.target_table,
+            enabled: policy.enabled,
+            mode: if policy.dense_embed.is_some() {
+                "hybrid"
+            } else {
+                "bm25"
+            },
+        })?,
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, now_ms)?;
 
@@ -155,15 +157,8 @@ pub(super) fn apply_delete_autorag_policy(
     for row in tbl.iter()? {
         let (k, v) = row?;
         if k.value().starts_with(&dlq_prefix) {
-            let entry = decode_guard::<AutoRagDlqEntry>(
-                Some(v),
-                "corrupt ops_state autorag dlq record during delete",
-            )?;
-            let storage_id = entry
-                .map(|e| autorag_dlq_storage_id(&e.policy_id, &e.entry_id))
-                .unwrap_or_else(|| {
-                    String::from_utf8_lossy(&k.value()[OPS_AUTORAG_DLQ_PREFIX.len()..]).into_owned()
-                });
+            let entry = AUTORAG_DLQ_CODEC.decode(v.value())?;
+            let storage_id = autorag_dlq_storage_id(&entry.policy_id, &entry.entry_id);
             dlq_keys.push((k.value().to_vec(), storage_id));
         }
     }
@@ -191,7 +186,9 @@ pub(super) fn apply_delete_autorag_policy(
         audit.timestamp_ms,
         policy_id.clone(),
         EventSeverity::Info,
-        serde_json::json!({ "policy_id": policy_id }),
+        encode_event_data(&AutoRagPolicyDeletedPayload {
+            policy_id: &policy_id,
+        })?,
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
 
@@ -224,16 +221,14 @@ pub(super) fn apply_record_autorag_status(
     if let Some(s) = stats {
         validate_policy_id_arg(&s.policy_id)?;
         let s_key = autorag_stats_key(&s.policy_id);
-        let bytes = encode(&s)?;
-        tbl.insert(s_key.as_slice(), bytes.as_slice())?;
+        AUTORAG_STATS_CODEC.put_into(&mut tbl, s_key.as_slice(), &s)?;
         delta.ops.upsert_autorag_stats.push(s);
     }
     for entry in upsert_dlq {
         validate_policy_id_arg(&entry.policy_id)?;
         validate_policy_id_arg(&entry.entry_id)?;
         let d_key = autorag_dlq_key(&entry.policy_id, &entry.entry_id);
-        let bytes = encode(&entry)?;
-        tbl.insert(d_key.as_slice(), bytes.as_slice())?;
+        AUTORAG_DLQ_CODEC.put_into(&mut tbl, d_key.as_slice(), &entry)?;
         delta.ops.upsert_autorag_dlq.push(entry);
     }
     drop(tbl);
@@ -291,11 +286,10 @@ pub(super) fn apply_replay_autorag_dlq(
         if !k.value().starts_with(&prefix) {
             continue;
         }
-        if let Some(entry) =
-            decode_guard::<AutoRagDlqEntry>(Some(v), "corrupt ops_state autorag dlq record")?
-            && entry_id
-                .as_deref()
-                .is_none_or(|wanted| entry.entry_id == wanted)
+        let entry = AUTORAG_DLQ_CODEC.decode(v.value())?;
+        if entry_id
+            .as_deref()
+            .is_none_or(|wanted| entry.entry_id == wanted)
         {
             matched.push((k.value().to_vec(), entry));
         }
@@ -319,21 +313,18 @@ pub(super) fn apply_replay_autorag_dlq(
 
     for (pid, cleared) in &per_policy_cleared {
         let s_key = autorag_stats_key(pid);
-        let mut stats = decode_guard::<AutoRagStats>(
-            tbl.get(s_key.as_slice())?,
-            "corrupt ops_state autorag stats record",
-        )?
-        .unwrap_or_else(|| AutoRagStats {
-            policy_id: pid.clone(),
-            ..AutoRagStats::default()
-        });
+        let mut stats = AUTORAG_STATS_CODEC
+            .get_from(&tbl, s_key.as_slice())?
+            .unwrap_or_else(|| AutoRagStats {
+                policy_id: pid.clone(),
+                ..AutoRagStats::default()
+            });
         stats.dlq_count = stats.dlq_count.saturating_sub(*cleared);
         stats.last_sync_ms = now_ms;
         if stats.dlq_count == 0 {
             stats.last_error = None;
         }
-        let s_bytes = encode(&stats)?;
-        tbl.insert(s_key.as_slice(), s_bytes.as_slice())?;
+        AUTORAG_STATS_CODEC.put_into(&mut tbl, s_key.as_slice(), &stats)?;
         delta.ops.upsert_autorag_stats.push(stats);
     }
     drop(tbl);
@@ -346,9 +337,9 @@ pub(super) fn apply_replay_autorag_dlq(
         now_ms,
         policy_id.unwrap_or_else(|| "all".to_owned()),
         EventSeverity::Info,
-        serde_json::json!({
-            "replayed_count": delta.ops.delete_autorag_dlq.len(),
-        }),
+        encode_event_data(&AutoRagDlqReplayedPayload {
+            replayed_count: delta.ops.delete_autorag_dlq.len(),
+        })?,
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, now_ms)?;
 

@@ -6,10 +6,11 @@
 
 use super::*;
 use contracts::containers::{Create, Kind as CK};
-use model::{ChunkId, FileReference, ObjectPage, RwLockExt};
+use model::{ChunkId, FileReference, ObjectPage};
+use parking_lot::RwLock;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{RwLock, atomic::AtomicUsize},
+    sync::atomic::AtomicUsize,
 };
 
 struct StubCatalog {
@@ -46,11 +47,11 @@ impl ContainerDirectory for StubCatalog {
         Ok(match kind {
             CK::Bucket => {
                 self.bucket_calls.fetch_add(1, Ordering::AcqRel);
-                self.buckets.read_or_recover().clone()
+                self.buckets.read().clone()
             }
             CK::Share => {
                 self.share_calls.fetch_add(1, Ordering::AcqRel);
-                self.shares.read_or_recover().clone()
+                self.shares.read().clone()
             }
         })
     }
@@ -64,16 +65,16 @@ impl ContainerDirectory for StubCatalog {
     }
 
     fn enter(&self, ds: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        if self.fail_enter.read_or_recover().contains(&ds.0) {
+        if self.fail_enter.read().contains(&ds.0) {
             return Err(Error::ResourceExhausted("busy".into()));
         }
-        if self.conflict_enter.read_or_recover().contains(&ds.0) {
+        if self.conflict_enter.read().contains(&ds.0) {
             return Err(Error::Conflict("closing".into()));
         }
         self.buckets
-            .read_or_recover()
+            .read()
             .iter()
-            .chain(self.shares.read_or_recover().iter())
+            .chain(self.shares.read().iter())
             .any(|c| c.dataset == ds.0)
             .then(|| Box::new(()) as Box<dyn Send + Sync>)
             .ok_or(Error::NotFound)
@@ -94,7 +95,7 @@ struct MemObjectStore {
 
 impl MemObjectStore {
     fn insert(&self, ds: u64, key: &str, data: &[u8], meta: Vec<u8>, mtime: u64) {
-        self.rows.write_or_recover().insert(
+        self.rows.write().insert(
             (ds, key.to_owned()),
             StoredRow {
                 data: data.to_vec(),
@@ -132,7 +133,7 @@ impl MemObjectStore {
 
 impl ObjectService for MemObjectStore {
     fn head_object(&self, ds: DatasetId, key: &str) -> Result<ObjectInfo> {
-        let g = self.rows.read_or_recover();
+        let g = self.rows.read();
         let row = g.get(&(ds.0, key.to_owned())).ok_or(Error::NotFound)?;
         Self::build_info(
             ds,
@@ -151,7 +152,7 @@ impl ObjectService for MemObjectStore {
         length: u64,
         output: &mut dyn Write,
     ) -> Result<()> {
-        let g = self.rows.read_or_recover();
+        let g = self.rows.read();
         let row = g
             .get(&(object.dataset_id.0, object.key.clone()))
             .ok_or(Error::NotFound)?;
@@ -168,7 +169,7 @@ impl ObjectService for MemObjectStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<ObjectPage> {
-        let g = self.rows.read_or_recover();
+        let g = self.rows.read();
         let mut objects: Vec<_> = g
             .iter()
             .filter(|((d, k), _)| {
@@ -209,7 +210,7 @@ impl ObjectService for MemObjectStore {
     ) -> Result<ObjectInfo> {
         let mut data = Vec::new();
         input.read_to_end(&mut data)?;
-        let mut g = self.rows.write_or_recover();
+        let mut g = self.rows.write();
         let next_change = match (condition, g.get(&(ds.0, key.to_owned()))) {
             (ObjectCondition::Missing, Some(_)) => {
                 return Err(Error::Conflict("already exists".into()));
@@ -252,7 +253,7 @@ impl ObjectService for MemObjectStore {
     }
 
     fn delete_object(&self, ds: DatasetId, key: &str, condition: ObjectCondition) -> Result<()> {
-        let mut g = self.rows.write_or_recover();
+        let mut g = self.rows.write();
         if let ObjectCondition::Version(expected) = condition {
             let Some(row) = g.get(&(ds.0, key.to_owned())) else {
                 return Err(Error::NotFound);
@@ -381,7 +382,7 @@ fn cache_invalidation_stale_retry_and_usage_scan_cap() {
         ],
         vec![],
     ));
-    cat.fail_enter.write_or_recover().insert(3);
+    cat.fail_enter.write().insert(3);
     let objs = Arc::new(MemObjectStore::default());
     objs.insert(2, "k1", &[0u8; 100], vec![], 10);
     objs.insert(2, "k2", &[0u8; 200], vec![], 20);

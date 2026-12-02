@@ -14,6 +14,7 @@ nfs = { path = "../../crates/nfs" }
 transport = { path = "../../crates/transport" }
 blake3.workspace = true
 ipnet.workspace = true
+parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
 toml.workspace = true
 

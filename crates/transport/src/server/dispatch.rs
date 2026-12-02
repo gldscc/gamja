@@ -19,11 +19,9 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{HeaderMap, Method, Request, Response, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
-use model::{Error, MutexExt, io::Class};
-use std::{
-    convert::Infallible,
-    sync::{Arc, Mutex},
-};
+use model::{Error, io::Class};
+use parking_lot::Mutex;
+use std::{convert::Infallible, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::watch,
@@ -76,7 +74,7 @@ pub(super) async fn serve_http_connection(
     let peer = peer.map(Arc::new);
     let deadline = Mutex::new(tokio::time::Instant::now() + timeout);
     let service = service_fn(|request: Request<Incoming>| {
-        *deadline.lock_or_recover() = tokio::time::Instant::now() + timeout;
+        *deadline.lock() = tokio::time::Instant::now() + timeout;
         let peer = peer.clone();
         let state = state.clone();
         async move {
@@ -107,14 +105,14 @@ pub(super) async fn serve_http_connection(
     tokio::pin!(connection);
     let mut shutting_down = false;
     loop {
-        let expires = *deadline.lock_or_recover();
+        let expires = *deadline.lock();
         if shutting_down {
             let _ = tokio::time::timeout_at(expires, connection.as_mut()).await;
             return;
         }
         tokio::select! {
             res = tokio::time::timeout_at(expires, connection.as_mut()) => {
-                if res.is_ok() || *deadline.lock_or_recover() <= expires {
+                if res.is_ok() || *deadline.lock() <= expires {
                     return;
                 }
             }

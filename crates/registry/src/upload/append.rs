@@ -69,7 +69,7 @@ fn append_inline(
     let part_bytes = encoded(&part)?;
     let mut reserved = false;
     {
-        let _counter = state.lock_counter()?;
+        let _counter = state.lock_counter();
         for _ in 0..8 {
             let (mut counters, counter) = storage::counters(state)?;
             counters.bytes = counters
@@ -150,7 +150,7 @@ fn append_staged_object(
     finalizing: bool,
 ) -> Result<Upload> {
     let staged_bytes = staged.bytes;
-    let _counter = state.lock_counter()?;
+    let _counter = state.lock_counter();
     for _ in 0..8 {
         let (value, raw) = match get(state, repo, id, owner) {
             Ok(loaded) => loaded,

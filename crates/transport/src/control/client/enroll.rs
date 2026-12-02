@@ -7,15 +7,12 @@ use super::{
 use crate::{bootstrap::pinned_https_post_json, control::types::read_file};
 use contracts::controller::{EnrollReply, EnrollRequest, RenewReply, RenewRequest};
 use model::{Error, Result};
+use parking_lot::RwLock;
 use pki::{
     GeneratedKeypair, JoinToken, enroll_pop_message, extract_peer_principal_from_pem,
     generate_keypair_and_pop, renew_pop_message,
 };
-use std::{
-    path::Path,
-    sync::{Arc, RwLock},
-    time::Duration,
-};
+use std::{path::Path, sync::Arc, time::Duration};
 
 impl ControllerClient {
     /// First-boot enrollment over pinned-CA TLS (`POST /v1/ctrl/enroll`).
@@ -136,11 +133,7 @@ impl ControllerClient {
                 "controller client timeout must be > 0",
             ));
         }
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|_| Error::ResourceExhausted("controller client lock poisoned".into()))?;
-        guard.timeout = timeout;
+        self.inner.write().timeout = timeout;
         Ok(())
     }
 
@@ -150,10 +143,7 @@ impl ControllerClient {
         let spiffe_uri = extract_peer_principal_from_pem(cert_pem)
             .ok()
             .and_then(|p| p.role.spiffe_uri(&p.node_id).ok());
-        let mut guard = self
-            .inner
-            .write()
-            .map_err(|_| Error::ResourceExhausted("controller client lock poisoned".into()))?;
+        let mut guard = self.inner.write();
         guard.http = next_http;
         guard.spiffe_uri = spiffe_uri;
         Ok(())
@@ -168,7 +158,6 @@ impl ControllerClient {
         let spiffe_uri = self
             .inner
             .read()
-            .map_err(|_| Error::ResourceExhausted("controller client lock poisoned".into()))?
             .spiffe_uri
             .clone()
             .ok_or(Error::InvalidArgument(

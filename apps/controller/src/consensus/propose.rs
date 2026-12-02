@@ -11,7 +11,7 @@ use contracts::{
     controller::LeaderRedirect,
     replication::{AuthorityTerm, ReplicaId, ReplicatedBatch},
 };
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
 use std::{
     sync::{Arc, mpsc},
     thread,
@@ -29,7 +29,7 @@ struct FlusherGuard<'a> {
 impl Drop for FlusherGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            let mut q = self.engine.propose_queue.lock_or_recover();
+            let mut q = self.engine.propose_queue.lock();
             q.flushing = false;
         }
     }
@@ -39,7 +39,7 @@ impl ConsensusEngine {
     /// Ensure this node is currently Leader (and CA is bootstrapped); else return `ProposeError::NotLeader`.
     pub fn require_leader(&self) -> std::result::Result<AuthorityTerm, ProposeError> {
         let (term, needs_ca) = {
-            let st = self.state.lock_or_recover();
+            let st = self.state.lock();
             if st.role != ConsensusRole::Leader {
                 return Err(ProposeError::NotLeader(LeaderRedirect {
                     leader_id: st.leader_id,
@@ -56,7 +56,7 @@ impl ConsensusEngine {
         };
         if !self.peers.is_empty() {
             let expired = {
-                let st = self.state.lock_or_recover();
+                let st = self.state.lock();
                 st.last_quorum_ack.elapsed()
                     > Duration::from_millis(self.config.election_timeout_min_ms)
             };
@@ -80,14 +80,14 @@ impl ConsensusEngine {
         &self,
     ) -> std::result::Result<(AuthorityTerm, ReplicaId, String), ProposeError> {
         if self.peers.is_empty() {
-            let term = AuthorityTerm(self.state.lock_or_recover().current_term);
+            let term = AuthorityTerm(self.state.lock().current_term);
             return Ok((
                 term,
                 self.config.replica_id,
                 self.advertise_addr.as_ref().to_owned(),
             ));
         }
-        let st = self.state.lock_or_recover();
+        let st = self.state.lock();
         match st.role {
             ConsensusRole::Leader => {
                 if st.last_quorum_ack.elapsed()
@@ -138,7 +138,7 @@ impl ConsensusEngine {
         #[allow(clippy::disallowed_methods)]
         let (tx, rx) = mpsc::sync_channel(1);
         let become_flusher = {
-            let mut q = self.propose_queue.lock_or_recover();
+            let mut q = self.propose_queue.lock();
             q.pending.push_back(PendingProposal { command, tx });
             if !q.flushing {
                 q.flushing = true;
@@ -164,7 +164,7 @@ impl ConsensusEngine {
         };
         loop {
             let should_linger = {
-                let q = self.propose_queue.lock_or_recover();
+                let q = self.propose_queue.lock();
                 q.pending.len() == 1 && !self.shutdown_signal.is_stopped()
             };
             if should_linger {
@@ -174,7 +174,7 @@ impl ConsensusEngine {
             }
 
             let batch_items: Vec<PendingProposal> = {
-                let mut q = self.propose_queue.lock_or_recover();
+                let mut q = self.propose_queue.lock();
                 if q.pending.is_empty() {
                     q.flushing = false;
                     guard.armed = false;
@@ -205,7 +205,7 @@ impl ConsensusEngine {
             };
 
             let result = {
-                let _lock = self.propose_lock.lock_or_recover();
+                let _lock = self.propose_lock.lock();
                 self.propose_locked(proposal)
             };
 
@@ -249,7 +249,7 @@ impl ConsensusEngine {
         command: ControllerCommand,
     ) -> std::result::Result<ApplyOutcome, ProposeError> {
         let term = {
-            let st = self.state.lock_or_recover();
+            let st = self.state.lock();
             if st.role != ConsensusRole::Leader {
                 return Err(ProposeError::NotLeader(LeaderRedirect {
                     leader_id: st.leader_id,
@@ -283,7 +283,7 @@ impl ConsensusEngine {
         let meta = self.store.raft_meta();
         let _ = self.revision_tx.send(meta.revision);
         if self.store.get_ca_root()?.is_some() {
-            self.state.lock_or_recover().ca_initialized = true;
+            self.state.lock().ca_initialized = true;
         }
 
         // Push commit index to followers promptly (best-effort async fire-and-forget).
@@ -304,7 +304,7 @@ impl ConsensusEngine {
 
     pub(super) fn ensure_ca_seed_committed(&self) -> Result<()> {
         if self.store.get_ca_root()?.is_some() {
-            self.state.lock_or_recover().ca_initialized = true;
+            self.state.lock().ca_initialized = true;
             return Ok(());
         }
         let seed_path = self.config.ca_seed_path();
@@ -361,7 +361,7 @@ impl ConsensusEngine {
                     acks += 1;
                     self.ephemeral.record_peer_reachable(peer_id, durable_order);
                     if acks >= quorum {
-                        self.state.lock_or_recover().last_quorum_ack = Instant::now();
+                        self.state.lock().last_quorum_ack = Instant::now();
                         return Ok(());
                     }
                 }
@@ -381,7 +381,7 @@ impl ConsensusEngine {
         }
 
         if acks >= quorum {
-            self.state.lock_or_recover().last_quorum_ack = Instant::now();
+            self.state.lock().last_quorum_ack = Instant::now();
             Ok(())
         } else {
             Err(ProposeError::NoQuorum(format!(

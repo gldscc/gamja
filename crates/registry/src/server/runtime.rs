@@ -37,7 +37,7 @@ impl Gateway {
                         let timeout=gateway.state.config.request_timeout;
                         let deadline=tokio::time::Instant::now()+timeout;
                         // One HTTP/1 request per connection; this owner survives response EOF.
-                        let lifetime=Arc::new(Mutex::new(None));
+                        let lifetime = Arc::new(parking_lot::Mutex::new(None));
                         let handler_lifetime=lifetime.clone();
                         let service=service_fn(move|request|{
                             let gateway=gateway.clone();
@@ -107,7 +107,7 @@ impl Gateway {
         request: Request<Incoming>,
         peer: std::net::IpAddr,
         deadline: tokio::time::Instant,
-        lifetime: Arc<Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>,
+        lifetime: Arc<parking_lot::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>>,
     ) -> Reply {
         if self.state.is_closed() {
             return Error::busy().response();
@@ -128,7 +128,7 @@ impl Gateway {
         if self.state.is_closed() {
             return Error::busy().response();
         }
-        *model::MutexExt::lock_or_recover(&*lifetime) = Some(permit);
+        *lifetime.lock() = Some(permit);
         match tokio::time::timeout_at(deadline, router::route(self, request, peer)).await {
             Ok(Ok(reply)) => wire::hold(reply, lifetime),
             Ok(Err(error)) => wire::hold(error.response(), lifetime),

@@ -63,7 +63,7 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
     let role = mapping(&idp.issuer).role_arn;
 
     let (login, f) = start_oidc(&auth).await;
-    *idp.st.flow.lock().unwrap() = Some((f["nonce"].clone(), f["code_challenge"].clone()));
+    *idp.st.flow.lock() = Some((f["nonce"].clone(), f["code_challenge"].clone()));
     assert!(
         auth.oidc_callback(&f["state"], "code", "wrong")
             .await
@@ -310,7 +310,7 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
     let st = Arc::new(Memory::default());
     let auth = Authority::new(st.clone(), idp.config()).await.unwrap();
     let (s0, f0) = start_oidc(&auth).await;
-    *idp.st.flow.lock().unwrap() = Some(("wrong".into(), f0["code_challenge"].clone()));
+    *idp.st.flow.lock() = Some(("wrong".into(), f0["code_challenge"].clone()));
     assert!(
         auth.oidc_callback(&f0["state"], "code", &s0.pending_cookie)
             .await
@@ -324,7 +324,7 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
     );
 
     let (s1, f1) = start_oidc(&auth).await;
-    *idp.st.flow.lock().unwrap() = Some((f1["nonce"].clone(), f1["code_challenge"].clone()));
+    *idp.st.flow.lock() = Some((f1["nonce"].clone(), f1["code_challenge"].clone()));
     let (a, b) = tokio::join!(
         auth.oidc_callback(&f1["state"], "code", &s1.pending_cookie),
         auth.oidc_callback(&f1["state"], "code", &s1.pending_cookie)
@@ -363,7 +363,7 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
 #[tokio::test]
 async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
     let idp = MockIdp::start().await;
-    let orig = idp.st.jwks.lock().unwrap().clone();
+    let orig = idp.st.jwks.lock().clone();
     assert!(
         Authority::new(
             Arc::new(Memory::default()),
@@ -380,7 +380,7 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
             .is_err()
     );
 
-    *idp.st.jwks.lock().unwrap() = json!({"keys": vec![orig["keys"][0].clone(); 17]});
+    *idp.st.jwks.lock() = json!({"keys": vec![orig["keys"][0].clone(); 17]});
     let auth = Authority::new(Arc::new(Memory::default()), idp.config())
         .await
         .unwrap();
@@ -389,7 +389,7 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
             && auth.jwks_cache_stats().await == (0, 0)
     );
 
-    *idp.st.jwks.lock().unwrap() = json!({"keys": []});
+    *idp.st.jwks.lock() = json!({"keys": []});
     let mut cfg = idp.config();
     cfg.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(30);
     let auth = Authority::new(Arc::new(Memory::default()), cfg)
@@ -399,7 +399,7 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
         auth.verify_identity(&idp.token()).await,
         Err(Error::Backend(_))
     ));
-    *idp.st.jwks.lock().unwrap() = orig;
+    *idp.st.jwks.lock() = orig;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert!(auth.verify_identity(&idp.token()).await.is_ok());
 
@@ -430,7 +430,7 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
     auth.quiesce(Duration::from_secs(2)).await.unwrap();
 
     // Cached kid verifies promptly while unknown kid JWKS refresh sleeps.
-    *idp.st.jwks.lock().unwrap() = json!({"keys":[{"kty":"OKP","crv":"Ed25519","kid":"kid-known","alg":"EdDSA","use":"sig","x":URL_SAFE_NO_PAD.encode(idp.key.verifying_key().to_bytes())}]});
+    *idp.st.jwks.lock() = json!({"keys":[{"kty":"OKP","crv":"Ed25519","kid":"kid-known","alg":"EdDSA","use":"sig","x":URL_SAFE_NO_PAD.encode(idp.key.verifying_key().to_bytes())}]});
     let mut cfg = idp.config();
     cfg.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(10);
     let auth = Authority::new(Arc::new(Memory::default()), cfg)

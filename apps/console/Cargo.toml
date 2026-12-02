@@ -27,6 +27,7 @@ base64.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 ipnet.workspace = true
+parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true

@@ -16,10 +16,11 @@ use contracts::{
     },
 };
 use model::{Error, Result};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 use transport::PooledStateClient;
 
@@ -141,18 +142,11 @@ pub(crate) struct InMemoryProjectionBackend {
 
 impl ProjectionBackend for InMemoryProjectionBackend {
     fn load_all(&self) -> Result<BTreeMap<String, StoredConsoleProjection>> {
-        Ok(self
-            .projections
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("projection state lock poisoned".into()))?
-            .clone())
+        Ok(self.projections.lock().clone())
     }
 
     fn persist_projection(&self, rec: &StoredConsoleProjection) -> Result<()> {
-        let mut guard = self
-            .projections
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("projection state lock poisoned".into()))?;
+        let mut guard = self.projections.lock();
         guard.insert(
             rec.projection.projection_id.as_str().to_owned(),
             rec.clone(),
@@ -161,10 +155,7 @@ impl ProjectionBackend for InMemoryProjectionBackend {
     }
 
     fn remove_projection(&self, id: &ProjectionId) -> Result<()> {
-        let mut guard = self
-            .projections
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("projection state lock poisoned".into()))?;
+        let mut guard = self.projections.lock();
         guard.remove(id.as_str());
         Ok(())
     }

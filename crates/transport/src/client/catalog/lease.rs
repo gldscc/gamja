@@ -1,10 +1,11 @@
 use super::super::Connection;
 use super::{CatalogTimings, RemoteCatalogLease, acquire_remote_lease};
-use model::{CachePadded, DatasetId, MutexExt, Result, RwLockExt};
+use model::{CachePadded, DatasetId, Result};
+use parking_lot::{Mutex, RwLock};
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, RwLock, Weak,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -36,7 +37,7 @@ impl Drop for SharedDatasetLease {
 fn offload_release_slot(slot: Arc<SharedLeaseSlot>) {
     if let Ok(rt) = crate::rpc::rpc_runtime() {
         rt.spawn_blocking(move || {
-            let remote = slot.inner.lock_or_recover().take();
+            let remote = slot.inner.lock().take();
             if let Some(remote) = remote {
                 let _ = remote.lease.release();
             }
@@ -117,7 +118,7 @@ impl SharedLeaseSlot {
         granted_ttl_ms: u32,
     ) -> Option<SlotRemoteLease> {
         let (remote, expires_at) = SlotRemoteLease::from_granted(lease, granted_ttl_ms);
-        let old = self.inner.lock_or_recover().replace(remote);
+        let old = self.inner.lock().replace(remote);
         self.valid_until_ms
             .store(ms_since(self.epoch_start, expires_at), Ordering::Release);
         old
@@ -161,7 +162,7 @@ impl SharedLeaseManager {
 
     fn try_fast_enter(&self, dataset: DatasetId) -> Option<SharedDatasetLease> {
         let slot = self.shards[shard_index(dataset)]
-            .read_or_recover()
+            .read()
             .get(&dataset)
             .cloned()?;
         let now_ms = elapsed_ms(slot.epoch_start);
@@ -190,12 +191,12 @@ impl SharedLeaseManager {
         dataset: DatasetId,
     ) -> Arc<SharedLeaseSlot> {
         let shard = &self.shards[shard_index(dataset)];
-        if let Some(existing) = shard.read_or_recover().get(&dataset)
+        if let Some(existing) = shard.read().get(&dataset)
             && !existing.retired.load(Ordering::SeqCst)
         {
             return Arc::clone(existing);
         }
-        let mut guard = shard.write_or_recover();
+        let mut guard = shard.write();
         if let Some(existing) = guard.get(&dataset)
             && !existing.retired.load(Ordering::SeqCst)
         {
@@ -223,14 +224,14 @@ impl SharedLeaseManager {
         self.ensure_maintainer();
         loop {
             let slot = self.get_or_insert_slot(connection, dataset);
-            let _op_guard = slot.lease_op_lock.lock_or_recover();
+            let _op_guard = slot.lease_op_lock.lock();
             if slot.retired.load(Ordering::SeqCst) {
                 continue;
             }
             let now = Instant::now();
             let has_valid = slot
                 .inner
-                .lock_or_recover()
+                .lock()
                 .as_ref()
                 .is_some_and(|remote| now < remote.expires_at);
             if has_valid {
@@ -264,9 +265,7 @@ impl SharedLeaseManager {
     }
 
     pub(super) fn invalidate_and_release(&self, dataset: DatasetId) {
-        let slot = self.shards[shard_index(dataset)]
-            .write_or_recover()
-            .remove(&dataset);
+        let slot = self.shards[shard_index(dataset)].write().remove(&dataset);
         if let Some(slot) = slot {
             retire_and_release_slot(&slot);
         }
@@ -275,7 +274,7 @@ impl SharedLeaseManager {
     pub(super) fn release_all_idle(&self) {
         for shard in &self.shards {
             let idle_datasets: Vec<DatasetId> = {
-                let guard = shard.read_or_recover();
+                let guard = shard.read();
                 guard
                     .iter()
                     .filter(|(_, slot)| slot.active_refs.load(Ordering::SeqCst) == 0)
@@ -287,7 +286,7 @@ impl SharedLeaseManager {
             }
             let mut to_release = Vec::with_capacity(idle_datasets.len());
             {
-                let mut guard = shard.write_or_recover();
+                let mut guard = shard.write();
                 for ds in idle_datasets {
                     if guard
                         .get(&ds)
@@ -305,7 +304,7 @@ impl SharedLeaseManager {
     }
 
     fn remove_if_same(&self, dataset: DatasetId, slot: &Arc<SharedLeaseSlot>) {
-        let mut guard = self.shards[shard_index(dataset)].write_or_recover();
+        let mut guard = self.shards[shard_index(dataset)].write();
         if guard
             .get(&dataset)
             .is_some_and(|cur| Arc::ptr_eq(cur, slot))
@@ -320,10 +319,10 @@ impl Drop for SharedLeaseManager {
         self.maintainer_notify.notify_one();
         let mut leases = Vec::new();
         for shard in &self.shards {
-            let slots = std::mem::take(&mut *shard.write_or_recover());
+            let slots = std::mem::take(&mut *shard.write());
             for slot in slots.into_values() {
                 slot.mark_retired();
-                if let Some(remote) = slot.inner.lock_or_recover().take() {
+                if let Some(remote) = slot.inner.lock().take() {
                     leases.push(remote.lease);
                 }
             }
@@ -350,7 +349,7 @@ impl Drop for SharedLeaseManager {
 fn retire_and_release_slot(slot: &Arc<SharedLeaseSlot>) {
     slot.mark_retired();
     if slot.active_refs.load(Ordering::SeqCst) == 0 {
-        let remote = slot.inner.lock_or_recover().take();
+        let remote = slot.inner.lock().take();
         if let Some(remote) = remote {
             let _ = remote.lease.release();
         }
@@ -381,7 +380,7 @@ async fn run_maintainer(
             .shards
             .iter()
             .flat_map(|shard| {
-                let guard = shard.read_or_recover();
+                let guard = shard.read();
                 guard
                     .iter()
                     .map(|(&ds, s)| (ds, Arc::clone(s)))
@@ -406,7 +405,7 @@ async fn run_maintainer(
 
             let needs_renew = slot
                 .inner
-                .lock_or_recover()
+                .lock()
                 .as_ref()
                 .is_some_and(|remote| now >= remote.renew_at);
             if needs_renew
@@ -435,7 +434,7 @@ impl Drop for FlagReset<'_> {
 
 fn renew_slot(weak_mgr: Weak<SharedLeaseManager>, slot: &Arc<SharedLeaseSlot>) {
     let _reset = FlagReset(&slot.renew_in_flight);
-    let _op_guard = slot.lease_op_lock.lock_or_recover();
+    let _op_guard = slot.lease_op_lock.lock();
     if slot.retired.load(Ordering::SeqCst) || slot.active_refs.load(Ordering::SeqCst) == 0 {
         return;
     }
@@ -513,32 +512,20 @@ mod tests {
         for slot in &slots {
             assert!(Arc::ptr_eq(&slots[0], slot));
         }
-        let total_len: usize = mgr
-            .shards
-            .iter()
-            .map(|shard| shard.read_or_recover().len())
-            .sum();
+        let total_len: usize = mgr.shards.iter().map(|shard| shard.read().len()).sum();
         assert_eq!(total_len, 17);
         for shard in &mgr.shards {
-            assert!(!shard.read_or_recover().is_empty());
+            assert!(!shard.read().is_empty());
         }
         assert!(mgr.try_fast_enter(DatasetId(42)).is_none());
 
         mgr.invalidate_and_release(DatasetId(42));
         assert!(slots[0].retired.load(Ordering::SeqCst));
-        let after_invalidate: usize = mgr
-            .shards
-            .iter()
-            .map(|shard| shard.read_or_recover().len())
-            .sum();
+        let after_invalidate: usize = mgr.shards.iter().map(|shard| shard.read().len()).sum();
         assert_eq!(after_invalidate, 16);
 
         mgr.release_all_idle();
-        let after_release: usize = mgr
-            .shards
-            .iter()
-            .map(|shard| shard.read_or_recover().len())
-            .sum();
+        let after_release: usize = mgr.shards.iter().map(|shard| shard.read().len()).sum();
         assert_eq!(after_release, 0);
         Ok(())
     }

@@ -3,6 +3,7 @@ mod autopilot;
 pub(in crate::store) mod autorag;
 pub(in crate::store) mod branches;
 mod cluster;
+mod events;
 pub(in crate::store) mod ops;
 mod pki;
 pub(in crate::store) mod projections;
@@ -25,7 +26,7 @@ use self::{
     tables::apply_tables_command,
 };
 use super::{
-    COMMAND_MUTATION_TAG, StoreInner,
+    COMMAND_CODEC, COMMAND_MUTATION_TAG, StoreInner,
     catchup::batch_entry_term,
     commands::{ApplyOutcome, CommandDomain, ControllerCommand, RaftMeta, RejectedKind},
     save_raft_meta,
@@ -162,8 +163,7 @@ pub(super) fn apply_locked(
                 "unexpected mutation tag in controller catchup.log".into(),
             ));
         }
-        let cmd: ControllerCommand = serde_json::from_slice(&entry.payload)
-            .map_err(|_| Error::Corruption("corrupt ControllerCommand JSON".into()))?;
+        let cmd = COMMAND_CODEC.decode(&entry.payload)?;
 
         let tx = db.begin_write()?;
         let mut next_meta = guard.meta.clone();

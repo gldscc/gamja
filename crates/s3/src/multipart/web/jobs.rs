@@ -1,8 +1,7 @@
 //! Durable completion queue. One background lane leaves foreground metadata workers available.
 use super::*;
-use model::MutexExt;
+use parking_lot::Mutex;
 use std::collections::BTreeSet;
-use std::sync::Mutex;
 
 #[derive(Default)]
 pub(crate) struct Jobs {
@@ -24,7 +23,7 @@ impl Drop for JobGuard {
 
 impl Jobs {
     pub(crate) fn has_active(&self) -> bool {
-        !self.active.lock_or_recover().is_empty()
+        !self.active.lock().is_empty()
     }
 
     pub(crate) fn try_claim(
@@ -32,7 +31,7 @@ impl Jobs {
         id: String,
         is_closing: impl FnOnce() -> bool,
     ) -> Option<JobGuard> {
-        let mut active = self.active.lock_or_recover();
+        let mut active = self.active.lock();
         if is_closing() || !active.is_empty() {
             return None;
         }
@@ -44,12 +43,12 @@ impl Jobs {
     }
 
     fn release(&self, id: &str) {
-        self.active.lock_or_recover().remove(id);
+        self.active.lock().remove(id);
         self.changed.notify_one();
     }
 
     pub(crate) fn track_handle(&self, handle: tokio::task::JoinHandle<()>) {
-        let mut handles = self.handles.lock_or_recover();
+        let mut handles = self.handles.lock();
         handles.retain(|h| !h.is_finished());
         handles.push(handle);
     }
@@ -57,12 +56,12 @@ impl Jobs {
     pub(crate) async fn drain(&self) -> model::Result<()> {
         loop {
             let changed = self.changed.notified();
-            if self.active.lock_or_recover().is_empty() {
+            if self.active.lock().is_empty() {
                 break;
             }
             changed.await;
         }
-        let handles = std::mem::take(&mut *self.handles.lock_or_recover());
+        let handles = std::mem::take(&mut *self.handles.lock());
         for task in handles {
             task.await.map_err(|_| {
                 model::Error::ResourceExhausted("upload completion task failed".into())

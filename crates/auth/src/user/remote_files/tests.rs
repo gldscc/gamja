@@ -8,12 +8,8 @@ use contracts::{
         WriteGroupError, WriteOp,
     },
 };
-use model::RwLockExt;
-use std::{
-    io::Cursor,
-    sync::{RwLock, atomic::AtomicUsize},
-    time::Duration,
-};
+use parking_lot::RwLock;
+use std::{io::Cursor, sync::atomic::AtomicUsize, time::Duration};
 
 macro_rules! stubs {
     ($(fn $n:ident($($a:ty),*) -> $r:ty = $e:expr;)*) => {
@@ -45,22 +41,17 @@ impl CatalogDirectory for CountingCatalog {
     fn containers(&self, kind: ContainerKind) -> Result<Vec<Container>> {
         self.calls.fetch_add(1, Ordering::AcqRel);
         Ok(if kind == ContainerKind::Share {
-            self.shares.read_or_recover().clone()
+            self.shares.read().clone()
         } else {
             vec![]
         })
     }
 
     fn enter(&self, ds: DatasetId) -> Result<Box<dyn Send + Sync>> {
-        if self.conflicts.read_or_recover().contains(&ds.0) {
+        if self.conflicts.read().contains(&ds.0) {
             return Err(Error::Conflict("closing".into()));
         }
-        if !self
-            .shares
-            .read_or_recover()
-            .iter()
-            .any(|c| c.dataset == ds.0)
-        {
+        if !self.shares.read().iter().any(|c| c.dataset == ds.0) {
             return Err(Error::NotFound);
         }
         Ok(Box::new(()))
@@ -281,7 +272,7 @@ fn share_and_export_info_caches_ttl_invalidation_and_retry() {
         ("directory", 3, 1)
     );
 
-    cat.shares.write_or_recover().push(share("media", 31, 2));
+    cat.shares.write().push(share("media", 31, 2));
     assert_eq!(
         (
             st.stat("media", "").unwrap().kind.as_str(),
@@ -290,7 +281,7 @@ fn share_and_export_info_caches_ttl_invalidation_and_retry() {
         ),
         ("directory", 4, 1)
     );
-    cat.shares.write_or_recover()[1] = share("docs", 32, 1);
+    cat.shares.write()[1] = share("docs", 32, 1);
     assert_eq!(
         (
             st.stat("docs", "").unwrap().kind.as_str(),
@@ -301,12 +292,12 @@ fn share_and_export_info_caches_ttl_invalidation_and_retry() {
     );
 
     assert!(matches!(st.mkdir("root", "docs"), Err(Error::Conflict(_))) && cat.calls() == 6);
-    cat.shares.write_or_recover().retain(|c| c.name != "media");
+    cat.shares.write().retain(|c| c.name != "media");
     st.mkdir("root", "media").unwrap();
     assert_eq!((f10.mkdirs.load(Ordering::Acquire), cat.calls()), (1, 7));
 
-    cat.conflicts.write_or_recover().push(32);
-    cat.shares.write_or_recover().retain(|c| c.name != "docs");
+    cat.conflicts.write().push(32);
+    cat.shares.write().retain(|c| c.name != "docs");
     assert!(matches!(st.stat("docs", ""), Err(Error::NotFound)) && cat.calls() == 8);
 }
 

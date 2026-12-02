@@ -12,7 +12,7 @@ use crate::rpc::{
     },
 };
 use bytes::Bytes;
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
 use std::{
     sync::{
         Arc,
@@ -38,7 +38,7 @@ impl Drop for InFlightGuard {
     fn drop(&mut self) {
         self.inner
             .shard_for(self.stream_id)
-            .lock_or_recover()
+            .lock()
             .remove(&self.stream_id);
     }
 }
@@ -65,7 +65,7 @@ pub(super) async fn execute(
     let (resp_tx, mut resp_rx) = mpsc::channel(8);
     let isolated = Arc::new(AtomicU8::new(ISOLATED_NONE));
     {
-        let mut map = inner.shard_for(stream_id).lock_or_recover();
+        let mut map = inner.shard_for(stream_id).lock();
         if inner.closed.load(Ordering::Acquire) || inner.sched.is_closed() {
             return Err(Error::OutcomeUnknown(
                 "RPC TCP mux connection closed".into(),

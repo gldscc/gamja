@@ -5,30 +5,27 @@ use dashboard::{
     model::{Service, Snapshot},
     provider::{Provider, now_ms},
 };
-use model::{ChunkId, Error, MutexExt, Result};
-use std::{
-    collections::BTreeMap,
-    net::SocketAddr,
-    sync::{Arc, Mutex},
-};
+use model::{ChunkId, Error, Result};
+use parking_lot::Mutex;
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
 #[derive(Default)]
 struct MemoryState(Mutex<BTreeMap<String, Vec<u8>>>);
 
 impl StateStore for MemoryState {
     fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        Ok(self.0.lock_or_recover().get(key).cloned().map(Into::into))
+        Ok(self.0.lock().get(key).cloned().map(Into::into))
     }
     fn save(&self, key: &str, value: &[u8]) -> Result<()> {
-        self.0.lock_or_recover().insert(key.into(), value.into());
+        self.0.lock().insert(key.into(), value.into());
         Ok(())
     }
     fn remove(&self, key: &str) -> Result<()> {
-        self.0.lock_or_recover().remove(key);
+        self.0.lock().remove(key);
         Ok(())
     }
     fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-        let state = self.0.lock_or_recover();
+        let state = self.0.lock();
         let mut keys: Vec<_> = state
             .keys()
             .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
@@ -44,7 +41,7 @@ impl StateStore for MemoryState {
         Ok(StatePage { keys, next_cursor })
     }
     fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        let mut state = self.0.lock_or_recover();
+        let mut state = self.0.lock();
         for c in changes {
             let existing = state.get(&c.key);
             let ok = match c.condition {

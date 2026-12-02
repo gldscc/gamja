@@ -1,9 +1,8 @@
 use super::{ApplyRejection, ApplyResult};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
-    AUDIT_LOG, MAX_RECORDS, PARTITION_DIRECTORIES, REPLICA_GROUPS, TABLE_CATALOG,
+    AUDIT_LOG, MAX_RECORDS, PARTITION_DIRECTORIES_TABLE, REPLICA_GROUPS_TABLE, TABLE_CATALOG_TABLE,
     commands::{ApplyOutcome, ControllerCommand, RaftMeta},
-    decode_guard, encode,
     snapshot::{CatalogSnapshotDelta, SnapshotDelta, TopologySnapshotDelta},
 };
 use contracts::{
@@ -31,7 +30,7 @@ pub(super) fn apply_create_table(
         group.validate().map_err(ApplyRejection::invalid)?;
     }
 
-    let mut tbl = tx.open_table(TABLE_CATALOG)?;
+    let mut tbl = tx.open_table(TABLE_CATALOG_TABLE.def())?;
     if tbl.get(schema.name.as_bytes())?.is_some() {
         return Err(
             ApplyRejection::conflict(format!("table '{}' already exists", schema.name)).into(),
@@ -41,7 +40,7 @@ pub(super) fn apply_create_table(
         return Err(ApplyRejection::resource_exhausted("table_catalog limit reached").into());
     }
 
-    let mut dir_tbl = tx.open_table(PARTITION_DIRECTORIES)?;
+    let mut dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
     let dir_key = schema.id.get().to_be_bytes();
     if dir_tbl.get(dir_key.as_slice())?.is_some() {
         return Err(
@@ -49,10 +48,9 @@ pub(super) fn apply_create_table(
         );
     }
 
-    let mut grp_tbl = tx.open_table(REPLICA_GROUPS)?;
+    let mut grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
     for group in &replica_groups {
-        let bytes = encode(group)?;
-        grp_tbl.insert(group.group_id.as_bytes().as_slice(), bytes.as_slice())?;
+        REPLICA_GROUPS_TABLE.put_into(&mut grp_tbl, group.group_id.as_bytes().as_slice(), group)?;
     }
     for part in &directory.partitions {
         if grp_tbl.get(part.group_id.as_bytes().as_slice())?.is_none() {
@@ -65,12 +63,10 @@ pub(super) fn apply_create_table(
     }
     drop(grp_tbl);
 
-    let schema_bytes = encode(&schema)?;
-    tbl.insert(schema.name.as_bytes(), schema_bytes.as_slice())?;
+    TABLE_CATALOG_TABLE.put_into(&mut tbl, schema.name.as_bytes(), &schema)?;
     drop(tbl);
 
-    let dir_bytes = encode(&directory)?;
-    dir_tbl.insert(dir_key.as_slice(), dir_bytes.as_slice())?;
+    PARTITION_DIRECTORIES_TABLE.put_into(&mut dir_tbl, dir_key.as_slice(), &directory)?;
     drop(dir_tbl);
 
     let entry = if let Some(audit_input) = audit {
@@ -115,16 +111,14 @@ pub(super) fn apply_delete_table(
     table_name: String,
     audit: Option<AuditInput>,
 ) -> ApplyResult {
-    let mut tbl = tx.open_table(TABLE_CATALOG)?;
-    let schema = decode_guard::<TableSchema>(
-        tbl.get(table_name.as_bytes())?,
-        "corrupt table_catalog record",
-    )?
-    .ok_or_else(|| ApplyRejection::not_found(format!("table '{table_name}' not found")))?;
+    let mut tbl = tx.open_table(TABLE_CATALOG_TABLE.def())?;
+    let schema = TABLE_CATALOG_TABLE
+        .get_from(&tbl, table_name.as_bytes())?
+        .ok_or_else(|| ApplyRejection::not_found(format!("table '{table_name}' not found")))?;
     tbl.remove(table_name.as_bytes())?;
     drop(tbl);
 
-    let mut dir_tbl = tx.open_table(PARTITION_DIRECTORIES)?;
+    let mut dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
     let dir_key = schema.id.get().to_be_bytes();
     dir_tbl.remove(dir_key.as_slice())?;
     drop(dir_tbl);
@@ -180,17 +174,15 @@ pub(super) fn apply_flip_partition_directory(
         group.validate().map_err(ApplyRejection::invalid)?;
     }
 
-    let mut dir_tbl = tx.open_table(PARTITION_DIRECTORIES)?;
+    let mut dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
     let dir_key = table_id.get().to_be_bytes();
-    let current = decode_guard::<PartitionDirectorySnapshot>(
-        dir_tbl.get(dir_key.as_slice())?,
-        "corrupt partition_directories record",
-    )?
-    .ok_or_else(|| {
-        ApplyRejection::not_found(format!(
-            "partition directory for table {table_id} not found"
-        ))
-    })?;
+    let current = PARTITION_DIRECTORIES_TABLE
+        .get_from(&dir_tbl, dir_key.as_slice())?
+        .ok_or_else(|| {
+            ApplyRejection::not_found(format!(
+                "partition directory for table {table_id} not found"
+            ))
+        })?;
 
     if current.epoch != expected_epoch {
         return Err(ApplyRejection::conflict(format!(
@@ -208,10 +200,9 @@ pub(super) fn apply_flip_partition_directory(
         .into());
     }
 
-    let mut grp_tbl = tx.open_table(REPLICA_GROUPS)?;
+    let mut grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
     for group in &replica_groups {
-        let bytes = encode(group)?;
-        grp_tbl.insert(group.group_id.as_bytes().as_slice(), bytes.as_slice())?;
+        REPLICA_GROUPS_TABLE.put_into(&mut grp_tbl, group.group_id.as_bytes().as_slice(), group)?;
     }
     for part in &directory.partitions {
         if grp_tbl.get(part.group_id.as_bytes().as_slice())?.is_none() {
@@ -224,8 +215,7 @@ pub(super) fn apply_flip_partition_directory(
     }
     drop(grp_tbl);
 
-    let dir_bytes = encode(&directory)?;
-    dir_tbl.insert(dir_key.as_slice(), dir_bytes.as_slice())?;
+    PARTITION_DIRECTORIES_TABLE.put_into(&mut dir_tbl, dir_key.as_slice(), &directory)?;
     drop(dir_tbl);
 
     let entry = if let Some(audit_input) = audit {

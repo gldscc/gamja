@@ -6,11 +6,9 @@ use contracts::{
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
 };
 use model::{Error, Result};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::{
-    sync::{Arc, Mutex},
-    thread,
-};
+use std::{sync::Arc, thread};
 
 /// Outcome of one replica group's parallel RPO=0 quorum self-promotion under a [`ClusterMapEpoch`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,17 +50,12 @@ impl AsyncPromotionReporter {
     pub fn submit_async(&self, report: BatchPromotionReport) -> thread::JoinHandle<()> {
         let queued = self.queued.clone();
         thread::spawn(move || {
-            if let Ok(mut guard) = queued.lock() {
-                guard.push(report);
-            }
+            queued.lock().push(report);
         })
     }
 
     pub fn drain_reports(&self) -> Vec<BatchPromotionReport> {
-        self.queued
-            .lock()
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default()
+        std::mem::take(&mut *self.queued.lock())
     }
 }
 

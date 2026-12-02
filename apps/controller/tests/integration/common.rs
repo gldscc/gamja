@@ -13,13 +13,14 @@ use gamja_controller::{
     config::{ClusterInitOutput, ControllerConfig, ControllerPeerConfig, init_cluster},
 };
 use model::Result;
+use parking_lot::Mutex;
 use pki::{GeneratedKeypair, JoinToken, PeerPrincipal, unix_now_ms};
 use serde_json::Value;
 use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -416,10 +417,10 @@ impl MockAgentAdmin {
         })
     }
     pub fn set_rpc_addr(&self, a: SocketAddr) {
-        self.st.lock().unwrap().rpc_addr = a.to_string();
+        self.st.lock().rpc_addr = a.to_string();
     }
     pub fn promote_requests(&self) -> Vec<PromoteTermRequest> {
-        self.st.lock().unwrap().promote_requests.clone()
+        self.st.lock().promote_requests.clone()
     }
 }
 
@@ -466,7 +467,7 @@ macro_rules! ok_adm {
 }
 impl AgentAdmin for MockAgentAdmin {
     fn status(&self) -> Result<AgentStatus> {
-        let g = self.st.lock().unwrap();
+        let g = self.st.lock();
         let mut st = sample_agent_status(
             self.replica,
             &self.node_id,
@@ -498,7 +499,7 @@ impl AgentAdmin for MockAgentAdmin {
         })
     }
     fn trigger_online_gc(&self, _: OnlineGcRequest) -> Result<OnlineGcReport> {
-        let mut g = self.st.lock().unwrap();
+        let mut g = self.st.lock();
         g.gc_runs += 1;
         Ok(OnlineGcReport {
             ran: true,
@@ -510,11 +511,11 @@ impl AgentAdmin for MockAgentAdmin {
         })
     }
     fn set_node_state(&self, r: NodeStateRequest) -> Result<NodeState> {
-        self.st.lock().unwrap().node_state = r.state;
+        self.st.lock().node_state = r.state;
         Ok(r.state)
     }
     fn planned_step_down(&self, r: StepDownRequest) -> Result<StepDownReply> {
-        let mut g = self.st.lock().unwrap();
+        let mut g = self.st.lock();
         (g.role, g.node_state) = (ReplicaRole::Follower, NodeState::Fenced);
         Ok(StepDownReply {
             fenced_term: r.expected_term,
@@ -522,7 +523,7 @@ impl AgentAdmin for MockAgentAdmin {
         })
     }
     fn promote_term(&self, r: PromoteTermRequest) -> Result<PromoteTermReply> {
-        let mut g = self.st.lock().unwrap();
+        let mut g = self.st.lock();
         g.promote_requests.push(r.clone());
         (g.term, g.role, g.node_state, g.last_order) = (
             r.new_term,

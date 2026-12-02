@@ -1,16 +1,14 @@
 //! Byte-budgeted CLOCK (Second-Chance) cache with O(1) amortized eviction.
 
 use super::{DEFAULT_SHARDED_CACHE_SHARDS, shard_index};
-use crate::{CachePadded, RwLockExt};
+use crate::CachePadded;
+use parking_lot::RwLock;
 use std::{
     borrow::Borrow,
     collections::HashMap,
     fmt,
     hash::Hash,
-    sync::{
-        RwLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 #[derive(Debug)]
@@ -333,21 +331,15 @@ impl<K: Eq + Hash, V> ShardedWeightedClockCache<K, V> {
     }
 
     pub fn max_bytes(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|s| s.read_or_recover().max_bytes())
-            .sum()
+        self.shards.iter().map(|s| s.read().max_bytes()).sum()
     }
 
     pub fn used_bytes(&self) -> usize {
-        self.shards
-            .iter()
-            .map(|s| s.read_or_recover().used_bytes())
-            .sum()
+        self.shards.iter().map(|s| s.read().used_bytes()).sum()
     }
 
     pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.read_or_recover().len()).sum()
+        self.shards.iter().map(|s| s.read().len()).sum()
     }
 
     #[inline]
@@ -356,13 +348,11 @@ impl<K: Eq + Hash, V> ShardedWeightedClockCache<K, V> {
     }
 
     pub fn shard_len(&self, index: usize) -> Option<usize> {
-        self.shards.get(index).map(|s| s.read_or_recover().len())
+        self.shards.get(index).map(|s| s.read().len())
     }
 
     pub fn shard_used_bytes(&self, index: usize) -> Option<usize> {
-        self.shards
-            .get(index)
-            .map(|s| s.read_or_recover().used_bytes())
+        self.shards.get(index).map(|s| s.read().used_bytes())
     }
 
     pub fn get<Q>(&self, key: &Q) -> Option<V>
@@ -372,7 +362,7 @@ impl<K: Eq + Hash, V> ShardedWeightedClockCache<K, V> {
         V: Clone,
     {
         self.shards[shard_index(key, self.shard_mask)]
-            .read_or_recover()
+            .read()
             .get(key)
             .cloned()
     }
@@ -382,7 +372,7 @@ impl<K: Eq + Hash, V> ShardedWeightedClockCache<K, V> {
         K: Clone,
     {
         self.shards[shard_index(&key, self.shard_mask)]
-            .write_or_recover()
+            .write()
             .insert(key, value, weight_bytes)
     }
 
@@ -392,7 +382,7 @@ impl<K: Eq + Hash, V> ShardedWeightedClockCache<K, V> {
         Q: Eq + Hash + ?Sized,
     {
         self.shards[shard_index(key, self.shard_mask)]
-            .write_or_recover()
+            .write()
             .invalidate(key)
     }
 
@@ -402,13 +392,13 @@ impl<K: Eq + Hash, V> ShardedWeightedClockCache<K, V> {
     {
         self.shards
             .iter()
-            .map(|s| s.write_or_recover().retain(&mut keep))
+            .map(|s| s.write().retain(&mut keep))
             .sum()
     }
 
     pub fn clear(&self) {
         for shard in &self.shards {
-            shard.write_or_recover().clear();
+            shard.write().clear();
         }
     }
 }
