@@ -1,74 +1,137 @@
 //! Declarative decision rule catalog, bounds clamping, JSON loading, and validation.
 
 use super::eval::RuleCondition;
-use crate::policy::{
-    ActionTier, DEFAULT_WORM_RETAIN_SECS, MAX_REBALANCE_MBPS, MAX_SCRUB_IOPS, MIN_REBALANCE_MBPS,
-    MIN_SCRUB_IOPS,
-};
+use crate::policy::{ActionTier, Tier1Action};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, path::Path};
 
-/// Template for bounded Tier-1 autonomous actions.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Tier1Template {
-    AdjustScrubIops {
-        #[serde(default)]
-        node_id: Option<String>,
-        iops_limit: u32,
-    },
-    SetRebalanceThrottle {
-        #[serde(default)]
-        target: Option<String>,
-        mbps: u32,
-    },
-    PromoteHealthyStandby {
-        #[serde(default)]
-        group_id: Option<String>,
-        #[serde(default)]
-        standby_replica_id: Option<String>,
-    },
-    AcknowledgeResolvedAlert {
-        reason: String,
-    },
-    SealWormSnapshot {
-        #[serde(default)]
-        scope: Option<String>,
-        #[serde(default)]
-        snapshot_id: Option<String>,
-        #[serde(default = "default_worm_retain_secs")]
-        retain_secs: u64,
-        reason: String,
-    },
-    QuarantinePrincipal {
-        #[serde(default)]
-        principal_id: Option<String>,
-        #[serde(default)]
-        worm_lock_id: Option<String>,
-        reason: String,
-    },
-}
+mod tier1_template_serde {
+    use crate::policy::{Tier1Action, normalize_name};
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+    use serde_json::{Map, Value};
 
-const fn default_worm_retain_secs() -> u64 {
-    DEFAULT_WORM_RETAIN_SECS
-}
+    fn snake_to_pascal(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for part in s.split('_').filter(|part| !part.is_empty()) {
+            let mut chars = part.chars();
+            if let Some(first) = chars.next() {
+                out.push(first.to_ascii_uppercase());
+                for ch in chars {
+                    out.push(ch.to_ascii_lowercase());
+                }
+            }
+        }
+        out
+    }
 
-impl Tier1Template {
-    pub fn clamp_bounds(&mut self) {
-        match self {
-            Self::AdjustScrubIops { iops_limit, .. } => {
-                *iops_limit = (*iops_limit).clamp(MIN_SCRUB_IOPS, MAX_SCRUB_IOPS);
+    fn to_tagged_map(action: &Tier1Action<Option<String>>) -> Result<Map<String, Value>, String> {
+        let Value::Object(outer) = serde_json::to_value(action).map_err(|e| e.to_string())? else {
+            return Err("expected JSON object for Tier1Action".to_owned());
+        };
+        let Some((variant, Value::Object(fields))) = outer.into_iter().next() else {
+            return Err("expected single externally-tagged variant object".to_owned());
+        };
+        let mut tagged = Map::with_capacity(fields.len() + 1);
+        tagged.insert("kind".to_owned(), Value::String(normalize_name(&variant)));
+        for (k, v) in fields {
+            if !v.is_null() {
+                tagged.insert(k, v);
             }
-            Self::SetRebalanceThrottle { mbps, .. } => {
-                *mbps = (*mbps).clamp(MIN_REBALANCE_MBPS, MAX_REBALANCE_MBPS);
+        }
+        Ok(tagged)
+    }
+
+    fn from_tagged_map(mut map: Map<String, Value>) -> Result<Tier1Action<Option<String>>, String> {
+        let kind = map
+            .remove("kind")
+            .and_then(|v| match v {
+                Value::String(s) => Some(s),
+                _ => None,
+            })
+            .ok_or_else(|| "missing string field `kind` in Tier-1 rule action".to_owned())?;
+        let mut wrapped = Map::with_capacity(1);
+        wrapped.insert(snake_to_pascal(&kind), Value::Object(map));
+        serde_json::from_value(Value::Object(wrapped)).map_err(|e| e.to_string())
+    }
+
+    pub fn serialize<S>(
+        action: &Tier1Action<Option<String>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        to_tagged_map(action)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Tier1Action<Option<String>>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let map = Map::<String, Value>::deserialize(deserializer)?;
+        from_tagged_map(map).map_err(D::Error::custom)
+    }
+
+    pub mod option {
+        use super::*;
+
+        pub fn serialize<S>(
+            action: &Option<Tier1Action<Option<String>>>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            match action {
+                Some(inner) => super::serialize(inner, serializer),
+                None => serializer.serialize_none(),
             }
-            Self::SealWormSnapshot { retain_secs, .. } => {
-                *retain_secs =
-                    (*retain_secs).clamp(1, contracts::security_shield::MAX_WORM_RETAIN_SECS);
-            }
-            Self::PromoteHealthyStandby { .. }
-            | Self::AcknowledgeResolvedAlert { .. }
-            | Self::QuarantinePrincipal { .. } => {}
+        }
+
+        pub fn deserialize<'de, D>(
+            deserializer: D,
+        ) -> Result<Option<Tier1Action<Option<String>>>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            let opt = Option::<Map<String, Value>>::deserialize(deserializer)?;
+            opt.map(from_tagged_map)
+                .transpose()
+                .map_err(D::Error::custom)
+        }
+    }
+
+    pub mod vec {
+        use super::*;
+
+        pub fn serialize<S>(
+            actions: &[Tier1Action<Option<String>>],
+            serializer: S,
+        ) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            let items = actions
+                .iter()
+                .map(to_tagged_map)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(serde::ser::Error::custom)?;
+            items.serialize(serializer)
+        }
+
+        pub fn deserialize<'de, D>(
+            deserializer: D,
+        ) -> Result<Vec<Tier1Action<Option<String>>>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            let maps = Vec::<Map<String, Value>>::deserialize(deserializer)?;
+            maps.into_iter()
+                .map(from_tagged_map)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(D::Error::custom)
         }
     }
 }
@@ -123,9 +186,14 @@ pub enum Tier2Template {
 #[serde(tag = "tier", rename_all = "snake_case")]
 pub enum RuleActionSpec {
     Tier1 {
-        action: Tier1Template,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rollback_action: Option<Tier1Template>,
+        #[serde(with = "tier1_template_serde")]
+        action: Tier1Action<Option<String>>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "tier1_template_serde::option"
+        )]
+        rollback_action: Option<Tier1Action<Option<String>>>,
         #[serde(default = "default_true")]
         verify_after_exec: bool,
     },
@@ -133,7 +201,8 @@ pub enum RuleActionSpec {
         action: Tier2Template,
     },
     Tier1AndTier2 {
-        tier1_actions: Vec<Tier1Template>,
+        #[serde(with = "tier1_template_serde::vec")]
+        tier1_actions: Vec<Tier1Action<Option<String>>>,
         tier2_action: Tier2Template,
         #[serde(default = "default_true")]
         verify_after_exec: bool,
@@ -294,6 +363,7 @@ impl RuleSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::policy::{MAX_REBALANCE_MBPS, MIN_SCRUB_IOPS};
 
     #[test]
     fn json_reload_clamps_bounds_and_sorts_priority() {
@@ -335,17 +405,72 @@ mod tests {
         assert_eq!(rs.rules[1].rule_id, "low-pri-rebalance");
         match &rs.rules[0].action {
             RuleActionSpec::Tier1 {
-                action: Tier1Template::AdjustScrubIops { iops_limit, .. },
+                action: Tier1Action::AdjustScrubIops { iops_limit, .. },
                 ..
             } => assert_eq!(*iops_limit, MIN_SCRUB_IOPS),
             other => panic!("unexpected action: {other:?}"),
         }
         match &rs.rules[1].action {
             RuleActionSpec::Tier1 {
-                action: Tier1Template::SetRebalanceThrottle { mbps, .. },
+                action: Tier1Action::SetRebalanceThrottle { mbps, .. },
                 ..
             } => assert_eq!(*mbps, MAX_REBALANCE_MBPS),
             other => panic!("unexpected action: {other:?}"),
         }
+    }
+
+    #[test]
+    fn builtin_ruleset_round_trips_through_json() {
+        let builtin = RuleSet::default_builtin();
+        let json = serde_json::to_string(&builtin).unwrap();
+        let decoded = RuleSet::from_json_str(&json).unwrap();
+        assert_eq!(decoded, builtin);
+    }
+
+    #[test]
+    fn all_tier1_template_kinds_round_trip_and_reject_unknown_kind() {
+        let raw = serde_json::json!({
+            "version": 1,
+            "rules": [
+                {
+                    "rule_id": "r1",
+                    "title": "promote",
+                    "root_cause": "test",
+                    "priority": 50,
+                    "confidence_pct": 80,
+                    "condition": { "op": "kind_contains", "value": "standby" },
+                    "action": {
+                        "tier": "tier1",
+                        "action": { "kind": "promote_healthy_standby" },
+                        "rollback_action": { "kind": "acknowledge_resolved_alert", "reason": "cleared" },
+                        "verify_after_exec": false
+                    }
+                },
+                {
+                    "rule_id": "r2",
+                    "title": "shield",
+                    "root_cause": "test",
+                    "priority": 60,
+                    "confidence_pct": 90,
+                    "condition": { "op": "kind_contains", "value": "ransomware" },
+                    "action": {
+                        "tier": "tier1_and_tier2",
+                        "tier1_actions": [
+                            { "kind": "seal_worm_snapshot", "reason": "freeze" },
+                            { "kind": "quarantine_principal", "reason": "block" }
+                        ],
+                        "tier2_action": { "kind": "restore_worm_snapshot", "reason": "restore" }
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let parsed = RuleSet::from_json_str(&raw).unwrap();
+        let reencoded = serde_json::to_string(&parsed).unwrap();
+        assert_eq!(RuleSet::from_json_str(&reencoded).unwrap(), parsed);
+
+        let bad = raw.replace("promote_healthy_standby", "unknown_tier1_action");
+        assert!(RuleSet::from_json_str(&bad).is_err());
     }
 }

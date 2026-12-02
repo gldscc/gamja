@@ -22,8 +22,7 @@ pub use review::{
     Tier2AiReview, build_tier2_review_messages, parse_tier2_review_response,
 };
 pub use rules::{
-    CompareOp, DecisionRule, FeatureMetric, RuleActionSpec, RuleCondition, RuleSet, Tier1Template,
-    Tier2Template,
+    CompareOp, DecisionRule, FeatureMetric, RuleActionSpec, RuleCondition, RuleSet, Tier2Template,
 };
 pub use types::{
     CoalescedDecisionContext, CoalescedDecisionOutcome, DecisionEvalResult, DecisionPrescription,

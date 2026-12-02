@@ -76,42 +76,63 @@ impl Tier0Tool {
 }
 
 /// Tier-1 bounded safe autonomous operational actions.
+///
+/// Parameterized over target-slot representation `S`:
+/// - `Tier1Action` (`S = String`): concrete resolved action ready for [`super::PolicyGate`] and backend execution.
+/// - `Tier1Action<Option<String>>`: declarative rule template whose omitted (`None`) slots are
+///   materialized from [`crate::decision::ClusterFeatureVector`] and the active incident ID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Tier1Action {
+pub enum Tier1Action<S = String> {
     AdjustScrubIops {
-        node_id: String,
+        #[serde(default)]
+        node_id: S,
         iops_limit: u32,
     },
     SetRebalanceThrottle {
-        target: String,
+        #[serde(default)]
+        target: S,
         mbps: u32,
     },
     PromoteHealthyStandby {
-        group_id: String,
-        standby_replica_id: String,
+        #[serde(default)]
+        group_id: S,
+        #[serde(default)]
+        standby_replica_id: S,
     },
     AcknowledgeResolvedAlert {
-        incident_id: String,
+        #[serde(default)]
+        incident_id: S,
         reason: String,
     },
     SealWormSnapshot {
-        scope: String,
-        snapshot_id: String,
+        #[serde(default)]
+        scope: S,
+        #[serde(default)]
+        snapshot_id: S,
+        #[serde(default)]
         base_generation: u64,
+        #[serde(default = "default_worm_retain_secs")]
         retain_secs: u64,
-        principal_id: String,
+        #[serde(default)]
+        principal_id: S,
         reason: String,
     },
     QuarantinePrincipal {
-        principal_id: String,
-        incident_id: String,
+        #[serde(default)]
+        principal_id: S,
+        #[serde(default)]
+        incident_id: S,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         worm_lock_id: Option<String>,
         reason: String,
     },
 }
 
-impl Tier1Action {
+const fn default_worm_retain_secs() -> u64 {
+    DEFAULT_WORM_RETAIN_SECS
+}
+
+impl<S> Tier1Action<S> {
     pub const fn name(&self) -> &'static str {
         match self {
             Self::AdjustScrubIops { .. } => "AdjustScrubIops",
@@ -134,6 +155,26 @@ impl Tier1Action {
         )
     }
 
+    pub fn clamp_bounds(&mut self) {
+        match self {
+            Self::AdjustScrubIops { iops_limit, .. } => {
+                *iops_limit = (*iops_limit).clamp(MIN_SCRUB_IOPS, MAX_SCRUB_IOPS);
+            }
+            Self::SetRebalanceThrottle { mbps, .. } => {
+                *mbps = (*mbps).clamp(MIN_REBALANCE_MBPS, MAX_REBALANCE_MBPS);
+            }
+            Self::SealWormSnapshot { retain_secs, .. } => {
+                *retain_secs =
+                    (*retain_secs).clamp(1, contracts::security_shield::MAX_WORM_RETAIN_SECS);
+            }
+            Self::PromoteHealthyStandby { .. }
+            | Self::AcknowledgeResolvedAlert { .. }
+            | Self::QuarantinePrincipal { .. } => {}
+        }
+    }
+}
+
+impl Tier1Action {
     pub fn validate_bounds(&self) -> Result<(), String> {
         match self {
             Self::AdjustScrubIops {

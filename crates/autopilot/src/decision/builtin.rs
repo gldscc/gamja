@@ -1,9 +1,9 @@
 //! Built-in storage decision rules for Plane 1 Decision AI.
 
 use super::rules::{
-    CompareOp, DecisionRule, FeatureMetric, RuleActionSpec, RuleCondition, Tier1Template,
-    Tier2Template,
+    CompareOp, DecisionRule, FeatureMetric, RuleActionSpec, RuleCondition, Tier2Template,
 };
+use crate::policy::Tier1Action;
 use contracts::events::EventSeverity;
 
 struct RuleDescriptor {
@@ -63,7 +63,10 @@ fn ransomware_event_condition() -> RuleCondition {
     ])
 }
 
-fn tier1_action(action: Tier1Template, rollback_action: Tier1Template) -> RuleActionSpec {
+fn tier1_action(
+    action: Tier1Action<Option<String>>,
+    rollback_action: Tier1Action<Option<String>>,
+) -> RuleActionSpec {
     RuleActionSpec::Tier1 {
         action,
         rollback_action: Some(rollback_action),
@@ -98,15 +101,18 @@ fn security_rules() -> Vec<DecisionRule> {
             ]),
             RuleActionSpec::Tier1AndTier2 {
                 tier1_actions: vec![
-                    Tier1Template::SealWormSnapshot {
+                    Tier1Action::SealWormSnapshot {
                         scope: None,
                         snapshot_id: None,
+                        base_generation: 0,
                         retain_secs: crate::policy::DEFAULT_WORM_RETAIN_SECS,
+                        principal_id: None,
                         reason: "Auto-freeze immutable WORM snapshot on ransomware burst"
                             .to_owned(),
                     },
-                    Tier1Template::QuarantinePrincipal {
+                    Tier1Action::QuarantinePrincipal {
                         principal_id: None,
+                        incident_id: None,
                         worm_lock_id: None,
                         reason: "Auto-quarantine principal on ransomware burst".to_owned(),
                     },
@@ -219,11 +225,11 @@ fn performance_rules() -> Vec<DecisionRule> {
                 kind("bit_rot"),
             ]),
             tier1_action(
-                Tier1Template::AdjustScrubIops {
+                Tier1Action::AdjustScrubIops {
                     node_id: None,
                     iops_limit: 5_000,
                 },
-                Tier1Template::AdjustScrubIops {
+                Tier1Action::AdjustScrubIops {
                     node_id: None,
                     iops_limit: 1_000,
                 },
@@ -244,11 +250,11 @@ fn performance_rules() -> Vec<DecisionRule> {
                 kind("capacity"),
             ]),
             tier1_action(
-                Tier1Template::SetRebalanceThrottle {
+                Tier1Action::SetRebalanceThrottle {
                     target: None,
                     mbps: 50,
                 },
-                Tier1Template::SetRebalanceThrottle {
+                Tier1Action::SetRebalanceThrottle {
                     target: None,
                     mbps: 250,
                 },
@@ -270,11 +276,11 @@ fn performance_rules() -> Vec<DecisionRule> {
                 kind("gray_failure"),
             ]),
             tier1_action(
-                Tier1Template::AdjustScrubIops {
+                Tier1Action::AdjustScrubIops {
                     node_id: None,
                     iops_limit: 500,
                 },
-                Tier1Template::AdjustScrubIops {
+                Tier1Action::AdjustScrubIops {
                     node_id: None,
                     iops_limit: 2_000,
                 },

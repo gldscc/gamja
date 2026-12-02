@@ -1,14 +1,15 @@
 //! Tier-1 backend dispatch, Tier-2 approval card issuance, and combined execution.
 
 use super::{
-    IssueTier2CardOutcome, IssueTier2CardRequest, TierExecutionOutcome, TierExecutionRequest,
-    build_evidence_summary, default_compensatory_rollback, format_tier1_action,
-    format_tier2_action, tier1_args_json, tier2_args_json, verify_and_maybe_rollback,
+    IssueTier2CardOutcome, build_evidence_summary, default_compensatory_rollback,
+    format_tier1_action, format_tier2_action, tier1_args_json, tier2_args_json,
+    verify_and_maybe_rollback,
 };
 use crate::{
     decision::{
         dossier::{AssembleInput, Tier2EvidenceDossier},
-        engine::PrescriptionStatus,
+        rules::Tier2Template,
+        types::{PrescriptionStatus, RuleEvalContext, RuleExecOutcome, VerificationOutcome},
     },
     playbooks::ClusterBackend,
     policy::{
@@ -29,56 +30,52 @@ pub(in crate::decision) async fn dispatch_tier1_backend(
 }
 
 pub(in crate::decision) async fn issue_tier2_card(
-    req: IssueTier2CardRequest<'_>,
+    ctx: &mut RuleEvalContext<'_>,
+    t2: &Tier2Action,
 ) -> IssueTier2CardOutcome {
-    let t2_args = tier2_args_json(req.t2);
-    match PolicyGate::evaluate(req.t2.name(), &t2_args, false) {
+    let t2_args = tier2_args_json(t2);
+    match PolicyGate::evaluate(t2.name(), &t2_args, false) {
         PolicyDecision::RequiresHumanApproval {
             action: gated,
             blast_radius,
             rollback_hint: policy_rb,
         } => {
             let dossier = Tier2EvidenceDossier::assemble(AssembleInput {
-                alert: req.alert,
+                alert: ctx.alert,
                 action: &gated,
                 blast_radius: &blast_radius,
                 rollback_plan: &policy_rb,
-                features: req.features,
-                evidence: req.evidence,
-                maintenance: req.maintenance,
-                backend: req.backend,
+                features: ctx.features,
+                evidence: ctx.evidence,
+                maintenance: ctx.maintenance,
+                backend: ctx.backend,
             })
             .await;
-            let card_id = format!("card-{:06}", *req.next_card_seq);
-            *req.next_card_seq += 1;
+            let card_id = format!("card-{:06}", *ctx.next_card_seq);
+            *ctx.next_card_seq += 1;
             let action_name = gated.name().to_owned();
             let card = HumanApprovalCard {
                 card_id: card_id.clone(),
-                incident_id: Some(req.incident_id.to_owned()),
+                incident_id: Some(ctx.incident_id.to_owned()),
                 action: gated,
                 action_name: action_name.clone(),
                 blast_radius,
                 rollback_hint: policy_rb,
-                evidence_summary: build_evidence_summary(req.alert, req.rule, req.features),
+                evidence_summary: build_evidence_summary(ctx),
                 status: ApprovalCardStatus::Pending,
-                created_at_ms: req.now_ms,
+                created_at_ms: ctx.now_ms,
                 decided_at_ms: None,
                 decided_by: None,
                 decision_reason: None,
                 dossier: Some(dossier.clone()),
                 ai_review: None,
             };
-            req.cards.push(card.clone());
-            let audit_seq = req
-                .audit
-                .append(
-                    req.now_ms,
-                    req.actor,
-                    ActionTier::Tier2HumanApprovalRequired,
-                    action_name,
-                    "blocked_requires_human_approval",
-                )
-                .seq;
+            ctx.cards.push(card.clone());
+            let audit_seq = ctx.append_audit(
+                ActionTier::Tier2HumanApprovalRequired,
+                action_name,
+                "blocked_requires_human_approval",
+            );
             IssueTier2CardOutcome {
                 status: PrescriptionStatus::PendingApproval,
                 blocked_card: Some(card),
@@ -88,16 +85,11 @@ pub(in crate::decision) async fn issue_tier2_card(
             }
         }
         PolicyDecision::ForbiddenDataRead { tool_name, .. } => {
-            let audit_seq = req
-                .audit
-                .append(
-                    req.now_ms,
-                    req.actor,
-                    ActionTier::Tier0ReadOnly,
-                    tool_name,
-                    "rejected_forbidden_tool",
-                )
-                .seq;
+            let audit_seq = ctx.append_audit(
+                ActionTier::Tier0ReadOnly,
+                tool_name,
+                "rejected_forbidden_tool",
+            );
             IssueTier2CardOutcome {
                 status: PrescriptionStatus::DeniedByPolicy,
                 blocked_card: None,
@@ -117,8 +109,11 @@ pub(in crate::decision) async fn issue_tier2_card(
 }
 
 pub(in crate::decision) async fn execute_tier1_and_tier2(
-    req: TierExecutionRequest<'_>,
-) -> TierExecutionOutcome {
+    ctx: &mut RuleEvalContext<'_>,
+    tier1_templates: &[Tier1Action<Option<String>>],
+    tier2_template: &Tier2Template,
+    verify_after_exec: bool,
+) -> RuleExecOutcome {
     let mut sealed_lock_id: Option<String> = None;
     let mut all_t1_ok = true;
     let mut rec_parts = Vec::new();
@@ -126,8 +121,8 @@ pub(in crate::decision) async fn execute_tier1_and_tier2(
     let mut verification = None;
     let mut audit_seq = None;
 
-    for tpl in req.tier1_templates {
-        let mut t1 = tpl.materialize(req.features, req.incident_id);
+    for tpl in tier1_templates {
+        let mut t1 = tpl.materialize(ctx.features, ctx.incident_id);
         if let Tier1Action::QuarantinePrincipal { worm_lock_id, .. } = &mut t1
             && let Some(lock_id) = &sealed_lock_id
         {
@@ -135,41 +130,27 @@ pub(in crate::decision) async fn execute_tier1_and_tier2(
         }
         rec_parts.push(format_tier1_action(&t1));
         let args = tier1_args_json(&t1);
-        match PolicyGate::evaluate(t1.name(), &args, req.maintenance_active) {
+        match PolicyGate::evaluate(t1.name(), &args, ctx.maintenance_active) {
             PolicyDecision::ExecuteTier1(gated) => {
-                match dispatch_tier1_backend(req.backend, &gated).await {
+                match dispatch_tier1_backend(ctx.backend, &gated).await {
                     Ok(val) => {
                         if let Tier1Action::SealWormSnapshot { .. } = &gated {
                             sealed_lock_id = val
                                 .get("lock_id")
                                 .and_then(|v| v.as_str())
                                 .map(str::to_owned)
-                                .or_else(|| Some(format!("worm-{}", req.incident_id)));
+                                .or_else(|| Some(format!("worm-{}", ctx.incident_id)));
                         }
                         executed_tier1.push(gated.name().to_owned());
-                        audit_seq = Some(
-                            req.audit
-                                .append(
-                                    req.now_ms,
-                                    req.actor,
-                                    ActionTier::Tier1SafeAutonomous,
-                                    gated.name(),
-                                    "executed",
-                                )
-                                .seq,
-                        );
-                        if req.verify_after_exec {
+                        audit_seq = Some(ctx.append_audit(
+                            ActionTier::Tier1SafeAutonomous,
+                            gated.name(),
+                            "executed",
+                        ));
+                        if verify_after_exec {
                             let rb = default_compensatory_rollback(&gated);
-                            let (st, ver, seq) = verify_and_maybe_rollback(
-                                req.backend,
-                                &gated,
-                                rb.as_ref(),
-                                req.features,
-                                req.audit,
-                                req.actor,
-                                req.now_ms,
-                            )
-                            .await;
+                            let (st, ver, seq) =
+                                verify_and_maybe_rollback(ctx, &gated, rb.as_ref()).await;
                             verification = Some(ver);
                             audit_seq = Some(seq);
                             if st != PrescriptionStatus::Executed {
@@ -179,33 +160,21 @@ pub(in crate::decision) async fn execute_tier1_and_tier2(
                     }
                     Err(_) => {
                         all_t1_ok = false;
-                        audit_seq = Some(
-                            req.audit
-                                .append(
-                                    req.now_ms,
-                                    req.actor,
-                                    ActionTier::Tier1SafeAutonomous,
-                                    gated.name(),
-                                    "backend_error",
-                                )
-                                .seq,
-                        );
+                        audit_seq = Some(ctx.append_audit(
+                            ActionTier::Tier1SafeAutonomous,
+                            gated.name(),
+                            "backend_error",
+                        ));
                     }
                 }
             }
             PolicyDecision::DeniedBounds { action_name, .. } => {
                 all_t1_ok = false;
-                audit_seq = Some(
-                    req.audit
-                        .append(
-                            req.now_ms,
-                            req.actor,
-                            ActionTier::Tier1SafeAutonomous,
-                            action_name,
-                            "denied_bounds",
-                        )
-                        .seq,
-                );
+                audit_seq = Some(ctx.append_audit(
+                    ActionTier::Tier1SafeAutonomous,
+                    action_name,
+                    "denied_bounds",
+                ));
             }
             _ => {
                 all_t1_ok = false;
@@ -213,33 +182,14 @@ pub(in crate::decision) async fn execute_tier1_and_tier2(
         }
     }
 
-    let mut t2 = req.tier2_template.materialize(req.features);
+    let mut t2 = tier2_template.materialize(ctx.features);
     if let Tier2Action::RestoreWormSnapshot { lock_id, .. } = &mut t2 {
-        *lock_id = sealed_lock_id.unwrap_or_else(|| format!("worm-{}", req.incident_id));
+        *lock_id = sealed_lock_id.unwrap_or_else(|| format!("worm-{}", ctx.incident_id));
     }
     rec_parts.push(format_tier2_action(&t2));
-    let rollback_hint = if !req.rule.rollback_hint.is_empty() {
-        req.rule.rollback_hint.clone()
-    } else {
-        t2.rollback_hint()
-    };
+    let rollback_hint = ctx.rollback_hint_or(|| t2.rollback_hint());
 
-    let card_outcome = issue_tier2_card(IssueTier2CardRequest {
-        t2: &t2,
-        rule: req.rule,
-        alert: req.alert,
-        incident_id: req.incident_id,
-        features: req.features,
-        evidence: req.evidence,
-        maintenance: req.maintenance,
-        backend: req.backend,
-        audit: req.audit,
-        actor: req.actor,
-        now_ms: req.now_ms,
-        cards: req.cards,
-        next_card_seq: req.next_card_seq,
-    })
-    .await;
+    let card_outcome = issue_tier2_card(ctx, &t2).await;
 
     if let Some(seq) = card_outcome.audit_seq {
         audit_seq = Some(seq);
@@ -249,7 +199,7 @@ pub(in crate::decision) async fn execute_tier1_and_tier2(
         other => other,
     };
 
-    TierExecutionOutcome {
+    RuleExecOutcome {
         recommended_action: rec_parts.join(" + "),
         rollback_hint,
         status,
@@ -257,7 +207,8 @@ pub(in crate::decision) async fn execute_tier1_and_tier2(
         blocked_cards: card_outcome.blocked_card.into_iter().collect(),
         approval_card_id: card_outcome.approval_card_id,
         dossier: card_outcome.dossier,
-        verification,
+        verification: verification.or(Some(VerificationOutcome::NotRequired)),
         audit_seq,
+        suppressed_by_maintenance: false,
     }
 }

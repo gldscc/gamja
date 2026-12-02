@@ -3,9 +3,10 @@
 use super::{
     features::ClusterFeatureVector,
     history::{DefaultAdvisoryArgs, MaintenanceSuppressionArgs, PrescriptionHistory},
-    pipeline::{MatchedRuleEvalContext, NATIVE_DECISION_ACTOR, evaluate_matched_rule},
+    pipeline::{NATIVE_DECISION_ACTOR, evaluate_matched_rule},
     review::Tier2AiReview,
     rules::RuleSet,
+    types::RuleEvalContext,
 };
 use crate::{
     audit::AuditLog,
@@ -201,7 +202,7 @@ impl DecisionEngine {
             )
             .seq;
 
-        let outcome = evaluate_matched_rule(MatchedRuleEvalContext {
+        let outcome = evaluate_matched_rule(RuleEvalContext {
             rule: &rule,
             alert,
             incident_id,

@@ -1,12 +1,11 @@
 //! Post-action Tier-1 telemetry verification and compensatory rollback.
 
 use crate::{
-    audit::AuditLog,
     decision::{
         engine::{PrescriptionStatus, VerificationCheck, VerificationOutcome},
         features::ClusterFeatureVector,
+        types::RuleEvalContext,
     },
-    playbooks::ClusterBackend,
     policy::{
         ActionTier, MAX_REBALANCE_MBPS, MAX_SCRUB_IOPS, MIN_REBALANCE_MBPS, MIN_SCRUB_IOPS,
         Tier1Action,
@@ -14,29 +13,21 @@ use crate::{
 };
 
 pub(in crate::decision) async fn verify_and_maybe_rollback(
-    backend: &dyn ClusterBackend,
+    ctx: &mut RuleEvalContext<'_>,
     action: &Tier1Action,
     rollback: Option<&Tier1Action>,
-    pre_features: &ClusterFeatureVector,
-    audit: &mut AuditLog,
-    actor: &str,
-    now_ms: u64,
 ) -> (PrescriptionStatus, VerificationOutcome, u64) {
-    let check_res = backend.verify_tier1(action, pre_features).await;
+    let check_res = ctx.backend.verify_tier1(action, ctx.features).await;
     let failure_reason = match check_res {
         Ok(VerificationCheck {
             passed: true,
             reason,
         }) => {
-            let seq = audit
-                .append(
-                    now_ms,
-                    actor,
-                    ActionTier::Tier0ReadOnly,
-                    format!("verify:{}", action.name()),
-                    "verified_passed",
-                )
-                .seq;
+            let seq = ctx.append_audit(
+                ActionTier::Tier0ReadOnly,
+                format!("verify:{}", action.name()),
+                "verified_passed",
+            );
             return (
                 PrescriptionStatus::Executed,
                 VerificationOutcome::Passed { detail: reason },
@@ -50,20 +41,17 @@ pub(in crate::decision) async fn verify_and_maybe_rollback(
         Err(err) => format!("post-action verification error: {err}"),
     };
 
-    match backend
+    match ctx
+        .backend
         .execute_rollback(action, rollback, &failure_reason)
         .await
     {
         Ok(_) => {
-            let seq = audit
-                .append(
-                    now_ms,
-                    actor,
-                    ActionTier::Tier1SafeAutonomous,
-                    format!("rollback:{}", action.name()),
-                    "rolled_back",
-                )
-                .seq;
+            let seq = ctx.append_audit(
+                ActionTier::Tier1SafeAutonomous,
+                format!("rollback:{}", action.name()),
+                "rolled_back",
+            );
             (
                 PrescriptionStatus::RolledBack,
                 VerificationOutcome::RolledBack {
@@ -73,15 +61,11 @@ pub(in crate::decision) async fn verify_and_maybe_rollback(
             )
         }
         Err(rb_err) => {
-            let seq = audit
-                .append(
-                    now_ms,
-                    actor,
-                    ActionTier::Tier1SafeAutonomous,
-                    format!("rollback:{}", action.name()),
-                    "rollback_failed",
-                )
-                .seq;
+            let seq = ctx.append_audit(
+                ActionTier::Tier1SafeAutonomous,
+                format!("rollback:{}", action.name()),
+                "rollback_failed",
+            );
             (
                 PrescriptionStatus::Failed,
                 VerificationOutcome::RollbackFailed {

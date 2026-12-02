@@ -1,6 +1,6 @@
 //! Rule predicate evaluation, rule matching, and action template materialization.
 
-use super::catalog::{DecisionRule, RuleSet, Tier1Template, Tier2Template};
+use super::catalog::{DecisionRule, RuleSet, Tier2Template};
 use crate::{
     decision::features::ClusterFeatureVector,
     policy::{
@@ -134,7 +134,7 @@ impl RuleCondition {
     }
 }
 
-impl Tier1Template {
+impl Tier1Action<Option<String>> {
     pub fn materialize(&self, features: &ClusterFeatureVector, incident_id: &str) -> Tier1Action {
         let subject = fallback_non_empty(&features.subject, "cluster");
         match self {
@@ -164,14 +164,19 @@ impl Tier1Template {
                     .unwrap_or("standby-auto")
                     .to_owned(),
             },
-            Self::AcknowledgeResolvedAlert { reason } => Tier1Action::AcknowledgeResolvedAlert {
-                incident_id: incident_id.to_owned(),
+            Self::AcknowledgeResolvedAlert {
+                incident_id: tpl_incident_id,
+                reason,
+            } => Tier1Action::AcknowledgeResolvedAlert {
+                incident_id: pick_non_empty(tpl_incident_id.as_deref(), incident_id),
                 reason: reason.clone(),
             },
             Self::SealWormSnapshot {
                 scope,
                 snapshot_id,
+                base_generation,
                 retain_secs,
+                principal_id,
                 reason,
             } => Tier1Action::SealWormSnapshot {
                 scope: scope
@@ -184,18 +189,23 @@ impl Tier1Template {
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_owned)
                     .unwrap_or_else(|| format!("worm-snap-{incident_id}")),
-                base_generation: features.pre_infection_generation,
+                base_generation: if *base_generation == 0 {
+                    features.pre_infection_generation
+                } else {
+                    *base_generation
+                },
                 retain_secs: (*retain_secs)
                     .clamp(1, contracts::security_shield::MAX_WORM_RETAIN_SECS),
-                principal_id: features
-                    .principal_id
+                principal_id: principal_id
                     .as_deref()
+                    .or(features.principal_id.as_deref())
                     .unwrap_or(subject)
                     .to_owned(),
                 reason: reason.clone(),
             },
             Self::QuarantinePrincipal {
                 principal_id,
+                incident_id: tpl_incident_id,
                 worm_lock_id,
                 reason,
             } => Tier1Action::QuarantinePrincipal {
@@ -204,7 +214,7 @@ impl Tier1Template {
                     .or(features.principal_id.as_deref())
                     .unwrap_or(subject)
                     .to_owned(),
-                incident_id: incident_id.to_owned(),
+                incident_id: pick_non_empty(tpl_incident_id.as_deref(), incident_id),
                 worm_lock_id: worm_lock_id
                     .clone()
                     .or_else(|| Some(format!("worm-{incident_id}"))),
