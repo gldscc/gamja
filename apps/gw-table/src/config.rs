@@ -1,6 +1,12 @@
 //! Configuration for stateless `gamja-gw-table` (TOML + environment overrides).
 
 use contracts::secret::REDACTED;
+use gateway_kit::{
+    EnvReader, GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
+    GatewayRuntimeLimits, default_agent_wait_secs, default_connections, default_drain_secs,
+    default_metrics_bind, default_timeout_secs, default_true, load_gateway_config_from_env,
+    loopback_addr, read_gateway_config_file, resolve_relative_path, split_csv_entries,
+};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -9,15 +15,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
 };
-use transport::{
-    BootstrapConfig, EnvReader, default_agent_wait_secs, default_connections, default_drain_secs,
-    default_metrics_bind, default_timeout_secs, default_true,
-    gateway::{
-        GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
-        GatewayRuntimeLimits, load_gateway_config_from_env, read_gateway_config_file,
-    },
-    loopback_addr, resolve_relative_path, split_csv_entries,
-};
+use transport::BootstrapConfig;
 
 const BASE_SPEC: GatewayBaseSpec = GatewayBaseSpec {
     service_name: "gamja-gw-table",

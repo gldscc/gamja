@@ -13,14 +13,12 @@ pub use backend::ControllerBackend;
 pub use config::AutopilotAppConfig;
 pub use service::AutopilotService;
 
+use gateway_kit::{GatewayCliSpec, GatewayConfig, GatewayRuntime};
 use model::{Error, Result};
 use server::{AutopilotHttpServer, start_api_server, start_ops_server};
 use std::{ffi::OsString, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use subscriber::EventSubscriberHandle;
-use transport::{
-    BootstrapHandle, ControllerClient, GatewayCliSpec, GatewayConfig, GatewayRuntime,
-    MetricsServerHandle, bootstrap,
-};
+use transport::{BootstrapHandle, ControllerClient, MetricsServerHandle, bootstrap};
 
 const USAGE: &str = "Usage:
   gamja-autopilot serve [config.toml|config.json]
@@ -54,11 +52,11 @@ impl GatewayConfig for AutopilotAppConfig {
 
 /// Execute the `gamja-autopilot` CLI (`serve` | `check-config` | `probe`).
 pub fn run(args: &[OsString]) -> Result<()> {
-    transport::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
+    gateway_kit::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
 }
 
 fn serve_blocking(config: AutopilotAppConfig) -> Result<()> {
-    transport::run_async_gateway(
+    gateway_kit::run_async_gateway(
         GatewayRuntime::multi_thread(2),
         || async move {
             let node = AutopilotNode::start(config).await?;
@@ -206,7 +204,7 @@ impl AutopilotNode {
         {
             first_err = Some(e);
         }
-        transport::shutdown_runtime_async(
+        gateway_kit::shutdown_runtime_async(
             self.bootstrap.take(),
             self.ops_server.take(),
             &mut first_err,

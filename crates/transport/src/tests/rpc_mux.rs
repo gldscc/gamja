@@ -1,6 +1,6 @@
 use super::mtls_pair;
 use crate::{
-    ControllerHttpResponse, MultiplexServices, PeerRole, ServerConfig,
+    ControllerHttpResponse, MultiplexServices, ServerConfig,
     rpc::{
         RpcClient, RpcRequestBody,
         frame::{
@@ -14,6 +14,7 @@ use crate::{
 };
 use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
 use model::{DatasetId, OperationId, Result};
+use pki::PeerRole;
 use std::{
     io::{Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
@@ -95,7 +96,7 @@ fn quic_mtls_primary_tcp_fallback_and_streaming_integrity() -> Result<()> {
         &p.ca_pem,
     )?;
     let addr = srv.address();
-    let tls = crate::tls::client(&p.ca_pem, &p.cli_cert, &p.cli_key)?;
+    let tls = pki::tls::client(&p.ca_pem, &p.cli_cert, &p.cli_key)?;
     let mut h = HeaderMap::new();
     h.insert(
         CONTENT_TYPE,

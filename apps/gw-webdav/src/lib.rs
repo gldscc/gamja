@@ -14,9 +14,9 @@ pub use config::WebdavGatewayConfig;
 pub use gateway::WebdavGatewayNode;
 pub use storage::RemoteFilesStorage;
 
+use gateway_kit::{GatewayCliSpec, GatewayConfig, GatewayRuntime};
 use model::Result;
 use std::{ffi::OsString, path::Path};
-use transport::{GatewayCliSpec, GatewayConfig, GatewayRuntime};
 
 impl GatewayConfig for WebdavGatewayConfig {
     fn read(path: &Path) -> Result<Self> {
@@ -44,7 +44,7 @@ const CLI_SPEC: GatewayCliSpec = GatewayCliSpec::new(
 
 /// Execute the `gamja-gw-webdav` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
 pub fn run(args: &[OsString]) -> Result<()> {
-    transport::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
+    gateway_kit::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
 }
 
 fn runtime_for_config(config: &WebdavGatewayConfig) -> GatewayRuntime {
@@ -53,7 +53,7 @@ fn runtime_for_config(config: &WebdavGatewayConfig) -> GatewayRuntime {
 
 fn serve_blocking(config: WebdavGatewayConfig) -> Result<()> {
     let runtime = runtime_for_config(&config);
-    transport::run_async_gateway(
+    gateway_kit::run_async_gateway(
         runtime,
         || async move {
             let node = WebdavGatewayNode::start(config).await?;

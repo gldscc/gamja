@@ -22,12 +22,12 @@ use contracts::{
     events::{CloudEvent, EventSeverity},
     replication::{AuthorityTerm, ReplicaId, ReplicaRole, quorum_size},
 };
+use gateway_kit::SupervisedWorker;
 use model::{ChunkId, Error, Result};
+use pki::{PeerPrincipal, unix_now_ms};
 use std::{collections::BTreeMap, sync::Arc, thread, time::Duration};
 use transport::{
-    ControllerHttpResponse, SupervisedWorker,
-    control::{PromotionAuditReply, PromotionAuditRequest},
-    pki::{PeerPrincipal, unix_now_ms},
+    ControllerHttpResponse, control::PromotionAuditReply, control::PromotionAuditRequest,
 };
 
 const LIVE_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);

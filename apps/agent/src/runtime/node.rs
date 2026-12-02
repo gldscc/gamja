@@ -15,6 +15,7 @@ use contracts::{
     controller::TreePosition,
     replication::{ErasureScheme, ReplicaId, SegmentId, StripeManifest},
 };
+use gateway_kit::TaskSupervisor;
 use model::{Error, MutexExt, Result};
 use pool::{
     BitRotScrubber, DiskSpec, MicroStoreConfig, MicroStoreRouter, MicroStoreShard, ScrubReport,
@@ -24,7 +25,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use transport::{BootstrapHandle, MetricsServerHandle, ServerHandle, TaskSupervisor};
+use transport::{BootstrapHandle, MetricsServerHandle, ServerHandle};
 
 /// Static network and cluster identity of an [`AgentNode`].
 pub(super) struct AgentIdentity {

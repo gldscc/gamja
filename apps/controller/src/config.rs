@@ -6,6 +6,7 @@ use contracts::{
     replication::{ReplicaGroupId, ReplicaId, quorum_size},
 };
 use model::{Error, Result};
+use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, unix_now_secs};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -13,10 +14,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
 };
-use transport::{
-    bootstrap::write_pki_files_atomic,
-    pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_pop, unix_now_secs},
-};
+use transport::bootstrap::write_pki_files_atomic;
 
 pub const DEFAULT_HEARTBEAT_INTERVAL_MS: u64 = 300;
 pub const DEFAULT_ELECTION_TIMEOUT_MIN_MS: u64 = 1_200;

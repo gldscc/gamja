@@ -22,14 +22,15 @@ use contracts::{
     controller::{ControllerPeerStatus, LeaderRedirect},
     replication::{AuthorityTerm, ReplicaId},
 };
+use gateway_kit::{ShutdownSignal, SupervisedWorker};
 use model::{MutexExt, Result};
+use pki::unix_now_ms;
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
-use transport::{ShutdownSignal, SupervisedWorker, pki::unix_now_ms};
 use types::{ConsensusState, PeerProgress, ProposeQueue, random_election_timeout};
 use zeroize::Zeroizing;
 

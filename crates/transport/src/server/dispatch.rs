@@ -315,7 +315,7 @@ async fn dispatch_replication(
     let principal = request.peer().map(|p| &p.principal);
     if state.services.control.controller_api.is_some()
         && state.config.enforces_role_rbac()
-        && principal.is_none_or(|p| p.role != crate::pki::PeerRole::Controller)
+        && principal.is_none_or(|p| p.role != pki::PeerRole::Controller)
     {
         return reply_error(Error::Unauthorized);
     }
@@ -466,9 +466,7 @@ async fn dispatch_controller_json(
         let Some(ref principal) = peer else {
             return json_error_response(401, "mTLS SPIFFE peer certificate required");
         };
-        if path.starts_with("/v1/ctrl/consensus/")
-            && principal.role != crate::pki::PeerRole::Controller
-        {
+        if path.starts_with("/v1/ctrl/consensus/") && principal.role != pki::PeerRole::Controller {
             return json_error_response(403, "controller consensus requires PeerRole::Controller");
         }
     }

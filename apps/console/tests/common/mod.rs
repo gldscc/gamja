@@ -23,6 +23,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Method, Response, service::service_fn};
 use hyper_util::rt::TokioIo;
 use model::{ChunkId, DatasetId, Error, Result};
+use pki::{CaAuthority, LeafCertSpec, generate_keypair_and_pop, unix_now_secs};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -42,9 +43,7 @@ use transport::{
     CatalogServices, ControllerHandler, ControllerHttpResponse as Chr, CreateTableRequest,
     DeleteTableRequest, DescribeTableRequest, FilesServices, ListTablesReply, MultiplexServices,
     ObjectServices, ServerConfig, ServerHandle, StateServices, TableDirectoryRequest,
-    TableServices,
-    pki::{CaAuthority, LeafCertSpec, generate_keypair_and_pop, unix_now_secs},
-    start_controller_tls, start_multiplex, start_multiplex_tls,
+    TableServices, start_controller_tls, start_multiplex, start_multiplex_tls,
 };
 
 pub const AGENT_TOKEN: &str = "gamja-console-integration-token-32b";

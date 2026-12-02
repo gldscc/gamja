@@ -1,4 +1,5 @@
 use model::{Error, Result};
+use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop, unix_now_secs};
 use std::{
     fs,
     io::{Read, Write},
@@ -7,10 +8,6 @@ use std::{
     process::Command,
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
-};
-use transport::{
-    PeerRole,
-    pki::{CaAuthority, LeafCertSpec, generate_keypair_and_pop, unix_now_secs},
 };
 
 pub struct CertBundle {

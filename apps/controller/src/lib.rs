@@ -29,14 +29,14 @@ use contracts::{
     controller::{JoinTokenSpec, PeerRole},
 };
 use failover::FailoverReconciler;
+use gateway_kit::SupervisedWorker;
 use model::{Error, Result};
 use std::{ffi::OsString, net::SocketAddr, path::Path, sync::Arc, time::Duration};
 use store::ControllerStore;
 use transport::{
     ControllerClient, MetricsServerHandle, MetricsSnapshot, MultiplexServices, ServerConfig,
-    ServerHandle, SupervisedWorker,
-    control::{self, Client, Request},
-    start_controller_tls, start_metrics_server,
+    ServerHandle, control, control::Client, control::Request, start_controller_tls,
+    start_metrics_server,
 };
 
 /// Running `gamja-controller` node handle (`:7443` mTLS + optional `:9090` probes/metrics + consensus).
@@ -422,7 +422,7 @@ fn serve_ha(mut config: ControllerConfig) -> Result<()> {
 async fn wait_for_controller_shutdown(node: &ControllerNode) -> Result<()> {
     let mut watch = tokio::time::interval(Duration::from_secs(1));
     watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let shutdown = transport::wait_shutdown_signal();
+    let shutdown = gateway_kit::wait_shutdown_signal();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {

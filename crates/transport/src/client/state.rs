@@ -30,14 +30,14 @@ impl StateClient {
         client_certificate_pem: &[u8],
         client_key_pem: &[u8],
     ) -> Result<Self> {
-        let tls = crate::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
+        let tls = pki::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
         Self::with_tls_config(config, namespace, Some(tls))
     }
 
     pub(crate) fn with_tls_config(
         config: ClientConfig,
         namespace: impl AsRef<str>,
-        tls: Option<crate::tls::ClientTlsConfig>,
+        tls: Option<pki::tls::ClientTlsConfig>,
     ) -> Result<Self> {
         let namespace = namespace.as_ref();
         rbac::validate_state_namespace(namespace)?;

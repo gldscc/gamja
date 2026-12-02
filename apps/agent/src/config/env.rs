@@ -4,9 +4,10 @@ use super::{
     StorageSettings, helpers::parse_hex16,
 };
 use contracts::replication::ReplicaId;
+use gateway_kit::EnvReader;
 use model::{Error, Result};
 use std::path::PathBuf;
-use transport::{BootstrapConfig, BootstrapMode, EnvReader};
+use transport::{BootstrapConfig, BootstrapMode};
 
 impl AgentConfig {
     /// Build configuration solely from environment variables (for Docker Compose / K8s / E2E).

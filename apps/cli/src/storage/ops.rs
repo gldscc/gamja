@@ -290,7 +290,7 @@ pub(super) fn run_block(args: &[OsString]) -> Result<()> {
         }
         [cmd, certificate] if cmd == "peer-writer" => {
             let cert = read_bounded(Path::new(certificate), 128 * 1024)?;
-            let id = transport::peer_writer_identity(&cert)?;
+            let id = pki::peer_writer_identity(&cert)?;
             println!("{}", encode_hex(&id));
             Ok(())
         }

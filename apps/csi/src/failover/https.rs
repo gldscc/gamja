@@ -4,11 +4,11 @@ use http::{Method, StatusCode, Uri, header};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use model::{Error, Result};
+use pki::{https_client_config_with_ca, parse_server_name};
 use rustls::ClientConfig;
 use std::{future::Future, path::Path, sync::Arc, time::Duration};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
-use transport::bootstrap::{https_client_config_with_ca, parse_server_name};
 use zeroize::Zeroizing;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -109,7 +109,7 @@ impl Agent {
                 let tcp = TcpStream::connect((host.as_str(), port))
                     .await
                     .map_err(|_| unavailable(failure))?;
-                let _ = transport::net::configure_low_latency_tcp(&tcp);
+                let _ = streaming::net::configure_low_latency_tcp(&tcp);
                 let connector = TlsConnector::from(tls);
                 let stream = connector
                     .connect(server_name, tcp)

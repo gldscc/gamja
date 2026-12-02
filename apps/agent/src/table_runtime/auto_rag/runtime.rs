@@ -9,6 +9,7 @@ use contracts::{
     events::CloudEvent,
     table::{TableId, TableSchema},
 };
+use gateway_kit::ShutdownSignal;
 use model::{DatasetId, Error, Result, io};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,7 +26,6 @@ use table::{
     },
     engine::TableEngine,
 };
-use transport::ShutdownSignal;
 
 /// Snapshot of the agent-local P2 Auto-RAG queue and execution counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

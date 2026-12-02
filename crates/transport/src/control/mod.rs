@@ -52,7 +52,7 @@ impl Client {
         let tls = settings.tls.as_ref().map(TlsFiles::read).transpose()?;
         let tls = tls
             .as_ref()
-            .map(|[ca, cert, key]| crate::tls::client(ca, cert, key))
+            .map(|[ca, cert, key]| pki::tls::client(ca, cert, key))
             .transpose()?;
         Ok(Self(Connection::control(&settings.address, token, tls)?))
     }
@@ -75,7 +75,7 @@ pub fn start(
     let tls = tls.map(TlsFiles::read).transpose()?;
     let tls = tls
         .as_ref()
-        .map(|[ca, cert, key]| crate::tls::server(cert, key, ca))
+        .map(|[ca, cert, key]| pki::tls::server(cert, key, ca))
         .transpose()?;
     if tls.is_none() && !config.bind.ip().is_loopback() {
         return Err(Error::InvalidArgument(

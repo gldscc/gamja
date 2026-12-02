@@ -14,9 +14,9 @@ mod shield_auth;
 pub use config::S3GatewayConfig;
 pub use gateway::S3GatewayNode;
 
+use gateway_kit::{GatewayCliSpec, GatewayConfig, GatewayRuntime};
 use model::Result;
 use std::{ffi::OsString, path::Path};
-use transport::{GatewayCliSpec, GatewayConfig, GatewayRuntime};
 
 impl GatewayConfig for S3GatewayConfig {
     fn read(path: &Path) -> Result<Self> {
@@ -44,7 +44,7 @@ const CLI_SPEC: GatewayCliSpec = GatewayCliSpec::new(
 
 /// Execute the `gamja-gw-s3` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
 pub fn run(args: &[OsString]) -> Result<()> {
-    transport::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
+    gateway_kit::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
 }
 
 fn runtime_for_config(config: &S3GatewayConfig) -> GatewayRuntime {
@@ -53,7 +53,7 @@ fn runtime_for_config(config: &S3GatewayConfig) -> GatewayRuntime {
 
 fn serve_blocking(config: S3GatewayConfig) -> Result<()> {
     let runtime = runtime_for_config(&config);
-    transport::run_async_gateway_with_exit(
+    gateway_kit::run_async_gateway_with_exit(
         runtime,
         || async move {
             let node = S3GatewayNode::start(config).await?;

@@ -26,9 +26,6 @@ pub const CREDIT_UNIT_BYTES: usize = 4096;
 /// Default per-connection initial credit window (16 MiB = 4096 * 4 KiB units).
 pub const DEFAULT_WINDOW_BYTES: usize = 16 * 1024 * 1024;
 
-/// TLS ALPN protocol identifier for `:7000` `GJRPC01` (QUIC & TCP mux).
-pub const ALPN_GJRPC01: &[u8] = b"gamja-gjrpc01";
-
 pub const QOS_MASK: u8 = 0b0000_0011;
 pub const FLAG_RESPONSE: u8 = 1 << 2;
 pub const FLAG_ERROR: u8 = 1 << 3;

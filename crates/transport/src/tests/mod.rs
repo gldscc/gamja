@@ -36,16 +36,16 @@ pub(crate) struct MtlsPair {
 
 pub(crate) fn mtls_pair(
     cn: &str,
-    srv_role: crate::PeerRole,
-    cli_role: crate::PeerRole,
+    srv_role: pki::PeerRole,
+    cli_role: pki::PeerRole,
 ) -> Result<MtlsPair> {
-    let now = crate::unix_now_secs();
-    let (ca_mat, ca) = crate::CaAuthority::generate(cn, now)?;
-    let skp = crate::generate_keypair_and_pop(|_| vec![])?;
-    let ckp = crate::generate_keypair_and_pop(|_| vec![])?;
+    let now = pki::unix_now_secs();
+    let (ca_mat, ca) = pki::CaAuthority::generate(cn, now)?;
+    let skp = pki::generate_keypair_and_pop(|_| vec![])?;
+    let ckp = pki::generate_keypair_and_pop(|_| vec![])?;
     let dns = ["localhost".to_owned()];
     let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
-    let sc = ca.sign_leaf(&crate::LeafCertSpec {
+    let sc = ca.sign_leaf(&pki::LeafCertSpec {
         serial: 1,
         role: srv_role,
         node_id: "srv-1",
@@ -55,7 +55,7 @@ pub(crate) fn mtls_pair(
         ttl_secs: 3600,
         now_unix_secs: now,
     })?;
-    let cc = ca.sign_leaf(&crate::LeafCertSpec {
+    let cc = ca.sign_leaf(&pki::LeafCertSpec {
         serial: 2,
         role: cli_role,
         node_id: "cli-1",

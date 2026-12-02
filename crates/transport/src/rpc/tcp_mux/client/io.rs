@@ -18,7 +18,7 @@ pub(super) async fn connect_tcp(addr: SocketAddr, timeout: Duration) -> Result<T
         .await
         .map_err(|_| Error::OutcomeUnknown("RPC TCP connect timed out".into()))?
         .map_err(|_| Error::OutcomeUnknown("RPC TCP connect failed".into()))?;
-    let _ = crate::net::configure_low_latency_tcp(&tcp);
+    let _ = streaming::net::configure_low_latency_tcp(&tcp);
     Ok(tcp)
 }
 

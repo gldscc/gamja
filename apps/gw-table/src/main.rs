@@ -2,5 +2,5 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    transport::run_daemon_main("gamja-gw-table", gamja_gw_table::run)
+    gateway_kit::run_daemon_main("gamja-gw-table", gamja_gw_table::run)
 }

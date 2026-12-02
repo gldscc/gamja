@@ -15,11 +15,8 @@ use contracts::controller::{
     RenewReply, RenewRequest, RevokeJoinTokenRequest,
 };
 use model::MutexExt;
-use transport::{
-    ControllerHttpResponse,
-    control::{Owner, Placement},
-    pki::{JoinToken, PeerPrincipal, unix_now_secs},
-};
+use pki::{JoinToken, PeerPrincipal, unix_now_secs};
+use transport::{ControllerHttpResponse, control::Owner, control::Placement};
 
 pub(crate) fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerHttpResponse {
     if let Err(err) = state.consensus.require_leader() {

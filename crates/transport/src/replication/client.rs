@@ -39,7 +39,7 @@ impl ReplicationClient {
         client_key_pem: &[u8],
     ) -> Result<Self> {
         replica.validate()?;
-        let tls = crate::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
+        let tls = pki::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
         Ok(Self {
             replica,
             connection: Connection::replication_peer(config, Some(tls))?,

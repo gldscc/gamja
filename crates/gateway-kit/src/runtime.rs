@@ -4,9 +4,9 @@ use model::{Error, Result};
 use std::{future::Future, time::Duration};
 
 const IO_WORKER_THREADS_ENV: &str = "GAMJA_IO_WORKER_THREADS";
-pub(super) const DEFAULT_IO_WORKER_MIN: usize = 2;
-pub(super) const DEFAULT_IO_WORKER_MAX: usize = 16;
-pub(super) const ENV_IO_WORKER_MAX: usize = 64;
+pub(crate) const DEFAULT_IO_WORKER_MIN: usize = 2;
+pub(crate) const DEFAULT_IO_WORKER_MAX: usize = 16;
+pub(crate) const ENV_IO_WORKER_MAX: usize = 64;
 
 /// Compute the CPU-aware default Tokio multi-thread I/O worker count.
 ///
@@ -16,7 +16,7 @@ pub fn default_io_worker_threads() -> usize {
     resolve_io_worker_threads(std::env::var(IO_WORKER_THREADS_ENV).ok().as_deref())
 }
 
-pub(super) fn resolve_io_worker_threads(env_override: Option<&str>) -> usize {
+pub(crate) fn resolve_io_worker_threads(env_override: Option<&str>) -> usize {
     if let Some(raw) = env_override.map(str::trim).filter(|s| !s.is_empty())
         && let Ok(parsed) = raw.parse::<usize>()
         && parsed >= 1
@@ -97,14 +97,14 @@ impl GatewayRuntime {
         max_blocking_workers
     }
 
-    pub(super) fn shutdown_timeout(self) -> Duration {
+    pub(crate) fn shutdown_timeout(self) -> Duration {
         let Self::MultiThread {
             shutdown_timeout, ..
         } = self;
         shutdown_timeout
     }
 
-    pub(super) fn build(self) -> Result<tokio::runtime::Runtime> {
+    pub(crate) fn build(self) -> Result<tokio::runtime::Runtime> {
         let Self::MultiThread {
             worker_threads,
             max_blocking_workers,

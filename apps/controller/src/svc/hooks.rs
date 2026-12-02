@@ -8,10 +8,11 @@ use contracts::events::{
     CloudEvent, EventSeverity, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry,
     OutboxEventRecord,
 };
+use gateway_kit::{ShutdownSignal, SupervisedWorker};
 use hooks::{HookDispatcherConfig, HookEngine, HookError};
 use model::{Error, Result};
+use pki::unix_now_ms;
 use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
-use transport::{ShutdownSignal, SupervisedWorker, pki::unix_now_ms};
 
 /// Thread-safe wrapper synchronizing `crates/hooks::HookEngine` with Raft-persisted hook configs & DLQ.
 pub struct ControllerHooks {

@@ -17,11 +17,11 @@ use contracts::{
     replication::ReplicaId,
 };
 use model::Result;
+use pki::{PeerPrincipal, unix_now_ms};
 use std::collections::BTreeMap;
 use transport::{
-    ControllerHttpResponse,
-    control::{LivenessDeltaReply, TreePositionReply, TreePositionRequest},
-    pki::{PeerPrincipal, unix_now_ms},
+    ControllerHttpResponse, control::LivenessDeltaReply, control::TreePositionReply,
+    control::TreePositionRequest,
 };
 
 /// Build the sorted, deduplicated list of live (non-`Fenced`) node IDs for deterministic `k = 32` tree routing.

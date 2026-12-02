@@ -10,6 +10,10 @@ use crate::{
     shield_auth::GatewayCredentialProvider,
 };
 use contracts::{ObjectService, events::CloudEvent, security_shield::QuarantinedPrincipal};
+use gateway_kit::{
+    bootstrap_gateway_async, capture_error, remaining_drain, shutdown_runtime_async,
+    start_gateway_metrics,
+};
 use model::{DatasetId, Error, Result};
 use std::{
     collections::BTreeMap,
@@ -25,10 +29,7 @@ use tokio::{
     sync::{oneshot, watch},
     task::JoinHandle,
 };
-use transport::{
-    BootstrapHandle, MetricsServerHandle, bootstrap_gateway_async, capture_error, remaining_drain,
-    shutdown_runtime_async, start_gateway_metrics,
-};
+use transport::{BootstrapHandle, MetricsServerHandle};
 
 /// Running stateless `gamja-gw-s3` server handle.
 pub struct S3GatewayNode {

@@ -70,10 +70,7 @@ impl BlobPort for ConcurrentBlob {
 #[test]
 fn multithread_server_io_workers_and_concurrent_connections() -> Result<()> {
     let mut cfg = ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, 7000)));
-    assert_eq!(
-        resolve_server_io_workers(&cfg),
-        crate::gateway::default_io_worker_threads().min(16)
-    );
+    assert_eq!(resolve_server_io_workers(&cfg), default_server_io_workers());
     cfg.io_worker_threads = Some(5);
     assert_eq!(resolve_server_io_workers(&cfg), 5);
 
@@ -121,9 +118,8 @@ fn multithread_server_io_workers_and_concurrent_connections() -> Result<()> {
 
 #[test]
 fn controller_mtls_http1_drains_inflight_request_and_closes_idle_keepalive() -> Result<()> {
-    use crate::{
-        ControllerHandler, ControllerHttpResponse, PeerRole, rpc::http_ctrl::HttpCtrlClient,
-    };
+    use crate::{ControllerHandler, ControllerHttpResponse, rpc::http_ctrl::HttpCtrlClient};
+    use pki::PeerRole;
 
     let p = crate::tests::mtls_pair("http1-drain-ca", PeerRole::Controller, PeerRole::Controller)?;
     let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
@@ -155,7 +151,7 @@ fn controller_mtls_http1_drains_inflight_request_and_closes_idle_keepalive() -> 
         &p.ca_pem,
     )?;
     let origin = format!("https://127.0.0.1:{}", srv.address().port());
-    let cli_tls = crate::tls::client(&p.ca_pem, &p.cli_cert, &p.cli_key)?;
+    let cli_tls = pki::tls::client(&p.ca_pem, &p.cli_cert, &p.cli_key)?;
     let cli = HttpCtrlClient::new(cli_tls.http_config);
 
     // Warm up a keep-alive connection first, then launch an in-flight request that blocks on `release`.

@@ -10,14 +10,12 @@ use contracts::{
     containers::{Directory, Kind as ContainerKind},
     controller::{DiscoverRequest, WatchTopologyDeltaRequest},
 };
+use gateway_kit::{ShutdownSignal, TaskSupervisor};
 use model::{DatasetId, Result};
+use pki::unix_now_ms;
 use pool::BitRotScrubber;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
-use transport::{
-    ControllerClient, ShutdownSignal, TaskSupervisor,
-    control::{GroupPromotionResult, PromotionAuditRequest},
-    pki::unix_now_ms,
-};
+use transport::{ControllerClient, control::GroupPromotionResult, control::PromotionAuditRequest};
 
 pub(super) fn epoch_watch_loop(
     controller: ControllerClient,

@@ -1,0 +1,26 @@
+[package]
+name = "pki"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+model = { path = "../model" }
+contracts = { path = "../contracts" }
+blake3.workspace = true
+constant_time_eq.workspace = true
+der = { version = "0.8.3", default-features = false, features = ["oid"] }
+getrandom.workspace = true
+pem-rfc7468 = { version = "1.0.0", default-features = false, features = ["alloc"] }
+ring.workspace = true
+rustls = { workspace = true, features = ["std", "ring"] }
+tokio-rustls = { workspace = true, features = ["ring"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+rustls-webpki = { version = "0.103.16", default-features = false, features = ["std", "ring"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

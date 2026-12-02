@@ -23,6 +23,7 @@ use gamja_agent::{
     AgentNode,
     table_runtime::{GsiRecordSink, PoolColdVectorTier, TableRuntime, TableRuntimeConfig},
 };
+use gateway_kit::TaskSupervisor;
 use model::{Error, Result};
 use pool::{
     approval::{Owner, Runtime},
@@ -45,7 +46,7 @@ use table::{
     },
     workers::SpfreshMaintainer,
 };
-use transport::{AgentClient, ClientConfig, TableClient, TableSplitPort, TaskSupervisor};
+use transport::{AgentClient, ClientConfig, TableClient, TableSplitPort};
 use volume::Limits;
 
 const TOK: &str = "gamja-agent-table-vector-runtime-32b";

@@ -12,6 +12,7 @@ use contracts::{
     replication::{AuthorityTerm, ReconcileReport, ReplicaId, ReplicaRole, ReplicationStatus},
     table::TableTelemetrySummary,
 };
+use gateway_kit::ShutdownSignal;
 use model::{Error, MutexExt, Result};
 use std::{
     collections::BTreeMap,
@@ -22,7 +23,7 @@ use std::{
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use transport::{RpcMetrics, ShutdownSignal};
+use transport::RpcMetrics;
 
 /// Live implementation of [`AgentAdmin`] backed by local `pool::approval::Owner` & `volume::Store`.
 pub struct AgentAdminService {

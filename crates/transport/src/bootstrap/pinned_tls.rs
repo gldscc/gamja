@@ -1,6 +1,6 @@
-use crate::pki::{PeerRole, cert_sha256_pin, extract_peer_principal};
 use constant_time_eq::constant_time_eq_32;
 use model::{Error, Result};
+use pki::{PeerRole, cert_sha256_pin, extract_peer_principal};
 use rustls::{
     CertificateError, ClientConfig, ClientConnection, DigitallySignedStruct, Error as TlsError,
     SignatureScheme, StreamOwned,
@@ -121,7 +121,7 @@ impl ServerCertVerifier for PinnedCaVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
-        let algs = crate::tls::ring_signature_algorithms();
+        let algs = pki::tls::ring_signature_algorithms();
         verify_tls12_signature(message, cert, dss, &algs)
     }
 
@@ -131,12 +131,12 @@ impl ServerCertVerifier for PinnedCaVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
-        let algs = crate::tls::ring_signature_algorithms();
+        let algs = pki::tls::ring_signature_algorithms();
         verify_tls13_signature(message, cert, dss, &algs)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        crate::tls::ring_signature_algorithms().supported_schemes()
+        pki::tls::ring_signature_algorithms().supported_schemes()
     }
 }
 
@@ -150,7 +150,7 @@ pub fn pinned_tls_client_config(
     } else {
         PinnedCaVerifier::without_role_check(ca_sha256_pin)
     };
-    crate::tls::https_client_config_with_verifier(Arc::new(verifier))
+    pki::tls::https_client_config_with_verifier(Arc::new(verifier))
 }
 
 /// Execute a single bounded HTTP/1.1 JSON `POST` over TLS verified strictly by [`PinnedCaVerifier`].
@@ -167,12 +167,12 @@ pub(crate) fn pinned_https_post_json(
     let sock_addr = resolve_first_addr(&host, port)?;
     let tcp = TcpStream::connect_timeout(&sock_addr, timeout)
         .map_err(|e| Error::OutcomeUnknown(format!("controller connect failed: {e}")))?;
-    crate::net::configure_low_latency_tcp(&tcp)?;
+    streaming::net::configure_low_latency_tcp(&tcp)?;
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
 
     let tls_cfg = pinned_tls_client_config(ca_sha256_pin, true)?;
-    let server_name = crate::tls::parse_server_name(&host)?;
+    let server_name = pki::tls::parse_server_name(&host)?;
     let conn = ClientConnection::new(tls_cfg, server_name)
         .map_err(|e| Error::invalid_input("invalid controller TLS client setup", e))?;
     let mut stream = StreamOwned::new(conn, tcp);

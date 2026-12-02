@@ -22,6 +22,10 @@ use contracts::{
 };
 use gamja_agent::{AgentConfig, AgentNode};
 use model::{DatasetId, Error, ObjectCondition, Result};
+use pki::{
+    CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop,
+    unix_now_secs,
+};
 use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
 use serde::de::DeserializeOwned;
 use std::{
@@ -38,10 +42,6 @@ use std::{
 use transport::{
     AgentClient, CatalogClient, ClientConfig, FilesClient, ObjectClient, StateClient,
     bootstrap::write_pki_files_atomic,
-    pki::{
-        CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop,
-        unix_now_secs,
-    },
 };
 
 pub(crate) fn j<T: DeserializeOwned>(s: &str) -> T {

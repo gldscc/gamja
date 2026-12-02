@@ -7,6 +7,7 @@ use contracts::replication::{
     AuthorityTerm, ErasureScheme, MAX_REPLICAS_PER_GROUP, MAX_SEGMENT_BYTES, ReconcilePolicy,
     ReplicaGroupId, ReplicaId, ReplicaRole,
 };
+use gateway_kit::default_true;
 use model::{Error, Result};
 use placement::replication::MAX_REPLICATION_TARGETS;
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use transport::{ClientConfig, ReplicationClient, default_true};
+use transport::{ClientConfig, ReplicationClient};
 
 const fn default_term() -> u64 {
     1

@@ -1,11 +1,11 @@
 use super::super::{PeerConnection, ServerState, dispatch::serve_http_connection};
 use crate::{
     http_server::wait_for_shutdown_signal,
-    pki::extract_peer_principal,
     rpc::{quic, tcp_mux},
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use model::Result;
+use pki::extract_peer_principal;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 
@@ -18,14 +18,14 @@ pub(super) fn reload_tls(
     key_pem: &[u8],
     client_ca_pem: &[u8],
 ) -> Result<()> {
-    let next = crate::tls::server_with_client_auth(
+    let next = pki::tls::server_with_client_auth(
         certificate_pem,
         key_pem,
         client_ca_pem,
         allow_unauthenticated_client,
     )?;
     if let Some(ep) = quic.load().as_ref() {
-        let rpc_cfg = crate::tls::server_rpc_config(
+        let rpc_cfg = pki::tls::server_rpc_config(
             certificate_pem,
             key_pem,
             client_ca_pem,
@@ -87,9 +87,7 @@ pub(super) async fn accept_tls_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pki::{
-        CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop, unix_now_secs,
-    };
+    use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop, unix_now_secs};
     use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
@@ -122,7 +120,7 @@ mod tests {
             now_unix_secs: now,
         })?;
 
-        let initial = crate::tls::server_with_client_auth(
+        let initial = pki::tls::server_with_client_auth(
             leaf1.cert_pem.as_bytes(),
             kp1.key_pem.as_bytes(),
             ca1_mat.cert_pem.as_bytes(),

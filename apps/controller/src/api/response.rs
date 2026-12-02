@@ -1,9 +1,10 @@
 use crate::consensus::ProposeError;
 use contracts::controller::{LeaderRedirect, PeerRole};
 use model::Error;
+use pki::PeerPrincipal;
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
-use transport::{ControllerHttpRequest, ControllerHttpResponse, http_json, pki::PeerPrincipal};
+use transport::{ControllerHttpRequest, ControllerHttpResponse, http_json};
 
 pub(crate) fn require_roles<'a>(
     peer: Option<&'a PeerPrincipal>,

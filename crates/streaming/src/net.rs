@@ -129,4 +129,33 @@ mod tests {
         assert_eq!(peer_second, client_addr);
         assert!(accepted_second.nodelay().unwrap());
     }
+
+    #[test]
+    fn configure_low_latency_tcp_sets_nodelay_on_std_stream() {
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::net::TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+
+        configure_low_latency_tcp(&client).unwrap();
+        configure_low_latency_tcp(&server).unwrap();
+
+        assert!(client.nodelay().unwrap());
+        assert!(server.nodelay().unwrap());
+    }
+
+    #[tokio::test]
+    async fn configure_low_latency_tcp_sets_nodelay_on_tokio_stream() {
+        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = accept_resilient(&listener).await;
+
+        configure_low_latency_tcp(&client).unwrap();
+
+        assert!(client.nodelay().unwrap());
+        assert!(server.nodelay().unwrap());
+    }
 }

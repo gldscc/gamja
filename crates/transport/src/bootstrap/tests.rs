@@ -1,5 +1,5 @@
 use super::*;
-use crate::pki::{
+use pki::{
     CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop,
     unix_now_secs,
 };

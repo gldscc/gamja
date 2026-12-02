@@ -57,20 +57,20 @@ impl CatalogClient {
         client_certificate_pem: &[u8],
         client_key_pem: &[u8],
     ) -> Result<Self> {
-        let tls = crate::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
+        let tls = pki::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
         Self::with_tls_config(config, Some(tls))
     }
 
     pub(crate) fn with_tls_config(
         config: ClientConfig,
-        tls: Option<crate::tls::ClientTlsConfig>,
+        tls: Option<pki::tls::ClientTlsConfig>,
     ) -> Result<Self> {
         Self::with_timings(config, tls, CatalogTimings::default())
     }
 
     pub(super) fn with_timings(
         config: ClientConfig,
-        tls: Option<crate::tls::ClientTlsConfig>,
+        tls: Option<pki::tls::ClientTlsConfig>,
         timings: CatalogTimings,
     ) -> Result<Self> {
         let connection = Connection::peer(config, tls)?;

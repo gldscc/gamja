@@ -9,20 +9,18 @@ publish.workspace = true
 arc-swap.workspace = true
 model = { path = "../model" }
 contracts = { path = "../contracts", features = ["async-admission"] }
+pki = { path = "../pki" }
 streaming = { path = "../streaming", features = ["http"] }
 blake3.workspace = true
 bytes.workspace = true
 constant_time_eq.workspace = true
-der = { version = "0.8.3", default-features = false, features = ["oid"] }
 getrandom.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server", "client"] }
 hyper-util = { workspace = true, features = ["tokio"] }
-pem-rfc7468 = { version = "1.0.0", default-features = false, features = ["alloc"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-ring.workspace = true
 rustls-webpki = { version = "0.103.16", default-features = false, features = ["std", "ring"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "signal"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
 tokio-stream.workspace = true
 rustls = { workspace = true, features = ["std", "ring"] }
 tokio-rustls = { workspace = true, features = ["ring"] }

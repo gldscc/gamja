@@ -15,18 +15,15 @@ pub(crate) use types::RegistryRole;
 pub use types::{AuthSettings, BootstrapSettings};
 
 use domains::{validate_autopilot_settings, validate_upload_limits};
+use gateway_kit::{
+    GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
+    load_gateway_config_from_env, read_gateway_config_file, resolve_relative_path,
+};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-};
-use transport::{
-    gateway::{
-        GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
-        load_gateway_config_from_env, read_gateway_config_file,
-    },
-    resolve_relative_path,
 };
 use types::{
     default_agent_wait_secs, default_bind, default_drain_secs, default_history_samples,

@@ -128,11 +128,11 @@ impl HttpCtrlClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::PeerRole;
     use http_body_util::{BodyExt, Full};
     use hyper::{Request, Response, body::SizeHint, header::CONTENT_LENGTH, service::service_fn};
     use hyper_util::rt::TokioIo;
     use model::MutexExt;
+    use pki::PeerRole;
     use std::sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -146,8 +146,8 @@ mod tests {
     fn test_mtls() -> Result<(tokio_rustls::TlsAcceptor, Arc<rustls::ClientConfig>)> {
         let p =
             crate::tests::mtls_pair("http-ctrl-test", PeerRole::Controller, PeerRole::Controller)?;
-        let acc = crate::tls::server_with_client_auth(&p.srv_cert, &p.srv_key, &p.ca_pem, true)?;
-        let cli = crate::tls::client(&p.ca_pem, &p.cli_cert, &p.cli_key)?;
+        let acc = pki::tls::server_with_client_auth(&p.srv_cert, &p.srv_key, &p.ca_pem, true)?;
+        let cli = pki::tls::client(&p.ca_pem, &p.cli_cert, &p.cli_key)?;
         Ok((acc, cli.http_config))
     }
 

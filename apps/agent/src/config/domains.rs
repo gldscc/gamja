@@ -6,6 +6,7 @@ use super::{
     helpers::{parse_hex16, valid_domain_id},
 };
 use contracts::replication::ReplicaId;
+use gateway_kit::validate_distinct_metrics_port;
 use model::{Error, Result};
 use placement::{MediaClass, TierRole};
 use std::{
@@ -13,7 +14,6 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
 };
-use transport::validate_distinct_metrics_port;
 
 /// Node identity, failure-domain rack, replica ID, and expected pool identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,7 +192,7 @@ pub(super) fn validate_agent_identity(
     replica_id: Option<ReplicaId>,
     expected_pool_id: Option<&str>,
 ) -> Result<()> {
-    transport::pki::validate_node_id(node_id)?;
+    pki::validate_node_id(node_id)?;
     if !rack.is_empty() && !valid_domain_id(rack) {
         return Err(Error::InvalidArgument("invalid rack identifier"));
     }

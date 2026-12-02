@@ -4,14 +4,13 @@ use crate::{
     lifecycle::{ApprovalWorkers, ReplicationCluster},
 };
 use contracts::admission::Credits;
+use gateway_kit::ShutdownSignal;
 use model::{DatasetId, Error, Result};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use transport::{
-    BootstrapHandle, PkiMaterial, ServerHandle, ShutdownSignal, TlsReloadCallback, bootstrap,
-};
+use transport::{BootstrapHandle, PkiMaterial, ServerHandle, TlsReloadCallback, bootstrap};
 use zeroize::Zeroizing;
 
 pub(super) struct StoragePlane {

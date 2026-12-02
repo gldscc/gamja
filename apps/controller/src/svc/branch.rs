@@ -11,8 +11,8 @@ use contracts::{
     controller::PeerRole,
 };
 use model::{Error, Result};
+use pki::unix_now_ms;
 use std::sync::Arc;
-use transport::pki::unix_now_ms;
 
 /// Synchronous control-plane branch catalog service implementing [`BranchPort`].
 pub struct BranchService<'a> {

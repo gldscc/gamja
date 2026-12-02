@@ -8,8 +8,8 @@ use contracts::{
     unified_view::{CreateProjectionReq, DeleteProjectionReq, ProjectionId, ProjectionRef},
 };
 use model::Result;
+use pki::unix_now_ms;
 use std::sync::Arc;
-use transport::pki::unix_now_ms;
 
 /// Synchronous control-plane projection catalog service backed by controller Raft state.
 pub struct ProjectionService<'a> {

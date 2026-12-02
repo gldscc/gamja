@@ -11,11 +11,9 @@ use contracts::{
     controller::{AgentRecord, HeartbeatReply, HeartbeatRequest, PeerRole, ReplicaGroupRecord},
     replication::ReplicaRole,
 };
+use pki::{PeerPrincipal, unix_now_ms};
 use std::sync::Arc;
-use transport::{
-    ControllerHttpResponse,
-    pki::{PeerPrincipal, unix_now_ms},
-};
+use transport::ControllerHttpResponse;
 
 pub(super) fn handle_agent_heartbeat(
     state: &ApiState,

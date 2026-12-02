@@ -1,5 +1,6 @@
+#![forbid(unsafe_code)]
 //! Embedded ECDSA P-256 (`SHA256withECDSA`) X.509v3 CA, key-stays-on-node PoP,
-//! join-token codec, and SPIFFE URI SAN extraction for mTLS RBAC.
+//! join-token codec, SPIFFE URI SAN extraction for mTLS RBAC, and `rustls` TLS builders.
 //!
 //! Every leaf certificate issued for Gamja cluster mTLS carries:
 //! - ECDSA P-256 (`prime256v1`) key and `ecdsa-with-SHA256` signature (compatible with
@@ -13,6 +14,7 @@
 //! computed alongside the parsed SPIFFE principal for Block writer authorization.
 
 mod ca;
+pub mod tls;
 mod token;
 mod x509;
 
@@ -27,6 +29,11 @@ pub use contracts::controller::{
     MAX_NODE_ID_BYTES, P256_UNCOMPRESSED_PUBKEY_LEN, PeerRole, SPIFFE_ROLE_PREFIX,
     SPIFFE_TRUST_DOMAIN, validate_cluster_id, validate_node_id,
 };
+pub use tls::{
+    ALPN_HTTP11, ClientTlsConfig, https_client_config_with_ca, https_client_config_with_verifier,
+    parse_cert_chain, parse_root_cert_store, parse_server_name, peer_writer_identity,
+    ring_crypto_provider, ring_signature_algorithms,
+};
 pub use token::{JoinToken, hash_join_secret, verify_join_secret};
 pub use x509::{
     cert_not_after_unix_secs, cert_pem_not_after_unix_secs, extract_peer_principal,
@@ -36,6 +43,9 @@ pub use x509::{
 use model::{Error, Result};
 use ring::digest::{SHA256, digest};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
+
+/// TLS ALPN protocol identifier for `:7000` `GJRPC01` (QUIC & TCP mux).
+pub const ALPN_GJRPC01: &[u8] = b"gamja-gjrpc01";
 
 /// Default Root CA validity period (10 years).
 pub const ROOT_CA_TTL_SECS: u64 = 10 * 365 * 86_400;

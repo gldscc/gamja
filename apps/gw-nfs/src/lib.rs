@@ -14,9 +14,9 @@ pub use config::NfsGatewayConfig;
 pub use gateway::NfsGatewayNode;
 pub use projection::ProjectionMountContext;
 
+use gateway_kit::{GatewayCliSpec, GatewayConfig};
 use model::Result;
 use std::{ffi::OsString, path::Path};
-use transport::{GatewayCliSpec, GatewayConfig};
 
 impl GatewayConfig for NfsGatewayConfig {
     fn read(path: &Path) -> Result<Self> {
@@ -44,11 +44,11 @@ const CLI_SPEC: GatewayCliSpec = GatewayCliSpec::new(
 
 /// Execute the `gamja-gw-nfs` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
 pub fn run(args: &[OsString]) -> Result<()> {
-    transport::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
+    gateway_kit::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
 }
 
 fn serve_blocking(config: NfsGatewayConfig) -> Result<()> {
-    transport::run_sync_gateway(
+    gateway_kit::run_sync_gateway(
         || {
             let node = NfsGatewayNode::start(config, None)?;
             let nfs_addr = node.nfs_addr();

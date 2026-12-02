@@ -4,16 +4,13 @@ use super::{
     ControllerClient, ControllerClientInner, DEFAULT_CTRL_TIMEOUT,
     rpc::{build_mtls_http_client, decode_http_error, extract_redirect_target, normalize_seeds},
 };
-use crate::{
-    bootstrap::pinned_https_post_json,
-    control::types::read_file,
-    pki::{
-        GeneratedKeypair, JoinToken, enroll_pop_message, extract_peer_principal_from_pem,
-        generate_keypair_and_pop, renew_pop_message,
-    },
-};
+use crate::{bootstrap::pinned_https_post_json, control::types::read_file};
 use contracts::controller::{EnrollReply, EnrollRequest, RenewReply, RenewRequest};
 use model::{Error, Result};
+use pki::{
+    GeneratedKeypair, JoinToken, enroll_pop_message, extract_peer_principal_from_pem,
+    generate_keypair_and_pop, renew_pop_message,
+};
 use std::{
     path::Path,
     sync::{Arc, RwLock},

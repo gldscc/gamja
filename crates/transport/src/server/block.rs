@@ -1,8 +1,5 @@
 use super::{ResponseBody, ServerState, dispatch::RpcRequest, limits, reply_error, work};
-use crate::{
-    pki::PeerRole,
-    wire::{Decoder, Encoder, block},
-};
+use crate::wire::{Decoder, Encoder, block};
 use contracts::block::{BlockOwner, SECTOR_BYTES};
 use hyper::Response;
 use model::io::{
@@ -10,6 +7,7 @@ use model::io::{
     trace::{self, Operation, Stage},
 };
 use model::{Error, Result};
+use pki::PeerRole;
 use std::sync::Arc;
 
 mod ready;

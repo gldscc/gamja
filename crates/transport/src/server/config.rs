@@ -1,9 +1,10 @@
 use super::{MultiplexServices, auth, block, catalog, rbac::AuthMode};
-use crate::{metrics::RpcMetrics, pki::PeerPrincipal, wire};
+use crate::{metrics::RpcMetrics, wire};
 use bytes::Bytes;
 use contracts::block::BlockAdmin;
 use http_body_util::combinators::UnsyncBoxBody;
 use model::{Error, Result};
+use pki::PeerPrincipal;
 use std::{
     convert::Infallible,
     future::Future,
@@ -24,7 +25,7 @@ pub struct ServerConfig {
     pub max_connections: usize,
     pub max_workers: usize,
     /// Optional Tokio multi-thread I/O worker count for accept, TLS/QUIC, and mux loops.
-    /// Defaults to `crate::gateway::default_io_worker_threads().min(16)` when `None`.
+    /// Defaults to `available_parallelism().clamp(2, 16)` (honoring `GAMJA_IO_WORKER_THREADS`, clamped to `1..=16`) when `None`.
     pub io_worker_threads: Option<usize>,
     pub max_stream_bytes: u64,
     pub request_timeout: Duration,

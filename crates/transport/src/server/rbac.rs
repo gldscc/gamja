@@ -1,12 +1,10 @@
 //! Path + SPIFFE [`PeerRole`] + scope RBAC matrix enforced BEFORE reading request bodies.
 
 use super::routes::{self, RouteRbacPolicy, RpcRoute};
-use crate::{
-    pki::{PeerPrincipal, PeerRole},
-    wire,
-};
+use crate::wire;
 use hyper::HeaderMap;
 use model::{DatasetId, Error, Result};
+use pki::{PeerPrincipal, PeerRole};
 
 /// Authentication mode for an mTLS transport server listener (`:7000` / `:7443`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

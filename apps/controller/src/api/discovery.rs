@@ -7,8 +7,9 @@ use contracts::controller::{
     ClusterSnapshot, DiscoverReply, DiscoverRequest, WatchTopologyDeltaReply,
     WatchTopologyDeltaRequest,
 };
+use pki::unix_now_ms;
 use std::{sync::Arc, time::Duration};
-use transport::{ControllerHttpResponse, pki::unix_now_ms};
+use transport::ControllerHttpResponse;
 
 async fn wait_for_revision(consensus: &ConsensusEngine, since_revision: u64, wait_timeout_ms: u64) {
     let mut rx = consensus.subscribe_revision();

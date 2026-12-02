@@ -13,11 +13,12 @@ use crate::{
     lifecycle::{AutoSealWorker, HealerWorker, OrphanGcWorker},
 };
 use contracts::agent::{AgentAdmin, NodeState};
+use gateway_kit::{SupervisedWorker, TaskSupervisor};
 use model::{Error, MutexExt, Result};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use transport::{
     AuthMode, MetricsServerHandle, MetricsSnapshot, MultiplexServices, RpcMetrics, ServerConfig,
-    SupervisedWorker, TaskSupervisor, start_metrics_server, start_multiplex, start_multiplex_tls,
+    start_metrics_server, start_multiplex, start_multiplex_tls,
 };
 
 const ONLINE_GC_WORKER_STATE_BYTES: usize = 4096;

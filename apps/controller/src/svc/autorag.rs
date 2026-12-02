@@ -11,8 +11,8 @@ use contracts::{
     controller::PeerRole,
 };
 use model::{Error, Result};
+use pki::unix_now_ms;
 use serde::{Deserialize, Serialize};
-use transport::pki::unix_now_ms;
 
 /// Summary returned after replaying pending Auto-RAG DLQ entries.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

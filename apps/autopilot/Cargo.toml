@@ -9,10 +9,12 @@ publish.workspace = true
 autopilot = { path = "../../crates/autopilot" }
 bytes.workspace = true
 contracts = { path = "../../crates/contracts" }
+gateway-kit = { path = "../../crates/gateway-kit" }
 http.workspace = true
 hyper = { workspace = true, features = ["http1", "server", "client"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 model = { path = "../../crates/model" }
+pki = { path = "../../crates/pki" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 streaming = { path = "../../crates/streaming", features = ["http"] }

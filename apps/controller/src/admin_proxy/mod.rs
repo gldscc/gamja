@@ -13,7 +13,7 @@ use crate::{
     consensus::{ConsensusEngine, ProposeError},
 };
 use contracts::controller::{AdminOpKind, AdminOpReply, AdminOpRequest, PeerRole};
-use transport::pki::{PeerPrincipal, unix_now_ms};
+use pki::{PeerPrincipal, unix_now_ms};
 
 pub(super) struct AdminOpMeta {
     pub(super) now_ms: u64,

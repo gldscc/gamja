@@ -1,7 +1,8 @@
 use super::{DEFAULT_PKI_DIR, parse_direct_agent_endpoint, parse_https_origin};
-use crate::{control::read_token, pki::DEFAULT_RENEW_BEFORE_SECS};
+use crate::control::read_token;
 use contracts::controller::MAX_DISCOVER_WAIT_MS;
 use model::{Error, Result};
+use pki::DEFAULT_RENEW_BEFORE_SECS;
 use std::{
     net::IpAddr,
     path::{Path, PathBuf},
@@ -118,7 +119,7 @@ impl BootstrapConfig {
                     .or_else(|| get("HOSTNAME"))
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| "gamja-node".to_owned());
-                crate::pki::validate_node_id(&node_id)?;
+                pki::validate_node_id(&node_id)?;
                 let dns_names = split_csv(get("GAMJA_CERT_DNS"));
                 let ip_addrs = split_csv(get("GAMJA_CERT_IPS"));
                 for ip in &ip_addrs {
