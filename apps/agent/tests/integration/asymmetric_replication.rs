@@ -19,11 +19,11 @@ use pki::{CaAuthority, PeerRole, unix_now_secs};
 use pool::{
     Pool,
     approval::{Owner, Runtime},
-    replication::{
-        CatchupLog, ErasureReader, LocalShardStore, QuorumConfig, QuorumCoordinator, QuorumPeer,
-        ReplState, ReplicaApplier, SealRequest, SegmentSealer, read_closed_segment_bytes,
-        segment_id_for_ref,
-    },
+};
+use replication::{
+    CatchupLog, ErasureReader, LocalShardStore, QuorumConfig, QuorumCoordinator, QuorumPeer,
+    ReplState, ReplicaApplier, SealRequest, SegmentSealer, read_closed_segment_bytes,
+    segment_id_for_ref,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},

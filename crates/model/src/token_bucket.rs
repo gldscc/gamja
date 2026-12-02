@@ -1,7 +1,7 @@
 //! Lock-free atomic token bucket with milli-token precision (`1 token = 1,000 milli-tokens`).
 //!
 //! Unifies rate-limiting across tenant quota enforcement (`pool::quota_ilm`) and background
-//! bandwidth throttling (`pool::throttle`). Supports both explicit millisecond timestamps and
+//! bandwidth throttling (`model::bandwidth`). Supports both explicit millisecond timestamps and
 //! injectable [`Clock`] ports (including [`MonotonicClock`]).
 
 use crate::{

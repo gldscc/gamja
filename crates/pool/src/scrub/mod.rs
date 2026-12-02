@@ -8,12 +8,13 @@ mod tier2;
 #[cfg(test)]
 mod tests;
 
-use crate::{IntoPoolStorageAccess, PoolStorageAccess, replication::ManifestStore};
+use crate::{IntoPoolStorageAccess, PoolStorageAccess};
 use contracts::{
     events::{CloudEvent, EventSeverity},
     replication::{ReplicaId, ShardStore},
 };
 use model::{Error, Result, io};
+use replication::ManifestStore;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -119,7 +120,7 @@ impl BitRotScrubber {
     }
 
     /// Run one bounded `P2` scrub pass over Tier 2 [`contracts::replication::StripeManifest`] shards, repairing any
-    /// silently bit-rotted shard via [`crate::replication::ErasureReader::read_shard_repaired`] + [`ShardStore::put_shard`].
+    /// silently bit-rotted shard via [`replication::ErasureReader::read_shard_repaired`] + [`ShardStore::put_shard`].
     pub fn scrub_tier2_stripes(
         &self,
         manifests: &dyn ManifestStore,

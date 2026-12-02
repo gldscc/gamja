@@ -14,7 +14,8 @@ mod owner;
 pub mod projection;
 mod protocol;
 pub mod quota_ilm;
-pub mod replication;
+#[cfg(test)]
+mod replication_tests;
 pub mod roots;
 pub mod scrub;
 pub mod shield;
@@ -22,7 +23,6 @@ pub mod telemetry_ring;
 pub mod telemetry_rollup;
 #[cfg(test)]
 pub(crate) mod test_support;
-pub mod throttle;
 
 use std::{sync::Arc, time::Duration};
 
@@ -69,7 +69,7 @@ pub trait PoolStorageAccess: Send + Sync {
     ) -> model::Result<()>;
 
     /// Borrow the underlying `volume::Store` handle when a collaborator such as
-    /// [`crate::replication::ErasureReader`] requires direct store access.
+    /// [`replication::ErasureReader`] requires direct store access.
     fn raw_volume_store(&self) -> Arc<volume::Store>;
 
     /// Bounded batch size for background checkpoint and rollup write transactions.
@@ -227,4 +227,3 @@ pub use telemetry_ring::{
     RollupResolution, TELEMETRY_RING_CAPACITY_BYTES, TelemetryRingBuffer, TelemetryRollupStore,
     TelemetrySample,
 };
-pub use throttle::BandwidthBucket;

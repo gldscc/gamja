@@ -29,8 +29,8 @@ impl Runtime {
     }
 
     /// Atomically demote an active Primary runtime to Follower mode, returning the detached
-    /// [`crate::replication::QuorumCoordinator`] if one was attached.
-    pub fn demote_to_follower(&self) -> Option<Arc<crate::replication::QuorumCoordinator>> {
+    /// [`replication::QuorumCoordinator`] if one was attached.
+    pub fn demote_to_follower(&self) -> Option<Arc<replication::QuorumCoordinator>> {
         let Ok(mut guard) = self.quorum.write() else {
             self.fenced.store(true, Ordering::Release);
             return None;
@@ -41,11 +41,8 @@ impl Runtime {
         }
     }
 
-    /// Attach a Tier 1 Primary [`crate::replication::QuorumCoordinator`] to this live runtime.
-    pub fn attach_quorum(
-        &self,
-        coordinator: Arc<crate::replication::QuorumCoordinator>,
-    ) -> Result<()> {
+    /// Attach a Tier 1 Primary [`replication::QuorumCoordinator`] to this live runtime.
+    pub fn attach_quorum(&self, coordinator: Arc<replication::QuorumCoordinator>) -> Result<()> {
         self.require_healthy()?;
         let mut guard = self
             .quorum
@@ -60,12 +57,12 @@ impl Runtime {
         Ok(())
     }
 
-    /// Atomically install or hot-swap the active Tier 1 Primary [`crate::replication::QuorumCoordinator`]
+    /// Atomically install or hot-swap the active Tier 1 Primary [`replication::QuorumCoordinator`]
     /// during live promotion/failover, returning any previously attached coordinator for cleanup.
     pub fn replace_quorum(
         &self,
-        coordinator: Arc<crate::replication::QuorumCoordinator>,
-    ) -> Option<Arc<crate::replication::QuorumCoordinator>> {
+        coordinator: Arc<replication::QuorumCoordinator>,
+    ) -> Option<Arc<replication::QuorumCoordinator>> {
         let Ok(mut guard) = self.quorum.write() else {
             self.fenced.store(true, Ordering::Release);
             return None;
@@ -79,14 +76,14 @@ impl Runtime {
     /// Builder-style variant of [`Self::attach_quorum`].
     pub fn with_quorum(
         self: Arc<Self>,
-        coordinator: Arc<crate::replication::QuorumCoordinator>,
+        coordinator: Arc<replication::QuorumCoordinator>,
     ) -> Result<Arc<Self>> {
         self.attach_quorum(coordinator)?;
         Ok(self)
     }
 
     /// Return the attached Tier 1 Primary coordinator, or `None` in standalone / follower mode.
-    pub fn quorum(&self) -> Option<Arc<crate::replication::QuorumCoordinator>> {
+    pub fn quorum(&self) -> Option<Arc<replication::QuorumCoordinator>> {
         match self.quorum_mode() {
             Ok(QuorumMode::Primary(coord)) => Some(coord),
             Ok(QuorumMode::Standalone | QuorumMode::Follower) | Err(_) => None,
@@ -141,7 +138,7 @@ impl Runtime {
         self.require_writable()?;
         manifest.validate()?;
         if matches!(self.quorum_mode()?, QuorumMode::Standalone) {
-            return crate::replication::ReplState::new(self.bound.pool.store.clone())
+            return replication::ReplState::new(self.bound.pool.store.clone())
                 .put_stripe_manifest_cas(&manifest, expected_epoch);
         }
         let footprint = Footprint::Single([volume::journal::approval::Access {
@@ -190,7 +187,7 @@ impl Runtime {
         self.require_writable()?;
         segment.validate()?;
         if matches!(self.quorum_mode()?, QuorumMode::Standalone) {
-            return crate::replication::ReplState::new(self.bound.pool.store.clone())
+            return replication::ReplState::new(self.bound.pool.store.clone())
                 .delete_stripe_manifest(segment, expected_epoch);
         }
         let footprint = Footprint::Single([volume::journal::approval::Access {
@@ -238,7 +235,36 @@ impl Runtime {
     }
 }
 
-impl crate::replication::ManifestStore for Runtime {
+impl replication::ApprovalApplyPort for Runtime {
+    fn last_order(&self) -> u64 {
+        Runtime::last_order(self)
+    }
+
+    fn last_term(&self) -> u64 {
+        Runtime::last_term(self)
+    }
+
+    fn apply_replicated_batch(
+        &self,
+        records: &[volume::journal::approval::ReplicatedRecord<'_>],
+    ) -> Result<usize> {
+        Runtime::apply_replicated_batch(self, records)
+    }
+
+    fn checkpoint_batch_limit(&self) -> usize {
+        Runtime::checkpoint_batch_limit(self)
+    }
+
+    fn checkpoint(&self, maximum: usize) -> Result<usize> {
+        Runtime::checkpoint(self, maximum)
+    }
+
+    fn notify_checkpoint_if_needed(&self) {
+        Runtime::notify_checkpoint_if_needed(self);
+    }
+}
+
+impl replication::ManifestStore for Runtime {
     fn get_manifest(&self, segment: SegmentId) -> Result<Option<StripeManifest>> {
         self.get_stripe_manifest(segment)
     }

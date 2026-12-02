@@ -1,7 +1,6 @@
 use super::*;
-use crate::Pool;
-use crate::replication::{ReplState, SegmentSealer, test_support::ShardCluster};
-use crate::test_support::{create_image, grp_id, pattern_bytes, seg_id};
+use crate::test_support::{ShardCluster, create_store, grp_id, pattern_bytes, seg_id};
+use crate::{ReplState, SegmentSealer};
 use model::STRIPE_CHUNK_BYTES;
 use std::fs::OpenOptions;
 use volume::Limits;
@@ -9,11 +8,10 @@ use volume::Limits;
 #[test]
 fn borrowed_erasure_reader_reuses_scratch_buffers_across_stripes_and_shards() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let img = create_image(dir.path(), "reader.img", 64 << 20, Limits::default())?;
-    let pool = Pool::open(&[img], Limits::default())?;
-    let repl_state = ReplState::new(pool.raw_store());
-    let cluster = ShardCluster::open(dir.path(), &pool.raw_store(), 3, 0)?;
-    let sealer = SegmentSealer::new(pool.raw_store(), dir.path().join("seal-tmp"))?;
+    let store = create_store(dir.path(), "reader.img", 64 << 20, Limits::default())?;
+    let repl_state = ReplState::new(store.clone());
+    let cluster = ShardCluster::open(dir.path(), &store, 3, 0)?;
+    let sealer = SegmentSealer::new(store.clone(), dir.path().join("seal-tmp"))?;
 
     let (payload_a, payload_b) = (pattern_bytes(150 * 1024, 1), pattern_bytes(150 * 1024, 3));
     let manifest_a = cluster.seal(
@@ -35,7 +33,7 @@ fn borrowed_erasure_reader_reuses_scratch_buffers_across_stripes_and_shards() ->
         &BTreeSet::new(),
     )?;
 
-    let reader = ErasureReader::borrowed(pool.raw_store(), &cluster.stores);
+    let reader = ErasureReader::borrowed(store, &cluster.stores);
     for m in [&manifest_a, &manifest_b] {
         cluster.stores[&m.shards[0].replica].delete_shard(ShardKey {
             segment: m.segment,
@@ -68,21 +66,15 @@ fn borrowed_erasure_reader_reuses_scratch_buffers_across_stripes_and_shards() ->
 #[test]
 fn read_range_direct_fetches_exact_subrange_and_recovers_via_lrc_local_xor() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let img = create_image(dir.path(), "direct-range.img", 64 << 20, Limits::default())?;
-    let pool = Pool::open(&[img], Limits::default())?;
-    let repl_state = ReplState::new(pool.raw_store());
+    let store = create_store(dir.path(), "direct-range.img", 64 << 20, Limits::default())?;
+    let repl_state = ReplState::new(store.clone());
     let scheme = ErasureScheme::Lrc {
         data_shards: 4,
         local_parities: 2,
         global_parities: 1,
     };
-    let cluster = ShardCluster::open(
-        dir.path(),
-        &pool.raw_store(),
-        scheme.total_shards() as u8,
-        0,
-    )?;
-    let sealer = SegmentSealer::new(pool.raw_store(), dir.path().join("seal-tmp"))?;
+    let cluster = ShardCluster::open(dir.path(), &store, scheme.total_shards() as u8, 0)?;
+    let sealer = SegmentSealer::new(store.clone(), dir.path().join("seal-tmp"))?;
     let payload = pattern_bytes(256 * 1024, 7);
     let manifest = cluster.seal(
         &sealer,
@@ -97,7 +89,7 @@ fn read_range_direct_fetches_exact_subrange_and_recovers_via_lrc_local_xor() -> 
     let (offset, length) = (manifest.shard_bytes - 512, 1536u64);
     let expected_slice = &payload[offset as usize..(offset + length) as usize];
     let expected_digest = *blake3::hash(expected_slice).as_bytes();
-    let reader = ErasureReader::borrowed(pool.raw_store(), &cluster.stores);
+    let reader = ErasureReader::borrowed(store, &cluster.stores);
 
     let mut out = Vec::new();
     let healthy =

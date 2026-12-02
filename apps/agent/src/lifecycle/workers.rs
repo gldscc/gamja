@@ -1,7 +1,7 @@
 use super::cluster::ReplicationCluster;
 use gateway_kit::{BackgroundWorker, ShutdownSignal, SupervisedWorker};
 use model::{Error, Result};
-use pool::replication::{ReverseScrubReport, SweepPendingDeletesReport};
+use replication::{ReverseScrubReport, SweepPendingDeletesReport};
 use std::{sync::Arc, time::Duration};
 use volume::budget::MemoryLease;
 

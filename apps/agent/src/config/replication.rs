@@ -23,7 +23,7 @@ const fn default_term() -> u64 {
     1
 }
 const fn default_max_catchup_bytes() -> u64 {
-    pool::replication::DEFAULT_MAX_CATCHUP_BYTES
+    replication::DEFAULT_MAX_CATCHUP_BYTES
 }
 const fn default_rpc_timeout_ms() -> u64 {
     DEFAULT_RPC_TIMEOUT_MS

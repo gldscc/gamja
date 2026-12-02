@@ -1,12 +1,11 @@
-#![forbid(unsafe_code)]
-//! Shared token-bucket bandwidth throttler for background pool engines.
+//! Shared token-bucket bandwidth throttler for background storage and replication engines.
 //!
 //! Unifies rate limiting across Tier 2 self-healing (`SelfHealer`), Tier 2 auto-sealing
 //! (`AutoSealer`), and Online GC compaction (`OnlineGcEngine`). Supports both injected
 //! deterministic [`Clock`]s for unit/integration tests and monotonic [`Instant`] clocks with
 //! interruptible bounded sleep slices for production background worker threads.
 
-use model::{
+use crate::{
     Error, Result,
     time::Clock,
     token_bucket::{AtomicTokenBucket, MonotonicClock, RateLimitDecision},
@@ -144,7 +143,7 @@ impl BandwidthBucket {
                     ));
                 }
                 let before = Instant::now();
-                // Sync rate-limiter sleep inside dedicated pool background worker thread.
+                // Sync rate-limiter sleep inside dedicated background worker thread.
                 #[allow(clippy::disallowed_methods)]
                 thread::sleep(wait);
                 slept = slept.saturating_add(before.elapsed());
@@ -177,7 +176,7 @@ impl BandwidthBucket {
             match wait {
                 None => remaining -= step,
                 Some(delay) => {
-                    // Sync rate-limiter sleep inside dedicated pool background worker thread.
+                    // Sync rate-limiter sleep inside dedicated background worker thread.
                     #[allow(clippy::disallowed_methods)]
                     thread::sleep(delay);
                 }
@@ -194,7 +193,29 @@ fn poisoned() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::ManualClock;
+    use std::sync::atomic::AtomicU64;
+
+    struct ManualClock(AtomicU64);
+
+    impl ManualClock {
+        fn new(start_ms: u64) -> Arc<Self> {
+            Arc::new(Self(AtomicU64::new(start_ms)))
+        }
+
+        fn advance_ms(&self, delta_ms: u64) {
+            self.0.fetch_add(delta_ms, Ordering::AcqRel);
+        }
+
+        fn rewind_ms(&self, target_ms: u64) {
+            self.0.store(target_ms, Ordering::Release);
+        }
+    }
+
+    impl Clock for ManualClock {
+        fn now_ms(&self) -> u64 {
+            self.0.load(Ordering::Acquire)
+        }
+    }
 
     #[test]
     fn clock_bucket_deterministic_refill_debt_fractional_and_clamping() {

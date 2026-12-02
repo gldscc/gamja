@@ -5,7 +5,7 @@ use super::{
     state::{LifecycleState, PeerQueue, PeerTrack, SharedState},
     worker::peer_worker_loop,
 };
-use crate::replication::{CatchupLog, ReplState};
+use crate::{CatchupLog, ReplState};
 use contracts::replication::{
     AuthorityTerm, MAX_REPLICAS_PER_GROUP, PeerStatus, ReplicaGroupId, ReplicaId, quorum_size,
 };
@@ -19,7 +19,7 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-/// Tier 1 Quorum coordinator attached to a Primary [`crate::approval::Runtime`].
+/// Tier 1 Quorum coordinator attached to a Primary approval runtime (`pool::approval::Runtime`).
 pub struct QuorumCoordinator {
     pub(super) shared: Arc<SharedState>,
     workers: Mutex<Vec<JoinHandle<()>>>,

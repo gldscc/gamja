@@ -1,7 +1,6 @@
 use super::*;
-use crate::Pool;
-use crate::replication::{LocalShardStore, ReplState, SealRequest, SegmentSealer};
-use crate::test_support::{create_image, grp_id, make_target_ex, pattern_bytes, rep_id, seg_id};
+use crate::test_support::{create_store, grp_id, make_target_ex, pattern_bytes, rep_id, seg_id};
+use crate::{LocalShardStore, ReplState, SealRequest, SegmentSealer};
 use contracts::replication::ShardMeta;
 use placement::replication::{MediaClass, ReplicaTarget, TierRole};
 use std::fs::OpenOptions;
@@ -100,7 +99,7 @@ impl ShardStore for ProbeShardStore {
 #[allow(clippy::type_complexity)]
 fn make_cluster(
     dir: &std::path::Path,
-    pool: &Pool,
+    store: &Arc<volume::Store>,
     count: u8,
     gate: Option<&Arc<ConcurrencyGate>>,
 ) -> Result<(
@@ -131,7 +130,7 @@ fn make_cluster(
         let local = Arc::new(LocalShardStore::open(
             id,
             dir.join(format!("shards-{idx}")),
-            pool.raw_store(),
+            store.clone(),
         )?);
         let probe = Arc::new(ProbeShardStore {
             inner: local.clone(),
@@ -162,9 +161,8 @@ fn scratch_pool_bounds_retained_entries_under_concurrency() {
 #[test]
 fn concurrent_reads_do_not_serialize_on_scratch_pool() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let img = create_image(dir.path(), "concurrent.img", 64 << 20, Limits::default())?;
-    let pool = Pool::open(&[img], Limits::default())?;
-    let repl_state = ReplState::new(pool.raw_store());
+    let store = create_store(dir.path(), "concurrent.img", 64 << 20, Limits::default())?;
+    let repl_state = ReplState::new(store.clone());
     let gate = Arc::new(ConcurrencyGate::new(2));
     let scheme = ErasureScheme::Lrc {
         data_shards: 4,
@@ -172,8 +170,8 @@ fn concurrent_reads_do_not_serialize_on_scratch_pool() -> Result<()> {
         global_parities: 1,
     };
     let (targets, _raw, probes, stores) =
-        make_cluster(dir.path(), &pool, scheme.total_shards() as u8, Some(&gate))?;
-    let sealer = SegmentSealer::new(pool.raw_store(), dir.path().join("seal-tmp"))?;
+        make_cluster(dir.path(), &store, scheme.total_shards() as u8, Some(&gate))?;
+    let sealer = SegmentSealer::new(store.clone(), dir.path().join("seal-tmp"))?;
     let payload = pattern_bytes(4 * 80 * 1024, 11);
     let manifest = sealer.seal_bytes(
         &payload,
@@ -188,7 +186,7 @@ fn concurrent_reads_do_not_serialize_on_scratch_pool() -> Result<()> {
         },
     )?;
 
-    let reader = ErasureReader::borrowed(pool.raw_store(), &stores);
+    let reader = ErasureReader::borrowed(store, &stores);
     probes
         .values()
         .for_each(|p| p.gate_enabled.store(true, Ordering::Release));
@@ -274,17 +272,16 @@ fn concurrent_reads_do_not_serialize_on_scratch_pool() -> Result<()> {
 fn parallel_multi_shard_read_range_and_direct_preserve_order_and_recover_multi_failure()
 -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let img = create_image(dir.path(), "multi-batch.img", 64 << 20, Limits::default())?;
-    let pool = Pool::open(&[img], Limits::default())?;
-    let repl_state = ReplState::new(pool.raw_store());
+    let store = create_store(dir.path(), "multi-batch.img", 64 << 20, Limits::default())?;
+    let repl_state = ReplState::new(store.clone());
     let scheme = ErasureScheme::Lrc {
         data_shards: 6,
         local_parities: 2,
         global_parities: 2,
     };
     let (targets, raw, _probes, stores) =
-        make_cluster(dir.path(), &pool, scheme.total_shards() as u8, None)?;
-    let sealer = SegmentSealer::new(pool.raw_store(), dir.path().join("seal-tmp"))?;
+        make_cluster(dir.path(), &store, scheme.total_shards() as u8, None)?;
+    let sealer = SegmentSealer::new(store.clone(), dir.path().join("seal-tmp"))?;
     let payload = pattern_bytes(6 * 80 * 1024, 13);
     let manifest = sealer.seal_bytes(
         &payload,
@@ -302,7 +299,7 @@ fn parallel_multi_shard_read_range_and_direct_preserve_order_and_recover_multi_f
     let (offset, length) = (1000u64, manifest.segment_bytes - 2000);
     let expected_slice = &payload[offset as usize..(offset + length) as usize];
     let expected_digest = *blake3::hash(expected_slice).as_bytes();
-    let reader = ErasureReader::borrowed(pool.raw_store(), &stores);
+    let reader = ErasureReader::borrowed(store, &stores);
 
     let mut out_range = Vec::new();
     let rep_range = reader.read_range(&manifest, offset, length, &mut out_range)?;

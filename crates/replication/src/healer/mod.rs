@@ -12,12 +12,11 @@ mod probe;
 mod repair;
 
 use super::{ErasureReader, ManifestStore, reader::is_recoverable};
-use crate::throttle::BandwidthBucket;
 use contracts::replication::{
     BrakeReason, ReconcilePolicy, ReconcileReport, ReplicaId, SegmentId, ShardKey, ShardStore,
     StripeHealth, StripeManifest, StripeState,
 };
-use model::{Error, MutexExt, Result};
+use model::{BandwidthBucket, Error, MutexExt, Result};
 use orphan::{enqueue_relocated_orphans, validate_orphan_delete_grace_ms};
 use placement::{PlacementPolicy, replication::ReplicaTarget};
 use probe::{StripeProbe, count_cluster_nodes, probe_stripe};

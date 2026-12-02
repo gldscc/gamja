@@ -17,10 +17,10 @@ use pool::{
     BitRotScrubber, IlmAction, IlmEvaluator, IlmObject, IlmRule, IlmStorageClass, Pool,
     QuotaDecision, QuotaEnforcer, QuotaRule, QuotaScope,
     approval::{Owner, Runtime},
-    replication::{
-        CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, ErasureReader, LocalShardStore, QuorumConfig,
-        QuorumCoordinator, QuorumPeer, ReplState, ReplicaApplier, SealRequest, SegmentSealer,
-    },
+};
+use replication::{
+    CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, ErasureReader, LocalShardStore, QuorumConfig,
+    QuorumCoordinator, QuorumPeer, ReplState, ReplicaApplier, SealRequest, SegmentSealer,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};

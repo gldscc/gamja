@@ -11,11 +11,14 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-pub use store::ReplState;
-pub use view::ManifestView;
-
-pub(crate) use view::{
-    ManifestPreparedContext, ManifestPreparedStage, checkpoint_manifest, matches_manifest_decision,
+pub use codec::{
+    decode_manifest as decode_stripe_manifest, decode_stripe_key as decode_stripe_manifest_key,
+    stripe_key as stripe_manifest_key,
+};
+pub use store::{ReplState, list_manifests_in_snapshot};
+pub use view::{
+    DecodedManifestRecord, ManifestPreparedStage, checkpoint_manifest, decode_manifest_record,
+    matches_manifest_decision, prepare_manifest_delete, prepare_manifest_put,
 };
 
 use contracts::replication::{
@@ -134,7 +137,7 @@ impl ReplMeta {
 /// [`super::AutoSealer`], [`super::SelfHealer`], and [`super::OrphanShardGc`].
 ///
 /// Implemented directly by [`ReplState`] (standalone COW store) and by
-/// [`crate::approval::Runtime`] (routing through Tier 1 Quorum `b"RPL1"` approval
+/// `pool::approval::Runtime` (routing through Tier 1 Quorum `b"RPL1"` approval
 /// when quorum replication is attached).
 pub trait ManifestStore: Send + Sync {
     fn get_manifest(&self, segment: SegmentId) -> Result<Option<StripeManifest>>;

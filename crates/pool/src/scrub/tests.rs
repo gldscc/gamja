@@ -1,14 +1,15 @@
 use super::*;
 use crate::{
     Pool,
-    replication::{
-        ErasureReader, ReplState, SegmentSealer,
-        test_support::{ShardCluster, flip_bit_on_disk},
+    test_support::{
+        create_image, grp_id, pattern_bytes,
+        replication::{ShardCluster, flip_bit_on_disk},
+        seg_id,
     },
-    test_support::{create_image, grp_id, pattern_bytes, seg_id},
 };
 use contracts::replication::ErasureScheme;
 use model::{DatasetId, ObjectCondition};
+use replication::{ErasureReader, ReplState, SegmentSealer};
 use std::collections::BTreeSet;
 use volume::extent::{EXTENT_REF_PREFIX, ExtentRef};
 

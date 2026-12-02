@@ -189,9 +189,7 @@ impl CatchupLog {
 mod tests {
     use super::retention::MIN_CATCHUP_BYTES;
     use super::*;
-    use crate::Pool;
-    use crate::replication::test_support::dummy_batch;
-    use crate::test_support::grp_id;
+    use crate::test_support::{create_store, dummy_batch, grp_id};
     use bytes::Bytes;
     use std::{fs, path::Path, thread};
     use volume::Limits;
@@ -225,8 +223,7 @@ mod tests {
     #[test]
     fn eviction_dequeues_oldest_segments_in_order_and_unlinks_from_disk() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let store = Pool::create_image(dir.path().join("store.img"), 64 << 20, Limits::default())?
-            .raw_store();
+        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
         let clog_dir = dir.path().join("clog");
         let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
 
@@ -277,8 +274,7 @@ mod tests {
     #[test]
     fn concurrent_fetch_during_eviction_preserves_state_and_never_corrupts() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let store = Pool::create_image(dir.path().join("store.img"), 64 << 20, Limits::default())?
-            .raw_store();
+        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
         let clog_dir = dir.path().join("clog-concurrent");
         let log = Arc::new(CatchupLog::open(
             clog_dir.clone(),
@@ -361,8 +357,7 @@ mod tests {
         );
 
         let dir = tempfile::tempdir()?;
-        let store = Pool::create_image(dir.path().join("store.img"), 64 << 20, Limits::default())?
-            .raw_store();
+        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
         let clog_dir = dir.path().join("clog-tail");
         let log = CatchupLog::open(clog_dir.clone(), store.clone(), MIN_CATCHUP_BYTES)?;
         log.append(&test_batch(1, 1024))?;

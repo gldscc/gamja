@@ -2,7 +2,6 @@
 //! monotonic authority term fencing, `ReadFence`, and `FetchLog` catch-up sync.
 
 use super::{CatchupLog, QuorumCoordinator, ReplState};
-use crate::approval::Runtime;
 use contracts::replication::{
     AuthorityTerm, FetchLogReply, FetchLogRequest, MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES,
     QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicateReply,
@@ -16,6 +15,29 @@ use std::sync::{
 use volume::journal::approval::ReplicatedRecord;
 
 const MAX_CHECKPOINT_RETRIES: usize = 8;
+
+/// Narrow hexagonal port decoupling [`ReplicaApplier`] from the concrete approval runtime
+/// (`pool::approval::Runtime`).
+pub trait ApprovalApplyPort: Send + Sync {
+    /// Highest durable approval order applied on this local replica.
+    fn last_order(&self) -> u64;
+
+    /// Authority term of the highest durable approval order (`0` before first term).
+    fn last_term(&self) -> u64;
+
+    /// Deterministically apply a contiguous batch of replicated approval records locally.
+    fn apply_replicated_batch(&self, records: &[ReplicatedRecord<'_>]) -> Result<usize>;
+
+    /// Recommended maximum number of records to checkpoint per retry step.
+    fn checkpoint_batch_limit(&self) -> usize;
+
+    /// Checkpoint up to `maximum` applied approval records into the underlying COW store,
+    /// returning the number of records checkpointed.
+    fn checkpoint(&self, maximum: usize) -> Result<usize>;
+
+    /// Wake the background checkpoint worker if pending approval records crossed the threshold.
+    fn notify_checkpoint_if_needed(&self);
+}
 
 /// Summary returned by [`ReplicaApplier::catch_up_from`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -37,7 +59,7 @@ pub type StepDownHook = Arc<dyn Fn(AuthorityTerm) + Send + Sync>;
 pub struct ReplicaApplier {
     group: ReplicaGroupId,
     replica: ReplicaId,
-    runtime: Arc<Runtime>,
+    runtime: Arc<dyn ApprovalApplyPort>,
     state: Arc<ReplState>,
     catchup: Arc<CatchupLog>,
     coordinator: Mutex<Option<Weak<QuorumCoordinator>>>,
@@ -50,7 +72,7 @@ impl ReplicaApplier {
     pub fn new(
         group: ReplicaGroupId,
         replica: ReplicaId,
-        runtime: Arc<Runtime>,
+        runtime: Arc<dyn ApprovalApplyPort>,
         state: Arc<ReplState>,
         catchup: Arc<CatchupLog>,
     ) -> Result<Self> {

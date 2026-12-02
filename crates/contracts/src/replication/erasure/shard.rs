@@ -122,7 +122,7 @@ impl ShardMeta {
 
 /// Synchronous Tier 2 content-verified shard storage & transport port.
 ///
-/// Implemented by `pool::replication::LocalShardStore` locally and by
+/// Implemented by `replication::LocalShardStore` locally and by
 /// `transport::replication::ReplicationClient` over authenticated TCP/mTLS.
 pub trait ShardStore: Send + Sync {
     fn replica_id(&self) -> ReplicaId;

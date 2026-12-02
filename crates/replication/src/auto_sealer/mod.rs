@@ -13,11 +13,12 @@ mod sweep;
 use super::{
     Clock, ClusterSnapshot, LocalShardStore, ManifestStore, SealRequest, SegmentSealer, SystemClock,
 };
-use crate::throttle::BandwidthBucket;
 use contracts::replication::{
     AutoSealStats, ErasureScheme, ReplicaGroupId, ReplicaId, SegmentId, ShardStore, StripeManifest,
 };
-use model::{Error, Result, STRIPE_CHUNK_BYTES, fs::ensure_private_dir as ensure_dir, io};
+use model::{
+    BandwidthBucket, Error, Result, STRIPE_CHUNK_BYTES, fs::ensure_private_dir as ensure_dir, io,
+};
 use placement::{ClusterMap, PlacementPolicy};
 use std::{
     collections::{BTreeMap, BTreeSet},

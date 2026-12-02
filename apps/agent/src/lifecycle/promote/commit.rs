@@ -7,7 +7,7 @@ use crate::{
 };
 use contracts::replication::{AuthorityTerm, ReplicaId};
 use model::{Error, MutexExt, Result};
-use pool::replication::{QuorumConfig, QuorumCoordinator, QuorumPeer};
+use replication::{QuorumConfig, QuorumCoordinator, QuorumPeer};
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 pub(super) struct OutcomeParams<'a> {

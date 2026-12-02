@@ -9,7 +9,7 @@ use contracts::{
 };
 use model::{Error, Result};
 use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
-use pool::replication::{AutoSealReport, ClusterSnapshot, RetireStripeReport};
+use replication::{AutoSealReport, ClusterSnapshot, RetireStripeReport, SealRequest};
 use std::{collections::BTreeMap, sync::Arc, thread};
 
 const PROBE_KEY: ShardKey = ShardKey {
@@ -181,7 +181,7 @@ impl ReplicationCluster {
         let exclude = std::collections::BTreeSet::new();
         self.sealer.seal_bytes(
             bytes,
-            pool::replication::SealRequest {
+            SealRequest {
                 group: self.config.group_id,
                 segment,
                 scheme: scheme.unwrap_or(self.config.erasure),

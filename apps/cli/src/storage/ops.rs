@@ -189,21 +189,7 @@ fn discover_linux_devices(known: &[PathBuf]) -> Vec<String> {
 pub fn inspect_stripes(config_path: &Path) -> Result<String> {
     let cfg = OfflineConfig::read(config_path)?;
     let offline = cfg.open_offline()?;
-    let state = pool::replication::ReplState::new(offline.raw_store());
-    let meta = state.load_meta()?;
-    let mut stripes = Vec::new();
-    let mut cursor = None;
-    while stripes.len() < 4096 {
-        let page = state.list_stripe_manifests(cursor, 256)?;
-        if page.is_empty() {
-            break;
-        }
-        cursor = page.last().map(|m| m.segment);
-        stripes.extend(page);
-        if stripes.len() % 256 != 0 {
-            break;
-        }
-    }
+    let (meta, stripes) = offline.inspect_replication_stripes(4096)?;
     let (local_shards, local_shard_bytes) = cfg
         .replication
         .as_ref()

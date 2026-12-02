@@ -1,11 +1,13 @@
 //! Logical conflict resources carried by the Pool's shared Store executor.
 mod files;
+pub mod manifests;
 mod objects;
 mod owner;
 mod runtime;
 pub(crate) mod slot_window;
 mod table_kv;
 pub use bytes::Bytes;
+pub use manifests::ManifestView;
 pub use owner::Owner;
 pub use runtime::{
     Block, BlockWrite, Completion, DrainedShared, FileWrite, Outcome, Put, Runtime,
@@ -120,7 +122,7 @@ pub struct Shared<D, const SLOTS: usize> {
     pub block: block::approval::View,
     pub files: files_approval::View,
     pub objects: object_approval::View,
-    pub manifests: crate::replication::ManifestView,
+    pub manifests: ManifestView,
     pub executor: Executor<Footprint, D, SLOTS>,
 }
 
@@ -129,7 +131,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
         let block = block::approval::View::new(pool.store.clone())?;
         let files = files_approval::View::new(pool.store.clone())?;
         let objects = object_approval::View::new(pool.store.clone())?;
-        let manifests = crate::replication::ManifestView::new(pool.store.clone());
+        let manifests = ManifestView::new(pool.store.clone());
         let journal = ApprovalJournal::recover(lanes, |payload, record, decision| {
             if block::approval::matches(&decision) {
                 block.project(payload, record, decision)
@@ -137,7 +139,7 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                 files.project(payload, record, decision)
             } else if object_approval::matches(&decision) {
                 objects.project(payload, record, decision)
-            } else if crate::replication::matches_manifest_decision(&decision) {
+            } else if replication::matches_manifest_decision(&decision) {
                 manifests.project(payload, record, decision)
             } else if table_kv::matches(&decision) {
                 table_kv::project(&pool.store, payload, record, decision)
@@ -203,14 +205,8 @@ impl<D, const SLOTS: usize> Shared<D, SLOTS> {
                     files_approval::checkpoint(tx, pool, &files[index].1, payload, record, decision)
                 } else if object_approval::matches(&decision) {
                     object_approval::checkpoint(tx, pool, payload, record, decision)
-                } else if crate::replication::matches_manifest_decision(&decision) {
-                    crate::replication::checkpoint_manifest(
-                        tx,
-                        &pool.store,
-                        payload,
-                        record,
-                        decision,
-                    )
+                } else if replication::matches_manifest_decision(&decision) {
+                    replication::checkpoint_manifest(tx, &pool.store, payload, record, decision)
                 } else if table_kv::matches(&decision) {
                     table_kv::checkpoint(tx, &pool.store, payload, record, decision)
                 } else {

@@ -407,7 +407,7 @@ impl ManifestStore for ReplState {
     }
 }
 
-pub(super) fn list_manifests_in_snapshot(
+pub fn list_manifests_in_snapshot(
     snapshot: &volume::Snapshot,
     after: Option<SegmentId>,
     limit: usize,

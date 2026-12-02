@@ -24,7 +24,7 @@ impl QuorumCoordinator {
 
     /// Pre-write authority check returning an RAII guard that keeps `planned_step_down`
     /// waiting until the admitted batch settles.
-    pub(crate) fn begin_batch_guard(&self) -> Result<(AuthorityTerm, BatchGuard)> {
+    pub fn begin_batch_guard(&self) -> Result<(AuthorityTerm, BatchGuard)> {
         let mut lifecycle = self.shared.lifecycle.lock().map_err(|_| {
             self.shared.fence_poisoned();
             Error::OutcomeUnknown("quorum lifecycle lock poisoned".into())
@@ -68,7 +68,7 @@ impl QuorumCoordinator {
         self.replicate_batch(batch)
     }
 
-    /// Append `batch` to local [`crate::replication::CatchupLog`] and replicate in parallel to
+    /// Append `batch` to local [`crate::CatchupLog`] and replicate in parallel to
     /// `r - 1` followers, returning `Ok(())` as soon as `1 + accepted >= q`.
     pub fn replicate_batch(&self, batch: ReplicatedBatch) -> Result<()> {
         self.validate_batch_identity(&batch)?;

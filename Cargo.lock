@@ -891,6 +891,7 @@ dependencies = [
  "pki",
  "placement",
  "pool",
+ "replication",
  "reqwest",
  "serde",
  "serde_json",
@@ -919,6 +920,7 @@ dependencies = [
  "pki",
  "placement",
  "pool",
+ "replication",
  "reqwest",
  "serde",
  "serde_json",
@@ -2218,7 +2220,6 @@ dependencies = [
  "blob",
  "bytes",
  "contracts",
- "erasure",
  "filesystem",
  "getrandom 0.4.3",
  "kv",
@@ -2226,6 +2227,7 @@ dependencies = [
  "model",
  "objects",
  "placement",
+ "replication",
  "serde",
  "serde_json",
  "storage",
@@ -2637,6 +2639,23 @@ dependencies = [
  "tempfile",
  "tokio",
  "url",
+ "volume",
+]
+
+[[package]]
+name = "replication"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "bytes",
+ "contracts",
+ "erasure",
+ "getrandom 0.4.3",
+ "model",
+ "placement",
+ "serde",
+ "serde_json",
+ "tempfile",
  "volume",
 ]
 

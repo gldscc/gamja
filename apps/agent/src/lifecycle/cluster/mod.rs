@@ -11,12 +11,10 @@ use contracts::{
     replication::{AutoSealStats, OrphanShardGcStats, QuorumReplica, ShardStore},
 };
 use gateway_kit::ShutdownSignal;
-use pool::{
-    approval::{Owner, Runtime},
-    replication::{
-        AutoSealer, CatchupLog, Clock, LocalShardStore, OrphanShardGc, QuorumCoordinator,
-        ReplState, ReplicaApplier, SegmentSealer, SelfHealer,
-    },
+use pool::approval::{Owner, Runtime};
+use replication::{
+    AutoSealer, CatchupLog, Clock, LocalShardStore, OrphanShardGc, QuorumCoordinator, ReplState,
+    ReplicaApplier, SegmentSealer, SelfHealer,
 };
 use std::{
     sync::{Arc, Mutex},

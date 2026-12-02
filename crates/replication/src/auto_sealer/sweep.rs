@@ -2,12 +2,9 @@ use super::{
     AutoSealReport, AutoSealer, has_sufficient_domains_with_map, reclaim_redundant_local_shards,
     segment_id_for_ref,
 };
-use crate::{
-    replication::{ClusterSnapshot, LocalShardStore, ManifestStore, SealRequest},
-    throttle::BandwidthBucket,
-};
+use crate::{ClusterSnapshot, LocalShardStore, ManifestStore, SealRequest};
 use contracts::replication::{ErasureScheme, SegmentId};
-use model::{Error, Result};
+use model::{BandwidthBucket, Error, Result};
 use placement::ClusterMap;
 use std::{
     collections::BTreeSet,

@@ -142,7 +142,7 @@ impl<'a> ErasureReader<'a> {
         self.read_shard_repaired_excluding(manifest, shard_index, &BTreeSet::new(), output)
     }
 
-    /// Variant of [`Self::read_shard_repaired`] allowing callers (such as [`crate::replication::SelfHealer`])
+    /// Variant of [`Self::read_shard_repaired`] allowing callers (such as [`crate::SelfHealer`])
     /// to pre-exclude known unhealthy/corrupted shard indices so zero wasted reads hit them.
     pub fn read_shard_repaired_excluding(
         &self,

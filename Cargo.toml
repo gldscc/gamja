@@ -26,6 +26,7 @@ members = [
     "crates/objects",
     "crates/volume",
     "crates/erasure",
+    "crates/replication",
     "crates/pool",
     "crates/placement",
     "crates/kv",
