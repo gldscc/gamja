@@ -17,11 +17,12 @@ use crate::{
     error::{HookError, Result},
     secret::HookSecret,
 };
-use config::{MAX_CONCURRENT_FANOUT, now_unix_ms};
+use config::MAX_CONCURRENT_FANOUT;
 use contracts::events::{
     CloudEvent, HookConfig, HookDeliveryRecord, HookDeliveryStatus, HookDlqEntry, HookEventFilter,
     HookUpsertRequest,
 };
+use model::time::unix_now_ms;
 use reqwest::Client;
 use state::{EngineState, RegisteredHook};
 use std::sync::{Arc, Mutex, atomic::AtomicU64};
@@ -130,7 +131,7 @@ impl HookEngine {
 
     /// Dispatch `event` to all matching enabled hooks using current wall-clock time.
     pub async fn dispatch_event(&self, event: &CloudEvent) -> Result<Vec<HookDispatchReport>> {
-        self.dispatch_event_at(event, now_unix_ms()).await
+        self.dispatch_event_at(event, unix_now_ms()).await
     }
 
     /// Dispatch `event` to all matching enabled hooks using caller-supplied `now_ms`.
@@ -191,13 +192,13 @@ impl HookEngine {
         event
             .validate()
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
-        self.dispatch_to_hook(hook_id, event, now_unix_ms(), false)
+        self.dispatch_to_hook(hook_id, event, unix_now_ms(), false)
             .await
     }
 
     /// Replay a single DLQ entry by `entry_id`; removes it from the DLQ when delivered.
     pub async fn replay_dlq(&self, entry_id: &str) -> Result<HookDeliveryRecord> {
-        self.replay_dlq_at(entry_id, now_unix_ms()).await
+        self.replay_dlq_at(entry_id, unix_now_ms()).await
     }
 
     /// Replay a single DLQ entry by `entry_id` at caller-supplied `now_ms`.

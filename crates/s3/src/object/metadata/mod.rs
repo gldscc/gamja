@@ -1,10 +1,7 @@
 use contracts::object_meta::{self, ObjectMeta, S3_METADATA_VERSION};
 use model::{DatasetId, ObjectCondition, ObjectInfo};
 use s3s::{S3Result, dto::Timestamp};
-use std::{
-    io::Read,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{io::Read, time::UNIX_EPOCH};
 
 pub(crate) fn storage_error(error: model::Error) -> s3s::S3Error {
     match error {
@@ -58,10 +55,7 @@ pub(crate) fn publish_object(
 }
 
 pub(crate) fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+    model::time::unix_now_secs()
 }
 pub(crate) fn timestamp(seconds: u64) -> Timestamp {
     (UNIX_EPOCH + std::time::Duration::from_secs(seconds)).into()

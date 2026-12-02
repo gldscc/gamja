@@ -2,7 +2,7 @@
 
 use crate::circuit::CircuitBreakerConfig;
 use contracts::events::{HookDeliveryRecord, HookDlqEntry};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// Default hard cap for the in-memory deduplication cache.
 pub const DEFAULT_MAX_DEDUP_ENTRIES: usize = 10_000;
@@ -82,11 +82,4 @@ impl HookDispatchReport {
             dlq_entry: None,
         }
     }
-}
-
-pub(super) fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }

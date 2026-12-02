@@ -7,7 +7,7 @@ use contracts::{
 use std::{
     cell::RefCell,
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -243,31 +243,14 @@ fn read_file(path: &Path, max: usize) -> Result<Option<StateValue>> {
     }
 }
 fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut nonce = [0; 16];
-    getrandom::fill(&mut nonce).map_err(|_| NfsError(SERVERFAULT))?;
-    let temp = path.with_extension(format!("{}.tmp", model::hex::encode(&nonce)));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(temp, path)?;
-    sync_parent(path)
+    model::fs::write_file_atomic_durable(path, bytes, Some(0o600)).map_err(error)
 }
 fn sync_parent(path: &Path) -> Result<()> {
-    File::open(
-        path.parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )?
-    .sync_all()?;
-    Ok(())
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    model::fs::sync_dir(parent).map_err(error)
 }
 pub(super) fn error(error: model::Error) -> NfsError {
     NfsError(match error {

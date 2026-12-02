@@ -21,7 +21,6 @@ use crate::{
 };
 use contracts::table::{ConditionExpr, TableId, TablePort};
 use serde_json::{Map, Value};
-use std::time::{SystemTime, UNIX_EPOCH};
 use transport::{
     CreateTableReply, CreateTableRequest, DeleteTableReply, DescribeTableReply, ListTablesReply,
     ListTablesRequest,
@@ -162,9 +161,7 @@ fn handle_create_table(
     body: &Value,
     control: &dyn TableControlPlane,
 ) -> Result<Value, DynamoError> {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
+    let now_ms = model::time::unix_now_ms();
     let (schema, initial_partitions) = decode_create_table(body, now_ms)?;
     let req = CreateTableRequest {
         schema,

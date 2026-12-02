@@ -14,7 +14,6 @@ streaming = { path = "../streaming", features = ["http"] }
 blake3.workspace = true
 bytes.workspace = true
 constant_time_eq.workspace = true
-getrandom.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server", "client"] }
 hyper-util = { workspace = true, features = ["tokio"] }

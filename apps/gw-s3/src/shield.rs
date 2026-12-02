@@ -9,7 +9,7 @@ use std::{
     collections::{HashMap, VecDeque},
     io::Read,
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const SAMPLE_BYTES: usize = SHIELD_COMPRESS_SAMPLE_BYTES;
@@ -350,10 +350,7 @@ impl ShieldOutboxHook {
     pub fn on_delete(&self, emitter: &S3OutboxEmitter, dataset: DatasetId, key: &str) {
         let bucket = emitter.bucket_name(dataset);
         let principal = self.writers.take_or_fallback(&bucket, key);
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = model::time::unix_now_ms();
         self.detector
             .record_delete(&principal, &bucket, key, now_ms);
     }
@@ -361,10 +358,7 @@ impl ShieldOutboxHook {
     fn record(&self, emitter: &S3OutboxEmitter, req: OutboxRecordRequest<'_>) {
         let bucket = emitter.bucket_name(req.dataset);
         let principal = self.writers.take_or_fallback(&bucket, req.key);
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+        let now_ms = model::time::unix_now_ms();
         if let Some(alert) = self
             .detector
             .record_write(contracts::shield::WriteObservation {

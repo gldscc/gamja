@@ -9,7 +9,7 @@ use gateway_kit::{ShutdownSignal, SupervisedWorker, TaskSupervisor};
 use model::{Error, Result};
 use std::{
     sync::Arc,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use table::workers::{GsiApplier, SpfreshMaintainer, TtlReaper};
 
@@ -107,10 +107,7 @@ impl TableRuntime {
         if self.can_mutate().is_err() {
             return Ok(0);
         }
-        let now_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
+        let now_secs = model::time::unix_now_secs();
         let tables = self.engine.list_tables()?;
         let reaper = TtlReaper::new(&self.engine);
         let mut total = 0usize;

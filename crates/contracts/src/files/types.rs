@@ -33,12 +33,10 @@ pub struct FileTime {
 impl FileTime {
     /// Current wall-clock timestamp clamped to [`i64::MAX`] seconds since Unix epoch.
     pub fn now() -> Self {
-        let time = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
+        let (secs, nanos) = model::time::unix_now_parts();
         Self {
-            seconds: time.as_secs().min(i64::MAX as u64) as i64,
-            nanos: time.subsec_nanos(),
+            seconds: secs.min(i64::MAX as u64) as i64,
+            nanos,
         }
     }
 }

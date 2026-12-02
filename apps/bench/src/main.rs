@@ -17,7 +17,7 @@ use std::{
     io::{BufWriter, Read, Write},
     path::Path,
     process::ExitCode,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -156,7 +156,7 @@ fn run(args: &settings::Args) -> Result<Report> {
         .open(args.directory.join("dependencies.lock"))?;
     dependency_file.write_all(LOCKFILE.as_bytes())?;
     dependency_file.sync_all()?;
-    let started_unix_seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+    let started_unix_seconds = model::time::unix_now_secs();
     let sampler = memory::Sampler::start(args.settings.rss_sample_interval_ms)?;
     let before_init_rss_bytes = memory::current();
     sampler.observe(before_init_rss_bytes);

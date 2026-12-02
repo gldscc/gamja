@@ -22,7 +22,6 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 const DEFAULT_MAX_EXTENTS_PER_TICK: usize = 1024;
@@ -269,7 +268,7 @@ impl BitRotScrubber {
     }
 
     fn make_event(&self, finding: &ScrubFinding) -> Result<CloudEvent> {
-        let now_ms = current_unix_ms();
+        let now_ms = model::time::unix_now_ms();
         let seq = self.event_seq.fetch_add(1, Ordering::Relaxed);
         Ok(CloudEvent::new(
             format!("scrub-{now_ms}-{seq}"),
@@ -281,12 +280,4 @@ impl BitRotScrubber {
             finding.to_json_value()?,
         ))
     }
-}
-
-fn current_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64
 }

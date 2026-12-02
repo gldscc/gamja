@@ -1,6 +1,5 @@
 use crate::wire::*;
 use contracts::files::{FileAttributes, FileKind, FileSetAttributes, FileTime};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SUPPORTED: u64 = (1 << 0)
     | (1 << 1)
@@ -42,13 +41,7 @@ pub const SUPPORTED: u64 = (1 << 0)
 pub const WRITABLE: u64 = (1 << 4) | (1 << 33) | (1 << 36) | (1 << 37) | (1 << 48) | (1 << 54);
 
 pub fn now() -> FileTime {
-    let duration = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    FileTime {
-        seconds: duration.as_secs() as i64,
-        nanos: duration.subsec_nanos(),
-    }
+    FileTime::now()
 }
 fn time(out: &mut Encoder, t: FileTime) {
     out.u64(t.seconds as u64);

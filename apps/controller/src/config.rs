@@ -10,7 +10,6 @@ use pki::{CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, generate_keypair_and_po
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    fs,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
 };
@@ -365,30 +364,10 @@ pub fn ensure_single_node_pki(cfg: &ControllerConfig) -> Result<Option<ClusterIn
 }
 
 fn write_secret_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        model::fs::ensure_private_dir_durable(parent, "secret parent path is not a directory")?;
     }
-    #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let tmp = path.with_extension("tmp");
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&tmp, path)?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::write(path, bytes)?;
-    }
-    Ok(())
+    model::fs::write_file_atomic_durable(path, bytes, Some(0o600))
 }
 
 #[cfg(test)]

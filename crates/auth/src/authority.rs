@@ -13,7 +13,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
@@ -328,10 +328,7 @@ pub struct Status {
 }
 
 pub(crate) fn now() -> Result<u64> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .map_err(|_| Error::Unauthorized)
+    Ok(model::time::unix_now_secs())
 }
 
 pub(crate) fn random(bytes: usize) -> Result<String> {

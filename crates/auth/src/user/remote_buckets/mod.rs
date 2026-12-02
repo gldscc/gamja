@@ -29,7 +29,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 /// Stateless remote S3 bucket adapter implementing [`UserCatalog`] and [`Storage`].
@@ -124,10 +124,7 @@ impl RemoteBucketStorage {
 
 fn copy_object_metadata(source: &ObjectInfo) -> Result<Vec<u8>> {
     let mut attributes = object_meta::decode_object(source)?;
-    attributes.modified = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
+    attributes.modified = model::time::unix_now_secs();
     object_meta::encode(&attributes)
 }
 

@@ -21,7 +21,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU32, Ordering},
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::Instant,
 };
 use transport::RpcMetrics;
 
@@ -379,10 +379,7 @@ impl AgentAdmin for AgentAdminService {
 
     fn analyze_capacity(&self) -> Result<CapacityAnalysisDto> {
         let stats = self.pool.pool().blob().stats_with_check(|| Ok(()))?;
-        let captured_at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
+        let captured_at_ms = model::time::unix_now_ms();
         Ok(CapacityAnalysisDto {
             allocated_extent_bytes: stats.space.allocated_extent_bytes,
             reusable_extent_bytes: stats.space.reusable_extent_bytes,
