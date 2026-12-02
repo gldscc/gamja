@@ -237,7 +237,7 @@ impl S3GatewayNode {
     /// `CatalogClient` + `auth::Authority`, and start `:9000` S3 HTTP + optional `:9090` probes.
     pub async fn start(config: S3GatewayConfig) -> Result<Self> {
         config.validate()?;
-        std::fs::create_dir_all(&config.work_directory)?;
+        tokio::fs::create_dir_all(&config.work_directory).await?;
 
         let boot_cfg = config.build_bootstrap_config()?;
         let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);

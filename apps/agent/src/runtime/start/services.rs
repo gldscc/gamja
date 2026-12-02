@@ -63,6 +63,58 @@ pub(super) fn init_data_services(
         uploads.clone(),
     )?;
 
+    let branched_user = build_user_object_router(owner.as_ref(), config, storage, &catalog)?;
+    let s3_parts = owner.tenant_protocol_objects("s3-parts")?;
+    let web_parts = owner.tenant_protocol_objects("web-multipart-parts")?;
+    let registry_objects = owner.protocol_objects("registry")?;
+
+    let (table_runtime, table_services) = open_table_services(owner.as_ref(), config, storage)?;
+    let files_services = build_files_services(storage, &catalog);
+    let catalog_services =
+        CatalogServices::new(catalog.clone()).with_upload_activity(uploads.clone());
+
+    let replica_id = config
+        .replication
+        .as_ref()
+        .map(|r| r.replica_id)
+        .or(config.identity.replica_id)
+        .unwrap_or_else(|| derive_replica_id(storage.pool_id, &config.identity.node_id));
+
+    let (online_gc, scrubber, telemetry_engine) =
+        open_housekeeping_engines(config, owner.as_ref(), storage)?;
+
+    let services = MultiplexServices::default()
+        .with_files(files_services)
+        .with_catalog(catalog_services)
+        .with_table(table_services);
+    let has_tls = storage.tls_tuple().is_some();
+    let (block_handle, services) =
+        attach_block_services(config, owner.as_ref(), has_tls, services)?;
+
+    Ok((
+        DataServices {
+            catalog,
+            branched_user,
+            s3_parts,
+            web_parts,
+            registry_objects,
+            table_runtime,
+            block_handle,
+            replica_id,
+            online_gc,
+            scrubber,
+            telemetry_engine,
+        },
+        services,
+    ))
+}
+
+fn build_user_object_router(
+    owner: &pool::approval::Owner,
+    config: &AgentConfig,
+    storage: &StoragePlane,
+    catalog: &Arc<Catalog>,
+) -> Result<Arc<dyn ObjectService>> {
     let local_objects =
         owner.user_objects_with_threshold(config.storage.small_object_threshold_bytes)?;
     let shared_root = storage
@@ -81,14 +133,17 @@ pub(super) fn init_data_services(
         catalog: catalog.clone(),
         inner: user_router,
     });
-    let branched_user: Arc<dyn ObjectService> = Arc::new(crate::catalog::BranchObjectRouter::new(
+    Ok(Arc::new(crate::catalog::BranchObjectRouter::new(
         admitted_user,
         owner.raw_store(),
-    ));
-    let s3_parts = owner.tenant_protocol_objects("s3-parts")?;
-    let web_parts = owner.tenant_protocol_objects("web-multipart-parts")?;
-    let registry_objects = owner.protocol_objects("registry")?;
+    )))
+}
 
+fn open_table_services(
+    owner: &pool::approval::Owner,
+    config: &AgentConfig,
+    storage: &StoragePlane,
+) -> Result<(Arc<TableRuntime>, TableServices)> {
     let table_cfg = TableRuntimeConfig {
         group_id: config
             .replication
@@ -103,7 +158,17 @@ pub(super) fn init_data_services(
         Arc::new(crate::table_runtime::NoopGsiRecordSink),
         Some(storage.maintenance.clone()),
     )?;
+    let table_services = TableServices::from_ports(
+        table_runtime.clone(),
+        table_runtime.clone(),
+        table_runtime.clone(),
+    )
+    .with_directory(table_runtime.clone())
+    .with_split(table_runtime.clone());
+    Ok((table_runtime, table_services))
+}
 
+fn build_files_services(storage: &StoragePlane, catalog: &Arc<Catalog>) -> FilesServices {
     let files_catalog = catalog.clone();
     let admit_catalog = catalog.clone();
     let mut files_services = FilesServices::new()
@@ -112,24 +177,18 @@ pub(super) fn init_data_services(
     if let Some(root) = &storage.root_files {
         files_services = files_services.with_default(root.clone());
     }
+    files_services
+}
 
-    let catalog_services =
-        CatalogServices::new(catalog.clone()).with_upload_activity(uploads.clone());
-    let table_services = TableServices::from_ports(
-        table_runtime.clone(),
-        table_runtime.clone(),
-        table_runtime.clone(),
-    )
-    .with_directory(table_runtime.clone())
-    .with_split(table_runtime.clone());
-
-    let replica_id = config
-        .replication
-        .as_ref()
-        .map(|r| r.replica_id)
-        .or(config.identity.replica_id)
-        .unwrap_or_else(|| derive_replica_id(storage.pool_id, &config.identity.node_id));
-
+fn open_housekeeping_engines(
+    config: &AgentConfig,
+    owner: &pool::approval::Owner,
+    storage: &StoragePlane,
+) -> Result<(
+    Arc<pool::gc::OnlineGcEngine>,
+    Arc<pool::BitRotScrubber>,
+    Arc<AgentTelemetryEngine>,
+)> {
     let online_gc = Arc::new(pool::gc::OnlineGcEngine::for_runtime(
         owner.runtime().clone(),
         config.gc.to_online_gc_config(),
@@ -145,63 +204,47 @@ pub(super) fn init_data_services(
     )?);
     let telemetry_engine = Arc::new(AgentTelemetryEngine::open(config, owner.raw_store())?);
     let _ = telemetry_engine.sample_once();
+    Ok((online_gc, scrubber, telemetry_engine))
+}
 
-    let mut services = MultiplexServices::default()
-        .with_files(files_services)
-        .with_catalog(catalog_services)
-        .with_table(table_services);
-
-    let has_tls = storage.tls_tuple().is_some();
-    let block_handle = if let Some(block_cfg) = &config.block {
-        let cold = block_cfg.cold.as_ref().map(|c| c.resolve()).transpose()?;
-        let handle = BlockHandle::open(
-            owner.as_ref(),
-            ShardId(block_cfg.shard),
-            cold,
-            block_cfg.standalone_attachment_recovery,
-        )?;
-        let local_writer = block_cfg
-            .local_writer
-            .as_deref()
-            .map(parse_hex16)
-            .transpose()?;
-        services = services.with_block(BlockServices {
-            owner: handle.block_owner(),
-            local_writer: if has_tls { None } else { local_writer },
-        });
-        if has_tls {
-            let block_admin_peer = if let Some(admin_id) = block_cfg.admin_identity.as_deref() {
-                BlockAdminPeer {
-                    identity: parse_hex16(admin_id)?,
-                    owner: handle.block_admin(),
-                    input_reserved: true,
-                }
-            } else {
-                BlockAdminPeer::role_authorized(handle.block_admin(), true)
-            };
-            services = services.with_block_admin(block_admin_peer);
-        }
-        Some(handle)
-    } else {
-        None
+fn attach_block_services(
+    config: &AgentConfig,
+    owner: &pool::approval::Owner,
+    has_tls: bool,
+    mut services: MultiplexServices,
+) -> Result<(Option<BlockHandle>, MultiplexServices)> {
+    let Some(block_cfg) = &config.block else {
+        return Ok((None, services));
     };
-
-    Ok((
-        DataServices {
-            catalog,
-            branched_user,
-            s3_parts,
-            web_parts,
-            registry_objects,
-            table_runtime,
-            block_handle,
-            replica_id,
-            online_gc,
-            scrubber,
-            telemetry_engine,
-        },
-        services,
-    ))
+    let cold = block_cfg.cold.as_ref().map(|c| c.resolve()).transpose()?;
+    let handle = BlockHandle::open(
+        owner,
+        ShardId(block_cfg.shard),
+        cold,
+        block_cfg.standalone_attachment_recovery,
+    )?;
+    let local_writer = block_cfg
+        .local_writer
+        .as_deref()
+        .map(parse_hex16)
+        .transpose()?;
+    services = services.with_block(BlockServices {
+        owner: handle.block_owner(),
+        local_writer: if has_tls { None } else { local_writer },
+    });
+    if has_tls {
+        let block_admin_peer = if let Some(admin_id) = block_cfg.admin_identity.as_deref() {
+            BlockAdminPeer {
+                identity: parse_hex16(admin_id)?,
+                owner: handle.block_admin(),
+                input_reserved: true,
+            }
+        } else {
+            BlockAdminPeer::role_authorized(handle.block_admin(), true)
+        };
+        services = services.with_block_admin(block_admin_peer);
+    }
+    Ok((Some(handle), services))
 }
 
 pub(super) fn init_replication_and_shield(

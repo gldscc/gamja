@@ -367,7 +367,7 @@ impl ConsoleNode {
     /// providers + 4-layer guarded admin ops, and start `:8080` HTTP + optional `:9090` probes.
     pub async fn start(config: ConsoleConfig) -> Result<Self> {
         config.validate()?;
-        std::fs::create_dir_all(&config.upload_work_directory)?;
+        tokio::fs::create_dir_all(&config.upload_work_directory).await?;
 
         let boot_cfg = config.build_bootstrap_config()?;
         let mut auth_cfg = config.build_auth_config()?;

@@ -1,3 +1,7 @@
+mod auto_rag;
+mod branch;
+mod hybrid;
+
 use crate::{
     engine::{DurabilityBridge, TableEngine, WriteContext},
     keys,

@@ -20,16 +20,6 @@ pub mod spfresh;
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod tests_multivec;
-#[cfg(test)]
-mod tests_payload;
-#[cfg(test)]
-mod tests_simd;
-#[cfg(test)]
-mod tests_sparse;
-#[cfg(test)]
-mod tests_spfresh_sota;
 
 pub use fastscan::{AlignedBlock32, FastScanBlock32, QueryLut4};
 pub use fwht::FwhtRotator;

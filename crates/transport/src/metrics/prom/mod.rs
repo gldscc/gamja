@@ -55,6 +55,13 @@ fn render_agent_telemetry(
     telemetry: &AgentTelemetry,
     snapshot_fenced: bool,
 ) {
+    render_agent_identity_and_io(enc, telemetry);
+    render_disk_and_gc_metrics(enc, &telemetry.status.disk);
+    render_memory_and_cache_metrics(enc, &telemetry.status.memory);
+    render_replication_metrics(enc, &telemetry.status, snapshot_fenced);
+}
+
+fn render_agent_identity_and_io(enc: &mut PrometheusEncoder, telemetry: &AgentTelemetry) {
     let st = &telemetry.status;
     enc.gauge(
         "gamja_agent_info",
@@ -116,9 +123,9 @@ fn render_agent_telemetry(
         "Storage operation latency histogram in seconds.",
     )
     .pow2_nanos(&io.latency, &POW2_LATENCY_SHIFTS);
+}
 
-    // Disk & GC metrics
-    let disk = &st.disk;
+fn render_disk_and_gc_metrics(enc: &mut PrometheusEncoder, disk: &contracts::agent::DiskGcStats) {
     enc.gauge(
         "gamja_disk_bytes",
         "Storage disk capacity and space usage in bytes.",
@@ -157,9 +164,12 @@ fn render_agent_telemetry(
         "Active adaptive live-ratio compaction threshold percent (50/70/85).",
     )
     .value(disk.gc_adaptive_threshold_percent);
+}
 
-    // Memory, S3-FIFO cache, and elastic reclaim metrics
-    let mem = &st.memory;
+fn render_memory_and_cache_metrics(
+    enc: &mut PrometheusEncoder,
+    mem: &contracts::agent::ElasticMemoryStats,
+) {
     let mut mem_gauge = enc.gauge(
         "gamja_memory_bytes",
         "Storage memory budget, usage, cache, and RSS in bytes.",
@@ -206,8 +216,6 @@ fn render_agent_telemetry(
         "Total memory budget admission denials.",
     )
     .value(mem.memory_denials_total);
-
-    render_replication_metrics(enc, st, snapshot_fenced);
 }
 
 fn render_rpc_metrics(enc: &mut PrometheusEncoder, rpc: &RpcMetricsSnapshot) {
