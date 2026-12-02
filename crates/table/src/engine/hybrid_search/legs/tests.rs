@@ -1,7 +1,7 @@
 use super::{
-    BranchExecCtx,
+    LegExecCtx,
     dense::{GroupMatchScratch, match_list_group_candidates},
-    sparse::{SparseBranchInput, run_sparse_branch},
+    sparse::{SparseLegInput, run_sparse_leg},
 };
 use crate::{
     engine::hybrid_search::{HybridSearchScratch, fusion::FilterStage},
@@ -97,13 +97,13 @@ fn grouped_candidate_matching_and_sparse_branch_bm25_parity() -> Result<()> {
         wand.upsert_bm25_doc((i + 1) as u64, &tf, total.max(1))?;
     }
     let snap = store.snapshot()?;
-    let got = run_sparse_branch(
-        &BranchExecCtx {
+    let got = run_sparse_leg(
+        &LegExecCtx {
             engine: &engine,
             snap: &snap,
             table_id: tid,
         },
-        SparseBranchInput {
+        SparseLegInput {
             spec: &spec,
             text_query: Some("rust storage"),
             sparse_vector: None,

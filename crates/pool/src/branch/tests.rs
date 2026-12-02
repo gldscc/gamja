@@ -86,16 +86,16 @@ fn branch_creation_is_o1_zero_copy_and_main_fast_path_bypasses() -> model::Resul
     );
 
     let snap = store.snapshot()?;
-    let fast_none = BranchView::open(&store, &snap, None, None)?;
-    let fast_main = BranchView::open(
+    let fast_none = branch::BranchView::open(&store, &snap, None, None)?;
+    let fast_main = branch::BranchView::open(
         &store,
         &snap,
         Some(&BranchId::main()),
         Some(AsOfPoint::Latest),
     )?;
     assert!(
-        matches!(fast_none, BranchView::MainFast(_))
-            && matches!(fast_main, BranchView::MainFast(_))
+        matches!(fast_none, branch::BranchView::MainFast(_))
+            && matches!(fast_main, branch::BranchView::MainFast(_))
     );
     assert_eq!(
         fast_main.get(b"data/item-0042")?.as_deref(),
@@ -106,7 +106,7 @@ fn branch_creation_is_o1_zero_copy_and_main_fast_path_bypasses() -> model::Resul
     assert!(
         scanned
             .iter()
-            .all(|(k, _)| !keys::is_internal_branch_key(k))
+            .all(|(k, _)| !branch::keys::is_internal_branch_key(k))
     );
     Ok(())
 }
@@ -586,15 +586,15 @@ fn branch_ref_binary_frame_hardcut_rejects_corrupt_bad_magic_and_legacy_json() -
         },
     ];
     for meta in &samples {
-        let encoded = catalog::encode_branch_ref(meta)?;
+        let encoded = branch::codec::encode_branch_ref(meta)?;
         assert!(encoded.starts_with(b"GJBR01"));
-        assert_eq!(catalog::decode_branch_ref(&encoded)?, *meta);
+        assert_eq!(branch::codec::decode_branch_ref(&encoded)?, *meta);
     }
 
     // Verify stored catalog entry uses GJBR01 binary frame and rejects tampering / legacy JSON.
     let bid = BranchId::parse("exp/stored")?;
     let created = create_branch(&branches, &bid, None, BranchScope::Table("t1".into()))?;
-    let meta_key = keys::branch_meta_key(&bid);
+    let meta_key = branch::keys::branch_meta_key(&bid);
     let stored = store.get(&meta_key)?.expect("stored branch meta");
     assert!(stored.starts_with(b"GJBR01"));
 

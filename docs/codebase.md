@@ -1,6 +1,6 @@
 # Codebase and Module Boundaries
 
-The Cargo workspace in [`Cargo.toml`](../Cargo.toml) contains **37 Rust packages** (`12` under `apps/` — 11 MSA binaries plus `gamja-bench` — and `25` libraries under `crates/`), alongside the Next.js docs site (`apps/website`), the Linux kernel block driver (`drivers/block`), deployment manifests and Helm tests (`deploy/`), CI & chaos scripts (`scripts/`), nextest profiles (`.config/nextest.toml`), supply-chain policy (`deny.toml`), and RAG client SDKs (`examples/rag/`).
+The Cargo workspace in [`Cargo.toml`](../Cargo.toml) contains **38 Rust packages** (`12` under `apps/` — 11 MSA binaries plus `gamja-bench` — and `26` libraries under `crates/`), alongside the Next.js docs site (`apps/website`), the Linux kernel block driver (`drivers/block`), deployment manifests and Helm tests (`deploy/`), CI & chaos scripts (`scripts/`), nextest profiles (`.config/nextest.toml`), supply-chain policy (`deny.toml`), and RAG client SDKs (`examples/rag/`).
 
 ## 1. Workspace Inventory
 
@@ -22,12 +22,13 @@ The Cargo workspace in [`Cargo.toml`](../Cargo.toml) contains **37 Rust packages
 | [`apps/bench/`](../apps/bench/README.md) | `gamja-bench` | Serial closed-loop `native-pool-image` storage benchmark + `--vector-bench` seeded ANN/Hybrid/MaxSim suite + `--kv-bench` store/WAL suite |
 | [`apps/website/`](../apps/website/package.json) | Next.js site | Non-Cargo documentation & interactive architecture site |
 
-### Workspace Libraries (`crates/` — 25 Crates)
+### Workspace Libraries (`crates/` — 26 Crates)
 
 | Path | Responsibility |
 | --- | --- |
 | [`crates/auth/`](../crates/auth/src/lib.rs) | OIDC/SAML/SCIM/RBAC claim mapping, AWS IRSA-compatible STS (`AssumeRoleWithWebIdentity`), `GJSA...` service accounts, `QuarantineSet`, recovery-only local admin |
 | [`crates/autopilot/`](../crates/autopilot/src/lib.rs) | 2-plane AI Ops harness (`gamja-autopilot` only): Plane 1 pure-Rust `decision/` (`ClusterFeatureVector`, reloadable JSON `RuleSet`, `DecisionEngine`, `Tier2EvidenceDossier`, `HourlyCircuitBreaker`, Tier-1 post-action verify & rollback), Plane 2 `ask_operator` with PII/secret scrubbing, 60s coalescing, maintenance conflict guard, 3-tier `PolicyGate`, BLAKE3 audit chain |
+| [`crates/branch/`](../crates/branch/src/lib.rs) | Single SSOT for COW branch storage keyspace (`\x82branch*`, `\x82br/`), `GJBR01` BLAKE3-sealed `BranchRef` codec, `as_of` time-travel resolution, `BranchOverlayView`/`ResolvedBranchView`, and streaming `OverlayRangeScanner`/`HistoryIter` |
 | [`crates/contracts/`](../crates/contracts/Cargo.toml) | Feature-isolated (`default = []`: `object`, `files`, `block`, `table`, `control`, `async-admission`) pure service ports and wire-safe DTOs (`ops`, `table`, `replication`, `controller`, `block`, `admission`, `events`, `branch`, `unified_view`, `auto_rag`, `shield`, `iam_policy`) — zero socket or transaction types |
 | [`crates/dashboard/`](../crates/dashboard/src/lib.rs) | React 19 + TypeScript + Vite + Tailwind CSS v4 + shadcn/ui console source (`web/`), deterministic Vite production bundle (`ui/dist/`) under strict `script-src 'self'; style-src 'self'` CSP, bounded telemetry history, Vitest contract & CSP suite |
 | [`crates/erasure/`](../crates/erasure/src/lib.rs) | GF(2^8) SIMD `RS(k,m)` and `LRC(k,l,r)` codecs (`64 KiB` stripe streaming, `unsafe` isolated to `simd/`) |
@@ -41,12 +42,12 @@ The Cargo workspace in [`Cargo.toml`](../Cargo.toml) contains **37 Rust packages
 | [`crates/objects/`](../crates/objects/src/lib.rs) | `ObjectService` semantics and COW branch routing mapped onto shared `FileSystem` or native blob namespaces |
 | [`crates/pki/`](../crates/pki/src/lib.rs) | Built-in ECDSA P-256 CA, SPIFFE workload certificate issuance/validation, join tokens, and TLS config builders (isolated from `transport`/`hyper`/`quinn`) |
 | [`crates/placement/`](../crates/placement/src/lib.rs) | `O(log N)` `ClusterMap` / `HierarchicalTree` placement, Tier 1 quorum & Tier 2 erasure stripe planning |
-| [`crates/pool/`](../crates/pool/src/lib.rs) | `PoolStorageAccess`, `MicroStoreRouter`, absorbed `pool::blob` (FastCDC + Zstd/RAW + `NBS1`/`NBS2` chunk index) & synchronous storage coordinator, `pool::block` (`block::cold`, `BlockBranchVolume`), `pool::branch` (`GJBR01`), `pool::projection`, `pool::shield`, `pool::backup::worm` (`WML1`/`WMS1`/`WMO1`), `pool::approval`, `BitRotScrubber`, 3-phase `gc::online`, `telemetry_ring` + `_gamja_ops` rollups (`TRB1`/`TRE1`), quota/ILM |
+| [`crates/pool/`](../crates/pool/src/lib.rs) | `PoolStorageAccess`, `MicroStoreRouter`, absorbed `pool::blob` (FastCDC + Zstd/RAW + `NBS1`/`NBS2` chunk index) & synchronous storage coordinator, `pool::block` (`block::cold`, `BlockBranchVolume`), `pool::branch` (catalog lifecycle, diff/merge, GC pins, receipt overlay writes over `crates/branch`), `pool::projection`, `pool::shield`, `pool::backup::worm` (`WML1`/`WMS1`/`WMO1`), `pool::approval`, `BitRotScrubber`, 3-phase `gc::online`, `telemetry_ring` + `_gamja_ops` rollups (`TRB1`/`TRE1`), quota/ILM |
 | [`crates/registry/`](../crates/registry/src/lib.rs) | OCI Distribution v1.1.1 upload, manifest, tag, referrer, FastCDC blob dedup, HTTP `206` `Range` lazy-pull, and projection extraction |
 | [`crates/replication/`](../crates/replication/src/lib.rs) | Tier 1 quorum coordinator/applier, `CatchupLog`, Tier 2 `SegmentSealer` / `AutoSealer`, `ErasureReader`, binary persisted state (`RPM1`/`RSM1`/`RPD1`) |
 | [`crates/s3/`](../crates/s3/src/lib.rs) | SigV4 verifier, presigned URLs, S3 bucket/object/multipart/checksum protocol handlers |
 | [`crates/streaming/`](../crates/streaming/src/lib.rs) | Bounded synchronous-producer / async-consumer `Bytes` frame pools (`64 KiB x 2` default) and resilient accept loops |
-| [`crates/table/`](../crates/table/src/lib.rs) | Sorted NoSQL engine over `b"\x82tbl/"` and 1-hop `b"\x82ext/"`, expression AST, `GJTXH1` 2PC, hybrid dense/sparse/payload/multivec execution, `ColdTierSealer` (`GJSCV2`/`GJSCS2`), Storage-Native Auto-RAG |
+| [`crates/table/`](../crates/table/src/lib.rs) | Sorted NoSQL engine over `b"\x82tbl/"` and 1-hop `b"\x82ext/"`, expression AST, `GJTXH1` 2PC, `hybrid_search/legs/` dense/sparse/payload/multivec execution, `branch_view` row decoding/writes over `crates/branch`, `ColdTierSealer` (`GJSCV2`/`GJSCS2`), Storage-Native Auto-RAG |
 | [`crates/transport/`](../crates/transport/src/lib.rs) | `:7000` `GJRPC01` QUIC TLS 1.3 + TCP Mux, `RpcServiceExtension` dynamic plugin registry, `P0`/`P1`/`P2` QoS, `CreditGate`, `:7443` HTTPS mTLS client/server, `:9090` Prometheus metrics, `TaskSupervisor` |
 | [`crates/vector/`](../crates/vector/src/lib.rs) | `SPFresh` LIRE + `PostingListLoader` + `MicroBatchFusion`, `FWHT`, 1-bit -> 4-bit `RaBitQ4` cascade, `FastScanBlock32`/`FastScan64` (`unsafe` isolated to `simd/`), `BlockMaxWandIndex`, `PayloadIndex` optimizer, `MultiVectorIndex` `MaxSim` |
 | [`crates/volume/`](../crates/volume/src/lib.rs) | Single COW B+Tree format (`4 KiB` checked pages, banked witnesses, packed pages), `OverlayWal` (`*.overlay.wal`), `ExtentRef` (`b"\x82ext/"`), `Budget` + S3-FIFO page cache, `journal::approval` |
@@ -58,7 +59,7 @@ The Cargo workspace in [`Cargo.toml`](../Cargo.toml) contains **37 Rust packages
 | --- | --- |
 | [`drivers/block/`](../drivers/block/README.md) | Linux kernel `blk-mq` + kTLS block driver (`map_slot.c` RCU maps, `tracefs` latency stats) and `tests/map_check.c` C decoder harness |
 | [`deploy/`](../deploy/README.md) | Per-component non-root Dockerfiles, 2-Zone Docker Compose (`compose*.yaml`), Helm charts (`controller`, `helm`, `charts/csi`), Helm validation suite (`deploy/helm/tests/`), Grafana dashboards & Prometheus alerts (`deploy/observability/`) |
-| [`scripts/ci/`](../scripts/ci/README.md) | 3-verb task dispatcher (`run.sh`), affected-crate selector (`affected.py`), 15-check Cargo DAG proof (`dag.sh`), and Helm/Compose render + `check-config` validator (`deploy.py`) |
+| [`scripts/ci/`](../scripts/ci/README.md) | 3-verb task dispatcher (`run.sh`), affected-crate selector (`affected.py`), 16-check Cargo DAG proof (`dag.sh`), and Helm/Compose render + `check-config` validator (`deploy.py`) |
 | [`scripts/chaos/`](../scripts/chaos/README.md) | Deterministic 6-scenario RPO=0 fault-injection harness (`run_chaos.sh`, `scenarios.json`) |
 | [`.config/nextest.toml`](../.config/nextest.toml) | Nextest execution profiles (`e2e`, `fast`, `durability`, `heavy`) |
 | [`deny.toml`](../deny.toml) | `cargo-deny` v0.16+ supply-chain policy (advisories, OSI licenses, bans, sources) |
@@ -66,7 +67,7 @@ The Cargo workspace in [`Cargo.toml`](../Cargo.toml) contains **37 Rust packages
 
 ## 2. Strict MSA Cargo DAG Isolation (`scripts/ci/dag.sh`)
 
-[`scripts/ci/dag.sh`](../scripts/ci/dag.sh) verifies 15 DAG invariants with `cargo tree --locked --offline` so no binary or core layer pulls forbidden storage, protocol, or control-plane crates across boundaries:
+[`scripts/ci/dag.sh`](../scripts/ci/dag.sh) verifies 16 DAG invariants with `cargo tree --locked --offline` so no binary or core layer pulls forbidden storage, protocol, or control-plane crates across boundaries:
 
 | Target | Scope | Forbidden Crates |
 | --- | --- | --- |
@@ -84,7 +85,8 @@ The Cargo workspace in [`Cargo.toml`](../Cargo.toml) contains **37 Rust packages
 | `gamja` | `direct` | `table`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `auth`, `dashboard`, `filesystem`, `objects`, `metadata`, `kv`, `erasure`, `hooks`, `autopilot`, `gateway-kit`, `replication` |
 | `pki` | `all` | `transport`, `gateway-kit`, `hyper`, `quinn` |
 | `transport` | `all` | `gateway-kit` |
-| `replication` | `all` | `pool`, `s3`, `nfs`, `registry`, `webdav`, `auth`, `dashboard`, `tonic`, `hooks`, `autopilot` |
+| `replication` | `all` | `pool`, `branch`, `s3`, `nfs`, `registry`, `webdav`, `auth`, `dashboard`, `tonic`, `hooks`, `autopilot` |
+| `branch` | `all` | `pool`, `table`, `objects`, `replication`, `filesystem`, `erasure`, `vector`, `s3`, `nfs`, `registry`, `webdav`, `auth`, `dashboard`, `tonic`, `hooks`, `autopilot`, `gateway-kit`, `kv`, `metadata`, `placement`, `pki`, `streaming` |
 
 ## 3. Code Quality and Safety Conventions
 

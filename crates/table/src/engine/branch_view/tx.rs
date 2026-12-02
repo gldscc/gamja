@@ -1,16 +1,16 @@
 //! Transaction-scoped branch overlay reads, row decoding, and mutation transitions.
 
-use super::{
-    decode_branch_row,
-    keys::{
-        OVERLAY_TOMBSTONE, branch_blob_chunk_key, branch_hist_key, branch_hist_prefix,
-        branch_meta_key, branch_overlay_key, branch_state_key, decode_branch_ref,
-        decode_overlay_value, decode_overlay_value_owner, encode_branch_ref, encode_live_overlay,
-    },
-};
+use super::{branch_blob_chunk_key, decode_branch_row};
 use crate::{
     engine::codec::{INLINE_ROW_LIMIT, ROW_TAG_CHUNKED, ROW_TAG_INLINE, encode_lsi_value},
     keys,
+};
+use branch::{
+    codec::{BranchInternalState, decode_branch_ref, encode_branch_ref},
+    keys::{
+        self as br_keys, OverlayEntry, branch_hist_key, branch_hist_prefix, branch_meta_key,
+        branch_overlay_key, branch_state_key, decode_overlay_value, decode_overlay_value_owner,
+    },
 };
 use bytes::Bytes;
 use contracts::{
@@ -58,7 +58,10 @@ pub(crate) fn get_key_in_tx(
     let page = tx.scan(Some(&cursor), 2)?;
     for (hk, hv) in &page.entries {
         if hk.starts_with(&hist_pfx) && hk.as_slice() > cursor.as_slice() {
-            return Ok(decode_overlay_value(hv)?.map(Bytes::copy_from_slice));
+            return match decode_overlay_value(hv)? {
+                OverlayEntry::Live(bytes) => Ok(Some(Bytes::copy_from_slice(bytes))),
+                OverlayEntry::Tombstone => Ok(None),
+            };
         }
         cursor.clear();
         cursor.extend_from_slice(hk);
@@ -92,8 +95,8 @@ fn write_overlay_kv(
         *added_keys = added_keys.saturating_add(1);
     }
     match val_opt {
-        Some(v) => tx.put(&okey, &encode_live_overlay(v)?)?,
-        None => tx.put(&okey, &[OVERLAY_TOMBSTONE])?,
+        Some(v) => tx.put(&okey, &br_keys::encode_live_value(v)?)?,
+        None => tx.put(&okey, &br_keys::encode_tombstone())?,
     }
     Ok(())
 }
@@ -191,13 +194,13 @@ pub(crate) fn apply_branch_transition(
     let encoded_meta = encode_branch_ref(&meta)?;
     tx.put(&branch_meta_key(branch_id), &encoded_meta)?;
     let state_key = branch_state_key(branch_id);
-    let mut state_bytes = [0u8; 24];
-    if let Some(existing) = tx.get(&state_key)?
-        && existing.len() == 24
-    {
-        state_bytes.copy_from_slice(&existing);
-    }
-    state_bytes[16..].copy_from_slice(&write_gen.to_be_bytes());
-    tx.put(&state_key, &state_bytes)?;
+    let mut state = match tx.get(&state_key)? {
+        Some(existing) if existing.len() == BranchInternalState::ENCODED_BYTES => {
+            BranchInternalState::decode(&existing)?
+        }
+        _ => BranchInternalState::default(),
+    };
+    state.last_overlay_gen = write_gen;
+    tx.put(&state_key, &state.encode())?;
     Ok(())
 }

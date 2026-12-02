@@ -1,6 +1,7 @@
-use crate::engine::{
-    TableEngine,
-    branch_view::{BRANCH_PIN_PREFIX, branch_meta_key, encode_branch_ref},
+use crate::engine::TableEngine;
+use branch::{
+    codec::encode_branch_ref,
+    keys::{branch_meta_key, branch_pin_key},
 };
 use contracts::{
     branch::{BranchId, BranchRef, BranchScope, BranchStatus},
@@ -392,9 +393,10 @@ pub fn create_branch_meta(
                 status: BranchStatus::Active,
             };
             tx.put(&branch_meta_key(&bid), &encode_branch_ref(&meta)?)?;
-            let mut pin = Vec::from(BRANCH_PIN_PREFIX);
-            pin.extend_from_slice(bid.as_bytes());
-            tx.put(&pin, &base_generation.to_be_bytes())?;
+            tx.put(
+                &branch_pin_key(base_generation, &bid),
+                &base_generation.to_be_bytes(),
+            )?;
             Ok(())
         })
         .expect("create branch meta");

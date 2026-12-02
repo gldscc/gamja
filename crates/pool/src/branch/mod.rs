@@ -17,4 +17,4 @@ pub use gc_roots::{
     active_pin_count, max_active_pin_generation, overlay_entry_count,
     visit_branch_block_references, visit_branch_live_extents, visit_branch_live_receipts,
 };
-pub use overlay::{BranchOverlayView, BranchView, MAX_BRANCH_DEPTH};
+pub use overlay::BranchOverlayView;

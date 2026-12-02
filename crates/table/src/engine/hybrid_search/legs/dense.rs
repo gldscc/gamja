@@ -1,9 +1,9 @@
-use super::BranchExecCtx;
+use super::LegExecCtx;
 use crate::{
     engine::{
         codec::{SpfreshMapEntry, decode_vec_delta_into, to_vector_metric},
         hybrid::cache::{CachedPayloadIndex, resolve_doc_key_from_snap},
-        hybrid_search::fusion::{DenseBranchHits, FilterConstraint, FilterStage},
+        hybrid_search::fusion::{DenseLegHits, FilterConstraint, FilterStage},
         vector_search::{CachedSpfreshIndex, DenseHybridQuery, LoadedSearchList},
     },
     keys,
@@ -16,7 +16,7 @@ use vector::{
     spfresh::{PostingListId, VectorRecordId},
 };
 
-pub(super) struct DenseBranchInput<'a> {
+pub(super) struct DenseLegInput<'a> {
     pub(super) spec: &'a VectorIndexSpec,
     pub(super) query: &'a [f32],
     pub(super) leg_k: usize,
@@ -33,16 +33,16 @@ struct DensePrefilterInput<'a> {
     cap: usize,
 }
 
-pub(super) fn run_dense_branch(
-    ctx: &BranchExecCtx<'_>,
-    input: DenseBranchInput<'_>,
+pub(super) fn run_dense_leg(
+    ctx: &LegExecCtx<'_>,
+    input: DenseLegInput<'_>,
     filter: &FilterStage,
     vec_buf: &mut Vec<f32>,
-) -> Result<DenseBranchHits> {
+) -> Result<DenseLegHits> {
     match filter {
         FilterStage::Filtered(state) => match &state.constraint {
             FilterConstraint::ExactIds(matched_ids) => {
-                Ok(DenseBranchHits::Mapped(score_dense_prefilter_exact(
+                Ok(DenseLegHits::Mapped(score_dense_prefilter_exact(
                     ctx,
                     DensePrefilterInput {
                         vidx: input.spec,
@@ -54,7 +54,7 @@ pub(super) fn run_dense_branch(
                     vec_buf,
                 )?))
             }
-            FilterConstraint::Bitmap(bitset) => Ok(DenseBranchHits::Mapped(
+            FilterConstraint::Bitmap(bitset) => Ok(DenseLegHits::Mapped(
                 ctx.engine.search_dense_doc_ids_for_hybrid(
                     ctx.snap,
                     DenseHybridQuery {
@@ -81,13 +81,13 @@ pub(super) fn run_dense_branch(
                 bitset: None,
             };
             if input.needs_doc_ids {
-                Ok(DenseBranchHits::Mapped(
+                Ok(DenseLegHits::Mapped(
                     ctx.engine
                         .search_dense_doc_ids_for_hybrid(ctx.snap, dense_req, None)?,
                 ))
             } else {
                 let raw = ctx.engine.search_dense_for_hybrid(ctx.snap, dense_req)?;
-                Ok(DenseBranchHits::Unmapped(raw))
+                Ok(DenseLegHits::Unmapped(raw))
             }
         }
     }
@@ -96,7 +96,7 @@ pub(super) fn run_dense_branch(
 /// Scores pre-filtered `matched_ids` directly from `vec_delta` and SPFresh raw extents,
 /// guaranteeing zero primary row (`row_key`) reads.
 fn score_dense_prefilter_exact(
-    ctx: &BranchExecCtx<'_>,
+    ctx: &LegExecCtx<'_>,
     input: DensePrefilterInput<'_>,
     vec_buf: &mut Vec<f32>,
 ) -> Result<Vec<(u64, f32)>> {
@@ -174,7 +174,7 @@ struct SpfreshPendingSpec<'a> {
 }
 
 fn score_spfresh_pending(
-    ctx: &BranchExecCtx<'_>,
+    ctx: &LegExecCtx<'_>,
     cached: &CachedSpfreshIndex,
     spec: SpfreshPendingSpec<'_>,
     spfresh_pending: &mut [(u64, PostingListId, VectorRecordId)],

@@ -4,13 +4,14 @@ use super::{TopKEntry, push_top_k};
 use crate::{
     engine::{
         TableEngine,
-        branch_view::ResolvedBranchView,
+        branch_view::TableBranchViewExt,
         codec::to_vector_metric,
         projection::{enforce_split_range_snapshot, key_matches_partition},
     },
     expr::CompiledFilter,
     keys,
 };
+use branch::ResolvedBranchView;
 use contracts::{
     branch::BranchSelector,
     table::{AttributeValue, VectorQueryReq, VectorQueryResp, VectorSearchHit},

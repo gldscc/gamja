@@ -4,9 +4,7 @@ use crate::{
     engine::{
         TableEngine,
         branch_view::{
-            BRANCH_PIN_PREFIX, BRANCH_TS_PREFIX, OVERLAY_TOMBSTONE, ResolvedBranchView,
-            apply_branch_transition, branch_hist_key, branch_ts_key, decode_row_in_tx,
-            encode_live_overlay, get_key_in_tx, is_main_latest_context, is_main_latest_selector,
+            apply_branch_transition, decode_row_in_tx, get_key_in_tx, is_main_latest_context,
             require_writable_branch, selector_from_context,
         },
         pipeline::{PreparedDelete, PreparedPut, PreparedUpdate, check_condition},
@@ -14,6 +12,13 @@ use crate::{
     },
     expr::{CompiledCondition, compute_put_delete_return},
     keys,
+};
+use branch::{
+    ResolvedBranchView, is_main_latest_selector,
+    keys::{
+        BRANCH_PIN_PREFIX, BRANCH_TS_PREFIX, OVERLAY_TOMBSTONE, branch_hist_key, branch_ts_key,
+        encode_live_value,
+    },
 };
 use contracts::{
     branch::BranchSelector,
@@ -52,7 +57,7 @@ impl TableEngine {
         for m in mutations {
             if m.key.starts_with(TABLE_KEY_PREFIX) {
                 let encoded = match snap.get(m.key)? {
-                    Some(v) => Some(encode_live_overlay(&v)?),
+                    Some(v) => Some(encode_live_value(&v)?),
                     None => None,
                 };
                 keys_to_capture.push((m.key, encoded));

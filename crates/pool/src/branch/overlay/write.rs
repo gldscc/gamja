@@ -1,13 +1,15 @@
+#![forbid(unsafe_code)]
 //! Isolated branch overlay mutations (`put`, `put_receipt`, `delete`, `write_batch`).
 
 use super::BranchOverlayView;
 use crate::{
     WRITE_WAIT,
     branch::{
-        catalog::{encode_branch_ref, get_branch_in_tx, read_internal_state_tx},
-        keys,
+        catalog::{get_branch_in_tx, read_internal_state_tx},
+        keys as pool_keys,
     },
 };
+use branch::{codec::encode_branch_ref, keys};
 use contracts::branch::BranchStatus;
 use model::{Error, PreparedReceipt, Result};
 
@@ -24,7 +26,7 @@ impl BranchOverlayView {
         receipt: &PreparedReceipt,
         app_meta: &[u8],
     ) -> Result<()> {
-        let payload = keys::encode_receipt_payload(receipt, app_meta)?;
+        let payload = pool_keys::encode_receipt_payload(receipt, app_meta)?;
         self.put(key, &payload)
     }
 
@@ -35,7 +37,8 @@ impl BranchOverlayView {
 
     /// Atomically apply a batch of puts (`Some(bytes)`) and deletes (`None`) into this branch's overlay.
     pub fn write_batch(&self, ops: &[(&[u8], Option<&[u8]>)]) -> Result<()> {
-        if self.branch_id.is_main() {
+        let branch_id = self.inner.branch_id();
+        if branch_id.is_main() {
             return Err(Error::InvalidArgument(
                 "cannot write branch overlay on reserved 'main' branch",
             ));
@@ -50,8 +53,8 @@ impl BranchOverlayView {
                 ));
             }
         }
-        let branch_id = self.branch_id.clone();
-        self.store.transaction_wait(WRITE_WAIT, |tx| {
+        let branch_id = branch_id.clone();
+        self.inner.store().transaction_wait(WRITE_WAIT, |tx| {
             let mut meta = get_branch_in_tx(tx, &branch_id)?;
             if meta.status != BranchStatus::Active {
                 return Err(Error::Conflict(format!(
