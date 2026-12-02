@@ -11,7 +11,7 @@ pub use credit::Credit;
 use model::{Error, LockExt, MutexExt, Result, io::Class};
 use std::{
     sync::{
-        Arc, Condvar, Mutex,
+        Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicU64, AtomicUsize, Ordering, fence},
     },
     time::Instant,
@@ -170,7 +170,7 @@ impl Credits {
         // Ensure waiter registration is visible before the re-check loads freed credits.
         fence(Ordering::SeqCst);
         loop {
-            if self.grant(class, requests, bytes) {
+            if self.grant_holding_sync_lock(class, requests, bytes, &guard) {
                 self.record_wait(class, start);
                 return Ok(self.lease(class, requests, bytes));
             }
@@ -270,7 +270,13 @@ impl Credits {
                 return None;
             }
             let total_bytes = count * bytes_per_request;
-            if self.try_reserve_inner(class, count, total_bytes, false) {
+            if self.try_reserve_inner(
+                class,
+                count,
+                total_bytes,
+                false,
+                budget::SyncLockState::Unlocked,
+            ) {
                 return Some((count, self.lease(class, count, total_bytes)));
             }
         }
@@ -310,6 +316,17 @@ impl Credits {
             let _guard = self.sync_wait_mutex.lock_or_recover();
             self.changed.notify_all();
         }
+        #[cfg(feature = "async-admission")]
+        if self.async_waiters.0.load(Ordering::Acquire) != 0 {
+            self.released.send_replace(());
+        }
+    }
+
+    pub(super) fn notify_waiters_holding_sync_lock(&self, _guard: &MutexGuard<'_, ()>) {
+        // Pair with waiters' fence(SeqCst) after waiter-count registration.
+        // Caller already holds `sync_wait_mutex`, so notify directly without re-locking.
+        fence(Ordering::SeqCst);
+        self.changed.notify_all();
         #[cfg(feature = "async-admission")]
         if self.async_waiters.0.load(Ordering::Acquire) != 0 {
             self.released.send_replace(());

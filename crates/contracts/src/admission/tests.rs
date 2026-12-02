@@ -104,6 +104,47 @@ fn contended_sync_wait_timeout_and_rapid_wakeups() {
 }
 
 #[test]
+fn sync_wait_grant_rollback_and_notify_do_not_self_deadlock() {
+    // Exercise `req_dim` rollback on `bytes_dim` saturation while `sync_wait_mutex` is held:
+    // previously `try_reserve_inner` called `notify_waiters()` and re-locked `sync_wait_mutex`.
+    let pool = Credits::new(2, 100, 50, [false; 3]).unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let barrier = Barrier::new(2);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            barrier.wait();
+            while !stop.load(Ordering::Relaxed) {
+                if let Some(c) = pool.try_reserve_bytes(Class::Block, 60) {
+                    std::thread::yield_now();
+                    drop(c);
+                }
+            }
+        });
+        barrier.wait();
+        for _ in 0..500 {
+            let granted = {
+                let guard = pool.sync_wait_mutex.lock_or_recover();
+                let _waiter = WaiterGuard::enter(&pool.synchronous_waiters.0);
+                pool.grant_holding_sync_lock(Class::S3, 1, 50, &guard)
+                    .then(|| pool.lease(Class::S3, 1, 50))
+            };
+            drop(granted);
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(pool.synchronous_waiters.0.load(Ordering::Relaxed), 0);
+    assert_drained(&pool, 0, 0);
+
+    // Also exercise `notify_waiters_holding_sync_lock` directly while holding `sync_wait_mutex`.
+    let guard = pool.sync_wait_mutex.lock_or_recover();
+    let _waiter = WaiterGuard::enter(&pool.synchronous_waiters.0);
+    pool.notify_waiters_holding_sync_lock(&guard);
+    drop(_waiter);
+    drop(guard);
+}
+
+#[test]
 fn multithreaded_contention_and_protected_floor_invariants() {
     let pool = Credits::new(6, 600, 100, [true; 3]).unwrap();
     let b1 = Barrier::new(8);

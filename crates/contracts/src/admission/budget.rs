@@ -2,7 +2,16 @@
 
 use super::{Credits, FOREGROUND};
 use model::io::Class;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{
+    MutexGuard,
+    atomic::{AtomicUsize, Ordering},
+};
+
+#[derive(Clone, Copy)]
+pub(super) enum SyncLockState<'a> {
+    Unlocked,
+    Held(&'a MutexGuard<'a, ()>),
+}
 
 impl Credits {
     fn is_protected(&self, class: Class) -> bool {
@@ -50,7 +59,24 @@ impl Credits {
     }
 
     pub(super) fn grant(&self, class: Class, requests: usize, bytes: usize) -> bool {
-        self.try_reserve_inner(class, requests, bytes, true)
+        self.try_reserve_inner(class, requests, bytes, true, SyncLockState::Unlocked)
+    }
+
+    pub(super) fn grant_holding_sync_lock(
+        &self,
+        class: Class,
+        requests: usize,
+        bytes: usize,
+        guard: &MutexGuard<'_, ()>,
+    ) -> bool {
+        self.try_reserve_inner(class, requests, bytes, true, SyncLockState::Held(guard))
+    }
+
+    fn notify_for(&self, sync_lock: SyncLockState<'_>) {
+        match sync_lock {
+            SyncLockState::Unlocked => self.notify_waiters(),
+            SyncLockState::Held(guard) => self.notify_waiters_holding_sync_lock(guard),
+        }
     }
 
     pub(super) fn try_reserve_inner(
@@ -59,6 +85,7 @@ impl Credits {
         requests: usize,
         bytes: usize,
         record_accepted: bool,
+        sync_lock: SyncLockState<'_>,
     ) -> bool {
         let req_dim = self.dim_requests(class);
         let bytes_dim = self.dim_bytes(class);
@@ -68,7 +95,7 @@ impl Credits {
         let (req_ok, mut notify) = req_dim.try_reserve(requests);
         if !req_ok {
             if notify {
-                self.notify_waiters();
+                self.notify_for(sync_lock);
             }
             return false;
         }
@@ -77,7 +104,7 @@ impl Credits {
         if !bytes_ok {
             req_dim.release_reservation(requests);
             if requests != 0 || notify {
-                self.notify_waiters();
+                self.notify_for(sync_lock);
             }
             return false;
         }
@@ -90,7 +117,7 @@ impl Credits {
                 .fetch_add(requests as u64, Ordering::Relaxed);
         }
         if notify {
-            self.notify_waiters();
+            self.notify_for(sync_lock);
         }
         true
     }
