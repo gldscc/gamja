@@ -3,7 +3,7 @@
 use crate::{
     engine::{
         codec::{
-            ROW_TAG_CHUNKED, decode_raw_or_chunked_snap, encode_raw_or_chunked_tx,
+            ROW_TAG_CHUNKED, decode_raw_or_chunked_snap, encode_raw_or_chunked_owned_tx,
             stored_row_logical_bytes,
         },
         write_tx::{TableWriteTx, load_extent_snap},
@@ -116,9 +116,15 @@ pub fn scan_snapshot_prefix(
         {
             return Ok(());
         }
-        let mut cursor_buf = after_exclusive.map(<[u8]>::to_vec);
+        let mut cursor_buf = Vec::new();
+        let mut use_owned_cursor = false;
         loop {
-            let page = snap.scan_prefix(prefix, cursor_buf.as_deref(), MAX_SCAN)?;
+            let cursor = if use_owned_cursor {
+                Some(cursor_buf.as_slice())
+            } else {
+                after_exclusive
+            };
+            let page = snap.scan_prefix(prefix, cursor, MAX_SCAN)?;
             if page.entries.is_empty() {
                 break;
             }
@@ -128,7 +134,11 @@ pub fn scan_snapshot_prefix(
                 }
             }
             match page.next_cursor.as_deref() {
-                Some(next) => cursor_buf = Some(next.to_vec()),
+                Some(next) => {
+                    cursor_buf.clear();
+                    cursor_buf.extend_from_slice(next);
+                    use_owned_cursor = true;
+                }
                 None => break,
             }
         }
@@ -158,9 +168,15 @@ pub fn scan_tx_prefix(
     {
         return Ok(());
     }
-    let mut cursor_buf = prefix.to_vec();
+    let mut cursor_buf = Vec::new();
+    let mut use_owned_cursor = false;
     loop {
-        let page = tx.scan(Some(cursor_buf.as_slice()), MAX_SCAN)?;
+        let cursor = if use_owned_cursor {
+            cursor_buf.as_slice()
+        } else {
+            prefix
+        };
+        let page = tx.scan(Some(cursor), MAX_SCAN)?;
         if page.entries.is_empty() {
             break;
         }
@@ -184,6 +200,7 @@ pub fn scan_tx_prefix(
             Some(next) => {
                 cursor_buf.clear();
                 cursor_buf.extend_from_slice(next);
+                use_owned_cursor = true;
             }
             None => break,
         }
@@ -223,14 +240,14 @@ pub fn write_posting_list(
     let old_raw_bytes = tx.extent_byte_len(&raw_key)?.unwrap_or(0);
     let old_bytes = old_list_bytes.saturating_add(old_raw_bytes);
 
-    tx.put_extent(&list_key, &encoded, EXTENT_FLAG_VEC_LIST)?;
+    let new_bytes = (encoded.len() as u64).saturating_add(list.raw_vecs.len() as u64);
+    tx.put_extent_owned(list_key, encoded, EXTENT_FLAG_VEC_LIST)?;
     if !list.raw_vecs.is_empty() {
         tx.put_extent(&raw_key, &list.raw_vecs, EXTENT_FLAG_VEC_RAW)?;
     } else if old_raw_bytes > 0 {
         tx.delete_extent(&raw_key)?;
     }
 
-    let new_bytes = (encoded.len() as u64).saturating_add(list.raw_vecs.len() as u64);
     Ok((old_bytes, new_bytes))
 }
 
@@ -310,8 +327,8 @@ pub fn write_centroid_directory_tx(
         .map(stored_spfresh_payload_bytes)
         .transpose()?
         .unwrap_or(0);
-    let stored = encode_raw_or_chunked_tx(tx, table_id, &key, &encoded, old_raw.as_deref())?;
-    tx.put(&key, &stored)?;
+    let stored = encode_raw_or_chunked_owned_tx(tx, table_id, &key, encoded, old_raw.as_deref())?;
+    tx.put_owned(key, stored)?;
     Ok((old_bytes, new_bytes))
 }
 

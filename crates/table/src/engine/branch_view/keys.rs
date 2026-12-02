@@ -1,12 +1,13 @@
 //! Key encoding, overlay value codecs, and `as_of` timestamp resolution for branch views.
 
 use crate::{engine::codec::corrupt, keys};
+use bytes::Bytes;
 use contracts::{
     branch::{AsOfPoint, BranchId, BranchSelector, MAIN_BRANCH},
     table::{TableBranchContext, TableId},
 };
 use model::{Error, Result};
-use volume::{Snapshot, tree::MAX_KEY_BYTES};
+use volume::{Snapshot, Value, tree::MAX_KEY_BYTES};
 
 const BRANCH_PREFIX: &[u8] = b"\x82branch/";
 pub(crate) const BRANCH_PIN_PREFIX: &[u8] = b"\x82branch_pin/";
@@ -65,14 +66,17 @@ pub(super) fn branch_overlay_prefix(branch_id: &BranchId) -> Vec<u8> {
 }
 
 pub(crate) fn branch_overlay_key(branch_id: &BranchId, user_key: &[u8]) -> Result<Vec<u8>> {
-    let prefix = branch_overlay_prefix(branch_id);
-    if prefix.len() + user_key.len() > MAX_KEY_BYTES {
+    let bid = branch_id.as_bytes();
+    let total = BRANCH_OVERLAY_PREFIX.len() + bid.len() + 1 + user_key.len();
+    if total > MAX_KEY_BYTES {
         return Err(Error::InvalidArgument(
             "branch overlay key exceeds volume max key bytes",
         ));
     }
-    let mut k = Vec::with_capacity(prefix.len() + user_key.len());
-    k.extend_from_slice(&prefix);
+    let mut k = Vec::with_capacity(total);
+    k.extend_from_slice(BRANCH_OVERLAY_PREFIX);
+    k.extend_from_slice(bid);
+    k.push(0);
     k.extend_from_slice(user_key);
     Ok(k)
 }
@@ -108,7 +112,16 @@ pub(super) fn branch_hist_prefix(user_key: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn branch_hist_key(user_key: &[u8], write_gen: u64) -> Result<Vec<u8>> {
-    let mut k = branch_hist_prefix(user_key)?;
+    let total = BRANCH_HIST_PREFIX.len() + user_key.len() + 9;
+    if total > MAX_KEY_BYTES {
+        return Err(Error::InvalidArgument(
+            "branch history key exceeds volume max key bytes",
+        ));
+    }
+    let mut k = Vec::with_capacity(total);
+    k.extend_from_slice(BRANCH_HIST_PREFIX);
+    k.extend_from_slice(user_key);
+    k.push(0);
     k.extend_from_slice(&write_gen.to_be_bytes());
     Ok(k)
 }
@@ -138,6 +151,16 @@ pub(crate) fn decode_overlay_value(raw: &[u8]) -> Result<Option<&[u8]>> {
         }
         OVERLAY_LIVE => Ok(Some(rest)),
         _ => Err(corrupt("unknown branch overlay entry tag")),
+    }
+}
+
+/// Validates and slices an owned [`volume::Value`] overlay entry into a zero-copy [`Bytes`] payload.
+pub(super) fn decode_overlay_value_owner(raw: Value) -> Result<Option<Bytes>> {
+    let is_live = decode_overlay_value(&raw)?.is_some();
+    if is_live {
+        Ok(Some(Bytes::from_owner(raw).slice(1..)))
+    } else {
+        Ok(None)
     }
 }
 

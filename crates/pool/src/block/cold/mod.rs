@@ -7,20 +7,26 @@ use sweep::Sweep;
 pub use sweep::{ColdConfig, ColdStats};
 
 use super::{SECTOR_BYTES, Scope};
+use arc_swap::ArcSwap;
 use blob::compression::{Decoder, ZSTD};
-use model::{Error, Result};
+use model::{CachePadded, Error, Result};
+use std::sync::Arc;
 use volume::{Snapshot, Value, budget::MemoryLease};
 
 pub(super) struct Runtime {
     heat: heat::Heat,
-    sweep: std::sync::Mutex<Sweep>,
+    stats: CachePadded<ArcSwap<ColdStats>>,
+    sweep: CachePadded<std::sync::Mutex<Sweep>>,
 }
 
 impl Runtime {
     pub(super) fn new(owner: &super::NativeBlockShard, config: ColdConfig) -> Result<Self> {
+        let sweep = Sweep::new(owner, config)?;
+        let initial_stats = sweep.stats;
         Ok(Self {
             heat: heat::Heat::new(&owner.store, config.idle_seconds(), config.is_adaptive())?,
-            sweep: std::sync::Mutex::new(Sweep::new(owner, config)?),
+            stats: CachePadded::new(ArcSwap::from_pointee(initial_stats)),
+            sweep: CachePadded::new(std::sync::Mutex::new(sweep)),
         })
     }
 
@@ -43,11 +49,16 @@ impl Runtime {
             .sweep
             .try_lock()
             .map_err(|_| Error::ResourceExhausted("Cold Block sweep is busy".into()))?;
-        sweep.step(owner, &self.heat)
+        let before = sweep.stats;
+        let result = sweep.step(owner, &self.heat);
+        if sweep.stats != before {
+            self.stats.store(Arc::new(sweep.stats));
+        }
+        result
     }
 
     pub(super) fn stats(&self) -> Option<ColdStats> {
-        self.sweep.try_lock().ok().map(|sweep| sweep.stats)
+        Some(**self.stats.load())
     }
 }
 

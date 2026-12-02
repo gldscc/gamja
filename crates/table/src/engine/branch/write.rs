@@ -50,8 +50,11 @@ impl TableEngine {
         let mut keys_to_capture: Vec<(&[u8], Option<Vec<u8>>)> = Vec::new();
         for m in mutations {
             if m.key.starts_with(keys::TABLE_KEY_PREFIX) {
-                let old_val = snap.get(m.key)?.map(|v| v.as_slice().to_vec());
-                keys_to_capture.push((m.key, old_val));
+                let encoded = match snap.get(m.key)? {
+                    Some(v) => Some(encode_live_overlay(&v)?),
+                    None => None,
+                };
+                keys_to_capture.push((m.key, encoded));
             }
         }
         if keys_to_capture.is_empty() {
@@ -60,13 +63,10 @@ impl TableEngine {
         let now_ms = (self.now_ms)();
         self.store.transaction_wait(self.write_timeout, |tx| {
             let write_gen = tx.generation().saturating_add(1);
-            for (k, old_opt) in &keys_to_capture {
-                let encoded = match old_opt {
-                    Some(v) => encode_live_overlay(v)?,
-                    None => vec![OVERLAY_TOMBSTONE],
-                };
+            for (k, encoded_opt) in &keys_to_capture {
                 let hk = branch_hist_key(k, write_gen)?;
-                tx.put(&hk, &encoded)?;
+                let val = encoded_opt.as_deref().unwrap_or(&[OVERLAY_TOMBSTONE]);
+                tx.put(&hk, val)?;
             }
             tx.put(&branch_ts_key(now_ms, write_gen), &write_gen.to_be_bytes())?;
             Ok(())

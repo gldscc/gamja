@@ -1,7 +1,7 @@
 use super::SmallObjects;
 use crate::blob::EncodedBlob;
 use metadata::NativeObjectTarget;
-use model::{DatasetId, Error, ObjectCondition, ObjectInfo, Result};
+use model::{CachePadded, DatasetId, Error, ObjectCondition, ObjectInfo, Result};
 use std::{
     sync::{
         Mutex,
@@ -14,9 +14,9 @@ use volume::budget::MemoryLease;
 
 #[derive(Default)]
 pub(super) struct Publications {
-    active: AtomicUsize,
-    sequence: AtomicU64,
-    waiting: Mutex<Option<Waiting>>,
+    active: CachePadded<AtomicUsize>,
+    sequence: CachePadded<AtomicU64>,
+    waiting: CachePadded<Mutex<Option<Waiting>>>,
 }
 
 pub(super) struct Active<'a>(&'a AtomicUsize);

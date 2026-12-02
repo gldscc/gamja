@@ -129,3 +129,100 @@ fn scan_merged_range_matches_reference_and_supports_early_exit() {
         (3, 2, b"hist-03".as_slice(), b"parent-09".as_slice())
     );
 }
+
+#[test]
+fn multi_page_zero_copy_merged_scan_and_point_reads_match_reference() {
+    let (_dir, store) = temp_store("branch_view_multipage.img", 64 << 20).unwrap();
+    // 280 keys spans > 2 full volume::tree::MAX_SCAN (128) pages in both directions.
+    store
+        .transaction_wait(Duration::from_secs(5), |tx| {
+            for i in 0..280u16 {
+                tx.put(
+                    format!("k/{i:04}").as_bytes(),
+                    format!("base-{i:04}").as_bytes(),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let as_of = store.generation().unwrap();
+    let child = create_branch_meta(&store, "child", None, "t", Some(as_of), 2_000);
+
+    let mut reference: BTreeMap<Vec<u8>, Vec<u8>> = (0..280u16)
+        .map(|i| {
+            (
+                format!("k/{i:04}").into_bytes(),
+                format!("base-{i:04}").into_bytes(),
+            )
+        })
+        .collect();
+
+    // Mutate start key (0), page boundary keys (127, 128, 255, 256), tombstones, and new keys.
+    store
+        .transaction_wait(Duration::from_secs(5), |tx| {
+            for i in (0..280u16).step_by(7) {
+                let k = format!("k/{i:04}").into_bytes();
+                let v = format!("child-{i:04}").into_bytes();
+                tx.put(&branch_overlay_key(&child, &k)?, &encode_live_overlay(&v)?)?;
+                reference.insert(k, v);
+            }
+            for i in [1u16, 127, 128, 200, 255, 279] {
+                let k = format!("k/{i:04}").into_bytes();
+                tx.put(&branch_overlay_key(&child, &k)?, &[OVERLAY_TOMBSTONE])?;
+                reference.remove(&k);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let snap = store.snapshot().unwrap();
+    let view = ResolvedBranchView::open(
+        &snap,
+        &BranchSelector {
+            branch_name: Some("child".into()),
+            as_of_ms: None,
+        },
+    )
+    .unwrap();
+
+    // Verify point `get_key` zero-copy Bytes matches reference for live, overlay, and tombstone keys.
+    for i in [0u16, 1, 7, 127, 128, 140, 255, 279] {
+        let k = format!("k/{i:04}").into_bytes();
+        let got = view.get_key(&snap, &k).unwrap();
+        assert_eq!(got.as_deref(), reference.get(&k).map(Vec::as_slice));
+    }
+
+    // Verify full multi-page forward and reverse scans.
+    for forward in [true, false] {
+        let mut got = Vec::new();
+        view.scan_merged_range(&snap, b"k/0000", Some(b"k/9999"), None, forward, |k, v| {
+            got.push((k.to_vec(), v.to_vec()));
+            Ok(true)
+        })
+        .unwrap();
+        let mut expected: Vec<(Vec<u8>, Vec<u8>)> = reference
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !forward {
+            expected.reverse();
+        }
+        assert_eq!(got, expected);
+    }
+
+    // Verify start-key tombstone suppression when start_inclusive is deleted in overlay.
+    let mut from_tombstone = Vec::new();
+    view.scan_merged_range(&snap, b"k/0001", Some(b"k/0005"), None, true, |k, v| {
+        from_tombstone.push((k.to_vec(), v.to_vec()));
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(
+        from_tombstone,
+        vec![
+            (b"k/0002".to_vec(), b"base-0002".to_vec()),
+            (b"k/0003".to_vec(), b"base-0003".to_vec()),
+            (b"k/0004".to_vec(), b"base-0004".to_vec()),
+        ]
+    );
+}

@@ -1,5 +1,5 @@
 use super::{ManifestCursor, NativeBlob, READ_BYTES, WholeDigest, format, owned, range_end};
-use model::{AtomicPeak, Error, PreparedReceipt, Result};
+use model::{AtomicPeak, CachePadded, Error, PreparedReceipt, Result};
 use std::{
     borrow::Borrow,
     sync::{
@@ -20,11 +20,11 @@ pub struct NativeFrameStats {
 
 #[derive(Default)]
 pub(in crate::blob) struct FrameCounters {
-    pub(super) ranges: AtomicU64,
-    pub(super) chunks: AtomicU64,
-    pub(super) logical_bytes: AtomicU64,
-    pub(super) live: AtomicUsize,
-    pub(super) peak: AtomicPeak,
+    pub(super) ranges: CachePadded<AtomicU64>,
+    pub(super) chunks: CachePadded<AtomicU64>,
+    pub(super) logical_bytes: CachePadded<AtomicU64>,
+    pub(super) live: CachePadded<AtomicUsize>,
+    pub(super) peak: CachePadded<AtomicPeak>,
 }
 
 impl NativeBlob {

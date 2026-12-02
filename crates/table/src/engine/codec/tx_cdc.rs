@@ -3,8 +3,9 @@
 use crate::{
     engine::{
         codec::{
-            ROW_TAG_CHUNKED, ROW_TAG_INLINE, ROW_TAG_OVERFLOW, corrupt, decode_chunked_payload,
-            decode_item_bytes, encode_inline_or_chunked_tx, encode_item_bytes, parse_overflow_ptr,
+            ROW_TAG_CHUNKED, ROW_TAG_INLINE, ROW_TAG_OVERFLOW, append_chunk_from_snapshot, corrupt,
+            decode_chunked_payload, decode_item_bytes, encode_inline_or_chunked_tx,
+            encode_item_bytes, parse_overflow_ptr,
         },
         write_tx::TableWriteTx,
     },
@@ -167,7 +168,8 @@ pub fn decode_cdc_from_snapshot(snap: &Snapshot, raw: &[u8]) -> Result<TableStre
             decode_cdc_record(&buf)
         }
         ROW_TAG_CHUNKED => {
-            let buf = decode_chunked_payload(rest, |k| Ok(snap.get(k)?.map(|v| v.to_vec())))?;
+            let buf =
+                decode_chunked_payload(rest, |k, buf| append_chunk_from_snapshot(snap, k, buf))?;
             decode_cdc_record(&buf)
         }
         _ => Err(corrupt("unknown stored CDC tag")),

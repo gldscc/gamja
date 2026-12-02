@@ -5,12 +5,12 @@ use super::{
 };
 use bytes::Bytes;
 use contracts::block::{BlockOwner, BufferedSectorWrite, shared_approval_error};
-use model::{Error, Result};
+use model::{CachePadded, Error, Result};
 use std::sync::{Mutex, MutexGuard, mpsc};
 
 pub(super) struct Lane {
     cross_volume: bool,
-    slot: Mutex<Option<Slot>>,
+    slot: CachePadded<Mutex<Option<Slot>>>,
 }
 
 struct Slot {
@@ -53,7 +53,7 @@ impl Lane {
     pub(super) fn new(cross_volume: bool) -> Self {
         Self {
             cross_volume,
-            slot: Mutex::new(None),
+            slot: CachePadded::new(Mutex::new(None)),
         }
     }
 

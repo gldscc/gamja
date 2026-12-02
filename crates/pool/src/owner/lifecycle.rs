@@ -1,11 +1,12 @@
 //! Pool creation, opening, component wiring, outbox recovery, and device lifecycle operations.
 
 use crate::blob::NativeBlob;
+use arc_swap::ArcSwapOption;
 use metadata::MetadataStore;
-use model::{Error, Result};
+use model::{CachePadded, Error, Result};
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 use volume::{Limits, Store, device::Group};
@@ -207,7 +208,7 @@ impl Pool {
             zero_threshold_user_objects,
             protocol_service,
             files: ShardedWeakRegistry::new(MAX_REGISTERED_ENTRIES),
-            files_approval: Mutex::new(None),
+            files_approval: CachePadded::new(ArcSwapOption::empty()),
             records: ShardedWeakRegistry::new(MAX_REGISTERED_ENTRIES),
             explicit_approval_dir,
         }

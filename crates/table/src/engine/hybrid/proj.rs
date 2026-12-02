@@ -2,7 +2,7 @@
 
 use crate::{
     engine::{
-        codec::{ROW_TAG_CHUNKED, decode_chunked_payload},
+        codec::decode_raw_or_chunked_tx,
         hybrid::codec::{
             ColdSparseManifest, SparseDocRecord, SparseIndexMeta, decode_sparse_bucket,
             encode_mv_doc_tokens, encode_payload_doc, encode_sparse_bucket, extract_payload_attrs,
@@ -281,15 +281,10 @@ fn load_cold_sparse_tx(
     sidx_id: u32,
 ) -> Result<Option<ColdSparseManifest>> {
     let key = ColdSparseManifest::meta_key(table_id, sidx_id)?;
-    let Some(raw) = tx.get(&key)? else {
-        return Ok(None);
-    };
-    let bytes = if raw.first().copied() == Some(ROW_TAG_CHUNKED) {
-        decode_chunked_payload(&raw[1..], |k| tx.get(k))?
-    } else {
-        raw
-    };
-    ColdSparseManifest::decode(&bytes).map(Some)
+    tx.with_value(&key, |raw| {
+        let bytes = decode_raw_or_chunked_tx(tx, raw)?;
+        ColdSparseManifest::decode(&bytes)
+    })
 }
 
 fn project_payload_index(

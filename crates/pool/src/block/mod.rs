@@ -21,7 +21,7 @@ use contracts::{
     routing::{OwnerEpoch, ShardId},
 };
 use format::{SCOPE_BYTES, SECTOR_KEY_BYTES, Scope, State, Status, load};
-use model::{Error, Result};
+use model::{CachePadded, Error, Result};
 use std::{
     sync::{
         Arc,
@@ -54,7 +54,7 @@ pub struct NativeBlockShard {
     scope_cache: scope::ScopeCache,
     pairs: Option<pair::Lane>,
     cold: Option<cold::Runtime>,
-    standalone_attachment_recovery: AtomicBool,
+    standalone_attachment_recovery: CachePadded<AtomicBool>,
 }
 
 impl NativeBlockShard {
@@ -65,7 +65,7 @@ impl NativeBlockShard {
             scope_cache: scope::ScopeCache::default(),
             pairs: None,
             cold: None,
-            standalone_attachment_recovery: AtomicBool::new(false),
+            standalone_attachment_recovery: CachePadded::new(AtomicBool::new(false)),
         }
     }
 

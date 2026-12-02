@@ -10,9 +10,11 @@ impl NativeBlockShard {
         }
         self.retire(&scope, epoch, true)?;
         let batch = self.store.limits().max_write_operations.min(32);
-        let mut cursor = scope.key().to_vec();
+        let mut cursor_buf = [0u8; SECTOR_KEY_BYTES];
+        let mut cursor_len = scope.key().len();
+        cursor_buf[..cursor_len].copy_from_slice(scope.key());
         loop {
-            let scan = self.store.scan(Some(&cursor), batch)?;
+            let scan = self.store.scan(Some(&cursor_buf[..cursor_len]), batch)?;
             let mut keys = scan
                 .entries
                 .iter()
@@ -27,7 +29,13 @@ impl NativeBlockShard {
             self.store.transaction_wait(WRITE_WAIT, |tx| {
                 for (key, _) in keys {
                     tx.delete(key)?;
-                    cursor.clone_from(key);
+                    if key.len() > cursor_buf.len() {
+                        return Err(Error::Corruption(
+                            "invalid persisted block sector key".into(),
+                        ));
+                    }
+                    cursor_buf[..key.len()].copy_from_slice(key);
+                    cursor_len = key.len();
                 }
                 Ok(())
             })?;

@@ -1,4 +1,5 @@
 use crate::blob::NativeBlob;
+use arc_swap::ArcSwapOption;
 use metadata::MetadataStore;
 use model::{CachePadded, DatasetId, Error, Result, RwLockExt};
 use std::{
@@ -6,7 +7,7 @@ use std::{
     collections::BTreeMap,
     path::PathBuf,
     sync::{
-        Arc, Mutex, RwLock, Weak,
+        Arc, RwLock, Weak,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -77,7 +78,7 @@ type RegistryShard<K, V> = CachePadded<RwLock<BTreeMap<K, Weak<V>>>>;
 
 pub(super) struct ShardedWeakRegistry<K, V> {
     shards: [RegistryShard<K, V>; REGISTRY_SHARDS],
-    count: AtomicUsize,
+    count: CachePadded<AtomicUsize>,
     limit: usize,
 }
 
@@ -85,7 +86,7 @@ impl<K: Ord, V> ShardedWeakRegistry<K, V> {
     pub(super) fn new(limit: usize) -> Self {
         Self {
             shards: std::array::from_fn(|_| CachePadded::new(RwLock::new(BTreeMap::new()))),
-            count: AtomicUsize::new(0),
+            count: CachePadded::new(AtomicUsize::new(0)),
             limit,
         }
     }
@@ -187,7 +188,7 @@ pub struct Pool {
     pub(super) zero_threshold_user_objects: Arc<dyn contracts::ObjectService>,
     pub(super) protocol_service: Arc<dyn contracts::ObjectService>,
     pub(super) files: ShardedWeakRegistry<DatasetId, Files>,
-    pub(super) files_approval: Mutex<Option<FilesApprovalFactory>>,
+    pub(super) files_approval: CachePadded<ArcSwapOption<FilesApprovalFactory>>,
     pub(super) records: ShardedWeakRegistry<String, crate::protocol::Records>,
     pub(super) explicit_approval_dir: Option<PathBuf>,
 }
@@ -297,6 +298,47 @@ mod tests {
             registry.count.load(Ordering::Acquire),
             MAX_REGISTERED_ENTRIES
         );
+        assert_eq!(
+            std::mem::align_of::<CachePadded<AtomicUsize>>(),
+            model::CACHE_LINE_ALIGN
+        );
+        assert_eq!(
+            std::mem::align_of::<CachePadded<ArcSwapOption<FilesApprovalFactory>>>(),
+            model::CACHE_LINE_ALIGN
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_filesystem_opens_with_wait_free_approval_factory_updates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pool = Arc::new(Pool::create_image(
+            dir.path().join("owner-approval.img"),
+            64 << 20,
+            Limits::default(),
+        )?);
+        let barrier = std::sync::Barrier::new(6);
+        thread::scope(|scope| -> Result<()> {
+            let mut handles = Vec::with_capacity(6);
+            for tid in 0..6u64 {
+                let pool = Arc::clone(&pool);
+                let barrier = &barrier;
+                handles.push(scope.spawn(move || -> Result<()> {
+                    barrier.wait();
+                    let ds = DatasetId(20 + tid);
+                    let first = pool.filesystem(ds, true)?;
+                    for _ in 0..16 {
+                        let again = pool.filesystem(ds, false)?;
+                        assert!(Arc::ptr_eq(&first, &again));
+                    }
+                    Ok(())
+                }));
+            }
+            for h in handles {
+                h.join().expect("owner approval worker panicked")?;
+            }
+            Ok(())
+        })?;
         Ok(())
     }
 }

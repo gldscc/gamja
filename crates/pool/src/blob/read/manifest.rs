@@ -174,7 +174,7 @@ pub struct ManifestChunk {
 
 pub struct ManifestCursor<S = Snapshot> {
     pub(super) export: Export<S>,
-    prefix: Vec<u8>,
+    prefix: [u8; keys::MANIFEST_PREFIX_BYTES],
     pub(super) receipt: PreparedReceipt,
     pub(super) expected_chunks: u64,
     seen: u64,
@@ -366,10 +366,12 @@ impl NativeBlob {
         }
         let body = manifest_id(view, receipt.dataset_id, receipt.operation_id, &stage)?;
         let prefix = keys::manifest_prefix(receipt.dataset_id, body);
-        let (mut start, mut first, mut after) = (0, None, prefix.clone());
+        let (mut start, mut first) = (0, None);
+        let mut after_buf = [0u8; keys::MANIFEST_KEY_BYTES];
+        let mut after_len = prefix.len();
+        after_buf[..after_len].copy_from_slice(&prefix);
         if offset != 0 && offset < receipt.logical_bytes {
-            let mut inclusive = keys::manifest(receipt.dataset_id, body, offset);
-            inclusive.push(0);
+            let inclusive = keys::manifest_key_inclusive(receipt.dataset_id, body, offset);
             let page = view.scan_reverse(Some(&inclusive), 1)?;
             let row = page
                 .entries
@@ -385,9 +387,13 @@ impl NativeBlob {
                 return Err(format::corrupt("Manifest seek block is invalid"));
             }
             first = Some(block);
-            after = row.0.clone();
+            if row.0.len() != keys::MANIFEST_KEY_BYTES {
+                return Err(format::corrupt("invalid native Manifest offset key"));
+            }
+            after_buf.copy_from_slice(&row.0);
+            after_len = row.0.len();
         }
-        let export = Export::from_snapshot(snapshot, Some(&after))?;
+        let export = Export::from_snapshot(snapshot, Some(&after_buf[..after_len]))?;
         Ok(ManifestCursor {
             export,
             prefix,

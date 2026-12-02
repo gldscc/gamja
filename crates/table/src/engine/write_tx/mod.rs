@@ -146,6 +146,53 @@ impl TableWriteTx {
         Ok(Some(raw.to_vec()))
     }
 
+    /// Borrows the current value for `key` (staged or snapshot) without heap-copying inline bytes.
+    pub(crate) fn with_value<R>(
+        &self,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        if let Some(entry) = self.staged.get(key) {
+            return match entry.as_slice() {
+                Some(bytes) => Ok(Some(f(bytes)?)),
+                None => Ok(None),
+            };
+        }
+        let snap = self
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| Error::Conflict("write overlay snapshot already released".into()))?;
+        let Some(raw) = snap.get(key)? else {
+            return Ok(None);
+        };
+        if key.starts_with(EXTENT_REF_PREFIX) {
+            let ext = ExtentRef::decode(&raw)?;
+            let mut buf = vec![0u8; ext.byte_len as usize];
+            snap.read_bytes(ext.address, &mut buf)?;
+            return Ok(Some(f(&buf)?));
+        }
+        Ok(Some(f(&raw)?))
+    }
+
+    /// Checks whether `key` currently has a live value (staged or snapshot) without copying it.
+    pub(crate) fn contains_key(&self, key: &[u8]) -> Result<bool> {
+        if let Some(entry) = self.staged.get(key) {
+            return Ok(entry.as_slice().is_some());
+        }
+        let snap = self
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| Error::Conflict("write overlay snapshot already released".into()))?;
+        Ok(snap.get(key)?.is_some())
+    }
+
+    /// Compares the current live value at `key` against `expected` without cloning inline bytes.
+    pub(crate) fn value_equals(&self, key: &[u8], expected: &[u8]) -> Result<bool> {
+        Ok(self
+            .with_value(key, |v| Ok(v == expected))?
+            .unwrap_or(false))
+    }
+
     /// Returns the logical payload byte length of an existing `\x82ext/` key without reading
     /// the physical extent payload from disk.
     pub fn extent_byte_len(&self, key: &[u8]) -> Result<Option<u64>> {
@@ -178,20 +225,33 @@ impl TableWriteTx {
         Ok(())
     }
 
+    /// Stages an owned `(key, value)` put without copying either buffer.
+    pub(crate) fn put_owned(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<()> {
+        validate_table_key(&key)?;
+        if value.len() > MAX_VALUE_BYTES {
+            return Err(Error::InvalidArgument(
+                "table value exceeds volume max value bytes",
+            ));
+        }
+        self.stage_entry_owned(key, StagedValue::Put(value));
+        Ok(())
+    }
+
+    /// Stages an owned value put for a borrowed key without copying the value buffer.
+    pub(crate) fn put_value_owned(&mut self, key: &[u8], value: Vec<u8>) -> Result<()> {
+        validate_table_key(key)?;
+        if value.len() > MAX_VALUE_BYTES {
+            return Err(Error::InvalidArgument(
+                "table value exceeds volume max value bytes",
+            ));
+        }
+        self.stage_entry(key, StagedValue::Put(value));
+        Ok(())
+    }
+
     pub fn put_extent(&mut self, key: &[u8], payload: &[u8], flags: u32) -> Result<()> {
         validate_extent_key(key)?;
-        if payload.is_empty() {
-            return Err(Error::InvalidArgument(
-                "table extent payload must be non-empty",
-            ));
-        }
-        if (payload.len() as u64) > SEGMENT_BYTES - PAGE_BYTES as u64
-            || u32::try_from(payload.len()).is_err()
-        {
-            return Err(Error::InvalidArgument(
-                "table extent payload exceeds segment capacity",
-            ));
-        }
+        validate_extent_payload(payload)?;
         self.stage_entry(
             key,
             StagedValue::ExtentPut {
@@ -202,9 +262,29 @@ impl TableWriteTx {
         Ok(())
     }
 
+    /// Stages an owned `(key, payload)` 1-hop extent put without copying either buffer.
+    pub(crate) fn put_extent_owned(
+        &mut self,
+        key: Vec<u8>,
+        payload: Vec<u8>,
+        flags: u32,
+    ) -> Result<()> {
+        validate_extent_key(&key)?;
+        validate_extent_payload(&payload)?;
+        self.stage_entry_owned(key, StagedValue::ExtentPut { payload, flags });
+        Ok(())
+    }
+
     pub fn delete(&mut self, key: &[u8]) -> Result<()> {
         validate_table_or_extent_key(key)?;
         self.stage_entry(key, StagedValue::Delete);
+        Ok(())
+    }
+
+    /// Stages an owned key deletion without cloning the key buffer.
+    pub(crate) fn delete_owned(&mut self, key: Vec<u8>) -> Result<()> {
+        validate_table_or_extent_key(&key)?;
+        self.stage_entry_owned(key, StagedValue::Delete);
         Ok(())
     }
 
@@ -217,11 +297,26 @@ impl TableWriteTx {
     fn stage_entry(&mut self, key: &[u8], next: StagedValue) {
         let next_cost = entry_wire_len(key, &next);
         let next_ops = next.tx_ops();
-        let (prev_cost, prev_ops) = self
-            .staged
-            .get(key)
-            .map_or((0, 0), |old| (entry_wire_len(key, old), old.tx_ops()));
-        self.staged.insert(key.to_vec(), next);
+        if let Some(old) = self.staged.get_mut(key) {
+            let prev_cost = entry_wire_len(key, old);
+            let prev_ops = old.tx_ops();
+            *old = next;
+            self.estimated_bytes = self.estimated_bytes - prev_cost + next_cost;
+            self.tx_ops = self.tx_ops - prev_ops + next_ops;
+        } else {
+            self.staged.insert(key.to_vec(), next);
+            self.estimated_bytes += next_cost;
+            self.tx_ops += next_ops;
+        }
+    }
+
+    fn stage_entry_owned(&mut self, key: Vec<u8>, next: StagedValue) {
+        let key_len = key.len();
+        let next_cost = entry_wire_len_parts(key_len, &next);
+        let next_ops = next.tx_ops();
+        let (prev_cost, prev_ops) = self.staged.insert(key, next).map_or((0, 0), |old| {
+            (entry_wire_len_parts(key_len, &old), old.tx_ops())
+        });
         self.estimated_bytes = self.estimated_bytes - prev_cost + next_cost;
         self.tx_ops = self.tx_ops - prev_ops + next_ops;
     }
@@ -370,13 +465,33 @@ fn validate_table_or_extent_key(key: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn validate_extent_payload(payload: &[u8]) -> Result<()> {
+    if payload.is_empty() {
+        return Err(Error::InvalidArgument(
+            "table extent payload must be non-empty",
+        ));
+    }
+    if (payload.len() as u64) > SEGMENT_BYTES - PAGE_BYTES as u64
+        || u32::try_from(payload.len()).is_err()
+    {
+        return Err(Error::InvalidArgument(
+            "table extent payload exceeds segment capacity",
+        ));
+    }
+    Ok(())
+}
+
 fn entry_wire_len(key: &[u8], value: &StagedValue) -> usize {
+    entry_wire_len_parts(key.len(), value)
+}
+
+fn entry_wire_len_parts(key_len: usize, value: &StagedValue) -> usize {
     match value {
-        StagedValue::Put(v) => 1 + 4 + key.len() + 4 + v.len(),
+        StagedValue::Put(v) => 1 + 4 + key_len + 4 + v.len(),
         StagedValue::ExtentPut { payload, .. } => {
-            1 + 4 + key.len() + 4 + 4 + payload.len() + EXTENT_REF_ENCODED_BYTES
+            1 + 4 + key_len + 4 + 4 + payload.len() + EXTENT_REF_ENCODED_BYTES
         }
-        StagedValue::Delete => 1 + 4 + key.len(),
+        StagedValue::Delete => 1 + 4 + key_len,
     }
 }
 

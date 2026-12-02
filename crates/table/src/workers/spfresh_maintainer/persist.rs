@@ -7,7 +7,7 @@ use crate::{
         TableEngine, WriteContext,
         codec::{
             SpfreshMapEntry, VecIndexManifest, corrupt, decode_spfresh_table_key,
-            encode_raw_or_chunked_tx, encode_spfresh_table_key, pk_hash_u64,
+            encode_raw_or_chunked_owned_tx, encode_spfresh_table_key, pk_hash_u64,
         },
         store_io,
         vector_tiering::ColdVectorManifest,
@@ -196,7 +196,7 @@ pub(super) fn clear_delta_keys(
     for chunk in delta_keys.chunks(max_ops) {
         engine.execute_write_tx(table_id, ctx, |tx| {
             for (dk, expected_val) in chunk {
-                if tx.get(dk)?.as_deref() == Some(expected_val.as_slice()) {
+                if tx.value_equals(dk, expected_val)? {
                     tx.delete(dk)?;
                 }
             }
@@ -355,14 +355,14 @@ fn persist_cold_manifest(
     } else {
         let encoded_cold = cold_m.encode()?;
         let old_raw = tx.get(&cold_key)?;
-        let stored = encode_raw_or_chunked_tx(
+        let stored = encode_raw_or_chunked_owned_tx(
             tx,
             target.table_id,
             &cold_key,
-            &encoded_cold,
+            encoded_cold,
             old_raw.as_deref(),
         )?;
-        tx.put(&cold_key, &stored)?;
+        tx.put_owned(cold_key, stored)?;
     }
     Ok(())
 }
@@ -405,7 +405,7 @@ fn stage_delta_clears(
         {
             return Ok(());
         }
-        if tx.get(dk)?.as_deref() == Some(expected_val.as_slice()) {
+        if tx.value_equals(dk, expected_val)? {
             tx.delete(dk)?;
         }
         state.delta_idx += 1;

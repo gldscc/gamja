@@ -2,7 +2,8 @@
 
 use super::keys::{
     OVERLAY_TOMBSTONE, branch_blob_chunk_key, branch_hist_key, branch_hist_prefix, branch_meta_key,
-    branch_overlay_key, branch_state_key, decode_overlay_value, encode_live_overlay,
+    branch_overlay_key, branch_state_key, decode_overlay_value, decode_overlay_value_owner,
+    encode_live_overlay,
 };
 use crate::{
     engine::codec::{
@@ -11,6 +12,7 @@ use crate::{
     },
     keys,
 };
+use bytes::Bytes;
 use contracts::{
     branch::{BranchId, BranchRef, BranchSelector, BranchStatus},
     table::{Item, TableId, TableKey, TableSchema, encode_item_into},
@@ -41,27 +43,27 @@ pub(crate) fn get_key_in_tx(
     chain: &[BranchId],
     as_of_gen: u64,
     user_key: &[u8],
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Bytes>> {
     for bid in chain {
         let okey = branch_overlay_key(bid, user_key)?;
         if let Some(raw) = tx.get(&okey)? {
-            return Ok(decode_overlay_value(&raw)?.map(<[u8]>::to_vec));
+            return decode_overlay_value_owner(raw);
         }
     }
     if tx.generation() == as_of_gen {
-        return Ok(tx.get(user_key)?.map(|v| v.as_slice().to_vec()));
+        return Ok(tx.get(user_key)?.map(Bytes::from_owner));
     }
     let hist_pfx = branch_hist_prefix(user_key)?;
     let mut cursor = branch_hist_key(user_key, as_of_gen)?;
     let page = tx.scan(Some(&cursor), 2)?;
     for (hk, hv) in &page.entries {
         if hk.starts_with(&hist_pfx) && hk.as_slice() > cursor.as_slice() {
-            return Ok(decode_overlay_value(hv)?.map(<[u8]>::to_vec));
+            return Ok(decode_overlay_value(hv)?.map(Bytes::copy_from_slice));
         }
         cursor.clear();
         cursor.extend_from_slice(hk);
     }
-    Ok(tx.get(user_key)?.map(|v| v.as_slice().to_vec()))
+    Ok(tx.get(user_key)?.map(Bytes::from_owner))
 }
 
 pub(crate) fn decode_row_in_tx(
