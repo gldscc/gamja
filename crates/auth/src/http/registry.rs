@@ -96,142 +96,218 @@ impl Authority {
             port: port.clone(),
         };
         if request.uri().path() == "/console/api/user/registry/command" {
-            self.check_write_allowed(&access.policy.principal, Some(&access.policy.upload_owner))?;
-            let c: Command = body_json(request).await?;
-            if c.repository.len() > 255 {
-                return Err(Error::InvalidArgument("repository too long"));
-            }
-            let grants = access.grants(Some(&c.repository));
-            match c.operation.as_str() {
-                "create" => {
-                    if !access.allows("push", &c.repository, grants.push) {
-                        return Err(Error::Unauthorized);
-                    }
-                    self.registry_work(port, move |p| p.create_repository(&c.repository))
-                        .await?;
-                }
-                "delete" => {
-                    if !access.allows("delete", &c.repository, grants.delete) {
-                        return Err(Error::Unauthorized);
-                    }
-                    let reference = c
-                        .reference
-                        .ok_or(Error::InvalidArgument("reference required"))?;
-                    let revision = c
-                        .revision
-                        .ok_or(Error::InvalidArgument("revision required"))?;
-                    if reference.len() > 128 || revision.len() > 128 {
-                        return Err(Error::InvalidArgument("invalid registry reference"));
-                    }
-                    self.registry_work(port, move |p| {
-                        p.delete(&c.repository, &reference, &revision)
-                    })
-                    .await?;
-                }
-                _ => return Err(Error::InvalidArgument("unknown registry command")),
-            }
-            return json(&serde_json::json!({"ok":true}));
+            return self.registry_command_response(request, &access).await;
         }
+        self.registry_query_response(request, cookie, &access).await
+    }
+
+    async fn registry_command_response<B>(
+        &self,
+        request: Request<B>,
+        access: &Access,
+    ) -> Result<Response<Full<Bytes>>>
+    where
+        B: BodyExt<Data = Bytes>,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        self.check_write_allowed(&access.policy.principal, Some(&access.policy.upload_owner))?;
+        let c: Command = body_json(request).await?;
+        if c.repository.len() > 255 {
+            return Err(Error::InvalidArgument("repository too long"));
+        }
+        let grants = access.grants(Some(&c.repository));
+        match c.operation.as_str() {
+            "create" => {
+                if !access.allows("push", &c.repository, grants.push) {
+                    return Err(Error::Unauthorized);
+                }
+                self.registry_work(access.port.clone(), move |p| {
+                    p.create_repository(&c.repository)
+                })
+                .await?;
+            }
+            "delete" => {
+                if !access.allows("delete", &c.repository, grants.delete) {
+                    return Err(Error::Unauthorized);
+                }
+                let reference = c
+                    .reference
+                    .ok_or(Error::InvalidArgument("reference required"))?;
+                let revision = c
+                    .revision
+                    .ok_or(Error::InvalidArgument("revision required"))?;
+                if reference.len() > 128 || revision.len() > 128 {
+                    return Err(Error::InvalidArgument("invalid registry reference"));
+                }
+                self.registry_work(access.port.clone(), move |p| {
+                    p.delete(&c.repository, &reference, &revision)
+                })
+                .await?;
+            }
+            _ => return Err(Error::InvalidArgument("unknown registry command")),
+        }
+        json(&serde_json::json!({"ok":true}))
+    }
+
+    async fn registry_query_response<B>(
+        &self,
+        request: Request<B>,
+        cookie: &str,
+        access: &Access,
+    ) -> Result<Response<Full<Bytes>>>
+    where
+        B: BodyExt<Data = Bytes>,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
         self.check_read_allowed(&access.policy.principal, Some(&access.policy.upload_owner))?;
         let q: Query = body_json(request).await?;
-        if q.prefix.len() > 255
-            || q.repository.as_ref().is_some_and(|s| s.len() > 255)
-            || q.reference.as_ref().is_some_and(|s| s.len() > 128)
-            || q.after.as_ref().is_some_and(|s| s.len() > 5600)
-        {
-            return Err(Error::InvalidArgument("registry query exceeds bounds"));
-        }
+        validate_registry_query(&q)?;
         let grants = access.grants(q.repository.as_deref());
-        let endpoint = if grants.any_access || access.identity.is_none() {
-            Some(port.endpoint().to_owned())
-        } else {
-            None
-        };
-        let can_catalog = access.allows("catalog", "*", grants.catalog);
-        let can_connect = access.policy.rbac.as_ref().is_none_or(|rbac| {
-            (grants.any_pull && rbac.can_attempt("registry", "pull"))
-                || (grants.any_push && rbac.can_attempt("registry", "push"))
-        }) && (grants.any_pull || grants.any_push);
-        let repository_scope = q.repository.as_deref().unwrap_or("*").to_owned();
-        let repo = repository_scope.as_str();
-        let can_pull = access.allows("pull", repo, grants.pull);
-        let can_push = access.allows("push", repo, grants.push);
-        let can_delete = access.allows("delete", repo, grants.delete);
-        let can_create = grants.any_push
-            && (access.identity.is_none()
-                || access
-                    .policy
-                    .rbac
-                    .as_ref()
-                    .is_none_or(|p| p.could_allow("registry", "push")));
+        let endpoint = (grants.any_access || access.identity.is_none())
+            .then(|| access.port.endpoint().to_owned());
+        let repo = q.repository.as_deref().unwrap_or("*").to_owned();
         let revision = format!(
             "{}:{}",
             access.policy.revision.as_deref().unwrap_or(""),
-            port.policy_revision()
+            access.port.policy_revision()
         );
-        let scope = if q.manifests {
-            "registry:manifests"
+        let (scope, cursor_scope) = if q.manifests {
+            ("registry:manifests", repo.clone())
         } else if q.repository.is_some() {
-            "registry:tags"
+            ("registry:tags", repo.clone())
         } else {
-            "registry:repositories"
-        };
-        let cursor_scope = if q.repository.is_none() {
-            format!("*:{}", q.prefix)
-        } else {
-            repo.into()
+            ("registry:repositories", format!("*:{}", q.prefix))
         };
         let after = q
             .after
-            .as_ref()
+            .as_deref()
             .map(|c| self.open_cursor(cookie, scope, &cursor_scope, &revision, c))
             .transpose()?;
+        let cursor = RegistryCursor {
+            cookie,
+            scope,
+            cursor_scope: &cursor_scope,
+            revision: &revision,
+            after,
+        };
+        let caps = RegistryCaps::from_access(access, &grants, &repo, endpoint);
         if let Some(reference) = q.reference {
-            if !can_pull {
-                return Err(Error::Unauthorized);
-            }
-            let repository = q
+            let repo_name = q
                 .repository
                 .ok_or(Error::InvalidArgument("repository required"))?;
-            let details = self
-                .registry_work(port, move |p| p.manifest(&repository, &reference))
-                .await?;
-            return catalog_json(
-                &serde_json::json!({"configured":true,"manifest":details,"endpoint":endpoint,"can_pull":can_pull,"can_push":can_push,"can_delete":can_delete,"pull_aliases":grants.pull_aliases,"push_aliases":grants.push_aliases}),
-            );
+            return self
+                .registry_manifest_response(access, &grants, &caps, repo_name, reference)
+                .await;
         }
         if let Some(repository) = q.repository {
-            if !can_pull {
-                return json(
-                    &serde_json::json!({"configured":true,"items":[],"next_cursor":null,"endpoint":endpoint,"can_pull":false,"can_push":can_push,"can_delete":can_delete,"pull_aliases":grants.pull_aliases,"push_aliases":grants.push_aliases}),
-                );
-            }
-            let mut page = self
-                .registry_work(port.clone(), move |p| {
-                    p.images(&repository, q.manifests, after.as_deref(), 20)
-                })
-                .await?;
-            if page.items.len() > 20 {
-                return Err(Error::ResourceExhausted(
-                    "registry page exceeds bounds".into(),
-                ));
-            }
-            page.next_cursor = page
-                .next_cursor
-                .map(|c| self.seal_cursor(cookie, scope, repo, &revision, &c))
-                .transpose()?;
-            return catalog_json(
-                &serde_json::json!({"configured":true,"items":page.items,"next_cursor":page.next_cursor,"endpoint":endpoint,"can_pull":can_pull,"can_push":can_push,"can_delete":can_delete,"pull_aliases":grants.pull_aliases,"push_aliases":grants.push_aliases}),
-            );
+            return self
+                .registry_images_response(access, &grants, &caps, cursor, repository, q.manifests)
+                .await;
         }
-        if !can_catalog {
-            return json(
-                &serde_json::json!({"configured":true,"items":[],"next_cursor":null,"endpoint":endpoint,"can_catalog":false,"can_create":can_create,"can_connect":can_connect}),
-            );
+        self.registry_repositories_response(access, &caps, cursor, q.prefix)
+            .await
+    }
+
+    async fn registry_manifest_response(
+        &self,
+        access: &Access,
+        grants: &Grants,
+        caps: &RegistryCaps,
+        repository: String,
+        reference: String,
+    ) -> Result<Response<Full<Bytes>>> {
+        if !caps.can_pull {
+            return Err(Error::Unauthorized);
         }
+        let details = self
+            .registry_work(access.port.clone(), move |p| {
+                p.manifest(&repository, &reference)
+            })
+            .await?;
+        catalog_json(&serde_json::json!({
+            "configured": true,
+            "manifest": details,
+            "endpoint": caps.endpoint,
+            "can_pull": caps.can_pull,
+            "can_push": caps.can_push,
+            "can_delete": caps.can_delete,
+            "pull_aliases": grants.pull_aliases,
+            "push_aliases": grants.push_aliases,
+        }))
+    }
+
+    async fn registry_images_response(
+        &self,
+        access: &Access,
+        grants: &Grants,
+        caps: &RegistryCaps,
+        cursor: RegistryCursor<'_>,
+        repository: String,
+        manifests: bool,
+    ) -> Result<Response<Full<Bytes>>> {
+        if !caps.can_pull {
+            return json(&serde_json::json!({
+                "configured": true,
+                "items": [],
+                "next_cursor": null,
+                "endpoint": caps.endpoint,
+                "can_pull": false,
+                "can_push": caps.can_push,
+                "can_delete": caps.can_delete,
+                "pull_aliases": grants.pull_aliases,
+                "push_aliases": grants.push_aliases,
+            }));
+        }
+        let after = cursor.after;
         let mut page = self
-            .registry_work(port.clone(), move |p| {
-                p.repositories(&q.prefix, after.as_deref(), 20)
+            .registry_work(access.port.clone(), move |p| {
+                p.images(&repository, manifests, after.as_deref(), 20)
+            })
+            .await?;
+        if page.items.len() > 20 {
+            return Err(Error::ResourceExhausted(
+                "registry page exceeds bounds".into(),
+            ));
+        }
+        page.next_cursor = page
+            .next_cursor
+            .map(|c| self.seal_cursor(cursor.cookie, cursor.scope, &caps.repo, cursor.revision, &c))
+            .transpose()?;
+        catalog_json(&serde_json::json!({
+            "configured": true,
+            "items": page.items,
+            "next_cursor": page.next_cursor,
+            "endpoint": caps.endpoint,
+            "can_pull": caps.can_pull,
+            "can_push": caps.can_push,
+            "can_delete": caps.can_delete,
+            "pull_aliases": grants.pull_aliases,
+            "push_aliases": grants.push_aliases,
+        }))
+    }
+
+    async fn registry_repositories_response(
+        &self,
+        access: &Access,
+        caps: &RegistryCaps,
+        cursor: RegistryCursor<'_>,
+        prefix: String,
+    ) -> Result<Response<Full<Bytes>>> {
+        if !caps.can_catalog {
+            return json(&serde_json::json!({
+                "configured": true,
+                "items": [],
+                "next_cursor": null,
+                "endpoint": caps.endpoint,
+                "can_catalog": false,
+                "can_create": caps.can_create,
+                "can_connect": caps.can_connect,
+            }));
+        }
+        let after = cursor.after;
+        let mut page = self
+            .registry_work(access.port.clone(), move |p| {
+                p.repositories(&prefix, after.as_deref(), 20)
             })
             .await?;
         if page.items.len() > 20 || page.items.iter().any(|n| n.len() > 255) {
@@ -243,10 +319,81 @@ impl Authority {
             .retain(|name| access.allows("pull", name, access.grants(Some(name)).pull));
         page.next_cursor = page
             .next_cursor
-            .map(|c| self.seal_cursor(cookie, scope, &cursor_scope, &revision, &c))
+            .map(|c| {
+                self.seal_cursor(
+                    cursor.cookie,
+                    cursor.scope,
+                    cursor.cursor_scope,
+                    cursor.revision,
+                    &c,
+                )
+            })
             .transpose()?;
-        catalog_json(
-            &serde_json::json!({"configured":true,"items":page.items,"next_cursor":page.next_cursor,"endpoint":endpoint,"can_catalog":can_catalog,"can_create":can_create,"can_connect":can_connect}),
-        )
+        catalog_json(&serde_json::json!({
+            "configured": true,
+            "items": page.items,
+            "next_cursor": page.next_cursor,
+            "endpoint": caps.endpoint,
+            "can_catalog": caps.can_catalog,
+            "can_create": caps.can_create,
+            "can_connect": caps.can_connect,
+        }))
+    }
+}
+
+struct RegistryCursor<'a> {
+    cookie: &'a str,
+    scope: &'a str,
+    cursor_scope: &'a str,
+    revision: &'a str,
+    after: Option<String>,
+}
+
+fn validate_registry_query(q: &Query) -> Result<()> {
+    if q.prefix.len() > 255
+        || q.repository.as_ref().is_some_and(|s| s.len() > 255)
+        || q.reference.as_ref().is_some_and(|s| s.len() > 128)
+        || q.after.as_ref().is_some_and(|s| s.len() > 5600)
+    {
+        return Err(Error::InvalidArgument("registry query exceeds bounds"));
+    }
+    Ok(())
+}
+
+struct RegistryCaps {
+    repo: String,
+    endpoint: Option<String>,
+    can_catalog: bool,
+    can_connect: bool,
+    can_pull: bool,
+    can_push: bool,
+    can_delete: bool,
+    can_create: bool,
+}
+
+impl RegistryCaps {
+    fn from_access(access: &Access, grants: &Grants, repo: &str, endpoint: Option<String>) -> Self {
+        let can_catalog = access.allows("catalog", "*", grants.catalog);
+        let can_connect = access.policy.rbac.as_ref().is_none_or(|rbac| {
+            (grants.any_pull && rbac.can_attempt("registry", "pull"))
+                || (grants.any_push && rbac.can_attempt("registry", "push"))
+        }) && (grants.any_pull || grants.any_push);
+        let can_create = grants.any_push
+            && (access.identity.is_none()
+                || access
+                    .policy
+                    .rbac
+                    .as_ref()
+                    .is_none_or(|p| p.could_allow("registry", "push")));
+        Self {
+            repo: repo.to_owned(),
+            endpoint,
+            can_catalog,
+            can_connect,
+            can_pull: access.allows("pull", repo, grants.pull),
+            can_push: access.allows("push", repo, grants.push),
+            can_delete: access.allows("delete", repo, grants.delete),
+            can_create,
+        }
     }
 }

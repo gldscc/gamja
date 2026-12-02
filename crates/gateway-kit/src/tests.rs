@@ -1,7 +1,7 @@
 use super::{
     GatewayBaseConfig, GatewayBaseSpec, GatewayCliSpec, GatewayConfig, GatewayRuntime,
-    GatewayRuntimeLimits, capture_error, default_io_worker_threads, remaining_drain,
-    run_gateway_cli,
+    GatewayRuntimeLimits, OriginSecurityConfig, StreamTransferBounds, StreamTransferLimits,
+    capture_error, default_io_worker_threads, remaining_drain, run_gateway_cli,
     runtime::{
         DEFAULT_IO_WORKER_MAX, DEFAULT_IO_WORKER_MIN, ENV_IO_WORKER_MAX, resolve_io_worker_threads,
     },
@@ -201,4 +201,57 @@ fn drain_budget_and_first_error_capture() {
     capture_error(&mut first, Err(Error::InvalidArgument("first")));
     capture_error(&mut first, Err(Error::InvalidArgument("second")));
     assert!(matches!(first, Some(Error::InvalidArgument("first"))));
+}
+
+#[test]
+fn origin_security_and_stream_transfer_limits_validate_and_apply_env() {
+    let lo = crate::loopback_addr(8080);
+    let public = "0.0.0.0:8080".parse().unwrap();
+
+    let mut origin = OriginSecurityConfig::default();
+    assert_eq!(
+        origin.parse_origin(lo).unwrap().as_str(),
+        "https://gamja.local/"
+    );
+    origin.validate_proxy_exposure(lo, "proxy").unwrap();
+    assert!(origin.validate_proxy_exposure(public, "proxy").is_err());
+
+    let env = EnvReader::new(|k| match k {
+        "GAMJA_TEST_ORIGIN" => Some("http://127.0.0.1:8080".into()),
+        "GAMJA_ALLOW_INSECURE_LOOPBACK" => Some("true".into()),
+        "GAMJA_TRUSTED_PROXY_IPS" => Some("10.0.0.1".into()),
+        "GAMJA_TRUSTED_PROXY_CIDRS" => Some("10.0.0.0/8".into()),
+        _ => None,
+    });
+    origin
+        .apply_env(&env, &["GAMJA_TEST_ORIGIN", "GAMJA_PUBLIC_ORIGIN"])
+        .unwrap();
+    assert_eq!(origin.parse_origin(lo).unwrap().scheme(), "http");
+    assert!(origin.parse_origin(public).is_err());
+    assert!(
+        origin
+            .validate_non_loopback_https_proxy(public, "https proxy")
+            .is_err()
+    );
+    origin.validate_proxy_exposure(public, "proxy").unwrap();
+
+    origin.public_origin = "https://gateway.example.com".into();
+    origin
+        .validate_non_loopback_https_proxy(public, "https proxy")
+        .unwrap();
+    origin.public_origin = "https://gateway.example.com/path".into();
+    assert!(origin.parse_origin(lo).is_err());
+
+    let bounds = StreamTransferBounds::standard(128, 32, 16, 86_400, 1024, 1 << 40);
+    let mut stream = StreamTransferLimits::default();
+    stream.validate(&bounds, "bad stream").unwrap();
+
+    stream.max_connections = 0;
+    assert!(stream.validate(&bounds, "bad stream").is_err());
+    stream = StreamTransferLimits::default();
+    stream.stream_buffer_bytes = 1024;
+    assert!(stream.validate(&bounds, "bad stream").is_err());
+    stream = StreamTransferLimits::default();
+    stream.max_spool_bytes = 512;
+    assert!(stream.validate(&bounds, "bad stream").is_err());
 }

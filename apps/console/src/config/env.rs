@@ -12,13 +12,8 @@ impl ConsoleConfig {
     pub(super) fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
         self.base_mut().apply_env(&env, &BASE_SPEC)?;
-        env.apply_origin_security_env(
-            &["GAMJA_PUBLIC_ORIGIN"],
-            &mut self.public_origin,
-            &mut self.allow_insecure_loopback,
-            &mut self.trusted_proxy_ips,
-            &mut self.trusted_proxy_cidrs,
-        )?;
+        self.origin_view_mut()
+            .apply_env(&env, &["GAMJA_PUBLIC_ORIGIN"])?;
         env.set_opt_str("GAMJA_S3_ENDPOINT", &mut self.s3_endpoint);
         env.set_opt_str("GAMJA_TABLE_ENDPOINT", &mut self.table_endpoint);
         env.set_opt_str("GAMJA_WEBDAV_ENDPOINT", &mut self.webdav_endpoint);

@@ -1,4 +1,5 @@
 //! Optional embedded console. The authority retains transport, session, and policy ownership.
+use super::wire::{checked_security_headers, json_no_store_response};
 use crate::Authority;
 use bytes::Bytes;
 use http_body_util::Full;
@@ -89,211 +90,170 @@ impl Authority {
             return Ok(Some(response));
         }
         if method == Method::GET && path == "/console/api/cluster/snapshot" {
-            self.console_session(cookie).await?;
-            if self.has_rbac() {
-                let access = self.session_access(cookie, None).await?;
-                if !access.resource("system", "get", "status") {
-                    return Err(Error::Unauthorized);
-                }
-            }
-            let bytes = console.cluster_snapshot().await?;
-            if bytes.len() > 256 * 1024 {
-                return Err(Error::ResourceExhausted(
-                    "cluster snapshot exceeds 256 KiB".into(),
-                ));
-            }
-            let mut response = Response::new(Full::new(Bytes::from(bytes)));
-            response.headers_mut().insert(
-                http::header::CONTENT_TYPE,
-                http::HeaderValue::from_static("application/json; charset=utf-8"),
-            );
-            response.headers_mut().insert(
-                http::header::CACHE_CONTROL,
-                http::HeaderValue::from_static("no-store"),
-            );
-            security(&mut response);
-            return Ok(Some(response));
+            return Ok(Some(
+                self.console_cluster_snapshot(console.as_ref(), cookie)
+                    .await?,
+            ));
         }
         if method == Method::GET && path == "/console/api/admin/audit" {
-            self.console_session(cookie).await?;
-            if self.has_rbac() {
-                let access = self.session_access(cookie, None).await?;
-                let (resource, action, object) =
-                    crate::rbac::operation("audit_list", "*", None).ok_or(Error::Unauthorized)?;
-                if !access.resource(resource, action, &object) {
-                    return Err(Error::Unauthorized);
-                }
-            }
-            let params = super::form(query.as_bytes())?;
-            let after_seq = params
-                .get("after_seq")
-                .map(|v| v.parse::<u64>())
-                .transpose()
-                .map_err(|_| Error::InvalidArgument("invalid audit after_seq"))?
-                .unwrap_or(0);
-            let limit = params
-                .get("limit")
-                .map(|v| v.parse::<usize>())
-                .transpose()
-                .map_err(|_| Error::InvalidArgument("invalid audit limit"))?
-                .unwrap_or(64);
-            if limit == 0 || limit > 256 {
-                return Err(Error::InvalidArgument("audit limit outside 1..=256"));
-            }
-            let bytes = console.audit_log(after_seq, limit).await?;
-            if bytes.len() > 256 * 1024 {
-                return Err(Error::ResourceExhausted(
-                    "audit log page exceeds 256 KiB".into(),
-                ));
-            }
-            let mut response = Response::new(Full::new(Bytes::from(bytes)));
-            response.headers_mut().insert(
-                http::header::CONTENT_TYPE,
-                http::HeaderValue::from_static("application/json; charset=utf-8"),
-            );
-            response.headers_mut().insert(
-                http::header::CACHE_CONTROL,
-                http::HeaderValue::from_static("no-store"),
-            );
-            security(&mut response);
-            return Ok(Some(response));
+            return Ok(Some(
+                self.console_audit_log(console.as_ref(), query, cookie)
+                    .await?,
+            ));
         }
         if method == Method::GET && path == "/console/api/snapshot" {
-            self.console_session(cookie).await?;
-            let mut bytes = console.snapshot().await?;
-            if self.has_rbac() {
-                let access = self.session_access(cookie, None).await?;
-                if !access.resource("system", "get", "status") {
-                    return Err(Error::Unauthorized);
-                }
-                let mut value: serde_json::Value = serde_json::from_slice(&bytes)
-                    .map_err(|_| Error::Corruption("invalid console snapshot".into()))?;
-                let group = value["volume"]["id"].as_str().unwrap_or("").to_owned();
-                if let Some(devices) = value["devices"].as_array_mut() {
-                    devices.retain(|d| {
-                        d["id"].as_u64().is_some_and(|id| {
-                            access.resource("devices", "get", &format!("{group}/{id}"))
-                        })
-                    });
-                }
-                let ids: Vec<_> = value["devices"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|d| d["id"].as_u64())
-                    .collect();
-                if let Some(capabilities) = value["management"].as_array_mut() {
-                    capabilities.retain(|name| {
-                        let Some(name) = name.as_str() else {
-                            return false;
-                        };
-                        let device_action = matches!(name, "grow" | "replace" | "remove");
-                        if device_action {
-                            ids.iter().any(|id| {
-                                crate::rbac::operation(name, &group, Some(*id))
-                                    .is_some_and(|(r, a, o)| access.resource(r, a, &o))
-                            })
-                        } else {
-                            crate::rbac::operation(name, &group, None)
-                                .is_some_and(|(r, a, o)| access.resource(r, a, &o))
-                        }
-                    });
-                }
-                if !access.resource("system", "get", "operations") {
-                    value["jobs"] = serde_json::json!([]);
-                }
-                if !value["management"]
-                    .as_array()
-                    .is_some_and(|names| names.iter().any(|n| n == "join" || n == "replace"))
-                {
-                    value["candidates"] = serde_json::json!([]);
-                    value["candidate_states"] = serde_json::json!([]);
-                    if !crate::rbac::operation("join", &group, None).is_some_and(
-                        |(resource, action, object)| access.resource(resource, action, &object),
-                    ) {
-                        value["unapproved_devices"] = serde_json::json!([]);
-                    }
-                    value["candidate_states"] = serde_json::json!([]);
-                }
-                bytes = serde_json::to_vec(&value).map_err(|e| Error::Backend(Box::new(e)))?;
-            }
-            if bytes.len() > 64 * 1024 {
-                return Err(Error::ResourceExhausted(
-                    "console snapshot exceeds64KiB".into(),
-                ));
-            }
-            let mut response = Response::new(Full::new(Bytes::from(bytes)));
-            response.headers_mut().insert(
-                http::header::CONTENT_TYPE,
-                http::HeaderValue::from_static("application/json; charset=utf-8"),
-            );
-            response.headers_mut().insert(
-                http::header::CACHE_CONTROL,
-                http::HeaderValue::from_static("no-store"),
-            );
-            security(&mut response);
-            return Ok(Some(response));
+            return Ok(Some(self.console_snapshot(console.as_ref(), cookie).await?));
         }
-        let page_not_found = path.starts_with("/console/")
-            && path != "/console/"
-            && path != "/console/assets"
-            && path != "/console/api"
-            && !path.starts_with("/console/assets/")
-            && !path.starts_with("/console/api/");
-        if path == "/console/" || path.starts_with("/console/assets/") || page_not_found {
-            if method != Method::GET && method != Method::HEAD {
-                return Err(Error::NotFound);
-            }
-            let asset = console
-                .asset(if page_not_found { "/console/404" } else { path })
-                .ok_or(Error::NotFound)?;
-            let mut response = Response::new(Full::new(if method == Method::HEAD {
-                Bytes::new()
-            } else {
-                Bytes::from_static(asset.bytes)
-            }));
-            if page_not_found {
-                *response.status_mut() = http::StatusCode::NOT_FOUND;
-            }
-            response.headers_mut().insert(
-                "content-type",
-                asset
-                    .content_type
-                    .parse()
-                    .map_err(|_| Error::InvalidArgument("invalid console asset type"))?,
-            );
-            response.headers_mut().insert(
-                http::header::CACHE_CONTROL,
-                http::HeaderValue::from_static("no-cache"),
-            );
-            security(&mut response);
-            return Ok(Some(response));
+        console_asset_response(console.as_ref(), method, path)
+    }
+
+    async fn console_cluster_snapshot(
+        &self,
+        console: &dyn ConsoleUi,
+        cookie: &str,
+    ) -> Result<Response<Full<Bytes>>> {
+        self.require_console_rbac(cookie, "system", "get", "status")
+            .await?;
+        let bytes = console.cluster_snapshot().await?;
+        json_no_store_response(bytes, 256 * 1024, "cluster snapshot exceeds 256 KiB")
+    }
+
+    async fn console_audit_log(
+        &self,
+        console: &dyn ConsoleUi,
+        query: &str,
+        cookie: &str,
+    ) -> Result<Response<Full<Bytes>>> {
+        let (resource, action, object) =
+            crate::rbac::operation("audit_list", "*", None).ok_or(Error::Unauthorized)?;
+        self.require_console_rbac(cookie, resource, action, &object)
+            .await?;
+        let params = super::form(query.as_bytes())?;
+        let after_seq = params
+            .get("after_seq")
+            .map(|v| v.parse::<u64>())
+            .transpose()
+            .map_err(|_| Error::InvalidArgument("invalid audit after_seq"))?
+            .unwrap_or(0);
+        let limit = params
+            .get("limit")
+            .map(|v| v.parse::<usize>())
+            .transpose()
+            .map_err(|_| Error::InvalidArgument("invalid audit limit"))?
+            .unwrap_or(64);
+        if limit == 0 || limit > 256 {
+            return Err(Error::InvalidArgument("audit limit outside 1..=256"));
         }
-        Ok(None)
+        let bytes = console.audit_log(after_seq, limit).await?;
+        json_no_store_response(bytes, 256 * 1024, "audit log page exceeds 256 KiB")
+    }
+
+    async fn console_snapshot(
+        &self,
+        console: &dyn ConsoleUi,
+        cookie: &str,
+    ) -> Result<Response<Full<Bytes>>> {
+        self.require_console_rbac(cookie, "system", "get", "status")
+            .await?;
+        let mut bytes = console.snapshot().await?;
+        if self.has_rbac() {
+            let access = self.session_access(cookie, None).await?;
+            bytes = filter_snapshot_rbac(&access, bytes)?;
+        }
+        json_no_store_response(bytes, 64 * 1024, "console snapshot exceeds64KiB")
     }
 }
 
-pub(super) fn security<B>(response: &mut Response<B>) {
-    for (name, value) in [
-        (
-            http::header::CONTENT_SECURITY_POLICY,
-            http::HeaderValue::from_static(
-                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
-            ),
-        ),
-        (
-            http::header::X_CONTENT_TYPE_OPTIONS,
-            http::HeaderValue::from_static("nosniff"),
-        ),
-        (
-            http::header::REFERRER_POLICY,
-            http::HeaderValue::from_static("no-referrer"),
-        ),
-        (
-            http::header::X_FRAME_OPTIONS,
-            http::HeaderValue::from_static("DENY"),
-        ),
-    ] {
-        response.headers_mut().insert(name, value);
+fn filter_snapshot_rbac(access: &crate::user::Access, bytes: Vec<u8>) -> Result<Vec<u8>> {
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| Error::Corruption("invalid console snapshot".into()))?;
+    let group = value["volume"]["id"].as_str().unwrap_or("").to_owned();
+    if let Some(devices) = value["devices"].as_array_mut() {
+        devices.retain(|d| {
+            d["id"]
+                .as_u64()
+                .is_some_and(|id| access.resource("devices", "get", &format!("{group}/{id}")))
+        });
     }
+    let ids: Vec<_> = value["devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d["id"].as_u64())
+        .collect();
+    if let Some(capabilities) = value["management"].as_array_mut() {
+        capabilities.retain(|name| {
+            let Some(name) = name.as_str() else {
+                return false;
+            };
+            if matches!(name, "grow" | "replace" | "remove") {
+                ids.iter().any(|id| {
+                    crate::rbac::operation(name, &group, Some(*id))
+                        .is_some_and(|(r, a, o)| access.resource(r, a, &o))
+                })
+            } else {
+                crate::rbac::operation(name, &group, None)
+                    .is_some_and(|(r, a, o)| access.resource(r, a, &o))
+            }
+        });
+    }
+    if !access.resource("system", "get", "operations") {
+        value["jobs"] = serde_json::json!([]);
+    }
+    if !value["management"]
+        .as_array()
+        .is_some_and(|names| names.iter().any(|n| n == "join" || n == "replace"))
+    {
+        value["candidates"] = serde_json::json!([]);
+        value["candidate_states"] = serde_json::json!([]);
+        if !crate::rbac::operation("join", &group, None)
+            .is_some_and(|(r, a, o)| access.resource(r, a, &o))
+        {
+            value["unapproved_devices"] = serde_json::json!([]);
+        }
+    }
+    serde_json::to_vec(&value).map_err(|e| Error::Backend(Box::new(e)))
+}
+
+fn console_asset_response(
+    console: &dyn ConsoleUi,
+    method: &Method,
+    path: &str,
+) -> Result<Option<Response<Full<Bytes>>>> {
+    let page_not_found = path.starts_with("/console/")
+        && path != "/console/"
+        && path != "/console/assets"
+        && path != "/console/api"
+        && !path.starts_with("/console/assets/")
+        && !path.starts_with("/console/api/");
+    if path != "/console/" && !path.starts_with("/console/assets/") && !page_not_found {
+        return Ok(None);
+    }
+    if method != Method::GET && method != Method::HEAD {
+        return Err(Error::NotFound);
+    }
+    let asset = console
+        .asset(if page_not_found { "/console/404" } else { path })
+        .ok_or(Error::NotFound)?;
+    let mut response = Response::new(Full::new(if method == Method::HEAD {
+        Bytes::new()
+    } else {
+        Bytes::from_static(asset.bytes)
+    }));
+    if page_not_found {
+        *response.status_mut() = http::StatusCode::NOT_FOUND;
+    }
+    response.headers_mut().insert(
+        "content-type",
+        asset
+            .content_type
+            .parse()
+            .map_err(|_| Error::InvalidArgument("invalid console asset type"))?,
+    );
+    response.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-cache"),
+    );
+    checked_security_headers(&mut response);
+    Ok(Some(response))
 }

@@ -3,42 +3,10 @@
 use super::types::{
     default_history_samples, default_interval_secs, default_max_pending_upload_bytes,
     default_max_upload_bytes, default_max_upload_sessions, default_nfs_host, default_nfs_port,
-    default_public_origin, default_upload_ttl_secs, default_upload_work_dir,
+    default_upload_ttl_secs, default_upload_work_dir,
 };
 use model::{Error, Result};
-use std::{net::IpAddr, path::PathBuf};
-
-/// Origin URL, loopback override, and reverse-proxy trust domain settings for `gamja-console`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConsoleOriginSecurityConfig {
-    pub public_origin: String,
-    pub allow_insecure_loopback: bool,
-    pub trusted_proxy_ips: Vec<IpAddr>,
-    pub trusted_proxy_cidrs: Vec<String>,
-}
-
-impl Default for ConsoleOriginSecurityConfig {
-    fn default() -> Self {
-        Self {
-            public_origin: default_public_origin(),
-            allow_insecure_loopback: false,
-            trusted_proxy_ips: Vec::new(),
-            trusted_proxy_cidrs: Vec::new(),
-        }
-    }
-}
-
-impl ConsoleOriginSecurityConfig {
-    pub fn to_auth_network(&self, s3_endpoint: Option<&str>) -> Result<auth::AuthNetworkConfig> {
-        auth::AuthNetworkConfig::from_parts(
-            &self.public_origin,
-            self.allow_insecure_loopback,
-            &self.trusted_proxy_ips,
-            &self.trusted_proxy_cidrs,
-            s3_endpoint,
-        )
-    }
-}
+use std::path::PathBuf;
 
 /// Advertised protocol gateway endpoints and optional Autopilot proxy coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]

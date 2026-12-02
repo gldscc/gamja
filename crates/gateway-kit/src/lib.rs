@@ -16,8 +16,11 @@ mod tests;
 pub use cli::{GatewayCliSpec, run_daemon_main, run_gateway_cli};
 pub use config::{
     GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut, GatewayConfig,
-    GatewayRuntimeLimits, MAX_DRAIN_TIMEOUT_SECS, MAX_IO_WORKER_THREADS, MIN_DRAIN_TIMEOUT_SECS,
-    load_gateway_config_from_env, read_gateway_config_file,
+    GatewayRuntimeLimits, MAX_DRAIN_TIMEOUT_SECS, MAX_IO_WORKER_THREADS, MAX_STREAM_BUFFER_BYTES,
+    MAX_STREAM_BUFFER_COUNT, MIN_DRAIN_TIMEOUT_SECS, MIN_STREAM_BUFFER_BYTES,
+    MIN_STREAM_BUFFER_COUNT, OriginSecurityConfig, OriginSecurityView, OriginSecurityViewMut,
+    StreamTransferBounds, StreamTransferLimits, load_gateway_config_from_env,
+    read_gateway_config_file,
 };
 pub use defaults::{
     DEFAULT_METRICS_PORT, EnvReader, default_agent_wait_secs, default_connections,

@@ -2,9 +2,10 @@
 
 use gateway_kit::{
     EnvReader, GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
-    GatewayRuntimeLimits, default_agent_wait_secs, default_drain_secs, default_metrics_bind,
-    default_nfs_host, default_nfs_port, default_public_origin, default_workers,
-    load_gateway_config_from_env, loopback_addr, read_gateway_config_file,
+    GatewayRuntimeLimits, OriginSecurityConfig, OriginSecurityView, OriginSecurityViewMut,
+    default_agent_wait_secs, default_drain_secs, default_metrics_bind, default_nfs_host,
+    default_nfs_port, default_public_origin, default_workers, load_gateway_config_from_env,
+    loopback_addr, read_gateway_config_file,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -80,13 +81,14 @@ impl Default for WebdavGatewayConfig {
     fn default() -> Self {
         let base = GatewayBaseConfig::with_bind(default_bind());
         let runtime = GatewayRuntimeLimits::default();
+        let origin = OriginSecurityConfig::default();
         Self {
             bind: base.bind,
             metrics_bind: base.metrics_bind,
-            public_origin: default_public_origin(),
-            allow_insecure_loopback: false,
-            trusted_proxy_ips: Vec::new(),
-            trusted_proxy_cidrs: Vec::new(),
+            public_origin: origin.public_origin,
+            allow_insecure_loopback: origin.allow_insecure_loopback,
+            trusted_proxy_ips: origin.trusted_proxy_ips,
+            trusted_proxy_cidrs: origin.trusted_proxy_cidrs,
             share_public_host: default_nfs_host(),
             share_public_port: default_nfs_port(),
             read_only: false,
@@ -123,6 +125,30 @@ impl WebdavGatewayConfig {
         GatewayRuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
     }
 
+    /// Borrow the shared origin/TLS and trusted-proxy security fields.
+    pub fn origin_view(&self) -> OriginSecurityView<'_> {
+        OriginSecurityView {
+            public_origin: &self.public_origin,
+            allow_insecure_loopback: self.allow_insecure_loopback,
+            trusted_proxy_ips: &self.trusted_proxy_ips,
+            trusted_proxy_cidrs: &self.trusted_proxy_cidrs,
+        }
+    }
+
+    /// Snapshot the origin/TLS and trusted-proxy security domain settings.
+    pub fn origin_security(&self) -> OriginSecurityConfig {
+        self.origin_view().to_owned_config()
+    }
+
+    /// Apply a cohesive [`OriginSecurityConfig`] block.
+    pub fn with_origin_security(mut self, origin: OriginSecurityConfig) -> Self {
+        self.public_origin = origin.public_origin;
+        self.allow_insecure_loopback = origin.allow_insecure_loopback;
+        self.trusted_proxy_ips = origin.trusted_proxy_ips;
+        self.trusted_proxy_cidrs = origin.trusted_proxy_cidrs;
+        self
+    }
+
     fn base_mut(&mut self) -> GatewayBaseViewMut<'_> {
         GatewayBaseViewMut {
             bind: &mut self.bind,
@@ -130,6 +156,15 @@ impl WebdavGatewayConfig {
             drain_timeout_seconds: &mut self.drain_timeout_seconds,
             agent_wait_seconds: &mut self.agent_wait_seconds,
             bootstrap: &mut self.bootstrap,
+        }
+    }
+
+    fn origin_view_mut(&mut self) -> OriginSecurityViewMut<'_> {
+        OriginSecurityViewMut {
+            public_origin: &mut self.public_origin,
+            allow_insecure_loopback: &mut self.allow_insecure_loopback,
+            trusted_proxy_ips: &mut self.trusted_proxy_ips,
+            trusted_proxy_cidrs: &mut self.trusted_proxy_cidrs,
         }
     }
 
@@ -157,13 +192,8 @@ impl WebdavGatewayConfig {
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
         self.base_mut().apply_env(&env, &BASE_SPEC)?;
-        env.apply_origin_security_env(
-            &["GAMJA_PUBLIC_ORIGIN"],
-            &mut self.public_origin,
-            &mut self.allow_insecure_loopback,
-            &mut self.trusted_proxy_ips,
-            &mut self.trusted_proxy_cidrs,
-        )?;
+        self.origin_view_mut()
+            .apply_env(&env, &["GAMJA_PUBLIC_ORIGIN"])?;
         env.set_bool("GAMJA_WEBDAV_READ_ONLY", &mut self.read_only)?;
         env.set_parsed(
             "GAMJA_WEBDAV_MAX_FILE_BYTES",
@@ -188,16 +218,11 @@ impl WebdavGatewayConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        let auth_cfg = self.build_auth_config()?;
-        if !self.bind.ip().is_loopback()
-            && (auth_cfg.public_origin.scheme() != "https"
-                || (auth_cfg.trusted_proxy_ips.is_empty()
-                    && auth_cfg.trusted_proxy_cidrs.is_empty()))
-        {
-            return Err(Error::InvalidArgument(
-                "non-loopback gamja-gw-webdav requires HTTPS public_origin and trusted proxy networks",
-            ));
-        }
+        self.build_auth_config()?;
+        self.origin_view().validate_non_loopback_https_proxy(
+            self.bind,
+            "non-loopback gamja-gw-webdav requires HTTPS public_origin and trusted proxy networks",
+        )?;
         if self.max_file_bytes == 0 || self.max_file_bytes > i64::MAX as u64 {
             return Err(Error::InvalidArgument(BASE_SPEC.invalid_limits_err));
         }
