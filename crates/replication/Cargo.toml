@@ -15,9 +15,9 @@ blake3.workspace = true
 bytes.workspace = true
 getrandom.workspace = true
 serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tempfile.workspace = true
 volume = { path = "../volume", features = ["test-fast-sync"] }
 

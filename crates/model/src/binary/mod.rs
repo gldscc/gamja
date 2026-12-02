@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod codec;
+pub mod framed_log;
 mod primitives;
 mod reader;
 #[cfg(test)]
@@ -12,6 +13,9 @@ mod writer;
 pub use codec::{
     Decode, Encode, decode_sealed_frame, encode_sealed_frame, open_sealed_frame,
     seal_versioned_frame,
+};
+pub use framed_log::{
+    FrameScanStep, TailRecoveryPolicy, decide_tail_action, truncate_file_durable,
 };
 pub use primitives::{
     BLAKE3_TRAILER_LEN, ByteCursor, Endian, checked_u8_len, checked_u16_len, checked_u32_len,

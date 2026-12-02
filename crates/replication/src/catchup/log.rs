@@ -1,10 +1,11 @@
 //! Durable `.clog` segment I/O, recovery, and BLAKE3-verified frame operations.
 
-use super::{
-    FRAME_HEADER_BYTES,
-    codec::{decode_batch, frame_checksum, parse_frame_header},
+use super::{FRAME_HEADER_BYTES, codec::parse_frame_header};
+use contracts::replication::{AuthorityTerm, ReplicatedBatch, codec::decode_batch};
+use model::binary::framed_log::{
+    FrameScanStep, TailRecoveryPolicy, decide_tail_action, truncate_file_durable,
+    verify_frame_blake3,
 };
-use contracts::replication::{AuthorityTerm, ReplicatedBatch};
 pub(super) use model::fs::sync_dir;
 use model::{ChunkId, Error, Result};
 use std::{
@@ -60,29 +61,6 @@ pub(super) struct EncodedFrame<'a> {
 impl EncodedFrame<'_> {
     pub(super) fn frame_len(&self) -> usize {
         FRAME_HEADER_BYTES + self.body.len()
-    }
-}
-
-/// Policy for handling incomplete or corrupt trailing frames during segment recovery.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum TailRecoveryPolicy {
-    /// Non-final sealed segment: any truncated or corrupt frame is fatal corruption.
-    StrictSealed,
-    /// Active tail segment: truncate incomplete or corrupt tail frames cleanly on reopen.
-    TruncateTornTail,
-}
-
-impl TailRecoveryPolicy {
-    pub(super) fn for_segment_position(segment_index: usize, segment_count: usize) -> Self {
-        if segment_index + 1 == segment_count {
-            Self::TruncateTornTail
-        } else {
-            Self::StrictSealed
-        }
-    }
-
-    fn allows_torn_tail(self) -> bool {
-        matches!(self, Self::TruncateTornTail)
     }
 }
 
@@ -211,20 +189,71 @@ pub(super) fn append_frame_to_active_segment(
     Ok(())
 }
 
-fn handle_corrupt_tail_frame(
+fn scan_next_clog_frame(
     file: &mut File,
     offset: u64,
+    file_len: u64,
+    store: &Store,
     tail_policy: TailRecoveryPolicy,
-    corruption_message: &str,
-) -> Result<()> {
-    match tail_policy {
-        TailRecoveryPolicy::TruncateTornTail => {
-            file.set_len(offset)?;
-            file.sync_data()?;
-            Ok(())
-        }
-        TailRecoveryPolicy::StrictSealed => Err(Error::Corruption(corruption_message.into())),
+) -> Result<FrameScanStep<FrameIndex>> {
+    let remaining = file_len - offset;
+    if remaining < FRAME_HEADER_BYTES as u64 {
+        return decide_tail_action(tail_policy, offset, "truncated catchup log frame header");
     }
+
+    let mut header_buf = [0u8; FRAME_HEADER_BYTES];
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut header_buf)?;
+    let Ok((first_order, last_order, term, digest, body_len, expected_hash)) =
+        parse_frame_header(&header_buf)
+    else {
+        return decide_tail_action(tail_policy, offset, "corrupt catchup log frame header");
+    };
+
+    let total = FRAME_HEADER_BYTES as u64 + u64::from(body_len);
+    if total > remaining {
+        return decide_tail_action(tail_policy, offset, "truncated catchup log frame body");
+    }
+
+    let _mem = store.reserve_memory(body_len as usize)?;
+    let mut body = vec![0u8; body_len as usize];
+    file.read_exact(&mut body)?;
+    if !verify_frame_blake3(
+        &header_buf[..FRAME_HEADER_BYTES - 32],
+        &body,
+        &expected_hash,
+    ) {
+        return decide_tail_action(
+            tail_policy,
+            offset,
+            "catchup log frame BLAKE3 checksum mismatch",
+        );
+    }
+
+    let batch = decode_batch(&body)?;
+    if batch.first_order() != first_order
+        || batch.last_order() != last_order
+        || batch.term != term
+        || batch.batch_digest() != digest
+    {
+        return Err(Error::Corruption(
+            "catchup log frame header disagrees with batch body".into(),
+        ));
+    }
+
+    Ok(FrameScanStep::Frame {
+        header: FrameIndex {
+            first_order,
+            last_order,
+            term,
+            digest,
+            offset,
+            body_len,
+        },
+        body_offset: offset + FRAME_HEADER_BYTES as u64,
+        body_len: body_len as usize,
+        next_offset: offset + total,
+    })
 }
 
 pub(super) fn recover_segment(
@@ -239,80 +268,29 @@ pub(super) fn recover_segment(
     let file_len = file.metadata()?.len();
     let mut offset = 0u64;
     let mut frames: Vec<FrameIndex> = Vec::new();
-    let mut header_buf = [0u8; FRAME_HEADER_BYTES];
 
     while offset < file_len {
-        let remaining = file_len - offset;
-        if remaining < FRAME_HEADER_BYTES as u64 {
-            handle_corrupt_tail_frame(
-                &mut file,
-                offset,
-                tail_policy,
-                "truncated catchup log frame header",
-            )?;
-            break;
+        match scan_next_clog_frame(&mut file, offset, file_len, store, tail_policy)? {
+            FrameScanStep::TruncateTail { offset: trunc_at } => {
+                truncate_file_durable(&file, trunc_at)?;
+                break;
+            }
+            FrameScanStep::Frame {
+                header: frame,
+                next_offset,
+                ..
+            } => {
+                if let Some(prev) = frames.last()
+                    && frame.first_order != prev.last_order + 1
+                {
+                    return Err(Error::Corruption(
+                        "catchup log segment has non-contiguous batch orders".into(),
+                    ));
+                }
+                frames.push(frame);
+                offset = next_offset;
+            }
         }
-        file.seek(SeekFrom::Start(offset))?;
-        file.read_exact(&mut header_buf)?;
-        let parsed = parse_frame_header(&header_buf);
-        let Ok((first_order, last_order, term, digest, body_len, expected_hash)) = parsed else {
-            handle_corrupt_tail_frame(
-                &mut file,
-                offset,
-                tail_policy,
-                "corrupt catchup log frame header",
-            )?;
-            break;
-        };
-        let total = FRAME_HEADER_BYTES as u64 + u64::from(body_len);
-        if total > remaining {
-            handle_corrupt_tail_frame(
-                &mut file,
-                offset,
-                tail_policy,
-                "truncated catchup log frame body",
-            )?;
-            break;
-        }
-        let _mem = store.reserve_memory(body_len as usize)?;
-        let mut body = vec![0u8; body_len as usize];
-        file.read_exact(&mut body)?;
-        let actual_hash = frame_checksum(&header_buf[..FRAME_HEADER_BYTES - 32], &body);
-        if actual_hash != expected_hash {
-            handle_corrupt_tail_frame(
-                &mut file,
-                offset,
-                tail_policy,
-                "catchup log frame BLAKE3 checksum mismatch",
-            )?;
-            break;
-        }
-        let batch = decode_batch(&body)?;
-        if batch.first_order() != first_order
-            || batch.last_order() != last_order
-            || batch.term != term
-            || batch.batch_digest() != digest
-        {
-            return Err(Error::Corruption(
-                "catchup log frame header disagrees with batch body".into(),
-            ));
-        }
-        if let Some(prev) = frames.last()
-            && first_order != prev.last_order + 1
-        {
-            return Err(Error::Corruption(
-                "catchup log segment has non-contiguous batch orders".into(),
-            ));
-        }
-        frames.push(FrameIndex {
-            first_order,
-            last_order,
-            term,
-            digest,
-            offset,
-            body_len,
-        });
-        offset += total;
     }
 
     let first_order = frames.first().map_or(0, |f| f.first_order);
@@ -350,7 +328,7 @@ pub(super) fn read_verified_frame(
     let _mem = store.reserve_memory(body_len as usize)?;
     let mut body = vec![0u8; body_len as usize];
     file.read_exact(&mut body)?;
-    if frame_checksum(&header[..FRAME_HEADER_BYTES - 32], &body) != expected_hash {
+    if !verify_frame_blake3(&header[..FRAME_HEADER_BYTES - 32], &body, &expected_hash) {
         return Err(Error::Corruption(
             "catchup log frame failed BLAKE3 verification on read".into(),
         ));

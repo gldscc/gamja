@@ -11,6 +11,7 @@
 //! Pure contracts only: no TCP addresses, filesystem paths, or DB transactions cross
 //! this boundary.
 
+pub mod codec;
 mod erasure;
 mod quorum;
 mod reconcile;
