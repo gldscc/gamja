@@ -6,7 +6,7 @@ use super::{
         encode_ring_envelope, is_expired, is_transient_store_unavailable,
     },
 };
-use model::{Error, Result};
+use model::Result;
 use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 impl TelemetryRollupStore {
@@ -37,10 +37,7 @@ impl TelemetryRollupStore {
     }
 
     fn take_pending_buckets(&self) -> Result<Vec<RollupBucket>> {
-        let mut pending = self
-            .pending
-            .lock()
-            .map_err(|_| Error::OutcomeUnknown("rollup pending lock poisoned".into()))?;
+        let mut pending = self.pending.lock();
         if pending.is_empty() {
             Ok(Vec::new())
         } else {

@@ -16,15 +16,13 @@ use contracts::replication::{
     BrakeReason, ReconcilePolicy, ReconcileReport, ReplicaId, SegmentId, ShardKey, ShardStore,
     StripeHealth, StripeManifest, StripeState,
 };
-use model::{BandwidthBucket, Error, MutexExt, Result};
+use model::{BandwidthBucket, Result};
 use orphan::{enqueue_relocated_orphans, validate_orphan_delete_grace_ms};
+use parking_lot::Mutex;
 use placement::{PlacementPolicy, replication::ReplicaTarget};
 use probe::{StripeProbe, count_cluster_nodes, probe_stripe};
 use repair::{HealAssignment, PushedStripe, SweepContext, plan_assignments, reconstruct_and_push};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+use std::{collections::BTreeMap, sync::Arc};
 use volume::Store;
 
 const MAX_TRACKED_UNHEALTHY: usize = 4096;
@@ -98,7 +96,7 @@ impl SelfHealer {
     }
 
     pub fn last_report(&self) -> Option<ReconcileReport> {
-        self.state.lock_or_recover().last_report.clone()
+        self.state.lock().last_report.clone()
     }
 
     /// Inspect one stripe's current shard health without modifying any state.
@@ -179,7 +177,7 @@ impl SelfHealer {
         manifests: &dyn ManifestStore,
     ) -> Result<Vec<StripeManifest>> {
         let scan_after = {
-            let mut state = self.state.lock().map_err(|_| poisoned())?;
+            let mut state = self.state.lock();
             state.bucket.refill();
             state.scan_cursor
         };
@@ -193,8 +191,7 @@ impl SelfHealer {
         } else {
             batch.last().map(|m| m.segment)
         };
-        let mut state = self.state.lock().map_err(|_| poisoned())?;
-        state.scan_cursor = next_cursor;
+        self.state.lock().scan_cursor = next_cursor;
         Ok(batch)
     }
 
@@ -275,7 +272,7 @@ impl SelfHealer {
         manifest: &StripeManifest,
         probe: &StripeProbe,
     ) -> Result<()> {
-        let mut state = self.state.lock().map_err(|_| poisoned())?;
+        let mut state = self.state.lock();
         for idx in 0..manifest.scheme.total_shards() {
             if probe.present[idx] {
                 state.first_unhealthy_seen.remove(&ShardKey {
@@ -295,7 +292,7 @@ impl SelfHealer {
     ) -> Result<(Vec<u8>, bool)> {
         let mut eligible_missing = Vec::new();
         let mut grace_suppressed = false;
-        let mut state = self.state.lock().map_err(|_| poisoned())?;
+        let mut state = self.state.lock();
         for &idx in missing_or_unreachable {
             let key = ShardKey {
                 segment: manifest.segment,
@@ -320,8 +317,7 @@ impl SelfHealer {
     }
 
     fn has_bandwidth_budget(&self, needed_bytes: u64) -> Result<bool> {
-        let state = self.state.lock().map_err(|_| poisoned())?;
-        Ok(state.bucket.can_spend(needed_bytes))
+        Ok(self.state.lock().bucket.can_spend(needed_bytes))
     }
 
     fn commit_repaired_stripe(
@@ -342,7 +338,7 @@ impl SelfHealer {
             self.orphan_delete_grace_ms,
         )?;
 
-        let mut state = self.state.lock().map_err(|_| poisoned())?;
+        let mut state = self.state.lock();
         state.bucket.spend(pushed.repaired_bytes);
         for assignment in assignments {
             state.first_unhealthy_seen.remove(&ShardKey {
@@ -354,12 +350,6 @@ impl SelfHealer {
     }
 
     fn record_last_report(&self, report: &ReconcileReport) {
-        if let Ok(mut state) = self.state.lock() {
-            state.last_report = Some(report.clone());
-        }
+        self.state.lock().last_report = Some(report.clone());
     }
-}
-
-fn poisoned() -> Error {
-    Error::OutcomeUnknown("self-healer state mutex poisoned".into())
 }

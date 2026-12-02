@@ -3,12 +3,12 @@
 #![forbid(unsafe_code)]
 
 use model::{Error, Result};
+use parking_lot::Mutex;
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
 };
 
 pub use crate::telemetry_rollup::{
@@ -151,17 +151,17 @@ impl TelemetryRingBuffer {
     }
 
     pub fn file_len(&self) -> Result<u64> {
-        Ok(self.state.lock().map_err(|_| lock_poisoned())?.file_len)
+        Ok(self.state.lock().file_len)
     }
 
     pub fn next_seq(&self) -> Result<u64> {
-        Ok(self.state.lock().map_err(|_| lock_poisoned())?.next_seq)
+        Ok(self.state.lock().next_seq)
     }
 
     /// Append a bounded record, wrapping cleanly over oldest records when reaching the ceiling.
     pub fn append(&self, timestamp_ms: u64, payload: &[u8]) -> Result<u64> {
         validate_ring_payload(payload, self.data_capacity)?;
-        let mut state = self.state.lock().map_err(|_| lock_poisoned())?;
+        let mut state = self.state.lock();
         append_locked(
             &mut state,
             self.capacity_bytes as u64,
@@ -174,7 +174,7 @@ impl TelemetryRingBuffer {
     /// Non-blocking append that uses `try_lock` and returns `Ok(None)` if contended.
     pub fn try_append(&self, timestamp_ms: u64, payload: &[u8]) -> Result<Option<u64>> {
         validate_ring_payload(payload, self.data_capacity)?;
-        let Ok(mut state) = self.state.try_lock() else {
+        let Some(mut state) = self.state.try_lock() else {
             return Ok(None);
         };
         append_locked(
@@ -201,7 +201,7 @@ impl TelemetryRingBuffer {
         if max_records == 0 {
             return Ok(Vec::new());
         }
-        let mut state = self.state.lock().map_err(|_| lock_poisoned())?;
+        let mut state = self.state.lock();
         let file_len = state.file_len.min(self.capacity_bytes as u64);
         let mut kept: BTreeMap<u64, RingRecord> = BTreeMap::new();
         scan_ring_records(
@@ -236,14 +236,10 @@ impl TelemetryRingBuffer {
     }
 
     pub fn flush(&self) -> Result<()> {
-        let mut state = self.state.lock().map_err(|_| lock_poisoned())?;
+        let mut state = self.state.lock();
         state.file.flush()?;
         Ok(())
     }
-}
-
-fn lock_poisoned() -> Error {
-    Error::OutcomeUnknown("telemetry.ring lock poisoned".into())
 }
 
 fn validate_ring_payload(payload: &[u8], data_capacity: u64) -> Result<()> {

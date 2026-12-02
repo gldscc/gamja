@@ -64,10 +64,6 @@ impl EncodedFrame<'_> {
     }
 }
 
-pub(super) fn poisoned() -> Error {
-    Error::OutcomeUnknown("catchup log mutex poisoned".into())
-}
-
 pub(super) fn ensure_dir(dir: &Path) -> Result<()> {
     model::fs::ensure_private_dir_durable(dir, "catchup path is not a directory")
 }

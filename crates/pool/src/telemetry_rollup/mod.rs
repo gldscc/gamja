@@ -13,10 +13,11 @@ pub use types::{
 };
 
 use crate::{IntoPoolStorageAccess, PoolStorageAccess, telemetry_ring::TelemetryRingBuffer};
-use model::{Error, Result, io};
+use model::{Result, io};
+use parking_lot::Mutex;
 use std::{
     collections::BTreeMap,
-    sync::{Arc, Mutex, atomic::AtomicU64},
+    sync::{Arc, atomic::AtomicU64},
 };
 use types::MAX_PENDING_BUCKETS;
 
@@ -55,10 +56,7 @@ impl TelemetryRollupStore {
         let bucket = RollupBucket::from_sample(RollupResolution::OneMinute, &sample);
         let key = (bucket.bucket_start_ms, bucket.metric.clone());
         let should_flush = {
-            let mut pending = self
-                .pending
-                .lock()
-                .map_err(|_| Error::OutcomeUnknown("rollup pending lock poisoned".into()))?;
+            let mut pending = self.pending.lock();
             pending
                 .entry(key)
                 .and_modify(|existing| existing.merge(&bucket))

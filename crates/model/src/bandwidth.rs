@@ -152,29 +152,28 @@ impl BandwidthBucket {
         Ok(slept)
     }
 
-    /// Acquire `bytes` from a `Mutex`-guarded [`BandwidthBucket`], dropping the lock between
-    /// interruptible sleep slices and returning `Ok(false)` cleanly if `stop` is signalled.
-    pub fn acquire_mutex_interruptible(
-        bucket: &Mutex<Self>,
+    /// Refill and consume up to `remaining_bytes` (clamped to `burst_bytes()`), returning
+    /// `(step_bytes, retry_delay)`.
+    pub fn try_consume_bounded(&mut self, remaining_bytes: u64) -> (u64, Option<Duration>) {
+        let step = remaining_bytes.min(self.burst_bytes());
+        (step, self.try_consume_step(step))
+    }
+
+    /// Acquire `bytes` from a caller-synchronized [`BandwidthBucket`], releasing the lock
+    /// between interruptible sleep slices and returning `Ok(false)` cleanly if `stop` is signalled.
+    pub fn acquire_interruptible_with(
         bytes: u64,
         stop: &AtomicBool,
+        mut try_step: impl FnMut(u64) -> Result<(u64, Option<Duration>)>,
     ) -> Result<bool> {
-        if bytes == 0 {
-            return Ok(true);
-        }
-        let burst = bucket.lock().map_err(|_| poisoned())?.burst_bytes();
         let mut remaining = bytes;
         while remaining > 0 {
             if stop.load(Ordering::Acquire) {
                 return Ok(false);
             }
-            let step = remaining.min(burst);
-            let wait = {
-                let mut guard = bucket.lock().map_err(|_| poisoned())?;
-                guard.try_consume_step(step)
-            };
+            let (step, wait) = try_step(remaining)?;
             match wait {
-                None => remaining -= step,
+                None => remaining = remaining.saturating_sub(step.max(1)),
                 Some(delay) => {
                     // Sync rate-limiter sleep inside dedicated background worker thread.
                     #[allow(clippy::disallowed_methods)]
@@ -183,6 +182,21 @@ impl BandwidthBucket {
             }
         }
         Ok(true)
+    }
+
+    /// Acquire `bytes` from a `Mutex`-guarded [`BandwidthBucket`], dropping the lock between
+    /// interruptible sleep slices and returning `Ok(false)` cleanly if `stop` is signalled.
+    pub fn acquire_mutex_interruptible(
+        bucket: &Mutex<Self>,
+        bytes: u64,
+        stop: &AtomicBool,
+    ) -> Result<bool> {
+        Self::acquire_interruptible_with(bytes, stop, |rem| {
+            Ok(bucket
+                .lock()
+                .map_err(|_| poisoned())?
+                .try_consume_bounded(rem))
+        })
     }
 }
 

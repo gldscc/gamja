@@ -2,11 +2,12 @@ use super::token_bucket::{AtomicTokenBucket, RateLimitDecision};
 use crate::PoolStorageAccess;
 pub use contracts::ops::QuotaRule;
 use model::{Error, Result};
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, RwLock,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -102,10 +103,7 @@ impl QuotaEnforcer {
             .map(|r| AtomicTokenBucket::new(r, now_ms).map(Arc::new))
             .transpose()?;
 
-        let mut map = self
-            .scopes
-            .write()
-            .map_err(|_| Error::OutcomeUnknown("quota map lock poisoned".into()))?;
+        let mut map = self.scopes.write();
         let (prev_logical, prev_physical) = map.get(&scope).map_or((0, 0), |entry| {
             (
                 entry.logical_bytes.load(Ordering::Acquire),
@@ -126,10 +124,7 @@ impl QuotaEnforcer {
     }
 
     pub fn usage(&self, scope: &QuotaScope) -> Result<QuotaUsage> {
-        let map = self
-            .scopes
-            .read()
-            .map_err(|_| Error::OutcomeUnknown("quota map lock poisoned".into()))?;
+        let map = self.scopes.read();
         Ok(map
             .get(scope)
             .map_or(QuotaUsage::default(), |entry| QuotaUsage {
@@ -145,10 +140,7 @@ impl QuotaEnforcer {
         logical_delta: i64,
         physical_delta: i64,
     ) -> Result<QuotaUsage> {
-        let map = self
-            .scopes
-            .read()
-            .map_err(|_| Error::OutcomeUnknown("quota map lock poisoned".into()))?;
+        let map = self.scopes.read();
         let entry = map.get(scope).ok_or(Error::NotFound)?;
         let logical = apply_signed_delta(&entry.logical_bytes, logical_delta);
         let physical = apply_signed_delta(&entry.physical_bytes, physical_delta);
@@ -165,10 +157,7 @@ impl QuotaEnforcer {
         add_logical_bytes: u64,
         add_physical_bytes: u64,
     ) -> Result<QuotaDecision> {
-        let map = self
-            .scopes
-            .read()
-            .map_err(|_| Error::OutcomeUnknown("quota map lock poisoned".into()))?;
+        let map = self.scopes.read();
         let Some(entry) = map.get(scope) else {
             return Ok(QuotaDecision::Allow);
         };
@@ -195,10 +184,7 @@ impl QuotaEnforcer {
         now_ms: u64,
     ) -> Result<(RateLimitDecision, RateLimitDecision)> {
         let entry = {
-            let map = self
-                .scopes
-                .read()
-                .map_err(|_| Error::OutcomeUnknown("quota map lock poisoned".into()))?;
+            let map = self.scopes.read();
             map.get(scope).cloned()
         };
         let Some(entry) = entry else {

@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use parking_lot::Mutex;
 
 pub(super) const MAX_SCRATCH_POOL_ENTRIES: usize = 32;
 
@@ -65,12 +65,7 @@ impl ScratchPool {
     }
 
     pub(super) fn acquire(&self) -> ScratchGuard<'_> {
-        let scratch = self
-            .entries
-            .lock()
-            .ok()
-            .and_then(|mut pool| pool.pop())
-            .unwrap_or_default();
+        let scratch = self.entries.lock().pop().unwrap_or_default();
         ScratchGuard {
             pool: self,
             scratch,
@@ -79,7 +74,7 @@ impl ScratchPool {
 
     #[cfg(test)]
     pub(super) fn lock(&self) -> std::result::Result<TestScratchGuard<'_>, ()> {
-        let guard = self.entries.lock().map_err(|_| ())?;
+        let guard = self.entries.lock();
         if guard.is_empty() {
             return Err(());
         }
@@ -88,12 +83,12 @@ impl ScratchPool {
 
     #[cfg(test)]
     pub(super) fn pooled_len(&self) -> usize {
-        self.entries.lock().map(|pool| pool.len()).unwrap_or(0)
+        self.entries.lock().len()
     }
 }
 
 #[cfg(test)]
-pub(super) struct TestScratchGuard<'a>(std::sync::MutexGuard<'a, Vec<ReaderScratch>>);
+pub(super) struct TestScratchGuard<'a>(parking_lot::MutexGuard<'a, Vec<ReaderScratch>>);
 
 #[cfg(test)]
 impl std::ops::Deref for TestScratchGuard<'_> {
@@ -118,9 +113,8 @@ impl ScratchGuard<'_> {
 impl Drop for ScratchGuard<'_> {
     fn drop(&mut self) {
         let scratch = std::mem::take(&mut self.scratch);
-        if let Ok(mut pool) = self.pool.entries.lock()
-            && pool.len() < self.pool.max_entries
-        {
+        let mut pool = self.pool.entries.lock();
+        if pool.len() < self.pool.max_entries {
             pool.push(scratch);
         }
     }

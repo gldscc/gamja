@@ -18,16 +18,14 @@ use contracts::replication::{
 };
 use log::{
     EncodedFrame, Inner, SegmentAppendTarget, append_frame_to_active_segment, ensure_dir,
-    load_segments_from_dir, poisoned,
+    load_segments_from_dir,
 };
-use model::{ChunkId, Error, MutexExt, Result};
+use model::{ChunkId, Error, Result};
+use parking_lot::Mutex;
 use retention::{
     evict_excess_segments, segment_target_bytes, unlink_evicted_segments, validate_max_bytes,
 };
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::{path::PathBuf, sync::Arc};
 use volume::Store;
 
 /// Default maximum disk budget for the Tier 1 catch-up log (64 MiB).
@@ -71,20 +69,20 @@ impl CatchupLog {
     }
 
     pub fn earliest_retained_order(&self) -> u64 {
-        self.inner.lock_or_recover().earliest_retained_order
+        self.inner.lock().earliest_retained_order
     }
 
     pub fn last_order(&self) -> u64 {
-        self.inner.lock_or_recover().last_order
+        self.inner.lock().last_order
     }
 
     pub fn total_bytes(&self) -> u64 {
-        self.inner.lock_or_recover().total_bytes
+        self.inner.lock().total_bytes
     }
 
     /// Look up the recorded `batch_digest` for an exact `[first_order..=last_order]` batch.
     pub fn lookup_digest(&self, first_order: u64, last_order: u64) -> Option<ChunkId> {
-        let guard = self.inner.lock_or_recover();
+        let guard = self.inner.lock();
         for seg in guard.segments.iter().rev() {
             if last_order < seg.first_order || first_order > seg.last_order {
                 continue;
@@ -120,7 +118,7 @@ impl CatchupLog {
         let _memory = self.store.reserve_memory(frame_len)?;
         let header = encode_frame_header(first_order, last_order, batch.term, digest, &body)?;
 
-        let mut inner = self.inner.lock().map_err(|_| poisoned())?;
+        let mut inner = self.inner.lock();
 
         // Idempotency / duplicate check.
         if inner.last_order != 0 && last_order <= inner.last_order {

@@ -4,12 +4,13 @@ use crate::device::{AlignedPage, DeviceIoStats, IoFile, IoLimits};
 use crate::format::FIRST_JOURNAL_DEVICE;
 pub(crate) use crate::format::JOURNAL_DEVICE_SLOTS as DEVICES;
 use crate::{Address, Error, PAGE_BYTES, Result, SEGMENT_BYTES, Store};
+use parking_lot::Mutex;
 use std::{
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -105,10 +106,7 @@ impl Segments {
     }
 
     fn file(&self, segment: u64, create: bool) -> Result<Arc<IoFile>> {
-        let mut cached = self
-            .cached
-            .lock()
-            .map_err(|_| corrupt("journal segment cache poisoned"))?;
+        let mut cached = self.cached.lock();
         if let Some((ordinal, file)) = &*cached
             && *ordinal == segment
         {
@@ -229,10 +227,7 @@ impl Segments {
     }
 
     pub(super) fn reclaim(&self, keep: &mut dyn FnMut(Address) -> Result<bool>) -> Result<u64> {
-        self.cached
-            .lock()
-            .map_err(|_| corrupt("journal segment cache poisoned"))?
-            .take();
+        self.cached.lock().take();
         let mut removed = 0;
         for row in fs::read_dir(&self.directory)? {
             let row = row?;

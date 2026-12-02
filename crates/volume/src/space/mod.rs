@@ -72,7 +72,7 @@ pub use scratch::ScratchPages;
 /// One shared control page, independent of membership/segment/read-view count.
 #[derive(Default)]
 pub(crate) struct BankCache {
-    page: std::sync::Mutex<Option<CachedBankPage>>,
+    page: parking_lot::Mutex<Option<CachedBankPage>>,
 }
 struct CachedBankPage {
     device: u32,
@@ -91,10 +91,7 @@ impl BankCache {
         ordinal: usize,
     ) -> Result<[u8; PAGE_BYTES]> {
         {
-            let cached = self
-                .page
-                .lock()
-                .map_err(|_| Error::Corruption("allocation page cache poisoned".into()))?;
+            let cached = self.page.lock();
             if let Some(c) = cached.as_ref()
                 && c.device == device
                 && c.bank == bank
@@ -108,17 +105,13 @@ impl BankCache {
         let mut bytes = [0; PAGE_BYTES];
         crate::device::scratch_read(file, offset(bank, ordinal)?, &mut bytes)?;
         verify(&bytes, device, bank, ordinal)?;
-        *self
-            .page
-            .lock()
-            .map_err(|_| Error::Corruption("allocation page cache poisoned".into()))? =
-            Some(CachedBankPage {
-                device,
-                bank,
-                digest,
-                ordinal,
-                bytes,
-            });
+        *self.page.lock() = Some(CachedBankPage {
+            device,
+            bank,
+            digest,
+            ordinal,
+            bytes,
+        });
         Ok(bytes)
     }
 

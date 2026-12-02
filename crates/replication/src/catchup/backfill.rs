@@ -2,7 +2,7 @@
 
 use super::{
     CatchupLog,
-    log::{FrameIndex, Inner, poisoned, read_verified_frame},
+    log::{FrameIndex, Inner, read_verified_frame},
 };
 use contracts::replication::{MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES, ReplicatedBatch};
 use model::{Error, Result};
@@ -129,7 +129,7 @@ pub(super) fn fetch_slice(
     let max_bytes = max_bytes.clamp(1, MAX_FETCH_LOG_BYTES);
 
     let (earliest, to_read, remaining_after) = {
-        let inner = log.inner.lock().map_err(|_| poisoned())?;
+        let inner = log.inner.lock();
         match plan_fetch_locations(&inner, after_order, max_entries)? {
             FetchPlan::Empty => {
                 return Ok(FetchSlice {

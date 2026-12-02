@@ -8,8 +8,9 @@ use contracts::replication::{
     ReplicatedBatch,
 };
 use model::{Error, Result};
+use parking_lot::Mutex;
 use std::sync::{
-    Arc, Mutex, Weak,
+    Arc, Weak,
     atomic::{AtomicU64, Ordering},
 };
 use volume::journal::approval::ReplicatedRecord;
@@ -97,16 +98,12 @@ impl ReplicaApplier {
     /// incoming higher-term RPCs step down leadership immediately and `FetchLog` reports
     /// the live `committed_order`.
     pub fn attach_coordinator(&self, coordinator: &Arc<QuorumCoordinator>) {
-        if let Ok(mut guard) = self.coordinator.lock() {
-            *guard = Some(Arc::downgrade(coordinator));
-        }
+        *self.coordinator.lock() = Some(Arc::downgrade(coordinator));
     }
 
     /// Register a callback invoked whenever a strictly higher authority term deposes leadership.
     pub fn set_step_down_hook(&self, hook: StepDownHook) {
-        if let Ok(mut guard) = self.on_step_down.lock() {
-            *guard = Some(hook);
-        }
+        *self.on_step_down.lock() = Some(hook);
     }
 
     pub fn group(&self) -> ReplicaGroupId {
@@ -146,10 +143,7 @@ impl ReplicaApplier {
     /// returned so the caller can attach a new Primary `QuorumCoordinator` at `new_term`.
     pub fn promote_to_term(&self, new_term: AuthorityTerm, min_required_order: u64) -> Result<u64> {
         new_term.validate()?;
-        let _guard = self
-            .apply_lock
-            .lock()
-            .map_err(|_| Error::OutcomeUnknown("replica applier lock poisoned".into()))?;
+        let _guard = self.apply_lock.lock();
 
         let meta = self
             .state
@@ -268,10 +262,7 @@ impl ReplicaApplier {
     }
 
     fn coordinator_ref(&self) -> Option<Arc<QuorumCoordinator>> {
-        self.coordinator
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().and_then(Weak::upgrade))
+        self.coordinator.lock().as_ref().and_then(Weak::upgrade)
     }
 
     fn notify_step_down(&self, higher_term: AuthorityTerm) {
@@ -282,7 +273,7 @@ impl ReplicaApplier {
             coord.step_down(higher_term);
             deposed = true;
         }
-        if deposed && let Some(hook) = self.on_step_down.lock().ok().and_then(|g| g.clone()) {
+        if deposed && let Some(hook) = self.on_step_down.lock().clone() {
             hook(higher_term);
         }
     }
@@ -322,10 +313,7 @@ impl ReplicaApplier {
             ));
         }
 
-        let _guard = self
-            .apply_lock
-            .lock()
-            .map_err(|_| Error::OutcomeUnknown("replica applier lock poisoned".into()))?;
+        let _guard = self.apply_lock.lock();
 
         let mut meta = self
             .state
@@ -424,10 +412,7 @@ impl QuorumReplica for ReplicaApplier {
         if request.group != self.group {
             return Err(Error::InvalidArgument("ReadFence group mismatch"));
         }
-        let _guard = self
-            .apply_lock
-            .lock()
-            .map_err(|_| Error::OutcomeUnknown("replica applier lock poisoned".into()))?;
+        let _guard = self.apply_lock.lock();
         let mut meta = self
             .state
             .load_meta()?
