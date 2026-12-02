@@ -1,7 +1,7 @@
 use super::{
     COMMAND_MUTATION_TAG, ControllerCommand as Cmd, ControllerStore, MAX_CATCHUP_LOG_BYTES,
     catchup::CatchupLog,
-    commands::{RaftMeta, StoredExternalAuthConfig},
+    commands::{RaftMeta, RotateScimTokenCmd, StoredExternalAuthConfig},
     snapshot::{
         CatalogSnapshotDelta, ControllerReadSnapshot, OpsSnapshotDelta, SecuritySnapshotDelta,
         SnapshotDelta, TopologySnapshotDelta, build_snapshot_from_db,
@@ -478,12 +478,12 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
     apply(
         &store,
         &Cmd::UpsertExternalAuth {
-            config: StoredExternalAuthConfig::from_upsert(
+            config: Box::new(StoredExternalAuthConfig::from_upsert(
                 &req,
                 &store.external_auth_internal(),
                 1_700_000_001_000,
-            ),
-            audit: de(AUD),
+            )),
+            audit: Box::new(de(AUD)),
         },
     );
     let v1 = store.external_auth_config();
@@ -498,24 +498,24 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
     let hash = "ab".repeat(32);
     apply(
         &store,
-        &Cmd::RotateScimToken {
+        &Cmd::RotateScimToken(Box::new(RotateScimTokenCmd {
             token_hash: hash.clone(),
             token_masked: "scim***cafe".into(),
             updated_at_ms: 1_700_000_002_000,
             audit: de(AUD),
-        },
+        })),
     );
     req.oidc.client_secret = None;
     req.oidc.admin_value = "platform-admins".into();
     apply(
         &store,
         &Cmd::UpsertExternalAuth {
-            config: StoredExternalAuthConfig::from_upsert(
+            config: Box::new(StoredExternalAuthConfig::from_upsert(
                 &req,
                 &store.external_auth_internal(),
                 1_700_000_003_000,
-            ),
-            audit: de(AUD),
+            )),
+            audit: Box::new(de(AUD)),
         },
     );
     let v3 = store.external_auth_config();

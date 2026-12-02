@@ -4,7 +4,9 @@
 //! exposed in plaintext over GET/list/status responses.
 
 use crate::{
-    consensus::ConsensusEngine, service_ctx::ControllerServiceCtx, store::ControllerCommand,
+    consensus::ConsensusEngine,
+    service_ctx::ControllerServiceCtx,
+    store::{ControllerCommand, ReplayAutoRagDlqCmd},
 };
 use contracts::{
     auto_rag::{AutoRagDlqEntry, AutoRagStats, AutoRagStatusReply, CreateAutoRagPolicyReq},
@@ -51,9 +53,9 @@ impl<'a> AutoRagService<'a> {
             format!("bucket={} table={}", req.source_bucket, req.target_table),
         );
         let outcome = self.ctx.propose(ControllerCommand::UpsertAutoRagPolicy {
-            req: req.clone(),
+            req: Box::new(req.clone()),
             now_ms,
-            audit,
+            audit: Box::new(audit),
         })?;
         outcome.into_result()?;
         self.get_status(&req.policy_id)
@@ -94,7 +96,7 @@ impl<'a> AutoRagService<'a> {
         );
         let outcome = self.ctx.propose(ControllerCommand::DeleteAutoRagPolicy {
             policy_id: policy_id.to_owned(),
-            audit,
+            audit: Box::new(audit),
         })?;
         outcome.into_result()?;
         Ok(())
@@ -125,9 +127,9 @@ impl<'a> AutoRagService<'a> {
             format!("dlq_items={}", upsert_dlq.len()),
         );
         let outcome = self.ctx.propose(ControllerCommand::RecordAutoRagStatus {
-            stats,
+            stats: stats.map(Box::new),
             upsert_dlq,
-            audit: Some(audit),
+            audit: Some(Box::new(audit)),
         })?;
         outcome.into_result()?;
         Ok(())
@@ -159,13 +161,17 @@ impl<'a> AutoRagService<'a> {
             policy_id.unwrap_or("all"),
             format!("replayed={} entry_id={:?}", matched.len(), entry_id),
         );
-        let outcome = self.ctx.propose(ControllerCommand::ReplayAutoRagDlq {
-            policy_id: policy_id.map(str::to_owned),
-            entry_id: entry_id.map(str::to_owned),
-            limit,
-            now_ms,
-            audit,
-        })?;
+        let outcome = self
+            .ctx
+            .propose(ControllerCommand::ReplayAutoRagDlq(Box::new(
+                ReplayAutoRagDlqCmd {
+                    policy_id: policy_id.map(str::to_owned),
+                    entry_id: entry_id.map(str::to_owned),
+                    limit,
+                    now_ms,
+                    audit,
+                },
+            )))?;
         outcome.into_result()?;
 
         let count = matched.len();

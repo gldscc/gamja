@@ -306,7 +306,7 @@ fn three_node_group_commit_follower_reads_failover_under_3s_and_two_down_fails_c
     ));
     lc.propose(Cmd::CreateTable {
         schema: Box::new(schema),
-        directory: dir77,
+        directory: Box::new(dir77),
         replica_groups: vec![mk_group(
             tgid,
             rep_u16(1),

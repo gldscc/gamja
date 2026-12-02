@@ -6,7 +6,7 @@ use crate::{
     audit::AuditInput,
     consensus::ConsensusEngine,
     planes::{DurableControlPlane, EphemeralControlPlane},
-    store::ControllerCommand,
+    store::{AdvanceClusterEpochCmd, ControllerCommand},
     svc::autopilot,
 };
 use contracts::{
@@ -153,7 +153,7 @@ pub(crate) fn handle_liveness_delta(
         };
         match consensus.propose(ControllerCommand::SetAgentsState {
             updates: recover_to_active,
-            audit: Some(audit),
+            audit: Some(Box::new(audit)),
         }) {
             Ok(outcome) => {
                 if let Err(err) = outcome.into_result() {
@@ -215,12 +215,14 @@ pub(crate) fn handle_liveness_delta(
                     req.reporter_node_id
                 ),
             };
-            match consensus.propose(ControllerCommand::AdvanceClusterEpoch {
-                failed_agents: dead_replicas,
-                reason: format!("tree liveness-delta from {}", req.reporter_node_id),
-                now_ms,
-                audit,
-            }) {
+            match consensus.propose(ControllerCommand::AdvanceClusterEpoch(Box::new(
+                AdvanceClusterEpochCmd {
+                    failed_agents: dead_replicas,
+                    reason: format!("tree liveness-delta from {}", req.reporter_node_id),
+                    now_ms,
+                    audit,
+                },
+            ))) {
                 Ok(outcome) => {
                     if let Err(err) = outcome.into_result() {
                         return error_response(err);

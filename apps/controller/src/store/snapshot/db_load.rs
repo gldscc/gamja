@@ -22,13 +22,13 @@ use crate::store::{
         },
     },
     catchup::CatchupLog,
-    commands::{RaftMeta, StoredExternalAuthConfig, StoredHookConfig},
+    commands::{RaftMeta, StoredExternalAuthConfig},
 };
 use contracts::{
     auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStats},
     branch::BranchRef,
     controller::{AgentRecord, PlacementPolicyRecord, ReplicaGroupRecord},
-    events::{HookDlqEntry, OutboxEventRecord},
+    events::{HookDlqEntry, HookUpsertRequest, OutboxEventRecord},
     ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
     security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
     table::{PartitionDirectorySnapshot, TableSchema},
@@ -248,7 +248,7 @@ fn load_ops_snapshot(tx: &ReadTransaction, entries: OpsStateEntries) -> Result<O
         tx,
         HOOK_CONFIGS,
         "corrupt hook_configs record",
-        |h: &StoredHookConfig| h.id.as_str(),
+        |h: &HookUpsertRequest| h.id.as_str(),
     )?;
     let hook_dlq = load_arc_map(
         tx,

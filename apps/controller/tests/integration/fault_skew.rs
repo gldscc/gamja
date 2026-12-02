@@ -757,28 +757,30 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
 
     // Promote r_new to Primary at term 2 via RecordPromotionAudit.
     node.consensus()
-        .propose(Cmd::RecordPromotionAudit {
-            epoch: 2,
-            reporter_node_id: "writer-new".into(),
-            promotions: vec![GroupPromotionResult {
-                group_id: grp,
-                new_leader: r_new,
-                term: AuthorityTerm(2),
-                durable_order: 10,
-                surviving_members: vec![r_new, r_fol],
-            }],
-            reported_at_ms: unix_now_ms(),
-            audit: AuditInput {
-                timestamp_ms: unix_now_ms(),
-                actor: "writer-new".into(),
-                actor_role: PeerRole::Agent,
-                action: "promotion_audit".into(),
-                target: "epoch:2".into(),
-                confirmation_digest: None,
-                outcome: "ok".into(),
-                detail: "promoted writer-new after expired lease fence".into(),
+        .propose(Cmd::RecordPromotionAudit(Box::new(
+            gamja_controller::store::RecordPromotionAuditCmd {
+                epoch: 2,
+                reporter_node_id: "writer-new".into(),
+                promotions: vec![GroupPromotionResult {
+                    group_id: grp,
+                    new_leader: r_new,
+                    term: AuthorityTerm(2),
+                    durable_order: 10,
+                    surviving_members: vec![r_new, r_fol],
+                }],
+                reported_at_ms: unix_now_ms(),
+                audit: AuditInput {
+                    timestamp_ms: unix_now_ms(),
+                    actor: "writer-new".into(),
+                    actor_role: PeerRole::Agent,
+                    action: "promotion_audit".into(),
+                    target: "epoch:2".into(),
+                    confirmation_digest: None,
+                    outcome: "ok".into(),
+                    detail: "promoted writer-new after expired lease fence".into(),
+                },
             },
-        })
+        )))
         .unwrap()
         .into_result()?;
 
@@ -921,7 +923,11 @@ fn stale_epoch_owner_placement_fencing_blocks_hijack() -> Result<()> {
     let grp = group_id(42);
     node.consensus()
         .propose(Cmd::UpsertReplicaGroup {
-            record: mk_group(grp, replica_id(2), vec![replica_id(1), replica_id(2)]),
+            record: Box::new(mk_group(
+                grp,
+                replica_id(2),
+                vec![replica_id(1), replica_id(2)],
+            )),
         })
         .unwrap()
         .into_result()?;

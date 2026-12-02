@@ -376,23 +376,27 @@ pub(super) fn apply_autorag_command(
 ) -> ApplyResult {
     match cmd {
         ControllerCommand::UpsertAutoRagPolicy { req, now_ms, audit } => {
-            apply_upsert_autorag_policy(tx, meta, req, now_ms, audit)
+            apply_upsert_autorag_policy(tx, meta, *req, now_ms, *audit)
         }
         ControllerCommand::DeleteAutoRagPolicy { policy_id, audit } => {
-            apply_delete_autorag_policy(tx, meta, policy_id, audit)
+            apply_delete_autorag_policy(tx, meta, policy_id, *audit)
         }
         ControllerCommand::RecordAutoRagStatus {
             stats,
             upsert_dlq,
             audit,
-        } => apply_record_autorag_status(tx, meta, stats, upsert_dlq, audit),
-        ControllerCommand::ReplayAutoRagDlq {
-            policy_id,
-            entry_id,
-            limit,
-            now_ms,
-            audit,
-        } => apply_replay_autorag_dlq(tx, meta, policy_id, entry_id, limit, now_ms, audit),
+        } => {
+            apply_record_autorag_status(tx, meta, stats.map(|s| *s), upsert_dlq, audit.map(|a| *a))
+        }
+        ControllerCommand::ReplayAutoRagDlq(cmd) => apply_replay_autorag_dlq(
+            tx,
+            meta,
+            cmd.policy_id,
+            cmd.entry_id,
+            cmd.limit,
+            cmd.now_ms,
+            cmd.audit,
+        ),
         _ => Err(ApplyRejection::invalid_arg("unexpected non-autorag command").into()),
     }
 }

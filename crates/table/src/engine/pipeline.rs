@@ -313,7 +313,8 @@ impl TableEngine {
             table_id: primary_tid,
             kind: WriteOpKind::BatchWrite,
         };
-        self.execute_write_tx(primary_tid, &primary_ctx, |tx| {
+        let table_ids: Vec<TableId> = req.tables.iter().map(|t| t.table_id).collect();
+        self.execute_write_tx_multi(&table_ids, primary_tid, &primary_ctx, |tx| {
             let mut seen_keys = BTreeSet::new();
             for table_ops in &req.tables {
                 let schema = load_schema_tx(tx, table_ops.table_id)?;

@@ -37,8 +37,7 @@ impl ControllerHooks {
         let mut desired_ids = BTreeSet::new();
         for rec in &stored {
             desired_ids.insert(rec.id.clone());
-            let req = rec.to_upsert_request();
-            self.engine.upsert_hook(&req).map_err(map_hook_error)?;
+            self.engine.upsert_hook(rec).map_err(map_hook_error)?;
         }
         for existing in self.engine.list_hooks() {
             if !desired_ids.contains(&existing.id) {
@@ -251,7 +250,9 @@ async fn persist_dlq_entry(consensus: &Arc<ConsensusEngine>, entry: HookDlqEntry
     let consensus = consensus.clone();
     tokio::task::spawn_blocking(move || {
         let outcome = consensus
-            .propose(ControllerCommand::UpsertHookDlq { entry })
+            .propose(ControllerCommand::UpsertHookDlq {
+                entry: Box::new(entry),
+            })
             .map_err(map_propose_err)?;
         let _ = outcome.into_result()?;
         Ok(())

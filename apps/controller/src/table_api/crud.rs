@@ -95,9 +95,9 @@ pub(super) fn handle_create_table(
     let schema = req.schema;
     let committed = match consensus.propose(ControllerCommand::CreateTable {
         schema: Box::new(schema.clone()),
-        directory: directory.clone(),
+        directory: Box::new(directory.clone()),
         replica_groups,
-        audit: Some(audit),
+        audit: Some(Box::new(audit)),
     }) {
         Ok(o) => o,
         Err(err) => return propose_error_response(err),
@@ -194,7 +194,7 @@ pub(super) fn handle_delete_table(
     };
     let committed = match consensus.propose(ControllerCommand::DeleteTable {
         table_name: schema.name.clone(),
-        audit: Some(audit),
+        audit: Some(Box::new(audit)),
     }) {
         Ok(o) => o,
         Err(err) => return propose_error_response(err),

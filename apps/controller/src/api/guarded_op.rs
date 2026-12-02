@@ -118,7 +118,7 @@ where
         consensus.ephemeral().emit_event(evt.clone());
         let _ = consensus.propose(ControllerCommand::RecordOutboxEvent {
             created_at_ms: evt.time_ms,
-            event: evt,
+            event: Box::new(evt),
         });
     }
     after_commit(

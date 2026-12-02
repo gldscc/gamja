@@ -198,7 +198,7 @@ fn one_commit_epoch_failover_across_55_groups_in_single_raft_commit() -> Result<
     })
     .collect();
     cmds.extend((1..=55u8).map(|g| Cmd::UpsertReplicaGroup {
-        record: mk_group(group_id(g), r1, vec![r1, r2, r3]),
+        record: Box::new(mk_group(group_id(g), r1, vec![r1, r2, r3])),
     }));
     propose_ok(&node, Cmd::Batch { commands: cmds })?;
 
@@ -294,7 +294,12 @@ fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() 
     }
     let mut g10 = mk_group(group_id(10), r1, vec![r1, r2, r3]);
     g10.erasure = Some(ErasureScheme::RS_2_1);
-    propose_ok(&node, Cmd::UpsertReplicaGroup { record: g10 })?;
+    propose_ok(
+        &node,
+        Cmd::UpsertReplicaGroup {
+            record: Box::new(g10),
+        },
+    )?;
 
     let w0 = admin.watch_topology_delta(&watch_req(0))?;
     let rev = w0.revision;

@@ -1,11 +1,8 @@
-use super::{
-    ControllerStore,
-    commands::{StoredExternalAuthConfig, StoredHookConfig},
-};
+use super::{ControllerStore, commands::StoredExternalAuthConfig};
 use contracts::{
     auto_rag::{AutoRagDlqEntry, AutoRagStats, AutoRagStatusReply},
     branch::{AsOfPoint, BranchId, BranchRef, BranchScope, BranchStatus},
-    events::{HookConfig, HookDlqEntry, OutboxEventRecord},
+    events::{HookConfig, HookDlqEntry, HookUpsertRequest, OutboxEventRecord},
     ops::{ClusterFeatureGate, ExternalAuthConfig, IlmPolicy, SnapshotSchedule, TenantQuota},
     security_shield::{QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply, WormLockRecord},
     unified_view::{ProjectionId, ProjectionRef},
@@ -63,11 +60,11 @@ impl ControllerStore {
             .collect())
     }
 
-    pub fn list_hooks_internal(&self) -> Result<Vec<Arc<StoredHookConfig>>> {
+    pub fn list_hooks_internal(&self) -> Result<Vec<Arc<HookUpsertRequest>>> {
         Ok(self.snapshot.load().ops.hooks.values().cloned().collect())
     }
 
-    pub fn get_hook_internal(&self, hook_id: &str) -> Result<Option<Arc<StoredHookConfig>>> {
+    pub fn get_hook_internal(&self, hook_id: &str) -> Result<Option<Arc<HookUpsertRequest>>> {
         Ok(self.snapshot.load().ops.hooks.get(hook_id).cloned())
     }
 

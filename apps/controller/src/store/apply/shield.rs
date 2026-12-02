@@ -85,43 +85,25 @@ pub(super) fn apply_shield_command(
 ) -> ApplyResult {
     match cmd {
         ControllerCommand::UpsertShieldPolicy { policy, audit } => {
-            apply_upsert_shield_policy(tx, meta, *policy, audit)
+            apply_upsert_shield_policy(tx, meta, *policy, *audit)
         }
         ControllerCommand::SealWormSnapshot { lock, audit } => {
-            apply_seal_worm_snapshot(tx, meta, *lock, audit)
+            apply_seal_worm_snapshot(tx, meta, *lock, *audit)
         }
         ControllerCommand::DeleteWormSnapshot {
             lock_id,
             now_ms,
             audit,
-        } => apply_delete_worm_snapshot(tx, meta, lock_id, now_ms, audit),
-        ControllerCommand::RestoreWormSnapshot {
-            lock_id,
-            target_scope,
-            target_generation,
-            reason,
-            now_ms,
-            audit,
-        } => apply_restore_worm_snapshot(
-            tx,
-            meta,
-            RestoreWormSnapshotParams {
-                lock_id,
-                target_scope,
-                target_generation,
-                reason,
-                now_ms,
-                audit,
-            },
-        ),
+        } => apply_delete_worm_snapshot(tx, meta, lock_id, now_ms, *audit),
+        ControllerCommand::RestoreWormSnapshot(cmd) => apply_restore_worm_snapshot(tx, meta, *cmd),
         ControllerCommand::QuarantinePrincipal { record, audit } => {
-            apply_quarantine_principal(tx, meta, *record, audit)
+            apply_quarantine_principal(tx, meta, *record, *audit)
         }
         ControllerCommand::UnquarantinePrincipal {
             principal_id,
             now_ms,
             audit,
-        } => apply_unquarantine_principal(tx, meta, principal_id, now_ms, audit),
+        } => apply_unquarantine_principal(tx, meta, principal_id, now_ms, *audit),
         _ => Err(ApplyRejection::invalid_arg("unexpected non-shield command").into()),
     }
 }
@@ -266,21 +248,12 @@ fn apply_delete_worm_snapshot(
     finalize_shield_tx(tx, meta, delta, evt, now_ms, audit)
 }
 
-struct RestoreWormSnapshotParams {
-    lock_id: String,
-    target_scope: String,
-    target_generation: u64,
-    reason: String,
-    now_ms: u64,
-    audit: AuditInput,
-}
-
 fn apply_restore_worm_snapshot(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
-    params: RestoreWormSnapshotParams,
+    params: crate::store::commands::RestoreWormSnapshotCmd,
 ) -> ApplyResult {
-    let RestoreWormSnapshotParams {
+    let crate::store::commands::RestoreWormSnapshotCmd {
         lock_id,
         target_scope,
         target_generation,

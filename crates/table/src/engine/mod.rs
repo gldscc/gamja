@@ -161,7 +161,6 @@ impl TableEngine {
         self.write_locks[write_lock_shard_index(table_id)].lock()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn lock_write_shards(&self, table_ids: &[TableId]) -> Vec<MutexGuard<'_, ()>> {
         let mut indices: Vec<usize> = table_ids
             .iter()

@@ -58,9 +58,9 @@ impl BranchPort for BranchService<'_> {
             format!("scope={}:{}", req.scope.kind_str(), req.scope.target()),
         );
         let outcome = self.ctx.propose(ControllerCommand::CreateBranch {
-            req: req.clone(),
+            req: Box::new(req.clone()),
             now_ms,
-            audit,
+            audit: Box::new(audit),
         })?;
         outcome.into_result()?;
         self.get_branch(&req.branch_id)
@@ -88,7 +88,7 @@ impl BranchPort for BranchService<'_> {
         );
         let outcome = self.ctx.propose(ControllerCommand::DeleteBranch {
             req: req.clone(),
-            audit,
+            audit: Box::new(audit),
         })?;
         outcome.into_result()?;
         Ok(())
@@ -131,9 +131,9 @@ impl BranchPort for BranchService<'_> {
             format!("target={} strategy={:?}", req.target_branch, req.strategy),
         );
         let outcome = self.ctx.propose(ControllerCommand::MergeBranch {
-            req: req.clone(),
+            req: Box::new(req.clone()),
             now_ms,
-            audit,
+            audit: Box::new(audit),
         })?;
         let (revision, _) = outcome.into_result()?;
         Ok(MergeReport {

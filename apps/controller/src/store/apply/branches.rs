@@ -367,12 +367,14 @@ pub(super) fn apply_branches_command(
 ) -> ApplyResult {
     match cmd {
         ControllerCommand::CreateBranch { req, now_ms, audit } => {
-            apply_create_branch(tx, meta, req, now_ms, audit)
+            apply_create_branch(tx, meta, *req, now_ms, *audit)
         }
         ControllerCommand::MergeBranch { req, now_ms, audit } => {
-            apply_merge_branch(tx, meta, req, now_ms, audit)
+            apply_merge_branch(tx, meta, *req, now_ms, *audit)
         }
-        ControllerCommand::DeleteBranch { req, audit } => apply_delete_branch(tx, meta, req, audit),
+        ControllerCommand::DeleteBranch { req, audit } => {
+            apply_delete_branch(tx, meta, req, *audit)
+        }
         _ => Err(ApplyRejection::invalid_arg("unexpected non-branches command").into()),
     }
 }

@@ -43,9 +43,9 @@ impl<'a> ProjectionService<'a> {
             ),
         );
         let outcome = self.ctx.propose(ControllerCommand::CreateProjection {
-            req: req.clone(),
+            req: Box::new(req.clone()),
             now_ms,
-            audit,
+            audit: Box::new(audit),
         })?;
         outcome.into_result()?;
         self.get_projection(&req.spec.projection_id)
@@ -91,7 +91,7 @@ impl<'a> ProjectionService<'a> {
         );
         let outcome = self.ctx.propose(ControllerCommand::DeleteProjection {
             req: req.clone(),
-            audit,
+            audit: Box::new(audit),
         })?;
         outcome.into_result()?;
         Ok(())

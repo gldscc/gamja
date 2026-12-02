@@ -2,7 +2,7 @@
 
 use super::{
     registry::ExtensionRbacPolicy,
-    routes::{self, RouteRbacPolicy, RpcRoute},
+    routes::{RouteRbacPolicy, RpcRoute},
 };
 use crate::wire;
 use hyper::HeaderMap;
@@ -45,7 +45,7 @@ pub(crate) enum AuthorizedScope {
 }
 
 /// Enforce the Slice 5A path + `PeerRole` + scope matrix BEFORE reading any request body.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn authorize_route(
     path: &str,
     headers: &HeaderMap,
@@ -53,8 +53,8 @@ pub(crate) fn authorize_route(
     principal: Option<&PeerPrincipal>,
     allow_console_admin: bool,
 ) -> Result<AuthorizedScope> {
-    let route =
-        routes::lookup_by_path(path).ok_or(Error::InvalidArgument("unknown RPC service path"))?;
+    let route = super::routes::lookup_by_path(path)
+        .ok_or(Error::InvalidArgument("unknown RPC service path"))?;
     authorize_resolved_route(
         route,
         headers,

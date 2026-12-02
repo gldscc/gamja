@@ -314,7 +314,9 @@ impl ConsensusEngine {
         let raw = std::fs::read(&seed_path)?;
         let root: CaRootRecord = serde_json::from_slice(&raw)
             .map_err(|_| Error::InvalidArgument("invalid ca-seed.json"))?;
-        match self.propose(ControllerCommand::InitCa { root }) {
+        match self.propose(ControllerCommand::InitCa {
+            root: Box::new(root),
+        }) {
             Ok(_) => Ok(()),
             Err(ProposeError::Other(e)) => Err(e),
             Err(_) => Ok(()),

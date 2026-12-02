@@ -4,8 +4,9 @@ mod validate;
 
 pub use domain::{CommandDomain, ControllerCommand};
 pub use types::{
-    AgentRoleUpdate, ApplyOutcome, RaftMeta, RejectedKind, StoredExternalAuthConfig,
-    StoredHookConfig,
+    AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, RaftMeta, RecordPromotionAuditCmd,
+    RejectedKind, ReplayAutoRagDlqCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd,
+    StoredExternalAuthConfig,
 };
 pub(in crate::store) use validate::validate_autorag_id;
 
@@ -90,12 +91,12 @@ mod tests {
 
         let bad_rag = ControllerCommand::DeleteAutoRagPolicy {
             policy_id: "../escape".into(),
-            audit: test_audit("del"),
+            audit: Box::new(test_audit("del")),
         };
         let bad_sh = ControllerCommand::UnquarantinePrincipal {
             principal_id: "   ".into(),
             now_ms: 10,
-            audit: test_audit("uq"),
+            audit: Box::new(test_audit("uq")),
         };
         assert!(matches!(
             bad_rag.validate_payload(),
@@ -312,20 +313,20 @@ mod tests {
             ControllerCommand::CommitFailoverUpdate {
                 group_update: None,
                 agent_updates: Vec::new(),
-                audit: Some(test_audit("failover")),
+                audit: Some(Box::new(test_audit("failover"))),
             },
             ControllerCommand::SetAgentsState {
                 updates: Vec::new(),
-                audit: Some(test_audit("state")),
+                audit: Some(Box::new(test_audit("state"))),
             },
             ControllerCommand::DeleteTable {
                 table_name: "docs".into(),
-                audit: Some(test_audit("del")),
+                audit: Some(Box::new(test_audit("del"))),
             },
             ControllerCommand::RecordAutoRagStatus {
                 stats: None,
                 upsert_dlq: Vec::new(),
-                audit: Some(test_audit("rag")),
+                audit: Some(Box::new(test_audit("rag"))),
             },
         ];
         for cmd in optional_with_audit {
@@ -337,11 +338,86 @@ mod tests {
                 ControllerCommand::Noop,
                 ControllerCommand::DeleteHook {
                     hook_id: "h1".into(),
-                    audit: test_audit("del_hook"),
+                    audit: Box::new(test_audit("del_hook")),
                 },
             ],
         };
         assert_eq!(audited_batch.metadata().audit_mode, CommandAuditMode::Batch);
         assert!(audited_batch.has_audit());
+    }
+
+    #[test]
+    fn controller_command_stack_footprint_and_boxed_wire_compat() {
+        // Pre-box footprint was 480 bytes; keep it within a single 64-byte cache line.
+        assert!(
+            std::mem::size_of::<ControllerCommand>() <= 64,
+            "ControllerCommand grew to {} bytes (budget <= 64 bytes)",
+            std::mem::size_of::<ControllerCommand>()
+        );
+
+        let audit_json = r#"{"timestamp_ms":1700000000000,"actor":"admin","actor_role":"cli_admin","action":"a","target":"t","outcome":"ok","detail":"d"}"#;
+        let boxed_golden_cases = [
+            format!(
+                r#"{{"cmd":"advance_cluster_epoch","failed_agents":[],"reason":"timeout","now_ms":10,"audit":{audit_json}}}"#
+            ),
+            format!(
+                r#"{{"cmd":"record_promotion_audit","epoch":2,"reporter_node_id":"n1","promotions":[],"reported_at_ms":20,"audit":{audit_json}}}"#
+            ),
+            format!(
+                r#"{{"cmd":"rotate_scim_token","token_hash":"abcd","token_masked":"****abcd","updated_at_ms":30,"audit":{audit_json}}}"#
+            ),
+            format!(
+                r#"{{"cmd":"replay_auto_rag_dlq","limit":16,"now_ms":40,"audit":{audit_json}}}"#
+            ),
+            format!(
+                r#"{{"cmd":"replay_auto_rag_dlq","policy_id":"rag1","entry_id":"e1","limit":4,"now_ms":41,"audit":{audit_json}}}"#
+            ),
+            format!(
+                r#"{{"cmd":"restore_worm_snapshot","lock_id":"w1","target_scope":"bucket:b","target_generation":9,"reason":"approved","now_ms":50,"audit":{audit_json}}}"#
+            ),
+        ];
+
+        for raw in boxed_golden_cases {
+            let expected: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let parsed: ControllerCommand = serde_json::from_str(&raw).unwrap();
+            let reencoded = serde_json::to_value(&parsed).unwrap();
+            assert_eq!(reencoded, expected, "wire JSON drift for {raw}");
+
+            // Every boxed payload struct must still enforce `deny_unknown_fields`.
+            let mut with_extra = expected.clone();
+            with_extra
+                .as_object_mut()
+                .unwrap()
+                .insert("unexpected_field".into(), serde_json::json!(true));
+            assert!(
+                serde_json::from_value::<ControllerCommand>(with_extra).is_err(),
+                "expected deny_unknown_fields rejection for {raw}"
+            );
+        }
+
+        // Verify unified StoredExternalAuthConfig + HookUpsertRequest preserve secret persistence & Debug redaction.
+        let hook_cmd: ControllerCommand = serde_json::from_str(&format!(
+            r#"{{"cmd":"upsert_hook","hook":{{"id":"h1","name":"n","url":"https://example.com/hook","secret":"whsec_super_secret_1234"}},"audit":{audit_json}}}"#
+        ))
+        .unwrap();
+        assert!(!format!("{hook_cmd:?}").contains("whsec_super_secret_1234"));
+        let hook_wire = serde_json::to_string(&hook_cmd).unwrap();
+        assert!(hook_wire.contains("whsec_super_secret_1234"));
+        assert_eq!(
+            serde_json::from_str::<ControllerCommand>(&hook_wire).unwrap(),
+            hook_cmd
+        );
+
+        let auth_cmd: ControllerCommand = serde_json::from_str(&format!(
+            r#"{{"cmd":"upsert_external_auth","config":{{"oidc":{{"enabled":true,"issuer_url":"https://idp.example.com","client_id":"cid","client_secret":"oidc_super_secret_9876"}}}},"audit":{audit_json}}}"#
+        ))
+        .unwrap();
+        assert!(!format!("{auth_cmd:?}").contains("oidc_super_secret_9876"));
+        let auth_wire = serde_json::to_string(&auth_cmd).unwrap();
+        assert!(auth_wire.contains("oidc_super_secret_9876"));
+        assert_eq!(
+            serde_json::from_str::<ControllerCommand>(&auth_wire).unwrap(),
+            auth_cmd
+        );
     }
 }

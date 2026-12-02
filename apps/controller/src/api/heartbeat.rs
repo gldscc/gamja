@@ -165,7 +165,7 @@ fn apply_gray_failure_brake(
                 .consensus
                 .propose(ControllerCommand::RecordOutboxEvent {
                     created_at_ms: evt.time_ms,
-                    event: evt,
+                    event: Box::new(evt),
                 });
         }
         NodeState::Active
@@ -303,7 +303,9 @@ fn build_heartbeat_command(
             ControllerCommand::UpsertAgent {
                 record: Box::new(record),
             },
-            ControllerCommand::UpsertReplicaGroup { record: group },
+            ControllerCommand::UpsertReplicaGroup {
+                record: Box::new(group),
+            },
         ],
     }
 }

@@ -343,9 +343,9 @@ fn finish_fenced_split(
     let outcome = consensus.propose(ControllerCommand::FlipPartitionDirectory {
         table_id: source_range.table_id,
         expected_epoch: current_dir.epoch,
-        directory: new_directory.clone(),
+        directory: Box::new(new_directory.clone()),
         replica_groups: vec![target_group],
-        audit: Some(audit),
+        audit: Some(Box::new(audit)),
     })?;
     outcome.into_result()?;
 

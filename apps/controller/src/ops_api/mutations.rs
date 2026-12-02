@@ -1,7 +1,7 @@
 use crate::{
     api::{GuardedMutation, error_response, run_guarded_op},
     consensus::ConsensusEngine,
-    store::{ControllerCommand, StoredExternalAuthConfig, StoredHookConfig},
+    store::{ControllerCommand, RotateScimTokenCmd, StoredExternalAuthConfig},
 };
 use contracts::{
     events::{HookUpsertRequest, OutboxEventRecord, mask_secret},
@@ -99,17 +99,16 @@ pub(super) fn handle_upsert_hook(
         req,
         |r| r.validate(),
         |ctx, r| {
-            let stored = StoredHookConfig::from_upsert(&r);
-            let masked = stored.to_masked_config();
+            let masked = r.to_masked_config();
             let audit = ctx.audit(
                 "hook_upsert",
-                stored.id.clone(),
-                format!("preset={} enabled={}", stored.preset, stored.enabled),
+                r.id.clone(),
+                format!("preset={} enabled={}", r.preset, r.enabled),
             );
             Ok(GuardedMutation::new(
                 ControllerCommand::UpsertHook {
-                    hook: stored,
-                    audit,
+                    hook: Box::new(r),
+                    audit: Box::new(audit),
                 },
                 masked,
             ))
@@ -144,7 +143,7 @@ pub(super) fn handle_delete_hook(
             Ok(GuardedMutation::new(
                 ControllerCommand::DeleteHook {
                     hook_id: hook_id.clone(),
-                    audit,
+                    audit: Box::new(audit),
                 },
                 serde_json::json!({ "deleted": true, "hook_id": hook_id }),
             ))
@@ -177,8 +176,8 @@ pub(super) fn handle_upsert_quota(
             );
             Ok(GuardedMutation::new(
                 ControllerCommand::UpsertTenantQuota {
-                    quota: q.clone(),
-                    audit,
+                    quota: Box::new(q.clone()),
+                    audit: Box::new(audit),
                 },
                 q,
             ))
@@ -211,8 +210,8 @@ pub(super) fn handle_upsert_external_auth(
             );
             Ok(GuardedMutation::new(
                 ControllerCommand::UpsertExternalAuth {
-                    config: stored,
-                    audit,
+                    config: Box::new(stored),
+                    audit: Box::new(audit),
                 },
                 masked,
             ))
@@ -254,12 +253,12 @@ pub(super) fn handle_rotate_scim_token(
                 format!("rotated SCIM bearer token ({token_masked})"),
             );
             Ok(GuardedMutation::new(
-                ControllerCommand::RotateScimToken {
+                ControllerCommand::RotateScimToken(Box::new(RotateScimTokenCmd {
                     token_hash,
                     token_masked,
                     updated_at_ms: ctx.now_ms,
                     audit,
-                },
+                })),
                 resp,
             ))
         },
@@ -288,8 +287,8 @@ pub(super) fn handle_upsert_ilm(
             );
             Ok(GuardedMutation::new(
                 ControllerCommand::UpsertIlmPolicy {
-                    policy: p.clone(),
-                    audit,
+                    policy: Box::new(p.clone()),
+                    audit: Box::new(audit),
                 },
                 p,
             ))
@@ -316,8 +315,8 @@ pub(super) fn handle_upsert_schedule(
             );
             Ok(GuardedMutation::new(
                 ControllerCommand::UpsertSnapshotSchedule {
-                    schedule: s.clone(),
-                    audit,
+                    schedule: Box::new(s.clone()),
+                    audit: Box::new(audit),
                 },
                 s,
             ))
