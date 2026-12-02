@@ -175,6 +175,7 @@ impl Authority {
                 if role_arn == "oidc:registry" {
                     let port = self
                         .config
+                        .ports
                         .user_registry
                         .as_ref()
                         .ok_or(Error::Unauthorized)?;

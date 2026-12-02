@@ -13,7 +13,7 @@ impl Authority {
         B::Error: std::error::Error + Send + Sync + 'static,
     {
         let _request = self.enter()?;
-        let port = self.config.uploads.clone().ok_or(Error::NotFound)?;
+        let port = self.config.ports.uploads.clone().ok_or(Error::NotFound)?;
         let part = request.uri().path().ends_with("/part");
         let q = if part {
             let fields = form(request.uri().query().unwrap_or("").as_bytes())?;
@@ -125,7 +125,7 @@ impl Authority {
         csrf: &str,
     ) -> Result<Response<Full<Bytes>>> {
         let owner = self.upload_access(&q, cookie, csrf).await?;
-        let port = self.config.uploads.clone().ok_or(Error::NotFound)?;
+        let port = self.config.ports.uploads.clone().ok_or(Error::NotFound)?;
         let _permit = self
             .file_slots
             .clone()

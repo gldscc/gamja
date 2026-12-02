@@ -47,7 +47,7 @@ async fn preflight_rejects_and_leased_put_verifies_md5_with_fallback() {
     let srv = Running::start(store.clone(), dir.path()).await;
 
     let id = srv.init_mpu("multipart", &[]).await;
-    let lim = srv.gateway.config().max_object_bytes;
+    let lim = srv.gateway.config().limits.max_object_bytes;
     let mp = format!("/test-bucket/multipart?partNumber=1&uploadId={id}");
     for path in ["/test-bucket/oversized", mp.as_str()] {
         let (st, resp) = reject_no_continue(&srv, path, lim + 1, &[]).await;
@@ -99,9 +99,9 @@ async fn preflight_rejects_and_leased_put_verifies_md5_with_fallback() {
         });
         let srv = Running::start_cfg(store.clone(), dir.path(), |c| {
             if native {
-                c.put_memory_reserve = Some(res);
+                c.admission.put_memory_reserve = Some(res);
             } else {
-                c.memory_reserve = Some(Arc::new(move |b| Ok(res(b)? as Box<dyn Send>)));
+                c.admission.memory_reserve = Some(Arc::new(move |b| Ok(res(b)? as Box<dyn Send>)));
             }
         })
         .await;
@@ -234,7 +234,7 @@ async fn content_encoding_copy_aws_chunked_and_native_multipart_reopen() {
 async fn keepalive_body_budget_and_stalled_put_or_response_expire_without_leak() {
     let dir = tempfile::tempdir().unwrap();
     let srv = Running::start_cfg(Arc::new(MemoryStore::default()), dir.path(), |c| {
-        c.request_timeout = Duration::from_millis(250);
+        c.limits.request_timeout = Duration::from_millis(250);
     })
     .await;
     type TB = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
@@ -294,7 +294,7 @@ async fn keepalive_body_budget_and_stalled_put_or_response_expire_without_leak()
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
     let srv = Running::start_cfg(store.clone(), dir.path(), |c| {
-        c.request_timeout = Duration::from_millis(100);
+        c.limits.request_timeout = Duration::from_millis(100);
     })
     .await;
     let body = vec![23u8; 128 * 1024];
@@ -368,7 +368,7 @@ async fn keepalive_body_budget_and_stalled_put_or_response_expire_without_leak()
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(LongRead(AtomicBool::new(false), AtomicBool::new(false)));
     let srv = Running::start_cfg(store.clone(), dir.path(), |c| {
-        c.request_timeout = Duration::from_millis(120);
+        c.limits.request_timeout = Duration::from_millis(120);
     })
     .await;
     let sock = srv

@@ -358,31 +358,29 @@ impl Harness {
 }
 
 fn base_cfg(work_dir: &std::path::Path, agent_addr: SocketAddr) -> S3GatewayConfig {
-    let mut cfg = S3GatewayConfig {
-        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        metrics_bind: None,
-        work_directory: work_dir.to_path_buf(),
-        static_credentials: vec![s3::Credential {
-            access_key: AK.into(),
-            secret_key: SK.into(),
-            buckets: vec!["demo".into()],
-            read: true,
-            write: true,
-        }],
-        bootstrap: Some(BootstrapSettings {
-            controller_seeds: Vec::new(),
-            join_token: None,
-            pki_dir: None,
-            node_id: None,
-            agent_addr: Some(agent_addr.to_string()),
-            tls_dir: None,
-            agent_token: Some(AGENT_TOKEN.into()),
-            agent_token_file: None,
-        }),
-        ..S3GatewayConfig::default()
-    };
-    cfg.auth.public_origin = "http://127.0.0.1:9000".into();
-    cfg.auth.allow_insecure_loopback = true;
+    let mut cfg = S3GatewayConfig::default();
+    cfg.base.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    cfg.base.metrics_bind = None;
+    cfg.work_directory = work_dir.to_path_buf();
+    cfg.access.static_credentials = vec![s3::Credential {
+        access_key: AK.into(),
+        secret_key: SK.into(),
+        buckets: vec!["demo".into()],
+        read: true,
+        write: true,
+    }];
+    cfg.base.bootstrap = Some(BootstrapSettings {
+        controller_seeds: Vec::new(),
+        join_token: None,
+        pki_dir: None,
+        node_id: None,
+        agent_addr: Some(agent_addr.to_string()),
+        tls_dir: None,
+        agent_token: Some(AGENT_TOKEN.into()),
+        agent_token_file: None,
+    });
+    cfg.access.auth.public_origin = "http://127.0.0.1:9000".into();
+    cfg.access.auth.allow_insecure_loopback = true;
     cfg
 }
 
@@ -409,8 +407,8 @@ async fn s3_gateway_sigv4_probes_and_branch_isolation_rbac() -> Result<()> {
         write,
     };
     let h = Harness::start(&["demo", "other"], Duration::ZERO, |c| {
-        c.metrics_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
-        c.static_credentials = vec![
+        c.base.metrics_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        c.access.static_credentials = vec![
             cred(AK, SK, "demo", true),
             cred("AKREAD01", "SKREAD01", "demo", false),
             cred("AKOTHER01", "SKOTHER01", "other", true),

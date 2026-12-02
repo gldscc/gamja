@@ -121,7 +121,7 @@ impl Authority {
                     "gamja_session",
                     "",
                     "Strict",
-                    self.config.public_origin.scheme() == "https",
+                    self.config.network.public_origin.scheme() == "https",
                     0,
                 )?;
                 Ok(response)
@@ -186,8 +186,8 @@ impl Authority {
             "gamja_session",
             &session.cookie,
             "Strict",
-            self.config.public_origin.scheme() == "https",
-            self.config.session_ttl.as_secs(),
+            self.config.network.public_origin.scheme() == "https",
+            self.config.limits.session_ttl.as_secs(),
         )?;
         Ok(response)
     }

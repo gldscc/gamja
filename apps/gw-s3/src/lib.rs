@@ -48,7 +48,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
 }
 
 fn runtime_for_config(config: &S3GatewayConfig) -> GatewayRuntime {
-    GatewayRuntime::from_io_limits(config.io_worker_threads, config.max_blocking_workers)
+    config.runtime.into_runtime()
 }
 
 fn serve_blocking(config: S3GatewayConfig) -> Result<()> {
@@ -81,10 +81,8 @@ mod tests {
     #[test]
     fn runtime_for_config_selects_multithread() {
         for (override_n, check) in [(None, 1usize), (Some(5), 5)] {
-            let cfg = S3GatewayConfig {
-                io_worker_threads: override_n,
-                ..Default::default()
-            };
+            let mut cfg = S3GatewayConfig::default();
+            cfg.runtime.io_worker_threads = override_n;
             assert!(matches!(
                 runtime_for_config(&cfg),
                 GatewayRuntime::MultiThread { worker_threads, max_blocking_workers: Some(_), .. }

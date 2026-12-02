@@ -205,6 +205,7 @@ fn write_part_payload(
     let payload = if let Some(buffer) = staged.take_buffered() {
         state
             .config
+            .multipart
             .persistent_state
             .parts
             .put_object_bytes(
@@ -219,6 +220,7 @@ fn write_part_payload(
         let mut input = staged.reader()?;
         state
             .config
+            .multipart
             .persistent_state
             .parts
             .put_object(

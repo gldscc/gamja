@@ -192,7 +192,7 @@ fn validate_parts_and_hash(
     signature: &str,
     mpu_object_size: Option<i64>,
 ) -> S3Result<(String, [u8; 32])> {
-    let mut composite = CompositeEtag::new(state.config.max_object_bytes);
+    let mut composite = CompositeEtag::new(state.config.limits.max_object_bytes);
     let mut publication_hash = sha2::Sha256::new();
     publication_hash.update(b"gamja/s3/multipart/immutable-input/v1\0");
     publication_hash.update(signature.as_bytes());

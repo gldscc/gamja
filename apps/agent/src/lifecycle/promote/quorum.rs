@@ -37,9 +37,9 @@ impl ReplicationCluster {
         quorum_peers: &[PeerEndpoint],
     ) -> Result<Vec<(PeerEndpoint, u64)>> {
         let fence_req = ReadFenceRequest {
-            group: self.config.group_id,
+            group: self.meta.config.group_id,
             term: target_term,
-            leader: self.config.replica_id,
+            leader: self.meta.config.replica_id,
             read_order: local_order,
         };
         let probe_results: Vec<ProbeOutcome> = thread::scope(|scope| {
@@ -115,11 +115,11 @@ impl ReplicationCluster {
         }
 
         let mut best_candidate: Option<(u64, ReplicaId, String, Option<PeerEndpoint>)> =
-            (!ineligible.contains(&self.config.replica_id)).then(|| {
+            (!ineligible.contains(&self.meta.config.replica_id)).then(|| {
                 (
                     local_order,
-                    self.config.replica_id,
-                    self.node_id.clone(),
+                    self.meta.config.replica_id,
+                    self.meta.node_id.clone(),
                     None,
                 )
             });
@@ -167,13 +167,14 @@ impl ReplicationCluster {
     ) -> Result<CatchupStage> {
         // Non-elected surviving followers catch up from the elected winner via `FetchLog` (`P0`)
         // and persist `target_term` so stale old Primary writes are permanently fenced.
-        if election.winner_replica != self.config.replica_id {
+        if election.winner_replica != self.meta.config.replica_id {
             if let Some(ref peer) = election.winner_peer {
-                let _ = self.applier.catch_up_from(peer.client.as_ref());
+                let _ = self.engines.applier.catch_up_from(peer.client.as_ref());
             }
             self.fence_local_at_term(target_term)?;
             return Ok(CatchupStage::FollowerFenced {
                 durable_order: self
+                    .engines
                     .applier
                     .applied_order()
                     .max(election.max_observed_order),
@@ -182,10 +183,10 @@ impl ReplicationCluster {
 
         // Elected winner: pull any missing entries via `FetchLog` (`GJRPC01` `P0`) before
         // committing Primary leadership at `target_term` (`RPO=0`).
-        if self.applier.applied_order() < election.max_observed_order {
+        if self.engines.applier.applied_order() < election.max_observed_order {
             for (peer, _) in confirmed_peers {
-                let _ = self.applier.catch_up_from(peer.client.as_ref());
-                if self.applier.applied_order() >= election.max_observed_order {
+                let _ = self.engines.applier.catch_up_from(peer.client.as_ref());
+                if self.engines.applier.applied_order() >= election.max_observed_order {
                     break;
                 }
             }
@@ -198,10 +199,10 @@ impl ReplicationCluster {
     pub fn surviving_members(&self, fenced_replicas: &[ReplicaId]) -> Vec<ReplicaId> {
         let fenced: BTreeSet<ReplicaId> = fenced_replicas.iter().copied().collect();
         let mut members = Vec::new();
-        if !fenced.contains(&self.config.replica_id) {
-            members.push(self.config.replica_id);
+        if !fenced.contains(&self.meta.config.replica_id) {
+            members.push(self.meta.config.replica_id);
         }
-        let guard = self.role_state.load();
+        let guard = self.role.role_state.load();
         for peer in &guard.peers {
             let id = peer.config.replica_id;
             if !fenced.contains(&id) && !members.contains(&id) {

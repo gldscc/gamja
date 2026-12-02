@@ -37,6 +37,7 @@ pub(crate) async fn parts(
             let page_limit = MAX_LIST_PAGE as usize;
             let page = state
                 .config
+                .multipart
                 .persistent_state
                 .records
                 .list(
@@ -116,6 +117,7 @@ pub(crate) async fn uploads(
             let page_limit = MAX_LIST_PAGE as usize;
             let page = state
                 .config
+                .multipart
                 .persistent_state
                 .records
                 .list(&search, after.as_deref(), (max + 1).min(page_limit))

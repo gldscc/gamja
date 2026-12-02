@@ -44,14 +44,14 @@ impl Gateway {
                 .state
                 .workers
                 .clone()
-                .acquire_many_owned(self.state.config.storage_workers as u32)
+                .acquire_many_owned(self.state.config.limits.storage_workers as u32)
                 .await
                 .map_err(|_| Error::Conflict("S3 workers closed".into()))?;
             let _readers = self
                 .state
                 .read_workers
                 .clone()
-                .acquire_many_owned(self.state.config.read_workers as u32)
+                .acquire_many_owned(self.state.config.limits.read_workers as u32)
                 .await
                 .map_err(|_| Error::Conflict("S3 read workers closed".into()))?;
             Ok(())
@@ -123,15 +123,17 @@ mod tests {
             dir.path().to_owned(),
             crate::test_support::in_memory_persistent_state(),
         );
-        cfg.buckets.insert("test-bucket".into(), DatasetId(1));
-        cfg.credentials.push(crate::Credential {
+        cfg.security
+            .buckets
+            .insert("test-bucket".into(), DatasetId(1));
+        cfg.security.credentials.push(crate::Credential {
             access_key: "key".into(),
             secret_key: "secret".into(),
             buckets: vec!["test-bucket".into()],
             read: true,
             write: true,
         });
-        (cfg.storage_workers, cfg.read_workers) = (1, 3);
+        (cfg.limits.storage_workers, cfg.limits.read_workers) = (1, 3);
         let gw = Gateway::new(Arc::new(Empty), cfg).unwrap();
         assert!(
             gw.state.workers.available_permits() == 1

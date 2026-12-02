@@ -16,7 +16,7 @@ use std::{
 impl ReplicationCluster {
     pub fn planned_step_down(&self, req: StepDownRequest) -> Result<StepDownReply> {
         req.validate()?;
-        if req.group != self.config.group_id {
+        if req.group != self.meta.config.group_id {
             return Err(Error::InvalidArgument("step-down group_id mismatch"));
         }
         let coord = self.require_active_primary()?;
@@ -40,16 +40,16 @@ impl ReplicationCluster {
     ///    to `Primary` (caller then wakes immediate heartbeat to `gamja-controller`).
     pub fn promote_term(&self, req: PromoteTermRequest) -> Result<PromoteTermReply> {
         req.validate()?;
-        if req.group != self.config.group_id {
+        if req.group != self.meta.config.group_id {
             return Err(Error::InvalidArgument("promote_term group_id mismatch"));
         }
-        let _promote_guard = self.promote_lock.lock();
+        let _promote_guard = self.locks.promote_lock.lock();
 
-        let existing_peers = self.role_state.load().peers.clone();
+        let existing_peers = self.role.role_state.load().peers.clone();
         let quorum_endpoints = self.resolve_promote_peers(&req, &existing_peers)?;
 
         // 1. Pull missing log entries from surviving peers BEFORE advancing local term.
-        if self.applier.applied_order() < req.min_required_order {
+        if self.engines.applier.applied_order() < req.min_required_order {
             let mut catchup_peers = quorum_endpoints.clone();
             for existing in &existing_peers {
                 if existing.config.quorum
@@ -61,17 +61,17 @@ impl ReplicationCluster {
                 }
             }
             for _round in 0..4 {
-                let before = self.applier.applied_order();
+                let before = self.engines.applier.applied_order();
                 if before >= req.min_required_order {
                     break;
                 }
                 for peer in &catchup_peers {
-                    let _ = self.applier.catch_up_from(peer.client.as_ref());
-                    if self.applier.applied_order() >= req.min_required_order {
+                    let _ = self.engines.applier.catch_up_from(peer.client.as_ref());
+                    if self.engines.applier.applied_order() >= req.min_required_order {
                         break;
                     }
                 }
-                if self.applier.applied_order() == before {
+                if self.engines.applier.applied_order() == before {
                     break;
                 }
             }
@@ -79,6 +79,7 @@ impl ReplicationCluster {
 
         // 2. Persist `ReplMeta.term = new_term` and enforce `durable_order >= min_required_order`.
         let durable_order = self
+            .engines
             .applier
             .promote_to_term(req.new_term, req.min_required_order)?;
 
@@ -91,16 +92,19 @@ impl ReplicationCluster {
                 client: peer.client.clone(),
             })
             .collect();
-        let mut quorum_cfg =
-            QuorumConfig::new(self.config.group_id, self.config.replica_id, req.new_term);
-        quorum_cfg.rpc_timeout = self.config.rpc_timeout();
+        let mut quorum_cfg = QuorumConfig::new(
+            self.meta.config.group_id,
+            self.meta.config.replica_id,
+            req.new_term,
+        );
+        quorum_cfg.rpc_timeout = self.meta.config.rpc_timeout();
         let coord = QuorumCoordinator::new(
             quorum_cfg,
             quorum_peers,
-            self.state.clone(),
-            self.catchup.clone(),
-            self.runtime.last_order(),
-            AuthorityTerm(self.runtime.last_term()),
+            self.engines.state.clone(),
+            self.engines.catchup.clone(),
+            self.engines.runtime.last_order(),
+            AuthorityTerm(self.engines.runtime.last_term()),
         )?;
 
         if let Err(err) = coord.read_fence(durable_order) {
@@ -110,11 +114,11 @@ impl ReplicationCluster {
         }
 
         // 4. Quorum ReadFence + catch-up succeeded -> switch Runtime quorum and flip to Primary!
-        self.applier.attach_coordinator(&coord);
-        let prev_rt_coord = self.runtime.replace_quorum(coord.clone());
+        self.engines.applier.attach_coordinator(&coord);
+        let prev_rt_coord = self.engines.runtime.replace_quorum(coord.clone());
         let prev_role_coord = {
-            let _write = self.role_state_lock.lock();
-            let mut next = (**self.role_state.load()).clone();
+            let _write = self.role.role_state_lock.lock();
+            let mut next = (**self.role.role_state.load()).clone();
             next.role = ReplicationRole::Primary;
             let mut next_peers: Vec<PeerEndpoint> = next
                 .peers
@@ -125,7 +129,7 @@ impl ReplicationCluster {
             next_peers.extend(quorum_endpoints);
             next.peers = next_peers;
             let prev = next.coordinator.replace(coord);
-            self.role_state.store(Arc::new(next));
+            self.role.role_state.store(Arc::new(next));
             prev
         };
         if let Some(old) = prev_role_coord {
@@ -137,7 +141,7 @@ impl ReplicationCluster {
 
         Ok(PromoteTermReply {
             term: req.new_term,
-            leader: self.config.replica_id,
+            leader: self.meta.config.replica_id,
             durable_order,
         })
     }
@@ -154,15 +158,15 @@ impl ReplicationCluster {
                 .cloned()
                 .collect());
         }
-        let tls_guard = self.tls.load();
+        let tls_guard = self.control.tls.load();
         let tls_tuple = tls_guard
             .as_ref()
             .map(|t| (t.ca.as_slice(), t.cert.as_slice(), t.key.as_slice()));
-        let bearer = self.bearer.as_deref().map(String::as_str);
+        let bearer = self.control.bearer.as_deref().map(String::as_str);
 
         let mut out = Vec::with_capacity(req.peers.len());
         for promote_peer in &req.peers {
-            if promote_peer.replica == self.config.replica_id {
+            if promote_peer.replica == self.meta.config.replica_id {
                 continue;
             }
             let addr = parse_promote_peer_addr(promote_peer)?;
@@ -195,7 +199,7 @@ impl ReplicationCluster {
                 unhealthy: false,
             };
             let client =
-                Arc::new(peer_cfg.connect(self.config.rpc_timeout(), tls_tuple, bearer)?);
+                Arc::new(peer_cfg.connect(self.meta.config.rpc_timeout(), tls_tuple, bearer)?);
             out.push(PeerEndpoint {
                 config: peer_cfg,
                 client,

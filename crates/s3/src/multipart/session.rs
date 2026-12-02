@@ -152,6 +152,7 @@ fn recover_pending_intents(
 ) -> S3Result<()> {
     let pending = state
         .config
+        .multipart
         .persistent_state
         .records
         .list("q/", after, (*remaining).min(64))
@@ -180,6 +181,7 @@ fn reap_gc_jobs(
 ) -> S3Result<usize> {
     let jobs = state
         .config
+        .multipart
         .persistent_state
         .records
         .list("g/", after, (*remaining).min(32))
@@ -212,11 +214,12 @@ fn expire_stale_uploads(
 ) -> S3Result<usize> {
     let expired = state
         .config
+        .multipart
         .persistent_state
         .records
         .list("t/", after, (*remaining).min(64))
         .map_err(error)?;
-    let cutoff = now().saturating_sub(state.config.multipart_ttl.as_secs());
+    let cutoff = now().saturating_sub(state.config.multipart.multipart_ttl.as_secs());
     let mut removed = 0;
     let mut last = None;
     let mut future = false;

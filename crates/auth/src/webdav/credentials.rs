@@ -34,7 +34,7 @@ impl Authority {
         let access = self.principal_access(&principal).await?;
         self.check_write_allowed(&access.principal, Some(&access.upload_owner))?;
         let now = crate::now()?;
-        let expires = until.min(now + self.config.credential_max_ttl.as_secs());
+        let expires = until.min(now + self.config.limits.credential_max_ttl.as_secs());
         if expires <= now {
             return Err(Error::Unauthorized);
         }
@@ -44,7 +44,7 @@ impl Authority {
             Kind::DavCredential,
             key,
             &Issued { principal, expires },
-            self.config.max_credentials,
+            self.config.limits.max_credentials,
         )
         .await?;
         Ok(Credential {

@@ -98,7 +98,7 @@ impl StateStore for MemState {
 
 pub(crate) fn loopback_cfg() -> Config {
     let mut cfg = Config::new("http://127.0.0.1:39001").unwrap();
-    cfg.allow_insecure_loopback = true;
+    cfg.network.allow_insecure_loopback = true;
     cfg
 }
 

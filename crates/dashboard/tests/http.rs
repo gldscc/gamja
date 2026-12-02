@@ -104,11 +104,11 @@ async fn console_reuses_real_auth_and_serves_only_cached_bounded_snapshots() -> 
     )
     .await?;
     let mut config = auth::Config::new(&origin)?;
-    config.allow_insecure_loopback = true;
-    config.bootstrap_admin_password = Some(zeroize::Zeroizing::new(
+    config.network.allow_insecure_loopback = true;
+    config.providers.bootstrap_admin_password = Some(zeroize::Zeroizing::new(
         "isolated-dashboard-test-password".into(),
     ));
-    config.console = Some(ui);
+    config.ports.console = Some(ui);
     let authority = auth::Authority::new(Arc::new(Memory::default()), config).await?;
     let server = authority.serve(address).await?;
     let client = reqwest::Client::builder()
@@ -352,11 +352,11 @@ async fn console_serves_dynamic_split_js_chunks_and_rejects_unknown_assets() -> 
     )
     .await?;
     let mut config = auth::Config::new(&origin)?;
-    config.allow_insecure_loopback = true;
-    config.bootstrap_admin_password = Some(zeroize::Zeroizing::new(
+    config.network.allow_insecure_loopback = true;
+    config.providers.bootstrap_admin_password = Some(zeroize::Zeroizing::new(
         "isolated-dashboard-test-password".into(),
     ));
-    config.console = Some(ui);
+    config.ports.console = Some(ui);
     let authority = auth::Authority::new(Arc::new(Memory::default()), config).await?;
     let server = authority.serve(address).await?;
     let client = reqwest::Client::builder()

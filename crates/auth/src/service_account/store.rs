@@ -62,7 +62,7 @@ impl Authority {
                 ),
                 None => (0, StateCondition::Missing),
             };
-            if count >= self.config.max_service_accounts {
+            if count >= self.config.limits.max_service_accounts {
                 return Err(Error::ResourceExhausted(
                     "service account limit reached".into(),
                 ));
@@ -199,7 +199,7 @@ impl Authority {
         self.check_read_allowed(&access.principal, Some(&access.upload_owner))?;
         let caller = Self::service_account_owner_identity(&access, identity_opt);
 
-        let max_items = self.config.max_service_accounts as usize;
+        let max_items = self.config.limits.max_service_accounts as usize;
         let mut out = Vec::new();
         let mut cursor = None;
         let mut scanned = 0usize;

@@ -153,7 +153,7 @@ impl Authority {
         let mut targets = Vec::new();
         let mut can_write = false;
         let mut can_delete = false;
-        if let Some(catalog) = &self.config.user_catalog {
+        if let Some(catalog) = &self.config.ports.user_catalog {
             for bucket in catalog.buckets() {
                 if !access.allows(
                     contracts::iam_actions::s3::LIST_BUCKET,
@@ -218,7 +218,7 @@ impl Authority {
         let mut can_write = false;
         let mut can_delete = false;
         let mut webdav = false;
-        if let Some(files) = &self.config.user_files {
+        if let Some(files) = &self.config.ports.user_files {
             for share in files.shares() {
                 if !access.resource("shares", "get", &share.id) {
                     continue;
@@ -229,7 +229,7 @@ impl Authority {
                     &format!("{}/", share.id),
                 );
                 let can_list_root = access.resource("files", "list", &format!("{}/", share.id));
-                webdav |= self.config.webdav.is_some() && can_list_root;
+                webdav |= self.config.ports.webdav.is_some() && can_list_root;
                 let can_put = !share.read_only
                     && can_target_action(
                         access,
@@ -282,7 +282,7 @@ impl Authority {
         access: &crate::user::Access,
         identity: Option<&Identity>,
     ) -> RegistryRange {
-        let Some(port) = &self.config.user_registry else {
+        let Some(port) = &self.config.ports.user_registry else {
             return RegistryRange {
                 configured: false,
                 accessible: false,
@@ -369,12 +369,14 @@ impl Authority {
         let issuer = match req.provider {
             IdentityProvider::Oidc => self
                 .config
+                .providers
                 .oidc
                 .as_ref()
                 .map(|o| o.issuer.clone())
                 .unwrap_or_else(|| "https://idp.example.com".into()),
             IdentityProvider::Saml => self
                 .config
+                .providers
                 .saml
                 .as_ref()
                 .map(|s| s.core.entity_id.clone())

@@ -275,10 +275,10 @@ fn build_uploads(
             parts: Arc::clone(&backends.web_parts),
         },
     );
-    upload_cfg.max_object_bytes = config.max_upload_bytes;
-    upload_cfg.max_spool_bytes = config.max_pending_upload_bytes;
-    upload_cfg.max_multipart_uploads = config.max_upload_sessions;
-    upload_cfg.multipart_ttl = Duration::from_secs(config.upload_ttl_seconds);
+    upload_cfg.limits.max_object_bytes = config.max_upload_bytes;
+    upload_cfg.limits.max_spool_bytes = config.max_pending_upload_bytes;
+    upload_cfg.multipart.max_multipart_uploads = config.max_upload_sessions;
+    upload_cfg.multipart.multipart_ttl = Duration::from_secs(config.upload_ttl_seconds);
     let uploads_engine =
         s3::Gateway::native_uploads(Arc::clone(&backends.user_objects), upload_cfg)?;
     let remote_uploads = Arc::new(RemoteUploads::new(
@@ -296,15 +296,15 @@ fn wire_auth_config(
     backends: &StorageBackends,
     remote_uploads: Arc<RemoteUploads>,
 ) {
-    auth_cfg.console = Some(console_ui);
-    auth_cfg.containers = Some(Arc::clone(&backends.catalog));
-    auth_cfg.user_catalog = Some(Arc::clone(&backends.bucket_storage) as _);
-    auth_cfg.user_objects = Some(Arc::clone(&backends.bucket_storage) as _);
-    auth_cfg.user_files = Some(Arc::clone(&backends.file_share_storage) as _);
-    auth_cfg.user_usage = Some(Arc::clone(&backends.usage_provider) as _);
-    auth_cfg.uploads = Some(remote_uploads);
+    auth_cfg.ports.console = Some(console_ui);
+    auth_cfg.ports.containers = Some(Arc::clone(&backends.catalog));
+    auth_cfg.ports.user_catalog = Some(Arc::clone(&backends.bucket_storage) as _);
+    auth_cfg.ports.user_objects = Some(Arc::clone(&backends.bucket_storage) as _);
+    auth_cfg.ports.user_files = Some(Arc::clone(&backends.file_share_storage) as _);
+    auth_cfg.ports.user_usage = Some(Arc::clone(&backends.usage_provider) as _);
+    auth_cfg.ports.uploads = Some(remote_uploads);
     if let Some(ref view) = backends.registry_view {
-        auth_cfg.user_registry = Some(Arc::clone(view) as _);
+        auth_cfg.ports.user_registry = Some(Arc::clone(view) as _);
     }
 }
 

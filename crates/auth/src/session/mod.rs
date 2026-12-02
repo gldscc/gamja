@@ -144,7 +144,7 @@ impl Authority {
         let (access, range) = self.principal_access_with_range(&principal).await?;
         let id = crate::random(32)?;
         let expires = crate::now()?
-            .checked_add(self.config.session_ttl.as_secs())
+            .checked_add(self.config.limits.session_ttl.as_secs())
             .ok_or(Error::Unauthorized)?;
         let csrf = crate::random(32)?;
         self.create_counted(
@@ -155,7 +155,7 @@ impl Authority {
                 expires,
                 csrf: csrf.clone(),
             },
-            self.config.max_sessions,
+            self.config.limits.max_sessions,
         )
         .await?;
         let payload = format!("v1.{id}.{expires}");
@@ -222,7 +222,7 @@ impl Authority {
         let config = ext.oidc.as_ref().ok_or(Error::Unauthorized)?;
         let metadata = self
             .oidc_client
-            .metadata(config, self.config.allow_insecure_loopback)
+            .metadata(config, self.config.network.allow_insecure_loopback)
             .await?;
         let state = crate::random(32)?;
         let nonce = crate::random(32)?;
@@ -238,7 +238,7 @@ impl Authority {
                 binding,
                 expires: crate::now()? + 300,
             },
-            self.config.max_flows,
+            self.config.limits.max_flows,
         )
         .await?;
         let mut url =
@@ -263,6 +263,7 @@ impl Authority {
     }
     fn redirect(&self) -> Result<url::Url> {
         self.config
+            .network
             .public_origin
             .join("auth/oidc/callback")
             .map_err(|_| Error::Unauthorized)
@@ -298,7 +299,7 @@ impl Authority {
             .oidc_client
             .exchange(
                 config,
-                self.config.allow_insecure_loopback,
+                self.config.network.allow_insecure_loopback,
                 redirect.as_str(),
                 code,
                 &flow.verifier,
@@ -346,6 +347,7 @@ impl Authority {
         }
         if self
             .config
+            .ports
             .user_registry
             .as_ref()
             .is_some_and(|p| p.grants(&identity, None).any_access)

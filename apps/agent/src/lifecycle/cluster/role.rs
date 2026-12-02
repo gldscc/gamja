@@ -25,29 +25,29 @@ fn non_quorum_peer_status(peer: &PeerEndpoint) -> PeerStatus {
 impl ReplicationCluster {
     pub(in crate::lifecycle) fn retire_coordinator(&self, coord: Arc<QuorumCoordinator>) {
         coord.close_queues();
-        self.retired_coordinators.lock().push(coord);
+        self.role.retired_coordinators.lock().push(coord);
     }
 
     pub(in crate::lifecycle) fn demote_to_follower_on_higher_term(
         &self,
         higher_term: AuthorityTerm,
     ) {
-        if !should_demote_primary(&self.role_state.load(), higher_term) {
+        if !should_demote_primary(&self.role.role_state.load(), higher_term) {
             return;
         }
         let detached = {
-            let _write = self.role_state_lock.lock();
-            let current = self.role_state.load();
+            let _write = self.role.role_state_lock.lock();
+            let current = self.role.role_state.load();
             if !should_demote_primary(&current, higher_term) {
                 return;
             }
             let mut next = (**current).clone();
             next.role = ReplicationRole::Follower;
             let taken = next.coordinator.take();
-            self.role_state.store(Arc::new(next));
+            self.role.role_state.store(Arc::new(next));
             taken
         };
-        let rt_old = self.runtime.demote_to_follower();
+        let rt_old = self.engines.runtime.demote_to_follower();
         if let Some(coord) = detached {
             coord.step_down(higher_term);
             self.retire_coordinator(coord);
@@ -61,7 +61,7 @@ impl ReplicationCluster {
 
     pub(in crate::lifecycle) fn reconcile_deposed(&self) {
         let deposed_term = {
-            let guard = self.role_state.load();
+            let guard = self.role.role_state.load();
             guard
                 .coordinator
                 .as_ref()
@@ -77,11 +77,11 @@ impl ReplicationCluster {
         if self.role() != ReplicationRole::Follower {
             return Ok(());
         }
-        let peers = self.role_state.load().peers.clone();
-        let initial_order = self.applier.applied_order();
+        let peers = self.role.role_state.load().peers.clone();
+        let initial_order = self.engines.applier.applied_order();
         let mut pruned_conflict: Option<Error> = None;
         for peer in peers.iter().filter(|peer| peer.config.quorum) {
-            match self.applier.catch_up_from(peer.client.as_ref()) {
+            match self.engines.applier.catch_up_from(peer.client.as_ref()) {
                 Ok(report) => {
                     if report.applied_entries > 0 {
                         model::log::info(
@@ -107,7 +107,7 @@ impl ReplicationCluster {
             }
         }
         if let Some(conflict) = pruned_conflict
-            && self.applier.applied_order() == initial_order
+            && self.engines.applier.applied_order() == initial_order
         {
             return Err(conflict);
         }
@@ -129,33 +129,33 @@ impl ReplicationCluster {
             return Ok((
                 coord.current_term(),
                 coord.committed_order(),
-                coord.is_stepped_down() || self.runtime.require_healthy().is_err(),
+                coord.is_stepped_down() || self.engines.runtime.require_healthy().is_err(),
                 statuses,
             ));
         }
-        let term = self.applier.current_term()?;
-        let committed_order = self.applier.committed_order();
-        let fenced = self.runtime.require_healthy().is_err();
+        let term = self.engines.applier.current_term()?;
+        let committed_order = self.engines.applier.committed_order();
+        let fenced = self.engines.runtime.require_healthy().is_err();
         let peers = peers_snapshot.iter().map(non_quorum_peer_status).collect();
         Ok((term, committed_order, fenced, peers))
     }
 
     pub fn status(&self) -> Result<ReplicationStatus> {
         self.reconcile_deposed();
-        let (local_shards, local_shard_bytes) = self.local_shards.stats()?;
-        let stripe_manifests = self.runtime.count_stripe_manifests()?;
-        let last_reconcile = self.healer.last_report();
-        let applied_order = self.applier.applied_order();
+        let (local_shards, local_shard_bytes) = self.engines.local_shards.stats()?;
+        let stripe_manifests = self.engines.runtime.count_stripe_manifests()?;
+        let last_reconcile = self.repair.healer.last_report();
+        let applied_order = self.engines.applier.applied_order();
         let (role, coordinator, peers_snapshot) = {
-            let guard = self.role_state.load();
+            let guard = self.role.role_state.load();
             (guard.role, guard.coordinator.clone(), guard.peers.clone())
         };
         let (term, committed_order, fenced, peers) =
             self.build_role_status_fields(coordinator.as_ref(), &peers_snapshot)?;
         Ok(ReplicationStatus {
             role: role.to_contract(),
-            group: self.config.group_id,
-            replica: self.config.replica_id,
+            group: self.meta.config.group_id,
+            replica: self.meta.config.replica_id,
             term,
             committed_order,
             applied_order,
@@ -165,19 +165,19 @@ impl ReplicationCluster {
             local_shard_bytes,
             stripe_manifests,
             last_reconcile,
-            auto_seal: self.auto_sealer.stats(),
-            orphan_gc: self.orphan_gc.stats_snapshot(),
+            auto_seal: self.repair.auto_sealer.stats(),
+            orphan_gc: self.repair.orphan_gc.stats_snapshot(),
         })
     }
 
     pub fn shutdown_coordinator(&self) {
         let active = {
-            let _write = self.role_state_lock.lock();
-            let current = self.role_state.load();
+            let _write = self.role.role_state_lock.lock();
+            let current = self.role.role_state.load();
             if current.coordinator.is_some() {
                 let mut next = (**current).clone();
                 let taken = next.coordinator.take();
-                self.role_state.store(Arc::new(next));
+                self.role.role_state.store(Arc::new(next));
                 taken
             } else {
                 None
@@ -187,7 +187,7 @@ impl ReplicationCluster {
             coord.shutdown();
         }
         let retired = {
-            let mut guard = self.retired_coordinators.lock();
+            let mut guard = self.role.retired_coordinators.lock();
             std::mem::take(&mut *guard)
         };
         for coord in retired {
@@ -198,7 +198,7 @@ impl ReplicationCluster {
     pub(in crate::lifecycle) fn require_active_primary(&self) -> Result<Arc<QuorumCoordinator>> {
         self.reconcile_deposed();
         let coord = {
-            let guard = self.role_state.load();
+            let guard = self.role.role_state.load();
             if guard.role != ReplicationRole::Primary {
                 return Err(Error::Conflict(
                     "operation requires an active primary replication role".into(),
@@ -213,7 +213,7 @@ impl ReplicationCluster {
                 "primary replica has stepped down due to a higher authority term".into(),
             ));
         }
-        self.runtime.require_healthy()?;
+        self.engines.runtime.require_healthy()?;
         Ok(coord)
     }
 }

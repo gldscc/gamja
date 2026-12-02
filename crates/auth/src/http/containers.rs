@@ -25,7 +25,7 @@ impl Authority {
         B: BodyExt<Data = Bytes>,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        if self.config.console.is_none() {
+        if self.config.ports.console.is_none() {
             return Err(Error::NotFound);
         }
         let _request = self.enter()?;
@@ -36,7 +36,12 @@ impl Authority {
         } else {
             "shares"
         };
-        let port = self.config.containers.clone().ok_or(Error::NotFound)?;
+        let port = self
+            .config
+            .ports
+            .containers
+            .clone()
+            .ok_or(Error::NotFound)?;
         let permit = self
             .catalog_slots
             .clone()

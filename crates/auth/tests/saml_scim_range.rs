@@ -28,25 +28,25 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
     let (saml, issuer) = (TestSaml::new(), "https://idp.corp.local/saml");
     let (addr, origin) = free_addr();
     let mut cfg = loopback_cfg(&origin, Some("super-secret-admin-pass"));
-    cfg.console = Some(Arc::new(NullConsole));
-    cfg.user_catalog = Some(Arc::new(StubCatalog(vec![
+    cfg.ports.console = Some(Arc::new(NullConsole));
+    cfg.ports.user_catalog = Some(Arc::new(StubCatalog(vec![
         "finance-ledger".into(),
         "documents".into(),
         "secrets".into(),
     ])));
-    cfg.user_files = Some(Arc::new(StubFiles::shares_only(vec![
+    cfg.ports.user_files = Some(Arc::new(StubFiles::shares_only(vec![
         share("dataset-team", "Team", false, "/"),
         share("dataset-priv", "Priv", true, "/"),
     ])));
-    cfg.saml = Some(saml.saml_config(issuer, None));
-    cfg.scim = ScimConfig {
+    cfg.providers.saml = Some(saml.saml_config(issuer, None));
+    cfg.providers.scim = ScimConfig {
         enabled: true,
         static_bearer_token: None,
         max_users: 64,
         max_groups: 32,
         max_tokens: 8,
     };
-    cfg.rbac = Some(rbac_policy(
+    cfg.providers.rbac = Some(rbac_policy(
         &["groups", "scim_groups"],
         "g, groups:finance-readers, role:finance-ro\ng, scim_groups:team-share-editors, role:share-rw\np, role:finance-ro, buckets, get, finance-ledger, allow\np, role:finance-ro, objects, get, finance-ledger/2026/*, allow\np, role:finance-ro, objects, get, finance-ledger/2026/payroll/*, deny\np, role:share-rw, shares, get, dataset-team, allow\np, role:share-rw, files, *, dataset-team/*, allow",
     ));
@@ -221,9 +221,9 @@ async fn saml_xsw_and_mandatory_subject_confirmation_hardening() {
         format!("{origin}/auth/saml/metadata"),
     );
     let mut cfg = loopback_cfg(origin, Some("super-secret-admin-pass"));
-    cfg.console = Some(Arc::new(NullConsole));
-    cfg.saml = Some(saml.saml_config(iss, None));
-    cfg.rbac = Some(rbac_policy(
+    cfg.ports.console = Some(Arc::new(NullConsole));
+    cfg.providers.saml = Some(saml.saml_config(iss, None));
+    cfg.providers.rbac = Some(rbac_policy(
         &["groups"],
         "g, groups:finance-readers, role:r\np, role:r, buckets, get, finance-ledger, allow",
     ));

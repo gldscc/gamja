@@ -355,7 +355,7 @@ mod tests {
     #[tokio::test]
     async fn in_memory_shield_backend_lifecycle_and_quarantine_mirror() -> Result<()> {
         let mut cfg = auth::Config::new("http://127.0.0.1:8080")?;
-        cfg.allow_insecure_loopback = true;
+        cfg.network.allow_insecure_loopback = true;
         let authority = Authority::new(Arc::new(TestStateStore::mem()), cfg).await?;
         let svc = ConsoleShieldService::new(Arc::clone(&authority), None);
 

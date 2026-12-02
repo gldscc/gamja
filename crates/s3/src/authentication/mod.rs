@@ -37,7 +37,7 @@ impl S3Access for Access {
         let op = context.s3_op().name();
         let action = action(op);
         let resource = resource(bucket, key);
-        let mut identity = if let Some(provider) = &self.0.config.credential_provider {
+        let mut identity = if let Some(provider) = &self.0.config.security.credential_provider {
             let (credential, policy) = match provider::take_request_credential(&access_key) {
                 Some(session) => (session.credential, Some(session.policy)),
                 None => (
@@ -91,6 +91,7 @@ impl S3Access for Access {
             } else if !self
                 .0
                 .config
+                .security
                 .credentials
                 .iter()
                 .any(|grant| grant.access_key == access_key && grant.read)
@@ -123,9 +124,9 @@ async fn resolve_and_enter_bucket(
     bucket: &str,
     op: &str,
 ) -> S3Result<(Option<DatasetId>, Option<Arc<dyn Send + Sync>>)> {
-    let is_static = state.config.credential_provider.is_none();
+    let is_static = state.config.security.credential_provider.is_none();
     let is_lifecycle = op == "CreateBucket" || op == "DeleteBucket";
-    if let Some(directory) = &state.config.bucket_directory {
+    if let Some(directory) = &state.config.security.bucket_directory {
         if !is_lifecycle {
             let directory = Arc::clone(directory);
             let bucket_name = bucket.to_owned();
@@ -240,7 +241,7 @@ pub(crate) fn check_policy(
     bucket: Option<&str>,
     key: Option<&str>,
 ) -> S3Result<()> {
-    if let Some(policy) = state.config.policies.get(&credentials.access_key)
+    if let Some(policy) = state.config.security.policies.get(&credentials.access_key)
         && !policy.allows(action, &resource(bucket, key))
     {
         return Err(s3s::s3_error!(AccessDenied));
@@ -266,7 +267,7 @@ pub(crate) fn authorize<T>(
         .credentials
         .as_ref()
         .ok_or_else(|| s3s::s3_error!(AccessDenied))?;
-    if state.config.credential_provider.is_some() {
+    if state.config.security.credential_provider.is_some() {
         let identity = validated_identity(request)?;
         if identity.bucket.as_deref() == Some(bucket)
             && let Some(dataset) = identity.dataset
@@ -287,6 +288,7 @@ fn check_static_grant(
 ) -> S3Result<()> {
     let grant = state
         .config
+        .security
         .credentials
         .iter()
         .find(|grant| grant.access_key == credentials.access_key)
@@ -354,7 +356,7 @@ pub(crate) fn owner<T>(state: &State, request: &S3Request<T>) -> S3Result<String
     {
         return Ok(web.target.owner.clone());
     }
-    if state.config.credential_provider.is_some() {
+    if state.config.security.credential_provider.is_some() {
         Ok(validated_identity(request)?.principal.clone())
     } else {
         Ok(request
@@ -377,7 +379,7 @@ pub(crate) async fn allowed<T>(
         .credentials
         .as_ref()
         .ok_or_else(|| s3s::s3_error!(AccessDenied))?;
-    if let Some(provider) = &state.config.credential_provider {
+    if let Some(provider) = &state.config.security.credential_provider {
         let identity = validated_identity(request)?;
         if !provider
             .authorize(
@@ -415,7 +417,7 @@ pub(crate) fn provider_error(error: model::Error) -> s3s::S3Error {
 }
 
 async fn resolve_bucket_async(state: &State, bucket: &str) -> S3Result<DatasetId> {
-    if let Some(directory) = &state.config.bucket_directory {
+    if let Some(directory) = &state.config.security.bucket_directory {
         let directory = Arc::clone(directory);
         let bucket_name = bucket.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -429,6 +431,7 @@ async fn resolve_bucket_async(state: &State, bucket: &str) -> S3Result<DatasetId
     } else {
         state
             .config
+            .security
             .buckets
             .get(bucket)
             .copied()
@@ -437,7 +440,7 @@ async fn resolve_bucket_async(state: &State, bucket: &str) -> S3Result<DatasetId
 }
 
 pub(crate) fn resolve_bucket(state: &State, bucket: &str) -> S3Result<DatasetId> {
-    if let Some(directory) = &state.config.bucket_directory {
+    if let Some(directory) = &state.config.security.bucket_directory {
         let lookup = || {
             directory.bucket(bucket).map_err(|e| match e {
                 model::Error::NotFound => s3s::s3_error!(NoSuchBucket),
@@ -453,6 +456,7 @@ pub(crate) fn resolve_bucket(state: &State, bucket: &str) -> S3Result<DatasetId>
     } else {
         state
             .config
+            .security
             .buckets
             .get(bucket)
             .copied()
@@ -597,15 +601,15 @@ mod tests {
             tmp.path().to_owned(),
             crate::test_support::in_memory_persistent_state(),
         );
-        cfg.bucket_directory = Some(dir);
+        cfg.security.bucket_directory = Some(dir);
         if prov {
-            cfg.credential_provider = Some(Arc::new(DummyProv));
+            cfg.security.credential_provider = Some(Arc::new(DummyProv));
         } else {
-            cfg.buckets.extend([
+            cfg.security.buckets.extend([
                 ("bucket-a".into(), DatasetId(11)),
                 ("bucket-b".into(), DatasetId(22)),
             ]);
-            cfg.credentials.push(crate::Credential {
+            cfg.security.credentials.push(crate::Credential {
                 access_key: "ak".into(),
                 secret_key: "sk".into(),
                 buckets: vec!["bucket-a".into(), "bucket-b".into()],

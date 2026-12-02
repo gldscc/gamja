@@ -47,11 +47,11 @@ impl Gateway {
         let frames = opened.read.body.supports_frames();
         let (mut writer, receiver) = streaming::frame_channel(
             streaming::Config {
-                buffer_bytes: self.state.config.stream_buffer_bytes,
-                buffer_count: self.state.config.stream_buffer_count,
+                buffer_bytes: self.state.config.limits.stream_buffer_bytes,
+                buffer_count: self.state.config.limits.stream_buffer_count,
             },
             length,
-            self.state.config.memory_reserve.as_ref(),
+            self.state.config.admission.memory_reserve.as_ref(),
         )
         .inspect_err(|error| read_failure("s3_output_reservation", length, 0, error))
         .map_err(storage_error)?;
@@ -191,7 +191,7 @@ impl Gateway {
                 return Ok(staged);
             }
             let mut staged = StagedBody::new_spill(
-                &state.config.multipart_dir.join("temporary"),
+                &state.config.multipart.multipart_dir.join("temporary"),
                 state.quota.clone(),
             )?;
             staged.reserve_output(length)?;

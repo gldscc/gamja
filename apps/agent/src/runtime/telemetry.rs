@@ -81,7 +81,7 @@ impl AgentTelemetryEngine {
 /// 3. Per-device-stem `.telemetry` sibling directory when using image files,
 /// 4. Per-node tempdir fallback for raw block devices (`/dev/*`).
 pub fn resolve_telemetry_state_dir(config: &AgentConfig) -> PathBuf {
-    if let Some(dir) = &config.approval_directory {
+    if let Some(dir) = &config.datasets.approval_directory {
         return dir.clone();
     }
     if let Some(repl) = &config.replication
@@ -90,7 +90,7 @@ pub fn resolve_telemetry_state_dir(config: &AgentConfig) -> PathBuf {
     {
         return parent.to_path_buf();
     }
-    if let Some(dev0) = config.devices.first()
+    if let Some(dev0) = config.datasets.devices.first()
         && !dev0.starts_with("/dev")
         && let Some(parent) = dev0.parent()
         && !parent.as_os_str().is_empty()
@@ -103,6 +103,7 @@ pub fn resolve_telemetry_state_dir(config: &AgentConfig) -> PathBuf {
         return parent.join(format!("{stem}.telemetry"));
     }
     let safe_node: String = config
+        .identity
         .node_id
         .chars()
         .map(|c| {

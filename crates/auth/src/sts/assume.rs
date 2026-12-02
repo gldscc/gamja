@@ -70,7 +70,7 @@ impl Authority {
         }
         validate_session_name(params.role_session_name)?;
 
-        let max_ttl = self.config.credential_max_ttl.as_secs().min(3600);
+        let max_ttl = self.config.limits.credential_max_ttl.as_secs().min(3600);
         let duration_seconds = params.duration_seconds.unwrap_or(max_ttl);
         if !(900..=3600).contains(&duration_seconds) || duration_seconds > max_ttl {
             return Err(Error::InvalidArgument(
@@ -407,10 +407,10 @@ mod tests {
             r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","s3:PutObject","sts:AssumeRole"],"Resource":"*"}]}"#,
         );
         let mut cfg = loopback_cfg();
-        cfg.bootstrap_admin_password =
+        cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
-        cfg.oidc = Some(idp.oidc_config());
-        cfg.initial_mappings = vec![
+        cfg.providers.oidc = Some(idp.oidc_config());
+        cfg.providers.initial_mappings = vec![
             rmap(
                 &idp.issuer,
                 ENTRY,
@@ -629,12 +629,12 @@ mod tests {
     async fn dynamodb_vector_rbac_intersection_and_static_session_caller_id() {
         let idp = MockOidcIdp::start().await;
         let mut cfg = loopback_cfg();
-        cfg.oidc = Some(idp.oidc_config());
-        cfg.rbac = Some(Arc::new(RbacPolicy::new(RbacSettings {
+        cfg.providers.oidc = Some(idp.oidc_config());
+        cfg.providers.rbac = Some(Arc::new(RbacPolicy::new(RbacSettings {
             scopes: vec!["groups".into()], default_role: None,
             policy_csv: "g, groups:devs, role:data\np, role:data, tables, get, orders_*, allow\np, role:data, tables, put, orders_pub, allow\np, role:data, tables, get, orders_secret, deny\np, role:data, vectors, get, docs_*, allow\np, role:data, credentials, create, arn:aws:iam::123456789012:role/multi-service, allow".into(),
         }).unwrap()));
-        cfg.initial_mappings = vec![
+        cfg.providers.initial_mappings = vec![
             rmap(
                 &idp.issuer,
                 ENTRY,

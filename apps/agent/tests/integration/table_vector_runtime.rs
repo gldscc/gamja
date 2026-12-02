@@ -202,7 +202,7 @@ fn durable_table_hybrid_vector_rpcs_restart_and_metrics() -> Result<()> {
 
     {
         let mut cfg = base_cfg(&img, TOK, true);
-        cfg.max_blocking_workers = 8;
+        cfg.network.max_blocking_workers = 8;
         let node = AgentNode::start(cfg)?;
         let tr = node.table_runtime().unwrap();
         tr.create_table(&base_schema(901, "docs-vector", false))?;

@@ -76,7 +76,7 @@ impl Read for PartsReader {
                 if record.dataset != self.dataset
                     || record.part.number != number
                     || record.part.version != 1
-                    || record.part.bytes > self.state.config.max_object_bytes
+                    || record.part.bytes > self.state.config.limits.max_object_bytes
                     || selected.e_tag.as_ref().and_then(s3s::dto::ETag::as_strong)
                         != Some(record.part.etag.as_str())
                 {
@@ -86,6 +86,7 @@ impl Read for PartsReader {
                 let object = self
                     .state
                     .config
+                    .multipart
                     .persistent_state
                     .parts
                     .head_object(
@@ -110,6 +111,7 @@ impl Read for PartsReader {
             let mut cursor = io::Cursor::new(&mut output[..size]);
             self.state
                 .config
+                .multipart
                 .persistent_state
                 .parts
                 .get_range(&current.object, current.offset, size as u64, &mut cursor)

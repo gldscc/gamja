@@ -63,13 +63,13 @@ async fn start(
     pers: PersistentState,
 ) -> Running {
     let mut cfg = Config::new(path.to_owned(), pers);
-    cfg.buckets.extend([
+    cfg.security.buckets.extend([
         ("test-bucket".into(), DatasetId(1)),
         ("hidden-bucket".into(), DatasetId(2)),
     ]);
-    cfg.credential_provider = Some(prov);
-    (cfg.max_object_bytes, cfg.max_spool_bytes) = (8 << 20, 64 << 20);
-    cfg.request_timeout = Duration::from_secs(10);
+    cfg.security.credential_provider = Some(prov);
+    (cfg.limits.max_object_bytes, cfg.limits.max_spool_bytes) = (8 << 20, 64 << 20);
+    cfg.limits.request_timeout = Duration::from_secs(10);
     Running::serve_config(store, cfg).await
 }
 
@@ -296,8 +296,8 @@ async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
     let store = Arc::new(MemoryStore::default());
     let prov = Arc::new(Provider::default());
     let mut cfg = Config::new(tmp.path().into(), memory_persistent_state());
-    cfg.credential_provider = Some(prov.clone());
-    cfg.bucket_directory = Some(Arc::new(Buckets(
+    cfg.security.credential_provider = Some(prov.clone());
+    cfg.security.bucket_directory = Some(Arc::new(Buckets(
         Mutex::default(),
         store.clone(),
         AtomicU64::new(0),

@@ -75,7 +75,7 @@ pub fn promote_groups_parallel(
             let handles: Vec<_> = clusters
                 .iter()
                 .map(|cluster| {
-                    let group = cluster.config.group_id;
+                    let group = cluster.meta.config.group_id;
                     (
                         group,
                         scope.spawn(move || (group, cluster.promote_from_cluster_epoch(epoch))),

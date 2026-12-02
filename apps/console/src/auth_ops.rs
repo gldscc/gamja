@@ -503,7 +503,7 @@ mod tests {
     async fn workload_oidc_config_seeds_hot_reloads_and_preserves_across_scim_rotate() -> Result<()>
     {
         let mut cfg = auth::Config::new("https://console.example.test")?;
-        cfg.workload_oidc = vec![WorkloadOidcConfig::new(
+        cfg.providers.workload_oidc = vec![WorkloadOidcConfig::new(
             "k8s-initial",
             "https://k8s-init.example.test",
             vec!["gamja-sts".into()],

@@ -106,15 +106,15 @@ async fn read_admission_bounds_opens_bad_meta_terminal_error_and_cancel() {
         dir.path().join("spool"),
         crate::test_support::in_memory_persistent_state(),
     );
-    cfg.buckets.insert("bucket".into(), DatasetId(7));
-    cfg.credentials.push(crate::Credential {
+    cfg.security.buckets.insert("bucket".into(), DatasetId(7));
+    cfg.security.credentials.push(crate::Credential {
         access_key: "key".into(),
         secret_key: "secret".into(),
         buckets: vec!["bucket".into()],
         read: true,
         write: true,
     });
-    cfg.stream_buffer_bytes = 4096;
+    cfg.limits.stream_buffer_bytes = 4096;
     let gw = Gateway::new(be.clone(), cfg).unwrap();
 
     let (r1, _) = gw.open_with_meta(DatasetId(7), "one".into()).await.unwrap();

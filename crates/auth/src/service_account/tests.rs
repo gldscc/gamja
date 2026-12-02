@@ -33,19 +33,20 @@ async fn test_auth(
     map: Option<Mapping>,
 ) -> Result<Arc<Authority>> {
     let mut cfg = loopback_cfg();
-    cfg.public_origin = url::Url::parse(ORIGIN).unwrap();
-    cfg.oidc = Some(OidcConfig::new(ISS, "console"));
-    cfg.bootstrap_admin_password = Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
-    cfg.max_service_accounts = max_sa;
+    cfg.network.public_origin = url::Url::parse(ORIGIN).unwrap();
+    cfg.providers.oidc = Some(OidcConfig::new(ISS, "console"));
+    cfg.providers.bootstrap_admin_password =
+        Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
+    cfg.limits.max_service_accounts = max_sa;
     if let Some(csv) = rbac {
-        cfg.rbac = Some(Arc::new(RbacPolicy::new(RbacSettings {
+        cfg.providers.rbac = Some(Arc::new(RbacPolicy::new(RbacSettings {
             scopes: vec!["groups".into()],
             default_role: None,
             policy_csv: csv.into(),
         })?));
     }
     if let Some(m) = map {
-        cfg.initial_mappings = vec![m];
+        cfg.providers.initial_mappings = vec![m];
     }
     Authority::new(store, cfg).await
 }
@@ -180,9 +181,9 @@ fn key_format_secret_redaction_and_config_bounds() -> Result<()> {
     assert!(!format!("{c:?}").contains("super-secret") && format!("{c:?}").contains("[REDACTED]"));
     assert!(!format!("{r:?}").contains("171") && format!("{r:?}").contains("[REDACTED]"));
     let mut cfg = loopback_cfg();
-    assert!(cfg.max_service_accounts == 2048 && cfg.validate().is_ok());
+    assert!(cfg.limits.max_service_accounts == 2048 && cfg.validate().is_ok());
     for bad in [0, 65_537] {
-        cfg.max_service_accounts = bad;
+        cfg.limits.max_service_accounts = bad;
         assert!(cfg.validate().is_err());
     }
     Ok(())

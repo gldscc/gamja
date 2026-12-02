@@ -204,7 +204,7 @@ impl Authority {
             Kind::Credential,
             key(&access)?,
             &issued,
-            self.config.max_credentials,
+            self.config.limits.max_credentials,
         )
         .await?;
         if expires <= crate::now()? {

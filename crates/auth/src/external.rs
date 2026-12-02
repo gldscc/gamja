@@ -64,7 +64,7 @@ impl Authority {
 
     /// Validate and atomically swap live OIDC/SAML/SCIM configuration without restarting.
     pub async fn reload_external_auth(&self, next: ExternalAuthState) -> Result<()> {
-        next.validate(self.config.allow_insecure_loopback)?;
+        next.validate(self.config.network.allow_insecure_loopback)?;
         self.oidc_client.clear_caches().await;
         self.external_auth.store(Arc::new(next));
         Ok(())
@@ -74,7 +74,7 @@ impl Authority {
     pub async fn test_oidc_discovery(&self, issuer_url: &str) -> OidcDiscoveryTestResp {
         match self
             .oidc_client
-            .probe_discovery(issuer_url, self.config.allow_insecure_loopback)
+            .probe_discovery(issuer_url, self.config.network.allow_insecure_loopback)
             .await
         {
             Ok(doc) => OidcDiscoveryTestResp {
@@ -104,9 +104,17 @@ impl Authority {
     ) -> Result<SamlConfig> {
         let xml_body = self
             .oidc_client
-            .fetch_bounded_text(metadata_url, self.config.allow_insecure_loopback, 64 * 1024)
+            .fetch_bounded_text(
+                metadata_url,
+                self.config.network.allow_insecure_loopback,
+                64 * 1024,
+            )
             .await?;
-        parse_saml_idp_metadata_xml(&xml_body, sp_entity_id, self.config.allow_insecure_loopback)
+        parse_saml_idp_metadata_xml(
+            &xml_body,
+            sp_entity_id,
+            self.config.network.allow_insecure_loopback,
+        )
     }
 }
 

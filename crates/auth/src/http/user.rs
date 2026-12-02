@@ -27,7 +27,7 @@ impl Authority {
         B: BodyExt<Data = Bytes>,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        if self.config.console.is_none() {
+        if self.config.ports.console.is_none() {
             return Err(Error::NotFound);
         }
         let _permit = self.enter()?;
@@ -63,7 +63,7 @@ impl Authority {
         {
             return Err(Error::InvalidArgument("catalog request exceeds bounds"));
         }
-        let Some(catalog) = self.config.user_catalog.clone() else {
+        let Some(catalog) = self.config.ports.user_catalog.clone() else {
             return json(&serde_json::json!({"buckets":[],"objects":[],"next_cursor":null}));
         };
         let names = catalog.buckets();
@@ -89,7 +89,7 @@ impl Authority {
             .collect();
         let Some(bucket) = q.bucket else {
             return json(
-                &serde_json::json!({"buckets":visible,"endpoint":self.config.s3_endpoint}),
+                &serde_json::json!({"buckets":visible,"endpoint":self.config.network.s3_endpoint}),
             );
         };
         if !visible.contains(&bucket) {
@@ -136,7 +136,7 @@ impl Authority {
             .next_cursor
             .map(|after| self.seal_cursor(cookie, &bucket, &q.prefix, &revision, &after))
             .transpose()?;
-        let enabled = self.config.user_objects.is_some();
+        let enabled = self.config.ports.user_objects.is_some();
         let directory = format!("arn:aws:s3:::{}/{}", bucket, q.prefix);
         let can_upload =
             enabled && access.allows(contracts::iam_actions::s3::PUT_OBJECT, &directory);
@@ -160,7 +160,7 @@ impl Authority {
             })
             .collect::<Result<Vec<_>>>()?;
         catalog_json(
-            &serde_json::json!({"objects":objects,"prefixes":page.prefixes,"next_cursor":page.next_cursor,"can_upload":can_upload,"can_mkdir":can_upload&&self.config.user_objects.as_ref().is_some_and(|p|p.supports_mkdir(&bucket)),"max_upload_bytes":self.config.uploads.as_ref().map_or(super::storage::MAX_UPLOAD,|p|p.max_bytes()),"resumable":self.config.uploads.is_some()}),
+            &serde_json::json!({"objects":objects,"prefixes":page.prefixes,"next_cursor":page.next_cursor,"can_upload":can_upload,"can_mkdir":can_upload&&self.config.ports.user_objects.as_ref().is_some_and(|p|p.supports_mkdir(&bucket)),"max_upload_bytes":self.config.ports.uploads.as_ref().map_or(super::storage::MAX_UPLOAD,|p|p.max_bytes()),"resumable":self.config.ports.uploads.is_some()}),
         )
     }
 }

@@ -310,7 +310,10 @@ impl Running {
     }
     async fn start_native(pool: &pool::Pool, path: &Path) -> Self {
         let st = native_state(pool);
-        Self::start_cfg(pool.user_objects(), path, |c| c.persistent_state = st).await
+        Self::start_cfg(pool.user_objects(), path, |c| {
+            c.multipart.persistent_state = st;
+        })
+        .await
     }
     async fn start_cfg(
         store: Arc<dyn ObjectService>,
@@ -318,17 +321,19 @@ impl Running {
         adj: impl FnOnce(&mut Config),
     ) -> Self {
         let mut cfg = Config::new(path.to_owned(), memory_persistent_state());
-        cfg.buckets.insert("test-bucket".into(), DatasetId(1));
-        cfg.credentials.push(Credential {
+        cfg.security
+            .buckets
+            .insert("test-bucket".into(), DatasetId(1));
+        cfg.security.credentials.push(Credential {
             access_key: ACCESS.into(),
             secret_key: SECRET.into(),
             buckets: vec!["test-bucket".into()],
             read: true,
             write: true,
         });
-        (cfg.max_object_bytes, cfg.max_spool_bytes) = (8 << 20, 64 << 20);
-        cfg.request_timeout = Duration::from_secs(10);
-        (cfg.max_active_requests, cfg.max_connections) = (4, 64);
+        (cfg.limits.max_object_bytes, cfg.limits.max_spool_bytes) = (8 << 20, 64 << 20);
+        cfg.limits.request_timeout = Duration::from_secs(10);
+        (cfg.limits.max_active_requests, cfg.limits.max_connections) = (4, 64);
         adj(&mut cfg);
         Self::serve_config(store, cfg).await
     }
@@ -642,7 +647,10 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
         records: recs.clone(),
         parts,
     };
-    let srv = Running::start_cfg(pool.user_objects(), &tr, |c| c.persistent_state = st).await;
+    let srv = Running::start_cfg(pool.user_objects(), &tr, |c| {
+        c.multipart.persistent_state = st
+    })
+    .await;
     assert!(!tr.join("uploads").exists() && !tr.join("objects").exists());
 
     // 1. Failed part publication leaves recovery intent; retry + abort restore exact quota.
@@ -798,7 +806,7 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
             }),
             parts: pool.tenant_protocol_objects("s3-parts").unwrap(),
         };
-        let srv = Running::start_cfg(be.clone(), &tmp, |c| c.persistent_state = st).await;
+        let srv = Running::start_cfg(be.clone(), &tmp, |c| c.multipart.persistent_state = st).await;
         let id = srv.init_mpu("replay", &[]).await;
         let etag = srv
             .part("replay", &id, 1, b"completed body", &[])
@@ -825,7 +833,7 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
         let pool = pool::Pool::open(&[img], volume::Limits::default()).unwrap();
         let be = open_be(&pool, false);
         let st = native_state(&pool);
-        let srv = Running::start_cfg(be.clone(), &tmp, |c| c.persistent_state = st).await;
+        let srv = Running::start_cfg(be.clone(), &tmp, |c| c.multipart.persistent_state = st).await;
         let rep = srv.done_mpu("replay", &id, &xml, &[]).await;
         assert!(rep.status == 200 && rep.tag("ETag") == orig_etag);
         assert_eq!(
@@ -899,7 +907,7 @@ async fn signed_http_objects_iam_policy_crc64_and_multipart_abort() {
     let json = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"*"},{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::test-bucket/private/*"}]}"#;
     let policy = s3::Policy::from_json(json).unwrap();
     let srv = Running::start_cfg(store, dir.path(), |c| {
-        c.policies.insert(ACCESS.into(), policy);
+        c.security.policies.insert(ACCESS.into(), policy);
     })
     .await;
 

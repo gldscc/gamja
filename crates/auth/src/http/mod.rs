@@ -66,9 +66,9 @@ impl Authority {
         shutdown_timeout: Duration,
     ) -> Result<RunningServer> {
         if !address.ip().is_loopback()
-            && (self.config.public_origin.scheme() != "https"
-                || (self.config.trusted_proxy_ips.is_empty()
-                    && self.config.trusted_proxy_cidrs.is_empty()))
+            && (self.config.network.public_origin.scheme() != "https"
+                || (self.config.network.trusted_proxy_ips.is_empty()
+                    && self.config.network.trusted_proxy_cidrs.is_empty()))
         {
             return Err(Error::InvalidArgument(
                 "nonloopback authority listener requires HTTPS origin and trusted proxy networks",
@@ -228,7 +228,7 @@ impl Authority {
             .unwrap_or("")
             .to_owned();
         let query = request.uri().query().unwrap_or("").to_owned();
-        let console_navigation = self.config.console.is_some()
+        let console_navigation = self.config.ports.console.is_some()
             && header_str(&request, "accept").is_some_and(|v| v.contains("text/html"));
         validate_http_route_request(&method, &path, &query, &request, &self.config)?;
 
@@ -338,7 +338,7 @@ impl Authority {
     {
         self.require_admin_rbac(cookie, csrf, "system", "get", "placement")
             .await?;
-        let console = self.config.console.as_ref().ok_or(Error::NotFound)?;
+        let console = self.config.ports.console.as_ref().ok_or(Error::NotFound)?;
         let value = console
             .preview_placement(body(request).await?.to_vec())
             .await?;
@@ -356,7 +356,7 @@ impl Authority {
         B::Error: std::error::Error + Send + Sync + 'static,
     {
         self.require_admin(cookie, Some(csrf)).await?;
-        let console = self.config.console.as_ref().ok_or(Error::NotFound)?;
+        let console = self.config.ports.console.as_ref().ok_or(Error::NotFound)?;
         let bytes = body(request).await?;
         if bytes.len() > 4096 {
             return Err(Error::InvalidArgument("management request exceeds4KiB"));
@@ -365,13 +365,14 @@ impl Authority {
             let access = self.session_access(cookie, Some(csrf)).await?;
             let request: serde_json::Value = serde_json::from_slice(&bytes)
                 .map_err(|_| Error::InvalidArgument("invalid operation request"))?;
-            let group = self
-                .config
-                .console_group
-                .as_deref()
-                .ok_or(Error::InvalidArgument(
-                    "console group binding required for RBAC",
-                ))?;
+            let group =
+                self.config
+                    .providers
+                    .console_group
+                    .as_deref()
+                    .ok_or(Error::InvalidArgument(
+                        "console group binding required for RBAC",
+                    ))?;
             let command = &request["command"];
             let (resource, action, object) = crate::rbac::operation(
                 command["operation"].as_str().unwrap_or(""),
@@ -401,7 +402,7 @@ impl Authority {
         B::Error: std::error::Error + Send + Sync + 'static,
     {
         let (session_id, access) = self.admin_context(cookie, Some(csrf)).await?;
-        let console = self.config.console.as_ref().ok_or(Error::NotFound)?;
+        let console = self.config.ports.console.as_ref().ok_or(Error::NotFound)?;
         let bytes = body(request).await?;
         if bytes.len() > 16 * 1024 {
             return Err(Error::InvalidArgument("admin op request exceeds 16 KiB"));
@@ -414,7 +415,7 @@ impl Authority {
             let target = op["target_node_id"]
                 .as_str()
                 .or_else(|| op["token_id"].as_str())
-                .or(self.config.console_group.as_deref())
+                .or(self.config.providers.console_group.as_deref())
                 .unwrap_or("*");
             let (resource, action, object) = crate::rbac::operation(action_name, target, None)
                 .ok_or(Error::InvalidArgument("unknown admin operation"))?;
@@ -464,7 +465,14 @@ fn validate_http_route_request<B>(
         && !(path == "/auth/dav/credentials" && request.headers().contains_key("authorization"))
         && (path.starts_with("/auth/") || path.starts_with("/console/api/"))
         && header_str(request, "origin")
-            != Some(config.public_origin.origin().ascii_serialization().as_str())
+            != Some(
+                config
+                    .network
+                    .public_origin
+                    .origin()
+                    .ascii_serialization()
+                    .as_str(),
+            )
     {
         return Err(Error::Unauthorized);
     }

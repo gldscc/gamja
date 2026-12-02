@@ -204,14 +204,15 @@ async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Resul
                 .with_namespace("identity", Arc::new(MemState::default())),
         );
     let agent = start_multiplex(ServerConfig::loopback(0, TOKEN), services)?;
-    let make_cfg = || RegistryGatewayConfig {
-        bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-        metrics_bind: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
-        public_origin: "http://127.0.0.1:5000".into(),
-        allow_insecure_loopback: true,
-        work_directory: Some(unused_spool.clone()),
-        cdc_dedup_min_bytes: 64 * 1024,
-        bootstrap: Some(BootstrapSettings {
+    let make_cfg = || {
+        let mut cfg = RegistryGatewayConfig::default();
+        cfg.base.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        cfg.base.metrics_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        cfg.origin.public_origin = "http://127.0.0.1:5000".into();
+        cfg.origin.allow_insecure_loopback = true;
+        cfg.work_directory = Some(unused_spool.clone());
+        cfg.limits.cdc_dedup_min_bytes = 64 * 1024;
+        cfg.base.bootstrap = Some(BootstrapSettings {
             controller_seeds: Vec::new(),
             join_token: None,
             pki_dir: None,
@@ -220,8 +221,8 @@ async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Resul
             tls_dir: None,
             agent_token: Some(TOKEN.into()),
             agent_token_file: None,
-        }),
-        ..RegistryGatewayConfig::default()
+        });
+        cfg
     };
     let gw =
         RegistryGatewayNode::start_with_authorizer(make_cfg(), Some(Arc::new(AllowAll))).await?;

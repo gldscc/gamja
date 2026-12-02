@@ -78,7 +78,7 @@ impl Authority {
         query: &str,
         cookie: &str,
     ) -> Result<Option<Response<Full<Bytes>>>> {
-        let Some(console) = &self.config.console else {
+        let Some(console) = &self.config.ports.console else {
             return Ok(None);
         };
         if method == Method::GET && (path == "/" || path == "/console") {

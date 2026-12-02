@@ -51,16 +51,37 @@ pub struct PersistentState {
     pub parts: Arc<dyn ObjectService>,
 }
 
-#[derive(Clone)]
-pub struct Config {
+#[derive(Clone, Default)]
+pub struct S3SecurityConfig {
     pub buckets: BTreeMap<String, DatasetId>,
     pub bucket_directory: Option<Arc<dyn contracts::containers::Directory>>,
     pub credentials: Vec<Credential>,
     pub credential_provider: Option<Arc<dyn crate::CredentialProvider>>,
     pub policies: BTreeMap<String, crate::Policy>,
+}
+
+#[derive(Clone)]
+pub struct S3MultipartConfig {
     /// Gateway lock directory and bounded spill fallback for unreserved or large request bodies.
     pub multipart_dir: PathBuf,
     pub persistent_state: PersistentState,
+    pub max_multipart_uploads: usize,
+    pub multipart_ttl: Duration,
+}
+
+impl S3MultipartConfig {
+    pub fn new(multipart_dir: PathBuf, persistent_state: PersistentState) -> Self {
+        Self {
+            multipart_dir,
+            persistent_state,
+            max_multipart_uploads: 1024,
+            multipart_ttl: Duration::from_secs(86400),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct S3LimitsConfig {
     pub max_connections: usize,
     pub max_active_requests: usize,
     /// Bounded blocking publication/metadata work; standalone runtime capacity is caller-owned.
@@ -70,45 +91,53 @@ pub struct Config {
     /// Reusable payload buffers including queued and in-flight frames.
     pub stream_buffer_bytes: usize,
     pub stream_buffer_count: usize,
-    pub memory_reserve: Option<Arc<MemoryReserve>>,
-    /// Preserve the native reservation's identity when publishing a verified buffered PUT.
-    pub put_memory_reserve: Option<Arc<PutMemoryReserve>>,
-    pub node_credits: Option<Arc<contracts::admission::Credits>>,
-    /// Reserve bytes on ingress and acquire a node request slot for storage work.
-    pub staged_credits: bool,
     pub max_object_bytes: u64,
     /// Aggregate byte cap across in-flight staged request bodies and durable multipart uploads.
     pub max_spool_bytes: u64,
-    pub max_multipart_uploads: usize,
     pub request_timeout: Duration,
-    pub multipart_ttl: Duration,
 }
 
-impl Config {
-    pub fn new(multipart_dir: PathBuf, persistent_state: PersistentState) -> Self {
+impl Default for S3LimitsConfig {
+    fn default() -> Self {
         Self {
-            buckets: BTreeMap::new(),
-            bucket_directory: None,
-            credentials: Vec::new(),
-            credential_provider: None,
-            policies: BTreeMap::new(),
-            multipart_dir,
-            persistent_state,
             max_connections: 64,
             max_active_requests: 4,
             storage_workers: 2,
             read_workers: 2,
             stream_buffer_bytes: 64 * 1024,
             stream_buffer_count: 2,
-            memory_reserve: None,
-            put_memory_reserve: None,
-            node_credits: None,
-            staged_credits: false,
             max_object_bytes: 5 * 1024 * 1024 * 1024,
             max_spool_bytes: 16 * 1024 * 1024 * 1024,
-            max_multipart_uploads: 1024,
             request_timeout: Duration::from_secs(300),
-            multipart_ttl: Duration::from_secs(86400),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct S3AdmissionConfig {
+    pub memory_reserve: Option<Arc<MemoryReserve>>,
+    /// Preserve the native reservation's identity when publishing a verified buffered PUT.
+    pub put_memory_reserve: Option<Arc<PutMemoryReserve>>,
+    pub node_credits: Option<Arc<contracts::admission::Credits>>,
+    /// Reserve bytes on ingress and acquire a node request slot for storage work.
+    pub staged_credits: bool,
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub security: S3SecurityConfig,
+    pub multipart: S3MultipartConfig,
+    pub limits: S3LimitsConfig,
+    pub admission: S3AdmissionConfig,
+}
+
+impl Config {
+    pub fn new(multipart_dir: PathBuf, persistent_state: PersistentState) -> Self {
+        Self {
+            security: S3SecurityConfig::default(),
+            multipart: S3MultipartConfig::new(multipart_dir, persistent_state),
+            limits: S3LimitsConfig::default(),
+            admission: S3AdmissionConfig::default(),
         }
     }
 }
@@ -120,24 +149,27 @@ pub(super) fn validate(config: &Config, internal: bool) -> Result<()> {
 }
 
 fn validate_limits(config: &Config, internal: bool) -> Result<()> {
-    if (!internal && config.buckets.is_empty() && config.bucket_directory.is_none())
-        || config.buckets.len() > 128
-        || !internal && config.credentials.is_empty() && config.credential_provider.is_none()
-        || config.credentials.len() > 128
-        || config.max_connections == 0
-        || config.max_active_requests == 0
-        || config.storage_workers == 0
-        || config.storage_workers > 64
-        || config.read_workers == 0
-        || config.read_workers > 64
-        || !(4096..=256 * 1024).contains(&config.stream_buffer_bytes)
-        || !(1..=8).contains(&config.stream_buffer_count)
-        || config.max_object_bytes == 0
-        || config.max_object_bytes > i64::MAX as u64
-        || config.max_spool_bytes < config.max_object_bytes
-        || config.max_multipart_uploads == 0
-        || config.request_timeout.is_zero()
-        || config.multipart_ttl.is_zero()
+    let sec = &config.security;
+    let lim = &config.limits;
+    let mp = &config.multipart;
+    if (!internal && sec.buckets.is_empty() && sec.bucket_directory.is_none())
+        || sec.buckets.len() > 128
+        || !internal && sec.credentials.is_empty() && sec.credential_provider.is_none()
+        || sec.credentials.len() > 128
+        || lim.max_connections == 0
+        || lim.max_active_requests == 0
+        || lim.storage_workers == 0
+        || lim.storage_workers > 64
+        || lim.read_workers == 0
+        || lim.read_workers > 64
+        || !(4096..=256 * 1024).contains(&lim.stream_buffer_bytes)
+        || !(1..=8).contains(&lim.stream_buffer_count)
+        || lim.max_object_bytes == 0
+        || lim.max_object_bytes > i64::MAX as u64
+        || lim.max_spool_bytes < lim.max_object_bytes
+        || mp.max_multipart_uploads == 0
+        || lim.request_timeout.is_zero()
+        || mp.multipart_ttl.is_zero()
     {
         return Err(Error::InvalidArgument(
             "invalid S3 limits, bucket map, or credential configuration",
@@ -147,13 +179,13 @@ fn validate_limits(config: &Config, internal: bool) -> Result<()> {
 }
 
 fn validate_buckets_and_credentials(config: &Config) -> Result<BTreeSet<String>> {
-    for bucket in config.buckets.keys() {
+    for bucket in config.security.buckets.keys() {
         if !s3s::path::check_bucket_name(bucket) {
             return Err(Error::InvalidArgument("invalid S3 bucket name"));
         }
     }
     let mut access_keys = BTreeSet::new();
-    for credential in &config.credentials {
+    for credential in &config.security.credentials {
         validate_non_empty_len(
             &credential.access_key,
             MAX_IDENTIFIER_BYTES,
@@ -165,7 +197,7 @@ fn validate_buckets_and_credentials(config: &Config) -> Result<BTreeSet<String>>
             || credential
                 .buckets
                 .iter()
-                .any(|bucket| !config.buckets.contains_key(bucket))
+                .any(|bucket| !config.security.buckets.contains_key(bucket))
         {
             return Err(Error::InvalidArgument("invalid S3 credential grant"));
         }
@@ -174,18 +206,18 @@ fn validate_buckets_and_credentials(config: &Config) -> Result<BTreeSet<String>>
 }
 
 fn validate_policies(config: &Config, access_keys: &BTreeSet<String>) -> Result<()> {
-    if config.policies.len() > 128 {
+    if config.security.policies.len() > 128 {
         return Err(Error::InvalidArgument(
             "S3 policy refers to unknown credential",
         ));
     }
-    for key in config.policies.keys() {
+    for key in config.security.policies.keys() {
         validate_max_len(
             key,
             MAX_IDENTIFIER_BYTES,
             "S3 policy refers to unknown credential",
         )?;
-        if config.credential_provider.is_none() && !access_keys.contains(key) {
+        if config.security.credential_provider.is_none() && !access_keys.contains(key) {
             return Err(Error::InvalidArgument(
                 "S3 policy refers to unknown credential",
             ));
@@ -195,17 +227,18 @@ fn validate_policies(config: &Config, access_keys: &BTreeSet<String>) -> Result<
 }
 
 pub(super) fn prepare_workspace(config: &Config) -> Result<(std::fs::File, Arc<Quota>)> {
-    std::fs::create_dir_all(config.multipart_dir.join("temporary"))?;
+    let mp = &config.multipart;
+    std::fs::create_dir_all(mp.multipart_dir.join("temporary"))?;
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(config.multipart_dir.join(".gateway.lock"))?;
+        .open(mp.multipart_dir.join(".gateway.lock"))?;
     lock.try_lock()
         .map_err(|_| Error::Conflict("S3 workspace is already in use".to_owned()))?;
-    if config.multipart_dir.join("uploads").exists()
-        && std::fs::read_dir(config.multipart_dir.join("uploads"))?
+    if mp.multipart_dir.join("uploads").exists()
+        && std::fs::read_dir(mp.multipart_dir.join("uploads"))?
             .next()
             .is_some()
     {
@@ -214,13 +247,13 @@ pub(super) fn prepare_workspace(config: &Config) -> Result<(std::fs::File, Arc<Q
         ));
     }
     // The workspace belongs to this gateway. Incomplete transient spill files are never objects.
-    for entry in std::fs::read_dir(config.multipart_dir.join("temporary"))? {
+    for entry in std::fs::read_dir(mp.multipart_dir.join("temporary"))? {
         let entry = entry?;
         if entry.file_type()?.is_file() {
             std::fs::remove_file(entry.path())?;
         }
     }
-    let used = crate::multipart::initialize(&config.persistent_state)?;
-    let quota = Arc::new(Quota::with_used(used, config.max_spool_bytes)?);
+    let used = crate::multipart::initialize(&mp.persistent_state)?;
+    let quota = Arc::new(Quota::with_used(used, config.limits.max_spool_bytes)?);
     Ok((lock, quota))
 }

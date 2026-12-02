@@ -65,9 +65,9 @@ impl WebdavGatewayNode {
         )?);
 
         let mut auth_cfg = config.build_auth_config()?;
-        auth_cfg.containers = Some(catalog);
-        auth_cfg.user_files = Some(remote_storage);
-        auth_cfg.webdav = Some(dav_gateway);
+        auth_cfg.ports.containers = Some(catalog);
+        auth_cfg.ports.user_files = Some(remote_storage);
+        auth_cfg.ports.webdav = Some(dav_gateway);
 
         let authority = auth::Authority::new(identity_state, auth_cfg).await?;
         let drain_timeout = Duration::from_secs(config.drain_timeout_seconds);

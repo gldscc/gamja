@@ -31,7 +31,7 @@ impl Authority {
         if now >= noa.saturating_add(skew) {
             return Err(Error::Unauthorized);
         }
-        let sp_id = config.resolved_sp_entity_id(&self.config.public_origin);
+        let sp_id = config.resolved_sp_entity_id(&self.config.network.public_origin);
         let audience_ok = conditions
             .children_elements()
             .filter(|el| el.local == "AudienceRestriction")

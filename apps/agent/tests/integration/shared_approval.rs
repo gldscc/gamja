@@ -36,12 +36,12 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     }
     let addr = free_addrs(1)[0];
     let mut cfg = base_cfg(&img, TOK, false);
-    cfg.node_id = "sigkill-agent-1".into();
-    cfg.rpc_bind = addr;
-    cfg.max_blocking_workers = 4;
-    cfg.buckets_enabled = true;
-    cfg.shares_enabled = true;
-    cfg.buckets = BTreeMap::from([("archive".into(), 10)]);
+    cfg.identity.node_id = "sigkill-agent-1".into();
+    cfg.network.rpc_bind = addr;
+    cfg.network.max_blocking_workers = 4;
+    cfg.datasets.buckets_enabled = true;
+    cfg.datasets.shares_enabled = true;
+    cfg.datasets.buckets = BTreeMap::from([("archive".into(), 10)]);
     cfg.nfs_root = Some(NfsRootConfig {
         dataset: 20,
         create: true,

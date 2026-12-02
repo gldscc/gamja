@@ -288,8 +288,8 @@ pub fn free_addr() -> (SocketAddr, String) {
 }
 pub fn loopback_cfg(origin: &str, pw: Option<&str>) -> Config {
     let mut cfg = Config::new(origin).unwrap();
-    cfg.allow_insecure_loopback = true;
-    cfg.bootstrap_admin_password = pw.map(secret);
+    cfg.network.allow_insecure_loopback = true;
+    cfg.providers.bootstrap_admin_password = pw.map(secret);
     cfg
 }
 pub fn rbac_policy(scopes: &[&str], csv: &str) -> Arc<auth::rbac::Policy> {
@@ -543,8 +543,8 @@ impl MockIdp {
         let mut cfg = loopback_cfg("http://127.0.0.1:33333", None);
         let mut oidc = OidcConfig::new(&self.issuer, "console");
         oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
-        cfg.oidc = Some(oidc);
-        cfg.initial_mappings = vec![mapping(&self.issuer)];
+        cfg.providers.oidc = Some(oidc);
+        cfg.providers.initial_mappings = vec![mapping(&self.issuer)];
         cfg
     }
 }

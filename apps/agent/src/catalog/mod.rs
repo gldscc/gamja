@@ -113,8 +113,8 @@ impl Catalog {
             gates: std::array::from_fn(|_| Gate::default()),
             epoch: AtomicU64::new(control.epoch),
             root_nfs_dataset: config.nfs_root.as_ref().map(|n| n.dataset),
-            buckets_enabled: config.buckets_enabled,
-            shares_enabled: config.shares_enabled,
+            buckets_enabled: config.datasets.buckets_enabled,
+            shares_enabled: config.datasets.shares_enabled,
         });
         if let Some(f) = root_nfs_files {
             f.set_inode_limit(LOCAL_INODE_MAX).map_err(map_fs)?;
@@ -128,7 +128,7 @@ impl Catalog {
                 this.files_count.fetch_add(1, Ordering::Relaxed);
             }
         }
-        for (name, dataset) in &config.buckets {
+        for (name, dataset) in &config.datasets.buckets {
             this.seed(Container {
                 kind: Kind::Bucket,
                 name: name.clone(),

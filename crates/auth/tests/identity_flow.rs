@@ -210,7 +210,7 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
     }
     let mut cfg = loopback_cfg(ORG, Some("a-strong-bootstrap-password"));
     let lc = live.clone();
-    cfg.memory_reserve = Some(Arc::new(move |b| {
+    cfg.ports.memory_reserve = Some(Arc::new(move |b| {
         assert!(b >= 19 << 20 && lc.fetch_add(1, Ordering::SeqCst) == 0);
         Ok(Box::new(Lease(lc.clone())))
     }));
@@ -373,7 +373,7 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
         .is_err()
     );
     let mut bad_ttl = idp.config();
-    bad_ttl.oidc.as_mut().unwrap().cache_ttl = Duration::from_secs(7200);
+    bad_ttl.providers.oidc.as_mut().unwrap().cache_ttl = Duration::from_secs(7200);
     assert!(
         Authority::new(Arc::new(Memory::default()), bad_ttl)
             .await
@@ -391,7 +391,7 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
 
     *idp.st.jwks.lock() = json!({"keys": []});
     let mut cfg = idp.config();
-    cfg.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(30);
+    cfg.providers.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(30);
     let auth = Authority::new(Arc::new(Memory::default()), cfg)
         .await
         .unwrap();
@@ -405,7 +405,7 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
 
     idp.st.fail.store(1, Ordering::SeqCst);
     let mut cfg = idp.config();
-    cfg.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(120);
+    cfg.providers.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(120);
     let auth = Authority::new(Arc::new(Memory::default()), cfg)
         .await
         .unwrap();
@@ -432,7 +432,7 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
     // Cached kid verifies promptly while unknown kid JWKS refresh sleeps.
     *idp.st.jwks.lock() = json!({"keys":[{"kty":"OKP","crv":"Ed25519","kid":"kid-known","alg":"EdDSA","use":"sig","x":URL_SAFE_NO_PAD.encode(idp.key.verifying_key().to_bytes())}]});
     let mut cfg = idp.config();
-    cfg.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(10);
+    cfg.providers.oidc.as_mut().unwrap().refresh_cooldown = Duration::from_millis(10);
     let auth = Authority::new(Arc::new(Memory::default()), cfg)
         .await
         .unwrap();
@@ -544,13 +544,13 @@ async fn oidc_catalog_rbac_cursor_sealing_folder_pagination_and_dynamic_admin_re
 
     // 1. Ordinary OIDC catalog + dynamic admin toggle.
     let mut cfg = idp.config();
-    cfg.bootstrap_admin_password = Some(secret("local-admin-only-test-password"));
-    cfg.console = Some(Arc::new(NullConsole));
-    cfg.user_catalog = Some(Arc::new(TestCatalog(Arc::new(AtomicUsize::new(0)), false)));
+    cfg.providers.bootstrap_admin_password = Some(secret("local-admin-only-test-password"));
+    cfg.ports.console = Some(Arc::new(NullConsole));
+    cfg.ports.user_catalog = Some(Arc::new(TestCatalog(Arc::new(AtomicUsize::new(0)), false)));
     let mut ord = mapping(&idp.issuer);
     ord.console_admin = false;
     ord.policy_json = json!({"Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::data"},{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::data/*"},{"Effect":"Deny","Action":"s3:DeleteObject","Resource":"*"}]}).to_string();
-    cfg.initial_mappings = vec![ord.clone()];
+    cfg.providers.initial_mappings = vec![ord.clone()];
     let auth = Authority::new(Arc::new(Memory::default()), cfg)
         .await
         .unwrap();
@@ -626,11 +626,11 @@ async fn oidc_catalog_rbac_cursor_sealing_folder_pagination_and_dynamic_admin_re
     let csv = "g, groups:operators, role:v\np, role:v, admin, access, *, allow\np, role:v, system, get, status, allow\np, role:v, devices, get, test-group/0, allow\np, role:v, buckets, get, data, allow\np, role:v, objects, get, data/*, allow\np, role:v, objects, get, data/team/private/*, deny\np, role:v, objects, get, data/hidden/*, deny\np, role:v, objects, get, data/other/*, deny";
     let mk_cfg = |csv: &str| {
         let mut c = idp.config();
-        c.initial_mappings.clear();
-        c.console_group = Some("test-group".into());
-        c.console = Some(Arc::new(ScopedConsole(cmds.clone())));
-        c.user_catalog = Some(Arc::new(TestCatalog(calls.clone(), true)));
-        c.rbac = Some(rbac_policy(&["groups", "realm_access.roles"], csv));
+        c.providers.initial_mappings.clear();
+        c.providers.console_group = Some("test-group".into());
+        c.ports.console = Some(Arc::new(ScopedConsole(cmds.clone())));
+        c.ports.user_catalog = Some(Arc::new(TestCatalog(calls.clone(), true)));
+        c.providers.rbac = Some(rbac_policy(&["groups", "realm_access.roles"], csv));
         c
     };
     let auth = Authority::new(state.clone(), mk_cfg(csv)).await.unwrap();

@@ -200,11 +200,11 @@ impl Storage for Tree {
 
 fn files_cfg(idp: &MockIdp, tree: Arc<Tree>) -> Config {
     let mut c = idp.config();
-    c.initial_mappings.clear();
-    c.console = Some(Arc::new(NullConsole));
-    c.user_files = Some(tree.clone());
-    c.user_objects = Some(tree);
-    c.rbac = Some(rbac_policy(
+    c.providers.initial_mappings.clear();
+    c.ports.console = Some(Arc::new(NullConsole));
+    c.ports.user_files = Some(tree.clone());
+    c.ports.user_objects = Some(tree);
+    c.providers.rbac = Some(rbac_policy(
         &["groups"],
         "g, groups:operators, role:user\np, role:user, shares, get, dataset-7, allow\np, role:user, files, list, dataset-7/, allow\np, role:user, files, *, dataset-7/docs/*, allow\np, role:user, objects, *, data/docs/*, allow",
     ));
@@ -286,7 +286,7 @@ fn file_and_object_http_operations_streaming_isolation_and_cancel_lease() {
         impl Drop for Lease { fn drop(&mut self) { self.0.fetch_sub(self.1, Ordering::SeqCst); } }
         let mut cfg = files_cfg(&idp, gated.clone());
         let obs = charged.clone();
-        cfg.memory_reserve = Some(Arc::new(move |n| { obs.fetch_add(n, Ordering::SeqCst); Ok(Box::new(Lease(obs.clone(), n))) }));
+        cfg.ports.memory_reserve = Some(Arc::new(move |n| { obs.fetch_add(n, Ordering::SeqCst); Ok(Box::new(Lease(obs.clone(), n))) }));
         let auth = Authority::new(Arc::new(Memory::default()), cfg).await.unwrap();
         let sess = oidc_session(&idp, &auth).await;
         let sc = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));

@@ -96,14 +96,14 @@ pub(crate) fn reserve_buffered(
 ) -> Option<PutBuffer> {
     if length == 0
         || length > contracts::MAX_BUFFERED_PUT_BYTES
-        || length as u64 > config.max_object_bytes
+        || length as u64 > config.limits.max_object_bytes
     {
         return None;
     }
-    let memory = if allow_native && let Some(reserve) = &config.put_memory_reserve {
+    let memory = if allow_native && let Some(reserve) = &config.admission.put_memory_reserve {
         PutMemory::Native(reserve(length).ok()?)
     } else {
-        PutMemory::Generic(config.memory_reserve.as_ref()?(length).ok()?)
+        PutMemory::Generic(config.admission.memory_reserve.as_ref()?(length).ok()?)
     };
     PutBuffer::with_capacity(length, memory)
 }

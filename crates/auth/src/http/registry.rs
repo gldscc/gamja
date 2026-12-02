@@ -81,12 +81,12 @@ impl Authority {
         B: BodyExt<Data = Bytes>,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        if self.config.console.is_none() {
+        if self.config.ports.console.is_none() {
             return Err(Error::NotFound);
         }
         let _permit = self.enter()?;
         let policy = self.session_access(cookie, Some(csrf)).await?;
-        let Some(port) = self.config.user_registry.clone() else {
+        let Some(port) = self.config.ports.user_registry.clone() else {
             return json(&serde_json::json!({"configured":false,"items":[],"next_cursor":null}));
         };
         let identity = self.session_identity(cookie).await?;

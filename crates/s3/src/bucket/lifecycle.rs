@@ -11,6 +11,7 @@ pub(crate) async fn create(
     let dir = g
         .state
         .config
+        .security
         .bucket_directory
         .clone()
         .ok_or_else(|| s3s::s3_error!(NotImplemented))?;
@@ -37,6 +38,7 @@ pub(crate) async fn delete(
     let dir = g
         .state
         .config
+        .security
         .bucket_directory
         .clone()
         .ok_or_else(|| s3s::s3_error!(NotImplemented))?;

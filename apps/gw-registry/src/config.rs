@@ -1,18 +1,15 @@
 //! Configuration for stateless `gamja-gw-registry` (TOML + environment overrides).
 
-use contracts::registry::RegistryRole;
+use contracts::{registry::RegistryRole, validation::RejectUnknownFields};
 use gateway_kit::{
-    BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, OriginSecurity, OriginSecurityView,
-    OriginSecurityViewMut, RuntimeLimits, TransferBounds, TransferLimits, default_agent_wait_secs,
-    default_connections, default_drain_secs, default_metrics_bind, default_public_origin,
-    default_spool_bytes, default_stream_bytes, default_stream_count, default_workers, load_env,
-    loopback_addr, read_config,
+    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, OriginSecurity, RuntimeLimits, TransferBounds,
+    TransferLimits, TransferLimitsWire, load_env, loopback_addr, read_config,
 };
 use model::{DatasetId, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -70,8 +67,9 @@ pub type OidcSettings = auth::OidcVerifierSettings;
 pub type AuthSettings = auth::RegistryAuthFileSettings;
 
 /// Connection, stream-buffer, manifest, blob, upload, and CDC storage limits for `gamja-gw-registry`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct RegistryStorageLimits {
+    #[serde(flatten)]
     pub stream: TransferLimits,
     pub max_blob_bytes: u64,
     pub max_patch_bytes: u64,
@@ -80,6 +78,39 @@ pub struct RegistryStorageLimits {
     pub max_uploads: usize,
     pub upload_ttl_seconds: u64,
     pub cdc_dedup_min_bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct RegistryStorageBoundsWire {
+    #[serde(default = "default_blob_bytes")]
+    max_blob_bytes: u64,
+    #[serde(default = "default_patch_bytes")]
+    max_patch_bytes: u64,
+    #[serde(default = "default_manifest_bytes")]
+    max_manifest_bytes: usize,
+    #[serde(default = "default_manifest_memory")]
+    manifest_memory_bytes: usize,
+    #[serde(default = "default_uploads")]
+    max_uploads: usize,
+    #[serde(default = "default_ttl_secs")]
+    upload_ttl_seconds: u64,
+    #[serde(default = "default_cdc_dedup_min_bytes")]
+    cdc_dedup_min_bytes: u64,
+}
+
+impl RegistryStorageBoundsWire {
+    fn into_limits(self, stream: TransferLimitsWire) -> RegistryStorageLimits {
+        RegistryStorageLimits {
+            stream: stream.into_limits(default_active(), default_timeout_secs()),
+            max_blob_bytes: self.max_blob_bytes,
+            max_patch_bytes: self.max_patch_bytes,
+            max_manifest_bytes: self.max_manifest_bytes,
+            manifest_memory_bytes: self.manifest_memory_bytes,
+            max_uploads: self.max_uploads,
+            upload_ttl_seconds: self.upload_ttl_seconds,
+            cdc_dedup_min_bytes: self.cdc_dedup_min_bytes,
+        }
+    }
 }
 
 impl Default for RegistryStorageLimits {
@@ -165,219 +196,78 @@ fn validate_registry_roles(roles: &[RegistryRole]) -> Result<()> {
 
 /// Top-level configuration for `gamja-gw-registry`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "RegistryGatewayConfigWire")]
 pub struct RegistryGatewayConfig {
-    #[serde(default = "default_bind")]
-    pub bind: SocketAddr,
-    #[serde(default = "default_metrics_bind")]
-    pub metrics_bind: Option<SocketAddr>,
-    #[serde(default = "default_public_origin")]
-    pub public_origin: String,
+    #[serde(flatten)]
+    pub base: BaseConfig,
+    #[serde(flatten)]
+    pub origin: OriginSecurity,
+    #[serde(flatten)]
+    pub runtime: RuntimeLimits,
+    #[serde(flatten)]
+    pub limits: RegistryStorageLimits,
     /// Legacy optional config field accepted for backwards compatibility with existing TOML
     /// manifests; ignored at runtime because upload staging is fully stateless via
     /// `registry::PersistentState`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_directory: Option<PathBuf>,
     #[serde(default)]
-    pub allow_insecure_loopback: bool,
-    #[serde(default)]
-    pub trusted_proxy_ips: Vec<IpAddr>,
-    #[serde(default)]
-    pub trusted_proxy_cidrs: Vec<String>,
-    #[serde(default)]
     pub roles: Vec<RegistryRole>,
     #[serde(default)]
     pub auth: AuthSettings,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bootstrap: Option<BootstrapSettings>,
-    #[serde(default = "default_connections")]
-    pub max_connections: usize,
-    #[serde(default = "default_active")]
-    pub max_active_requests: usize,
-    #[serde(default = "default_workers")]
-    pub storage_workers: usize,
-    #[serde(default = "default_workers")]
-    pub max_blocking_workers: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub io_worker_threads: Option<usize>,
-    #[serde(default = "default_stream_bytes")]
-    pub stream_buffer_bytes: usize,
-    #[serde(default = "default_stream_count")]
-    pub stream_buffer_count: usize,
-    #[serde(default = "default_timeout_secs")]
-    pub request_timeout_seconds: u64,
-    #[serde(default = "default_drain_secs")]
-    pub drain_timeout_seconds: u64,
-    #[serde(default = "default_blob_bytes")]
-    pub max_blob_bytes: u64,
-    #[serde(default = "default_patch_bytes")]
-    pub max_patch_bytes: u64,
-    #[serde(default = "default_manifest_bytes")]
-    pub max_manifest_bytes: usize,
-    #[serde(default = "default_manifest_memory")]
-    pub manifest_memory_bytes: usize,
-    #[serde(default = "default_uploads")]
-    pub max_uploads: usize,
-    #[serde(default = "default_spool_bytes")]
-    pub max_spool_bytes: u64,
-    #[serde(default = "default_ttl_secs")]
-    pub upload_ttl_seconds: u64,
-    #[serde(default = "default_agent_wait_secs")]
-    pub agent_wait_seconds: u64,
-    #[serde(default = "default_cdc_dedup_min_bytes")]
-    pub cdc_dedup_min_bytes: u64,
+}
+
+#[derive(Deserialize)]
+struct RegistryGatewayConfigWire {
+    #[serde(flatten)]
+    base: BaseConfigWire,
+    #[serde(flatten)]
+    origin: OriginSecurity,
+    #[serde(flatten)]
+    runtime: RuntimeLimits,
+    #[serde(flatten)]
+    stream: TransferLimitsWire,
+    #[serde(flatten)]
+    limits: RegistryStorageBoundsWire,
+    #[serde(default)]
+    work_directory: Option<PathBuf>,
+    #[serde(default)]
+    roles: Vec<RegistryRole>,
+    #[serde(default)]
+    auth: AuthSettings,
+    #[serde(flatten)]
+    _deny_unknown: RejectUnknownFields,
+}
+
+impl From<RegistryGatewayConfigWire> for RegistryGatewayConfig {
+    fn from(w: RegistryGatewayConfigWire) -> Self {
+        Self {
+            base: w.base.into_base(default_bind()),
+            origin: w.origin,
+            runtime: w.runtime,
+            limits: w.limits.into_limits(w.stream),
+            work_directory: w.work_directory,
+            roles: w.roles,
+            auth: w.auth,
+        }
+    }
 }
 
 impl Default for RegistryGatewayConfig {
     fn default() -> Self {
-        let base = BaseConfig::with_bind(default_bind());
-        let runtime = RuntimeLimits::default();
-        let origin = OriginSecurity::default();
-        let storage = RegistryStorageLimits::default();
         Self {
-            bind: base.bind,
-            metrics_bind: base.metrics_bind,
-            public_origin: origin.public_origin,
+            base: BaseConfig::with_bind(default_bind()),
+            origin: OriginSecurity::default(),
+            runtime: RuntimeLimits::default(),
+            limits: RegistryStorageLimits::default(),
             work_directory: None,
-            allow_insecure_loopback: origin.allow_insecure_loopback,
-            trusted_proxy_ips: origin.trusted_proxy_ips,
-            trusted_proxy_cidrs: origin.trusted_proxy_cidrs,
             roles: Vec::new(),
             auth: AuthSettings::default(),
-            bootstrap: base.bootstrap,
-            max_connections: storage.stream.max_connections,
-            max_active_requests: storage.stream.max_active_requests,
-            storage_workers: storage.stream.storage_workers,
-            max_blocking_workers: runtime.max_blocking_workers,
-            io_worker_threads: runtime.io_worker_threads,
-            stream_buffer_bytes: storage.stream.stream_buffer_bytes,
-            stream_buffer_count: storage.stream.stream_buffer_count,
-            request_timeout_seconds: storage.stream.request_timeout_seconds,
-            drain_timeout_seconds: base.drain_timeout_seconds,
-            max_blob_bytes: storage.max_blob_bytes,
-            max_patch_bytes: storage.max_patch_bytes,
-            max_manifest_bytes: storage.max_manifest_bytes,
-            manifest_memory_bytes: storage.manifest_memory_bytes,
-            max_uploads: storage.max_uploads,
-            max_spool_bytes: storage.stream.max_spool_bytes,
-            upload_ttl_seconds: storage.upload_ttl_seconds,
-            agent_wait_seconds: base.agent_wait_seconds,
-            cdc_dedup_min_bytes: storage.cdc_dedup_min_bytes,
         }
     }
 }
 
 impl RegistryGatewayConfig {
-    /// Borrow the shared base gateway settings (`bind`, metrics, drain, agent wait, bootstrap).
-    pub fn base(&self) -> BaseView<'_> {
-        BaseView {
-            bind: self.bind,
-            metrics_bind: self.metrics_bind,
-            drain_timeout_seconds: self.drain_timeout_seconds,
-            agent_wait_seconds: self.agent_wait_seconds,
-            bootstrap: self.bootstrap.as_ref(),
-        }
-    }
-
-    /// Materialize an owned [`BaseConfig`] snapshot of the shared base fields.
-    pub fn to_base_config(&self) -> BaseConfig {
-        self.base().to_owned_config()
-    }
-
-    /// Return the shared async runtime worker limits.
-    pub const fn runtime_limits(&self) -> RuntimeLimits {
-        RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
-    }
-
-    /// Borrow the shared origin/TLS and trusted-proxy security fields.
-    pub fn origin_view(&self) -> OriginSecurityView<'_> {
-        OriginSecurityView {
-            public_origin: &self.public_origin,
-            allow_insecure_loopback: self.allow_insecure_loopback,
-            trusted_proxy_ips: &self.trusted_proxy_ips,
-            trusted_proxy_cidrs: &self.trusted_proxy_cidrs,
-        }
-    }
-
-    /// Snapshot the origin/TLS and trusted-proxy security domain settings.
-    pub fn origin_security(&self) -> OriginSecurity {
-        self.origin_view().to_owned_config()
-    }
-
-    /// Apply a cohesive [`OriginSecurity`] block.
-    pub fn with_origin_security(mut self, origin: OriginSecurity) -> Self {
-        self.public_origin = origin.public_origin;
-        self.allow_insecure_loopback = origin.allow_insecure_loopback;
-        self.trusted_proxy_ips = origin.trusted_proxy_ips;
-        self.trusted_proxy_cidrs = origin.trusted_proxy_cidrs;
-        self
-    }
-
-    /// Snapshot the shared streaming connection, worker, buffer, timeout, and spool limits.
-    pub const fn stream_limits(&self) -> TransferLimits {
-        TransferLimits {
-            max_connections: self.max_connections,
-            max_active_requests: self.max_active_requests,
-            storage_workers: self.storage_workers,
-            stream_buffer_bytes: self.stream_buffer_bytes,
-            stream_buffer_count: self.stream_buffer_count,
-            request_timeout_seconds: self.request_timeout_seconds,
-            max_spool_bytes: self.max_spool_bytes,
-        }
-    }
-
-    /// Snapshot the registry storage, buffer, manifest, and upload limits.
-    pub const fn storage_limits(&self) -> RegistryStorageLimits {
-        RegistryStorageLimits {
-            stream: self.stream_limits(),
-            max_blob_bytes: self.max_blob_bytes,
-            max_patch_bytes: self.max_patch_bytes,
-            max_manifest_bytes: self.max_manifest_bytes,
-            manifest_memory_bytes: self.manifest_memory_bytes,
-            max_uploads: self.max_uploads,
-            upload_ttl_seconds: self.upload_ttl_seconds,
-            cdc_dedup_min_bytes: self.cdc_dedup_min_bytes,
-        }
-    }
-
-    /// Apply a cohesive [`RegistryStorageLimits`] block.
-    pub const fn with_storage_limits(mut self, limits: RegistryStorageLimits) -> Self {
-        self.max_connections = limits.stream.max_connections;
-        self.max_active_requests = limits.stream.max_active_requests;
-        self.storage_workers = limits.stream.storage_workers;
-        self.stream_buffer_bytes = limits.stream.stream_buffer_bytes;
-        self.stream_buffer_count = limits.stream.stream_buffer_count;
-        self.request_timeout_seconds = limits.stream.request_timeout_seconds;
-        self.max_blob_bytes = limits.max_blob_bytes;
-        self.max_patch_bytes = limits.max_patch_bytes;
-        self.max_manifest_bytes = limits.max_manifest_bytes;
-        self.manifest_memory_bytes = limits.manifest_memory_bytes;
-        self.max_uploads = limits.max_uploads;
-        self.max_spool_bytes = limits.stream.max_spool_bytes;
-        self.upload_ttl_seconds = limits.upload_ttl_seconds;
-        self.cdc_dedup_min_bytes = limits.cdc_dedup_min_bytes;
-        self
-    }
-
-    fn base_mut(&mut self) -> BaseViewMut<'_> {
-        BaseViewMut {
-            bind: &mut self.bind,
-            metrics_bind: &mut self.metrics_bind,
-            drain_timeout_seconds: &mut self.drain_timeout_seconds,
-            agent_wait_seconds: &mut self.agent_wait_seconds,
-            bootstrap: &mut self.bootstrap,
-        }
-    }
-
-    fn origin_view_mut(&mut self) -> OriginSecurityViewMut<'_> {
-        OriginSecurityViewMut {
-            public_origin: &mut self.public_origin,
-            allow_insecure_loopback: &mut self.allow_insecure_loopback,
-            trusted_proxy_ips: &mut self.trusted_proxy_ips,
-            trusted_proxy_cidrs: &mut self.trusted_proxy_cidrs,
-        }
-    }
-
     pub fn read(path: &Path) -> Result<Self> {
         read_config(
             path,
@@ -401,8 +291,8 @@ impl RegistryGatewayConfig {
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        self.base_mut().apply_env(&env, &BASE_SPEC)?;
-        self.origin_view_mut().apply_env(
+        self.base.apply_env(&env, &BASE_SPEC)?;
+        self.origin.apply_env(
             &env,
             &["GAMJA_REGISTRY_PUBLIC_ORIGIN", "GAMJA_PUBLIC_ORIGIN"],
         )?;
@@ -415,51 +305,49 @@ impl RegistryGatewayConfig {
         }
         env.set_parsed(
             "GAMJA_REGISTRY_CDC_DEDUP_MIN_BYTES",
-            &mut self.cdc_dedup_min_bytes,
+            &mut self.limits.cdc_dedup_min_bytes,
             "invalid GAMJA_REGISTRY_CDC_DEDUP_MIN_BYTES",
         )
     }
 
-    pub fn origin(&self) -> Result<url::Url> {
-        self.origin_view().parse_origin(self.bind)
+    pub fn origin_url(&self) -> Result<url::Url> {
+        self.origin.parse_origin(self.base.bind)
     }
 
     pub fn build_auth_config(&self) -> Result<auth::Config> {
         let network = auth::AuthNetworkConfig::from_parts(
-            &self.public_origin,
-            self.allow_insecure_loopback,
-            &self.trusted_proxy_ips,
-            &self.trusted_proxy_cidrs,
+            &self.origin.public_origin,
+            self.origin.allow_insecure_loopback,
+            &self.origin.trusted_proxy_ips,
+            &self.origin.trusted_proxy_cidrs,
             None,
         )?;
         self.auth.to_auth_config(network)
     }
 
     pub fn build_registry_config(&self) -> registry::Config {
-        self.storage_limits()
-            .build_registry_config(self.public_origin.clone())
+        self.limits
+            .build_registry_config(self.origin.public_origin.clone())
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base().build_bootstrap_config(BASE_SPEC.service_name)
+        self.base.build_bootstrap_config(BASE_SPEC.service_name)
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.origin()?;
+        self.origin_url()?;
         self.build_auth_config()?;
-        let storage = self.storage_limits();
-        storage
+        self.limits
             .stream
-            .validate(&storage.stream_bounds(), BASE_SPEC.invalid_limits_err)?;
+            .validate(&self.limits.stream_bounds(), BASE_SPEC.invalid_limits_err)?;
         self.build_registry_config().validate()?;
-        self.origin_view().validate_proxy_exposure(
-            self.bind,
+        self.origin.validate_proxy_exposure(
+            self.base.bind,
             "non-loopback gamja-gw-registry requires trusted_proxy_ips or trusted_proxy_cidrs",
         )?;
-        self.runtime_limits()
-            .validate(64, BASE_SPEC.invalid_limits_err)?;
+        self.runtime.validate(64, BASE_SPEC.invalid_limits_err)?;
         validate_registry_roles(&self.roles)?;
-        self.base().validate(&BASE_SPEC)
+        self.base.validate(&BASE_SPEC)
     }
 }
 
@@ -470,8 +358,10 @@ mod tests {
     #[test]
     fn io_worker_threads_is_backward_compatible_and_validated() {
         let legacy: RegistryGatewayConfig = toml::from_str("").unwrap();
-        assert!(legacy.io_worker_threads.is_none());
+        assert!(legacy.runtime.io_worker_threads.is_none());
         assert!(legacy.work_directory.is_none());
+        assert_eq!(legacy.base.bind, default_bind());
+        assert_eq!(legacy.limits.stream.request_timeout_seconds, 60);
         legacy.validate().unwrap();
         let with_legacy_dir: RegistryGatewayConfig =
             toml::from_str("work_directory = \"/var/spool/gamja/registry\"\n").unwrap();
@@ -483,33 +373,32 @@ mod tests {
         assert!(
             serde_json::from_str::<RegistryGatewayConfig>("{}")
                 .unwrap()
+                .runtime
                 .io_worker_threads
                 .is_none()
         );
         let over: RegistryGatewayConfig = toml::from_str("io_worker_threads = 6\n").unwrap();
-        assert_eq!(over.io_worker_threads, Some(6));
+        assert_eq!(over.runtime.io_worker_threads, Some(6));
         over.validate().unwrap();
         assert_eq!(
             serde_json::from_str::<RegistryGatewayConfig>(r#"{"io_worker_threads":4}"#)
                 .unwrap()
+                .runtime
                 .io_worker_threads,
             Some(4)
         );
+        assert!(toml::from_str::<RegistryGatewayConfig>("unknown_field = 1\n").is_err());
+        assert!(serde_json::from_str::<RegistryGatewayConfig>(r#"{"unknown_field":1}"#).is_err());
         for bad in [0, 65] {
-            assert!(
-                RegistryGatewayConfig {
-                    io_worker_threads: Some(bad),
-                    ..Default::default()
-                }
-                .validate()
-                .is_err()
-            );
+            let mut cfg = RegistryGatewayConfig::default();
+            cfg.runtime.io_worker_threads = Some(bad);
+            assert!(cfg.validate().is_err());
         }
     }
 
     #[test]
     fn registry_domain_sub_configs_round_trip_and_validate() {
-        let storage = RegistryStorageLimits {
+        let limits = RegistryStorageLimits {
             stream: TransferLimits {
                 max_connections: 16,
                 request_timeout_seconds: 90,
@@ -522,11 +411,17 @@ mod tests {
             trusted_proxy_cidrs: vec!["10.0.0.0/8".to_owned()],
             ..OriginSecurity::default()
         };
-        let cfg = RegistryGatewayConfig::default()
-            .with_origin_security(origin.clone())
-            .with_storage_limits(storage);
-        assert_eq!(cfg.origin_security(), origin);
-        assert_eq!(cfg.storage_limits(), storage);
+        let cfg = RegistryGatewayConfig {
+            origin: origin.clone(),
+            limits,
+            ..RegistryGatewayConfig::default()
+        };
+        assert_eq!(cfg.origin, origin);
+        assert_eq!(cfg.limits, limits);
         cfg.validate().unwrap();
+        let serialized = toml::to_string(&cfg).unwrap();
+        let reparsed: RegistryGatewayConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed.origin, origin);
+        assert_eq!(reparsed.limits, limits);
     }
 }

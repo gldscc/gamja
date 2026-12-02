@@ -61,7 +61,7 @@ impl Authority {
         peer: IpAddr,
     ) -> Result<crate::webdav::Reply> {
         let admission = self.enter()?;
-        let service = self.config.webdav.clone().ok_or(Error::NotFound)?;
+        let service = self.config.ports.webdav.clone().ok_or(Error::NotFound)?;
         if !self.config.accepts_transport(
             peer,
             request
@@ -77,7 +77,12 @@ impl Authority {
         {
             return Err(Error::Unauthorized);
         }
-        let origin = self.config.public_origin.origin().ascii_serialization();
+        let origin = self
+            .config
+            .network
+            .public_origin
+            .origin()
+            .ascii_serialization();
         if headers
             .get("origin")
             .is_some_and(|v| v.to_str().ok() != Some(origin.as_str()))
@@ -174,7 +179,7 @@ impl Authority {
         csrf: &str,
     ) -> Result<Response<Full<Bytes>>> {
         let _request = self.enter()?;
-        if self.config.webdav.is_none() {
+        if self.config.ports.webdav.is_none() {
             return Err(Error::NotFound);
         }
         let (principal, expires) = if let Some(header) = request.headers().get("authorization") {

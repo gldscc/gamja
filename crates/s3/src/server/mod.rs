@@ -9,7 +9,10 @@ mod router;
 pub(crate) mod staging;
 pub(crate) mod util;
 
-pub use config::{Config, Credential, MemoryReserve, PersistentState, PutMemoryReserve};
+pub use config::{
+    Config, Credential, MemoryReserve, PersistentState, PutMemoryReserve, S3AdmissionConfig,
+    S3LimitsConfig, S3MultipartConfig, S3SecurityConfig,
+};
 pub use middleware::{
     HttpMiddleware, MiddlewareDecision, MiddlewareError, RequestMeta, RequestScope,
     current_request_scope, with_request_scope_async, with_request_scope_sync,
@@ -179,8 +182,8 @@ impl Gateway {
     ) -> Result<Self> {
         config::validate(&config, internal)?;
         let (lock, quota) = config::prepare_workspace(&config)?;
-        let workers = Arc::new(Semaphore::new(config.storage_workers));
-        let read_workers = Arc::new(Semaphore::new(config.read_workers));
+        let workers = Arc::new(Semaphore::new(config.limits.storage_workers));
+        let read_workers = Arc::new(Semaphore::new(config.limits.read_workers));
         Ok(Self {
             background: false,
             state: Arc::new(State {

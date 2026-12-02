@@ -100,6 +100,7 @@ pub(super) fn load<T: DeserializeOwned>(
 ) -> S3Result<Option<Loaded<T>>> {
     let Some(bytes) = state
         .config
+        .multipart
         .persistent_state
         .records
         .load(key)
@@ -153,7 +154,12 @@ pub(super) fn apply(state: &crate::server::State, changes: &[StateMutation]) -> 
             "invalid native multipart batch",
         ));
     }
-    state.config.persistent_state.records.apply(changes)
+    state
+        .config
+        .multipart
+        .persistent_state
+        .records
+        .apply(changes)
 }
 pub(super) fn error(error: model::Error) -> s3s::S3Error {
     match error {
@@ -235,7 +241,7 @@ pub(super) fn load_part(
     if part.value.dataset != upload.dataset
         || part.value.part.version != 1
         || part.value.part.number != number
-        || part.value.part.bytes > state.config.max_object_bytes
+        || part.value.part.bytes > state.config.limits.max_object_bytes
         || part.value.part.etag.len() != 32
         || !part
             .value

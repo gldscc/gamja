@@ -68,7 +68,7 @@ impl Authority {
             .clone()
             .try_acquire_owned()
             .map_err(|_| Error::ResourceExhausted("password worker busy".into()))?;
-        let reservation = if let Some(reserve) = &self.config.memory_reserve {
+        let reservation = if let Some(reserve) = &self.config.ports.memory_reserve {
             Some(reserve(ARGON_MEMORY as usize * 1024 + 1024 * 1024)?)
         } else {
             None
