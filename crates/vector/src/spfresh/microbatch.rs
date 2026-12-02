@@ -257,8 +257,10 @@ impl MicroBatchFusion {
                         if now >= deadline {
                             break;
                         }
-                        let (next_g, wait_res) =
-                            self.cv.wait_timeout(guard, deadline - now).recover();
+                        let (next_g, wait_res) = self
+                            .cv
+                            .wait_timeout(guard, deadline.saturating_duration_since(now))
+                            .recover();
                         guard = next_g;
                         if wait_res.timed_out() {
                             break;

@@ -2,6 +2,7 @@
 
 use super::eval::RuleCondition;
 use crate::policy::{ActionTier, Tier1Action};
+use contracts::serde_defaults::default_true;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, path::Path};
 
@@ -210,10 +211,6 @@ pub enum RuleActionSpec {
     Advisory {
         recommendation: String,
     },
-}
-
-const fn default_true() -> bool {
-    true
 }
 
 impl RuleActionSpec {

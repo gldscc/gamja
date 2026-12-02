@@ -9,6 +9,7 @@ use std::{
 
 use contracts::{
     ObjectService, StateStore,
+    serde_defaults::default_true,
     validation::{MAX_IDENTIFIER_BYTES, validate_max_len, validate_non_empty_len},
 };
 use model::{DatasetId, Error, Result};
@@ -18,10 +19,6 @@ use super::staging::Quota;
 /// Shared owner charge retained until the final stream frame is dropped.
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
 pub type PutMemoryReserve = dyn Fn(usize) -> Result<Box<dyn std::any::Any + Send>> + Send + Sync;
-
-const fn default_true() -> bool {
-    true
-}
 
 /// A grant is explicitly scoped to named configured buckets. Empty grants allow nothing.
 #[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]

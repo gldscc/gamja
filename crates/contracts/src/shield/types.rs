@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 //! Zero-ms Ransomware Entropy Kill-Switch & Immutable WORM Snapshot contracts.
 
-use crate::events::{CloudEvent, EventSeverity};
+use crate::{
+    events::{CloudEvent, EventSeverity},
+    serde_defaults::default_true,
+};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -37,10 +40,6 @@ pub const MAX_WORM_RETAIN_SECS: u64 = 10 * 365 * 86_400;
 
 /// Maximum sliding-window duration in seconds (24 hours).
 pub const MAX_SHIELD_WINDOW_SECS: u64 = 86_400;
-
-const fn default_true() -> bool {
-    true
-}
 
 const fn default_compression_ratio_floor() -> f64 {
     0.96

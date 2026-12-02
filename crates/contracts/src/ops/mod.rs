@@ -7,6 +7,7 @@ pub mod auth;
 pub mod table_telemetry;
 pub mod telemetry;
 
+use crate::serde_defaults::default_true;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -26,10 +27,6 @@ pub use telemetry::{
 
 /// Reserved internal operations namespace prefix in data `volume::Store` (never Raft `controller.img`).
 pub const OPS_KEY_PREFIX: &[u8] = b"\x82ops/";
-
-const fn default_true() -> bool {
-    true
-}
 
 /// Hardware-derived zero-knob runtime resource limits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

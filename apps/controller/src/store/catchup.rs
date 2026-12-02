@@ -15,6 +15,10 @@ use std::{
 
 const FRAME_HEADER_BYTES: usize = 36;
 
+/// Hard ceiling on `catchup.log` file size read into memory on replay (`4 * MAX_CATCHUP_LOG_BYTES`,
+/// 16 MiB) to defend against corrupted or externally bloated log files causing unbounded OOM.
+pub(super) const MAX_CATCHUP_LOG_FILE_BYTES: usize = MAX_CATCHUP_LOG_BYTES * 4;
+
 type BatchMap = BTreeMap<u64, (ReplicatedBatch, Bytes)>;
 
 #[cfg(test)]
@@ -113,11 +117,28 @@ fn decode_next_frame(raw: &[u8], frame_start: usize) -> Result<DecodedFrame> {
 }
 
 fn replay_log_file(path: &Path) -> Result<(BatchMap, usize)> {
+    replay_log_file_bounded(path, MAX_CATCHUP_LOG_FILE_BYTES)
+}
+
+fn replay_log_file_bounded(path: &Path, max_bytes: usize) -> Result<(BatchMap, usize)> {
     let mut batches = BTreeMap::new();
     let mut approx_bytes = 0usize;
-    let mut file = File::open(path)?;
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)?;
+    let file = File::open(path)?;
+    let meta_len = file.metadata()?.len();
+    if meta_len > max_bytes as u64 {
+        return Err(Error::ResourceExhausted(format!(
+            "catchup.log size ({meta_len} bytes) exceeds {max_bytes}-byte replay bound"
+        )));
+    }
+    let mut raw = Vec::with_capacity(meta_len as usize);
+    file.take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > max_bytes {
+        return Err(Error::ResourceExhausted(format!(
+            "catchup.log read ({} bytes) exceeds {max_bytes}-byte replay bound",
+            raw.len()
+        )));
+    }
 
     let mut pos = 0usize;
     let mut valid_end = 0usize;
@@ -307,5 +328,36 @@ impl CatchupLog {
         }
         self.approx_bytes = total;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn replay_log_file_rejects_oversized_file_without_unbounded_read() {
+        let dir = tempdir().unwrap();
+
+        // Sparse file exceeding MAX_CATCHUP_LOG_FILE_BYTES fails closed on CatchupLog::open.
+        let sparse_path = dir.path().join("oversized.log");
+        let sparse = File::create(&sparse_path).unwrap();
+        sparse
+            .set_len((MAX_CATCHUP_LOG_FILE_BYTES + 1) as u64)
+            .unwrap();
+        drop(sparse);
+        assert!(matches!(
+            CatchupLog::open(sparse_path),
+            Err(Error::ResourceExhausted(_))
+        ));
+
+        // Real file exceeding a tight custom bound also fails closed via replay_log_file_bounded.
+        let small_path = dir.path().join("bounded.log");
+        fs::write(&small_path, [0xABu8; 65]).unwrap();
+        assert!(matches!(
+            replay_log_file_bounded(&small_path, 64),
+            Err(Error::ResourceExhausted(_))
+        ));
     }
 }

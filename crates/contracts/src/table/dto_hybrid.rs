@@ -8,6 +8,7 @@ use super::{
         validate_schema_attr_name,
     },
 };
+use crate::serde_defaults::default_true;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
@@ -272,10 +273,6 @@ impl QueryPlanInfo {
         }
         Ok(())
     }
-}
-
-const fn default_true() -> bool {
-    true
 }
 
 const fn default_top_k() -> usize {

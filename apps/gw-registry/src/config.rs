@@ -3,9 +3,10 @@
 use contracts::registry::RegistryRole;
 use gateway_kit::{
     EnvReader, GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
-    GatewayRuntimeLimits, default_agent_wait_secs, default_drain_secs, default_metrics_bind,
-    default_spool_bytes, default_stream_bytes, default_stream_count, default_workers,
-    load_gateway_config_from_env, loopback_addr, read_gateway_config_file,
+    GatewayRuntimeLimits, default_agent_wait_secs, default_connections, default_drain_secs,
+    default_metrics_bind, default_public_origin, default_spool_bytes, default_stream_bytes,
+    default_stream_count, default_workers, load_gateway_config_from_env, loopback_addr,
+    read_gateway_config_file,
 };
 use model::{DatasetId, Error, Result};
 use serde::{Deserialize, Serialize};
@@ -33,12 +34,6 @@ pub const REGISTRY_SYSTEM_DATASET: DatasetId = DatasetId(u64::MAX);
 
 const fn default_bind() -> SocketAddr {
     loopback_addr(5000)
-}
-fn default_public_origin() -> String {
-    "https://registry.gamja.local".to_owned()
-}
-const fn default_connections() -> usize {
-    32
 }
 const fn default_active() -> usize {
     8

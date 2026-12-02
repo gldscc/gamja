@@ -56,7 +56,11 @@ impl Tail {
         }
         self.pending |= record.total_us >= threshold;
         self.recent.push_back(record);
-        if !self.pending || self.last_capture.is_some_and(|last| now - last < COOLDOWN) {
+        if !self.pending
+            || self
+                .last_capture
+                .is_some_and(|last| now.saturating_duration_since(last) < COOLDOWN)
+        {
             return None;
         }
         // While the output thread owns the other buffer, continue recording
