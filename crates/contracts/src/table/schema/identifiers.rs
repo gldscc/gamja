@@ -49,31 +49,7 @@ pub const MAX_PARTITION_BOUNDARY_BYTES: usize = 2048;
 /// Maximum partitions tracked in a single table directory snapshot.
 pub const MAX_PARTITIONS_PER_TABLE: usize = 4096;
 
-/// Deterministic nonzero numeric identifier for a logical table.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(transparent)]
-pub struct TableId(pub u64);
-
-impl TableId {
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-
-    pub fn validate(self) -> Result<()> {
-        if self.0 == 0 {
-            return Err(Error::InvalidArgument("table ID must be nonzero"));
-        }
-        Ok(())
-    }
-}
-
-impl fmt::Display for TableId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
+pub use crate::ops::table_telemetry::TableId;
 
 /// Validated DynamoDB-compatible table name (`3..=255` ASCII `[a-zA-Z0-9_.-]`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

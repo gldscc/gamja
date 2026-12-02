@@ -7,15 +7,20 @@ publish.workspace = true
 
 [features]
 default = []
+object = ["dep:getrandom"]
+files = ["object", "dep:blake3"]
+block = []
+table = []
+control = ["dep:arc-swap"]
 async-admission = ["dep:tokio"]
-test-support = []
+test-support = ["object", "files"]
 
 [dependencies]
-arc-swap.workspace = true
-blake3.workspace = true
+arc-swap = { workspace = true, optional = true }
+blake3 = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-getrandom.workspace = true
+getrandom = { workspace = true, optional = true }
 model = { path = "../model" }
 bytes.workspace = true
 tokio = { workspace = true, features = ["sync", "time"], optional = true }

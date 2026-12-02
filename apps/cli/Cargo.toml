@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-contracts = { path = "../../crates/contracts" }
+contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control"] }
 model = { path = "../../crates/model" }
 pki = { path = "../../crates/pki" }
 placement = { path = "../../crates/placement" }

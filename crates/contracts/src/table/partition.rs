@@ -1,7 +1,7 @@
 //! Partition ID, range, and deterministic binary-search directory snapshot routing.
 
 use super::schema::{MAX_PARTITION_BOUNDARY_BYTES, MAX_PARTITIONS_PER_TABLE, TableId};
-use crate::replication::ReplicaGroupId;
+pub use crate::shared_ids::ReplicaGroupId;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fmt};

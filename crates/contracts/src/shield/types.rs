@@ -232,7 +232,7 @@ impl WormLockRecord {
         validate_non_empty_text(&self.scope, MAX_SHIELD_TEXT_BYTES, "invalid worm scope")?;
         validate_path_safe_id(&self.snapshot_id, "invalid worm snapshot_id")?;
         if let Some(branch_id) = &self.branch_id {
-            crate::branch::BranchId::validate_str(branch_id)?;
+            crate::validation::validate_branch_id(branch_id)?;
         }
         if self.retain_until_ms < self.sealed_at_ms {
             return Err(Error::InvalidArgument(

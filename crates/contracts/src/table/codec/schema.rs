@@ -1,7 +1,7 @@
 //! Binary wire encoders/decoders for `AttributeValue`, `Item`, `TableKey`, `TableSchema`, and `PartitionDirectorySnapshot`.
 
 use super::{Reader, Writer, corrupt};
-use crate::replication::ReplicaGroupId;
+use crate::shared_ids::ReplicaGroupId;
 use crate::table::{
     item::{
         AttributeValue, Item, KeyScalar, MAX_ATTRIBUTE_DEPTH, MAX_COLLECTION_LEN, MAX_ITEM_BYTES,

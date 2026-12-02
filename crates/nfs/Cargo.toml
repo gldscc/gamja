@@ -10,7 +10,7 @@ arc-swap.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 getrandom.workspace = true
-contracts = { path = "../contracts" }
+contracts = { path = "../contracts", features = ["object", "files", "control"] }
 model = { path = "../model" }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

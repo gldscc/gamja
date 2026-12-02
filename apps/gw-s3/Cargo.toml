@@ -8,7 +8,7 @@ publish.workspace = true
 [dependencies]
 arc-swap.workspace = true
 auth = { path = "../../crates/auth" }
-contracts = { path = "../../crates/contracts" }
+contracts = { path = "../../crates/contracts", features = ["object", "control"] }
 gateway-kit = { path = "../../crates/gateway-kit" }
 model = { path = "../../crates/model" }
 s3 = { path = "../../crates/s3" }
@@ -21,7 +21,7 @@ toml.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
-contracts = { path = "../../crates/contracts", features = ["test-support"] }
+contracts = { path = "../../crates/contracts", features = ["table", "test-support"] }
 reqwest = { workspace = true, features = ["rustls-tls"] }
 sha2.workspace = true
 streaming = { path = "../../crates/streaming" }

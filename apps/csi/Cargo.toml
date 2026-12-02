@@ -12,7 +12,7 @@ workspace = true
 placement = { path = "../../crates/placement" }
 base64.workspace = true
 bytes.workspace = true
-contracts = { path = "../../crates/contracts" }
+contracts = { path = "../../crates/contracts", features = ["block"] }
 http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "client"] }
@@ -44,6 +44,7 @@ protoc-bin-vendored = "3"
 tonic-prost-build = "0.14"
 
 [dev-dependencies]
+contracts = { path = "../../crates/contracts", features = ["control"] }
 pool = { path = "../../crates/pool" }
 volume = { path = "../../crates/volume", features = ["test-fast-sync"] }
 

@@ -58,7 +58,7 @@ pub use item::{
     MAX_NUMBER_EXPONENT, MAX_NUMBER_STR_BYTES, MAX_PARTITION_KEY_BYTES, MAX_SORT_KEY_BYTES,
     MAX_SPARSE_TERMS, TableKey, cmp_number_str, encode_canonical_number, validate_item,
 };
-pub use partition::{PartitionDirectorySnapshot, PartitionId, PartitionRange};
+pub use partition::{PartitionDirectorySnapshot, PartitionId, PartitionRange, ReplicaGroupId};
 pub use ports::{PartitionDirectoryPort, StreamConsumerPort, TablePort, VectorSearchPort};
 pub use schema::{
     AttributeType, DistanceMetric, GlobalSecondaryIndex, KeyAttribute, KeySchema,

@@ -4,15 +4,19 @@
 //! and during `contracts`'s own `#[cfg(test)]` runs. Uses only dependencies already present in
 //! `contracts` (`std`, `model`, `blake3`) so default builds and MSA DAG isolation stay untouched.
 
+#[cfg(feature = "files")]
 mod mem_files;
+#[cfg(feature = "object")]
 mod mem_objects;
 pub mod prop;
 
+#[cfg(feature = "files")]
 pub use mem_files::MemFiles;
+#[cfg(feature = "object")]
 pub use mem_objects::MemObjects;
 pub use prop::{
     DEFAULT_PROP_SEED, PropRng, assert_no_panic, prop_cases, prop_seed, run_prop, splitmix64,
 };
 
-#[cfg(test)]
+#[cfg(all(test, feature = "object", feature = "files"))]
 mod tests;

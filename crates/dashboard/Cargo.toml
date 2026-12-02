@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 auth = { path = "../auth" }
-contracts = { path = "../contracts" }
+contracts = { path = "../contracts", features = ["control"] }
 model = { path = "../model" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

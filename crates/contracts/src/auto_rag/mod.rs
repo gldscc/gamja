@@ -4,8 +4,10 @@
 
 mod ssrf;
 
+#[cfg(feature = "control")]
+use crate::events::CloudEvent;
 use crate::{
-    events::{CloudEvent, mask_secret},
+    secret::mask_secret,
     table::{MAX_VECTOR_DIMENSION, TableName},
     validation::{
         MAX_OBJECT_KEY_BYTES, validate_identifier, validate_no_control_chars,
@@ -439,6 +441,7 @@ pub struct AutoRagObjectEvent {
 
 impl AutoRagObjectEvent {
     /// Decode an [`AutoRagObjectEvent`] from a canonical [`CloudEvent`] and optional object bytes.
+    #[cfg(feature = "control")]
     pub fn from_cloud_event(event: &CloudEvent, payload: Option<Vec<u8>>) -> Result<Self> {
         event.validate()?;
         let kind = AutoRagEventKind::from_event_type(&event.event_type)?;
@@ -494,8 +497,6 @@ impl AutoRagObjectEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::EventSeverity;
-    use serde_json::json;
 
     #[test]
     fn embed_endpoint_ssrf_redaction_and_policy_validation() -> Result<()> {
@@ -586,20 +587,23 @@ mod tests {
             assert!(bad.validate().is_err());
         }
 
-        let ce = CloudEvent::new(
-            "evt-100",
-            "gamja/s3",
-            "object.put",
-            1_700_000_001_000,
-            "knowledge-base/docs/guide.md",
-            EventSeverity::Info,
-            json!({"bucket": "knowledge-base", "key": "docs/guide.md", "etag": "etag-1", "content_type": "text/markdown"}),
-        );
-        let obj = AutoRagObjectEvent::from_cloud_event(&ce, Some(b"# Hello".to_vec()))?;
-        assert_eq!(
-            (obj.kind, obj.bucket.as_str(), obj.object_key.as_str()),
-            (AutoRagEventKind::Put, "knowledge-base", "docs/guide.md")
-        );
+        #[cfg(feature = "control")]
+        {
+            let ce = CloudEvent::new(
+                "evt-100",
+                "gamja/s3",
+                "object.put",
+                1_700_000_001_000,
+                "knowledge-base/docs/guide.md",
+                crate::events::EventSeverity::Info,
+                serde_json::json!({"bucket": "knowledge-base", "key": "docs/guide.md", "etag": "etag-1", "content_type": "text/markdown"}),
+            );
+            let obj = AutoRagObjectEvent::from_cloud_event(&ce, Some(b"# Hello".to_vec()))?;
+            assert_eq!(
+                (obj.kind, obj.bucket.as_str(), obj.object_key.as_str()),
+                (AutoRagEventKind::Put, "knowledge-base", "docs/guide.md")
+            );
+        }
         Ok(())
     }
 }

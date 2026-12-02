@@ -28,9 +28,11 @@ pub use reconcile::{
     ReplicaRole, ReplicationStatus, StripeHealth,
 };
 
+pub use crate::shared_ids::ReplicaGroupId;
+use crate::shared_ids::define_hex_id;
 use model::{Error, Result};
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
-use std::{fmt, str::FromStr};
+use serde::{Deserialize, Serialize};
+use std::fmt;
 
 /// Maximum replicas in one Tier 1 quorum group (`r = 1, 3, 5, 7`).
 pub const MAX_REPLICAS_PER_GROUP: usize = 7;
@@ -64,75 +66,10 @@ pub const fn quorum_size(replicas: usize) -> usize {
     replicas / 2 + 1
 }
 
-macro_rules! define_hex_id {
-    ($(#[$meta:meta])* $name:ident, $err:literal) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(pub [u8; 16]);
-
-        impl $name {
-            pub const fn as_bytes(&self) -> &[u8; 16] {
-                &self.0
-            }
-
-            pub fn validate(self) -> Result<()> {
-                if self.0 == [0; 16] {
-                    return Err(Error::InvalidArgument($err));
-                }
-                Ok(())
-            }
-
-            pub fn to_hex(self) -> String {
-                model::hex::encode(&self.0)
-            }
-
-            pub fn from_hex(input: &str) -> Result<Self> {
-                let bytes = model::hex::decode_array_lower::<16>(input, $err)?;
-                let id = Self(bytes);
-                id.validate()?;
-                Ok(id)
-            }
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(&self.to_hex())
-            }
-        }
-
-        impl FromStr for $name {
-            type Err = Error;
-
-            fn from_str(s: &str) -> Result<Self> {
-                Self::from_hex(s)
-            }
-        }
-
-        impl Serialize for $name {
-            fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-                serializer.serialize_str(&self.to_hex())
-            }
-        }
-
-        impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-                let text = String::deserialize(deserializer)?;
-                Self::from_hex(&text).map_err(de::Error::custom)
-            }
-        }
-    };
-}
-
 define_hex_id!(
     /// Persistent identity of one storage replica (never an IP address or file path).
     ReplicaId,
     "replica ID must be 32 lowercase hex digits and nonzero"
-);
-
-define_hex_id!(
-    /// Persistent identity of one Tier 1 Quorum replication group.
-    ReplicaGroupId,
-    "replica group ID must be 32 lowercase hex digits and nonzero"
 );
 
 define_hex_id!(

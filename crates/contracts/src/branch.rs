@@ -10,7 +10,7 @@ use std::{fmt, str::FromStr};
 pub const MAIN_BRANCH: &str = "main";
 
 /// Maximum byte length of a validated [`BranchId`].
-pub const MAX_BRANCH_ID_BYTES: usize = 128;
+pub const MAX_BRANCH_ID_BYTES: usize = crate::validation::MAX_BRANCH_ID_BYTES;
 
 /// Maximum byte length of a [`BranchScope`] target identifier.
 pub const MAX_BRANCH_SCOPE_BYTES: usize = 256;
@@ -41,32 +41,7 @@ impl BranchId {
 
     /// Validate a candidate branch identifier without allocating.
     pub fn validate_str(s: &str) -> Result<()> {
-        if s.is_empty() || s.len() > MAX_BRANCH_ID_BYTES {
-            return Err(Error::InvalidArgument(
-                "branch_id must be 1..=128 ASCII bytes",
-            ));
-        }
-        if s.starts_with('/') || s.ends_with('/') || s.contains("//") {
-            return Err(Error::InvalidArgument(
-                "branch_id must not have leading, trailing, or consecutive '/'",
-            ));
-        }
-        if !s
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
-        {
-            return Err(Error::InvalidArgument(
-                "branch_id must contain only ASCII [a-zA-Z0-9._/-]",
-            ));
-        }
-        for segment in s.split('/') {
-            if segment.is_empty() || segment == "." || segment == ".." {
-                return Err(Error::InvalidArgument(
-                    "branch_id must not contain empty, '.', or '..' segments",
-                ));
-            }
-        }
-        Ok(())
+        crate::validation::validate_branch_id(s)
     }
 
     /// Borrow the raw branch identifier string.

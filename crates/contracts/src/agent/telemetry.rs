@@ -1,9 +1,10 @@
 //! Agent node lifecycle state, heartbeat status, and read-only telemetry DTOs.
 
-use crate::replication::{
-    AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus,
+use crate::{
+    ops::telemetry::{TableTelemetrySummary, latency_histogram_serde},
+    replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicaRole, ReplicationStatus},
 };
-use serde::{Deserialize, Deserializer, Serialize, Serializer, de, ser::SerializeTuple};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// Operational lifecycle state of one `gamja-agent` storage node.
@@ -216,52 +217,5 @@ pub struct AgentTelemetry {
     #[serde(default)]
     pub devices: Vec<DeviceTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub table: Option<crate::table::TableTelemetrySummary>,
-}
-
-pub(crate) mod latency_histogram_serde {
-    use super::*;
-
-    pub fn serialize<S: Serializer>(
-        buckets: &[u64; 64],
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        let mut tup = serializer.serialize_tuple(64)?;
-        for &count in buckets {
-            tup.serialize_element(&count)?;
-        }
-        tup.end()
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<[u64; 64], D::Error> {
-        struct Visitor;
-
-        impl<'de> de::Visitor<'de> for Visitor {
-            type Value = [u64; 64];
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a 64-element latency histogram array of u64")
-            }
-
-            fn visit_seq<A: de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                let mut out = [0u64; 64];
-                for (index, slot) in out.iter_mut().enumerate() {
-                    *slot = seq
-                        .next_element()?
-                        .ok_or_else(|| de::Error::invalid_length(index, &self))?;
-                }
-                if seq.next_element::<de::IgnoredAny>()?.is_some() {
-                    return Err(de::Error::invalid_length(65, &self));
-                }
-                Ok(out)
-            }
-        }
-
-        deserializer.deserialize_tuple(64, Visitor)
-    }
+    pub table: Option<TableTelemetrySummary>,
 }

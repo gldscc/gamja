@@ -10,7 +10,7 @@ name = "gamja-bench"
 path = "src/main.rs"
 
 [dependencies]
-contracts = { path = "../../crates/contracts" }
+contracts = { path = "../../crates/contracts", features = ["table"] }
 model = { path = "../../crates/model" }
 pool = { path = "../../crates/pool" }
 table = { path = "../../crates/table" }

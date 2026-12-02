@@ -1,5 +1,5 @@
 use super::*;
-use crate::replication::ReplicaGroupId;
+use crate::shared_ids::ReplicaGroupId;
 use serde::de::DeserializeOwned;
 use std::{cmp::Ordering, collections::BTreeMap};
 
