@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Transport-independent identifiers, operation decisions, and errors.
 pub mod atomic;
+pub mod backoff;
 pub mod bandwidth;
 pub mod binary;
 pub mod cache;
@@ -22,6 +23,7 @@ pub mod sync;
 pub mod time;
 pub mod token_bucket;
 pub use atomic::{AtomicPeak, ShardedCounter};
+pub use backoff::ExponentialBackoff;
 pub use bandwidth::BandwidthBucket;
 pub use cache::{ClockCache, ShardedClockCache};
 pub use cache_padded::{CACHE_LINE_ALIGN, CachePadded};

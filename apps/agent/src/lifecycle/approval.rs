@@ -1,5 +1,5 @@
 use super::capture;
-use model::{Error, MutexExt, Result, io};
+use model::{Error, ExponentialBackoff, MutexExt, Result, io};
 use pool::approval::{Owner, Runtime, is_retryable_checkpoint_contention};
 use std::{
     sync::{
@@ -13,9 +13,9 @@ use volume::budget::MemoryLease;
 
 const DISPATCH_WAIT: Duration = Duration::from_millis(50);
 const CHECKPOINT_WAIT: Duration = Duration::from_millis(250);
-const CHECKPOINT_STOPPING_BACKOFF: Duration = Duration::from_millis(1);
-const CHECKPOINT_CONTENTION_BACKOFF: Duration = Duration::from_millis(2);
-const CHECKPOINT_RESOURCE_BACKOFF: Duration = Duration::from_millis(5);
+const CHECKPOINT_STOPPING_BACKOFF: ExponentialBackoff = ExponentialBackoff::from_millis(1, 2);
+const CHECKPOINT_CONTENTION_BACKOFF: ExponentialBackoff = ExponentialBackoff::from_millis(2, 20);
+const CHECKPOINT_RESOURCE_BACKOFF: ExponentialBackoff = ExponentialBackoff::from_millis(5, 50);
 const WORKER_STATE_BYTES: usize = 4096;
 const MAX_STOPPING_CONTENTION_RETRIES: usize = 200;
 
@@ -290,6 +290,9 @@ fn checkpoint_loop(
     let mut guard = PanicGuard::new(&failed, &runtime, &checkpoint_signal);
     let batch = runtime.checkpoint_batch_limit();
     let mut stopping_retries = 0usize;
+    let mut stopping_backoff = CHECKPOINT_STOPPING_BACKOFF;
+    let mut contention_backoff = CHECKPOINT_CONTENTION_BACKOFF;
+    let mut resource_backoff = CHECKPOINT_RESOURCE_BACKOFF;
     loop {
         let stopping = checkpoint_signal.is_stopped();
         let pending = match runtime.pending_status() {
@@ -308,6 +311,9 @@ fn checkpoint_loop(
                 }
                 Ok(_) => {
                     stopping_retries = 0;
+                    stopping_backoff.reset();
+                    contention_backoff.reset();
+                    resource_backoff.reset();
                     continue;
                 }
                 Err(Error::ResourceExhausted(message))
@@ -319,16 +325,16 @@ fn checkpoint_loop(
                         if stopping_retries > MAX_STOPPING_CONTENTION_RETRIES {
                             break;
                         }
-                        checkpoint_signal.wait_backoff(CHECKPOINT_STOPPING_BACKOFF, true);
+                        checkpoint_signal.wait_backoff(stopping_backoff.next_delay(), true);
                     } else {
-                        checkpoint_signal.wait_backoff(CHECKPOINT_CONTENTION_BACKOFF, false);
+                        checkpoint_signal.wait_backoff(contention_backoff.next_delay(), false);
                     }
                     continue;
                 }
                 Err(Error::ResourceExhausted(_))
                     if !stopping && runtime.require_healthy().is_ok() =>
                 {
-                    checkpoint_signal.wait_backoff(CHECKPOINT_RESOURCE_BACKOFF, false);
+                    checkpoint_signal.wait_backoff(resource_backoff.next_delay(), false);
                     continue;
                 }
                 Err(_) => {
@@ -339,6 +345,9 @@ fn checkpoint_loop(
                 }
             }
         }
+        stopping_backoff.reset();
+        contention_backoff.reset();
+        resource_backoff.reset();
         if stopping {
             break;
         }

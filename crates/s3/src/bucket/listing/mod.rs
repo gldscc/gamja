@@ -185,17 +185,29 @@ pub(crate) async fn list(
         ..Default::default()
     };
     if encoding.is_some() {
-        output.prefix = output.prefix.map(|value| url_encode(&value));
-        output.delimiter = output.delimiter.map(|value| url_encode(&value));
-        output.start_after = output.start_after.map(|value| url_encode(&value));
+        output.prefix = output
+            .prefix
+            .map(|value| model::encoding::uri_encode(value.as_bytes()));
+        output.delimiter = output
+            .delimiter
+            .map(|value| model::encoding::uri_encode(value.as_bytes()));
+        output.start_after = output
+            .start_after
+            .map(|value| model::encoding::uri_encode(value.as_bytes()));
         if let Some(contents) = output.contents.as_mut() {
             for object in contents {
-                object.key = object.key.take().map(|key| url_encode(&key));
+                object.key = object
+                    .key
+                    .take()
+                    .map(|key| model::encoding::uri_encode(key.as_bytes()));
             }
         }
         if let Some(prefixes) = output.common_prefixes.as_mut() {
             for prefix in prefixes {
-                prefix.prefix = prefix.prefix.take().map(|prefix| url_encode(&prefix));
+                prefix.prefix = prefix
+                    .prefix
+                    .take()
+                    .map(|prefix| model::encoding::uri_encode(prefix.as_bytes()));
             }
         }
     }
@@ -260,8 +272,4 @@ pub(crate) async fn buckets(
         prefix: Some(prefix),
         ..Default::default()
     }))
-}
-
-pub(crate) fn url_encode(value: &str) -> String {
-    model::encoding::uri_encode(value.as_bytes())
 }

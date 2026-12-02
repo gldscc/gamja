@@ -9,12 +9,7 @@ use crate::{
         MapCluster, TestTablePort, http_post_json, impl_table_port, make_schema, split_dir,
         start_gateway,
     },
-    vector::{
-        http::execute_vector_query_with_stats,
-        hybrid::{
-            execute_hybrid_query_with_stats, merge_hybrid_responses, merge_multivec_responses,
-        },
-    },
+    vector::{http::execute_vector_query_with_stats, hybrid::execute_hybrid_query_with_stats},
 };
 use contracts::table::{
     AttributeValue, BatchGetReq, BatchGetResp, BatchGetTableItems, CompactVectorsReq,
@@ -23,6 +18,7 @@ use contracts::table::{
     PartitionId, PayloadFieldType, QuantizationKind, QueryPlanInfo, ScoredTableItem, SparseMetric,
     SparseTokenizerMode, TableKey, VectorQueryReq, VectorQueryResp, VectorSearchHit,
     VectorSearchPort,
+    merge::{merge_hybrid_responses, merge_multivec_responses},
 };
 use model::Result;
 use serde_json::{Value, json};

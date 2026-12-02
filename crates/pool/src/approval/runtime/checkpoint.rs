@@ -1,6 +1,6 @@
 use super::Runtime;
 use model::{
-    Error, Result,
+    Error, ExponentialBackoff, Result,
     io::{self, Class},
     lock_order,
 };
@@ -208,16 +208,12 @@ impl Runtime {
     ) -> Result<()> {
         const MAX_BUSY_WAIT: Duration = Duration::from_secs(2);
         const MAX_EMPTY_WAIT: Duration = Duration::from_millis(50);
-        const CONTENTION_BACKOFF: [Duration; 4] = [
-            Duration::from_micros(100),
-            Duration::from_micros(250),
-            Duration::from_millis(1),
-            Duration::from_millis(5),
-        ];
+        const CONTENTION_BACKOFF: ExponentialBackoff =
+            ExponentialBackoff::new(Duration::from_micros(100), Duration::from_millis(5));
         let batch = self.checkpoint_batch_limit();
         let mut busy_deadline: Option<Instant> = None;
         let mut empty_deadline: Option<Instant> = None;
-        let mut backoff_idx = 0usize;
+        let mut backoff = CONTENTION_BACKOFF;
         let mut settled = 0usize;
         while has_pending()? {
             if max_records.is_some_and(|limit| settled >= limit) {
@@ -237,18 +233,13 @@ impl Runtime {
                             "pending approval has no checkpointable journal record".into(),
                         ));
                     }
-                    self.backoff_wait(
-                        observed_epoch,
-                        &CONTENTION_BACKOFF,
-                        &mut backoff_idx,
-                        deadline,
-                    )?;
+                    self.wait_checkpoint_progress(observed_epoch, backoff.next_delay(), deadline)?;
                 }
                 Ok(count) => {
                     settled = settled.saturating_add(count);
                     busy_deadline = None;
                     empty_deadline = None;
-                    backoff_idx = 0;
+                    backoff.reset();
                 }
                 Err(Error::ResourceExhausted(message))
                     if is_retryable_checkpoint_contention(&message) =>
@@ -258,29 +249,12 @@ impl Runtime {
                     if Instant::now() >= deadline {
                         return Err(Error::ResourceExhausted(message));
                     }
-                    self.backoff_wait(
-                        observed_epoch,
-                        &CONTENTION_BACKOFF,
-                        &mut backoff_idx,
-                        deadline,
-                    )?;
+                    self.wait_checkpoint_progress(observed_epoch, backoff.next_delay(), deadline)?;
                 }
                 Err(error) => return Err(error),
             }
         }
         Ok(())
-    }
-
-    fn backoff_wait(
-        &self,
-        observed_epoch: u64,
-        steps: &[Duration],
-        backoff_idx: &mut usize,
-        deadline: Instant,
-    ) -> Result<()> {
-        let step = steps[*backoff_idx];
-        *backoff_idx = (*backoff_idx + 1).min(steps.len() - 1);
-        self.wait_checkpoint_progress(observed_epoch, step, deadline)
     }
 }
 
