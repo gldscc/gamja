@@ -153,6 +153,10 @@ impl TableRuntime {
             .attach_object_reader(Arc::new(CatalogAutoRagObjectReader::new(catalog, objects)));
     }
 
+    pub fn attach_auto_rag_runtime(&self, handle: tokio::runtime::Handle) {
+        self.auto_rag.attach_tokio_handle(handle);
+    }
+
     pub fn upsert_auto_rag_policy(&self, policy: &AutoRagPolicy) -> Result<()> {
         self.auto_rag.upsert_policy(policy)
     }

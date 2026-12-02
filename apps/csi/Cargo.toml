@@ -14,8 +14,6 @@ base64.workspace = true
 bytes.workspace = true
 contracts = { path = "../../crates/contracts", features = ["block"] }
 http.workspace = true
-http-body-util.workspace = true
-hyper = { workspace = true, features = ["http1", "client"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 parking_lot.workspace = true
 kv = { path = "../../crates/kv" }
@@ -25,12 +23,10 @@ streaming = { path = "../../crates/streaming" }
 transport = { path = "../../crates/transport" }
 prost = "0.14"
 prost-types = "0.14"
-rustls = { workspace = true, features = ["std", "ring"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "sync", "macros", "time"] }
-tokio-rustls = { workspace = true, features = ["ring"] }
 tokio-stream = { workspace = true, features = ["net"] }
 toml.workspace = true
 tonic = "0.14"

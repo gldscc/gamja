@@ -10,7 +10,7 @@ blake3.workspace = true
 contracts = { path = "../contracts", features = ["control"] }
 hex.workspace = true
 model = { path = "../model" }
-reqwest = { workspace = true, features = ["json", "rustls-tls"] }
+transport = { path = "../transport" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros"] }

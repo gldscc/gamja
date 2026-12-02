@@ -51,6 +51,7 @@ pub struct AutoRagRuntime {
     queue: Mutex<VecDeque<QueuedAutoRagItem>>,
     wake_signal: ShutdownSignal,
     reader: ArcSwapOption<Arc<dyn AutoRagObjectReader>>,
+    tokio_handle: ArcSwapOption<tokio::runtime::Handle>,
     process_lock: Mutex<()>,
     fastcdc: ArcSwap<FastCdcParams>,
     enqueued_total: AtomicU64,
@@ -67,6 +68,7 @@ impl AutoRagRuntime {
             queue: Mutex::new(VecDeque::new()),
             wake_signal: ShutdownSignal::new(),
             reader: ArcSwapOption::empty(),
+            tokio_handle: ArcSwapOption::empty(),
             process_lock: Mutex::new(()),
             fastcdc: ArcSwap::from_pointee(FastCdcParams::default()),
             enqueued_total: AtomicU64::new(0),
@@ -84,6 +86,10 @@ impl AutoRagRuntime {
         self.reader.store(Some(Arc::new(reader)));
     }
 
+    pub fn attach_tokio_handle(&self, handle: tokio::runtime::Handle) {
+        self.tokio_handle.store(Some(Arc::new(handle)));
+    }
+
     pub fn set_fastcdc_params(&self, params: FastCdcParams) {
         self.fastcdc.store(Arc::new(params));
     }
@@ -96,7 +102,17 @@ impl AutoRagRuntime {
     fn worker_for_policy(&self, policy: &AutoRagPolicy) -> Result<AutoRagWorker> {
         let cdc = **self.fastcdc.load();
         let embedder: Arc<dyn ChunkEmbedder> = match &policy.dense_embed {
-            Some(cfg) => Arc::new(HttpChunkEmbedder::new(cfg)?),
+            Some(cfg) => {
+                let handle = self
+                    .tokio_handle
+                    .load_full()
+                    .map(|h| (*h).clone())
+                    .or_else(|| tokio::runtime::Handle::try_current().ok())
+                    .ok_or_else(|| {
+                        Error::Backend("auto-rag Tokio runtime handle not attached".into())
+                    })?;
+                Arc::new(HttpChunkEmbedder::new(cfg, handle)?)
+            }
             None => Arc::new(table::auto_rag::NoopEmbedder),
         };
         Ok(AutoRagWorker::new(self.engine.clone(), embedder).with_fastcdc_params(cdc))

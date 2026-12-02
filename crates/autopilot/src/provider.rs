@@ -7,6 +7,9 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
+use transport::http_client::{HttpClient, HttpClientConfig, HttpRequest, TlsMode};
+
+const MAX_PROVIDER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 /// 2-tier model routing selector (fast triage -> deep RCA escalation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,15 +36,17 @@ pub trait ProviderStrategy: Send + Sync {
 
     fn decorate_request(
         &self,
-        req: reqwest::RequestBuilder,
+        req: HttpRequest,
         cfg: &AutopilotConfig,
-    ) -> reqwest::RequestBuilder {
+    ) -> Result<HttpRequest, ProviderError> {
         if let Some(api_key) = &cfg.api_key
             && !api_key.is_empty()
         {
-            return req.bearer_auth(api_key.expose_secret());
+            return req
+                .bearer_auth(api_key.expose_secret())
+                .map_err(|e| ProviderError::Http(e.to_string()));
         }
-        req
+        Ok(req)
     }
 }
 
@@ -57,21 +62,27 @@ static OPENAI_COMPAT_STRATEGY: OpenAiCompatStrategy = OpenAiCompatStrategy;
 impl ProviderStrategy for OpenRouterStrategy {
     fn decorate_request(
         &self,
-        mut req: reqwest::RequestBuilder,
+        mut req: HttpRequest,
         cfg: &AutopilotConfig,
-    ) -> reqwest::RequestBuilder {
+    ) -> Result<HttpRequest, ProviderError> {
         if let Some(api_key) = &cfg.api_key
             && !api_key.is_empty()
         {
-            req = req.bearer_auth(api_key.expose_secret());
+            req = req
+                .bearer_auth(api_key.expose_secret())
+                .map_err(|e| ProviderError::Http(e.to_string()))?;
         }
         if let Some(referer) = &cfg.http_referer {
-            req = req.header("HTTP-Referer", referer);
+            req = req
+                .header("HTTP-Referer", referer)
+                .map_err(|e| ProviderError::Http(e.to_string()))?;
         }
         if let Some(title) = &cfg.x_title {
-            req = req.header("X-Title", title);
+            req = req
+                .header("X-Title", title)
+                .map_err(|e| ProviderError::Http(e.to_string()))?;
         }
-        req
+        Ok(req)
     }
 }
 
@@ -234,20 +245,23 @@ impl std::fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
-/// OpenRouter / OpenAI-compatible HTTP JSON client using `reqwest` (`rustls-tls`).
+/// OpenRouter / OpenAI-compatible HTTP JSON client using `transport::http_client`.
 pub struct LlmClient {
     config: AutopilotConfig,
-    http: Option<reqwest::Client>,
+    http: Option<HttpClient>,
 }
 
 impl LlmClient {
     pub fn new(config: AutopilotConfig) -> Result<Self, ProviderError> {
         config.validate().map_err(ProviderError::Config)?;
         let http = if config.is_llm_enabled() {
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(config.request_timeout_secs))
-                .build()
-                .map_err(|e| ProviderError::Http(e.to_string()))?;
+            let client = HttpClient::new(HttpClientConfig {
+                tls: TlsMode::WebPki,
+                request_timeout: Duration::from_secs(config.request_timeout_secs),
+                max_response_bytes: MAX_PROVIDER_RESPONSE_BYTES,
+                ..HttpClientConfig::default()
+            })
+            .map_err(|e| ProviderError::Http(e.to_string()))?;
             Some(client)
         } else {
             None
@@ -321,23 +335,25 @@ impl LlmClient {
 
         let strategy = self.config.provider.strategy();
         let endpoint = strategy.endpoint(&self.config);
-        let req = strategy.decorate_request(http.post(&endpoint).json(&final_json), &self.config);
+        let req = HttpRequest::post(&endpoint)
+            .json(&final_json)
+            .map_err(|e| ProviderError::Decode(e.to_string()))?;
+        let req = strategy.decorate_request(req, &self.config)?;
 
-        let resp = req
-            .send()
+        let resp = http
+            .send(req)
             .await
             .map_err(|e| ProviderError::Http(e.to_string()))?;
-        let status = resp.status();
+        let status = resp.status;
         let body_text = resp
             .text()
-            .await
             .map_err(|e| ProviderError::Http(e.to_string()))?;
         if !status.is_success() {
-            let safe_err = scrub_outbound(&body_text).sanitized;
+            let safe_err = scrub_outbound(body_text).sanitized;
             return Err(ProviderError::Http(format!("HTTP {status}: {safe_err}")));
         }
         let parsed: ChatCompletionResponse =
-            serde_json::from_str(&body_text).map_err(|e| ProviderError::Decode(e.to_string()))?;
+            serde_json::from_str(body_text).map_err(|e| ProviderError::Decode(e.to_string()))?;
         Ok((parsed, total_report))
     }
 }

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Native Hook & Alert Engine: filtering, dedup suppression, circuit breaking,
-//! exponential backoff retries, DLQ storage + replay, and reqwest/rustls HTTP dispatch.
+//! exponential backoff retries, DLQ storage + replay, and `transport::http_client` HTTP/TLS dispatch.
 
 mod config;
 mod delivery;
@@ -23,16 +23,16 @@ use contracts::events::{
     HookUpsertRequest,
 };
 use model::time::now_ms;
-use reqwest::Client;
 use state::{EngineState, RegisteredHook};
 use std::sync::{Arc, Mutex, atomic::AtomicU64};
 use tokio::sync::Semaphore;
+use transport::http_client::{HttpClient, HttpClientConfig, TlsMode};
 
 /// Thread-safe Hook & Alert Engine supporting presets, HMAC signing, dedup, circuit breaking, and DLQ.
 #[derive(Clone)]
 pub struct HookEngine {
     pub(super) config: HookDispatcherConfig,
-    pub(super) http: Client,
+    pub(super) http: HttpClient,
     state: Arc<Mutex<EngineState>>,
     pub(super) seq: Arc<AtomicU64>,
 }
@@ -42,11 +42,13 @@ pub type HookDispatcher = HookEngine;
 
 impl HookEngine {
     pub fn new(config: HookDispatcherConfig) -> Result<Self> {
-        let http = Client::builder()
-            .use_rustls_tls()
-            .timeout(config.request_timeout)
-            .build()
-            .map_err(|e| HookError::Http(format!("failed to build HTTP client: {e}")))?;
+        let http = HttpClient::new(HttpClientConfig {
+            tls: TlsMode::WebPki,
+            request_timeout: config.request_timeout,
+            max_response_bytes: 1024 * 1024,
+            ..HttpClientConfig::default()
+        })
+        .map_err(|e| HookError::Http(format!("failed to build HTTP client: {e}")))?;
         Ok(Self {
             config,
             http,

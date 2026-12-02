@@ -126,7 +126,10 @@ impl ControllerNode {
 
         consensus.start_background()?;
         let failover = Some(FailoverReconciler::start(consensus.clone())?);
-        let hooks_worker = Some(svc::hooks::start_outbox_dispatcher(consensus.clone())?);
+        let hooks_worker = Some(svc::hooks::start_outbox_dispatcher(
+            consensus.clone(),
+            server.runtime_handle().clone(),
+        )?);
 
         Ok(Self {
             config,

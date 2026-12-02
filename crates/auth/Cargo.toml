@@ -11,6 +11,7 @@ streaming = { path = "../streaming", features = ["http"] }
 futures-util.workspace = true
 contracts = { path = "../contracts", features = ["object", "files", "control"] }
 model = { path = "../model" }
+transport = { path = "../transport" }
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 argon2 = { version = "0.6", features = ["zeroize"] }
 zeroize.workspace = true
@@ -21,7 +22,6 @@ ed25519-dalek.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 url.workspace = true
-reqwest = { workspace = true, features = ["rustls-tls", "stream"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
@@ -35,7 +35,7 @@ parking_lot.workspace = true
 [dev-dependencies]
 contracts = { path = "../contracts", features = ["test-support"] }
 ed25519-dalek = { workspace = true, default-features = true, features = ["pkcs8", "alloc"] }
-reqwest = { workspace = true, features = ["json"] }
+reqwest = { workspace = true, features = ["json", "stream"] }
 
 [lints]
 workspace = true

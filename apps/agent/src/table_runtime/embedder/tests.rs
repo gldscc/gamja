@@ -55,19 +55,31 @@ fn reply_json(s: &mut std::net::TcpStream, json: &str, close: bool) {
 
 #[test]
 fn ssrf_guard_dns_pinning_and_secret_redaction() -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let handle = rt.handle().clone();
     assert!(
-        HttpChunkEmbedder::new(&ecfg(
-            "http://169.254.169.254/meta".into(),
-            Some("sk-secret-1234"),
-            4
-        ))
+        HttpChunkEmbedder::new(
+            &ecfg(
+                "http://169.254.169.254/meta".into(),
+                Some("sk-secret-1234"),
+                4
+            ),
+            handle.clone(),
+        )
         .is_err()
     );
-    let emb = HttpChunkEmbedder::new(&ecfg(
-        "http://127.0.0.1:8080/v1/embeddings".into(),
-        Some("sk-secret-1234"),
-        4,
-    ))?;
+    let emb = HttpChunkEmbedder::new(
+        &ecfg(
+            "http://127.0.0.1:8080/v1/embeddings".into(),
+            Some("sk-secret-1234"),
+            4,
+        ),
+        handle.clone(),
+    )?;
     let dbg = format!("{emb:?}");
     assert!(!dbg.contains("sk-secret-1234") && dbg.contains("[REDACTED]"));
     assert!(
@@ -75,11 +87,9 @@ fn ssrf_guard_dns_pinning_and_secret_redaction() -> Result<()> {
             .contains("sk-secret-1234")
     );
 
-    let rt = embed_runtime()?;
     let res = |https, lp, ips: Vec<SocketAddr>, h: &str| {
-        let r = SsrfSafeDnsResolver::with_override(https, lp, ips);
-        rt.block_on(r.resolve(h.parse::<Name>().unwrap()))
-            .map(|a| a.collect::<Vec<_>>())
+        let r = SsrfSafeDnsResolver::with_override(lp, ips);
+        rt.block_on(r.resolve(h, if https { 443 } else { 80 }, https))
     };
     let ip = |s: &str, p| SocketAddr::new(s.parse().unwrap(), p);
     for (https, lp, ips) in [
@@ -129,11 +139,14 @@ fn ssrf_guard_dns_pinning_and_secret_redaction() -> Result<()> {
             true,
         );
     });
-    let pinned = HttpChunkEmbedder::new(&ecfg(
-        format!("http://localhost:{}/v1/embeddings", addr.port()),
-        None,
-        2,
-    ))?
+    let pinned = HttpChunkEmbedder::new(
+        &ecfg(
+            format!("http://localhost:{}/v1/embeddings", addr.port()),
+            None,
+            2,
+        ),
+        handle,
+    )?
     .with_dns_override(vec![addr])?;
     assert_eq!(pinned.embed_batch(&["pinned"])?, vec![vec![0.25, 0.75]]);
     srv.join().unwrap();
@@ -142,6 +155,12 @@ fn ssrf_guard_dns_pinning_and_secret_redaction() -> Result<()> {
 
 #[test]
 fn openai_embedder_chunked_keepalive_limits_shape_and_timeout() -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let handle = rt.handle().clone();
     let l1 = TcpListener::bind("127.0.0.1:0")?;
     let a1 = l1.local_addr()?;
     let s1 = std::thread::spawn(move || {
@@ -165,11 +184,14 @@ fn openai_embedder_chunked_keepalive_limits_shape_and_timeout() -> Result<()> {
             "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 27\r\nConnection: close\r\n\r\nupstream error sk-test-9876"
         );
     });
-    let emb = HttpChunkEmbedder::new(&ecfg(
-        format!("http://{a1}/v1/embeddings"),
-        Some("sk-test-9876"),
-        4,
-    ))?;
+    let emb = HttpChunkEmbedder::new(
+        &ecfg(
+            format!("http://{a1}/v1/embeddings"),
+            Some("sk-test-9876"),
+            4,
+        ),
+        handle.clone(),
+    )?;
     assert_eq!(
         emb.embed_batch(&["a", "b"])?,
         vec![vec![1.0, 0.0, 0.0, 0.0], vec![0.0, 1.0, 0.0, 0.0]]
@@ -200,7 +222,10 @@ fn openai_embedder_chunked_keepalive_limits_shape_and_timeout() -> Result<()> {
             );
         }
     });
-    let ka = HttpChunkEmbedder::new(&ecfg(format!("http://{a2}/v1/embeddings"), None, 2))?;
+    let ka = HttpChunkEmbedder::new(
+        &ecfg(format!("http://{a2}/v1/embeddings"), None, 2),
+        handle.clone(),
+    )?;
     assert_eq!(
         (ka.embed_batch(&["1"])?, ka.embed_batch(&["2"])?),
         (vec![vec![1.0, 1.0]], vec![vec![2.0, 1.0]])
@@ -247,7 +272,7 @@ fn openai_embedder_chunked_keepalive_limits_shape_and_timeout() -> Result<()> {
         let _ = read_req(&mut st);
         std::thread::sleep(Duration::from_millis(250));
     });
-    let le = HttpChunkEmbedder::new(&ecfg(format!("http://{a3}/v1/embeddings"), None, 2))?
+    let le = HttpChunkEmbedder::new(&ecfg(format!("http://{a3}/v1/embeddings"), None, 2), handle)?
         .with_timeout(Duration::from_millis(80));
     let r_err = le.embed_batch(&["r"]).unwrap_err();
     assert!(matches!(r_err, Error::Backend(_)) && r_err.to_string().contains("HTTP 302"));

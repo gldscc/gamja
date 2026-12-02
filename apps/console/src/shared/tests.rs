@@ -8,7 +8,6 @@ use super::{
     http::{
         parse_bounded_limit, parse_optional_json, parse_query, parse_seq_limit_query, query_param,
     },
-    proxy_transport::ProxyTransport,
     validate_segment_id,
 };
 use auth::rbac::range::EffectiveRule;
@@ -125,26 +124,21 @@ impl StateStore for TestStateStore {
 }
 
 async fn send_buf(
+    client: &transport::http_client::HttpClient,
     addr: SocketAddr,
     m: Method,
     uri: &str,
     body: &'static [u8],
 ) -> (S, HeaderValue, Bytes) {
-    let req = Request::builder()
-        .method(m)
-        .uri(uri)
-        .header(http::header::HOST, "127.0.0.1")
-        .body(Full::new(Bytes::from_static(body)))
-        .unwrap();
-    ProxyTransport::send_buffered_tcp(
-        addr,
-        Some(Duration::from_secs(2)),
-        Duration::from_secs(2),
-        req,
-        1024,
-    )
-    .await
-    .unwrap()
+    let req = transport::http_client::HttpRequest::new(m, format!("http://{addr}{uri}"))
+        .body(Bytes::from_static(body));
+    let resp = client.send(req).await.unwrap();
+    let ct = resp
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("application/json; charset=utf-8"));
+    (resp.status, ct, resp.body)
 }
 
 #[test]
@@ -246,6 +240,15 @@ fn error_mapper_query_and_auth_gate_helpers_enforce_boundaries() {
 
 #[tokio::test]
 async fn proxy_transport_pools_reuses_and_retries_stale_connections() {
+    let client =
+        transport::http_client::HttpClient::new(transport::http_client::HttpClientConfig {
+            tls: transport::http_client::TlsMode::PlaintextOnly,
+            connect_timeout: Duration::from_secs(2),
+            request_timeout: Duration::from_secs(2),
+            max_response_bytes: 1024,
+            ..transport::http_client::HttpClientConfig::default()
+        })
+        .unwrap();
     let (l, acc) = (
         TcpListener::bind("127.0.0.1:0").await.unwrap(),
         Arc::new(AtomicUsize::new(0)),
@@ -278,18 +281,22 @@ async fn proxy_transport_pools_reuses_and_retries_stale_connections() {
         }
     });
     for p in [br#"{"seq":1}"#.as_slice(), br#"{"seq":2}"#.as_slice()] {
-        let (st, ct, body) = send_buf(addr, Method::POST, "/echo", p).await;
+        let (st, ct, body) = send_buf(&client, addr, Method::POST, "/echo", p).await;
         assert!(st == S::OK && ct == "application/json" && body.as_ref() == p);
     }
     assert!(
         acc.load(Ordering::SeqCst) == 1
-            && send_buf(addr, Method::POST, "/close", b"3")
+            && send_buf(&client, addr, Method::POST, "/close", b"3")
                 .await
                 .2
                 .as_ref()
                 == b"3"
             && acc.load(Ordering::SeqCst) == 1
-            && send_buf(addr, Method::POST, "/echo", b"4").await.2.as_ref() == b"4"
+            && send_buf(&client, addr, Method::POST, "/echo", b"4")
+                .await
+                .2
+                .as_ref()
+                == b"4"
             && acc.load(Ordering::SeqCst) == 2
     );
     srv.abort();
@@ -322,8 +329,16 @@ async fn proxy_transport_pools_reuses_and_retries_stale_connections() {
         }
     });
     assert!(
-        send_buf(a2, Method::POST, "/one", b"p1").await.2.as_ref() == b"first"
-            && send_buf(a2, Method::POST, "/two", b"p2").await.2.as_ref() == b"retry"
+        send_buf(&client, a2, Method::POST, "/one", b"p1")
+            .await
+            .2
+            .as_ref()
+            == b"first"
+            && send_buf(&client, a2, Method::POST, "/two", b"p2")
+                .await
+                .2
+                .as_ref()
+                == b"retry"
             && ac2.load(Ordering::SeqCst) == 2
     );
     let _ = s2.await;

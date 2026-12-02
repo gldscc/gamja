@@ -82,6 +82,7 @@ tokio-rustls = { version = "0.26.6", default-features = false }
 tokio-stream = "0.1.18"
 toml = "1.2"
 url = "2"
+webpki-roots = "1.0.12"
 zeroize = "1"
 zstd = { version = "0.14.4", default-features = false }
 

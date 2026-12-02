@@ -16,6 +16,7 @@ pem-rfc7468 = { version = "1.0.0", default-features = false, features = ["alloc"
 ring.workspace = true
 rustls = { workspace = true, features = ["std", "ring"] }
 tokio-rustls = { workspace = true, features = ["ring"] }
+webpki-roots.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

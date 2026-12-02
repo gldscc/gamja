@@ -1,21 +1,19 @@
-//! HTTPS transport and bounded authority responses shared by Kubernetes and Redfish.
+//! Thin HTTPS adapter over `transport::http_client` shared by Kubernetes and Redfish failover.
+
 use bytes::Bytes;
-use http::{Method, StatusCode, Uri, header};
-use http_body_util::{BodyExt, Full};
-use hyper_util::rt::TokioIo;
+use http::{Method, StatusCode, Uri};
 use model::{Error, Result};
-use pki::{client_tls_ca, parse_server_name};
-use rustls::ClientConfig;
-use std::{future::Future, path::Path, sync::Arc, time::Duration};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
+use pki::client_tls_ca;
+use std::{path::Path, time::Duration};
+use transport::http_client::{HttpClient, HttpClientConfig, HttpClientError, HttpRequest, TlsMode};
 use zeroize::Zeroizing;
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_SEND_REPLY_BYTES: usize = 64 * 1024;
 
 pub(super) struct Agent {
-    tls: Arc<ClientConfig>,
+    http: HttpClient,
 }
 
 pub(super) struct Response {
@@ -23,18 +21,20 @@ pub(super) struct Response {
     pub body: Vec<u8>,
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 pub(super) fn agent(ca: &Path) -> Result<Agent> {
     let pem = crate::config::read_file(ca, contracts::validation::MAX_PEM_BYTES)?;
     let tls = client_tls_ca(&pem)?;
-    Ok(Agent { tls })
+    let http = HttpClient::new(HttpClientConfig {
+        tls: TlsMode::Custom(tls),
+        https_only: true,
+        connect_timeout: REQUEST_TIMEOUT,
+        request_timeout: REQUEST_TIMEOUT,
+        pool_max_idle_per_host: 0,
+        max_header_bytes: MAX_HEADER_BYTES,
+        max_response_bytes: DEFAULT_SEND_REPLY_BYTES,
+        ..HttpClientConfig::default()
+    })?;
+    Ok(Agent { http })
 }
 
 impl Agent {
@@ -71,120 +71,36 @@ impl Agent {
         if uri.scheme_str() != Some("https") {
             return Err(Error::InvalidArgument("failover URL must use HTTPS"));
         }
-        let authority = uri
-            .authority()
-            .filter(|auth| !auth.as_str().contains('@'))
-            .ok_or_else(|| unavailable(failure))?;
-        let raw_host = uri.host().ok_or_else(|| unavailable(failure))?;
-        let host = raw_host
-            .strip_prefix('[')
-            .and_then(|inner| inner.strip_suffix(']'))
-            .unwrap_or(raw_host)
-            .to_owned();
-        let port = uri.port_u16().unwrap_or(443);
-        let server_name = parse_server_name(raw_host).map_err(|_| unavailable(failure))?;
-        let path_and_query = uri
-            .path_and_query()
-            .map_or("/", http::uri::PathAndQuery::as_str);
-
-        let mut builder = http::Request::builder()
-            .method(method)
-            .uri(path_and_query)
-            .header(header::HOST, authority.as_str())
-            .header(
-                header::CONNECTION,
-                header::HeaderValue::from_static("close"),
-            );
+        let mut req = HttpRequest::new(method, uri.to_string())
+            .timeout(REQUEST_TIMEOUT)
+            .max_response_bytes(max_body.unwrap_or(DEFAULT_SEND_REPLY_BYTES));
         for &(name, value) in headers {
-            builder = builder.header(name, value);
+            req = req
+                .header(name, value)
+                .map_err(|_| Error::InvalidArgument("invalid failover HTTP request"))?;
         }
-        let payload = body.map_or_else(Bytes::new, Bytes::copy_from_slice);
-        let request = builder
-            .body(Full::new(payload))
-            .map_err(|_| Error::InvalidArgument("invalid failover HTTP request"))?;
+        if let Some(payload) = body {
+            req = req.body(Bytes::copy_from_slice(payload));
+        }
 
-        let tls = self.tls.clone();
-        block_on(async move {
-            tokio::time::timeout(REQUEST_TIMEOUT, async move {
-                let tcp = TcpStream::connect((host.as_str(), port))
-                    .await
-                    .map_err(|_| unavailable(failure))?;
-                let _ = streaming::net::configure_low_latency_tcp(&tcp);
-                let connector = TlsConnector::from(tls);
-                let stream = connector
-                    .connect(server_name, tcp)
-                    .await
-                    .map_err(|_| unavailable(failure))?;
-                let (mut sender, conn) = hyper::client::conn::http1::Builder::new()
-                    .max_buf_size(MAX_HEADER_BYTES)
-                    .handshake(TokioIo::new(stream))
-                    .await
-                    .map_err(|_| unavailable(failure))?;
-                let _conn = AbortOnDrop(tokio::spawn(async move {
-                    let _ = conn.await;
-                }));
-                let response = sender
-                    .send_request(request)
-                    .await
-                    .map_err(|_| unavailable(failure))?;
-                let status = response.status();
-                let mut out = Vec::new();
-                if status.is_success()
-                    && let Some(max) = max_body
-                {
-                    let mut incoming = response.into_body();
-                    while let Some(frame) = incoming.frame().await {
-                        let frame = frame.map_err(|_| {
-                            unavailable("failover authority reply could not be read")
-                        })?;
-                        if let Some(chunk) = frame.data_ref() {
-                            if out.len().saturating_add(chunk.len()) > max {
-                                return Err(unavailable("failover authority reply exceeds bound"));
-                            }
-                            out.extend_from_slice(chunk);
-                        }
-                    }
-                }
-                Ok(Response { status, body: out })
-            })
-            .await
-            .map_err(|_| unavailable(failure))?
-        })?
-    }
-}
-
-fn block_on<F>(fut: F) -> Result<F::Output>
-where
-    F: Future + Send,
-    F::Output: Send,
-{
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => match handle.runtime_flavor() {
-            tokio::runtime::RuntimeFlavor::MultiThread => {
-                Ok(tokio::task::block_in_place(|| handle.block_on(fut)))
+        let resp = self.http.send_blocking(req).map_err(|err| match err {
+            HttpClientError::BodyTooLarge(_) => {
+                unavailable("failover authority reply exceeds bound")
             }
-            _ => std::thread::scope(|scope| {
-                scope
-                    .spawn(|| {
-                        let runtime = tokio::runtime::Builder::new_current_thread()
-                            .enable_io()
-                            .enable_time()
-                            .build()
-                            .map_err(|_| unavailable("failover runtime init failed"))?;
-                        Ok(runtime.block_on(fut))
-                    })
-                    .join()
-                    .map_err(|_| unavailable("failover request thread failed"))?
-            }),
-        },
-        Err(_) => {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_io()
-                .enable_time()
-                .build()
-                .map_err(|_| unavailable("failover runtime init failed"))?;
-            Ok(runtime.block_on(fut))
-        }
+            HttpClientError::InvalidUrl(_) | HttpClientError::InvalidRequest(_) => {
+                unavailable(failure)
+            }
+            _ => unavailable(failure),
+        })?;
+        let out = if resp.status.is_success() && max_body.is_some() {
+            resp.body.to_vec()
+        } else {
+            Vec::new()
+        };
+        Ok(Response {
+            status: resp.status,
+            body: out,
+        })
     }
 }
 
@@ -241,7 +157,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn query_encoding_and_runtime_bridge_work_in_sync_and_async_contexts() {
+    fn query_encoding_and_ca_validation_work() {
         let mut url = "https://127.0.0.1:6443/api/v1/pods?".to_owned();
         push_query(&mut url, "limit", "32");
         push_query(&mut url, "fieldSelector", "spec.nodeName=worker-a");
@@ -249,21 +165,6 @@ mod tests {
             url,
             "https://127.0.0.1:6443/api/v1/pods?limit=32&fieldSelector=spec.nodeName%3Dworker-a"
         );
-
-        assert_eq!(block_on(async { 42 }).unwrap(), 42);
-
-        let rt_ct = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        assert_eq!(rt_ct.block_on(async { block_on(async { 7 }).unwrap() }), 7);
-
-        let rt_mt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        assert_eq!(rt_mt.block_on(async { block_on(async { 9 }).unwrap() }), 9);
     }
 
     #[test]

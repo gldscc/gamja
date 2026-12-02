@@ -80,6 +80,8 @@ pub(super) fn start_rpc_and_metrics(
     } else {
         start_multiplex(server_cfg, services)?
     };
+    data.table_runtime
+        .attach_auto_rag_runtime(server.runtime_handle().clone());
     let rpc_addr = server.address();
     let rpc_metrics: Arc<RpcMetrics> = server.rpc_metrics();
     rpc_agent_admin.attach_rpc_metrics(rpc_metrics.clone());

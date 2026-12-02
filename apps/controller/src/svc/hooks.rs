@@ -218,15 +218,15 @@ async fn run_outbox_dispatch_loop<F, Fut>(
     }
 }
 
-/// Start background leader-only outbox-to-webhook dispatcher worker.
-pub fn start_outbox_dispatcher(consensus: Arc<ConsensusEngine>) -> Result<SupervisedWorker> {
+/// Start background leader-only outbox-to-webhook dispatcher worker on the injected Tokio runtime.
+pub fn start_outbox_dispatcher(
+    consensus: Arc<ConsensusEngine>,
+    runtime: tokio::runtime::Handle,
+) -> Result<SupervisedWorker> {
     let node_id = consensus.config().node_id.clone();
     let mut rx = consensus.store().subscribe_outbox();
     SupervisedWorker::spawn(format!("gamja-ctrl-hooks-{node_id}"), move |signal| {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        rt.block_on(async move {
+        runtime.block_on(async move {
             run_outbox_dispatch_loop(&mut rx, &signal, |record| {
                 let consensus = consensus.clone();
                 async move {
@@ -241,7 +241,6 @@ pub fn start_outbox_dispatcher(consensus: Arc<ConsensusEngine>) -> Result<Superv
             })
             .await;
         });
-        rt.shutdown_timeout(Duration::from_secs(2));
         Ok(())
     })
 }

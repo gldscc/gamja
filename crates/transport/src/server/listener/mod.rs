@@ -24,6 +24,7 @@ pub struct ServerHandle {
     request_timeout: Duration,
     allow_unauthenticated_client: bool,
     rpc_metrics: Arc<RpcMetrics>,
+    runtime_handle: tokio::runtime::Handle,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<thread::JoinHandle<Result<()>>>,
 }
@@ -35,6 +36,11 @@ impl ServerHandle {
 
     pub fn rpc_metrics(&self) -> Arc<RpcMetrics> {
         self.rpc_metrics.clone()
+    }
+
+    /// Borrow a Tokio runtime handle for the server's multi-threaded I/O reactor.
+    pub fn runtime_handle(&self) -> &tokio::runtime::Handle {
+        &self.runtime_handle
     }
 
     /// Atomically replace the live server TLS certificate, private key, and client CA bundle
@@ -352,6 +358,7 @@ fn start_multiplex_internal_opts(
         attachment_recovery,
         block_ready,
     });
+    let runtime_handle = runtime.handle().clone();
     let (stop, stopped) = oneshot::channel();
     let thread = accept::spawn_server_thread(accept::ServerLoopParams {
         runtime,
@@ -375,6 +382,7 @@ fn start_multiplex_internal_opts(
         request_timeout: shutdown_timeout,
         allow_unauthenticated_client,
         rpc_metrics: handle_metrics,
+        runtime_handle,
         stop: Some(stop),
         thread: Some(thread),
     })
