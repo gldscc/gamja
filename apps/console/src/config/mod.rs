@@ -7,18 +7,16 @@ mod env;
 mod tests;
 mod types;
 
-pub use domains::{
-    ConsoleEndpointsConfig, ConsoleOriginSecurityConfig, ConsoleTelemetryConfig,
-    ConsoleUploadLimits,
-};
+pub use domains::{ConsoleEndpointsConfig, ConsoleTelemetryConfig, ConsoleUploadLimits};
 pub use types::{AuthSettings, BootstrapSettings};
 
 use contracts::registry::RegistryRole;
 
 use domains::{validate_autopilot_settings, validate_upload_limits};
 use gateway_kit::{
-    GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
-    load_gateway_config_from_env, read_gateway_config_file, resolve_relative_path,
+    GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut, OriginSecurityConfig,
+    OriginSecurityView, OriginSecurityViewMut, load_gateway_config_from_env,
+    read_gateway_config_file, resolve_relative_path,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -110,7 +108,7 @@ pub struct ConsoleConfig {
 impl Default for ConsoleConfig {
     fn default() -> Self {
         let base = GatewayBaseConfig::with_bind(default_bind());
-        let origin = ConsoleOriginSecurityConfig::default();
+        let origin = OriginSecurityConfig::default();
         let endpoints = ConsoleEndpointsConfig::default();
         let uploads = ConsoleUploadLimits::default();
         let telemetry = ConsoleTelemetryConfig::default();
@@ -173,18 +171,32 @@ impl ConsoleConfig {
         }
     }
 
-    /// Snapshot the origin/TLS and trusted-proxy security domain settings.
-    pub fn origin_security(&self) -> ConsoleOriginSecurityConfig {
-        ConsoleOriginSecurityConfig {
-            public_origin: self.public_origin.clone(),
+    /// Borrow the shared origin/TLS and trusted-proxy security fields.
+    pub fn origin_view(&self) -> OriginSecurityView<'_> {
+        OriginSecurityView {
+            public_origin: &self.public_origin,
             allow_insecure_loopback: self.allow_insecure_loopback,
-            trusted_proxy_ips: self.trusted_proxy_ips.clone(),
-            trusted_proxy_cidrs: self.trusted_proxy_cidrs.clone(),
+            trusted_proxy_ips: &self.trusted_proxy_ips,
+            trusted_proxy_cidrs: &self.trusted_proxy_cidrs,
         }
     }
 
-    /// Apply a cohesive [`ConsoleOriginSecurityConfig`] block.
-    pub fn with_origin_security(mut self, origin: ConsoleOriginSecurityConfig) -> Self {
+    pub(super) fn origin_view_mut(&mut self) -> OriginSecurityViewMut<'_> {
+        OriginSecurityViewMut {
+            public_origin: &mut self.public_origin,
+            allow_insecure_loopback: &mut self.allow_insecure_loopback,
+            trusted_proxy_ips: &mut self.trusted_proxy_ips,
+            trusted_proxy_cidrs: &mut self.trusted_proxy_cidrs,
+        }
+    }
+
+    /// Snapshot the origin/TLS and trusted-proxy security domain settings.
+    pub fn origin_security(&self) -> OriginSecurityConfig {
+        self.origin_view().to_owned_config()
+    }
+
+    /// Apply a cohesive [`OriginSecurityConfig`] block.
+    pub fn with_origin_security(mut self, origin: OriginSecurityConfig) -> Self {
         self.public_origin = origin.public_origin;
         self.allow_insecure_loopback = origin.allow_insecure_loopback;
         self.trusted_proxy_ips = origin.trusted_proxy_ips;
@@ -285,16 +297,11 @@ impl ConsoleConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        let auth_cfg = self.build_auth_config()?;
-        if !self.bind.ip().is_loopback()
-            && (auth_cfg.public_origin.scheme() != "https"
-                || (auth_cfg.trusted_proxy_ips.is_empty()
-                    && auth_cfg.trusted_proxy_cidrs.is_empty()))
-        {
-            return Err(Error::InvalidArgument(
-                "non-loopback gamja-console requires HTTPS public_origin and trusted proxy networks",
-            ));
-        }
+        let _ = self.build_auth_config()?;
+        self.origin_view().validate_non_loopback_https_proxy(
+            self.bind,
+            "non-loopback gamja-console requires HTTPS public_origin and trusted proxy networks",
+        )?;
         self.telemetry().validate()?;
         validate_upload_limits(
             self.max_upload_bytes,

@@ -1183,6 +1183,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "transport",
+ "url",
 ]
 
 [[package]]

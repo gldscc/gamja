@@ -1,4 +1,4 @@
-use super::console;
+use crate::Authority;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response};
@@ -100,6 +100,48 @@ pub(super) fn json(value: &impl serde::Serialize) -> Result<Response<Full<Bytes>
     ))
 }
 
+pub(super) fn checked_security_headers<B>(response: &mut Response<B>) {
+    for (name, value) in [
+        (
+            http::header::CONTENT_SECURITY_POLICY,
+            http::HeaderValue::from_static(
+                "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+            ),
+        ),
+        (
+            http::header::X_CONTENT_TYPE_OPTIONS,
+            http::HeaderValue::from_static("nosniff"),
+        ),
+        (
+            http::header::REFERRER_POLICY,
+            http::HeaderValue::from_static("no-referrer"),
+        ),
+        (
+            http::header::X_FRAME_OPTIONS,
+            http::HeaderValue::from_static("DENY"),
+        ),
+    ] {
+        response.headers_mut().insert(name, value);
+    }
+}
+
+pub(super) fn json_no_store_response(
+    bytes: Vec<u8>,
+    max_bytes: usize,
+    err_msg: &'static str,
+) -> Result<Response<Full<Bytes>>> {
+    if bytes.len() > max_bytes {
+        return Err(Error::ResourceExhausted(err_msg.into()));
+    }
+    let mut response = bytes_response(
+        200,
+        Some("application/json; charset=utf-8"),
+        Bytes::from(bytes),
+    );
+    checked_security_headers(&mut response);
+    Ok(response)
+}
+
 pub(super) fn catalog_json(value: &impl serde::Serialize) -> Result<Response<Full<Bytes>>> {
     struct Buffer(Vec<u8>);
     impl std::io::Write for Buffer {
@@ -117,9 +159,48 @@ pub(super) fn catalog_json(value: &impl serde::Serialize) -> Result<Response<Ful
     let mut buffer = Buffer(Vec::new());
     serde_json::to_writer(&mut buffer, value)
         .map_err(|_| Error::ResourceExhausted("catalog response exceeds512KiB".into()))?;
-    let mut response = bytes_response(200, Some("application/json"), Bytes::from(buffer.0));
-    console::security(&mut response);
-    Ok(response)
+    json_no_store_response(buffer.0, usize::MAX, "catalog response exceeds512KiB")
+}
+
+impl Authority {
+    pub(super) async fn require_console_rbac(
+        &self,
+        cookie: &str,
+        resource: &str,
+        action: &str,
+        target: &str,
+    ) -> Result<()> {
+        self.console_session(cookie).await?;
+        if self.has_rbac()
+            && !self
+                .session_access(cookie, None)
+                .await?
+                .resource(resource, action, target)
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
+
+    pub(super) async fn require_admin_rbac(
+        &self,
+        cookie: &str,
+        csrf: &str,
+        resource: &str,
+        action: &str,
+        target: &str,
+    ) -> Result<()> {
+        self.require_admin(cookie, Some(csrf)).await?;
+        if self.has_rbac()
+            && !self
+                .session_access(cookie, Some(csrf))
+                .await?
+                .resource(resource, action, target)
+        {
+            return Err(Error::Unauthorized);
+        }
+        Ok(())
+    }
 }
 pub(super) fn set_cookie(
     response: &mut Response<Full<Bytes>>,

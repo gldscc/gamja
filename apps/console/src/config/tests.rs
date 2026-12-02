@@ -77,9 +77,16 @@ fn console_domain_sub_configs_validate_and_round_trip() {
     };
     uploads.validate().unwrap();
 
+    let origin = gateway_kit::OriginSecurityConfig {
+        public_origin: "https://console.example.com".into(),
+        trusted_proxy_cidrs: vec!["10.0.0.0/8".into()],
+        ..gateway_kit::OriginSecurityConfig::default()
+    };
     let cfg = ConsoleConfig::default()
+        .with_origin_security(origin.clone())
         .with_telemetry(telemetry)
         .with_upload_limits(uploads.clone());
+    assert_eq!(cfg.origin_security(), origin);
     assert_eq!(cfg.telemetry(), telemetry);
     assert_eq!(cfg.upload_limits(), uploads);
     assert_eq!(cfg.base().bind, cfg.bind);

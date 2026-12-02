@@ -2,10 +2,12 @@
 
 use gateway_kit::{
     EnvReader, GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
-    GatewayRuntimeLimits, default_agent_wait_secs, default_connections, default_drain_secs,
-    default_metrics_bind, default_spool_bytes, default_stream_bytes, default_stream_count,
-    default_timeout_secs, default_true, default_workers, load_gateway_config_from_env,
-    loopback_addr, read_gateway_config_file, resolve_relative_path, split_csv_entries,
+    GatewayRuntimeLimits, OriginSecurityConfig, OriginSecurityView, OriginSecurityViewMut,
+    StreamTransferBounds, StreamTransferLimits, default_agent_wait_secs, default_connections,
+    default_drain_secs, default_metrics_bind, default_spool_bytes, default_stream_bytes,
+    default_stream_count, default_timeout_secs, default_true, default_workers,
+    load_gateway_config_from_env, loopback_addr, read_gateway_config_file, resolve_relative_path,
+    split_csv_entries,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -86,15 +88,9 @@ impl S3AuthAccessConfig {
 /// Connection, worker, stream-buffer, object-size, and multipart limits for `gamja-gw-s3`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct S3TransferLimits {
-    pub max_connections: usize,
-    pub max_active_requests: usize,
-    pub storage_workers: usize,
+    pub stream: StreamTransferLimits,
     pub read_workers: usize,
-    pub stream_buffer_bytes: usize,
-    pub stream_buffer_count: usize,
     pub max_object_bytes: u64,
-    pub max_spool_bytes: u64,
-    pub request_timeout_seconds: u64,
     pub max_multipart_uploads: usize,
     pub multipart_ttl_seconds: u64,
 }
@@ -102,15 +98,12 @@ pub struct S3TransferLimits {
 impl Default for S3TransferLimits {
     fn default() -> Self {
         Self {
-            max_connections: default_connections(),
-            max_active_requests: default_active_requests(),
-            storage_workers: default_workers(),
+            stream: StreamTransferLimits {
+                max_active_requests: default_active_requests(),
+                ..StreamTransferLimits::default()
+            },
             read_workers: default_workers(),
-            stream_buffer_bytes: default_stream_bytes(),
-            stream_buffer_count: default_stream_count(),
             max_object_bytes: default_object_bytes(),
-            max_spool_bytes: default_spool_bytes(),
-            request_timeout_seconds: default_timeout_secs(),
             max_multipart_uploads: default_multipart_uploads(),
             multipart_ttl_seconds: default_multipart_ttl_secs(),
         }
@@ -119,21 +112,12 @@ impl Default for S3TransferLimits {
 
 impl S3TransferLimits {
     pub fn validate(&self, err_msg: &'static str) -> Result<()> {
-        if self.max_connections == 0
-            || self.max_connections > 256
-            || self.max_active_requests == 0
-            || self.max_active_requests > 64
-            || self.storage_workers == 0
-            || self.storage_workers > 64
-            || self.read_workers == 0
-            || self.read_workers > 64
-            || !(4096..=256 * 1024).contains(&self.stream_buffer_bytes)
-            || !(1..=8).contains(&self.stream_buffer_count)
+        let bounds =
+            StreamTransferBounds::standard(256, 64, 64, u64::MAX, self.max_object_bytes, u64::MAX);
+        self.stream.validate(&bounds, err_msg)?;
+        if !(1..=64).contains(&self.read_workers)
             || self.max_object_bytes == 0
-            || self.max_spool_bytes < self.max_object_bytes
-            || self.request_timeout_seconds == 0
-            || self.max_multipart_uploads == 0
-            || self.max_multipart_uploads > 8192
+            || !(1..=8192).contains(&self.max_multipart_uploads)
             || self.multipart_ttl_seconds == 0
         {
             return Err(Error::InvalidArgument(err_msg));
@@ -225,17 +209,17 @@ impl Default for S3GatewayConfig {
             use_identity_authority: auth_access.use_identity_authority,
             auth: auth_access.auth,
             bootstrap: base.bootstrap,
-            max_connections: transfer.max_connections,
-            max_active_requests: transfer.max_active_requests,
-            storage_workers: transfer.storage_workers,
+            max_connections: transfer.stream.max_connections,
+            max_active_requests: transfer.stream.max_active_requests,
+            storage_workers: transfer.stream.storage_workers,
             read_workers: transfer.read_workers,
             max_blocking_workers: runtime.max_blocking_workers,
             io_worker_threads: runtime.io_worker_threads,
-            stream_buffer_bytes: transfer.stream_buffer_bytes,
-            stream_buffer_count: transfer.stream_buffer_count,
+            stream_buffer_bytes: transfer.stream.stream_buffer_bytes,
+            stream_buffer_count: transfer.stream.stream_buffer_count,
             max_object_bytes: transfer.max_object_bytes,
-            max_spool_bytes: transfer.max_spool_bytes,
-            request_timeout_seconds: transfer.request_timeout_seconds,
+            max_spool_bytes: transfer.stream.max_spool_bytes,
+            request_timeout_seconds: transfer.stream.request_timeout_seconds,
             drain_timeout_seconds: base.drain_timeout_seconds,
             max_multipart_uploads: transfer.max_multipart_uploads,
             multipart_ttl_seconds: transfer.multipart_ttl_seconds,
@@ -285,18 +269,49 @@ impl S3GatewayConfig {
         self
     }
 
-    /// Snapshot the S3 connection, worker, buffer, object, and multipart limits.
-    pub const fn transfer_limits(&self) -> S3TransferLimits {
-        S3TransferLimits {
+    /// Borrow the origin/TLS and trusted-proxy security fields from `[auth]`.
+    pub fn origin_view(&self) -> OriginSecurityView<'_> {
+        OriginSecurityView {
+            public_origin: &self.auth.public_origin,
+            allow_insecure_loopback: self.auth.allow_insecure_loopback,
+            trusted_proxy_ips: &self.auth.trusted_proxy_ips,
+            trusted_proxy_cidrs: &self.auth.trusted_proxy_cidrs,
+        }
+    }
+
+    /// Snapshot the origin/TLS and trusted-proxy security domain settings.
+    pub fn origin_security(&self) -> OriginSecurityConfig {
+        self.origin_view().to_owned_config()
+    }
+
+    /// Apply a cohesive [`OriginSecurityConfig`] block to `[auth]`.
+    pub fn with_origin_security(mut self, origin: OriginSecurityConfig) -> Self {
+        self.auth.public_origin = origin.public_origin;
+        self.auth.allow_insecure_loopback = origin.allow_insecure_loopback;
+        self.auth.trusted_proxy_ips = origin.trusted_proxy_ips;
+        self.auth.trusted_proxy_cidrs = origin.trusted_proxy_cidrs;
+        self
+    }
+
+    /// Snapshot the shared streaming connection, worker, buffer, timeout, and spool limits.
+    pub const fn stream_limits(&self) -> StreamTransferLimits {
+        StreamTransferLimits {
             max_connections: self.max_connections,
             max_active_requests: self.max_active_requests,
             storage_workers: self.storage_workers,
-            read_workers: self.read_workers,
             stream_buffer_bytes: self.stream_buffer_bytes,
             stream_buffer_count: self.stream_buffer_count,
-            max_object_bytes: self.max_object_bytes,
-            max_spool_bytes: self.max_spool_bytes,
             request_timeout_seconds: self.request_timeout_seconds,
+            max_spool_bytes: self.max_spool_bytes,
+        }
+    }
+
+    /// Snapshot the S3 connection, worker, buffer, object, and multipart limits.
+    pub const fn transfer_limits(&self) -> S3TransferLimits {
+        S3TransferLimits {
+            stream: self.stream_limits(),
+            read_workers: self.read_workers,
+            max_object_bytes: self.max_object_bytes,
             max_multipart_uploads: self.max_multipart_uploads,
             multipart_ttl_seconds: self.multipart_ttl_seconds,
         }
@@ -304,15 +319,15 @@ impl S3GatewayConfig {
 
     /// Apply a cohesive [`S3TransferLimits`] block.
     pub const fn with_transfer_limits(mut self, limits: S3TransferLimits) -> Self {
-        self.max_connections = limits.max_connections;
-        self.max_active_requests = limits.max_active_requests;
-        self.storage_workers = limits.storage_workers;
+        self.max_connections = limits.stream.max_connections;
+        self.max_active_requests = limits.stream.max_active_requests;
+        self.storage_workers = limits.stream.storage_workers;
         self.read_workers = limits.read_workers;
-        self.stream_buffer_bytes = limits.stream_buffer_bytes;
-        self.stream_buffer_count = limits.stream_buffer_count;
+        self.stream_buffer_bytes = limits.stream.stream_buffer_bytes;
+        self.stream_buffer_count = limits.stream.stream_buffer_count;
         self.max_object_bytes = limits.max_object_bytes;
-        self.max_spool_bytes = limits.max_spool_bytes;
-        self.request_timeout_seconds = limits.request_timeout_seconds;
+        self.max_spool_bytes = limits.stream.max_spool_bytes;
+        self.request_timeout_seconds = limits.stream.request_timeout_seconds;
         self.max_multipart_uploads = limits.max_multipart_uploads;
         self.multipart_ttl_seconds = limits.multipart_ttl_seconds;
         self
@@ -325,6 +340,15 @@ impl S3GatewayConfig {
             drain_timeout_seconds: &mut self.drain_timeout_seconds,
             agent_wait_seconds: &mut self.agent_wait_seconds,
             bootstrap: &mut self.bootstrap,
+        }
+    }
+
+    fn origin_view_mut(&mut self) -> OriginSecurityViewMut<'_> {
+        OriginSecurityViewMut {
+            public_origin: &mut self.auth.public_origin,
+            allow_insecure_loopback: &mut self.auth.allow_insecure_loopback,
+            trusted_proxy_ips: &mut self.auth.trusted_proxy_ips,
+            trusted_proxy_cidrs: &mut self.auth.trusted_proxy_cidrs,
         }
     }
 
@@ -353,13 +377,8 @@ impl S3GatewayConfig {
         let env = EnvReader::new(get);
         self.base_mut().apply_env(&env, &BASE_SPEC)?;
         env.set_path("GAMJA_S3_WORK_DIR", &mut self.work_directory);
-        env.apply_origin_security_env(
-            &["GAMJA_PUBLIC_ORIGIN"],
-            &mut self.auth.public_origin,
-            &mut self.auth.allow_insecure_loopback,
-            &mut self.auth.trusted_proxy_ips,
-            &mut self.auth.trusted_proxy_cidrs,
-        )?;
+        self.origin_view_mut()
+            .apply_env(&env, &["GAMJA_PUBLIC_ORIGIN"])?;
         env.set_parsed(
             "GAMJA_S3_MAX_CONNECTIONS",
             &mut self.max_connections,
@@ -449,12 +468,15 @@ mod tests {
     fn s3_domain_sub_configs_validate_and_round_trip() {
         let mut limits = S3TransferLimits::default();
         limits.validate("bad").unwrap();
-        limits.max_connections = 0;
+        limits.stream.max_connections = 0;
         assert!(limits.validate("bad").is_err());
 
         let custom = S3TransferLimits {
-            max_connections: 32,
-            max_active_requests: 8,
+            stream: StreamTransferLimits {
+                max_connections: 32,
+                max_active_requests: 8,
+                ..StreamTransferLimits::default()
+            },
             ..S3TransferLimits::default()
         };
         let cfg = S3GatewayConfig::default().with_transfer_limits(custom);

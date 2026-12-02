@@ -127,7 +127,7 @@ impl Authority {
             http::header::CACHE_CONTROL,
             http::HeaderValue::from_static("no-store"),
         );
-        super::super::console::security(&mut response);
+        super::super::wire::checked_security_headers(&mut response);
         if request.method() == http::Method::HEAD || node.size == 0 {
             return Ok(response);
         }
