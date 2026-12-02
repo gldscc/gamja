@@ -26,7 +26,7 @@ pub use offline::OfflinePool;
 pub use shared_approval::SharedPool;
 
 pub type Files = filesystem::FileSystem<MetadataStore, NativeBlob>;
-pub type Objects = storage::Storage<Arc<MetadataStore>, Arc<NativeBlob>>;
+pub type Objects = crate::storage::Storage<Arc<MetadataStore>, Arc<NativeBlob>>;
 pub(crate) type FilesApprovalFactory =
     Arc<dyn Fn(DatasetId) -> Arc<dyn filesystem::FilesApproval> + Send + Sync>;
 

@@ -1,6 +1,6 @@
 use super::{FRAME_FLAG, encode_frame, frame_bytes, heat::Heat, is_reference, supported_size};
+use crate::blob::compression::{Compressor, ZSTD};
 use crate::block::{NativeBlockShard, SCOPE_BYTES, SECTOR_BYTES, SECTOR_KEY_BYTES, Scope, Status};
-use blob::compression::{Compressor, ZSTD};
 use model::{ChunkId, Error, Result};
 use std::{
     collections::VecDeque,

@@ -122,7 +122,7 @@ impl SharedObjects {
             Err(error) => return Err(error),
         };
         self.runtime.bound.pool.objects.put_object_committing(
-            storage::ObjectCommitParams {
+            crate::storage::ObjectCommitParams {
                 dataset,
                 key,
                 condition,

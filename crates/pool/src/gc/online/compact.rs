@@ -2,6 +2,7 @@
 
 use super::engine::OnlineGcEngine;
 use crate::gc::{
+    for_each_native_locator,
     mark::{self, OnlineMarks},
     native,
 };
@@ -42,24 +43,16 @@ pub(super) fn relocate_candidates(
         Vec::with_capacity(engine.config.max_batch_chunks);
     let mut live_batch_bytes = 0usize;
 
-    let prefix = native::kind_prefix(native::LOCATOR);
-    let mut rows = snap_mark.try_clone()?.export(Some(&prefix))?;
-    while let Some(row) = rows.next_row()? {
-        check()?;
-        if !row.key().starts_with(&prefix) {
-            break;
-        }
-        let (dataset, handle) = native::decode_locator(row.key())?;
-        let loc = native::Locator::decode(dataset, handle, row.value())?;
+    for_each_native_locator(snap_mark, 1, check, |dataset, handle, loc| {
         if volume::journal::is_segment_address(loc.address) {
-            continue;
+            return Ok(());
         }
         let seg = SegmentRef::from_address(loc.address);
         if !candidate_set.contains(&seg) {
-            continue;
+            return Ok(());
         }
         if marks.get(&mark::chunk(dataset, handle))?.is_none() {
-            continue;
+            return Ok(());
         }
         let encoded = native::encoded_chunk(snap_mark, loc)?;
         let len = encoded.len();
@@ -77,8 +70,8 @@ pub(super) fn relocate_candidates(
         }
         live_batch_bytes = live_batch_bytes.saturating_add(len);
         live_batch.push((dataset, handle, loc, encoded));
-    }
-    drop(rows);
+        Ok(())
+    })?;
     if !live_batch.is_empty() {
         bucket.acquire(live_batch_bytes as u64, deadline, &engine.stop)?;
         let (moved, bytes, skipped) = commit_relocate_batch(engine, &live_batch)?;

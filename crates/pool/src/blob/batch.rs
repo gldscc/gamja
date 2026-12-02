@@ -134,10 +134,10 @@ fn needs_verification(
 
 fn comparison_bytes(chunk: &Chunk, location: Locator) -> usize {
     let raw_journal = chunk.journal.is_some_and(|frame| {
-        frame.codec == ::blob::compression::RAW && frame.stored == chunk.logical
+        frame.codec == crate::blob::compression::RAW && frame.stored == chunk.logical
     });
     if raw_journal
-        && location.codec == ::blob::compression::RAW
+        && location.codec == crate::blob::compression::RAW
         && location.stored_bytes == location.logical_bytes
     {
         // RAW verification holds the approved frame and one canonical body.
@@ -412,7 +412,7 @@ mod tests {
                                 (index * chunk_bytes) as u64,
                                 raw.len(),
                             )?,
-                            codec: ::blob::compression::RAW,
+                            codec: crate::blob::compression::RAW,
                             stored: raw.len() as u32,
                             checksum: hash,
                         }),

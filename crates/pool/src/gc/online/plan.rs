@@ -2,11 +2,11 @@
 
 use crate::{
     gc::{
-        add, corrupt,
+        add, corrupt, for_each_native_locator,
         mark::{self, OnlineMarks},
-        native,
+        native, resolve_live_root_stage,
     },
-    roots::{RootReason, RootReference},
+    roots::RootReference,
 };
 use model::{DatasetId, OperationId, Result};
 use std::collections::BTreeMap;
@@ -99,19 +99,7 @@ pub(super) fn mark_roots_online(
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     // 1. Accumulate total indexed payload bytes per segment across all locators.
-    let locator_prefix = native::kind_prefix(native::LOCATOR);
-    let mut locators = source.try_clone()?.export(Some(&locator_prefix))?;
-    let mut seen = 0u64;
-    while let Some(row) = locators.next_row()? {
-        if seen.is_multiple_of(256) {
-            check()?;
-        }
-        seen += 1;
-        if !row.key().starts_with(&locator_prefix) {
-            break;
-        }
-        let (dataset, handle) = native::decode_locator(row.key())?;
-        let location = native::Locator::decode(dataset, handle, row.value())?;
+    for_each_native_locator(source, 256, check, |_, _, location| {
         let key = mark::segment_total(location.address);
         if volume::journal::is_segment_address(location.address) {
             if marks.get(&key)?.is_none() {
@@ -124,8 +112,8 @@ pub(super) fn mark_roots_online(
                 return Err(corrupt("indexed payload bytes exceed segment capacity"));
             }
         }
-    }
-    drop(locators);
+        Ok(())
+    })?;
 
     // 2. Trace all authoritative live receipts (Objects, Files, Protocol state).
     crate::roots::visit_live_receipts(source, &mut |root| {
@@ -246,43 +234,10 @@ fn mark_root_receipt(
     root: RootReference,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
-    let receipt = root.receipt;
-    let dataset = receipt.dataset_id;
-    let id = receipt.operation_id;
-    if let Some(retired) = native::retired(source, dataset, id)? {
-        if retired != receipt {
-            return Err(corrupt("retired replay receipt differs"));
-        }
-        return if root.reason == RootReason::DecisionReplay {
-            Ok(())
-        } else {
-            Err(corrupt("live root references collected body"))
-        };
+    if let Some((dataset, id, stage)) = resolve_live_root_stage(source, root)? {
+        mark_operation_online(source, marks, dataset, id, &stage, check)?;
     }
-    let Some(stage_bytes) = source.get(&native::stage(dataset, id))? else {
-        return if root.reason == RootReason::DecisionReplay {
-            Ok(())
-        } else {
-            Err(corrupt("live root references missing native operation"))
-        };
-    };
-    let stage = native::Stage::decode(&stage_bytes)?;
-    if stage.kind == native::StageKind::Aborted {
-        return if root.reason == RootReason::DecisionReplay {
-            Ok(())
-        } else {
-            Err(corrupt("live root references aborted operation"))
-        };
-    }
-    if stage.kind == native::StageKind::Pending || stage.receipt(dataset, id)? != receipt {
-        return Err(corrupt(
-            "root receipt differs from native prepared identity",
-        ));
-    }
-    if root.reason == RootReason::DecisionReplay {
-        return Ok(());
-    }
-    mark_operation_online(source, marks, dataset, id, &stage, check)
+    Ok(())
 }
 
 fn mark_operation_online(
@@ -380,21 +335,9 @@ pub(super) fn select_candidates(
         (a, b) => a.or(b),
     };
     let mut best: BTreeMap<SegmentRef, CandidateSegment> = BTreeMap::new();
-    let prefix = native::kind_prefix(native::LOCATOR);
-    let mut rows = source.try_clone()?.export(Some(&prefix))?;
-    let mut seen = 0u64;
-    while let Some(row) = rows.next_row()? {
-        if seen.is_multiple_of(256) {
-            check()?;
-        }
-        seen += 1;
-        if !row.key().starts_with(&prefix) {
-            break;
-        }
-        let (dataset, handle) = native::decode_locator(row.key())?;
-        let loc = native::Locator::decode(dataset, handle, row.value())?;
+    for_each_native_locator(source, 256, check, |_, _, loc| {
         if volume::journal::is_segment_address(loc.address) {
-            continue;
+            return Ok(());
         }
         let seg = SegmentRef::from_address(loc.address);
         // Conservatively retain segments pinned by active branches, >= G_mark, and active write cursors.
@@ -404,29 +347,29 @@ pub(super) fn select_candidates(
                 .iter()
                 .any(|c| c.device == seg.device && c.segment == seg.segment)
         {
-            continue;
+            return Ok(());
         }
         if best.contains_key(&seg) {
-            continue;
+            return Ok(());
         }
         // Skip segments holding live B+Tree pages or block-pinned journal segments.
         if marks.get(&mark::tree_segment(loc.address))?.is_some() {
-            continue;
+            return Ok(());
         }
         if has_block_references
             && marks
                 .get(&mark::pinned_block_segment(loc.address))?
                 .is_some()
         {
-            continue;
+            return Ok(());
         }
         let total = marks.get(&mark::segment_total(loc.address))?.unwrap_or(0);
         if total == 0 {
-            continue;
+            return Ok(());
         }
         let live = marks.get(&mark::segment(loc.address))?.unwrap_or(0);
         if live >= total || live * 100 >= total * u64::from(threshold_pct) {
-            continue;
+            return Ok(());
         }
         let candidate = CandidateSegment {
             segment: seg,
@@ -442,7 +385,8 @@ pub(super) fn select_candidates(
             best.remove(&worst_seg);
             best.insert(seg, candidate);
         }
-    }
+        Ok(())
+    })?;
     let mut ranked: Vec<CandidateSegment> = best.into_values().collect();
     ranked.sort_by_key(CandidateSegment::live_ratio_key);
     Ok(ranked)

@@ -253,16 +253,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "blob"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "fastcdc",
- "model",
- "zstd",
-]
-
-[[package]]
 name = "block-buffer"
 version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -924,7 +914,6 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "storage",
  "table",
  "tempfile",
  "tokio",
@@ -2217,9 +2206,9 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "blake3",
- "blob",
  "bytes",
  "contracts",
+ "fastcdc",
  "filesystem",
  "getrandom 0.4.3",
  "kv",
@@ -2230,10 +2219,10 @@ dependencies = [
  "replication",
  "serde",
  "serde_json",
- "storage",
  "tempfile",
  "tokio",
  "volume",
+ "zstd",
 ]
 
 [[package]]
@@ -2634,7 +2623,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "storage",
  "streaming",
  "tempfile",
  "tokio",
@@ -3197,14 +3185,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "storage"
-version = "0.1.0"
-dependencies = [
- "contracts",
- "model",
-]
-
-[[package]]
 name = "streaming"
 version = "0.1.0"
 dependencies = [
@@ -3642,7 +3622,6 @@ dependencies = [
  "rustls-webpki",
  "serde",
  "serde_json",
- "storage",
  "streaming",
  "tempfile",
  "tokio",

@@ -4,6 +4,9 @@ mod entry;
 
 use model::{Error, ObjectCondition, ObjectInfo, Result};
 
+/// Binary magic tag identifying Native S3 publication records in the approval journal.
+pub(crate) const OBJ2_MAGIC: &[u8] = b"OBJ2";
+
 pub(crate) fn check_condition(
     condition: ObjectCondition,
     current: Option<&ObjectInfo>,

@@ -172,11 +172,12 @@ impl ReedSolomon {
                 let end = (offset + STRIPE_CHUNK_BYTES).min(shard_len);
                 for (p_idx, parity_shard) in parity.iter_mut().enumerate() {
                     let row = self.parity_row(p_idx);
-                    let dst = &mut parity_shard.as_mut()[offset..end];
-                    simd::gf_mul_slice(dst, &data[0].as_ref()[offset..end], row[0]);
-                    for (j, data_shard) in data.iter().enumerate().skip(1) {
-                        simd::gf_mul_add(dst, &data_shard.as_ref()[offset..end], row[j]);
-                    }
+                    gf_mul_acc_slices(
+                        &mut parity_shard.as_mut()[offset..end],
+                        data,
+                        row,
+                        offset..end,
+                    );
                 }
             }
             return Ok(());
@@ -192,11 +193,12 @@ impl ReedSolomon {
                 let g_end = base_offset + local_end;
                 for (p_idx, parity_shard) in parity_part.iter_mut().enumerate() {
                     let row = self.parity_row(p_idx);
-                    let dst = &mut parity_shard[local_offset..local_end];
-                    simd::gf_mul_slice(dst, &data_slices[0][g_start..g_end], row[0]);
-                    for (j, data_shard) in data_slices.iter().enumerate().skip(1) {
-                        simd::gf_mul_add(dst, &data_shard[g_start..g_end], row[j]);
-                    }
+                    gf_mul_acc_slices(
+                        &mut parity_shard[local_offset..local_end],
+                        &data_slices,
+                        row,
+                        g_start..g_end,
+                    );
                 }
             }
         })
@@ -404,34 +406,13 @@ impl ReedSolomon {
             let end = (offset + STRIPE_CHUNK_BYTES).min(len);
 
             for (a, &dst_idx) in plan.missing_data.iter().enumerate() {
-                let mut initialized = false;
-                for (col, &src_idx) in plan.source_shards.iter().enumerate() {
-                    let coeff = plan.decode_matrix[a * src_count + col];
-                    if coeff == 0 {
-                        continue;
-                    }
-                    let (dst, src) = borrow_dst_src(shards, dst_idx, src_idx);
-                    if !initialized {
-                        simd::gf_mul_slice(&mut dst[offset..end], &src[offset..end], coeff);
-                        initialized = true;
-                    } else {
-                        simd::gf_mul_add(&mut dst[offset..end], &src[offset..end], coeff);
-                    }
-                }
-                if !initialized {
-                    shards[dst_idx].as_mut()[offset..end].fill(0);
-                }
+                let row = &plan.decode_matrix[a * src_count..(a + 1) * src_count];
+                gf_mul_acc_indexed(shards, dst_idx, &plan.source_shards, row, offset, end);
             }
 
             for &p_idx in &plan.missing_parity {
                 let dst_idx = self.data_shards + p_idx;
-                let row = self.parity_row(p_idx);
-                let (dst, src) = borrow_dst_src(shards, dst_idx, 0);
-                simd::gf_mul_slice(&mut dst[offset..end], &src[offset..end], row[0]);
-                for (j, &coeff) in row.iter().enumerate().skip(1) {
-                    let (dst, src) = borrow_dst_src(shards, dst_idx, j);
-                    simd::gf_mul_add(&mut dst[offset..end], &src[offset..end], coeff);
-                }
+                gf_mul_acc_parity(shards, dst_idx, self.parity_row(p_idx), offset, end);
             }
         }
     }
@@ -511,6 +492,59 @@ where
         }
         Ok(())
     })
+}
+
+pub(crate) fn gf_mul_acc_slices<D: AsRef<[u8]>>(
+    dst: &mut [u8],
+    sources: &[D],
+    row: &[u8],
+    range: std::ops::Range<usize>,
+) {
+    simd::gf_mul_slice(dst, &sources[0].as_ref()[range.clone()], row[0]);
+    for (j, src) in sources.iter().enumerate().skip(1) {
+        simd::gf_mul_add(dst, &src.as_ref()[range.clone()], row[j]);
+    }
+}
+
+pub(crate) fn gf_mul_acc_indexed<S: AsMut<[u8]>>(
+    shards: &mut [S],
+    dst_idx: usize,
+    source_indices: &[usize],
+    coeffs: &[u8],
+    offset: usize,
+    end: usize,
+) {
+    let mut initialized = false;
+    for (&src_idx, &coeff) in source_indices.iter().zip(coeffs.iter()) {
+        if coeff == 0 {
+            continue;
+        }
+        let (dst, src) = borrow_dst_src(shards, dst_idx, src_idx);
+        if !initialized {
+            simd::gf_mul_slice(&mut dst[offset..end], &src[offset..end], coeff);
+            initialized = true;
+        } else {
+            simd::gf_mul_add(&mut dst[offset..end], &src[offset..end], coeff);
+        }
+    }
+    if !initialized {
+        shards[dst_idx].as_mut()[offset..end].fill(0);
+    }
+}
+
+pub(crate) fn gf_mul_acc_parity<S: AsMut<[u8]>>(
+    shards: &mut [S],
+    dst_idx: usize,
+    row: &[u8],
+    offset: usize,
+    end: usize,
+) {
+    let (dst, src) = borrow_dst_src(shards, dst_idx, 0);
+    simd::gf_mul_slice(&mut dst[offset..end], &src[offset..end], row[0]);
+    for (j, &coeff) in row.iter().enumerate().skip(1) {
+        let (dst, src) = borrow_dst_src(shards, dst_idx, j);
+        simd::gf_mul_add(&mut dst[offset..end], &src[offset..end], coeff);
+    }
 }
 
 pub(crate) fn borrow_dst_src<S: AsMut<[u8]>>(

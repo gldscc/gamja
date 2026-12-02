@@ -1,5 +1,5 @@
 use super::*;
-use crate::roots::{RootReason, RootReference};
+use crate::roots::RootReference;
 use model::{DatasetId, OperationId};
 use volume::device::Group;
 
@@ -9,14 +9,7 @@ pub(super) fn roots(
     group: &mut Group,
     stats: &mut Stats,
 ) -> Result<()> {
-    let locator_prefix = native::kind_prefix(native::LOCATOR);
-    let mut locators = source.try_clone()?.export(Some(&locator_prefix))?;
-    while let Some(row) = locators.next_row()? {
-        if !row.key().starts_with(&locator_prefix) {
-            break;
-        }
-        let (dataset, handle) = native::decode_locator(row.key())?;
-        let location = native::Locator::decode(dataset, handle, row.value())?;
+    for_each_native_locator(source, 0, &|| Ok(()), |_, _, location| {
         let key = mark::segment_total(location.address);
         let total = if volume::journal::is_segment_address(location.address) {
             if let Some(total) = marks.get(&key)? {
@@ -31,8 +24,8 @@ pub(super) fn roots(
         if total > SEGMENT_BYTES - PAGE_BYTES as u64 {
             return Err(corrupt("indexed payload bytes exceed segment capacity"));
         }
-    }
-    drop(locators);
+        Ok(())
+    })?;
     let ext_prefix = volume::extent::EXTENT_REF_PREFIX;
     let mut extents = source.try_clone()?.export(Some(ext_prefix))?;
     while let Some(row) = extents.next_row()? {
@@ -133,45 +126,10 @@ fn operation(
     root: RootReference,
     stats: &mut Stats,
 ) -> Result<()> {
-    let receipt = root.receipt;
-    let dataset = receipt.dataset_id;
-    let id = receipt.operation_id;
-    if let Some(retired) = native::retired(source, dataset, id)? {
-        if retired != receipt {
-            return Err(corrupt("retired replay receipt differs"));
-        }
-        return if root.reason == RootReason::DecisionReplay {
-            Ok(())
-        } else {
-            Err(corrupt("live root references collected body"))
-        };
+    if let Some((dataset, id, stage)) = resolve_live_root_stage(source, root)? {
+        mark_operation(source, marks, group, dataset, id, &stage, stats)?;
     }
-    let stage = source.get(&native::stage(dataset, id))?;
-    let Some(stage) = stage else {
-        return if root.reason == RootReason::DecisionReplay {
-            Ok(())
-        } else {
-            Err(corrupt("live root references missing native operation"))
-        };
-    };
-    let stage = native::Stage::decode(&stage)?;
-    if stage.kind == native::StageKind::Aborted {
-        return if root.reason == RootReason::DecisionReplay {
-            Ok(())
-        } else {
-            Err(corrupt("live root references aborted operation"))
-        };
-    }
-    if stage.kind == native::StageKind::Pending || stage.receipt(dataset, id)? != receipt {
-        return Err(corrupt(
-            "root receipt differs from native prepared identity",
-        ));
-    }
-    // Replay notifications alone never extend body retention. Pending/Prepared stages below do.
-    if root.reason == RootReason::DecisionReplay {
-        return Ok(());
-    }
-    mark_operation(source, marks, group, dataset, id, &stage, stats)
+    Ok(())
 }
 fn mark_operation(
     source: &Snapshot,

@@ -18,7 +18,6 @@ pki = { path = "../../crates/pki" }
 placement = { path = "../../crates/placement" }
 pool = { path = "../../crates/pool" }
 replication = { path = "../../crates/replication" }
-storage = { path = "../../crates/storage" }
 table = { path = "../../crates/table" }
 transport = { path = "../../crates/transport" }
 volume = { path = "../../crates/volume" }

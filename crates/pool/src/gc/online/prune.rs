@@ -6,6 +6,7 @@ use super::{
     engine::OnlineGcEngine,
 };
 use crate::gc::{
+    for_each_native_locator,
     mark::{self, OnlineMarks},
     native,
 };
@@ -93,26 +94,18 @@ pub(super) fn prune_dead_metadata(
 
     // Step 2: Prune dead `(INDEX, LOCATOR)` pairs pointing into candidate segments so those
     // closed segments drop to zero KV references and become reclaimable in Phase 3.
-    let loc_prefix = native::kind_prefix(native::LOCATOR);
     let mut dead_locators: Vec<(DatasetId, u64, native::Locator)> =
         Vec::with_capacity(engine.config.max_batch_chunks);
-    let mut loc_export = snap_mark.try_clone()?.export(Some(&loc_prefix))?;
-    while let Some(row) = loc_export.next_row()? {
-        check()?;
-        if !row.key().starts_with(&loc_prefix) {
-            break;
-        }
-        let (dataset, handle) = native::decode_locator(row.key())?;
-        let loc = native::Locator::decode(dataset, handle, row.value())?;
+    for_each_native_locator(snap_mark, 1, check, |dataset, handle, loc| {
         if volume::journal::is_segment_address(loc.address) {
-            continue;
+            return Ok(());
         }
         let seg = SegmentRef::from_address(loc.address);
         if !candidate_set.contains(&seg) {
-            continue;
+            return Ok(());
         }
         if marks.get(&mark::chunk(dataset, handle))?.is_some() {
-            continue;
+            return Ok(());
         }
         dead_locators.push((dataset, handle, loc));
         if dead_locators.len() >= engine.config.max_batch_chunks {
@@ -126,8 +119,8 @@ pub(super) fn prune_dead_metadata(
             )?;
             dead_locators.clear();
         }
-    }
-    drop(loc_export);
+        Ok(())
+    })?;
     if !dead_locators.is_empty() {
         prune_dead_locator_batch(
             engine,

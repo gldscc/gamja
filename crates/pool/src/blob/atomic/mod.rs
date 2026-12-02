@@ -4,7 +4,7 @@ use super::{
     format::{Stage, StageKind},
     keys,
 };
-use ::blob::chunking;
+use crate::blob::chunking;
 use bytes::Bytes;
 use model::{ChunkId, DatasetId, Error, PreparedReceipt, Result};
 use std::mem::size_of;
@@ -79,7 +79,7 @@ impl NativeBlob {
                 hash,
                 logical: logical as u32,
                 payload: Some(Payload::Owned {
-                    codec: ::blob::compression::RAW,
+                    codec: crate::blob::compression::RAW,
                     bytes,
                 }),
                 journal: None,

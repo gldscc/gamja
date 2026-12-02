@@ -31,7 +31,7 @@ fn four_cut_blocks() -> Vec<Vec<u8>> {
                 bytes[start..start + CUT.len()].copy_from_slice(&CUT);
             }
             let mut count = 0;
-            blob::chunking::slice(&bytes, |c| {
+            pool::blob::chunking::slice(&bytes, |c| {
                 count += 1;
                 assert!(unique.insert(ChunkId::from_bytes(c).0));
                 Ok(())

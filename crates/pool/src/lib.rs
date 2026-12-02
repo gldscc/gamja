@@ -19,6 +19,7 @@ mod replication_tests;
 pub mod roots;
 pub mod scrub;
 pub mod shield;
+pub mod storage;
 pub mod telemetry_ring;
 pub mod telemetry_rollup;
 #[cfg(test)]

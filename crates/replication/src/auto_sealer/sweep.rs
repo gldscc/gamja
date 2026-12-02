@@ -2,16 +2,11 @@ use super::{
     AutoSealReport, AutoSealer, has_sufficient_domains_with_map, reclaim_redundant_local_shards,
     segment_id_for_ref,
 };
-use crate::{ClusterSnapshot, LocalShardStore, ManifestStore, SealRequest};
+use crate::{ClusterSnapshot, LocalShardStore, ManifestStore, SealRequest, sealer::TempDirGuard};
 use contracts::replication::{ErasureScheme, SegmentId};
 use model::{BandwidthBucket, Error, Result};
 use placement::ClusterMap;
-use std::{
-    collections::BTreeSet,
-    fs,
-    path::{Path, PathBuf},
-    sync::atomic::Ordering,
-};
+use std::{collections::BTreeSet, sync::atomic::Ordering};
 
 impl AutoSealer {
     pub(super) fn sweep_store_inner(
@@ -231,35 +226,6 @@ impl AutoSealer {
             return self.try_reserve_nonblocking(bytes);
         }
         BandwidthBucket::acquire_mutex_interruptible(&self.throttle, bytes, &self.stop)
-    }
-}
-
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn create(root: &Path, segment: SegmentId) -> Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut nonce = [0u8; 8];
-        getrandom::fill(&mut nonce).map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
-        let path = root.join(format!(
-            "{}-{:016x}",
-            segment.to_hex(),
-            u64::from_be_bytes(nonce)
-        ));
-        fs::DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self { path })
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
     }
 }
 

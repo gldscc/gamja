@@ -221,7 +221,7 @@ impl Mutation {
 }
 
 pub fn matches(decision: &Decision<'_>) -> bool {
-    decision.mutation.starts_with(b"OBJ2")
+    decision.mutation.starts_with(super::OBJ2_MAGIC)
 }
 
 fn checkpoint_cost(

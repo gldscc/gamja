@@ -5,7 +5,7 @@ use crate::PoolStorageAccess;
 use contracts::replication::{
     ReplicaId, ShardDigest, ShardKey, ShardStore, StripeManifest, StripeState,
 };
-use model::{ChunkId, Error, Result, STRIPE_CHUNK_BYTES};
+use model::{Error, Result, STRIPE_CHUNK_BYTES, io::Blake3Sink};
 use replication::{ErasureReader, ManifestStore};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -188,42 +188,18 @@ fn verify_shard_integrity(
     expected_len: u64,
     expected_digest: ShardDigest,
 ) -> ShardHealthCheck {
-    let mut sink = HashingSink::default();
+    let mut sink = Blake3Sink::new();
     match shard_store.get_shard(key, &mut sink) {
         Ok(meta)
             if meta.len == expected_len
                 && meta.digest == expected_digest
-                && sink.written == expected_len
-                && sink.digest() == expected_digest =>
+                && sink.bytes_written() == expected_len
+                && ShardDigest(sink.finalize()) == expected_digest =>
         {
             ShardHealthCheck::Healthy
         }
         Ok(_) | Err(Error::Corruption(_)) => ShardHealthCheck::Corrupt,
         Err(_) => ShardHealthCheck::Unavailable,
-    }
-}
-
-#[derive(Default)]
-struct HashingSink {
-    hasher: blake3::Hasher,
-    written: u64,
-}
-
-impl HashingSink {
-    fn digest(&self) -> ShardDigest {
-        ShardDigest(ChunkId(*self.hasher.finalize().as_bytes()))
-    }
-}
-
-impl Write for HashingSink {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.hasher.update(buf);
-        self.written = self.written.saturating_add(buf.len() as u64);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 

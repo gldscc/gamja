@@ -7,8 +7,8 @@ use sweep::Sweep;
 pub use sweep::{ColdConfig, ColdStats};
 
 use super::{SECTOR_BYTES, Scope};
+use crate::blob::compression::{Decoder, ZSTD};
 use arc_swap::ArcSwap;
-use blob::compression::{Decoder, ZSTD};
 use model::{CachePadded, Error, Result};
 use std::sync::Arc;
 use volume::{Snapshot, Value, budget::MemoryLease};

@@ -1,4 +1,4 @@
-use ::blob::compression;
+use super::compression;
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result, cdc};
 use volume::Address;
 

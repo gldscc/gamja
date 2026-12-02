@@ -3,8 +3,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use super::*;
-use crate::validation::decision_cursor;
+use super::{validation::decision_cursor, *};
 use contracts::{DecisionOutbox, MAX_DECISION_BATCH, NamespacePort, NamespacePublication};
 use model::{
     ChunkId, DatasetId, NamespacePage, ObjectCondition, ObjectInfo, OperationId, PreparedReceipt,
@@ -439,7 +438,7 @@ fn reconcile_and_outbox_replay_deferred_finalization_with_bounds() {
 
 #[test]
 fn put_object_committing_and_once_enforce_order_abort_outcome_unknown_and_replay() {
-    let mk_params = |cond, meta: &'static [u8], cur| crate::ObjectCommitParams {
+    let mk_params = |cond, meta: &'static [u8], cur| ObjectCommitParams {
         dataset: DatasetId(7),
         key: "k",
         condition: cond,

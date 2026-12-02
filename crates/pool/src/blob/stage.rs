@@ -1,3 +1,4 @@
+use super::chunking;
 use super::{
     BASE_WORK_BYTES, MAX_SMALL_BYTES, NativeBlob, WRITER_WAIT,
     batch::{self, Check},
@@ -5,7 +6,6 @@ use super::{
     format::{self, Block, ManifestId, SharedManifest, Stage, StageKind},
     keys, read,
 };
-use ::blob::chunking;
 use contracts::BlobPort;
 use model::{ChunkId, DatasetId, Error, OperationDecision, OperationId, PreparedReceipt, Result};
 use std::io::{Read, Write};

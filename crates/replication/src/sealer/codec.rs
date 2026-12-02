@@ -146,24 +146,25 @@ pub(super) fn hash_file_blake3(
     Ok(ShardDigest(ChunkId(*hasher.finalize().as_bytes())))
 }
 
-pub(super) struct TempDirGuard {
+pub(crate) fn random_nonce_u64() -> Result<u64> {
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+    Ok(u64::from_be_bytes(nonce))
+}
+
+pub(crate) struct TempDirGuard {
     path: PathBuf,
 }
 
 impl TempDirGuard {
-    pub(super) fn create(root: &Path, segment: SegmentId) -> Result<Self> {
-        let mut nonce = [0u8; 8];
-        getrandom::fill(&mut nonce).map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
-        let path = root.join(format!(
-            "{}-{:016x}",
-            segment.to_hex(),
-            u64::from_be_bytes(nonce)
-        ));
+    pub(crate) fn create(root: &Path, segment: SegmentId) -> Result<Self> {
+        let nonce = random_nonce_u64()?;
+        let path = root.join(format!("{}-{nonce:016x}", segment.to_hex()));
         fs::DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self { path })
     }
 
-    pub(super) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }

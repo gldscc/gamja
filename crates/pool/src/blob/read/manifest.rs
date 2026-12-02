@@ -3,8 +3,8 @@ use super::{
     format::{self, SharedManifest, Stage},
     keys,
 };
+use crate::blob::compression;
 use crate::blob::{StageKind, encoded, gc};
-use ::blob::compression;
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
 use std::borrow::Borrow;
 use volume::{Export, Snapshot, Value, budget::MemoryLease};

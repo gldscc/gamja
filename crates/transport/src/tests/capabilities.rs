@@ -130,7 +130,7 @@ fn optional_metadata_capabilities_outbox_publication_and_absent_fallback() -> Re
         Err(Error::InvalidArgument(_))
     ));
 
-    let st = storage::Storage::new(meta.clone(), blob.clone());
+    let st = pool::storage::Storage::new(meta.clone(), blob.clone());
     assert!(
         st.publication().is_some()
             && st.reconcile_outbox(1)?.applied == 1
@@ -141,11 +141,11 @@ fn optional_metadata_capabilities_outbox_publication_and_absent_fallback() -> Re
     assert!(matches!(
         st.upload(&request(OperationId(10), "r10"), &mut &b"body"[..])?
             .finalization,
-        storage::Finalization::Applied
+        pool::storage::Finalization::Applied
     ));
     assert!(matches!(
         st.abort(pend.dataset_id, pend.operation_id)?.finalization,
-        storage::Finalization::Applied
+        pool::storage::Finalization::Applied
     ));
 
     let pub_req = PublicationRequest {
@@ -201,7 +201,7 @@ fn optional_metadata_capabilities_outbox_publication_and_absent_fallback() -> Re
                 Err(Error::InvalidArgument(_))
             )
     );
-    let bst = storage::Storage::new(bmeta, blob);
+    let bst = pool::storage::Storage::new(bmeta, blob);
     assert!(
         bst.publication().is_none()
             && matches!(bst.reconcile_outbox(1), Err(Error::InvalidArgument(_)))
