@@ -16,8 +16,9 @@ mod snapshot;
 mod tests;
 
 pub use commands::{
-    AgentRoleUpdate, ApplyOutcome, CommandDomain, ControllerCommand, RaftMeta, RejectedKind,
-    StoredExternalAuthConfig, StoredHookConfig,
+    AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, CommandDomain, ControllerCommand,
+    RaftMeta, RecordPromotionAuditCmd, RejectedKind, ReplayAutoRagDlqCmd, RestoreWormSnapshotCmd,
+    RotateScimTokenCmd, StoredExternalAuthConfig,
 };
 pub use snapshot::{PartitionDirectory, TableCatalog, default_cluster_feature_gate};
 

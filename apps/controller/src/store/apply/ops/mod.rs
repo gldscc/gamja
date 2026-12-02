@@ -91,52 +91,47 @@ pub(super) fn apply_ops_command(
         ControllerCommand::RecordOutboxEvent {
             event,
             created_at_ms,
-        } => runtime::apply_record_outbox_event(tx, meta, event, created_at_ms),
+        } => runtime::apply_record_outbox_event(tx, meta, *event, created_at_ms),
         ControllerCommand::UpsertHook { hook, audit } => {
-            catalog::apply_upsert_hook(tx, meta, hook, audit)
+            catalog::apply_upsert_hook(tx, meta, *hook, *audit)
         }
         ControllerCommand::DeleteHook { hook_id, audit } => {
-            catalog::apply_delete_hook(tx, meta, hook_id, audit)
+            catalog::apply_delete_hook(tx, meta, hook_id, *audit)
         }
         ControllerCommand::UpsertHookDlq { entry } => {
-            catalog::apply_upsert_hook_dlq(tx, meta, entry)
+            catalog::apply_upsert_hook_dlq(tx, meta, *entry)
         }
         ControllerCommand::RemoveHookDlq { entry_id } => {
             catalog::apply_remove_hook_dlq(tx, meta, entry_id)
         }
         ControllerCommand::UpsertTenantQuota { quota, audit } => {
-            catalog::apply_upsert_tenant_quota(tx, meta, quota, audit)
+            catalog::apply_upsert_tenant_quota(tx, meta, *quota, *audit)
         }
         ControllerCommand::UpsertIlmPolicy { policy, audit } => {
-            catalog::apply_upsert_ilm_policy(tx, meta, policy, audit)
+            catalog::apply_upsert_ilm_policy(tx, meta, *policy, *audit)
         }
         ControllerCommand::UpsertSnapshotSchedule { schedule, audit } => {
-            catalog::apply_upsert_snapshot_schedule(tx, meta, schedule, audit)
+            catalog::apply_upsert_snapshot_schedule(tx, meta, *schedule, *audit)
         }
         ControllerCommand::UpdateFeatureGate { gate, audit } => {
-            topology::apply_update_feature_gate(tx, meta, gate, audit)
+            topology::apply_update_feature_gate(tx, meta, *gate, *audit)
         }
         ControllerCommand::UpsertExternalAuth { config, audit } => {
-            topology::apply_upsert_external_auth(tx, meta, config, audit)
+            topology::apply_upsert_external_auth(tx, meta, *config, *audit)
         }
-        ControllerCommand::RotateScimToken {
-            token_hash,
-            token_masked,
-            updated_at_ms,
-            audit,
-        } => topology::apply_rotate_scim_token(
+        ControllerCommand::RotateScimToken(cmd) => topology::apply_rotate_scim_token(
             tx,
             meta,
-            token_hash,
-            token_masked,
-            updated_at_ms,
-            audit,
+            cmd.token_hash,
+            cmd.token_masked,
+            cmd.updated_at_ms,
+            cmd.audit,
         ),
         ControllerCommand::SetScrubIops { config, audit } => {
-            runtime::apply_set_scrub_iops(tx, meta, config, audit)
+            runtime::apply_set_scrub_iops(tx, meta, config, *audit)
         }
         ControllerCommand::SetRebalanceThrottle { config, audit } => {
-            runtime::apply_set_rebalance_throttle(tx, meta, config, audit)
+            runtime::apply_set_rebalance_throttle(tx, meta, config, *audit)
         }
         _ => Err(ApplyRejection::invalid_arg("unexpected non-ops command").into()),
     }

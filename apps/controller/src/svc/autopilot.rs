@@ -246,7 +246,7 @@ pub fn isolate_gray_failure_candidates(
         let committed = consensus
             .propose(ControllerCommand::SetAgentsState {
                 updates,
-                audit: Some(audit),
+                audit: Some(Box::new(audit)),
             })
             .map_err(|e| match e {
                 crate::consensus::ProposeError::Other(err) => err,
@@ -260,7 +260,7 @@ pub fn isolate_gray_failure_candidates(
     if decision.brake_triggered {
         for evt in &decision.events {
             let _ = consensus.propose(ControllerCommand::RecordOutboxEvent {
-                event: evt.clone(),
+                event: Box::new(evt.clone()),
                 created_at_ms: evt.time_ms,
             });
         }
@@ -352,7 +352,9 @@ pub(crate) fn handle_drain(
             next_grp.term = next_grp.term.next().unwrap_or(next_grp.term);
             next_grp.last_promotion_ms = now_ms;
             next_grp.sub_quorum_fail_closed = false;
-            cmds.push(ControllerCommand::UpsertReplicaGroup { record: next_grp });
+            cmds.push(ControllerCommand::UpsertReplicaGroup {
+                record: Box::new(next_grp),
+            });
             evacuated += 1;
         }
     }
@@ -372,7 +374,7 @@ pub(crate) fn handle_drain(
     };
     let set_state_cmd = ControllerCommand::SetAgentsState {
         updates: vec![(target_agent.replica_id, NodeState::Maintenance)],
-        audit: Some(audit),
+        audit: Some(Box::new(audit)),
     };
 
     // Best-effort notify live agent over mTLS :7000 if reachable.
@@ -436,8 +438,8 @@ pub(crate) fn handle_upsert_placement_policy(
             );
             Ok(GuardedMutation::new(
                 ControllerCommand::UpsertPlacementPolicy {
-                    policy: p.clone(),
-                    audit,
+                    policy: Box::new(p.clone()),
+                    audit: Box::new(audit),
                 },
                 p,
             ))

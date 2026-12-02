@@ -503,6 +503,26 @@ impl TableEngine {
         f: impl FnOnce(&mut TableWriteTx) -> Result<T>,
     ) -> Result<T> {
         let _guard = self.lock_write_shard(table_id);
+        self.run_write_tx_locked(table_id, ctx, f)
+    }
+
+    pub(crate) fn execute_write_tx_multi<T>(
+        &self,
+        table_ids: &[TableId],
+        primary_tid: TableId,
+        ctx: &WriteContext,
+        f: impl FnOnce(&mut TableWriteTx) -> Result<T>,
+    ) -> Result<T> {
+        let _guards = self.lock_write_shards(table_ids);
+        self.run_write_tx_locked(primary_tid, ctx, f)
+    }
+
+    fn run_write_tx_locked<T>(
+        &self,
+        table_id: TableId,
+        ctx: &WriteContext,
+        f: impl FnOnce(&mut TableWriteTx) -> Result<T>,
+    ) -> Result<T> {
         let snap = self.store.snapshot()?;
         let mut wtx = TableWriteTx::new(snap).with_cold_tier(self.cold_runtime.cold_tier_cloned());
         let out = f(&mut wtx)?;

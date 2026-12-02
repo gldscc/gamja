@@ -45,45 +45,58 @@ impl TableEngine {
             kind: WriteOpKind::TransactWrite,
         };
 
-        let committed_at_ms = self.execute_write_tx(primary_tid, &primary_ctx, |tx| {
-            if let Some(tk) = &token_key
-                && let Some(ts) = tx.with_value(tk, |raw| {
-                    if raw.len() != 40 {
-                        return Err(corrupt("invalid client_request_token record"));
-                    }
-                    if &raw[..32] != req_digest.as_bytes() {
-                        return Err(Error::Conflict(
-                            "client_request_token reused with different transaction payload".into(),
+        let table_ids: Vec<TableId> = req
+            .items
+            .iter()
+            .map(TransactWriteAction::table_id)
+            .collect();
+        let committed_at_ms =
+            self.execute_write_tx_multi(&table_ids, primary_tid, &primary_ctx, |tx| {
+                if let Some(tk) = &token_key
+                    && let Some(ts) = tx.with_value(tk, |raw| {
+                        if raw.len() != 40 {
+                            return Err(corrupt("invalid client_request_token record"));
+                        }
+                        if &raw[..32] != req_digest.as_bytes() {
+                            return Err(Error::Conflict(
+                                "client_request_token reused with different transaction payload"
+                                    .into(),
+                            ));
+                        }
+                        model::binary::read_u64_be(&raw[32..40])
+                    })?
+                {
+                    return Ok(ts);
+                }
+
+                let mut seen_row_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
+                for action in &req.items {
+                    let table_id = action.table_id();
+                    let schema = load_schema_tx(tx, table_id)?;
+                    let key = extract_action_key(action, &schema)?;
+                    let r_key = keys::row_key(table_id, &key)?;
+                    if !seen_row_keys.insert(r_key) {
+                        return Err(Error::InvalidArgument(
+                            "TransactWriteItems cannot target the same item key twice",
                         ));
                     }
-                    model::binary::read_u64_be(&raw[32..40])
-                })?
-            {
-                return Ok(ts);
-            }
-
-            let mut seen_row_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
-            for action in &req.items {
-                let table_id = action.table_id();
-                let schema = load_schema_tx(tx, table_id)?;
-                let key = extract_action_key(action, &schema)?;
-                let r_key = keys::row_key(table_id, &key)?;
-                if !seen_row_keys.insert(r_key) {
-                    return Err(Error::InvalidArgument(
-                        "TransactWriteItems cannot target the same item key twice",
-                    ));
+                    apply_transact_action_tx(
+                        tx,
+                        &schema,
+                        self.default_partition_id,
+                        action,
+                        now_ms,
+                    )?;
                 }
-                apply_transact_action_tx(tx, &schema, self.default_partition_id, action, now_ms)?;
-            }
 
-            if let Some(tk) = &token_key {
-                let mut val = Vec::with_capacity(40);
-                val.extend_from_slice(req_digest.as_bytes());
-                val.extend_from_slice(&now_ms.to_be_bytes());
-                tx.put(tk, &val)?;
-            }
-            Ok(now_ms)
-        })?;
+                if let Some(tk) = &token_key {
+                    let mut val = Vec::with_capacity(40);
+                    val.extend_from_slice(req_digest.as_bytes());
+                    val.extend_from_slice(&now_ms.to_be_bytes());
+                    tx.put(tk, &val)?;
+                }
+                Ok(now_ms)
+            })?;
 
         let commit_gen = self.store.generation()?;
         for action in &req.items {

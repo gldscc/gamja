@@ -470,8 +470,8 @@ pub(crate) fn verify_and_activate_upgrade(
             ),
         };
         let committed = consensus.propose(ControllerCommand::UpdateFeatureGate {
-            gate: gate.clone(),
-            audit,
+            gate: Box::new(gate.clone()),
+            audit: Box::new(audit),
         })?;
         let _ = committed.into_result()?;
     }

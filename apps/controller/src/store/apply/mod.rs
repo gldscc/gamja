@@ -246,42 +246,57 @@ fn apply_topology_command(
     match cmd {
         ControllerCommand::UpsertAgent { record } => apply_upsert_agent(tx, meta, record),
         ControllerCommand::UpsertReplicaGroup { record } => {
-            apply_upsert_replica_group(tx, meta, record)
+            apply_upsert_replica_group(tx, meta, *record)
         }
         ControllerCommand::RegisterOwner { owner, audit } => {
-            apply_register_owner(tx, meta, owner, audit)
+            apply_register_owner(tx, meta, *owner, *audit)
         }
         ControllerCommand::CreatePlacement { placement, audit } => {
-            apply_create_placement(tx, meta, placement, audit)
+            apply_create_placement(tx, meta, *placement, *audit)
         }
         ControllerCommand::AdminAuditAndState {
             audit,
             agent_state_update,
             group_update,
-        } => apply_admin_audit_and_state(tx, meta, audit, agent_state_update, group_update),
+        } => apply_admin_audit_and_state(
+            tx,
+            meta,
+            *audit,
+            agent_state_update,
+            group_update.map(|g| *g),
+        ),
         ControllerCommand::CommitFailoverUpdate {
             group_update,
             agent_updates,
             audit,
-        } => apply_commit_failover_update(tx, meta, group_update, agent_updates, audit),
-        ControllerCommand::AdvanceClusterEpoch {
-            failed_agents,
-            reason,
-            now_ms,
-            audit,
-        } => apply_advance_cluster_epoch(tx, meta, failed_agents, reason, now_ms, audit),
-        ControllerCommand::RecordPromotionAudit {
-            epoch,
-            reporter_node_id: _,
-            promotions,
-            reported_at_ms,
-            audit,
-        } => apply_record_promotion_audit(tx, meta, epoch, promotions, reported_at_ms, audit),
+        } => apply_commit_failover_update(
+            tx,
+            meta,
+            group_update.map(|g| *g),
+            agent_updates,
+            audit.map(|a| *a),
+        ),
+        ControllerCommand::AdvanceClusterEpoch(cmd) => apply_advance_cluster_epoch(
+            tx,
+            meta,
+            cmd.failed_agents,
+            cmd.reason,
+            cmd.now_ms,
+            cmd.audit,
+        ),
+        ControllerCommand::RecordPromotionAudit(cmd) => apply_record_promotion_audit(
+            tx,
+            meta,
+            cmd.epoch,
+            cmd.promotions,
+            cmd.reported_at_ms,
+            cmd.audit,
+        ),
         ControllerCommand::UpsertPlacementPolicy { policy, audit } => {
-            apply_upsert_placement_policy(tx, meta, policy, audit)
+            apply_upsert_placement_policy(tx, meta, *policy, *audit)
         }
         ControllerCommand::SetAgentsState { updates, audit } => {
-            apply_set_agents_state(tx, meta, updates, audit)
+            apply_set_agents_state(tx, meta, updates, audit.map(|a| *a))
         }
         _ => Err(ApplyRejection::invalid_arg("unexpected non-topology command").into()),
     }

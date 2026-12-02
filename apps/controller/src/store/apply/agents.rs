@@ -545,7 +545,7 @@ mod tests {
         apply_cmd(
             &store,
             &ControllerCommand::CommitFailoverUpdate {
-                group_update: Some(promoted),
+                group_update: Some(Box::new(promoted)),
                 agent_updates: vec![AgentRoleUpdate {
                     replica_id: ReplicaId([1; 16]),
                     role: ReplicaRole::Primary,
@@ -554,7 +554,7 @@ mod tests {
                     durable_order: Some(99),
                     heartbeat_ms: Some(200),
                 }],
-                audit: Some(AuditInput {
+                audit: Some(Box::new(AuditInput {
                     timestamp_ms: 200,
                     actor: "failover".into(),
                     actor_role: PeerRole::Controller,
@@ -563,7 +563,7 @@ mod tests {
                     confirmation_digest: None,
                     outcome: "ok".into(),
                     detail: "test failover".into(),
-                }),
+                })),
             },
         );
         let agents = store.list_agents().unwrap();

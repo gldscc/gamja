@@ -108,7 +108,7 @@ fn branches_projections_autorag_and_shield_lifecycle_reopen_and_rbac() -> Result
     );
     node.consensus()
         .propose(ControllerCommand::RecordOutboxEvent {
-            event: evt,
+            event: Box::new(evt),
             created_at_ms: 1_700_000_000_000,
         })
         .unwrap()

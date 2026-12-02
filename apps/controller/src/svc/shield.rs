@@ -1,7 +1,9 @@
 //! Control-plane Ransomware Shield & WORM Retention Lock service backed by [`ConsensusEngine`].
 
 use crate::{
-    consensus::ConsensusEngine, service_ctx::ControllerServiceCtx, store::ControllerCommand,
+    consensus::ConsensusEngine,
+    service_ctx::ControllerServiceCtx,
+    store::{ControllerCommand, RestoreWormSnapshotCmd},
 };
 use contracts::{
     controller::PeerRole,
@@ -54,7 +56,7 @@ impl<'a> ShieldService<'a> {
         );
         let outcome = self.ctx.propose(ControllerCommand::UpsertShieldPolicy {
             policy: Box::new(policy.clone()),
-            audit,
+            audit: Box::new(audit),
         })?;
         outcome.into_result()?;
         Ok((*self.ctx.store().shield_policy()).clone())
@@ -111,7 +113,7 @@ impl<'a> ShieldService<'a> {
         );
         let outcome = self.ctx.propose(ControllerCommand::SealWormSnapshot {
             lock: Box::new(lock),
-            audit,
+            audit: Box::new(audit),
         })?;
         outcome.into_result()?;
         self.ctx
@@ -141,14 +143,18 @@ impl<'a> ShieldService<'a> {
             &lock.lock_id,
             format!("target_scope={target_scope} target_gen={target_generation}"),
         );
-        let outcome = self.ctx.propose(ControllerCommand::RestoreWormSnapshot {
-            lock_id: lock.lock_id.clone(),
-            target_scope: target_scope.clone(),
-            target_generation,
-            reason,
-            now_ms,
-            audit,
-        })?;
+        let outcome = self
+            .ctx
+            .propose(ControllerCommand::RestoreWormSnapshot(Box::new(
+                RestoreWormSnapshotCmd {
+                    lock_id: lock.lock_id.clone(),
+                    target_scope: target_scope.clone(),
+                    target_generation,
+                    reason,
+                    now_ms,
+                    audit,
+                },
+            )))?;
         outcome.into_result()?;
         Ok(RestoreWormReply {
             restored: true,
@@ -173,7 +179,7 @@ impl<'a> ShieldService<'a> {
         let outcome = self.ctx.propose(ControllerCommand::DeleteWormSnapshot {
             lock_id: lock_id.to_owned(),
             now_ms,
-            audit,
+            audit: Box::new(audit),
         })?;
         outcome.into_result()?;
         Ok(prior)
@@ -209,7 +215,7 @@ impl<'a> ShieldService<'a> {
         );
         let outcome = self.ctx.propose(ControllerCommand::QuarantinePrincipal {
             record: Box::new(record.clone()),
-            audit,
+            audit: Box::new(audit),
         })?;
         outcome.into_result()?;
         Ok(record)
@@ -237,7 +243,7 @@ impl<'a> ShieldService<'a> {
         let outcome = self.ctx.propose(ControllerCommand::UnquarantinePrincipal {
             principal_id: principal_id.to_owned(),
             now_ms,
-            audit,
+            audit: Box::new(audit),
         })?;
         outcome.into_result()?;
         Ok(UnquarantineReply {

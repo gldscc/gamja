@@ -7,7 +7,7 @@ use contracts::{
     auto_rag::{AutoRagDlqEntry, AutoRagStats, CreateAutoRagPolicyReq},
     branch::{CreateBranchReq, DeleteBranchReq, MergeBranchReq},
     controller::{PlacementPolicyRecord, ReplicaGroupRecord},
-    events::{CloudEvent, HookDlqEntry},
+    events::{CloudEvent, HookDlqEntry, HookUpsertRequest},
     ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
     security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
     table::{PartitionDirectorySnapshot, TableId, TableSchema},
@@ -15,11 +15,12 @@ use contracts::{
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use transport::control::{
-    GroupPromotionResult, Owner, Placement, RebalanceThrottleRecord, ScrubIopsLimitRecord,
-};
+use transport::control::{Owner, Placement, RebalanceThrottleRecord, ScrubIopsLimitRecord};
 
-use super::types::{AgentRoleUpdate, StoredExternalAuthConfig, StoredHookConfig};
+use super::types::{
+    AdvanceClusterEpochCmd, AgentRoleUpdate, RecordPromotionAuditCmd, ReplayAutoRagDlqCmd,
+    RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
+};
 
 /// Logical ownership domain of a [`ControllerCommand`].
 ///
@@ -85,274 +86,253 @@ impl fmt::Display for CommandDomain {
 }
 
 /// Deterministic state-machine command replicated inside `ReplicatedBatch`.
+///
+/// Oversized payloads and `AuditInput` fields are heap-boxed to keep `size_of::<ControllerCommand>()`
+/// within a single 64-byte cache line across group-commit queues and `Batch` vectors while preserving
+/// byte-for-byte identical internally tagged (`cmd`) JSON wire format.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ControllerCommand {
     /// No-op barrier entry committed when a new leader takes office.
     Noop,
     /// Idempotently initialize the cluster Root CA in quorum KV state.
-    InitCa { root: CaRootRecord },
+    InitCa { root: Box<CaRootRecord> },
     /// Persist a newly issued join token and append an audit entry.
     IssueJoinToken {
-        record: JoinTokenRecord,
-        audit: AuditInput,
+        record: Box<JoinTokenRecord>,
+        audit: Box<AuditInput>,
     },
     /// Revoke an existing join token by ID and append an audit entry.
     RevokeJoinToken {
         token_id: [u8; 16],
-        audit: AuditInput,
+        audit: Box<AuditInput>,
     },
     /// Atomically consume one use of a join token, advance `ca_state.next_serial`,
     /// record the issued certificate, and append an audit entry.
     EnrollCert {
         token_id: [u8; 16],
         now_ms: u64,
-        cert_record: IssuedCertRecord,
-        audit: AuditInput,
+        cert_record: Box<IssuedCertRecord>,
+        audit: Box<AuditInput>,
     },
     /// Atomically advance `ca_state.next_serial`, record a renewed cert, and append an audit entry.
     RenewCert {
-        cert_record: IssuedCertRecord,
-        audit: AuditInput,
+        cert_record: Box<IssuedCertRecord>,
+        audit: Box<AuditInput>,
     },
     /// Upsert an agent's heartbeat/topology record and bump discovery revision.
     UpsertAgent {
         record: Box<contracts::controller::AgentRecord>,
     },
     /// Upsert a Tier 1 replica group record and bump discovery revision.
-    UpsertReplicaGroup { record: ReplicaGroupRecord },
+    UpsertReplicaGroup { record: Box<ReplicaGroupRecord> },
     /// Owner registration with immutable audit entry.
-    RegisterOwner { owner: Owner, audit: AuditInput },
+    RegisterOwner {
+        owner: Box<Owner>,
+        audit: Box<AuditInput>,
+    },
     /// Placement binding with immutable audit entry.
     CreatePlacement {
-        placement: Placement,
-        audit: AuditInput,
+        placement: Box<Placement>,
+        audit: Box<AuditInput>,
     },
     /// Record an audited administrative action plus optional agent state / group updates.
     AdminAuditAndState {
-        audit: AuditInput,
+        audit: Box<AuditInput>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent_state_update: Option<(contracts::replication::ReplicaId, NodeState)>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        group_update: Option<ReplicaGroupRecord>,
+        group_update: Option<Box<ReplicaGroupRecord>>,
     },
     /// Atomically commit Tier 1 failover/recovery group metadata, agent role/state flips,
     /// and an optional immutable BLAKE3 audit entry, bumping discovery revision.
     CommitFailoverUpdate {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        group_update: Option<ReplicaGroupRecord>,
+        group_update: Option<Box<ReplicaGroupRecord>>,
         #[serde(default)]
         agent_updates: Vec<AgentRoleUpdate>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        audit: Option<AuditInput>,
+        audit: Option<Box<AuditInput>>,
     },
     /// Atomically create a table schema and its initial single-partition directory snapshot.
     CreateTable {
         schema: Box<TableSchema>,
-        directory: PartitionDirectorySnapshot,
+        directory: Box<PartitionDirectorySnapshot>,
         #[serde(default)]
         replica_groups: Vec<ReplicaGroupRecord>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        audit: Option<AuditInput>,
+        audit: Option<Box<AuditInput>>,
     },
     /// Atomically delete a table schema and its partition directory snapshot.
     DeleteTable {
         table_name: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        audit: Option<AuditInput>,
+        audit: Option<Box<AuditInput>>,
     },
     /// Atomically flip a table's partition directory epoch (e.g., after online partition split).
     FlipPartitionDirectory {
         table_id: TableId,
         expected_epoch: u64,
-        directory: PartitionDirectorySnapshot,
+        directory: Box<PartitionDirectorySnapshot>,
         #[serde(default)]
         replica_groups: Vec<ReplicaGroupRecord>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        audit: Option<AuditInput>,
+        audit: Option<Box<AuditInput>>,
     },
     /// Coalesced group-commit batch executed inside a single Raft replication + single KV commit.
     Batch { commands: Vec<ControllerCommand> },
     /// 1-commit ClusterMap Epoch advancement (`E -> E+1`, `min_term = E+1`) fencing failed nodes
     /// and updating affected replica groups for parallel RPO=0 agent self-promotion.
-    AdvanceClusterEpoch {
-        failed_agents: Vec<contracts::replication::ReplicaId>,
-        reason: String,
-        now_ms: u64,
-        audit: AuditInput,
-    },
+    AdvanceClusterEpoch(Box<AdvanceClusterEpochCmd>),
     /// Record async batch RPO=0 quorum promotion results from surviving agents after epoch advance.
-    RecordPromotionAudit {
-        epoch: u64,
-        reporter_node_id: String,
-        promotions: Vec<GroupPromotionResult>,
-        reported_at_ms: u64,
-        audit: AuditInput,
-    },
+    RecordPromotionAudit(Box<RecordPromotionAuditCmd>),
     /// Persist or update a cluster placement and erasure policy record.
     UpsertPlacementPolicy {
-        policy: PlacementPolicyRecord,
-        audit: AuditInput,
+        policy: Box<PlacementPolicyRecord>,
+        audit: Box<AuditInput>,
     },
     /// Atomically transition one or more agents' durable `NodeState` (e.g. Active <-> Degraded/Maintenance).
     SetAgentsState {
         updates: Vec<(contracts::replication::ReplicaId, NodeState)>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        audit: Option<AuditInput>,
+        audit: Option<Box<AuditInput>>,
     },
     /// Online garbage collection of expired join tokens and expired issued certificates.
     GcExpiredState { now_ms: u64 },
     /// Append a CloudEvent to the persisted transactional outbox (`OUTBOX_EVENTS`).
     RecordOutboxEvent {
-        event: CloudEvent,
+        event: Box<CloudEvent>,
         created_at_ms: u64,
     },
     /// Persist or update a webhook configuration (`HOOK_CONFIGS`) with audit trail.
     UpsertHook {
-        hook: StoredHookConfig,
-        audit: AuditInput,
+        hook: Box<HookUpsertRequest>,
+        audit: Box<AuditInput>,
     },
     /// Delete a webhook configuration (`HOOK_CONFIGS`) with audit trail.
-    DeleteHook { hook_id: String, audit: AuditInput },
+    DeleteHook {
+        hook_id: String,
+        audit: Box<AuditInput>,
+    },
     /// Persist a dead-letter queue entry (`HOOK_DLQ`) after failed hook delivery.
-    UpsertHookDlq { entry: HookDlqEntry },
+    UpsertHookDlq { entry: Box<HookDlqEntry> },
     /// Remove a dead-letter queue entry (`HOOK_DLQ`) after successful replay.
     RemoveHookDlq { entry_id: String },
     /// Persist or update a tenant quota (`TENANT_QUOTAS`).
     UpsertTenantQuota {
-        quota: TenantQuota,
-        audit: AuditInput,
+        quota: Box<TenantQuota>,
+        audit: Box<AuditInput>,
     },
     /// Persist or update an ILM lifecycle policy (`ILM_POLICIES`).
     UpsertIlmPolicy {
-        policy: IlmPolicy,
-        audit: AuditInput,
+        policy: Box<IlmPolicy>,
+        audit: Box<AuditInput>,
     },
     /// Persist or update a snapshot backup schedule (`SNAPSHOT_SCHEDULES`).
     UpsertSnapshotSchedule {
-        schedule: SnapshotSchedule,
-        audit: AuditInput,
+        schedule: Box<SnapshotSchedule>,
+        audit: Box<AuditInput>,
     },
     /// Update cluster-wide mixed-version protocol feature gate (`OPS_STATE`) and emit outbox event.
     UpdateFeatureGate {
-        gate: contracts::ops::ClusterFeatureGate,
-        audit: AuditInput,
+        gate: Box<contracts::ops::ClusterFeatureGate>,
+        audit: Box<AuditInput>,
     },
     /// Persist or update live External Auth (`OIDC / SAML 2.0 / SCIM 2.0`) settings (`OPS_STATE`).
     UpsertExternalAuth {
-        config: StoredExternalAuthConfig,
-        audit: AuditInput,
+        config: Box<StoredExternalAuthConfig>,
+        audit: Box<AuditInput>,
     },
     /// Persist rotated hashed SCIM 2.0 bearer token (`OPS_STATE`) with masked preview and audit trail.
-    RotateScimToken {
-        token_hash: String,
-        token_masked: String,
-        updated_at_ms: u64,
-        audit: AuditInput,
-    },
+    RotateScimToken(Box<RotateScimTokenCmd>),
     /// Atomically create a COW branch metadata entry in `OPS_STATE`.
     CreateBranch {
-        req: CreateBranchReq,
+        req: Box<CreateBranchReq>,
         now_ms: u64,
-        audit: AuditInput,
+        audit: Box<AuditInput>,
     },
     /// Atomically mark a COW branch merged in `OPS_STATE`.
     MergeBranch {
-        req: MergeBranchReq,
+        req: Box<MergeBranchReq>,
         now_ms: u64,
-        audit: AuditInput,
+        audit: Box<AuditInput>,
     },
     /// Atomically remove a COW branch entry from `OPS_STATE`.
     DeleteBranch {
         req: DeleteBranchReq,
-        audit: AuditInput,
+        audit: Box<AuditInput>,
     },
     /// Atomically create a zero-copy unified projection catalog entry in `OPS_STATE`.
     CreateProjection {
-        req: CreateProjectionReq,
+        req: Box<CreateProjectionReq>,
         now_ms: u64,
-        audit: AuditInput,
+        audit: Box<AuditInput>,
     },
     /// Atomically remove a zero-copy unified projection catalog entry from `OPS_STATE`.
     DeleteProjection {
         req: DeleteProjectionReq,
-        audit: AuditInput,
+        audit: Box<AuditInput>,
     },
     /// Atomically upsert an Auto-RAG indexing policy (and initialize stats) in `OPS_STATE`.
     UpsertAutoRagPolicy {
-        req: CreateAutoRagPolicyReq,
+        req: Box<CreateAutoRagPolicyReq>,
         now_ms: u64,
-        audit: AuditInput,
+        audit: Box<AuditInput>,
     },
     /// Atomically remove an Auto-RAG indexing policy, its stats, and its DLQ entries from `OPS_STATE`.
     DeleteAutoRagPolicy {
         policy_id: String,
-        audit: AuditInput,
+        audit: Box<AuditInput>,
     },
     /// Atomically record Auto-RAG cumulative stats and/or pending DLQ entries in `OPS_STATE`.
     RecordAutoRagStatus {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        stats: Option<AutoRagStats>,
+        stats: Option<Box<AutoRagStats>>,
         #[serde(default)]
         upsert_dlq: Vec<AutoRagDlqEntry>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        audit: Option<AuditInput>,
+        audit: Option<Box<AuditInput>>,
     },
     /// Atomically replay/clear pending Auto-RAG DLQ entries in `OPS_STATE`.
-    ReplayAutoRagDlq {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        policy_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        entry_id: Option<String>,
-        limit: usize,
-        now_ms: u64,
-        audit: AuditInput,
-    },
+    ReplayAutoRagDlq(Box<ReplayAutoRagDlqCmd>),
     /// Persist or update the cluster Ransomware Shield policy in `OPS_STATE`.
     UpsertShieldPolicy {
         policy: Box<ShieldPolicy>,
-        audit: AuditInput,
+        audit: Box<AuditInput>,
     },
     /// Seal a fail-closed immutable WORM snapshot lock (`\x82worm_lock/<lock_id>`) in `OPS_STATE`.
     SealWormSnapshot {
         lock: Box<WormLockRecord>,
-        audit: AuditInput,
+        audit: Box<AuditInput>,
     },
     /// Delete/expire an immutable WORM snapshot lock ONLY when `now_ms >= retain_until_ms`.
     DeleteWormSnapshot {
         lock_id: String,
         now_ms: u64,
-        audit: AuditInput,
+        audit: Box<AuditInput>,
     },
     /// Record an audited human-approved restoration from a verified WORM snapshot lock.
-    RestoreWormSnapshot {
-        lock_id: String,
-        target_scope: String,
-        target_generation: u64,
-        reason: String,
-        now_ms: u64,
-        audit: AuditInput,
-    },
+    RestoreWormSnapshot(Box<RestoreWormSnapshotCmd>),
     /// Quarantine an offending principal (`\x82quarantine/<principal_id>`) in `OPS_STATE`.
     QuarantinePrincipal {
         record: Box<QuarantinedPrincipal>,
-        audit: AuditInput,
+        audit: Box<AuditInput>,
     },
     /// Release a quarantined principal from `\x82quarantine/<principal_id>` in `OPS_STATE`.
     UnquarantinePrincipal {
         principal_id: String,
         now_ms: u64,
-        audit: AuditInput,
+        audit: Box<AuditInput>,
     },
     /// Persist per-node scrub IOPS limit in `OPS_STATE` with BLAKE3 audit trail.
     SetScrubIops {
         config: ScrubIopsLimitRecord,
-        audit: AuditInput,
+        audit: Box<AuditInput>,
     },
     /// Persist rebalance throttle bandwidth limit in `OPS_STATE` with BLAKE3 audit trail.
     SetRebalanceThrottle {
         config: RebalanceThrottleRecord,
-        audit: AuditInput,
+        audit: Box<AuditInput>,
     },
 }
 
@@ -463,6 +443,20 @@ macro_rules! register_controller_commands {
             $( $rest )*
         )
     };
+    (@match_meta $target:expr; [ $( $acc:tt )* ] ($domain:ident, $variant:ident (boxed), $cmd_name:literal, $audit:ident), $( $rest:tt )*) => {
+        register_controller_commands!(
+            @match_meta $target;
+            [
+                $( $acc )*
+                Self::$variant(_) => CommandMetadata {
+                    cmd_name: $cmd_name,
+                    domain: CommandDomain::$domain,
+                    audit_mode: register_controller_commands!(@audit_mode $audit),
+                },
+            ]
+            $( $rest )*
+        )
+    };
     (@match_meta $target:expr; [ $( $acc:tt )* ] ($domain:ident, $variant:ident, $cmd_name:literal, $audit:ident), $( $rest:tt )*) => {
         register_controller_commands!(
             @match_meta $target;
@@ -485,6 +479,19 @@ macro_rules! register_controller_commands {
         register_controller_commands!(
             @match_audit $target;
             [ $( $acc )* Self::$variant => false, ]
+            $( $rest )*
+        )
+    };
+    (@match_audit $target:expr; [ $( $acc:tt )* ] ($variant:ident (boxed), required), $( $rest:tt )*) => {
+        register_controller_commands!(
+            @match_audit $target;
+            [
+                $( $acc )*
+                Self::$variant(payload) => {
+                    let _: &AuditInput = &payload.audit;
+                    true
+                },
+            ]
             $( $rest )*
         )
     };
@@ -547,8 +554,8 @@ register_controller_commands! {
         CreatePlacement => ("create_placement", required),
         AdminAuditAndState => ("admin_audit_and_state", required),
         CommitFailoverUpdate => ("commit_failover_update", optional),
-        AdvanceClusterEpoch => ("advance_cluster_epoch", required),
-        RecordPromotionAudit => ("record_promotion_audit", required),
+        AdvanceClusterEpoch(boxed) => ("advance_cluster_epoch", required),
+        RecordPromotionAudit(boxed) => ("record_promotion_audit", required),
         UpsertPlacementPolicy => ("upsert_placement_policy", required),
         SetAgentsState => ("set_agents_state", optional),
     },
@@ -568,7 +575,7 @@ register_controller_commands! {
         UpsertSnapshotSchedule => ("upsert_snapshot_schedule", required),
         UpdateFeatureGate => ("update_feature_gate", required),
         UpsertExternalAuth => ("upsert_external_auth", required),
-        RotateScimToken => ("rotate_scim_token", required),
+        RotateScimToken(boxed) => ("rotate_scim_token", required),
         SetScrubIops => ("set_scrub_iops", required),
         SetRebalanceThrottle => ("set_rebalance_throttle", required),
     },
@@ -585,13 +592,13 @@ register_controller_commands! {
         UpsertAutoRagPolicy => ("upsert_auto_rag_policy", required),
         DeleteAutoRagPolicy => ("delete_auto_rag_policy", required),
         RecordAutoRagStatus => ("record_auto_rag_status", optional),
-        ReplayAutoRagDlq => ("replay_auto_rag_dlq", required),
+        ReplayAutoRagDlq(boxed) => ("replay_auto_rag_dlq", required),
     },
     Shield => {
         UpsertShieldPolicy => ("upsert_shield_policy", required),
         SealWormSnapshot => ("seal_worm_snapshot", required),
         DeleteWormSnapshot => ("delete_worm_snapshot", required),
-        RestoreWormSnapshot => ("restore_worm_snapshot", required),
+        RestoreWormSnapshot(boxed) => ("restore_worm_snapshot", required),
         QuarantinePrincipal => ("quarantine_principal", required),
         UnquarantinePrincipal => ("unquarantine_principal", required),
     },

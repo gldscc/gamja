@@ -12,7 +12,7 @@ use crate::{
     api::{error_response, ok_json, propose_error_response},
     audit::AuditInput,
     consensus::{ConsensusEngine, ProposeError},
-    store::{AgentRoleUpdate, ControllerCommand},
+    store::{AdvanceClusterEpochCmd, AgentRoleUpdate, ControllerCommand, RecordPromotionAuditCmd},
 };
 use contracts::{
     agent::{AgentAdmin, AgentStatus, NodeState, PromotePeer, PromoteTermRequest},
@@ -142,12 +142,14 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
                 groups.len()
             ),
         };
-        let commit = consensus.propose(ControllerCommand::AdvanceClusterEpoch {
-            failed_agents: failed_agents.clone(),
-            reason: format!("heartbeat timeout > {grace_ms}ms"),
-            now_ms,
-            audit,
-        });
+        let commit = consensus.propose(ControllerCommand::AdvanceClusterEpoch(Box::new(
+            AdvanceClusterEpochCmd {
+                failed_agents: failed_agents.clone(),
+                reason: format!("heartbeat timeout > {grace_ms}ms"),
+                now_ms,
+                audit,
+            },
+        )));
         match commit {
             Ok(outcome) => {
                 let (revision, _) = outcome.into_result()?;
@@ -211,9 +213,9 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
                 ),
             };
             let _ = consensus.propose(ControllerCommand::CommitFailoverUpdate {
-                group_update: Some(restored),
+                group_update: Some(Box::new(restored)),
                 agent_updates: Vec::new(),
-                audit: Some(audit),
+                audit: Some(Box::new(audit)),
             });
         }
     }
@@ -246,17 +248,19 @@ pub(crate) fn handle_promotion_audit(
             req.epoch
         ),
     };
-    let committed = match consensus.propose(ControllerCommand::RecordPromotionAudit {
-        epoch: req.epoch,
-        reporter_node_id: req.reporter_node_id,
-        promotions: req.promotions,
-        reported_at_ms: if req.reported_at_ms > 0 {
-            req.reported_at_ms
-        } else {
-            now_ms
+    let committed = match consensus.propose(ControllerCommand::RecordPromotionAudit(Box::new(
+        RecordPromotionAuditCmd {
+            epoch: req.epoch,
+            reporter_node_id: req.reporter_node_id,
+            promotions: req.promotions,
+            reported_at_ms: if req.reported_at_ms > 0 {
+                req.reported_at_ms
+            } else {
+                now_ms
+            },
+            audit,
         },
-        audit,
-    }) {
+    ))) {
         Ok(o) => o,
         Err(err) => return propose_error_response(err),
     };
@@ -431,9 +435,9 @@ pub fn execute_force_recover(
         detail: detail.clone(),
     };
     let committed = consensus.propose(ControllerCommand::CommitFailoverUpdate {
-        group_update: Some(recovered_group.clone()),
+        group_update: Some(Box::new(recovered_group.clone())),
         agent_updates,
-        audit: Some(audit),
+        audit: Some(Box::new(audit)),
     })?;
     let (_, entry) = committed.into_result()?;
     let entry = entry.ok_or_else(|| {

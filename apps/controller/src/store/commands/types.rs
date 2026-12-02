@@ -1,135 +1,78 @@
+use crate::audit::AuditInput;
 use contracts::{
     agent::NodeState,
     controller::AuditEntry,
-    events::{HookConfig, HookEventFilter, HookTargetPreset, HookUpsertRequest, mask_secret},
+    events::mask_secret,
     ops::{
-        ExternalAuthConfig, ExternalAuthUpsertReq, OidcExternalAuthConfig, OidcPreset,
-        SamlExternalAuthConfig, ScimExternalAuthConfig, WorkloadOidcIssuerConfig,
+        ExternalAuthConfig, ExternalAuthUpsertReq, OidcExternalAuthConfig,
+        OidcExternalAuthUpsertReq, SamlExternalAuthConfig, ScimExternalAuthConfig,
+        WorkloadOidcIssuerConfig,
     },
     replication::{AuthorityTerm, ReplicaId, ReplicaRole},
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use transport::control::GroupPromotionResult;
 
 const fn default_cluster_epoch() -> u64 {
     1
 }
 
-const fn default_true() -> bool {
-    true
-}
-
-/// Persisted webhook target configuration (`HOOK_CONFIGS` table); `Debug` redacts `secret`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Boxed payload for [`super::ControllerCommand::AdvanceClusterEpoch`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StoredHookConfig {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub preset: HookTargetPreset,
-    pub url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret: Option<String>,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub dedup_window_secs: u64,
-    #[serde(default)]
-    pub filter: HookEventFilter,
+pub struct AdvanceClusterEpochCmd {
+    pub failed_agents: Vec<ReplicaId>,
+    pub reason: String,
+    pub now_ms: u64,
+    pub audit: AuditInput,
 }
 
-impl StoredHookConfig {
-    pub fn from_upsert(req: &HookUpsertRequest) -> Self {
-        Self {
-            id: req.id.clone(),
-            name: req.name.clone(),
-            preset: req.preset,
-            url: req.url.clone(),
-            secret: req.secret.clone(),
-            enabled: req.enabled,
-            dedup_window_secs: req.dedup_window_secs,
-            filter: req.filter.clone(),
-        }
-    }
-
-    pub fn to_upsert_request(&self) -> HookUpsertRequest {
-        HookUpsertRequest {
-            id: self.id.clone(),
-            name: self.name.clone(),
-            preset: self.preset,
-            url: self.url.clone(),
-            secret: self.secret.clone(),
-            enabled: self.enabled,
-            dedup_window_secs: self.dedup_window_secs,
-            filter: self.filter.clone(),
-        }
-    }
-
-    pub fn to_masked_config(&self) -> HookConfig {
-        HookConfig {
-            id: self.id.clone(),
-            name: self.name.clone(),
-            preset: self.preset,
-            url: self.url.clone(),
-            secret_masked: self.secret.as_deref().map(mask_secret),
-            enabled: self.enabled,
-            dedup_window_secs: self.dedup_window_secs,
-            filter: self.filter.clone(),
-        }
-    }
-}
-
-impl fmt::Debug for StoredHookConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StoredHookConfig")
-            .field("id", &self.id)
-            .field("name", &self.name)
-            .field("preset", &self.preset)
-            .field("url", &self.url)
-            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
-            .field("enabled", &self.enabled)
-            .field("dedup_window_secs", &self.dedup_window_secs)
-            .field("filter", &self.filter)
-            .finish()
-    }
-}
-
-/// Persisted OIDC configuration with unmasked secret redacted in `Debug`.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Boxed payload for [`super::ControllerCommand::RecordPromotionAudit`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct StoredOidcAuthConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub preset: OidcPreset,
-    #[serde(default)]
-    pub issuer_url: String,
-    #[serde(default)]
-    pub client_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub client_secret: Option<String>,
-    #[serde(default)]
-    pub admin_claim: String,
-    #[serde(default)]
-    pub admin_value: String,
+pub struct RecordPromotionAuditCmd {
+    pub epoch: u64,
+    pub reporter_node_id: String,
+    pub promotions: Vec<GroupPromotionResult>,
+    pub reported_at_ms: u64,
+    pub audit: AuditInput,
 }
 
-impl fmt::Debug for StoredOidcAuthConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StoredOidcAuthConfig")
-            .field("enabled", &self.enabled)
-            .field("preset", &self.preset)
-            .field("issuer_url", &self.issuer_url)
-            .field("client_id", &self.client_id)
-            .field(
-                "client_secret",
-                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("admin_claim", &self.admin_claim)
-            .field("admin_value", &self.admin_value)
-            .finish()
-    }
+/// Boxed payload for [`super::ControllerCommand::RotateScimToken`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RotateScimTokenCmd {
+    pub token_hash: String,
+    pub token_masked: String,
+    pub updated_at_ms: u64,
+    pub audit: AuditInput,
+}
+
+/// Boxed payload for [`super::ControllerCommand::ReplayAutoRagDlq`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayAutoRagDlqCmd {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    pub limit: usize,
+    pub now_ms: u64,
+    pub audit: AuditInput,
+}
+
+/// Boxed payload for [`super::ControllerCommand::RestoreWormSnapshot`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreWormSnapshotCmd {
+    pub lock_id: String,
+    pub target_scope: String,
+    pub target_generation: u64,
+    pub reason: String,
+    pub now_ms: u64,
+    pub audit: AuditInput,
 }
 
 /// Persisted SCIM 2.0 auth configuration holding only a BLAKE3 token hash + masked preview.
@@ -155,11 +98,16 @@ impl fmt::Debug for StoredScimAuthConfig {
 }
 
 /// Durable External Auth configuration (`OPS_STATE` table); secrets never appear in `Debug` or API getters.
+///
+/// Composes canonical [`contracts::ops`] types (`OidcExternalAuthUpsertReq`, which redacts
+/// `client_secret` in `Debug` and zeroizes it on `Drop`, plus `SamlExternalAuthConfig` and
+/// `WorkloadOidcIssuerConfig`) alongside controller-private `StoredScimAuthConfig` holding
+/// the BLAKE3 hash of the SCIM bearer token.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoredExternalAuthConfig {
     #[serde(default)]
-    pub oidc: StoredOidcAuthConfig,
+    pub oidc: OidcExternalAuthUpsertReq,
     #[serde(default)]
     pub saml: SamlExternalAuthConfig,
     #[serde(default)]
@@ -177,7 +125,7 @@ impl StoredExternalAuthConfig {
             _ => prev.oidc.client_secret.clone(),
         };
         Self {
-            oidc: StoredOidcAuthConfig {
+            oidc: OidcExternalAuthUpsertReq {
                 enabled: req.oidc.enabled,
                 preset: req.oidc.preset,
                 issuer_url: req.oidc.issuer_url.trim().to_owned(),

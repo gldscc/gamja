@@ -72,8 +72,8 @@ pub(crate) fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerH
     let committed = match state.consensus.propose(ControllerCommand::EnrollCert {
         token_id: req.token_id,
         now_ms,
-        cert_record,
-        audit,
+        cert_record: Box::new(cert_record),
+        audit: Box::new(audit),
     }) {
         Ok(outcome) => outcome,
         Err(err) => return propose_error_response(err),
@@ -141,10 +141,10 @@ pub(crate) fn handle_renew(
         detail: format!("serial={}", signed.serial),
     };
 
-    let committed = match state
-        .consensus
-        .propose(ControllerCommand::RenewCert { cert_record, audit })
-    {
+    let committed = match state.consensus.propose(ControllerCommand::RenewCert {
+        cert_record: Box::new(cert_record),
+        audit: Box::new(audit),
+    }) {
         Ok(outcome) => outcome,
         Err(err) => return propose_error_response(err),
     };
@@ -203,7 +203,10 @@ pub(crate) fn handle_issue_token(
                 format!("max_uses={} ttl_secs={}", s.max_uses, s.ttl_secs),
             );
             Ok(GuardedMutation::new(
-                ControllerCommand::IssueJoinToken { record, audit },
+                ControllerCommand::IssueJoinToken {
+                    record: Box::new(record),
+                    audit: Box::new(audit),
+                },
                 IssuedJoinToken {
                     token: token.encode().to_string(),
                     summary,
@@ -243,7 +246,7 @@ pub(crate) fn handle_revoke_token(
             Ok(GuardedMutation::new(
                 ControllerCommand::RevokeJoinToken {
                     token_id: r.token_id,
-                    audit,
+                    audit: Box::new(audit),
                 },
                 serde_json::json!({ "revoked": true }),
             ))
@@ -287,7 +290,10 @@ pub(crate) fn handle_register_owner(
                 format!("dataset={} epoch={}", o.dataset, o.epoch),
             );
             Ok(GuardedMutation::new(
-                ControllerCommand::RegisterOwner { owner: o, audit },
+                ControllerCommand::RegisterOwner {
+                    owner: Box::new(o),
+                    audit: Box::new(audit),
+                },
                 serde_json::json!({ "ok": true }),
             ))
         },
@@ -313,8 +319,8 @@ pub(crate) fn handle_create_placement(
             );
             Ok(GuardedMutation::new(
                 ControllerCommand::CreatePlacement {
-                    placement: p,
-                    audit,
+                    placement: Box::new(p),
+                    audit: Box::new(audit),
                 },
                 serde_json::json!({ "ok": true }),
             ))

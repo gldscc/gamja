@@ -287,9 +287,16 @@ pub(super) fn apply_tables_command(
             directory,
             replica_groups,
             audit,
-        } => apply_create_table(tx, meta, *schema, directory, replica_groups, audit),
+        } => apply_create_table(
+            tx,
+            meta,
+            *schema,
+            *directory,
+            replica_groups,
+            audit.map(|a| *a),
+        ),
         ControllerCommand::DeleteTable { table_name, audit } => {
-            apply_delete_table(tx, meta, table_name, audit)
+            apply_delete_table(tx, meta, table_name, audit.map(|a| *a))
         }
         ControllerCommand::FlipPartitionDirectory {
             table_id,
@@ -302,9 +309,9 @@ pub(super) fn apply_tables_command(
             meta,
             table_id,
             expected_epoch,
-            directory,
+            *directory,
             replica_groups,
-            audit,
+            audit.map(|a| *a),
         ),
         _ => Err(ApplyRejection::invalid_arg("unexpected non-tables command").into()),
     }

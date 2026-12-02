@@ -220,21 +220,21 @@ pub(super) fn apply_pki_command(
     cmd: ControllerCommand,
 ) -> ApplyResult {
     match cmd {
-        ControllerCommand::InitCa { root } => apply_init_ca(tx, meta, root),
+        ControllerCommand::InitCa { root } => apply_init_ca(tx, meta, *root),
         ControllerCommand::IssueJoinToken { record, audit } => {
-            apply_issue_join_token(tx, meta, record, audit)
+            apply_issue_join_token(tx, meta, *record, *audit)
         }
         ControllerCommand::RevokeJoinToken { token_id, audit } => {
-            apply_revoke_join_token(tx, meta, token_id, audit)
+            apply_revoke_join_token(tx, meta, token_id, *audit)
         }
         ControllerCommand::EnrollCert {
             token_id,
             now_ms,
             cert_record,
             audit,
-        } => apply_enroll_cert(tx, meta, token_id, now_ms, cert_record, audit),
+        } => apply_enroll_cert(tx, meta, token_id, now_ms, *cert_record, *audit),
         ControllerCommand::RenewCert { cert_record, audit } => {
-            apply_renew_cert(tx, meta, cert_record, audit)
+            apply_renew_cert(tx, meta, *cert_record, *audit)
         }
         ControllerCommand::GcExpiredState { now_ms } => apply_gc_expired_state(tx, meta, now_ms),
         _ => Err(ApplyRejection::invalid_arg("unexpected non-pki command").into()),

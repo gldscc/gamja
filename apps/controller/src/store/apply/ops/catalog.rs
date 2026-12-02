@@ -3,24 +3,22 @@ use crate::audit::AuditInput;
 use crate::store::{
     HOOK_CONFIGS, HOOK_DLQ, ILM_POLICIES, SNAPSHOT_SCHEDULES, TENANT_QUOTAS,
     apply::{ApplyRejection, ApplyResult},
-    commands::{ApplyOutcome, RaftMeta, StoredHookConfig},
+    commands::{ApplyOutcome, RaftMeta},
     encode,
     snapshot::{OpsSnapshotDelta, SnapshotDelta},
 };
 use contracts::{
-    events::{CloudEvent, EventSeverity, HookDlqEntry},
+    events::{CloudEvent, EventSeverity, HookDlqEntry, HookUpsertRequest},
     ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
 };
 
 pub(super) fn apply_upsert_hook(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
-    hook: StoredHookConfig,
+    hook: HookUpsertRequest,
     audit: AuditInput,
 ) -> ApplyResult {
-    hook.to_upsert_request()
-        .validate()
-        .map_err(ApplyRejection::invalid)?;
+    hook.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(HOOK_CONFIGS)?;
     let bytes = encode(&hook)?;
     tbl.insert(hook.id.as_bytes(), bytes.as_slice())?;

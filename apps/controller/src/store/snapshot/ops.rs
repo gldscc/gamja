@@ -1,9 +1,9 @@
 use super::delta_helpers::apply_arc_map_delta;
-use crate::store::{MAX_OUTBOX_EVENTS, commands::StoredHookConfig};
+use crate::store::MAX_OUTBOX_EVENTS;
 use contracts::{
     auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStats},
     branch::BranchRef,
-    events::{HookDlqEntry, OutboxEventRecord},
+    events::{HookDlqEntry, HookUpsertRequest, OutboxEventRecord},
     ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
     unified_view::ProjectionRef,
 };
@@ -17,7 +17,7 @@ use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::store) struct OpsSnapshot {
     pub(in crate::store) outbox: Arc<VecDeque<Arc<OutboxEventRecord>>>,
-    pub(in crate::store) hooks: Arc<BTreeMap<Arc<str>, Arc<StoredHookConfig>>>,
+    pub(in crate::store) hooks: Arc<BTreeMap<Arc<str>, Arc<HookUpsertRequest>>>,
     pub(in crate::store) hook_dlq: Arc<BTreeMap<Arc<str>, Arc<HookDlqEntry>>>,
     pub(in crate::store) quotas: Arc<BTreeMap<Arc<str>, Arc<TenantQuota>>>,
     pub(in crate::store) ilm_policies: Arc<BTreeMap<Arc<str>, Arc<IlmPolicy>>>,
@@ -36,7 +36,7 @@ pub(in crate::store) struct OpsSnapshot {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::store) struct OpsSnapshotDelta {
     pub(in crate::store) outbox_events: Vec<OutboxEventRecord>,
-    pub(in crate::store) upsert_hooks: Vec<StoredHookConfig>,
+    pub(in crate::store) upsert_hooks: Vec<HookUpsertRequest>,
     pub(in crate::store) delete_hooks: Vec<String>,
     pub(in crate::store) upsert_hook_dlq: Vec<HookDlqEntry>,
     pub(in crate::store) delete_hook_dlq: Vec<String>,

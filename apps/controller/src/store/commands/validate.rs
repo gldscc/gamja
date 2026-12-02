@@ -125,9 +125,7 @@ impl ControllerCommand {
     fn validate_ops(&self) -> std::result::Result<(), (RejectedKind, String)> {
         match self {
             Self::RecordOutboxEvent { event, .. } => event.validate().map_err(map_invalid_arg),
-            Self::UpsertHook { hook, .. } => {
-                hook.to_upsert_request().validate().map_err(map_invalid_arg)
-            }
+            Self::UpsertHook { hook, .. } => hook.validate().map_err(map_invalid_arg),
             Self::UpsertTenantQuota { quota, .. } => quota.validate().map_err(map_invalid_arg),
             Self::UpsertIlmPolicy { policy, .. } => policy.validate().map_err(map_invalid_arg),
             Self::UpsertSnapshotSchedule { schedule, .. } => {
@@ -187,15 +185,11 @@ impl ControllerCommand {
                 }
                 Ok(())
             }
-            Self::ReplayAutoRagDlq {
-                policy_id,
-                entry_id,
-                ..
-            } => {
-                if let Some(pid) = policy_id.as_deref() {
+            Self::ReplayAutoRagDlq(cmd) => {
+                if let Some(pid) = cmd.policy_id.as_deref() {
                     validate_autorag_id(pid).map_err(invalid_domain_arg)?;
                 }
-                if let Some(eid) = entry_id.as_deref() {
+                if let Some(eid) = cmd.entry_id.as_deref() {
                     validate_autorag_id(eid).map_err(invalid_domain_arg)?;
                 }
                 Ok(())
@@ -209,12 +203,8 @@ impl ControllerCommand {
             Self::UpsertShieldPolicy { policy, .. } => policy.validate().map_err(map_invalid_arg),
             Self::SealWormSnapshot { lock, .. } => lock.validate().map_err(map_invalid_arg),
             Self::DeleteWormSnapshot { .. } => Ok(()),
-            Self::RestoreWormSnapshot {
-                target_scope,
-                reason,
-                ..
-            } => {
-                if target_scope.trim().is_empty() || reason.trim().is_empty() {
+            Self::RestoreWormSnapshot(cmd) => {
+                if cmd.target_scope.trim().is_empty() || cmd.reason.trim().is_empty() {
                     return Err(invalid_domain_arg(
                         "restore target_scope and reason must be non-empty",
                     ));

@@ -203,10 +203,10 @@ pub(super) fn apply_projections_command(
 ) -> ApplyResult {
     match cmd {
         ControllerCommand::CreateProjection { req, now_ms, audit } => {
-            apply_create_projection(tx, meta, req, now_ms, audit)
+            apply_create_projection(tx, meta, *req, now_ms, *audit)
         }
         ControllerCommand::DeleteProjection { req, audit } => {
-            apply_delete_projection(tx, meta, req, audit)
+            apply_delete_projection(tx, meta, req, *audit)
         }
         _ => Err(ApplyRejection::invalid_arg("unexpected non-projections command").into()),
     }

@@ -74,7 +74,10 @@ pub(super) fn handle_issue_join_token(
     );
     commit_audited_command(
         consensus,
-        ControllerCommand::IssueJoinToken { record, audit },
+        ControllerCommand::IssueJoinToken {
+            record: Box::new(record),
+            audit: Box::new(audit),
+        },
         "missing audit entry after IssueJoinToken commit",
         || {
             let issued = IssuedJoinToken {
@@ -94,7 +97,10 @@ pub(super) fn handle_revoke_join_token(
     let audit = meta.audit("ok", "join token revoked");
     commit_audited_command(
         consensus,
-        ControllerCommand::RevokeJoinToken { token_id, audit },
+        ControllerCommand::RevokeJoinToken {
+            token_id,
+            audit: Box::new(audit),
+        },
         "missing audit entry after RevokeJoinToken commit",
         || Ok(None),
     )
@@ -119,7 +125,7 @@ pub(super) fn handle_adjust_scrub_iops(
         consensus,
         ControllerCommand::SetScrubIops {
             config: config.clone(),
-            audit,
+            audit: Box::new(audit),
         },
         "missing audit entry after AdjustScrubIops commit",
         || encode_payload(&config),
@@ -145,7 +151,7 @@ pub(super) fn handle_set_rebalance_throttle(
         consensus,
         ControllerCommand::SetRebalanceThrottle {
             config: config.clone(),
-            audit,
+            audit: Box::new(audit),
         },
         "missing audit entry after SetRebalanceThrottle commit",
         || encode_payload(&config),
@@ -182,7 +188,7 @@ pub(super) fn handle_drain_rack(
         consensus,
         ControllerCommand::SetAgentsState {
             updates,
-            audit: Some(audit),
+            audit: Some(Box::new(audit)),
         },
         "missing audit entry after DrainRack commit",
         || {

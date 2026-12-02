@@ -222,9 +222,9 @@ pub(super) fn handle_promote_term(
         };
     let audit = meta.audit(outcome_label.clone(), detail.clone());
     let committed = consensus.propose(ControllerCommand::CommitFailoverUpdate {
-        group_update,
+        group_update: group_update.map(Box::new),
         agent_updates,
-        audit: Some(audit),
+        audit: Some(Box::new(audit)),
     })?;
     let (_, entry) = committed.into_result()?;
     let entry = entry
@@ -283,7 +283,7 @@ fn dispatch_agent_admin_rpc(
     let outcome = call(replica_id, &client);
     let audit = meta.audit(outcome.outcome_label.clone(), outcome.detail.clone());
     let committed = consensus.propose(ControllerCommand::AdminAuditAndState {
-        audit,
+        audit: Box::new(audit),
         agent_state_update: outcome.agent_state_update,
         group_update: None,
     })?;
