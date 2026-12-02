@@ -4,9 +4,9 @@ use super::{
     BASE_SPEC, ConsoleConfig,
     types::{SamlSettings, ScimSettings},
 };
+use gateway_kit::{EnvReader, split_csv_entries};
 use model::{Error, Result};
 use std::path::PathBuf;
-use transport::{EnvReader, split_csv_entries};
 
 impl ConsoleConfig {
     pub(super) fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {

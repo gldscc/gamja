@@ -206,7 +206,7 @@ pub(super) fn build_mtls_http_client(
     cert_pem: &[u8],
     key_pem: &[u8],
 ) -> Result<HttpCtrlClient> {
-    let tls = crate::tls::client(ca_pem, cert_pem, key_pem)?;
+    let tls = pki::tls::client(ca_pem, cert_pem, key_pem)?;
     Ok(HttpCtrlClient::new(tls.http_config))
 }
 

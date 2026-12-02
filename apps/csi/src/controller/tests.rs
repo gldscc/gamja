@@ -283,15 +283,15 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
         dir.path().join("controller.img"),
         Arc::new(AtomicBool::new(false)),
     );
-    let now = transport::unix_now_secs();
-    let (_, ca) = transport::CaAuthority::generate("csi-test-cluster", now)?;
+    let now = pki::unix_now_secs();
+    let (_, ca) = pki::CaAuthority::generate("csi-test-cluster", now)?;
     let ca_pin = ca.sha256_pin();
-    let sk = transport::generate_keypair_and_pop(|_| Vec::new())?;
-    let ck = transport::generate_keypair_and_pop(|_| Vec::new())?;
+    let sk = pki::generate_keypair_and_pop(|_| Vec::new())?;
+    let ck = pki::generate_keypair_and_pop(|_| Vec::new())?;
     let s_ip = [std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)];
     let s_dns = ["localhost".to_owned()];
     let sign = |serial, role, node_id, dns: &[String], ips: &[std::net::IpAddr], pk: &[u8]| {
-        ca.sign_leaf(&transport::LeafCertSpec {
+        ca.sign_leaf(&pki::LeafCertSpec {
             serial,
             role,
             node_id,

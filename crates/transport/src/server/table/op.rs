@@ -4,7 +4,6 @@ use super::{
 };
 use crate::{
     metrics::{RpcMetrics, TableRpcMetrics},
-    pki::PeerRole,
     server::{ResponseBody, ServerState, dispatch::RpcRequest, reply_error, work},
 };
 use contracts::table::{
@@ -16,6 +15,7 @@ use contracts::table::{
 };
 use hyper::Response;
 use model::{Error, Result, io::Class};
+use pki::PeerRole;
 use std::{sync::Arc, time::Instant};
 
 pub(in crate::server) async fn op(

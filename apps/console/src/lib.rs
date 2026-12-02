@@ -32,7 +32,7 @@ mod user_volumes_hooks;
 pub use config::ConsoleConfig;
 pub use server::ConsoleNode;
 
-impl transport::GatewayConfig for ConsoleConfig {
+impl gateway_kit::GatewayConfig for ConsoleConfig {
     fn read(path: &std::path::Path) -> model::Result<Self> {
         Self::read(path)
     }

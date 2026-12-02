@@ -20,11 +20,11 @@ use self::{
     runtime::{pump_reader_chunks, run_in_place_if_multithread},
     tcp_mux::TcpMuxClient,
 };
-use crate::tls::ClientTlsConfig;
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use hyper::HeaderMap;
 use model::{Error, MutexExt, Result};
+use pki::tls::ClientTlsConfig;
 use std::{
     io::Read,
     net::SocketAddr,

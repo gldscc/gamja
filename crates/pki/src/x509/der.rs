@@ -8,7 +8,7 @@ const OID_PRIME256V1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
 const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
 const OID_ORG: &[u8] = &[0x55, 0x04, 0x0a];
 
-pub(in crate::pki) fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+pub(crate) fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
     let len = body.len();
     let mut out = Vec::with_capacity(1 + 5 + len);
     out.push(tag);
@@ -34,7 +34,7 @@ pub(in crate::pki) fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-pub(in crate::pki) fn der_seq(body: &[u8]) -> Vec<u8> {
+pub(crate) fn der_seq(body: &[u8]) -> Vec<u8> {
     der_tlv(0x30, body)
 }
 
@@ -42,11 +42,11 @@ fn der_set(body: &[u8]) -> Vec<u8> {
     der_tlv(0x31, body)
 }
 
-pub(in crate::pki) fn der_oid(oid_bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn der_oid(oid_bytes: &[u8]) -> Vec<u8> {
     der_tlv(0x06, oid_bytes)
 }
 
-pub(in crate::pki) fn der_octet_string(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn der_octet_string(bytes: &[u8]) -> Vec<u8> {
     der_tlv(0x04, bytes)
 }
 
@@ -54,14 +54,14 @@ fn der_utf8_string(s: &str) -> Vec<u8> {
     der_tlv(0x0c, s.as_bytes())
 }
 
-pub(in crate::pki) fn der_bit_string(unused_bits: u8, bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn der_bit_string(unused_bits: u8, bytes: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(1 + bytes.len());
     body.push(unused_bits);
     body.extend_from_slice(bytes);
     der_tlv(0x03, &body)
 }
 
-pub(in crate::pki) fn der_uint_u64(value: u64) -> Vec<u8> {
+pub(crate) fn der_uint_u64(value: u64) -> Vec<u8> {
     let raw = value.to_be_bytes();
     let first_nonzero = raw.iter().position(|&b| b != 0).unwrap_or(7);
     let slice = &raw[first_nonzero..];
@@ -73,7 +73,7 @@ pub(in crate::pki) fn der_uint_u64(value: u64) -> Vec<u8> {
     der_tlv(0x02, &body)
 }
 
-pub(in crate::pki) fn encode_dn(org: &str, cn: &str) -> Vec<u8> {
+pub(crate) fn encode_dn(org: &str, cn: &str) -> Vec<u8> {
     let mut org_atv = der_oid(OID_ORG);
     org_atv.extend_from_slice(&der_utf8_string(org));
     let org_rdn = der_set(&der_seq(&org_atv));
@@ -88,7 +88,7 @@ pub(in crate::pki) fn encode_dn(org: &str, cn: &str) -> Vec<u8> {
     der_seq(&dn)
 }
 
-pub(in crate::pki) fn encode_extension(oid: &[u8], critical: bool, value_der: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_extension(oid: &[u8], critical: bool, value_der: &[u8]) -> Vec<u8> {
     let mut body = der_oid(oid);
     if critical {
         body.extend_from_slice(&[0x01, 0x01, 0xff]); // BOOLEAN TRUE
@@ -97,7 +97,7 @@ pub(in crate::pki) fn encode_extension(oid: &[u8], critical: bool, value_der: &[
     der_seq(&body)
 }
 
-pub(in crate::pki) fn encode_san_extension(
+pub(crate) fn encode_san_extension(
     dns_names: &[String],
     ip_addrs: &[IpAddr],
     spiffe_uri: &str,
@@ -148,7 +148,7 @@ fn encode_ecdsa_sha256_alg_id() -> Vec<u8> {
     der_seq(&der_oid(OID_ECDSA_SHA256))
 }
 
-pub(in crate::pki) fn encode_tbs_certificate(
+pub(crate) fn encode_tbs_certificate(
     serial: u64,
     issuer_dn_der: &[u8],
     not_before_unix: u64,
@@ -185,7 +185,7 @@ pub(in crate::pki) fn encode_tbs_certificate(
     Ok(der_seq(&tbs))
 }
 
-pub(in crate::pki) fn encode_signed_certificate(tbs_der: &[u8], signature_der: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_signed_certificate(tbs_der: &[u8], signature_der: &[u8]) -> Vec<u8> {
     let mut cert = Vec::with_capacity(tbs_der.len() + signature_der.len() + 32);
     cert.extend_from_slice(tbs_der);
     cert.extend_from_slice(&encode_ecdsa_sha256_alg_id());

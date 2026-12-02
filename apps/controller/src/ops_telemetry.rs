@@ -10,8 +10,8 @@ use contracts::{
     },
 };
 use model::Result;
+use pki::unix_now_ms;
 use std::collections::BTreeMap;
-use transport::pki::unix_now_ms;
 
 pub(crate) fn build_cluster_telemetry(
     consensus: &ConsensusEngine,

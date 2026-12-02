@@ -15,9 +15,9 @@ pub mod table_runtime;
 pub use config::AgentConfig;
 pub use runtime::AgentNode;
 
+use gateway_kit::{GatewayCliSpec, GatewayConfig};
 use model::Result;
 use std::{ffi::OsString, path::Path, time::Duration};
-use transport::{GatewayCliSpec, GatewayConfig};
 
 impl GatewayConfig for AgentConfig {
     fn read(path: &Path) -> Result<Self> {
@@ -48,7 +48,7 @@ const CLI_SPEC: GatewayCliSpec = GatewayCliSpec::new(
 
 /// Execute the `gamja-agent` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
 pub fn run(args: &[OsString]) -> Result<()> {
-    transport::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
+    gateway_kit::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
 }
 
 fn serve_blocking(config: AgentConfig) -> Result<()> {
@@ -85,7 +85,7 @@ fn serve_blocking(config: AgentConfig) -> Result<()> {
 async fn wait_for_shutdown_signal(node: &AgentNode) -> Result<()> {
     let mut watch = tokio::time::interval(Duration::from_secs(1));
     watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let shutdown = transport::wait_shutdown_signal();
+    let shutdown = gateway_kit::wait_shutdown_signal();
     tokio::pin!(shutdown);
     loop {
         tokio::select! {

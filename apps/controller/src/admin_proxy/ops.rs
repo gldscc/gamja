@@ -12,10 +12,8 @@ use contracts::{
     replication::ReplicaId,
 };
 use model::{Error, Result};
-use transport::{
-    control::{RebalanceThrottleRecord, ScrubIopsLimitRecord},
-    pki::JoinToken,
-};
+use pki::JoinToken;
+use transport::{control::RebalanceThrottleRecord, control::ScrubIopsLimitRecord};
 
 fn commit_audited_command(
     consensus: &ConsensusEngine,

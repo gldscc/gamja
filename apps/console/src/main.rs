@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 use gamja_console::{ConsoleConfig, ConsoleNode};
+use gateway_kit::{GatewayCliSpec, GatewayRuntime};
 use model::Result;
 use std::{env, ffi::OsString, process::ExitCode};
-use transport::{GatewayCliSpec, GatewayRuntime};
 
 const USAGE: &str = "Usage:
   gamja-console serve [config.toml]
@@ -28,11 +28,11 @@ fn main() -> ExitCode {
 
 fn run() -> Result<()> {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
-    transport::run_gateway_cli(&CLI_SPEC, &args, serve)
+    gateway_kit::run_gateway_cli(&CLI_SPEC, &args, serve)
 }
 
 fn serve(config: ConsoleConfig) -> Result<()> {
-    transport::run_async_gateway(
+    gateway_kit::run_async_gateway(
         GatewayRuntime::multi_thread(2),
         || async move {
             let node = ConsoleNode::start(config).await?;

@@ -6,6 +6,7 @@ use contracts::{
     table::*,
 };
 use model::{Error, Result, io::Class};
+use pki::PeerRole;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -17,9 +18,8 @@ use transport::{
     AgentEndpoint, AgentPool, AgentPoolConfig, ControllerClient, ControllerHandler,
     ControllerHttpResponse, CreateTableReply, CreateTableRequest, DeleteTableReply,
     DeleteTableRequest, DescribeTableReply, DescribeTableRequest, ListTablesReply,
-    ListTablesRequest, MultiplexServices, PeerRole, ServerConfig, SplitPartitionReply,
-    SplitPartitionRequest, TableDirectoryRequest, TableServices, TableSplitPort,
-    start_controller_tls,
+    ListTablesRequest, MultiplexServices, ServerConfig, SplitPartitionReply, SplitPartitionRequest,
+    TableDirectoryRequest, TableServices, TableSplitPort, start_controller_tls,
 };
 
 fn schema(id: TableId, name: &str) -> TableSchema {

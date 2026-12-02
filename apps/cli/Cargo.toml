@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 contracts = { path = "../../crates/contracts" }
 model = { path = "../../crates/model" }
+pki = { path = "../../crates/pki" }
 placement = { path = "../../crates/placement" }
 pool = { path = "../../crates/pool" }
 transport = { path = "../../crates/transport" }

@@ -22,6 +22,7 @@ use contracts::{
     table::{PartitionDirectorySnapshot, PartitionRange},
 };
 use model::{Error, Result};
+use pki::{PeerPrincipal, unix_now_ms};
 use placement::{
     MediaClass, TierRole, default_primary_affinity,
     replication::{ReplicaTarget, plan_quorum_group},
@@ -29,7 +30,6 @@ use placement::{
 use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
 use transport::{
     ClientConfig, SplitPartitionReply, SplitPartitionRequest, TableClient, TableSplitPort,
-    pki::{PeerPrincipal, unix_now_ms},
 };
 
 const SPLIT_RPC_TIMEOUT: Duration = Duration::from_secs(15);

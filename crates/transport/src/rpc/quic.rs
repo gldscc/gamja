@@ -12,13 +12,11 @@ use super::{
     },
     qos::{CreditGate, tier_for_request},
 };
-use crate::{
-    pki::extract_peer_principal,
-    server::{PeerConnection, ResponseBody, ServerState, dispatch, limits::InboundBody},
-};
+use crate::server::{PeerConnection, ResponseBody, ServerState, dispatch, limits::InboundBody};
 use bytes::{Bytes, BytesMut};
 use hyper::Response;
 use model::{Error, Result};
+use pki::extract_peer_principal;
 use rustls::pki_types::CertificateDer;
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
@@ -572,13 +570,14 @@ async fn read_quic_response(
 mod tests {
     use super::*;
     use crate::{
-        PeerRole, ServerConfig,
+        ServerConfig,
         control::Request as Ctrl,
         rpc::{RpcClient, RpcRequestBody},
         server::{MultiplexServices, ObjectServices},
         start_multiplex_tls, wire,
     };
     use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+    use pki::PeerRole;
     use std::num::NonZeroU64;
 
     #[test]
@@ -599,7 +598,7 @@ mod tests {
             &p.srv_key,
             &p.ca_pem,
         )?;
-        let tls = crate::tls::client(&p.ca_pem, &p.cli_cert, &p.cli_key)?;
+        let tls = pki::tls::client(&p.ca_pem, &p.cli_cert, &p.cli_key)?;
         let rpc = RpcClient::new(
             srv.address(),
             "127.0.0.1".into(),

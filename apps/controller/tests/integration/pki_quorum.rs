@@ -12,6 +12,7 @@ use contracts::{
 };
 use gamja_controller::{ControllerNode, store::ControllerCommand as Cmd};
 use model::{Error, Result};
+use pki::{JoinToken, cert_pem_sha256_pin, extract_peer_principal_from_pem};
 use std::{
     fs,
     net::{Ipv4Addr, SocketAddr},
@@ -26,10 +27,7 @@ use std::{
 use transport::{
     ActiveBootstrapMode, AgentClient, BootstrapConfig, BootstrapMode, ClientConfig,
     ControllerClient, DescribeTableRequest, MultiplexServices, ServerConfig, TableDirectoryRequest,
-    bootstrap,
-    control::Placement,
-    pki::{JoinToken, cert_pem_sha256_pin, extract_peer_principal_from_pem},
-    start_multiplex, start_multiplex_tls,
+    bootstrap, control::Placement, start_multiplex, start_multiplex_tls,
 };
 use zeroize::Zeroizing;
 

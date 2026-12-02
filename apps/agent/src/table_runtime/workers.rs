@@ -5,13 +5,13 @@ use contracts::{
     agent::MaintenanceKind,
     table::{TableSchema, TableStreamRecord},
 };
+use gateway_kit::{ShutdownSignal, SupervisedWorker, TaskSupervisor};
 use model::{Error, Result};
 use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use table::workers::{GsiApplier, SpfreshMaintainer, TtlReaper};
-use transport::{ShutdownSignal, SupervisedWorker, TaskSupervisor};
 
 const TABLE_WORKER_STATE_BYTES: usize = 4096;
 

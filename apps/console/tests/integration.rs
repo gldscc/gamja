@@ -19,12 +19,12 @@ use contracts::{
     table::TableTelemetrySummary,
 };
 use model::{DatasetId, Result};
+use pki::unix_now_secs;
 use serde_json::Value;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex, atomic::Ordering},
 };
-use transport::pki::unix_now_secs;
 
 const TENANT_RBAC_POLICY: &str = "g, gamja_role:team-a, role:team-a\np, role:team-a, buckets, get, bucket-a, allow\np, role:team-a, objects, *, bucket-a/*, allow\np, role:team-a, shares, get, share-a, allow\np, role:team-a, files, *, share-a/*, allow\np, role:team-a, registry, push, team-a/*, allow\np, role:team-a, tables, *, team_a_*, allow\ng, gamja_role:team-b, role:team-b\np, role:team-b, buckets, get, bucket-b, allow\np, role:team-b, objects, *, bucket-b/*, allow\np, role:team-b, shares, get, share-b, allow\np, role:team-b, files, *, share-b/*, allow\np, role:team-b, registry, push, team-b/*, allow\np, role:team-b, tables, *, team_b_*, allow\ng, k8s_namespace:prod-apps, role:k8s-worker\np, role:k8s-worker, objects, *, *, allow\np, role:k8s-worker, tables, *, *, allow\np, role:k8s-worker, credentials, create, *, allow\n";
 const WORKLOAD_ROLE_ARN: &str = "arn:aws:iam::123456789012:role/k8s-irsa-worker";

@@ -1,9 +1,9 @@
 //! Standard stateless gateway CLI metadata and subcommand dispatch.
 
-use super::config::GatewayConfig;
-use crate::probe_loopback;
+use crate::config::GatewayConfig;
 use model::{Error, Result};
 use std::{ffi::OsString, path::Path, process::ExitCode};
+use transport::probe_loopback;
 
 /// Static CLI metadata describing one MSA gateway or daemon binary.
 #[derive(Clone, Copy, Debug)]

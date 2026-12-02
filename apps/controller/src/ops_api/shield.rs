@@ -9,11 +9,12 @@ use crate::{
 };
 use contracts::{controller::PeerRole, security_shield::ShieldPolicy};
 use model::Error;
+use pki::PeerPrincipal;
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
 use transport::{
     ControllerHttpRequest, ControllerHttpResponse, DeleteWormRequest, QuarantineRequest,
-    RestoreWormRequest, SealWormRequest, UnquarantineRequest, pki::PeerPrincipal,
+    RestoreWormRequest, SealWormRequest, UnquarantineRequest,
 };
 
 pub(super) async fn handle_shield_request(

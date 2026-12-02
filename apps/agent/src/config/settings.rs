@@ -4,11 +4,12 @@ use super::{
 };
 use crate::block::ColdSettings;
 use contracts::secret::REDACTED;
+use gateway_kit::default_true;
 use model::{Error, Result};
+use pki::DEFAULT_RENEW_BEFORE_SECS;
 use placement::{MediaClass, TierRole};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt, net::IpAddr, path::PathBuf, time::Duration};
-use transport::{default_true, pki::DEFAULT_RENEW_BEFORE_SECS};
 use zeroize::Zeroizing;
 
 const fn default_small_threshold() -> usize {

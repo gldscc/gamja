@@ -8,13 +8,15 @@ use contracts::{
     controller::{ConsensusHeartbeat, VoteRequest},
     replication::AuthorityTerm,
 };
+use gateway_kit::ShutdownSignal;
 use model::MutexExt;
+use pki::unix_now_ms;
 use std::{
     sync::Arc,
     thread,
     time::{Duration, Instant},
 };
-use transport::{ControllerClient, ShutdownSignal, pki::unix_now_ms};
+use transport::ControllerClient;
 
 impl ConsensusEngine {
     // -----------------------------------------------------------------------

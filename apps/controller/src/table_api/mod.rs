@@ -12,11 +12,11 @@ use crate::{
     table_split::execute_split_partition,
 };
 use contracts::controller::PeerRole;
+use pki::PeerPrincipal;
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use transport::{
     ControllerHttpRequest, ControllerHttpResponse, ListTablesRequest, SplitPartitionRequest,
-    pki::PeerPrincipal,
 };
 
 const TABLE_READ_ROLES: &[PeerRole] = &[

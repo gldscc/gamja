@@ -29,14 +29,14 @@ impl FilesClient {
         client_certificate_pem: &[u8],
         client_key_pem: &[u8],
     ) -> Result<Self> {
-        let tls = crate::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
+        let tls = pki::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
         Self::with_tls_config(config, dataset, Some(tls))
     }
 
     pub(crate) fn with_tls_config(
         config: ClientConfig,
         dataset: Option<DatasetId>,
-        tls: Option<crate::tls::ClientTlsConfig>,
+        tls: Option<pki::tls::ClientTlsConfig>,
     ) -> Result<Self> {
         let mut connection = Connection::peer(config, tls)?;
         connection.files_dataset = dataset.map(|d| d.0.into());

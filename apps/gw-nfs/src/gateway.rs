@@ -6,6 +6,9 @@ use crate::{
     projection::{ProjectionMountContext, UnifiedExports},
 };
 use contracts::{QuarantineSet, files::FilesPort, security_shield::QuarantinedPrincipal};
+use gateway_kit::{
+    bootstrap_gateway_sync, capture_error, shutdown_bootstrap_and_metrics, start_gateway_metrics,
+};
 use model::{DatasetId, Error, LockExt, MutexExt, Result};
 use nfs::remote::RemoteMountRouter;
 use std::{
@@ -16,10 +19,7 @@ use std::{
     },
     time::Duration,
 };
-use transport::{
-    BootstrapHandle, MetricsServerHandle, bootstrap_gateway_sync, capture_error,
-    shutdown_bootstrap_and_metrics, start_gateway_metrics,
-};
+use transport::{BootstrapHandle, MetricsServerHandle};
 
 /// Running `gamja-gw-nfs` server preserving NFSv4 client/lease state locally with remote persistence.
 pub struct NfsGatewayNode {

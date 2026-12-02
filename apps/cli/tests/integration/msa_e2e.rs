@@ -23,6 +23,7 @@ use nfs_v4::{
     OpenFlag4, OpenOwner4, ResOpData, Stateid4,
 };
 use onc_xdr::{Pack, Unpack};
+use pki::JoinToken;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -38,9 +39,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use transport::{
-    AgentClient, ClientConfig, ControllerClient, JoinToken, ObjectClient, ReplicationClient,
-};
+use transport::{AgentClient, ClientConfig, ControllerClient, ObjectClient, ReplicationClient};
 
 const S3_AK: &str = "AKIA_GAMJA_MSA_E2E";
 const S3_SK: &str = "secret-gamja-msa-e2e-signing-key-32b";

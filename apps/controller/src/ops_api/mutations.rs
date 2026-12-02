@@ -7,9 +7,10 @@ use contracts::{
     events::{HookUpsertRequest, OutboxEventRecord, mask_secret},
     ops::{ExternalAuthUpsertReq, IlmPolicy, ScimRotateTokenResp, SnapshotSchedule, TenantQuota},
 };
+use pki::PeerPrincipal;
 use serde::Deserialize;
 use std::{sync::Arc, time::Duration};
-use transport::{ControllerHttpResponse, control::HookIdRequest, pki::PeerPrincipal};
+use transport::{ControllerHttpResponse, control::HookIdRequest};
 use zeroize::Zeroizing;
 
 #[derive(Debug, Default, Deserialize)]

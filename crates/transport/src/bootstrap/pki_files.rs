@@ -1,5 +1,6 @@
-use crate::{control::read_file, pki::cert_not_after_unix_secs, tls::parse_cert_chain};
+use crate::control::read_file;
 use model::{Error, Result};
+use pki::{cert_not_after_unix_secs, parse_cert_chain};
 use std::{
     fs::{self, OpenOptions},
     io::Write,

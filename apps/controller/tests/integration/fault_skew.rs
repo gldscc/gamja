@@ -25,6 +25,7 @@ use gamja_controller::{
     store::{ControllerCommand as Cmd, ControllerStore},
 };
 use model::{Error, Result};
+use pki::unix_now_ms;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -36,9 +37,7 @@ use tokio::{
     sync::watch,
 };
 use transport::{
-    bootstrap::agents_to_endpoints_with_groups,
-    control::{GroupPromotionResult, Placement},
-    pki::unix_now_ms,
+    bootstrap::agents_to_endpoints_with_groups, control::GroupPromotionResult, control::Placement,
 };
 use zeroize::Zeroizing;
 

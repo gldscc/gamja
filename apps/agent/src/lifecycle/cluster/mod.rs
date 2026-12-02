@@ -10,6 +10,7 @@ use contracts::{
     agent::MaintenanceKind,
     replication::{AutoSealStats, OrphanShardGcStats, QuorumReplica, ShardStore},
 };
+use gateway_kit::ShutdownSignal;
 use pool::{
     approval::{Owner, Runtime},
     replication::{
@@ -21,7 +22,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use transport::{ReplicationClient, ShutdownSignal};
+use transport::ReplicationClient;
 use zeroize::Zeroizing;
 
 #[derive(Clone)]

@@ -120,7 +120,23 @@ impl Drop for CsiSocket {
 }
 
 async fn shutdown() {
-    if let Err(error) = transport::wait_shutdown_signal().await {
+    let result: io::Result<()> = async {
+        #[cfg(unix)]
+        {
+            let mut terminate =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+            tokio::select! {
+                _ = terminate.recv() => Ok(()),
+                res = tokio::signal::ctrl_c() => res,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await
+        }
+    }
+    .await;
+    if let Err(error) = result {
         model::log::error(
             "gamja-csi",
             "shutdown signal listener failed",

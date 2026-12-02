@@ -3,13 +3,11 @@
 //! never pin container retirement indefinitely.
 
 use super::{ResponseBody, ServerState, dispatch::RpcRequest, rbac, work};
-use crate::{
-    pki::PeerRole,
-    wire::{Decoder, Encoder, catalog as cat_wire},
-};
+use crate::wire::{Decoder, Encoder, catalog as cat_wire};
 use contracts::containers::{Directory, UploadActivity};
 use hyper::Response;
 use model::{Error, MutexExt, Result, io::Class};
+use pki::PeerRole;
 use std::{
     collections::BTreeMap,
     sync::{

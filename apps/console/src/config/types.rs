@@ -1,12 +1,12 @@
 //! Configuration schema types and default values for `gamja-console`.
 
-use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, path::PathBuf};
-pub(super) use transport::{
+pub(super) use gateway_kit::{
     default_agent_wait_secs, default_drain_secs, default_metrics_bind, default_nfs_host,
     default_nfs_port, default_public_origin,
 };
-use transport::{default_true, loopback_addr};
+use gateway_kit::{default_true, loopback_addr};
+use serde::{Deserialize, Serialize};
+use std::{net::SocketAddr, path::PathBuf};
 
 pub(super) const fn default_bind() -> SocketAddr {
     loopback_addr(8080)

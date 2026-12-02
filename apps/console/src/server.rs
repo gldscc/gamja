@@ -18,6 +18,10 @@ use crate::{
 use auth::http::console::{ConsoleAsset, ConsoleUi};
 use contracts::{ObjectService, files::FilesPort};
 use dashboard::{Dashboard, Settings as DashboardSettings};
+use gateway_kit::{
+    bootstrap_gateway_async, capture_error, remaining_drain, shutdown_runtime_async,
+    start_gateway_metrics,
+};
 use model::{DatasetId, Error, Result};
 use serde::Serialize;
 use std::{
@@ -30,10 +34,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use transport::{
-    BootstrapHandle, MetricsServerHandle, bootstrap_gateway_async, capture_error, remaining_drain,
-    shutdown_runtime_async, start_gateway_metrics,
-};
+use transport::{BootstrapHandle, MetricsServerHandle};
 
 struct ConsoleApp {
     dashboard: Arc<Dashboard>,

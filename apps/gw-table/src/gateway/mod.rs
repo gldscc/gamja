@@ -11,6 +11,10 @@ pub use router::{GatewayApp, serve_http};
 use crate::{
     admission::TableAdmissionController, auth_sigv4::SigV4Verifier, config::TableGatewayConfig,
 };
+use gateway_kit::{
+    bootstrap_gateway_async, capture_error, remaining_drain, shutdown_runtime_async,
+    start_gateway_metrics,
+};
 use model::{Error, Result};
 use std::{
     net::SocketAddr,
@@ -26,10 +30,7 @@ use tokio::{
     sync::{oneshot, watch},
     task::JoinHandle,
 };
-use transport::{
-    BootstrapHandle, MetricsServerHandle, bootstrap_gateway_async, capture_error, remaining_drain,
-    shutdown_runtime_async, start_gateway_metrics,
-};
+use transport::{BootstrapHandle, MetricsServerHandle};
 
 /// Running stateless `gamja-gw-table` server handle.
 pub struct TableGatewayNode {

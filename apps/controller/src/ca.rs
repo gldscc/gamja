@@ -4,12 +4,12 @@ use contracts::controller::{
     EnrollRequest, JoinTokenSummary, PeerRole, RenewRequest, validate_node_id,
 };
 use model::{Error, Result};
-use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
-use transport::pki::{
+use pki::{
     CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, SignedLeafCert, enroll_pop_message,
     renew_pop_message, verify_join_secret, verify_pop,
 };
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 
 /// Quorum-replicated Root CA state stored under `ca_state["root"]`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

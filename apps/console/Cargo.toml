@@ -10,6 +10,7 @@ auth = { path = "../../crates/auth" }
 bytes.workspace = true
 contracts = { path = "../../crates/contracts" }
 dashboard = { path = "../../crates/dashboard" }
+gateway-kit = { path = "../../crates/gateway-kit" }
 hooks = { path = "../../crates/hooks" }
 http.workspace = true
 http-body-util.workspace = true
@@ -36,6 +37,7 @@ zeroize.workspace = true
 
 [dev-dependencies]
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
+pki = { path = "../../crates/pki" }
 reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 tempfile.workspace = true
 

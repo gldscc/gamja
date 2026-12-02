@@ -26,6 +26,10 @@ use domains::{
     validate_agent_datasets, validate_agent_identity, validate_agent_network,
     validate_agent_security,
 };
+use gateway_kit::{
+    default_drain_secs, default_metrics_bind, default_true, default_workers, loopback_addr,
+    read_bounded_utf8_config,
+};
 use helpers::{MAX_CONFIG_BYTES, read_pem_file, read_token_file, resolve};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -36,10 +40,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use transport::{
-    BootstrapConfig, BootstrapMode, default_drain_secs, default_metrics_bind, default_true,
-    default_workers, loopback_addr, read_bounded_utf8_config,
-};
+use transport::{BootstrapConfig, BootstrapMode};
 use zeroize::Zeroizing;
 
 pub(super) fn default_node_id() -> String {

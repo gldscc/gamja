@@ -1,9 +1,5 @@
 //! Gateway bootstrap readiness, `:9090` probes/metrics startup, and drain/shutdown helpers.
 
-use crate::{
-    ActiveBootstrapMode, AgentPool, BootstrapConfig, BootstrapHandle, MetricsServerHandle,
-    MetricsSnapshot, bootstrap, start_metrics_server,
-};
 use contracts::agent::NodeState;
 use model::{Error, Result};
 use std::{
@@ -13,6 +9,10 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
+};
+use transport::{
+    ActiveBootstrapMode, AgentPool, BootstrapConfig, BootstrapHandle, MetricsServerHandle,
+    MetricsSnapshot, bootstrap, start_metrics_server,
 };
 
 /// Synchronously bootstrap `transport` in Cluster or Direct mode and wait for initial cluster readiness.

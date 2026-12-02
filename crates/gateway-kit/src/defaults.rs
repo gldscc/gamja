@@ -1,7 +1,6 @@
 //! Shared daemon configuration defaults, bounded file readers, port checks,
 //! and declarative environment-override helpers (`EnvReader`).
 
-use crate::{BootstrapConfig, BootstrapSettings};
 use model::{Error, Result};
 use std::{
     collections::BTreeMap,
@@ -11,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     str::FromStr,
 };
+use transport::{BootstrapConfig, BootstrapSettings};
 
 /// Default maximum config file size (128 KiB) shared by stateless gateways and console/autopilot.
 pub const DEFAULT_CONFIG_BYTES: usize = 128 * 1024;

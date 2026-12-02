@@ -1,4 +1,4 @@
-use crate::rpc::frame::ALPN_GJRPC01;
+use crate::ALPN_GJRPC01;
 use model::{Error, Result};
 use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
@@ -9,7 +9,8 @@ use rustls::{
 };
 use std::{net::IpAddr, sync::Arc};
 
-pub(crate) const ALPN_HTTP11: &[u8] = b"http/1.1";
+/// TLS ALPN protocol identifier for `:7443` HTTPS/1.1 controller control plane.
+pub const ALPN_HTTP11: &[u8] = b"http/1.1";
 
 fn invalid() -> Error {
     Error::InvalidArgument("invalid peer TLS credentials")
@@ -20,20 +21,22 @@ pub fn ring_crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-pub(crate) fn ring_signature_algorithms() -> WebPkiSupportedAlgorithms {
+/// Shared `ring`-backed WebPKI signature verification algorithms.
+pub fn ring_signature_algorithms() -> WebPkiSupportedAlgorithms {
     rustls::crypto::ring::default_provider().signature_verification_algorithms
 }
 
 /// Shared client mTLS configuration built once from CA + leaf cert + private key PEMs.
 #[derive(Clone)]
-pub(crate) struct ClientTlsConfig {
+pub struct ClientTlsConfig {
     /// TLS 1.3 mTLS config for `:7000` `GJRPC01` (QUIC primary + TCP mux fallback).
-    pub(crate) rpc_config: Arc<ClientConfig>,
+    pub rpc_config: Arc<ClientConfig>,
     /// TLS mTLS config for `:7443` HTTPS/1.1 `gamja-controller` API.
-    pub(crate) http_config: Arc<ClientConfig>,
+    pub http_config: Arc<ClientConfig>,
 }
 
-pub(crate) fn server(
+/// Build a strict TLS 1.3 mTLS [`tokio_rustls::TlsAcceptor`] for `:7000` `GJRPC01`.
+pub fn server(
     certificate: &[u8],
     key: &[u8],
     client_ca: &[u8],
@@ -49,7 +52,8 @@ pub(crate) fn server(
     Ok(tokio_rustls::TlsAcceptor::from(config))
 }
 
-pub(crate) fn server_with_client_auth(
+/// Build a [`tokio_rustls::TlsAcceptor`] with required or optional client certificate authentication.
+pub fn server_with_client_auth(
     certificate: &[u8],
     key: &[u8],
     client_ca: &[u8],
@@ -71,7 +75,8 @@ pub(crate) fn server_with_client_auth(
     Ok(tokio_rustls::TlsAcceptor::from(config))
 }
 
-pub(crate) fn server_rpc_config(
+/// Build a TLS 1.3 [`rustls::ServerConfig`] advertising [`ALPN_GJRPC01`] for QUIC / TCP mux.
+pub fn server_rpc_config(
     certificate: &[u8],
     key: &[u8],
     client_ca: &[u8],
@@ -123,7 +128,8 @@ fn server_config(
     Ok(Arc::new(config))
 }
 
-pub(crate) fn client(server_ca: &[u8], certificate: &[u8], key: &[u8]) -> Result<ClientTlsConfig> {
+/// Build a [`ClientTlsConfig`] from PEM-encoded CA bundle, client certificate chain, and private key.
+pub fn client(server_ca: &[u8], certificate: &[u8], key: &[u8]) -> Result<ClientTlsConfig> {
     let roots = Arc::new(parse_root_cert_store(server_ca)?);
     let cert_chain = parse_cert_chain(certificate)?;
     let private_key = PrivateKeyDer::from_pem_slice(key).map_err(|_| invalid())?;
@@ -245,7 +251,8 @@ pub fn parse_server_name(host: &str) -> Result<ServerName<'static>> {
         .map_err(|_| Error::InvalidArgument("invalid TLS server name"))
 }
 
-pub(crate) fn writer_id(certificate_der: &[u8]) -> [u8; 16] {
+/// Derive the 16-byte BLAKE3 writer identity fingerprint from a DER-encoded leaf certificate.
+pub fn writer_id(certificate_der: &[u8]) -> [u8; 16] {
     let hash = blake3::hash(certificate_der);
     let mut out = [0u8; 16];
     out.copy_from_slice(&hash.as_bytes()[..16]);

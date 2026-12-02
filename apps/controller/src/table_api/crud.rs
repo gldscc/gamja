@@ -16,11 +16,11 @@ use contracts::table::{
     VectorSearchPort,
 };
 use model::Error;
+use pki::{PeerPrincipal, unix_now_ms};
 use serde::Serialize;
 use transport::{
     ControllerHttpResponse, CreateTableReply, DeleteTableReply, DescribeTableReply,
     DescribeTableRequest, ListTablesRequest, TableDirectoryRequest,
-    pki::{PeerPrincipal, unix_now_ms},
 };
 
 #[derive(Serialize)]

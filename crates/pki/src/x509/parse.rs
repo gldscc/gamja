@@ -1,5 +1,5 @@
 use super::{der::der_seq, time::parse_asn1_time};
-use crate::pki::{PeerPrincipal, PeerRole, SPIFFE_ROLE_PREFIX, validate_node_id};
+use crate::{PeerPrincipal, PeerRole, SPIFFE_ROLE_PREFIX, validate_node_id};
 use der::{Decode, Header, Reader, SliceReader, Tag, TagNumber, asn1::ObjectIdentifier};
 use model::{Error, Result};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
@@ -66,7 +66,7 @@ pub fn cert_pem_not_after_unix_secs(cert_pem: &[u8]) -> Result<u64> {
     cert_not_after_unix_secs(cert.as_ref())
 }
 
-pub(in crate::pki) fn extract_subject_dn_der(cert_der: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn extract_subject_dn_der(cert_der: &[u8]) -> Result<Vec<u8>> {
     let mut tbs = tbs_reader(cert_der)?;
     skip_version_and_serial(&mut tbs)?;
     // signature, issuer, validity

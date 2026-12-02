@@ -888,6 +888,7 @@ dependencies = [
  "model",
  "nfs-v4",
  "onc-xdr",
+ "pki",
  "placement",
  "pool",
  "reqwest",
@@ -911,9 +912,11 @@ dependencies = [
  "contracts",
  "erasure",
  "filesystem",
+ "gateway-kit",
  "metadata",
  "model",
  "objects",
+ "pki",
  "placement",
  "pool",
  "reqwest",
@@ -936,11 +939,13 @@ dependencies = [
  "autopilot",
  "bytes",
  "contracts",
+ "gateway-kit",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
  "model",
+ "pki",
  "serde",
  "serde_json",
  "streaming",
@@ -962,6 +967,7 @@ dependencies = [
  "bytes",
  "contracts",
  "dashboard",
+ "gateway-kit",
  "getrandom 0.4.3",
  "hmac",
  "hooks",
@@ -971,6 +977,7 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "model",
+ "pki",
  "placement",
  "registry",
  "reqwest",
@@ -995,10 +1002,12 @@ dependencies = [
  "blake3",
  "bytes",
  "contracts",
+ "gateway-kit",
  "getrandom 0.4.3",
  "hooks",
  "kv",
  "model",
+ "pki",
  "placement",
  "serde",
  "serde_json",
@@ -1022,6 +1031,7 @@ dependencies = [
  "hyper-util",
  "kv",
  "model",
+ "pki",
  "placement",
  "pool",
  "prost",
@@ -1032,6 +1042,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "streaming",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -1054,6 +1065,7 @@ dependencies = [
  "blake3",
  "bytes",
  "contracts",
+ "gateway-kit",
  "ipnet",
  "model",
  "nfs",
@@ -1074,6 +1086,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "contracts",
+ "gateway-kit",
  "http",
  "ipnet",
  "model",
@@ -1098,6 +1111,7 @@ dependencies = [
  "auth",
  "bytes",
  "contracts",
+ "gateway-kit",
  "model",
  "reqwest",
  "s3",
@@ -1121,6 +1135,7 @@ dependencies = [
  "bytes",
  "constant_time_eq 0.6.2",
  "contracts",
+ "gateway-kit",
  "http",
  "http-body-util",
  "hyper",
@@ -1143,6 +1158,7 @@ dependencies = [
  "auth",
  "bytes",
  "contracts",
+ "gateway-kit",
  "model",
  "reqwest",
  "serde",
@@ -1152,6 +1168,18 @@ dependencies = [
  "transport",
  "url",
  "webdav",
+]
+
+[[package]]
+name = "gateway-kit"
+version = "0.1.0"
+dependencies = [
+ "contracts",
+ "model",
+ "serde",
+ "tempfile",
+ "tokio",
+ "transport",
 ]
 
 [[package]]
@@ -2151,6 +2179,25 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "pki"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "constant_time_eq 0.6.2",
+ "contracts",
+ "der",
+ "getrandom 0.4.3",
+ "model",
+ "pem-rfc7468",
+ "ring",
+ "rustls",
+ "rustls-webpki",
+ "tempfile",
+ "tokio-rustls",
+ "zeroize",
+]
 
 [[package]]
 name = "placement"
@@ -3562,7 +3609,6 @@ dependencies = [
  "bytes",
  "constant_time_eq 0.6.2",
  "contracts",
- "der",
  "getrandom 0.4.3",
  "http-body-util",
  "hyper",
@@ -3570,10 +3616,9 @@ dependencies = [
  "metadata",
  "model",
  "nfs",
- "pem-rfc7468",
+ "pki",
  "pool",
  "quinn",
- "ring",
  "rustls",
  "rustls-webpki",
  "serde",

@@ -63,7 +63,7 @@ pub struct AgentPoolConfig {
     pub token: String,
     pub timeout: Duration,
     pub max_stream_bytes: u64,
-    pub(crate) tls: Option<crate::tls::ClientTlsConfig>,
+    pub(crate) tls: Option<pki::tls::ClientTlsConfig>,
 }
 
 impl AgentPoolConfig {
@@ -81,7 +81,7 @@ impl AgentPoolConfig {
         client_certificate_pem: &[u8],
         client_key_pem: &[u8],
     ) -> Result<Self> {
-        let tls = crate::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
+        let tls = pki::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
         Ok(Self {
             token: String::new(),
             timeout: Duration::from_secs(30),
@@ -243,7 +243,7 @@ impl AgentPool {
         client_certificate_pem: &[u8],
         client_key_pem: &[u8],
     ) -> Result<()> {
-        let next_tls = crate::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
+        let next_tls = pki::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
         let next_gen = {
             let _write = self.inner.write_lock.lock_or_recover();
             let mut next = (**self.inner.state.load()).clone();

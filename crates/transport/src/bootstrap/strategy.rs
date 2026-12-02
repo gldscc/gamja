@@ -8,11 +8,11 @@ use super::{
 use crate::{
     AgentEndpoint, AgentPool, AgentPoolConfig,
     control::{ControllerClient, read_file},
-    pki::{JoinToken, cert_pem_sha256_pin, unix_now_secs},
 };
 use constant_time_eq::constant_time_eq_32;
 use contracts::controller::{DiscoverRequest, MAX_DISCOVER_WAIT_MS};
 use model::{Error, Result, RwLockExt};
+use pki::{JoinToken, cert_pem_sha256_pin, unix_now_secs};
 use std::{
     net::SocketAddr,
     path::PathBuf,

@@ -124,7 +124,7 @@ async fn connect_buffered_tcp(
         .await
         .map_err(|_| HttpProxyFailure::Timeout)?
         .map_err(|_| HttpProxyFailure::Unavailable)?;
-    let _ = transport::net::configure_low_latency_tcp(&stream);
+    let _ = streaming::net::configure_low_latency_tcp(&stream);
     let peer_addr = stream.peer_addr().unwrap_or(addrs[0]);
     let (sender, conn) = tokio::time::timeout(
         connect_timeout,

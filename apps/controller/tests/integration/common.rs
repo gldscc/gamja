@@ -13,6 +13,7 @@ use gamja_controller::{
     config::{ClusterInitOutput, ControllerConfig, ControllerPeerConfig, init_cluster},
 };
 use model::Result;
+use pki::{GeneratedKeypair, JoinToken, PeerPrincipal, unix_now_ms};
 use serde_json::Value;
 use std::{
     io::{Read, Write},
@@ -24,9 +25,7 @@ use std::{
 };
 use transport::{
     ControllerClient, ControllerHandler, ControllerHttpRequest, ControllerHttpResponse,
-    MultiplexServices, ServerConfig, ServerHandle,
-    pki::{GeneratedKeypair, JoinToken, PeerPrincipal, unix_now_ms},
-    start_multiplex_tls,
+    MultiplexServices, ServerConfig, ServerHandle, start_multiplex_tls,
 };
 
 pub fn de<T: serde::de::DeserializeOwned>(s: &str) -> T {

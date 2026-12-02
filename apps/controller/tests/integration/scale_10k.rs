@@ -16,16 +16,14 @@ use gamja_controller::{
     svc::autopilot::{evaluate_gray_failure_brake, isolate_gray_failure_candidates},
 };
 use model::{Error, Result};
+use pki::unix_now_ms;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     ops::RangeInclusive,
     thread,
     time::Duration,
 };
-use transport::{
-    control::{GroupPromotionResult, PromotionAuditRequest},
-    pki::unix_now_ms,
-};
+use transport::{control::GroupPromotionResult, control::PromotionAuditRequest};
 
 fn propose_ok(node: &ControllerNode, cmd: Cmd) -> Result<()> {
     node.consensus()

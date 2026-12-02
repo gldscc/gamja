@@ -21,6 +21,7 @@ use contracts::{
     replication::{ErasurePolicy, ReplicaId, quorum_size, resolve_auto_erasure_scheme},
 };
 use model::{BoundedRing, Error, MutexExt, Result};
+use pki::{PeerPrincipal, unix_now_ms};
 use std::{
     collections::BTreeSet,
     sync::{
@@ -30,9 +31,7 @@ use std::{
     time::Duration,
 };
 use transport::{
-    ControllerHttpResponse,
-    control::{ErasureStatusReply, PlacementPolicyGetRequest},
-    pki::{PeerPrincipal, unix_now_ms},
+    ControllerHttpResponse, control::ErasureStatusReply, control::PlacementPolicyGetRequest,
 };
 
 const MAX_EVENT_RING: usize = 1024;

@@ -11,9 +11,9 @@ use contracts::{
     },
 };
 use model::{Error, Result};
+use pki::unix_now_ms;
 use transport::{
     QuarantineRequest, RestoreWormReply, RestoreWormRequest, SealWormRequest, UnquarantineReply,
-    pki::unix_now_ms,
 };
 
 /// Synchronous control-plane Ransomware Shield & WORM lock service backed by controller Raft state.

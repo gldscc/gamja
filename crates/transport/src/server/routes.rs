@@ -7,10 +7,10 @@
 
 use crate::{
     control,
-    pki::PeerRole,
     rpc::frame::{QosTier, opcode},
     wire,
 };
+use pki::PeerRole;
 
 /// Declarative RBAC and scope-extraction policy enforced BEFORE reading request bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,12 +472,12 @@ mod tests {
     use super::*;
     use crate::{
         metrics::RpcRoute as MetricsRpcRoute,
-        pki::PeerPrincipal,
         rpc::qos::{opcode_for_route, tier_for_opcode, tier_for_route},
         server::rbac::{self, AuthorizedScope},
     };
     use hyper::{HeaderMap, header::HeaderValue};
     use model::Error;
+    use pki::PeerPrincipal;
     use std::collections::HashSet;
 
     const ALL_ROLES: [PeerRole; 10] = [

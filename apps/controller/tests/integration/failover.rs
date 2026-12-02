@@ -9,15 +9,14 @@ use contracts::{
 };
 use gamja_controller::ControllerNode;
 use model::{Error, Result};
+use pki::unix_now_ms;
 use std::{
     thread,
     time::{Duration, Instant},
 };
 use transport::{
-    ControllerClient,
-    bootstrap::agents_to_endpoints_with_groups,
-    control::{GroupPromotionResult, PromotionAuditRequest},
-    pki::unix_now_ms,
+    ControllerClient, bootstrap::agents_to_endpoints_with_groups, control::GroupPromotionResult,
+    control::PromotionAuditRequest,
 };
 
 fn start_group_agents(

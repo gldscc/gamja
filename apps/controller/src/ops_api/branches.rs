@@ -14,9 +14,10 @@ use contracts::{
     },
     controller::PeerRole,
 };
+use pki::PeerPrincipal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::sync::Arc;
-use transport::{ControllerHttpRequest, ControllerHttpResponse, pki::PeerPrincipal};
+use transport::{ControllerHttpRequest, ControllerHttpResponse};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]

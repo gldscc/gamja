@@ -1,7 +1,8 @@
 use super::{BootstrapConfig, BootstrapMode, DEFAULT_PKI_DIR, parse_direct_agent_endpoint};
-use crate::{control::read_token, pki::DEFAULT_RENEW_BEFORE_SECS};
+use crate::control::read_token;
 use contracts::secret::REDACTED;
 use model::{Error, Result};
+use pki::DEFAULT_RENEW_BEFORE_SECS;
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf, time::Duration};
 use zeroize::Zeroizing;

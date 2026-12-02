@@ -16,8 +16,8 @@ use contracts::{
     replication::{ErasurePolicy, ReplicaRole, quorum_size, resolve_auto_erasure_scheme},
 };
 use model::Result;
+use pki::{PeerPrincipal, unix_now_ms};
 use std::{collections::BTreeSet, sync::Arc};
-use transport::pki::{PeerPrincipal, unix_now_ms};
 
 pub(crate) fn build_doctor_report(consensus: &ConsensusEngine) -> Result<DoctorReport> {
     let now_ms = unix_now_ms();

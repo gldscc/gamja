@@ -9,11 +9,9 @@ use crate::{
 };
 use contracts::events::CloudEvent;
 use model::Result;
+use pki::{PeerPrincipal, unix_now_ms};
 use serde::Serialize;
-use transport::{
-    ControllerHttpResponse,
-    pki::{PeerPrincipal, unix_now_ms},
-};
+use transport::ControllerHttpResponse;
 
 /// Context passed into each stage of a guarded administrative operation.
 pub(crate) struct AdminOpContext<'a> {

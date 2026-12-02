@@ -12,6 +12,7 @@ use contracts::{
 };
 use model::{ChunkId, DatasetId, Error, ObjectCondition, Result, io::Class};
 use nfs::remote::RemoteMountRouter;
+use pki::{PeerRole, extract_peer_principal_from_pem, peer_writer_identity};
 use pool::Pool;
 use std::{
     collections::BTreeMap,
@@ -25,9 +26,8 @@ use std::{
 use transport::{
     AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, AuthMode, BlockAdminPeer,
     BlockServices, CatalogServices, ClientConfig, FilesClient, FilesServices, MetricsSnapshot,
-    MultiplexServices, ObjectClient, ObjectServices, PeerRole, ServerConfig, StateClient,
-    StateServices, extract_peer_principal_from_pem, peer_writer_identity, start_metrics_server,
-    start_multiplex,
+    MultiplexServices, ObjectClient, ObjectServices, ServerConfig, StateClient, StateServices,
+    start_metrics_server, start_multiplex,
 };
 
 const BEARER: &str = "multiplex-5a-test-bearer-token-32bytes";

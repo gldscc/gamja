@@ -1,20 +1,18 @@
 //! Configuration for stateless `gamja-gw-webdav` (TOML + environment overrides).
 
+use gateway_kit::{
+    EnvReader, GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
+    GatewayRuntimeLimits, default_agent_wait_secs, default_drain_secs, default_metrics_bind,
+    default_nfs_host, default_nfs_port, default_public_origin, default_workers,
+    load_gateway_config_from_env, loopback_addr, read_gateway_config_file,
+};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, SocketAddr},
     path::Path,
 };
-use transport::{
-    BootstrapConfig, EnvReader, default_agent_wait_secs, default_drain_secs, default_metrics_bind,
-    default_nfs_host, default_nfs_port, default_public_origin, default_workers,
-    gateway::{
-        GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
-        GatewayRuntimeLimits, load_gateway_config_from_env, read_gateway_config_file,
-    },
-    loopback_addr,
-};
+use transport::BootstrapConfig;
 
 const BASE_SPEC: GatewayBaseSpec = GatewayBaseSpec {
     service_name: "gamja-gw-webdav",

@@ -30,11 +30,11 @@ use crate::{
     bootstrap::{parse_direct_agent_endpoint, resolve_first_addr},
     rpc::{RpcClient, RpcRequestBody, RpcResponse},
     server::auth,
-    tls::ClientTlsConfig,
     wire::{self, Decoder, Encoder},
 };
 use hyper::{HeaderMap, header::HeaderValue};
 use model::{Error, Result};
+use pki::ClientTlsConfig;
 use std::{
     io::{self, Read},
     net::SocketAddr,

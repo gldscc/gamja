@@ -1,14 +1,14 @@
 //! Shared gateway configuration contracts, base settings, views, runtime limits, and loaders.
 
-use super::runtime::GatewayRuntime;
 use crate::{
-    BootstrapConfig, BootstrapSettings, DEFAULT_CONFIG_BYTES, EnvReader, default_agent_wait_secs,
-    default_drain_secs, default_metrics_bind, default_workers, read_bounded_utf8_config,
+    DEFAULT_CONFIG_BYTES, EnvReader, default_agent_wait_secs, default_drain_secs,
+    default_metrics_bind, default_workers, read_bounded_utf8_config, runtime::GatewayRuntime,
     validate_distinct_metrics_port,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::Path};
+use transport::{BootstrapConfig, BootstrapSettings};
 
 /// Minimum graceful drain timeout (seconds) shared by stateless gateways.
 pub const MIN_DRAIN_TIMEOUT_SECS: u64 = 5;

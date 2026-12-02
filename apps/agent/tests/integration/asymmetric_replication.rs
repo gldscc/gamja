@@ -15,6 +15,7 @@ use contracts::{
 };
 use gamja_agent::{AgentConfig, AgentNode, config::EcSettings};
 use model::{DatasetId, Error, ObjectCondition, Result};
+use pki::{CaAuthority, PeerRole, unix_now_secs};
 use pool::{
     Pool,
     approval::{Owner, Runtime},
@@ -39,10 +40,7 @@ use std::{
 };
 use transport::{
     AgentClient, BlockClient, ClientConfig, ObjectClient, ReplicationClient, ServerConfig,
-    ServerHandle,
-    bootstrap::write_pki_files_atomic,
-    pki::{CaAuthority, PeerRole, unix_now_secs},
-    start_replication,
+    ServerHandle, bootstrap::write_pki_files_atomic, start_replication,
 };
 use volume::Limits;
 
@@ -395,7 +393,7 @@ fn three_node_daemon_mtls_quorum_sigkill_catchup_rs_bitrot_heal_and_auth() {
     let (ag_c, ag_k) = sign_leaf(&ca, now, 10, PeerRole::Agent, "peer-probe").unwrap();
     let (adm_c, adm_k) = sign_leaf(&ca, now, 11, PeerRole::CliAdmin, "cli-adm").unwrap();
     let (csi_c, csi_k) = sign_leaf(&ca, now, 12, PeerRole::CsiNode, "csi-1").unwrap();
-    let csi_w = transport::peer_writer_identity(&csi_c).unwrap();
+    let csi_w = pki::peer_writer_identity(&csi_c).unwrap();
     let (_, bad_ca) = CaAuthority::generate("untrusted", now).unwrap();
     let (rog_c, rog_k) = sign_leaf(&bad_ca, now, 20, PeerRole::Agent, "rogue").unwrap();
 

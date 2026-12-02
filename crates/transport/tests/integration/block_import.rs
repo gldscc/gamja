@@ -7,6 +7,7 @@ use contracts::{
     routing::{OwnerEpoch, ShardId},
 };
 use model::{Error, Result};
+use pki::{PeerRole, peer_writer_identity};
 use pool::{Pool, block::NativeBlockShard};
 use std::{
     fs,
@@ -17,8 +18,8 @@ use std::{
     time::{Duration, Instant},
 };
 use transport::{
-    AuthMode, BlockAdminClient, BlockAdminPeer, BlockClient, ClientConfig, PeerRole, ServerConfig,
-    peer_writer_identity, start_block_tls,
+    AuthMode, BlockAdminClient, BlockAdminPeer, BlockClient, ClientConfig, ServerConfig,
+    start_block_tls,
 };
 
 const TOKEN: &str = "authorization-token-for-block-import-tests";

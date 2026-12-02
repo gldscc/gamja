@@ -109,8 +109,8 @@ pub fn start_multiplex_tls(
     key_pem: &[u8],
     client_ca_pem: &[u8],
 ) -> Result<ServerHandle> {
-    let tls = crate::tls::server(certificate_pem, key_pem, client_ca_pem)?;
-    let quic_tls = crate::tls::server_rpc_config(certificate_pem, key_pem, client_ca_pem, false)?;
+    let tls = pki::tls::server(certificate_pem, key_pem, client_ca_pem)?;
+    let quic_tls = pki::tls::server_rpc_config(certificate_pem, key_pem, client_ca_pem, false)?;
     start_multiplex_internal_opts(config, services, Some(tls), Some(quic_tls), false)
 }
 
@@ -123,7 +123,7 @@ pub fn start_controller_tls(
     key_pem: &[u8],
     client_ca_pem: &[u8],
 ) -> Result<ServerHandle> {
-    let tls = crate::tls::server_with_client_auth(certificate_pem, key_pem, client_ca_pem, true)?;
+    let tls = pki::tls::server_with_client_auth(certificate_pem, key_pem, client_ca_pem, true)?;
     start_multiplex_internal_opts(config, services, Some(tls), None, true)
 }
 
@@ -380,9 +380,26 @@ fn start_multiplex_internal_opts(
     })
 }
 
+const IO_WORKER_THREADS_ENV: &str = "GAMJA_IO_WORKER_THREADS";
+
+pub(super) fn default_server_io_workers() -> usize {
+    if let Some(raw) = std::env::var(IO_WORKER_THREADS_ENV)
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        && let Ok(parsed) = raw.parse::<usize>()
+        && parsed >= 1
+    {
+        return parsed.clamp(1, 16);
+    }
+    std::thread::available_parallelism()
+        .map_or(2, |n| n.get())
+        .clamp(2, 16)
+}
+
 pub(super) fn resolve_server_io_workers(config: &ServerConfig) -> usize {
     config
         .io_worker_threads
-        .unwrap_or_else(|| crate::gateway::default_io_worker_threads().min(16))
+        .unwrap_or_else(default_server_io_workers)
         .max(1)
 }

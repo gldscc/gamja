@@ -1,5 +1,10 @@
 //! Configuration for `gamja-gw-nfs` (TOML + environment overrides + explicit CIDR allowlist).
 
+use gateway_kit::{
+    EnvReader, GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
+    default_agent_wait_secs, default_drain_secs, default_metrics_bind, default_true,
+    load_gateway_config_from_env, loopback_addr, read_gateway_config_file,
+};
 use ipnet::IpNet;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -7,15 +12,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::Path,
 };
-use transport::{
-    BootstrapConfig, EnvReader, default_agent_wait_secs, default_drain_secs, default_metrics_bind,
-    default_true,
-    gateway::{
-        GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
-        load_gateway_config_from_env, read_gateway_config_file,
-    },
-    loopback_addr,
-};
+use transport::BootstrapConfig;
 
 const BASE_SPEC: GatewayBaseSpec = GatewayBaseSpec {
     service_name: "gamja-gw-nfs",

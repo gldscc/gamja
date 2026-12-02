@@ -313,8 +313,7 @@ fn replication_rpcs_corruption_mtls_bounds_and_fetch_log_wire() -> Result<()> {
     srv.shutdown()?;
 
     // 2. mTLS + Bearer enforcement & non-loopback plaintext rejection.
-    let pair =
-        crate::tests::mtls_pair("repl-test", crate::PeerRole::Agent, crate::PeerRole::Agent)?;
+    let pair = crate::tests::mtls_pair("repl-test", pki::PeerRole::Agent, pki::PeerRole::Agent)?;
     let mut scfg = ServerConfig::mtls(SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)));
     (scfg.auth_mode, scfg.token) = (crate::AuthMode::MtlsAndBearer, TOKEN.into());
     let msrv = start_replication_tls(

@@ -46,7 +46,7 @@ impl ObjectClient {
         client_key_pem: &[u8],
     ) -> Result<Self> {
         let epoch = wire::object_owner_epoch(epoch)?;
-        let tls = crate::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
+        let tls = pki::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
         Self::connect(config, Some(epoch), Some(tls))
     }
 
@@ -54,7 +54,7 @@ impl ObjectClient {
         config: ClientConfig,
         epoch: Option<NonZeroU64>,
         scope: Option<&str>,
-        tls: Option<crate::tls::ClientTlsConfig>,
+        tls: Option<pki::tls::ClientTlsConfig>,
     ) -> Result<Self> {
         let client = Self::connect(config, epoch, tls)?;
         match scope {
@@ -78,7 +78,7 @@ impl ObjectClient {
     fn connect(
         config: ClientConfig,
         epoch: Option<NonZeroU64>,
-        tls: Option<crate::tls::ClientTlsConfig>,
+        tls: Option<pki::tls::ClientTlsConfig>,
     ) -> Result<Self> {
         let mut connection = Connection::peer(config, tls)?;
         connection.object_owner_epoch = epoch.map(|e| e.get().into());
