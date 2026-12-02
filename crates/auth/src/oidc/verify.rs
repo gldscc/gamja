@@ -231,38 +231,22 @@ impl Authority {
             return Err(Error::Unauthorized);
         }
         let unverified_iss = parse_unverified_issuer(token)?;
-        let mut candidates = Vec::with_capacity(2);
-        if let Some(primary) = ext.oidc.as_ref()
-            && primary.issuer == unverified_iss
-        {
-            candidates.push(ProviderMatch::Primary(primary));
-        }
-        if nonce.is_none() {
-            for workload in &ext.workload_oidc {
-                if workload.enabled && workload.issuer == unverified_iss {
-                    candidates.push(ProviderMatch::Workload(workload));
-                }
-            }
-        }
-        if candidates.is_empty() {
-            return Err(Error::Unauthorized);
-        }
+        let candidates = collect_provider_candidates(&ext, &unverified_iss, nonce)?;
+        let (header, kid) = decode_and_validate_jwt_header(token)?;
+        let claims = self
+            .verify_candidate_claims(token, &header, &kid, &candidates, nonce)
+            .await?;
+        self.build_oidc_identity(&ext, claims)
+    }
 
-        let header = jsonwebtoken::decode_header(token).map_err(|_| Error::Unauthorized)?;
-        if header.crit.is_some()
-            || header.typ.as_deref().is_some_and(|typ| {
-                !typ.eq_ignore_ascii_case("jwt") && !typ.eq_ignore_ascii_case("application/jwt")
-            })
-        {
-            return Err(Error::Unauthorized);
-        }
-        let kid = header
-            .kid
-            .as_deref()
-            .filter(|kid| !kid.is_empty() && kid.len() <= 128)
-            .ok_or(Error::Unauthorized)?;
-
-        let mut verified_claims: Option<Claims> = None;
+    async fn verify_candidate_claims(
+        &self,
+        token: &str,
+        header: &jsonwebtoken::Header,
+        kid: &str,
+        candidates: &[ProviderMatch<'_>],
+        nonce: Option<&str>,
+    ) -> Result<Claims> {
         for (idx, candidate) in candidates.iter().enumerate() {
             let has_more = idx + 1 < candidates.len();
             let allowed_algs = candidate.allowed_algorithms();
@@ -274,17 +258,7 @@ impl Authority {
                 return Err(Error::Unauthorized);
             }
 
-            let mut cache_algorithms = allowed_algs.to_vec();
-            for other in &candidates {
-                if other.jwks_uri_override() == candidate.jwks_uri_override() {
-                    for alg in other.allowed_algorithms() {
-                        if !cache_algorithms.contains(alg) {
-                            cache_algorithms.push(*alg);
-                        }
-                    }
-                }
-            }
-
+            let cache_algorithms = collect_cache_algorithms(candidates, candidate);
             let key = match self
                 .oidc_client
                 .key(
@@ -301,26 +275,9 @@ impl Authority {
                 Err(err) => return Err(err),
             };
 
-            let mut validation = Validation::new(header.alg);
-            validation.leeway = 0;
-            validation.validate_nbf = true;
-            validation.set_issuer(&[candidate.issuer()]);
-            validation.set_audience(allowed_audiences);
-            validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
-            let token_owned = token.to_owned();
-            let permit = self
-                .jwt_slots
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| Error::ResourceExhausted("JWT workers busy".into()))?;
-            let claims = match tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                jsonwebtoken::decode::<Claims>(&token_owned, &key, &validation)
-                    .map(|data| data.claims)
-                    .map_err(|_| Error::Unauthorized)
-            })
-            .await
-            .map_err(|_| Error::ResourceExhausted("JWT worker failed".into()))?
+            let claims = match self
+                .decode_claims_blocking(token, header.alg, candidate, allowed_audiences, key)
+                .await
             {
                 Ok(claims) => claims,
                 Err(Error::Unauthorized) if has_more => continue,
@@ -328,40 +285,58 @@ impl Authority {
             };
 
             let now = crate::now()?;
-            let audiences = claims.aud.values();
-            let valid_basics = !claims.sub.trim().is_empty()
-                && claims.sub.len() <= 256
-                && !claims.sub.chars().any(char::is_control)
-                && claims.exp > now
-                && claims.iat <= now
-                && claims.exp > claims.iat
-                && claims.exp - claims.iat <= 86400
-                && claims.nbf.is_none_or(|nbf| nbf <= now)
-                && !audiences.is_empty()
-                && audiences.len() <= 8
-                && !audiences
-                    .iter()
-                    .any(|aud| aud.is_empty() || aud.len() > 256)
-                && audiences.iter().any(|aud| allowed_audiences.contains(aud));
-            let valid_primary = match candidate.primary_client_id() {
-                Some(client_id) => {
-                    claims.azp.as_deref().is_none_or(|azp| azp == client_id)
-                        && (audiences.len() <= 1 || claims.azp.as_deref() == Some(client_id))
-                        && nonce.is_none_or(|expected| claims.nonce.as_deref() == Some(expected))
-                }
-                None => nonce.is_none(),
-            };
-            if !valid_basics || !valid_primary {
+            if !validate_claims_window_and_audience(
+                &claims,
+                candidate,
+                allowed_audiences,
+                nonce,
+                now,
+            ) {
                 if has_more {
                     continue;
                 }
                 return Err(Error::Unauthorized);
             }
-            verified_claims = Some(claims);
-            break;
+            return Ok(claims);
         }
+        Err(Error::Unauthorized)
+    }
 
-        let claims = verified_claims.ok_or(Error::Unauthorized)?;
+    async fn decode_claims_blocking(
+        &self,
+        token: &str,
+        alg: Algorithm,
+        candidate: &ProviderMatch<'_>,
+        allowed_audiences: &[String],
+        key: jsonwebtoken::DecodingKey,
+    ) -> Result<Claims> {
+        let mut validation = Validation::new(alg);
+        validation.leeway = 0;
+        validation.validate_nbf = true;
+        validation.set_issuer(&[candidate.issuer()]);
+        validation.set_audience(allowed_audiences);
+        validation.set_required_spec_claims(&["exp", "iss", "aud", "sub"]);
+        let token_owned = token.to_owned();
+        let permit = self
+            .jwt_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::ResourceExhausted("JWT workers busy".into()))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            jsonwebtoken::decode::<Claims>(&token_owned, &key, &validation)
+                .map(|data| data.claims)
+                .map_err(|_| Error::Unauthorized)
+        })
+        .await
+        .map_err(|_| Error::ResourceExhausted("JWT worker failed".into()))?
+    }
+
+    fn build_oidc_identity(
+        &self,
+        ext: &crate::external::ExternalAuthState,
+        claims: Claims,
+    ) -> Result<(Identity, u64)> {
         let mut captured = self
             .with_rbac(|rbac| rbac.map(|p| p.capture(&claims.extra)).transpose())?
             .unwrap_or_default();
@@ -427,4 +402,96 @@ impl Authority {
     pub async fn jwks_cache_stats(&self) -> (usize, usize) {
         self.oidc_client.keys.stats()
     }
+}
+
+fn collect_provider_candidates<'a>(
+    ext: &'a crate::external::ExternalAuthState,
+    unverified_iss: &str,
+    nonce: Option<&str>,
+) -> Result<Vec<ProviderMatch<'a>>> {
+    let mut candidates = Vec::with_capacity(2);
+    if let Some(primary) = ext.oidc.as_ref()
+        && primary.issuer == unverified_iss
+    {
+        candidates.push(ProviderMatch::Primary(primary));
+    }
+    if nonce.is_none() {
+        for workload in &ext.workload_oidc {
+            if workload.enabled && workload.issuer == unverified_iss {
+                candidates.push(ProviderMatch::Workload(workload));
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Err(Error::Unauthorized);
+    }
+    Ok(candidates)
+}
+
+fn decode_and_validate_jwt_header(token: &str) -> Result<(jsonwebtoken::Header, String)> {
+    let header = jsonwebtoken::decode_header(token).map_err(|_| Error::Unauthorized)?;
+    if header.crit.is_some()
+        || header.typ.as_deref().is_some_and(|typ| {
+            !typ.eq_ignore_ascii_case("jwt") && !typ.eq_ignore_ascii_case("application/jwt")
+        })
+    {
+        return Err(Error::Unauthorized);
+    }
+    let kid = header
+        .kid
+        .as_deref()
+        .filter(|kid| !kid.is_empty() && kid.len() <= 128)
+        .ok_or(Error::Unauthorized)?
+        .to_owned();
+    Ok((header, kid))
+}
+
+fn collect_cache_algorithms(
+    candidates: &[ProviderMatch<'_>],
+    candidate: &ProviderMatch<'_>,
+) -> Vec<Algorithm> {
+    let mut cache_algorithms = candidate.allowed_algorithms().to_vec();
+    for other in candidates {
+        if other.jwks_uri_override() == candidate.jwks_uri_override() {
+            for alg in other.allowed_algorithms() {
+                if !cache_algorithms.contains(alg) {
+                    cache_algorithms.push(*alg);
+                }
+            }
+        }
+    }
+    cache_algorithms
+}
+
+fn validate_claims_window_and_audience(
+    claims: &Claims,
+    candidate: &ProviderMatch<'_>,
+    allowed_audiences: &[String],
+    nonce: Option<&str>,
+    now: u64,
+) -> bool {
+    let audiences = claims.aud.values();
+    let valid_basics = !claims.sub.trim().is_empty()
+        && claims.sub.len() <= 256
+        && !claims.sub.chars().any(char::is_control)
+        && claims.exp > now
+        && claims.iat <= now
+        && claims.exp > claims.iat
+        && claims.exp - claims.iat <= 86400
+        && claims.nbf.is_none_or(|nbf| nbf <= now)
+        && !audiences.is_empty()
+        && audiences.len() <= 8
+        && !audiences
+            .iter()
+            .any(|aud| aud.is_empty() || aud.len() > 256)
+        && audiences.iter().any(|aud| allowed_audiences.contains(aud));
+    let valid_primary = match candidate.primary_client_id() {
+        Some(client_id) => {
+            claims.azp.as_deref().is_none_or(|azp| azp == client_id)
+                && (audiences.len() <= 1 || claims.azp.as_deref() == Some(client_id))
+                && nonce.is_none_or(|expected| claims.nonce.as_deref() == Some(expected))
+        }
+        None => nonce.is_none(),
+    };
+    valid_basics && valid_primary
 }

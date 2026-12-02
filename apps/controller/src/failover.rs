@@ -287,28 +287,11 @@ pub fn execute_force_recover(
     let _ = consensus.require_leader()?;
     let now_ms = unix_now_ms();
 
-    let group = consensus
-        .store()
-        .find_replica_group(req.group_id)?
-        .ok_or(Error::NotFound)?;
-    if !group.members.contains(&req.target_replica) {
-        return Err(Error::InvalidArgument(
-            "force-recover target replica is not a member of the specified group",
-        )
-        .into());
-    }
-
-    let agents_vec = consensus.store().list_agents()?;
-    let agents: BTreeMap<ReplicaId, AgentRecord> = agents_vec
-        .into_iter()
-        .map(|rec| (rec.replica_id, rec))
-        .collect();
-    let target_agent = agents
-        .get(&req.target_replica)
-        .cloned()
-        .ok_or(Error::NotFound)?;
-
-    // Probe the target live to confirm reachability and obtain its current (term, order).
+    let ForceRecoverTarget {
+        group,
+        agents,
+        target_agent,
+    } = load_force_recover_target(consensus, &req)?;
     let target_addr = parse_agent_addr(&target_agent.rpc_addr)?;
     let target_client =
         build_agent_client_with_timeout(consensus, target_addr, PROMOTE_RPC_TIMEOUT)?;
@@ -317,19 +300,7 @@ pub fn execute_force_recover(
     // Probe any other group members so surviving reachable peers join the recovered group.
     let (probed, unreachable_or_fenced) =
         probe_manual_recover_peers(consensus, &group, &agents, req.target_replica);
-    let mut surviving_members = vec![req.target_replica];
-    let mut promote_peers = Vec::new();
-    for p in &probed {
-        if p.replica_id != req.target_replica && !surviving_members.contains(&p.replica_id) {
-            surviving_members.push(p.replica_id);
-            promote_peers.push(PromotePeer {
-                replica: p.replica_id,
-                node: p.agent.node_id.clone(),
-                rpc_addr: p.agent.rpc_addr.clone(),
-            });
-        }
-    }
-    surviving_members.sort();
+    let (surviving_members, promote_peers) = collect_surviving_peers(req.target_replica, &probed);
 
     let max_term = probed
         .iter()
@@ -338,42 +309,14 @@ pub fn execute_force_recover(
         .unwrap_or(AuthorityTerm::ZERO)
         .max(target_status.last_term)
         .max(group.term);
-    let new_term = max_term.next()?;
-
-    let actor = if req.actor.is_empty() {
-        caller.node_id.clone()
-    } else {
-        req.actor.clone()
-    };
-    let req_bytes = serde_json::to_vec(&req).map_err(|e| Error::Backend(Box::new(e)))?;
-    let confirmation_digest = model::hex::encode(&ChunkId::from_bytes(&req_bytes).0);
-
-    let reply = match target_client.promote_term(PromoteTermRequest {
-        group: req.group_id,
-        new_term,
-        min_required_order: target_status.last_order,
-        peers: promote_peers.clone(),
-        force_subquorum: true,
-    }) {
-        Ok(reply) => reply,
-        Err(Error::Conflict(msg)) if msg.contains("current durable term is") => {
-            let refreshed = target_client.status()?;
-            let cluster_epoch_term =
-                AuthorityTerm(consensus.store().raft_meta().cluster_epoch.max(1));
-            let retry_term = max_term
-                .max(refreshed.last_term)
-                .max(cluster_epoch_term)
-                .next()?;
-            target_client.promote_term(PromoteTermRequest {
-                group: req.group_id,
-                new_term: retry_term,
-                min_required_order: refreshed.last_order,
-                peers: promote_peers,
-                force_subquorum: true,
-            })?
-        }
-        Err(err) => return Err(err.into()),
-    };
+    let reply = promote_target_with_term_retry(
+        consensus,
+        &target_client,
+        &req,
+        &target_status,
+        max_term,
+        promote_peers,
+    )?;
 
     let recovered_group = ReplicaGroupRecord {
         group_id: group.group_id,
@@ -384,32 +327,21 @@ pub fn execute_force_recover(
         last_promotion_ms: now_ms,
         sub_quorum_fail_closed: false,
     };
+    let agent_updates = build_force_recover_agent_updates(
+        &group,
+        req.target_replica,
+        &reply,
+        &surviving_members,
+        &unreachable_or_fenced,
+    );
 
-    let mut agent_updates = Vec::with_capacity(group.members.len());
-    agent_updates.push(AgentRoleUpdate {
-        replica_id: req.target_replica,
-        role: ReplicaRole::Primary,
-        node_state: Some(NodeState::Active),
-        term: Some(reply.term),
-        durable_order: Some(reply.durable_order),
-        heartbeat_ms: Some(unix_now_ms()),
-    });
-    for &member_id in &group.members {
-        if member_id == req.target_replica {
-            continue;
-        }
-        let is_dead =
-            unreachable_or_fenced.contains(&member_id) || !surviving_members.contains(&member_id);
-        agent_updates.push(AgentRoleUpdate {
-            replica_id: member_id,
-            role: ReplicaRole::Follower,
-            node_state: is_dead.then_some(NodeState::Fenced),
-            term: None,
-            durable_order: None,
-            heartbeat_ms: None,
-        });
-    }
-
+    let actor = if req.actor.is_empty() {
+        caller.node_id.clone()
+    } else {
+        req.actor.clone()
+    };
+    let req_bytes = serde_json::to_vec(&req).map_err(|e| Error::Backend(Box::new(e)))?;
+    let confirmation_digest = model::hex::encode(&ChunkId::from_bytes(&req_bytes).0);
     let detail = format!(
         "manual sub-quorum force-recover promoted replica={} node={} term={} durable_order={} surviving={}/{}{}",
         req.target_replica,
@@ -452,6 +384,134 @@ pub fn execute_force_recover(
         audit_hash: entry.entry_hash,
         detail,
     })
+}
+
+struct ForceRecoverTarget {
+    group: Arc<ReplicaGroupRecord>,
+    agents: BTreeMap<ReplicaId, AgentRecord>,
+    target_agent: AgentRecord,
+}
+
+fn load_force_recover_target(
+    consensus: &ConsensusEngine,
+    req: &ForceRecoverRequest,
+) -> std::result::Result<ForceRecoverTarget, ProposeError> {
+    let group = consensus
+        .store()
+        .find_replica_group(req.group_id)?
+        .ok_or(Error::NotFound)?;
+    if !group.members.contains(&req.target_replica) {
+        return Err(Error::InvalidArgument(
+            "force-recover target replica is not a member of the specified group",
+        )
+        .into());
+    }
+    let agents: BTreeMap<ReplicaId, AgentRecord> = consensus
+        .store()
+        .list_agents()?
+        .into_iter()
+        .map(|rec| (rec.replica_id, rec))
+        .collect();
+    let target_agent = agents
+        .get(&req.target_replica)
+        .cloned()
+        .ok_or(Error::NotFound)?;
+    Ok(ForceRecoverTarget {
+        group,
+        agents,
+        target_agent,
+    })
+}
+
+fn collect_surviving_peers(
+    target_replica: ReplicaId,
+    probed: &[ProbedMember],
+) -> (Vec<ReplicaId>, Vec<PromotePeer>) {
+    let mut surviving_members = vec![target_replica];
+    let mut promote_peers = Vec::new();
+    for p in probed {
+        if p.replica_id != target_replica && !surviving_members.contains(&p.replica_id) {
+            surviving_members.push(p.replica_id);
+            promote_peers.push(PromotePeer {
+                replica: p.replica_id,
+                node: p.agent.node_id.clone(),
+                rpc_addr: p.agent.rpc_addr.clone(),
+            });
+        }
+    }
+    surviving_members.sort();
+    (surviving_members, promote_peers)
+}
+
+fn promote_target_with_term_retry(
+    consensus: &ConsensusEngine,
+    target_client: &dyn AgentAdmin,
+    req: &ForceRecoverRequest,
+    target_status: &AgentStatus,
+    max_term: AuthorityTerm,
+    promote_peers: Vec<PromotePeer>,
+) -> std::result::Result<contracts::agent::PromoteTermReply, ProposeError> {
+    let new_term = max_term.next()?;
+    match target_client.promote_term(PromoteTermRequest {
+        group: req.group_id,
+        new_term,
+        min_required_order: target_status.last_order,
+        peers: promote_peers.clone(),
+        force_subquorum: true,
+    }) {
+        Ok(reply) => Ok(reply),
+        Err(Error::Conflict(msg)) if msg.contains("current durable term is") => {
+            let refreshed = target_client.status()?;
+            let cluster_epoch_term =
+                AuthorityTerm(consensus.store().raft_meta().cluster_epoch.max(1));
+            let retry_term = max_term
+                .max(refreshed.last_term)
+                .max(cluster_epoch_term)
+                .next()?;
+            Ok(target_client.promote_term(PromoteTermRequest {
+                group: req.group_id,
+                new_term: retry_term,
+                min_required_order: refreshed.last_order,
+                peers: promote_peers,
+                force_subquorum: true,
+            })?)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn build_force_recover_agent_updates(
+    group: &ReplicaGroupRecord,
+    target_replica: ReplicaId,
+    reply: &contracts::agent::PromoteTermReply,
+    surviving_members: &[ReplicaId],
+    unreachable_or_fenced: &[ReplicaId],
+) -> Vec<AgentRoleUpdate> {
+    let mut agent_updates = Vec::with_capacity(group.members.len());
+    agent_updates.push(AgentRoleUpdate {
+        replica_id: target_replica,
+        role: ReplicaRole::Primary,
+        node_state: Some(NodeState::Active),
+        term: Some(reply.term),
+        durable_order: Some(reply.durable_order),
+        heartbeat_ms: Some(unix_now_ms()),
+    });
+    for &member_id in &group.members {
+        if member_id == target_replica {
+            continue;
+        }
+        let is_dead =
+            unreachable_or_fenced.contains(&member_id) || !surviving_members.contains(&member_id);
+        agent_updates.push(AgentRoleUpdate {
+            replica_id: member_id,
+            role: ReplicaRole::Follower,
+            node_state: is_dead.then_some(NodeState::Fenced),
+            term: None,
+            durable_order: None,
+            heartbeat_ms: None,
+        });
+    }
+    agent_updates
 }
 
 fn probe_manual_recover_peers(

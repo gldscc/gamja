@@ -1,13 +1,13 @@
 # Validation and Test Tiers
 
-Gamja enforces formatting, strict 15-check Cargo dependency DAG isolation, workspace Clippy (`-D warnings`), rustdoc (`-D warnings`), supply-chain security checks (`deny.toml`, `cargo-audit`, `npm audit`), Helm/Compose deployment validation, Console Web Vitest/typecheck gates, deterministic chaos scenarios, and multi-process durability suites via [`.mise.toml`](../.mise.toml), [`scripts/ci/`](../scripts/ci/README.md), [`.config/nextest.toml`](../.config/nextest.toml), [`.github/workflows/ci.yml`](../.github/workflows/ci.yml), and [`.github/workflows/security.yml`](../.github/workflows/security.yml).
+Gamja enforces formatting, strict 16-check Cargo dependency DAG isolation, workspace Clippy (`-D warnings`), rustdoc (`-D warnings`), supply-chain security checks (`deny.toml`, `cargo-audit`, `npm audit`), Helm/Compose deployment validation, Console Web Vitest/typecheck gates, deterministic chaos scenarios, and multi-process durability suites via [`.mise.toml`](../.mise.toml), [`scripts/ci/`](../scripts/ci/README.md), [`.config/nextest.toml`](../.config/nextest.toml), [`.github/workflows/ci.yml`](../.github/workflows/ci.yml), and [`.github/workflows/security.yml`](../.github/workflows/security.yml).
 
 ## 1. Check and Test Matrix
 
 | Gate / Target | Command | Sync Mode | Scope & Coverage |
 | --- | --- | --- | --- |
-| **Static & Deploy Checks** | `mise run check:all` | N/A | `cargo fmt --all --check` → `scripts/ci/dag.sh` (15 MSA/layer DAG checks) + `cargo clippy --locked --workspace --all-targets -- -D warnings` → `scripts/ci/deploy.py` (renders 3 Helm charts via `deploy/helm/tests/check.py` + 2-Zone Docker Compose profiles + `compose.autopilot.yaml` and runs real binary `check-config`) |
-| **Rustdoc Gate** | `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps` | N/A | Verifies zero broken intra-doc links or rustdoc warnings across all 37 workspace packages |
+| **Static & Deploy Checks** | `mise run check:all` | N/A | `cargo fmt --all --check` → `scripts/ci/dag.sh` (16 MSA/layer DAG checks) + `cargo clippy --locked --workspace --all-targets -- -D warnings` → `scripts/ci/deploy.py` (renders 3 Helm charts via `deploy/helm/tests/check.py` + 2-Zone Docker Compose profiles + `compose.autopilot.yaml` and runs real binary `check-config`) |
+| **Rustdoc Gate** | `RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps` | N/A | Verifies zero broken intra-doc links or rustdoc warnings across all 38 workspace packages |
 | **Supply-Chain Security** | `cargo deny check` / `cargo audit` / `npm --prefix crates/dashboard/web audit --audit-level=high` | N/A | Enforces [`deny.toml`](../deny.toml) advisories, OSI license allowlist, bans, and sources plus RustSec and Console Web high/critical vulnerability audits ([`.github/workflows/security.yml`](../.github/workflows/security.yml)) |
 | **Gate 1 — Fast Suite** | `mise run test:fast` | `GAMJA_TEST_FAST_SYNC=1` | Full workspace unit, property/fuzz, fault-injection, integration, and 11-binary MSA E2E suite under `--profile fast` |
 | **Gate 2 — Durability** | `mise run test:durability` | `GAMJA_TEST_FAST_SYNC=0` | Real OS `fsync`/`fdatasync` crash, `SIGKILL`, flush-barrier, commit-metrics, device replacement, Online GC, failover, 2-tier replication, and MSA E2E suites under `--profile durability` |
@@ -46,7 +46,7 @@ Gamja enforces formatting, strict 15-check Cargo dependency DAG isolation, works
 
 ## 4. Vector and KV Benchmarks (`--vector-bench`, `--kv-bench`)
 
-Running `gamja-bench <new-dir> --vector-bench` ([`apps/bench/src/vector_bench.rs`](../apps/bench/src/vector_bench.rs)) constructs a deterministic seeded corpus inside a fresh `TableEngine` (`2,048` 128-d dense + BM25 docs across `16` clusters, `16` `<1%` selectivity needle docs, and `256` 64-d multi-vector docs with `40` tokens/doc) and outputs `vector_result.json` across seven workloads:
+Running `gamja-bench <new-dir> --vector-bench` ([`apps/bench/src/vector/mod.rs`](../apps/bench/src/vector/mod.rs)) constructs a deterministic seeded corpus inside a fresh `TableEngine` (`2,048` 128-d dense + BM25 docs across `16` clusters, `16` `<1%` selectivity needle docs, and `256` 64-d multi-vector docs with `40` tokens/doc) and outputs `vector_result.json` across seven workloads:
 
 1. **Dense ANN**: `SPFresh` + `FWHT` + `RaBitQ4` + `FastScanBlock32` (`nprobe=8`, `oversample=4`, `top_k=10`).
 2. **Hybrid RRF**: Dense `RaBitQ4` + Sparse BM25 `BlockMaxWandIndex` fused with `RRF(k=60)`.
@@ -56,7 +56,7 @@ Running `gamja-bench <new-dir> --vector-bench` ([`apps/bench/src/vector_bench.rs
 6. **Concurrent Micro-Batch GEMM (`concurrent_microbatch_gemm`)**: `32` threads x `100` queries through `MicroBatchFusion` across shared `PostingListLoader`-backed posting lists vs serial `0 µs` bypass (`Recall@10 = 1.0`).
 7. **Multi-Partition Pushdown (`multi_partition_pushdown`)**: `4`-shard parallel scatter-gather with `include_item=false`, `O(K)` merge, and selective `<= top_k` `BatchGet` hydration (`-61.85%` wire bytes, `2.05x` QPS).
 
-Running `gamja-bench <new-dir> --kv-bench` ([`apps/bench/src/kv_bench.rs`](../apps/bench/src/kv_bench.rs)) exercises `volume::Store` hotpaths directly (`BranchPage`/`MemoizedPage` point reads, `PrefixFilter` negative lookups, 4-thread concurrent `OverlayWal` `GroupCommitter` durability, and reopen key verification).
+Running `gamja-bench <new-dir> --kv-bench` ([`apps/bench/src/kv.rs`](../apps/bench/src/kv.rs)) exercises `volume::Store` hotpaths directly (`BranchPage`/`MemoizedPage` point reads, `PrefixFilter` negative lookups, 4-thread concurrent `OverlayWal` `GroupCommitter` durability, and reopen key verification).
 
 ## 5. Explicit Validation Boundaries
 

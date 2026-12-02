@@ -1,0 +1,266 @@
+#![forbid(unsafe_code)]
+
+use super::{
+    CODEC_VERSION, ENDIAN, MAX_BUCKET_BYTES, MAX_ERROR_BYTES, MAX_ETAG_BYTES,
+    MAX_MODEL_OR_TYPE_BYTES, MAX_PREALLOC,
+};
+use crate::{
+    auto_rag::{
+        AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, MAX_AUTO_RAG_ID_BYTES,
+        MAX_AUTO_RAG_OBJECT_BYTES,
+    },
+    validation::MAX_OBJECT_KEY_BYTES,
+};
+use model::{
+    Error, Result,
+    binary::{BinaryReader, BinaryWriter, open_sealed_frame, seal_versioned_frame},
+};
+
+/// Sealed frame magic for standalone [`AutoRagDlqEntry`] records.
+pub const AUTO_RAG_DLQ_ENTRY_MAGIC: &[u8; 8] = b"GJRAGD01";
+/// Sealed frame magic for [`AutoRagDlqRecord`] entries persisted under `\x82rag_dlq/`.
+pub const AUTO_RAG_DLQ_RECORD_MAGIC: &[u8; 8] = b"GJRAGR01";
+
+const MAX_SOURCE_CHUNKS: usize = 1_000_000;
+
+/// Combined dead-letter queue record persisted under `\x82rag_dlq/`, pairing the
+/// operator-visible [`AutoRagDlqEntry`] with the replayable [`AutoRagObjectEvent`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoRagDlqRecord {
+    pub entry: AutoRagDlqEntry,
+    pub event: AutoRagObjectEvent,
+}
+
+fn write_dlq_entry_body(writer: &mut BinaryWriter, entry: &AutoRagDlqEntry) -> Result<()> {
+    writer.write_str_u16(&entry.entry_id, MAX_AUTO_RAG_ID_BYTES, "entry_id", ENDIAN)?;
+    writer.write_str_u16(&entry.policy_id, MAX_AUTO_RAG_ID_BYTES, "policy_id", ENDIAN)?;
+    writer.write_str_u16(
+        &entry.event_type,
+        MAX_MODEL_OR_TYPE_BYTES,
+        "event_type",
+        ENDIAN,
+    )?;
+    writer.write_str_u16(&entry.bucket, MAX_BUCKET_BYTES, "bucket", ENDIAN)?;
+    writer.write_str_u16(
+        &entry.object_key,
+        MAX_OBJECT_KEY_BYTES,
+        "object_key",
+        ENDIAN,
+    )?;
+    writer.write_str_u32(&entry.error, MAX_ERROR_BYTES, "error", ENDIAN)?;
+    writer.write_u32(entry.retry_count, ENDIAN);
+    writer.write_u64(entry.failed_at_ms, ENDIAN);
+    Ok(())
+}
+
+fn read_dlq_entry_body(reader: &mut BinaryReader<'_>) -> Result<AutoRagDlqEntry> {
+    let entry_id = reader
+        .read_str_u16(MAX_AUTO_RAG_ID_BYTES, "entry_id", ENDIAN)?
+        .to_owned();
+    let policy_id = reader
+        .read_str_u16(MAX_AUTO_RAG_ID_BYTES, "policy_id", ENDIAN)?
+        .to_owned();
+    let event_type = reader
+        .read_str_u16(MAX_MODEL_OR_TYPE_BYTES, "event_type", ENDIAN)?
+        .to_owned();
+    let bucket = reader
+        .read_str_u16(MAX_BUCKET_BYTES, "bucket", ENDIAN)?
+        .to_owned();
+    let object_key = reader
+        .read_str_u16(MAX_OBJECT_KEY_BYTES, "object_key", ENDIAN)?
+        .to_owned();
+    let error = reader
+        .read_str_u32(MAX_ERROR_BYTES, "error", ENDIAN)?
+        .to_owned();
+    let retry_count = reader.read_u32(ENDIAN)?;
+    let failed_at_ms = reader.read_u64(ENDIAN)?;
+    Ok(AutoRagDlqEntry {
+        entry_id,
+        policy_id,
+        event_type,
+        bucket,
+        object_key,
+        error,
+        retry_count,
+        failed_at_ms,
+    })
+}
+
+fn write_object_event_body(writer: &mut BinaryWriter, event: &AutoRagObjectEvent) -> Result<()> {
+    writer.write_str_u16(&event.event_id, MAX_AUTO_RAG_ID_BYTES, "event_id", ENDIAN)?;
+    writer.write_u8(match event.kind {
+        AutoRagEventKind::Put => 0,
+        AutoRagEventKind::Delete => 1,
+    });
+    writer.write_str_u16(&event.bucket, MAX_BUCKET_BYTES, "bucket", ENDIAN)?;
+    writer.write_str_u16(
+        &event.object_key,
+        MAX_OBJECT_KEY_BYTES,
+        "object_key",
+        ENDIAN,
+    )?;
+    writer.write_opt_str_u16(event.etag.as_deref(), MAX_ETAG_BYTES, "etag", ENDIAN)?;
+    writer.write_opt_str_u16(
+        event.content_type.as_deref(),
+        MAX_MODEL_OR_TYPE_BYTES,
+        "content_type",
+        ENDIAN,
+    )?;
+    writer.write_u64(event.timestamp_ms, ENDIAN);
+
+    let max_payload = MAX_AUTO_RAG_OBJECT_BYTES as usize;
+    match &event.payload {
+        None => writer.write_u8(0),
+        Some(bytes) => {
+            writer.write_u8(1);
+            writer.write_bytes_u32(bytes, max_payload, "event_payload", ENDIAN)?;
+        }
+    }
+    match &event.source_chunks {
+        None => writer.write_u8(0),
+        Some(chunks) => {
+            writer.write_u8(1);
+            writer.write_len_u32(chunks.len(), MAX_SOURCE_CHUNKS, "source_chunks", ENDIAN)?;
+            for chunk in chunks {
+                writer.write_bytes_u32(chunk, max_payload, "source_chunk", ENDIAN)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_object_event_body(reader: &mut BinaryReader<'_>) -> Result<AutoRagObjectEvent> {
+    let event_id = reader
+        .read_str_u16(MAX_AUTO_RAG_ID_BYTES, "event_id", ENDIAN)?
+        .to_owned();
+    let kind = match reader.read_u8()? {
+        0 => AutoRagEventKind::Put,
+        1 => AutoRagEventKind::Delete,
+        other => {
+            return Err(Error::Corruption(format!(
+                "corrupt auto_rag event kind tag {other}"
+            )));
+        }
+    };
+    let bucket = reader
+        .read_str_u16(MAX_BUCKET_BYTES, "bucket", ENDIAN)?
+        .to_owned();
+    let object_key = reader
+        .read_str_u16(MAX_OBJECT_KEY_BYTES, "object_key", ENDIAN)?
+        .to_owned();
+    let etag = reader
+        .read_opt_str_u16(MAX_ETAG_BYTES, "etag", ENDIAN)?
+        .map(str::to_owned);
+    let content_type = reader
+        .read_opt_str_u16(MAX_MODEL_OR_TYPE_BYTES, "content_type", ENDIAN)?
+        .map(str::to_owned);
+    let timestamp_ms = reader.read_u64(ENDIAN)?;
+
+    let max_payload = MAX_AUTO_RAG_OBJECT_BYTES as usize;
+    let payload = match reader.read_u8()? {
+        0 => None,
+        1 => Some(
+            reader
+                .read_bytes_u32(max_payload, "event_payload", ENDIAN)?
+                .to_vec(),
+        ),
+        other => {
+            return Err(Error::Corruption(format!(
+                "corrupt auto_rag event_payload tag {other}"
+            )));
+        }
+    };
+    let source_chunks = match reader.read_u8()? {
+        0 => None,
+        1 => {
+            let count = reader.read_len_u32(MAX_SOURCE_CHUNKS, "source_chunks", ENDIAN)?;
+            let mut chunks = Vec::with_capacity(count.min(MAX_PREALLOC));
+            for _ in 0..count {
+                chunks.push(
+                    reader
+                        .read_bytes_u32(max_payload, "source_chunk", ENDIAN)?
+                        .to_vec(),
+                );
+            }
+            Some(chunks)
+        }
+        other => {
+            return Err(Error::Corruption(format!(
+                "corrupt auto_rag source_chunks tag {other}"
+            )));
+        }
+    };
+    Ok(AutoRagObjectEvent {
+        event_id,
+        kind,
+        bucket,
+        object_key,
+        etag,
+        content_type,
+        timestamp_ms,
+        payload,
+        source_chunks,
+    })
+}
+
+/// Encode a standalone [`AutoRagDlqEntry`] into a compact BLAKE3-sealed binary frame.
+pub fn encode_dlq_entry(entry: &AutoRagDlqEntry) -> Result<Vec<u8>> {
+    seal_versioned_frame(AUTO_RAG_DLQ_ENTRY_MAGIC, CODEC_VERSION, ENDIAN, 256, |w| {
+        write_dlq_entry_body(w, entry)
+    })
+}
+
+/// Decode a BLAKE3-sealed binary [`AutoRagDlqEntry`] frame. Rejects legacy JSON fail-closed.
+pub fn decode_dlq_entry(bytes: &[u8]) -> Result<AutoRagDlqEntry> {
+    let mut r = open_sealed_frame(
+        bytes,
+        AUTO_RAG_DLQ_ENTRY_MAGIC,
+        CODEC_VERSION,
+        ENDIAN,
+        "auto_rag dlq entry",
+    )?;
+    let entry = read_dlq_entry_body(&mut r)?;
+    r.finish()?;
+    Ok(entry)
+}
+
+/// Encode a persisted [`AutoRagDlqRecord`] into a compact BLAKE3-sealed binary frame.
+pub fn encode_dlq_record(record: &AutoRagDlqRecord) -> Result<Vec<u8>> {
+    let payload_hint = record
+        .event
+        .payload
+        .as_ref()
+        .map_or(0, Vec::len)
+        .saturating_add(
+            record
+                .event
+                .source_chunks
+                .as_ref()
+                .map_or(0, |chunks| chunks.iter().map(Vec::len).sum()),
+        );
+    seal_versioned_frame(
+        AUTO_RAG_DLQ_RECORD_MAGIC,
+        CODEC_VERSION,
+        ENDIAN,
+        512usize.saturating_add(payload_hint),
+        |w| {
+            write_dlq_entry_body(w, &record.entry)?;
+            write_object_event_body(w, &record.event)
+        },
+    )
+}
+
+/// Decode a BLAKE3-sealed binary [`AutoRagDlqRecord`] frame. Rejects legacy JSON fail-closed.
+pub fn decode_dlq_record(bytes: &[u8]) -> Result<AutoRagDlqRecord> {
+    let mut r = open_sealed_frame(
+        bytes,
+        AUTO_RAG_DLQ_RECORD_MAGIC,
+        CODEC_VERSION,
+        ENDIAN,
+        "auto_rag dlq record",
+    )?;
+    let entry = read_dlq_entry_body(&mut r)?;
+    let event = read_object_event_body(&mut r)?;
+    r.finish()?;
+    Ok(AutoRagDlqRecord { entry, event })
+}

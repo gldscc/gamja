@@ -1,0 +1,302 @@
+use super::AgentAdminService;
+use crate::config::encode_hex;
+use contracts::agent::{
+    AgentStatus, AgentTelemetry, CapacityAnalysisDto, DeviceOpOutcome, DeviceOpRequest,
+    DeviceTelemetry, DiskGcStats, ElasticMemoryStats, IoTelemetryCounters, MaintenanceKind,
+    NodeState, OnlineGcReport, OnlineGcRequest, StoreActivity,
+};
+use model::{Error, Result};
+
+impl AgentAdminService {
+    pub(super) fn build_telemetry(&self) -> Result<AgentTelemetry> {
+        let stats = self.store.probe_stats()?;
+        let mem = self.store.memory_telemetry();
+        let activity = self.store.activity();
+        let io_raw = self.store.telemetry();
+        let gc_snap = self.online_gc.snapshot();
+        let reusable_free = self.store.reusable_free_segments();
+        let repl_status = self.replication.as_ref().map(|r| r.status()).transpose()?;
+
+        let (devices, capacity_bytes, committed_bytes) = collect_device_telemetry(stats.devices);
+        let is_fenced = self.store.is_fenced()
+            || stats.fenced
+            || repl_status.as_ref().is_some_and(|r| r.fenced);
+        let node_state = if is_fenced {
+            NodeState::Fenced
+        } else {
+            self.current_node_state()
+        };
+        let repl_view = self.resolve_replication_view(repl_status.as_ref());
+
+        let status = AgentStatus {
+            replica_id: self.replica_id,
+            pool_id: self.pool_id_hex.clone(),
+            node_id: self.node_id.clone(),
+            rack: self.rack.clone(),
+            node_state,
+            role: repl_view.role,
+            group_id: repl_view.group_id,
+            last_term: repl_view.last_term,
+            last_order: repl_view.last_order,
+            committed_order: repl_view.committed_order,
+            applied_order: repl_view.applied_order,
+            generation: stats.generation,
+            uptime_secs: self.started.elapsed().as_secs(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            disk: build_disk_gc_stats(
+                capacity_bytes,
+                committed_bytes,
+                reusable_free,
+                stats.append_only,
+                &gc_snap,
+            ),
+            memory: build_elastic_memory_stats(&mem),
+            replication: repl_status,
+            activity: StoreActivity {
+                transactions: activity.transactions,
+                journal_appends: activity.journal_appends,
+                journal_waiters: activity.journal_waiters,
+                read_views: activity.read_views,
+                write_waiters: activity.write_waiters,
+                draining: activity.draining || node_state == NodeState::Draining,
+            },
+            rpc_addr: (**self.rpc_addr.load()).clone(),
+            metrics_addr: self.metrics_addr.load().as_deref().cloned(),
+            in_flight_maintenance: self.maintenance.snapshot(),
+        };
+        let io = IoTelemetryCounters {
+            reads: io_raw.reads,
+            writes: io_raw.writes,
+            read_bytes: io_raw.read_bytes,
+            write_bytes: io_raw.write_bytes,
+            errors: io_raw.errors,
+            latency: io_raw.latency,
+        };
+        Ok(AgentTelemetry {
+            status,
+            io,
+            devices,
+            table: None,
+        })
+    }
+
+    pub(super) fn trigger_online_gc_inner(
+        &self,
+        request: OnlineGcRequest,
+    ) -> Result<OnlineGcReport> {
+        request.validate()?;
+        if self.store.is_fenced() {
+            return Err(Error::Conflict("storage store is fenced".into()));
+        }
+        let _maint = (!request.dry_run).then(|| self.maintenance.enter(MaintenanceKind::OnlineGc));
+        self.online_gc.run_once(request)
+    }
+
+    pub(super) fn analyze_capacity_inner(&self) -> Result<CapacityAnalysisDto> {
+        let stats = self.pool.pool().blob().stats_with_check(|| Ok(()))?;
+        let captured_at_ms = model::time::unix_now_ms();
+        Ok(CapacityAnalysisDto {
+            allocated_extent_bytes: stats.space.allocated_extent_bytes,
+            reusable_extent_bytes: stats.space.reusable_extent_bytes,
+            unallocated_extent_bytes: stats.space.unallocated_extent_bytes,
+            reserved_bytes: stats.space.reserved_bytes,
+            captured_at_ms,
+            generation: stats.generation,
+            unique_logical_bytes: stats.logical_chunk_bytes,
+            stored_payload_bytes: stats.stored_chunk_bytes,
+            manifest_references: stats.manifest_references,
+            unique_chunks: stats.unique_chunks,
+            referenced_logical_bytes: stats.referenced_logical_bytes,
+            metadata_record_bytes: stats.metadata_record_bytes,
+        })
+    }
+
+    pub(super) fn device_op_inner(&self, request: DeviceOpRequest) -> Result<DeviceOpOutcome> {
+        match request {
+            DeviceOpRequest::Grow {
+                device,
+                capacity_bytes,
+            } => {
+                let generation = if let Some(cap) = capacity_bytes {
+                    self.store.grow_online_image(device, cap)?
+                } else {
+                    self.store.grow_online_device(device)?
+                };
+                Ok(DeviceOpOutcome {
+                    detail: format!("Device {device} expanded at generation {generation}"),
+                    analysis: None,
+                    submitted: false,
+                })
+            }
+            DeviceOpRequest::Join {
+                candidate,
+                capacity_bytes,
+            } => {
+                let path = self
+                    .join_candidates
+                    .get(candidate)
+                    .ok_or(Error::InvalidArgument("candidate index is not configured"))?;
+                let id = if let Some(cap) = capacity_bytes {
+                    if path.exists() {
+                        return Err(Error::Conflict("image creation requires a new path".into()));
+                    }
+                    self.store.join_online_image(path, cap)?
+                } else {
+                    self.store.join_online_blank_device(path)?
+                };
+                Ok(DeviceOpOutcome {
+                    detail: format!("Device {id} joined from {}", path.display()),
+                    analysis: None,
+                    submitted: false,
+                })
+            }
+            DeviceOpRequest::Drain { .. } => {
+                self.set_state_local(NodeState::Draining);
+                Ok(DeviceOpOutcome {
+                    detail: "Agent transitioned to draining state".into(),
+                    analysis: None,
+                    submitted: true,
+                })
+            }
+            DeviceOpRequest::Replace {
+                device, candidate, ..
+            } => {
+                let path = self
+                    .join_candidates
+                    .get(candidate)
+                    .ok_or(Error::InvalidArgument(
+                        "replacement candidate is not approved",
+                    ))?;
+                self.pool.validate_device_replacement(device)?;
+                Ok(DeviceOpOutcome {
+                    detail: format!(
+                        "Device {device} replacement validated against {}; perform offline maintenance",
+                        path.display()
+                    ),
+                    analysis: None,
+                    submitted: false,
+                })
+            }
+            DeviceOpRequest::Remove { device } => {
+                if device == 0 {
+                    return Err(Error::InvalidArgument(
+                        "control member 0 requires replacement rather than removal",
+                    ));
+                }
+                if !self.store.stats()?.devices.iter().any(|d| d.id == device) {
+                    return Err(Error::NotFound);
+                }
+                Ok(DeviceOpOutcome {
+                    detail: format!(
+                        "Device {device} eligible for offline removal after agent drain"
+                    ),
+                    analysis: None,
+                    submitted: false,
+                })
+            }
+        }
+    }
+}
+
+fn device_state_label(observed_capacity: u64, capacity: u64) -> &'static str {
+    if observed_capacity == 0 {
+        "unreachable"
+    } else if observed_capacity < capacity {
+        "shrunk"
+    } else if observed_capacity > capacity {
+        "growth_detected"
+    } else {
+        "ready"
+    }
+}
+
+fn collect_device_telemetry(
+    raw_devices: Vec<volume::device::DeviceStats>,
+) -> (Vec<DeviceTelemetry>, u64, u64) {
+    let mut capacity_bytes = 0u64;
+    let mut committed_bytes = 0u64;
+    let mut devices = Vec::with_capacity(raw_devices.len());
+    for d in raw_devices {
+        capacity_bytes = capacity_bytes.saturating_add(d.capacity);
+        committed_bytes = committed_bytes.saturating_add(d.committed_tail.min(d.capacity));
+        devices.push(DeviceTelemetry {
+            id: d.id,
+            uuid: encode_hex(&d.uuid),
+            path: Some(d.path.to_string_lossy().into_owned()),
+            error: d.probe_error,
+            kind: if d.image { "image" } else { "block" }.into(),
+            state: device_state_label(d.observed_capacity, d.capacity).into(),
+            capacity_bytes: d.capacity,
+            observed_capacity_bytes: d.observed_capacity,
+            committed_bytes: d.committed_tail,
+            pending_bytes: d.append_tail.saturating_sub(d.committed_tail),
+            logical_sector_bytes: d.logical_sector,
+            physical_sector_bytes: d.physical_sector,
+        });
+    }
+    (devices, capacity_bytes, committed_bytes)
+}
+
+fn build_disk_gc_stats(
+    capacity_bytes: u64,
+    committed_bytes: u64,
+    reusable_free: u64,
+    append_only: bool,
+    gc_snap: &pool::gc::OnlineGcSnapshot,
+) -> DiskGcStats {
+    DiskGcStats {
+        capacity_bytes,
+        committed_bytes,
+        reusable_bytes: reusable_free.saturating_mul(volume::SEGMENT_BYTES),
+        unallocated_bytes: capacity_bytes.saturating_sub(committed_bytes),
+        append_only,
+        oldest_pinned_snapshot_age_secs: gc_snap.oldest_pinned_snapshot_age_secs,
+        pending_free_segments: gc_snap.pending_free_segments,
+        gc_runs_total: gc_snap.runs_total,
+        gc_reclaimed_bytes_total: gc_snap.reclaimed_bytes_total,
+        gc_adaptive_threshold_percent: gc_snap.adaptive_threshold_tier.live_ratio_threshold_pct(),
+    }
+}
+
+fn build_elastic_memory_stats(mem: &volume::MemoryTelemetry) -> ElasticMemoryStats {
+    ElasticMemoryStats {
+        budget_bytes: mem.budget.budget_bytes,
+        used_bytes: mem.budget.used_bytes,
+        peak_bytes: mem.budget.peak_bytes,
+        cache_bytes: mem.budget.cache_bytes,
+        rss_bytes: process_rss_bytes(),
+        s3_fifo_small_entries: mem.cache.small_entries,
+        s3_fifo_main_entries: mem.cache.main_entries,
+        s3_fifo_ghost_entries: mem.cache.ghost_entries,
+        s3_fifo_hits_total: mem.cache.hits_total,
+        s3_fifo_misses_total: mem.cache.misses_total,
+        s3_fifo_promotions_total: mem.cache.promotions_total,
+        elastic_reclaims_total: mem.budget.elastic_reclaims_total,
+        elastic_reclaimed_bytes_total: mem.budget.elastic_reclaimed_bytes_total,
+        memory_denials_total: mem.budget.memory_denials_total,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_rss_bytes() -> Option<u64> {
+    use std::io::Read;
+    let mut value = String::new();
+    std::fs::File::open("/proc/self/status")
+        .ok()?
+        .take(16 * 1024)
+        .read_to_string(&mut value)
+        .ok()?;
+    let line = value.lines().find(|line| line.starts_with("VmRSS:"))?;
+    let mut parts = line.split_whitespace();
+    parts.next()?;
+    let kib = parts.next()?.parse::<u64>().ok()?;
+    if parts.next()? != "kB" {
+        return None;
+    }
+    kib.checked_mul(1024)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_rss_bytes() -> Option<u64> {
+    None
+}
