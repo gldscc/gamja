@@ -292,7 +292,7 @@ fn append_locked(
 
     let seq = state.next_seq;
     let abs_pos = RING_HEADER_BYTES as u64 + state.write_pos;
-    let hdr = encode_record_header(seq, timestamp_ms, payload);
+    let hdr = encode_record_header(seq, timestamp_ms, payload)?;
     state.file.seek(SeekFrom::Start(abs_pos))?;
     state.file.write_all(&hdr)?;
     state.file.write_all(payload)?;
@@ -363,17 +363,22 @@ struct ParsedRecordHeader {
     payload_len: usize,
 }
 
-fn encode_record_header(seq: u64, timestamp_ms: u64, payload: &[u8]) -> [u8; RECORD_HEADER_BYTES] {
+fn encode_record_header(
+    seq: u64,
+    timestamp_ms: u64,
+    payload: &[u8],
+) -> Result<[u8; RECORD_HEADER_BYTES]> {
+    let payload_len = model::binary::checked_u32_len(payload.len(), "telemetry_ring_payload")?;
     let mut hdr = [0u8; RECORD_HEADER_BYTES];
     hdr[0..4].copy_from_slice(RECORD_MAGIC);
     hdr[4..12].copy_from_slice(&seq.to_le_bytes());
     hdr[12..20].copy_from_slice(&timestamp_ms.to_le_bytes());
-    hdr[20..24].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    hdr[20..24].copy_from_slice(&payload_len.to_le_bytes());
     let mut hasher = blake3::Hasher::new();
     hasher.update(&hdr[0..24]);
     hasher.update(payload);
     hdr[24..56].copy_from_slice(hasher.finalize().as_bytes());
-    hdr
+    Ok(hdr)
 }
 
 fn verify_record(hdr_bytes: &[u8], payload: &[u8]) -> Option<ParsedRecordHeader> {

@@ -360,3 +360,29 @@ fn binary_writer_and_reader_enforce_bounds_headers_utf8_and_strict_tags() {
         Err(Error::Corruption(_))
     ));
 }
+
+#[test]
+fn checked_length_helpers_fail_closed_on_overflow() {
+    assert_eq!(checked_u8_len(0, "f8").unwrap(), 0);
+    assert_eq!(checked_u8_len(usize::from(u8::MAX), "f8").unwrap(), u8::MAX);
+    assert!(matches!(
+        checked_u8_len(usize::from(u8::MAX) + 1, "f8"),
+        Err(Error::InvalidInput(_))
+    ));
+
+    assert_eq!(
+        checked_u16_len(usize::from(u16::MAX), "f16").unwrap(),
+        u16::MAX
+    );
+    assert!(matches!(
+        checked_u16_len(usize::from(u16::MAX) + 1, "f16"),
+        Err(Error::InvalidInput(_))
+    ));
+
+    assert_eq!(checked_u32_len(u32::MAX as usize, "f32").unwrap(), u32::MAX);
+    #[cfg(target_pointer_width = "64")]
+    assert!(matches!(
+        checked_u32_len((u32::MAX as usize) + 1, "f32"),
+        Err(Error::InvalidInput(_))
+    ));
+}

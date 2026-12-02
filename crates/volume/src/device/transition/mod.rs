@@ -123,7 +123,7 @@ impl Group {
             ));
         }
         {
-            let pending = record.encode();
+            let pending = record.encode()?;
             self.external_write(&target.file, TARGET_OFFSET, &pending)?;
             self.external_write(&target.file, 0, &pending)?;
         }
@@ -145,7 +145,7 @@ impl Group {
         // No callback/cancellation point is allowed between durable source fencing and activation.
         {
             record.phase = Phase::RetiredSource;
-            let retired = record.encode();
+            let retired = record.encode()?;
             self.write_page(index, INTENT_OFFSET, &retired)?;
             self.flush(index)?;
             self.write_page(index, 0, &retired)?;
@@ -163,7 +163,7 @@ impl Group {
         }
         let generation = self.commit(self.root())?;
         record.phase = Phase::ActivatedTarget;
-        self.write_page(index, TARGET_OFFSET, &record.encode())?;
+        self.write_page(index, TARGET_OFFSET, &record.encode()?)?;
         self.flush(index)?;
         Ok(ReplacementStats {
             copied_bytes: copied,
@@ -278,13 +278,13 @@ impl Group {
             .ok_or(Error::Corruption("replacement member missing".into()))?;
         copy_verified_ranges(&source.file, &target.file, &pending, member, None, None)?;
         target.file.sync_all()?;
-        io::write(&source.file, 0, &retired.encode())?;
+        io::write(&source.file, 0, &retired.encode()?)?;
         source.file.sync_all()?;
         io::write(&target.file, 0, &pending.target_header().encode())?;
         target.file.sync_all()?;
         let mut ready = pending;
         ready.phase = Phase::ActivatedTarget;
-        io::write(&target.file, TARGET_OFFSET, &ready.encode())?;
+        io::write(&target.file, TARGET_OFFSET, &ready.encode()?)?;
         target.file.sync_all()?;
         Ok(true)
     }

@@ -203,8 +203,10 @@ impl Mutation {
         }
 
         let mut encoded = [0; Decision::HEADER_BYTES + MUTATION_BYTES];
-        encoded[Decision::HEADER_BYTES..]
-            .copy_from_slice(&Entry::mutation(key_hash(target.dataset, key), &descriptor));
+        encoded[Decision::HEADER_BYTES..].copy_from_slice(&Entry::mutation(
+            key_hash(target.dataset, key),
+            &descriptor,
+        )?);
         Ok((
             PreparedStage {
                 encoded_blob: self.encoded,

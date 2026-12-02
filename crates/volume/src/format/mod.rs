@@ -176,7 +176,9 @@ impl Root {
         p[16..32].copy_from_slice(&self.group);
         p[32..48].copy_from_slice(&self.control);
         put64(&mut p, 48, self.generation);
-        put32(&mut p, 56, self.members.len() as u32);
+        let member_count =
+            model::binary::checked_u32_len(self.members.len(), "volume_root_members")?;
+        put32(&mut p, 56, member_count);
         put32(&mut p, 60, self.next_device);
         if let Some(root) = self.app_root {
             put32(&mut p, 64, 1);

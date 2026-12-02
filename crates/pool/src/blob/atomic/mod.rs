@@ -56,6 +56,16 @@ impl EncodedBlob {
                 .sum::<usize>();
         self._memory.resize(retained)
     }
+
+    /// Reclaim the owned raw block buffer and its memory lease after staging a checkpoint block.
+    pub(crate) fn reclaim_checkpoint_block(mut self) -> Option<(Vec<u8>, MemoryLease)> {
+        if self.chunks.len() == 1
+            && let Some(Payload::Owned { bytes, .. }) = self.chunks[0].payload.take()
+        {
+            return Some((bytes, self._memory));
+        }
+        None
+    }
 }
 impl NativeBlob {
     pub(crate) fn encode_checkpoint_block(

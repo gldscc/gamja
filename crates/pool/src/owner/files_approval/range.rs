@@ -225,6 +225,7 @@ pub(super) fn checkpoint<'store>(
 ) -> Result<Transaction<'store>> {
     let writer = files.adopt_journal_checkpoint(tx).map_err(file_error)?;
     let mut hashes = hashes.iter().enumerate();
+    let mut edge_scratch: Option<(Vec<u8>, MemoryLease)> = None;
     files
         .stage_approved_write(&writer, edit, |fragment, source| {
             let (part, hash) = hashes
@@ -246,6 +247,7 @@ pub(super) fn checkpoint<'store>(
                             content_hash: hash,
                             logical_bytes: BLOCK_BYTES as u64,
                         },
+                        &mut edge_scratch,
                     )
                 })
                 .map_err(filesystem::model::Error::Storage)
@@ -261,20 +263,32 @@ fn stage_fragment(
     fragment: WriteFragment,
     source: Option<WriteSource>,
     mut receipt: PreparedReceipt,
+    edge_scratch: &mut Option<(Vec<u8>, MemoryLease)>,
 ) -> Result<PreparedReceipt> {
     let start = fragment.payload.start as u64;
     let hash = receipt.content_hash;
     let frame = |hash| [crate::blob::journal::Frame::raw(hash, BLOCK_BYTES as u32)];
-    let encoded = if fragment.is_full() {
-        pool.blob.restore_encoded(
-            &receipt,
-            &frame(hash),
-            |_, _| unreachable!(),
-            Some(&|offset, length| payload.segment_address(start + offset, length)),
-        )?
+    let (encoded, reclaim_edge) = if fragment.is_full() {
+        (
+            pool.blob.restore_encoded(
+                &receipt,
+                &frame(hash),
+                |_, _| unreachable!(),
+                Some(&|offset, length| payload.segment_address(start + offset, length)),
+            )?,
+            false,
+        )
     } else {
-        let memory = pool.store.reserve_memory(BLOCK_BYTES)?;
-        let mut block = vec![0; BLOCK_BYTES];
+        let (mut block, memory) = match edge_scratch.take() {
+            Some((mut reused, lease)) => {
+                reused.fill(0);
+                (reused, lease)
+            }
+            None => {
+                let lease = pool.store.reserve_memory(BLOCK_BYTES)?;
+                (vec![0; BLOCK_BYTES], lease)
+            }
+        };
         match source {
             Some(WriteSource::Block(old)) => {
                 let block_arr: &mut [u8; BLOCK_BYTES] =
@@ -304,11 +318,14 @@ fn stage_fragment(
             .blob
             .encode_checkpoint_block(receipt.dataset_id, block, memory)?;
         receipt.content_hash = encoded.content_hash();
-        encoded
+        (encoded, true)
     };
     let prepared = pool
         .blob
         .prepare_files_encoded_in(tx, &[&encoded], &[receipt.operation_id])?;
+    if reclaim_edge {
+        *edge_scratch = encoded.reclaim_checkpoint_block();
+    }
     if prepared.as_slice() != std::slice::from_ref(&receipt) {
         return Err(corrupt());
     }

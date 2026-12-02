@@ -84,6 +84,31 @@ fn auto_policy_scales_tier1_and_tier2_across_cluster_sizes() {
     assert_eq!(up_8_2.resolution.tier2_scheme, Some(ErasureScheme::RS_8_2));
     assert_eq!(up_8_2.events.len(), 1);
     assert_eq!(up_8_2.events[0].event_type, "placement.scheme_upgraded");
+    assert_eq!(
+        up_8_2.events[0].data["healthy_nodes"],
+        serde_json::json!(10)
+    );
+    assert_eq!(
+        up_8_2.events[0].data["single_node_backing_devices"],
+        serde_json::json!(0)
+    );
+    assert_eq!(
+        up_8_2.events[0].data["single_node_disk_ec"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        up_8_2.events[0].data["previous_floor"],
+        serde_json::to_value(ErasureScheme::RS_4_2).unwrap()
+    );
+    assert_eq!(
+        up_8_2.events[0].data["new_scheme"],
+        serde_json::to_value(ErasureScheme::RS_8_2).unwrap()
+    );
+    assert_eq!(
+        up_8_2.events[0].data["tier1_replicas"],
+        serde_json::json!(3)
+    );
+    assert!(up_8_2.events[0].data.get("next_upgrade_hint").is_some());
 }
 
 #[test]
@@ -161,4 +186,22 @@ fn auto_policy_handles_single_node_disk_ec_and_fail_closed_downgrade_guard() {
         )
     );
     assert!(blocked.events[0].validate().is_ok());
+    assert_eq!(
+        blocked.events[0].data["healthy_nodes"],
+        serde_json::json!(4)
+    );
+    assert_eq!(
+        blocked.events[0].data["single_node_backing_devices"],
+        serde_json::json!(0)
+    );
+    assert_eq!(
+        blocked.events[0].data["single_node_disk_ec"],
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        blocked.events[0].data["current_tier2_floor"],
+        serde_json::to_value(ErasureScheme::RS_4_2).unwrap()
+    );
+    assert!(blocked.events[0].data["reason"].is_string());
+    assert!(blocked.events[0].data.get("next_upgrade_hint").is_some());
 }

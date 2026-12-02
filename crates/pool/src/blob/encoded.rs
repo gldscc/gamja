@@ -151,7 +151,7 @@ impl Chunk {
         store: &Store,
     ) -> Result<Self> {
         let bytes = raw.as_slice();
-        let logical = bytes.len() as u32;
+        let logical = model::binary::checked_u32_len(bytes.len(), "blob_chunk_logical_bytes")?;
         let hash = ChunkId::from_bytes(bytes);
         if let Some(location) = read::lookup(snapshot, dataset, hash)? {
             if location.logical_bytes as usize != bytes.len()

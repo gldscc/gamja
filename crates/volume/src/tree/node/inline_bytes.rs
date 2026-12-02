@@ -11,13 +11,12 @@ pub(crate) enum InlineBytes<const N: usize> {
 impl<const N: usize> InlineBytes<N> {
     #[inline]
     pub(crate) fn from_slice(src: &[u8]) -> Self {
-        if src.len() <= N {
+        if src.len() <= N
+            && let Ok(len) = u8::try_from(src.len())
+        {
             let mut bytes = [0u8; N];
             bytes[..src.len()].copy_from_slice(src);
-            Self::Inline {
-                len: src.len() as u8,
-                bytes,
-            }
+            Self::Inline { len, bytes }
         } else {
             Self::Heap(src.to_vec())
         }
@@ -25,7 +24,7 @@ impl<const N: usize> InlineBytes<N> {
 
     #[inline]
     pub(crate) fn from_vec(v: Vec<u8>) -> Self {
-        if v.len() <= N {
+        if v.len() <= N && v.len() <= usize::from(u8::MAX) {
             Self::from_slice(&v)
         } else {
             Self::Heap(v)
@@ -90,5 +89,23 @@ impl<const N: usize> From<&[u8]> for InlineBytes<N> {
 impl<const N: usize> From<Vec<u8>> for InlineBytes<N> {
     fn from(value: Vec<u8>) -> Self {
         Self::from_vec(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_bytes_never_truncates_u8_len_when_capacity_exceeds_u8_max() {
+        let payload = vec![0x5A; usize::from(u8::MAX) + 5];
+        let from_slice = InlineBytes::<300>::from_slice(&payload);
+        assert!(matches!(from_slice, InlineBytes::Heap(_)));
+        assert_eq!(from_slice.len(), payload.len());
+        assert_eq!(from_slice.as_slice(), payload.as_slice());
+
+        let from_vec = InlineBytes::<300>::from_vec(payload.clone());
+        assert!(matches!(from_vec, InlineBytes::Heap(_)));
+        assert_eq!(from_vec.as_slice(), payload.as_slice());
     }
 }

@@ -9,10 +9,10 @@ use crate::{
             NoopEmbedder,
         },
         store::{
-            PersistedDlqRecord, decode_json_inline, delete_tagged_tx, dlq_key, dlq_policy_prefix,
-            encode_json_inline, ext_dlq_key, ext_dlq_policy_prefix, ext_idx_key,
+            delete_tagged_tx, dlq_key, dlq_policy_prefix, encode_policy_inline,
+            encode_stats_inline, ext_dlq_key, ext_dlq_policy_prefix, ext_idx_key,
             ext_idx_policy_prefix, idx_key, idx_policy_prefix, load_idx_snap, load_policy_snap,
-            load_stats_snap, load_stats_tx, policy_key, read_tagged_json_snap, save_stats_tx,
+            load_stats_snap, load_stats_tx, policy_key, read_tagged_dlq_snap, save_stats_tx,
             stats_key, write_tagged_bytes_tx,
         },
     },
@@ -22,6 +22,7 @@ use contracts::{
     auto_rag::{
         AUTO_RAG_DLQ_PREFIX, AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagEventKind,
         AutoRagObjectEvent, AutoRagPolicy, AutoRagStats, AutoRagStatusReply, DocChunkIndexRecord,
+        codec::{AutoRagDlqRecord, decode_policy, encode_chunk_index, encode_dlq_record},
     },
     events::CloudEvent,
 };
@@ -103,8 +104,8 @@ impl AutoRagWorker {
         let _guard = self.worker_lock.lock();
         let pkey = policy_key(&policy.policy_id);
         let skey = stats_key(&policy.policy_id);
-        let encoded_policy = encode_json_inline(policy)?;
-        let encoded_stats = encode_json_inline(&AutoRagStats {
+        let encoded_policy = encode_policy_inline(policy)?;
+        let encoded_stats = encode_stats_inline(&AutoRagStats {
             policy_id: policy.policy_id.clone(),
             ..AutoRagStats::default()
         })?;
@@ -128,7 +129,7 @@ impl AutoRagWorker {
         let snap = self.engine.store().snapshot()?;
         let mut out = Vec::new();
         scan_snapshot_prefix(&snap, AUTO_RAG_POLICY_PREFIX, None, true, |_k, v| {
-            out.push(decode_json_inline(v)?);
+            out.push(decode_policy(v)?);
             Ok(true)
         })?;
         Ok(out)
@@ -174,7 +175,7 @@ impl AutoRagWorker {
         };
         let mut entries = Vec::new();
         scan_snapshot_prefix(&snap, &prefix, None, true, |_k, v| {
-            let rec: PersistedDlqRecord = read_tagged_json_snap(&snap, v)?;
+            let rec = read_tagged_dlq_snap(&snap, v)?;
             entries.push(rec.entry);
             Ok(true)
         })?;
@@ -242,12 +243,12 @@ impl AutoRagWorker {
                 Some(pid) => dlq_policy_prefix(pid),
                 None => AUTO_RAG_DLQ_PREFIX.to_vec(),
             };
-            let mut pending: Vec<(Vec<u8>, PersistedDlqRecord)> = Vec::new();
+            let mut pending: Vec<(Vec<u8>, AutoRagDlqRecord)> = Vec::new();
             scan_snapshot_prefix(&snap, &prefix, None, true, |k, v| {
                 if pending.len() >= limit {
                     return Ok(false);
                 }
-                let rec: PersistedDlqRecord = read_tagged_json_snap(&snap, v)?;
+                let rec = read_tagged_dlq_snap(&snap, v)?;
                 pending.push((k.to_vec(), rec));
                 Ok(true)
             })?;
@@ -276,8 +277,7 @@ impl AutoRagWorker {
                         rec.entry.error = err.to_string();
                         rec.entry.failed_at_ms = current_now_ms();
                         let ext_key = ext_dlq_key(&rec.entry.policy_id, &rec.entry.entry_id);
-                        let raw_rec =
-                            serde_json::to_vec(&rec).map_err(|e| Error::Backend(Box::new(e)))?;
+                        let raw_rec = encode_dlq_record(&rec)?;
                         let pid = rec.entry.policy_id.clone();
                         let err_msg = rec.entry.error.clone();
                         self.engine
@@ -316,7 +316,7 @@ impl AutoRagWorker {
             Err(err) => {
                 let err_str = err.to_string();
                 let entry_id = next_dlq_entry_id(event.timestamp_ms);
-                let dlq_rec = PersistedDlqRecord {
+                let dlq_rec = AutoRagDlqRecord {
                     entry: AutoRagDlqEntry {
                         entry_id: entry_id.clone(),
                         policy_id: policy.policy_id.clone(),
@@ -331,8 +331,7 @@ impl AutoRagWorker {
                 };
                 let d_key = dlq_key(&policy.policy_id, &entry_id);
                 let ext_key = ext_dlq_key(&policy.policy_id, &entry_id);
-                let encoded =
-                    serde_json::to_vec(&dlq_rec).map_err(|e| Error::Backend(Box::new(e)))?;
+                let encoded = encode_dlq_record(&dlq_rec)?;
                 self.engine
                     .store()
                     .transaction_wait(self.tx_timeout, |tx| {
@@ -418,7 +417,7 @@ impl AutoRagWorker {
         let encoded_rec = outcome
             .new_record
             .as_ref()
-            .map(|r| serde_json::to_vec(r).map_err(|e| Error::Backend(Box::new(e))))
+            .map(encode_chunk_index)
             .transpose()?;
         let sync_ms = event.timestamp_ms.max(current_now_ms());
 

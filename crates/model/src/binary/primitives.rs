@@ -10,6 +10,14 @@ fn corruption(message: &'static str) -> Error {
     Error::Corruption(message.into())
 }
 
+/// Convert a `usize` wire length to `u8`, failing closed with [`Error::InvalidInput`] on overflow.
+#[inline]
+pub fn checked_u8_len(len: usize, field: &'static str) -> Result<u8> {
+    u8::try_from(len).map_err(|_| {
+        Error::invalid_input(field, format!("length {len} exceeds u8::MAX ({})", u8::MAX))
+    })
+}
+
 /// Convert a `usize` wire length to `u16`, failing closed with [`Error::InvalidInput`] on overflow.
 #[inline]
 pub fn checked_u16_len(len: usize, field: &'static str) -> Result<u16> {

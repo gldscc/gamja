@@ -5,20 +5,15 @@ use crate::branch::http::{RagBackend, console_get, console_post, encode_query_co
 use contracts::auto_rag::{
     AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX,
     AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, AutoRagStatusReply, CreateAutoRagPolicyReq,
+    codec::{decode_dlq_record, decode_policy, decode_stats, encode_policy, encode_stats},
 };
 use model::{Error, Result, time::unix_now_ms};
-use serde::Deserialize;
 use serde_json::json;
 use std::time::Duration;
 use volume::{Snapshot, Store, extent::ExtentRef, tree::MAX_SCAN};
 
 const INLINE_TAG: u8 = 0;
 const EXTENT_TAG: u8 = 1;
-
-#[derive(Debug, Deserialize)]
-struct PersistedDlqRecord {
-    entry: AutoRagDlqEntry,
-}
 
 pub(super) fn execute(cmd: ParsedRagCommand) -> Result<()> {
     let format = cmd.format;
@@ -154,16 +149,14 @@ fn read_tagged_dlq(snap: &Snapshot, raw: &[u8]) -> Result<AutoRagDlqEntry> {
     let Some((&tag, rest)) = raw.split_first() else {
         return Err(Error::Corruption("empty Auto-RAG DLQ record".into()));
     };
-    let rec: PersistedDlqRecord = match tag {
-        INLINE_TAG => serde_json::from_slice(rest)
-            .map_err(|_| Error::Corruption("corrupt Auto-RAG DLQ JSON".into()))?,
+    let rec = match tag {
+        INLINE_TAG => decode_dlq_record(rest)?,
         EXTENT_TAG => {
             let ext_raw = snap.get(rest)?.ok_or(Error::NotFound)?;
             let ext = ExtentRef::decode(&ext_raw)?;
             let mut buf = vec![0u8; ext.byte_len as usize];
             snap.read_bytes(ext.address, &mut buf)?;
-            serde_json::from_slice(&buf)
-                .map_err(|_| Error::Corruption("corrupt Auto-RAG DLQ extent JSON".into()))?
+            decode_dlq_record(&buf)?
         }
         _ => return Err(Error::Corruption("unknown Auto-RAG DLQ record tag".into())),
     };
@@ -172,8 +165,7 @@ fn read_tagged_dlq(snap: &Snapshot, raw: &[u8]) -> Result<AutoRagDlqEntry> {
 
 fn build_status_reply(snap: &Snapshot, policy: AutoRagPolicy) -> Result<AutoRagStatusReply> {
     let stats = match snap.get(&stats_key(&policy.policy_id))? {
-        Some(raw) => serde_json::from_slice(&raw)
-            .map_err(|_| Error::Corruption("corrupt Auto-RAG stats JSON".into()))?,
+        Some(raw) => decode_stats(&raw)?,
         None => AutoRagStats {
             policy_id: policy.policy_id.clone(),
             ..AutoRagStats::default()
@@ -196,12 +188,12 @@ fn local_upsert_policy(store: &Store, req: CreateAutoRagPolicyReq) -> Result<Aut
     let policy = req.into_policy(unix_now_ms())?;
     let p_key = policy_key(&policy.policy_id);
     let s_key = stats_key(&policy.policy_id);
-    let p_bytes = serde_json::to_vec(&policy).map_err(|e| Error::Backend(Box::new(e)))?;
+    let p_bytes = encode_policy(&policy)?;
     let init_stats = AutoRagStats {
         policy_id: policy.policy_id.clone(),
         ..AutoRagStats::default()
     };
-    let s_bytes = serde_json::to_vec(&init_stats).map_err(|e| Error::Backend(Box::new(e)))?;
+    let s_bytes = encode_stats(&init_stats)?;
     store.transaction_wait(Duration::from_secs(10), |tx| {
         tx.put(&p_key, &p_bytes)?;
         if tx.get(&s_key)?.is_none() {
@@ -215,8 +207,7 @@ fn local_upsert_policy(store: &Store, req: CreateAutoRagPolicyReq) -> Result<Aut
 fn local_get_status(store: &Store, policy_id: &str) -> Result<AutoRagStatusReply> {
     let snap = store.snapshot()?;
     let raw_pol = snap.get(&policy_key(policy_id))?.ok_or(Error::NotFound)?;
-    let policy: AutoRagPolicy = serde_json::from_slice(&raw_pol)
-        .map_err(|_| Error::Corruption("corrupt Auto-RAG policy JSON".into()))?;
+    let policy = decode_policy(&raw_pol)?;
     build_status_reply(&snap, policy)
 }
 
@@ -225,8 +216,7 @@ fn local_list_statuses(store: &Store) -> Result<Vec<AutoRagStatusReply>> {
     let policy_rows = scan_prefix(&snap, AUTO_RAG_POLICY_PREFIX)?;
     let mut out = Vec::with_capacity(policy_rows.len());
     for (_, raw) in policy_rows {
-        let policy: AutoRagPolicy = serde_json::from_slice(&raw)
-            .map_err(|_| Error::Corruption("corrupt Auto-RAG policy JSON".into()))?;
+        let policy = decode_policy(&raw)?;
         out.push(build_status_reply(&snap, policy)?);
     }
     Ok(out)
@@ -254,4 +244,81 @@ fn local_delete_policy(store: &Store, policy_id: &str) -> Result<()> {
         }
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::auto_rag::{
+        AutoRagEventKind, AutoRagObjectEvent,
+        codec::{AutoRagDlqRecord, encode_dlq_record},
+    };
+    use volume::{Limits, device::Group};
+
+    #[test]
+    fn local_rag_store_roundtrips_binary_records_and_rejects_legacy_json() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::new(
+            Group::create_image(dir.path().join("rag-cli.img"), 64 << 20)?,
+            Limits::default(),
+        )?;
+        let req = CreateAutoRagPolicyReq {
+            policy_id: "cli-pol".into(),
+            source_bucket: "docs".into(),
+            prefix_filter: "kb/".into(),
+            target_table: "rag_chunks".into(),
+            vector_index_name: None,
+            sparse_index_name: None,
+            chunk_tokens: 256,
+            chunk_overlap: 32,
+            sparse_bm25: true,
+            dense_embed: None,
+            max_object_bytes: 1024 * 1024,
+            enabled: true,
+        };
+        let status = local_upsert_policy(&store, req)?;
+        assert_eq!(status.policy.policy_id, "cli-pol");
+        assert!(status.dlq_entries.is_empty());
+
+        let dlq_rec = AutoRagDlqRecord {
+            entry: AutoRagDlqEntry {
+                entry_id: "dlq-1".into(),
+                policy_id: "cli-pol".into(),
+                event_type: "object.put".into(),
+                bucket: "docs".into(),
+                object_key: "kb/a.md".into(),
+                error: "upstream 503".into(),
+                retry_count: 1,
+                failed_at_ms: 1_700_000_000_000,
+            },
+            event: AutoRagObjectEvent {
+                event_id: "evt-1".into(),
+                kind: AutoRagEventKind::Put,
+                bucket: "docs".into(),
+                object_key: "kb/a.md".into(),
+                etag: Some("etag-1".into()),
+                content_type: Some("text/markdown".into()),
+                timestamp_ms: 1_700_000_000_000,
+                payload: Some(b"hello".to_vec()),
+                source_chunks: None,
+            },
+        };
+        let mut tagged = vec![INLINE_TAG];
+        tagged.extend_from_slice(&encode_dlq_record(&dlq_rec)?);
+        let d_key = [AUTO_RAG_DLQ_PREFIX, b"cli-pol/dlq-1"].concat();
+        store.transaction(|tx| tx.put(&d_key, &tagged))?;
+
+        let fetched = local_get_status(&store, "cli-pol")?;
+        assert_eq!(fetched.dlq_entries, vec![dlq_rec.entry]);
+        assert_eq!(local_list_statuses(&store)?.len(), 1);
+
+        // Overwrite policy with legacy JSON and confirm fail-closed rejection.
+        let legacy_json = serde_json::to_vec(&fetched.policy).unwrap();
+        store.transaction(|tx| tx.put(&policy_key("cli-pol"), &legacy_json))?;
+        assert!(matches!(
+            local_get_status(&store, "cli-pol"),
+            Err(Error::Corruption(_))
+        ));
+        Ok(())
+    }
 }

@@ -23,9 +23,11 @@ pub(super) fn write<W: PageWrite + ?Sized>(
     let mut remaining = 0usize;
     for chunk in bytes.rchunks(DATA) {
         remaining += chunk.len();
+        let remaining_u32 = model::binary::checked_u32_len(remaining, "overflow_remaining")?;
+        let chunk_len_u16 = model::binary::checked_u16_len(chunk.len(), "overflow_chunk")?;
         let mut payload = Vec::with_capacity(PREFIX + chunk.len());
-        payload.extend_from_slice(&(remaining as u32).to_le_bytes());
-        payload.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        payload.extend_from_slice(&remaining_u32.to_le_bytes());
+        payload.extend_from_slice(&chunk_len_u16.to_le_bytes());
         payload.push(u8::from(next.is_some()));
         payload.extend_from_slice(
             &next

@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use model::binary::{ByteCursor, read_bytes, read_u32_le, read_u64_le};
+use model::binary::{ByteCursor, checked_u32_len, read_bytes, read_u32_le, read_u64_le};
 
 use super::delta_overlay::OverlayOp;
 use crate::{
@@ -327,21 +327,24 @@ impl OverlayWal {
             for &op in ops {
                 match op {
                     OverlayOp::Put(key, value) => {
+                        let key_len = checked_u32_len(key.len(), "overlay_wal_key")?;
+                        let val_len = checked_u32_len(value.len(), "overlay_wal_value")?;
                         frame[pos] = 1;
                         pos += 1;
-                        frame[pos..pos + 4].copy_from_slice(&(key.len() as u32).to_le_bytes());
+                        frame[pos..pos + 4].copy_from_slice(&key_len.to_le_bytes());
                         pos += 4;
                         frame[pos..pos + key.len()].copy_from_slice(key);
                         pos += key.len();
-                        frame[pos..pos + 4].copy_from_slice(&(value.len() as u32).to_le_bytes());
+                        frame[pos..pos + 4].copy_from_slice(&val_len.to_le_bytes());
                         pos += 4;
                         frame[pos..pos + value.len()].copy_from_slice(value);
                         pos += value.len();
                     }
                     OverlayOp::Delete(key) => {
+                        let key_len = checked_u32_len(key.len(), "overlay_wal_key")?;
                         frame[pos] = 0;
                         pos += 1;
-                        frame[pos..pos + 4].copy_from_slice(&(key.len() as u32).to_le_bytes());
+                        frame[pos..pos + 4].copy_from_slice(&key_len.to_le_bytes());
                         pos += 4;
                         frame[pos..pos + key.len()].copy_from_slice(key);
                         pos += key.len();

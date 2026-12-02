@@ -208,8 +208,8 @@ fn encode_leaf(entries: &[Entry], payload: &mut Vec<u8>) -> Result<(u8, usize)> 
         kv_offset += entry.size();
     }
     for entry in entries {
-        entry.key.encode(payload);
-        entry.value.encode(payload);
+        entry.key.encode(payload)?;
+        entry.value.encode(payload)?;
     }
     Ok((codec::LEAF, count))
 }
@@ -223,7 +223,7 @@ fn encode_branch(level: u8, children: &[Child], payload: &mut Vec<u8>) -> Result
             return Err(corrupt("mixed child levels"));
         }
         codec::address(child.address)?;
-        child.min.encode(payload);
+        child.min.encode(payload)?;
         payload.extend_from_slice(&child.address.encode());
     }
     Ok((codec::BRANCH, children.len()))

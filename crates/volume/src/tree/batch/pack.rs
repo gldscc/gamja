@@ -46,7 +46,7 @@ impl Branches {
         if self.count == 0 {
             self.min = Some(child.min.clone());
         }
-        child.min.encode(&mut self.payload);
+        child.min.encode(&mut self.payload)?;
         self.payload.extend_from_slice(&child.address.encode());
         self.count += 1;
         Ok(())

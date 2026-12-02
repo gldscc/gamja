@@ -93,7 +93,7 @@ impl Frame {
             checksum: hash,
         }
     }
-    pub(crate) fn encode_specs(blob: &EncodedBlob, out: &mut Vec<u8>) {
+    pub(crate) fn encode_specs(blob: &EncodedBlob, out: &mut Vec<u8>) -> Result<()> {
         for chunk in &blob.chunks {
             let (codec, stored, checksum) = match &chunk.payload {
                 None => (DEDUP, 0, ChunkId([0; 32])),
@@ -102,7 +102,10 @@ impl Frame {
                 }
                 Some(payload) => (
                     payload.codec(),
-                    payload.as_slice().len() as u32,
+                    model::binary::checked_u32_len(
+                        payload.as_slice().len(),
+                        "blob_journal_frame_stored_bytes",
+                    )?,
                     ChunkId::from_bytes(payload.as_slice()),
                 ),
             };
@@ -112,6 +115,7 @@ impl Frame {
             out.extend(chunk.hash.0);
             out.extend(checksum.0);
         }
+        Ok(())
     }
 
     pub(crate) fn decode(bytes: &[u8; FRAME_BYTES]) -> Result<Self> {

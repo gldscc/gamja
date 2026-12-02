@@ -308,7 +308,7 @@ impl Group {
             tail: old.tail,
             root_digest: *blake3::hash(&self.committed.encode()?).as_bytes(),
         };
-        let retired = record.encode();
+        let retired = record.encode()?;
         self.external_write(
             &old.physical.file,
             format::transition::INTENT_OFFSET,

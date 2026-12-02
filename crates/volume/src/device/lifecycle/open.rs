@@ -257,7 +257,7 @@ impl Group {
         if record.phase == format::transition::Phase::PendingTarget {
             repair.apply_required(|| {
                 record.phase = format::transition::Phase::ActivatedTarget;
-                self.write_page(index, format::transition::TARGET_OFFSET, &record.encode())?;
+                self.write_page(index, format::transition::TARGET_OFFSET, &record.encode()?)?;
                 self.flush(index)
             })?;
         }
@@ -396,7 +396,7 @@ mod tests {
         assert_eq!(activated.phase, Phase::ActivatedTarget);
         let mut pending = activated.clone();
         pending.phase = Phase::PendingTarget;
-        let matching = pending.encode();
+        let matching = pending.encode()?;
         file.write_all_at(&matching, TARGET_OFFSET)?;
         direct_io::sync_raw_file(&file)?;
         assert!(matches!(
@@ -410,7 +410,7 @@ mod tests {
         );
         drop(inspected);
         drop(Group::open(paths)?);
-        assert_eq!(read_page(TARGET_OFFSET)?, activated.encode());
+        assert_eq!(read_page(TARGET_OFFSET)?, activated.encode()?);
 
         let mut group = Group::open_without_repair(paths)?;
         let newest = group.append_page(&[7; PAGE_BYTES])?;
@@ -429,7 +429,7 @@ mod tests {
         let mut pending_future = future.clone();
         pending_future.phase = Phase::PendingTarget;
         for invalid in [wrong_header, future, pending_future] {
-            let encoded = invalid.encode();
+            let encoded = invalid.encode()?;
             file.write_all_at(&encoded, TARGET_OFFSET)?;
             direct_io::sync_raw_file(&file)?;
             for result in [
@@ -443,7 +443,7 @@ mod tests {
             }
             assert_eq!(read_page(TARGET_OFFSET)?, encoded);
         }
-        file.write_all_at(&activated.encode(), TARGET_OFFSET)?;
+        file.write_all_at(&activated.encode()?, TARGET_OFFSET)?;
         direct_io::sync_raw_file(&file)?;
 
         let untouched = [

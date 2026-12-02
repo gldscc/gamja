@@ -9,14 +9,15 @@ use std::io;
 static ZERO_SLOT: AlignedPair = AlignedPair::zeroed();
 
 /// Encode 1..=SLOTS records into contiguous 8 KiB dual-copy slots inside `out`.
-pub(super) fn encode_batch_into(records: &[RecordData<'_>], out: &mut [u8]) {
+pub(super) fn encode_batch_into(records: &[RecordData<'_>], out: &mut [u8]) -> Result<()> {
     debug_assert_eq!(out.len(), records.len() * 2 * PAGE_BYTES);
     for (idx, record) in records.iter().enumerate() {
-        let encoded = record.encode();
+        let encoded = record.encode()?;
         let base = idx * 2 * PAGE_BYTES;
         out[base..base + PAGE_BYTES].copy_from_slice(&encoded);
         out[base + PAGE_BYTES..base + 2 * PAGE_BYTES].copy_from_slice(&encoded);
     }
+    Ok(())
 }
 
 /// Persist 1..=SLOTS contiguous proof records (two 4 KiB copies each) with exactly one
@@ -26,7 +27,8 @@ pub(super) fn publish_batch(file: &IoFile, records: &[RecordData<'_>]) -> io::Re
     let total_bytes = records.len() * 2 * PAGE_BYTES;
     let mut buf =
         AlignedBuf::new_zeroed(total_bytes, None).map_err(|e| io::Error::other(e.to_string()))?;
-    encode_batch_into(records, buf.as_mut_slice());
+    encode_batch_into(records, buf.as_mut_slice())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
 
     let start_slot = proof_slot(records[0].sequence()) as usize;
     let first_run = records.len().min(SLOTS as usize - start_slot);

@@ -362,3 +362,37 @@ fn dlq_captures_embedder_failure_and_replay_recovers() -> Result<()> {
     assert!(!engine.hybrid_query(&q)?.items.is_empty());
     Ok(())
 }
+
+#[test]
+fn auto_rag_store_rejects_legacy_json_records_fail_closed() -> Result<()> {
+    let (_dir, store, engine) = temp_engine("rag-legacy-reject.img")?;
+    let pol = mk_pol("legacy-pol", "kb", "docs/", "rag_legacy", 64, 8, None);
+    let legacy_pol_json = serde_json::to_vec(&pol).unwrap();
+    let legacy_stats_json = serde_json::to_vec(&contracts::auto_rag::AutoRagStats {
+        policy_id: "legacy-pol".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    store.transaction(|tx| {
+        tx.put(
+            &[contracts::auto_rag::AUTO_RAG_POLICY_PREFIX, b"legacy-pol"].concat(),
+            &legacy_pol_json,
+        )?;
+        tx.put(
+            &[contracts::auto_rag::AUTO_RAG_STATS_PREFIX, b"legacy-pol"].concat(),
+            &legacy_stats_json,
+        )?;
+        Ok(())
+    })?;
+    let worker = AutoRagWorker::zero_egress(engine);
+    assert!(matches!(
+        worker.get_policy("legacy-pol"),
+        Err(Error::Corruption(_))
+    ));
+    assert!(matches!(worker.list_policies(), Err(Error::Corruption(_))));
+    assert!(matches!(
+        worker.stats("legacy-pol"),
+        Err(Error::Corruption(_))
+    ));
+    Ok(())
+}
