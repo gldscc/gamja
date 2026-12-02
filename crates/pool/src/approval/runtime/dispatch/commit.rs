@@ -4,10 +4,10 @@ use super::{
     super::{Outcome, QuorumMode, Runtime},
     BatchQuorum, PreparedContext, PreparedMutations, PreparedStage, replicate_batch_error,
 };
-use crate::replication::QuorumCoordinator;
 use bytes::Bytes;
 use contracts::replication::{AuthorityTerm, ReplicatedEntry};
 use model::{ChunkId, Error, Result, io};
+use replication::QuorumCoordinator;
 use volume::journal::{
     PublishedRecord, Record,
     approval::{BatchOutcomes, BatchPublication, BatchRecord, Decision, MAX_BATCH, Payload},

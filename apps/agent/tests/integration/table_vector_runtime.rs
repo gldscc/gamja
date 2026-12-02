@@ -25,12 +25,10 @@ use gamja_agent::{
 };
 use gateway_kit::TaskSupervisor;
 use model::{Error, Result};
-use pool::{
-    approval::{Owner, Runtime},
-    replication::{
-        CatchupLog, LocalShardStore, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
-        ReplicaApplier,
-    },
+use pool::approval::{Owner, Runtime};
+use replication::{
+    CatchupLog, LocalShardStore, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
+    ReplicaApplier,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},

@@ -114,7 +114,7 @@ impl Runtime {
                         shared.files.project(payload, record, decision)
                     } else if s3::matches(&decision) {
                         shared.objects.project(payload, record, decision)
-                    } else if crate::replication::matches_manifest_decision(&decision) {
+                    } else if replication::matches_manifest_decision(&decision) {
                         shared.manifests.project(payload, record, decision)
                     } else if super::table_kv::matches(&decision) {
                         super::table_kv::project(&self.bound.pool.store, payload, record, decision)

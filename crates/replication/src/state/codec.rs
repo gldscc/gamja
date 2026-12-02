@@ -103,14 +103,14 @@ pub(super) fn check_manifest_cas(
     }
 }
 
-pub(crate) fn stripe_key(segment: SegmentId) -> [u8; 33] {
+pub fn stripe_key(segment: SegmentId) -> [u8; 33] {
     let mut key = [0u8; 33];
     key[..STRIPE_PREFIX.len()].copy_from_slice(STRIPE_PREFIX);
     key[STRIPE_PREFIX.len()..].copy_from_slice(&segment.0);
     key
 }
 
-pub(super) fn decode_stripe_key(key: &[u8]) -> Result<SegmentId> {
+pub fn decode_stripe_key(key: &[u8]) -> Result<SegmentId> {
     if key.len() != STRIPE_PREFIX.len() + 16 || !key.starts_with(STRIPE_PREFIX) {
         return Err(Error::Corruption("invalid stripe manifest key".into()));
     }
@@ -242,7 +242,7 @@ pub(super) fn encode_manifest(manifest: &StripeManifest) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub(super) fn decode_manifest(bytes: &[u8]) -> Result<StripeManifest> {
+pub fn decode_manifest(bytes: &[u8]) -> Result<StripeManifest> {
     if bytes.len() > MAX_MANIFEST_BYTES {
         return Err(Error::Corruption(
             "stripe manifest exceeds 64 KiB bound".into(),

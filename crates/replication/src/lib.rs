@@ -1,11 +1,14 @@
-//! 2-Tier Asymmetric Replication engine for `pool`:
+#![forbid(unsafe_code)]
+//! 2-Tier Asymmetric Replication engine:
 //!
 //! - **Tier 1 (Hot Approval Journal + B+Tree Metadata)**:
-//!   - [`ReplState`], [`ReplMeta`], [`ManifestStore`], [`ManifestView`] (`\x80repl/` metadata)
+//!   - [`ReplState`], [`ReplMeta`], [`ManifestStore`] (`\x80repl/` metadata) and `RPL1` approval
+//!     prepare/decode/checkpoint primitives ([`ManifestPreparedStage`], [`DecodedManifestRecord`],
+//!     [`checkpoint_manifest`], [`matches_manifest_decision`])
 //!   - [`CatchupLog`] (bounded BLAKE3-framed durable log serving `FetchLog`)
 //!   - [`QuorumCoordinator`] (`r - 1` persistent bounded peer-sender threads, quorum-before-visible,
 //!     stale-term fencing, `LogGap` backfill, `read_fence`)
-//!   - [`ReplicaApplier`] (deterministic follower `QuorumReplica` + `catch_up_from`)
+//!   - [`ReplicaApplier`] & [`ApprovalApplyPort`] (deterministic follower `QuorumReplica` + `catch_up_from`)
 //! - **Tier 2 (Sealed Immutable 64 MiB Segments)**:
 //!   - [`LocalShardStore`] (`GJSHD001` content-addressed BLAKE3-verified disk shard store)
 //!   - [`SegmentSealer`] (64 KiB streaming `RS`/`LRC` encoder + parallel `PutShard` + Tier 1 manifest commit)
@@ -28,10 +31,13 @@ mod state;
 
 #[cfg(test)]
 pub(crate) mod test_support;
-#[cfg(test)]
-mod tests;
 
-pub use applier::{CatchupReport, ReplicaApplier, StepDownHook};
+use std::time::Duration;
+
+/// Canonical writer admission timeout for synchronous metadata transactions inside `replication`.
+pub(crate) const WRITE_WAIT: Duration = Duration::from_secs(2);
+
+pub use applier::{ApprovalApplyPort, CatchupReport, ReplicaApplier, StepDownHook};
 pub use auto_sealer::{
     AutoSealReport, AutoSealer, AutoSealerConfig, has_sufficient_domains,
     read_closed_segment_bytes, segment_id_for_ref,
@@ -43,15 +49,15 @@ pub use orphan_gc::{
     DEFAULT_ORPHAN_GRACE_WINDOW_MS, OrphanShardGc, OrphanShardGcConfig, RetireStripeReport,
     ReverseScrubReport, SweepPendingDeletesReport,
 };
-pub use quorum::{QuorumConfig, QuorumCoordinator, QuorumPeer};
+pub use quorum::{BatchGuard, QuorumConfig, QuorumCoordinator, QuorumPeer};
 pub use reader::{ErasureReader, ReadReport};
 pub use sealer::{AutoSealDecision, SealRequest, SegmentSealer};
 pub use shard_store::{LocalShardEntry, LocalShardStore};
 pub use state::{
-    MANIFEST_MUTATION_MAGIC, META_KEY, ManifestStore, ManifestView, OrphanReason,
-    PENDING_SHARD_DELETE_PREFIX, PendingShardDelete, ReplMeta, ReplState, STRIPE_PREFIX,
-};
-
-pub(crate) use state::{
-    ManifestPreparedContext, ManifestPreparedStage, checkpoint_manifest, matches_manifest_decision,
+    DecodedManifestRecord, MANIFEST_MUTATION_MAGIC, MAX_MANIFEST_SCAN_LIMIT, META_KEY,
+    ManifestPreparedStage, ManifestStore, OrphanReason, PENDING_SHARD_DELETE_PREFIX,
+    PendingShardDelete, ReplMeta, ReplState, STRIPE_PREFIX, checkpoint_manifest,
+    decode_manifest_record, decode_stripe_manifest, decode_stripe_manifest_key,
+    list_manifests_in_snapshot, matches_manifest_decision, prepare_manifest_delete,
+    prepare_manifest_put, stripe_manifest_key,
 };

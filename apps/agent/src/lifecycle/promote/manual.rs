@@ -5,7 +5,7 @@ use contracts::{
     replication::{AuthorityTerm, QuorumReplica, ReadFenceReply, ReadFenceRequest},
 };
 use model::{Error, MutexExt, Result};
-use pool::replication::{QuorumConfig, QuorumCoordinator, QuorumPeer};
+use replication::{QuorumConfig, QuorumCoordinator, QuorumPeer};
 use std::{
     net::{SocketAddr, ToSocketAddrs},
     sync::Arc,

@@ -5,7 +5,7 @@ use crate::gc::{
     mark::{self, OnlineMarks},
     native,
 };
-pub(crate) use crate::throttle::BandwidthBucket as TokenBucket;
+pub(crate) use model::BandwidthBucket as TokenBucket;
 use model::{DatasetId, Result};
 use std::{collections::BTreeSet, time::Instant};
 use volume::{SegmentRef, Snapshot};

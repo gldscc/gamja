@@ -152,7 +152,7 @@ impl AgentNode {
         self.data.replication.as_ref().map(|r| r.orphan_gc_stats())
     }
 
-    pub fn trigger_auto_seal(&self) -> Result<pool::replication::AutoSealReport> {
+    pub fn trigger_auto_seal(&self) -> Result<replication::AutoSealReport> {
         self.replication_ref()?.trigger_auto_seal()
     }
 
@@ -160,14 +160,11 @@ impl AgentNode {
         self.replication_ref()?.trigger_orphan_gc()
     }
 
-    pub fn retire_stripe(
-        &self,
-        segment: SegmentId,
-    ) -> Result<pool::replication::RetireStripeReport> {
+    pub fn retire_stripe(&self, segment: SegmentId) -> Result<replication::RetireStripeReport> {
         self.replication_ref()?.retire_stripe(segment)
     }
 
-    pub fn local_shards(&self) -> Option<Arc<pool::replication::LocalShardStore>> {
+    pub fn local_shards(&self) -> Option<Arc<replication::LocalShardStore>> {
         self.data
             .replication
             .as_ref()

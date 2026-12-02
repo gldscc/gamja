@@ -242,7 +242,7 @@ pub struct FetchLogReply {
 
 /// Synchronous Tier 1 peer replication port.
 ///
-/// Implemented by `pool::replication::ReplicaApplier` locally and by
+/// Implemented by `replication::ReplicaApplier` locally and by
 /// `transport::replication::ReplicationClient` over authenticated TCP/mTLS.
 pub trait QuorumReplica: Send + Sync {
     fn replica_id(&self) -> ReplicaId;

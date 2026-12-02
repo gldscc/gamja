@@ -634,13 +634,13 @@ mod tests {
                         Block(crate::block::approval::PreparedStage),
                         Files(Box<files_approval::PreparedStage>),
                         S3(Box<object_approval::PreparedStage>),
-                        Manifest(crate::replication::ManifestPreparedStage),
+                        Manifest(replication::ManifestPreparedStage),
                     }
                     enum Context {
                         Block(crate::block::approval::PreparedContext),
                         Files(files_approval::PreparedContext),
                         S3(object_approval::PreparedContext),
-                        Manifest(crate::replication::ManifestPreparedContext),
+                        Manifest(crate::approval::manifests::ManifestPreparedContext),
                     }
                     let mut receipts = Vec::with_capacity(items.len());
                     let mut stages = Vec::with_capacity(items.len());

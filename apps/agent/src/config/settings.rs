@@ -40,7 +40,7 @@ const fn default_ec_auto_seal_bandwidth_mib_s() -> u64 {
     64
 }
 const fn default_ec_orphan_grace_secs() -> u64 {
-    pool::replication::DEFAULT_ORPHAN_GRACE_WINDOW_MS / 1000
+    replication::DEFAULT_ORPHAN_GRACE_WINDOW_MS / 1000
 }
 const fn default_ec_orphan_scrub_interval_secs() -> u64 {
     60

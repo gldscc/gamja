@@ -1,4 +1,6 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
+pub(crate) mod replication;
+
 use crate::{
     Pool,
     approval::{Owner, Runtime},
@@ -155,12 +157,9 @@ impl ManualClock {
     pub(crate) fn advance_secs(&self, secs: u64) {
         self.advance_ms(secs * 1000);
     }
-    pub(crate) fn rewind_ms(&self, target_ms: u64) {
-        self.0.store(target_ms, Ordering::Release);
-    }
 }
 
-impl crate::replication::Clock for ManualClock {
+impl ::replication::Clock for ManualClock {
     fn now_ms(&self) -> u64 {
         self.now()
     }

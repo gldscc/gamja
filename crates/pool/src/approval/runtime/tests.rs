@@ -2,10 +2,6 @@
 use super::checkpoint::CheckpointInFlight;
 use super::*;
 use crate::block::approval as block_approval;
-use crate::replication::{
-    CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
-    ReplicaApplier,
-};
 use crate::test_support::{
     DispatchWorkers, create_file_inode, create_image, grp_id, rep_id, setup_block_vol,
 };
@@ -18,6 +14,10 @@ use contracts::{
 };
 use filesystem::BLOCK_BYTES;
 use model::io::Class;
+use replication::{
+    CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
+    ReplicaApplier,
+};
 use std::{thread, time::Instant};
 use tokio::sync::oneshot;
 

@@ -20,6 +20,7 @@ toml.workspace = true
 zstd = { workspace = true, features = ["rust-backend"] }
 
 [dev-dependencies]
+replication = { path = "../../crates/replication" }
 base64.workspace = true
 ed25519-dalek = { workspace = true, features = ["pem", "zeroize"] }
 hmac.workspace = true

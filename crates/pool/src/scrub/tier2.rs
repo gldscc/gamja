@@ -1,13 +1,11 @@
 use super::{BitRotScrubber, MAX_IN_MEMORY_REPAIR_BYTES, ScrubReport};
-use crate::{
-    PoolStorageAccess,
-    replication::{ErasureReader, ManifestStore},
-};
+use crate::PoolStorageAccess;
 use contracts::{
     events::EventSeverity,
     replication::{ReplicaId, ShardDigest, ShardKey, ShardStore, StripeManifest, StripeState},
 };
 use model::{ChunkId, Error, Result, STRIPE_CHUNK_BYTES};
+use replication::{ErasureReader, ManifestStore};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},

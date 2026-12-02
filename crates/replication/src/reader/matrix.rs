@@ -2,7 +2,7 @@ use super::{
     ErasureReader, PeerFetchStatus, ReaderScratch, ReportTracker, VerifiedShardBuffer,
     acquire_repair_window, fetch_peer_range,
 };
-use crate::replication::sealer::Codec;
+use crate::sealer::Codec;
 use contracts::replication::{ErasureScheme, ReplicaId, ShardKey, ShardStore, StripeManifest};
 use erasure::{ErasureCodec, ShardHasher};
 use model::{ChunkId, Error, Result};

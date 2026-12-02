@@ -371,13 +371,13 @@ mod tests {
     use crate::{
         approval::Runtime,
         gc::{OnlineGcConfig, OnlineGcEngine},
-        replication::{
-            CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator, QuorumPeer,
-            ReplState, ReplicaApplier,
-        },
     };
     use bytes::Bytes;
     use contracts::{agent::OnlineGcRequest, replication::AuthorityTerm};
+    use replication::{
+        CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator, QuorumPeer,
+        ReplState, ReplicaApplier,
+    };
     use volume::Limits;
 
     enum BatchOp<'a> {

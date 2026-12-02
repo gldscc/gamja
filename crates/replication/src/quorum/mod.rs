@@ -11,6 +11,7 @@ mod step_down;
 mod worker;
 
 pub use coordinator::QuorumCoordinator;
+pub use state::BatchGuard;
 
 use contracts::replication::{AuthorityTerm, QuorumReplica, ReplicaGroupId, ReplicaId};
 use model::{Error, Result};

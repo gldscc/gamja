@@ -8,7 +8,7 @@ publish.workspace = true
 [dependencies]
 model = { path = "../model" }
 contracts = { path = "../contracts", features = ["object", "files", "block", "table", "control"] }
-erasure = { path = "../erasure" }
+replication = { path = "../replication" }
 placement = { path = "../placement" }
 volume = { path = "../volume" }
 blob = { path = "../blob" }

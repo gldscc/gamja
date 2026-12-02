@@ -4,11 +4,10 @@ mod commit;
 mod prepare;
 
 use super::{Action, Control, Job, Outcome, Reply, Runtime};
-use crate::{
-    block, files_approval as files, object_approval as s3, replication::QuorumCoordinator,
-};
+use crate::{block, files_approval as files, object_approval as s3};
 use contracts::{block::BlockAdmin, replication::AuthorityTerm};
 use model::{Error, Result, io};
+use replication::QuorumCoordinator;
 use std::{
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::Arc,
@@ -22,7 +21,7 @@ pub(super) enum PreparedStage {
     Block(block::approval::PreparedStage),
     Files(Box<files::PreparedStage>),
     Put(Box<s3::PreparedStage>),
-    Manifest(Box<crate::replication::ManifestPreparedStage>),
+    Manifest(Box<replication::ManifestPreparedStage>),
     TableKv(Box<crate::approval::table_kv::TableKvPreparedStage>),
 }
 
@@ -33,7 +32,7 @@ pub(super) enum PreparedContext {
     ),
     Files(files::PreparedContext),
     Put(s3::PreparedContext),
-    Manifest(crate::replication::ManifestPreparedContext),
+    Manifest(crate::approval::manifests::ManifestPreparedContext),
     TableKv(crate::approval::table_kv::TableKvPreparedContext),
 }
 

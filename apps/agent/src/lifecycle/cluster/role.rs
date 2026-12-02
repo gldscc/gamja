@@ -2,7 +2,7 @@ use super::{ActiveRoleState, PeerEndpoint, ReplicationCluster};
 use crate::config::ReplicationRole;
 use contracts::replication::{AuthorityTerm, PeerStatus, ReplicationStatus};
 use model::{Error, MutexExt, Result};
-use pool::replication::QuorumCoordinator;
+use replication::QuorumCoordinator;
 use std::sync::Arc;
 
 fn should_demote_primary(state: &ActiveRoleState, higher_term: AuthorityTerm) -> bool {

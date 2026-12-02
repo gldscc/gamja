@@ -1,12 +1,12 @@
 //! Cold Tier 2 `LRC(12,2,2)` / erasure-coded adapter implementing `ColdVectorTierPort`
-//! over `pool::replication::{SegmentSealer, ErasureReader, ManifestStore}`.
+//! over `replication::{SegmentSealer, ErasureReader, ManifestStore}`.
 
 use contracts::replication::{
     ErasureScheme, ReplicaGroupId, ReplicaId, SegmentId, ShardStore, StripeManifest,
 };
 use model::{MutexExt, Result};
 use placement::replication::ReplicaTarget;
-use pool::replication::{ErasureReader, ManifestStore, SealRequest, SegmentSealer};
+use replication::{ErasureReader, ManifestStore, SealRequest, SegmentSealer};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
@@ -84,7 +84,7 @@ impl ManifestStore for InMemoryManifestStore {
     }
 }
 
-/// Cold Tier 2 adapter backing SPFresh vector segments with `pool::replication` erasure coding.
+/// Cold Tier 2 adapter backing SPFresh vector segments with `replication` erasure coding.
 ///
 /// Automatically selects `ErasureScheme::LRC_12_2_2` when at least 16 eligible failure-domain
 /// targets are supplied and no explicit scheme override is provided.

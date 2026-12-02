@@ -1,7 +1,7 @@
 //! Shared synchronization primitives, vote tracking, bounded peer queues, and lifecycle state.
 
 use super::MAX_PEER_QUEUE;
-use crate::replication::{CatchupLog, ReplState};
+use crate::{CatchupLog, ReplState};
 use contracts::replication::{
     AuthorityTerm, ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicatedBatch,
 };
@@ -183,7 +183,8 @@ pub(super) struct LifecycleState {
     pub(super) in_flight: usize,
 }
 
-pub(crate) struct BatchGuard {
+/// RAII guard keeping [`super::QuorumCoordinator::planned_step_down`] waiting until an admitted batch settles.
+pub struct BatchGuard {
     pub(super) shared: Arc<SharedState>,
 }
 
@@ -341,19 +342,16 @@ impl SharedState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::replication::{
-        CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator,
-    };
-    use crate::test_support::{create_image, grp_id, rep_id};
+    use crate::test_support::{create_store, grp_id, rep_id};
+    use crate::{CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, QuorumConfig, QuorumCoordinator};
     use model::Error;
     use std::thread;
-    use volume::{Limits, Store, device::Group};
+    use volume::Limits;
 
     #[test]
     fn quorum_lifecycle_lock_poison_fences_fail_closed() -> model::Result<()> {
         let dir = tempfile::tempdir()?;
-        let img = create_image(dir.path(), "quorum-poison.img", 64 << 20, Limits::default())?;
-        let store = Arc::new(Store::new(Group::open(&[img])?, Limits::default())?);
+        let store = create_store(dir.path(), "quorum-poison.img", 64 << 20, Limits::default())?;
         let state = Arc::new(ReplState::new(store.clone()));
         let catchup = Arc::new(CatchupLog::open(
             dir.path().join("catchup"),
