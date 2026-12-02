@@ -2,7 +2,7 @@
 
 use super::{
     keys::{BRANCH_HIST_PREFIX, decode_branch_hist_key, decode_overlay_value},
-    merge_iter::{ScanRange, clamp_forward_cursor, clamp_reverse_cursor},
+    merge_iter::{ScanRange, clamp_forward_cursor, clamp_reverse_cursor, update_cursor},
 };
 use crate::keys;
 use model::Result;
@@ -11,12 +11,9 @@ use volume::{Snapshot, tree::MAX_SCAN};
 pub(super) struct HistoryRangeScanner<'a> {
     snap: &'a Snapshot,
     as_of_gen: u64,
-    start_inclusive: Vec<u8>,
-    end_exclusive: Option<Vec<u8>>,
-    after_exclusive: Option<Vec<u8>>,
+    range: ScanRange<'a>,
     hist_start: Vec<u8>,
     hist_end: Option<Vec<u8>>,
-    forward: bool,
     cursor: Option<Vec<u8>>,
     exhausted: bool,
     current_uk: Option<Vec<u8>>,
@@ -27,7 +24,7 @@ pub(super) struct HistoryRangeScanner<'a> {
 }
 
 impl<'a> HistoryRangeScanner<'a> {
-    pub(super) fn new(snap: &'a Snapshot, as_of_gen: u64, range: ScanRange<'_>) -> Result<Self> {
+    pub(super) fn new(snap: &'a Snapshot, as_of_gen: u64, range: ScanRange<'a>) -> Result<Self> {
         let mut hist_start =
             Vec::with_capacity(BRANCH_HIST_PREFIX.len() + range.start_inclusive.len());
         hist_start.extend_from_slice(BRANCH_HIST_PREFIX);
@@ -76,12 +73,9 @@ impl<'a> HistoryRangeScanner<'a> {
         Ok(Self {
             snap,
             as_of_gen,
-            start_inclusive: range.start_inclusive.to_vec(),
-            end_exclusive: range.end_exclusive.map(<[u8]>::to_vec),
-            after_exclusive: range.after_exclusive.map(<[u8]>::to_vec),
+            range,
             hist_start,
             hist_end,
-            forward: range.forward,
             cursor,
             exhausted,
             current_uk: None,
@@ -106,20 +100,20 @@ impl<'a> HistoryRangeScanner<'a> {
         while self.pos >= self.buf.len() && !self.exhausted {
             self.buf.clear();
             self.pos = 0;
-            let page = if self.forward {
+            let page = if self.range.forward {
                 self.snap.scan(self.cursor.as_deref(), MAX_SCAN)?
             } else {
                 self.snap.scan_reverse(self.cursor.as_deref(), MAX_SCAN)?
             };
             if page.entries.is_empty() {
                 self.exhausted = true;
-                if !self.forward {
+                if !self.range.forward {
                     self.flush_reverse_pending();
                 }
                 break;
             }
             for (hk, hv) in &page.entries {
-                if self.forward {
+                if self.range.forward {
                     if !hk.starts_with(BRANCH_HIST_PREFIX)
                         || self
                             .hist_end
@@ -130,14 +124,14 @@ impl<'a> HistoryRangeScanner<'a> {
                         break;
                     }
                     let (uk, wgen) = decode_branch_hist_key(hk)?;
-                    if uk < self.start_inclusive.as_slice()
-                        || self.end_exclusive.as_deref().is_some_and(|e| uk >= e)
-                        || self.after_exclusive.as_deref().is_some_and(|a| uk <= a)
+                    if uk < self.range.start_inclusive
+                        || self.range.end_exclusive.is_some_and(|e| uk >= e)
+                        || self.range.after_exclusive.is_some_and(|a| uk <= a)
                     {
                         continue;
                     }
                     if self.current_uk.as_deref() != Some(uk) {
-                        self.current_uk = Some(uk.to_vec());
+                        update_cursor(&mut self.current_uk, uk);
                         self.current_emitted = false;
                     }
                     if !self.current_emitted && wgen > self.as_of_gen {
@@ -153,15 +147,15 @@ impl<'a> HistoryRangeScanner<'a> {
                         break;
                     }
                     let (uk, wgen) = decode_branch_hist_key(hk)?;
-                    if uk < self.start_inclusive.as_slice()
-                        || self.end_exclusive.as_deref().is_some_and(|e| uk >= e)
-                        || self.after_exclusive.as_deref().is_some_and(|a| uk >= a)
+                    if uk < self.range.start_inclusive
+                        || self.range.end_exclusive.is_some_and(|e| uk >= e)
+                        || self.range.after_exclusive.is_some_and(|a| uk >= a)
                     {
                         continue;
                     }
                     if self.current_uk.as_deref() != Some(uk) {
                         self.flush_reverse_pending();
-                        self.current_uk = Some(uk.to_vec());
+                        update_cursor(&mut self.current_uk, uk);
                         self.pending_val = None;
                     }
                     if wgen > self.as_of_gen {
@@ -171,11 +165,11 @@ impl<'a> HistoryRangeScanner<'a> {
             }
             if !self.exhausted {
                 match page.next_cursor.as_deref() {
-                    Some(next) => self.cursor = Some(next.to_vec()),
+                    Some(next) => update_cursor(&mut self.cursor, next),
                     None => self.exhausted = true,
                 }
             }
-            if !self.forward && self.exhausted {
+            if !self.range.forward && self.exhausted {
                 self.flush_reverse_pending();
             }
         }
@@ -186,10 +180,9 @@ impl<'a> HistoryRangeScanner<'a> {
         self.buf.get(self.pos).map(|(k, _)| k.as_slice())
     }
 
-    pub(super) fn take_head(&mut self) -> (Vec<u8>, Option<Vec<u8>>) {
-        let entry = std::mem::take(&mut self.buf[self.pos]);
-        self.pos += 1;
-        entry
+    pub(super) fn head_entry(&self) -> Option<(&[u8], Option<&[u8]>)> {
+        let (k, v) = self.buf.get(self.pos)?;
+        Some((k.as_slice(), v.as_deref()))
     }
 
     pub(super) fn discard_head(&mut self) {

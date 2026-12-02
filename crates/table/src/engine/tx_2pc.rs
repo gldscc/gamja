@@ -47,17 +47,18 @@ impl TableEngine {
 
         let committed_at_ms = self.execute_write_tx(primary_tid, &primary_ctx, |tx| {
             if let Some(tk) = &token_key
-                && let Some(raw) = tx.get(tk)?
+                && let Some(ts) = tx.with_value(tk, |raw| {
+                    if raw.len() != 40 {
+                        return Err(corrupt("invalid client_request_token record"));
+                    }
+                    if &raw[..32] != req_digest.as_bytes() {
+                        return Err(Error::Conflict(
+                            "client_request_token reused with different transaction payload".into(),
+                        ));
+                    }
+                    model::binary::read_u64_be(&raw[32..40])
+                })?
             {
-                if raw.len() != 40 {
-                    return Err(corrupt("invalid client_request_token record"));
-                }
-                if &raw[..32] != req_digest.as_bytes() {
-                    return Err(Error::Conflict(
-                        "client_request_token reused with different transaction payload".into(),
-                    ));
-                }
-                let ts = model::binary::read_u64_be(&raw[32..40])?;
                 return Ok(ts);
             }
 
@@ -115,15 +116,14 @@ impl TableEngine {
         let done_key = tx_done_key(req.tx_id, req.partition_id)?;
 
         self.execute_write_tx(table_id, &ctx, |tx| {
-            if let Some(done) = tx.get(&done_key)? {
-                return match done.as_slice() {
-                    [1] => Ok(PrepareTransactResp { prepared: true }),
-                    [0] => Err(Error::Conflict("transaction already aborted".into())),
-                    _ => Err(corrupt("invalid 2pc_done marker")),
-                };
+            if let Some(resp) = tx.with_value(&done_key, |done| match done {
+                [1] => Ok(PrepareTransactResp { prepared: true }),
+                [0] => Err(Error::Conflict("transaction already aborted".into())),
+                _ => Err(corrupt("invalid 2pc_done marker")),
+            })? {
+                return Ok(resp);
             }
-            if let Some(existing_raw) = tx.get(&rec_key)? {
-                let existing = PreparedTxRecord::decode(&existing_raw)?;
+            if let Some(existing) = tx.with_value(&rec_key, PreparedTxRecord::decode)? {
                 if existing.action == req.action {
                     return Ok(PrepareTransactResp { prepared: true });
                 }
@@ -137,8 +137,9 @@ impl TableEngine {
             enforce_split_range_tx(tx, table_id, &key.pk)?;
             let r_key = keys::row_key(table_id, &key)?;
             let lock_key = PreparedTxRecord::global_lock_key(&r_key)?;
-            if let Some(holder) = tx.get(&lock_key)?
-                && holder.as_ref() != req.tx_id.0
+            if tx
+                .with_value(&lock_key, |holder| Ok(holder != req.tx_id.0))?
+                .unwrap_or(false)
             {
                 return Err(Error::Conflict(
                     "item locked by an in-flight prepared transaction".into(),
@@ -158,7 +159,7 @@ impl TableEngine {
                 expected_old_hash: hash_opt_item(old_item.as_ref())?,
             };
             tx.put(&lock_key, &req.tx_id.0)?;
-            tx.put(&rec_key, &record.encode()?)?;
+            tx.put_value_owned(&rec_key, record.encode()?)?;
             Ok(PrepareTransactResp { prepared: true })
         })?;
         self.bridge.after_commit(&ctx, self.store.generation()?)?;
@@ -191,15 +192,16 @@ impl TableEngine {
         self.bridge.before_write(&write_ctx)?;
 
         let committed_table = self.execute_write_tx(pre_rec.table_id, &write_ctx, |tx| {
-            if let Some(done) = tx.get(&done_key)? {
-                return match done.as_slice() {
-                    [1] => Ok(None),
-                    [0] => Err(Error::Conflict("transaction already aborted".into())),
-                    _ => Err(corrupt("invalid 2pc_done marker")),
-                };
+            if let Some(()) = tx.with_value(&done_key, |done| match done {
+                [1] => Ok(()),
+                [0] => Err(Error::Conflict("transaction already aborted".into())),
+                _ => Err(corrupt("invalid 2pc_done marker")),
+            })? {
+                return Ok(None);
             }
-            let raw = tx.get(&rec_key)?.ok_or(Error::NotFound)?;
-            let rec = PreparedTxRecord::decode(&raw)?;
+            let rec = tx
+                .with_value(&rec_key, PreparedTxRecord::decode)?
+                .ok_or(Error::NotFound)?;
 
             let schema = load_schema_tx(tx, rec.table_id)?;
             let key = extract_action_key(&rec.action, &schema)?;
@@ -210,7 +212,7 @@ impl TableEngine {
                 ));
             }
             apply_transact_action_tx(tx, &schema, req.partition_id, &rec.action, now_ms)?;
-            if tx.get(&rec.lock_key)?.as_deref() == Some(&req.tx_id.0) {
+            if tx.value_equals(&rec.lock_key, &req.tx_id.0)? {
                 tx.delete(&rec.lock_key)?;
             }
             tx.delete(&rec_key)?;
@@ -252,16 +254,15 @@ impl TableEngine {
         self.bridge.before_write(&ctx)?;
 
         let aborted = self.execute_write_tx(table_id, &ctx, |tx| {
-            if let Some(done) = tx.get(&done_key)? {
-                return match done.as_slice() {
-                    [0] => Ok(false),
-                    [1] => Err(Error::Conflict("transaction already committed".into())),
-                    _ => Err(corrupt("invalid 2pc_done marker")),
-                };
+            if let Some(()) = tx.with_value(&done_key, |done| match done {
+                [0] => Ok(()),
+                [1] => Err(Error::Conflict("transaction already committed".into())),
+                _ => Err(corrupt("invalid 2pc_done marker")),
+            })? {
+                return Ok(false);
             }
-            if let Some(raw) = tx.get(&rec_key)? {
-                let rec = PreparedTxRecord::decode(&raw)?;
-                if tx.get(&rec.lock_key)?.as_deref() == Some(&req.tx_id.0) {
+            if let Some(rec) = tx.with_value(&rec_key, PreparedTxRecord::decode)? {
+                if tx.value_equals(&rec.lock_key, &req.tx_id.0)? {
                     tx.delete(&rec.lock_key)?;
                 }
                 tx.delete(&rec_key)?;

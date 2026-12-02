@@ -2,6 +2,7 @@
 use super::*;
 use crate::{Pool, test_support::create_image};
 use contracts::ObjectService;
+use std::sync::Arc;
 use volume::{
     Limits,
     device::{FaultAction, FaultInjection},
@@ -150,4 +151,43 @@ fn paired_publication_acknowledges_one_root_and_recovers_both_objects_together()
         (Err(Error::NotFound), Err(Error::NotFound)) => {}
         result => panic!("incomplete paired publication {result:?}"),
     }
+}
+
+#[test]
+fn publications_is_cache_line_padded_and_handles_concurrent_puts() {
+    assert_eq!(
+        std::mem::align_of::<Publications>(),
+        model::CACHE_LINE_ALIGN
+    );
+    assert!(std::mem::size_of::<Publications>() >= 3 * model::CACHE_LINE_ALIGN);
+
+    let dir = tempfile::tempdir().unwrap();
+    let img = create_image(dir.path(), "pub-stress.img", 64 << 20, Limits::default()).unwrap();
+    let pool = Pool::open(&[img], Limits::default()).unwrap();
+    let svc = Arc::new(service(&pool));
+    let ds = DatasetId(9);
+    // NativeBlob caps simultaneous active operations at 4.
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(4);
+        for tid in 0..4usize {
+            let svc = Arc::clone(&svc);
+            let barrier = &barrier;
+            handles.push(scope.spawn(move || {
+                barrier.wait();
+                for i in 0..12usize {
+                    let key = format!("t{tid}/obj-{i}");
+                    let meta = format!("meta-{tid}-{i}");
+                    let data = vec![(tid * 17 + i) as u8; 4096];
+                    let info = svc
+                        .put_object_bytes(ds, &key, &data, ObjectCondition::Any, meta.as_bytes())
+                        .unwrap();
+                    assert_body(svc.as_ref(), &info, &data, meta.as_bytes());
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("publication stress worker panicked");
+        }
+    });
 }

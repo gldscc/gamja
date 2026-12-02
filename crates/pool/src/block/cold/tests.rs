@@ -11,6 +11,7 @@ use std::{
     fs,
     path::Path,
     process::{Command, Stdio},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use volume::{
@@ -291,5 +292,70 @@ fn block_move_preserves_cold_data_and_hot_overlay_under_the_new_epoch() -> Resul
     let mut actual = vec![0; frame];
     target.read(successor, 0, &mut actual)?;
     assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[test]
+fn cold_stats_reads_are_wait_free_and_monotonic_during_concurrent_sweeps() -> Result<()> {
+    assert_eq!(
+        std::mem::align_of::<model::CachePadded<arc_swap::ArcSwap<super::ColdStats>>>(),
+        model::CACHE_LINE_ALIGN
+    );
+    let dir = tempfile::tempdir()?;
+    let frame = SECTOR_BYTES * 4;
+    let total_bytes = frame * 4;
+    let (_pool, owner, _scope) = fixture(&dir.path().join("cold-stress"), total_bytes)?;
+    let owner = Arc::new(owner.with_cold_storage(ColdConfig::new(frame, 0)?)?);
+    for i in 0..4usize {
+        owner.write_and_flush(ACCESS, (i * frame) as u64, &vec![(i + 1) as u8; frame])?;
+    }
+
+    let barrier = std::sync::Barrier::new(5);
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::with_capacity(5);
+        for _ in 0..4 {
+            let owner = Arc::clone(&owner);
+            let barrier = &barrier;
+            let done = &done;
+            handles.push(scope.spawn(move || -> Result<()> {
+                barrier.wait();
+                let mut prev_pub = 0u64;
+                let mut prev_rec = 0u64;
+                let mut reads = 0usize;
+                while !done.load(std::sync::atomic::Ordering::Acquire) || reads < 64 {
+                    let stats = owner
+                        .cold_stats()
+                        .expect("wait-free cold_stats must remain available during sweep");
+                    assert!(stats.frames_published >= prev_pub);
+                    assert!(stats.frames_reclaimed >= prev_rec);
+                    prev_pub = stats.frames_published;
+                    prev_rec = stats.frames_reclaimed;
+                    reads += 1;
+                }
+                Ok(())
+            }));
+        }
+        {
+            let owner = Arc::clone(&owner);
+            let barrier = &barrier;
+            let done = &done;
+            handles.push(scope.spawn(move || -> Result<()> {
+                barrier.wait();
+                for _ in 0..24 {
+                    owner.checkpoint_background()?;
+                }
+                done.store(true, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }));
+        }
+        for h in handles {
+            h.join().expect("cold stats stress worker panicked")?;
+        }
+        Ok(())
+    })?;
+
+    let final_stats = owner.cold_stats().expect("cold stats");
+    assert!(final_stats.frames_published >= 1);
     Ok(())
 }

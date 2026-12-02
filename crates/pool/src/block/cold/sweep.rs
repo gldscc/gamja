@@ -55,7 +55,7 @@ struct Candidate {
     observed: Instant,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct ColdStats {
     pub frames_published: u64,
     pub frames_reclaimed: u64,

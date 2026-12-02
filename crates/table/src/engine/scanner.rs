@@ -355,58 +355,66 @@ fn execute_lsi_query(
     })
 }
 
-pub(crate) fn primary_sk_bounds(
-    prefix: &[u8],
+pub(crate) type KeyRangeBounds<'a> = (Cow<'a, [u8]>, Option<Vec<u8>>);
+
+pub(crate) fn primary_sk_bounds<'a>(
+    prefix: &'a [u8],
     sk_cond: Option<&SortKeyCondition>,
-) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+) -> Result<KeyRangeBounds<'a>> {
     let full_end = keys::prefix_end(prefix);
     let Some(cond) = sk_cond else {
-        return Ok((prefix.to_vec(), full_end));
+        return Ok((Cow::Borrowed(prefix), full_end));
     };
     let join = |sk: &contracts::table::KeyScalar| -> Result<Vec<u8>> {
-        let mut out = prefix.to_vec();
-        out.extend_from_slice(&sk.encode_order_key()?);
+        let encoded = sk.encode_order_key()?;
+        let mut out = Vec::with_capacity(prefix.len() + encoded.len());
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(&encoded);
         Ok(out)
     };
     match cond {
         SortKeyCondition::Eq(v) => {
             let s = join(v)?;
             let e = keys::prefix_end(&s);
-            Ok((s, e))
+            Ok((Cow::Owned(s), e))
         }
-        SortKeyCondition::Lt(v) => Ok((prefix.to_vec(), Some(join(v)?))),
-        SortKeyCondition::Le(v) => Ok((prefix.to_vec(), keys::prefix_end(&join(v)?))),
+        SortKeyCondition::Lt(v) => Ok((Cow::Borrowed(prefix), Some(join(v)?))),
+        SortKeyCondition::Le(v) => Ok((Cow::Borrowed(prefix), keys::prefix_end(&join(v)?))),
         SortKeyCondition::Gt(v) => {
             let s = keys::prefix_end(&join(v)?)
                 .ok_or(Error::InvalidArgument("sort key Gt bound overflow"))?;
-            Ok((s, full_end))
+            Ok((Cow::Owned(s), full_end))
         }
-        SortKeyCondition::Ge(v) => Ok((join(v)?, full_end)),
+        SortKeyCondition::Ge(v) => Ok((Cow::Owned(join(v)?), full_end)),
         SortKeyCondition::Between { low, high } => {
             let s = join(low)?;
             let e = keys::prefix_end(&join(high)?);
-            Ok((s, e))
+            Ok((Cow::Owned(s), e))
         }
         SortKeyCondition::BeginsWith(pfx) => {
-            let mut s = prefix.to_vec();
-            s.extend_from_slice(&keys::encode_scalar_prefix(pfx)?);
+            let encoded = keys::encode_scalar_prefix(pfx)?;
+            let mut s = Vec::with_capacity(prefix.len() + encoded.len());
+            s.extend_from_slice(prefix);
+            s.extend_from_slice(&encoded);
             let e = keys::prefix_end(&s);
-            Ok((s, e))
+            Ok((Cow::Owned(s), e))
         }
     }
 }
 
-pub(crate) fn lsi_sk_bounds(
-    prefix: &[u8],
+pub(crate) fn lsi_sk_bounds<'a>(
+    prefix: &'a [u8],
     sk_cond: Option<&SortKeyCondition>,
-) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+) -> Result<KeyRangeBounds<'a>> {
     let full_end = keys::prefix_end(prefix);
     let Some(cond) = sk_cond else {
-        return Ok((prefix.to_vec(), full_end));
+        return Ok((Cow::Borrowed(prefix), full_end));
     };
     let join_slash = |sk: &contracts::table::KeyScalar| -> Result<Vec<u8>> {
-        let mut out = prefix.to_vec();
-        out.extend_from_slice(&sk.encode_order_key()?);
+        let encoded = sk.encode_order_key()?;
+        let mut out = Vec::with_capacity(prefix.len() + encoded.len() + 1);
+        out.extend_from_slice(prefix);
+        out.extend_from_slice(&encoded);
         out.push(b'/');
         Ok(out)
     };
@@ -414,26 +422,28 @@ pub(crate) fn lsi_sk_bounds(
         SortKeyCondition::Eq(v) => {
             let s = join_slash(v)?;
             let e = keys::prefix_end(&s);
-            Ok((s, e))
+            Ok((Cow::Owned(s), e))
         }
-        SortKeyCondition::Lt(v) => Ok((prefix.to_vec(), Some(join_slash(v)?))),
-        SortKeyCondition::Le(v) => Ok((prefix.to_vec(), keys::prefix_end(&join_slash(v)?))),
+        SortKeyCondition::Lt(v) => Ok((Cow::Borrowed(prefix), Some(join_slash(v)?))),
+        SortKeyCondition::Le(v) => Ok((Cow::Borrowed(prefix), keys::prefix_end(&join_slash(v)?))),
         SortKeyCondition::Gt(v) => {
             let s = keys::prefix_end(&join_slash(v)?)
                 .ok_or(Error::InvalidArgument("LSI sort key Gt bound overflow"))?;
-            Ok((s, full_end))
+            Ok((Cow::Owned(s), full_end))
         }
-        SortKeyCondition::Ge(v) => Ok((join_slash(v)?, full_end)),
+        SortKeyCondition::Ge(v) => Ok((Cow::Owned(join_slash(v)?), full_end)),
         SortKeyCondition::Between { low, high } => {
             let s = join_slash(low)?;
             let e = keys::prefix_end(&join_slash(high)?);
-            Ok((s, e))
+            Ok((Cow::Owned(s), e))
         }
         SortKeyCondition::BeginsWith(pfx) => {
-            let mut s = prefix.to_vec();
-            s.extend_from_slice(&keys::encode_scalar_prefix(pfx)?);
+            let encoded = keys::encode_scalar_prefix(pfx)?;
+            let mut s = Vec::with_capacity(prefix.len() + encoded.len());
+            s.extend_from_slice(prefix);
+            s.extend_from_slice(&encoded);
             let e = keys::prefix_end(&s);
-            Ok((s, e))
+            Ok((Cow::Owned(s), e))
         }
     }
 }

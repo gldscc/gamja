@@ -65,10 +65,12 @@ impl NativeBlob {
             None
         };
         let prefix = keys::manifest_prefix(source.dataset_id, canonical);
-        let mut after = prefix.clone();
+        let mut after_buf = [0u8; keys::MANIFEST_KEY_BYTES];
+        let mut after_len = prefix.len();
+        after_buf[..after_len].copy_from_slice(&prefix);
         let (mut position, mut count) = (0u64, 0u64);
         loop {
-            let page = tx.scan(Some(&after), 1)?;
+            let page = tx.scan(Some(&after_buf[..after_len]), 1)?;
             let Some((key, value)) = page
                 .entries
                 .first()
@@ -130,7 +132,8 @@ impl NativeBlob {
                     }
                 }
             }
-            after.clone_from(key);
+            after_buf.copy_from_slice(key);
+            after_len = key.len();
         }
         if position != source.logical_bytes || count != stage.chunks {
             return Err(format::corrupt("native clone manifest is truncated"));

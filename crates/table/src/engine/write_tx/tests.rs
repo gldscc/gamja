@@ -151,3 +151,77 @@ fn tkv1_overlay_overflow_delete_and_split_range_read_fencing() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn write_tx_zero_copy_helpers_preserve_visibility_accounting_and_chunked_rows() -> Result<()> {
+    let (_dir, store) = temp_store("wtx-zerocopy.img", 32 << 20)?;
+    let tid = TableId(55);
+    let k1 = keys::meta_key(tid, b"k1")?;
+    let k2 = keys::meta_key(tid, b"k2")?;
+    let ext_k = keys::vec_list_extent_key(tid, 1, 7)?;
+
+    store.transaction_wait(Duration::from_secs(5), |tx| tx.put(&k1, b"snap-v1"))?;
+
+    let snap = store.snapshot()?;
+    let mut wtx = TableWriteTx::new(snap);
+    assert!(wtx.contains_key(&k1)?);
+    assert!(wtx.value_equals(&k1, b"snap-v1")?);
+    assert!(!wtx.contains_key(&k2)?);
+    assert_eq!(wtx.with_value(&k1, |v| Ok(v.len()))?, Some(7));
+
+    // Owned put + in-place overwrite preserves exact estimated TKV1 wire bytes and op count.
+    wtx.put_owned(k2.clone(), b"first".to_vec())?;
+    assert_eq!(wtx.staged_len(), 1);
+    assert_eq!(wtx.staged_tx_ops(), 1);
+    assert!(wtx.value_equals(&k2, b"first")?);
+
+    wtx.put_value_owned(&k2, b"second-longer".to_vec())?;
+    assert_eq!(wtx.staged_len(), 1);
+    assert_eq!(wtx.staged_tx_ops(), 1);
+    assert!(wtx.value_equals(&k2, b"second-longer")?);
+
+    // Owned extent put + zero-copy borrow via with_value.
+    wtx.put_extent_owned(ext_k.clone(), vec![0x5a; 2048], 1)?;
+    assert_eq!(wtx.staged_tx_ops(), 3);
+    assert_eq!(wtx.with_value(&ext_k, |v| Ok(v.len()))?, Some(2048));
+
+    // Owned delete hides snapshot key.
+    wtx.delete_owned(k1.clone())?;
+    assert!(!wtx.contains_key(&k1)?);
+    assert!(!wtx.value_equals(&k1, b"snap-v1")?);
+
+    // Verify estimated_tkv1_bytes matches actual encoded TKV1 frame size (excluding extent ref overhead).
+    let encoded = wtx.encode_tkv1()?;
+    assert_eq!(
+        wtx.estimated_tkv1_bytes(),
+        encoded.len() + EXTENT_REF_ENCODED_BYTES
+    );
+
+    // Chunked payload round-trip via zero-copy `decode_row_from_write_tx` and `decode_row_from_snapshot`.
+    let big_item = BTreeMap::from([
+        ("pk".into(), AttributeValue::S("chunked".into())),
+        ("data".into(), AttributeValue::B(vec![0x7f; 110 * 1024])),
+    ]);
+    let row_k = keys::row_key(tid, &tkey("chunked", None))?;
+    let row_val =
+        crate::engine::codec::encode_row_for_write_tx(&mut wtx, tid, &row_k, &big_item, None)?;
+    assert_eq!(row_val[0], crate::engine::codec::ROW_TAG_CHUNKED);
+    wtx.put_owned(row_k.clone(), row_val)?;
+    let decoded_in_tx = wtx
+        .with_value(&row_k, |raw| {
+            crate::engine::codec::decode_row_from_write_tx(&wtx, raw)
+        })?
+        .expect("chunked row in tx");
+    assert_eq!(decoded_in_tx, big_item);
+
+    wtx.drop_snapshot();
+    wtx.apply_to_store(&store, Duration::from_secs(5))?;
+
+    let post_snap = store.snapshot()?;
+    let raw_post = post_snap.get(&row_k)?.expect("persisted chunked row");
+    assert_eq!(
+        crate::engine::codec::decode_row_from_snapshot(&post_snap, &raw_post)?,
+        big_item
+    );
+    Ok(())
+}

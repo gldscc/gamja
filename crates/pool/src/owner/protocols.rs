@@ -143,14 +143,7 @@ impl Pool {
         if let Some(existing) = self.files.get_cached(shard, &dataset) {
             return Ok(existing);
         }
-        let approval_factory = self
-            .files_approval
-            .lock()
-            .map_err(|_| {
-                Error::ResourceExhausted("filesystem approval registry is poisoned".into())
-            })?
-            .as_ref()
-            .map(Arc::clone);
+        let approval_factory = self.files_approval.load_full();
         self.files.get_or_insert_with(
             shard,
             &dataset,
@@ -197,7 +190,7 @@ impl Pool {
                         },
                         NativeBlob::read_frames_at,
                     );
-                let filesystem = if let Some(factory) = approval_factory {
+                let filesystem = if let Some(factory) = approval_factory.as_deref() {
                     filesystem.with_approval(factory(dataset))
                 } else {
                     filesystem
@@ -210,10 +203,7 @@ impl Pool {
     /// Install a `Weak<Runtime>`-backed factory so `Pool::filesystem` attaches `FilesApproval`
     /// without forming any `Arc<Runtime>` reference cycle.
     pub(crate) fn set_files_approval_factory(&self, factory: FilesApprovalFactory) -> Result<()> {
-        let mut slot = self.files_approval.lock().map_err(|_| {
-            Error::ResourceExhausted("filesystem approval registry is poisoned".into())
-        })?;
-        *slot = Some(factory);
+        self.files_approval.store(Some(Arc::new(factory)));
         Ok(())
     }
 

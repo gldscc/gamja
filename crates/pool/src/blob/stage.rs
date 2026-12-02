@@ -404,8 +404,7 @@ fn compare_prefix(
     raw: &[u8],
 ) -> Result<()> {
     let prefix = keys::manifest_prefix(dataset, operation);
-    let mut before = keys::manifest(dataset, operation, offset);
-    before.push(0);
+    let before = keys::manifest_key_inclusive(dataset, operation, offset);
     let page = snapshot.scan_reverse(Some(&before), 1)?;
     let row = page
         .entries

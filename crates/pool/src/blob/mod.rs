@@ -43,8 +43,8 @@ pub struct NativeBlob {
 pub(crate) struct Inner {
     frame_reads: Arc<read::FrameCounters>,
     pub store: Arc<Store>,
-    active: AtomicUsize,
-    journal_reuses: AtomicUsize,
+    active: CachePadded<AtomicUsize>,
+    journal_reuses: CachePadded<AtomicUsize>,
     stripes: [CachePadded<Mutex<()>>; 64],
 }
 pub(crate) struct Active {
@@ -96,8 +96,8 @@ impl NativeBlob {
             inner: Arc::new(Inner {
                 frame_reads: Arc::new(read::FrameCounters::default()),
                 store,
-                active: AtomicUsize::new(0),
-                journal_reuses: AtomicUsize::new(0),
+                active: CachePadded::new(AtomicUsize::new(0)),
+                journal_reuses: CachePadded::new(AtomicUsize::new(0)),
                 stripes: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
             }),
         })
@@ -142,11 +142,26 @@ mod stripe_padding_tests {
     use super::*;
 
     #[test]
-    fn native_blob_stripes_are_cache_line_padded() {
+    fn native_blob_stripes_counters_and_stack_keys_preserve_layout_invariants() {
         assert_eq!(
             std::mem::align_of::<CachePadded<Mutex<()>>>(),
             model::CACHE_LINE_ALIGN
         );
         assert!(std::mem::size_of::<CachePadded<Mutex<()>>>() >= model::CACHE_LINE_ALIGN);
+        assert_eq!(
+            std::mem::align_of::<read::FrameCounters>(),
+            model::CACHE_LINE_ALIGN
+        );
+        assert!(std::mem::size_of::<read::FrameCounters>() >= 5 * model::CACHE_LINE_ALIGN);
+
+        let ds = DatasetId(42);
+        let op = OperationId(99);
+        let prefix = keys::manifest_prefix(ds, op);
+        let full = keys::manifest_key(ds, op, 16384);
+        let inclusive = keys::manifest_key_inclusive(ds, op, 16384);
+        assert_eq!(&full[..prefix.len()], &prefix);
+        assert_eq!(&inclusive[..full.len()], &full);
+        assert_eq!(inclusive[full.len()], 0);
+        assert_eq!(keys::offset(&full, &prefix).unwrap(), 16384);
     }
 }

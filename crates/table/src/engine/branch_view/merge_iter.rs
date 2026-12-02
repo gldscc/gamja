@@ -2,13 +2,17 @@
 
 use super::{
     history_iter::HistoryRangeScanner,
-    keys::{branch_overlay_prefix, decode_overlay_value, is_internal_branch_key},
+    keys::{
+        branch_overlay_prefix, decode_overlay_value, decode_overlay_value_owner,
+        is_internal_branch_key,
+    },
 };
 use crate::keys;
+use bytes::Bytes;
 use contracts::branch::BranchId;
 use model::Result;
 use volume::{
-    Snapshot,
+    Scan, Snapshot,
     tree::{MAX_KEY_BYTES, MAX_SCAN},
 };
 
@@ -63,6 +67,16 @@ pub(super) fn clamp_reverse_cursor(key: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+pub(super) fn update_cursor(cursor: &mut Option<Vec<u8>>, next: &[u8]) {
+    match cursor {
+        Some(buf) => {
+            buf.clear();
+            buf.extend_from_slice(next);
+        }
+        None => *cursor = Some(next.to_vec()),
+    }
+}
+
 pub(super) enum MergeLayer<'a> {
     Overlay(OverlayRangeScanner<'a>),
     History(HistoryRangeScanner<'a>),
@@ -86,11 +100,11 @@ impl MergeLayer<'_> {
         }
     }
 
-    pub(super) fn take_head(&mut self) -> (Vec<u8>, Option<Vec<u8>>) {
+    pub(super) fn head_entry(&self) -> Option<(&[u8], Option<&[u8]>)> {
         match self {
-            Self::Overlay(s) => s.take_head(),
-            Self::History(s) => s.take_head(),
-            Self::Base(s) => s.take_head(),
+            Self::Overlay(s) => s.head_entry(),
+            Self::History(s) => s.head_entry(),
+            Self::Base(s) => s.head_entry(),
         }
     }
 
@@ -106,13 +120,11 @@ impl MergeLayer<'_> {
 pub(super) struct OverlayRangeScanner<'a> {
     snap: &'a Snapshot,
     branch_prefix: Vec<u8>,
-    start_inclusive: Vec<u8>,
-    end_exclusive: Option<Vec<u8>>,
-    after_exclusive: Option<Vec<u8>>,
-    forward: bool,
+    range: ScanRange<'a>,
     cursor: Option<Vec<u8>>,
     exhausted: bool,
-    buf: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    initial: Option<Option<Bytes>>,
+    page: Option<Scan>,
     pos: usize,
 }
 
@@ -120,10 +132,10 @@ impl<'a> OverlayRangeScanner<'a> {
     pub(super) fn new(
         snap: &'a Snapshot,
         branch_id: &BranchId,
-        range: ScanRange<'_>,
+        range: ScanRange<'a>,
     ) -> Result<Self> {
         let branch_prefix = branch_overlay_prefix(branch_id);
-        let mut buf = Vec::new();
+        let mut initial = None;
         let mut cursor = None;
         let mut exhausted = !snap.may_contain_prefix(&branch_prefix) || range.is_empty();
 
@@ -144,10 +156,7 @@ impl<'a> OverlayRangeScanner<'a> {
                         if o_start.len() <= MAX_KEY_BYTES
                             && let Some(raw) = snap.get(&o_start)?
                         {
-                            buf.push((
-                                range.start_inclusive.to_vec(),
-                                decode_overlay_value(&raw)?.map(<[u8]>::to_vec),
-                            ));
+                            initial = Some(decode_overlay_value_owner(raw)?);
                         }
                         cursor = Some(clamp_forward_cursor(&o_start));
                     }
@@ -174,103 +183,133 @@ impl<'a> OverlayRangeScanner<'a> {
         Ok(Self {
             snap,
             branch_prefix,
-            start_inclusive: range.start_inclusive.to_vec(),
-            end_exclusive: range.end_exclusive.map(<[u8]>::to_vec),
-            after_exclusive: range.after_exclusive.map(<[u8]>::to_vec),
-            forward: range.forward,
+            range,
             cursor,
             exhausted,
-            buf,
+            initial,
+            page: None,
             pos: 0,
         })
     }
 
-    pub(super) const fn is_exhausted(&self) -> bool {
-        self.exhausted && self.pos >= self.buf.len()
+    pub(super) fn is_exhausted(&self) -> bool {
+        self.exhausted
+            && self.initial.is_none()
+            && self
+                .page
+                .as_ref()
+                .is_none_or(|p| self.pos >= p.entries.len())
     }
 
     fn ensure_buffered(&mut self) -> Result<()> {
-        while self.pos >= self.buf.len() && !self.exhausted {
-            self.buf.clear();
-            self.pos = 0;
-            let page = if self.forward {
+        if self.initial.is_some() {
+            return Ok(());
+        }
+        loop {
+            if let Some(page) = &self.page {
+                while self.pos < page.entries.len() {
+                    let (ok, ov) = &page.entries[self.pos];
+                    let Some(uk) = ok.strip_prefix(self.branch_prefix.as_slice()) else {
+                        self.exhausted = true;
+                        self.page = None;
+                        self.pos = 0;
+                        return Ok(());
+                    };
+                    if self.range.forward {
+                        if self.range.end_exclusive.is_some_and(|e| uk >= e) {
+                            self.exhausted = true;
+                            self.page = None;
+                            self.pos = 0;
+                            return Ok(());
+                        }
+                        if uk < self.range.start_inclusive
+                            || self.range.after_exclusive.is_some_and(|a| uk <= a)
+                        {
+                            self.pos += 1;
+                            continue;
+                        }
+                    } else {
+                        if uk < self.range.start_inclusive {
+                            self.exhausted = true;
+                            self.page = None;
+                            self.pos = 0;
+                            return Ok(());
+                        }
+                        if self.range.end_exclusive.is_some_and(|e| uk >= e)
+                            || self.range.after_exclusive.is_some_and(|a| uk >= a)
+                        {
+                            self.pos += 1;
+                            continue;
+                        }
+                    }
+                    let _ = decode_overlay_value(ov)?;
+                    return Ok(());
+                }
+                match page.next_cursor.as_deref() {
+                    Some(next) => update_cursor(&mut self.cursor, next),
+                    None => self.exhausted = true,
+                }
+                self.page = None;
+                self.pos = 0;
+            }
+            if self.exhausted {
+                return Ok(());
+            }
+            let page = if self.range.forward {
                 self.snap.scan(self.cursor.as_deref(), MAX_SCAN)?
             } else {
                 self.snap.scan_reverse(self.cursor.as_deref(), MAX_SCAN)?
             };
             if page.entries.is_empty() {
                 self.exhausted = true;
-                break;
+                return Ok(());
             }
-            for (ok, ov) in &page.entries {
-                let Some(uk) = ok.strip_prefix(self.branch_prefix.as_slice()) else {
-                    self.exhausted = true;
-                    break;
-                };
-                if self.forward {
-                    if self.end_exclusive.as_deref().is_some_and(|e| uk >= e) {
-                        self.exhausted = true;
-                        break;
-                    }
-                    if uk < self.start_inclusive.as_slice()
-                        || self.after_exclusive.as_deref().is_some_and(|a| uk <= a)
-                    {
-                        continue;
-                    }
-                } else {
-                    if uk < self.start_inclusive.as_slice() {
-                        self.exhausted = true;
-                        break;
-                    }
-                    if self.end_exclusive.as_deref().is_some_and(|e| uk >= e)
-                        || self.after_exclusive.as_deref().is_some_and(|a| uk >= a)
-                    {
-                        continue;
-                    }
-                }
-                self.buf
-                    .push((uk.to_vec(), decode_overlay_value(ov)?.map(<[u8]>::to_vec)));
-            }
-            if !self.exhausted {
-                match page.next_cursor.as_deref() {
-                    Some(next) => self.cursor = Some(next.to_vec()),
-                    None => self.exhausted = true,
-                }
-            }
+            self.page = Some(page);
+            self.pos = 0;
         }
-        Ok(())
     }
 
     fn head_key(&self) -> Option<&[u8]> {
-        self.buf.get(self.pos).map(|(k, _)| k.as_slice())
+        if self.initial.is_some() {
+            return Some(self.range.start_inclusive);
+        }
+        let page = self.page.as_ref()?;
+        let (ok, _) = page.entries.get(self.pos)?;
+        ok.strip_prefix(self.branch_prefix.as_slice())
     }
 
-    fn take_head(&mut self) -> (Vec<u8>, Option<Vec<u8>>) {
-        let entry = std::mem::take(&mut self.buf[self.pos]);
-        self.pos += 1;
-        entry
+    fn head_entry(&self) -> Option<(&[u8], Option<&[u8]>)> {
+        if let Some(val_opt) = &self.initial {
+            return Some((self.range.start_inclusive, val_opt.as_deref()));
+        }
+        let page = self.page.as_ref()?;
+        let (ok, ov) = page.entries.get(self.pos)?;
+        let uk = ok.strip_prefix(self.branch_prefix.as_slice())?;
+        let val = decode_overlay_value(ov).ok()?;
+        Some((uk, val))
     }
 
     fn discard_head(&mut self) {
+        if self.initial.take().is_some() {
+            return;
+        }
         self.pos += 1;
     }
 }
 
 pub(super) struct BaseRangeScanner<'a> {
     snap: &'a Snapshot,
-    start_inclusive: Vec<u8>,
-    end_exclusive: Option<Vec<u8>>,
-    after_exclusive: Option<Vec<u8>>,
-    forward: bool,
+    range: ScanRange<'a>,
     cursor: Option<Vec<u8>>,
     exhausted: bool,
-    buf: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    initial: Option<Bytes>,
+    page: Option<Scan>,
     pos: usize,
 }
 
 impl<'a> BaseRangeScanner<'a> {
-    pub(super) fn new(snap: &'a Snapshot, range: ScanRange<'_>) -> Result<Self> {
-        let mut buf = Vec::new();
+    pub(super) fn new(snap: &'a Snapshot, range: ScanRange<'a>) -> Result<Self> {
+        let mut initial = None;
         let mut cursor = None;
         let mut exhausted = range.is_empty();
 
@@ -285,10 +324,7 @@ impl<'a> BaseRangeScanner<'a> {
                             && range.start_inclusive.len() <= MAX_KEY_BYTES
                             && let Some(val) = snap.get(range.start_inclusive)?
                         {
-                            buf.push((
-                                range.start_inclusive.to_vec(),
-                                Some(val.as_slice().to_vec()),
-                            ));
+                            initial = Some(Bytes::from_owner(val));
                         }
                         cursor = Some(clamp_forward_cursor(range.start_inclusive));
                     }
@@ -305,94 +341,116 @@ impl<'a> BaseRangeScanner<'a> {
 
         Ok(Self {
             snap,
-            start_inclusive: range.start_inclusive.to_vec(),
-            end_exclusive: range.end_exclusive.map(<[u8]>::to_vec),
-            after_exclusive: range.after_exclusive.map(<[u8]>::to_vec),
-            forward: range.forward,
+            range,
             cursor,
             exhausted,
-            buf,
+            initial,
+            page: None,
             pos: 0,
         })
     }
 
-    pub(super) const fn is_exhausted(&self) -> bool {
-        self.exhausted && self.pos >= self.buf.len()
+    pub(super) fn is_exhausted(&self) -> bool {
+        self.exhausted
+            && self.initial.is_none()
+            && self
+                .page
+                .as_ref()
+                .is_none_or(|p| self.pos >= p.entries.len())
     }
 
     fn ensure_buffered(&mut self) -> Result<()> {
-        while self.pos >= self.buf.len() && !self.exhausted {
-            self.buf.clear();
-            self.pos = 0;
-            let page = if self.forward {
+        if self.initial.is_some() {
+            return Ok(());
+        }
+        loop {
+            if let Some(page) = &self.page {
+                while self.pos < page.entries.len() {
+                    let (k, _) = &page.entries[self.pos];
+                    if self.range.forward {
+                        if self.range.end_exclusive.is_some_and(|e| k.as_slice() >= e) {
+                            self.exhausted = true;
+                            self.page = None;
+                            self.pos = 0;
+                            return Ok(());
+                        }
+                        if k.as_slice() < self.range.start_inclusive
+                            || self
+                                .range
+                                .after_exclusive
+                                .is_some_and(|a| k.as_slice() <= a)
+                        {
+                            self.pos += 1;
+                            continue;
+                        }
+                    } else {
+                        if k.as_slice() < self.range.start_inclusive {
+                            self.exhausted = true;
+                            self.page = None;
+                            self.pos = 0;
+                            return Ok(());
+                        }
+                        if self.range.end_exclusive.is_some_and(|e| k.as_slice() >= e)
+                            || self
+                                .range
+                                .after_exclusive
+                                .is_some_and(|a| k.as_slice() >= a)
+                        {
+                            self.pos += 1;
+                            continue;
+                        }
+                    }
+                    if is_internal_branch_key(k) {
+                        self.pos += 1;
+                        continue;
+                    }
+                    return Ok(());
+                }
+                match page.next_cursor.as_deref() {
+                    Some(next) => update_cursor(&mut self.cursor, next),
+                    None => self.exhausted = true,
+                }
+                self.page = None;
+                self.pos = 0;
+            }
+            if self.exhausted {
+                return Ok(());
+            }
+            let page = if self.range.forward {
                 self.snap.scan(self.cursor.as_deref(), MAX_SCAN)?
             } else {
                 self.snap.scan_reverse(self.cursor.as_deref(), MAX_SCAN)?
             };
             if page.entries.is_empty() {
                 self.exhausted = true;
-                break;
+                return Ok(());
             }
-            for (k, v) in &page.entries {
-                if self.forward {
-                    if self
-                        .end_exclusive
-                        .as_deref()
-                        .is_some_and(|e| k.as_slice() >= e)
-                    {
-                        self.exhausted = true;
-                        break;
-                    }
-                    if k.as_slice() < self.start_inclusive.as_slice()
-                        || self
-                            .after_exclusive
-                            .as_deref()
-                            .is_some_and(|a| k.as_slice() <= a)
-                    {
-                        continue;
-                    }
-                } else {
-                    if k.as_slice() < self.start_inclusive.as_slice() {
-                        self.exhausted = true;
-                        break;
-                    }
-                    if self
-                        .end_exclusive
-                        .as_deref()
-                        .is_some_and(|e| k.as_slice() >= e)
-                        || self
-                            .after_exclusive
-                            .as_deref()
-                            .is_some_and(|a| k.as_slice() >= a)
-                    {
-                        continue;
-                    }
-                }
-                if !is_internal_branch_key(k) {
-                    self.buf.push((k.clone(), Some(v.clone())));
-                }
-            }
-            if !self.exhausted {
-                match page.next_cursor.as_deref() {
-                    Some(next) => self.cursor = Some(next.to_vec()),
-                    None => self.exhausted = true,
-                }
-            }
+            self.page = Some(page);
+            self.pos = 0;
         }
-        Ok(())
     }
 
     fn head_key(&self) -> Option<&[u8]> {
-        self.buf.get(self.pos).map(|(k, _)| k.as_slice())
+        if self.initial.is_some() {
+            return Some(self.range.start_inclusive);
+        }
+        let page = self.page.as_ref()?;
+        page.entries.get(self.pos).map(|(k, _)| k.as_slice())
     }
 
-    fn take_head(&mut self) -> (Vec<u8>, Option<Vec<u8>>) {
-        let entry = std::mem::take(&mut self.buf[self.pos]);
-        self.pos += 1;
-        entry
+    fn head_entry(&self) -> Option<(&[u8], Option<&[u8]>)> {
+        if let Some(val) = &self.initial {
+            return Some((self.range.start_inclusive, Some(val.as_ref())));
+        }
+        let page = self.page.as_ref()?;
+        let (k, v) = page.entries.get(self.pos)?;
+        Some((k.as_slice(), Some(v.as_slice())))
     }
 
     fn discard_head(&mut self) {
+        if self.initial.take().is_some() {
+            return;
+        }
         self.pos += 1;
     }
 }

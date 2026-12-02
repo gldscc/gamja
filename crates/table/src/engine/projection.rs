@@ -22,17 +22,16 @@ use std::{borrow::Cow, collections::BTreeSet};
 /// Reads a `TableSchema` from an active `TableWriteTx`.
 pub fn load_schema_tx(tx: &TableWriteTx, table_id: TableId) -> Result<TableSchema> {
     let key = keys::meta_key(table_id, b"schema")?;
-    let val = tx.get(&key)?.ok_or(Error::NotFound)?;
-    contracts::table::decode_table_schema(&val)
+    tx.with_value(&key, contracts::table::decode_table_schema)?
+        .ok_or(Error::NotFound)
 }
 
 /// Loads `SplitFenceState` from `tx`, defaulting to unbounded epoch 1 if unset.
 pub fn load_split_state_tx(tx: &TableWriteTx, table_id: TableId) -> Result<SplitFenceState> {
     let key = keys::meta_key(table_id, b"split_state")?;
-    match tx.get(&key)? {
-        Some(val) => SplitFenceState::decode(&val),
-        None => Ok(SplitFenceState::default()),
-    }
+    Ok(tx
+        .with_value(&key, SplitFenceState::decode)?
+        .unwrap_or_default())
 }
 
 fn check_split_range(fence: &SplitFenceState, table_id: TableId, pk: &KeyScalar) -> Result<()> {
@@ -73,12 +72,11 @@ pub fn load_row_tx(
     key: &TableKey,
 ) -> Result<Option<(Item, usize)>> {
     let r_key = keys::row_key(table_id, key)?;
-    let Some(raw) = tx.get(&r_key)? else {
-        return Ok(None);
-    };
-    let bytes = stored_row_logical_bytes(&raw)?;
-    let item = decode_row_from_write_tx(tx, &raw)?;
-    Ok(Some((item, bytes)))
+    tx.with_value(&r_key, |raw| {
+        let bytes = stored_row_logical_bytes(raw)?;
+        let item = decode_row_from_write_tx(tx, raw)?;
+        Ok((item, bytes))
+    })
 }
 
 /// Input parameters for [`apply_item_transition`].
@@ -122,12 +120,12 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
         }
         let encoded = encode_row_for_write_tx(tx, table_id, &r_key, item, old_raw.as_deref())?;
         let logical = stored_row_logical_bytes(&encoded)?;
-        tx.put(&r_key, &encoded)?;
+        tx.put_owned(r_key, encoded)?;
         logical
     } else {
         if old_item.is_some() {
             cleanup_chunked_blob_tx(tx, old_raw.as_deref(), 0)?;
-            tx.delete(&r_key)?;
+            tx.delete_owned(r_key)?;
         }
         0
     };
@@ -154,11 +152,15 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
 
     if emit_cdc {
         let seq_key = keys::meta_key(table_id, b"cdc_seq")?;
-        let cur_seq = match tx.get(&seq_key)? {
-            Some(b) if b.len() == 8 => model::binary::read_u64_be(b.as_slice())?,
-            Some(_) => return Err(corrupt("invalid cdc_seq metadata length")),
-            None => 0,
-        };
+        let cur_seq = tx
+            .with_value(&seq_key, |b| {
+                if b.len() == 8 {
+                    model::binary::read_u64_be(b)
+                } else {
+                    Err(corrupt("invalid cdc_seq metadata length"))
+                }
+            })?
+            .unwrap_or(0);
         let next_seq = cur_seq
             .checked_add(1)
             .ok_or_else(|| Error::ResourceExhausted("CDC sequence overflow".into()))?;
@@ -180,7 +182,7 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
         };
         let c_key = keys::cdc_key(table_id, next_seq)?;
         let cdc_val = encode_cdc_for_write_tx(tx, table_id, &c_key, &rec)?;
-        tx.put(&c_key, &cdc_val)?;
+        tx.put_owned(c_key, cdc_val)?;
         tx.put(&seq_key, &next_seq.to_be_bytes())?;
         counters.cdc_events_pending = counters.cdc_events_pending.saturating_add(1);
     }
@@ -223,9 +225,9 @@ fn project_lsis(
         {
             tx.delete(ok)?;
         }
-        if let (Some(nk), Some(item)) = (&new_k, new_item) {
+        if let (Some(nk), Some(item)) = (new_k, new_item) {
             let projected = project_lsi_item(item, schema, lsi);
-            tx.put(nk, &encode_lsi_value(&projected)?)?;
+            tx.put_owned(nk, encode_lsi_value(&projected)?)?;
         }
     }
     Ok(())
@@ -363,18 +365,17 @@ fn project_vec_deltas(
             None => None,
         };
         if let Some(vec) = new_vec {
-            tx.put(&vd_key, &encode_vec_delta_live(vec)?)?;
+            tx.put_owned(vd_key, encode_vec_delta_live(vec)?)?;
             tx.record_vec_delta_touch(schema.id, vidx_id);
         } else {
             let comp_key = key.encode_composite_key()?;
-            let in_spfresh = tx
-                .get(&keys::spfresh_map_key(schema.id, vidx_id, &comp_key)?)?
-                .is_some();
+            let in_spfresh =
+                tx.contains_key(&keys::spfresh_map_key(schema.id, vidx_id, &comp_key)?)?;
             if in_spfresh {
                 tx.put(&vd_key, &encode_vec_delta_tombstone())?;
                 tx.record_vec_delta_touch(schema.id, vidx_id);
-            } else if tx.get(&vd_key)?.is_some() {
-                tx.delete(&vd_key)?;
+            } else if tx.contains_key(&vd_key)? {
+                tx.delete_owned(vd_key)?;
                 tx.record_vec_delta_touch(schema.id, vidx_id);
             }
         }
@@ -384,10 +385,9 @@ fn project_vec_deltas(
 
 pub fn load_counters_tx(tx: &TableWriteTx, table_id: TableId) -> Result<TableCounters> {
     let key = keys::meta_key(table_id, b"counters")?;
-    match tx.get(&key)? {
-        Some(raw) => TableCounters::decode(&raw),
-        None => Ok(TableCounters::default()),
-    }
+    Ok(tx
+        .with_value(&key, TableCounters::decode)?
+        .unwrap_or_default())
 }
 
 pub fn save_counters_tx(

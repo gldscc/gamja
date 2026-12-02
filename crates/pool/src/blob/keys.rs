@@ -9,6 +9,7 @@ pub(crate) const STAGE: u8 = b's';
 pub(crate) const SHARED_MANIFEST: u8 = b'n';
 const KIND_BYTES: usize = PREFIX.len() + 1;
 const BASE_BYTES: usize = KIND_BYTES + 8;
+pub(crate) const MANIFEST_PREFIX_BYTES: usize = BASE_BYTES + 16;
 pub(crate) const MANIFEST_KEY_BYTES: usize = BASE_BYTES + 24;
 fn key<const N: usize>(kind: u8, dataset: DatasetId, suffix: &[u8]) -> [u8; N] {
     let mut key = [0; N];
@@ -36,9 +37,12 @@ pub(crate) fn locator(dataset: DatasetId, handle: u64) -> [u8; BASE_BYTES + 8] {
 pub(crate) fn stage(dataset: DatasetId, operation: OperationId) -> [u8; BASE_BYTES + 16] {
     key(STAGE, dataset, &operation.0.to_be_bytes())
 }
-pub(crate) fn manifest_prefix(dataset: DatasetId, id: impl Into<ManifestId>) -> Vec<u8> {
+pub(crate) fn manifest_prefix(
+    dataset: DatasetId,
+    id: impl Into<ManifestId>,
+) -> [u8; MANIFEST_PREFIX_BYTES] {
     let id = id.into();
-    key::<{ BASE_BYTES + 16 }>(MANIFEST, dataset, &id.0.to_be_bytes()).to_vec()
+    key::<MANIFEST_PREFIX_BYTES>(MANIFEST, dataset, &id.0.to_be_bytes())
 }
 pub(crate) fn shared_manifest(dataset: DatasetId, id: ManifestId) -> [u8; BASE_BYTES + 16] {
     key(SHARED_MANIFEST, dataset, &id.0.to_be_bytes())
@@ -71,6 +75,16 @@ pub(crate) fn manifest_key(
     suffix[..16].copy_from_slice(&operation.0.to_be_bytes());
     suffix[16..].copy_from_slice(&offset.to_be_bytes());
     key(MANIFEST, dataset, &suffix)
+}
+pub(crate) fn manifest_key_inclusive(
+    dataset: DatasetId,
+    operation: impl Into<ManifestId>,
+    offset: u64,
+) -> [u8; MANIFEST_KEY_BYTES + 1] {
+    let base = manifest_key(dataset, operation, offset);
+    let mut inclusive = [0; MANIFEST_KEY_BYTES + 1];
+    inclusive[..MANIFEST_KEY_BYTES].copy_from_slice(&base);
+    inclusive
 }
 pub(crate) fn kind_prefix(kind: u8) -> [u8; KIND_BYTES] {
     let mut key = [0; KIND_BYTES];

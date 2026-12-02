@@ -264,22 +264,26 @@ pub(crate) fn remove_cold_bucket_tx(
     let Some(old_raw) = tx.get(&cold_key)? else {
         return Ok(());
     };
-    let bytes = if old_raw.first().copied() == Some(crate::engine::codec::ROW_TAG_CHUNKED) {
-        crate::engine::codec::decode_chunked_payload(&old_raw[1..], |k| tx.get(k))?
-    } else {
-        old_raw.clone()
+    let mut manifest = {
+        let bytes = crate::engine::codec::decode_raw_or_chunked_tx(tx, &old_raw)?;
+        ColdSparseManifest::decode(&bytes)?
     };
-    let mut manifest = ColdSparseManifest::decode(&bytes)?;
     if manifest.buckets.remove(&bucket_id).is_none() {
         return Ok(());
     }
     if manifest.buckets.is_empty() {
         cleanup_chunked_blob_tx(tx, Some(&old_raw), 0)?;
-        tx.delete(&cold_key)?;
+        tx.delete_owned(cold_key)?;
     } else {
         let encoded = manifest.encode()?;
-        let stored = encode_raw_or_chunked_tx(tx, table_id, &cold_key, &encoded, Some(&old_raw))?;
-        tx.put(&cold_key, &stored)?;
+        let stored = crate::engine::codec::encode_raw_or_chunked_owned_tx(
+            tx,
+            table_id,
+            &cold_key,
+            encoded,
+            Some(&old_raw),
+        )?;
+        tx.put_owned(cold_key, stored)?;
     }
     Ok(())
 }

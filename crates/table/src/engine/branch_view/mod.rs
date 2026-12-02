@@ -19,12 +19,15 @@ use crate::engine::codec::{
     ROW_TAG_CHUNKED, ROW_TAG_INLINE, ROW_TAG_OVERFLOW, corrupt, decode_item_bytes,
     parse_overflow_ptr,
 };
+use bytes::Bytes;
 use contracts::{
     branch::{AsOfPoint, BranchId, BranchRef, BranchSelector, BranchStatus},
     table::{Item, TableId},
 };
 use history_iter::HistoryRangeScanner;
-use keys::{BRANCH_HIST_PREFIX, branch_blob_chunk_key, branch_hist_prefix};
+use keys::{
+    BRANCH_HIST_PREFIX, branch_blob_chunk_key, branch_hist_prefix, decode_overlay_value_owner,
+};
 use merge_iter::{BaseRangeScanner, MergeLayer, OverlayRangeScanner, ScanRange};
 use model::{Error, Result};
 use volume::Snapshot;
@@ -79,11 +82,11 @@ impl ResolvedBranchView {
         Ok(Self { chain, as_of_gen })
     }
 
-    pub(crate) fn get_key(&self, snap: &Snapshot, user_key: &[u8]) -> Result<Option<Vec<u8>>> {
+    pub(crate) fn get_key(&self, snap: &Snapshot, user_key: &[u8]) -> Result<Option<Bytes>> {
         for bid in &self.chain {
             let okey = branch_overlay_key(bid, user_key)?;
             if let Some(raw) = snap.get(&okey)? {
-                return Ok(decode_overlay_value(&raw)?.map(<[u8]>::to_vec));
+                return decode_overlay_value_owner(raw);
             }
         }
         read_base_at(snap, self.as_of_gen, user_key)
@@ -193,15 +196,24 @@ impl ResolvedBranchView {
             let Some(chosen_idx) = best_idx else {
                 break;
             };
-            let (chosen_key, resolved_val) = layers[chosen_idx].take_head();
-            for layer in &mut layers[chosen_idx + 1..] {
-                if layer.head_key() == Some(chosen_key.as_slice()) {
-                    layer.discard_head();
+            let (left, right) = layers.split_at_mut(chosen_idx + 1);
+            let chosen = &mut left[chosen_idx];
+            let should_continue = {
+                let Some((chosen_key, resolved_val)) = chosen.head_entry() else {
+                    break;
+                };
+                for layer in right {
+                    if layer.head_key() == Some(chosen_key) {
+                        layer.discard_head();
+                    }
                 }
-            }
-            if let Some(live_val) = resolved_val
-                && !visit(&chosen_key, &live_val)?
-            {
+                match resolved_val {
+                    Some(live_val) => visit(chosen_key, live_val)?,
+                    None => true,
+                }
+            };
+            chosen.discard_head();
+            if !should_continue {
                 break;
             }
         }
@@ -209,9 +221,9 @@ impl ResolvedBranchView {
     }
 }
 
-fn read_base_at(snap: &Snapshot, as_of_gen: u64, key: &[u8]) -> Result<Option<Vec<u8>>> {
+fn read_base_at(snap: &Snapshot, as_of_gen: u64, key: &[u8]) -> Result<Option<Bytes>> {
     if snap.generation() == as_of_gen {
-        return Ok(snap.get(key)?.map(|v| v.as_slice().to_vec()));
+        return Ok(snap.get(key)?.map(Bytes::from_owner));
     }
     if snap.may_contain_prefix(BRANCH_HIST_PREFIX) {
         let hist_pfx = branch_hist_prefix(key)?;
@@ -220,10 +232,10 @@ fn read_base_at(snap: &Snapshot, as_of_gen: u64, key: &[u8]) -> Result<Option<Ve
         if let Some((hkey, hval)) = page.entries.first()
             && hkey.starts_with(&hist_pfx)
         {
-            return Ok(decode_overlay_value(hval)?.map(<[u8]>::to_vec));
+            return Ok(decode_overlay_value(hval)?.map(Bytes::copy_from_slice));
         }
     }
-    Ok(snap.get(key)?.map(|v| v.as_slice().to_vec()))
+    Ok(snap.get(key)?.map(Bytes::from_owner))
 }
 
 #[cfg(test)]
