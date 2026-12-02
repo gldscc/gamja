@@ -1,4 +1,5 @@
 use super::token_bucket::{AtomicTokenBucket, RateLimitDecision};
+use crate::PoolStorageAccess;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -272,6 +273,44 @@ impl QuotaEnforcer {
             iops_limit,
             bandwidth_limit,
         })
+    }
+
+    /// Query aggregate `(committed_bytes, total_capacity_bytes)` from a [`PoolStorageAccess`] port
+    /// without coupling [`QuotaEnforcer`] to `Pool` internals.
+    pub fn storage_capacity(storage: &dyn PoolStorageAccess) -> Result<(u64, u64)> {
+        let stats = storage.storage_stats()?;
+        let mut committed = 0u64;
+        let mut capacity = 0u64;
+        for dev in &stats.devices {
+            committed = committed.saturating_add(dev.committed_tail);
+            capacity = capacity.saturating_add(dev.capacity);
+        }
+        Ok((committed, capacity))
+    }
+
+    /// Admit a prospective write against both the [`PoolStorageAccess`] availability gate
+    /// (failing closed while fenced or draining) and this enforcer's quota/rate rules.
+    pub fn admit_write_for_storage(
+        &self,
+        storage: &dyn PoolStorageAccess,
+        scope: &QuotaScope,
+        add_logical_bytes: u64,
+        add_physical_bytes: u64,
+        io_bytes: u64,
+        now_ms: u64,
+    ) -> Result<QuotaAdmission> {
+        if storage.is_fenced() || storage.is_draining() {
+            return Err(Error::ResourceExhausted(
+                "pool storage is fenced or draining".into(),
+            ));
+        }
+        self.admit_write(
+            scope,
+            add_logical_bytes,
+            add_physical_bytes,
+            io_bytes,
+            now_ms,
+        )
     }
 }
 

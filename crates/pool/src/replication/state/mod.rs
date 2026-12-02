@@ -31,12 +31,14 @@ pub const PENDING_SHARD_DELETE_PREFIX: &[u8] = b"\x80repl/pending-shard-delete/v
 pub const MANIFEST_MUTATION_MAGIC: &[u8; 4] = b"RPL1";
 pub const MANIFEST_MUTATION_BYTES: usize = 4 + 16 + 8 + 1;
 pub const META_CODEC_MAGIC: &[u8; 4] = b"RPM1";
-pub const META_BINARY_BYTES: usize = 4 + 2 + 16 + 16 + 8 + 8 + 8;
+pub const META_BINARY_BYTES: usize =
+    4 + 2 + 16 + 16 + 8 + 8 + 8 + model::binary::BLAKE3_TRAILER_LEN;
 pub const MANIFEST_CODEC_MAGIC: &[u8; 4] = b"RSM1";
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_MANIFEST_SCAN_LIMIT: usize = 1024;
 pub const PENDING_DELETE_CODEC_MAGIC: &[u8; 4] = b"RPD1";
-pub const PENDING_DELETE_BINARY_BYTES: usize = 4 + 2 + 16 + 1 + 16 + 8 + 8 + 1 + 8;
+pub const PENDING_DELETE_BINARY_BYTES: usize =
+    4 + 2 + 16 + 1 + 16 + 8 + 8 + 1 + 8 + model::binary::BLAKE3_TRAILER_LEN;
 pub const MAX_PENDING_DELETE_BYTES: usize = 4 * 1024;
 pub const MAX_PENDING_DELETE_SCAN_LIMIT: usize = 4096;
 

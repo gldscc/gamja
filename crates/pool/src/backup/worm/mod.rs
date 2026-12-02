@@ -11,9 +11,9 @@ pub use roots::{
 
 use self::{
     codec::{
-        WORM_BLOCK_BYTES, WormObjectEntry, WormSnapshotHeader, append_manifest_and_pin_writes,
-        build_and_validate_lock_record, encode_worm_objects, sort_and_validate_objects,
-        verify_and_assemble_object,
+        WORM_BLOCK_BYTES, append_manifest_and_pin_writes, build_and_validate_lock_record,
+        decode_worm_lock, decode_worm_object_entry, decode_worm_snapshot_header, encode_worm_lock,
+        encode_worm_objects, sort_and_validate_objects, verify_and_assemble_object,
     },
     roots::{
         encode_receipt, list_worm_locks_from_snapshot, worm_blk_prefix, worm_lock_key,
@@ -22,7 +22,7 @@ use self::{
     },
 };
 use super::RestoredObject;
-use crate::roots::RootReason;
+use crate::{IntoPoolStorageAccess, PoolStorageAccess, roots::RootReason};
 use contracts::{ObjectService, security_shield::WormLockRecord};
 use model::{DatasetId, Error, MutexExt, ObjectCondition, PreparedReceipt, Result};
 use std::{
@@ -63,30 +63,35 @@ pub struct RestoredWormSnapshot {
     pub manifest_blake3_hex: String,
 }
 
-/// Persistent fail-closed WORM lock manager backed by `volume::Store`.
+/// Persistent fail-closed WORM lock manager decoupled behind [`PoolStorageAccess`].
 pub struct WormLockStore {
-    store: Arc<Store>,
+    storage: Arc<dyn PoolStorageAccess>,
     /// Temporary pre-infection `Snapshot` handles captured before sealing and released on seal.
     pinned_snapshots: Mutex<BTreeMap<u64, Arc<Snapshot>>>,
 }
 
 impl WormLockStore {
-    /// Attach a WORM lock store to an existing `volume::Store`.
-    pub fn new(store: Arc<Store>) -> Self {
+    /// Attach a WORM lock store to any [`PoolStorageAccess`] implementation (such as `Arc<Pool>` or `Arc<Store>`).
+    pub fn new(storage: impl IntoPoolStorageAccess) -> Self {
         Self {
-            store,
+            storage: storage.into_storage_access(),
             pinned_snapshots: Mutex::new(BTreeMap::new()),
         }
     }
 
-    /// Borrow the underlying `volume::Store`.
-    pub fn store(&self) -> &Arc<Store> {
-        &self.store
+    /// Borrow the underlying [`PoolStorageAccess`] port.
+    pub fn storage(&self) -> &Arc<dyn PoolStorageAccess> {
+        &self.storage
+    }
+
+    /// Clone the underlying `volume::Store` handle via [`PoolStorageAccess::raw_volume_store`].
+    pub fn store(&self) -> Arc<Store> {
+        self.storage.raw_volume_store()
     }
 
     /// Capture and pin a clean baseline `Snapshot` at its current generation in memory.
     pub fn capture_baseline_snapshot(&self) -> Result<u64> {
-        let snap = Arc::new(self.store.snapshot()?);
+        let snap = Arc::new(self.storage.snapshot()?);
         let gen_num = snap.generation();
         self.pinned_snapshots
             .lock_or_recover()
@@ -98,7 +103,7 @@ impl WormLockStore {
     pub fn seal_worm_snapshot(&self, req: &SealWormSnapshotReq) -> Result<WormLockRecord> {
         let record = build_and_validate_lock_record(req)?;
         let lock_key = worm_lock_key(&record.lock_id);
-        if self.store.get(&lock_key)?.is_some() {
+        if self.storage.get(&lock_key)?.is_some() {
             return Err(Error::Conflict(format!(
                 "WORM lock '{}' already exists and is immutable",
                 record.lock_id
@@ -107,7 +112,7 @@ impl WormLockStore {
 
         let sorted_objects = sort_and_validate_objects(&req.objects)?;
         let mut kv_writes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let (object_count, total_bytes, manifest_blake3_hex) =
+        let (object_count, total_bytes, manifest_blake3) =
             encode_worm_objects(&record.lock_id, &sorted_objects, &mut kv_writes)?;
 
         let receipts = self.collect_worm_receipts(req, record.base_generation)?;
@@ -122,7 +127,7 @@ impl WormLockStore {
             &record,
             object_count,
             total_bytes,
-            manifest_blake3_hex,
+            manifest_blake3,
             &mut kv_writes,
         )?;
 
@@ -155,8 +160,8 @@ impl WormLockStore {
     }
 
     fn commit_worm_lock_record(&self, lock_key: &[u8], record: &WormLockRecord) -> Result<()> {
-        let encoded_lock = serde_json::to_vec(record).map_err(|e| Error::Backend(Box::new(e)))?;
-        self.store.transaction_wait(WRITE_WAIT, |tx| {
+        let encoded_lock = encode_worm_lock(record)?;
+        self.storage.write_tx_wait(WRITE_WAIT, &mut |tx| {
             if tx.get(lock_key)?.is_some() {
                 return Err(Error::Conflict(format!(
                     "WORM lock '{}' already exists and is immutable",
@@ -170,18 +175,15 @@ impl WormLockStore {
     /// Fetch a persisted [`WormLockRecord`] by `lock_id`.
     pub fn get_worm_lock(&self, lock_id: &str) -> Result<WormLockRecord> {
         let key = worm_lock_key(lock_id);
-        let Some(raw) = self.store.get(&key)? else {
+        let Some(raw) = self.storage.get(&key)? else {
             return Err(Error::NotFound);
         };
-        let record: WormLockRecord = serde_json::from_slice(&raw)
-            .map_err(|_| Error::Corruption("corrupt WORM lock record".into()))?;
-        record.validate()?;
-        Ok(record)
+        decode_worm_lock(&raw)
     }
 
     /// List all persisted WORM locks sorted by `lock_id`.
     pub fn list_worm_locks(&self) -> Result<Vec<WormLockRecord>> {
-        let snap = self.store.snapshot()?;
+        let snap = self.storage.snapshot()?;
         list_worm_locks_from_snapshot(&snap)
     }
 
@@ -194,13 +196,12 @@ impl WormLockStore {
             return Err(Error::Unauthorized);
         }
 
-        self.store.transaction_wait(WRITE_WAIT, |tx| {
+        self.storage.write_tx_wait(WRITE_WAIT, &mut |tx| {
             let lock_key = worm_lock_key(lock_id);
             let Some(raw) = tx.get(&lock_key)? else {
                 return Err(Error::NotFound);
             };
-            let current: WormLockRecord = serde_json::from_slice(&raw)
-                .map_err(|_| Error::Corruption("corrupt WORM lock record".into()))?;
+            let current = decode_worm_lock(&raw)?;
             if !current.can_expire_at(now_ms) {
                 return Err(Error::Unauthorized);
             }
@@ -235,13 +236,12 @@ impl WormLockStore {
     /// failing closed with [`Error::Corruption`] on any tampering or missing data.
     pub fn restore_from_worm_lock(&self, lock_id: &str) -> Result<RestoredWormSnapshot> {
         let lock = self.get_worm_lock(lock_id)?;
-        let snap = self.store.snapshot()?;
+        let snap = self.storage.snapshot()?;
         let header_raw = snap
             .get(&worm_snap_key(lock_id))?
             .ok_or_else(|| Error::Corruption("missing WORM snapshot manifest header".into()))?;
-        let header: WormSnapshotHeader = serde_json::from_slice(&header_raw)
-            .map_err(|_| Error::Corruption("corrupt WORM snapshot manifest header".into()))?;
-        if header.version != 1 || header.lock_id != lock.lock_id {
+        let header = decode_worm_snapshot_header(&header_raw)?;
+        if header.lock_id != lock.lock_id || header.snapshot_id != lock.snapshot_id {
             return Err(Error::Corruption(
                 "WORM snapshot manifest header mismatch".into(),
             ));
@@ -258,8 +258,7 @@ impl WormLockStore {
             manifest_hasher.update(&idx.to_be_bytes());
             manifest_hasher.update(&entry_raw);
 
-            let entry: WormObjectEntry = serde_json::from_slice(&entry_raw)
-                .map_err(|_| Error::Corruption("corrupt WORM object entry".into()))?;
+            let entry = decode_worm_object_entry(&entry_raw)?;
             let buf = verify_and_assemble_object(&snap, lock_id, &entry)?;
             verified_bytes = verified_bytes.saturating_add(entry.total_bytes);
             restored_objects.push(RestoredObject {
@@ -270,8 +269,8 @@ impl WormLockStore {
             });
         }
 
-        let actual_manifest_hex = manifest_hasher.finalize().to_hex().to_string();
-        if actual_manifest_hex != header.manifest_blake3_hex || verified_bytes != header.total_bytes
+        if manifest_hasher.finalize().as_bytes() != &header.manifest_blake3
+            || verified_bytes != header.total_bytes
         {
             return Err(Error::Corruption(
                 "WORM snapshot manifest checksum or byte total mismatch".into(),
@@ -282,7 +281,7 @@ impl WormLockStore {
             lock,
             verified_objects: restored_objects.len(),
             verified_bytes,
-            manifest_blake3_hex: header.manifest_blake3_hex,
+            manifest_blake3_hex: header.manifest_blake3_hex(),
             objects: restored_objects,
         })
     }
@@ -311,13 +310,9 @@ impl WormLockStore {
         if entries.is_empty() {
             return Ok(());
         }
-        let max_ops = self
-            .store
-            .limits()
-            .max_write_operations
-            .saturating_sub(2)
-            .max(1);
-        let max_bytes = (self.store.limits().max_write_bytes / 2).max(WORM_BLOCK_BYTES + 1024);
+        let limits = self.storage.limits();
+        let max_ops = limits.max_write_operations.saturating_sub(2).max(1);
+        let max_bytes = (limits.max_write_bytes / 2).max(WORM_BLOCK_BYTES + 1024);
 
         let mut start = 0usize;
         while start < entries.len() {
@@ -332,7 +327,7 @@ impl WormLockStore {
                 end += 1;
             }
             let slice = &entries[start..end];
-            self.store.transaction_wait(WRITE_WAIT, |tx| {
+            self.storage.write_tx_wait(WRITE_WAIT, &mut |tx| {
                 for (k, v) in slice {
                     tx.put(k, v)?;
                 }
@@ -345,14 +340,14 @@ impl WormLockStore {
 
     fn delete_prefix_batches(&self, prefix: &[u8]) -> Result<()> {
         let batch_limit = self
-            .store
+            .storage
             .limits()
             .max_write_operations
             .saturating_sub(2)
             .clamp(1, SCAN_PAGE);
         let mut cursor: Option<Vec<u8>> = None;
         loop {
-            let snap = self.store.snapshot()?;
+            let snap = self.storage.snapshot()?;
             if !snap.may_contain_prefix(prefix) {
                 break;
             }
@@ -364,7 +359,7 @@ impl WormLockStore {
             if let Some(last) = keys_to_del.last() {
                 cursor = Some(last.clone());
             }
-            self.store.transaction_wait(WRITE_WAIT, |tx| {
+            self.storage.write_tx_wait(WRITE_WAIT, &mut |tx| {
                 for key in &keys_to_del {
                     tx.delete(key)?;
                 }

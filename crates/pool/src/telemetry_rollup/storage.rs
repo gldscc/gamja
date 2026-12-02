@@ -1,7 +1,10 @@
 use super::{
     DownsampleReport, FlushReport, RollupBucket, RollupResolution, TelemetryRollupStore,
     decode_rollup_key, encode_rollup_key,
-    types::{RingRollupEnvelope, decode_bucket, is_expired, is_transient_store_unavailable},
+    types::{
+        RingRollupEnvelope, decode_bucket, decode_ring_envelope, encode_bucket,
+        encode_ring_envelope, is_expired, is_transient_store_unavailable,
+    },
 };
 use model::{Error, Result};
 use std::{collections::BTreeMap, sync::atomic::Ordering};
@@ -15,12 +18,12 @@ impl TelemetryRollupStore {
         }
 
         let mut report = FlushReport::default();
-        if self.store.is_fenced() || self.store.is_draining() {
+        if self.storage.is_fenced() || self.storage.is_draining() {
             report.spilled_to_ring = self.spill_buckets_to_ring(&buckets)?;
             return Ok(report);
         }
 
-        let batch_limit = crate::owner::checkpoint_batch_limit(&self.store);
+        let batch_limit = self.storage.checkpoint_batch_limit();
         for chunk in buckets.chunks(batch_limit) {
             match self.write_buckets_nonblocking(chunk, true) {
                 Ok(n) => report.flushed_to_store += n,
@@ -47,7 +50,7 @@ impl TelemetryRollupStore {
 
     fn append_replayed_ring_buckets(&self, buckets: &mut Vec<RollupBucket>) {
         // Also drain any previously spilled rollups from `telemetry.ring` when store is writable.
-        if self.store.is_fenced() || self.store.is_draining() {
+        if self.storage.is_fenced() || self.storage.is_draining() {
             return;
         }
         let last_seq = self.replayed_ring_seq.load(Ordering::Acquire);
@@ -55,7 +58,7 @@ impl TelemetryRollupStore {
             return;
         };
         for rec in spilled {
-            if let Ok(env) = serde_json::from_slice::<RingRollupEnvelope>(&rec.payload)
+            if let Ok(env) = decode_ring_envelope(&rec.payload)
                 && env.kind == 1
             {
                 buckets.push(env.bucket);
@@ -70,11 +73,11 @@ impl TelemetryRollupStore {
         report.flushed_1m = flush.flushed_to_store;
         report.spilled_to_ring = flush.spilled_to_ring;
 
-        if self.store.is_fenced() || self.store.is_draining() {
+        if self.storage.is_fenced() || self.storage.is_draining() {
             return Ok(report);
         }
 
-        let batch_limit = crate::owner::checkpoint_batch_limit(&self.store);
+        let batch_limit = self.storage.checkpoint_batch_limit();
         let Some(w5) = self.aggregate_resolution(
             RollupResolution::OneMinute,
             RollupResolution::FiveMinutes,
@@ -192,7 +195,7 @@ impl TelemetryRollupStore {
         cursor: Option<&[u8]>,
         mut on_row: impl FnMut(u64, &str, &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        let snap = self.store.snapshot()?;
+        let snap = self.storage.snapshot()?;
         let mut rows = snap.export(cursor.or(Some(resolution.prefix())))?;
         while let Some(row) = rows.next_row()? {
             if !row.key().starts_with(resolution.prefix()) {
@@ -213,8 +216,9 @@ impl TelemetryRollupStore {
         buckets: &[RollupBucket],
         merge_existing: bool,
     ) -> Result<usize> {
-        self.store.transaction(|tx| {
-            let mut count = 0usize;
+        let mut count = 0usize;
+        self.storage.write_tx(&mut |tx| {
+            count = 0;
             for bucket in buckets {
                 let key =
                     encode_rollup_key(bucket.resolution, bucket.bucket_start_ms, &bucket.metric);
@@ -224,8 +228,7 @@ impl TelemetryRollupStore {
                     existing.merge(bucket);
                     merged = existing;
                 }
-                let val = serde_json::to_vec(&merged)
-                    .map_err(|_| Error::InvalidArgument("failed to encode rollup bucket"))?;
+                let val = encode_bucket(&merged)?;
                 if merge_existing {
                     tx.put(&key, &val)?;
                 } else {
@@ -233,8 +236,9 @@ impl TelemetryRollupStore {
                 }
                 count += 1;
             }
-            Ok(count)
-        })
+            Ok(())
+        })?;
+        Ok(count)
     }
 
     fn prune_resolution(
@@ -256,13 +260,13 @@ impl TelemetryRollupStore {
         })?;
         let mut deleted = 0usize;
         for chunk in expired_keys.chunks(batch_limit) {
-            match self.store.transaction(|tx| {
+            match self.storage.write_tx(&mut |tx| {
                 for key in chunk {
                     tx.delete(key)?;
                 }
-                Ok(chunk.len())
+                Ok(())
             }) {
-                Ok(n) => deleted += n,
+                Ok(()) => deleted += chunk.len(),
                 Err(err) if is_transient_store_unavailable(&err) => break,
                 Err(err) => return Err(err),
             }
@@ -273,11 +277,10 @@ impl TelemetryRollupStore {
     fn spill_buckets_to_ring(&self, buckets: &[RollupBucket]) -> Result<usize> {
         let mut spilled = 0usize;
         for bucket in buckets {
-            let payload = serde_json::to_vec(&RingRollupEnvelope {
+            let payload = encode_ring_envelope(&RingRollupEnvelope {
                 kind: 1,
                 bucket: bucket.clone(),
-            })
-            .map_err(|_| Error::InvalidArgument("failed to encode ring rollup envelope"))?;
+            })?;
             if self
                 .ring
                 .try_append(bucket.bucket_start_ms, &payload)?

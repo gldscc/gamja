@@ -8,7 +8,7 @@ mod tier2;
 #[cfg(test)]
 mod tests;
 
-use crate::replication::ManifestStore;
+use crate::{IntoPoolStorageAccess, PoolStorageAccess, replication::ManifestStore};
 use contracts::{
     events::{CloudEvent, EventSeverity},
     replication::{ReplicaId, ShardStore},
@@ -22,7 +22,6 @@ use std::{
     },
     time::{SystemTime, UNIX_EPOCH},
 };
-use volume::Store;
 
 const DEFAULT_MAX_EXTENTS_PER_TICK: usize = 1024;
 const DEFAULT_MAX_STRIPES_PER_TICK: usize = 64;
@@ -78,27 +77,35 @@ struct ScrubCursors {
     stripe_after: Option<contracts::replication::SegmentId>,
 }
 
-/// Bounded `P2` idle bit-rot scrubber verifying committed payload extents and Tier 2 shards.
+/// Bounded `P2` idle bit-rot scrubber decoupled behind [`PoolStorageAccess`],
+/// verifying committed payload extents and Tier 2 shards.
 pub struct BitRotScrubber {
-    store: Arc<Store>,
+    storage: Arc<dyn PoolStorageAccess>,
     config: ScrubConfig,
     cursors: Mutex<ScrubCursors>,
     event_seq: AtomicU64,
 }
 
 impl BitRotScrubber {
-    pub fn new(store: Arc<Store>) -> Result<Self> {
-        Self::with_config(store, ScrubConfig::default())
+    /// Construct a scrubber using any [`PoolStorageAccess`] implementation (e.g. `Arc<Pool>` or `Arc<volume::Store>`).
+    pub fn new(storage: impl IntoPoolStorageAccess) -> Result<Self> {
+        Self::with_config(storage, ScrubConfig::default())
     }
 
-    pub fn with_config(store: Arc<Store>, config: ScrubConfig) -> Result<Self> {
+    /// Construct a scrubber with an explicit [`ScrubConfig`] over a [`PoolStorageAccess`] port.
+    pub fn with_config(storage: impl IntoPoolStorageAccess, config: ScrubConfig) -> Result<Self> {
         config.validate()?;
         Ok(Self {
-            store,
+            storage: storage.into_storage_access(),
             config,
             cursors: Mutex::new(ScrubCursors::default()),
             event_seq: AtomicU64::new(1),
         })
+    }
+
+    /// Borrow the underlying [`PoolStorageAccess`] port.
+    pub fn storage(&self) -> &Arc<dyn PoolStorageAccess> {
+        &self.storage
     }
 
     pub fn config(&self) -> &ScrubConfig {
