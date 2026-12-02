@@ -23,7 +23,7 @@ pub(crate) fn build_doctor_report(consensus: &ConsensusEngine) -> Result<DoctorR
     let now_ms = unix_now_ms();
     let store = consensus.store();
     let meta = store.raft_meta();
-    let agents = consensus.liveness().merge_agents(store.list_agents()?);
+    let agents = consensus.ephemeral().merge_agents(store.list_agents()?);
     let groups = store.list_replica_groups_arc()?;
     let dlq = store.list_hook_dlq()?;
     let mut checks = Vec::new();
@@ -207,7 +207,7 @@ pub(crate) fn build_preflight_report(consensus: &ConsensusEngine) -> Result<Pref
 pub(crate) fn build_topology_plan(consensus: &ConsensusEngine) -> Result<TopologyPlanReport> {
     let store = consensus.store();
     let meta = store.raft_meta();
-    let agents = consensus.liveness().merge_agents(store.list_agents()?);
+    let agents = consensus.ephemeral().merge_agents(store.list_agents()?);
     let groups = store.list_replica_groups_arc()?;
     let raw_policies = store.list_placement_policies()?;
 
@@ -311,7 +311,7 @@ pub(crate) fn build_upgrade_plan(
 ) -> Result<UpgradePlanReport> {
     let store = consensus.store();
     let gate = store.feature_gate();
-    let agents = consensus.liveness().merge_agents(store.list_agents()?);
+    let agents = consensus.ephemeral().merge_agents(store.list_agents()?);
     let groups = store.list_replica_groups_arc()?;
 
     let mut versions: Vec<&str> = agents
@@ -394,7 +394,7 @@ pub(crate) fn verify_and_activate_upgrade(
     let _ = consensus.require_leader()?;
     let store = consensus.store();
     let mut gate = (*store.feature_gate()).clone();
-    let agents = consensus.liveness().merge_agents(store.list_agents()?);
+    let agents = consensus.ephemeral().merge_agents(store.list_agents()?);
     let groups = store.list_replica_groups_arc()?;
 
     let mut issues = Vec::new();

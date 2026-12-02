@@ -48,12 +48,14 @@ pub use rpc::http_json::{
 };
 pub use server::{
     AuthMode, BlockAdminPeer, BlockServices, CatalogServices, ControlPlaneServices,
-    ControllerHandler, ControllerHttpRequest, ControllerHttpResponse, DataPlaneServices,
-    FilesAdmissionHook, FilesDatasetResolver, FilesServices, MemoryReserve, MultiplexServices,
-    MultiplexServicesBuilder, ObjectScopeResolver, ObjectServices, ReplicationPlaneServices,
-    ServerConfig, ServerHandle, StateNamespaceResolver, StateServices, TableServices,
-    TableSplitPort, start_blob, start_block, start_block_tls, start_controller_tls, start_metadata,
-    start_multiplex, start_multiplex_tls, start_objects, start_objects_tls,
+    ControllerHandler, ControllerHttpRequest, ControllerHttpResponse, CustomRouteFuture,
+    CustomRouteHandler, DataPlaneServices, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute,
+    FilesAdmissionHook, FilesDatasetResolver, FilesServices, MAX_EXTENSION_PATH_LEN, MemoryReserve,
+    MultiplexRouter, MultiplexServices, MultiplexServicesBuilder, ObjectScopeResolver,
+    ObjectServices, QosTier, ReplicationPlaneServices, RpcServiceExtension, ServerConfig,
+    ServerHandle, StateNamespaceResolver, StateServices, TableServices, TableSplitPort, start_blob,
+    start_block, start_block_tls, start_controller_tls, start_metadata, start_multiplex,
+    start_multiplex_tls, start_objects, start_objects_tls,
 };
 pub use wire::table::{is_partition_moved_error, is_partition_retryable_error};
 

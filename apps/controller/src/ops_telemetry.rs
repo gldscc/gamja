@@ -1,6 +1,9 @@
 //! Cluster-wide telemetry rollup + 3-band overview aggregation for `gamja-controller`.
 
-use crate::consensus::ConsensusEngine;
+use crate::{
+    consensus::ConsensusEngine,
+    planes::{DurableControlPlane, EphemeralControlPlane},
+};
 use contracts::{
     agent::NodeState,
     ops::{
@@ -17,8 +20,16 @@ pub(crate) fn build_cluster_telemetry(
     consensus: &ConsensusEngine,
     window: RollupWindow,
 ) -> Result<ClusterTelemetrySummary> {
-    let store = consensus.store();
-    let agents = consensus.liveness().merge_agents(store.list_agents()?);
+    consensus.ephemeral().cluster_telemetry(consensus, window)
+}
+
+pub(crate) fn build_cluster_telemetry_from_planes(
+    durable: &dyn DurableControlPlane,
+    ephemeral: &dyn EphemeralControlPlane,
+    window: RollupWindow,
+) -> Result<ClusterTelemetrySummary> {
+    let store = durable.store();
+    let agents = ephemeral.merge_agents(store.list_agents()?);
     let now_ms = unix_now_ms();
 
     let mut healthy_nodes = 0usize;

@@ -57,8 +57,8 @@ pub(super) fn handle_agent_heartbeat(
         req.status.in_flight_maintenance.clone()
     };
 
-    // Record volatile liveness/telemetry in Leader RAM (0 Raft WAL fsyncs, 0 revision bumps).
-    state.consensus.liveness().record_heartbeat(
+    // Record volatile liveness/telemetry in EphemeralControlPlane RAM (0 Raft WAL fsyncs, 0 revision bumps).
+    state.ephemeral.record_heartbeat(
         req.status.replica_id,
         &req.status.node_id,
         now_ms,
@@ -149,8 +149,7 @@ fn apply_gray_failure_brake(
     status: &AgentStatus,
 ) -> NodeState {
     let all_agents = state
-        .consensus
-        .liveness()
+        .ephemeral
         .merge_agents(store.list_agents().unwrap_or_default());
     let all_groups = store.list_replica_groups().unwrap_or_default();
     let decision = autopilot::evaluate_gray_failure_brake(

@@ -33,6 +33,7 @@ use crate::{
     },
     consensus::ConsensusEngine,
     failover,
+    planes::EphemeralControlPlane,
     svc::autopilot,
     tree,
 };
@@ -73,6 +74,7 @@ const SNAPSHOT_ROLES: &[PeerRole] = &[
 
 pub(crate) struct ApiState {
     pub(crate) consensus: Arc<ConsensusEngine>,
+    pub(crate) ephemeral: Arc<dyn EphemeralControlPlane>,
     /// Serializes CA serial allocation + leaf signing + quorum commit so concurrent enrollments
     /// never collide on `next_serial`.
     pub(crate) ca_sign_lock: Mutex<()>,
@@ -80,8 +82,10 @@ pub(crate) struct ApiState {
 
 /// Build the async [`ControllerHandler`] mounted on `:7443`.
 pub fn build_handler(consensus: Arc<ConsensusEngine>) -> Arc<ControllerHandler> {
+    let ephemeral = Arc::clone(consensus.ephemeral());
     let state = Arc::new(ApiState {
         consensus,
+        ephemeral,
         ca_sign_lock: Mutex::new(()),
     });
     Arc::new(move |req: ControllerHttpRequest| {

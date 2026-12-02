@@ -11,12 +11,14 @@ mod listener;
 mod metadata;
 mod objects;
 pub(crate) mod rbac;
+mod registry;
 pub(crate) mod routes;
 mod services;
 mod state;
 mod table;
 pub(crate) mod work;
 
+pub use crate::rpc::frame::QosTier;
 pub use config::{
     BlockAdminPeer, ControllerHandler, ControllerHttpRequest, ControllerHttpResponse,
     MemoryReserve, ServerConfig,
@@ -30,6 +32,10 @@ pub use listener::{
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use listener::{start_control, start_replication_server};
 pub use rbac::AuthMode;
+pub use registry::{
+    CustomRouteFuture, CustomRouteHandler, ExtensionContext, ExtensionRbacPolicy, ExtensionRoute,
+    MAX_EXTENSION_PATH_LEN, MultiplexRouter, RpcServiceExtension,
+};
 pub use services::{
     BlockServices, CatalogServices, ControlPlaneServices, DataPlaneServices, FilesAdmissionHook,
     FilesDatasetResolver, FilesServices, MultiplexServices, MultiplexServicesBuilder,

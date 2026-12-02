@@ -115,7 +115,7 @@ where
         return error_response(err);
     }
     if let Some(evt) = mutation.event {
-        consensus.events().emit(evt.clone());
+        consensus.ephemeral().emit_event(evt.clone());
         let _ = consensus.propose(ControllerCommand::RecordOutboxEvent {
             created_at_ms: evt.time_ms,
             event: evt,

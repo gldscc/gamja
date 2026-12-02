@@ -1061,3 +1061,58 @@ fn loopback_bearer_auth_and_prometheus_metrics_health_endpoints() -> Result<()> 
     msrv.shutdown()?;
     fx.server.shutdown()
 }
+
+#[test]
+fn mtls_builder_mounts_custom_rpc_service_extension_alongside_builtin_services() -> Result<()> {
+    use transport::{
+        ExtensionContext, ExtensionRbacPolicy, ExtensionRoute, MultiplexRouter, QosTier,
+        RpcServiceExtension,
+    };
+
+    struct HealthPlugin;
+    impl RpcServiceExtension for HealthPlugin {
+        fn name(&self) -> &str {
+            "custom-health-plugin"
+        }
+
+        fn register(&self, router: &mut MultiplexRouter) -> Result<()> {
+            router.register(
+                ExtensionRoute::new(
+                    "/v1/ext/health",
+                    ExtensionRbacPolicy::roles([PeerRole::Console]),
+                    Arc::new(|_ctx: ExtensionContext| async move { Ok(Bytes::from_static(b"ok")) }),
+                )
+                .with_qos(QosTier::P0)
+                .with_max_body_bytes(1024),
+            )?;
+            Ok(())
+        }
+    }
+
+    let pki = TestCerts::new("Gamja-Ext-Builder-CA")?;
+    let srv_cert = pki.issue(PeerRole::Agent, "agent-plugin-1")?;
+    let console = pki.issue(PeerRole::Console, "console-plugin-1")?;
+
+    let services = MultiplexServices::builder()
+        .with_agent_admin(Arc::new(MockAdmin::new()))
+        .with_extension(&HealthPlugin)?
+        .build();
+    assert_eq!(services.extensions.len(), 1);
+    assert_eq!(
+        services.extensions.qos_for_path("/v1/ext/health"),
+        Some(QosTier::P0)
+    );
+    assert!(matches!(
+        MultiplexServices::builder()
+            .with_extension(&HealthPlugin)?
+            .with_extension(&HealthPlugin),
+        Err(Error::Conflict(_))
+    ));
+
+    let server = srv_cert.serve(ServerConfig::mtls(mtls_addr()), services)?;
+    assert_eq!(
+        console.agent(server.address())?.status()?.node_id,
+        "agent-1"
+    );
+    server.shutdown()
+}

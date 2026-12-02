@@ -169,6 +169,7 @@ impl ServerConfig {
                 "invalid RPC connection, worker, timeout or stream limit",
             ));
         }
+        services.extensions.validate_all()?;
         Ok(())
     }
 }

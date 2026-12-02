@@ -723,20 +723,20 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
     // Backdate leader_elected_at_ms so expired_ts is not clamped by initial leader timestamp,
     // wait out the 10ms leader grace window, then refresh r_new and r_fol right before reconcile_once
     // so CPU load can never cause false expiry of healthy followers.
-    let liveness = node.consensus().liveness();
-    liveness.on_become_leader(expired_ts);
+    let ephemeral = node.ephemeral();
+    ephemeral.on_become_leader(expired_ts);
     let wait_rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
     assert!(
         wait_until_rt(&wait_rt, Duration::from_secs(1), || {
-            !liveness.in_leader_grace_window()
+            !ephemeral.in_leader_grace_window()
         }),
         "10ms leader grace window must elapse"
     );
     let fresh_ms = unix_now_ms();
-    liveness.record_alive(r_new, "writer-new", fresh_ms);
-    liveness.record_alive(r_fol, "writer-fol", fresh_ms);
+    ephemeral.record_alive(r_new, "writer-new", fresh_ms);
+    ephemeral.record_alive(r_fol, "writer-fol", fresh_ms);
 
     // Trigger deterministic single-pass failover reconciliation: r_stale MUST be fenced, term -> 2!
     reconcile_once(node.consensus())?;

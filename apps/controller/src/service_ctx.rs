@@ -4,28 +4,30 @@
 
 use crate::{
     audit::AuditInput,
-    consensus::{ConsensusEngine, ProposeError},
+    consensus::ProposeError,
+    planes::DurableControlPlane,
     store::{ApplyOutcome, ControllerCommand, ControllerStore},
 };
 use contracts::controller::PeerRole;
 use model::{Error, Result};
 use std::sync::Arc;
 
-/// Shared Raft consensus and audit actor context for control-plane catalog services.
+/// Shared Raft consensus and audit actor context for control-plane catalog services,
+/// scoped strictly to [`DurableControlPlane`] with zero coupling to ephemeral runtime state.
 pub(crate) struct ControllerServiceCtx<'a> {
-    consensus: &'a ConsensusEngine,
+    durable: &'a dyn DurableControlPlane,
     actor: String,
     actor_role: PeerRole,
 }
 
 impl<'a> ControllerServiceCtx<'a> {
     pub(crate) fn new(
-        consensus: &'a ConsensusEngine,
+        durable: &'a dyn DurableControlPlane,
         actor: impl Into<String>,
         actor_role: PeerRole,
     ) -> Self {
         Self {
-            consensus,
+            durable,
             actor: actor.into(),
             actor_role,
         }
@@ -36,25 +38,25 @@ impl<'a> ControllerServiceCtx<'a> {
     }
 
     pub(crate) fn store(&self) -> &Arc<ControllerStore> {
-        self.consensus.store()
+        self.durable.store()
     }
 
     pub(crate) fn require_leader(&self) -> Result<()> {
-        self.consensus
+        self.durable
             .require_leader()
             .map(|_| ())
             .map_err(map_propose_err)
     }
 
     pub(crate) fn require_readable_quorum(&self) -> Result<()> {
-        self.consensus
+        self.durable
             .require_readable_quorum()
             .map(|_| ())
             .map_err(map_propose_err)
     }
 
     pub(crate) fn propose(&self, command: ControllerCommand) -> Result<ApplyOutcome> {
-        self.consensus.propose(command).map_err(map_propose_err)
+        self.durable.propose(command).map_err(map_propose_err)
     }
 
     pub(crate) fn audit(

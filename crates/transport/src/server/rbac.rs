@@ -1,6 +1,9 @@
 //! Path + SPIFFE [`PeerRole`] + scope RBAC matrix enforced BEFORE reading request bodies.
 
-use super::routes::{self, RouteRbacPolicy, RpcRoute};
+use super::{
+    registry::ExtensionRbacPolicy,
+    routes::{self, RouteRbacPolicy, RpcRoute},
+};
 use crate::wire;
 use hyper::HeaderMap;
 use model::{DatasetId, Error, Result};
@@ -130,6 +133,22 @@ pub(crate) fn authorize_resolved_route(
                 read_only,
             })
         }
+    }
+}
+
+/// Enforce a dynamic [`ExtensionRbacPolicy`] BEFORE reading any request body.
+pub(crate) fn authorize_extension_route(
+    policy: &ExtensionRbacPolicy,
+    enforce_role_rbac: bool,
+    principal: Option<&PeerPrincipal>,
+) -> Result<()> {
+    if !enforce_role_rbac {
+        return Ok(());
+    }
+    let peer = principal.ok_or(Error::Unauthorized)?;
+    match policy {
+        ExtensionRbacPolicy::AnyAuthenticatedPeer => Ok(()),
+        ExtensionRbacPolicy::Roles(allowed) => require_role(Some(peer.role), allowed),
     }
 }
 

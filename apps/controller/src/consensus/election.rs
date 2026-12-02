@@ -1,7 +1,7 @@
 use super::{
     ConsensusEngine,
     peers::catch_up_peer,
-    types::{ConsensusRole, PeerProgress, random_duration_ms, random_election_timeout},
+    types::{ConsensusRole, random_duration_ms, random_election_timeout},
 };
 use crate::store::ControllerCommand;
 use contracts::{
@@ -191,7 +191,7 @@ impl ConsensusEngine {
             st.last_leader_contact = now;
         }
         // Start leader_grace_window (2 * heartbeat_interval) before running any failover checks.
-        self.liveness.on_become_leader(unix_now_ms());
+        self.ephemeral.on_become_leader(unix_now_ms());
         // Immediately announce leadership and commit a Noop barrier + CA seed if needed.
         self.send_leader_heartbeats(AuthorityTerm(term));
         let _ = self.propose(ControllerCommand::Noop);
@@ -258,25 +258,14 @@ impl ConsensusEngine {
                         return;
                     }
                     acks += 1;
-                    {
-                        let mut st = self.state.lock_or_recover();
-                        st.peer_progress.insert(
-                            peer.replica_id,
-                            PeerProgress {
-                                reachable: true,
-                                durable_order: reply.durable_order,
-                            },
-                        );
-                    }
+                    self.ephemeral
+                        .record_peer_reachable(peer.replica_id, reply.durable_order);
                     if reply.durable_order < my_last_order {
                         lagging_peers.push((peer, reply.durable_order));
                     }
                 }
                 Ok((peer, Err(_))) => {
-                    let mut st = self.state.lock_or_recover();
-                    if let Some(p) = st.peer_progress.get_mut(&peer.replica_id) {
-                        p.reachable = false;
-                    }
+                    self.ephemeral.record_peer_unreachable(peer.replica_id);
                 }
                 Err(_) => break,
             }
