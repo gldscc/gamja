@@ -476,10 +476,8 @@ pub(crate) fn lease<T>(request: &S3Request<T>) -> Option<Arc<dyn Send + Sync>> {
 mod tests {
     use super::*;
     use contracts::containers::{Container, Create, Directory, Kind};
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    };
+    use parking_lot::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[derive(Default)]
     struct TestDir {
@@ -502,16 +500,16 @@ mod tests {
         fn enter(&self, _: DatasetId) -> model::Result<Box<dyn Send + Sync>> {
             self.enters.fetch_add(1, Ordering::SeqCst);
             if self.flip.load(Ordering::SeqCst) {
-                *self.next_ds.lock().unwrap() = Some(DatasetId(99));
+                *self.next_ds.lock() = Some(DatasetId(99));
             }
             Ok(Box::new(()))
         }
         fn bucket(&self, name: &str) -> model::Result<DatasetId> {
             self.buckets.fetch_add(1, Ordering::SeqCst);
-            if let Some(rx) = self.blocker.lock().unwrap().take() {
+            if let Some(rx) = self.blocker.lock().take() {
                 let _ = rx.recv_timeout(std::time::Duration::from_secs(5));
             }
-            if let Some(ds) = *self.next_ds.lock().unwrap() {
+            if let Some(ds) = *self.next_ds.lock() {
                 return Ok(ds);
             }
             match name {
@@ -716,7 +714,7 @@ mod tests {
     fn cold_directory_check_does_not_block_current_thread_tokio_reactor() {
         let dir = Arc::new(TestDir::default());
         let (tx, rx) = std::sync::mpsc::channel();
-        *dir.blocker.lock().unwrap() = Some(rx);
+        *dir.blocker.lock() = Some(rx);
         let (_tmp, state) = make_state(dir.clone(), true);
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -739,7 +737,7 @@ mod tests {
     fn static_allowed_bucket_lookup_does_not_block_current_thread_tokio_reactor() {
         let dir = Arc::new(TestDir::default());
         let (tx, rx) = std::sync::mpsc::channel();
-        *dir.blocker.lock().unwrap() = Some(rx);
+        *dir.blocker.lock() = Some(rx);
         let (_tmp, state) = make_state(dir.clone(), false);
         let req = S3Request {
             input: (),

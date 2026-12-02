@@ -1,8 +1,9 @@
 use super::{State, body};
 use auth::user::storage::{Binding, Node};
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
+use parking_lot::Mutex;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -174,7 +175,7 @@ impl RequestLifecycle {
     }
 
     pub(crate) fn complete_body(&self) -> std::result::Result<(), LifecycleError> {
-        let mut phase = self.phase.lock_or_recover();
+        let mut phase = self.phase.lock();
         match &*phase {
             LifecyclePhase::ReceivingBody => {
                 *phase = LifecyclePhase::Ready;
@@ -188,7 +189,7 @@ impl RequestLifecycle {
     }
 
     pub(crate) fn publish(&self, node: Node) -> std::result::Result<(), LifecycleError> {
-        let mut phase = self.phase.lock_or_recover();
+        let mut phase = self.phase.lock();
         match &*phase {
             LifecyclePhase::Ready => {
                 *phase = LifecyclePhase::Published(node);
@@ -202,7 +203,7 @@ impl RequestLifecycle {
     }
 
     pub(crate) fn complete_collection(&self) -> std::result::Result<(), LifecycleError> {
-        let mut phase = self.phase.lock_or_recover();
+        let mut phase = self.phase.lock();
         match &*phase {
             LifecyclePhase::Ready => {
                 *phase = LifecyclePhase::CollectionCompleted;
@@ -216,7 +217,7 @@ impl RequestLifecycle {
     }
 
     pub(crate) fn mark_conflict(&self) -> std::result::Result<(), LifecycleError> {
-        let mut phase = self.phase.lock_or_recover();
+        let mut phase = self.phase.lock();
         match &*phase {
             LifecyclePhase::ReceivingBody | LifecyclePhase::Ready | LifecyclePhase::Conflicted => {
                 *phase = LifecyclePhase::Conflicted;
@@ -231,7 +232,7 @@ impl RequestLifecycle {
 
     pub(crate) fn cancel(&self) {
         self.cancel_signal.store(true, Ordering::Release);
-        *self.phase.lock_or_recover() = LifecyclePhase::Cancelled;
+        *self.phase.lock() = LifecyclePhase::Cancelled;
     }
 
     pub(crate) fn cancel_signal(&self) -> &AtomicBool {
@@ -240,7 +241,7 @@ impl RequestLifecycle {
 
     pub(crate) fn is_body_complete(&self) -> bool {
         matches!(
-            &*self.phase.lock_or_recover(),
+            &*self.phase.lock(),
             LifecyclePhase::Ready
                 | LifecyclePhase::Published(_)
                 | LifecyclePhase::CollectionCompleted
@@ -248,18 +249,15 @@ impl RequestLifecycle {
     }
 
     pub(crate) fn has_conflict(&self) -> bool {
-        matches!(&*self.phase.lock_or_recover(), LifecyclePhase::Conflicted)
+        matches!(&*self.phase.lock(), LifecyclePhase::Conflicted)
     }
 
     pub(crate) fn is_collection_done(&self) -> bool {
-        matches!(
-            &*self.phase.lock_or_recover(),
-            LifecyclePhase::CollectionCompleted
-        )
+        matches!(&*self.phase.lock(), LifecyclePhase::CollectionCompleted)
     }
 
     pub(crate) fn published_node(&self) -> Option<Node> {
-        match &*self.phase.lock_or_recover() {
+        match &*self.phase.lock() {
             LifecyclePhase::Published(node) => Some(node.clone()),
             _ => None,
         }
@@ -267,7 +265,7 @@ impl RequestLifecycle {
 
     #[cfg(test)]
     pub(crate) fn phase(&self) -> LifecyclePhase {
-        self.phase.lock_or_recover().clone()
+        self.phase.lock().clone()
     }
 }
 

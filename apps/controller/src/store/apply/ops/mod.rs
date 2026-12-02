@@ -7,9 +7,8 @@ pub(in crate::store) use runtime::{OPS_REBALANCE_THROTTLE_PREFIX, OPS_SCRUB_IOPS
 use super::{ApplyRejection, ApplyResult};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
-    AUDIT_LOG, MAX_OUTBOX_EVENTS, OUTBOX_EVENTS,
+    AUDIT_LOG, MAX_OUTBOX_EVENTS, OUTBOX_EVENTS_TABLE,
     commands::{ApplyOutcome, ControllerCommand, RaftMeta},
-    encode,
     snapshot::SnapshotDelta,
 };
 use contracts::events::{CloudEvent, OutboxEventRecord};
@@ -31,9 +30,8 @@ pub(super) fn append_outbox_event_in_tx(
         event,
         created_at_ms,
     };
-    let mut tbl = tx.open_table(OUTBOX_EVENTS)?;
-    let bytes = encode(&record)?;
-    tbl.insert(record.seq.to_be_bytes().as_slice(), bytes.as_slice())?;
+    let mut tbl = tx.open_table(OUTBOX_EVENTS_TABLE.def())?;
+    OUTBOX_EVENTS_TABLE.put_into(&mut tbl, record.seq.to_be_bytes().as_slice(), &record)?;
     let prune_before = meta
         .outbox_head_seq
         .saturating_sub(MAX_OUTBOX_EVENTS as u64);

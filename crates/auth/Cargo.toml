@@ -30,6 +30,7 @@ http-body-util.workspace = true
 bytes.workspace = true
 ipnet.workspace = true
 ring.workspace = true
+parking_lot.workspace = true
 
 [dev-dependencies]
 contracts = { path = "../contracts", features = ["test-support"] }

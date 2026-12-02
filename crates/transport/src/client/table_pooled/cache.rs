@@ -5,12 +5,9 @@ use super::TableClient;
 pub(super) use crate::wire::table::is_partition_retryable_error;
 use arc_swap::ArcSwap;
 use contracts::table::{PartitionDirectorySnapshot, TableId};
-use model::{CachePadded, MutexExt, Result, RwLockExt, cache::ClockCache};
-use std::{
-    collections::BTreeMap,
-    net::SocketAddr,
-    sync::{Arc, Mutex, RwLock},
-};
+use model::{CachePadded, Result, cache::ClockCache};
+use parking_lot::{Mutex, RwLock};
+use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
 /// Default bounded capacity for on-demand table directories and schemas.
 pub const DEFAULT_LRU_CAP: usize = 4096;
@@ -71,14 +68,14 @@ impl<V> ShardedBoundedLru<V> {
     pub(super) fn capacity(&self) -> usize {
         self.shards[..self.active_shards()]
             .iter()
-            .map(|shard| shard.read_or_recover().capacity())
+            .map(|shard| shard.read().capacity())
             .sum()
     }
 
     pub(super) fn len(&self) -> usize {
         self.shards[..self.active_shards()]
             .iter()
-            .map(|shard| shard.read_or_recover().len())
+            .map(|shard| shard.read().len())
             .sum()
     }
 
@@ -87,20 +84,20 @@ impl<V> ShardedBoundedLru<V> {
         V: Clone,
     {
         self.shards[self.shard_index(table_id)]
-            .read_or_recover()
+            .read()
             .get(&table_id)
             .cloned()
     }
 
     pub(super) fn insert(&self, table_id: TableId, value: V) {
         self.shards[self.shard_index(table_id)]
-            .write_or_recover()
+            .write()
             .insert(table_id, value);
     }
 
     pub(super) fn remove(&self, table_id: TableId) {
         self.shards[self.shard_index(table_id)]
-            .write_or_recover()
+            .write()
             .remove(&table_id);
     }
 }
@@ -130,7 +127,7 @@ impl ClientCache {
             return Ok(Arc::clone(client));
         }
         let client = Arc::new(build()?);
-        let _write = self.write_lock.lock_or_recover();
+        let _write = self.write_lock.lock();
         let current = self.map.load();
         if let Some((cached_gen, existing)) = current.get(&addr)
             && *cached_gen >= generation
@@ -158,7 +155,7 @@ mod tests {
         }
         assert_eq!(cache.len(), 16);
         for shard in &cache.shards {
-            assert_eq!(shard.read_or_recover().len(), 1);
+            assert_eq!(shard.read().len(), 1);
         }
 
         // Insert 32 more entries (2 per shard), evicting the initial 16 entries.

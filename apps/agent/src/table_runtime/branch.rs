@@ -18,12 +18,10 @@ use contracts::{
         VectorQueryResp,
     },
 };
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
+use parking_lot::Mutex;
 use pool::branch::BranchStore;
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 const MAX_STAGED_REQUESTS: usize = 512;
 
@@ -153,10 +151,7 @@ impl BranchTableStateHandler {
     }
 
     fn take_staged(&self, stage_key: &str) -> Result<Vec<u8>> {
-        self.staged
-            .lock_or_recover()
-            .remove(stage_key)
-            .ok_or(Error::NotFound)
+        self.staged.lock().remove(stage_key).ok_or(Error::NotFound)
     }
 
     fn load_with_executor(
@@ -249,7 +244,7 @@ impl StateStore for BranchTableStateHandler {
         if !key.starts_with(BRANCH_STAGING_PREFIX) {
             return Err(Error::InvalidArgument("unsupported branch state save key"));
         }
-        let mut guard = self.staged.lock_or_recover();
+        let mut guard = self.staged.lock();
         if guard.len() >= MAX_STAGED_REQUESTS
             && let Some(oldest) = guard.keys().next().cloned()
         {
@@ -260,7 +255,7 @@ impl StateStore for BranchTableStateHandler {
     }
 
     fn remove(&self, key: &str) -> Result<()> {
-        self.staged.lock_or_recover().remove(key);
+        self.staged.lock().remove(key);
         Ok(())
     }
 
@@ -316,7 +311,7 @@ mod tests {
             })
         });
         entered.wait();
-        assert!(handler.staged.try_lock().is_ok());
+        assert!(handler.staged.try_lock().is_some());
         handler.save("__br_stage/fast-2", br#"{"op":"fast"}"#)?;
         assert_eq!(
             handler

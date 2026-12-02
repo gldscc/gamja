@@ -8,11 +8,12 @@ use contracts::{
     controller::AgentRecord,
     replication::ReplicaId,
 };
-use model::{CachePadded, RwLockExt};
+use model::CachePadded;
+use parking_lot::RwLock;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, RwLock,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -89,7 +90,7 @@ impl LivenessLeaseTable {
         self.leader_elected_at.store(Some(Arc::new(Instant::now())));
         self.leader_elected_at_ms.store(now_ms, Ordering::Release);
         for shard in &self.shards {
-            shard.write_or_recover().clear();
+            shard.write().clear();
         }
     }
 
@@ -98,7 +99,7 @@ impl LivenessLeaseTable {
         self.leader_elected_at.store(None);
         self.leader_elected_at_ms.store(0, Ordering::Release);
         for shard in &self.shards {
-            shard.write_or_recover().clear();
+            shard.write().clear();
         }
     }
 
@@ -133,7 +134,7 @@ impl LivenessLeaseTable {
     ) {
         let shard = self.shard(replica_id);
         {
-            let guard = shard.read_or_recover();
+            let guard = shard.read();
             if let Some(entry) = guard.get(&replica_id)
                 && entry.node_id == node_id
             {
@@ -148,7 +149,7 @@ impl LivenessLeaseTable {
                 return;
             }
         }
-        let mut guard = shard.write_or_recover();
+        let mut guard = shard.write();
         if let Some(entry) = guard.get_mut(&replica_id) {
             if entry.node_id != node_id {
                 entry.node_id = node_id.to_owned();
@@ -179,14 +180,14 @@ impl LivenessLeaseTable {
     pub fn record_alive(&self, replica_id: ReplicaId, node_id: &str, now_ms: u64) {
         let shard = self.shard(replica_id);
         {
-            let guard = shard.read_or_recover();
+            let guard = shard.read();
             if let Some(entry) = guard.get(&replica_id) {
                 entry.last_heartbeat_ms.fetch_max(now_ms, Ordering::AcqRel);
                 entry.reported_degraded.store(false, Ordering::Release);
                 return;
             }
         }
-        let mut guard = shard.write_or_recover();
+        let mut guard = shard.write();
         let entry = guard.entry(replica_id).or_insert_with(|| {
             LeaseEntry::new(node_id.to_owned(), now_ms, Vec::new(), None, false)
         });
@@ -195,7 +196,7 @@ impl LivenessLeaseTable {
     }
 
     pub fn lease_count(&self) -> usize {
-        self.shards.iter().map(|s| s.read_or_recover().len()).sum()
+        self.shards.iter().map(|s| s.read().len()).sum()
     }
 
     /// Effective last-seen timestamp for failover/liveness checks:
@@ -208,7 +209,7 @@ impl LivenessLeaseTable {
     ) -> u64 {
         let volatile = self
             .shard(replica_id)
-            .read_or_recover()
+            .read()
             .get(&replica_id)
             .map_or(0, |entry| entry.last_heartbeat_ms.load(Ordering::Acquire));
         volatile
@@ -218,8 +219,7 @@ impl LivenessLeaseTable {
 
     /// Merge volatile RAM heartbeat timestamps & status onto durable `AgentRecord`s.
     pub fn merge_agents(&self, mut agents: Vec<AgentRecord>) -> Vec<AgentRecord> {
-        let guards: [_; LIVENESS_SHARDS] =
-            std::array::from_fn(|idx| self.shards[idx].read_or_recover());
+        let guards: [_; LIVENESS_SHARDS] = std::array::from_fn(|idx| self.shards[idx].read());
         if guards.iter().all(|g| g.is_empty()) {
             return agents;
         }
@@ -234,7 +234,7 @@ impl LivenessLeaseTable {
 
     /// Merge volatile RAM heartbeat timestamp & status onto a single durable `AgentRecord`.
     pub fn merge_agent(&self, mut agent: AgentRecord) -> AgentRecord {
-        let guard = self.shard(agent.replica_id).read_or_recover();
+        let guard = self.shard(agent.replica_id).read();
         if let Some(entry) = guard.get(&agent.replica_id) {
             apply_entry_to_record(&mut agent, entry);
         }

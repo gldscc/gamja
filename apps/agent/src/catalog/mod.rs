@@ -19,7 +19,8 @@ use contracts::{
     containers::{Container, Kind, UploadActivity},
     files::{FilesError, FilesMetaPort, FilesPort},
 };
-use model::{CachePadded, DatasetId, Error, MutexExt, Result, RwLockExt};
+use model::{CachePadded, DatasetId, Error, Result};
+use parking_lot::{Mutex, RwLock};
 use state::{
     ActiveSet, ContainerRecord, ControlRecord, FileEntry, Gate, MAX_ACTIVE, RetiredRecord,
     capacity_error, container_key, decode, encode, map_fs, map_port, put_state,
@@ -27,7 +28,7 @@ use state::{
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -120,7 +121,7 @@ impl Catalog {
             let dataset_id = f.dataset_id().0;
             if this
                 .files_shard(dataset_id)
-                .write_or_recover()
+                .write()
                 .insert(dataset_id, FileEntry::new(f)?)
                 .is_none()
             {
@@ -257,18 +258,13 @@ impl Catalog {
 
     pub(in crate::catalog) fn cached_files(&self, dataset: u64) -> Option<Arc<pool::Files>> {
         self.files_shard(dataset)
-            .read_or_recover()
+            .read()
             .get(&dataset)
             .map(|entry| entry.files.clone())
     }
 
     pub(in crate::catalog) fn remove_file_entry(&self, dataset: u64) {
-        if self
-            .files_shard(dataset)
-            .write_or_recover()
-            .remove(&dataset)
-            .is_some()
-        {
+        if self.files_shard(dataset).write().remove(&dataset).is_some() {
             self.files_count.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -277,7 +273,7 @@ impl Catalog {
         &self,
         f: impl FnOnce(&mut ActiveSet) -> Result<R>,
     ) -> Result<R> {
-        let _guard = self.active_write.lock_or_recover();
+        let _guard = self.active_write.lock();
         let mut next = (**self.active.load()).clone();
         let out = f(&mut next)?;
         self.active.store(Arc::new(next));
@@ -327,7 +323,7 @@ impl Catalog {
         if let Some(files) = self.cached_files(dataset.0) {
             return Ok(files);
         }
-        let mut cache = self.files_shard(dataset.0).write_or_recover();
+        let mut cache = self.files_shard(dataset.0).write();
         if let Some(entry) = cache.get(&dataset.0) {
             return Ok(entry.files.clone());
         }
@@ -369,7 +365,7 @@ impl Catalog {
             return Ok(None);
         }
         self.files_shard(c.dataset)
-            .read_or_recover()
+            .read()
             .get(&c.dataset)
             .map(|entry| Some(entry.objects.clone()))
             .ok_or_else(|| Error::Corruption("active share filesystem route missing".into()))
@@ -395,7 +391,7 @@ impl Catalog {
 
     pub fn suspend_reclamation(&self) {
         for shard in &self.files {
-            for entry in shard.read_or_recover().values() {
+            for entry in shard.read().values() {
                 entry.files.suspend_reclamation();
             }
         }
@@ -463,7 +459,7 @@ mod tests {
         })?;
         let ds = DatasetId(share.dataset);
 
-        let held = catalog.files_shard(share.dataset).read_or_recover();
+        let held = catalog.files_shard(share.dataset).read();
         assert!(held.contains_key(&share.dataset));
         assert_eq!(
             catalog
@@ -479,7 +475,7 @@ mod tests {
         assert!(
             !catalog
                 .files_shard(share.dataset)
-                .read_or_recover()
+                .read()
                 .contains_key(&share.dataset)
         );
         assert!(matches!(catalog.files_port(ds), Err(Error::NotFound)));

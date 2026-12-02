@@ -151,7 +151,7 @@ impl ClusterProvider {
             .collect();
         let (tables, table_telemetry) =
             collect_table_observability(&self.pool, Some(controller), &live_io, &group_leaders);
-        let analysis_guard = self.analysis.lock().ok().and_then(|g| *g);
+        let analysis_guard = *self.analysis.lock();
         let usage_report = self.cached_usage();
         let telemetry_bands = build_overview_telemetry_bands(TelemetryInputs {
             agents: &agents,
@@ -254,7 +254,7 @@ impl ClusterProvider {
             s,
             telemetry.devices,
         )];
-        let analysis_guard = self.analysis.lock().ok().and_then(|g| *g);
+        let analysis_guard = *self.analysis.lock();
         let usage_report = self.cached_usage();
         let telemetry_bands = build_overview_telemetry_bands(TelemetryInputs {
             agents: &agents,

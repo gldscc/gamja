@@ -11,10 +11,11 @@ use http_body_util::BodyExt;
 use hyper::{Request, body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use model::{CachePadded, DatasetId, Result as DomainResult};
+use parking_lot::{Mutex, MutexGuard};
 use std::{
     path::PathBuf,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -73,30 +74,21 @@ impl State {
         self.closed.store(true, Ordering::Release);
     }
 
-    pub(crate) fn lock_upload(&self, upload_id: &str) -> Result<std::sync::MutexGuard<'_, ()>> {
-        self.uploads[Self::shard(upload_id)]
-            .lock()
-            .map_err(|_| Error::busy())
+    pub(crate) fn lock_upload(&self, upload_id: &str) -> MutexGuard<'_, ()> {
+        self.uploads[Self::shard(upload_id)].lock()
     }
 
-    pub(crate) fn lock_repository(&self, repo: &str) -> Result<std::sync::MutexGuard<'_, ()>> {
-        self.repositories[Self::shard(repo)]
-            .lock()
-            .map_err(|_| Error::busy())
+    pub(crate) fn lock_repository(&self, repo: &str) -> MutexGuard<'_, ()> {
+        self.repositories[Self::shard(repo)].lock()
     }
 
-    pub(crate) fn lock_cdc_chunk(&self, chunk_hex: &str) -> Result<std::sync::MutexGuard<'_, ()>> {
-        self.cdc_chunks[Self::shard(chunk_hex)]
-            .lock()
-            .map_err(|_| Error::busy())
+    pub(crate) fn lock_cdc_chunk(&self, chunk_hex: &str) -> MutexGuard<'_, ()> {
+        self.cdc_chunks[Self::shard(chunk_hex)].lock()
     }
 
     /// Acquire unique CDC chunk shard mutexes in ascending index order to prevent
     /// same-thread self-deadlock on bucket collisions and cross-thread AB-BA deadlocks.
-    pub(crate) fn lock_cdc_chunks<'a>(
-        &'a self,
-        chunk_hexes: &[&str],
-    ) -> Result<Vec<std::sync::MutexGuard<'a, ()>>> {
+    pub(crate) fn lock_cdc_chunks<'a>(&'a self, chunk_hexes: &[&str]) -> Vec<MutexGuard<'a, ()>> {
         let mut shard_indices: Vec<usize> = chunk_hexes
             .iter()
             .map(|chunk_hex| Self::shard(chunk_hex))
@@ -105,13 +97,13 @@ impl State {
         shard_indices.dedup();
         let mut guards = Vec::with_capacity(shard_indices.len());
         for idx in shard_indices {
-            guards.push(self.cdc_chunks[idx].lock().map_err(|_| Error::busy())?);
+            guards.push(self.cdc_chunks[idx].lock());
         }
-        Ok(guards)
+        guards
     }
 
-    pub(crate) fn lock_counter(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
-        self.counter.lock().map_err(|_| Error::busy())
+    pub(crate) fn lock_counter(&self) -> MutexGuard<'_, ()> {
+        self.counter.lock()
     }
 }
 #[derive(Clone)]
@@ -399,13 +391,11 @@ mod tests {
         state.mark_closed();
         assert!(state.is_closed());
 
-        let _u = state.lock_upload("upload-1").unwrap();
-        let _r = state.lock_repository("org/app").unwrap();
-        let _c = state.lock_counter().unwrap();
+        let _u = state.lock_upload("upload-1");
+        let _r = state.lock_repository("org/app");
+        let _c = state.lock_counter();
         // Duplicate chunk keys must deduplicate shards without self-deadlock.
-        let guards = state
-            .lock_cdc_chunks(&["aaaa", "bbbb", "aaaa", "cccc"])
-            .unwrap();
+        let guards = state.lock_cdc_chunks(&["aaaa", "bbbb", "aaaa", "cccc"]);
         assert!(!guards.is_empty() && guards.len() <= 3);
     }
 }

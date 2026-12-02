@@ -17,6 +17,7 @@ http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "client"] }
 hyper-util = { workspace = true, features = ["tokio"] }
+parking_lot.workspace = true
 kv = { path = "../../crates/kv" }
 model = { path = "../../crates/model" }
 pki = { path = "../../crates/pki" }

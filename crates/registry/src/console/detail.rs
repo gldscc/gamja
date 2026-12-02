@@ -44,7 +44,7 @@ fn preview_blob(
 }
 pub(super) fn read(state: &State, repo: &str, reference: &str) -> wire::Result<Manifest> {
     wire::repository(repo)?;
-    let _guard = state.lock_repository(repo)?;
+    let _guard = state.lock_repository(repo);
     if !wire::tag(reference) && wire::digest(reference).is_err() {
         return Err(wire::Error::new(
             400,

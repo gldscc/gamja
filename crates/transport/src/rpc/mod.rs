@@ -23,13 +23,14 @@ use self::{
 use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use hyper::HeaderMap;
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
+use parking_lot::Mutex;
 use pki::tls::ClientTlsConfig;
 use std::{
     io::Read,
     net::SocketAddr,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -214,7 +215,7 @@ impl RpcClient {
         }
 
         run_in_place_if_multithread(|| {
-            let _guard = lane.connect_lock.lock_or_recover();
+            let _guard = lane.connect_lock.lock();
             if let Some(session) = lane.session.load_full() {
                 if !session.is_closed() {
                     return Ok(session);

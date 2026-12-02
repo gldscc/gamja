@@ -13,11 +13,12 @@ pub use interactive::OidcConfig;
 pub(crate) use interactive::parse_oidc_algorithm;
 pub use jsonwebtoken::Algorithm as JwtAlgorithm;
 use jsonwebtoken::{Algorithm, DecodingKey};
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
+use parking_lot::Mutex as SyncMutex;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -258,12 +259,12 @@ pub(super) enum KeyLookup {
 pub(super) struct KeyCache {
     issuers: ArcSwap<BTreeMap<String, Arc<IssuerKeys>>>,
     epoch: AtomicU64,
-    write: StdMutex<u64>,
+    write: SyncMutex<u64>,
 }
 
 impl KeyCache {
     pub(super) fn clear(&self) {
-        let _guard = self.write.lock_or_recover();
+        let _guard = self.write.lock();
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.issuers.store(Arc::new(BTreeMap::new()));
     }
@@ -326,7 +327,7 @@ impl KeyCache {
         mut entry: IssuerKeys,
         now: Instant,
     ) {
-        let mut next_seq = self.write.lock_or_recover();
+        let mut next_seq = self.write.lock();
         if self.epoch.load(Ordering::Acquire) != expected_epoch {
             return;
         }
@@ -345,7 +346,7 @@ impl KeyCache {
         is_upstream: bool,
         now: Instant,
     ) {
-        let mut next_seq = self.write.lock_or_recover();
+        let mut next_seq = self.write.lock();
         if self.epoch.load(Ordering::Acquire) != expected_epoch {
             return;
         }

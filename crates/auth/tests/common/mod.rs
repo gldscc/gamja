@@ -20,6 +20,7 @@ use hyper::{Request, Response, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use model::{ChunkId, Error, Result};
+use parking_lot::Mutex;
 use ring::{
     rand::SystemRandom,
     signature::{
@@ -33,7 +34,7 @@ use std::{
     collections::BTreeMap,
     net::SocketAddr,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -43,18 +44,18 @@ use std::{
 pub struct Memory(pub Mutex<BTreeMap<String, Vec<u8>>>);
 impl StateStore for Memory {
     fn load(&self, k: &str) -> Result<Option<contracts::StateValue>> {
-        Ok(self.0.lock().unwrap().get(k).cloned().map(Into::into))
+        Ok(self.0.lock().get(k).cloned().map(Into::into))
     }
     fn save(&self, k: &str, v: &[u8]) -> Result<()> {
-        self.0.lock().unwrap().insert(k.into(), v.into());
+        self.0.lock().insert(k.into(), v.into());
         Ok(())
     }
     fn remove(&self, k: &str) -> Result<()> {
-        self.0.lock().unwrap().remove(k);
+        self.0.lock().remove(k);
         Ok(())
     }
     fn list(&self, pfx: &str, after: Option<&str>, lim: usize) -> Result<StatePage> {
-        let g = self.0.lock().unwrap();
+        let g = self.0.lock();
         let mut keys: Vec<_> = g
             .keys()
             .filter(|k| k.starts_with(pfx) && after.is_none_or(|a| k.as_str() > a))
@@ -70,7 +71,7 @@ impl StateStore for Memory {
         Ok(StatePage { keys, next_cursor })
     }
     fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        let mut g = self.0.lock().unwrap();
+        let mut g = self.0.lock();
         for c in changes {
             let cur = g.get(&c.key);
             let ok = match c.condition {
@@ -467,7 +468,7 @@ impl MockIdp {
                             let (code, body) = match req.uri().path() {
                                 "/.well-known/openid-configuration" => {
                                     s.dh.fetch_add(1, Ordering::SeqCst);
-                                    (200, s.disc.lock().unwrap().to_string())
+                                    (200, s.disc.lock().to_string())
                                 }
                                 "/jwks" | "/openid/v1/jwks" | "/custom-jwks" => {
                                     s.jh.fetch_add(1, Ordering::SeqCst);
@@ -476,13 +477,13 @@ impl MockIdp {
                                         s.started.notify_one();
                                         tokio::time::sleep(Duration::from_millis(d as u64)).await;
                                     }
-                                    (200, s.jwks.lock().unwrap().to_string())
+                                    (200, s.jwks.lock().to_string())
                                 }
                                 "/token" => {
                                     let bytes = req.into_body().collect().await.unwrap().to_bytes();
                                     let f: BTreeMap<_, _> =
                                         url::form_urlencoded::parse(&bytes).into_owned().collect();
-                                    let (nonce, ch) = s.flow.lock().unwrap().take().unwrap();
+                                    let (nonce, ch) = s.flow.lock().take().unwrap();
                                     if !ch.is_empty() {
                                         assert_eq!(
                                             URL_SAFE_NO_PAD.encode(Sha256::digest(
@@ -559,7 +560,7 @@ pub async fn start_oidc(auth: &Authority) -> (auth::LoginStart, BTreeMap<String,
 }
 pub async fn oidc_session(idp: &MockIdp, auth: &Authority) -> auth::ConsoleSession {
     let (l, f) = start_oidc(auth).await;
-    *idp.st.flow.lock().unwrap() = Some((f["nonce"].clone(), f["code_challenge"].clone()));
+    *idp.st.flow.lock() = Some((f["nonce"].clone(), f["code_challenge"].clone()));
     auth.oidc_callback(&f["state"], "code", &l.pending_cookie)
         .await
         .unwrap()

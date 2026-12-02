@@ -24,9 +24,10 @@ use contracts::{
     },
 };
 use model::{Error, Result};
+use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, VecDeque},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 use transport::ControllerClient;
 
@@ -192,58 +193,40 @@ impl InMemoryOpsBackend {
             state: Mutex::new(InMemoryOpsState::default()),
         }
     }
-
-    fn lock_state(&self, msg: &'static str) -> Result<std::sync::MutexGuard<'_, InMemoryOpsState>> {
-        self.state
-            .lock()
-            .map_err(|_| Error::ResourceExhausted(msg.into()))
-    }
 }
 
 impl OpsPolicyBackend for InMemoryOpsBackend {
     fn list_quotas(&self) -> Result<Vec<TenantQuota>> {
-        Ok(self
-            .lock_state("quota lock poisoned")?
-            .quotas
-            .values()
-            .cloned()
-            .collect())
+        Ok(self.state.lock().quotas.values().cloned().collect())
     }
 
     fn upsert_quota(&self, quota: TenantQuota) -> Result<TenantQuota> {
-        self.lock_state("quota lock poisoned")?
+        self.state
+            .lock()
             .quotas
             .insert(quota.tenant_id.clone(), quota.clone());
         Ok(quota)
     }
 
     fn list_ilm(&self) -> Result<Vec<IlmPolicy>> {
-        Ok(self
-            .lock_state("ilm lock poisoned")?
-            .ilm
-            .values()
-            .cloned()
-            .collect())
+        Ok(self.state.lock().ilm.values().cloned().collect())
     }
 
     fn upsert_ilm(&self, policy: IlmPolicy) -> Result<IlmPolicy> {
-        self.lock_state("ilm lock poisoned")?
+        self.state
+            .lock()
             .ilm
             .insert(policy.policy_id.clone(), policy.clone());
         Ok(policy)
     }
 
     fn list_backup_schedules(&self) -> Result<Vec<SnapshotSchedule>> {
-        Ok(self
-            .lock_state("schedules lock poisoned")?
-            .schedules
-            .values()
-            .cloned()
-            .collect())
+        Ok(self.state.lock().schedules.values().cloned().collect())
     }
 
     fn upsert_backup_schedule(&self, schedule: SnapshotSchedule) -> Result<SnapshotSchedule> {
-        self.lock_state("schedules lock poisoned")?
+        self.state
+            .lock()
             .schedules
             .insert(schedule.schedule_id.clone(), schedule.clone());
         Ok(schedule)
@@ -252,7 +235,7 @@ impl OpsPolicyBackend for InMemoryOpsBackend {
 
 impl OpsEventsBackend for InMemoryOpsBackend {
     fn list_outbox(&self, since_seq: u64, limit: usize) -> Result<Vec<OutboxEventRecord>> {
-        let guard = self.lock_state("outbox lock poisoned")?;
+        let guard = self.state.lock();
         Ok(guard
             .outbox
             .iter()
@@ -263,17 +246,16 @@ impl OpsEventsBackend for InMemoryOpsBackend {
     }
 
     fn record_synthetic_event(&self, event: CloudEvent) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.next_seq = guard.next_seq.saturating_add(1);
-            let seq = guard.next_seq;
-            guard.outbox.push_back(OutboxEventRecord {
-                seq,
-                created_at_ms: event.time_ms,
-                event,
-            });
-            while guard.outbox.len() > MAX_INMEMORY_OUTBOX {
-                guard.outbox.pop_front();
-            }
+        let mut guard = self.state.lock();
+        guard.next_seq = guard.next_seq.saturating_add(1);
+        let seq = guard.next_seq;
+        guard.outbox.push_back(OutboxEventRecord {
+            seq,
+            created_at_ms: event.time_ms,
+            event,
+        });
+        while guard.outbox.len() > MAX_INMEMORY_OUTBOX {
+            guard.outbox.pop_front();
         }
     }
 }

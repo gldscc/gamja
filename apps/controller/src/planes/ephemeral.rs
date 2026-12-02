@@ -18,11 +18,9 @@ use contracts::{
     ops::{ClusterTelemetrySummary, RollupWindow},
     replication::ReplicaId,
 };
-use model::{Result, RwLockExt};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, RwLock},
-};
+use model::Result;
+use parking_lot::RwLock;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Snapshot of the local controller replica's identity and Raft cursor passed into
 /// [`EphemeralControlPlane::controller_statuses`] to combine with volatile peer health.
@@ -79,7 +77,7 @@ impl PeerHealthTable {
 
     /// Record a successful peer heartbeat or replication ACK at `durable_order`.
     pub fn record_reachable(&self, replica_id: ReplicaId, durable_order: u64) {
-        self.entries.write_or_recover().insert(
+        self.entries.write().insert(
             replica_id,
             PeerHealth {
                 reachable: true,
@@ -90,17 +88,17 @@ impl PeerHealthTable {
 
     /// Mark a peer unreachable while preserving its last known `durable_order`.
     pub fn record_unreachable(&self, replica_id: ReplicaId) {
-        let mut guard = self.entries.write_or_recover();
+        let mut guard = self.entries.write();
         guard
             .entry(replica_id)
             .and_modify(|h| h.reachable = false)
-            .or_insert_with(PeerHealth::default);
+            .or_default();
     }
 
     /// Read the current volatile health snapshot for a peer.
     pub fn get(&self, replica_id: ReplicaId) -> PeerHealth {
         self.entries
-            .read_or_recover()
+            .read()
             .get(&replica_id)
             .copied()
             .unwrap_or_default()
@@ -112,7 +110,7 @@ impl PeerHealthTable {
         local: SelfReplicaView<'_>,
         peers: &[Arc<ControllerPeerConfig>],
     ) -> Vec<ControllerPeerStatus> {
-        let guard = self.entries.read_or_recover();
+        let guard = self.entries.read();
         let mut out = Vec::with_capacity(1 + peers.len());
         out.push(ControllerPeerStatus {
             replica_id: local.replica_id,

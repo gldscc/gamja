@@ -14,7 +14,7 @@ use crate::{
 };
 use contracts::agent::{AgentAdmin, NodeState};
 use gateway_kit::{SupervisedWorker, TaskSupervisor};
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use transport::{
     AuthMode, MetricsServerHandle, MetricsSnapshot, MultiplexServices, RpcMetrics, ServerConfig,
@@ -88,7 +88,7 @@ pub(super) fn start_rpc_and_metrics(
         .clone()
         .unwrap_or_else(|| rpc_addr.to_string());
     repl_shield.admin.set_rpc_addr(advertised);
-    *storage.server_slot.lock_or_recover() = Some(server);
+    *storage.server_slot.lock() = Some(server);
 
     let metrics = if let Some(metrics_bind) = config.metrics_bind {
         let admin_for_metrics = repl_shield.admin.clone();

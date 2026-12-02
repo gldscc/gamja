@@ -100,7 +100,7 @@ impl Gateway {
             let digest_del = digest.clone();
             let deleted_cdc = self
                 .work(move |state| {
-                    let _repo = state.lock_repository(&repo_del)?;
+                    let _repo = state.lock_repository(&repo_del);
                     crate::cdc::delete_blob(&state, &repo_del, &digest_del)
                 })
                 .await?;
@@ -124,7 +124,7 @@ impl Gateway {
                 .await?;
             let key = wire::blob_key(&repo, &digest);
             self.work(move |state| {
-                let _repo = state.lock_repository(&repo)?;
+                let _repo = state.lock_repository(&repo);
                 state.objects.delete_object(
                     state.config.dataset,
                     &key,

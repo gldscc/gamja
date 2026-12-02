@@ -11,6 +11,7 @@ mod queries;
 mod queries_ops;
 mod replication;
 mod snapshot;
+mod typed;
 
 #[cfg(test)]
 mod tests;
@@ -21,14 +22,27 @@ pub use commands::{
     RotateScimTokenCmd, StoredExternalAuthConfig,
 };
 pub use snapshot::{PartitionDirectory, TableCatalog, default_cluster_feature_gate};
+pub(crate) use typed::{TypedKvCodec, TypedStoreTable};
 
-use crate::config::{DEFAULT_STATE_CAPACITY_BYTES, MIN_STATE_CAPACITY_BYTES};
+use crate::{
+    ca::{CaRootRecord, IssuedCertRecord, JoinTokenRecord},
+    config::{DEFAULT_STATE_CAPACITY_BYTES, MIN_STATE_CAPACITY_BYTES},
+};
 use arc_swap::ArcSwap;
 use catchup::CatchupLog;
-use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
+use contracts::{
+    auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStats},
+    branch::BranchRef,
+    controller::{AgentRecord, AuditEntry, PlacementPolicyRecord, ReplicaGroupRecord},
+    events::{HookDlqEntry, HookUpsertRequest, OutboxEventRecord},
+    ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
+    replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
+    security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
+    table::{PartitionDirectorySnapshot, TableSchema},
+    unified_view::ProjectionRef,
+};
 use kv::{Database, Table, TableDefinition};
 use model::{Error, Result};
-use serde::Serialize;
 use snapshot::{ControllerReadSnapshot, build_snapshot_from_db};
 use std::{
     fs, io,
@@ -38,7 +52,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
-use transport::control::Placement;
+use transport::control::{Owner, Placement, RebalanceThrottleRecord, ScrubIopsLimitRecord};
 use volume::{Limits, Store, device::Group};
 
 /// KV database namespace for `gamja-controller` state.
@@ -56,33 +70,77 @@ pub const MAX_CATCHUP_LOG_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_RECORDS: u64 = 65_536;
 pub(super) const COMMAND_MUTATION_TAG: &[u8] = b"CTL1";
 
-pub(super) const RAFT_META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("raft_meta");
-pub(super) const OWNERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("owners");
-pub(super) const PLACEMENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("placements");
+pub(super) const RAFT_META_TABLE: TypedStoreTable<RaftMeta> =
+    TypedStoreTable::new("raft_meta", "corrupt raft_meta record");
+pub(super) const OWNERS_TABLE: TypedStoreTable<Owner> =
+    TypedStoreTable::new("owners", "corrupt owners record");
+pub(super) const PLACEMENTS_TABLE: TypedStoreTable<Placement> =
+    TypedStoreTable::new("placements", "corrupt placements record");
 pub(super) const CLAIMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("claims");
-pub(super) const AGENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("agents");
-pub(super) const REPLICA_GROUPS: TableDefinition<&[u8], &[u8]> =
-    TableDefinition::new("replica_groups");
-pub(super) const CA_STATE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("ca_state");
-pub(super) const ISSUED_CERTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("issued_certs");
-pub(super) const JOIN_TOKENS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("join_tokens");
-pub(super) const AUDIT_LOG: TableDefinition<&[u8], &[u8]> = TableDefinition::new("audit_log");
-pub(super) const TABLE_CATALOG: TableDefinition<&[u8], &[u8]> =
-    TableDefinition::new("table_catalog");
-pub(super) const PARTITION_DIRECTORIES: TableDefinition<&[u8], &[u8]> =
-    TableDefinition::new("partition_directories");
-pub(super) const PLACEMENT_POLICIES: TableDefinition<&[u8], &[u8]> =
-    TableDefinition::new("placement_policies");
-pub(super) const OUTBOX_EVENTS: TableDefinition<&[u8], &[u8]> =
-    TableDefinition::new("outbox_events");
-pub(super) const HOOK_CONFIGS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("hook_configs");
-pub(super) const HOOK_DLQ: TableDefinition<&[u8], &[u8]> = TableDefinition::new("hook_dlq");
-pub(super) const TENANT_QUOTAS: TableDefinition<&[u8], &[u8]> =
-    TableDefinition::new("tenant_quotas");
-pub(super) const ILM_POLICIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("ilm_policies");
-pub(super) const SNAPSHOT_SCHEDULES: TableDefinition<&[u8], &[u8]> =
-    TableDefinition::new("snapshot_schedules");
+pub(super) const AGENTS_TABLE: TypedStoreTable<AgentRecord> =
+    TypedStoreTable::new("agents", "corrupt agents record");
+pub(super) const REPLICA_GROUPS_TABLE: TypedStoreTable<ReplicaGroupRecord> =
+    TypedStoreTable::new("replica_groups", "corrupt replica_groups record");
+pub(super) const CA_STATE_TABLE: TypedStoreTable<CaRootRecord> =
+    TypedStoreTable::new("ca_state", "corrupt ca_state root record");
+pub(super) const ISSUED_CERTS_TABLE: TypedStoreTable<IssuedCertRecord> =
+    TypedStoreTable::new("issued_certs", "corrupt issued_certs record");
+pub(super) const JOIN_TOKENS_TABLE: TypedStoreTable<JoinTokenRecord> =
+    TypedStoreTable::new("join_tokens", "corrupt join_tokens record");
+pub(crate) const AUDIT_LOG_TABLE: TypedStoreTable<AuditEntry> =
+    TypedStoreTable::new("audit_log", "corrupt audit_log entry JSON");
+pub(super) const AUDIT_LOG: TableDefinition<&[u8], &[u8]> = AUDIT_LOG_TABLE.def();
+pub(super) const TABLE_CATALOG_TABLE: TypedStoreTable<TableSchema> =
+    TypedStoreTable::new("table_catalog", "corrupt table_catalog record");
+pub(super) const PARTITION_DIRECTORIES_TABLE: TypedStoreTable<PartitionDirectorySnapshot> =
+    TypedStoreTable::new(
+        "partition_directories",
+        "corrupt partition_directories record",
+    );
+pub(super) const PLACEMENT_POLICIES_TABLE: TypedStoreTable<PlacementPolicyRecord> =
+    TypedStoreTable::new("placement_policies", "corrupt placement_policies record");
+pub(super) const OUTBOX_EVENTS_TABLE: TypedStoreTable<OutboxEventRecord> =
+    TypedStoreTable::new("outbox_events", "corrupt outbox_events record");
+pub(super) const HOOK_CONFIGS_TABLE: TypedStoreTable<HookUpsertRequest> =
+    TypedStoreTable::new("hook_configs", "corrupt hook_configs record");
+pub(super) const HOOK_DLQ_TABLE: TypedStoreTable<HookDlqEntry> =
+    TypedStoreTable::new("hook_dlq", "corrupt hook_dlq record");
+pub(super) const TENANT_QUOTAS_TABLE: TypedStoreTable<TenantQuota> =
+    TypedStoreTable::new("tenant_quotas", "corrupt tenant_quotas record");
+pub(super) const ILM_POLICIES_TABLE: TypedStoreTable<IlmPolicy> =
+    TypedStoreTable::new("ilm_policies", "corrupt ilm_policies record");
+pub(super) const SNAPSHOT_SCHEDULES_TABLE: TypedStoreTable<SnapshotSchedule> =
+    TypedStoreTable::new("snapshot_schedules", "corrupt snapshot_schedules record");
 pub(super) const OPS_STATE: TableDefinition<&[u8], &[u8]> = TableDefinition::new("ops_state");
+
+pub(super) const COMMAND_CODEC: TypedKvCodec<ControllerCommand> =
+    TypedKvCodec::new("corrupt ControllerCommand JSON");
+pub(super) const FEATURE_GATE_CODEC: TypedKvCodec<ClusterFeatureGate> =
+    TypedKvCodec::new("corrupt ops_state feature_gate record");
+pub(super) const EXTERNAL_AUTH_CODEC: TypedKvCodec<StoredExternalAuthConfig> =
+    TypedKvCodec::new("corrupt ops_state external_auth record");
+pub(super) const SHIELD_POLICY_CODEC: TypedKvCodec<ShieldPolicy> =
+    TypedKvCodec::new("corrupt ops_state shield_policy record");
+pub(super) const SHIELD_ALERTS_TOTAL_CODEC: TypedKvCodec<u64> =
+    TypedKvCodec::new("corrupt ops_state shield_alerts_total record");
+pub(super) const BRANCH_REF_CODEC: TypedKvCodec<BranchRef> =
+    TypedKvCodec::new("corrupt ops_state branch record");
+pub(super) const PROJECTION_REF_CODEC: TypedKvCodec<ProjectionRef> =
+    TypedKvCodec::new("corrupt ops_state projection record");
+pub(super) const AUTORAG_POLICY_CODEC: TypedKvCodec<AutoRagPolicy> =
+    TypedKvCodec::new("corrupt ops_state autorag policy record");
+pub(super) const AUTORAG_STATS_CODEC: TypedKvCodec<AutoRagStats> =
+    TypedKvCodec::new("corrupt ops_state autorag stats record");
+pub(super) const AUTORAG_DLQ_CODEC: TypedKvCodec<AutoRagDlqEntry> =
+    TypedKvCodec::new("corrupt ops_state autorag dlq record");
+pub(super) const WORM_LOCK_CODEC: TypedKvCodec<WormLockRecord> =
+    TypedKvCodec::new("corrupt ops_state worm_lock record");
+pub(super) const QUARANTINE_CODEC: TypedKvCodec<QuarantinedPrincipal> =
+    TypedKvCodec::new("corrupt ops_state quarantine record");
+pub(super) const SCRUB_IOPS_CODEC: TypedKvCodec<ScrubIopsLimitRecord> =
+    TypedKvCodec::new("corrupt ops_state scrub_iops record");
+pub(super) const REBALANCE_THROTTLE_CODEC: TypedKvCodec<RebalanceThrottleRecord> =
+    TypedKvCodec::new("corrupt ops_state rebalance_throttle record");
 
 pub(super) const MAX_OUTBOX_EVENTS: usize = 4096;
 pub(super) const META_KEY: &[u8] = b"meta";
@@ -142,25 +200,25 @@ impl ControllerStore {
             NAMESPACE,
         )?;
         let tx = db.begin_write()?;
-        tx.open_table(RAFT_META)?;
-        tx.open_table(OWNERS)?;
-        tx.open_table(PLACEMENTS)?;
+        tx.open_table(RAFT_META_TABLE.def())?;
+        tx.open_table(OWNERS_TABLE.def())?;
+        tx.open_table(PLACEMENTS_TABLE.def())?;
         tx.open_table(CLAIMS)?;
-        tx.open_table(AGENTS)?;
-        tx.open_table(REPLICA_GROUPS)?;
-        tx.open_table(CA_STATE)?;
-        tx.open_table(ISSUED_CERTS)?;
-        tx.open_table(JOIN_TOKENS)?;
-        tx.open_table(AUDIT_LOG)?;
-        tx.open_table(TABLE_CATALOG)?;
-        tx.open_table(PARTITION_DIRECTORIES)?;
-        tx.open_table(PLACEMENT_POLICIES)?;
-        tx.open_table(OUTBOX_EVENTS)?;
-        tx.open_table(HOOK_CONFIGS)?;
-        tx.open_table(HOOK_DLQ)?;
-        tx.open_table(TENANT_QUOTAS)?;
-        tx.open_table(ILM_POLICIES)?;
-        tx.open_table(SNAPSHOT_SCHEDULES)?;
+        tx.open_table(AGENTS_TABLE.def())?;
+        tx.open_table(REPLICA_GROUPS_TABLE.def())?;
+        tx.open_table(CA_STATE_TABLE.def())?;
+        tx.open_table(ISSUED_CERTS_TABLE.def())?;
+        tx.open_table(JOIN_TOKENS_TABLE.def())?;
+        tx.open_table(AUDIT_LOG_TABLE.def())?;
+        tx.open_table(TABLE_CATALOG_TABLE.def())?;
+        tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
+        tx.open_table(PLACEMENT_POLICIES_TABLE.def())?;
+        tx.open_table(OUTBOX_EVENTS_TABLE.def())?;
+        tx.open_table(HOOK_CONFIGS_TABLE.def())?;
+        tx.open_table(HOOK_DLQ_TABLE.def())?;
+        tx.open_table(TENANT_QUOTAS_TABLE.def())?;
+        tx.open_table(ILM_POLICIES_TABLE.def())?;
+        tx.open_table(SNAPSHOT_SCHEDULES_TABLE.def())?;
         tx.open_table(OPS_STATE)?;
         tx.commit()?;
 
@@ -310,19 +368,11 @@ fn read_raft_meta(db: &Database) -> Result<RaftMeta> {
 }
 
 pub(super) fn read_raft_meta_in_read(tx: &kv::ReadTransaction) -> Result<RaftMeta> {
-    let table = tx.open_table(RAFT_META)?;
-    let Some(val) = table.get(META_KEY)? else {
-        return Ok(RaftMeta::default());
-    };
-    serde_json::from_slice(val.value())
-        .map_err(|_| Error::Corruption("corrupt raft_meta record".into()))
+    Ok(RAFT_META_TABLE.get_read(tx, META_KEY)?.unwrap_or_default())
 }
 
 pub(super) fn save_raft_meta(tx: &kv::WriteTransaction<'_>, meta: &RaftMeta) -> Result<()> {
-    let mut table = tx.open_table(RAFT_META)?;
-    let bytes = encode(meta)?;
-    table.insert(META_KEY, bytes.as_slice())?;
-    Ok(())
+    RAFT_META_TABLE.put(tx, META_KEY, meta)
 }
 
 pub(super) fn insert_bounded(
@@ -363,19 +413,6 @@ pub(super) fn placement_key_parts(gateway_pool: [u8; 16], dataset: u64, shard: u
     key[16..24].copy_from_slice(&dataset.to_be_bytes());
     key[24..].copy_from_slice(&shard.to_be_bytes());
     key
-}
-
-pub(super) fn decode_guard<T: serde::de::DeserializeOwned>(
-    guard: Option<kv::AccessGuard<&[u8]>>,
-    err_msg: &'static str,
-) -> Result<Option<T>> {
-    guard
-        .map(|g| serde_json::from_slice(g.value()).map_err(|_| Error::Corruption(err_msg.into())))
-        .transpose()
-}
-
-pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    serde_json::to_vec(value).map_err(backend)
 }
 
 pub(super) fn backend(error: impl std::error::Error + Send + Sync + 'static) -> Error {

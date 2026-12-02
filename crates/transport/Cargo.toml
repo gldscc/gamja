@@ -17,6 +17,7 @@ constant_time_eq.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server", "client"] }
 hyper-util = { workspace = true, features = ["tokio"] }
+parking_lot.workspace = true
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls-webpki = { version = "0.103.16", default-features = false, features = ["std", "ring"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }

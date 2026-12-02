@@ -12,14 +12,12 @@ use http::{HeaderMap, HeaderValue};
 use http_body_util::Full;
 use hyper::{Request, Response, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
-use model::{ChunkId, Error, MutexExt, Result};
+use model::{ChunkId, Error, Result};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -38,27 +36,22 @@ impl MemState {
 
 impl StateStore for MemState {
     fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        Ok(self
-            .data
-            .lock_or_recover()
-            .get(key)
-            .cloned()
-            .map(Into::into))
+        Ok(self.data.lock().get(key).cloned().map(Into::into))
     }
     fn read_inline(&self, visit: &mut contracts::state::RecordVisit<'_>) -> Result<()> {
         self.read_inline_calls.fetch_add(1, Ordering::AcqRel);
         visit(&|k| self.load(k))
     }
     fn save(&self, key: &str, value: &[u8]) -> Result<()> {
-        self.data.lock_or_recover().insert(key.into(), value.into());
+        self.data.lock().insert(key.into(), value.into());
         Ok(())
     }
     fn remove(&self, key: &str) -> Result<()> {
-        self.data.lock_or_recover().remove(key);
+        self.data.lock().remove(key);
         Ok(())
     }
     fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-        let data = self.data.lock_or_recover();
+        let data = self.data.lock();
         let mut keys: Vec<_> = data
             .keys()
             .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
@@ -77,7 +70,7 @@ impl StateStore for MemState {
         if self.fail_next_apply.swap(false, Ordering::SeqCst) {
             return Err(Error::Backend("injected apply failure".into()));
         }
-        let mut data = self.data.lock_or_recover();
+        let mut data = self.data.lock();
         for c in changes {
             let cur = data.get(&c.key);
             let ok = match c.condition {

@@ -21,12 +21,8 @@ use contracts::{
     },
 };
 use model::{Error, Result, cache::ShardedClockCache};
-use std::{
-    fmt::Write as _,
-    future::Future,
-    pin::Pin,
-    sync::{Arc, Mutex},
-};
+use parking_lot::Mutex;
+use std::{fmt::Write as _, future::Future, pin::Pin, sync::Arc};
 use transport::ControllerClient;
 use zeroize::Zeroizing;
 
@@ -101,18 +97,12 @@ impl InMemoryAuthConfigBackend {
             state: Mutex::new(initial),
         }
     }
-
-    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, ExternalAuthConfig>> {
-        self.state
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("auth config lock poisoned".into()))
-    }
 }
 
 impl AuthConfigBackend for InMemoryAuthConfigBackend {
     fn get_config(&self) -> AuthConfigFuture<'_, ExternalAuthConfig> {
-        let res = self.lock_state().map(|g| g.clone());
-        Box::pin(async move { res })
+        let cfg = self.state.lock().clone();
+        Box::pin(async move { Ok(cfg) })
     }
 
     fn upsert_config(
@@ -120,42 +110,39 @@ impl AuthConfigBackend for InMemoryAuthConfigBackend {
         req: ExternalAuthUpsertReq,
         effective_secret: Option<Zeroizing<String>>,
     ) -> AuthConfigFuture<'_, ExternalAuthConfig> {
-        let res = (|| {
-            let mut guard = self.lock_state()?;
-            let masked_secret = effective_secret.as_deref().map(|s| mask_secret(s));
-            let cfg = ExternalAuthConfig {
-                oidc: OidcExternalAuthConfig {
-                    enabled: req.oidc.enabled,
-                    preset: req.oidc.preset,
-                    issuer_url: req.oidc.issuer_url.trim().to_owned(),
-                    client_id: req.oidc.client_id.trim().to_owned(),
-                    client_secret_masked: masked_secret,
-                    admin_claim: req.oidc.admin_claim.trim().to_owned(),
-                    admin_value: req.oidc.admin_value.trim().to_owned(),
-                },
-                saml: SamlExternalAuthConfig {
-                    enabled: req.saml.enabled,
-                    idp_metadata_url: trim_opt(req.saml.idp_metadata_url.as_deref()),
-                    idp_metadata_xml: trim_opt(req.saml.idp_metadata_xml.as_deref()),
-                    sp_entity_id: trim_opt(req.saml.sp_entity_id.as_deref()),
-                    acs_url: None,
-                },
-                scim: ScimExternalAuthConfig {
-                    enabled: req.scim.enabled,
-                    token_masked: guard.scim.token_masked.clone(),
-                    scim_endpoint: None,
-                },
-                workload_oidc_issuers: req
-                    .workload_oidc_issuers
-                    .iter()
-                    .map(WorkloadOidcIssuerConfig::normalized)
-                    .collect(),
-                updated_at_ms: now_ms(),
-            };
-            *guard = cfg.clone();
-            Ok(cfg)
-        })();
-        Box::pin(async move { res })
+        let mut guard = self.state.lock();
+        let masked_secret = effective_secret.as_deref().map(|s| mask_secret(s));
+        let cfg = ExternalAuthConfig {
+            oidc: OidcExternalAuthConfig {
+                enabled: req.oidc.enabled,
+                preset: req.oidc.preset,
+                issuer_url: req.oidc.issuer_url.trim().to_owned(),
+                client_id: req.oidc.client_id.trim().to_owned(),
+                client_secret_masked: masked_secret,
+                admin_claim: req.oidc.admin_claim.trim().to_owned(),
+                admin_value: req.oidc.admin_value.trim().to_owned(),
+            },
+            saml: SamlExternalAuthConfig {
+                enabled: req.saml.enabled,
+                idp_metadata_url: trim_opt(req.saml.idp_metadata_url.as_deref()),
+                idp_metadata_xml: trim_opt(req.saml.idp_metadata_xml.as_deref()),
+                sp_entity_id: trim_opt(req.saml.sp_entity_id.as_deref()),
+                acs_url: None,
+            },
+            scim: ScimExternalAuthConfig {
+                enabled: req.scim.enabled,
+                token_masked: guard.scim.token_masked.clone(),
+                scim_endpoint: None,
+            },
+            workload_oidc_issuers: req
+                .workload_oidc_issuers
+                .iter()
+                .map(WorkloadOidcIssuerConfig::normalized)
+                .collect(),
+            updated_at_ms: now_ms(),
+        };
+        *guard = cfg.clone();
+        Box::pin(async move { Ok(cfg) })
     }
 
     fn rotate_scim_token(&self) -> AuthConfigFuture<'_, ScimRotateTokenResp> {
@@ -168,7 +155,7 @@ impl AuthConfigBackend for InMemoryAuthConfigBackend {
                 let _ = write!(&mut *tok, "{b:02x}");
             }
             let masked = mask_secret(&tok);
-            let mut guard = self.lock_state()?;
+            let mut guard = self.state.lock();
             guard.scim.token_masked = Some(masked.clone());
             guard.updated_at_ms = now_ms();
             Ok(ScimRotateTokenResp {

@@ -6,10 +6,8 @@ use crate::{
 use contracts::admission::Credits;
 use gateway_kit::ShutdownSignal;
 use model::{DatasetId, Error, Result};
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use parking_lot::Mutex;
+use std::{sync::Arc, time::Duration};
 use transport::{BootstrapHandle, PkiMaterial, ServerHandle, TlsReloadCallback, bootstrap};
 use zeroize::Zeroizing;
 
@@ -71,15 +69,11 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
     let reload_slot = server_slot.clone();
     let reload_repl = repl_slot.clone();
     let on_tls_reload: TlsReloadCallback = Arc::new(move |cert, key, ca| {
-        let guard = reload_slot
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("agent server slot poisoned".into()))?;
+        let guard = reload_slot.lock();
         if let Some(server) = guard.as_ref() {
             server.reload_tls(cert, key, ca)?;
         }
-        if let Ok(rguard) = reload_repl.lock()
-            && let Some(repl) = rguard.as_ref()
-        {
+        if let Some(repl) = reload_repl.lock().as_ref() {
             repl.update_tls(ca, cert, key);
         }
         Ok(())

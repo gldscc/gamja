@@ -3,15 +3,16 @@
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use bytes::Bytes;
 use contracts::{ObjectService, StateCondition, StateMutation, StatePage, StateStore, StateValue};
 use model::{
-    ChunkId, CommittedObject, DatasetId, Error, MutexExt, ObjectCondition, ObjectInfo, ObjectPage,
+    ChunkId, CommittedObject, DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage,
     OperationId, PreparedReceipt, Result,
 };
+use parking_lot::Mutex;
 
 use crate::PersistentState;
 
@@ -20,23 +21,21 @@ pub(crate) struct MemStateStore(Mutex<BTreeMap<String, Vec<u8>>>);
 
 impl StateStore for MemStateStore {
     fn load(&self, key: &str) -> Result<Option<StateValue>> {
-        Ok(self.0.lock_or_recover().get(key).cloned().map(Bytes::from))
+        Ok(self.0.lock().get(key).cloned().map(Bytes::from))
     }
 
     fn save(&self, key: &str, value: &[u8]) -> Result<()> {
-        self.0
-            .lock_or_recover()
-            .insert(key.to_owned(), value.to_vec());
+        self.0.lock().insert(key.to_owned(), value.to_vec());
         Ok(())
     }
 
     fn remove(&self, key: &str) -> Result<()> {
-        self.0.lock_or_recover().remove(key);
+        self.0.lock().remove(key);
         Ok(())
     }
 
     fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
-        let map = self.0.lock_or_recover();
+        let map = self.0.lock();
         let mut keys: Vec<String> = map
             .keys()
             .filter(|k| k.starts_with(prefix) && after.is_none_or(|a| k.as_str() > a))
@@ -50,7 +49,7 @@ impl StateStore for MemStateStore {
     }
 
     fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        let mut map = self.0.lock_or_recover();
+        let mut map = self.0.lock();
         for change in changes {
             match &change.condition {
                 StateCondition::Any => {}
@@ -91,7 +90,7 @@ struct MemPartStore {
 impl ObjectService for MemPartStore {
     fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
         self.objects
-            .lock_or_recover()
+            .lock()
             .get(&(dataset.0, key.to_owned()))
             .map(|(info, _)| info.clone())
             .ok_or(Error::NotFound)
@@ -107,7 +106,7 @@ impl ObjectService for MemPartStore {
     ) -> Result<ObjectInfo> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes)?;
-        let mut map = self.objects.lock_or_recover();
+        let mut map = self.objects.lock();
         let prev = map.get(&(dataset.0, key.to_owned())).map(|(info, _)| info);
         let allowed = match condition {
             ObjectCondition::Any => true,
@@ -149,7 +148,7 @@ impl ObjectService for MemPartStore {
         length: u64,
         output: &mut dyn Write,
     ) -> Result<()> {
-        let map = self.objects.lock_or_recover();
+        let map = self.objects.lock();
         let (_, bytes) = map
             .get(&(object.dataset_id.0, object.key.clone()))
             .ok_or(Error::NotFound)?;
@@ -169,7 +168,7 @@ impl ObjectService for MemPartStore {
         key: &str,
         condition: ObjectCondition,
     ) -> Result<()> {
-        let mut map = self.objects.lock_or_recover();
+        let mut map = self.objects.lock();
         let prev = map.get(&(dataset.0, key.to_owned())).map(|(info, _)| info);
         let allowed = match condition {
             ObjectCondition::Any => true,
@@ -190,7 +189,7 @@ impl ObjectService for MemPartStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<ObjectPage> {
-        let map = self.objects.lock_or_recover();
+        let map = self.objects.lock();
         let mut objects: Vec<ObjectInfo> = map
             .iter()
             .filter(|((ds, k), _)| {
@@ -211,7 +210,7 @@ impl ObjectService for MemPartStore {
     }
 
     fn rename_object(&self, dataset: DatasetId, src: &str, dst: &str) -> Result<()> {
-        let mut map = self.objects.lock_or_recover();
+        let mut map = self.objects.lock();
         let (mut info, bytes) = map
             .remove(&(dataset.0, src.to_owned()))
             .ok_or(Error::NotFound)?;

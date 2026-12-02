@@ -10,10 +10,11 @@ use contracts::{
     containers::{Container, Directory as CatalogDirectory, Kind as ContainerKind},
     files::{FilesExportInfo, FilesPort},
 };
-use model::{DatasetId, Error, MutexExt, Result, RwLockExt, TtlClockCache};
+use model::{DatasetId, Error, Result, TtlClockCache};
+use parking_lot::{Mutex, RwLock};
 use std::{
     sync::{
-        Arc, Mutex, RwLock,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -47,24 +48,24 @@ impl ContainerListCache {
     /// Returns `(containers, from_cache)` using a shared read lock on warm hits.
     pub fn get_or_load(&self, catalog: &dyn CatalogDirectory) -> Result<(Arc<[Container]>, bool)> {
         if self.ttl_ms.load(Ordering::Acquire) > 0
-            && let Some(items) = self.cache.read_or_recover().get(&())
+            && let Some(items) = self.cache.read().get(&())
         {
             return Ok((Arc::clone(items), true));
         }
         let start_epoch = self.epoch.load(Ordering::Acquire);
         let items: Arc<[Container]> = catalog.containers(self.kind)?.into();
-        let _guard = self.write_lock.lock_or_recover();
+        let _guard = self.write_lock.lock();
         if self.epoch.load(Ordering::Acquire) == start_epoch {
-            self.cache.write_or_recover().insert((), Arc::clone(&items));
+            self.cache.write().insert((), Arc::clone(&items));
         }
         Ok((items, false))
     }
 
     /// Invalidates the cached list and bumps the epoch so in-flight loads do not repopulate stale data.
     pub fn invalidate(&self) {
-        let _guard = self.write_lock.lock_or_recover();
+        let _guard = self.write_lock.lock();
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.cache.write_or_recover().clear();
+        self.cache.write().clear();
     }
 
     /// Invalidates and immediately reloads the container list from `catalog`.
@@ -77,7 +78,7 @@ impl ContainerListCache {
     /// Updates the cache TTL dynamically (for example in tests or runtime tuning).
     pub fn set_ttl(&self, ttl: Duration) {
         self.ttl_ms.store(ttl.as_millis() as u64, Ordering::Release);
-        self.cache.write_or_recover().set_ttl(ttl);
+        self.cache.write().set_ttl(ttl);
     }
 }
 
@@ -102,12 +103,12 @@ impl ExportInfoCache {
         dataset: DatasetId,
         files: &Arc<dyn FilesPort>,
     ) -> Result<FilesExportInfo> {
-        if let Some(&info) = self.cache.read_or_recover().get(&dataset) {
+        if let Some(&info) = self.cache.read().get(&dataset) {
             return Ok(info);
         }
         let info = files.export_info().map_err(map_files_error)?;
-        let _guard = self.write_lock.lock_or_recover();
-        let mut cache = self.cache.write_or_recover();
+        let _guard = self.write_lock.lock();
+        let mut cache = self.cache.write();
         if let Some(&existing) = cache.get(&dataset) {
             return Ok(existing);
         }
@@ -116,8 +117,8 @@ impl ExportInfoCache {
     }
 
     pub(super) fn remove(&self, dataset: DatasetId) {
-        let _guard = self.write_lock.lock_or_recover();
-        self.cache.write_or_recover().remove(&dataset);
+        let _guard = self.write_lock.lock();
+        self.cache.write().remove(&dataset);
     }
 }
 

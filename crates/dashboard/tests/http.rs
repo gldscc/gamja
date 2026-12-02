@@ -2,10 +2,11 @@
 use contracts::{StateCondition, StateMutation, StatePage, StateStore};
 use dashboard::{Dashboard, Settings, model::Snapshot, provider::Provider};
 use model::{ChunkId, Error, Result};
+use parking_lot::Mutex;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -15,18 +16,18 @@ use std::{
 struct Memory(Mutex<BTreeMap<String, Vec<u8>>>);
 impl StateStore for Memory {
     fn load(&self, k: &str) -> Result<Option<contracts::StateValue>> {
-        Ok(self.0.lock().unwrap().get(k).cloned().map(Into::into))
+        Ok(self.0.lock().get(k).cloned().map(Into::into))
     }
     fn save(&self, k: &str, v: &[u8]) -> Result<()> {
-        self.0.lock().unwrap().insert(k.into(), v.into());
+        self.0.lock().insert(k.into(), v.into());
         Ok(())
     }
     fn remove(&self, k: &str) -> Result<()> {
-        self.0.lock().unwrap().remove(k);
+        self.0.lock().remove(k);
         Ok(())
     }
     fn list(&self, p: &str, a: Option<&str>, n: usize) -> Result<StatePage> {
-        let state = self.0.lock().unwrap();
+        let state = self.0.lock();
         let mut keys: Vec<_> = state
             .keys()
             .filter(|k| k.starts_with(p) && a.is_none_or(|a| k.as_str() > a))
@@ -42,7 +43,7 @@ impl StateStore for Memory {
         Ok(StatePage { keys, next_cursor })
     }
     fn apply(&self, changes: &[StateMutation]) -> Result<()> {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.0.lock();
         for c in changes {
             let v = state.get(&c.key);
             let valid = match c.condition {

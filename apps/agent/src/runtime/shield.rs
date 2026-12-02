@@ -12,13 +12,14 @@ use contracts::{
     security_shield::{RANSOMWARE_SUSPECTED_EVENT_TYPE, ShieldStatusReply},
     shield::estimate_compressed_bytes,
 };
-use model::{DatasetId, Error, MutexExt, ObjectInfo, ObjectReference, Result, time::unix_now_ms};
+use model::{DatasetId, Error, ObjectInfo, ObjectReference, Result, time::unix_now_ms};
+use parking_lot::Mutex;
 use pool::{WormLockStore, blob::NativeBlob, shield::ShieldDetector};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, VecDeque},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -136,7 +137,7 @@ impl AgentShieldRuntime {
     }
 
     pub fn recent_events(&self) -> Vec<CloudEvent> {
-        self.events.lock_or_recover().iter().cloned().collect()
+        self.events.lock().iter().cloned().collect()
     }
 
     pub fn record_external_event(&self, event: CloudEvent) -> Result<()> {
@@ -169,7 +170,7 @@ impl AgentShieldRuntime {
             return name.clone();
         }
         if let Ok(entries) = self.catalog.containers(ContainerKind::Bucket) {
-            let _guard = self.bucket_cache_write.lock_or_recover();
+            let _guard = self.bucket_cache_write.lock();
             let current = self.bucket_cache.load();
             if let Some(name) = current.get(&dataset) {
                 return name.clone();
@@ -234,7 +235,7 @@ impl AgentShieldRuntime {
 
     fn publish_event(&self, event: CloudEvent) {
         {
-            let mut guard = self.events.lock_or_recover();
+            let mut guard = self.events.lock();
             if guard.len() >= MAX_RECENT_SHIELD_EVENTS {
                 guard.pop_front();
             }

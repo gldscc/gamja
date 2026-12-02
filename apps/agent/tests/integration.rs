@@ -22,6 +22,7 @@ use contracts::{
 };
 use gamja_agent::{AgentConfig, AgentNode};
 use model::{DatasetId, Error, ObjectCondition, Result};
+use parking_lot::Mutex;
 use pki::{
     CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop,
     unix_now_secs,
@@ -35,7 +36,6 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -129,7 +129,7 @@ pub(crate) fn http_get(addr: SocketAddr, path: &str) -> Result<(u16, String)> {
 static PORT_LOCK: Mutex<()> = Mutex::new(());
 
 pub(crate) fn free_addrs(n: usize) -> Vec<SocketAddr> {
-    let _g = PORT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = PORT_LOCK.lock();
     let dir = if Path::new("/tmp").is_dir() {
         PathBuf::from("/tmp")
     } else {

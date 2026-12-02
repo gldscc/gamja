@@ -1,9 +1,11 @@
 use super::{ApplyRejection, ApplyResult, ops::append_outbox_event_in_tx};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
-    AUDIT_LOG, OPS_STATE,
+    AUDIT_LOG, BRANCH_REF_CODEC, OPS_STATE,
+    apply::events::{
+        BranchCreatedPayload, BranchDeletedPayload, BranchMergedPayload, encode_event_data,
+    },
     commands::{ApplyOutcome, ControllerCommand, RaftMeta, RejectedKind},
-    decode_guard, encode,
     snapshot::{OpsSnapshotDelta, SnapshotDelta},
 };
 use contracts::{
@@ -99,11 +101,11 @@ pub(super) fn apply_create_branch(
         && !parent.is_main()
     {
         let p_key = branch_ops_key(parent);
-        let p_ref = decode_guard::<BranchRef>(
-            tbl.get(p_key.as_slice())?,
-            "corrupt ops_state parent branch record",
-        )?
-        .ok_or_else(|| ApplyRejection::not_found(format!("parent branch '{parent}' not found")))?;
+        let p_ref = BRANCH_REF_CODEC
+            .get_from(&tbl, p_key.as_slice())?
+            .ok_or_else(|| {
+                ApplyRejection::not_found(format!("parent branch '{parent}' not found"))
+            })?;
         if p_ref.status != BranchStatus::Active {
             return Err(ApplyRejection::conflict(format!(
                 "parent branch '{parent}' is not active"
@@ -143,8 +145,7 @@ pub(super) fn apply_create_branch(
         overlay_key_count: 0,
         status: BranchStatus::Active,
     };
-    let bytes = encode(&branch_ref)?;
-    tbl.insert(key.as_slice(), bytes.as_slice())?;
+    BRANCH_REF_CODEC.put_into(&mut tbl, key.as_slice(), &branch_ref)?;
     let ts_key = branch_ts_ops_key(now_ms, next_rev);
     tbl.insert(ts_key.as_slice(), next_rev.to_be_bytes().as_slice())?;
     drop(tbl);
@@ -164,11 +165,11 @@ pub(super) fn apply_create_branch(
         now_ms,
         req.branch_id.as_str().to_owned(),
         EventSeverity::Info,
-        serde_json::json!({
-            "branch_id": req.branch_id,
-            "scope": req.scope,
-            "base_generation": base_generation,
-        }),
+        encode_event_data(&BranchCreatedPayload {
+            branch_id: &req.branch_id,
+            scope: &req.scope,
+            base_generation,
+        })?,
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, now_ms)?;
 
@@ -199,13 +200,11 @@ pub(super) fn apply_merge_branch(
     req.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let src_key = branch_ops_key(&req.source_branch);
-    let mut src_ref = decode_guard::<BranchRef>(
-        tbl.get(src_key.as_slice())?,
-        "corrupt ops_state source branch record",
-    )?
-    .ok_or_else(|| {
-        ApplyRejection::not_found(format!("source branch '{}' not found", req.source_branch))
-    })?;
+    let mut src_ref = BRANCH_REF_CODEC
+        .get_from(&tbl, src_key.as_slice())?
+        .ok_or_else(|| {
+            ApplyRejection::not_found(format!("source branch '{}' not found", req.source_branch))
+        })?;
     if src_ref.status != BranchStatus::Active {
         return Err(ApplyRejection::conflict(format!(
             "source branch '{}' is not active",
@@ -215,13 +214,14 @@ pub(super) fn apply_merge_branch(
     }
     if !req.target_branch.is_main() {
         let dst_key = branch_ops_key(&req.target_branch);
-        let dst_ref = decode_guard::<BranchRef>(
-            tbl.get(dst_key.as_slice())?,
-            "corrupt ops_state target branch record",
-        )?
-        .ok_or_else(|| {
-            ApplyRejection::not_found(format!("target branch '{}' not found", req.target_branch))
-        })?;
+        let dst_ref = BRANCH_REF_CODEC
+            .get_from(&tbl, dst_key.as_slice())?
+            .ok_or_else(|| {
+                ApplyRejection::not_found(format!(
+                    "target branch '{}' not found",
+                    req.target_branch
+                ))
+            })?;
         if dst_ref.status != BranchStatus::Active {
             return Err(ApplyRejection::conflict(format!(
                 "target branch '{}' is not active",
@@ -233,8 +233,7 @@ pub(super) fn apply_merge_branch(
 
     let next_rev = meta.revision.saturating_add(1);
     src_ref.status = BranchStatus::Merged;
-    let bytes = encode(&src_ref)?;
-    tbl.insert(src_key.as_slice(), bytes.as_slice())?;
+    BRANCH_REF_CODEC.put_into(&mut tbl, src_key.as_slice(), &src_ref)?;
     let ts_key = branch_ts_ops_key(now_ms, next_rev);
     tbl.insert(ts_key.as_slice(), next_rev.to_be_bytes().as_slice())?;
     drop(tbl);
@@ -254,12 +253,12 @@ pub(super) fn apply_merge_branch(
         now_ms,
         req.source_branch.as_str().to_owned(),
         EventSeverity::Info,
-        serde_json::json!({
-            "source_branch": req.source_branch,
-            "target_branch": req.target_branch,
-            "strategy": req.strategy,
-            "committed_generation": next_rev,
-        }),
+        encode_event_data(&BranchMergedPayload {
+            source_branch: &req.source_branch,
+            target_branch: &req.target_branch,
+            strategy: req.strategy,
+            committed_generation: next_rev,
+        })?,
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, now_ms)?;
 
@@ -298,12 +297,8 @@ pub(super) fn apply_delete_branch(
     let mut children: BTreeMap<String, BranchRef> = BTreeMap::new();
     for row in tbl.iter()? {
         let (k, v) = row?;
-        if k.value().starts_with(OPS_BRANCH_PREFIX)
-            && let Some(rec) = decode_guard::<BranchRef>(
-                Some(v),
-                "corrupt ops_state branch record during delete check",
-            )?
-        {
+        if k.value().starts_with(OPS_BRANCH_PREFIX) {
+            let rec = BRANCH_REF_CODEC.decode(v.value())?;
             children.insert(rec.branch_id.as_str().to_owned(), rec);
         }
     }
@@ -337,9 +332,9 @@ pub(super) fn apply_delete_branch(
         audit.timestamp_ms,
         req.branch_id.as_str().to_owned(),
         EventSeverity::Info,
-        serde_json::json!({
-            "branch_id": req.branch_id,
-        }),
+        encode_event_data(&BranchDeletedPayload {
+            branch_id: &req.branch_id,
+        })?,
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
 

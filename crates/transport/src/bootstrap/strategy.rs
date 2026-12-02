@@ -11,13 +11,14 @@ use crate::{
 };
 use constant_time_eq::constant_time_eq_32;
 use contracts::controller::{DiscoverRequest, MAX_DISCOVER_WAIT_MS};
-use model::{Error, Result, RwLockExt};
+use model::{Error, Result};
+use parking_lot::RwLock;
 use pki::{JoinToken, cert_pem_sha256_pin, unix_now_secs};
 use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{
-        Arc, RwLock,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -327,6 +328,6 @@ fn spawn_renewal_worker(cfg: RenewalWorkerConfig) -> Result<thread::JoinHandle<(
 }
 
 fn cert_needs_renewal(pki: &RwLock<PkiMaterial>, renew_before_secs: u64) -> bool {
-    let expires_at = pki.read_or_recover().expires_at_secs;
+    let expires_at = pki.read().expires_at_secs;
     expires_at.saturating_sub(unix_now_secs()) <= renew_before_secs
 }

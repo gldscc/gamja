@@ -5,12 +5,13 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::StateStore;
 use model::{CachePadded, Error, Result};
+use parking_lot::Mutex;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     net::IpAddr,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -196,10 +197,7 @@ impl Authority {
     }
 
     pub(crate) fn check_login_attempt(&self, ip: IpAddr) -> Result<()> {
-        self.attempts[attempt_shard_index(ip)]
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("login limiter poisoned".into()))?
-            .check(ip)
+        self.attempts[attempt_shard_index(ip)].lock().check(ip)
     }
 
     pub(crate) fn has_rbac(&self) -> bool {
@@ -400,30 +398,22 @@ mod tests {
         for _ in 0..5 {
             shards[attempt_shard_index(ip_a)]
                 .lock()
-                .unwrap()
                 .check(ip_a)
                 .unwrap();
         }
         assert!(matches!(
-            shards[attempt_shard_index(ip_a)]
-                .lock()
-                .unwrap()
-                .check(ip_a),
+            shards[attempt_shard_index(ip_a)].lock().check(ip_a),
             Err(Error::ResourceExhausted(_))
         ));
         // Distinct IP keeps full allowance even across shards.
         for _ in 0..5 {
             shards[attempt_shard_index(ip_b)]
                 .lock()
-                .unwrap()
                 .check(ip_b)
                 .unwrap();
         }
         assert!(matches!(
-            shards[attempt_shard_index(ip_b)]
-                .lock()
-                .unwrap()
-                .check(ip_b),
+            shards[attempt_shard_index(ip_b)].lock().check(ip_b),
             Err(Error::ResourceExhausted(_))
         ));
     }

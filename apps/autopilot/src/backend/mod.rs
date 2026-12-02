@@ -14,7 +14,8 @@ use self::{
 use autopilot::{
     BoxFuture, ClusterBackend, MaintenanceConflictGuard, Tier0Tool, Tier1Action, Tier2Action,
 };
-use std::sync::{Arc, RwLock};
+use parking_lot::RwLock;
+use std::sync::Arc;
 use transport::ControllerClient;
 
 const DEFAULT_DECISION_AI_ACTOR: &str = "decision-ai:autopilot";
@@ -52,18 +53,13 @@ impl ControllerBackend {
     pub fn set_active_actor(&self, actor: impl Into<String>) {
         let next = actor.into();
         let trimmed = next.trim();
-        if !trimmed.is_empty()
-            && let Ok(mut guard) = self.active_actor.write()
-        {
-            *guard = trimmed.to_owned();
+        if !trimmed.is_empty() {
+            *self.active_actor.write() = trimmed.to_owned();
         }
     }
 
     pub fn active_actor(&self) -> String {
-        self.active_actor
-            .read()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| DEFAULT_DECISION_AI_ACTOR.to_owned())
+        self.active_actor.read().clone()
     }
 
     /// Capture scrubbed-ready cluster metadata snapshot (plus active `in_flight_maintenance` summary).

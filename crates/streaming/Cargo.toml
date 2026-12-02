@@ -11,6 +11,7 @@ http = ["dep:http-body-util"]
 
 [dependencies]
 bytes.workspace = true
+parking_lot.workspace = true
 http-body-util = { workspace = true, optional = true }
 model = { path = "../model" }
 contracts = { path = "../contracts", features = ["object"] }

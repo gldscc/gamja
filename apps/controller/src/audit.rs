@@ -67,8 +67,7 @@ pub fn append_audit_entry(
         entry_hash: [0; 32],
     };
     entry.entry_hash = entry.compute_hash();
-    let encoded = serde_json::to_vec(&entry).map_err(|e| Error::Backend(Box::new(e)))?;
-    audit_table.insert(seq.to_be_bytes().as_slice(), encoded.as_slice())?;
+    crate::store::AUDIT_LOG_TABLE.put_into(audit_table, seq.to_be_bytes().as_slice(), &entry)?;
 
     // Maintain bounded ring of MAX_AUDIT_LOG_RING latest entries.
     if seq > MAX_AUDIT_LOG_RING as u64 {
@@ -93,10 +92,10 @@ pub fn list_audit_entries(
     let mut entries = Vec::with_capacity(limit.min(256));
     let mut has_more = false;
 
+    let codec = crate::store::AUDIT_LOG_TABLE.codec();
     for row in audit_table.range(start_key.as_slice()..)? {
         let (_, val) = row?;
-        let entry: AuditEntry = serde_json::from_slice(val.value())
-            .map_err(|_| Error::Corruption("corrupt audit_log entry JSON".into()))?;
+        let entry = codec.decode(val.value())?;
         if entries.len() >= limit {
             has_more = true;
             break;
@@ -120,6 +119,7 @@ pub fn verify_stored_audit_chain(
     expected_head_seq: u64,
     expected_head_hash: [u8; 32],
 ) -> Result<usize> {
+    let codec = crate::store::AUDIT_LOG_TABLE.codec();
     let mut entries = Vec::new();
     for row in audit_table.iter()? {
         let (k, v) = row?;
@@ -128,8 +128,7 @@ pub fn verify_stored_audit_chain(
             .try_into()
             .map_err(|_| Error::Corruption("corrupt audit_log key length".into()))?;
         let key_seq = u64::from_be_bytes(key_bytes);
-        let entry: AuditEntry = serde_json::from_slice(v.value())
-            .map_err(|_| Error::Corruption("corrupt audit_log entry JSON".into()))?;
+        let entry = codec.decode(v.value())?;
         if entry.seq != key_seq {
             return Err(Error::Corruption("audit_log key/seq mismatch".into()));
         }

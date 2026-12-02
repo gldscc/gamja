@@ -4,14 +4,15 @@
 use contracts::replication::{
     ErasureScheme, ReplicaGroupId, ReplicaId, SegmentId, ShardStore, StripeManifest,
 };
-use model::{MutexExt, Result};
+use model::Result;
+use parking_lot::{Mutex, MutexGuard};
 use placement::replication::ReplicaTarget;
 use replication::{ErasureReader, ManifestStore, SealRequest, SegmentSealer};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
     path::PathBuf,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::Arc,
 };
 use table::engine::vector_tiering::ColdVectorTierPort;
 use volume::Store;
@@ -24,7 +25,7 @@ pub struct InMemoryManifestStore {
 
 impl InMemoryManifestStore {
     fn lock_manifests(&self) -> MutexGuard<'_, BTreeMap<SegmentId, StripeManifest>> {
-        self.manifests.lock_or_recover()
+        self.manifests.lock()
     }
 }
 

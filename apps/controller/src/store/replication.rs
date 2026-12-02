@@ -1,4 +1,6 @@
-use super::{COMMAND_MUTATION_TAG, ControllerStore, apply::apply_locked, backend, save_raft_meta};
+use super::{
+    COMMAND_CODEC, COMMAND_MUTATION_TAG, ControllerStore, apply::apply_locked, save_raft_meta,
+};
 use crate::store::commands::{ApplyOutcome, ControllerCommand};
 use bytes::Bytes;
 use contracts::replication::{
@@ -24,7 +26,7 @@ impl ControllerStore {
         let order = prev_order.checked_add(1).ok_or(Error::ResourceExhausted(
             "controller log order overflow".into(),
         ))?;
-        let payload = Bytes::from(serde_json::to_vec(command).map_err(backend)?);
+        let payload = Bytes::from(COMMAND_CODEC.encode(command)?);
         let payload_hash = ChunkId::from_bytes(&payload);
         let batch = ReplicatedBatch {
             group: self.group_id,

@@ -10,7 +10,7 @@ use crate::{
 };
 use contracts::controller::{AdminOpReply, AdminOpRequest};
 use model::{Error, Result};
-use std::sync::Mutex;
+use parking_lot::Mutex;
 use transport::{AgentPool, ControllerClient};
 
 /// Stage 1 output: validated operation + canonical metadata.
@@ -210,18 +210,14 @@ impl GuardedOpPipeline<'_> {
                 payload_json,
                 controller_audit_head: None,
             } => {
-                let entry = self
-                    .direct_audit
-                    .lock()
-                    .map_err(|_| Error::ResourceExhausted("direct audit log unavailable".into()))?
-                    .append(
-                        actor.to_owned(),
-                        validated.action.to_owned(),
-                        validated.target.clone(),
-                        validated.cmd_hash.clone(),
-                        outcome,
-                        detail,
-                    );
+                let entry = self.direct_audit.lock().append(
+                    actor.to_owned(),
+                    validated.action.to_owned(),
+                    validated.target.clone(),
+                    validated.cmd_hash.clone(),
+                    outcome,
+                    detail,
+                );
                 Ok(AdminOpReply {
                     ok,
                     audit_seq: entry.seq,

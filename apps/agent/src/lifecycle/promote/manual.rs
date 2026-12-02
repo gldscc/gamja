@@ -4,7 +4,7 @@ use contracts::{
     agent::{PromotePeer, PromoteTermReply, PromoteTermRequest, StepDownReply, StepDownRequest},
     replication::{AuthorityTerm, QuorumReplica, ReadFenceReply, ReadFenceRequest},
 };
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
 use replication::{QuorumConfig, QuorumCoordinator, QuorumPeer};
 use std::{
     net::{SocketAddr, ToSocketAddrs},
@@ -43,10 +43,7 @@ impl ReplicationCluster {
         if req.group != self.config.group_id {
             return Err(Error::InvalidArgument("promote_term group_id mismatch"));
         }
-        let _promote_guard = self
-            .promote_lock
-            .lock()
-            .map_err(|_| Error::OutcomeUnknown("promote_term lock poisoned".into()))?;
+        let _promote_guard = self.promote_lock.lock();
 
         let existing_peers = self.role_state.load().peers.clone();
         let quorum_endpoints = self.resolve_promote_peers(&req, &existing_peers)?;
@@ -116,7 +113,7 @@ impl ReplicationCluster {
         self.applier.attach_coordinator(&coord);
         let prev_rt_coord = self.runtime.replace_quorum(coord.clone());
         let prev_role_coord = {
-            let _write = self.role_state_lock.lock_or_recover();
+            let _write = self.role_state_lock.lock();
             let mut next = (**self.role_state.load()).clone();
             next.role = ReplicationRole::Primary;
             let mut next_peers: Vec<PeerEndpoint> = next

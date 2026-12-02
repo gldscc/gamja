@@ -55,9 +55,7 @@ impl ReplicationCluster {
         let target_term = AuthorityTerm(epoch.min_term);
         let started = Instant::now();
 
-        let _promote_guard = self.promote_lock.lock().map_err(|_| {
-            Error::OutcomeUnknown("promote_from_cluster_epoch lock poisoned".into())
-        })?;
+        let _promote_guard = self.promote_lock.lock();
 
         let ctx = match self.prepare_epoch_promotion(epoch, target_term, started)? {
             EpochPrep::Noop => return Ok(None),

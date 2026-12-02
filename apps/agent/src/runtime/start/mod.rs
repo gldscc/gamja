@@ -8,7 +8,8 @@ use super::node::{AgentIdentity, AgentNode, DataPlaneHandles, RuntimeSupervision
 use crate::config::AgentConfig;
 use arc_swap::ArcSwapOption;
 use model::Result;
-use std::{sync::Mutex, time::Duration};
+use parking_lot::Mutex;
+use std::time::Duration;
 
 impl AgentNode {
     /// Open local storage without implicit formatting, enroll/load mTLS credentials, mount all

@@ -46,8 +46,9 @@ use contracts::{
     },
     replication::{QuorumReplica, ReplicatedBatch},
 };
+use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use transport::{
     ControllerHandler, ControllerHttpRequest, ControllerHttpResponse,
     control::{

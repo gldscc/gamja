@@ -14,6 +14,7 @@ model = { path = "../../crates/model" }
 s3 = { path = "../../crates/s3" }
 transport = { path = "../../crates/transport" }
 async-trait.workspace = true
+parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "signal", "sync", "macros"] }

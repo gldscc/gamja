@@ -5,10 +5,11 @@ use crate::outbox::S3OutboxEmitter;
 use contracts::security_shield::{RansomwareAlertPayload, ShieldPolicy};
 use contracts::shield::{SHIELD_COMPRESS_SAMPLE_BYTES, ShieldDetector, estimate_compressed_bytes};
 use model::{CachePadded, DatasetId, Result};
+use parking_lot::Mutex;
 use std::{
     collections::{HashMap, VecDeque},
     io::Read,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -277,9 +278,8 @@ impl RecentWriterTracker {
         }
         let idx = writer_shard_index(bucket, key);
         let now = Instant::now();
-        if let Ok(mut guard) = self.shards[idx].lock()
-            && let Some(principal) = guard.take_at(bucket, key, now)
-        {
+        let mut guard = self.shards[idx].lock();
+        if let Some(principal) = guard.take_at(bucket, key, now) {
             return principal;
         }
         "s3:anonymous".to_owned()
@@ -290,9 +290,9 @@ impl RecentWriterTracker {
             return;
         }
         let idx = writer_shard_index(bucket, key);
-        if let Ok(mut guard) = self.shards[idx].lock() {
-            guard.record_at(bucket, key, principal, now);
-        }
+        self.shards[idx]
+            .lock()
+            .record_at(bucket, key, principal, now);
     }
 }
 
@@ -433,26 +433,17 @@ mod tests {
             t.record_at("hot", k, &format!("a-{i}"), act_at);
         }
         t.record_at("hot", &s0[MAX_WRITERS_PER_SHARD], "extra", now);
-        assert_eq!(
-            t.shards[0].lock().unwrap().entries.len(),
-            MAX_WRITERS_PER_SHARD - 3
-        );
+        assert_eq!(t.shards[0].lock().entries.len(), MAX_WRITERS_PER_SHARD - 3);
         for (i, k) in s0[MAX_WRITERS_PER_SHARD + 1..][..6].iter().enumerate() {
             t.record_at("hot", k, &format!("n-{i}"), now);
         }
-        assert_eq!(
-            t.shards[0].lock().unwrap().entries.len(),
-            MAX_WRITERS_PER_SHARD
-        );
+        assert_eq!(t.shards[0].lock().entries.len(), MAX_WRITERS_PER_SHARD);
         assert_eq!(t.take_or_fallback("hot", &s0[0]), "s3:anonymous");
         assert_eq!(
             t.take_or_fallback("hot", &s0[MAX_WRITERS_PER_SHARD]),
             "extra"
         );
         t.record_at("hot", &s0[0], "stale", exp_at);
-        assert_eq!(
-            t.shards[0].lock().unwrap().take_at("hot", &s0[0], now),
-            None
-        );
+        assert_eq!(t.shards[0].lock().take_at("hot", &s0[0], now), None);
     }
 }

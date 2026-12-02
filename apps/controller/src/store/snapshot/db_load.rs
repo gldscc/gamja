@@ -2,97 +2,49 @@ use super::{
     CatalogSnapshot, ControllerReadSnapshot, EphemeralDeltaRing, OpsSnapshot, PartitionDirectory,
     SecuritySnapshot, TableCatalog, TopologySnapshot, default_cluster_feature_gate,
 };
-use crate::ca::{CaRootRecord, JoinTokenRecord};
-use crate::store::{
-    AGENTS, CA_ROOT_KEY, CA_STATE, HOOK_CONFIGS, HOOK_DLQ, ILM_POLICIES, ISSUED_CERTS, JOIN_TOKENS,
-    MAX_OUTBOX_EVENTS, OPS_EXTERNAL_AUTH_KEY, OPS_FEATURE_GATE_KEY, OPS_STATE, OUTBOX_EVENTS,
-    PARTITION_DIRECTORIES, PLACEMENT_POLICIES, PLACEMENTS, REPLICA_GROUPS, SNAPSHOT_SCHEDULES,
-    TABLE_CATALOG, TENANT_QUOTAS,
-    apply::{
-        autorag::{
-            OPS_AUTORAG_DLQ_PREFIX, OPS_AUTORAG_POLICY_PREFIX, OPS_AUTORAG_STATS_PREFIX,
-            autorag_dlq_storage_id,
+use crate::{
+    ca::JoinTokenRecord,
+    store::{
+        AGENTS_TABLE, AUTORAG_DLQ_CODEC, AUTORAG_POLICY_CODEC, AUTORAG_STATS_CODEC,
+        BRANCH_REF_CODEC, CA_ROOT_KEY, CA_STATE_TABLE, EXTERNAL_AUTH_CODEC, FEATURE_GATE_CODEC,
+        HOOK_CONFIGS_TABLE, HOOK_DLQ_TABLE, ILM_POLICIES_TABLE, ISSUED_CERTS_TABLE,
+        JOIN_TOKENS_TABLE, MAX_OUTBOX_EVENTS, OPS_EXTERNAL_AUTH_KEY, OPS_FEATURE_GATE_KEY,
+        OPS_STATE, OUTBOX_EVENTS_TABLE, PARTITION_DIRECTORIES_TABLE, PLACEMENT_POLICIES_TABLE,
+        PLACEMENTS_TABLE, PROJECTION_REF_CODEC, QUARANTINE_CODEC, REBALANCE_THROTTLE_CODEC,
+        REPLICA_GROUPS_TABLE, SCRUB_IOPS_CODEC, SHIELD_ALERTS_TOTAL_CODEC, SHIELD_POLICY_CODEC,
+        SNAPSHOT_SCHEDULES_TABLE, TABLE_CATALOG_TABLE, TENANT_QUOTAS_TABLE, WORM_LOCK_CODEC,
+        apply::{
+            autorag::{
+                OPS_AUTORAG_DLQ_PREFIX, OPS_AUTORAG_POLICY_PREFIX, OPS_AUTORAG_STATS_PREFIX,
+                autorag_dlq_storage_id,
+            },
+            branches::{OPS_BRANCH_PREFIX, decode_branch_ts_ops_key},
+            ops::{OPS_REBALANCE_THROTTLE_PREFIX, OPS_SCRUB_IOPS_PREFIX},
+            projections::OPS_PROJECTION_PREFIX,
+            shield::{
+                OPS_QUARANTINE_PREFIX, OPS_SHIELD_ALERTS_TOTAL_KEY, OPS_SHIELD_POLICY_KEY,
+                OPS_WORM_LOCK_PREFIX,
+            },
         },
-        branches::{OPS_BRANCH_PREFIX, decode_branch_ts_ops_key},
-        ops::{OPS_REBALANCE_THROTTLE_PREFIX, OPS_SCRUB_IOPS_PREFIX},
-        projections::OPS_PROJECTION_PREFIX,
-        shield::{
-            OPS_QUARANTINE_PREFIX, OPS_SHIELD_ALERTS_TOTAL_KEY, OPS_SHIELD_POLICY_KEY,
-            OPS_WORM_LOCK_PREFIX,
-        },
+        catchup::CatchupLog,
+        commands::RaftMeta,
     },
-    catchup::CatchupLog,
-    commands::{RaftMeta, StoredExternalAuthConfig},
 };
 use contracts::{
     auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStats},
     branch::BranchRef,
     controller::{AgentRecord, PlacementPolicyRecord, ReplicaGroupRecord},
-    events::{HookDlqEntry, HookUpsertRequest, OutboxEventRecord},
+    events::{HookDlqEntry, HookUpsertRequest},
     ops::{ClusterFeatureGate, IlmPolicy, SnapshotSchedule, TenantQuota},
-    security_shield::{QuarantinedPrincipal, ShieldPolicy, WormLockRecord},
-    table::{PartitionDirectorySnapshot, TableSchema},
     unified_view::ProjectionRef,
 };
-use kv::{Database, ReadOnlyTable, ReadTransaction, TableDefinition};
+use kv::{Database, ReadTransaction};
 use model::{Error, Result};
-use serde::de::DeserializeOwned;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
 };
-use transport::control::{Placement, RebalanceThrottleRecord, ScrubIopsLimitRecord};
-
-fn load_optional_json<T: DeserializeOwned>(
-    tbl: &ReadOnlyTable<&[u8], &[u8]>,
-    key: &[u8],
-    err_msg: &'static str,
-) -> Result<Option<T>> {
-    tbl.get(key)?
-        .map(|val| {
-            serde_json::from_slice::<T>(val.value()).map_err(|_| Error::Corruption(err_msg.into()))
-        })
-        .transpose()
-}
-
-fn load_btree_map<K: Ord, T: DeserializeOwned>(
-    tx: &ReadTransaction,
-    table: TableDefinition<&[u8], &[u8]>,
-    err_msg: &'static str,
-    key_fn: impl Fn(&T) -> K,
-) -> Result<BTreeMap<K, Arc<T>>> {
-    let tbl = tx.open_table(table)?;
-    let mut out = BTreeMap::new();
-    for row in tbl.iter()? {
-        let (_, val) = row?;
-        let rec: T =
-            serde_json::from_slice(val.value()).map_err(|_| Error::Corruption(err_msg.into()))?;
-        let key = key_fn(&rec);
-        out.insert(key, Arc::new(rec));
-    }
-    Ok(out)
-}
-
-fn load_arc_map<T: DeserializeOwned>(
-    tx: &ReadTransaction,
-    table: TableDefinition<&[u8], &[u8]>,
-    err_msg: &'static str,
-    key_fn: impl Fn(&T) -> &str,
-) -> Result<BTreeMap<Arc<str>, Arc<T>>> {
-    load_btree_map(tx, table, err_msg, |rec| Arc::from(key_fn(rec)))
-}
-
-fn insert_ops_entry<T: DeserializeOwned>(
-    map: &mut BTreeMap<Arc<str>, Arc<T>>,
-    raw: &[u8],
-    err_msg: &'static str,
-    key_fn: impl FnOnce(&T) -> String,
-) -> Result<()> {
-    let rec: T = serde_json::from_slice(raw).map_err(|_| Error::Corruption(err_msg.into()))?;
-    let id: Arc<str> = Arc::from(key_fn(&rec));
-    map.insert(id, Arc::new(rec));
-    Ok(())
-}
+use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
 
 struct OpsStateEntries {
     branches: BTreeMap<Arc<str>, Arc<BranchRef>>,
@@ -136,29 +88,14 @@ fn load_topology_snapshot(
     log: &CatchupLog,
     feature_gate: ClusterFeatureGate,
 ) -> Result<TopologySnapshot> {
-    let ca_tbl = tx.open_table(CA_STATE)?;
-    let ca_root =
-        load_optional_json::<CaRootRecord>(&ca_tbl, CA_ROOT_KEY, "corrupt ca_state root record")?
-            .map(Arc::new);
+    let ca_root = CA_STATE_TABLE.get_read(tx, CA_ROOT_KEY)?.map(Arc::new);
+    let join_tokens =
+        JOIN_TOKENS_TABLE.load_btree_map(tx, |rec: &JoinTokenRecord| rec.summary.token_id)?;
+    let agents_by_replica = AGENTS_TABLE.load_btree_map(tx, |rec: &AgentRecord| rec.replica_id)?;
+    let replica_groups =
+        REPLICA_GROUPS_TABLE.load_btree_map(tx, |rec: &ReplicaGroupRecord| rec.group_id)?;
 
-    let join_tokens = load_btree_map(
-        tx,
-        JOIN_TOKENS,
-        "corrupt join_tokens record",
-        |rec: &JoinTokenRecord| rec.summary.token_id,
-    )?;
-    let agents_by_replica =
-        load_btree_map(tx, AGENTS, "corrupt agents record", |rec: &AgentRecord| {
-            rec.replica_id
-        })?;
-    let replica_groups = load_btree_map(
-        tx,
-        REPLICA_GROUPS,
-        "corrupt replica_groups record",
-        |rec: &ReplicaGroupRecord| rec.group_id,
-    )?;
-
-    let plc_tbl = tx.open_table(PLACEMENTS)?;
+    let plc_tbl = tx.open_table(PLACEMENTS_TABLE.def())?;
     let mut placements = BTreeMap::new();
     for row in plc_tbl.iter()? {
         let (k, val) = row?;
@@ -166,20 +103,15 @@ fn load_topology_snapshot(
             .value()
             .try_into()
             .map_err(|_| Error::Corruption("corrupt placements key length".into()))?;
-        let rec: Placement = serde_json::from_slice(val.value())
-            .map_err(|_| Error::Corruption("corrupt placements record".into()))?;
+        let rec = PLACEMENTS_TABLE.codec().decode(val.value())?;
         placements.insert(key, Arc::new(rec));
     }
 
-    let certs_tbl = tx.open_table(ISSUED_CERTS)?;
+    let certs_tbl = tx.open_table(ISSUED_CERTS_TABLE.def())?;
     let issued_certs_count = certs_tbl.len()? as usize;
 
-    let placement_policies = load_arc_map(
-        tx,
-        PLACEMENT_POLICIES,
-        "corrupt placement_policies record",
-        |p: &PlacementPolicyRecord| p.policy_id.as_str(),
-    )?;
+    let placement_policies = PLACEMENT_POLICIES_TABLE
+        .load_arc_map(tx, |p: &PlacementPolicyRecord| p.policy_id.as_str())?;
 
     let mut topology = TopologySnapshot {
         meta: meta.clone(),
@@ -204,24 +136,16 @@ fn load_topology_snapshot(
 }
 
 fn load_catalog_snapshot(tx: &ReadTransaction) -> Result<CatalogSnapshot> {
-    let tables_tbl = tx.open_table(TABLE_CATALOG)?;
     let mut table_catalog = TableCatalog::default();
-    for row in tables_tbl.iter()? {
-        let (_, val) = row?;
-        let schema: TableSchema = serde_json::from_slice(val.value())
-            .map_err(|_| Error::Corruption("corrupt table_catalog record".into()))?;
+    for schema in TABLE_CATALOG_TABLE.scan_read(tx)? {
         table_catalog
             .table_ids
             .insert(schema.id, schema.name.clone());
         table_catalog.tables.insert(schema.name.clone(), schema);
     }
 
-    let dirs_tbl = tx.open_table(PARTITION_DIRECTORIES)?;
     let mut partition_directory = PartitionDirectory::default();
-    for row in dirs_tbl.iter()? {
-        let (_, val) = row?;
-        let dir: PartitionDirectorySnapshot = serde_json::from_slice(val.value())
-            .map_err(|_| Error::Corruption("corrupt partition_directories record".into()))?;
+    for dir in PARTITION_DIRECTORIES_TABLE.scan_read(tx)? {
         partition_directory.partitions.insert(dir.table_id, dir);
     }
 
@@ -232,48 +156,20 @@ fn load_catalog_snapshot(tx: &ReadTransaction) -> Result<CatalogSnapshot> {
 }
 
 fn load_ops_snapshot(tx: &ReadTransaction, entries: OpsStateEntries) -> Result<OpsSnapshot> {
-    let outbox_tbl = tx.open_table(OUTBOX_EVENTS)?;
     let mut outbox = VecDeque::new();
-    for row in outbox_tbl.iter()? {
-        let (_, val) = row?;
-        let rec: OutboxEventRecord = serde_json::from_slice(val.value())
-            .map_err(|_| Error::Corruption("corrupt outbox_events record".into()))?;
+    for rec in OUTBOX_EVENTS_TABLE.scan_read(tx)? {
         outbox.push_back(Arc::new(rec));
         while outbox.len() > MAX_OUTBOX_EVENTS {
             outbox.pop_front();
         }
     }
 
-    let hooks = load_arc_map(
-        tx,
-        HOOK_CONFIGS,
-        "corrupt hook_configs record",
-        |h: &HookUpsertRequest| h.id.as_str(),
-    )?;
-    let hook_dlq = load_arc_map(
-        tx,
-        HOOK_DLQ,
-        "corrupt hook_dlq record",
-        |e: &HookDlqEntry| e.entry_id.as_str(),
-    )?;
-    let quotas = load_arc_map(
-        tx,
-        TENANT_QUOTAS,
-        "corrupt tenant_quotas record",
-        |q: &TenantQuota| q.tenant_id.as_str(),
-    )?;
-    let ilm_policies = load_arc_map(
-        tx,
-        ILM_POLICIES,
-        "corrupt ilm_policies record",
-        |p: &IlmPolicy| p.policy_id.as_str(),
-    )?;
-    let snapshot_schedules = load_arc_map(
-        tx,
-        SNAPSHOT_SCHEDULES,
-        "corrupt snapshot_schedules record",
-        |s: &SnapshotSchedule| s.schedule_id.as_str(),
-    )?;
+    let hooks = HOOK_CONFIGS_TABLE.load_arc_map(tx, |h: &HookUpsertRequest| h.id.as_str())?;
+    let hook_dlq = HOOK_DLQ_TABLE.load_arc_map(tx, |e: &HookDlqEntry| e.entry_id.as_str())?;
+    let quotas = TENANT_QUOTAS_TABLE.load_arc_map(tx, |q: &TenantQuota| q.tenant_id.as_str())?;
+    let ilm_policies = ILM_POLICIES_TABLE.load_arc_map(tx, |p: &IlmPolicy| p.policy_id.as_str())?;
+    let snapshot_schedules =
+        SNAPSHOT_SCHEDULES_TABLE.load_arc_map(tx, |s: &SnapshotSchedule| s.schedule_id.as_str())?;
 
     Ok(OpsSnapshot {
         outbox: Arc::new(outbox),
@@ -295,30 +191,18 @@ fn load_ops_snapshot(tx: &ReadTransaction, entries: OpsStateEntries) -> Result<O
 
 fn load_ops_state(tx: &ReadTransaction) -> Result<LoadedOpsState> {
     let ops_tbl = tx.open_table(OPS_STATE)?;
-    let feature_gate = load_optional_json::<ClusterFeatureGate>(
-        &ops_tbl,
-        OPS_FEATURE_GATE_KEY,
-        "corrupt ops_state feature_gate record",
-    )?
-    .unwrap_or_else(default_cluster_feature_gate);
-    let external_auth = load_optional_json::<StoredExternalAuthConfig>(
-        &ops_tbl,
-        OPS_EXTERNAL_AUTH_KEY,
-        "corrupt ops_state external_auth record",
-    )?
-    .unwrap_or_default();
-    let shield_policy = load_optional_json::<ShieldPolicy>(
-        &ops_tbl,
-        OPS_SHIELD_POLICY_KEY,
-        "corrupt ops_state shield_policy record",
-    )?
-    .unwrap_or_default();
-    let shield_suspected_alerts_total = load_optional_json::<u64>(
-        &ops_tbl,
-        OPS_SHIELD_ALERTS_TOTAL_KEY,
-        "corrupt ops_state shield_alerts_total record",
-    )?
-    .unwrap_or(0);
+    let feature_gate = FEATURE_GATE_CODEC
+        .get_from_read(&ops_tbl, OPS_FEATURE_GATE_KEY)?
+        .unwrap_or_else(default_cluster_feature_gate);
+    let external_auth = EXTERNAL_AUTH_CODEC
+        .get_from_read(&ops_tbl, OPS_EXTERNAL_AUTH_KEY)?
+        .unwrap_or_default();
+    let shield_policy = SHIELD_POLICY_CODEC
+        .get_from_read(&ops_tbl, OPS_SHIELD_POLICY_KEY)?
+        .unwrap_or_default();
+    let shield_suspected_alerts_total = SHIELD_ALERTS_TOTAL_CODEC
+        .get_from_read(&ops_tbl, OPS_SHIELD_ALERTS_TOTAL_KEY)?
+        .unwrap_or(0);
 
     let mut branches = BTreeMap::new();
     let mut branch_timestamps = BTreeMap::new();
@@ -336,67 +220,40 @@ fn load_ops_state(tx: &ReadTransaction) -> Result<LoadedOpsState> {
         let key_bytes = k.value();
         let val_bytes = v.value();
         if key_bytes.starts_with(OPS_BRANCH_PREFIX) {
-            insert_ops_entry(
-                &mut branches,
-                val_bytes,
-                "corrupt ops_state branch record",
-                |rec: &BranchRef| rec.branch_id.as_str().to_owned(),
-            )?;
+            BRANCH_REF_CODEC.insert_arc_entry(&mut branches, val_bytes, |rec| {
+                rec.branch_id.as_str().to_owned()
+            })?;
         } else if key_bytes.starts_with(OPS_PROJECTION_PREFIX) {
-            insert_ops_entry(
-                &mut projections,
-                val_bytes,
-                "corrupt ops_state projection record",
-                |rec: &ProjectionRef| rec.projection_id.as_str().to_owned(),
-            )?;
+            PROJECTION_REF_CODEC.insert_arc_entry(&mut projections, val_bytes, |rec| {
+                rec.projection_id.as_str().to_owned()
+            })?;
         } else if key_bytes.starts_with(OPS_AUTORAG_POLICY_PREFIX) {
-            insert_ops_entry(
-                &mut autorag_policies,
-                val_bytes,
-                "corrupt ops_state autorag policy record",
-                |rec: &AutoRagPolicy| rec.policy_id.clone(),
-            )?;
+            AUTORAG_POLICY_CODEC.insert_arc_entry(&mut autorag_policies, val_bytes, |rec| {
+                rec.policy_id.clone()
+            })?;
         } else if key_bytes.starts_with(OPS_AUTORAG_STATS_PREFIX) {
-            insert_ops_entry(
-                &mut autorag_stats,
-                val_bytes,
-                "corrupt ops_state autorag stats record",
-                |rec: &AutoRagStats| rec.policy_id.clone(),
-            )?;
+            AUTORAG_STATS_CODEC
+                .insert_arc_entry(&mut autorag_stats, val_bytes, |rec| rec.policy_id.clone())?;
         } else if key_bytes.starts_with(OPS_AUTORAG_DLQ_PREFIX) {
-            insert_ops_entry(
-                &mut autorag_dlq,
-                val_bytes,
-                "corrupt ops_state autorag dlq record",
-                |rec: &AutoRagDlqEntry| autorag_dlq_storage_id(&rec.policy_id, &rec.entry_id),
-            )?;
+            AUTORAG_DLQ_CODEC.insert_arc_entry(&mut autorag_dlq, val_bytes, |rec| {
+                autorag_dlq_storage_id(&rec.policy_id, &rec.entry_id)
+            })?;
         } else if key_bytes.starts_with(OPS_WORM_LOCK_PREFIX) {
-            insert_ops_entry(
-                &mut worm_locks,
-                val_bytes,
-                "corrupt ops_state worm_lock record",
-                |rec: &WormLockRecord| rec.lock_id.clone(),
-            )?;
+            WORM_LOCK_CODEC
+                .insert_arc_entry(&mut worm_locks, val_bytes, |rec| rec.lock_id.clone())?;
         } else if key_bytes.starts_with(OPS_QUARANTINE_PREFIX) {
-            insert_ops_entry(
-                &mut quarantined_principals,
-                val_bytes,
-                "corrupt ops_state quarantine record",
-                |rec: &QuarantinedPrincipal| rec.target.principal_id.clone(),
-            )?;
+            QUARANTINE_CODEC.insert_arc_entry(&mut quarantined_principals, val_bytes, |rec| {
+                rec.target.principal_id.clone()
+            })?;
         } else if key_bytes.starts_with(OPS_SCRUB_IOPS_PREFIX) {
-            insert_ops_entry(
-                &mut scrub_iops_limits,
-                val_bytes,
-                "corrupt ops_state scrub_iops record",
-                |rec: &ScrubIopsLimitRecord| rec.target_node_id.clone(),
-            )?;
+            SCRUB_IOPS_CODEC.insert_arc_entry(&mut scrub_iops_limits, val_bytes, |rec| {
+                rec.target_node_id.clone()
+            })?;
         } else if key_bytes.starts_with(OPS_REBALANCE_THROTTLE_PREFIX) {
-            insert_ops_entry(
+            REBALANCE_THROTTLE_CODEC.insert_arc_entry(
                 &mut rebalance_throttles,
                 val_bytes,
-                "corrupt ops_state rebalance_throttle record",
-                |rec: &RebalanceThrottleRecord| rec.target.clone(),
+                |rec| rec.target.clone(),
             )?;
         } else if let Some((ts, _)) = decode_branch_ts_ops_key(key_bytes)
             && let Ok(gen_bytes) = <[u8; 8]>::try_from(val_bytes)

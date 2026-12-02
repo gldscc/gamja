@@ -6,7 +6,7 @@ use crate::{
     lifecycle::cluster::{PeerEndpoint, ReplicationCluster},
 };
 use contracts::replication::{AuthorityTerm, ReplicaId};
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
 use replication::{QuorumConfig, QuorumCoordinator, QuorumPeer};
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
@@ -90,7 +90,7 @@ impl ReplicationCluster {
         self.applier.attach_coordinator(&coord);
         let prev_rt_coord = self.runtime.replace_quorum(coord.clone());
         let prev_role_coord = {
-            let _write = self.role_state_lock.lock_or_recover();
+            let _write = self.role_state_lock.lock();
             let mut next = (**self.role_state.load()).clone();
             next.role = ReplicationRole::Primary;
             let prev = next.coordinator.replace(coord);

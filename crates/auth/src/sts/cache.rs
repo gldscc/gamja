@@ -4,15 +4,16 @@
 use super::{DEFAULT_ACCOUNT_ID, assume};
 use crate::{identity::Identity, policy::Policy};
 use arc_swap::ArcSwap;
+use model::cache::ShardedClockCache;
 #[cfg(test)]
 use model::time::Clock;
-use model::{RwLockExt, cache::ShardedClockCache};
+use parking_lot::RwLock;
 #[cfg(test)]
 use std::time::Instant;
 use std::{
     collections::HashMap,
     sync::{
-        Arc, RwLock,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -182,7 +183,7 @@ impl StsSessionCache {
         if self.epoch.load(Ordering::Acquire) != expected_epoch {
             return;
         }
-        let _gate = self.invalidation_gate.read_or_recover();
+        let _gate = self.invalidation_gate.read();
         if self.epoch.load(Ordering::Acquire) != expected_epoch {
             return;
         }
@@ -197,13 +198,13 @@ impl StsSessionCache {
     }
 
     pub(crate) fn invalidate_access(&self, access: &str) {
-        let _gate = self.invalidation_gate.write_or_recover();
+        let _gate = self.invalidation_gate.write();
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.cache.remove(access);
     }
 
     pub(crate) fn invalidate_role(&self, role_arn: &str) {
-        let _gate = self.invalidation_gate.write_or_recover();
+        let _gate = self.invalidation_gate.write();
         self.epoch.fetch_add(1, Ordering::AcqRel);
         let current = self.role_epochs.load();
         if current.len() >= MAX_STS_SESSION_CACHE_CAPACITY && !current.contains_key(role_arn) {

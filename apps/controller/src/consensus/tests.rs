@@ -11,7 +11,6 @@ use contracts::{
     controller::{ConsensusHeartbeat, VoteRequest},
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
 };
-use model::MutexExt;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -55,7 +54,7 @@ fn step_down_vote_and_heartbeat_fail_closed_on_persist_term_failure() {
     );
 
     let assert_demoted_term1 = || {
-        let st = eng.state.lock_or_recover();
+        let st = eng.state.lock();
         assert_eq!(
             (st.role, st.leader_id, st.current_term),
             (ConsensusRole::Follower, None, 1)
@@ -85,7 +84,7 @@ fn step_down_vote_and_heartbeat_fail_closed_on_persist_term_failure() {
     assert_demoted_term1();
 
     {
-        let mut st = eng.state.lock_or_recover();
+        let mut st = eng.state.lock();
         st.role = ConsensusRole::Leader;
         st.leader_id = Some(rid);
     }
@@ -104,7 +103,7 @@ fn step_down_vote_and_heartbeat_fail_closed_on_persist_term_failure() {
     eng.store().inject_persist_term_failure(false);
     eng.step_down_to_term(5, Some(peer), Some(Arc::clone(&paddr)))
         .unwrap();
-    let st = eng.state.lock_or_recover();
+    let st = eng.state.lock();
     assert_eq!(
         (
             st.role,

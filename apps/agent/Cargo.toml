@@ -22,6 +22,7 @@ table = { path = "../../crates/table" }
 transport = { path = "../../crates/transport" }
 volume = { path = "../../crates/volume" }
 blake3.workspace = true
+parking_lot.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

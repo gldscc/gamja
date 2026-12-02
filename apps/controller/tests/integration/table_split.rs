@@ -10,10 +10,11 @@ use contracts::{
 };
 use gamja_controller::ControllerNode;
 use model::{Error, Result};
+use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::{Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex},
+    sync::Arc,
     thread,
 };
 use transport::{
@@ -67,7 +68,7 @@ impl TablePort for MockTableAgent {
 impl VectorSearchPort for MockTableAgent {
     ok_stub! { fn vector_query(&VectorQueryReq) -> VectorQueryResp = VectorQueryResp { hits: vec![], probed_lists: 0 }; }
     fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
-        self.0.lock().unwrap().compactions.push(req.clone());
+        self.0.lock().compactions.push(req.clone());
         Ok(CompactVectorsResp {
             compacted_vectors: 12,
             segment_bytes: 4096,
@@ -84,7 +85,6 @@ impl TableSplitPort for MockTableAgent {
         let sorted: Vec<_> = self
             .0
             .lock()
-            .unwrap()
             .pks
             .iter()
             .filter(|k| k.as_slice() >= start && end.is_none_or(|e| k.as_slice() < e))
@@ -98,11 +98,11 @@ impl TableSplitPort for MockTableAgent {
         Ok(b"MOCKSNAP".to_vec())
     }
     fn import_range_snapshot(&self, _: &[u8]) -> Result<usize> {
-        self.0.lock().unwrap().imported += 1;
+        self.0.lock().imported += 1;
         Ok(2)
     }
     fn seal_split_range(&self, tid: TableId, start: &[u8], end: Option<&[u8]>) -> Result<u64> {
-        let mut g = self.0.lock().unwrap();
+        let mut g = self.0.lock();
         if g.fail_on_seal {
             return Err(Error::Conflict("simulated seal failure".into()));
         }
@@ -112,11 +112,11 @@ impl TableSplitPort for MockTableAgent {
         Ok(g.epoch + 1)
     }
     fn sync_table_schema(&self, s: &TableSchema) -> Result<()> {
-        self.0.lock().unwrap().synced.push(s.id);
+        self.0.lock().synced.push(s.id);
         Ok(())
     }
     fn drop_table_schema(&self, id: TableId) -> Result<()> {
-        self.0.lock().unwrap().dropped.push(id);
+        self.0.lock().dropped.push(id);
         Ok(())
     }
 }
@@ -226,7 +226,7 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
         &mocks[&src_rep],
         &mocks[&if src_rep == r1 { r2 } else { r1 }],
     );
-    src_m.0.lock().unwrap().pks = [b"a", b"b", b"m", b"x", b"z"]
+    src_m.0.lock().pks = [b"a", b"b", b"m", b"x", b"z"]
         .iter()
         .map(|k| k.to_vec())
         .collect();
@@ -237,7 +237,7 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
         split_key,
         expected_epoch: Some(1),
     };
-    dst_m.0.lock().unwrap().fail_on_seal = true;
+    dst_m.0.lock().fail_on_seal = true;
     assert!(matches!(
         admin.split_partition(&sreq(None)),
         Err(Error::Conflict(_))
@@ -247,14 +247,14 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
             .table_directory(&TableDirectoryRequest::by_id(TableId(10)))?
             .epoch
             == 1
-            && src_m.0.lock().unwrap().sealed
+            && src_m.0.lock().sealed
                 == [
                     (TableId(10), vec![], Some(b"m".to_vec())),
                     (TableId(10), vec![], None)
                 ]
     );
 
-    dst_m.0.lock().unwrap().fail_on_seal = false;
+    dst_m.0.lock().fail_on_seal = false;
     let (rev0, wcli) = (node.store().raft_meta().revision, mk_admin(seeds, &init)?);
     let watcher = thread::spawn(move || {
         wcli.discover(&DiscoverRequest {
@@ -272,8 +272,8 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
             && split.upper_partition.start_key == b"m"
             && split.lower_partition.group_id != split.upper_partition.group_id
             && watcher.join().unwrap()?.revision > rev0
-            && dst_m.0.lock().unwrap().imported == 4
-            && dst_m.0.lock().unwrap().sealed == [(TableId(10), b"m".to_vec(), None)]
+            && dst_m.0.lock().imported == 4
+            && dst_m.0.lock().sealed == [(TableId(10), b"m".to_vec(), None)]
             && sdir.epoch == 2
             && sdir.locate(b"a")?.id == split.lower_partition.id
             && sdir.locate(b"m")?.id == split.upper_partition.id
@@ -292,8 +292,8 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
     assert!(
         cmp.compacted_vectors == 24
             && cmp.segment_bytes == 8192
-            && src_m.0.lock().unwrap().compactions.len() == 1
-            && dst_m.0.lock().unwrap().compactions.len() == 1
+            && src_m.0.lock().compactions.len() == 1
+            && dst_m.0.lock().compactions.len() == 1
             && del.deleted
             && del.table_id == TableId(10)
             && matches!(
@@ -302,10 +302,10 @@ fn table_crud_online_partition_split_rollback_compaction_and_delete() -> Result<
             )
             && [&m1, &m2]
                 .iter()
-                .any(|m| m.0.lock().unwrap().synced.contains(&TableId(10)))
+                .any(|m| m.0.lock().synced.contains(&TableId(10)))
             && [&m1, &m2]
                 .iter()
-                .any(|m| m.0.lock().unwrap().dropped.contains(&TableId(10)))
+                .any(|m| m.0.lock().dropped.contains(&TableId(10)))
     );
     let _ = (srv1.shutdown(), srv2.shutdown());
     node.shutdown()

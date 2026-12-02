@@ -32,6 +32,7 @@ use gamja_agent::{
 use model::cdc::FastCdcParams;
 use model::{DatasetId, Error, ObjectCondition, Result};
 use objects::encode_branch_object_key;
+use parking_lot::Mutex;
 use placement::MediaClass;
 use pool::{DiskSpec, Pool, TELEMETRY_RING_CAPACITY_BYTES};
 use serde_json::{Value, json};
@@ -42,7 +43,7 @@ use std::{
     net::{SocketAddr, TcpListener},
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
@@ -521,7 +522,7 @@ fn agent_branch_runtime_objects_tables_and_block_cow() -> Result<()> {
 struct RecSink(Mutex<Vec<CloudEvent>>);
 impl ShieldEventSink for RecSink {
     fn emit(&self, e: &CloudEvent) -> Result<()> {
-        self.0.lock().unwrap().push(e.clone());
+        self.0.lock().push(e.clone());
         Ok(())
     }
 }
@@ -585,9 +586,7 @@ fn agent_shield_detector_zero_fp_boundaries_cloudevent_and_quarantine() -> Resul
             );
         }
     });
-    assert!(
-        node.shield_detector().suspected_alerts_total() == 0 && sink.0.lock().unwrap().is_empty()
-    );
+    assert!(node.shield_detector().suspected_alerts_total() == 0 && sink.0.lock().is_empty());
 
     for i in 0..6u64 {
         objs.delete_object(
@@ -603,7 +602,7 @@ fn agent_shield_detector_zero_fp_boundaries_cloudevent_and_quarantine() -> Resul
             b"application/octet-stream",
         )?;
     }
-    let em = sink.0.lock().unwrap().clone();
+    let em = sink.0.lock().clone();
     let alert = RansomwareAlertPayload::from_cloud_event(&em[0])?;
     assert!(
         em[0].event_type == RANSOMWARE_SUSPECTED_EVENT_TYPE

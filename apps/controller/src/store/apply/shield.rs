@@ -1,9 +1,13 @@
 use super::{ApplyRejection, ApplyResult, ops::append_outbox_event_in_tx};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
-    AUDIT_LOG, OPS_STATE,
+    AUDIT_LOG, OPS_STATE, QUARANTINE_CODEC, SHIELD_ALERTS_TOTAL_CODEC, SHIELD_POLICY_CODEC,
+    WORM_LOCK_CODEC,
+    apply::events::{
+        PrincipalQuarantinedPayload, PrincipalUnquarantinedPayload, ShieldPolicyUpdatedPayload,
+        WormExpiredPayload, WormRestoredPayload, WormSealedPayload, encode_event_data,
+    },
     commands::{ApplyOutcome, ControllerCommand, RaftMeta},
-    decode_guard, encode,
     snapshot::{SecuritySnapshotDelta, SnapshotDelta},
 };
 use contracts::{
@@ -63,14 +67,11 @@ pub(super) fn increment_suspected_alerts_in_tx(
     delta: &mut SnapshotDelta,
 ) -> Result<()> {
     let mut tbl = tx.open_table(OPS_STATE)?;
-    let current = decode_guard::<u64>(
-        tbl.get(OPS_SHIELD_ALERTS_TOTAL_KEY)?,
-        "corrupt ops_state shield_alerts_total record",
-    )?
-    .unwrap_or(0);
+    let current = SHIELD_ALERTS_TOTAL_CODEC
+        .get_from(&tbl, OPS_SHIELD_ALERTS_TOTAL_KEY)?
+        .unwrap_or(0);
     let next = current.saturating_add(1);
-    let encoded = encode(&next)?;
-    tbl.insert(OPS_SHIELD_ALERTS_TOTAL_KEY, encoded.as_slice())?;
+    SHIELD_ALERTS_TOTAL_CODEC.put_into(&mut tbl, OPS_SHIELD_ALERTS_TOTAL_KEY, &next)?;
     delta.security.shield_suspected_alerts_delta = delta
         .security
         .shield_suspected_alerts_delta
@@ -116,8 +117,7 @@ fn apply_upsert_shield_policy(
 ) -> ApplyResult {
     policy.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
-    let bytes = encode(&policy)?;
-    tbl.insert(OPS_SHIELD_POLICY_KEY, bytes.as_slice())?;
+    SHIELD_POLICY_CODEC.put_into(&mut tbl, OPS_SHIELD_POLICY_KEY, &policy)?;
     drop(tbl);
 
     let next_rev = meta.revision.saturating_add(1);
@@ -135,16 +135,16 @@ fn apply_upsert_shield_policy(
         audit.timestamp_ms,
         "shield-policy",
         EventSeverity::Info,
-        serde_json::json!({
-            "enabled": policy.enabled,
-            "auto_worm_freeze": policy.auto_worm_freeze,
-            "auto_quarantine_principal": policy.auto_quarantine_principal,
-            "compression_ratio_floor": policy.compression_ratio_floor,
-            "min_burst_ops": policy.min_burst_ops,
-            "min_burst_bytes": policy.min_burst_bytes,
-            "window_secs": policy.window_secs,
-            "worm_retain_secs": policy.worm_retain_secs,
-        }),
+        encode_event_data(&ShieldPolicyUpdatedPayload {
+            enabled: policy.enabled,
+            auto_worm_freeze: policy.auto_worm_freeze,
+            auto_quarantine_principal: policy.auto_quarantine_principal,
+            compression_ratio_floor: policy.compression_ratio_floor,
+            min_burst_ops: policy.min_burst_ops,
+            min_burst_bytes: policy.min_burst_bytes,
+            window_secs: policy.window_secs,
+            worm_retain_secs: policy.worm_retain_secs,
+        })?,
     );
     let ts = audit.timestamp_ms;
     finalize_shield_tx(tx, meta, delta, evt, ts, audit)
@@ -166,8 +166,7 @@ fn apply_seal_worm_snapshot(
         ))
         .into());
     }
-    let bytes = encode(&lock)?;
-    tbl.insert(key.as_slice(), bytes.as_slice())?;
+    WORM_LOCK_CODEC.put_into(&mut tbl, key.as_slice(), &lock)?;
     drop(tbl);
 
     let next_rev = meta.revision.saturating_add(1);
@@ -185,14 +184,14 @@ fn apply_seal_worm_snapshot(
         lock.sealed_at_ms,
         lock.lock_id.clone(),
         EventSeverity::Warning,
-        serde_json::json!({
-            "lock_id": lock.lock_id,
-            "scope": lock.target.scope,
-            "snapshot_id": lock.target.snapshot_id,
-            "base_generation": lock.target.base_generation,
-            "retain_until_ms": lock.retain_until_ms,
-            "principal_id": lock.target.principal_id,
-        }),
+        encode_event_data(&WormSealedPayload {
+            lock_id: &lock.lock_id,
+            scope: &lock.target.scope,
+            snapshot_id: &lock.target.snapshot_id,
+            base_generation: lock.target.base_generation,
+            retain_until_ms: lock.retain_until_ms,
+            principal_id: &lock.target.principal_id,
+        })?,
     );
     let ts = audit.timestamp_ms;
     finalize_shield_tx(tx, meta, delta, evt, ts, audit)
@@ -207,11 +206,9 @@ fn apply_delete_worm_snapshot(
 ) -> ApplyResult {
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = worm_lock_ops_key(&lock_id);
-    let lock = decode_guard::<WormLockRecord>(
-        tbl.get(key.as_slice())?,
-        "corrupt ops_state worm_lock record",
-    )?
-    .ok_or_else(|| ApplyRejection::not_found(format!("WORM lock '{lock_id}' not found")))?;
+    let lock = WORM_LOCK_CODEC
+        .get_from(&tbl, key.as_slice())?
+        .ok_or_else(|| ApplyRejection::not_found(format!("WORM lock '{lock_id}' not found")))?;
 
     if !lock.can_expire_at(now_ms) {
         return Err(ApplyRejection::unauthorized(format!(
@@ -239,11 +236,11 @@ fn apply_delete_worm_snapshot(
         now_ms,
         lock_id,
         EventSeverity::Info,
-        serde_json::json!({
-            "lock_id": lock.lock_id,
-            "retain_until_ms": lock.retain_until_ms,
-            "deleted_at_ms": now_ms,
-        }),
+        encode_event_data(&WormExpiredPayload {
+            lock_id: &lock.lock_id,
+            retain_until_ms: lock.retain_until_ms,
+            deleted_at_ms: now_ms,
+        })?,
     );
     finalize_shield_tx(tx, meta, delta, evt, now_ms, audit)
 }
@@ -269,11 +266,9 @@ fn apply_restore_worm_snapshot(
     }
     let tbl = tx.open_table(OPS_STATE)?;
     let key = worm_lock_ops_key(&lock_id);
-    let lock = decode_guard::<WormLockRecord>(
-        tbl.get(key.as_slice())?,
-        "corrupt ops_state worm_lock record",
-    )?
-    .ok_or_else(|| ApplyRejection::not_found(format!("WORM lock '{lock_id}' not found")))?;
+    let lock = WORM_LOCK_CODEC
+        .get_from(&tbl, key.as_slice())?
+        .ok_or_else(|| ApplyRejection::not_found(format!("WORM lock '{lock_id}' not found")))?;
     drop(tbl);
 
     let next_rev = meta.revision.saturating_add(1);
@@ -284,13 +279,13 @@ fn apply_restore_worm_snapshot(
         now_ms,
         lock_id,
         EventSeverity::Warning,
-        serde_json::json!({
-            "lock_id": lock.lock_id,
-            "snapshot_id": lock.target.snapshot_id,
-            "target_scope": target_scope,
-            "target_generation": target_generation,
-            "reason": reason,
-        }),
+        encode_event_data(&WormRestoredPayload {
+            lock_id: &lock.lock_id,
+            snapshot_id: &lock.target.snapshot_id,
+            target_scope: &target_scope,
+            target_generation,
+            reason: &reason,
+        })?,
     );
     finalize_shield_tx(tx, meta, SnapshotDelta::default(), evt, now_ms, audit)
 }
@@ -304,8 +299,7 @@ fn apply_quarantine_principal(
     record.validate().map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = quarantine_ops_key(&record.target.principal_id);
-    let bytes = encode(&record)?;
-    tbl.insert(key.as_slice(), bytes.as_slice())?;
+    QUARANTINE_CODEC.put_into(&mut tbl, key.as_slice(), &record)?;
     drop(tbl);
 
     let next_rev = meta.revision.saturating_add(1);
@@ -323,12 +317,12 @@ fn apply_quarantine_principal(
         record.quarantined_at_ms,
         record.target.principal_id.clone(),
         EventSeverity::Critical,
-        serde_json::json!({
-            "principal_id": record.target.principal_id,
-            "incident_id": record.incident_id,
-            "worm_lock_id": record.target.worm_lock_id,
-            "reason": record.target.reason,
-        }),
+        encode_event_data(&PrincipalQuarantinedPayload {
+            principal_id: &record.target.principal_id,
+            incident_id: &record.incident_id,
+            worm_lock_id: record.target.worm_lock_id.as_deref(),
+            reason: &record.target.reason,
+        })?,
     );
     let ts = audit.timestamp_ms;
     finalize_shield_tx(tx, meta, delta, evt, ts, audit)
@@ -346,13 +340,11 @@ fn apply_unquarantine_principal(
     }
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = quarantine_ops_key(&principal_id);
-    let prior = decode_guard::<QuarantinedPrincipal>(
-        tbl.get(key.as_slice())?,
-        "corrupt ops_state quarantine record",
-    )?
-    .ok_or_else(|| {
-        ApplyRejection::not_found(format!("principal '{principal_id}' is not quarantined"))
-    })?;
+    let prior = QUARANTINE_CODEC
+        .get_from(&tbl, key.as_slice())?
+        .ok_or_else(|| {
+            ApplyRejection::not_found(format!("principal '{principal_id}' is not quarantined"))
+        })?;
     let _ = tbl.remove(key.as_slice())?;
     drop(tbl);
 
@@ -371,11 +363,11 @@ fn apply_unquarantine_principal(
         now_ms,
         principal_id,
         EventSeverity::Info,
-        serde_json::json!({
-            "principal_id": prior.target.principal_id,
-            "incident_id": prior.incident_id,
-            "released_at_ms": now_ms,
-        }),
+        encode_event_data(&PrincipalUnquarantinedPayload {
+            principal_id: &prior.target.principal_id,
+            incident_id: &prior.incident_id,
+            released_at_ms: now_ms,
+        })?,
     );
     finalize_shield_tx(tx, meta, delta, evt, now_ms, audit)
 }

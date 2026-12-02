@@ -34,7 +34,7 @@ pub(crate) struct Identity {
 }
 #[derive(Clone)]
 pub(crate) struct Memory {
-    pub _lease: Arc<std::sync::Mutex<Option<Box<dyn Send>>>>,
+    pub _lease: Arc<parking_lot::Mutex<Option<Box<dyn Send>>>>,
 }
 #[derive(Clone)]
 pub struct Uploads(Weak<crate::server::State>);
@@ -351,7 +351,7 @@ impl Uploads {
             .transpose()
             .map_err(error)?;
         let memory = Memory {
-            _lease: Arc::new(std::sync::Mutex::new(lease)),
+            _lease: Arc::new(parking_lot::Mutex::new(lease)),
         };
         let selected_memory = memory.clone();
         let checksum = sha256.clone();

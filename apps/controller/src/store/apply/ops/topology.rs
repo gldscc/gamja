@@ -1,10 +1,13 @@
 use super::{append_outbox_event_in_tx, finish_audited_op};
 use crate::audit::AuditInput;
 use crate::store::{
-    OPS_EXTERNAL_AUTH_KEY, OPS_FEATURE_GATE_KEY, OPS_STATE,
-    apply::ApplyResult,
+    EXTERNAL_AUTH_CODEC, FEATURE_GATE_CODEC, OPS_EXTERNAL_AUTH_KEY, OPS_FEATURE_GATE_KEY,
+    OPS_STATE,
+    apply::{
+        ApplyResult,
+        events::{FeatureGateActivatedPayload, encode_event_data},
+    },
     commands::{RaftMeta, StoredExternalAuthConfig},
-    decode_guard, encode,
     snapshot::{SecuritySnapshotDelta, SnapshotDelta, TopologySnapshotDelta},
 };
 use contracts::{
@@ -19,8 +22,7 @@ pub(super) fn apply_update_feature_gate(
     audit: AuditInput,
 ) -> ApplyResult {
     let mut tbl = tx.open_table(OPS_STATE)?;
-    let bytes = encode(&gate)?;
-    tbl.insert(OPS_FEATURE_GATE_KEY, bytes.as_slice())?;
+    FEATURE_GATE_CODEC.put_into(&mut tbl, OPS_FEATURE_GATE_KEY, &gate)?;
     drop(tbl);
 
     let mut delta = SnapshotDelta {
@@ -40,10 +42,10 @@ pub(super) fn apply_update_feature_gate(
         audit.timestamp_ms,
         gate.min_node_version.clone(),
         EventSeverity::Info,
-        serde_json::json!({
-            "min_node_version": gate.min_node_version,
-            "active_features": gate.active_features,
-        }),
+        encode_event_data(&FeatureGateActivatedPayload {
+            min_node_version: &gate.min_node_version,
+            active_features: &gate.active_features,
+        })?,
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
 
@@ -57,8 +59,7 @@ pub(super) fn apply_upsert_external_auth(
     audit: AuditInput,
 ) -> ApplyResult {
     let mut tbl = tx.open_table(OPS_STATE)?;
-    let bytes = encode(&config)?;
-    tbl.insert(OPS_EXTERNAL_AUTH_KEY, bytes.as_slice())?;
+    EXTERNAL_AUTH_CODEC.put_into(&mut tbl, OPS_EXTERNAL_AUTH_KEY, &config)?;
     drop(tbl);
 
     let delta = SnapshotDelta {
@@ -80,16 +81,13 @@ pub(super) fn apply_rotate_scim_token(
     audit: AuditInput,
 ) -> ApplyResult {
     let mut tbl = tx.open_table(OPS_STATE)?;
-    let mut config = decode_guard::<StoredExternalAuthConfig>(
-        tbl.get(OPS_EXTERNAL_AUTH_KEY)?,
-        "corrupt ops_state external_auth record",
-    )?
-    .unwrap_or_default();
+    let mut config = EXTERNAL_AUTH_CODEC
+        .get_from(&tbl, OPS_EXTERNAL_AUTH_KEY)?
+        .unwrap_or_default();
     config.scim.token_hash = Some(token_hash);
     config.scim.token_masked = Some(token_masked);
     config.updated_at_ms = updated_at_ms;
-    let bytes = encode(&config)?;
-    tbl.insert(OPS_EXTERNAL_AUTH_KEY, bytes.as_slice())?;
+    EXTERNAL_AUTH_CODEC.put_into(&mut tbl, OPS_EXTERNAL_AUTH_KEY, &config)?;
     drop(tbl);
 
     let delta = SnapshotDelta {

@@ -10,6 +10,7 @@ arc-swap.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 getrandom.workspace = true
+parking_lot.workspace = true
 contracts = { path = "../contracts", features = ["object", "files", "control"] }
 model = { path = "../model" }
 

@@ -468,11 +468,11 @@ mod tests {
         containers::{Container, Create, Directory, Kind},
     };
     use model::{ChunkId, DatasetId, FileReference, ObjectCondition, ObjectInfo, ObjectPage};
+    use parking_lot::Mutex;
     use std::{
         collections::BTreeMap,
         io::{Read, Write},
         net::{IpAddr, Ipv4Addr, SocketAddr},
-        sync::Mutex,
     };
     use tokio::net::TcpListener;
     use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
@@ -500,7 +500,7 @@ mod tests {
 
     impl ObjectService for MemObjects {
         fn head_object(&self, ds: DatasetId, key: &str) -> Result<ObjectInfo> {
-            let g = self.0.lock().unwrap();
+            let g = self.0.lock();
             let bytes = g.get(&(ds, key.to_owned())).ok_or(Error::NotFound)?;
             Ok(test_object_info(ds, key.to_owned(), bytes))
         }
@@ -515,7 +515,7 @@ mod tests {
             let mut buf = Vec::new();
             body.read_to_end(&mut buf)?;
             let info = test_object_info(ds, key.to_owned(), &buf);
-            self.0.lock().unwrap().insert((ds, key.to_owned()), buf);
+            self.0.lock().insert((ds, key.to_owned()), buf);
             Ok(info)
         }
         fn get_range(
@@ -525,7 +525,7 @@ mod tests {
             len: u64,
             out: &mut dyn Write,
         ) -> Result<()> {
-            let g = self.0.lock().unwrap();
+            let g = self.0.lock();
             let bytes = g
                 .get(&(info.dataset_id, info.key.clone()))
                 .ok_or(Error::NotFound)?;
@@ -537,7 +537,6 @@ mod tests {
         fn delete_object(&self, ds: DatasetId, key: &str, _: ObjectCondition) -> Result<()> {
             self.0
                 .lock()
-                .unwrap()
                 .remove(&(ds, key.to_owned()))
                 .ok_or(Error::NotFound)?;
             Ok(())

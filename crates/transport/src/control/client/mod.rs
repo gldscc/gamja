@@ -19,10 +19,8 @@ use contracts::{
     events::CloudEvent,
 };
 use model::Result;
-use std::{
-    sync::{Arc, RwLock},
-    time::Duration,
-};
+use parking_lot::RwLock;
+use std::{sync::Arc, time::Duration};
 
 pub(super) const MAX_CTRL_REPLY_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const DEFAULT_CTRL_TIMEOUT: Duration = Duration::from_secs(5);

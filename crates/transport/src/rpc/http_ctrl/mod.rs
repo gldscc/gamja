@@ -131,12 +131,9 @@ mod tests {
     use http_body_util::{BodyExt, Full};
     use hyper::{Request, Response, body::SizeHint, header::CONTENT_LENGTH, service::service_fn};
     use hyper_util::rt::TokioIo;
-    use model::MutexExt;
+    use parking_lot::Mutex;
     use pki::PeerRole;
-    use std::sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -241,7 +238,7 @@ mod tests {
                             .await
                             .map_err(std::io::Error::other)?
                             .to_bytes();
-                        cap.lock_or_recover().push(b.to_vec());
+                        cap.lock().push(b.to_vec());
                         let r = Bytes::from_static(if cid == 1 { b"pong" } else { b"pong-fresh" });
                         Response::builder()
                             .status(200)
@@ -268,10 +265,7 @@ mod tests {
             b"pong-fresh"
         );
         assert_eq!(ac1.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            *cap.lock_or_recover(),
-            vec![b"req-1".to_vec(), b"req-2".to_vec()]
-        );
+        assert_eq!(*cap.lock(), vec![b"req-1".to_vec(), b"req-2".to_vec()]);
 
         // 2. Fresh connection failure is not retried.
         let (p2, ac2) = spawn_tls_http(&rt, acc.clone(), |_, tls| async move {

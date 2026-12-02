@@ -24,6 +24,7 @@ regex = "1"
 tokio = { workspace = true, features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util"] }
 url.workspace = true
 futures-util.workspace = true
+parking_lot.workspace = true
 
 [dev-dependencies]
 pool = { path = "../pool" }

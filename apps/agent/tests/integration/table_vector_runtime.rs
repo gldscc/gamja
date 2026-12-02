@@ -25,6 +25,7 @@ use gamja_agent::{
 };
 use gateway_kit::TaskSupervisor;
 use model::{Error, Result};
+use parking_lot::Mutex;
 use pool::approval::{Owner, Runtime};
 use replication::{
     CatchupLog, LocalShardStore, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplState,
@@ -32,7 +33,7 @@ use replication::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, Mutex},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -420,7 +421,7 @@ fn durable_table_hybrid_vector_rpcs_restart_and_metrics() -> Result<()> {
 struct GsiSink(Mutex<Vec<u64>>);
 impl GsiRecordSink for GsiSink {
     fn apply(&self, _: &TableSchema, r: &TableStreamRecord) -> Result<()> {
-        self.0.lock().unwrap().push(r.sequence);
+        self.0.lock().push(r.sequence);
         Ok(())
     }
 }
@@ -475,7 +476,7 @@ fn task_supervisor_runs_table_workers_and_tears_down_lifo() -> Result<()> {
     let o2 = order.clone();
     sup.spawn("sentinel", move |sig| {
         while sig.wait_interval(Duration::from_secs(30)) {}
-        o2.lock().unwrap().push("sentinel");
+        o2.lock().push("sentinel");
         Ok(())
     })?;
     tr.spawn_workers(&sup)?;
@@ -483,7 +484,7 @@ fn task_supervisor_runs_table_workers_and_tears_down_lifo() -> Result<()> {
     let dl = Instant::now() + Duration::from_secs(5);
     loop {
         let s = tr.metrics_snapshot();
-        if s.ttl_reaped_total >= 1 && s.vector_segments >= 1 && sink.0.lock().unwrap().len() >= 3 {
+        if s.ttl_reaped_total >= 1 && s.vector_segments >= 1 && sink.0.lock().len() >= 3 {
             break;
         }
         assert!(Instant::now() < dl, "table workers timeout: {s:?}");
@@ -496,7 +497,7 @@ fn task_supervisor_runs_table_workers_and_tears_down_lifo() -> Result<()> {
         t0.elapsed() < Duration::from_secs(2)
             && sup.is_empty()
             && !sup.has_failed()
-            && *order.lock().unwrap() == vec!["sentinel"]
+            && *order.lock() == vec!["sentinel"]
     );
     drop(tr);
     owner.runtime().close_admission()?;

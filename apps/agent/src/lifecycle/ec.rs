@@ -21,10 +21,7 @@ impl ReplicationCluster {
     pub fn trigger_reconcile(&self) -> Result<ReconcileReport> {
         self.require_active_primary()?;
         let _maint = self.enter_maintenance(MaintenanceKind::Rebalance);
-        let _guard = self
-            .reconcile_lock
-            .lock()
-            .map_err(|_| Error::OutcomeUnknown("reconcile mutex poisoned".into()))?;
+        let _guard = self.reconcile_lock.lock();
         let snapshot = self.build_cluster_snapshot()?;
         self.healer.sweep(self.runtime.as_ref(), &snapshot)
     }
@@ -33,10 +30,7 @@ impl ReplicationCluster {
         req.validate()?;
         self.require_active_primary()?;
         let _maint = (!req.dry_run).then(|| self.enter_maintenance(MaintenanceKind::AutoSealer));
-        let _guard = self
-            .auto_seal_lock
-            .lock()
-            .map_err(|_| Error::OutcomeUnknown("auto-seal mutex poisoned".into()))?;
+        let _guard = self.auto_seal_lock.lock();
         let snapshot = self.build_cluster_snapshot()?;
         let report = self.auto_sealer.sweep_store_with_options(
             self.runtime.as_ref(),
@@ -77,10 +71,7 @@ impl ReplicationCluster {
     pub fn trigger_auto_seal(&self) -> Result<AutoSealReport> {
         self.require_active_primary()?;
         let _maint = self.enter_maintenance(MaintenanceKind::AutoSealer);
-        let _guard = self
-            .auto_seal_lock
-            .lock()
-            .map_err(|_| Error::OutcomeUnknown("auto-seal mutex poisoned".into()))?;
+        let _guard = self.auto_seal_lock.lock();
         let snapshot = self.build_cluster_snapshot()?;
         self.auto_sealer.sweep_store(
             self.runtime.as_ref(),
@@ -93,7 +84,7 @@ impl ReplicationCluster {
         if self.require_active_primary().is_err() {
             return Ok(None);
         }
-        let Ok(_guard) = self.auto_seal_lock.try_lock() else {
+        let Some(_guard) = self.auto_seal_lock.try_lock() else {
             return Ok(None);
         };
         let _maint = self.enter_maintenance(MaintenanceKind::AutoSealer);
@@ -108,15 +99,12 @@ impl ReplicationCluster {
     }
 
     pub fn trigger_orphan_gc(&self) -> Result<OrphanGcTickReport> {
-        let _guard = self
-            .orphan_gc_lock
-            .lock()
-            .map_err(|_| Error::OutcomeUnknown("orphan-gc mutex poisoned".into()))?;
+        let _guard = self.orphan_gc_lock.lock();
         self.run_orphan_gc_locked()
     }
 
     pub fn try_orphan_gc_tick(&self) -> Result<Option<OrphanGcTickReport>> {
-        let Ok(_guard) = self.orphan_gc_lock.try_lock() else {
+        let Some(_guard) = self.orphan_gc_lock.try_lock() else {
             return Ok(None);
         };
         self.run_orphan_gc_locked().map(Some)
@@ -124,10 +112,7 @@ impl ReplicationCluster {
 
     pub fn retire_stripe(&self, segment: SegmentId) -> Result<RetireStripeReport> {
         self.require_active_primary()?;
-        let _guard = self
-            .orphan_gc_lock
-            .lock()
-            .map_err(|_| Error::OutcomeUnknown("orphan-gc mutex poisoned".into()))?;
+        let _guard = self.orphan_gc_lock.lock();
         self.orphan_gc
             .retire_stripe(self.runtime.as_ref(), segment, self.clock.now_ms())
     }
@@ -173,10 +158,7 @@ impl ReplicationCluster {
         scheme: Option<ErasureScheme>,
     ) -> Result<StripeManifest> {
         self.require_active_primary()?;
-        let _guard = self
-            .reconcile_lock
-            .lock()
-            .map_err(|_| Error::OutcomeUnknown("reconcile mutex poisoned".into()))?;
+        let _guard = self.reconcile_lock.lock();
         let snapshot = self.build_cluster_snapshot()?;
         let exclude = std::collections::BTreeSet::new();
         self.sealer.seal_bytes(

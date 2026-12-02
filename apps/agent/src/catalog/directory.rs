@@ -10,7 +10,7 @@ use contracts::{
     containers::{Container, Create, Directory, Kind},
     files::{FilesError, FilesMetaPort},
 };
-use model::{DatasetId, Error, MutexExt, Result};
+use model::{DatasetId, Error, Result};
 use std::sync::atomic::Ordering;
 
 impl Catalog {
@@ -176,7 +176,7 @@ impl Directory for Catalog {
         {
             return Err(Error::InvalidArgument("container kind is not enabled"));
         }
-        let _mutation = self.mutation.lock_or_recover();
+        let _mutation = self.mutation.lock();
         self.ensure_active_capacity_and_unique(&r)?;
 
         let k = container_key(r.kind, &r.name);
@@ -233,7 +233,7 @@ impl Directory for Catalog {
     }
 
     fn delete(&self, kind: Kind, name: &str, revision: u64) -> Result<()> {
-        let _mutation = self.mutation.lock_or_recover();
+        let _mutation = self.mutation.lock();
         let k = container_key(kind, name);
         let c = self
             .active

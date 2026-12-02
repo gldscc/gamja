@@ -3,7 +3,7 @@
 use super::{ISOLATED_BACKPRESSURE, ISOLATED_WRITER_CLOSED, InFlightEntry, TcpMuxInner};
 use crate::rpc::{frame::FrameHeader, tcp_mux::READER_BACKPRESSURE_TIMEOUT, tcp_mux::read_frame};
 use bytes::{Bytes, BytesMut};
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
 use rustls::pki_types::ServerName;
 use std::{
     net::SocketAddr,
@@ -52,7 +52,7 @@ pub(super) fn fail_all_in_flight(inner: &TcpMuxInner, reason: &str) {
     inner.sched.close();
     let mut drained = Vec::new();
     for shard in &inner.in_flight {
-        let mut map = shard.lock_or_recover();
+        let mut map = shard.lock();
         drained.extend(map.drain().map(|(_, entry)| entry));
     }
     for entry in drained {
@@ -90,7 +90,7 @@ pub(super) async fn run_reader<R: AsyncRead + Unpin>(
                 let is_fin = hdr.is_fin();
                 let stream_id = hdr.stream_id;
                 let entry = {
-                    let mut map = inner.shard_for(stream_id).lock_or_recover();
+                    let mut map = inner.shard_for(stream_id).lock();
                     if is_fin {
                         map.remove(&stream_id)
                     } else {
@@ -112,10 +112,7 @@ pub(super) async fn run_reader<R: AsyncRead + Unpin>(
 #[inline]
 fn remove_if_non_fin(inner: &TcpMuxInner, stream_id: u32, is_fin: bool) {
     if !is_fin {
-        inner
-            .shard_for(stream_id)
-            .lock_or_recover()
-            .remove(&stream_id);
+        inner.shard_for(stream_id).lock().remove(&stream_id);
     }
 }
 

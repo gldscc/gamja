@@ -9,7 +9,6 @@ use contracts::{
     replication::AuthorityTerm,
 };
 use gateway_kit::ShutdownSignal;
-use model::MutexExt;
 use pki::unix_now_ms;
 use std::{
     sync::Arc,
@@ -30,7 +29,7 @@ impl ConsensusEngine {
 
         while !signal.is_stopped() {
             let (role, election_due, term) = {
-                let st = self.state.lock_or_recover();
+                let st = self.state.lock();
                 (
                     st.role,
                     Instant::now() >= st.election_deadline,
@@ -46,7 +45,7 @@ impl ConsensusEngine {
                     }
                     // Step down if majority hasn't confirmed within election_timeout_min.
                     let lease_expired = {
-                        let st = self.state.lock_or_recover();
+                        let st = self.state.lock();
                         st.role == ConsensusRole::Leader
                             && st.last_quorum_ack.elapsed()
                                 > Duration::from_millis(self.config.election_timeout_min_ms)
@@ -71,7 +70,7 @@ impl ConsensusEngine {
 
     fn run_election(&self, signal: &ShutdownSignal) {
         let (vote_req, new_term) = {
-            let mut st = self.state.lock_or_recover();
+            let mut st = self.state.lock();
             let next_term = st.current_term.saturating_add(1);
             let Ok(meta) = self
                 .store
@@ -166,7 +165,7 @@ impl ConsensusEngine {
         }
 
         // Split vote or unreachable peers: pick quick retry backoff if another peer is alive.
-        let mut st = self.state.lock_or_recover();
+        let mut st = self.state.lock();
         if st.role == ConsensusRole::Candidate && st.current_term == new_term {
             let retry = if any_responded {
                 random_duration_ms(150, 450)
@@ -179,7 +178,7 @@ impl ConsensusEngine {
 
     fn promote_to_leader(&self, term: u64) {
         {
-            let mut st = self.state.lock_or_recover();
+            let mut st = self.state.lock();
             if st.role != ConsensusRole::Candidate || st.current_term != term {
                 return;
             }
@@ -272,7 +271,7 @@ impl ConsensusEngine {
         }
 
         if acks >= quorum {
-            let mut st = self.state.lock_or_recover();
+            let mut st = self.state.lock();
             if st.role == ConsensusRole::Leader && st.current_term == term.0 {
                 st.last_quorum_ack = Instant::now();
             }

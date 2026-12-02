@@ -4,11 +4,12 @@
 use super::frame::{CREDIT_UNIT_BYTES, QosTier, opcode};
 use crate::server::{MemoryReserve, routes};
 use crate::wire::{self, agent as agent_wire};
-use model::{CachePadded, Error, MutexExt, Result};
+use model::{CachePadded, Error, Result};
+use parking_lot::Mutex;
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     time::Duration,
@@ -98,7 +99,7 @@ impl<T> QosScheduler<T> {
         let idx = tier as usize;
         let bit = 1u8 << idx;
         {
-            let mut queue = self.queues[idx].lock_or_recover();
+            let mut queue = self.queues[idx].lock();
             if self.closed.load(Ordering::Acquire) {
                 return Err(Error::OutcomeUnknown("RPC mux connection closed".into()));
             }
@@ -123,7 +124,7 @@ impl<T> QosScheduler<T> {
         let idx = tier as usize;
         let bit = 1u8 << idx;
         {
-            let mut queue = self.queues[idx].lock_or_recover();
+            let mut queue = self.queues[idx].lock();
             queue.push_front(item);
             self.non_empty_mask.fetch_or(bit, Ordering::SeqCst);
         }
@@ -144,7 +145,7 @@ impl<T> QosScheduler<T> {
                 if (mask & bit) == 0 {
                     continue;
                 }
-                let mut queue = self.queues[idx].lock_or_recover();
+                let mut queue = self.queues[idx].lock();
                 let item = queue.pop_front();
                 if queue.is_empty() {
                     self.non_empty_mask.fetch_and(!bit, Ordering::SeqCst);
@@ -161,7 +162,7 @@ impl<T> QosScheduler<T> {
         if (self.non_empty_mask.load(Ordering::SeqCst) & bit) == 0 {
             return None;
         }
-        let mut queue = self.queues[QosTier::P0 as usize].lock_or_recover();
+        let mut queue = self.queues[QosTier::P0 as usize].lock();
         let item = queue.pop_front();
         if queue.is_empty() {
             self.non_empty_mask.fetch_and(!bit, Ordering::SeqCst);

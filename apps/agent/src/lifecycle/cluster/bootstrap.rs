@@ -6,13 +6,14 @@ use crate::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::replication::AuthorityTerm;
 use model::Result;
+use parking_lot::Mutex;
 use pool::approval::Runtime;
 use replication::{
     AutoSealer, AutoSealerConfig, CatchupLog, Clock, LocalShardStore, OrphanShardGc,
     OrphanShardGcConfig, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplMeta, ReplState,
     ReplicaApplier, SegmentSealer, SelfHealer, SystemClock,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use volume::Store;
 use zeroize::Zeroizing;
 

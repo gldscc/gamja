@@ -22,7 +22,7 @@ use std::sync::{
 
 use contracts::ObjectService;
 use model::{
-    CachePadded, MutexExt, Result,
+    CachePadded, Result,
     io::{
         Class,
         trace::{Stage, with_trace},
@@ -80,7 +80,7 @@ pub(crate) struct State {
     closing: AtomicBool,
     upload_locks: Vec<Arc<Mutex<CachePadded<()>>>>,
     create_lock: Arc<Mutex<()>>,
-    cleanup_cursors: std::sync::Mutex<CleanupCursors>,
+    cleanup_cursors: parking_lot::Mutex<CleanupCursors>,
     _workspace_lock: std::fs::File,
 }
 
@@ -120,19 +120,19 @@ impl State {
     }
 
     pub(crate) fn cleanup_cursors(&self) -> CleanupCursors {
-        self.cleanup_cursors.lock_or_recover().clone()
+        self.cleanup_cursors.lock().clone()
     }
 
     pub(crate) fn set_pending_intent_cursor(&self, cursor: Option<String>) {
-        self.cleanup_cursors.lock_or_recover().pending_intents = cursor;
+        self.cleanup_cursors.lock().pending_intents = cursor;
     }
 
     pub(crate) fn set_gc_job_cursor(&self, cursor: Option<String>) {
-        self.cleanup_cursors.lock_or_recover().gc_jobs = cursor;
+        self.cleanup_cursors.lock().gc_jobs = cursor;
     }
 
     pub(crate) fn set_ttl_upload_cursor(&self, cursor: Option<String>) {
-        self.cleanup_cursors.lock_or_recover().ttl_uploads = cursor;
+        self.cleanup_cursors.lock().ttl_uploads = cursor;
     }
 }
 
@@ -198,7 +198,7 @@ impl Gateway {
                     .map(|_| Arc::new(Mutex::new(CachePadded::new(()))))
                     .collect(),
                 create_lock: Arc::new(Mutex::new(())),
-                cleanup_cursors: std::sync::Mutex::new(CleanupCursors::default()),
+                cleanup_cursors: parking_lot::Mutex::new(CleanupCursors::default()),
                 _workspace_lock: lock,
             }),
         })

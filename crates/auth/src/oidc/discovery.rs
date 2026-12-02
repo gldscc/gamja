@@ -3,12 +3,13 @@ use super::{
 };
 use arc_swap::ArcSwap;
 use jsonwebtoken::{Algorithm, DecodingKey};
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
+use parking_lot::Mutex as SyncMutex;
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex as StdMutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::Instant,
@@ -43,7 +44,7 @@ struct CachedDiscovery {
 pub(super) struct DiscoveryCache {
     entries: ArcSwap<BTreeMap<String, Arc<CachedDiscovery>>>,
     epoch: AtomicU64,
-    write: StdMutex<u64>,
+    write: SyncMutex<u64>,
 }
 
 impl DiscoveryCache {
@@ -52,7 +53,7 @@ impl DiscoveryCache {
     }
 
     pub(super) fn clear(&self) {
-        let _guard = self.write.lock_or_recover();
+        let _guard = self.write.lock();
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.entries.store(Arc::new(BTreeMap::new()));
     }
@@ -81,7 +82,7 @@ impl DiscoveryCache {
         expires: Instant,
         now: Instant,
     ) {
-        let mut next_seq = self.write.lock_or_recover();
+        let mut next_seq = self.write.lock();
         if self.epoch.load(Ordering::Acquire) != expected_epoch {
             return;
         }

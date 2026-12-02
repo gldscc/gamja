@@ -3,9 +3,9 @@ use super::{
 };
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
-    AUDIT_LOG, OPS_STATE,
+    AUDIT_LOG, BRANCH_REF_CODEC, OPS_STATE, PROJECTION_REF_CODEC,
+    apply::events::{ProjectionCreatedPayload, ProjectionDeletedPayload, encode_event_data},
     commands::{ApplyOutcome, ControllerCommand, RaftMeta},
-    decode_guard, encode,
     snapshot::{OpsSnapshotDelta, SnapshotDelta},
 };
 use contracts::{
@@ -72,10 +72,8 @@ pub(super) fn apply_create_projection(
 
     if let ProjectionMode::CowBranchOverlay { branch_id } = &req.spec.mode {
         let br_key = branch_ops_key(branch_id);
-        if let Some(br_ref) = decode_guard::<contracts::branch::BranchRef>(
-            tbl.get(br_key.as_slice())?,
-            "corrupt ops_state branch record during projection create",
-        )? && br_ref.status != BranchStatus::Active
+        if let Some(br_ref) = BRANCH_REF_CODEC.get_from(&tbl, br_key.as_slice())?
+            && br_ref.status != BranchStatus::Active
         {
             return Err(
                 ApplyRejection::conflict(format!("branch '{branch_id}' is not active")).into(),
@@ -95,8 +93,7 @@ pub(super) fn apply_create_projection(
         copied_bytes: 0,
         created_at_ms: now_ms,
     };
-    let bytes = encode(&projection_ref)?;
-    tbl.insert(key.as_slice(), bytes.as_slice())?;
+    PROJECTION_REF_CODEC.put_into(&mut tbl, key.as_slice(), &projection_ref)?;
     drop(tbl);
 
     let next_rev = meta.revision.saturating_add(1);
@@ -114,11 +111,11 @@ pub(super) fn apply_create_projection(
         now_ms,
         req.spec.projection_id.as_str().to_owned(),
         EventSeverity::Info,
-        serde_json::json!({
-            "projection_id": req.spec.projection_id,
-            "export_path": req.spec.export_path,
-            "source_kind": req.spec.source.kind_str(),
-        }),
+        encode_event_data(&ProjectionCreatedPayload {
+            projection_id: &req.spec.projection_id,
+            export_path: &req.spec.export_path,
+            source_kind: req.spec.source.kind_str(),
+        })?,
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, now_ms)?;
 
@@ -173,9 +170,9 @@ pub(super) fn apply_delete_projection(
         audit.timestamp_ms,
         req.projection_id.as_str().to_owned(),
         EventSeverity::Info,
-        serde_json::json!({
-            "projection_id": req.projection_id,
-        }),
+        encode_event_data(&ProjectionDeletedPayload {
+            projection_id: &req.projection_id,
+        })?,
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
 

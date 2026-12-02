@@ -1,10 +1,11 @@
 use crate::{model::Sample, provider::Provider};
-use ::model::{Error, MutexExt, Result};
+use ::model::{Error, Result};
 use auth::http::console::{ConsoleAsset, ConsoleUi};
+use parking_lot::Mutex;
 use std::{
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -100,21 +101,12 @@ impl Dashboard {
         let mut snapshot = tokio::task::spawn_blocking(move || provider.snapshot())
             .await
             .map_err(|_| Error::ResourceExhausted("dashboard sampler failed".into()))??;
-        let mut jobs: Vec<_> = self
-            .jobs
-            .lock_or_recover()
-            .records
-            .iter()
-            .cloned()
-            .collect();
+        let mut jobs: Vec<_> = self.jobs.lock().records.iter().cloned().collect();
         jobs.extend(snapshot.jobs);
         jobs.truncate(16);
         snapshot.jobs = jobs;
         snapshot.validate()?;
-        let mut cache = self
-            .cache
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("dashboard cache unavailable".into()))?;
+        let mut cache = self.cache.lock();
         if snapshot.history.is_empty() {
             cache.history.push(Sample {
                 at_ms: snapshot.captured_at_ms,
@@ -182,10 +174,7 @@ impl ConsoleUi for Dashboard {
                     .map_err(|_| Error::ResourceExhausted("management worker failed".into()))?;
             }
             {
-                let cache = self
-                    .cache
-                    .lock()
-                    .map_err(|_| Error::ResourceExhausted("console cache unavailable".into()))?;
+                let cache = self.cache.lock();
                 let snapshot: crate::model::Snapshot =
                     serde_json::from_slice(&cache.bytes).map_err(|_| Error::NotFound)?;
                 if !snapshot
@@ -200,7 +189,7 @@ impl ConsoleUi for Dashboard {
                     return Err(Error::InvalidArgument("volume confirmation does not match"));
                 }
             }
-            let job = self.jobs.lock_or_recover().start(request.command.name())?;
+            let job = self.jobs.lock().start(request.command.name())?;
             let shutdown = matches!(
                 request.command,
                 crate::management::Command::Drain
@@ -222,7 +211,7 @@ impl ConsoleUi for Dashboard {
                         "management worker panicked; verify storage state".into(),
                     ))
                 });
-                jobs.lock_or_recover().finish(id, result);
+                jobs.lock().finish(id, result);
             }));
             if shutdown {
                 if let Some(task) = slot.as_mut() {
@@ -232,7 +221,7 @@ impl ConsoleUi for Dashboard {
                 slot.take();
                 let current = self
                     .jobs
-                    .lock_or_recover()
+                    .lock()
                     .records
                     .front()
                     .cloned()
@@ -265,10 +254,7 @@ impl ConsoleUi for Dashboard {
     }
     fn snapshot(&self) -> Pin<Box<dyn Future<Output = Result<Vec<u8>>> + Send + '_>> {
         Box::pin(async move {
-            let cache = self
-                .cache
-                .lock()
-                .map_err(|_| Error::ResourceExhausted("dashboard cache unavailable".into()))?;
+            let cache = self.cache.lock();
             if cache.updated_at.elapsed() > self.settings.interval * 3 {
                 return Err(Error::ResourceExhausted(
                     "dashboard telemetry is stale".into(),
@@ -282,9 +268,10 @@ impl ConsoleUi for Dashboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parking_lot::Condvar;
     use std::sync::atomic::{AtomicBool, Ordering};
     struct Blocking {
-        gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
         started: Arc<AtomicBool>,
     }
     impl Provider for Blocking {
@@ -302,16 +289,16 @@ mod tests {
         ) -> Result<crate::management::Outcome> {
             self.started.store(true, Ordering::Release);
             let (lock, changed) = &*self.gate;
-            let mut done = lock.lock().unwrap();
+            let mut done = lock.lock();
             while !*done {
-                done = changed.wait(done).unwrap();
+                changed.wait(&mut done);
             }
             Ok(crate::management::Outcome::default())
         }
     }
     #[tokio::test]
     async fn stale_samples_fail_and_drain_timeout_keeps_actual_worker() {
-        let gate = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let started = Arc::new(AtomicBool::new(false));
         let dashboard = Dashboard::new(
             Arc::new(Blocking {
@@ -325,7 +312,7 @@ mod tests {
         )
         .await
         .unwrap();
-        dashboard.cache.lock().unwrap().updated_at = Instant::now() - Duration::from_secs(181);
+        dashboard.cache.lock().updated_at = Instant::now() - Duration::from_secs(181);
         assert!(ConsoleUi::snapshot(dashboard.as_ref()).await.is_err());
 
         ConsoleUi::command(
@@ -336,7 +323,7 @@ mod tests {
         .unwrap();
         let result = ConsoleUi::quiesce(dashboard.as_ref(), Duration::from_millis(30)).await;
         let did_start = started.load(Ordering::Acquire);
-        *gate.0.lock().unwrap() = true;
+        *gate.0.lock() = true;
         gate.1.notify_all();
         assert!(result.is_err());
         assert!(did_start);

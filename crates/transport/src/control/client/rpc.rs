@@ -87,10 +87,7 @@ impl ControllerClient {
     ) -> Result<Resp> {
         let payload = serde_json::to_vec(req).map_err(|e| Error::Backend(Box::new(e)))?;
         let (http, mut queue, base_timeout) = {
-            let guard = self
-                .inner
-                .read()
-                .map_err(|_| Error::ResourceExhausted("controller client lock poisoned".into()))?;
+            let guard = self.inner.read();
             let mut order = Vec::with_capacity(guard.seeds.len() + 1);
             if let Some(leader) = &guard.preferred_leader {
                 order.push(leader.clone());
@@ -162,15 +159,12 @@ impl ControllerClient {
     }
 
     fn set_preferred(&self, origin: String) {
-        if let Ok(mut guard) = self.inner.write() {
-            guard.preferred_leader = Some(origin);
-        }
+        self.inner.write().preferred_leader = Some(origin);
     }
 
     fn clear_preferred_if(&self, origin: &str) {
-        if let Ok(mut guard) = self.inner.write()
-            && guard.preferred_leader.as_deref() == Some(origin)
-        {
+        let mut guard = self.inner.write();
+        if guard.preferred_leader.as_deref() == Some(origin) {
             guard.preferred_leader = None;
         }
     }

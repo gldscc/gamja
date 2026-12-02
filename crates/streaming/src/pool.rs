@@ -1,10 +1,11 @@
 use crate::Config;
 use bytes::Bytes;
-use model::{CachePadded, Error, LockExt, MutexExt, Result};
+use model::{CachePadded, Error, Result};
+use parking_lot::{Condvar, Mutex};
 use std::{
     io,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering},
     },
 };
@@ -96,7 +97,7 @@ impl Pool {
         }))
     }
     pub fn retain(&self, lease: Box<dyn Send>) -> Result<()> {
-        let mut state = self.lifetime.lock_or_recover();
+        let mut state = self.lifetime.lock();
         if state.lifetime.is_some() || state.producer_done {
             return Err(Error::InvalidArgument(
                 "stream lifetime already attached or finished",
@@ -107,7 +108,7 @@ impl Pool {
     }
     pub fn producer_done(&self) {
         let lease = {
-            let mut state = self.lifetime.lock_or_recover();
+            let mut state = self.lifetime.lock();
             state.producer_done = true;
             if self.outstanding.load(Ordering::SeqCst) == 0 {
                 state.lifetime.take()
@@ -133,7 +134,7 @@ impl Pool {
             }
             let offset = mask.rotate_right(start as u32).trailing_zeros() as usize;
             let idx = (start + offset) & POOL_SHARD_MASK;
-            let mut shard = self.free_shards[idx].lock_or_recover();
+            let mut shard = self.free_shards[idx].lock();
             if let Some(data) = shard.pop() {
                 if shard.is_empty() {
                     self.free_mask.fetch_and(!(1u16 << idx), Ordering::AcqRel);
@@ -146,7 +147,7 @@ impl Pool {
     fn release_outstanding(&self) {
         if self.outstanding.fetch_sub(1, Ordering::SeqCst) == 1 {
             let lease = {
-                let mut state = self.lifetime.lock_or_recover();
+                let mut state = self.lifetime.lock();
                 if state.producer_done && self.outstanding.load(Ordering::SeqCst) == 0 {
                     state.lifetime.take()
                 } else {
@@ -180,24 +181,24 @@ impl Pool {
                     pool: self.clone(),
                 });
             }
-            let mut wait_guard = self.wait_lock.lock_or_recover();
+            let mut wait_guard = self.wait_lock.lock();
             self.waiters.fetch_add(1, Ordering::SeqCst);
             let should_wait =
                 !self.closed.load(Ordering::SeqCst) && self.free_mask.load(Ordering::SeqCst) == 0;
             if should_wait {
-                wait_guard = self.available.wait(wait_guard).recover();
+                self.available.wait(&mut wait_guard);
             }
             self.waiters.fetch_sub(1, Ordering::SeqCst);
         }
     }
     pub fn close(&self) {
         {
-            let _wait = self.wait_lock.lock_or_recover();
+            let _wait = self.wait_lock.lock();
             self.closed.store(true, Ordering::SeqCst);
             self.available.notify_all();
         }
         for (idx, shard) in self.free_shards.iter().enumerate() {
-            let mut guard = shard.lock_or_recover();
+            let mut guard = shard.lock();
             guard.clear();
             self.free_mask.fetch_and(!(1u16 << idx), Ordering::Release);
         }
@@ -247,13 +248,13 @@ impl Drop for Buffer {
         let data = self.data.take();
         if !self.pool.closed.load(Ordering::Acquire) {
             let idx = current_shard();
-            let mut shard = self.pool.free_shards[idx].lock_or_recover();
+            let mut shard = self.pool.free_shards[idx].lock();
             if !self.pool.closed.load(Ordering::Acquire) {
                 shard.push(data);
                 self.pool.free_mask.fetch_or(1u16 << idx, Ordering::SeqCst);
                 drop(shard);
                 if self.pool.waiters.load(Ordering::SeqCst) > 0 {
-                    let _wait = self.pool.wait_lock.lock_or_recover();
+                    let _wait = self.pool.wait_lock.lock();
                     self.pool.available.notify_one();
                 }
             } else {

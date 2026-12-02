@@ -14,7 +14,7 @@ use autopilot::{
     scrub_outbound, unix_now_ms,
 };
 use contracts::events::EventSeverity;
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
 use std::{
     collections::HashMap,
     sync::{Arc, atomic::Ordering},
@@ -32,7 +32,7 @@ pub use crate::dto::{
 pub struct AutopilotService {
     backend: Arc<ControllerBackend>,
     engine: Mutex<AutopilotEngine>,
-    card_windows: std::sync::Mutex<HashMap<String, Instant>>,
+    card_windows: parking_lot::Mutex<HashMap<String, Instant>>,
     metrics: Arc<AutopilotMetrics>,
 }
 
@@ -44,7 +44,7 @@ impl AutopilotService {
         Ok(Self {
             backend,
             engine: Mutex::new(engine),
-            card_windows: std::sync::Mutex::new(HashMap::new()),
+            card_windows: parking_lot::Mutex::new(HashMap::new()),
             metrics: AutopilotMetrics::new(llm_enabled),
         })
     }
@@ -62,7 +62,7 @@ impl AutopilotService {
     }
 
     fn record_card_windows(&self, engine: &AutopilotEngine) {
-        let mut windows = self.card_windows.lock_or_recover();
+        let mut windows = self.card_windows.lock();
         let now = Instant::now();
         let now_ms = unix_now_ms();
         let window_ms = u128::from(CONVERSATIONAL_CONFIRM_WINDOW_MS);
@@ -77,11 +77,11 @@ impl AutopilotService {
     }
 
     fn remove_card_window(&self, card_id: &str) {
-        self.card_windows.lock_or_recover().remove(card_id);
+        self.card_windows.lock().remove(card_id);
     }
 
     pub(crate) fn is_card_window_valid(&self, card: &HumanApprovalCard, now_ms: u64) -> bool {
-        if let Some(issued_at) = self.card_windows.lock_or_recover().get(&card.card_id) {
+        if let Some(issued_at) = self.card_windows.lock().get(&card.card_id) {
             return issued_at.elapsed().as_millis() <= u128::from(CONVERSATIONAL_CONFIRM_WINDOW_MS);
         }
         now_ms.saturating_sub(card.created_at_ms) <= CONVERSATIONAL_CONFIRM_WINDOW_MS
@@ -91,9 +91,7 @@ impl AutopilotService {
     #[doc(hidden)]
     pub fn backdate_card_window_for_test(&self, card_id: &str, age: std::time::Duration) {
         if let Some(ts) = Instant::now().checked_sub(age) {
-            self.card_windows
-                .lock_or_recover()
-                .insert(card_id.to_owned(), ts);
+            self.card_windows.lock().insert(card_id.to_owned(), ts);
         }
     }
 
@@ -568,12 +566,12 @@ mod tests {
             .iter()
             .map(|c| c.card_id.clone())
             .collect();
-        assert_eq!((ids.len(), svc.card_windows.lock().unwrap().len()), (3, 3));
+        assert_eq!((ids.len(), svc.card_windows.lock().len()), (3, 3));
 
         svc.approve_card(&ids[0], "alice").await.unwrap();
-        assert!(!svc.card_windows.lock().unwrap().contains_key(&ids[0]));
+        assert!(!svc.card_windows.lock().contains_key(&ids[0]));
         svc.reject_card(&ids[1], "bob", "fp").await.unwrap();
-        assert_eq!(svc.card_windows.lock().unwrap().len(), 1);
+        assert_eq!(svc.card_windows.lock().len(), 1);
 
         svc.backdate_card_window_for_test(&ids[2], Duration::from_secs(65));
         svc.backdate_card_window_for_test("stale-orphan", Duration::from_secs(65));
@@ -587,7 +585,7 @@ mod tests {
             .card_id
             .clone();
         {
-            let w = svc.card_windows.lock().unwrap();
+            let w = svc.card_windows.lock();
             assert!(
                 !w.contains_key(&ids[2])
                     && !w.contains_key("stale-orphan")
@@ -596,7 +594,7 @@ mod tests {
             );
         }
         svc.reject_card(&c4, "bob", "cleanup").await.unwrap();
-        assert!(svc.card_windows.lock().unwrap().is_empty());
+        assert!(svc.card_windows.lock().is_empty());
     }
 
     #[tokio::test]

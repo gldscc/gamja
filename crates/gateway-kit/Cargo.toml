@@ -12,6 +12,7 @@ transport = { path = "../transport" }
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
 url = { workspace = true }
+parking_lot.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

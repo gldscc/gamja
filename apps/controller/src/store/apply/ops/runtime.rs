@@ -1,10 +1,13 @@
 use super::{append_outbox_event_in_tx, finish_audited_op};
 use crate::audit::AuditInput;
 use crate::store::{
-    OPS_STATE,
-    apply::{ApplyRejection, ApplyResult, shield},
+    OPS_STATE, REBALANCE_THROTTLE_CODEC, SCRUB_IOPS_CODEC,
+    apply::{
+        ApplyRejection, ApplyResult,
+        events::{RebalanceThrottleAdjustedPayload, ScrubIopsAdjustedPayload, encode_event_data},
+        shield,
+    },
     commands::{ApplyOutcome, RaftMeta},
-    encode,
     snapshot::{OpsSnapshotDelta, SnapshotDelta},
 };
 use contracts::{
@@ -60,8 +63,7 @@ pub(super) fn apply_set_scrub_iops(
     .map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = scrub_iops_ops_key(&config.target_node_id);
-    let bytes = encode(&config)?;
-    tbl.insert(key.as_slice(), bytes.as_slice())?;
+    SCRUB_IOPS_CODEC.put_into(&mut tbl, key.as_slice(), &config)?;
     drop(tbl);
 
     let mut delta = SnapshotDelta {
@@ -81,10 +83,10 @@ pub(super) fn apply_set_scrub_iops(
         audit.timestamp_ms,
         config.target_node_id.clone(),
         EventSeverity::Info,
-        serde_json::json!({
-            "target_node_id": config.target_node_id,
-            "iops_limit": config.iops_limit,
-        }),
+        encode_event_data(&ScrubIopsAdjustedPayload {
+            target_node_id: &config.target_node_id,
+            iops_limit: config.iops_limit,
+        })?,
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
 
@@ -105,8 +107,7 @@ pub(super) fn apply_set_rebalance_throttle(
     .map_err(ApplyRejection::invalid)?;
     let mut tbl = tx.open_table(OPS_STATE)?;
     let key = rebalance_throttle_ops_key(&config.target);
-    let bytes = encode(&config)?;
-    tbl.insert(key.as_slice(), bytes.as_slice())?;
+    REBALANCE_THROTTLE_CODEC.put_into(&mut tbl, key.as_slice(), &config)?;
     drop(tbl);
 
     let mut delta = SnapshotDelta {
@@ -123,10 +124,10 @@ pub(super) fn apply_set_rebalance_throttle(
         audit.timestamp_ms,
         config.target.clone(),
         EventSeverity::Info,
-        serde_json::json!({
-            "target": config.target,
-            "mbps": config.mbps,
-        }),
+        encode_event_data(&RebalanceThrottleAdjustedPayload {
+            target: &config.target,
+            mbps: config.mbps,
+        })?,
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
 

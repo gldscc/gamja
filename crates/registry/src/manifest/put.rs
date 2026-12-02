@@ -68,7 +68,7 @@ fn commit_manifest(
     bytes: &[u8],
     media: Option<&str>,
 ) -> Result<Record> {
-    let _guard = state.lock_repository(repo)?;
+    let _guard = state.lock_repository(repo);
     let digest = wire::sha(bytes);
     if reference.starts_with("sha256:") && reference != digest {
         return Err(Error::new(

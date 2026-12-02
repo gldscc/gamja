@@ -17,11 +17,9 @@ use contracts::{
     },
 };
 use model::{Error, Result};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-};
+use std::{collections::BTreeMap, sync::Arc};
 use transport::PooledStateClient;
 
 const MAX_AUTORAG_POLICIES: usize = 1024;
@@ -158,27 +156,17 @@ pub(crate) struct InMemoryAutoRagBackend {
 
 impl AutoRagBackend for InMemoryAutoRagBackend {
     fn load_all(&self) -> Result<BTreeMap<String, StoredConsoleAutoRag>> {
-        Ok(self
-            .policies
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("autorag state lock poisoned".into()))?
-            .clone())
+        Ok(self.policies.lock().clone())
     }
 
     fn persist_record(&self, rec: &StoredConsoleAutoRag) -> Result<()> {
-        let mut guard = self
-            .policies
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("autorag state lock poisoned".into()))?;
+        let mut guard = self.policies.lock();
         guard.insert(rec.policy.policy_id.clone(), rec.clone());
         Ok(())
     }
 
     fn remove_record(&self, policy_id: &str) -> Result<()> {
-        let mut guard = self
-            .policies
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("autorag state lock poisoned".into()))?;
+        let mut guard = self.policies.lock();
         guard.remove(policy_id);
         Ok(())
     }

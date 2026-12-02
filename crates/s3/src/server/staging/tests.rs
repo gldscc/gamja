@@ -1,7 +1,8 @@
+use parking_lot::Mutex;
 use std::{
     io::{Read, Write},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -96,7 +97,7 @@ struct CapturePrepare(Arc<Mutex<Vec<u8>>>);
 
 impl PreparingPut for CapturePrepare {
     fn feed(&mut self, bytes: &[u8]) -> Result<()> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
+        self.0.lock().extend_from_slice(bytes);
         Ok(())
     }
 
@@ -385,7 +386,7 @@ async fn receive_put_streams_through_prepared_ingest_without_disk_spill() {
         .unwrap();
     assert_eq!(temp_file_count(dir.path()), 0);
     assert!(staged.take_prepared().is_some());
-    assert_eq!(*storage.prepared_data.lock().unwrap(), payload);
+    assert_eq!(*storage.prepared_data.lock(), payload);
     assert_eq!(staged.md5, <[u8; 16]>::from(Md5::digest(payload)));
     assert_eq!(staged.sha256, <[u8; 32]>::from(Sha256::digest(payload)));
     drop(staged);
