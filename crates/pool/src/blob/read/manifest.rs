@@ -150,9 +150,9 @@ pub(in crate::blob) fn chunk_with(
     read: &mut dyn FnMut(volume::Address, &mut [u8]) -> Result<()>,
 ) -> Result<Vec<u8>> {
     if location.stored_bytes == 0
-        || location.stored_bytes as usize > ::blob::chunking::MAX_BYTES
+        || location.stored_bytes as usize > model::cdc::MAX_BYTES
         || location.logical_bytes == 0
-        || location.logical_bytes as usize > ::blob::chunking::MAX_BYTES
+        || location.logical_bytes as usize > model::cdc::MAX_BYTES
     {
         return Err(format::corrupt("native chunk exceeds bounded length"));
     }

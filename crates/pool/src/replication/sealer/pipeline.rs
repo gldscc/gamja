@@ -3,11 +3,11 @@ use super::{
     codec::{Codec, PaddedShardReader, read_padded_data_slice},
 };
 use contracts::replication::{
-    ErasureScheme, STRIPE_CHUNK_BYTES, ShardDigest, ShardKey, ShardMeta, ShardPlacement,
-    ShardStore, StripeManifest, StripeState,
+    ErasureScheme, ShardDigest, ShardKey, ShardMeta, ShardPlacement, ShardStore, StripeManifest,
+    StripeState,
 };
 use erasure::ShardHasher;
-use model::{ChunkId, Error, Result};
+use model::{ChunkId, Error, Result, STRIPE_CHUNK_BYTES};
 use placement::replication::{StripePlan, plan_erasure_stripe};
 use std::{
     fs::{File, OpenOptions},

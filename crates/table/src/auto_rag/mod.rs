@@ -14,8 +14,7 @@ pub use chunker::{
     stream_chunk_reader,
 };
 pub use diff::{
-    FASTCDC_MAX_BYTES, FASTCDC_MIN_BYTES, FASTCDC_TARGET_BYTES, FastCdcParams, SourceChunk,
-    SourceChunkDiff, blake3_hex, diff_source_chunks, from_exact_source_chunks,
+    SourceChunk, SourceChunkDiff, blake3_hex, diff_source_chunks, from_exact_source_chunks,
     split_fastcdc_source_chunks,
 };
 pub use indexer::{

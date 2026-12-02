@@ -3,8 +3,8 @@ use crate::blob::{
     encoded::{Chunk, Payload},
     format::{Locator, corrupt},
 };
-use ::blob::{chunking, compression};
-use model::{ChunkId, Error, Result};
+use ::blob::compression;
+use model::{ChunkId, Error, Result, cdc};
 use volume::{Snapshot, Store};
 
 pub(super) fn refresh_located(
@@ -13,7 +13,7 @@ pub(super) fn refresh_located(
     mut chunks: &mut [Chunk],
     mut locations: &[Option<Locator>],
 ) -> Result<()> {
-    let max_read = store.limits().max_transfer_bytes.min(chunking::MAX_BYTES);
+    let max_read = store.limits().max_transfer_bytes.min(cdc::MAX_BYTES);
     while !chunks.is_empty() {
         let Some(run) = verify_raw_run(store, snapshot, chunks, locations, max_read)? else {
             return chunks
@@ -180,7 +180,7 @@ mod tests {
                 next == second.address
                     && first.codec == compression::RAW
                     && second.codec == compression::RAW
-                    && (first.stored_bytes + second.stored_bytes) as usize <= chunking::MAX_BYTES
+                    && (first.stored_bytes + second.stored_bytes) as usize <= cdc::MAX_BYTES
             })
             .expect("canonical fixture has adjacent RAW chunks");
         let pair = &locations[start..start + 2];
@@ -198,7 +198,7 @@ mod tests {
                     &snapshot,
                     &mut mismatch.chunks[start..start + 2],
                     pair,
-                    chunking::MAX_BYTES
+                    cdc::MAX_BYTES
                 )?,
                 None
             );
@@ -216,7 +216,7 @@ mod tests {
             bytes: changed,
         });
         assert!(
-            matches!(verify_raw_run(&store, &snapshot, &mut mismatch.chunks[start..start + 2], pair, chunking::MAX_BYTES), Err(Error::Corruption(r)) if r == "hash collision on concurrent native insertion")
+            matches!(verify_raw_run(&store, &snapshot, &mut mismatch.chunks[start..start + 2], pair, cdc::MAX_BYTES), Err(Error::Corruption(r)) if r == "hash collision on concurrent native insertion")
         );
 
         let byte = incoming.chunks[start + 1]
@@ -232,7 +232,7 @@ mod tests {
             volume::format::physical(pair[1].unwrap().address)?,
         )?;
         assert!(
-            matches!(verify_raw_run(&store, &snapshot, &mut incoming.chunks[start..start + 2], pair, chunking::MAX_BYTES), Err(Error::Corruption(r)) if r == "native chunk digest mismatch")
+            matches!(verify_raw_run(&store, &snapshot, &mut incoming.chunks[start..start + 2], pair, cdc::MAX_BYTES), Err(Error::Corruption(r)) if r == "native chunk digest mismatch")
         );
         Ok(())
     }

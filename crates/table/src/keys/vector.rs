@@ -1,10 +1,10 @@
 //! Vector delta, SPFresh index, and vector extent key codecs.
 
 use super::{
-    EXTENT_REF_PREFIX, TABLE_KEY_PREFIX, append_extent_table_header, append_table_header,
-    check_key_len, decode_composite_table_key, decode_pk_slash_sk, meta_key,
+    EXTENT_REF_PREFIX, append_extent_table_header, append_table_header, check_key_len,
+    decode_composite_table_key, decode_pk_slash_sk, meta_key,
 };
-use contracts::table::{KeyScalar, TableId, TableKey};
+use contracts::table::{KeyScalar, TABLE_KEY_PREFIX, TableId, TableKey};
 use model::{Error, Result};
 
 const VEC_DELTA_TAG: &[u8] = b"/vec_delta/";

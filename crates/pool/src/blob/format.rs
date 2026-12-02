@@ -1,5 +1,5 @@
-use ::blob::{chunking, compression};
-use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
+use ::blob::compression;
+use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result, cdc};
 use volume::Address;
 
 pub const SCHEMA: &[u8] = b"native-blob-v2;cdc=16384/65536/262144;codec=zstd;shared-manifest=2\n";
@@ -222,9 +222,9 @@ impl Locator {
             address: Address::decode(&b[42..])?,
         };
         if location.logical_bytes == 0
-            || location.logical_bytes as usize > chunking::MAX_BYTES
+            || location.logical_bytes as usize > cdc::MAX_BYTES
             || location.stored_bytes == 0
-            || location.stored_bytes as usize > chunking::MAX_BYTES
+            || location.stored_bytes as usize > cdc::MAX_BYTES
             || !matches!(location.codec, compression::RAW | compression::ZSTD)
             || (location.codec == compression::RAW
                 && location.logical_bytes != location.stored_bytes)
@@ -266,7 +266,7 @@ impl Block {
             .iter_mut()
             .zip(items)
         {
-            if item.handle == 0 || item.length == 0 || item.length as usize > chunking::MAX_BYTES {
+            if item.handle == 0 || item.length == 0 || item.length as usize > cdc::MAX_BYTES {
                 return Err(corrupt("invalid Manifest chunk"));
             }
             entry[..8].copy_from_slice(&item.handle.to_be_bytes());
@@ -292,7 +292,7 @@ impl Block {
                 handle: model::binary::read_u64_be(&entry[..8])?,
                 length: model::binary::read_u32_be(&entry[8..])?,
             };
-            if item.handle == 0 || item.length == 0 || item.length as usize > chunking::MAX_BYTES {
+            if item.handle == 0 || item.length == 0 || item.length as usize > cdc::MAX_BYTES {
                 return Err(corrupt("invalid native Manifest entry"));
             }
             block.entries[index] = item;

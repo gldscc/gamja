@@ -3,7 +3,7 @@
 
 use contracts::{
     ObjectPublication, ObjectService,
-    branch::{BranchSelector, MAIN_BRANCH},
+    branch::{BRANCH_ENVELOPE_PREFIX, BranchSelector, MAIN_BRANCH},
     puts::{PutPreparation, VerifiedBufferedPut},
     shard::ReadReply,
 };
@@ -14,8 +14,6 @@ use std::{
     io::{Read, Write},
     sync::Arc,
 };
-
-pub(super) const BRANCH_ENVELOPE_PREFIX: &str = "\x1ebr\x1e";
 
 pub(super) fn encode_branch_key_envelope(selector: &BranchSelector, key: &str) -> Result<String> {
     selector.validate()?;

@@ -13,13 +13,11 @@ pub use table::*;
 pub use vector::*;
 
 use contracts::table::{
-    KeyScalar, MAX_NUMBER_EXPONENT, MAX_NUMBER_STR_BYTES, TableId, TableKey,
+    KeyScalar, MAX_NUMBER_EXPONENT, MAX_NUMBER_STR_BYTES, TABLE_KEY_PREFIX, TableId, TableKey,
     encode_canonical_number,
 };
 use model::{Error, Result};
 
-/// Reserved `volume::Store` keyspace prefix for all table engine records.
-pub const TABLE_KEY_PREFIX: &[u8] = b"\x82tbl/";
 /// Reserved `volume::Store` 1-hop physical extent prefix (`b"\x82ext/"`).
 pub const EXTENT_REF_PREFIX: &[u8] = volume::extent::EXTENT_REF_PREFIX;
 

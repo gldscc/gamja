@@ -1,7 +1,8 @@
 //! Projection mount RBAC context and wait-free `ArcSwap`-backed shard/export slot table.
 
-use super::{PROJ_FIRST_SHARD, PROJ_MAX_SHARD, ROOT_INODE, quarantine::QuarantineFilesDecorator};
+use super::{PROJ_FIRST_SHARD, PROJ_MAX_SHARD, quarantine::QuarantineFilesDecorator};
 use arc_swap::ArcSwap;
+use contracts::files::ROOT_INODE;
 use contracts::{
     QuarantineSet,
     files::FilesPort,

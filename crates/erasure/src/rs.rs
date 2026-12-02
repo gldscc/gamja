@@ -7,10 +7,9 @@
 
 #![forbid(unsafe_code)]
 
-use model::{Error, Result};
+use model::{Error, Result, STRIPE_CHUNK_BYTES};
 
 use crate::{
-    STRIPE_CHUNK_BYTES,
     galois::{GF_INV, gf_mul, invert_square},
     simd,
 };

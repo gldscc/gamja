@@ -2,13 +2,15 @@
 //! Virtual POSIX directory/inode tree construction for `O(1)` zero-copy projections.
 
 use super::keys;
-use contracts::unified_view::{
-    MountProjectionSpec, ProjectedInode, ProjectedInodeKind, ProjectionId, normalize_relative_path,
+use contracts::{
+    files::ROOT_INODE,
+    unified_view::{
+        MountProjectionSpec, ProjectedInode, ProjectedInodeKind, ProjectionId,
+        normalize_relative_path,
+    },
 };
 use model::{Error, Result};
 use std::collections::BTreeMap;
-
-pub(super) const ROOT_INODE: u64 = 1;
 
 pub(super) struct BuiltTree {
     pub inodes: Vec<ProjectedInode>,

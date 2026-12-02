@@ -1,7 +1,7 @@
-use contracts::replication::{ErasureScheme, STRIPE_CHUNK_BYTES, SegmentId, ShardDigest};
+use contracts::replication::{ErasureScheme, SegmentId, ShardDigest};
 use erasure::{LocalReconstructionCode, ReedSolomon};
 pub(super) use model::fs::ensure_private_dir as ensure_dir;
-use model::{ChunkId, Error, Result};
+use model::{ChunkId, Error, Result, STRIPE_CHUNK_BYTES};
 use std::{
     fs::{self, File},
     io::{Read, Seek, SeekFrom},

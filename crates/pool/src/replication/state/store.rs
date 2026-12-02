@@ -11,14 +11,13 @@ use super::{
         encode_pending_delete, pending_delete_key, stripe_key,
     },
 };
+use crate::WRITE_WAIT;
 use contracts::replication::{
     AuthorityTerm, ReplicaGroupId, ReplicaId, SegmentId, ShardKey, StripeManifest,
 };
 use model::{Error, Result};
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use volume::Store;
-
-const REPL_WRITE_WAIT: Duration = Duration::from_secs(2);
 
 /// Durable Tier 1 metadata and Tier 2 `StripeManifest` table backed by `volume::Store`.
 #[derive(Clone)]
@@ -53,7 +52,7 @@ impl ReplState {
     ) -> Result<ReplMeta> {
         group.validate()?;
         replica.validate()?;
-        self.store.transaction_wait(REPL_WRITE_WAIT, |tx| {
+        self.store.transaction_wait(WRITE_WAIT, |tx| {
             let mut meta = match tx.get(META_KEY)? {
                 Some(raw) => {
                     let existing = decode_meta(&raw)?;
@@ -90,7 +89,7 @@ impl ReplState {
     /// Strictly monotonically advance and durably fsync `current_term`. Never decrements.
     pub fn advance_term(&self, new_term: AuthorityTerm) -> Result<ReplMeta> {
         new_term.validate()?;
-        self.store.transaction_wait(REPL_WRITE_WAIT, |tx| {
+        self.store.transaction_wait(WRITE_WAIT, |tx| {
             let raw = tx
                 .get(META_KEY)?
                 .ok_or_else(|| Error::Conflict("replication metadata not initialized".into()))?;
@@ -120,7 +119,7 @@ impl ReplState {
                 "invalid committed cursor or term for replication state",
             ));
         }
-        self.store.transaction_wait(REPL_WRITE_WAIT, |tx| {
+        self.store.transaction_wait(WRITE_WAIT, |tx| {
             let raw = tx
                 .get(META_KEY)?
                 .ok_or_else(|| Error::Conflict("replication metadata not initialized".into()))?;
@@ -178,7 +177,7 @@ impl ReplState {
         manifest.validate()?;
         let key = stripe_key(manifest.segment);
         let encoded = encode_manifest(manifest)?;
-        self.store.transaction_wait(REPL_WRITE_WAIT, |tx| {
+        self.store.transaction_wait(WRITE_WAIT, |tx| {
             let existing = match tx.get(&key)? {
                 Some(raw) => Some(decode_manifest(&raw)?),
                 None => None,
@@ -199,7 +198,7 @@ impl ReplState {
     ) -> Result<bool> {
         segment.validate()?;
         let key = stripe_key(segment);
-        self.store.transaction_wait(REPL_WRITE_WAIT, |tx| {
+        self.store.transaction_wait(WRITE_WAIT, |tx| {
             let Some(raw) = tx.get(&key)? else {
                 return Ok(false);
             };
@@ -272,7 +271,7 @@ impl ReplState {
         for (entry, _) in entries {
             entry.validate()?;
         }
-        self.store.transaction_wait(REPL_WRITE_WAIT, |tx| {
+        self.store.transaction_wait(WRITE_WAIT, |tx| {
             let mut written = 0usize;
             for &(entry, shard_bytes) in entries {
                 let key = pending_delete_key(entry.key, entry.target_replica);
@@ -354,7 +353,7 @@ impl ReplState {
         key.validate()?;
         target_replica.validate()?;
         let db_key = pending_delete_key(key, target_replica);
-        self.store.transaction_wait(REPL_WRITE_WAIT, |tx| {
+        self.store.transaction_wait(WRITE_WAIT, |tx| {
             if tx.get(&db_key)?.is_none() {
                 return Ok(false);
             }

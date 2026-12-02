@@ -1,5 +1,6 @@
 //! Tier 1 Approval Journal projection, validation, and checkpointing for `b"TKV1"` table KV batches.
 
+use contracts::table::{TABLE_KEY_PREFIX, TKV1_MAGIC};
 use model::{Error, Result};
 use std::{sync::Arc, time::Duration};
 use volume::{
@@ -13,17 +14,14 @@ use volume::{
     tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES},
 };
 
-pub(crate) const TABLE_KV_MUTATION_MAGIC: &[u8; 4] = b"TKV1";
 pub(crate) const TABLE_KV_MUTATION_BYTES: usize = 4 + 8 + 4 + 4;
-pub(crate) const TABLE_KEY_PREFIX: &[u8] = b"\x82tbl/";
 
-const TKV1_MAGIC: &[u8; 4] = b"TKV1";
 const OP_PUT: u8 = 1;
 const OP_DELETE: u8 = 2;
 const OP_EXTENT_PUT: u8 = 3;
 
 pub(crate) fn matches(decision: &Decision<'_>) -> bool {
-    decision.mutation.starts_with(TABLE_KV_MUTATION_MAGIC)
+    decision.mutation.starts_with(TKV1_MAGIC)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,7 +284,7 @@ pub(crate) fn prepare_batch(
     let memory = store.reserve_memory(encoded_ops.len() + 256)?;
     let mut encoded = [0u8; Decision::HEADER_BYTES + TABLE_KV_MUTATION_BYTES];
     let dst = &mut encoded[Decision::HEADER_BYTES..];
-    dst[..4].copy_from_slice(TABLE_KV_MUTATION_MAGIC);
+    dst[..4].copy_from_slice(TKV1_MAGIC);
     dst[4..12].copy_from_slice(&table_id.to_be_bytes());
     dst[12..16].copy_from_slice(&payload_len.to_be_bytes());
     dst[16..20].copy_from_slice(&op_count.to_be_bytes());
@@ -302,7 +300,7 @@ pub(crate) fn prepare_batch(
 }
 
 fn decode_mutation_header(mutation: &[u8]) -> Result<(u64, usize, usize)> {
-    if mutation.len() != TABLE_KV_MUTATION_BYTES || !mutation.starts_with(TABLE_KV_MUTATION_MAGIC) {
+    if mutation.len() != TABLE_KV_MUTATION_BYTES || !mutation.starts_with(TKV1_MAGIC) {
         return Err(Error::Corruption(
             "invalid TKV1 approval mutation header".into(),
         ));

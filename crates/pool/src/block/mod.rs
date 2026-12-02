@@ -13,6 +13,7 @@ pub use branch::{BlockBranchVolume, clone_volume_cow_branch, open_volume_cow_bra
 pub use cold::{ColdConfig, ColdStats};
 pub use migration::{CowRelocation, RelocationAdmin};
 
+use crate::WRITE_WAIT;
 use contracts::{
     block::{
         Access, Attachment, BlockOwner, BufferedSectorWrite, MAX_BLOCK_IO_BYTES,
@@ -30,8 +31,6 @@ use std::{
     time::Duration,
 };
 use volume::{Store, Transaction, Value};
-
-const WRITE_WAIT: Duration = Duration::from_secs(2);
 
 enum WriterTransition {
     Attach,

@@ -1,7 +1,7 @@
 //! Composite key helpers for hybrid sparse, payload, multi-vector, and doc-ID indexes.
 
-use crate::keys::{EXTENT_REF_PREFIX, TABLE_KEY_PREFIX, append_extent_table_header, meta_key};
-use contracts::table::TableId;
+use crate::keys::{EXTENT_REF_PREFIX, append_extent_table_header, meta_key};
+use contracts::table::{TABLE_KEY_PREFIX, TableId};
 use model::{Error, Result};
 
 /// Fixed bucket count sharding sparse term posting lists into bounded 1-hop `\x82ext/svec/` extents.

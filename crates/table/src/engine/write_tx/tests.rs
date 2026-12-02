@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
     engine::{DurabilityBridge, WriteOpKind},
+    keys,
     test_support::{get, put, simple_schema, temp_engine, temp_store, tkey, vec_req},
 };
 use contracts::table::{

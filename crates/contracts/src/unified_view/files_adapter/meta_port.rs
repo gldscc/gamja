@@ -2,13 +2,13 @@
 //! [`FilesMetaPort`] implementation for [`ProjectedFilesAdapter`].
 
 use super::{
-    ProjectedFilesAdapter, ROOT_INODE, STREAM_CHUNK_BYTES,
+    ProjectedFilesAdapter, STREAM_CHUNK_BYTES,
     helpers::{map_proj_error, to_file_attributes},
 };
 use crate::{
     files::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
-        FilesExportInfo, FilesMetaPort, FilesResult, MAX_WRITE_GROUP_OPS,
+        FilesExportInfo, FilesMetaPort, FilesResult, MAX_WRITE_GROUP_OPS, ROOT_INODE,
     },
     unified_view::ProjectionActor,
 };

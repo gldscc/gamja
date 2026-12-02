@@ -16,7 +16,7 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
-pub(super) const ROOT_INODE: u64 = 1;
+use crate::files::ROOT_INODE;
 const DEFAULT_MTIME: FileTime = FileTime {
     seconds: 1_700_000_000,
     nanos: 0,

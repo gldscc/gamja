@@ -5,17 +5,15 @@ use super::{
     diff_merge, keys,
     overlay::{BranchOverlayView, MAX_BRANCH_DEPTH},
 };
+use crate::{SCAN_PAGE, WRITE_WAIT};
 use contracts::branch::{
     AsOfPoint, BranchDiffEntry, BranchId, BranchPort, BranchRef, BranchScope, BranchStatus,
     CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
 };
 use model::{Error, Result, time::unix_now_ms};
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 use volume::{Snapshot, Store, Transaction};
-
-pub(super) const WRITE_WAIT: Duration = Duration::from_secs(2);
-const SCAN_PAGE: usize = volume::tree::MAX_SCAN;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct BranchInternalState {

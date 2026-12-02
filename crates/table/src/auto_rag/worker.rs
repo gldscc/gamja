@@ -4,14 +4,13 @@
 
 use crate::{
     auto_rag::{
-        diff::FastCdcParams,
         indexer::{
             AutoRagIndexer, ChunkEmbedder, DEFAULT_EMBED_BATCH_SIZE, IndexObjectRequest,
             NoopEmbedder,
         },
         store::{
-            POLICY_PREFIX, PersistedDlqRecord, decode_json_inline, delete_tagged_tx, dlq_key,
-            dlq_policy_prefix, encode_json_inline, ext_dlq_key, ext_dlq_policy_prefix, ext_idx_key,
+            PersistedDlqRecord, decode_json_inline, delete_tagged_tx, dlq_key, dlq_policy_prefix,
+            encode_json_inline, ext_dlq_key, ext_dlq_policy_prefix, ext_idx_key,
             ext_idx_policy_prefix, idx_key, idx_policy_prefix, load_idx_snap, load_policy_snap,
             load_stats_snap, load_stats_tx, policy_key, read_tagged_json_snap, save_stats_tx,
             stats_key, write_tagged_bytes_tx,
@@ -21,12 +20,12 @@ use crate::{
 };
 use contracts::{
     auto_rag::{
-        AUTO_RAG_DLQ_PREFIX, AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
-        AutoRagStats, AutoRagStatusReply, DocChunkIndexRecord,
+        AUTO_RAG_DLQ_PREFIX, AUTO_RAG_POLICY_PREFIX, AutoRagDlqEntry, AutoRagEventKind,
+        AutoRagObjectEvent, AutoRagPolicy, AutoRagStats, AutoRagStatusReply, DocChunkIndexRecord,
     },
     events::CloudEvent,
 };
-use model::{Error, Result, io};
+use model::{Error, Result, cdc::FastCdcParams, io};
 use std::{
     sync::{
         Arc,
@@ -128,7 +127,7 @@ impl AutoRagWorker {
     pub fn list_policies(&self) -> Result<Vec<AutoRagPolicy>> {
         let snap = self.engine.store().snapshot()?;
         let mut out = Vec::new();
-        scan_snapshot_prefix(&snap, POLICY_PREFIX, None, true, |_k, v| {
+        scan_snapshot_prefix(&snap, AUTO_RAG_POLICY_PREFIX, None, true, |_k, v| {
             out.push(decode_json_inline(v)?);
             Ok(true)
         })?;

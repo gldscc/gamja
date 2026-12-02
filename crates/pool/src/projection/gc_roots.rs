@@ -2,12 +2,13 @@
 //! Online/offline GC root protection for active cross-protocol zero-copy projections.
 
 use super::keys;
-use crate::roots::{RootReason, RootReference};
+use crate::{
+    SCAN_PAGE,
+    roots::{RootReason, RootReference},
+};
 use model::Result;
 use std::collections::HashSet;
 use volume::Snapshot;
-
-const SCAN_PAGE: usize = volume::tree::MAX_SCAN;
 
 /// Emit every `PreparedReceipt` referenced by active mounted projections (`\x82proj_inode/`).
 ///

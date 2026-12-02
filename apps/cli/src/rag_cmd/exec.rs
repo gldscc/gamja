@@ -3,8 +3,8 @@
 use super::parse::{ParsedRagCommand, RagAction};
 use crate::branch::http::{RagBackend, console_get, console_post, encode_query_component};
 use contracts::auto_rag::{
-    AUTO_RAG_DLQ_PREFIX, AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, AutoRagStatusReply,
-    CreateAutoRagPolicyReq,
+    AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX,
+    AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, AutoRagStatusReply, CreateAutoRagPolicyReq,
 };
 use model::{Error, Result, time::unix_now_ms};
 use serde::Deserialize;
@@ -12,9 +12,6 @@ use serde_json::json;
 use std::time::Duration;
 use volume::{Snapshot, Store, extent::ExtentRef, tree::MAX_SCAN};
 
-const POLICY_PREFIX: &[u8] = b"\x82rag_policy/";
-const STATS_PREFIX: &[u8] = b"\x82rag_stats/";
-const IDX_PREFIX: &[u8] = b"\x82rag_idx/";
 const INLINE_TAG: u8 = 0;
 const EXTENT_TAG: u8 = 1;
 
@@ -119,11 +116,11 @@ pub(super) fn execute(cmd: ParsedRagCommand) -> Result<()> {
 }
 
 fn policy_key(policy_id: &str) -> Vec<u8> {
-    [POLICY_PREFIX, policy_id.as_bytes()].concat()
+    [AUTO_RAG_POLICY_PREFIX, policy_id.as_bytes()].concat()
 }
 
 fn stats_key(policy_id: &str) -> Vec<u8> {
-    [STATS_PREFIX, policy_id.as_bytes()].concat()
+    [AUTO_RAG_STATS_PREFIX, policy_id.as_bytes()].concat()
 }
 
 fn scan_prefix(snap: &Snapshot, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -225,7 +222,7 @@ fn local_get_status(store: &Store, policy_id: &str) -> Result<AutoRagStatusReply
 
 fn local_list_statuses(store: &Store) -> Result<Vec<AutoRagStatusReply>> {
     let snap = store.snapshot()?;
-    let policy_rows = scan_prefix(&snap, POLICY_PREFIX)?;
+    let policy_rows = scan_prefix(&snap, AUTO_RAG_POLICY_PREFIX)?;
     let mut out = Vec::with_capacity(policy_rows.len());
     for (_, raw) in policy_rows {
         let policy: AutoRagPolicy = serde_json::from_slice(&raw)
@@ -243,7 +240,7 @@ fn local_delete_policy(store: &Store, policy_id: &str) -> Result<()> {
     }
     let mut keys_to_del = vec![p_key, stats_key(policy_id)];
     for prefix in [
-        [IDX_PREFIX, policy_id.as_bytes(), b"/"].concat(),
+        [AUTO_RAG_IDX_PREFIX, policy_id.as_bytes(), b"/"].concat(),
         [AUTO_RAG_DLQ_PREFIX, policy_id.as_bytes(), b"/"].concat(),
     ] {
         for (k, _) in scan_prefix(&snap, &prefix)? {

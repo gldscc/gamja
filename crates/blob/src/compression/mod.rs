@@ -1,4 +1,4 @@
-use model::{Error, Result};
+use model::{Error, Result, cdc::MAX_BYTES};
 
 pub const RAW: u8 = 0;
 pub const ZSTD: u8 = 1;
@@ -17,7 +17,7 @@ impl Compressor {
     }
 
     pub fn encode<'a>(&'a mut self, source: &'a [u8]) -> Result<(u8, &'a [u8])> {
-        if source.len() > super::chunking::MAX_BYTES {
+        if source.len() > MAX_BYTES {
             return Err(Error::InvalidArgument(
                 "compression input exceeds maximum chunk size",
             ));
@@ -38,7 +38,7 @@ impl Compressor {
 }
 
 fn validate(codec: u8, stored: usize, logical: usize) -> Result<()> {
-    if logical == 0 || logical > super::chunking::MAX_BYTES || stored > super::chunking::MAX_BYTES {
+    if logical == 0 || logical > MAX_BYTES || stored > MAX_BYTES {
         return Err(Error::Corruption(
             "chunk length exceeds configured bounds".into(),
         ));
@@ -97,7 +97,7 @@ impl Decoder {
         std::mem::take(&mut self.output)
     }
     pub fn replace_output(&mut self, output: Vec<u8>) -> Result<()> {
-        if output.capacity() > super::chunking::MAX_BYTES {
+        if output.capacity() > MAX_BYTES {
             return Err(Error::InvalidArgument("decoded buffer exceeds chunk bound"));
         }
         self.output = output;
@@ -119,7 +119,7 @@ impl Decoder {
             self.context.insert(zstd::bulk::Decompressor::new()?)
         };
         if logical > self.output.capacity() {
-            let capacity = logical.next_power_of_two().min(super::chunking::MAX_BYTES);
+            let capacity = logical.next_power_of_two().min(MAX_BYTES);
             self.output.reserve_exact(capacity - self.output.len());
         }
         self.output.resize(logical, 0);
@@ -138,7 +138,7 @@ mod tests {
     use super::*;
     #[test]
     fn reusable_decoder_and_raw_ownership_keep_capacity_bounded() {
-        for size in [1, 200000, super::super::chunking::MAX_BYTES] {
+        for size in [1, 200000, MAX_BYTES] {
             let raw = vec![7; size];
             let pointer = raw.as_ptr();
             let capacity = raw.capacity();
@@ -150,14 +150,7 @@ mod tests {
         }
         assert!(decode_owned(RAW, vec![0; 3], 4).is_err());
         assert!(decode_borrowed(RAW, b"", 0).is_err());
-        assert!(
-            decode_owned(
-                RAW,
-                vec![0; super::super::chunking::MAX_BYTES + 1],
-                super::super::chunking::MAX_BYTES + 1
-            )
-            .is_err()
-        );
+        assert!(decode_owned(RAW, vec![0; MAX_BYTES + 1], MAX_BYTES + 1).is_err());
 
         let mut compressor = Compressor::new().unwrap();
         let mut decoder = Decoder::new();
@@ -183,7 +176,7 @@ mod tests {
 
     #[test]
     fn compression_has_raw_fallback_and_bounded_decompression() -> Result<()> {
-        let mut source = vec![0u8; crate::chunking::MAX_BYTES];
+        let mut source = vec![0u8; MAX_BYTES];
         let mut state = 7u64;
         for byte in &mut source {
             state ^= state << 13;
@@ -201,7 +194,7 @@ mod tests {
             codec.encode(&vec![0; source.len() + 1]),
             Err(Error::InvalidArgument(_))
         ));
-        let repeated = vec![3u8; crate::chunking::MAX_BYTES];
+        let repeated = vec![3u8; MAX_BYTES];
         let (kind, encoded) = codec.encode(&repeated)?;
         assert_eq!(kind, ZSTD);
         assert!(matches!(

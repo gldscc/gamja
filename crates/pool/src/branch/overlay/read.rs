@@ -1,6 +1,7 @@
 //! Isolated branch overlay point reads, merged prefix scans, and historical base lookups.
 
-use super::{BranchOverlayView, SCAN_PAGE};
+use super::BranchOverlayView;
+use crate::SCAN_PAGE;
 use crate::branch::keys::{self, OverlayEntry};
 use contracts::branch::BranchId;
 use model::{Error, Result};

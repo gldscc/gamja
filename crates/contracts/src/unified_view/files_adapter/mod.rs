@@ -26,7 +26,6 @@ use dir::CookieCursorCache;
 use helpers::{derive_export_id, to_file_attributes};
 use std::sync::{Arc, Mutex};
 
-pub(super) const ROOT_INODE: u64 = 1;
 pub(super) const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Synchronous [`FilesPort`](crate::files::FilesPort) bridge over an [`Arc<dyn ProjectionPort>`] and caller RBAC context.

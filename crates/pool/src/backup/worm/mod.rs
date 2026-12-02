@@ -22,19 +22,15 @@ use self::{
     },
 };
 use super::RestoredObject;
-use crate::{IntoPoolStorageAccess, PoolStorageAccess, roots::RootReason};
+use crate::{IntoPoolStorageAccess, PoolStorageAccess, SCAN_PAGE, WRITE_WAIT, roots::RootReason};
 use contracts::{ObjectService, security_shield::WormLockRecord};
 use model::{DatasetId, Error, MutexExt, ObjectCondition, PreparedReceipt, Result};
 use std::{
     collections::BTreeMap,
     io::Cursor,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 use volume::{Snapshot, Store};
-
-const WRITE_WAIT: Duration = Duration::from_secs(2);
-const SCAN_PAGE: usize = volume::tree::MAX_SCAN;
 
 /// Request to seal a fail-closed immutable WORM snapshot lock.
 #[derive(Clone, Debug)]

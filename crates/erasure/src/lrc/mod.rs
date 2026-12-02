@@ -18,11 +18,11 @@ mod plan;
 
 pub use plan::LrcDecodePlan;
 
-use model::{ChunkId, Error, Result};
+use model::{ChunkId, Error, Result, STRIPE_CHUNK_BYTES};
 use plan::LocalXorStep;
 
 use crate::{
-    RecoveryReport, STRIPE_CHUNK_BYTES,
+    RecoveryReport,
     galois::{GF_EXP, gf_pow},
     rs::{borrow_dst_src, for_each_stripe_partition, stripe_worker_ranges},
     simd,

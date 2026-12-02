@@ -3,11 +3,10 @@
 #[cfg(test)]
 mod tests;
 
-use crate::{
-    engine::{StagedMutation, TableEngine, WriteContext, vector_tiering::ColdVectorTierPort},
-    keys,
+use crate::engine::{
+    StagedMutation, TableEngine, WriteContext, vector_tiering::ColdVectorTierPort,
 };
-use contracts::table::TableId;
+use contracts::table::{TABLE_KEY_PREFIX, TKV1_MAGIC, TableId};
 use model::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use volume::{
@@ -16,7 +15,6 @@ use volume::{
     tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES},
 };
 
-const TKV1_MAGIC: &[u8; 4] = b"TKV1";
 const TKV1_OP_PUT: u8 = 1;
 const TKV1_OP_DELETE: u8 = 2;
 const TKV1_OP_EXTENT_PUT: u8 = 3;
@@ -424,7 +422,7 @@ impl TableWriteTx {
 }
 
 fn validate_table_key(key: &[u8]) -> Result<()> {
-    if !key.starts_with(keys::TABLE_KEY_PREFIX) {
+    if !key.starts_with(TABLE_KEY_PREFIX) {
         return Err(Error::InvalidArgument(
             "table write key must start with \\x82tbl/ prefix",
         ));
@@ -452,7 +450,7 @@ fn validate_extent_key(key: &[u8]) -> Result<()> {
 }
 
 fn validate_table_or_extent_key(key: &[u8]) -> Result<()> {
-    if !key.starts_with(keys::TABLE_KEY_PREFIX) && !key.starts_with(EXTENT_REF_PREFIX) {
+    if !key.starts_with(TABLE_KEY_PREFIX) && !key.starts_with(EXTENT_REF_PREFIX) {
         return Err(Error::InvalidArgument(
             "table delete key must start with \\x82tbl/ or \\x82ext/ prefix",
         ));

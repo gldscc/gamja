@@ -15,6 +15,10 @@ pub use prom::render_prometheus;
 pub use server::{MetricsServerHandle, probe_loopback, start_metrics_server};
 pub use table::{TableRpcMetrics, TableTelemetryMetrics, TableTelemetrySummary};
 
+use crate::server::routes::{
+    AgentRoute, BlockRoute, DispatchTarget, ROUTE_TABLE, RpcRoute as ServerRpcRoute, TableRoute,
+    lookup_by_path,
+};
 use contracts::agent::{AgentTelemetry, NodeState};
 use model::{CachePadded, ShardedCounter};
 use std::sync::{
@@ -27,7 +31,22 @@ pub const MAX_METRICS_REPLY_BYTES: usize = 256 * 1024;
 /// Standard Prometheus 0.0.4 exposition content type.
 pub const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
-const ROUTE_COUNT: usize = 13;
+const ROUTE_GROUP_COUNT: usize = RpcRoute::ALL.len();
+const SERVER_ROUTE_COUNT: usize = ROUTE_TABLE.len();
+
+const fn starts_with_bytes(haystack: &[u8], prefix: &[u8]) -> bool {
+    if haystack.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if haystack[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 /// Multiplexed `:7000` route groups tracked in `gamja_rpc_*` counters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,7 +68,7 @@ pub(crate) enum RpcRoute {
 }
 
 impl RpcRoute {
-    const ALL: [Self; ROUTE_COUNT] = [
+    const ALL: &[Self] = &[
         Self::Block,
         Self::BlockAdmin,
         Self::ReplQuorum,
@@ -83,28 +102,62 @@ impl RpcRoute {
         }
     }
 
+    const fn from_server_route(route: &ServerRpcRoute) -> Self {
+        match route.target {
+            DispatchTarget::Block(BlockRoute::Call | BlockRoute::Read) => Self::Block,
+            DispatchTarget::Block(BlockRoute::Admin) => Self::BlockAdmin,
+            DispatchTarget::Replication => {
+                if starts_with_bytes(route.path.as_bytes(), b"/v1/repl/quorum/") {
+                    Self::ReplQuorum
+                } else {
+                    Self::ReplShard
+                }
+            }
+            DispatchTarget::Objects(_) => Self::Objects,
+            DispatchTarget::State => Self::State,
+            DispatchTarget::Files(_) => Self::Files,
+            DispatchTarget::Catalog => Self::Catalog,
+            DispatchTarget::Agent(AgentRoute::ReadOnly) => Self::AgentRead,
+            DispatchTarget::Agent(AgentRoute::Admin) => Self::AgentAdmin,
+            DispatchTarget::Table(TableRoute::Op) => Self::Table,
+            DispatchTarget::Table(TableRoute::Admin | TableRoute::Split) => Self::TableAdmin,
+            DispatchTarget::Control | DispatchTarget::Metadata | DispatchTarget::Blob(_) => {
+                Self::Other
+            }
+        }
+    }
+
     pub(crate) fn from_path(path: &str) -> Self {
-        match path {
-            "/v1/block" | "/v1/block/read" => Self::Block,
-            "/v1/block/admin" => Self::BlockAdmin,
-            p if p.starts_with("/v1/repl/quorum/") => Self::ReplQuorum,
-            p if p.starts_with("/v1/repl/shard/") => Self::ReplShard,
-            "/v1/objects"
-            | "/v1/objects/read"
-            | "/v1/objects/write"
-            | "/v1/objects/activation"
-            | "/v1/objects/clone" => Self::Objects,
-            "/v1/state" => Self::State,
-            "/v1/files" | "/v1/files/read" | "/v1/files/write" => Self::Files,
-            "/v1/catalog" => Self::Catalog,
-            "/v1/agent/status" | "/v1/agent/telemetry" => Self::AgentRead,
-            "/v1/agent/admin" => Self::AgentAdmin,
-            "/v1/table/op" => Self::Table,
-            "/v1/table/admin" | "/v1/table/split" => Self::TableAdmin,
-            _ => Self::Other,
+        match lookup_by_path(path) {
+            Some(route) => Self::from_server_route(route),
+            None => Self::Other,
         }
     }
 }
+
+const _: () = {
+    let mut i = 0;
+    while i < ROUTE_GROUP_COUNT {
+        assert!(RpcRoute::ALL[i] as usize == i);
+        i += 1;
+    }
+    let mut covered = [false; ROUTE_GROUP_COUNT];
+    let mut r = 0;
+    while r < SERVER_ROUTE_COUNT {
+        let group = RpcRoute::from_server_route(&ROUTE_TABLE[r]) as usize;
+        assert!(group < ROUTE_GROUP_COUNT);
+        covered[group] = true;
+        r += 1;
+    }
+    let mut g = 0;
+    while g < ROUTE_GROUP_COUNT {
+        assert!(
+            covered[g],
+            "metrics RpcRoute group must be backed by crate::server::routes::ROUTE_TABLE"
+        );
+        g += 1;
+    }
+};
 
 #[derive(Default)]
 struct RouteSlot {
@@ -117,7 +170,7 @@ struct RouteSlot {
 /// Lock-free atomic RPC request & in-flight counters shared between `:7000` and `:9090`.
 #[derive(Default)]
 pub struct RpcMetrics {
-    routes: [RouteSlot; ROUTE_COUNT],
+    routes: [RouteSlot; ROUTE_GROUP_COUNT],
     table: TableRpcMetrics,
 }
 
@@ -154,8 +207,8 @@ impl RpcMetrics {
     }
 
     pub fn snapshot(&self) -> RpcMetricsSnapshot {
-        let mut routes = Vec::with_capacity(ROUTE_COUNT);
-        for route in RpcRoute::ALL {
+        let mut routes = Vec::with_capacity(ROUTE_GROUP_COUNT);
+        for &route in RpcRoute::ALL {
             let slot = &self.routes[route as usize];
             routes.push(RpcRouteSnapshot {
                 route: route.as_str(),

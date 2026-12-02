@@ -46,6 +46,15 @@ pub const DEFAULT_AUTO_RAG_SPARSE_INDEX: &str = "rag_bm25_idx";
 /// Default dense vector index name for Auto-RAG target tables.
 pub const DEFAULT_AUTO_RAG_VECTOR_INDEX: &str = "rag_dense_idx";
 
+/// Reserved `volume::Store` keyspace prefix for Auto-RAG policy records.
+pub const AUTO_RAG_POLICY_PREFIX: &[u8] = b"\x82rag_policy/";
+
+/// Reserved `volume::Store` keyspace prefix for Auto-RAG policy statistics.
+pub const AUTO_RAG_STATS_PREFIX: &[u8] = b"\x82rag_stats/";
+
+/// Reserved `volume::Store` keyspace prefix for Auto-RAG document chunk index records.
+pub const AUTO_RAG_IDX_PREFIX: &[u8] = b"\x82rag_idx/";
+
 /// Reserved `volume::Store` keyspace prefix for Auto-RAG dead-letter queue entries.
 pub const AUTO_RAG_DLQ_PREFIX: &[u8] = b"\x82rag_dlq/";
 

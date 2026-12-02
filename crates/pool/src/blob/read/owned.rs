@@ -10,7 +10,7 @@ use std::sync::{
 const LOANS: usize = 2;
 const FREE_SHARDS: usize = 16;
 const FREE_SHARD_MASK: usize = FREE_SHARDS - 1;
-const MAX: usize = ::blob::chunking::MAX_BYTES;
+const MAX: usize = model::cdc::MAX_BYTES;
 const _: () = assert!((LOANS + 1) * MAX < READ_BYTES);
 
 static NEXT_FREE_SHARD: AtomicUsize = AtomicUsize::new(0);

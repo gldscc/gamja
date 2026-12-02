@@ -16,10 +16,10 @@ pub use policy::AutoSealDecision;
 use super::ManifestStore;
 use codec::{TempDirGuard, ensure_dir, hash_file_blake3};
 use contracts::replication::{
-    ErasurePolicy, ErasureScheme, MAX_SEGMENT_BYTES, ReplicaGroupId, ReplicaId, STRIPE_CHUNK_BYTES,
-    SegmentId, ShardStore, StripeManifest,
+    ErasurePolicy, ErasureScheme, MAX_SEGMENT_BYTES, ReplicaGroupId, ReplicaId, SegmentId,
+    ShardStore, StripeManifest,
 };
-use model::{Error, Result};
+use model::{Error, Result, STRIPE_CHUNK_BYTES};
 use pipeline::{
     StripeGeometry, build_and_commit_manifest, encode_parity_stripes, plan_and_resolve_targets,
     push_shards_parallel,

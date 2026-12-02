@@ -1,6 +1,5 @@
 use super::scratch::ReaderScratch;
-use contracts::replication::STRIPE_CHUNK_BYTES;
-use model::{Error, Result};
+use model::{Error, Result, STRIPE_CHUNK_BYTES};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},

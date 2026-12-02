@@ -9,6 +9,9 @@ use std::{fmt, str::FromStr};
 /// Reserved canonical name for the default trunk branch.
 pub const MAIN_BRANCH: &str = "main";
 
+/// Envelope sentinel prefix used to carry `(branch_name, as_of_ms)` across `ObjectService`.
+pub const BRANCH_ENVELOPE_PREFIX: &str = "\x1ebr\x1e";
+
 /// Maximum byte length of a validated [`BranchId`].
 pub const MAX_BRANCH_ID_BYTES: usize = crate::validation::MAX_BRANCH_ID_BYTES;
 

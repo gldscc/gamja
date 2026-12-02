@@ -1,5 +1,9 @@
 use super::*;
-use model::ChunkId;
+use model::{
+    ChunkId,
+    cdc::{MAX_BYTES, MIN_BYTES, TARGET_BYTES},
+};
+use std::io;
 
 struct Fragmented<'a> {
     bytes: &'a [u8],

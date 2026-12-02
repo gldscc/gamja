@@ -1,6 +1,6 @@
 use super::ReadReport;
-use contracts::replication::{STRIPE_CHUNK_BYTES, ShardDigest, ShardKey, ShardStore};
-use model::{Error, Result};
+use contracts::replication::{ShardDigest, ShardKey, ShardStore};
+use model::{Error, Result, STRIPE_CHUNK_BYTES};
 use std::collections::BTreeSet;
 use volume::{Store, budget::MemoryLease};
 

@@ -5,7 +5,7 @@ use super::{
     keys, overlay, read,
     tree_builder::{build_virtual_tree, encode_tree_kv_entries},
 };
-use crate::{blob::NativeBlob, branch::BranchStore};
+use crate::{SCAN_PAGE, WRITE_WAIT, blob::NativeBlob, branch::BranchStore};
 use contracts::{
     BlobPort, OperationAllocator,
     branch::{BranchScope, BranchStatus, CreateBranchReq},
@@ -20,12 +20,8 @@ use model::{Error, Result, time::unix_now_ms};
 use std::{
     io::Write,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 use volume::Store;
-
-const WRITE_WAIT: Duration = Duration::from_secs(2);
-const SCAN_PAGE: usize = volume::tree::MAX_SCAN;
 
 /// Embedded cross-protocol zero-copy unified view catalog and POSIX/range engine.
 #[derive(Clone)]

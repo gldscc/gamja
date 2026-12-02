@@ -8,9 +8,9 @@ mod read;
 mod write;
 
 pub use branch::{
-    BRANCH_ENVELOPE_PREFIX, BranchedObjectService, MAX_INLINE_BRANCH_OBJECT_BYTES,
-    ObjectBranchStore, ObjectBranchView, ScopedBranchObjects, SyncBlobPort, SyncNamespacePort,
-    decode_branch_object_key, encode_branch_object_key, is_main_latest_selector,
+    BranchedObjectService, MAX_INLINE_BRANCH_OBJECT_BYTES, ObjectBranchStore, ObjectBranchView,
+    ScopedBranchObjects, SyncBlobPort, SyncNamespacePort, decode_branch_object_key,
+    encode_branch_object_key, is_main_latest_selector,
 };
 
 use contracts::{

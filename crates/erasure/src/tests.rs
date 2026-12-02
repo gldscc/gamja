@@ -1,14 +1,15 @@
 #![forbid(unsafe_code)]
 
 use crate::{
-    ChunkId, ErasureCodec, Error, LocalReconstructionCode, ReedSolomon, STRIPE_CHUNK_BYTES,
-    ShardHasher, encode_verified,
+    ChunkId, ErasureCodec, Error, LocalReconstructionCode, ReedSolomon, ShardHasher,
+    encode_verified,
     galois::{
         GF_EXP, GF_INV, GF_LOG, PRIMITIVE_POLY, gf_add, gf_div, gf_inv, gf_mul, gf_mul_table,
         gf_pow, invert_square, mat_mul, select_and_invert_rows,
     },
     reconstruct_verified,
 };
+use model::STRIPE_CHUNK_BYTES;
 
 fn det_bytes(seed: u64, len: usize) -> Vec<u8> {
     let mut s = (seed ^ 0x9E37_79B9_7F4A_7C15).max(1);

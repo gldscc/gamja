@@ -5,7 +5,7 @@
 use crate::{
     auto_rag::{
         chunker::{self, ContentFormat},
-        diff::{self, FastCdcParams, SourceChunk},
+        diff::{self, SourceChunk},
         schema::{ResolvedRagTableAttrs, resolve_table_attrs},
     },
     engine::TableEngine,
@@ -19,7 +19,7 @@ use contracts::{
         TransactWriteAction, TransactWriteReq,
     },
 };
-use model::{Error, Result};
+use model::{Error, Result, cdc::FastCdcParams};
 use std::collections::{BTreeMap, HashMap};
 
 pub use crate::auto_rag::schema::{default_rag_table_schema, ensure_rag_table};

@@ -1,99 +1,42 @@
 #![forbid(unsafe_code)]
-//! Pure-Rust FastCDC v2020 Gear-hash chunker (`16 KiB .. 256 KiB`, `64 KiB` target).
+//! Pure-Rust FastCDC Gear-hash chunker (`16 KiB .. 256 KiB`, `64 KiB` target)
+//! backed by [`model::cdc`].
 
-use model::{Error, Result};
-use sha2::{Digest, Sha256};
-use std::{
-    io::{self, Read},
-    sync::OnceLock,
+use model::{
+    Result,
+    cdc::{FastCdcParams, GearTable},
 };
+use sha2::{Digest, Sha256};
+use std::{io::Read, sync::OnceLock};
 
-pub(crate) const MIN_BYTES: usize = 16 * 1024;
-pub(crate) const TARGET_BYTES: usize = 64 * 1024;
-pub(crate) const MAX_BYTES: usize = 256 * 1024;
-
-// 17-bit strict mask (~1/131072) for [MIN..TARGET) and 15-bit relaxed mask (~1/32768) for [TARGET..MAX).
-const STRICT_MASK: u64 = 0x0000_0000_5935_b353;
-const RELAXED_MASK: u64 = 0x0000_0000_5935_3351;
-
-struct GearTables {
-    gear: [u64; 256],
-}
-
-fn gear_tables() -> &'static GearTables {
-    static TABLES: OnceLock<GearTables> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        let mut gear = [0u64; 256];
-        for (i, slot) in gear.iter_mut().enumerate() {
+fn gear_table() -> &'static GearTable {
+    static TABLE: OnceLock<GearTable> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        GearTable::from_generator(|byte| {
             let mut hasher = Sha256::new();
             hasher.update(b"gamja/registry/fastcdc-gear/v1/");
-            hasher.update([i as u8]);
+            hasher.update([byte]);
             let digest = hasher.finalize();
-            *slot = u64::from_le_bytes([
+            u64::from_le_bytes([
                 digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6],
                 digest[7],
-            ]);
-        }
-        GearTables { gear }
+            ])
+        })
     })
 }
 
-/// Find the next FastCDC cut length in `input` (`1..=input.len().min(MAX_BYTES)`).
+/// Find the next FastCDC cut length in `input` (`0..=input.len().min(MAX_BYTES)`).
+#[cfg(test)]
 pub(crate) fn cut_next(input: &[u8]) -> usize {
-    let len = input.len().min(MAX_BYTES);
-    if len <= MIN_BYTES {
-        return len;
-    }
-    let gear = &gear_tables().gear;
-    let mut hash = 0u64;
-    let normal_end = len.min(TARGET_BYTES);
-    for (idx, &byte) in input[MIN_BYTES..normal_end].iter().enumerate() {
-        hash = (hash << 1).wrapping_add(gear[byte as usize]);
-        if (hash & STRICT_MASK) == 0 {
-            return MIN_BYTES + idx + 1;
-        }
-    }
-    for (idx, &byte) in input[normal_end..len].iter().enumerate() {
-        hash = (hash << 1).wrapping_add(gear[byte as usize]);
-        if (hash & RELAXED_MASK) == 0 {
-            return normal_end + idx + 1;
-        }
-    }
-    len
+    gear_table().cut_next(input, FastCdcParams::DEFAULT)
 }
 
 /// Stream `input` through a single reusable `MAX_BYTES` buffer, yielding FastCDC chunks.
 pub(crate) fn stream_chunks(
     input: &mut dyn Read,
-    mut on_chunk: impl FnMut(&[u8]) -> Result<()>,
+    on_chunk: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    let mut buffer = vec![0u8; MAX_BYTES];
-    let mut length = 0usize;
-    let mut eof = false;
-    while !eof || length > 0 {
-        while !eof && length < MAX_BYTES {
-            match input.read(&mut buffer[length..]) {
-                Ok(0) => eof = true,
-                Ok(n) => length += n,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => return Err(Error::Io(err)),
-            }
-        }
-        if length == 0 {
-            break;
-        }
-        let cut = if eof && length <= MIN_BYTES {
-            length
-        } else if !eof && length < MAX_BYTES {
-            continue;
-        } else {
-            cut_next(&buffer[..length])
-        };
-        on_chunk(&buffer[..cut])?;
-        buffer.copy_within(cut..length, 0);
-        length -= cut;
-    }
-    Ok(())
+    gear_table().stream_chunks(input, FastCdcParams::DEFAULT, on_chunk)
 }
 
 #[cfg(test)]
@@ -125,5 +68,35 @@ mod tests {
         let (hb, hm) = (hashes(&base), hashes(&modified));
         let shared = hm.iter().filter(|h| hb.contains(h)).count();
         assert!(shared >= hb.len().saturating_sub(2));
+    }
+
+    #[test]
+    fn cut_next_and_stream_chunks_produce_identical_deterministic_boundaries() {
+        let mut s = 0x1234_5678_9abc_def0u64;
+        let payload: Vec<u8> = (0..384 * 1024)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s as u8
+            })
+            .collect();
+
+        let mut slice_cuts = Vec::new();
+        let mut off = 0;
+        while off < payload.len() {
+            let len = cut_next(&payload[off..]);
+            slice_cuts.push(len);
+            off += len;
+        }
+
+        let mut streamed_cuts = Vec::new();
+        stream_chunks(&mut std::io::Cursor::new(&payload), |c| {
+            streamed_cuts.push(c.len());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(streamed_cuts, slice_cuts);
+        assert_eq!(streamed_cuts.iter().sum::<usize>(), payload.len());
     }
 }

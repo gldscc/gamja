@@ -1,9 +1,12 @@
 //! Isolated branch overlay mutations (`put`, `put_receipt`, `delete`, `write_batch`).
 
 use super::BranchOverlayView;
-use crate::branch::{
-    catalog::{WRITE_WAIT, get_branch_in_tx, read_internal_state_tx},
-    keys,
+use crate::{
+    WRITE_WAIT,
+    branch::{
+        catalog::{get_branch_in_tx, read_internal_state_tx},
+        keys,
+    },
 };
 use contracts::branch::BranchStatus;
 use model::{Error, PreparedReceipt, Result};

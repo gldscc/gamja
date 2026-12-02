@@ -5,14 +5,14 @@ use super::{
     format::corrupt,
     read,
 };
-use ::blob::{chunking, compression};
-use model::{ChunkId, DatasetId, Error, PreparedReceipt, Result};
+use ::blob::compression;
+use model::{ChunkId, DatasetId, Error, PreparedReceipt, Result, cdc};
 use std::{io::Write, ops::Range};
 use volume::{Snapshot, budget::WriteCost};
 
 const DEDUP: u8 = 255;
 pub(crate) const FRAME_BYTES: usize = 1 + 4 + 4 + 32 + 32;
-pub(crate) const MAX_FRAMES: usize = super::MAX_SMALL_BYTES.div_ceil(chunking::MIN_BYTES);
+pub(crate) const MAX_FRAMES: usize = super::MAX_SMALL_BYTES.div_ceil(cdc::MIN_BYTES);
 
 /// Charge for checking the name of an approval with no surviving Blob receipt.
 pub(crate) fn checkpoint_operation_identity_cost(receipt: &PreparedReceipt) -> WriteCost {
@@ -123,7 +123,7 @@ impl Frame {
             checksum: ChunkId(model::binary::read_bytes::<32>(&bytes[41..73])?),
         };
         if frame.logical == 0
-            || frame.logical as usize > chunking::MAX_BYTES
+            || frame.logical as usize > cdc::MAX_BYTES
             || !match frame.codec {
                 compression::RAW => frame.stored == frame.logical && frame.checksum == frame.hash,
                 compression::ZSTD => frame.stored > 0 && frame.stored < frame.logical,

@@ -5,6 +5,7 @@ use crate::shield::ShieldOutboxHook;
 use arc_swap::ArcSwap;
 use contracts::{
     StateStore,
+    branch::BRANCH_ENVELOPE_PREFIX,
     containers::{Directory, Kind as ContainerKind},
     events::{CloudEvent, EventSeverity, MAX_EVENT_FIELD_BYTES},
     object_meta,
@@ -39,8 +40,6 @@ pub const EVENT_OBJECT_DELETE: &str = "io.gamja.storage.object.delete";
 
 /// Default bounded capacity for the non-blocking S3 outbox channel.
 pub const DEFAULT_OUTBOX_CAPACITY: usize = 1024;
-
-const BRANCH_ENVELOPE_PREFIX: &str = "\x1ebr\x1e";
 
 /// Snapshot of non-blocking S3 outbox counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

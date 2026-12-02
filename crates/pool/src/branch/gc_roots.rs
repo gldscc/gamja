@@ -3,13 +3,12 @@
 
 use super::keys::{self, OverlayEntry};
 use crate::{
+    SCAN_PAGE,
     blob::{format as blob_format, keys as blob_keys},
     roots::{RootReason, RootReference},
 };
 use model::Result;
 use volume::{Snapshot, extent::ExtentRef};
-
-const SCAN_PAGE: usize = volume::tree::MAX_SCAN;
 
 /// Return the highest `base_generation` pinned by any active branch (`\x82branch_pin/`).
 ///
