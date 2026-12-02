@@ -25,7 +25,17 @@ pub(super) fn execute_and_reply<'a>(
     let (result, mut state) =
         run_backend_writes(shared, state, parsed, &writes, handles, multiple)?;
     let replies = build_batch_replies(
-        first, held, parsed, &writes, handles, multiple, result, shared, &mut state,
+        BatchReplyCtx {
+            first,
+            held,
+            parsed,
+            writes: &writes,
+            handles,
+            multiple,
+        },
+        result,
+        shared,
+        &mut state,
     );
     Ok((replies, state))
 }
@@ -93,32 +103,35 @@ fn timed_backend_write(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_batch_replies(
-    first: &[u8],
-    held: &[Held<'_>],
-    parsed: &[pair::shape::Write<'_>],
-    writes: &[(u64, &[u8])],
-    handles: &[Handle],
+struct BatchReplyCtx<'a, 'b> {
+    first: &'a [u8],
+    held: &'a [Held<'b>],
+    parsed: &'a [pair::shape::Write<'b>],
+    writes: &'a [(u64, &'b [u8])],
+    handles: &'a [Handle],
     multiple: bool,
+}
+
+fn build_batch_replies(
+    ctx: BatchReplyCtx<'_, '_>,
     result: Option<WriteGroupResult>,
     shared: &Shared,
     state: &mut crate::state::State,
 ) -> Vec<Bytes> {
-    let mut replies = Vec::with_capacity(parsed.len());
+    let mut replies = Vec::with_capacity(ctx.parsed.len());
     let Some(result) = result else {
         shared.batches.fallback.fetch_add(1, Ordering::Relaxed);
-        replies.push(Bytes::from(original(first, shared, state)));
-        for record in held {
+        replies.push(Bytes::from(original(ctx.first, shared, state)));
+        for record in ctx.held {
             replies.push(Bytes::from(original(record.frame.body(), shared, state)));
         }
         return replies;
     };
     let result = result.and_then(|counts| {
-        if counts.len() == writes.len()
+        if counts.len() == ctx.writes.len()
             && counts
                 .iter()
-                .zip(writes)
+                .zip(ctx.writes)
                 .all(|(count, (_, bytes))| *count == bytes.len())
         {
             Ok(counts)
@@ -128,22 +141,22 @@ fn build_batch_replies(
     });
     if result.is_ok() {
         shared.batches.committed.fetch_add(1, Ordering::Relaxed);
-        if multiple {
+        if ctx.multiple {
             shared.batches.cross_inode.fetch_add(1, Ordering::Relaxed);
         }
         shared
             .batches
             .requests
-            .fetch_add(writes.len() as u64, Ordering::Relaxed);
-        shared.batches.maximum.observe(writes.len() as u64);
+            .fetch_add(ctx.writes.len() as u64, Ordering::Relaxed);
+        shared.batches.maximum.observe(ctx.writes.len() as u64);
     } else {
         shared.batches.failed.fetch_add(1, Ordering::Relaxed);
     }
     // All members were received before this successful common post-commit point.
     let mut post = None;
-    for (index, write) in parsed.iter().enumerate() {
-        let handle = handles[index];
-        if index != 0 && handles[index - 1] != handle {
+    for (index, write) in ctx.parsed.iter().enumerate() {
+        let handle = ctx.handles[index];
+        if index != 0 && ctx.handles[index - 1] != handle {
             post = None;
         }
         let outcome = match &result {

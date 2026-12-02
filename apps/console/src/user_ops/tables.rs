@@ -5,9 +5,10 @@ use crate::{
     router::user::UserHttpAuth,
     shared::proxy_transport::ProxyTransport,
     user_tables_ops::{
-        CreateUserTableRequest, TableItemsQueryRequest, TableItemsResponse, UserTablesResponse,
-        authorize_table_access, create_user_table, delete_table_item, delete_user_table,
-        list_scoped_tables, put_table_item, query_table_items, update_table_item,
+        CreateUserTableRequest, ScopedTableQuery, TableItemsQueryRequest, TableItemsResponse,
+        UserTablesResponse, authorize_table_access, create_user_table, delete_table_item,
+        delete_user_table, list_scoped_tables, put_table_item, query_table_items,
+        update_table_item,
     },
 };
 use model::{Error, Result};
@@ -34,9 +35,15 @@ impl UserOpsService {
         let rules = auth.effective_rules().to_vec();
         Ok(self
             .run_table_blocking("list tables failed", move |pool, ctrl| {
-                Ok(list_scoped_tables(
-                    pool, ctrl, &principal, is_admin, rbac, &rules, &owners,
-                ))
+                Ok(list_scoped_tables(&ScopedTableQuery {
+                    pool,
+                    controller: ctrl,
+                    principal: &principal,
+                    is_admin,
+                    rbac_configured: rbac,
+                    rules: &rules,
+                    owners: &owners,
+                }))
             })
             .await?)
     }

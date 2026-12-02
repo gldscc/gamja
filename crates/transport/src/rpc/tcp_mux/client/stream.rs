@@ -107,8 +107,8 @@ pub(super) async fn execute(
     match open_response_stream(hdr, payload, stream_id)? {
         ResponseOpen::Buffered(resp) => Ok(resp),
         ResponseOpen::Streaming { tx, response } => {
-            spawn_response_pump(
-                inner.clone(),
+            spawn_response_pump(PumpCtx {
+                inner: inner.clone(),
                 guard,
                 upload_guard,
                 stream_id,
@@ -116,55 +116,58 @@ pub(super) async fn execute(
                 resp_rx,
                 tx,
                 timeout,
-            );
+            });
             Ok(response)
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_response_pump(
+struct PumpCtx {
     inner: Arc<TcpMuxInner>,
     guard: InFlightGuard,
     upload_guard: Option<AbortOnDropHandle<()>>,
     stream_id: u32,
     isolated: Arc<AtomicU8>,
-    mut resp_rx: mpsc::Receiver<Result<(FrameHeader, Bytes)>>,
+    resp_rx: mpsc::Receiver<Result<(FrameHeader, Bytes)>>,
     tx: mpsc::Sender<Result<Bytes>>,
     timeout: Duration,
-) {
+}
+
+fn spawn_response_pump(mut ctx: PumpCtx) {
     tokio::spawn(async move {
-        let _guard = guard;
-        let _upload_guard = upload_guard;
+        let _guard = ctx.guard;
+        let _upload_guard = ctx.upload_guard;
         loop {
             let next = tokio::select! {
-                _ = tx.closed() => return,
-                res = tokio::time::timeout(timeout, resp_rx.recv()) => res,
+                _ = ctx.tx.closed() => return,
+                res = tokio::time::timeout(ctx.timeout, ctx.resp_rx.recv()) => res,
             };
             match next {
                 Ok(Some(Ok((frame_hdr, data)))) => {
                     let done = forward_response_frame(
-                        &tx,
+                        &ctx.tx,
                         &frame_hdr,
                         data,
-                        stream_id,
+                        ctx.stream_id,
                         "mismatched GJRPC01 TCP response frame",
                     )
                     .await;
-                    let _ = inner.sched.push(
+                    let _ = ctx.inner.sched.push(
                         QosTier::P0,
-                        FrameParts::empty(FrameHeader::credit(inner.credit_gate.window_units())),
+                        FrameParts::empty(FrameHeader::credit(
+                            ctx.inner.credit_gate.window_units(),
+                        )),
                     );
                     if done {
                         return;
                     }
                 }
                 Ok(Some(Err(err))) => {
-                    send_terminal_error(&tx, err, timeout).await;
+                    send_terminal_error(&ctx.tx, err, ctx.timeout).await;
                     return;
                 }
                 Ok(None) => {
-                    let err = match isolated.load(Ordering::Acquire) {
+                    let err = match ctx.isolated.load(Ordering::Acquire) {
                         ISOLATED_BACKPRESSURE => Error::ResourceExhausted(
                             "GJRPC01 stream consumer backpressure exceeded".into(),
                         ),
@@ -173,14 +176,14 @@ fn spawn_response_pump(
                         }
                         _ => Error::OutcomeUnknown("GJRPC01 TCP stream ended without FIN".into()),
                     };
-                    send_terminal_error(&tx, err, timeout).await;
+                    send_terminal_error(&ctx.tx, err, ctx.timeout).await;
                     return;
                 }
                 Err(_) => {
                     send_terminal_error(
-                        &tx,
+                        &ctx.tx,
                         Error::OutcomeUnknown("GJRPC01 TCP response stream timed out".into()),
-                        timeout,
+                        ctx.timeout,
                     )
                     .await;
                     return;

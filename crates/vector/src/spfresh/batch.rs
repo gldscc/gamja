@@ -178,10 +178,12 @@ where
     }
 
     rerank_batch_queries(
-        dir,
-        queries,
-        rabitq4.as_ref(),
-        &loaded_lists,
+        &BatchRerankCtx {
+            dir,
+            queries,
+            rabitq4: rabitq4.as_ref(),
+            loaded_lists: &loaded_lists,
+        },
         &mut q_states,
         &mut scratch,
         &mut rerank_fetch,
@@ -435,11 +437,15 @@ fn score_batch_list_std(
     }
 }
 
+struct BatchRerankCtx<'a, 'q> {
+    dir: &'a CentroidDirectory,
+    queries: &'a [BatchQuery<'q>],
+    rabitq4: Option<&'a RaBitQ4Quantizer>,
+    loaded_lists: &'a IntHashMap<PostingListId, Arc<PostingList>>,
+}
+
 fn rerank_batch_queries<R>(
-    dir: &CentroidDirectory,
-    queries: &[BatchQuery<'_>],
-    rabitq4: Option<&RaBitQ4Quantizer>,
-    loaded_lists: &IntHashMap<PostingListId, Arc<PostingList>>,
+    ctx: &BatchRerankCtx<'_, '_>,
     q_states: &mut [QueryState],
     scratch: &mut BatchScratch,
     rerank_fetch: &mut R,
@@ -453,23 +459,23 @@ where
     let mut rerank_vecs = Vec::new();
     let mut rerank_heap: BinaryHeap<RerankCandidate> = BinaryHeap::new();
     let mut temp_prepared = PreparedQuery::default();
-    let mut results = Vec::with_capacity(queries.len());
+    let mut results = Vec::with_capacity(ctx.queries.len());
 
     for (qi, st) in q_states.iter_mut().enumerate() {
-        let q = &queries[qi];
+        let q = &ctx.queries[qi];
         if q.params.k == 0 || st.dedup_map.is_empty() {
             results.push((Vec::new(), st.probed_lists, st.stats));
             continue;
         }
         let rerank_ctx = RerankContext {
-            dir,
+            dir: ctx.dir,
             query: q.query,
             query_norm_sq: st.query_norm_sq,
             k: q.params.k,
             candidate_cap: st.candidate_cap,
-            rabitq4,
+            rabitq4: ctx.rabitq4,
             shared_prepared: &st.prepared,
-            loaded_lists,
+            loaded_lists: ctx.loaded_lists,
         };
         let mut rerank_scratch = RerankScratch {
             dedup_map: &mut st.dedup_map,

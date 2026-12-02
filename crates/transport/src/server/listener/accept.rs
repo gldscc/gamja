@@ -181,13 +181,15 @@ async fn run_server_loop(
             (stream, _) = streaming::net::accept_resilient(&listener) => {
                 spawn_tcp_connection(
                     &mut tasks,
-                    &connections,
                     stream,
-                    ctx.shared_tls.as_deref(),
-                    &ctx.state,
-                    ctx.is_http_controller,
-                    ctx.allow_unauthenticated_client,
-                    stopping_rx.clone(),
+                    AcceptConnCtx {
+                        connections: &connections,
+                        shared_tls: ctx.shared_tls.as_deref(),
+                        state: &ctx.state,
+                        is_http_controller: ctx.is_http_controller,
+                        allow_unauthenticated_client: ctx.allow_unauthenticated_client,
+                        stopping: stopping_rx.clone(),
+                    },
                 );
             }
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
@@ -248,23 +250,29 @@ fn spawn_quic_connection(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_tcp_connection(
-    tasks: &mut tokio::task::JoinSet<()>,
-    connections: &Arc<Semaphore>,
-    stream: tokio::net::TcpStream,
-    shared_tls: Option<&ArcSwap<tokio_rustls::TlsAcceptor>>,
-    state: &Arc<ServerState>,
+struct AcceptConnCtx<'a> {
+    connections: &'a Arc<Semaphore>,
+    shared_tls: Option<&'a ArcSwap<tokio_rustls::TlsAcceptor>>,
+    state: &'a Arc<ServerState>,
     is_http_controller: bool,
     allow_unauthenticated_client: bool,
     stopping: watch::Receiver<bool>,
+}
+
+fn spawn_tcp_connection(
+    tasks: &mut tokio::task::JoinSet<()>,
+    stream: tokio::net::TcpStream,
+    ctx: AcceptConnCtx<'_>,
 ) {
     while tasks.try_join_next().is_some() {}
-    let Ok(permit) = connections.clone().try_acquire_owned() else {
+    let Ok(permit) = ctx.connections.clone().try_acquire_owned() else {
         return;
     };
-    let state = state.clone();
-    let acceptor = shared_tls.map(|slot| (**slot.load()).clone());
+    let state = ctx.state.clone();
+    let acceptor = ctx.shared_tls.map(|slot| (**slot.load()).clone());
+    let is_http_controller = ctx.is_http_controller;
+    let allow_unauthenticated_client = ctx.allow_unauthenticated_client;
+    let stopping = ctx.stopping;
     tasks.spawn(async move {
         let _permit = permit;
         serve_accepted_tcp(

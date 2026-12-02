@@ -425,31 +425,38 @@ pub fn format_record(
     out
 }
 
-/// Write a single structured log record terminated by `\n` to `writer` when `level >= min_level`.
+/// Structured log record payload passed to [`log_to`].
+#[derive(Clone, Copy, Debug)]
+pub struct LogEntry<'a> {
+    pub timestamp_ms: u64,
+    pub level: LogLevel,
+    pub component: &'a str,
+    pub message: &'a str,
+    pub fields: &'a [Field<'a>],
+}
+
+/// Write a single structured log record terminated by `\n` to `writer` when `entry.level >= min_level`.
 ///
 /// Returns `true` when the record passed level filtering and was written.
-#[allow(clippy::too_many_arguments)]
 pub fn log_to<W: IoWrite>(
     writer: &mut W,
     format: LogFormat,
     min_level: LogLevel,
-    timestamp_ms: u64,
-    level: LogLevel,
-    component: &str,
-    message: &str,
-    fields: &[Field<'_>],
+    entry: &LogEntry<'_>,
 ) -> bool {
-    if !level.is_enabled(min_level) {
+    if !entry.level.is_enabled(min_level) {
         return false;
     }
-    let mut line = String::with_capacity(98 + component.len() + message.len() + fields.len() * 24);
+    let mut line = String::with_capacity(
+        98 + entry.component.len() + entry.message.len() + entry.fields.len() * 24,
+    );
     format_record_into(
         format,
-        timestamp_ms,
-        level,
-        component,
-        message,
-        fields,
+        entry.timestamp_ms,
+        entry.level,
+        entry.component,
+        entry.message,
+        entry.fields,
         &mut line,
     );
     line.push('\n');
@@ -616,21 +623,25 @@ mod tests {
             &mut buf,
             LogFormat::Json,
             LogLevel::Warn,
-            SAMPLE_TS_MS,
-            LogLevel::Debug,
-            "test",
-            "ignored debug",
-            &[],
+            &LogEntry {
+                timestamp_ms: SAMPLE_TS_MS,
+                level: LogLevel::Debug,
+                component: "test",
+                message: "ignored debug",
+                fields: &[],
+            },
         ));
         assert!(!log_to(
             &mut buf,
             LogFormat::Json,
             LogLevel::Warn,
-            SAMPLE_TS_MS,
-            LogLevel::Info,
-            "test",
-            "ignored info",
-            &[],
+            &LogEntry {
+                timestamp_ms: SAMPLE_TS_MS,
+                level: LogLevel::Info,
+                component: "test",
+                message: "ignored info",
+                fields: &[],
+            },
         ));
         assert!(buf.is_empty());
 
@@ -638,21 +649,25 @@ mod tests {
             &mut buf,
             LogFormat::Json,
             LogLevel::Warn,
-            SAMPLE_TS_MS,
-            LogLevel::Warn,
-            "test",
-            "emitted warn",
-            &[Field::u64("attempt", 1)],
+            &LogEntry {
+                timestamp_ms: SAMPLE_TS_MS,
+                level: LogLevel::Warn,
+                component: "test",
+                message: "emitted warn",
+                fields: &[Field::u64("attempt", 1)],
+            },
         ));
         assert!(log_to(
             &mut buf,
             LogFormat::Text,
             LogLevel::Warn,
-            SAMPLE_TS_MS,
-            LogLevel::Error,
-            "test",
-            "emitted error",
-            &[Field::bool("fatal", true)],
+            &LogEntry {
+                timestamp_ms: SAMPLE_TS_MS,
+                level: LogLevel::Error,
+                component: "test",
+                message: "emitted error",
+                fields: &[Field::bool("fatal", true)],
+            },
         ));
 
         let output = String::from_utf8(buf).unwrap();
