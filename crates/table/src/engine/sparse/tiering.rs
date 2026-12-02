@@ -2,25 +2,30 @@
 
 use crate::{
     engine::{
-        TableEngine, WriteContext, WriteOpKind,
-        codec::{
-            cleanup_chunked_blob_tx, corrupt, decode_raw_or_chunked_snap, encode_raw_or_chunked_tx,
-        },
+        TableEngine,
+        codec::{cleanup_chunked_blob_tx, corrupt, decode_raw_or_chunked_snap},
         hybrid::codec::{
             ColdSparseExtent, ColdSparseManifest, SparseIndexMeta, decode_sparse_bucket,
             encode_sparse_bucket,
         },
         store_io,
-        vector_tiering::{ColdSealReport, ColdVectorTierPort, approx_sparse_bucket_mem_bytes},
-        write_tx::load_extent_snap,
+        vector_tiering::{
+            ColdSealReport, ColdTierSealer, ColdVectorTierPort, EncodedColdManifest,
+            PreparedColdSegment, append_segment_blob, approx_sparse_bucket_mem_bytes,
+            run_cold_tier_seal,
+        },
+        write_tx::{TableWriteTx, load_extent_snap},
     },
     keys,
 };
-use contracts::{replication::SegmentId, table::TableId};
+use contracts::{
+    replication::{SegmentId, StripeManifest},
+    table::{TableId, TableSchema},
+};
 use model::{Error, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
 };
 use vector::sparse::PostingList;
 use volume::Snapshot;
@@ -59,38 +64,35 @@ pub(crate) fn load_cold_sparse_bucket_direct(
     Ok((decoded, fetched))
 }
 
-impl TableEngine {
-    /// Seals selected (or all) hot sparse posting buckets into a Cold Tier 2 `LRC(12,2,2)`
-    /// erasure-coded segment via `tier`, persists [`ColdSparseManifest`], and atomically
-    /// deletes the corresponding hot `b"\x82ext/svec/..."` extent keys.
-    pub fn seal_cold_sparse_lists(
-        &self,
-        table_id: TableId,
-        index_name: &str,
-        term_ids: Option<&[u32]>,
-        tier: &dyn ColdVectorTierPort,
-    ) -> Result<ColdSealReport> {
-        let _maint_guard = self.vector_registry.lock_maint();
-        let schema = self.get_table_schema(table_id)?;
-        let _sidx = schema
+struct SparseColdTierSealer<'a> {
+    term_ids: Option<&'a [u32]>,
+}
+
+impl ColdTierSealer for SparseColdTierSealer<'_> {
+    type Extents = BTreeMap<u32, ColdSparseExtent>;
+    type HotKeys = Vec<u32>;
+
+    fn validate_index(&self, schema: &TableSchema, index_name: &str) -> Result<()> {
+        schema
             .sparse_indexes
             .iter()
             .find(|s| s.name == index_name)
             .ok_or(Error::InvalidArgument("sparse index not found"))?;
-        let sidx_id = keys::deterministic_index_id(index_name);
+        Ok(())
+    }
 
-        let ctx = WriteContext {
-            table_id,
-            kind: WriteOpKind::VectorCompact,
-        };
-        self.bridge.before_write(&ctx)?;
-
-        let snap = self.store.snapshot()?;
-        let existing_cold = load_cold_sparse_manifest_snap(&snap, table_id, sidx_id)?;
+    fn pack_segment(
+        &self,
+        snap: &Snapshot,
+        table_id: TableId,
+        sidx_id: u32,
+        tier: &dyn ColdVectorTierPort,
+    ) -> Result<Option<PreparedColdSegment<Self::Extents, Self::HotKeys>>> {
+        let existing_cold = load_cold_sparse_manifest_snap(snap, table_id, sidx_id)?;
 
         let ext_prefix = keys::sparse_extent_index_prefix(table_id, sidx_id)?;
         let mut hot_buckets = BTreeSet::new();
-        store_io::scan_snapshot_prefix(&snap, &ext_prefix, None, true, |k, _v| {
+        store_io::scan_snapshot_prefix(snap, &ext_prefix, None, true, |k, _v| {
             let bucket_id = keys::decode_sparse_extent_bucket_id(table_id, sidx_id, k)?;
             hot_buckets.insert(bucket_id);
             Ok(true)
@@ -100,7 +102,7 @@ impl TableEngine {
         if let Some(old) = &existing_cold {
             target_buckets.extend(old.buckets.keys().copied());
         }
-        match term_ids {
+        match self.term_ids {
             Some(ids) => {
                 for &tid in ids {
                     let b = keys::sparse_bucket_id(tid);
@@ -116,12 +118,7 @@ impl TableEngine {
         }
 
         if target_buckets.is_empty() {
-            return Ok(ColdSealReport {
-                segment_id: None,
-                sealed_lists: 0,
-                segment_bytes: 0,
-                deleted_hot_bytes: 0,
-            });
+            return Ok(None);
         }
 
         let mut segment_buf = Vec::new();
@@ -131,7 +128,7 @@ impl TableEngine {
         for bucket_id in target_buckets {
             let encoded = if hot_buckets.contains(&bucket_id) {
                 let key = keys::sparse_extent_key(table_id, sidx_id, bucket_id)?;
-                let (_ext, bytes) = load_extent_snap(&snap, &key)?;
+                let (_ext, bytes) = load_extent_snap(snap, &key)?;
                 let _ = decode_sparse_bucket(&bytes)?;
                 hot_to_delete.push(bucket_id);
                 bytes
@@ -141,11 +138,11 @@ impl TableEngine {
                 encode_sparse_bucket(&decoded)?
             };
 
-            let offset = segment_buf.len() as u64;
-            let byte_len = u32::try_from(encoded.len())
-                .map_err(|_| Error::InvalidArgument("cold sparse bucket exceeds u32 length"))?;
-            let digest = *blake3::hash(&encoded).as_bytes();
-            segment_buf.extend_from_slice(&encoded);
+            let (offset, byte_len, digest) = append_segment_blob(
+                &mut segment_buf,
+                &encoded,
+                "cold sparse bucket exceeds u32 length",
+            )?;
             cold_buckets.insert(
                 bucket_id,
                 ColdSparseExtent {
@@ -155,66 +152,83 @@ impl TableEngine {
                 },
             );
         }
-        drop(snap);
 
-        let seg_hash = blake3::hash(&segment_buf);
-        let mut seg_bytes: [u8; 16] = model::binary::read_bytes(&seg_hash.as_bytes()[..16])?;
-        if seg_bytes == [0; 16] {
-            seg_bytes[0] = 1;
-        }
-        let segment_id = SegmentId(seg_bytes);
-        let stripe_manifest = tier.seal_segment(segment_id, &segment_buf)?;
-        let segment_bytes = segment_buf.len() as u64;
+        Ok(Some(PreparedColdSegment {
+            segment_buf,
+            extents: cold_buckets,
+            hot_to_delete,
+        }))
+    }
 
+    fn encode_manifest(
+        &self,
+        table_id: TableId,
+        sidx_id: u32,
+        segment_id: SegmentId,
+        stripe_manifest: StripeManifest,
+        buckets: Self::Extents,
+    ) -> Result<EncodedColdManifest> {
+        let sealed_lists = buckets.len();
         let manifest = ColdSparseManifest {
             segment_id,
             stripe_manifest,
-            buckets: cold_buckets,
+            buckets,
         };
-        let manifest_bytes = manifest.encode()?;
-        let cold_meta_key = ColdSparseManifest::meta_key(table_id, sidx_id)?;
-        let smeta_key = keys::sparse_meta_key(table_id, sidx_id)?;
-
-        let mut deleted_hot_bytes = 0u64;
-        self.execute_write_tx(table_id, &ctx, |tx| {
-            let old_raw = tx.get(&cold_meta_key)?;
-            let stored = encode_raw_or_chunked_tx(
-                tx,
-                table_id,
-                &cold_meta_key,
-                &manifest_bytes,
-                old_raw.as_deref(),
-            )?;
-            tx.put(&cold_meta_key, &stored)?;
-            for bucket_id in &hot_to_delete {
-                let key = keys::sparse_extent_key(table_id, sidx_id, *bucket_id)?;
-                if let Some(len) = tx.extent_byte_len(&key)? {
-                    deleted_hot_bytes = deleted_hot_bytes.saturating_add(len);
-                    tx.delete_extent(&key)?;
-                }
-            }
-            let mut smeta = match tx.get(&smeta_key)? {
-                Some(raw) => SparseIndexMeta::decode(&raw)?,
-                None => SparseIndexMeta::default(),
-            };
-            smeta.version = smeta.version.saturating_add(1);
-            tx.put(&smeta_key, &smeta.encode())?;
-            Ok(())
-        })?;
-
-        self.bridge.after_commit(&ctx, self.store.generation()?)?;
-        self.invalidate_sparse_index(table_id, sidx_id);
-        let perf = self.cold_runtime.perf();
-        perf.adjust_hot_extent_bytes(0, deleted_hot_bytes);
-        perf.cold_lrc_segment_bytes
-            .store(segment_bytes, Ordering::Relaxed);
-
-        Ok(ColdSealReport {
-            segment_id: Some(segment_id),
-            sealed_lists: manifest.buckets.len(),
-            segment_bytes,
-            deleted_hot_bytes,
+        Ok(EncodedColdManifest {
+            meta_key: ColdSparseManifest::meta_key(table_id, sidx_id)?,
+            manifest_bytes: manifest.encode()?,
+            sealed_lists,
         })
+    }
+
+    fn cleanup_hot_tx(
+        &self,
+        tx: &mut TableWriteTx,
+        table_id: TableId,
+        sidx_id: u32,
+        hot_to_delete: &Self::HotKeys,
+    ) -> Result<u64> {
+        let mut deleted_hot_bytes = 0u64;
+        for bucket_id in hot_to_delete {
+            let key = keys::sparse_extent_key(table_id, sidx_id, *bucket_id)?;
+            if let Some(len) = tx.extent_byte_len(&key)? {
+                deleted_hot_bytes = deleted_hot_bytes.saturating_add(len);
+                tx.delete_extent(&key)?;
+            }
+        }
+        let smeta_key = keys::sparse_meta_key(table_id, sidx_id)?;
+        let mut smeta = match tx.get(&smeta_key)? {
+            Some(raw) => SparseIndexMeta::decode(&raw)?,
+            None => SparseIndexMeta::default(),
+        };
+        smeta.version = smeta.version.saturating_add(1);
+        tx.put(&smeta_key, &smeta.encode())?;
+        Ok(deleted_hot_bytes)
+    }
+
+    fn invalidate_caches(&self, engine: &TableEngine, table_id: TableId, sidx_id: u32) {
+        engine.invalidate_sparse_index(table_id, sidx_id);
+    }
+}
+
+impl TableEngine {
+    /// Seals selected (or all) hot sparse posting buckets into a Cold Tier 2 `LRC(12,2,2)`
+    /// erasure-coded segment via `tier`, persists [`ColdSparseManifest`], and atomically
+    /// deletes the corresponding hot `b"\x82ext/svec/..."` extent keys.
+    pub fn seal_cold_sparse_lists(
+        &self,
+        table_id: TableId,
+        index_name: &str,
+        term_ids: Option<&[u32]>,
+        tier: &dyn ColdVectorTierPort,
+    ) -> Result<ColdSealReport> {
+        run_cold_tier_seal(
+            self,
+            &SparseColdTierSealer { term_ids },
+            table_id,
+            index_name,
+            tier,
+        )
     }
 
     pub(crate) fn load_cold_sparse_bucket(

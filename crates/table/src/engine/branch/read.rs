@@ -7,22 +7,23 @@ use crate::{
             ResolvedBranchView, is_main_latest_context, is_main_latest_selector,
             selector_from_context,
         },
-        codec::decode_lsi_value,
-        projection::{enforce_split_range_snapshot, validate_key_against_schema},
-        scanner::{MAX_FILTER_SCAN_FACTOR, lsi_sk_bounds, pk_segment, primary_sk_bounds},
+        codec::{decode_lsi_value, parse_pk_ord_from_row_key},
+        projection::enforce_split_range_snapshot,
+        scanner::{
+            PageCollector, lsi_query_start_after, lsi_sk_bounds, pk_segment,
+            primary_query_start_after, primary_sk_bounds,
+        },
     },
-    expr::{CompiledFilter, CompiledKeyCondition, CompiledProjection},
     keys,
 };
 use contracts::{
     branch::BranchSelector,
     table::{
-        GetItemReq, GetItemResp, KeySchema, QueryReq, QueryResp, ScanReq, ScanResp,
-        TableBranchContext, TableKey,
+        GetItemReq, GetItemResp, QueryReq, QueryResp, ScanReq, ScanResp, TableBranchContext,
+        TableKey,
     },
 };
 use model::{Error, Result};
-use std::{borrow::Cow, collections::BTreeMap};
 
 impl TableEngine {
     pub fn get_item_branch(
@@ -46,18 +47,7 @@ impl TableEngine {
             return self.get_item_impl(req);
         }
         let sel = selector.ok_or(Error::InvalidArgument("missing selector"))?;
-        req.validate()?;
-        let schema = self.get_table_schema(req.table_id)?;
-        validate_key_against_schema(&req.key, &schema.key_schema)?;
-        if req.consistent_read {
-            let pk_ord = req.key.pk.encode_order_key()?;
-            self.bridge.read_fence(req.table_id, Some(&pk_ord))?;
-        }
-        let proj = req
-            .projection_expr
-            .as_deref()
-            .map(|p| CompiledProjection::compile(p, &req.expr_attr_names))
-            .transpose()?;
+        let proj = self.prepare_get_item(req)?;
 
         let snap = self.store.snapshot()?;
         let view = ResolvedBranchView::open(&snap, sel)?;
@@ -98,70 +88,25 @@ impl TableEngine {
             return self.query_impl(req);
         }
         let sel = selector.ok_or(Error::InvalidArgument("missing selector"))?;
-        req.validate()?;
-        let schema = self.get_table_schema(req.table_id)?;
-        let lsi_spec = match &req.index_name {
-            None => None,
-            Some(name) => Some(
-                schema
-                    .lsis
-                    .iter()
-                    .find(|l| &l.name == name)
-                    .ok_or(Error::InvalidArgument("local secondary index not found"))?,
-            ),
-        };
-        let target_key_schema = match lsi_spec {
-            None => Cow::Borrowed(&schema.key_schema),
-            Some(lsi) => Cow::Owned(KeySchema {
-                partition_key: schema.key_schema.partition_key.clone(),
-                sort_key: Some(lsi.sort_key.clone()),
-            }),
-        };
-        let parsed = CompiledKeyCondition::compile(&req.key_condition, &target_key_schema)?;
-        if req.consistent_read {
-            let pk_ord = parsed.pk.encode_order_key()?;
-            self.bridge.read_fence(req.table_id, Some(&pk_ord))?;
-        }
-        let filter = req
-            .filter
-            .as_ref()
-            .map(CompiledFilter::compile)
-            .transpose()?;
-        let empty_names = BTreeMap::new();
-        let proj_names = req
-            .filter
-            .as_ref()
-            .map_or(&empty_names, |f| &f.expr_attr_names);
-        let proj = req
-            .projection_expr
-            .as_deref()
-            .map(|p| CompiledProjection::compile(p, proj_names))
-            .transpose()?;
+        let prepared = self.prepare_query(req)?;
 
         let snap = self.store.snapshot()?;
         let view = ResolvedBranchView::open(&snap, sel)?;
-        enforce_split_range_snapshot(&snap, req.table_id, &parsed.pk)?;
+        enforce_split_range_snapshot(&snap, req.table_id, &prepared.parsed.pk)?;
+        let mut page =
+            PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
 
-        let eval_cap = req
-            .limit
-            .saturating_mul(MAX_FILTER_SCAN_FACTOR)
-            .max(req.limit);
-        let mut items = Vec::with_capacity(req.limit.min(128));
-        let mut scanned_count = 0usize;
-        let mut last_key: Option<TableKey> = None;
-        let mut has_more = false;
-
-        match lsi_spec {
+        match prepared.lsi() {
             None => {
-                let prefix = keys::row_pk_prefix(req.table_id, &parsed.pk)?;
-                let (range_start, range_end) = primary_sk_bounds(&prefix, parsed.sk.as_ref())?;
-                let start_after = match &req.exclusive_start_key {
-                    Some(k) => {
-                        validate_key_against_schema(k, &schema.key_schema)?;
-                        Some(keys::row_key(req.table_id, k)?)
-                    }
-                    None => None,
-                };
+                let prefix = keys::row_pk_prefix(req.table_id, &prepared.parsed.pk)?;
+                let (range_start, range_end) =
+                    primary_sk_bounds(&prefix, prepared.parsed.sk.as_ref())?;
+                let start_after = primary_query_start_after(
+                    req.table_id,
+                    &prepared.schema.key_schema,
+                    &prepared.parsed.pk,
+                    req.exclusive_start_key.as_ref(),
+                )?;
                 view.scan_merged_range(
                     &snap,
                     &range_start,
@@ -169,46 +114,26 @@ impl TableEngine {
                     start_after.as_deref(),
                     req.scan_index_forward,
                     |k, v| {
-                        if items.len() >= req.limit || scanned_count >= eval_cap {
-                            has_more = true;
+                        if !page.has_budget() {
                             return Ok(false);
                         }
                         let key = keys::decode_row_key(req.table_id, k)?;
                         let item = view.decode_row(&snap, v)?;
-                        scanned_count += 1;
-                        last_key = Some(key);
-                        if let Some(f) = &filter
-                            && !f.eval(&item)?
-                        {
-                            return Ok(true);
-                        }
-                        items.push(match &proj {
-                            Some(p) => p.apply(&item)?,
-                            None => item,
-                        });
-                        Ok(true)
+                        page.accept(key, item)
                     },
                 )?;
             }
             Some(lsi) => {
                 let lsi_id = keys::deterministic_index_id(&lsi.name);
-                let prefix = keys::lsi_pk_prefix(req.table_id, lsi_id, &parsed.pk)?;
-                let (range_start, range_end) = lsi_sk_bounds(&prefix, parsed.sk.as_ref())?;
-                let start_after = match &req.exclusive_start_key {
-                    Some(k) => {
-                        let lsi_sk = k.sk.as_ref().ok_or(Error::InvalidArgument(
-                            "exclusive_start_key on LSI query must include sort key",
-                        ))?;
-                        let mut p = prefix.clone();
-                        p.extend_from_slice(&lsi_sk.encode_order_key()?);
-                        p.push(b'/');
-                        if req.scan_index_forward {
-                            p.extend_from_slice(&[0xFF; 8]);
-                        }
-                        Some(p)
-                    }
-                    None => None,
-                };
+                let prefix = keys::lsi_pk_prefix(req.table_id, lsi_id, &prepared.parsed.pk)?;
+                let (range_start, range_end) = lsi_sk_bounds(&prefix, prepared.parsed.sk.as_ref())?;
+                let start_after = lsi_query_start_after(
+                    &prefix,
+                    lsi,
+                    &prepared.parsed.pk,
+                    req.exclusive_start_key.as_ref(),
+                    req.scan_index_forward,
+                )?;
                 view.scan_merged_range(
                     &snap,
                     &range_start,
@@ -216,8 +141,7 @@ impl TableEngine {
                     start_after.as_deref(),
                     req.scan_index_forward,
                     |k, v| {
-                        if items.len() >= req.limit || scanned_count >= eval_cap {
-                            has_more = true;
+                        if !page.has_budget() {
                             return Ok(false);
                         }
                         let (row_pk, lsi_sk, base_sk) =
@@ -229,38 +153,26 @@ impl TableEngine {
                         let item = match decode_lsi_value(v)? {
                             Some(it) => it,
                             None => {
-                                let r_key = keys::row_key(schema.id, &base_key)?;
+                                let r_key = keys::row_key(prepared.schema.id, &base_key)?;
                                 match view.get_key(&snap, &r_key)? {
                                     Some(raw) => view.decode_row(&snap, &raw)?,
                                     None => return Ok(true),
                                 }
                             }
                         };
-                        scanned_count += 1;
-                        last_key = Some(TableKey {
-                            pk: row_pk,
-                            sk: Some(lsi_sk),
-                        });
-                        if let Some(f) = &filter
-                            && !f.eval(&item)?
-                        {
-                            return Ok(true);
-                        }
-                        items.push(match &proj {
-                            Some(p) => p.apply(&item)?,
-                            None => item,
-                        });
-                        Ok(true)
+                        page.accept(
+                            TableKey {
+                                pk: row_pk,
+                                sk: Some(lsi_sk),
+                            },
+                            item,
+                        )
                     },
                 )?;
             }
         }
         self.record_read(req.table_id);
-        Ok(QueryResp {
-            items,
-            last_evaluated_key: if has_more { last_key } else { None },
-            scanned_count,
-        })
+        Ok(page.into_query_resp())
     }
 
     pub fn scan_branch(&self, req: &ScanReq, ctx: Option<&TableBranchContext>) -> Result<ScanResp> {
@@ -280,92 +192,38 @@ impl TableEngine {
             return self.scan_impl(req);
         }
         let sel = selector.ok_or(Error::InvalidArgument("missing selector"))?;
-        req.validate()?;
-        if req.index_name.is_some() {
-            return Err(Error::InvalidArgument(
-                "secondary index scan is not supported; use Query or base Scan",
-            ));
-        }
-        let schema = self.get_table_schema(req.table_id)?;
-        if req.consistent_read {
-            self.bridge.read_fence(req.table_id, None)?;
-        }
-        let filter = req
-            .filter
-            .as_ref()
-            .map(CompiledFilter::compile)
-            .transpose()?;
-        let empty_names = BTreeMap::new();
-        let proj_names = req
-            .filter
-            .as_ref()
-            .map_or(&empty_names, |f| &f.expr_attr_names);
-        let proj = req
-            .projection_expr
-            .as_deref()
-            .map(|p| CompiledProjection::compile(p, proj_names))
-            .transpose()?;
-
-        let start_after = match &req.exclusive_start_key {
-            Some(k) => {
-                validate_key_against_schema(k, &schema.key_schema)?;
-                Some(keys::row_key(req.table_id, k)?)
-            }
-            None => None,
-        };
+        let prepared = self.prepare_scan(req)?;
 
         let snap = self.store.snapshot()?;
         let view = ResolvedBranchView::open(&snap, sel)?;
         let row_pfx = keys::row_prefix(req.table_id)?;
         let row_end = keys::prefix_end(&row_pfx);
-        let eval_cap = req
-            .limit
-            .saturating_mul(MAX_FILTER_SCAN_FACTOR)
-            .max(req.limit);
-        let mut items = Vec::with_capacity(req.limit.min(128));
-        let mut scanned_count = 0usize;
-        let mut last_key: Option<TableKey> = None;
-        let mut has_more = false;
+        let mut page =
+            PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
 
         view.scan_merged_range(
             &snap,
             &row_pfx,
             row_end.as_deref(),
-            start_after.as_deref(),
+            prepared.start_after.as_deref(),
             true,
             |k, v| {
                 if req.total_segments > 1 {
-                    let pk_ord = crate::engine::codec::parse_pk_ord_from_row_key(req.table_id, k)?;
+                    let pk_ord = parse_pk_ord_from_row_key(req.table_id, k)?;
                     if pk_segment(pk_ord, req.total_segments) != req.segment {
                         return Ok(true);
                     }
                 }
-                if items.len() >= req.limit || scanned_count >= eval_cap {
-                    has_more = true;
+                if !page.has_budget() {
                     return Ok(false);
                 }
                 let key = keys::decode_row_key(req.table_id, k)?;
                 let item = view.decode_row(&snap, v)?;
-                scanned_count += 1;
-                last_key = Some(key);
-                if let Some(f) = &filter
-                    && !f.eval(&item)?
-                {
-                    return Ok(true);
-                }
-                items.push(match &proj {
-                    Some(p) => p.apply(&item)?,
-                    None => item,
-                });
-                Ok(true)
+                page.accept(key, item)
             },
         )?;
 
         self.record_read(req.table_id);
-        Ok(ScanResp {
-            items,
-            last_evaluated_key: if has_more { last_key } else { None },
-            scanned_count,
-        })
+        Ok(page.into_scan_resp())
     }
 }

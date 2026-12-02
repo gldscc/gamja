@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BinaryHeap},
     sync::Arc,
 };
@@ -19,6 +18,7 @@ use super::{
         stage1_screen_list,
     },
     list::PostingList,
+    loader::{PostingListLoader, validate_posting_list},
     search::{
         SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_spfresh_with_cascade,
         select_candidate_centroids,
@@ -55,35 +55,17 @@ impl<'a> BatchQuery<'a> {
 pub fn search_spfresh_batch<L>(
     dir: &CentroidDirectory,
     queries: &[BatchQuery<'_>],
-    mut load_list: L,
+    load_list: L,
 ) -> Result<Vec<(Vec<SearchHit>, usize, CascadeStats)>>
 where
     L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
 {
-    let dim = dir.config.dim;
-    let loaded_lists: RefCell<IntHashMap<PostingListId, Arc<PostingList>>> =
-        RefCell::new(IntHashMap::default());
+    let loader = PostingListLoader::new(dir.config.dim, load_list);
     search_spfresh_batch_with_rerank(
         dir,
         queries,
-        |list_id| {
-            let list = load_list(list_id)?;
-            loaded_lists.borrow_mut().insert(list_id, Arc::clone(&list));
-            Ok(list)
-        },
-        |targets, out_f32| {
-            let lists = loaded_lists.borrow();
-            for (idx, &(list_id, slot, record_id)) in targets.iter().enumerate() {
-                let list = lists.get(&list_id).ok_or(Error::NotFound)?;
-                if list.record_ids.get(slot) != Some(&record_id) {
-                    return Err(Error::Corruption(format!(
-                        "rerank slot mismatch for list {list_id} slot {slot}"
-                    )));
-                }
-                list.extract_raw_f32(slot, &mut out_f32[idx * dim..(idx + 1) * dim])?;
-            }
-            Ok(())
-        },
+        |list_id| loader.load(list_id),
+        |targets, out_f32| loader.fetch_rerank(targets, out_f32),
     )
 }
 
@@ -219,14 +201,7 @@ where
         if list.is_empty() {
             continue;
         }
-        if list.dim != dim
-            || list.metric != dir.config.metric
-            || list.quantizer_kind != dir.config.quantizer_kind
-        {
-            return Err(Error::Corruption(format!(
-                "posting list {list_id} configuration mismatch with directory"
-            )));
-        }
+        validate_posting_list(dir, *list_id, &list)?;
 
         let active_len = active_qs.len();
         if let Some(rq) = &rabitq4 {

@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::{cell::RefCell, sync::Arc};
+use std::sync::Arc;
 
 use super::super::{
     CentroidDirectory, PostingListId,
@@ -12,6 +12,7 @@ use super::super::{
         scan_rabitq4_list_blocks, stage1_screen_list,
     },
     list::PostingList,
+    loader::{PostingListLoader, validate_posting_list},
 };
 use super::{
     parallel::{
@@ -19,6 +20,7 @@ use super::{
         score_rabitq4_lists_parallel,
     },
     scratch::{SearchHit, SearchParams, SearchScratch},
+    select_candidate_centroids,
 };
 use crate::{
     DistanceMetric, Error, Quantizer, QuantizerKind, RaBitQ4Quantizer, Result,
@@ -81,16 +83,17 @@ pub fn search_spfresh_cascade<F, L>(
     params: SearchParams,
     candidate_lists: Option<&[PostingListId]>,
     allow_id: F,
-    mut load_list: L,
+    load_list: L,
     scratch: &mut SearchScratch,
 ) -> Result<(Vec<SearchHit>, usize, CascadeStats)>
 where
     F: FnMut(u64) -> bool,
     L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
 {
-    let dim = dir.config.dim;
-    let loaded_lists: RefCell<model::IntHashMap<PostingListId, Arc<PostingList>>> = RefCell::new(
-        model::int_hash_map_with_capacity(params.nprobe.min(dir.entries.len())),
+    let loader = PostingListLoader::with_capacity(
+        dir.config.dim,
+        params.nprobe.min(dir.entries.len()),
+        load_list,
     );
 
     search_spfresh_with_cascade(
@@ -101,24 +104,8 @@ where
             candidate_lists,
         },
         allow_id,
-        |list_id| {
-            let list = load_list(list_id)?;
-            loaded_lists.borrow_mut().insert(list_id, Arc::clone(&list));
-            Ok(list)
-        },
-        |targets, out_f32| {
-            let lists = loaded_lists.borrow();
-            for (idx, &(list_id, slot, record_id)) in targets.iter().enumerate() {
-                let list = lists.get(&list_id).ok_or(Error::NotFound)?;
-                if list.record_ids.get(slot) != Some(&record_id) {
-                    return Err(Error::Corruption(format!(
-                        "rerank slot mismatch for list {list_id} slot {slot}"
-                    )));
-                }
-                list.extract_raw_f32(slot, &mut out_f32[idx * dim..(idx + 1) * dim])?;
-            }
-            Ok(())
-        },
+        |list_id| loader.load(list_id),
+        |targets, out_f32| loader.fetch_rerank(targets, out_f32),
         scratch,
     )
 }
@@ -372,22 +359,6 @@ where
     Ok((hits, probed_lists, stats))
 }
 
-fn validate_posting_list(
-    dir: &CentroidDirectory,
-    list_id: PostingListId,
-    list: &PostingList,
-) -> Result<()> {
-    if list.dim != dir.config.dim
-        || list.metric != dir.config.metric
-        || list.quantizer_kind != dir.config.quantizer_kind
-    {
-        return Err(Error::Corruption(format!(
-            "posting list {list_id} configuration mismatch with directory"
-        )));
-    }
-    Ok(())
-}
-
 #[derive(Clone, Copy)]
 struct Rabitq4SerialCtx<'a> {
     metric: DistanceMetric,
@@ -486,47 +457,5 @@ fn score_std_list_serial<F>(
             list_id,
             slot,
         );
-    }
-}
-
-pub(crate) fn select_candidate_centroids(
-    dir: &CentroidDirectory,
-    query: &[f32],
-    nprobe: usize,
-    candidate_lists: Option<&[PostingListId]>,
-    centroid_dists: &mut Vec<(f32, PostingListId)>,
-    seen_list_ids: &mut model::IntHashSet<PostingListId>,
-) -> Result<()> {
-    match candidate_lists {
-        None => {
-            dir.top_nprobe(query, nprobe, centroid_dists);
-            Ok(())
-        }
-        Some(lists) => {
-            centroid_dists.clear();
-            seen_list_ids.clear();
-            if lists.is_empty() {
-                return Ok(());
-            }
-            for &list_id in lists {
-                if !seen_list_ids.insert(list_id) {
-                    continue;
-                }
-                let entry = dir.entry(list_id).ok_or(Error::InvalidArgument(
-                    "candidate posting list id not found in directory",
-                ))?;
-                let d = dir.config.metric.distance(query, &entry.centroid);
-                centroid_dists.push((d, list_id));
-            }
-            let probe = nprobe.min(centroid_dists.len());
-            if probe < centroid_dists.len() {
-                centroid_dists.select_nth_unstable_by(probe - 1, |a, b| {
-                    a.0.total_cmp(&b.0).then(a.1.cmp(&b.1))
-                });
-                centroid_dists.truncate(probe);
-            }
-            centroid_dists.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-            Ok(())
-        }
     }
 }
