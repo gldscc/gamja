@@ -84,7 +84,7 @@ fn fixed_roots_cover_namespaces_state_pointers_orphans_stages_decisions_and_page
             1,
             "file",
             &mut Cursor::new(&body),
-            filesystem::model::EntryCondition::Missing,
+            contracts::files::EntryCondition::Missing,
             &[],
         )
         .unwrap();
@@ -154,7 +154,7 @@ fn fixed_roots_cover_namespaces_state_pointers_orphans_stages_decisions_and_page
                 .create_node(
                     1,
                     "last",
-                    filesystem::model::Kind::File,
+                    contracts::files::FileKind::File,
                     &Default::default(),
                     None,
                 )
@@ -235,7 +235,7 @@ fn root_visitor_stops_on_callback_error_and_fails_closed_on_corrupt_nodes_or_cat
         .create_node(
             1,
             "file",
-            filesystem::model::Kind::File,
+            contracts::files::FileKind::File,
             &Default::default(),
             None,
         )

@@ -10,6 +10,7 @@ use ::model::{
     ChunkId, CommittedObject, DatasetId, ObjectCondition, OperationDecision, OperationId,
     PreparedReceipt, PublicationRequest,
 };
+use contracts::files::{EntryCondition, FileAttributes, FileKind, FileSetAttributes, FileTime};
 use contracts::{
     BlobPort, FileProperty,
     frames::{Bytes, CopyWriter, FrameCredit, FrameSink, VerifiedBlobSource},
@@ -318,7 +319,7 @@ impl FilesApproval for MockApproval {
     ) -> Result<ApprovedWriteOutcome> {
         self.require_healthy()?;
         let (files, (snap, pend)) = (self.files()?, self.capture_inode(i)?);
-        let ts = Time {
+        let ts = FileTime {
             seconds: self.next_ts.fetch_add(1, Ordering::Relaxed),
             nanos: 0,
         };
@@ -396,10 +397,10 @@ fn fixture(
     ap.attach(&fs);
     (store, blob, ap, fs)
 }
-fn mk(f: &TestFiles, p: u64, n: &str, k: Kind) -> u64 {
+fn mk(f: &TestFiles, p: u64, n: &str, k: FileKind) -> u64 {
     f.create_node(p, n, k, &Default::default(), None).unwrap()
 }
-fn vc(a: &Attributes) -> EntryCondition {
+fn vc(a: &FileAttributes) -> EntryCondition {
     EntryCondition::Version {
         inode: a.inode,
         generation: a.generation,
@@ -489,7 +490,7 @@ fn projected_reads_and_live_epoch_reflect_uncheckpointed_approvals() {
     );
 
     let mut sink = VecSink::default();
-    let req = |a: &Attributes| crate::VersionBaseFramesRequest {
+    let req = |a: &FileAttributes| crate::VersionBaseFramesRequest {
         inode: a.inode,
         generation: a.generation,
         change: a.change,
@@ -537,7 +538,7 @@ fn projected_reads_and_live_epoch_reflect_uncheckpointed_approvals() {
         (cl, Some(ch), b"m-cl".to_vec())
     );
 
-    let sub = mk(&fs, fs.root(), "dir", Kind::Directory);
+    let sub = mk(&fs, fs.root(), "dir", FileKind::Directory);
     fs.commit(ed.inode, 0, 16).unwrap();
     assert_eq!(*ap.commits.lock().unwrap(), vec![(ed.inode, 0, 16)]);
     assert!(matches!(
@@ -555,15 +556,15 @@ fn cow_mutator_barriers_fallbacks_and_lock_dag() {
     let (store, blob, ap, fs) = fixture(dir.path());
     let h0 = load(&ap.health_calls);
     let (file, sub) = (
-        mk(&fs, fs.root(), "file", Kind::File),
-        mk(&fs, fs.root(), "d", Kind::Directory),
+        mk(&fs, fs.root(), "file", FileKind::File),
+        mk(&fs, fs.root(), "d", FileKind::Directory),
     );
-    let sa = SetAttributes {
+    let sa = FileSetAttributes {
         symlink_target: Some("file".into()),
         ..Default::default()
     };
     let sym = fs
-        .create_node(fs.root(), "s", Kind::Symlink, &sa, None)
+        .create_node(fs.root(), "s", FileKind::Symlink, &sa, None)
         .unwrap();
     assert!(load(&ap.health_calls) > h0 && ap.bars().is_empty());
 
@@ -630,7 +631,7 @@ fn cow_mutator_barriers_fallbacks_and_lock_dag() {
     assert!(load(&ap.approved) == 1 && ap.pending_len() == 1 && ap.bars().is_empty());
     fs.setattr(
         file,
-        &SetAttributes {
+        &FileSetAttributes {
             size: Some(4),
             ..Default::default()
         },
@@ -714,8 +715,8 @@ fn cow_mutator_barriers_fallbacks_and_lock_dag() {
     .unwrap();
     assert_eq!(ap.bars(), vec![CowBarrierScope::Dataset]);
 
-    let src = mk(&fs, fs.root(), "src", Kind::Directory);
-    let child = mk(&fs, src, "item", Kind::File);
+    let src = mk(&fs, fs.root(), "src", FileKind::Directory);
+    let child = mk(&fs, src, "item", FileKind::File);
     fs.write(child, 0, b"pending-in-tree").unwrap();
     assert_eq!(ap.pending_len(), 1);
     let te = |sc, tc| TreeEdit {
@@ -770,8 +771,8 @@ fn cow_mutator_barriers_fallbacks_and_lock_dag() {
     .unwrap();
     assert!(ub.max_atomic_write_blocks().is_some());
     let (ia, ib) = (
-        mk(&ub, ub.root(), "a", Kind::File),
-        mk(&ub, ub.root(), "b", Kind::File),
+        mk(&ub, ub.root(), "a", FileKind::File),
+        mk(&ub, ub.root(), "b", FileKind::File),
     );
     let aa = ub.getattr(ia).unwrap();
     assert!(matches!(
@@ -812,13 +813,13 @@ fn cow_mutator_barriers_fallbacks_and_lock_dag() {
 fn fenced_approval_fails_closed_across_reads_and_mutations() {
     let dir = tempfile::tempdir().unwrap();
     let (_s, _b, ap, fs) = fixture(dir.path());
-    let file = mk(&fs, fs.root(), "f", Kind::File);
-    let sa = SetAttributes {
+    let file = mk(&fs, fs.root(), "f", FileKind::File);
+    let sa = FileSetAttributes {
         symlink_target: Some("f".into()),
         ..Default::default()
     };
     let link = fs
-        .create_node(fs.root(), "l", Kind::Symlink, &sa, None)
+        .create_node(fs.root(), "l", FileKind::Symlink, &sa, None)
         .unwrap();
     let a = fs.getattr(file).unwrap();
     ap.healthy.store(false, Ordering::Release);
@@ -849,7 +850,7 @@ fn fenced_approval_fails_closed_across_reads_and_mutations() {
     fenced(fs.readlink(link));
     fenced(fs.file_properties(file));
     fenced(fs.open_inode(file));
-    fenced(fs.create_node(r, "g", Kind::File, &Default::default(), None));
+    fenced(fs.create_node(r, "g", FileKind::File, &Default::default(), None));
     fenced(fs.write(file, 0, b"x"));
     fenced(fs.write_checked(file, a.generation, 0, b"x"));
     fenced(fs.commit(file, 0, 1));

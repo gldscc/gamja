@@ -10,10 +10,7 @@ pub mod server;
 pub mod state;
 pub mod wire;
 
-pub use filesystem::{
-    Attributes, DirectoryEntry, DirectoryPage, FileSystem, Kind, PreparedWriteBatch, SetAttributes,
-    Time,
-};
+pub use filesystem::{FileSystem, PreparedWriteBatch};
 pub use server::{BatchStats, Config, PairStats, RunningServer, Server};
 pub use state::{HandoffToken, copy_cold_identity, frozen_handoff, pending_handoff};
 pub use wire::{NfsError, Result};

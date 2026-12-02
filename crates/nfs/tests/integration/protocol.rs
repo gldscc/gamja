@@ -1,5 +1,6 @@
 //! Independent NFSWolf v4 client codecs exercise the TCP server, not its own request parser.
 use crate::support::*;
+use contracts::files::FileKind;
 use nfs::{
     Config,
     filesystem::*,
@@ -106,7 +107,7 @@ fn locks_conflict_split_unlock_and_restart_reclaim_eligibility() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("state");
     let fs = Arc::new(MemoryFs::new());
-    fs.create(1, "file", Kind::File, &Default::default(), None)
+    fs.create(1, "file", FileKind::File, &Default::default(), None)
         .unwrap();
     let srv = start_srv(fs.clone(), Config::new(&path));
     let mut a = Client::connect(srv.local_addr());
@@ -217,10 +218,10 @@ fn directory_symlink_hardlink_setattr_unlink_while_open_and_share_replay() {
     let dir = tempfile::tempdir().unwrap();
     let fs = Arc::new(MemoryFs::new());
     let inode = fs
-        .create(1, "file", Kind::File, &Default::default(), None)
+        .create(1, "file", FileKind::File, &Default::default(), None)
         .unwrap();
     fs.write(inode, 0, b"abcdefghij").unwrap();
-    fs.create(1, "remove-me", Kind::File, &Default::default(), None)
+    fs.create(1, "remove-me", FileKind::File, &Default::default(), None)
         .unwrap();
     let srv = start_srv(fs.clone(), Config::new(dir.path().join("state")));
     let mut c = Client::connect(srv.local_addr());
@@ -364,7 +365,7 @@ fn auth_export_readonly_minor_version_huge_fragment_and_limits_enforced() {
     let dir = tempfile::tempdir().unwrap();
     let fs = Arc::new(MemoryFs::new());
     let inode = fs
-        .create(1, "private", Kind::File, &Default::default(), None)
+        .create(1, "private", FileKind::File, &Default::default(), None)
         .unwrap();
     fs.write(inode, 0, b"secret").unwrap();
     let mut cfg = Config::new(dir.path().join("state"));

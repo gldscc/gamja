@@ -1,5 +1,6 @@
 use super::*;
-use crate::filesystem::{FileSystem, Kind, SetAttributes, routing::EXPORT_ROOT};
+use crate::filesystem::{FileSystem, routing::EXPORT_ROOT};
+use contracts::files::{FileKind, FileSetAttributes};
 use contracts::{
     containers::{Container, Directory, Kind as ContainerKind},
     files::{
@@ -131,17 +132,17 @@ fn remote_export_and_mount_router_roundtrip_and_zero_copy_slices() {
     let (data_dir, ro_dir, def) = (
         routed.lookup(EXPORT_ROOT, "data").unwrap(),
         routed.lookup(EXPORT_ROOT, "readonly").unwrap(),
-        SetAttributes::default(),
+        FileSetAttributes::default(),
     );
     assert_eq!(
         routed
-            .create(ro_dir, "blocked", Kind::File, &def, None)
+            .create(ro_dir, "blocked", FileKind::File, &def, None)
             .unwrap_err(),
         NfsError(ROFS)
     );
 
     let file = routed
-        .create(data_dir, "hello.txt", Kind::File, &def, None)
+        .create(data_dir, "hello.txt", FileKind::File, &def, None)
         .unwrap();
     let prep = routed
         .prepare_write_batch(file, &[(0, b"hello "), (6, b"remote!")])
@@ -157,8 +158,8 @@ fn remote_export_and_mount_router_roundtrip_and_zero_copy_slices() {
     let spy = Arc::new(MemFilesPort::new(20, 0xcc));
     let ex = RemoteExport::new(spy.clone()).unwrap();
     let (fa, fb) = (
-        ex.create(1, "a", Kind::File, &def, None).unwrap(),
-        ex.create(1, "b", Kind::File, &def, None).unwrap(),
+        ex.create(1, "a", FileKind::File, &def, None).unwrap(),
+        ex.create(1, "b", FileKind::File, &def, None).unwrap(),
     );
     let (p0, p1) = (b"pair-first".as_slice(), b"pair-second".as_slice());
     let (b0, b1, b2) = (

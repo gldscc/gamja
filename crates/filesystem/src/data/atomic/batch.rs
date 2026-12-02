@@ -1,4 +1,5 @@
 use super::*;
+use contracts::files::FileKind;
 pub(super) const MAX_BATCH_BLOCKS: usize = 4;
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
@@ -106,8 +107,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 .map_err(|_| Error::Resource)?;
             self.finish_truncate(inode)?;
             let node = self.node(inode)?;
-            if node.attrs.kind != Kind::File {
-                return Err(if node.attrs.kind == Kind::Directory {
+            if node.attrs.kind != FileKind::File {
+                return Err(if node.attrs.kind == FileKind::Directory {
                     Error::IsDirectory
                 } else {
                     Error::Invalid

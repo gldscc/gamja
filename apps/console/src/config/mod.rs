@@ -11,8 +11,9 @@ pub use domains::{
     ConsoleEndpointsConfig, ConsoleOriginSecurityConfig, ConsoleTelemetryConfig,
     ConsoleUploadLimits,
 };
-pub(crate) use types::RegistryRole;
 pub use types::{AuthSettings, BootstrapSettings};
+
+use contracts::registry::RegistryRole;
 
 use domains::{validate_autopilot_settings, validate_upload_limits};
 use gateway_kit::{

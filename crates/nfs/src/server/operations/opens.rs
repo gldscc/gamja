@@ -1,11 +1,8 @@
 use super::*;
-use crate::{
-    Attributes,
-    filesystem::SetAttributes,
-    state::{Open, OwnerKey},
-};
+use crate::state::{Open, OwnerKey};
+use contracts::files::{FileAttributes, FileKind, FileSetAttributes};
 
-type CreateSpec = (u32, u64, SetAttributes, Option<[u8; 8]>);
+type CreateSpec = (u32, u64, FileSetAttributes, Option<[u8; 8]>);
 
 struct OpenArgs {
     sequence: u32,
@@ -19,11 +16,11 @@ struct OpenArgs {
 }
 
 struct ResolvedOpenTarget {
-    attrs: Attributes,
+    attrs: FileAttributes,
     before: u64,
     after: u64,
     attrset: u64,
-    pending_attributes: Option<SetAttributes>,
+    pending_attributes: Option<FileSetAttributes>,
 }
 
 pub(super) fn execute(
@@ -95,7 +92,7 @@ fn decode_open_args(input: &mut Decoder<'_>) -> std::result::Result<OpenArgs, Fa
                 }
                 2 => {
                     let verifier = input.array::<8>()?;
-                    Some((mode, 0, SetAttributes::default(), Some(verifier)))
+                    Some((mode, 0, FileSetAttributes::default(), Some(verifier)))
                 }
                 _ => return Err(BADXDR.into()),
             }
@@ -280,8 +277,8 @@ fn resolve_open_target(
             if state.opens.len() >= state.max_states {
                 return Err(RESOURCE.into());
             }
-            create_attrs(&parent, &mut set, principal, Kind::File)?;
-            let inode = fs.create(parent.inode, name, Kind::File, &set, verifier)?;
+            create_attrs(&parent, &mut set, principal, FileKind::File)?;
+            let inode = fs.create(parent.inode, name, FileKind::File, &set, verifier)?;
             attrset = bits;
             inode
         }
@@ -301,7 +298,7 @@ fn resolve_open_target(
 
 fn upsert_open_state(
     state: &mut State,
-    target: &Attributes,
+    target: &FileAttributes,
     key: &OwnerKey,
     access_bits: u32,
     deny: u32,

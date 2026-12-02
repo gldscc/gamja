@@ -1,5 +1,6 @@
 use crate::support::create_image;
-use filesystem::model::{EntryCondition, Kind, SetAttributes};
+use contracts::files::{EntryCondition, FileKind, FileSetAttributes};
+
 use model::*;
 use pool::Pool;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
@@ -52,7 +53,13 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
         let pool = Pool::open(std::slice::from_ref(&image), limits.clone()).unwrap();
         let fs = pool.filesystem(DatasetId(7), true).unwrap();
         let inode = fs
-            .create_node(1, "file", Kind::File, &SetAttributes::default(), None)
+            .create_node(
+                1,
+                "file",
+                FileKind::File,
+                &FileSetAttributes::default(),
+                None,
+            )
             .unwrap();
         fs.write(inode, 0, &vec![7; BLOCK]).unwrap();
         let mut receipt = None;
@@ -132,7 +139,7 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
             .unwrap();
         fs.setattr(
             base_inode,
-            &SetAttributes {
+            &FileSetAttributes {
                 size: Some((BLOCK + 5) as u64),
                 ..Default::default()
             },
@@ -140,7 +147,7 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
         .unwrap();
         fs.setattr(
             base_inode,
-            &SetAttributes {
+            &FileSetAttributes {
                 size: Some(base_bytes.len() as u64),
                 ..Default::default()
             },
@@ -153,7 +160,13 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
         assert_eq!(read(&fs, base_inode), expected_base);
 
         let pair_inode = fs
-            .create_node(1, "pair", Kind::File, &SetAttributes::default(), None)
+            .create_node(
+                1,
+                "pair",
+                FileKind::File,
+                &FileSetAttributes::default(),
+                None,
+            )
             .unwrap();
         let (pair_before, root) = (fs.getattr(pair_inode).unwrap(), store.generation().unwrap());
         assert_eq!(
@@ -182,10 +195,10 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
             .map(|(i, b)| ((i * BLOCK) as u64, b.as_slice()))
             .collect();
         let a = fs
-            .create_node(1, "a", Kind::File, &SetAttributes::default(), None)
+            .create_node(1, "a", FileKind::File, &FileSetAttributes::default(), None)
             .unwrap();
         let b = fs
-            .create_node(1, "b", Kind::File, &SetAttributes::default(), None)
+            .create_node(1, "b", FileKind::File, &FileSetAttributes::default(), None)
             .unwrap();
         fs.write(a, 0, &vec![99; 6 * BLOCK]).unwrap();
         let gen0 = store.generation().unwrap();
@@ -204,7 +217,7 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
         fs.rename(1, "a", 1, "renamed").unwrap();
         fs.setattr(
             a,
-            &SetAttributes {
+            &FileSetAttributes {
                 size: Some(0),
                 ..Default::default()
             },
@@ -218,7 +231,7 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
         );
         fs.setattr(
             a,
-            &SetAttributes {
+            &FileSetAttributes {
                 size: Some((6 * BLOCK) as u64),
                 ..Default::default()
             },
@@ -232,7 +245,7 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
         );
 
         let inodes = ["g1", "g2"].map(|n| {
-            fs.create_node(1, n, Kind::File, &SetAttributes::default(), None)
+            fs.create_node(1, n, FileKind::File, &FileSetAttributes::default(), None)
                 .unwrap()
         });
         let (initial, update) = (
@@ -307,7 +320,13 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
     .unwrap();
     let fs = one_view.filesystem(DatasetId(1), true).unwrap();
     let inode = fs
-        .create_node(1, "fallback", Kind::File, &SetAttributes::default(), None)
+        .create_node(
+            1,
+            "fallback",
+            FileKind::File,
+            &FileSetAttributes::default(),
+            None,
+        )
         .unwrap();
     let data = vec![7; BLOCK];
     let writes = [(0, data.as_slice()), (BLOCK as u64, data.as_slice())];
@@ -326,7 +345,7 @@ fn four_block_root_failures_fence_and_reopen_all_blocks_together() {
         let fs = pool.filesystem(DatasetId(7), true).unwrap();
         let inodes = ["first", "second"].map(|n| {
             let i = fs
-                .create_node(1, n, Kind::File, &SetAttributes::default(), None)
+                .create_node(1, n, FileKind::File, &FileSetAttributes::default(), None)
                 .unwrap();
             fs.write(i, 0, &vec![7; 2 * BLOCK]).unwrap();
             i

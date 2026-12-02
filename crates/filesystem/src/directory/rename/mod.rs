@@ -1,4 +1,5 @@
 use crate::{FileSystem, format::*, model::*};
+use contracts::files::{EntryCondition, FileKind};
 use contracts::{BlobPort, NamespacePort};
 
 use super::common::*;
@@ -76,7 +77,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             if source_parent == target_parent && source == target {
                 return Ok(());
             }
-            if node.attrs.kind == Kind::Directory {
+            if node.attrs.kind == FileKind::Directory {
                 let mut cursor = target_parent;
                 for depth in 0..4096 {
                     if cursor == inode {
@@ -97,16 +98,16 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     return Ok(());
                 }
                 let mut other_node = node_in(&tx, other)?;
-                if (other_node.attrs.kind == Kind::Directory)
-                    != (node.attrs.kind == Kind::Directory)
+                if (other_node.attrs.kind == FileKind::Directory)
+                    != (node.attrs.kind == FileKind::Directory)
                 {
-                    return Err(if other_node.attrs.kind == Kind::Directory {
+                    return Err(if other_node.attrs.kind == FileKind::Directory {
                         Error::IsDirectory
                     } else {
                         Error::NotDirectory
                     });
                 }
-                if other_node.attrs.kind == Kind::Directory {
+                if other_node.attrs.kind == FileKind::Directory {
                     if !is_empty(&tx, other)? && !trees {
                         return Err(Error::NotEmpty);
                     }
@@ -144,7 +145,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             }
             erase_entry(&tx, source_parent, source, cookie)?;
             add_entry(&tx, target_parent, target, inode)?;
-            if source_parent != target_parent && node.attrs.kind == Kind::Directory {
+            if source_parent != target_parent && node.attrs.kind == FileKind::Directory {
                 from.attrs.nlink = from
                     .attrs
                     .nlink

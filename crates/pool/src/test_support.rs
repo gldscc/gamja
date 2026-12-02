@@ -5,13 +5,14 @@ use crate::{
     block::NativeBlockShard,
 };
 use bytes::Bytes;
+use contracts::files::{FileKind, FileSetAttributes};
 use contracts::{
     block::{Access, Attachment, VolumeId},
     frames::{FrameCredit, FrameSink},
     replication::{ReplicaGroupId, ReplicaId, SegmentId},
     routing::{OwnerEpoch, ShardId},
 };
-use filesystem::model::{Kind, SetAttributes};
+
 use model::{DatasetId, Error, Result};
 use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
 use std::{
@@ -224,6 +225,12 @@ pub(crate) fn setup_block_vol(
 
 pub(crate) fn create_file_inode(pool: &Pool, dataset: DatasetId, name: &str) -> Result<u64> {
     let fs = pool.filesystem(dataset, true)?;
-    fs.create_node(fs.root(), name, Kind::File, &SetAttributes::default(), None)
-        .map_err(|e| Error::Backend(Box::new(e)))
+    fs.create_node(
+        fs.root(),
+        name,
+        FileKind::File,
+        &FileSetAttributes::default(),
+        None,
+    )
+    .map_err(|e| Error::Backend(Box::new(e)))
 }

@@ -1,6 +1,7 @@
 use super::metadata::metadata_at;
 use crate::{ApprovedView, FileSystem, directory::decode_named_entry, format::*, model::*};
 use ::model::ChunkId;
+use contracts::files::{DirEntry, FileAttributes, FileKind};
 use contracts::{BlobPort, NamespacePort};
 use std::ops::Bound;
 
@@ -19,12 +20,12 @@ pub struct NativeListingNode<'a> {
 }
 
 impl NativeListingNode<'_> {
-    pub fn kind(&self) -> Kind {
+    pub fn kind(&self) -> FileKind {
         self.node.attrs.kind
     }
 
-    pub fn metadata(self) -> Result<(Attributes, Option<ChunkId>, Vec<u8>)> {
-        if self.node.attrs.kind != Kind::File {
+    pub fn metadata(self) -> Result<(FileAttributes, Option<ChunkId>, Vec<u8>)> {
+        if self.node.attrs.kind != FileKind::File {
             return Err(Error::NotFound);
         }
         let (hash, metadata) = metadata_at(self.transaction, &self.node)?;
@@ -39,7 +40,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Ok(None);
         }
         let (transaction, pending) = self.read_transaction_for_dataset()?;
-        if self.node_at(&transaction, self.root())?.attrs.kind != Kind::Directory {
+        if self.node_at(&transaction, self.root())?.attrs.kind != FileKind::Directory {
             return Err(Error::NotDirectory);
         }
         let entries = transaction.open_table(ENTRIES).map_err(backend)?;
@@ -53,12 +54,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 }
 
 impl<M: NamespacePort, B: BlobPort> NativeListing<'_, M, B> {
-    pub fn next_entry(
-        &self,
-        parent: u64,
-        name: &str,
-        exclusive: bool,
-    ) -> Result<Option<DirectoryEntry>> {
+    pub fn next_entry(&self, parent: u64, name: &str, exclusive: bool) -> Result<Option<DirEntry>> {
         if name.len() > 255 {
             return Err(Error::Invalid);
         }
@@ -84,7 +80,7 @@ impl<M: NamespacePort, B: BlobPort> NativeListing<'_, M, B> {
         decode_named_entry(key.value(), value.value()).map(Some)
     }
 
-    pub fn probe_entry(&self, parent: u64, name: &str) -> Result<Option<DirectoryEntry>> {
+    pub fn probe_entry(&self, parent: u64, name: &str) -> Result<Option<DirEntry>> {
         let key = name_key(parent, name)?;
         self.entries
             .get(key.as_slice())

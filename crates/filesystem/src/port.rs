@@ -7,11 +7,10 @@ use crate::{FileSystem, model as fs};
 use contracts::{
     BlobPort, NamespacePort,
     files::{
-        DirEntry, DirPage, EntryCondition, FileAttributes, FileKind, FileProperty,
-        FileSetAttributes, FileTime, FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort,
-        FilesPropertyPort, FilesResult, FilesTreePort, MAX_DIR_PAGE_LIMIT, MAX_PROPERTY_CHANGES,
-        MAX_WRITE_GROUP_OPS, PropertyChange, TreeEditKind, TreeEditRequest, WriteGroupError,
-        WriteOp, WriteSlice,
+        DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
+        FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort, FilesResult,
+        FilesTreePort, MAX_DIR_PAGE_LIMIT, MAX_PROPERTY_CHANGES, MAX_WRITE_GROUP_OPS,
+        PropertyChange, TreeEditKind, TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
     },
 };
 use std::{
@@ -35,99 +34,6 @@ fn map_error(error: fs::Error) -> FilesError {
     }
 }
 
-fn map_kind_from_fs(kind: fs::Kind) -> FileKind {
-    match kind {
-        fs::Kind::File => FileKind::File,
-        fs::Kind::Directory => FileKind::Directory,
-        fs::Kind::Symlink => FileKind::Symlink,
-    }
-}
-
-fn map_kind_to_fs(kind: FileKind) -> fs::Kind {
-    match kind {
-        FileKind::File => fs::Kind::File,
-        FileKind::Directory => fs::Kind::Directory,
-        FileKind::Symlink => fs::Kind::Symlink,
-    }
-}
-
-fn map_time_from_fs(time: fs::Time) -> FileTime {
-    FileTime {
-        seconds: time.seconds,
-        nanos: time.nanos,
-    }
-}
-
-fn map_time_to_fs(time: FileTime) -> fs::Time {
-    fs::Time {
-        seconds: time.seconds,
-        nanos: time.nanos,
-    }
-}
-
-fn map_attributes(attrs: fs::Attributes) -> FileAttributes {
-    FileAttributes {
-        inode: attrs.inode,
-        generation: attrs.generation,
-        kind: map_kind_from_fs(attrs.kind),
-        size: attrs.size,
-        mode: attrs.mode,
-        uid: attrs.uid,
-        gid: attrs.gid,
-        nlink: attrs.nlink,
-        change: attrs.change,
-        atime: map_time_from_fs(attrs.atime),
-        mtime: map_time_from_fs(attrs.mtime),
-        ctime: map_time_from_fs(attrs.ctime),
-        exclusive_verifier: attrs.exclusive_verifier,
-    }
-}
-
-fn map_set_attributes(attrs: &FileSetAttributes) -> fs::SetAttributes {
-    fs::SetAttributes {
-        size: attrs.size,
-        mode: attrs.mode,
-        uid: attrs.uid,
-        gid: attrs.gid,
-        atime: attrs.atime.map(map_time_to_fs),
-        mtime: attrs.mtime.map(map_time_to_fs),
-        atime_now: attrs.atime_now,
-        mtime_now: attrs.mtime_now,
-        symlink_target: attrs.symlink_target.clone(),
-    }
-}
-
-fn map_page(page: fs::DirectoryPage) -> DirPage {
-    DirPage {
-        entries: page
-            .entries
-            .into_iter()
-            .map(|entry| DirEntry {
-                cookie: entry.cookie,
-                name: entry.name,
-                inode: entry.inode,
-            })
-            .collect(),
-        eof: page.eof,
-    }
-}
-
-fn map_condition(condition: EntryCondition) -> fs::EntryCondition {
-    match condition {
-        EntryCondition::Any => fs::EntryCondition::Any,
-        EntryCondition::Missing => fs::EntryCondition::Missing,
-        EntryCondition::Version {
-            inode,
-            generation,
-            change,
-        } => fs::EntryCondition::Version {
-            inode,
-            generation,
-            change,
-        },
-    }
-}
-
 impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort for FileSystem<M, B> {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         Ok(FilesExportInfo {
@@ -139,7 +45,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort fo
     }
 
     fn getattr(&self, inode: u64) -> FilesResult<FileAttributes> {
-        self.getattr(inode).map(map_attributes).map_err(map_error)
+        self.getattr(inode).map_err(map_error)
     }
 
     fn lookup(&self, directory: u64, name: &str) -> FilesResult<u64> {
@@ -152,7 +58,6 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort fo
 
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage> {
         self.readdir(directory, after_cookie, limit.min(MAX_DIR_PAGE_LIMIT))
-            .map(map_page)
             .map_err(map_error)
     }
 
@@ -163,7 +68,6 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort fo
         limit: usize,
     ) -> FilesResult<DirPage> {
         self.readdir_names(directory, after_name, limit.min(MAX_DIR_PAGE_LIMIT))
-            .map(map_page)
             .map_err(map_error)
     }
 
@@ -175,14 +79,8 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort fo
         attributes: &FileSetAttributes,
         exclusive_verifier: Option<[u8; 8]>,
     ) -> FilesResult<u64> {
-        self.create_node(
-            directory,
-            name,
-            map_kind_to_fs(kind),
-            &map_set_attributes(attributes),
-            exclusive_verifier,
-        )
-        .map_err(map_error)
+        self.create_node(directory, name, kind, attributes, exclusive_verifier)
+            .map_err(map_error)
     }
 
     fn remove(&self, directory: u64, name: &str) -> FilesResult<()> {
@@ -195,7 +93,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort fo
         name: &str,
         condition: EntryCondition,
     ) -> FilesResult<()> {
-        self.remove_object(directory, name, map_condition(condition))
+        self.remove_object(directory, name, condition)
             .map_err(map_error)
     }
 
@@ -224,15 +122,14 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort fo
             source,
             target_directory,
             target,
-            map_condition(source_condition),
-            map_condition(target_condition),
+            source_condition,
+            target_condition,
         )
         .map_err(map_error)
     }
 
     fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> FilesResult<()> {
-        self.setattr(inode, &map_set_attributes(attributes))
-            .map_err(map_error)
+        self.setattr(inode, attributes).map_err(map_error)
     }
 
     fn readlink(&self, inode: u64) -> FilesResult<String> {
@@ -298,20 +195,19 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesIoPort for 
         properties: Option<&[FileProperty]>,
         input: &mut dyn Read,
     ) -> FilesResult<FileAttributes> {
-        let cond = map_condition(condition);
         let (attrs, _) = match properties {
             Some(props) => self.replace_object_properties(
                 parent,
                 name,
                 input,
-                cond,
+                condition,
                 application_metadata,
                 props,
             ),
-            None => self.replace_object(parent, name, input, cond, application_metadata),
+            None => self.replace_object(parent, name, input, condition, application_metadata),
         }
         .map_err(map_error)?;
-        Ok(map_attributes(attrs))
+        Ok(attrs)
     }
 
     fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
@@ -363,11 +259,10 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesIoPort for 
                 let mut denied: Option<FilesError> = None;
                 return self
                     .publish_prepared_group_checked(prepared, |inode, attrs| {
-                        let file_attrs = map_attributes(attrs.clone());
                         for op in ops {
                             if op.inode == inode
                                 && let Some(pre) = op.precondition
-                                && let Err(err) = pre.check(&file_attrs)
+                                && let Err(err) = pre.check(attrs)
                             {
                                 denied = Some(err);
                                 return Err(fs::Error::Permission);
@@ -392,12 +287,12 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesIoPort for 
                 // Read-only preparation failed before publication; check preconditions to
                 // surface exact `Rejected { inode, error }` when applicable.
                 for op in ops {
-                    let attrs = self.getattr(op.inode).map(map_attributes).map_err(|e| {
-                        WriteGroupError::Rejected {
+                    let attrs = self
+                        .getattr(op.inode)
+                        .map_err(|e| WriteGroupError::Rejected {
                             inode: op.inode,
                             error: map_error(e),
-                        }
-                    })?;
+                        })?;
                     if let Some(pre) = op.precondition {
                         pre.check(&attrs).map_err(|e| WriteGroupError::Rejected {
                             inode: op.inode,
@@ -414,12 +309,12 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesIoPort for 
         // Fallback path for single writes or unaligned/non-block-sized groups:
         // verify all preconditions upfront before publishing any bytes.
         for op in ops {
-            let attrs = self.getattr(op.inode).map(map_attributes).map_err(|e| {
-                WriteGroupError::Rejected {
+            let attrs = self
+                .getattr(op.inode)
+                .map_err(|e| WriteGroupError::Rejected {
                     inode: op.inode,
                     error: map_error(e),
-                }
-            })?;
+                })?;
             if let Some(pre) = op.precondition {
                 pre.check(&attrs).map_err(|e| WriteGroupError::Rejected {
                     inode: op.inode,
@@ -466,8 +361,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesPropertyPor
             .iter()
             .map(|c| (c.set, c.property.clone()))
             .collect();
-        self.patch_file_properties(parent, name, map_condition(condition), &pairs)
-            .map(map_attributes)
+        self.patch_file_properties(parent, name, condition, &pairs)
             .map_err(map_error)
     }
 
@@ -501,33 +395,27 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesTreePort fo
             source: fs::TreeEntry {
                 parent: request.source.parent,
                 name: &request.source.name,
-                condition: map_condition(request.source.condition),
+                condition: request.source.condition,
             },
             target: fs::TreeEntry {
                 parent: request.target.parent,
                 name: &request.target.name,
-                condition: map_condition(request.target.condition),
+                condition: request.target.condition,
             },
             epoch: request.epoch,
             recursive: request.recursive,
         };
         match request.kind {
-            TreeEditKind::CopyTree => self
-                .copy_tree(edit, cancel)
-                .map(map_attributes)
-                .map_err(map_error),
-            TreeEditKind::CopyDirectoryProperties => self
-                .copy_directory_properties(edit)
-                .map(map_attributes)
-                .map_err(map_error),
+            TreeEditKind::CopyTree => self.copy_tree(edit, cancel).map_err(map_error),
+            TreeEditKind::CopyDirectoryProperties => {
+                self.copy_directory_properties(edit).map_err(map_error)
+            }
             TreeEditKind::MoveTree => {
                 self.rename_tree_condition(edit).map_err(map_error)?;
                 let target_inode = self
                     .lookup(request.target.parent, &request.target.name)
                     .map_err(map_error)?;
-                self.getattr(target_inode)
-                    .map(map_attributes)
-                    .map_err(map_error)
+                self.getattr(target_inode).map_err(map_error)
             }
         }
     }

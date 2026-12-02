@@ -29,17 +29,14 @@ impl Default for ConsoleOriginSecurityConfig {
 }
 
 impl ConsoleOriginSecurityConfig {
-    pub fn as_auth_context<'a>(
-        &'a self,
-        s3_endpoint: Option<&'a str>,
-    ) -> auth::AuthOriginContext<'a> {
-        auth::AuthOriginContext {
-            public_origin: &self.public_origin,
-            allow_insecure_loopback: self.allow_insecure_loopback,
-            trusted_proxy_ips: &self.trusted_proxy_ips,
-            trusted_proxy_cidrs: &self.trusted_proxy_cidrs,
+    pub fn to_auth_network(&self, s3_endpoint: Option<&str>) -> Result<auth::AuthNetworkConfig> {
+        auth::AuthNetworkConfig::from_parts(
+            &self.public_origin,
+            self.allow_insecure_loopback,
+            &self.trusted_proxy_ips,
+            &self.trusted_proxy_cidrs,
             s3_endpoint,
-        }
+        )
     }
 }
 

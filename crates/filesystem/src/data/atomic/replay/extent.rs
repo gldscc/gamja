@@ -1,4 +1,5 @@
 use super::*;
+use contracts::files::{FileKind, FileTime};
 use std::ops::Range;
 
 /// One WRITE updates one inode version, even when its payload crosses blocks.
@@ -7,7 +8,7 @@ pub struct ApprovedWrite {
     pub inode: u64,
     pub generation: u64,
     pub predecessor_change: u64,
-    pub timestamp: Time,
+    pub timestamp: FileTime,
     pub offset: u64,
     pub bytes: u32,
 }
@@ -82,7 +83,7 @@ impl ApprovedWrite {
             return Err(Error::Stale);
         }
         let end = self.end()?;
-        if node.attrs.kind != Kind::File
+        if node.attrs.kind != FileKind::File
             || node.attrs.nlink == 0
             || node.attrs.change == u64::MAX
             || self.timestamp.nanos >= 1_000_000_000

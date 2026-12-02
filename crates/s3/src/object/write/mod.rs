@@ -1,10 +1,9 @@
-use super::{
-    ObjectMeta, now, reject_unsupported_headers, storage_error, validate_body, validate_metadata,
-};
+use super::{now, reject_unsupported_headers, storage_error, validate_body, validate_metadata};
 use crate::{Gateway, authentication::authorize};
 use base64::Engine;
+use contracts::object_meta::ObjectMeta;
 use s3s::{S3Request, S3Response, S3Result, dto::*};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 pub(crate) async fn put(
     gateway: &Gateway,
     req: S3Request<PutObjectInput>,
@@ -20,7 +19,8 @@ pub(crate) async fn put(
         return Err(s3s::s3_error!(NotImplemented));
     }
     let wire_digest = signed_body_digest(gateway, &req);
-    let metadata = req.input.metadata.unwrap_or_default();
+    let metadata: BTreeMap<String, String> =
+        req.input.metadata.unwrap_or_default().into_iter().collect();
     validate_metadata(&metadata)?;
     let expected = gateway
         .check_write_condition(
@@ -70,8 +70,7 @@ pub(crate) async fn put(
     let checksum_sha256 = base64::engine::general_purpose::STANDARD.encode(staged.sha256);
     let checksum_crc32c = staged.crc32c.clone();
     let checksum_crc64nvme = staged.crc64nvme.clone();
-    let extra = usize::from(checksum_crc32c.is_some()) + usize::from(checksum_crc64nvme.is_some());
-    let mut checksums = HashMap::with_capacity(3 + extra);
+    let mut checksums = BTreeMap::new();
     checksums.insert("crc32".to_owned(), checksum_crc32.clone());
     checksums.insert("md5".to_owned(), checksum_md5.clone());
     checksums.insert("sha256".to_owned(), checksum_sha256.clone());

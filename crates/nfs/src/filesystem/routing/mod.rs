@@ -1,12 +1,10 @@
 //! Owner dispatch over stable, qualified file handles.
+use contracts::files::{DirPage, FileAttributes, FileKind, FileSetAttributes};
 mod mounts;
 
 pub use mounts::{Mount, MountTable, MountedOwners};
 
-use super::{
-    Attributes, DirectoryPage, FileSystem, Kind, PreparedWriteBatch, ReadPreparation,
-    SetAttributes, WriteGroupError, WriteGroupResult,
-};
+use super::{FileSystem, PreparedWriteBatch, ReadPreparation, WriteGroupError, WriteGroupResult};
 use crate::wire::{INVAL, NfsError, RESOURCE, Result, SERVERFAULT, STALE, XDEV};
 use contracts::{routing::ShardId, shard::ReadBody};
 use std::{io::Write, sync::Arc};
@@ -43,7 +41,7 @@ impl InodeAddress {
         Ok((u64::from(shard.0) << INODE_BITS) | local)
     }
 
-    fn attributes(self, mut attributes: Attributes) -> Result<Attributes> {
+    fn attributes(self, mut attributes: FileAttributes) -> Result<FileAttributes> {
         if attributes.inode != self.local {
             return Err(NfsError(SERVERFAULT));
         }
@@ -91,9 +89,9 @@ pub trait MountRouter: Send + Sync + 'static {
     type Lease: Send + 'static;
 
     fn export_id(&self) -> [u8; 16];
-    fn root_attributes(&self) -> Result<Attributes>;
+    fn root_attributes(&self) -> Result<FileAttributes>;
     fn root_lookup(&self, name: &str) -> Result<Option<u64>>;
-    fn root_readdir(&self, after: u64, limit: usize) -> Result<DirectoryPage>;
+    fn root_readdir(&self, after: u64, limit: usize) -> Result<DirPage>;
     fn with_owner<T>(
         &self,
         shard: ShardId,
@@ -171,7 +169,10 @@ impl<L: Send> ReadBody for RoutedRead<L> {
 }
 
 impl<R: MountRouter> PreparedWriteBatch for RoutedPrepared<'_, R> {
-    fn publish(self: Box<Self>, check: &dyn Fn(&Attributes) -> Result<()>) -> Result<Vec<usize>> {
+    fn publish(
+        self: Box<Self>,
+        check: &dyn Fn(&FileAttributes) -> Result<()>,
+    ) -> Result<Vec<usize>> {
         let Self {
             prepared,
             router,
@@ -185,7 +186,7 @@ impl<R: MountRouter> PreparedWriteBatch for RoutedPrepared<'_, R> {
 
     fn publish_group(
         self: Box<Self>,
-        check: &dyn Fn(&Attributes) -> Result<()>,
+        check: &dyn Fn(&FileAttributes) -> Result<()>,
     ) -> WriteGroupResult {
         let Self {
             prepared,
@@ -231,7 +232,7 @@ impl<R: MountRouter> FileSystem for RoutedFileSystem<R> {
         EXPORT_ROOT
     }
 
-    fn getattr(&self, inode: u64) -> Result<Attributes> {
+    fn getattr(&self, inode: u64) -> Result<FileAttributes> {
         if inode == EXPORT_ROOT {
             return self.router.root_attributes();
         }
@@ -269,7 +270,7 @@ impl<R: MountRouter> FileSystem for RoutedFileSystem<R> {
         })
     }
 
-    fn readdir(&self, directory: u64, after: u64, limit: usize) -> Result<DirectoryPage> {
+    fn readdir(&self, directory: u64, after: u64, limit: usize) -> Result<DirPage> {
         if limit == 0 || limit > DIRECTORY_PAGE_MAX {
             return Err(NfsError(INVAL));
         }
@@ -292,8 +293,8 @@ impl<R: MountRouter> FileSystem for RoutedFileSystem<R> {
         &self,
         directory: u64,
         name: &str,
-        kind: Kind,
-        attributes: &SetAttributes,
+        kind: FileKind,
+        attributes: &FileSetAttributes,
         exclusive_verifier: Option<[u8; 8]>,
     ) -> Result<u64> {
         self.run(directory, Access::Modify, |owner, address| {
@@ -461,7 +462,7 @@ impl<R: MountRouter> FileSystem for RoutedFileSystem<R> {
         .transpose()
     }
 
-    fn setattr(&self, inode: u64, attributes: &SetAttributes) -> Result<()> {
+    fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> Result<()> {
         self.run(inode, Access::Modify, |owner, address| {
             owner.setattr(address.local, attributes)
         })

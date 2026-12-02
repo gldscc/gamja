@@ -3,12 +3,13 @@
 use super::{RemoteExport, map_model_error};
 use crate::{
     filesystem::{
-        Attributes, DirectoryEntry, DirectoryPage, FileSystem, Kind, Time,
+        FileSystem,
         routing::{Access, EXPORT_ROOT, InodeAddress, MountRouter, RoutedFileSystem},
     },
     wire::{DELAY, NOENT, NfsError, ROFS, Result, STALE},
 };
 use arc_swap::ArcSwap;
+use contracts::files::{DirEntry, DirPage, FileAttributes, FileKind, FileTime};
 use contracts::{
     containers::{Container, Directory, Kind as ContainerKind},
     files::FilesPort,
@@ -120,7 +121,7 @@ impl MountRouter for RemoteMountRouter {
         self.export_id
     }
 
-    fn root_attributes(&self) -> Result<Attributes> {
+    fn root_attributes(&self) -> Result<FileAttributes> {
         let shares = self
             .directory
             .containers(ContainerKind::Share)
@@ -132,19 +133,19 @@ impl MountRouter for RemoteMountRouter {
             return Ok(attrs);
         }
         let max_rev = shares.iter().map(|c| c.revision).max().unwrap_or(1);
-        Ok(Attributes {
+        Ok(FileAttributes {
             inode: EXPORT_ROOT,
             generation: 1,
-            kind: Kind::Directory,
+            kind: FileKind::Directory,
             size: 0,
             mode: 0o555,
             uid: 0,
             gid: 0,
             nlink: 2 + shares.len() as u32,
             change: max_rev,
-            atime: Time::default(),
-            mtime: Time::default(),
-            ctime: Time::default(),
+            atime: FileTime::default(),
+            mtime: FileTime::default(),
+            ctime: FileTime::default(),
             exclusive_verifier: None,
         })
     }
@@ -163,8 +164,8 @@ impl MountRouter for RemoteMountRouter {
         Ok(None)
     }
 
-    fn root_readdir(&self, after: u64, limit: usize) -> Result<DirectoryPage> {
-        let mut page = DirectoryPage {
+    fn root_readdir(&self, after: u64, limit: usize) -> Result<DirPage> {
+        let mut page = DirPage {
             entries: Vec::new(),
             eof: true,
         };
@@ -191,7 +192,7 @@ impl MountRouter for RemoteMountRouter {
                 break;
             }
             let export = self.export_for_dataset(DatasetId(share.dataset))?;
-            page.entries.push(DirectoryEntry {
+            page.entries.push(DirEntry {
                 cookie: VIRTUAL_COOKIE + u64::from(share.slot),
                 name: share.name,
                 inode: InodeAddress::encode(ShardId(share.slot), export.root())?,

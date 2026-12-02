@@ -1,12 +1,9 @@
 use crate::support::*;
+use contracts::files::FileKind;
 use contracts::state::{MAX_ATOMIC_STATE_BYTES, MAX_STATE_BYTES, MAX_STATE_MUTATIONS};
 use contracts::{StateCondition, StateMutation, StatePage, StateStore};
 use model::{Error, Result};
-use nfs::{
-    Config, HandoffToken, Server,
-    filesystem::{FileSystem, Kind},
-    wire,
-};
+use nfs::{Config, HandoffToken, Server, filesystem::FileSystem, wire};
 use nfs_v4::{ArgOp, CompoundArgs, CreateType4, Fattr4, LockType4, ResOpData};
 use onc_xdr::Pack;
 use std::{
@@ -96,7 +93,7 @@ impl StateStore for MemoryStore {
 
 fn fs_with_file() -> Arc<MemoryFs> {
     let fs = Arc::new(MemoryFs::new());
-    fs.create(1, "file", Kind::File, &Default::default(), None)
+    fs.create(1, "file", FileKind::File, &Default::default(), None)
         .unwrap();
     fs
 }
@@ -112,7 +109,7 @@ fn native_planned_handoff_preserves_identity_locks_verifier_and_exactly_once_rep
     let root_dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
     let fs = fs_with_file();
-    fs.create(1, "victim", Kind::File, &Default::default(), None)
+    fs.create(1, "victim", FileKind::File, &Default::default(), None)
         .unwrap();
     let forbidden = root_dir.path().join("must-not-be-created");
     let mut cfg = Config::with_state_store(store);

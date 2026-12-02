@@ -1,4 +1,5 @@
 use crate::{FileSystem, format::*, model::*};
+use contracts::files::{FileAttributes, FileKind, FileSetAttributes, FileTime};
 use contracts::{BlobPort, NamespacePort};
 
 use super::common::*;
@@ -7,8 +8,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         &self,
         parent: u64,
         name: &str,
-        kind: Kind,
-        attributes: &SetAttributes,
+        kind: FileKind,
+        attributes: &FileSetAttributes,
         verifier: Option<[u8; 8]>,
     ) -> Result<u64> {
         self.require_approval_healthy()?;
@@ -20,10 +21,10 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         {
             return Err(Error::Invalid);
         }
-        if kind != Kind::Symlink && attributes.symlink_target.is_some() {
+        if kind != FileKind::Symlink && attributes.symlink_target.is_some() {
             return Err(Error::Invalid);
         }
-        if kind != Kind::File && attributes.size.unwrap_or(0) != 0 {
+        if kind != FileKind::File && attributes.size.unwrap_or(0) != 0 {
             return Err(Error::Invalid);
         }
         let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
@@ -54,9 +55,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             sys.insert("next_inode", id).map_err(backend)?;
             id
         };
-        let now = Time::now();
+        let now = FileTime::now();
         let target = attributes.symlink_target.clone().unwrap_or_default();
-        let size = if kind == Kind::Symlink {
+        let size = if kind == FileKind::Symlink {
             target.len() as u64
         } else {
             attributes.size.unwrap_or(0)
@@ -76,19 +77,19 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             data_change: 1,
             base: None,
             base_visible: 0,
-            attrs: Attributes {
+            attrs: FileAttributes {
                 inode,
                 generation: 1,
                 kind,
                 size,
-                mode: attributes.mode.unwrap_or(if kind == Kind::Directory {
+                mode: attributes.mode.unwrap_or(if kind == FileKind::Directory {
                     0o755
                 } else {
                     0o644
                 }) & 0o7777,
                 uid: attributes.uid.unwrap_or(0),
                 gid: attributes.gid.unwrap_or(0),
-                nlink: if kind == Kind::Directory { 2 } else { 1 },
+                nlink: if kind == FileKind::Directory { 2 } else { 1 },
                 change: 1,
                 atime,
                 mtime,
@@ -100,7 +101,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         };
         save_node(&tx, &node)?;
         add_entry(&tx, parent, name, inode)?;
-        if kind == Kind::Directory {
+        if kind == FileKind::Directory {
             parent_node.attrs.nlink = parent_node
                 .attrs
                 .nlink

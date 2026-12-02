@@ -5,6 +5,7 @@ use crate::{
     model::*,
 };
 use ::model::PreparedReceipt;
+use contracts::files::{FileAttributes, FileKind, FileSetAttributes, FileTime};
 use contracts::{BlobPort, NamespacePort};
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
@@ -13,7 +14,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         inode: u64,
         prepared: &[(u64, PreparedReceipt)],
         size: Option<u64>,
-        attributes: Option<&SetAttributes>,
+        attributes: Option<&FileSetAttributes>,
         truncate: Option<u64>,
     ) -> Result<()> {
         let tx = self.begin_write()?;
@@ -39,12 +40,12 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         node.touch(size.is_some_and(|size| size != old_size) || !prepared.is_empty())?;
         if let Some(a) = attributes {
             if a.atime_now {
-                node.attrs.atime = Time::now();
+                node.attrs.atime = FileTime::now();
             } else if let Some(v) = a.atime {
                 node.attrs.atime = v;
             }
             if a.mtime_now {
-                node.attrs.mtime = Time::now();
+                node.attrs.mtime = FileTime::now();
             } else if let Some(v) = a.mtime {
                 node.attrs.mtime = v;
             }
@@ -83,7 +84,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         self.write_with_generation(inode, None, offset, input, false)
     }
 
-    /// Write bytes to `inode`, verifying `attrs.kind == Kind::File` and `attrs.generation == generation`.
+    /// Write bytes to `inode`, verifying `attrs.kind == FileKind::File` and `attrs.generation == generation`.
     pub fn write_checked(
         &self,
         inode: u64,
@@ -207,7 +208,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 }
 
 pub(crate) fn check_write_target(
-    attrs: &Attributes,
+    attrs: &FileAttributes,
     expected_generation: Option<u64>,
 ) -> Result<()> {
     if let Some(generation) = expected_generation
@@ -216,8 +217,8 @@ pub(crate) fn check_write_target(
         return Err(Error::Stale);
     }
     match attrs.kind {
-        Kind::File => Ok(()),
-        Kind::Directory => Err(Error::IsDirectory),
-        Kind::Symlink => Err(Error::Invalid),
+        FileKind::File => Ok(()),
+        FileKind::Directory => Err(Error::IsDirectory),
+        FileKind::Symlink => Err(Error::Invalid),
     }
 }

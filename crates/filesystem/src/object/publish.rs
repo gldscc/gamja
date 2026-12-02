@@ -1,6 +1,7 @@
 use super::metadata::encode_metadata;
 use crate::{FileSystem, directory::common::*, format::*, model::*};
 use ::model::ChunkId;
+use contracts::files::{EntryCondition, FileKind};
 use contracts::{BlobPort, NamespacePort};
 
 pub(crate) fn check_condition(condition: EntryCondition, current: Option<&Node>) -> Result<()> {
@@ -71,7 +72,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             check_condition(condition, existing.as_ref().map(|(_, _, n)| n))?;
             if existing
                 .as_ref()
-                .is_some_and(|(_, _, n)| n.attrs.kind != Kind::File)
+                .is_some_and(|(_, _, n)| n.attrs.kind != FileKind::File)
             {
                 return Err(Error::IsDirectory);
             }

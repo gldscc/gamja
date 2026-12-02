@@ -2,13 +2,13 @@ use crate::{
     Files, Pool, SharedPool, block as pool_block, files_approval as files, object_approval as s3,
 };
 use bytes::Bytes;
+use contracts::files::FileAttributes;
 use contracts::{
     admission::Credit,
     block::{Access, Attachment, VolumeId},
     replication::{SegmentId, StripeManifest},
     routing::OwnerEpoch,
 };
-use filesystem::model::Attributes;
 use model::{
     ObjectInfo, Result,
     io::{
@@ -21,7 +21,7 @@ use tokio::sync::oneshot;
 use volume::budget::MemoryLease;
 
 pub(super) const SLOTS: usize = 64;
-pub(super) type FileCheck = Box<dyn Fn(&Attributes) -> filesystem::model::Result<()> + Send>;
+pub(super) type FileCheck = Box<dyn Fn(&FileAttributes) -> filesystem::model::Result<()> + Send>;
 pub(super) type EpochCheck = Box<dyn FnOnce() -> Result<u64> + Send>;
 
 pub enum Outcome {

@@ -1,5 +1,6 @@
+use contracts::files::{FileKind, FileSetAttributes};
 use contracts::{BlobPort, NamespacePort, validation::validate_posix_object_key};
-use filesystem::model::{Kind, SetAttributes};
+
 use model::{Error, Result};
 
 use crate::{FileObjects, map_error};
@@ -21,8 +22,8 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
                         match self.filesystem.create_node(
                             parent,
                             component,
-                            Kind::Directory,
-                            &SetAttributes {
+                            FileKind::Directory,
+                            &FileSetAttributes {
                                 mode: Some(0o755),
                                 ..Default::default()
                             },
@@ -38,7 +39,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
                     }
                     Err(error) => return Err(map_error(error)),
                 };
-                if self.filesystem.getattr(child).map_err(map_error)?.kind != Kind::Directory {
+                if self.filesystem.getattr(child).map_err(map_error)?.kind != FileKind::Directory {
                     return Err(Error::Conflict(
                         "an intermediate shared key component is not a directory".to_owned(),
                     ));

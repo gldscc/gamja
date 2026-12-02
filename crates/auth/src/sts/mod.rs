@@ -18,7 +18,9 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use model::{Error, Result};
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
+#[cfg(test)]
+use std::time::Instant;
 
 pub(super) const DEFAULT_ACCOUNT_ID: &str = "000000000000";
 
@@ -189,6 +191,7 @@ impl Authority {
             user_id,
             session_name: Some(issued.session_name.clone()),
             identity: Some(Arc::new(issued.identity)),
+            #[cfg(test)]
             cached_at: Instant::now(),
         });
         self.sts_cache

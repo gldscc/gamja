@@ -1,3 +1,4 @@
+use contracts::files::FileKind;
 pub(super) mod getattr;
 mod locks;
 mod opens;
@@ -5,7 +6,7 @@ mod support;
 
 use super::Config;
 use crate::{
-    filesystem::{FileSystem, Kind},
+    filesystem::FileSystem,
     rpc::Principal,
     state::State,
     wire::{attributes, *},
@@ -193,8 +194,8 @@ fn op_create(
     writable(context.config)?;
     let parent = directory(*current, context.fs, context.principal, 3)?;
     let kind = match kind {
-        2 => Kind::Directory,
-        5 => Kind::Symlink,
+        2 => FileKind::Directory,
+        5 => FileKind::Symlink,
         _ => return Err(NOTSUPP.into()),
     };
     create_attrs(&parent, &mut set, context.principal, kind)?;
@@ -234,7 +235,7 @@ fn op_link(
     writable(context.config)?;
     let parent = directory(current, context.fs, context.principal, 3)?;
     let source = attrs(saved, context.fs)?;
-    if source.kind == Kind::Directory {
+    if source.kind == FileKind::Directory {
         return Err(PERM.into());
     }
     context.fs.link(source.inode, parent.inode, &name)?;
@@ -389,7 +390,7 @@ fn op_readdir(input: &mut Decoder<'_>, current: Option<Handle>, context: &Contex
 
 fn op_readlink(current: Option<Handle>, context: &Context<'_>) -> OpResult {
     let attrs = attrs(current, context.fs)?;
-    if attrs.kind != Kind::Symlink {
+    if attrs.kind != FileKind::Symlink {
         return Err(INVAL.into());
     }
     let target = context.fs.readlink(attrs.inode)?;

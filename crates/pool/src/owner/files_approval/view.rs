@@ -3,7 +3,8 @@ use super::{Files, corrupt, dataset, file_error, range};
 use crate::approval::slot_window::{
     LANES, SlotEntry, SlotWindow, WINDOW, lane_of, record_lane_reader, resolve_lane_cuts,
 };
-use filesystem::{ApprovedBatch, ApprovedEdit, ApprovedView, model::Attributes};
+use contracts::files::FileAttributes;
+use filesystem::{ApprovedBatch, ApprovedEdit, ApprovedView};
 use model::{DatasetId, Error, Result};
 use std::sync::Arc;
 use volume::{
@@ -212,7 +213,7 @@ impl View {
         inode: u64,
         offset: u64,
         output: &mut [u8],
-        check: impl FnOnce(&Attributes) -> filesystem::model::Result<()>,
+        check: impl FnOnce(&FileAttributes) -> filesystem::model::Result<()>,
     ) -> Result<usize> {
         let (snapshot, pending) = self.capture(files.dataset_id(), inode)?;
         files

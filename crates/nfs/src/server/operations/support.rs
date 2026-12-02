@@ -1,13 +1,14 @@
 use super::{Config, Failure, Handle, OpResult};
 use crate::{
-    filesystem::{Attributes, FileSystem, Kind, SetAttributes},
+    filesystem::FileSystem,
     rpc::Principal,
     state::{Cached, OwnerKey, State},
     wire::*,
 };
+use contracts::files::{FileAttributes, FileKind, FileSetAttributes};
 
 pub(in crate::server) fn sticky(
-    parent: &Attributes,
+    parent: &FileAttributes,
     inode: u64,
     fs: &dyn FileSystem,
     principal: &Principal,
@@ -22,15 +23,18 @@ pub(in crate::server) fn sticky(
     Ok(())
 }
 
-pub(in crate::server) fn attrs(current: Option<Handle>, fs: &dyn FileSystem) -> Result<Attributes> {
+pub(in crate::server) fn attrs(
+    current: Option<Handle>,
+    fs: &dyn FileSystem,
+) -> Result<FileAttributes> {
     let handle = current.ok_or(NfsError(NOFILEHANDLE))?;
     handle_attributes(handle, fs.getattr(handle.0))
 }
 
 pub(in crate::server) fn handle_attributes(
     (inode, generation): Handle,
-    input: Result<Attributes>,
-) -> Result<Attributes> {
+    input: Result<FileAttributes>,
+) -> Result<FileAttributes> {
     let attrs = input.map_err(|error| {
         if error.0 == NOENT {
             NfsError(STALE)
@@ -49,26 +53,26 @@ pub(in crate::server) fn directory(
     fs: &dyn FileSystem,
     p: &Principal,
     bits: u32,
-) -> Result<Attributes> {
+) -> Result<FileAttributes> {
     let attrs = attrs(current, fs)?;
-    if attrs.kind != Kind::Directory {
+    if attrs.kind != FileKind::Directory {
         return Err(NfsError(NOTDIR));
     }
     access(&attrs, p, bits)?;
     Ok(attrs)
 }
 
-pub(in crate::server) fn regular(attrs: &Attributes) -> Result<()> {
-    if attrs.kind == Kind::Directory {
+pub(in crate::server) fn regular(attrs: &FileAttributes) -> Result<()> {
+    if attrs.kind == FileKind::Directory {
         Err(NfsError(ISDIR))
-    } else if attrs.kind != Kind::File {
+    } else if attrs.kind != FileKind::File {
         Err(NfsError(INVAL))
     } else {
         Ok(())
     }
 }
 
-pub(in crate::server) fn access(attrs: &Attributes, p: &Principal, bits: u32) -> Result<()> {
+pub(in crate::server) fn access(attrs: &FileAttributes, p: &Principal, bits: u32) -> Result<()> {
     if p.uid == 0 {
         return Ok(());
     }
@@ -95,10 +99,10 @@ pub(in crate::server) fn writable(config: &Config) -> Result<()> {
 }
 
 pub(in crate::server) fn create_attrs(
-    parent: &Attributes,
-    set: &mut SetAttributes,
+    parent: &FileAttributes,
+    set: &mut FileSetAttributes,
     p: &Principal,
-    kind: Kind,
+    kind: FileKind,
 ) -> Result<()> {
     if p.uid != 0 && set.uid.is_some_and(|uid| uid != p.uid) {
         return Err(NfsError(PERM));
@@ -116,22 +120,24 @@ pub(in crate::server) fn create_attrs(
     } else {
         set.gid.unwrap_or(p.gid)
     });
-    let mode = set.mode.unwrap_or(if kind == Kind::Directory {
+    let mode = set.mode.unwrap_or(if kind == FileKind::Directory {
         0o700
     } else {
         0o600
     });
-    set.mode = Some(if kind == Kind::Directory && parent.mode & 0o2000 != 0 {
-        mode | 0o2000
-    } else {
-        mode
-    });
+    set.mode = Some(
+        if kind == FileKind::Directory && parent.mode & 0o2000 != 0 {
+            mode | 0o2000
+        } else {
+            mode
+        },
+    );
     Ok(())
 }
 
 pub(in crate::server) fn setattr_allowed(
-    attrs: &Attributes,
-    set: &SetAttributes,
+    attrs: &FileAttributes,
+    set: &FileSetAttributes,
     p: &Principal,
 ) -> Result<()> {
     if set.size.is_some() {
@@ -197,7 +203,7 @@ pub(in crate::server) fn decode_handle(
 }
 
 pub(in crate::server) fn check_read(
-    attrs: &Attributes,
+    attrs: &FileAttributes,
     state: &mut State,
     id: StateId,
     principal: &Principal,
@@ -209,7 +215,7 @@ pub(in crate::server) fn check_read(
 
 pub(in crate::server) fn check_io(
     state: &mut State,
-    attrs: &Attributes,
+    attrs: &FileAttributes,
     id: StateId,
     p: &Principal,
     write: bool,
@@ -260,7 +266,7 @@ pub(in crate::server) fn check_io(
 
 pub(in crate::server) fn authorize_write(
     state: &mut State,
-    attrs: &Attributes,
+    attrs: &FileAttributes,
     id: StateId,
     principal: &Principal,
 ) -> Result<()> {
@@ -271,7 +277,7 @@ pub(in crate::server) fn authorize_write(
 
 pub(in crate::server) fn write_file_sync(
     fs: &dyn FileSystem,
-    attrs: &Attributes,
+    attrs: &FileAttributes,
     offset: u64,
     bytes: &[u8],
 ) -> Result<usize> {

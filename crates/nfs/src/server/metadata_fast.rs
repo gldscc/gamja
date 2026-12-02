@@ -4,10 +4,11 @@ use super::{
     operations::{self, Handle, OpResult},
 };
 use crate::{
-    filesystem::{Attributes, FileSystem, Kind},
+    filesystem::FileSystem,
     rpc::{self, Principal},
     wire::{attributes, *},
 };
+use contracts::files::{FileAttributes, FileKind};
 use model::io::trace::{Stage, Trace};
 use std::{io, sync::atomic::Ordering};
 
@@ -342,7 +343,7 @@ fn op_readdir(input: &mut Decoder<'_>, ctx: &MetadataContext<'_>) -> OpResult {
 
 fn op_readlink(ctx: &MetadataContext<'_>) -> OpResult {
     let attrs = operations::attrs(ctx.handles.current, ctx.fs)?;
-    if attrs.kind != Kind::Symlink {
+    if attrs.kind != FileKind::Symlink {
         return Err(INVAL.into());
     }
     let target = ctx.fs.readlink(attrs.inode)?;
@@ -354,7 +355,11 @@ fn op_readlink(ctx: &MetadataContext<'_>) -> OpResult {
     Ok(out)
 }
 
-fn encode_attrs(requested: u64, attrs: &Attributes, ctx: &MetadataContext<'_>) -> Result<Encoder> {
+fn encode_attrs(
+    requested: u64,
+    attrs: &FileAttributes,
+    ctx: &MetadataContext<'_>,
+) -> Result<Encoder> {
     let signed = if requested & FILEHANDLE_ATTR != 0 {
         Some(ctx.sign_handle((attrs.inode, attrs.generation)))
     } else {
@@ -415,17 +420,15 @@ fn verify_handle(bytes: &[u8], secret: &[u8; 32], export: [u8; 16]) -> Result<Ha
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        filesystem::SetAttributes,
-        server::{
-            Config, Server, operations,
-            pair::tests::{
-                Fixture,
-                support::{MemoryFs, WriteGate},
-            },
-            worker,
+    use crate::server::{
+        Config, Server, operations,
+        pair::tests::{
+            Fixture,
+            support::{MemoryFs, WriteGate},
         },
+        worker,
     };
+    use contracts::files::FileSetAttributes;
     use nfs_v4::{
         ArgOp, AttrRequest, CompoundArgs, CompoundRes, OpenClaim4, OpenFlag4, OpenOwner4, ResOpData,
     };
@@ -505,8 +508,8 @@ mod tests {
             .create(
                 1,
                 "sub",
-                Kind::Directory,
-                &SetAttributes {
+                FileKind::Directory,
+                &FileSetAttributes {
                     mode: Some(0o755),
                     ..Default::default()
                 },
@@ -518,8 +521,8 @@ mod tests {
             .create(
                 dir,
                 "nested",
-                Kind::File,
-                &SetAttributes {
+                FileKind::File,
+                &FileSetAttributes {
                     mode: Some(0o644),
                     size: Some(42),
                     ..Default::default()
@@ -531,8 +534,8 @@ mod tests {
             .create(
                 dir,
                 "link",
-                Kind::Symlink,
-                &SetAttributes {
+                FileKind::Symlink,
+                &FileSetAttributes {
                     symlink_target: Some("nested".into()),
                     ..Default::default()
                 },
@@ -696,8 +699,8 @@ mod tests {
             .create(
                 1,
                 "alpha",
-                Kind::File,
-                &SetAttributes {
+                FileKind::File,
+                &FileSetAttributes {
                     mode: Some(0o644),
                     size: Some(123),
                     ..Default::default()

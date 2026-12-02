@@ -14,12 +14,11 @@ pub use branch::{
 };
 
 use contracts::{
-    BlobPort, NamespacePort, ObjectPublication, ObjectService, branch::BranchSelector,
+    BlobPort, NamespacePort, ObjectPublication, ObjectService,
+    branch::BranchSelector,
+    files::{FileAttributes, FileKind},
 };
-use filesystem::{
-    FileSystem,
-    model::{Attributes, Kind},
-};
+use filesystem::FileSystem;
 use model::{
     ChunkId, DatasetId, Error, FileReference, ObjectCondition, ObjectInfo, ObjectPage, Result,
 };
@@ -69,7 +68,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
         Ok(())
     }
 
-    pub(crate) fn reference(&self, attributes: &Attributes) -> FileReference {
+    pub(crate) fn reference(&self, attributes: &FileAttributes) -> FileReference {
         FileReference {
             export_id: self.export_id,
             inode: attributes.inode,
@@ -81,7 +80,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
     pub(crate) fn describe(
         &self,
         key: &str,
-        attributes: &Attributes,
+        attributes: &FileAttributes,
         hash: Option<ChunkId>,
         metadata: Vec<u8>,
     ) -> Result<ObjectInfo> {
@@ -96,11 +95,11 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
         )
     }
 
-    pub(crate) fn file_attributes(&self, key: &str) -> Result<Attributes> {
+    pub(crate) fn file_attributes(&self, key: &str) -> Result<FileAttributes> {
         let (parent, name) = self.resolve_parent(key, false)?;
         let inode = self.filesystem.lookup(parent, name).map_err(map_error)?;
         let attributes = self.filesystem.getattr(inode).map_err(map_error)?;
-        if attributes.kind != Kind::File {
+        if attributes.kind != FileKind::File {
             return Err(Error::NotFound);
         }
         Ok(attributes)

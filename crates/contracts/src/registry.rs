@@ -1,7 +1,41 @@
 //! Registry metadata boundaries. Bodies/layers remain in the content store and are never enumerated in RAM.
 use model::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// Per-repository pull/push/delete permission grant inside a [`RegistryRole`].
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryGrant {
+    pub repository: String,
+    #[serde(default)]
+    pub pull: bool,
+    #[serde(default)]
+    pub push: bool,
+    #[serde(default)]
+    pub delete: bool,
+}
+
+/// Declarative OCI container-registry RBAC role mapping external identities to repository grants.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryRole {
+    pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub subjects_any: Vec<String>,
+    #[serde(default)]
+    pub groups_any: Vec<String>,
+    #[serde(default)]
+    pub roles_any: Vec<String>,
+    #[serde(default)]
+    pub allow_any_authenticated: bool,
+    #[serde(default)]
+    pub catalog: bool,
+    #[serde(default)]
+    pub repositories: Vec<RepositoryGrant>,
+}
 #[derive(Serialize)]
 pub struct Page<T> {
     pub items: Vec<T>,

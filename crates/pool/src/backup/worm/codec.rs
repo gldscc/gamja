@@ -6,7 +6,7 @@ use super::{
     SealWormSnapshotReq,
     roots::{worm_blk_key, worm_obj_key, worm_pin_key, worm_snap_key},
 };
-use crate::backup::{BackupObjectInput, validate_snapshot_id};
+use crate::backup::{BackupObjectEntry, BackupObjectInput, BlockExtent, validate_snapshot_id};
 use contracts::security_shield::{MAX_SHIELD_ID_BYTES, MAX_SHIELD_TEXT_BYTES, WormLockRecord};
 use model::{
     Error, Result,
@@ -92,24 +92,12 @@ impl Decode for WormSnapshotHeader {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct WormExtent {
-    pub(super) offset: u64,
-    pub(super) len: u32,
-    pub(super) blake3: [u8; 32],
+fn parse_blake3_hex(hex: &str, label: &'static str) -> Result<[u8; 32]> {
+    let hash = blake3::Hash::from_hex(hex).map_err(|_| Error::InvalidArgument(label))?;
+    Ok(*hash.as_bytes())
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct WormObjectEntry {
-    pub(super) dataset_id: u64,
-    pub(super) key: String,
-    pub(super) generation: u64,
-    pub(super) total_bytes: u64,
-    pub(super) content_blake3: [u8; 32],
-    pub(super) extents: Vec<WormExtent>,
-}
-
-impl Encode for WormObjectEntry {
+impl Encode for BackupObjectEntry {
     fn encode(&self, w: &mut BinaryWriter) -> Result<()> {
         w.write_u64_le(self.dataset_id);
         w.write_str_u16(
@@ -120,7 +108,10 @@ impl Encode for WormObjectEntry {
         )?;
         w.write_u64_le(self.generation);
         w.write_u64_le(self.total_bytes);
-        w.write_bytes(&self.content_blake3);
+        w.write_bytes(&parse_blake3_hex(
+            &self.content_blake3_hex,
+            "invalid worm object content_blake3_hex",
+        )?);
         w.write_len_u32(
             self.extents.len(),
             MAX_WORM_OBJECT_EXTENTS,
@@ -130,13 +121,16 @@ impl Encode for WormObjectEntry {
         for ext in &self.extents {
             w.write_u64_le(ext.offset);
             w.write_u32_le(ext.len);
-            w.write_bytes(&ext.blake3);
+            w.write_bytes(&parse_blake3_hex(
+                &ext.blake3_hex,
+                "invalid worm extent blake3_hex",
+            )?);
         }
         Ok(())
     }
 }
 
-impl Decode for WormObjectEntry {
+impl Decode for BackupObjectEntry {
     fn decode(r: &mut BinaryReader<'_>) -> Result<Self> {
         let dataset_id = r.read_u64_le()?;
         let key = r
@@ -144,18 +138,22 @@ impl Decode for WormObjectEntry {
             .to_owned();
         let generation = r.read_u64_le()?;
         let total_bytes = r.read_u64_le()?;
-        let content_blake3 = r.read_bytes::<32>()?;
+        let content_blake3_hex = blake3::Hash::from_bytes(r.read_bytes::<32>()?)
+            .to_hex()
+            .to_string();
         let extent_count =
             r.read_len_u32(MAX_WORM_OBJECT_EXTENTS, "worm extents", Endian::Little)?;
         let mut extents = Vec::with_capacity(extent_count);
         for _ in 0..extent_count {
             let offset = r.read_u64_le()?;
             let len = r.read_u32_le()?;
-            let blake3 = r.read_bytes::<32>()?;
-            extents.push(WormExtent {
+            let blake3_hex = blake3::Hash::from_bytes(r.read_bytes::<32>()?)
+                .to_hex()
+                .to_string();
+            extents.push(BlockExtent {
                 offset,
                 len,
-                blake3,
+                blake3_hex,
             });
         }
         Ok(Self {
@@ -163,7 +161,7 @@ impl Decode for WormObjectEntry {
             key,
             generation,
             total_bytes,
-            content_blake3,
+            content_blake3_hex,
             extents,
         })
     }
@@ -319,7 +317,7 @@ pub(super) fn decode_worm_snapshot_header(bytes: &[u8]) -> Result<WormSnapshotHe
     )
 }
 
-pub(super) fn encode_worm_object_entry(entry: &WormObjectEntry) -> Result<Vec<u8>> {
+pub(super) fn encode_worm_object_entry(entry: &BackupObjectEntry) -> Result<Vec<u8>> {
     let hint = 62 + entry.key.len() + entry.extents.len().saturating_mul(44);
     let frame = encode_sealed_frame(
         WORM_OBJ_MAGIC,
@@ -336,7 +334,7 @@ pub(super) fn encode_worm_object_entry(entry: &WormObjectEntry) -> Result<Vec<u8
     Ok(frame)
 }
 
-pub(super) fn decode_worm_object_entry(bytes: &[u8]) -> Result<WormObjectEntry> {
+pub(super) fn decode_worm_object_entry(bytes: &[u8]) -> Result<BackupObjectEntry> {
     if bytes.len() > MAX_WORM_OBJ_ENTRY_BYTES {
         return Err(Error::Corruption(
             "corrupt WORM object entry: exceeds 4 MiB bound".into(),
@@ -405,30 +403,30 @@ pub(super) fn encode_worm_objects(
     let mut manifest_hasher = blake3::Hasher::new();
 
     for (idx, obj) in sorted_objects.iter().enumerate() {
-        let content_hash = *blake3::hash(&obj.payload).as_bytes();
+        let content_blake3_hex = blake3::hash(&obj.payload).to_hex().to_string();
         let mut extents = Vec::new();
         let mut offset = 0u64;
         for block in obj.payload.chunks(WORM_BLOCK_BYTES) {
             let digest = blake3::hash(block);
             let hash_bytes = *digest.as_bytes();
+            let hex = digest.to_hex().to_string();
             let len = block.len() as u32;
-            extents.push(WormExtent {
+            if seen_blocks.insert(hash_bytes) {
+                kv_writes.push((worm_blk_key(lock_id, &hex), block.to_vec()));
+            }
+            extents.push(BlockExtent {
                 offset,
                 len,
-                blake3: hash_bytes,
+                blake3_hex: hex,
             });
             offset += u64::from(len);
-            if seen_blocks.insert(hash_bytes) {
-                let hex = digest.to_hex();
-                kv_writes.push((worm_blk_key(lock_id, hex.as_str()), block.to_vec()));
-            }
         }
-        let entry = WormObjectEntry {
+        let entry = BackupObjectEntry {
             dataset_id: obj.dataset_id,
             key: obj.key.clone(),
             generation: obj.generation,
             total_bytes: obj.payload.len() as u64,
-            content_blake3: content_hash,
+            content_blake3_hex,
             extents,
         };
         let encoded_entry = encode_worm_object_entry(&entry)?;
@@ -475,7 +473,7 @@ pub(super) fn append_manifest_and_pin_writes(
 pub(super) fn verify_and_assemble_object(
     snap: &Snapshot,
     lock_id: &str,
-    entry: &WormObjectEntry,
+    entry: &BackupObjectEntry,
 ) -> Result<Vec<u8>> {
     let mut buf = Vec::with_capacity(entry.total_bytes as usize);
     let mut expected_offset = 0u64;
@@ -486,11 +484,13 @@ pub(super) fn verify_and_assemble_object(
                 entry.key
             )));
         }
-        let hex = blake3::Hash::from_bytes(ext.blake3).to_hex();
         let blk_raw = snap
-            .get(&worm_blk_key(lock_id, hex.as_str()))?
+            .get(&worm_blk_key(lock_id, &ext.blake3_hex))?
             .ok_or_else(|| {
-                Error::Corruption(format!("missing WORM chunk {} for '{}'", hex, entry.key))
+                Error::Corruption(format!(
+                    "missing WORM chunk {} for '{}'",
+                    ext.blake3_hex, entry.key
+                ))
             })?;
         if blk_raw.len() != ext.len as usize {
             return Err(Error::Corruption(format!(
@@ -498,7 +498,7 @@ pub(super) fn verify_and_assemble_object(
                 entry.key
             )));
         }
-        if blake3::hash(&blk_raw).as_bytes() != &ext.blake3 {
+        if blake3::hash(&blk_raw).to_hex().as_str() != ext.blake3_hex {
             return Err(Error::Corruption(format!(
                 "WORM chunk BLAKE3 mismatch for '{}'",
                 entry.key
@@ -513,7 +513,7 @@ pub(super) fn verify_and_assemble_object(
             entry.key
         )));
     }
-    if blake3::hash(&buf).as_bytes() != &entry.content_blake3 {
+    if blake3::hash(&buf).to_hex().as_str() != entry.content_blake3_hex {
         return Err(Error::Corruption(format!(
             "WORM restored object '{}' content BLAKE3 mismatch",
             entry.key
@@ -604,27 +604,54 @@ mod tests {
             Err(Error::Corruption(_))
         ));
 
-        let entry = WormObjectEntry {
+        let content_digest = blake3::hash(b"object-body");
+        let blk0_digest = blake3::hash(b"blk-0");
+        let blk1_digest = blake3::hash(b"blk-1");
+        let entry = BackupObjectEntry {
             dataset_id: 7,
             key: "ledger/2026.csv".into(),
             generation: 11,
             total_bytes: 65_536,
-            content_blake3: *blake3::hash(b"object-body").as_bytes(),
+            content_blake3_hex: content_digest.to_hex().to_string(),
             extents: vec![
-                WormExtent {
+                BlockExtent {
                     offset: 0,
                     len: 32_768,
-                    blake3: *blake3::hash(b"blk-0").as_bytes(),
+                    blake3_hex: blk0_digest.to_hex().to_string(),
                 },
-                WormExtent {
+                BlockExtent {
                     offset: 32_768,
                     len: 32_768,
-                    blake3: *blake3::hash(b"blk-1").as_bytes(),
+                    blake3_hex: blk1_digest.to_hex().to_string(),
                 },
             ],
         };
         let obj_bytes = encode_worm_object_entry(&entry)?;
         assert_eq!(&obj_bytes[..4], WORM_OBJ_MAGIC);
+        // Verify exact Stage 3 WMO1 binary wire layout (magic + v1 + raw 32-byte digests + trailer).
+        let mut expected_body = BinaryWriter::with_capacity(160);
+        expected_body.write_u16_le(WORM_OBJ_VERSION);
+        expected_body.write_u64_le(7);
+        expected_body.write_str_u16(
+            "ledger/2026.csv",
+            MAX_WORM_OBJECT_KEY_BYTES,
+            "key",
+            Endian::Little,
+        )?;
+        expected_body.write_u64_le(11);
+        expected_body.write_u64_le(65_536);
+        expected_body.write_bytes(content_digest.as_bytes());
+        expected_body.write_u32_le(2);
+        expected_body.write_u64_le(0);
+        expected_body.write_u32_le(32_768);
+        expected_body.write_bytes(blk0_digest.as_bytes());
+        expected_body.write_u64_le(32_768);
+        expected_body.write_u32_le(32_768);
+        expected_body.write_bytes(blk1_digest.as_bytes());
+        assert_eq!(
+            obj_bytes,
+            seal_blake3_frame(WORM_OBJ_MAGIC, &expected_body.into_bytes())
+        );
         assert_eq!(decode_worm_object_entry(&obj_bytes)?, entry);
         for cut in [
             0,

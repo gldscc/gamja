@@ -1,5 +1,6 @@
 use super::*;
 use crate::directory::common::*;
+use contracts::files::FileKind;
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub(crate) fn retire_stage(&self, inode: u64) -> Result<()> {
         let _ns = self.namespace.lock().map_err(|_| Error::Resource)?;
@@ -89,7 +90,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             for (name, id, cookie) in rows {
                 let mut node = node_in(&tx, id)?;
                 erase_entry(&tx, root, &name, cookie)?;
-                if node.attrs.kind == Kind::Directory {
+                if node.attrs.kind == FileKind::Directory {
                     node.attrs.nlink = 0;
                     retire_in(&tx, id)?;
                 } else {

@@ -21,10 +21,9 @@
 //! at `nfs::filesystem`) so callers using `use nfs::filesystem::*;` experience no method-name
 //! ambiguity with [`super::FileSystem`].
 
-use super::{
-    Attributes, DirectoryPage, FileSystem, Kind, PreparedWriteBatch, ReadPreparation, SetAttributes,
-};
+use super::{FileSystem, PreparedWriteBatch, ReadPreparation};
 use crate::wire::Result;
+use contracts::files::{DirPage, FileAttributes, FileKind, FileSetAttributes};
 
 /// Export identity, root inode, read-only namespace lookup, directory listing, and `readlink`.
 pub trait NfsDirectoryRead: Send + Sync + 'static {
@@ -36,7 +35,7 @@ pub trait NfsDirectoryRead: Send + Sync + 'static {
     fn lookup(&self, directory: u64, name: &str) -> Result<u64>;
     fn parent(&self, inode: u64) -> Result<u64>;
     /// Cookies must be nonzero and stable for an unchanged directory; at most `limit` entries.
-    fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirectoryPage>;
+    fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage>;
     fn readlink(&self, inode: u64) -> Result<String>;
 }
 
@@ -46,8 +45,8 @@ pub trait NfsDirectoryMut: Send + Sync + 'static {
         &self,
         directory: u64,
         name: &str,
-        kind: Kind,
-        attributes: &SetAttributes,
+        kind: FileKind,
+        attributes: &FileSetAttributes,
         exclusive_verifier: Option<[u8; 8]>,
     ) -> Result<u64>;
     fn remove(&self, directory: u64, name: &str) -> Result<()>;
@@ -63,8 +62,8 @@ pub trait NfsDirectoryMut: Send + Sync + 'static {
 
 /// Inode metadata (`getattr`/`setattr`) and open-handle reference lifecycle (`open`/`close`).
 pub trait NfsMetadata: Send + Sync + 'static {
-    fn getattr(&self, inode: u64) -> Result<Attributes>;
-    fn setattr(&self, inode: u64, attributes: &SetAttributes) -> Result<()>;
+    fn getattr(&self, inode: u64) -> Result<FileAttributes>;
+    fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> Result<()>;
     /// Backend may defer unlink reclamation while these references are held.
     fn open(&self, inode: u64) -> Result<()>;
     fn close(&self, inode: u64) -> Result<()>;
@@ -175,7 +174,7 @@ impl<T: FileSystem + ?Sized> NfsDirectoryRead for T {
         FileSystem::parent(self, inode)
     }
 
-    fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirectoryPage> {
+    fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage> {
         FileSystem::readdir(self, directory, after_cookie, limit)
     }
 
@@ -189,8 +188,8 @@ impl<T: FileSystem + ?Sized> NfsDirectoryMut for T {
         &self,
         directory: u64,
         name: &str,
-        kind: Kind,
-        attributes: &SetAttributes,
+        kind: FileKind,
+        attributes: &FileSetAttributes,
         exclusive_verifier: Option<[u8; 8]>,
     ) -> Result<u64> {
         FileSystem::create(self, directory, name, kind, attributes, exclusive_verifier)
@@ -216,11 +215,11 @@ impl<T: FileSystem + ?Sized> NfsDirectoryMut for T {
 }
 
 impl<T: FileSystem + ?Sized> NfsMetadata for T {
-    fn getattr(&self, inode: u64) -> Result<Attributes> {
+    fn getattr(&self, inode: u64) -> Result<FileAttributes> {
         FileSystem::getattr(self, inode)
     }
 
-    fn setattr(&self, inode: u64, attributes: &SetAttributes) -> Result<()> {
+    fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> Result<()> {
         FileSystem::setattr(self, inode, attributes)
     }
 
@@ -338,7 +337,7 @@ impl<T: NfsFilesystem> FileSystem for ComposedFileSystem<T> {
         NfsDirectoryRead::root(&self.0)
     }
 
-    fn getattr(&self, inode: u64) -> Result<Attributes> {
+    fn getattr(&self, inode: u64) -> Result<FileAttributes> {
         NfsMetadata::getattr(&self.0, inode)
     }
 
@@ -350,7 +349,7 @@ impl<T: NfsFilesystem> FileSystem for ComposedFileSystem<T> {
         NfsDirectoryRead::parent(&self.0, inode)
     }
 
-    fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirectoryPage> {
+    fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage> {
         NfsDirectoryRead::readdir(&self.0, directory, after_cookie, limit)
     }
 
@@ -358,8 +357,8 @@ impl<T: NfsFilesystem> FileSystem for ComposedFileSystem<T> {
         &self,
         directory: u64,
         name: &str,
-        kind: Kind,
-        attributes: &SetAttributes,
+        kind: FileKind,
+        attributes: &FileSetAttributes,
         exclusive_verifier: Option<[u8; 8]>,
     ) -> Result<u64> {
         NfsDirectoryMut::create(
@@ -451,7 +450,7 @@ impl<T: NfsFilesystem> FileSystem for ComposedFileSystem<T> {
         NfsBatchWrite::prepare_write_group(&self.0, writes)
     }
 
-    fn setattr(&self, inode: u64, attributes: &SetAttributes) -> Result<()> {
+    fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> Result<()> {
         NfsMetadata::setattr(&self.0, inode, attributes)
     }
 
@@ -479,26 +478,24 @@ impl<T: NfsFilesystem> FileSystem for ComposedFileSystem<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        filesystem::Time,
-        wire::{NOENT, NfsError, ROFS},
-    };
+    use crate::wire::{NOENT, NfsError, ROFS};
+    use contracts::files::FileTime;
     use std::sync::Arc;
 
-    fn root_attrs(inode: u64) -> Attributes {
-        Attributes {
+    fn root_attrs(inode: u64) -> FileAttributes {
+        FileAttributes {
             inode,
             generation: 1,
-            kind: Kind::Directory,
+            kind: FileKind::Directory,
             size: 0,
             mode: 0o755,
             uid: 0,
             gid: 0,
             nlink: 2,
             change: 1,
-            atime: Time::default(),
-            mtime: Time::default(),
-            ctime: Time::default(),
+            atime: FileTime::default(),
+            mtime: FileTime::default(),
+            ctime: FileTime::default(),
             exclusive_verifier: None,
         }
     }
@@ -512,7 +509,7 @@ mod tests {
         fn root(&self) -> u64 {
             1
         }
-        fn getattr(&self, inode: u64) -> Result<Attributes> {
+        fn getattr(&self, inode: u64) -> Result<FileAttributes> {
             Ok(root_attrs(inode))
         }
         fn lookup(&self, _: u64, _: &str) -> Result<u64> {
@@ -521,8 +518,8 @@ mod tests {
         fn parent(&self, _: u64) -> Result<u64> {
             Ok(1)
         }
-        fn readdir(&self, _: u64, _: u64, _: usize) -> Result<DirectoryPage> {
-            Ok(DirectoryPage {
+        fn readdir(&self, _: u64, _: u64, _: usize) -> Result<DirPage> {
+            Ok(DirPage {
                 entries: vec![],
                 eof: true,
             })
@@ -531,8 +528,8 @@ mod tests {
             &self,
             _: u64,
             _: &str,
-            _: Kind,
-            _: &SetAttributes,
+            _: FileKind,
+            _: &FileSetAttributes,
             _: Option<[u8; 8]>,
         ) -> Result<u64> {
             Err(NfsError(ROFS))
@@ -549,7 +546,7 @@ mod tests {
         fn write(&self, _: u64, _: u64, _: &[u8]) -> Result<usize> {
             Err(NfsError(ROFS))
         }
-        fn setattr(&self, _: u64, _: &SetAttributes) -> Result<()> {
+        fn setattr(&self, _: u64, _: &FileSetAttributes) -> Result<()> {
             Err(NfsError(ROFS))
         }
         fn commit(&self, _: u64, _: u64, _: u32) -> Result<()> {
@@ -584,8 +581,8 @@ mod tests {
         fn parent(&self, _: u64) -> Result<u64> {
             Ok(2)
         }
-        fn readdir(&self, _: u64, _: u64, _: usize) -> Result<DirectoryPage> {
-            Ok(DirectoryPage {
+        fn readdir(&self, _: u64, _: u64, _: usize) -> Result<DirPage> {
+            Ok(DirPage {
                 entries: vec![],
                 eof: true,
             })
@@ -600,8 +597,8 @@ mod tests {
             &self,
             _: u64,
             _: &str,
-            _: Kind,
-            _: &SetAttributes,
+            _: FileKind,
+            _: &FileSetAttributes,
             _: Option<[u8; 8]>,
         ) -> Result<u64> {
             Err(NfsError(ROFS))
@@ -618,10 +615,10 @@ mod tests {
     }
 
     impl NfsMetadata for SegregatedFs {
-        fn getattr(&self, inode: u64) -> Result<Attributes> {
+        fn getattr(&self, inode: u64) -> Result<FileAttributes> {
             Ok(root_attrs(inode))
         }
-        fn setattr(&self, _: u64, _: &SetAttributes) -> Result<()> {
+        fn setattr(&self, _: u64, _: &FileSetAttributes) -> Result<()> {
             Err(NfsError(ROFS))
         }
         fn open(&self, _: u64) -> Result<()> {
@@ -661,8 +658,8 @@ mod tests {
         fn parent(&self, _: u64) -> Result<u64> {
             Ok(11)
         }
-        fn readdir(&self, _: u64, _: u64, _: usize) -> Result<DirectoryPage> {
-            Ok(DirectoryPage {
+        fn readdir(&self, _: u64, _: u64, _: usize) -> Result<DirPage> {
+            Ok(DirPage {
                 entries: vec![],
                 eof: true,
             })

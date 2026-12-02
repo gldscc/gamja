@@ -1,5 +1,6 @@
 //! Linux-style machine clientids with independently authenticated AUTH_SYS users.
 use crate::support::*;
+use contracts::files::{FileKind, FileSetAttributes};
 use nfs::{Config, Server, filesystem::*, wire};
 use nfs_v4::{
     ArgOp, AttrRequest, Fattr4, LockOwner4, LockType4, OpenClaim4, OpenFlag4, OpenOwner4, ResOpData,
@@ -8,13 +9,13 @@ use std::{sync::Arc, time::Duration};
 
 fn fs_mode_666() -> Arc<MemoryFs> {
     let fs = Arc::new(MemoryFs::new());
-    let sa = SetAttributes {
+    let sa = FileSetAttributes {
         uid: Some(501),
         gid: Some(501),
         mode: Some(0o666),
         ..Default::default()
     };
-    fs.create(1, "file", Kind::File, &sa, None).unwrap();
+    fs.create(1, "file", FileKind::File, &sa, None).unwrap();
     fs
 }
 

@@ -53,7 +53,7 @@ pub(crate) async fn get(
         content_length: Some(length as i64),
         content_type: Some(req.input.response_content_type.unwrap_or(meta.content_type)),
         content_encoding,
-        metadata: Some(meta.metadata),
+        metadata: Some(meta.metadata.into_iter().collect()),
         e_tag: Some(etag),
         last_modified: Some(timestamp(meta.modified)),
         accept_ranges: Some("bytes".to_owned()),
@@ -131,7 +131,7 @@ pub(crate) async fn head(
             false,
         )?
         .or(meta.content_encoding),
-        metadata: Some(meta.metadata),
+        metadata: Some(meta.metadata.into_iter().collect()),
         e_tag: Some(etag.clone()),
         last_modified: Some(timestamp(meta.modified)),
         accept_ranges: Some("bytes".to_owned()),

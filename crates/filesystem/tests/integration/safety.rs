@@ -1,9 +1,7 @@
 use crate::support::{self, *};
 use contracts::BlobPort;
-use filesystem::{
-    AtomicBlockPlan, AtomicBlockWriter, FileSystem,
-    model::{Error, Kind, SetAttributes},
-};
+use contracts::files::{FileKind, FileSetAttributes};
+use filesystem::{AtomicBlockPlan, AtomicBlockWriter, FileSystem, model::Error};
 use metadata::MetadataStore;
 use model::{DatasetId, OperationDecision, OperationId, PreparedReceipt, Result};
 use std::{
@@ -81,13 +79,13 @@ fn fault_fs(root: &Path) -> (FileSystem<MetadataStore, FaultBlob>, Arc<FaultBlob
     (fs, blob)
 }
 fn mk<B: BlobPort>(fs: &FileSystem<MetadataStore, B>, name: &str) -> u64 {
-    fs.create_node(1, name, Kind::File, &Default::default(), None)
+    fs.create_node(1, name, FileKind::File, &Default::default(), None)
         .unwrap()
 }
 fn set_sz<B: BlobPort>(fs: &FileSystem<MetadataStore, B>, inode: u64, sz: usize) {
     fs.setattr(
         inode,
-        &SetAttributes {
+        &FileSetAttributes {
             size: Some(sz as u64),
             ..Default::default()
         },
@@ -151,7 +149,7 @@ fn prepare_finalize_abort_reconcile_misrouted_receipt_and_orphan_grace() {
             fs.root(),
             "bounded",
             &mut bounded_src.as_slice(),
-            filesystem::model::EntryCondition::Any,
+            contracts::files::EntryCondition::Any,
             &[],
         )
         .unwrap();

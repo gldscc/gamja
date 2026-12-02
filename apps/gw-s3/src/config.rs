@@ -46,19 +46,6 @@ const fn default_multipart_ttl_secs() -> u64 {
     3600
 }
 
-/// Optional static SigV4 credential for direct/dev setups (in addition to `auth::Authority`).
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct StaticCredential {
-    pub access_key: String,
-    pub secret_key: String,
-    pub buckets: Vec<String>,
-    #[serde(default = "default_true")]
-    pub read: bool,
-    #[serde(default = "default_true")]
-    pub write: bool,
-}
-
 /// Optional TOML bootstrap block (env `GAMJA_CONTROLLER` / `GAMJA_AGENT` takes precedence).
 pub type BootstrapSettings = transport::BootstrapSettings;
 
@@ -70,7 +57,7 @@ pub type AuthSettings = auth::OriginAuthFileSettings;
 #[derive(Clone, Debug)]
 pub struct S3AuthAccessConfig {
     pub buckets: BTreeMap<String, u64>,
-    pub static_credentials: Vec<StaticCredential>,
+    pub static_credentials: Vec<s3::Credential>,
     pub use_identity_authority: bool,
     pub auth: AuthSettings,
 }
@@ -158,7 +145,7 @@ impl S3TransferLimits {
 fn validate_s3_auth_access(
     use_identity_authority: bool,
     auth: &AuthSettings,
-    static_credentials: &[StaticCredential],
+    static_credentials: &[s3::Credential],
 ) -> Result<()> {
     if use_identity_authority {
         auth.to_auth_config()?;
@@ -184,7 +171,7 @@ pub struct S3GatewayConfig {
     #[serde(default)]
     pub buckets: BTreeMap<String, u64>,
     #[serde(default)]
-    pub static_credentials: Vec<StaticCredential>,
+    pub static_credentials: Vec<s3::Credential>,
     #[serde(default = "default_true")]
     pub use_identity_authority: bool,
     #[serde(default)]
@@ -393,7 +380,7 @@ impl S3GatewayConfig {
                 .get("GAMJA_S3_STATIC_BUCKETS")
                 .map(|b| split_csv_entries(&b))
                 .unwrap_or_default();
-            self.static_credentials.push(StaticCredential {
+            self.static_credentials.push(s3::Credential {
                 access_key: ak,
                 secret_key: sk,
                 buckets,

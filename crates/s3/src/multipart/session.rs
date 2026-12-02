@@ -15,7 +15,8 @@ pub(crate) async fn create(
         .and_then(|i| i.metadata.clone());
     let principal = crate::authentication::owner(&gateway.state, &req)?;
     let dataset = authorize(&gateway.state, &req, &req.input.bucket, true)?;
-    let metadata = req.input.metadata.unwrap_or_default();
+    let metadata: BTreeMap<String, String> =
+        req.input.metadata.unwrap_or_default().into_iter().collect();
     let content_encoding = validate_create_request(
         &req.headers,
         &req.input.key,

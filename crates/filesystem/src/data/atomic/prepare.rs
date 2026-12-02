@@ -1,4 +1,5 @@
 use super::{batch::MAX_BATCH_BLOCKS, *};
+use contracts::files::{FileAttributes, FileKind};
 
 #[derive(Clone, Copy, Default)]
 struct Target {
@@ -80,8 +81,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 None => {
                     let node = self.node(inode)?;
                     match node.attrs.kind {
-                        Kind::File => node.attrs.generation,
-                        Kind::Directory => return Err(Error::IsDirectory),
+                        FileKind::File => node.attrs.generation,
+                        FileKind::Directory => return Err(Error::IsDirectory),
                         _ => return Err(Error::Invalid),
                     }
                 }
@@ -127,7 +128,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn publish_prepared_checked(
         &self,
         prepared: PreparedBatch,
-        mut check: impl FnMut(&Attributes) -> Result<()>,
+        mut check: impl FnMut(&FileAttributes) -> Result<()>,
     ) -> Result<Vec<usize>> {
         self.publish_prepared_group_checked(prepared, |_, attrs| check(attrs))
             .map_err(|failure| match failure {
@@ -142,7 +143,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn publish_prepared_group_checked(
         &self,
         mut prepared: PreparedBatch,
-        mut check: impl FnMut(u64, &Attributes) -> Result<()>,
+        mut check: impl FnMut(u64, &FileAttributes) -> Result<()>,
     ) -> std::result::Result<Vec<usize>, PreparedGroupError> {
         if prepared.dataset != self.dataset
             || prepared.export != self.export_id()?
@@ -211,7 +212,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                             {
                                 return Err(reject(Error::Stale));
                             }
-                            if node.attrs.kind != Kind::File {
+                            if node.attrs.kind != FileKind::File {
                                 return Err(reject(Error::Invalid));
                             }
                             check(t.inode, &node.attrs).map_err(reject)?;

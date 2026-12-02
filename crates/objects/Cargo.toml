@@ -6,7 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-contracts = { path = "../contracts", features = ["object"] }
+contracts = { path = "../contracts", features = ["object", "files"] }
 model = { path = "../model" }
 filesystem = { path = "../filesystem" }
 

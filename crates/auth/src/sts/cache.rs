@@ -7,19 +7,20 @@ use arc_swap::ArcSwap;
 #[cfg(test)]
 use model::time::Clock;
 use model::{RwLockExt, cache::ShardedClockCache};
+#[cfg(test)]
+use std::time::Instant;
 use std::{
     collections::HashMap,
     sync::{
         Arc, RwLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// Default TTL for cached verified STS signing sessions.
 const STS_SESSION_CACHE_TTL: Duration = Duration::from_secs(5);
 const MIN_STS_SESSION_CACHE_CAPACITY: usize = 64;
-#[cfg_attr(not(test), allow(dead_code))]
 pub(super) const MAX_STS_SESSION_CACHE_CAPACITY: usize = 4096;
 
 pub(crate) struct CachedServiceAccountInput {
@@ -46,7 +47,7 @@ pub(crate) struct CachedSigningSession {
     pub(crate) account_id: String,
     pub(crate) user_id: String,
     pub(crate) session_name: Option<String>,
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub(crate) cached_at: Instant,
 }
 
@@ -70,6 +71,7 @@ impl CachedSigningSession {
             account_id,
             user_id,
             session_name: None,
+            #[cfg(test)]
             cached_at: Instant::now(),
         }
     }

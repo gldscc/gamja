@@ -1,5 +1,6 @@
 use super::*;
-use filesystem::model::{Kind, SetAttributes};
+use contracts::files::{FileKind, FileSetAttributes};
+
 use objects::FileObjects;
 
 fn create_fs(dir: &Path) -> Arc<Fs> {
@@ -39,7 +40,7 @@ fn shared_fs_view_hash_invalidation_aba_replacement_listing_and_reopen() {
 
     fs.setattr(
         inode,
-        &SetAttributes {
+        &FileSetAttributes {
             mode: Some(0o640),
             ..Default::default()
         },
@@ -80,13 +81,13 @@ fn shared_fs_view_hash_invalidation_aba_replacement_listing_and_reopen() {
 
     // 2. Opaque version prevents ABA across remove+recreate; atomic replacement keeps old open inode readable.
     let f1 = fs
-        .create_node(1, "aba", Kind::File, &Default::default(), None)
+        .create_node(1, "aba", FileKind::File, &Default::default(), None)
         .unwrap();
     fs.write(f1, 0, b"old").unwrap();
     let old_aba = objs.head_object(DATASET, "aba").unwrap();
     fs.remove(1, "aba").unwrap();
     let f2 = fs
-        .create_node(1, "aba", Kind::File, &Default::default(), None)
+        .create_node(1, "aba", FileKind::File, &Default::default(), None)
         .unwrap();
     fs.write(f2, 0, b"new").unwrap();
     let new_aba = objs.head_object(DATASET, "aba").unwrap();

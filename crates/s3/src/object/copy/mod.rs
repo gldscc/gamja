@@ -64,7 +64,7 @@ pub(crate) async fn copy(
         .as_ref()
         .is_some_and(|directive| directive.as_str() == "REPLACE")
     {
-        meta.metadata = req.input.metadata.unwrap_or_default();
+        meta.metadata = req.input.metadata.unwrap_or_default().into_iter().collect();
         validate_metadata(&meta.metadata)?;
         meta.content_encoding = content_encoding;
         meta.content_type = req

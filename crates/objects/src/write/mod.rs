@@ -1,7 +1,8 @@
+use contracts::files::{EntryCondition, FileKind};
 use std::io::Read;
 
 use contracts::{BlobPort, NamespacePort};
-use filesystem::model::{EntryCondition, Kind};
+
 use model::{Error, ObjectCondition, ObjectInfo, Result};
 
 use crate::{FileObjects, map_error};
@@ -63,7 +64,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
             Err(error) => return Err(map_error(error)),
         };
         let attributes = self.filesystem.getattr(inode).map_err(map_error)?;
-        if attributes.kind != Kind::File {
+        if attributes.kind != FileKind::File {
             return Err(Error::NotFound);
         }
         let expected = match condition {

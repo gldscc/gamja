@@ -1,9 +1,9 @@
 use crate::{FileObjects, map_error};
-use contracts::{BlobPort, MAX_OBJECT_BATCH, NamespacePort};
-use filesystem::{
-    NativeListing, NativeListingNode,
-    model::{DirectoryEntry, Error as FilesError, Kind},
+use contracts::{
+    BlobPort, MAX_OBJECT_BATCH, NamespacePort,
+    files::{DirEntry, FileKind},
 };
+use filesystem::{NativeListing, NativeListingNode, model::Error as FilesError};
 use model::{Error, MAX_APPLICATION_METADATA_BYTES, ObjectInfo, ObjectPage, Result};
 
 const KEY_BYTES: usize = 4096;
@@ -18,8 +18,8 @@ struct Frame {
     inode: u64,
     path_len: usize,
     position: Position,
-    next: Option<DirectoryEntry>,
-    deferred: Vec<DirectoryEntry>,
+    next: Option<DirEntry>,
+    deferred: Vec<DirEntry>,
     exhausted: bool,
 }
 
@@ -59,8 +59,8 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
         // Charge the transient frontier and staged results before walking. The returned
         // ObjectPage uses its ordinary accounting after the view and this lease drop.
         let mut work = Work(4 * (limit + 1) + MAX_OBJECT_BATCH);
-        let frontier = work.0
-            * (2 * size_of::<Frame>() + 2 * size_of::<DirectoryEntry>() + 4 * (NAME_BYTES + 1));
+        let frontier =
+            work.0 * (2 * size_of::<Frame>() + 2 * size_of::<DirEntry>() + 4 * (NAME_BYTES + 1));
         let results =
             limit * (size_of::<ObjectInfo>() + KEY_BYTES + MAX_APPLICATION_METADATA_BYTES + 128);
         let _memory = match self
@@ -135,8 +135,8 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
                 continue;
             };
             match node.kind() {
-                Kind::Directory => frame.deferred.push(entry),
-                Kind::File => {
+                FileKind::Directory => frame.deferred.push(entry),
+                FileKind::File => {
                     if !path.starts_with(prefix) || path.as_str() <= after {
                         continue;
                     }
@@ -208,7 +208,7 @@ fn open_frame<M: NamespacePort, B: BlobPort>(
         if !work.step() {
             return Ok(None);
         }
-        if entry_node(view, entry.inode)?.is_some_and(|node| node.kind() == Kind::Directory) {
+        if entry_node(view, entry.inode)?.is_some_and(|node| node.kind() == FileKind::Directory) {
             frame.deferred.push(entry);
         }
     }

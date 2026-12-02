@@ -1,5 +1,6 @@
 //! Configuration for stateless `gamja-gw-registry` (TOML + environment overrides).
 
+use contracts::registry::RegistryRole;
 use gateway_kit::{
     EnvReader, GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
     GatewayRuntimeLimits, default_agent_wait_secs, default_drain_secs, default_metrics_bind,
@@ -67,38 +68,6 @@ const fn default_cdc_dedup_min_bytes() -> u64 {
     256 * 1024
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RegistryRole {
-    pub name: String,
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub subjects_any: Vec<String>,
-    #[serde(default)]
-    pub groups_any: Vec<String>,
-    #[serde(default)]
-    pub roles_any: Vec<String>,
-    #[serde(default)]
-    pub allow_any_authenticated: bool,
-    #[serde(default)]
-    pub catalog: bool,
-    #[serde(default)]
-    pub repositories: Vec<RepositoryGrant>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RepositoryGrant {
-    pub repository: String,
-    #[serde(default)]
-    pub pull: bool,
-    #[serde(default)]
-    pub push: bool,
-    #[serde(default)]
-    pub delete: bool,
-}
-
 pub type BootstrapSettings = transport::BootstrapSettings;
 
 pub type OidcSettings = auth::OidcVerifierSettings;
@@ -134,14 +103,14 @@ impl RegistryOriginSecurityConfig {
         validate_registry_proxy_exposure(bind, &self.trusted_proxy_ips, &self.trusted_proxy_cidrs)
     }
 
-    pub fn as_auth_context(&self) -> auth::AuthOriginContext<'_> {
-        auth::AuthOriginContext {
-            public_origin: &self.public_origin,
-            allow_insecure_loopback: self.allow_insecure_loopback,
-            trusted_proxy_ips: &self.trusted_proxy_ips,
-            trusted_proxy_cidrs: &self.trusted_proxy_cidrs,
-            s3_endpoint: None,
-        }
+    pub fn to_auth_network(&self) -> Result<auth::AuthNetworkConfig> {
+        auth::AuthNetworkConfig::from_parts(
+            &self.public_origin,
+            self.allow_insecure_loopback,
+            &self.trusted_proxy_ips,
+            &self.trusted_proxy_cidrs,
+            None,
+        )
     }
 }
 
@@ -532,13 +501,14 @@ impl RegistryGatewayConfig {
     }
 
     pub fn build_auth_config(&self) -> Result<auth::Config> {
-        self.auth.to_auth_config(auth::AuthOriginContext {
-            public_origin: &self.public_origin,
-            allow_insecure_loopback: self.allow_insecure_loopback,
-            trusted_proxy_ips: &self.trusted_proxy_ips,
-            trusted_proxy_cidrs: &self.trusted_proxy_cidrs,
-            s3_endpoint: None,
-        })
+        let network = auth::AuthNetworkConfig::from_parts(
+            &self.public_origin,
+            self.allow_insecure_loopback,
+            &self.trusted_proxy_ips,
+            &self.trusted_proxy_cidrs,
+            None,
+        )?;
+        self.auth.to_auth_config(network)
     }
 
     pub fn build_registry_config(&self) -> registry::Config {

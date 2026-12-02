@@ -1,5 +1,6 @@
 use crate::{FileSystem, directory::common::save_node, format::*, model::*};
 use ::model::{ChunkId, validate_application_metadata};
+use contracts::files::{EntryCondition, FileAttributes, FileKind, FileTime};
 use contracts::{BlobPort, NamespacePort};
 use std::{
     io::Read,
@@ -47,15 +48,15 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             system.insert("next_inode", next).map_err(backend)?;
             next
         };
-        let now = Time::now();
+        let now = FileTime::now();
         let node = Node {
             data_change: 1,
             base: None,
             base_visible: 0,
-            attrs: Attributes {
+            attrs: FileAttributes {
                 inode,
                 generation: 1,
-                kind: Kind::File,
+                kind: FileKind::File,
                 size: 0,
                 mode: 0o644,
                 uid: 0,
@@ -124,7 +125,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         input: &mut dyn Read,
         condition: EntryCondition,
         metadata: &[u8],
-    ) -> Result<(Attributes, ChunkId)> {
+    ) -> Result<(FileAttributes, ChunkId)> {
         match self.replace_staged(parent, name, input, condition, metadata, (None, None))? {
             super::StageOutcome::New(attributes, hash) => Ok((attributes, hash)),
             super::StageOutcome::Replay(_) | super::StageOutcome::Published(_) => {
@@ -140,7 +141,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         condition: EntryCondition,
         metadata: &[u8],
         properties: &[contracts::FileProperty],
-    ) -> Result<(Attributes, ChunkId)> {
+    ) -> Result<(FileAttributes, ChunkId)> {
         crate::properties::encode(properties)?;
         match self.replace_staged(
             parent,

@@ -187,7 +187,7 @@ fn open_root_files(
         files
             .setattr(
                 files.root(),
-                &filesystem::model::SetAttributes {
+                &contracts::files::FileSetAttributes {
                     mode: nfs_cfg.root_mode,
                     uid: nfs_cfg.root_uid,
                     gid: nfs_cfg.root_gid,

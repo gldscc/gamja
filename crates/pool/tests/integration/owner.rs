@@ -1,5 +1,6 @@
+use contracts::files::{FileKind, FileSetAttributes};
 use contracts::{StateCondition, StateMutation};
-use filesystem::model::{Kind, SetAttributes};
+
 use model::{ChunkId, DatasetId, ObjectCondition};
 use pool::{Pool, SYSTEM_DATASET};
 use std::{io::Cursor, time::Duration};
@@ -30,12 +31,12 @@ fn one_raw_image_owns_objects_inode_blocks_and_protocol_records() {
 
         let fs = pool.filesystem(DatasetId(2), true).unwrap();
         let inode = fs
-            .create_node(1, "file", Kind::File, &Default::default(), None)
+            .create_node(1, "file", FileKind::File, &Default::default(), None)
             .unwrap();
         fs.write(inode, 65530, b"abcdefghijklmnop").unwrap();
         fs.setattr(
             inode,
-            &SetAttributes {
+            &FileSetAttributes {
                 size: Some(65533),
                 ..Default::default()
             },
@@ -43,7 +44,7 @@ fn one_raw_image_owns_objects_inode_blocks_and_protocol_records() {
         .unwrap();
         fs.setattr(
             inode,
-            &SetAttributes {
+            &FileSetAttributes {
                 size: Some(65560),
                 ..Default::default()
             },
@@ -185,7 +186,13 @@ fn drained_local_expansion_retains_identity_without_rehashing_existing_objects()
 
     let files = pool.filesystem(dataset, true).unwrap();
     let inode = files
-        .create_node(files.root(), "kept", Kind::File, &Default::default(), None)
+        .create_node(
+            files.root(),
+            "kept",
+            FileKind::File,
+            &Default::default(),
+            None,
+        )
         .unwrap();
     files.write(inode, 0, b"do not reset").unwrap();
     let export = files.export_id().unwrap();

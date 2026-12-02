@@ -89,7 +89,7 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
                 1,
                 "orphan",
                 &mut Cursor::new(&base_bytes),
-                filesystem::model::EntryCondition::Missing,
+                contracts::files::EntryCondition::Missing,
                 &[],
             )
             .unwrap()
@@ -104,7 +104,7 @@ fn typed_collection_prunes_history_relocates_sparse_payload_and_preserves_all_ro
                 1,
                 "temporary",
                 &mut Cursor::new(&detached_bytes),
-                filesystem::model::EntryCondition::Missing,
+                contracts::files::EntryCondition::Missing,
                 &[],
             )
             .unwrap()

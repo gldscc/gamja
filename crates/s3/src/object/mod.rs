@@ -6,12 +6,12 @@ mod metadata;
 pub(crate) mod read;
 mod validation;
 pub(crate) mod write;
-pub(crate) use metadata::{
-    ObjectMeta, encode_meta, now, publish_object, read_meta, storage_error, timestamp,
-};
+pub(crate) use metadata::{encode_meta, now, publish_object, read_meta, storage_error, timestamp};
 pub(crate) use validation::{
     condition_matches, full_checksums, reject_unsupported_headers, validate_body, validate_metadata,
 };
+
+use contracts::object_meta::ObjectMeta;
 
 /// Build persisted S3 attributes for a streamed console upload. The ETag is opaque, not an MD5.
 pub fn console_upload_metadata(content_type: &str) -> model::Result<Vec<u8>> {

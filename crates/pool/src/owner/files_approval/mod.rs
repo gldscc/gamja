@@ -1,14 +1,12 @@
 //! Files publication and typed checkpoint staging through Store-wide approvals.
+use contracts::files::{FileAttributes, FileTime};
 mod range;
 mod view;
 
 use super::{Files, Pool};
 use crate::approval::{Footprint, Resource};
 use bytes::Bytes;
-use filesystem::{
-    BLOCK_BYTES,
-    model::{Attributes, Time},
-};
+use filesystem::BLOCK_BYTES;
 use model::{ChunkId, DatasetId, Error, OperationId, Result};
 use std::sync::Arc;
 pub use view::View;
@@ -201,7 +199,7 @@ impl Mutation {
         files: &Files,
         view: &View,
         publication: &BatchPublication<'_>,
-        check: impl Fn(&Attributes) -> filesystem::model::Result<()>,
+        check: impl Fn(&FileAttributes) -> filesystem::model::Result<()>,
     ) -> Result<(PreparedStage, PreparedContext)> {
         self.prepare_batch_with_fallback(pool, files, view, publication, check, false)
     }
@@ -212,7 +210,7 @@ impl Mutation {
         files: &Files,
         view: &View,
         publication: &BatchPublication<'_>,
-        check: impl Fn(&Attributes) -> filesystem::model::Result<()>,
+        check: impl Fn(&FileAttributes) -> filesystem::model::Result<()>,
         allow_fallback: bool,
     ) -> Result<(PreparedStage, PreparedContext)> {
         let request = &self.request;
@@ -224,7 +222,7 @@ impl Mutation {
                 "Files request requires this Store's shared approval view".into(),
             ));
         }
-        let now = Time::now();
+        let now = FileTime::now();
         let (snapshot, pending) = view.capture(request.dataset, request.inode)?;
         Pool::check_files_move_with(request.dataset, |key| snapshot.get(key))?;
         let range = request.offset..request.offset + request.bytes as u64;

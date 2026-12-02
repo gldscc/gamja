@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 use sha2::Digest;
@@ -76,7 +76,7 @@ pub(crate) async fn complete(
 fn complete_blocking(
     state: &Arc<crate::server::State>,
     ctx: NativeCompleteContext,
-) -> S3Result<(String, HashMap<String, String>)> {
+) -> S3Result<(String, BTreeMap<String, String>)> {
     let mut upload = load_upload(state, &ctx.id, &ctx.bucket, &ctx.key, &ctx.principal)?;
     if matches!(upload.value.phase, Phase::Aborting) {
         return Err(s3s::s3_error!(NoSuchUpload));
@@ -161,7 +161,7 @@ fn resume_completing(
     signature: String,
     condition: &Frozen,
     publication_signature: [u8; 32],
-) -> S3Result<(String, HashMap<String, String>)> {
+) -> S3Result<(String, BTreeMap<String, String>)> {
     let request = publication_request(&upload.value, publication_signature, condition)?;
     let receiver = state
         .storage
@@ -259,7 +259,7 @@ fn commit_and_publish(
     etag: String,
     publication_signature: [u8; 32],
     condition: Frozen,
-) -> S3Result<(String, HashMap<String, String>)> {
+) -> S3Result<(String, BTreeMap<String, String>)> {
     if state.storage.publication().is_none() {
         return Err(s3s::s3_error!(
             NotImplemented,

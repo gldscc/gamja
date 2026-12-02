@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 
@@ -19,7 +19,7 @@ struct PartCommit {
     part_number: i32,
     bytes: u64,
     etag: String,
-    checksums: HashMap<String, String>,
+    checksums: BTreeMap<String, String>,
     staged: StagedBody,
 }
 

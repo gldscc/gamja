@@ -1,22 +1,23 @@
 //! Requested-field encoding and one successful post-commit snapshot per atomic group.
 use super::{Handle, attrs, handle};
 use crate::{
-    filesystem::{Attributes, FileSystem},
+    filesystem::FileSystem,
     server::Config,
     state::State,
     wire::{Encoder, NfsError, Result, SERVERFAULT, attributes},
 };
+use contracts::files::FileAttributes;
 
 const FSID: u64 = 1 << 8;
 const FILEHANDLE: u64 = 1 << 19;
 
 pub(in crate::server) struct Snapshot {
-    attrs: Attributes,
+    attrs: FileAttributes,
     fsid: Option<[u8; 16]>,
     handle: Option<Vec<u8>>,
 }
 impl Snapshot {
-    fn new(attrs: Attributes) -> Self {
+    fn new(attrs: FileAttributes) -> Self {
         Self {
             attrs,
             fsid: None,
@@ -93,7 +94,7 @@ pub(in crate::server) fn encode(
 
 pub(super) fn encode_known(
     requested: u64,
-    attrs: Attributes,
+    attrs: FileAttributes,
     fs: &dyn FileSystem,
     state: &State,
     config: &Config,

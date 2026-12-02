@@ -1,14 +1,10 @@
 //! Explicit planned transfer, distinct from crash recovery. No serde/unbounded lengths.
+use contracts::files::FileKind;
 mod decode;
 mod encode;
 
 use super::{Control, ServingLifecycle, State, persistence::Persistence};
-use crate::{
-    filesystem::{FileSystem, Kind},
-    replay_log::ReplayLog,
-    server::Config,
-    wire::*,
-};
+use crate::{filesystem::FileSystem, replay_log::ReplayLog, server::Config, wire::*};
 use contracts::secret::{REDACTED, ct_eq};
 use decode::decode;
 use encode::{Writer, serialize};
@@ -206,7 +202,7 @@ impl State {
                     return Err(error);
                 }
             };
-            if attrs.generation != open.generation || attrs.kind != Kind::File {
+            if attrs.generation != open.generation || attrs.kind != FileKind::File {
                 close_all(fs, &opened);
                 return Err(NfsError(STALE));
             }

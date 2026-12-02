@@ -1,12 +1,10 @@
 use crate::support::{CountingSink, create_image, pattern_bytes as input};
+use contracts::files::{EntryCondition, FileKind, FileSetAttributes};
 use contracts::{
     ObjectService,
     frames::{FrameCredit, FrameSink},
 };
-use filesystem::{
-    BLOCK_BYTES,
-    model::{EntryCondition, Kind, SetAttributes},
-};
+use filesystem::BLOCK_BYTES;
 use model::{DatasetId, Error, ObjectCondition};
 use pool::Pool;
 use std::time::Duration;
@@ -45,8 +43,8 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
                 .create_node(
                     files.root(),
                     "sparse",
-                    Kind::Directory,
-                    &SetAttributes::default(),
+                    FileKind::Directory,
+                    &FileSetAttributes::default(),
                     None,
                 )
                 .unwrap();
@@ -55,8 +53,8 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
                     .create_node(
                         sparse,
                         &format!("a{index:03}"),
-                        Kind::Directory,
-                        &SetAttributes::default(),
+                        FileKind::Directory,
+                        &FileSetAttributes::default(),
                         None,
                     )
                     .unwrap();
@@ -75,8 +73,8 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
                 .create_node(
                     files.root(),
                     "nested",
-                    Kind::Directory,
-                    &SetAttributes::default(),
+                    FileKind::Directory,
+                    &FileSetAttributes::default(),
                     None,
                 )
                 .unwrap();
@@ -101,7 +99,7 @@ fn pinned_files_listing_unaligned_overlay_and_owned_frames_survive_mutations() {
             files
                 .setattr(
                     inode,
-                    &SetAttributes {
+                    &FileSetAttributes {
                         size: Some(expected.len() as u64),
                         ..Default::default()
                     },

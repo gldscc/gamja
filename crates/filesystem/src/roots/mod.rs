@@ -1,6 +1,7 @@
 //! Receipt reachability from one supplied immutable table snapshot. No open/reconcile/write path.
-use crate::{format::*, model::Kind, store::export_identity_in};
+use crate::{format::*, store::export_identity_in};
 use ::model::{DatasetId, Error, PreparedReceipt, Result};
+use contracts::files::FileKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReceiptReason {
@@ -54,7 +55,7 @@ pub fn visit_snapshot_receipts(
             return Err(corrupt("inode key/identity mismatch"));
         }
         if node.attrs.inode == 1 {
-            if node.attrs.kind != Kind::Directory || node.parent != 1 {
+            if node.attrs.kind != FileKind::Directory || node.parent != 1 {
                 return Err(corrupt("invalid filesystem root inode"));
             }
             root = true;
@@ -85,7 +86,7 @@ pub fn visit_snapshot_receipts(
                 .get(inode)?
                 .ok_or_else(|| corrupt("dirty block points to missing inode"))?;
             let node = decode_node(owner.value()).map_err(decode_error)?;
-            if node.attrs.inode != inode || node.attrs.kind != Kind::File {
+            if node.attrs.inode != inode || node.attrs.kind != FileKind::File {
                 return Err(corrupt("invalid dirty block owner"));
             }
             validated_inode = Some(inode);
@@ -113,7 +114,9 @@ pub fn visit_snapshot_receipts(
             .get(key.value())?
             .ok_or_else(|| corrupt("private stage has no inode"))?;
         let node = decode_node(node.value()).map_err(decode_error)?;
-        if node.attrs.inode != key.value() || node.attrs.kind != Kind::File || node.attrs.nlink != 0
+        if node.attrs.inode != key.value()
+            || node.attrs.kind != FileKind::File
+            || node.attrs.nlink != 0
         {
             return Err(corrupt("invalid private stage inode"));
         }

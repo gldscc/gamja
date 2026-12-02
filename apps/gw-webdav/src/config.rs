@@ -173,13 +173,14 @@ impl WebdavGatewayConfig {
     }
 
     pub fn build_auth_config(&self) -> Result<auth::Config> {
-        self.auth.to_auth_config(auth::AuthOriginContext {
-            public_origin: &self.public_origin,
-            allow_insecure_loopback: self.allow_insecure_loopback,
-            trusted_proxy_ips: &self.trusted_proxy_ips,
-            trusted_proxy_cidrs: &self.trusted_proxy_cidrs,
-            s3_endpoint: None,
-        })
+        let network = auth::AuthNetworkConfig::from_parts(
+            &self.public_origin,
+            self.allow_insecure_loopback,
+            &self.trusted_proxy_ips,
+            &self.trusted_proxy_cidrs,
+            None,
+        )?;
+        self.auth.to_auth_config(network)
     }
 
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {

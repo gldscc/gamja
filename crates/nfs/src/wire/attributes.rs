@@ -1,7 +1,5 @@
-use crate::{
-    filesystem::{Attributes, Kind, SetAttributes, Time},
-    wire::*,
-};
+use crate::wire::*;
+use contracts::files::{FileAttributes, FileKind, FileSetAttributes, FileTime};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SUPPORTED: u64 = (1 << 0)
@@ -43,36 +41,36 @@ pub const SUPPORTED: u64 = (1 << 0)
     | (1 << 55);
 pub const WRITABLE: u64 = (1 << 4) | (1 << 33) | (1 << 36) | (1 << 37) | (1 << 48) | (1 << 54);
 
-pub fn now() -> Time {
+pub fn now() -> FileTime {
     let duration = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
-    Time {
+    FileTime {
         seconds: duration.as_secs() as i64,
         nanos: duration.subsec_nanos(),
     }
 }
-fn time(out: &mut Encoder, t: Time) {
+fn time(out: &mut Encoder, t: FileTime) {
     out.u64(t.seconds as u64);
     out.u32(t.nanos);
 }
-fn read_time(input: &mut Decoder<'_>) -> Result<Time> {
+fn read_time(input: &mut Decoder<'_>) -> Result<FileTime> {
     let seconds = input.u64()? as i64;
     let nanos = input.u32()?;
     if nanos >= 1_000_000_000 {
         return Err(NfsError(INVAL));
     }
-    Ok(Time { seconds, nanos })
+    Ok(FileTime { seconds, nanos })
 }
 
-pub fn decode(input: &mut Decoder<'_>) -> Result<(u64, SetAttributes)> {
+pub fn decode(input: &mut Decoder<'_>) -> Result<(u64, FileSetAttributes)> {
     let bits = input.bitmap()?;
     let bytes = input.opaque(8192)?;
     if bits & !WRITABLE != 0 {
         return Err(NfsError(ATTRNOTSUPP));
     }
     let mut d = Decoder::new(bytes);
-    let mut attr = SetAttributes::default();
+    let mut attr = FileSetAttributes::default();
     for bit in 0..64 {
         if bits & (1u64 << bit) == 0 {
             continue;
@@ -115,7 +113,7 @@ fn owner(value: &str) -> Result<u32> {
 
 pub fn encode(
     requested: u64,
-    attrs: &Attributes,
+    attrs: &FileAttributes,
     handle: &[u8],
     export: [u8; 16],
     lease: u32,
@@ -133,9 +131,9 @@ pub fn encode(
         match bit {
             0 => values.bitmap(SUPPORTED),
             1 => values.u32(match attrs.kind {
-                Kind::File => 1,
-                Kind::Directory => 2,
-                Kind::Symlink => 5,
+                FileKind::File => 1,
+                FileKind::Directory => 2,
+                FileKind::Symlink => 5,
             }),
             2 => values.u32(0),
             3 => values.u64(attrs.change),
@@ -159,7 +157,7 @@ pub fn encode(
             47 => time(&mut values, attrs.atime),
             51 => time(
                 &mut values,
-                Time {
+                FileTime {
                     seconds: 0,
                     nanos: 1,
                 },

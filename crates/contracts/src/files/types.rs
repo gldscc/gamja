@@ -27,6 +27,19 @@ pub struct FileTime {
     pub nanos: u32,
 }
 
+impl FileTime {
+    /// Current wall-clock timestamp clamped to [`i64::MAX`] seconds since Unix epoch.
+    pub fn now() -> Self {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Self {
+            seconds: time.as_secs().min(i64::MAX as u64) as i64,
+            nanos: time.subsec_nanos(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileAttributes {

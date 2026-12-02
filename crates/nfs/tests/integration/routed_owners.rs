@@ -1,8 +1,9 @@
 //! A persistent NFS handle is qualified by the mounted namespace, not the endpoint.
 use crate::support::{Client, MemoryFs, op_write, open_existing, start_srv};
+use contracts::files::FileKind;
 use contracts::routing::ShardId;
 use nfs::{
-    Config, FileSystem, Kind, NfsError,
+    Config, FileSystem, NfsError,
     filesystem::routing::{EXPORT_ROOT, InodeAddress, Mount, MountedOwners},
     wire::{BAD_COOKIE, NOENT, ROFS, STALE, XDEV},
 };
@@ -57,7 +58,7 @@ fn routed_owners_isolate_handles_pagination_batches_and_tcp_dispatch_across_rest
     );
 
     let file = fs
-        .create(ei, "file", Kind::File, &Default::default(), None)
+        .create(ei, "file", FileKind::File, &Default::default(), None)
         .unwrap();
     let prep = fs
         .prepare_write_batch(file, &[(0, b"part"), (4, b"ition")])
@@ -83,7 +84,7 @@ fn routed_owners_isolate_handles_pagination_batches_and_tcp_dispatch_across_rest
         (Err(NfsError(XDEV)), Err(NfsError(XDEV)))
     );
     assert_eq!(
-        fs.create(wi, "file", Kind::File, &Default::default(), None),
+        fs.create(wi, "file", FileKind::File, &Default::default(), None),
         Err(NfsError(ROFS))
     );
     assert_eq!(
@@ -99,7 +100,7 @@ fn routed_owners_isolate_handles_pagination_batches_and_tcp_dispatch_across_rest
     );
     for b in [&east, &west] {
         assert_eq!(
-            b.create(1, "same", Kind::File, &Default::default(), None)
+            b.create(1, "same", FileKind::File, &Default::default(), None)
                 .unwrap(),
             2
         );

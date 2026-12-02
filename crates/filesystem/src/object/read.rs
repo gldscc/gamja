@@ -1,5 +1,6 @@
 use crate::{FileSystem, format::validate_base_receipt, model::*};
 use ::model::DatasetId;
+use contracts::files::FileKind;
 use contracts::{BlobPort, NamespacePort};
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
@@ -63,7 +64,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             let (transaction, pending) = self.read_transaction_for_inode(inode)?;
             let (node, pending) = self.projected_node_at(&transaction, inode, pending)?;
             node.check_version(generation, change)?;
-            if node.attrs.kind != Kind::File
+            if node.attrs.kind != FileKind::File
                 || node.attrs.size != size
                 || offset.checked_add(length).is_none_or(|end| end > size)
             {

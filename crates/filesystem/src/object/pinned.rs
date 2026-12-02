@@ -2,6 +2,7 @@
 use super::{metadata::metadata_at, read::whole_base};
 use crate::{ApprovedView, FileSystem, format::*, model::*};
 use ::model::{ChunkId, DatasetId, PreparedReceipt};
+use contracts::files::{FileAttributes, FileKind};
 use contracts::{BlobPort, NamespacePort, frames::FrameSink, shard::ReadBody};
 use std::{
     io::{Cursor, Write},
@@ -22,14 +23,14 @@ pub(crate) struct NativeReads<B> {
 }
 
 pub struct PinnedObject {
-    pub attributes: Attributes,
+    pub attributes: FileAttributes,
     pub hash: Option<ChunkId>,
     pub metadata: Vec<u8>,
     pub body: Box<dyn ReadBody>,
 }
 
-pub type PinnedFile = (Attributes, Option<Box<dyn ReadBody>>);
-pub type NativeObjectHead = (Attributes, Option<ChunkId>, Vec<u8>);
+pub type PinnedFile = (FileAttributes, Option<Box<dyn ReadBody>>);
+pub type NativeObjectHead = (FileAttributes, Option<ChunkId>, Vec<u8>);
 
 struct Body<B> {
     transaction: kv::ReadTransaction,
@@ -77,7 +78,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         inode: u64,
         offset: u64,
         output: &mut [u8],
-        check: impl FnOnce(&Attributes) -> Result<()>,
+        check: impl FnOnce(&FileAttributes) -> Result<()>,
     ) -> Result<usize> {
         let transaction = self.database.begin_read_at(snapshot).map_err(backend)?;
         let (node, pending) = self.projected_node_at(&transaction, inode, pending)?;
@@ -99,8 +100,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if output.len() > MAX_IO {
             return Err(Error::Invalid);
         }
-        if node.attrs.kind != Kind::File {
-            return Err(if node.attrs.kind == Kind::Directory {
+        if node.attrs.kind != FileKind::File {
+            return Err(if node.attrs.kind == FileKind::Directory {
                 Error::IsDirectory
             } else {
                 Error::Invalid
@@ -162,7 +163,7 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
         let (transaction, pending) = self.read_transaction_for_inode(inode)?;
         let (node, pending) = self.projected_node_at(&transaction, inode, pending)?;
         let body = match &self.native_reads {
-            Some(native) if node.attrs.kind == Kind::File => {
+            Some(native) if node.attrs.kind == FileKind::File => {
                 Some(self.pin_body(transaction, &node, native, false, pending)?)
             }
             _ => None,
@@ -214,7 +215,7 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
             inode = self.lookup_at(transaction, inode, component)?;
         }
         let (node, pending) = self.projected_node_at(transaction, inode, pending)?;
-        if node.attrs.kind != Kind::File {
+        if node.attrs.kind != FileKind::File {
             return Err(Error::NotFound);
         }
         Ok((node, pending))

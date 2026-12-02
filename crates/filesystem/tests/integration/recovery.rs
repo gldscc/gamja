@@ -1,9 +1,7 @@
 use crate::support::*;
 use contracts::BlobPort;
-use filesystem::{
-    FileSystem,
-    model::{Kind, SetAttributes},
-};
+use contracts::files::{FileKind, FileSetAttributes};
+use filesystem::FileSystem;
 use metadata::MetadataStore;
 use model::{DatasetId, OperationDecision, OperationId, PreparedReceipt, Result};
 use std::{
@@ -87,7 +85,7 @@ fn crash_worker() {
     if point == "truncate" {
         fs.setattr(
             inode,
-            &SetAttributes {
+            &FileSetAttributes {
                 size: Some(BLOCK as u64 + 13),
                 ..Default::default()
             },
@@ -102,7 +100,7 @@ fn crash_worker() {
 fn kill_at(root: &Path, point: &str) {
     let fs = create(root);
     let inode = fs
-        .create_node(1, "file", Kind::File, &Default::default(), None)
+        .create_node(1, "file", FileKind::File, &Default::default(), None)
         .unwrap();
     fs.write(inode, 0, &bytes(29, 3 * BLOCK)).unwrap();
     drop(fs);
@@ -160,7 +158,7 @@ fn kill_at_prepare_publish_abort_and_truncate_boundaries_recovers_cleanly() {
     assert_eq!(fs.getattr(inode).unwrap().size, kept as u64);
     fs.setattr(
         inode,
-        &SetAttributes {
+        &FileSetAttributes {
             size: Some(3 * BLOCK as u64),
             ..Default::default()
         },
