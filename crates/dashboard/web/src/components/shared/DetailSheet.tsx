@@ -23,7 +23,7 @@ import {
 import { NodeDetailBody } from './detail-sheet/NodeDetailBody';
 import { MicroStoreDetailBody, TableDetailBody } from './detail-sheet/ResourceDetailBodies';
 
-export type { DetailNodeAction, DetailSheetProps, DetailTarget };
+export type { DetailNodeAction, DetailTarget };
 
 export function DetailSheet({
   target,

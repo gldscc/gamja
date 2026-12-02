@@ -199,26 +199,8 @@ impl AgentNode {
         self.data.shield.attach_event_sink(sink);
     }
 
-    pub fn quarantine_principal(
-        &self,
-        record: contracts::security_shield::QuarantinedPrincipal,
-    ) -> Result<()> {
-        self.data.shield.quarantine().quarantine(record)
-    }
-
-    pub fn unquarantine_principal(
-        &self,
-        principal_id: &str,
-    ) -> Option<contracts::security_shield::QuarantinedPrincipal> {
-        self.data.shield.quarantine().unquarantine(principal_id)
-    }
-
     pub fn is_quarantined(&self, principal_id: &str) -> bool {
         self.data.shield.quarantine().is_quarantined(principal_id)
-    }
-
-    pub fn shield_status(&self) -> contracts::security_shield::ShieldStatusReply {
-        self.data.shield.status_reply()
     }
 
     pub fn branch_store(&self) -> Result<pool::branch::BranchStore> {

@@ -16,7 +16,7 @@ import { useConsoleSession } from '@/hooks/useConsoleSession';
 import { formatHashRoute, getPageTitle, parseHashRoute, resolveWorkspace } from '@/lib/routing';
 
 export { ViewErrorBoundary } from '@/components/layout/PageRouter';
-export { createPollingController, isAbortError, type PollingController } from '@/lib/polling';
+export { createPollingController } from '@/lib/polling';
 export { parseHashRoute } from '@/lib/routing';
 
 function BootStatusCard({ title, onRetry }: { title: string; onRetry?: () => void }) {

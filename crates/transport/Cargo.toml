@@ -35,8 +35,6 @@ zeroize.workspace = true
 storage = { path = "../storage" }
 metadata = { path = "../metadata" }
 nfs = { path = "../nfs" }
-nfs-v4.workspace = true
-onc-xdr.workspace = true
 pool = { path = "../pool" }
 volume = { path = "../volume", features = ["test-fast-sync"] }
 tempfile.workspace = true

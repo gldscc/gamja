@@ -31,6 +31,7 @@ pub enum LocalCommand {
     Probe,
 }
 
+#[cfg(test)]
 impl LocalCommand {
     pub const ALL: &'static [Self] =
         &[Self::Completions, Self::Context, Self::Storage, Self::Probe];
@@ -66,6 +67,7 @@ pub enum RemoteCommand {
     Ask,
 }
 
+#[cfg(test)]
 impl RemoteCommand {
     pub const ALL: &'static [Self] = &[
         Self::Status,
@@ -527,6 +529,7 @@ pub fn find_command(name: &str) -> Option<&'static CliCommandSpec> {
 }
 
 /// Look up a remote dispatch target by CLI command name.
+#[cfg(test)]
 pub fn find_remote_command(name: &str) -> Option<RemoteCommand> {
     match find_command(name)?.dispatch {
         CommandDispatch::Remote(cmd) => Some(cmd),

@@ -92,7 +92,6 @@ dependencies = [
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.3",
- "hmac",
  "http",
  "http-body-util",
  "hyper",
@@ -130,7 +129,6 @@ dependencies = [
  "serde_json",
  "tokio",
  "url",
- "zeroize",
 ]
 
 [[package]]
@@ -901,7 +899,6 @@ dependencies = [
  "toml",
  "transport",
  "volume",
- "zeroize",
  "zstd",
 ]
 
@@ -914,7 +911,6 @@ dependencies = [
  "contracts",
  "erasure",
  "filesystem",
- "kv",
  "metadata",
  "model",
  "objects",
@@ -960,7 +956,6 @@ dependencies = [
 name = "gamja-console"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "async-trait",
  "auth",
  "base64 0.22.1",
@@ -999,7 +994,6 @@ dependencies = [
  "arc-swap",
  "blake3",
  "bytes",
- "constant_time_eq 0.6.2",
  "contracts",
  "getrandom 0.4.3",
  "hooks",
@@ -1036,7 +1030,6 @@ dependencies = [
  "protoc-bin-vendored",
  "rustix",
  "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "tempfile",
@@ -1065,15 +1058,11 @@ dependencies = [
  "model",
  "nfs",
  "nfs-v4",
- "onc-rpc-client",
  "onc-xdr",
  "serde",
  "serde_json",
- "tempfile",
- "tokio",
  "toml",
  "transport",
- "zeroize",
 ]
 
 [[package]]
@@ -1109,8 +1098,6 @@ dependencies = [
  "auth",
  "bytes",
  "contracts",
- "hmac",
- "ipnet",
  "model",
  "reqwest",
  "s3",
@@ -1134,19 +1121,15 @@ dependencies = [
  "bytes",
  "constant_time_eq 0.6.2",
  "contracts",
- "hex",
- "hmac",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
- "ipnet",
  "model",
  "serde",
  "serde_json",
  "sha2",
  "streaming",
- "tempfile",
  "tokio",
  "toml",
  "transport",
@@ -1157,23 +1140,18 @@ dependencies = [
 name = "gamja-gw-webdav"
 version = "0.1.0"
 dependencies = [
- "arc-swap",
  "auth",
  "bytes",
  "contracts",
- "getrandom 0.4.3",
- "ipnet",
  "model",
  "reqwest",
  "serde",
  "serde_json",
- "tempfile",
  "tokio",
  "toml",
  "transport",
  "url",
  "webdav",
- "zeroize",
 ]
 
 [[package]]
@@ -1322,7 +1300,6 @@ dependencies = [
  "hmac",
  "model",
  "reqwest",
- "serde",
  "serde_json",
  "sha2",
  "tokio",
@@ -1883,11 +1860,9 @@ dependencies = [
  "getrandom 0.4.3",
  "model",
  "nfs-v4",
- "onc-rpc-client",
  "onc-xdr",
  "rustix",
  "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -2204,7 +2179,6 @@ dependencies = [
  "model",
  "objects",
  "placement",
- "rustix",
  "serde",
  "serde_json",
  "storage",
@@ -3596,8 +3570,6 @@ dependencies = [
  "metadata",
  "model",
  "nfs",
- "nfs-v4",
- "onc-xdr",
  "pem-rfc7468",
  "pool",
  "quinn",
@@ -3697,7 +3669,6 @@ dependencies = [
  "blake3",
  "bytes",
  "model",
- "tempfile",
 ]
 
 [[package]]

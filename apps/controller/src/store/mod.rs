@@ -59,9 +59,6 @@ pub const STATE_CAPACITY_BYTES: u64 = DEFAULT_STATE_CAPACITY_BYTES;
 /// Bounded `TopologyDelta` history ring buffer capacity.
 pub const MAX_DELTA_RING: usize = 4096;
 
-/// Bounded immutable audit ring buffer capacity.
-pub const MAX_AUDIT_RING_ENTRIES: usize = contracts::controller::MAX_AUDIT_LOG_RING;
-
 /// Bounded local catch-up log ceiling (4 MiB).
 pub const MAX_CATCHUP_LOG_BYTES: usize = 4 * 1024 * 1024;
 

@@ -171,10 +171,6 @@ impl TableRuntime {
         self.auto_rag.list_policies_masked()
     }
 
-    pub fn delete_auto_rag_policy(&self, policy_id: &str) -> Result<()> {
-        self.auto_rag.delete_policy(policy_id)
-    }
-
     pub fn list_auto_rag_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
         self.auto_rag.list_dlq(policy_id)
     }

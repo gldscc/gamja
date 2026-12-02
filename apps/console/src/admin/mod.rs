@@ -9,11 +9,8 @@ pub mod ops;
 pub mod pipeline;
 pub mod shield;
 
-pub use ops::{
-    AdminOpExecuteRequest, AdminOpPreviewReply, AdminOpPreviewRequest, CONFIRMATION_TTL_SECS,
-    ConsoleAdminOp,
-};
-pub use pipeline::{AdminHttpAuth, authorize_admin_http};
+pub use ops::{AdminOpExecuteRequest, AdminOpPreviewReply, AdminOpPreviewRequest};
+pub use pipeline::authorize_admin_http;
 
 use contracts::controller::{AdminOpReply, AuditListReply, AuditListRequest};
 use model::{Error, Result};

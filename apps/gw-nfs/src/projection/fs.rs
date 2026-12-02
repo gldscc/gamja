@@ -23,19 +23,6 @@ pub struct UnifiedExports {
 }
 
 impl UnifiedExports {
-    pub fn new(
-        base: RemoteExports,
-        projections: Option<ProjectionMountContext>,
-        read_only: bool,
-    ) -> ModelResult<Self> {
-        Self::new_with_quarantine(
-            base,
-            projections,
-            read_only,
-            Arc::new(QuarantineSet::default()),
-        )
-    }
-
     pub fn new_with_quarantine(
         base: RemoteExports,
         projections: Option<ProjectionMountContext>,

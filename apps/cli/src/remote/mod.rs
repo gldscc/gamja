@@ -8,9 +8,11 @@
 
 mod cluster_ops;
 
+#[cfg(test)]
+use crate::command_spec;
 use crate::{
     ArgCursor,
-    command_spec::{self, RemoteCommand},
+    command_spec::RemoteCommand,
     context::ContextsFile,
     decode_hex, encode_hex,
     output::{OutputFormat, env_non_empty, print_json_str, print_output},
@@ -49,10 +51,6 @@ pub enum RemoteTarget {
 }
 
 impl ConnectionFlags {
-    pub fn parse(args: &[OsString]) -> Result<(Self, Vec<OsString>)> {
-        Self::parse_with_context(args, None)
-    }
-
     pub fn parse_with_context(
         args: &[OsString],
         context_name: Option<&str>,
@@ -237,10 +235,7 @@ impl ConnectionFlags {
     }
 }
 
-pub fn run(command: &str, args: &[OsString]) -> Result<()> {
-    run_with_options(command, args, None, OutputFormat::Json)
-}
-
+#[cfg(test)]
 pub fn run_with_options(
     command: &str,
     args: &[OsString],

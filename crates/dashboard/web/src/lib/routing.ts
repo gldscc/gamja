@@ -1,6 +1,6 @@
 import type { AdminPage, NavPage, UserPage, WorkspaceKind } from '@/components/layout/ConsoleShell';
 
-export const ADMIN_PAGES: readonly AdminPage[] = [
+const ADMIN_PAGES: readonly AdminPage[] = [
   'overview',
   'topology',
   'data',
@@ -8,7 +8,7 @@ export const ADMIN_PAGES: readonly AdminPage[] = [
   'security',
 ];
 
-export const USER_PAGES: readonly UserPage[] = [
+const USER_PAGES: readonly UserPage[] = [
   'buckets',
   'tables',
   'files',
@@ -18,7 +18,7 @@ export const USER_PAGES: readonly UserPage[] = [
   'credentials',
 ];
 
-export const PAGE_TITLES: Record<NavPage, string> = {
+const PAGE_TITLES: Record<NavPage, string> = {
   overview: 'Overview',
   topology: 'Topology',
   data: 'Data',

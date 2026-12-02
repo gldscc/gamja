@@ -5,8 +5,6 @@ mod bundle;
 #[cfg(test)]
 mod tests;
 
-pub use bundle::{redact_secrets_text, write_ustar_entry};
-
 use crate::{
     output::{OutputFormat, print_output},
     remote::ConnectionFlags,

@@ -1,4 +1,4 @@
-#![allow(dead_code, clippy::disallowed_methods, clippy::disallowed_types)]
+#![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use crate::{
     Pool,
     approval::{Owner, Runtime},

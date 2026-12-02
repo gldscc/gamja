@@ -13,11 +13,13 @@ use contracts::table::{
 };
 use model::{Error, ShardedClockCache};
 use std::sync::Arc;
+#[cfg(test)]
+use transport::DirectoryFetcher;
 pub(crate) use transport::is_partition_retryable_error;
 use transport::{
     AgentPool, ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply,
-    DeleteTableRequest, DescribeTableReply, DescribeTableRequest, DirectoryFetcher,
-    ListTablesReply, ListTablesRequest, PooledTableClient,
+    DeleteTableRequest, DescribeTableReply, DescribeTableRequest, ListTablesReply,
+    ListTablesRequest, PooledTableClient,
 };
 
 /// Default bounded cache capacity for on-demand table directories and schemas.
@@ -34,10 +36,6 @@ pub struct LiveTableBackend {
 }
 
 impl LiveTableBackend {
-    pub fn new(pool: AgentPool, controller: Option<ControllerClient>) -> Self {
-        Self::with_cache_capacity(pool, controller, DEFAULT_LRU_CAP)
-    }
-
     pub fn with_cache_capacity(
         pool: AgentPool,
         controller: Option<ControllerClient>,
@@ -58,31 +56,33 @@ impl LiveTableBackend {
         }
     }
 
+    #[cfg(test)]
     pub fn with_directory_fetcher(mut self, fetcher: Arc<DirectoryFetcher>) -> Self {
         self.pooled = self.pooled.with_directory_fetcher(fetcher);
         self
     }
 
+    #[cfg(test)]
     pub fn cache_capacity(&self) -> usize {
         self.pooled.cache_capacity()
     }
 
+    #[cfg(test)]
     pub fn directory_cache_len(&self) -> usize {
         self.pooled.directory_cache_len()
     }
 
+    #[cfg(test)]
     pub fn schema_cache_len(&self) -> usize {
         self.schemas_by_id.len()
     }
 
+    #[cfg(test)]
     pub fn cached_directory(&self, table_id: TableId) -> Option<Arc<PartitionDirectorySnapshot>> {
         self.pooled.cached_directory(table_id)
     }
 
-    pub fn put_cached_directory(&self, directory: PartitionDirectorySnapshot) -> model::Result<()> {
-        self.pooled.put_cached_directory(directory)
-    }
-
+    #[cfg(test)]
     pub fn put_cached_schema(&self, schema: TableSchema) -> Arc<TableSchema> {
         self.cache_schema(schema)
     }

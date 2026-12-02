@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    gf_mul_add, gf_mul_add_scalar, gf_mul_slice, gf_mul_slice_scalar, xor_slices, xor_slices_scalar,
+    gf_mul_add, gf_mul_slice,
+    scalar::{gf_mul_add_scalar, gf_mul_slice_scalar, xor_slices_scalar},
+    xor_slices,
 };
 
 fn deterministic_bytes(seed: u64, len: usize) -> Vec<u8> {

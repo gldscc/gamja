@@ -1,16 +1,16 @@
 //! Stateless `gamja-gw-table` DynamoDB JSON 1.0 + Vector HTTP gateway (`:8000` + `:9090`).
 #![forbid(unsafe_code)]
 
-pub mod admission;
-pub mod auth_sigv4;
-pub mod branch;
-pub mod config;
-pub mod coordinator_2pc;
-pub mod dynamo_json;
-pub mod error;
-pub mod gateway;
-pub mod mapper;
-pub mod vector_http;
+mod admission;
+mod auth_sigv4;
+mod branch;
+mod config;
+mod coordinator_2pc;
+mod dynamo_json;
+mod error;
+mod gateway;
+mod mapper;
+mod vector_http;
 
 #[cfg(test)]
 mod branch_tests;
@@ -25,8 +25,8 @@ pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 
-pub use config::TableGatewayConfig;
-pub use gateway::TableGatewayNode;
+use config::TableGatewayConfig;
+use gateway::TableGatewayNode;
 
 use model::Result;
 use std::{ffi::OsString, path::Path};

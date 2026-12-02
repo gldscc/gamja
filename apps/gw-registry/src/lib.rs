@@ -7,10 +7,10 @@
 //! `pool`/`volume`/`kv`/`filesystem`/`s3`/`nfs`/`webdav`/`dashboard` dependencies.
 
 pub mod config;
-pub mod gateway;
-pub mod identity;
+mod gateway;
+mod identity;
 
-pub use config::{RegistryGatewayConfig, RegistryRole, RepositoryGrant};
+pub use config::RegistryGatewayConfig;
 pub use gateway::RegistryGatewayNode;
 
 use model::Result;

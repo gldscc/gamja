@@ -1,7 +1,7 @@
 //! Controller and in-memory implementations of the segregated [`OpsBackend`] sub-traits.
 
-pub use super::ports::{
-    OpsBackend, OpsEventsBackend, OpsFuture, OpsHooksBackend, OpsPolicyBackend, OpsTelemetryBackend,
+use super::ports::{
+    OpsEventsBackend, OpsFuture, OpsHooksBackend, OpsPolicyBackend, OpsTelemetryBackend,
 };
 
 use super::{

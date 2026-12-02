@@ -24,8 +24,6 @@ contracts = { path = "../contracts", features = ["test-support"] }
 tempfile.workspace = true
 nfs-v4.workspace = true
 onc-xdr.workspace = true
-onc-rpc-client.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time"] }
 
 [lints]
 workspace = true

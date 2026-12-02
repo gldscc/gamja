@@ -3,7 +3,7 @@
 #[path = "dynamo_schema.rs"]
 mod dynamo_schema;
 
-pub use dynamo_schema::{decode_create_table, deterministic_table_id, encode_table_description};
+pub use dynamo_schema::{decode_create_table, encode_table_description};
 
 use crate::error::DynamoError;
 use base64::{Engine, engine::general_purpose::STANDARD};

@@ -8,7 +8,7 @@ mod directory;
 mod routing;
 mod state;
 
-pub use branch::{BranchObjectRouter, PoolObjectBranchStore, PoolObjectBranchView};
+pub use branch::BranchObjectRouter;
 pub use routing::{AdmittedObjects, UserObjectRouter};
 pub use state::{AdmissionLease, LOCAL_INODE_MAX, StateUploadActivity};
 

@@ -37,7 +37,6 @@ const adminProjections = createProjectionApi('admin');
 const userProjections = createProjectionApi('user');
 
 export const listAdminProjections = adminProjections.list;
-export const createAdminProjection = adminProjections.create;
 export const deleteAdminProjection = adminProjections.remove;
 
 export const listUserProjections = userProjections.list;

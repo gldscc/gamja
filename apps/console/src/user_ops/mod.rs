@@ -8,11 +8,10 @@ mod tables;
 pub use crate::shared::error_mapper::{ApiResult, UserApiError};
 pub(crate) use crate::shared::{now_ms, now_secs, validate_segment};
 pub use crate::user_storage_ops::{
-    BucketIlmRuleSummary, BucketQuotaIlmSummary, CopyObjectRequest, CreateRepositoryRequest,
-    PresignObjectRequest, PresignObjectResponse, RenameFileRequest,
+    CopyObjectRequest, CreateRepositoryRequest, PresignObjectRequest, RenameFileRequest,
 };
 pub(crate) use backend::{InMemoryUserStateBackend, StateStoreUserStateBackend, UserStateBackend};
-pub use sts::{StsCredentialsRequest, StsCredentialsResponse};
+pub use sts::StsCredentialsRequest;
 
 use crate::{
     autorag_ops::AutoRagCatalogService,

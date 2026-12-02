@@ -68,10 +68,6 @@ impl PoolObjectBranchStore {
         let catalog = BranchStore::new(Arc::clone(&store));
         Self { store, catalog }
     }
-
-    pub fn branch_store(&self) -> &BranchStore {
-        &self.catalog
-    }
 }
 
 impl ObjectBranchStore for PoolObjectBranchStore {
@@ -101,10 +97,6 @@ impl BranchObjectRouter {
         let branch_store: Arc<dyn ObjectBranchStore> = Arc::new(PoolObjectBranchStore::new(store));
         let branched = Arc::new(BranchedObjectService::new(Arc::clone(&inner), branch_store));
         Self { inner, branched }
-    }
-
-    pub fn branched(&self) -> &Arc<BranchedObjectService> {
-        &self.branched
     }
 
     fn split_key(key: &str) -> Result<Option<(BranchSelector, &str)>> {

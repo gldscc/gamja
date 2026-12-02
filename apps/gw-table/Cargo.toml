@@ -14,22 +14,16 @@ transport = { path = "../../crates/transport" }
 base64.workspace = true
 bytes.workspace = true
 constant_time_eq.workspace = true
-hex.workspace = true
-hmac.workspace = true
 http.workspace = true
 http-body-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
 hyper-util = { workspace = true, features = ["tokio"] }
-ipnet.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "signal", "sync", "macros"] }
 toml.workspace = true
 zeroize.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true
 
 [lints]
 workspace = true

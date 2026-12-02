@@ -16,6 +16,7 @@ pub const HDR_GAMJA_BRANCH: &str = "x-gamja-branch";
 pub const HDR_GAMJA_AS_OF: &str = "x-gamja-as-of";
 
 /// Parse and validate `x-gamja-branch` and `x-gamja-as-of` from HTTP header pairs.
+#[cfg(test)]
 pub fn parse_branch_headers(headers: &[(String, String)]) -> Result<BranchSelector> {
     let mut branch_name: Option<String> = None;
     let mut as_of_ms: Option<u64> = None;

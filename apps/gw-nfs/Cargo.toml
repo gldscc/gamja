@@ -14,18 +14,14 @@ transport = { path = "../../crates/transport" }
 blake3.workspace = true
 ipnet.workspace = true
 serde = { workspace = true, features = ["derive"] }
-serde_json.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time", "signal", "sync", "macros"] }
 toml.workspace = true
-zeroize.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 nfs-v4.workspace = true
-onc-rpc-client.workspace = true
 onc-xdr.workspace = true
-tempfile.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

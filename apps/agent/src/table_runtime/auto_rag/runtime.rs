@@ -240,20 +240,6 @@ impl AutoRagRuntime {
         Ok(batch)
     }
 
-    /// Process a single `CloudEvent` synchronously under `io::Class::Background` (P2).
-    pub fn process_cloud_event_now(
-        &self,
-        event: &CloudEvent,
-        payload: Option<&[u8]>,
-        dataset_hint: Option<DatasetId>,
-    ) -> Result<Vec<AutoRagProcessOutcome>> {
-        let _guard = self
-            .process_lock
-            .lock()
-            .map_err(|_| Error::Conflict("auto-rag lock poisoned".into()))?;
-        self.process_item_locked(event, payload.map(<[u8]>::to_vec), dataset_hint)
-    }
-
     /// Drain up to `limit` queued events under `io::Class::Background` (P2).
     pub fn step_once(&self, limit: usize) -> Result<usize> {
         let batch = self.pop_batch(limit.max(1))?;

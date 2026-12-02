@@ -4,11 +4,11 @@
 //! Connects remotely to `gamja-agent:7000` via `transport::bootstrap` (`GAMJA_CONTROLLER`+
 //! `GAMJA_JOIN_TOKEN` or direct `GAMJA_AGENT`), with ZERO `pool`/`volume`/`kv`/`filesystem` deps.
 
-pub mod branch;
+mod branch;
 pub mod config;
-pub mod gateway;
+mod gateway;
 pub mod outbox;
-pub mod shield;
+mod shield;
 mod shield_auth;
 
 pub use config::S3GatewayConfig;

@@ -35,8 +35,6 @@ pub(super) const fn default_upload_ttl_secs() -> u64 {
 
 pub type BootstrapSettings = transport::BootstrapSettings;
 
-pub type OidcSettings = auth::OidcFileSettings;
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepositoryGrant {

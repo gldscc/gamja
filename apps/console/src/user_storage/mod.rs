@@ -9,7 +9,7 @@ mod shares;
 mod tests;
 
 pub use buckets::RemoteBucketStorage;
-pub use shares::{FilesPortFactory, RemoteFileShareStorage};
+pub use shares::RemoteFileShareStorage;
 
 use contracts::{
     containers::Container,

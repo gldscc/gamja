@@ -7,8 +7,8 @@
 //! `auth::Authority(StateClient(identity))`, with ZERO `pool`/`volume`/`kv`/`filesystem`/`s3`/`nfs`/`registry`/`dashboard` deps.
 
 pub mod config;
-pub mod gateway;
-pub mod storage;
+mod gateway;
+mod storage;
 
 pub use config::WebdavGatewayConfig;
 pub use gateway::WebdavGatewayNode;

@@ -6,16 +6,16 @@ mod ops;
 mod security;
 mod topology;
 
-#[allow(unused_imports)]
-pub(in crate::store) use catalog::{CatalogSnapshot, CatalogSnapshotDelta};
+use catalog::CatalogSnapshot;
+pub(in crate::store) use catalog::CatalogSnapshotDelta;
 pub use catalog::{PartitionDirectory, TableCatalog};
 pub(in crate::store) use db_load::build_snapshot_from_db;
-#[allow(unused_imports)]
-pub(in crate::store) use ops::{OpsSnapshot, OpsSnapshotDelta};
-#[allow(unused_imports)]
-pub(in crate::store) use security::{SecuritySnapshot, SecuritySnapshotDelta};
-#[allow(unused_imports)]
-pub(in crate::store) use topology::{EphemeralDeltaRing, TopologySnapshot, TopologySnapshotDelta};
+use ops::OpsSnapshot;
+pub(in crate::store) use ops::OpsSnapshotDelta;
+use security::SecuritySnapshot;
+pub(in crate::store) use security::SecuritySnapshotDelta;
+pub(in crate::store) use topology::TopologySnapshotDelta;
+use topology::{EphemeralDeltaRing, TopologySnapshot};
 
 use super::{catchup::CatchupLog, commands::RaftMeta};
 use contracts::ops::ClusterFeatureGate;

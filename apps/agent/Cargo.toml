@@ -10,7 +10,6 @@ arc-swap.workspace = true
 contracts = { path = "../../crates/contracts" }
 erasure = { path = "../../crates/erasure" }
 filesystem = { path = "../../crates/filesystem" }
-kv = { path = "../../crates/kv" }
 metadata = { path = "../../crates/metadata" }
 model = { path = "../../crates/model" }
 objects = { path = "../../crates/objects" }

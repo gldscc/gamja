@@ -1,5 +1,4 @@
 import type {
-  AsOfPoint,
   BranchDiffResponse,
   BranchRef,
   BranchScope,
@@ -39,8 +38,6 @@ function createBranchApi(scopePrefix: 'admin' | 'user') {
         csrf,
         options,
       ),
-    resolveAsOf: (asOf: AsOfPoint, csrf: string, options?: RequestOptions) =>
-      jsonPost<{ generation: number }>(`${base}/resolve-as-of`, { as_of: asOf }, csrf, options),
   };
 }
 
@@ -52,11 +49,6 @@ export const createAdminBranch = adminBranches.create;
 export const diffAdminBranches = adminBranches.diff;
 export const mergeAdminBranch = adminBranches.merge;
 export const deleteAdminBranch = adminBranches.remove;
-export const resolveAdminAsOf = adminBranches.resolveAsOf;
 
 export const listUserBranches = userBranches.list;
 export const createUserBranch = userBranches.create;
-export const diffUserBranches = userBranches.diff;
-export const mergeUserBranch = userBranches.merge;
-export const deleteUserBranch = userBranches.remove;
-export const resolveUserAsOf = userBranches.resolveAsOf;

@@ -14,23 +14,23 @@
 //!   `top`, `events`, `hook`, `backup`, `quota`, `ilm`, `upgrade`, `ask`).
 //! - Offline local storage maintenance (`storage ...`) over `pool` & `volume`.
 
-pub mod branch_cmd;
+mod branch_cmd;
 mod branch_http;
-pub mod command_spec;
-pub mod completions;
-pub mod context;
-pub mod diag;
-pub mod http_client;
-pub mod lifecycle_cmd;
-pub mod mount_cmd;
-pub mod ops_cmd;
-pub mod output;
-pub mod probe;
-pub mod rag_cmd;
-pub mod remote;
-pub mod shield_cmd;
-pub mod storage;
-pub mod table_cmd;
+mod command_spec;
+mod completions;
+mod context;
+mod diag;
+mod http_client;
+mod lifecycle_cmd;
+mod mount_cmd;
+mod ops_cmd;
+mod output;
+mod probe;
+mod rag_cmd;
+mod remote;
+mod shield_cmd;
+mod storage;
+mod table_cmd;
 
 use command_spec::{CommandDispatch, LocalCommand};
 use model::{Error, Result};
@@ -43,7 +43,7 @@ use std::{
     str::FromStr,
 };
 
-pub const HARD_CUT_SERVE_ERROR: &str = "monolithic embedded server (`gamja native serve` / `gamja native check-config`) has been hard-cut removed in Gamja MSA; run standalone `gamja-controller`, `gamja-agent`, `gamja-gw-{s3,nfs,registry,webdav,table}`, `gamja-console`, `gamja-autopilot`, and `gamja-csi` binaries instead";
+pub(crate) const HARD_CUT_SERVE_ERROR: &str = "monolithic embedded server (`gamja native serve` / `gamja native check-config`) has been hard-cut removed in Gamja MSA; run standalone `gamja-controller`, `gamja-agent`, `gamja-gw-{s3,nfs,registry,webdav,table}`, `gamja-console`, `gamja-autopilot`, and `gamja-csi` binaries instead";
 
 pub fn cli_main() -> ExitCode {
     match run_args(&env::args_os().skip(1).collect::<Vec<_>>()) {

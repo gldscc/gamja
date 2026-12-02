@@ -37,10 +37,6 @@ const TABLE_USAGE: &str = "usage:
   gamja table compact-vectors <table> <index> [--partition-id <id>]
   gamja table vector <create|describe|hybrid|multivec> ...";
 
-pub fn run(conn: &ConnectionFlags, args: &[OsString]) -> Result<()> {
-    run_with_format(conn, args, OutputFormat::Json)
-}
-
 pub fn run_with_format(
     conn: &ConnectionFlags,
     args: &[OsString],

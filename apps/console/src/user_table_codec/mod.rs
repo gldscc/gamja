@@ -5,11 +5,8 @@ mod attrs;
 mod schema;
 
 pub(crate) use attrs::{item_to_json, json_to_item, json_to_table_key, parse_key_scalar_str};
+pub use schema::CreateUserTableRequest;
 pub(crate) use schema::build_schema_from_req;
-pub use schema::{
-    CreateUserTableRequest, UserTableKeySpec, UserTableMultiVecSpec, UserTablePayloadSpec,
-    UserTableSparseSpec, UserTableVectorSpec,
-};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::table::{PartitionDirectoryPort, PartitionDirectorySnapshot, TableId, TableKey};

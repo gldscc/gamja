@@ -4,29 +4,29 @@
 //!
 //! Data-plane I/O never queries `gamja-controller`, preserving the `control_outage` failure boundary.
 
-pub mod admin_proxy;
+mod admin_proxy;
 pub mod api;
 mod api_pki;
 pub mod audit;
 pub mod autopilot_ctrl;
 pub mod autorag_ctrl;
 pub mod branch_ctrl;
-pub mod ca;
+mod ca;
 pub mod config;
 pub mod consensus;
 pub mod failover;
-pub mod hooks_ctrl;
+mod hooks_ctrl;
 pub mod liveness;
-pub mod ops_api;
-pub mod ops_ctrl;
-pub mod ops_telemetry;
+mod ops_api;
+mod ops_ctrl;
+mod ops_telemetry;
 pub mod projection_ctrl;
 mod service_ctx;
 pub mod shield_ctrl;
 pub mod store;
-pub mod table_api;
-pub mod table_split;
-pub mod tree;
+mod table_api;
+mod table_split;
+mod tree;
 
 use config::{ControllerConfig, ensure_single_node_pki, init_cluster};
 use consensus::{ConsensusEngine, ConsensusRole};

@@ -3,11 +3,7 @@
 
 use crate::outbox::S3OutboxEmitter;
 use contracts::security_shield::{RansomwareAlertPayload, ShieldPolicy};
-pub use contracts::shield::{
-    PRECOMPRESSED_EXTENSIONS, SHIELD_COMPRESS_SAMPLE_BYTES, ShieldDetector,
-    estimate_compressed_bytes, is_precompressed_format, is_ransom_note_key,
-    is_ransomware_extension,
-};
+use contracts::shield::{SHIELD_COMPRESS_SAMPLE_BYTES, ShieldDetector, estimate_compressed_bytes};
 use model::{CachePadded, DatasetId, Result};
 use std::{
     collections::{HashMap, VecDeque},

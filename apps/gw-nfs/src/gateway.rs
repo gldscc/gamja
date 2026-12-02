@@ -157,28 +157,12 @@ impl NfsGatewayNode {
         self.metrics_addr
     }
 
-    pub fn quarantine_set(&self) -> &Arc<QuarantineSet> {
-        &self.quarantine
-    }
-
-    pub fn quarantine_principal(&self, record: QuarantinedPrincipal) -> Result<()> {
-        self.quarantine.quarantine(record)
-    }
-
     pub fn unquarantine_principal(&self, principal_id: &str) -> Option<QuarantinedPrincipal> {
         self.quarantine.unquarantine(principal_id)
     }
 
-    pub fn replace_quarantine_list(&self, records: Vec<QuarantinedPrincipal>) -> Result<()> {
-        self.quarantine.replace_list(records)
-    }
-
     pub fn is_quarantined(&self, principal_id: &str) -> bool {
         self.quarantine.is_quarantined(principal_id)
-    }
-
-    pub fn list_quarantined(&self) -> Vec<QuarantinedPrincipal> {
-        self.quarantine.list()
     }
 
     pub fn sync_quarantine_now(&self) -> Result<()> {

@@ -317,24 +317,6 @@ impl AutoRagCatalogService {
         self.backend.remove_record(policy_id)
     }
 
-    pub fn record_status(
-        &self,
-        policy_id: &str,
-        stats: Option<AutoRagStats>,
-        dlq_entries: Option<Vec<AutoRagDlqEntry>>,
-    ) -> Result<AutoRagStatusReply> {
-        let mut rec = self.get_record(policy_id)?;
-        if let Some(s) = stats {
-            rec.stats = s;
-        }
-        if let Some(dlq) = dlq_entries {
-            rec.stats.dlq_count = dlq.len() as u64;
-            rec.dlq_entries = dlq;
-        }
-        self.backend.persist_record(&rec)?;
-        Ok(rec.to_masked_reply())
-    }
-
     pub fn replay_dlq(
         &self,
         policy_id: &str,

@@ -7,7 +7,7 @@ pub mod usage;
 pub mod views;
 
 pub use usage::ConsoleUsageProvider;
-pub use views::{AgentCardView, ClusterView, ReplicaGroupView, ReplicaMemberView};
+pub use views::{AgentCardView, ClusterView};
 
 use contracts::{
     agent::{AgentAdmin, DeviceOpRequest, DeviceTelemetry},

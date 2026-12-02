@@ -21,6 +21,7 @@ impl RemoteBucketStorage {
     }
 
     /// Invalidates cached bucket and share container lists so the next lookup refreshes.
+    #[cfg(test)]
     pub fn invalidate_cache(&self) {
         self.inner.invalidate_cache();
     }

@@ -6,8 +6,8 @@ pub use contracts::table::BRANCH_TABLE_STATE_NS;
 use contracts::{
     StateMutation, StatePage, StateStore, StateValue,
     branch::{
-        AsOfPoint, BranchDiffEntry, BranchId, BranchRef, BranchScope, BranchSelector,
-        CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+        BranchDiffEntry, BranchId, BranchRef, BranchScope, BranchSelector, CreateBranchReq,
+        DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
     },
     state::RecordVisit,
     table::{
@@ -55,10 +55,6 @@ impl TableRuntime {
 
     pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
         self.branch_store().delete_branch(req)
-    }
-
-    pub fn resolve_branch_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
-        self.branch_store().resolve_as_of(as_of)
     }
 
     pub fn record_branch_timestamp(&self, ts_ms: u64) -> Result<u64> {

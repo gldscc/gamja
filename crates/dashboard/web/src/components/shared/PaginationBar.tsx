@@ -10,7 +10,7 @@ import {
 import { t } from '@/lib/i18n';
 import { cn } from '@/lib/utils';
 
-export const DEFAULT_PAGE_SIZE_OPTIONS = [5, 10, 25, 50] as const;
+const DEFAULT_PAGE_SIZE_OPTIONS = [5, 10, 25, 50] as const;
 
 export interface PageWindow {
   page: number;
