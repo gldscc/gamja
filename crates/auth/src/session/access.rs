@@ -35,7 +35,7 @@ impl Authority {
                 if self.with_external_auth(|ext| {
                     ext.admin_claim.as_ref().is_some_and(|_| {
                         matches!(role_arn.as_str(), "oidc:admin_claim" | "saml:admin_claim")
-                            && crate::external_auth::matches_admin_claim(
+                            && crate::external::matches_admin_claim(
                                 &identity,
                                 ext.admin_claim.as_ref(),
                             )
@@ -135,7 +135,7 @@ impl Authority {
                     }
                 }
                 let admin_claim_match = self.with_external_auth(|ext| {
-                    crate::external_auth::matches_admin_claim(&effective, ext.admin_claim.as_ref())
+                    crate::external::matches_admin_claim(&effective, ext.admin_claim.as_ref())
                 });
                 if let Some((access, range)) = self.with_rbac(|rbac| {
                     rbac.map(|policy| {

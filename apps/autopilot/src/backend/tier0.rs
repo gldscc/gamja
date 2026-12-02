@@ -1,4 +1,4 @@
-//! Read-only Tier-0 diagnostic tool executors for `AutopilotControllerBackend`.
+//! Read-only Tier-0 diagnostic tool executors for `ControllerBackend`.
 
 use super::snapshot::collect_in_flight_maintenance;
 use autopilot::Tier0Tool;

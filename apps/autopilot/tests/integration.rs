@@ -20,7 +20,7 @@ use contracts::{
     },
     security_shield::{QuarantinedPrincipal, RansomwareAlertPayload, WormLockRecord},
 };
-use gamja_autopilot::{AutopilotAppConfig, AutopilotControllerBackend, AutopilotNode};
+use gamja_autopilot::{AutopilotAppConfig, AutopilotNode, ControllerBackend};
 use http::{Method, Request};
 use http_body_util::{BodyExt, Full};
 use hyper::{Response, service::service_fn};
@@ -644,8 +644,8 @@ POST /v1/autopilot/decide | 200 | {"subject":"node-03","kind":"io.gamja.node_deg
 
     st.reset_active();
     let (be, sa) = (
-        AutopilotControllerBackend::new(Some(ctrl_cli)),
-        AutopilotControllerBackend::new(None),
+        ControllerBackend::new(Some(ctrl_cli)),
+        ControllerBackend::new(None),
     );
     be.set_active_actor("decision-ai:openrouter:anthropic/claude-sonnet-4");
     for act in [

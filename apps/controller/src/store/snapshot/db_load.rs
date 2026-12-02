@@ -8,16 +8,18 @@ use crate::store::{
     MAX_OUTBOX_EVENTS, OPS_EXTERNAL_AUTH_KEY, OPS_FEATURE_GATE_KEY, OPS_STATE, OUTBOX_EVENTS,
     PARTITION_DIRECTORIES, PLACEMENT_POLICIES, PLACEMENTS, REPLICA_GROUPS, SNAPSHOT_SCHEDULES,
     TABLE_CATALOG, TENANT_QUOTAS,
-    apply_autorag::{
-        OPS_AUTORAG_DLQ_PREFIX, OPS_AUTORAG_POLICY_PREFIX, OPS_AUTORAG_STATS_PREFIX,
-        autorag_dlq_storage_id,
-    },
-    apply_branches::{OPS_BRANCH_PREFIX, decode_branch_ts_ops_key},
-    apply_ops::{OPS_REBALANCE_THROTTLE_PREFIX, OPS_SCRUB_IOPS_PREFIX},
-    apply_projections::OPS_PROJECTION_PREFIX,
-    apply_shield::{
-        OPS_QUARANTINE_PREFIX, OPS_SHIELD_ALERTS_TOTAL_KEY, OPS_SHIELD_POLICY_KEY,
-        OPS_WORM_LOCK_PREFIX,
+    apply::{
+        autorag::{
+            OPS_AUTORAG_DLQ_PREFIX, OPS_AUTORAG_POLICY_PREFIX, OPS_AUTORAG_STATS_PREFIX,
+            autorag_dlq_storage_id,
+        },
+        branches::{OPS_BRANCH_PREFIX, decode_branch_ts_ops_key},
+        ops::{OPS_REBALANCE_THROTTLE_PREFIX, OPS_SCRUB_IOPS_PREFIX},
+        projections::OPS_PROJECTION_PREFIX,
+        shield::{
+            OPS_QUARANTINE_PREFIX, OPS_SHIELD_ALERTS_TOTAL_KEY, OPS_SHIELD_POLICY_KEY,
+            OPS_WORM_LOCK_PREFIX,
+        },
     },
     catchup::CatchupLog,
     commands::{RaftMeta, StoredExternalAuthConfig, StoredHookConfig},

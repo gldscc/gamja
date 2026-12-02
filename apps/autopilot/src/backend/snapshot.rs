@@ -1,4 +1,4 @@
-//! Cluster metadata snapshot & maintenance marker synchronization for `AutopilotControllerBackend`.
+//! Cluster metadata snapshot & maintenance marker synchronization for `ControllerBackend`.
 
 use autopilot::{
     MaintenanceConflictGuard, MaintenanceKind as AutopilotMaintKind, MaintenanceMarker,

@@ -137,9 +137,8 @@ fn high_concurrency_lock_free_reads_hot_cache_writes_and_elastic_reclaim() -> Re
                 drop(cloned);
                 drop(snap);
 
-                if let Some((gen_now, val)) = store
-                    .get_if_published_generation_changed(key.as_bytes(), seen_gen)
-                    .unwrap()
+                if let Some((gen_now, val)) =
+                    store.get_if_gen_changed(key.as_bytes(), seen_gen).unwrap()
                 {
                     assert!(val.is_some());
                     seen_gen = gen_now;

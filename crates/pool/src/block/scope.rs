@@ -23,7 +23,7 @@ impl NativeBlockShard {
         let read = match cached.filter(|entry| entry.volume == access.volume) {
             Some(entry) => self
                 .store
-                .get_if_published_generation_changed(scope.key(), entry.generation)?,
+                .get_if_gen_changed(scope.key(), entry.generation)?,
             None => {
                 let view = self.store.snapshot()?;
                 Some((view.generation(), view.get(scope.key())?))

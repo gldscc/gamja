@@ -27,7 +27,7 @@ use tokio::{
 };
 use transport::{
     BootstrapHandle, MetricsServerHandle, bootstrap_gateway_async, capture_error, remaining_drain,
-    shutdown_bootstrap_and_metrics_async, start_gateway_metrics,
+    shutdown_runtime_async, start_gateway_metrics,
 };
 
 /// Running stateless `gamja-gw-s3` server handle.
@@ -421,12 +421,7 @@ impl S3GatewayNode {
             drop(auth);
         }
         self.outbox.shutdown(remaining_drain(deadline)).await;
-        shutdown_bootstrap_and_metrics_async(
-            self.bootstrap.take(),
-            self.metrics.take(),
-            &mut failure,
-        )
-        .await;
+        shutdown_runtime_async(self.bootstrap.take(), self.metrics.take(), &mut failure).await;
         failure.map_or(Ok(()), Err)
     }
 }

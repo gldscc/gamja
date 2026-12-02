@@ -2,8 +2,6 @@
 //! over `ControllerClient` (`:7443` mTLS) and `AgentPool` (`:7000` mTLS).
 
 mod vector;
-mod vector_parse;
-mod vector_specs;
 
 #[cfg(test)]
 mod tests;

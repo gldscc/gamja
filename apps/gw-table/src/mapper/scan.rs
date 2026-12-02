@@ -4,7 +4,7 @@ use super::{as_obj, opt_str, require_table_name};
 use crate::{
     admission::{TableAdmissionController, read_cost_rcu},
     coordinator_2pc::PartitionExecutor,
-    dynamo_json::{decode_attr_names, decode_attr_values, decode_key, encode_item, encode_key},
+    dynamo::{decode_attr_names, decode_attr_values, decode_key, encode_item, encode_key},
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
 };
 use contracts::table::{FilterExpr, PartitionId, PartitionRange, ScanReq, ScanResp, TableKey};

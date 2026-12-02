@@ -6,7 +6,7 @@ use super::{
 use crate::{
     admission::{TableAdmissionController, read_cost_rcu, write_cost_wcu},
     coordinator_2pc::PartitionExecutor,
-    dynamo_json::{
+    dynamo::{
         decode_attr_names, decode_attr_values, decode_item, decode_key, decode_return_values,
         encode_item, encode_key, estimate_item_bytes,
     },

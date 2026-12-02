@@ -6,8 +6,8 @@ use crate::{
         TableEngine,
         branch_view::ResolvedBranchView,
         codec::to_vector_metric,
-        hybrid_codec::{convert_payload_predicate, extract_payload_attrs, to_bm25_params},
-        sparse_ops::merge_query_weights,
+        hybrid::codec::{convert_payload_predicate, extract_payload_attrs, to_bm25_params},
+        sparse::ops::merge_query_weights,
     },
     keys,
 };

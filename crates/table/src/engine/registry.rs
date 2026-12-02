@@ -1,7 +1,7 @@
 //! Lock-free `ArcSwap`-backed CoW registries and cache-line-padded write-lock shards.
 
 use crate::engine::{
-    hybrid_cache::{MultiVectorIndexCache, PayloadIndexCache, SparseIndexCache},
+    hybrid::cache::{MultiVectorIndexCache, PayloadIndexCache, SparseIndexCache},
     vector_search,
     vector_tiering::VectorPerfMetricsSnapshot,
 };

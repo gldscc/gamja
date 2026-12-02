@@ -4,8 +4,8 @@ use crate::{
         error_response, ok_json, ok_json_arcs, parse_json, parse_optional_json,
         propose_error_response, require_roles, run_blocking,
     },
-    branch_ctrl::ControllerBranchService,
     consensus::ConsensusEngine,
+    svc::branch::BranchService,
 };
 use contracts::{
     branch::{
@@ -185,7 +185,7 @@ async fn dispatch_read<Req, P, F>(
 where
     Req: Send + 'static,
     P: FnOnce(&[u8]) -> Result<Req, ControllerHttpResponse>,
-    F: FnOnce(&ControllerBranchService<'_>, Req) -> ControllerHttpResponse + Send + 'static,
+    F: FnOnce(&BranchService<'_>, Req) -> ControllerHttpResponse + Send + 'static,
 {
     let peer = match authenticate_peer(&req, OPS_READ_ROLES) {
         Ok(peer) => peer,
@@ -206,7 +206,7 @@ async fn dispatch_admin_write<Req, F>(
 ) -> ControllerHttpResponse
 where
     Req: DeserializeOwned + Send + 'static,
-    F: FnOnce(&ControllerBranchService<'_>, Req) -> ControllerHttpResponse + Send + 'static,
+    F: FnOnce(&BranchService<'_>, Req) -> ControllerHttpResponse + Send + 'static,
 {
     let peer = match authenticate_peer(&req, OPS_ADMIN_ROLES) {
         Ok(peer) => peer,
@@ -229,11 +229,11 @@ async fn run_branch_service<F>(
     op: F,
 ) -> ControllerHttpResponse
 where
-    F: FnOnce(&ControllerBranchService<'_>) -> ControllerHttpResponse + Send + 'static,
+    F: FnOnce(&BranchService<'_>) -> ControllerHttpResponse + Send + 'static,
 {
     let consensus = Arc::clone(consensus);
     run_blocking(worker_label, move || {
-        let svc = ControllerBranchService::new(&consensus, peer.node_id, peer.role);
+        let svc = BranchService::new(&consensus, peer.node_id, peer.role);
         op(&svc)
     })
     .await

@@ -313,7 +313,7 @@ impl Authority {
                 })
                 .await;
         }
-        if crate::external_auth::matches_admin_claim(&identity, ext.admin_claim.as_ref()) {
+        if crate::external::matches_admin_claim(&identity, ext.admin_claim.as_ref()) {
             return self
                 .create_session(Principal::External {
                     identity,

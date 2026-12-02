@@ -7,7 +7,7 @@ use crate::{
     gateway::GatewayApp,
     mapper::{TableControlPlane, dispatch_target},
     test_support::{StubPort, make_schema, make_verifier, split_dir, test_adm},
-    vector_http::{VectorGatewayBackend, handle_rest_vector_query, vector_hybrid},
+    vector::{VectorGatewayBackend, handle_rest_vector_query, hybrid},
 };
 use contracts::table::{
     AttributeValue, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
@@ -396,7 +396,7 @@ fn branch_context_validation_and_mapper_vector_isolation() {
         &adm,
     )
     .unwrap();
-    let hr = vector_hybrid::handle_rest_hybrid_search(Some("items"), &json!({"branch_name":"feat-x","dense_index":"vec-idx","dense_vector":[0.0,1.0],"sparse_index":"bm25-idx","text_query":"branch","fusion":{"Rrf":{"k":60}},"top_k":5}), b.as_ref(), b.as_ref(), &adm).unwrap();
+    let hr = hybrid::handle_rest_hybrid_search(Some("items"), &json!({"branch_name":"feat-x","dense_index":"vec-idx","dense_vector":[0.0,1.0],"sparse_index":"bm25-idx","text_query":"branch","fusion":{"Rrf":{"k":60}},"top_k":5}), b.as_ref(), b.as_ref(), &adm).unwrap();
     assert_eq!(
         (
             vr["hits"].as_array().unwrap().len(),

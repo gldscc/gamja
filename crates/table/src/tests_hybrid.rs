@@ -1,5 +1,5 @@
 use crate::{
-    engine::{TableEngine, hybrid_codec::ColdSparseManifest},
+    engine::{TableEngine, hybrid::codec::ColdSparseManifest},
     keys,
     test_support::{
         del, hybrid_req, hybrid_schema, make_hybrid_item, put, temp_store, tkey, vec_req,

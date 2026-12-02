@@ -4,7 +4,7 @@ use crate::{
     admission::{read_cost_rcu, transact_cost_wcu, write_cost_wcu},
     auth_sigv4::{IamPolicy, SigV4Credentials, SigV4Request, sign_v4},
     config::TableGatewayConfig,
-    dynamo_json::{
+    dynamo::{
         decode_attr_value, decode_create_table, decode_item, decode_key, encode_item, encode_key,
         encode_table_description,
     },

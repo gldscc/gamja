@@ -2,10 +2,7 @@
 
 mod builder;
 
-pub use builder::{
-    ConsoleHybridSearchRequest, ConsoleHybridSearchResponse, ConsoleMultiVecSearchRequest,
-    ConsoleMultiVecSearchResponse,
-};
+pub use builder::{HybridSearchReq, HybridSearchResp, MultiVecSearchReq, MultiVecSearchResp};
 #[cfg(test)]
 pub use builder::{parse_fusion_value, parse_payload_predicate};
 
@@ -23,13 +20,13 @@ pub fn execute_hybrid_search(
     pool: &AgentPool,
     controller: Option<&ControllerClient>,
     table_name: &str,
-    input: ConsoleHybridSearchRequest,
-) -> Result<ConsoleHybridSearchResponse> {
+    input: HybridSearchReq,
+) -> Result<HybridSearchResp> {
     let (schema, dir) = crate::user_tables_ops::resolve_table(pool, controller, table_name)?;
     let req = build_hybrid_query_req(schema.id, input)?;
     req.validate()?;
     let resp = dispatch_hybrid(pool, dir.as_ref(), &req)?;
-    Ok(ConsoleHybridSearchResponse {
+    Ok(HybridSearchResp {
         table: schema.name,
         table_id: schema.id.get(),
         items: resp.items,
@@ -41,13 +38,13 @@ pub fn execute_multivec_search(
     pool: &AgentPool,
     controller: Option<&ControllerClient>,
     table_name: &str,
-    input: ConsoleMultiVecSearchRequest,
-) -> Result<ConsoleMultiVecSearchResponse> {
+    input: MultiVecSearchReq,
+) -> Result<MultiVecSearchResp> {
     let (schema, dir) = crate::user_tables_ops::resolve_table(pool, controller, table_name)?;
     let req = build_multivec_query_req(schema.id, input)?;
     req.validate()?;
     let resp = dispatch_multivec(pool, dir.as_ref(), &req)?;
-    Ok(ConsoleMultiVecSearchResponse {
+    Ok(MultiVecSearchResp {
         table: schema.name,
         table_id: schema.id.get(),
         items: resp.items,

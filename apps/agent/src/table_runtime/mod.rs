@@ -20,8 +20,8 @@ pub use embedder::HttpChunkEmbedder;
 pub use metrics::{TableRuntimeMetrics, TableRuntimeMetricsSnapshot};
 pub use workers::{GsiRecordSink, NoopGsiRecordSink};
 
-use crate::agent::ActiveMaintenanceTracker;
 use crate::catalog::Catalog;
+use crate::runtime::ActiveMaintenanceTracker;
 use contracts::{
     ObjectService,
     auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStatusReply},

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! External OIDC identities, explicit resource mappings and one recovery-only local admin.
 pub mod cache;
-pub mod external_auth;
+pub mod external;
 pub mod file_settings;
 pub mod http;
 pub mod identity;
@@ -39,7 +39,7 @@ use std::{
 use tokio::sync::Semaphore;
 use zeroize::Zeroizing;
 
-pub use external_auth::{ExternalAuthState, parse_saml_idp_metadata_xml};
+pub use external::{ExternalAuthState, parse_saml_idp_metadata_xml};
 pub use file_settings::{
     AuthFileSettings, AuthOriginContext, OidcFileSettings, OidcVerifierSettings,
     OriginAuthFileSettings, RegistryAuthFileSettings, SamlFileSettings, ScimFileSettings,

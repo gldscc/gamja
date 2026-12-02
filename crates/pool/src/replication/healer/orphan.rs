@@ -54,7 +54,7 @@ pub(super) fn enqueue_relocated_orphans(
         }
     }
     if !relocated.is_empty() {
-        ReplState::new(store.clone()).enqueue_pending_shard_deletes_with_bytes(&relocated)?;
+        ReplState::new(store.clone()).enqueue_shard_deletes(&relocated)?;
     }
     Ok(())
 }

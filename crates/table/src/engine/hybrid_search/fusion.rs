@@ -5,7 +5,7 @@ use crate::{
     engine::{
         TableEngine,
         codec::decode_row_from_snapshot,
-        hybrid_cache::{CachedPayloadIndex, resolve_doc_key_from_snap},
+        hybrid::cache::{CachedPayloadIndex, resolve_doc_key_from_snap},
     },
     keys,
 };

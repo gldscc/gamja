@@ -3,8 +3,8 @@
 
 pub(crate) mod auth_gate;
 pub(crate) mod error_mapper;
+pub(crate) mod http;
 pub(crate) mod proxy_transport;
-pub(crate) mod response_helpers;
 pub(crate) mod state_store;
 
 #[cfg(test)]

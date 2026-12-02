@@ -4,7 +4,7 @@ use super::{as_obj, opt_str};
 use crate::{
     admission::{TableAdmissionController, read_cost_rcu, write_cost_wcu},
     coordinator_2pc::PartitionExecutor,
-    dynamo_json::{
+    dynamo::{
         decode_attr_names, decode_item, decode_key, encode_item, encode_key, estimate_item_bytes,
     },
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},

@@ -392,7 +392,7 @@ impl Authority {
                 let duration = parse_sts_duration(&fields)?.unwrap_or(3600);
                 let role_arn = field(&fields, "RoleArn")?;
                 let credential = self
-                    .assume_role_with_web_identity_with_policy(
+                    .assume_web_identity_with_policy(
                         field(&fields, "WebIdentityToken")?,
                         role_arn,
                         field(&fields, "RoleSessionName")?,

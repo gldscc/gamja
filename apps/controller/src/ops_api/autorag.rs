@@ -4,8 +4,8 @@ use crate::{
         error_response, ok_json, parse_json, parse_optional_json, propose_error_response,
         require_roles, run_blocking,
     },
-    autorag_ctrl::ControllerAutoRagService,
     consensus::ConsensusEngine,
+    svc::autorag::AutoRagService,
 };
 use contracts::auto_rag::{AutoRagPolicy, CreateAutoRagPolicyReq};
 use serde::Deserialize;
@@ -97,7 +97,7 @@ pub(super) async fn handle_autorag_request(
             };
             let consensus = Arc::clone(consensus);
             run_blocking("autorag list worker failed", move || {
-                let svc = ControllerAutoRagService::new(&consensus, peer.node_id, peer.role);
+                let svc = AutoRagService::new(&consensus, peer.node_id, peer.role);
                 match svc.list_statuses(body.source_bucket.as_deref(), body.policy_id.as_deref()) {
                     Ok(items) => ok_json(&items),
                     Err(err) => error_response(err),
@@ -122,7 +122,7 @@ pub(super) async fn handle_autorag_request(
             }
             let consensus = Arc::clone(consensus);
             run_blocking("autorag upsert worker failed", move || {
-                let svc = ControllerAutoRagService::new(&consensus, peer.node_id, peer.role);
+                let svc = AutoRagService::new(&consensus, peer.node_id, peer.role);
                 match svc.upsert_policy(&body) {
                     Ok(status) => ok_json(&status),
                     Err(err) => error_response(err),
@@ -146,7 +146,7 @@ pub(super) async fn handle_autorag_request(
             }
             let consensus = Arc::clone(consensus);
             run_blocking("autorag delete worker failed", move || {
-                let svc = ControllerAutoRagService::new(&consensus, peer.node_id, peer.role);
+                let svc = AutoRagService::new(&consensus, peer.node_id, peer.role);
                 match svc.delete_policy(&body.policy_id) {
                     Ok(()) => ok_json(&serde_json::json!({
                         "deleted": true,
@@ -170,7 +170,7 @@ pub(super) async fn handle_autorag_request(
             };
             let consensus = Arc::clone(consensus);
             run_blocking("autorag dlq list worker failed", move || {
-                let svc = ControllerAutoRagService::new(&consensus, peer.node_id, peer.role);
+                let svc = AutoRagService::new(&consensus, peer.node_id, peer.role);
                 match svc.list_dlq(body.policy_id.as_deref()) {
                     Ok(entries) => ok_json(&entries),
                     Err(err) => error_response(err),
@@ -194,7 +194,7 @@ pub(super) async fn handle_autorag_request(
             }
             let consensus = Arc::clone(consensus);
             run_blocking("autorag dlq replay worker failed", move || {
-                let svc = ControllerAutoRagService::new(&consensus, peer.node_id, peer.role);
+                let svc = AutoRagService::new(&consensus, peer.node_id, peer.role);
                 match svc.replay_dlq(
                     body.policy_id.as_deref(),
                     body.entry_id.as_deref(),

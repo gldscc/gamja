@@ -40,7 +40,7 @@ use std::{
 use table::{
     engine::{
         TableEngine,
-        hybrid_codec::ColdSparseManifest,
+        hybrid::codec::ColdSparseManifest,
         vector_tiering::{ColdVectorManifest, ColdVectorTierPort},
     },
     workers::SpfreshMaintainer,

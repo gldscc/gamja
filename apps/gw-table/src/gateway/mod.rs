@@ -28,7 +28,7 @@ use tokio::{
 };
 use transport::{
     BootstrapHandle, MetricsServerHandle, bootstrap_gateway_async, capture_error, remaining_drain,
-    shutdown_bootstrap_and_metrics_async, start_gateway_metrics,
+    shutdown_runtime_async, start_gateway_metrics,
 };
 
 /// Running stateless `gamja-gw-table` server handle.
@@ -191,12 +191,7 @@ impl TableGatewayNode {
             capture_error(&mut failure, auth.quiesce(remaining_drain(deadline)).await);
             drop(auth);
         }
-        shutdown_bootstrap_and_metrics_async(
-            self.bootstrap.take(),
-            self.metrics.take(),
-            &mut failure,
-        )
-        .await;
+        shutdown_runtime_async(self.bootstrap.take(), self.metrics.take(), &mut failure).await;
         failure.map_or(Ok(()), Err)
     }
 }

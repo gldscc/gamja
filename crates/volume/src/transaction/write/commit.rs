@@ -182,7 +182,7 @@ impl Transaction<'_> {
             }
         };
         self.inner
-            .finish_online_commit_with_mutations(&self.group, result, self.tree, mutations)
+            .finish_online_commit(&self.group, result, Some((self.tree, mutations)))
     }
 
     pub fn abort(mut self) -> Result<()> {

@@ -13,9 +13,12 @@ use contracts::{
     unified_view::{CreateProjectionReq, ProjectionId},
 };
 use gamja_controller::{
-    ControllerNode, autorag_ctrl::ControllerAutoRagService, branch_ctrl::ControllerBranchService,
-    projection_ctrl::ControllerProjectionService, shield_ctrl::ControllerShieldService,
+    ControllerNode,
     store::ControllerCommand,
+    svc::{
+        autorag::AutoRagService, branch::BranchService, projection::ProjectionService,
+        shield::ShieldService,
+    },
 };
 use model::{Error, Result};
 use serde::de::DeserializeOwned;
@@ -36,7 +39,7 @@ fn branches_projections_autorag_and_shield_lifecycle_reopen_and_rbac() -> Result
     );
 
     // 1. Branches: parent + child, conflict on parent delete, resolve_as_of.
-    let br = ControllerBranchService::new(node.consensus(), "cli-admin", PeerRole::CliAdmin);
+    let br = BranchService::new(node.consensus(), "cli-admin", PeerRole::CliAdmin);
     let br_root = br.create_branch(&de::<CreateBranchReq>(
         r#"{"branch_id":"exp/rag-v2","scope":{"kind":"table","target":"docs_rag"}}"#,
     ))?;
@@ -62,7 +65,7 @@ fn branches_projections_autorag_and_shield_lifecycle_reopen_and_rbac() -> Result
     );
 
     // 2. Projections: create + duplicate conflict.
-    let pr = ControllerProjectionService::new(node.consensus(), "cli-admin", PeerRole::CliAdmin);
+    let pr = ProjectionService::new(node.consensus(), "cli-admin", PeerRole::CliAdmin);
     let p_s3 = r#"{"spec":{"projection_id":"proj-s3-lake","export_path":"/lake/parquet","source":{"kind":"s3_bucket","bucket":"ml-data","prefix":"train/"},"mode":{"kind":"read_only"},"rbac":{"owner_principal":"alice","allowed_principals":["bob"],"allow_read_roles":["reader"],"allow_write_roles":[],"read_only_for_non_owners":true},"entries":[]}}"#;
     let proj_ref = pr.create_projection(&de::<CreateProjectionReq>(p_s3))?;
     assert!(
@@ -71,7 +74,7 @@ fn branches_projections_autorag_and_shield_lifecycle_reopen_and_rbac() -> Result
     );
 
     // 3. Auto-RAG: SSRF rejection, secret masking, stats & DLQ.
-    let rag = ControllerAutoRagService::new(node.consensus(), "cli-admin", PeerRole::CliAdmin);
+    let rag = AutoRagService::new(node.consensus(), "cli-admin", PeerRole::CliAdmin);
     assert!(matches!(rag.upsert_policy(&de::<CreateAutoRagPolicyReq>(r#"{"policy_id":"bad-ssrf","source_bucket":"docs","prefix_filter":"","target_table":"rag_tbl","chunk_tokens":512,"chunk_overlap":64,"sparse_bm25":true,"dense_embed":{"endpoint_url":"http://169.254.169.254/latest/meta-data/","model":"m","dimensions":1536,"allow_local_loopback":true},"max_object_bytes":16777216,"enabled":true}"#)), Err(Error::InvalidArgument(_))));
     let cr_rag = rag.upsert_policy(&de::<CreateAutoRagPolicyReq>(&format!(r#"{{"policy_id":"docs-hybrid","source_bucket":"ml-docs","prefix_filter":"guides/","target_table":"ml_rag_chunks","chunk_tokens":512,"chunk_overlap":64,"sparse_bm25":true,"dense_embed":{{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","api_key":"{secret}","dimensions":1536,"allow_local_loopback":false}},"max_object_bytes":16777216,"enabled":true}}"#)))?;
     assert_eq!(
@@ -126,10 +129,10 @@ fn branches_projections_autorag_and_shield_lifecycle_reopen_and_rbac() -> Result
     node = ControllerNode::start(cfg)?;
     let (api, br2, pr2, rag2, sh2) = (
         ApiCaller::new(&node),
-        ControllerBranchService::new(node.consensus(), "cli-admin", PeerRole::CliAdmin),
-        ControllerProjectionService::new(node.consensus(), "cli-admin", PeerRole::CliAdmin),
-        ControllerAutoRagService::new(node.consensus(), "cli-admin", PeerRole::CliAdmin),
-        ControllerShieldService::new(node.consensus(), "cli-admin", PeerRole::CliAdmin),
+        BranchService::new(node.consensus(), "cli-admin", PeerRole::CliAdmin),
+        ProjectionService::new(node.consensus(), "cli-admin", PeerRole::CliAdmin),
+        AutoRagService::new(node.consensus(), "cli-admin", PeerRole::CliAdmin),
+        ShieldService::new(node.consensus(), "cli-admin", PeerRole::CliAdmin),
     );
     assert!(
         br2.list_branches(Some(&BranchScope::Table("docs_rag".into())))?

@@ -5,10 +5,10 @@ use super::{
         rules_can_attempt, verify_mutation_csrf, verify_mutation_origin,
     },
     error_mapper::{ConsoleErrorMapper as M, UserApiError},
-    proxy_transport::ProxyTransport,
-    response_helpers::{
+    http::{
         parse_bounded_limit, parse_optional_json, parse_query, parse_seq_limit_query, query_param,
     },
+    proxy_transport::ProxyTransport,
     validate_segment_id,
 };
 use auth::rbac::range::EffectiveRule;

@@ -1,12 +1,10 @@
 #![forbid(unsafe_code)]
 mod backend;
-mod kv_bench;
+mod kv;
 mod memory;
 mod metrics;
 mod settings;
-mod vector_bench;
-mod vector_bench_data;
-mod vector_bench_sota;
+mod vector;
 mod workload;
 
 use backend::Backend;
@@ -33,20 +31,20 @@ fn main() -> ExitCode {
             Ok(true)
         }
         Some(args) if args.vector_bench => {
-            let report = vector_bench::run(&args)?;
+            let report = vector::run(&args)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                vector_bench::human(&report);
+                vector::human(&report);
             }
             Ok(report.errors == 0)
         }
         Some(args) if args.kv_bench => {
-            let report = kv_bench::run(&args)?;
+            let report = kv::run(&args)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                kv_bench::human(&report);
+                kv::human(&report);
             }
             Ok(report.errors == 0)
         }

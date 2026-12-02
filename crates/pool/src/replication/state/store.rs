@@ -254,21 +254,18 @@ impl ReplState {
         entry: &PendingShardDelete,
         shard_bytes: u64,
     ) -> Result<()> {
-        self.enqueue_pending_shard_deletes_with_bytes(&[(*entry, shard_bytes)])?;
+        self.enqueue_shard_deletes(&[(*entry, shard_bytes)])?;
         Ok(())
     }
 
     /// Atomically enqueue a batch of obsolete shards into `\x80repl/pending-shard-delete/v1/`.
     pub fn enqueue_pending_shard_deletes(&self, entries: &[PendingShardDelete]) -> Result<usize> {
         let sized: Vec<(PendingShardDelete, u64)> = entries.iter().map(|e| (*e, 0)).collect();
-        self.enqueue_pending_shard_deletes_with_bytes(&sized)
+        self.enqueue_shard_deletes(&sized)
     }
 
     /// Atomically enqueue a batch of obsolete shards together with their payload byte sizes.
-    pub fn enqueue_pending_shard_deletes_with_bytes(
-        &self,
-        entries: &[(PendingShardDelete, u64)],
-    ) -> Result<usize> {
+    pub fn enqueue_shard_deletes(&self, entries: &[(PendingShardDelete, u64)]) -> Result<usize> {
         if entries.is_empty() {
             return Ok(0);
         }
@@ -310,14 +307,14 @@ impl ReplState {
     /// List up to `limit` pending shard deletions in lexicographic order.
     pub fn list_pending_shard_deletes(&self, limit: usize) -> Result<Vec<PendingShardDelete>> {
         Ok(self
-            .list_pending_shard_deletes_with_bytes(limit)?
+            .list_shard_deletes(limit)?
             .into_iter()
             .map(|(entry, _)| entry)
             .collect())
     }
 
     /// List up to `limit` pending shard deletions along with their recorded payload byte sizes.
-    pub(crate) fn list_pending_shard_deletes_with_bytes(
+    pub(crate) fn list_shard_deletes(
         &self,
         limit: usize,
     ) -> Result<Vec<(PendingShardDelete, u64)>> {

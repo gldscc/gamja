@@ -1,7 +1,7 @@
 //! Execution backends (Console HTTP and local offline `volume::Store`) for `gamja rag ...`.
 
 use super::parse::{ParsedRagCommand, RagAction};
-use crate::branch_http::{RagBackend, console_get, console_post, encode_query_component};
+use crate::branch::http::{RagBackend, console_get, console_post, encode_query_component};
 use contracts::auto_rag::{
     AUTO_RAG_DLQ_PREFIX, AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, AutoRagStatusReply,
     CreateAutoRagPolicyReq,

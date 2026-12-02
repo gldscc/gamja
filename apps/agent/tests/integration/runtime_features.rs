@@ -24,9 +24,9 @@ use contracts::{
 };
 use gamja_agent::{
     AgentConfig, AgentNode,
-    agent::{SHIELD_STATE_NS, ShieldEventSink, with_shield_principal},
     config::{BlockConfig, MemoryLimits, MicroStoreDiskSettings, resolve_zero_knob_limits_from},
     lifecycle::{AsyncPromotionReporter, promote_groups_parallel},
+    runtime::{SHIELD_STATE_NS, ShieldEventSink, with_shield_principal},
     table_runtime::AUTO_RAG_STATE_NS,
 };
 use model::{DatasetId, Error, ObjectCondition, Result};

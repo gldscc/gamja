@@ -123,14 +123,14 @@ impl Store {
                     .last_pending_free_segments
                     .store(stats.free_segments, Ordering::Relaxed);
                 let _ = self.inner.rebuild_filter_if_dirty_deletes(&group);
-                self.inner.finish_online_commit(&group, Ok(()))?;
+                self.inner.finish_online_commit(&group, Ok(()), None)?;
                 (Ok(Some(stats)), Some(stats.generation))
             }
             Ok(Err(error @ Error::ResourceExhausted(_)))
                 if !group.is_fenced() && group.generation() == generation =>
             {
                 // Scratch writes never selected a new free bank. The original view is valid.
-                self.inner.finish_online_commit(&group, Ok(()))?;
+                self.inner.finish_online_commit(&group, Ok(()), None)?;
                 (Err(error), expired.get().then_some(generation))
             }
             Ok(Err(error)) => {
@@ -254,7 +254,7 @@ impl Store {
         let mut group = self.inner.lock_group()?;
         let root = group.root();
         let result = group.commit(root);
-        self.inner.finish_online_commit(&group, result)
+        self.inner.finish_online_commit(&group, result, None)
     }
 
     /// Permanently stop new admission; a timeout leaves the Store draining for a later retry.

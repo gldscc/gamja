@@ -4,9 +4,9 @@
 use crate::{
     api::{error_response, ok_json, propose_error_response},
     audit::AuditInput,
-    autopilot_ctrl,
     consensus::ConsensusEngine,
     store::ControllerCommand,
+    svc::autopilot,
 };
 use contracts::{
     agent::NodeState,
@@ -165,7 +165,7 @@ pub(crate) fn handle_liveness_delta(
         .map(|agent| agent.replica_id)
         .collect();
     if !degraded_candidates.is_empty() {
-        match autopilot_ctrl::isolate_gray_failure_candidates(
+        match autopilot::isolate_gray_failure_candidates(
             consensus,
             &degraded_candidates,
             &format!(

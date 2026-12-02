@@ -19,7 +19,7 @@ use summarizer::{
 
 /// Cluster-wide control-plane summary embedded in [`Tier2EvidenceDossier`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DossierClusterSummary {
+pub struct ClusterSummary {
     pub cluster_id: String,
     pub term: u64,
     pub revision: u64,
@@ -33,7 +33,7 @@ pub struct DossierClusterSummary {
 
 /// Target node/group telemetry metrics embedded in [`Tier2EvidenceDossier`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DossierTargetMetrics {
+pub struct TargetMetrics {
     pub target_id: String,
     pub disk_pressure_pct: u32,
     pub mem_pressure_pct: u32,
@@ -45,7 +45,7 @@ pub struct DossierTargetMetrics {
 
 /// Scrubbed recent cluster timeline event in [`Tier2EvidenceDossier`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DossierTimelineEvent {
+pub struct TimelineEvent {
     pub time_ms: u64,
     pub severity: String,
     pub event_type: String,
@@ -55,7 +55,7 @@ pub struct DossierTimelineEvent {
 
 /// Maintenance window conflict assessment in [`Tier2EvidenceDossier`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DossierMaintenanceStatus {
+pub struct MaintenanceStatus {
     #[serde(default)]
     pub in_flight: Vec<String>,
     pub conflict_detected: bool,
@@ -67,11 +67,11 @@ pub struct DossierMaintenanceStatus {
 /// and operator inspection. Zero secrets, tokens, or raw data payloads are ever included.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tier2EvidenceDossier {
-    pub cluster_summary: DossierClusterSummary,
-    pub target_metrics: DossierTargetMetrics,
+    pub cluster_summary: ClusterSummary,
+    pub target_metrics: TargetMetrics,
     #[serde(default)]
-    pub recent_events: Vec<DossierTimelineEvent>,
-    pub maintenance: DossierMaintenanceStatus,
+    pub recent_events: Vec<TimelineEvent>,
+    pub maintenance: MaintenanceStatus,
     pub blast_radius: String,
     #[serde(default)]
     pub preflight_results: Vec<String>,
@@ -80,7 +80,7 @@ pub struct Tier2EvidenceDossier {
 }
 
 /// Inputs bundled to assemble a [`Tier2EvidenceDossier`].
-pub struct DossierAssembleInput<'a> {
+pub struct AssembleInput<'a> {
     pub alert: &'a AlertEvent,
     pub action: &'a Tier2Action,
     pub blast_radius: &'a str,
@@ -95,7 +95,7 @@ impl Tier2EvidenceDossier {
     /// Assemble a scrubbed Tier-2 evidence dossier from `ClusterBackend` metadata,
     /// preflight `EvidenceBundle`, `ClusterFeatureVector`, and `MaintenanceConflictGuard`,
     /// then seal it with a canonical BLAKE3 `evidence_hash`.
-    pub async fn assemble(input: DossierAssembleInput<'_>) -> Self {
+    pub async fn assemble(input: AssembleInput<'_>) -> Self {
         let collected =
             collect_evidence(input.alert, input.action, input.evidence, input.backend).await;
         let (scrubbed_details, _) = scrub_json_value(&input.alert.details);
@@ -298,7 +298,7 @@ mod tests {
             zero_data_payload_reads: true,
         };
         let guard = MaintenanceConflictGuard::new();
-        Tier2EvidenceDossier::assemble(DossierAssembleInput {
+        Tier2EvidenceDossier::assemble(AssembleInput {
             alert: &alert,
             action: &action,
             blast_radius: &action.blast_radius(),

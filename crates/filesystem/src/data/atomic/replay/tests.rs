@@ -183,6 +183,7 @@ fn approved_write_bounds_projection_staging_and_foreign_receipt_rejection() {
                 Ok(())
             },
         )
+        .unwrap()
         .unwrap();
     let hole_files = FileSystem::open_database(
         kv::Database::raw(store.clone(), b"journal-projection").unwrap(),
@@ -241,6 +242,7 @@ fn approved_write_bounds_projection_staging_and_foreign_receipt_rejection() {
                 Ok(())
             },
         )
+        .unwrap()
         .unwrap();
     let (max_ops, max_bytes) = files.approved_write_checkpoint_cost(stage_edit).unwrap();
     {

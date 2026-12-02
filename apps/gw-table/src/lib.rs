@@ -6,11 +6,11 @@ mod auth_sigv4;
 mod branch;
 mod config;
 mod coordinator_2pc;
-mod dynamo_json;
+mod dynamo;
 mod error;
 mod gateway;
 mod mapper;
-mod vector_http;
+mod vector;
 
 #[cfg(test)]
 mod branch_tests;

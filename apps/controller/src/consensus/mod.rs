@@ -13,11 +13,10 @@ pub(crate) use types::ControllerTlsMaterial;
 pub use types::{ConsensusRole, ProposeError};
 
 use crate::{
-    autopilot_ctrl::EventRing,
     config::{ControllerConfig, ControllerPeerConfig},
-    hooks_ctrl::ControllerHooks,
     liveness::LivenessLeaseTable,
     store::ControllerStore,
+    svc::{autopilot::EventRing, hooks::ControllerHooks},
 };
 use contracts::{
     controller::{ControllerPeerStatus, LeaderRedirect},

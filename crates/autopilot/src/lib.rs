@@ -34,14 +34,13 @@ pub use config::{
     LlmProvider, MAX_AGENT_STEPS, SecretString, Tier2ApprovalMode, is_explicit_local_url,
 };
 pub use decision::{
-    CIRCUIT_BREAKER_WINDOW_MS, CircuitBreakerStatus, ClusterFeatureVector,
-    CoalescedDecisionContext, CoalescedDecisionOutcome, CompareOp, DecisionEngine,
-    DecisionEvalResult, DecisionPrescription, DecisionRule, DossierAssembleInput,
-    DossierClusterSummary, DossierMaintenanceStatus, DossierTargetMetrics, DossierTimelineEvent,
-    EvaluateAlertContext, FeatureMetric, HourlyCircuitBreaker, PrescriptionStatus, ReviewVerdict,
-    RuleActionSpec, RuleCondition, RuleSet, Tier1Template, Tier2AiReview, Tier2EvidenceDossier,
-    Tier2Template, VerificationCheck, VerificationOutcome, build_tier2_review_messages,
-    parse_tier2_review_response, verify_post_action_snapshot,
+    AssembleInput, CIRCUIT_BREAKER_WINDOW_MS, CircuitBreakerStatus, ClusterFeatureVector,
+    ClusterSummary, CoalescedDecisionContext, CoalescedDecisionOutcome, CompareOp, DecisionEngine,
+    DecisionEvalResult, DecisionPrescription, DecisionRule, EvaluateAlertContext, FeatureMetric,
+    HourlyCircuitBreaker, MaintenanceStatus, PrescriptionStatus, ReviewVerdict, RuleActionSpec,
+    RuleCondition, RuleSet, TargetMetrics, Tier1Template, Tier2AiReview, Tier2EvidenceDossier,
+    Tier2Template, TimelineEvent, VerificationCheck, VerificationOutcome,
+    build_tier2_review_messages, parse_tier2_review_response, verify_post_action_snapshot,
 };
 pub use engine::{
     ApprovedCardExecution, AutopilotEngine, AutopilotError, MAX_RETAINED_CARDS, OperatorAnswer,

@@ -122,7 +122,7 @@ impl Store {
         if group.needs_pre_reclaim_commit(max_pre_retired) {
             let root = group.root();
             let commit = group.commit(root);
-            self.inner.finish_online_commit(&group, commit)?;
+            self.inner.finish_online_commit(&group, commit, None)?;
         }
 
         let min_reader = self.min_active_reader_gen_checked()?;
@@ -153,7 +153,7 @@ impl Store {
         let stats = match reclaim_res {
             Ok(stats) => {
                 if stats.reclaimed_segments > 0 {
-                    self.inner.finish_online_commit(&group, Ok(()))?;
+                    self.inner.finish_online_commit(&group, Ok(()), None)?;
                     if let Ok(free) = group.pending_free_segments() {
                         self.inner
                             .last_pending_free_segments
@@ -200,7 +200,7 @@ impl Store {
         }
         let root = group.root();
         let result = group.commit(root);
-        self.inner.finish_online_commit(&group, result)
+        self.inner.finish_online_commit(&group, result, None)
     }
 
     /// Segments currently queued in the epoch-deferred `pending_free` buffer awaiting reader release.

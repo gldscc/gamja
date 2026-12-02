@@ -17,7 +17,7 @@ const fn default_true() -> bool {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct ConsoleHybridSearchRequest {
+pub struct HybridSearchReq {
     #[serde(default)]
     pub dense_index: Option<String>,
     #[serde(default)]
@@ -47,7 +47,7 @@ pub struct ConsoleHybridSearchRequest {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct ConsoleMultiVecSearchRequest {
+pub struct MultiVecSearchReq {
     pub index_name: String,
     pub query_vectors: Vec<Vec<f32>>,
     #[serde(default)]
@@ -63,7 +63,7 @@ pub struct ConsoleMultiVecSearchRequest {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct ConsoleHybridSearchResponse {
+pub struct HybridSearchResp {
     pub table: String,
     pub table_id: u64,
     pub items: Vec<HybridScoredItem>,
@@ -71,7 +71,7 @@ pub struct ConsoleHybridSearchResponse {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct ConsoleMultiVecSearchResponse {
+pub struct MultiVecSearchResp {
     pub table: String,
     pub table_id: u64,
     pub items: Vec<ScoredTableItem>,
@@ -80,7 +80,7 @@ pub struct ConsoleMultiVecSearchResponse {
 
 pub(super) fn build_hybrid_query_req(
     table_id: TableId,
-    input: ConsoleHybridSearchRequest,
+    input: HybridSearchReq,
 ) -> Result<HybridQueryReq> {
     let fusion = match &input.fusion {
         Some(v) if !v.is_null() => parse_fusion_value(v)?,
@@ -107,7 +107,7 @@ pub(super) fn build_hybrid_query_req(
 
 pub(super) fn build_multivec_query_req(
     table_id: TableId,
-    input: ConsoleMultiVecSearchRequest,
+    input: MultiVecSearchReq,
 ) -> Result<MultiVectorQueryReq> {
     let payload_filter = parse_optional_filter(input.payload_filter.as_ref())?;
     Ok(MultiVectorQueryReq {

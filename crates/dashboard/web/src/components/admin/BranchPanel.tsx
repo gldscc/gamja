@@ -1,0 +1,186 @@
+import * as React from 'react';
+import { GitBranch, Plus } from 'lucide-react';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
+import { Button } from '@/components/ui/button';
+import { Card, CardHeader, CardTitle } from '@/components/ui/card';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { t } from '@/lib/i18n';
+import type { BranchRef, BranchScopeKind, MergeStrategy } from '@/lib/types';
+import { BranchCreateDialog } from './branches/BranchCreateDialog';
+import { BranchDiffDialog } from './branches/BranchDiffDialog';
+import { BranchListTable } from './branches/BranchListTable';
+import { BranchMergeDialog } from './branches/BranchMergeDialog';
+import { useAdminBranches } from './branches/useAdminBranches';
+
+export interface BranchPanelProps {
+  csrfToken: string;
+  defaultScopeKind?: BranchScopeKind;
+  refreshSignal?: number;
+}
+
+export function BranchPanel({
+  csrfToken,
+  defaultScopeKind = 'table',
+  refreshSignal = 0,
+}: BranchPanelProps) {
+  const {
+    branches,
+    busy,
+    diffEntries,
+    diffLoading,
+    createBranch,
+    runDiff,
+    mergeBranch,
+    deleteBranch,
+  } = useAdminBranches(csrfToken, refreshSignal);
+
+  const [scopeFilter, setScopeFilter] = React.useState<'all' | BranchScopeKind>('all');
+  const [page, setPage] = React.useState(1);
+  const [pageSize, setPageSize] = React.useState(5);
+
+  const [createOpen, setCreateOpen] = React.useState(false);
+  const [diffSource, setDiffSource] = React.useState<BranchRef | null>(null);
+  const [diffTarget, setDiffTarget] = React.useState('main');
+  const [mergeSource, setMergeSource] = React.useState<BranchRef | null>(null);
+  const [mergeTarget, setMergeTarget] = React.useState('main');
+  const [mergeStrategy, setMergeStrategy] = React.useState<MergeStrategy>('fail_on_conflict');
+  const [deleteTarget, setDeleteTarget] = React.useState<BranchRef | null>(null);
+
+  const filtered = React.useMemo(
+    () => branches.filter((b) => scopeFilter === 'all' || b.scope.kind === scopeFilter),
+    [branches, scopeFilter],
+  );
+
+  async function handleMerge(event: React.FormEvent) {
+    event.preventDefault();
+    if (!mergeSource) return;
+    const ok = await mergeBranch(mergeSource.branch_id, mergeTarget, mergeStrategy);
+    if (ok) setMergeSource(null);
+  }
+
+  async function handleDelete() {
+    if (!deleteTarget) return;
+    const ok = await deleteBranch(deleteTarget.branch_id);
+    if (ok) setDeleteTarget(null);
+  }
+
+  return (
+    <Card>
+      <CardHeader className="flex-wrap">
+        <CardTitle className="flex items-center gap-2">
+          <GitBranch className="h-4 w-4 text-[#595959]" />
+          <span>{t('branches.title')}</span>
+        </CardTitle>
+        <div className="flex flex-wrap items-center gap-2">
+          <Select
+            value={scopeFilter}
+            onValueChange={(v) => {
+              setScopeFilter(v as 'all' | BranchScopeKind);
+              setPage(1);
+            }}
+          >
+            <SelectTrigger size="sm" className="w-[150px]" aria-label="Branch scope filter">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All Scopes</SelectItem>
+              <SelectItem value="table">Table</SelectItem>
+              <SelectItem value="bucket">Bucket</SelectItem>
+              <SelectItem value="volume">Volume</SelectItem>
+              <SelectItem value="namespace">Namespace</SelectItem>
+            </SelectContent>
+          </Select>
+          <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)}>
+            <Plus className="h-3.5 w-3.5" />
+            <span>{t('branches.new')}</span>
+          </Button>
+        </div>
+      </CardHeader>
+
+      <BranchListTable
+        branches={filtered}
+        page={page}
+        pageSize={pageSize}
+        onPageChange={setPage}
+        onPageSizeChange={setPageSize}
+        onDiff={(b) => {
+          setDiffSource(b);
+          setDiffTarget('main');
+          void runDiff(b.branch_id, 'main');
+        }}
+        onMerge={(b) => {
+          setMergeSource(b);
+          setMergeTarget('main');
+          setMergeStrategy('fail_on_conflict');
+        }}
+        onDelete={setDeleteTarget}
+      />
+
+      <BranchCreateDialog
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        defaultScopeKind={defaultScopeKind}
+        branches={branches}
+        busy={busy}
+        onSubmit={createBranch}
+      />
+
+      <BranchDiffDialog
+        source={diffSource}
+        target={diffTarget}
+        branches={branches}
+        entries={diffEntries}
+        loading={diffLoading}
+        onTargetChange={(val) => {
+          setDiffTarget(val);
+          if (diffSource) void runDiff(diffSource.branch_id, val);
+        }}
+        onClose={() => setDiffSource(null)}
+      />
+
+      <BranchMergeDialog
+        source={mergeSource}
+        target={mergeTarget}
+        strategy={mergeStrategy}
+        branches={branches}
+        busy={busy}
+        onTargetChange={setMergeTarget}
+        onStrategyChange={setMergeStrategy}
+        onSubmit={handleMerge}
+        onClose={() => setMergeSource(null)}
+      />
+
+      <AlertDialog open={Boolean(deleteTarget)} onOpenChange={(o) => !o && setDeleteTarget(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t('branches.delete')}</AlertDialogTitle>
+            <AlertDialogDescription>
+              Delete branch {deleteTarget?.branch_id} and release its COW overlay pins?
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>{t('op.cancel')}</AlertDialogCancel>
+            <AlertDialogAction variant="danger" onClick={() => void handleDelete()}>
+              {t('branches.delete')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+    </Card>
+  );
+}

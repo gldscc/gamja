@@ -14,7 +14,7 @@ use super::{
     HybridSearchScratch,
     fusion::{DenseBranchHits, FilterConstraint, FilterStage, PayloadFilterState},
 };
-use crate::engine::{TableEngine, hybrid_codec::convert_payload_predicate};
+use crate::engine::{TableEngine, hybrid::codec::convert_payload_predicate};
 use contracts::table::{
     MultiVectorIndexSpec, PayloadPredicate, SparseIndexSpec, TableId, TableSchema, VectorIndexSpec,
 };

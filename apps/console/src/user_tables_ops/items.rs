@@ -22,7 +22,7 @@ pub fn query_table_items(
     req: TableItemsQueryRequest,
 ) -> Result<TableItemsResponse> {
     let (schema, dir) = resolve_table(pool, controller, table_name)?;
-    let limit = crate::shared::response_helpers::parse_bounded_limit(
+    let limit = crate::shared::http::parse_bounded_limit(
         req.limit,
         100,
         MAX_QUERY_LIMIT,

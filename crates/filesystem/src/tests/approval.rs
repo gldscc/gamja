@@ -322,14 +322,8 @@ impl FilesApproval for MockApproval {
             seconds: self.next_ts.fetch_add(1, Ordering::Relaxed),
             nanos: 0,
         };
-        let Some(edit) = files.describe_approved_write_or_fallback(
-            snap,
-            pend,
-            i,
-            o..o + body.len() as u64,
-            ts,
-            chk,
-        )?
+        let Some(edit) =
+            files.describe_approved_write(snap, pend, i, o..o + body.len() as u64, ts, chk)?
         else {
             self.fallbacks.fetch_add(1, Ordering::Relaxed);
             return Ok(ApprovedWriteOutcome::FallbackCow);

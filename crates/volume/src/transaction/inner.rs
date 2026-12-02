@@ -18,9 +18,9 @@ use crate::{
 };
 
 use super::{
+    admission::{self, NodeJournalAdmission},
     cache, delta_overlay,
     epoch::{EPOCH_SHARDS, PaddedEpochShard, ReadViewRegistry},
-    journal_admission::{self, NodeJournalAdmission},
     pins::{PinHandle, SnapshotPinPolicy},
     queue,
 };
@@ -188,7 +188,7 @@ pub(crate) enum Kind {
 pub(crate) struct Permit {
     // Return the local slot before waking the next user of the node slot.
     pub(super) _local: AdmissionLease,
-    pub(super) shared: Option<journal_admission::NodeJournalPermit>,
+    pub(super) shared: Option<admission::NodeJournalPermit>,
 }
 
 impl Permit {

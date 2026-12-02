@@ -1,7 +1,7 @@
 //! Summarizers transforming scrubbed Tier-0 telemetry into dossier sections.
 
 use super::{
-    DossierClusterSummary, DossierMaintenanceStatus, DossierTargetMetrics, DossierTimelineEvent,
+    ClusterSummary, MaintenanceStatus, TargetMetrics, TimelineEvent,
     collector::{MAX_DOSSIER_TEXT_BYTES, scrub_text_bounded, truncate_utf8},
 };
 use crate::{
@@ -17,7 +17,7 @@ pub(super) fn build_cluster_summary(
     health: Option<&serde_json::Value>,
     metrics: Option<&serde_json::Value>,
     details: &serde_json::Value,
-) -> DossierClusterSummary {
+) -> ClusterSummary {
     let cluster_id = health
         .and_then(|v| v.get("cluster_id"))
         .and_then(|v| v.as_str())
@@ -66,7 +66,7 @@ pub(super) fn build_cluster_summary(
         .unwrap_or(u64::from(features.sub_quorum_groups))
         .max(u64::from(features.sub_quorum_groups));
 
-    DossierClusterSummary {
+    ClusterSummary {
         cluster_id,
         term,
         revision,
@@ -85,7 +85,7 @@ pub(super) fn build_target_metrics(
     metrics: Option<&serde_json::Value>,
     scrub: Option<&serde_json::Value>,
     details: &serde_json::Value,
-) -> DossierTargetMetrics {
+) -> TargetMetrics {
     let repl_lag = details
         .get("repl_lag")
         .or_else(|| details.get("lag_orders"))
@@ -95,7 +95,7 @@ pub(super) fn build_target_metrics(
 
     let scrub_from_status = extract_max_scrub_pct(scrub);
 
-    DossierTargetMetrics {
+    TargetMetrics {
         target_id: target_id.to_owned(),
         disk_pressure_pct: features.max_disk_pressure_pct,
         mem_pressure_pct: features.max_mem_pressure_pct,
@@ -109,8 +109,8 @@ pub(super) fn build_target_metrics(
 pub(super) fn build_recent_events(
     alert: &AlertEvent,
     logs_json: Option<&serde_json::Value>,
-) -> Vec<DossierTimelineEvent> {
-    let mut events = vec![DossierTimelineEvent {
+) -> Vec<TimelineEvent> {
+    let mut events = vec![TimelineEvent {
         time_ms: alert.timestamp_ms,
         severity: alert.severity.as_str().to_owned(),
         event_type: alert.event_type.clone(),
@@ -138,7 +138,7 @@ pub(super) fn build_maintenance_status(
     alert: &AlertEvent,
     guard: &MaintenanceConflictGuard,
     health: Option<&serde_json::Value>,
-) -> DossierMaintenanceStatus {
+) -> MaintenanceStatus {
     let mut in_flight: Vec<String> = guard
         .in_flight_markers()
         .iter()
@@ -166,7 +166,7 @@ pub(super) fn build_maintenance_status(
         Some(&alert.subject),
         alert.timestamp_ms,
     );
-    DossierMaintenanceStatus {
+    MaintenanceStatus {
         in_flight,
         conflict_detected: conflict.is_some(),
         conflict_detail: conflict.map(|m| format!("{} ({:?}): {}", m.marker_id, m.kind, m.reason)),
@@ -255,7 +255,7 @@ fn extract_max_scrub_pct(scrub: Option<&serde_json::Value>) -> u32 {
         .unwrap_or(0)
 }
 
-fn parse_log_event(item: &serde_json::Value) -> DossierTimelineEvent {
+fn parse_log_event(item: &serde_json::Value) -> TimelineEvent {
     let event_type = item
         .get("type")
         .or_else(|| item.get("event_type"))
@@ -279,7 +279,7 @@ fn parse_log_event(item: &serde_json::Value) -> DossierTimelineEvent {
         .and_then(|v| v.as_str())
         .map(|s| truncate_utf8(s, MAX_DOSSIER_TEXT_BYTES))
         .unwrap_or_else(|| format!("{event_type} on {subject}"));
-    DossierTimelineEvent {
+    TimelineEvent {
         time_ms,
         severity,
         event_type,

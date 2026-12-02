@@ -1,9 +1,9 @@
 import * as React from 'react';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import type { Locale } from '@/lib/types';
-import { UserWebhookCreateSheet } from './webhooks/UserWebhookCreateSheet';
-import { UserWebhookDlqCard } from './webhooks/UserWebhookDlqCard';
-import { UserWebhooksTableCard } from './webhooks/UserWebhooksTableCard';
+import { CreateSheet } from './webhooks/CreateSheet';
+import { DlqCard } from './webhooks/DlqCard';
+import { TableCard } from './webhooks/TableCard';
 import { useUserWebhooks } from './webhooks/useUserWebhooks';
 
 export interface UserWebhooksViewProps {
@@ -40,7 +40,7 @@ export function UserWebhooksView({ csrfToken, locale }: UserWebhooksViewProps) {
       </TabsList>
 
       <TabsContent value="hooks" className="space-y-4">
-        <UserWebhooksTableCard
+        <TableCard
           hooks={hooks}
           loading={loading}
           busyHookId={busyHookId}
@@ -54,7 +54,7 @@ export function UserWebhooksView({ csrfToken, locale }: UserWebhooksViewProps) {
       </TabsContent>
 
       <TabsContent value="dlq" className="space-y-4">
-        <UserWebhookDlqCard
+        <DlqCard
           dlq={dlq}
           busyDlqId={busyDlqId}
           replayingAll={replayingAll}
@@ -63,7 +63,7 @@ export function UserWebhooksView({ csrfToken, locale }: UserWebhooksViewProps) {
         />
       </TabsContent>
 
-      <UserWebhookCreateSheet
+      <CreateSheet
         open={sheetOpen}
         onOpenChange={setSheetOpen}
         saving={saving}

@@ -5,15 +5,15 @@
 //! `UploadActivity`), 2-Tier Quorum + EC/SelfHealer replication, Block RPC + BlockAdmin, and
 //! `AgentAdmin` observability & operator RPCs — with ZERO protocol gateway or UI dependencies.
 
-pub mod agent;
 mod block;
 mod catalog;
 pub mod config;
 pub mod lifecycle;
+pub mod runtime;
 pub mod table_runtime;
 
-pub use agent::AgentNode;
 pub use config::AgentConfig;
+pub use runtime::AgentNode;
 
 use model::Result;
 use std::{ffi::OsString, path::Path, time::Duration};
