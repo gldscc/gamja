@@ -1,5 +1,5 @@
 use contracts::block::SECTOR_BYTES;
-use model::{Error, Result};
+use model::{Error, Result, env};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     fs::File,
@@ -62,7 +62,7 @@ impl ControllerConfig {
         if !self.controller_seeds.is_empty() {
             return self.controller_seeds.clone();
         }
-        std::env::var("GAMJA_CONTROLLER")
+        std::env::var(env::CONTROLLER)
             .ok()
             .map(|raw| {
                 raw.split(',')
@@ -78,7 +78,7 @@ impl ControllerConfig {
         if let Some(addr) = self.metrics_bind {
             return Ok(Some(addr));
         }
-        match std::env::var("GAMJA_METRICS_BIND") {
+        match std::env::var(env::METRICS_BIND) {
             Ok(raw) if !raw.trim().is_empty() => raw
                 .trim()
                 .parse::<SocketAddr>()

@@ -5,7 +5,7 @@ use super::{
 };
 use contracts::replication::ReplicaId;
 use gateway_kit::EnvReader;
-use model::{Error, Result};
+use model::{Error, Result, env};
 use std::path::PathBuf;
 use transport::{BootstrapConfig, BootstrapMode};
 
@@ -48,26 +48,21 @@ impl AgentConfig {
         &mut self,
         env: &EnvReader<F>,
     ) -> Result<()> {
-        env.set_str_any(&["GAMJA_NODE_ID", "HOSTNAME"], &mut self.identity.node_id);
+        env.set_str_any(&[env::NODE_ID, "HOSTNAME"], &mut self.identity.node_id);
         env.set_str("GAMJA_RACK", &mut self.identity.rack);
         if let Some(v) = env.get("GAMJA_REPLICA_ID") {
             self.identity.replica_id = Some(ReplicaId(parse_hex16(&v)?));
         }
-        if let Some(v) = env.get_any(&["GAMJA_DEVICES", "GAMJA_DEVICE"]) {
-            self.datasets.devices = v
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .collect();
-        }
+        env.set_csv_mapped(env::DEVICES, &mut self.datasets.devices, |s| {
+            Ok(PathBuf::from(s))
+        })?;
         env.set_opt_path("GAMJA_APPROVAL_DIR", &mut self.datasets.approval_directory);
         env.set_opt_str(
             "GAMJA_EXPECTED_POOL_ID",
             &mut self.identity.expected_pool_id,
         );
         env.set_parsed(
-            "GAMJA_AGENT_BIND",
+            env::AGENT_BIND,
             &mut self.network.rpc_bind,
             "invalid GAMJA_AGENT_BIND",
         )?;
@@ -89,7 +84,7 @@ impl AgentConfig {
             "invalid GAMJA_MAX_BLOCKING_WORKERS",
         )?;
         env.set_parsed(
-            "GAMJA_DRAIN_TIMEOUT_SECS",
+            env::DRAIN_TIMEOUT_SECS,
             &mut self.network.drain_timeout_seconds,
             "invalid GAMJA_DRAIN_TIMEOUT_SECS",
         )?;
@@ -98,9 +93,9 @@ impl AgentConfig {
             &mut self.datasets.join_candidates,
             |s| Ok(PathBuf::from(s)),
         )?;
-        env.set_opt_path("GAMJA_TLS_DIR", &mut self.security.tls_dir);
-        env.set_opt_str("GAMJA_AGENT_TOKEN", &mut self.security.token);
-        env.set_opt_path("GAMJA_AGENT_TOKEN_FILE", &mut self.security.token_file);
+        env.set_opt_path(env::TLS_DIR, &mut self.security.tls_dir);
+        env.set_opt_str(env::AGENT_TOKEN, &mut self.security.token);
+        env.set_opt_path(env::AGENT_TOKEN_FILE, &mut self.security.token_file);
         env.set_bool(
             "GAMJA_AGENT_ALLOW_CONSOLE_ADMIN",
             &mut self.security.allow_console_admin,
@@ -241,7 +236,7 @@ impl AgentConfig {
         &mut self,
         env: &EnvReader<F>,
     ) -> Result<()> {
-        if let Some(dataset) = env.parse::<u64>("GAMJA_NFS_DATASET", "invalid GAMJA_NFS_DATASET")? {
+        if let Some(dataset) = env.parse::<u64>(env::NFS_DATASET, "invalid GAMJA_NFS_DATASET")? {
             let root_mode = env
                 .get("GAMJA_NFS_ROOT_MODE")
                 .map(|m| {
@@ -271,7 +266,7 @@ impl AgentConfig {
                 .get_or_insert_with(BlockConfig::default)
                 .admin_identity = Some(v);
         }
-        if env.has("GAMJA_CONTROLLER") {
+        if env.has(env::CONTROLLER) {
             let boot = BootstrapConfig::from_env_with(env.getter())?;
             if let BootstrapMode::Cluster {
                 controller_seeds,

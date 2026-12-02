@@ -380,10 +380,8 @@ fn start_multiplex_internal_opts(
     })
 }
 
-const IO_WORKER_THREADS_ENV: &str = "GAMJA_IO_WORKER_THREADS";
-
 pub(super) fn default_server_io_workers() -> usize {
-    if let Some(raw) = std::env::var(IO_WORKER_THREADS_ENV)
+    if let Some(raw) = std::env::var(model::env::IO_WORKER_THREADS)
         .ok()
         .map(|v| v.trim().to_owned())
         .filter(|s| !s.is_empty())

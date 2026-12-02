@@ -1,7 +1,7 @@
 //! Shared daemon configuration defaults, bounded file readers, port checks,
 //! and declarative environment-override helpers (`EnvReader`).
 
-use model::{Error, Result};
+use model::{Error, Result, env};
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -286,25 +286,14 @@ where
 
     /// Parse `GAMJA_METRICS_BIND` supporting `"off" | "none" | "disabled"` -> `None`.
     pub fn set_metrics_bind(&self, target: &mut Option<SocketAddr>) -> Result<()> {
-        self.set_metrics_bind_keys(
-            &["GAMJA_METRICS_BIND"],
-            target,
-            "invalid GAMJA_METRICS_BIND",
-        )
-    }
-
-    /// Parse the first present metrics-bind key supporting `"off" | "none" | "disabled"` -> `None`.
-    pub fn set_metrics_bind_keys(
-        &self,
-        keys: &[&str],
-        target: &mut Option<SocketAddr>,
-        err_msg: &'static str,
-    ) -> Result<()> {
-        if let Some(v) = self.get_any(keys) {
+        if let Some(v) = self.get(env::METRICS_BIND) {
             *target = if matches!(v.as_str(), "off" | "none" | "disabled") {
                 None
             } else {
-                Some(v.parse().map_err(|_| Error::InvalidArgument(err_msg))?)
+                Some(
+                    v.parse()
+                        .map_err(|_| Error::InvalidArgument("invalid GAMJA_METRICS_BIND"))?,
+                )
             };
         }
         Ok(())
@@ -339,11 +328,11 @@ where
         trusted_proxy_ips: &mut Vec<IpAddr>,
         trusted_proxy_cidrs: &mut Vec<String>,
     ) -> Result<()> {
-        self.set_csv_mapped("GAMJA_TRUSTED_PROXY_IPS", trusted_proxy_ips, |s| {
+        self.set_csv_mapped(env::TRUSTED_PROXY_IPS, trusted_proxy_ips, |s| {
             s.parse()
                 .map_err(|_| Error::InvalidArgument("invalid GAMJA_TRUSTED_PROXY_IPS"))
         })?;
-        self.set_csv("GAMJA_TRUSTED_PROXY_CIDRS", trusted_proxy_cidrs);
+        self.set_csv(env::TRUSTED_PROXY_CIDRS, trusted_proxy_cidrs);
         Ok(())
     }
 
@@ -357,7 +346,7 @@ where
         trusted_proxy_cidrs: &mut Vec<String>,
     ) -> Result<()> {
         self.set_str_any(origin_keys, public_origin);
-        self.set_bool("GAMJA_ALLOW_INSECURE_LOOPBACK", allow_insecure_loopback)?;
+        self.set_bool(env::ALLOW_INSECURE_LOOPBACK, allow_insecure_loopback)?;
         self.apply_trusted_proxy_env(trusted_proxy_ips, trusted_proxy_cidrs)
     }
 
@@ -368,12 +357,12 @@ where
         agent_wait_seconds: &mut u64,
     ) -> Result<()> {
         self.set_parsed(
-            "GAMJA_DRAIN_TIMEOUT_SECS",
+            env::DRAIN_TIMEOUT_SECS,
             drain_timeout_seconds,
             "invalid GAMJA_DRAIN_TIMEOUT_SECS",
         )?;
         self.set_parsed(
-            "GAMJA_AGENT_WAIT_SECS",
+            env::AGENT_WAIT_SECS,
             agent_wait_seconds,
             "invalid GAMJA_AGENT_WAIT_SECS",
         )
@@ -384,7 +373,7 @@ where
         &self,
         bootstrap: &mut Option<BootstrapSettings>,
     ) -> Result<()> {
-        if self.has_any(&["GAMJA_CONTROLLER", "GAMJA_AGENT"]) {
+        if self.has_any(&[env::CONTROLLER, env::AGENT]) {
             let boot = BootstrapConfig::from_env_with(&self.get)?;
             *bootstrap = Some(BootstrapSettings::from(boot));
         }
@@ -430,9 +419,9 @@ mod tests {
             "A_EMPTY" => Some("   ".into()),
             "A_NUM" => Some(" 42 ".into()),
             "A_BOOL" => Some("Yes".into()),
-            "GAMJA_METRICS_BIND" => Some("disabled".into()),
-            "GAMJA_TRUSTED_PROXY_IPS" => Some("127.0.0.1, ::1".into()),
-            "GAMJA_TRUSTED_PROXY_CIDRS" => Some("10.0.0.0/8, , 192.168.0.0/16".into()),
+            env::METRICS_BIND => Some("disabled".into()),
+            env::TRUSTED_PROXY_IPS => Some("127.0.0.1, ::1".into()),
+            env::TRUSTED_PROXY_CIDRS => Some("10.0.0.0/8, , 192.168.0.0/16".into()),
             "MAP" => Some("b1 = 10, b2=20".into()),
             "BAD_NUM" => Some("abc".into()),
             "BAD_BOOL" => Some("maybe".into()),

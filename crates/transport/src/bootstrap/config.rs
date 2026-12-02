@@ -1,7 +1,7 @@
 use super::{DEFAULT_PKI_DIR, parse_direct_agent_endpoint, parse_https_origin};
 use crate::control::read_token;
 use contracts::controller::MAX_DISCOVER_WAIT_MS;
-use model::{Error, Result};
+use model::{Error, Result, env};
 use pki::DEFAULT_RENEW_BEFORE_SECS;
 use std::{
     net::IpAddr,
@@ -78,8 +78,8 @@ impl BootstrapConfig {
 
     /// Deterministic environment parser for unit and integration testing without global env mutation.
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let controller_raw = get("GAMJA_CONTROLLER").filter(|v| !v.trim().is_empty());
-        let agent_raw = get("GAMJA_AGENT").filter(|v| !v.trim().is_empty());
+        let controller_raw = get(env::CONTROLLER).filter(|v| !v.trim().is_empty());
+        let agent_raw = get(env::AGENT).filter(|v| !v.trim().is_empty());
 
         match (controller_raw, agent_raw) {
             (Some(_), Some(_)) => Err(Error::InvalidArgument(
@@ -102,11 +102,11 @@ impl BootstrapConfig {
                 for seed in &controller_seeds {
                     parse_https_origin(seed)?;
                 }
-                let join_token = get("GAMJA_JOIN_TOKEN")
+                let join_token = get(env::JOIN_TOKEN)
                     .filter(|v| !v.trim().is_empty())
                     .map(|v| Zeroizing::new(v.trim().to_owned()));
                 let pki_dir = PathBuf::from(
-                    get("GAMJA_PKI_DIR")
+                    get(env::PKI_DIR)
                         .filter(|v| !v.trim().is_empty())
                         .unwrap_or_else(|| DEFAULT_PKI_DIR.to_owned()),
                 );
@@ -115,25 +115,25 @@ impl BootstrapConfig {
                         "GAMJA_PKI_DIR must be an absolute path",
                     ));
                 }
-                let node_id = get("GAMJA_NODE_ID")
+                let node_id = get(env::NODE_ID)
                     .or_else(|| get("HOSTNAME"))
                     .filter(|v| !v.trim().is_empty())
                     .unwrap_or_else(|| "gamja-node".to_owned());
                 pki::validate_node_id(&node_id)?;
-                let dns_names = split_csv(get("GAMJA_CERT_DNS"));
-                let ip_addrs = split_csv(get("GAMJA_CERT_IPS"));
+                let dns_names = split_csv(get(env::CERT_DNS));
+                let ip_addrs = split_csv(get(env::CERT_IPS));
                 for ip in &ip_addrs {
                     ip.parse::<IpAddr>()
                         .map_err(|e| Error::invalid_input("invalid IP in GAMJA_CERT_IPS", e))?;
                 }
-                let renew_before_secs = match get("GAMJA_RENEW_BEFORE_SECS") {
+                let renew_before_secs = match get(env::RENEW_BEFORE_SECS) {
                     Some(v) if !v.trim().is_empty() => v
                         .trim()
                         .parse::<u64>()
                         .map_err(|e| Error::invalid_input("invalid GAMJA_RENEW_BEFORE_SECS", e))?,
                     _ => DEFAULT_RENEW_BEFORE_SECS,
                 };
-                let discover_wait_ms = match get("GAMJA_DISCOVER_WAIT_MS") {
+                let discover_wait_ms = match get(env::DISCOVER_WAIT_MS) {
                     Some(v) if !v.trim().is_empty() => {
                         let ms = v.trim().parse::<u64>().map_err(|e| {
                             Error::invalid_input("invalid GAMJA_DISCOVER_WAIT_MS", e)
@@ -164,7 +164,7 @@ impl BootstrapConfig {
                 let (host, port) = parse_direct_agent_endpoint(target)?;
                 let is_loopback =
                     host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-                let tls_dir = get("GAMJA_TLS_DIR")
+                let tls_dir = get(env::TLS_DIR)
                     .filter(|v| !v.trim().is_empty())
                     .map(PathBuf::from);
                 if let Some(dir) = &tls_dir
@@ -180,10 +180,10 @@ impl BootstrapConfig {
                     ));
                 }
                 let bearer_token =
-                    if let Some(tok) = get("GAMJA_AGENT_TOKEN").filter(|v| !v.trim().is_empty()) {
+                    if let Some(tok) = get(env::AGENT_TOKEN).filter(|v| !v.trim().is_empty()) {
                         Some(Zeroizing::new(tok.trim().to_owned()))
                     } else if let Some(file) =
-                        get("GAMJA_AGENT_TOKEN_FILE").filter(|v| !v.trim().is_empty())
+                        get(env::AGENT_TOKEN_FILE).filter(|v| !v.trim().is_empty())
                     {
                         Some(Zeroizing::new(read_token(Path::new(file.trim()))?))
                     } else {

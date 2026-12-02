@@ -275,14 +275,14 @@ pub fn run_placement(
 pub fn run_ask(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let mut autopilot_url = conn.autopilot_url.clone();
     let mut console_url = conn.console_url.clone();
-    let username = env::var("GAMJA_CONSOLE_USER").ok();
-    let password = env::var("GAMJA_CONSOLE_PASSWORD").ok();
-    let mut cookie = env::var("GAMJA_CONSOLE_COOKIE").ok();
-    let mut csrf = env::var("GAMJA_CONSOLE_CSRF").ok();
+    let username = env::var(model::env::CONSOLE_USER).ok();
+    let password = env::var(model::env::CONSOLE_PASSWORD).ok();
+    let mut cookie = env::var(model::env::CONSOLE_COOKIE).ok();
+    let mut csrf = env::var(model::env::CONSOLE_CSRF).ok();
     let mut bearer_token = conn
         .token
         .clone()
-        .or_else(|| env::var("GAMJA_AUTOPILOT_API_TOKEN").ok())
+        .or_else(|| env::var(model::env::AUTOPILOT_API_TOKEN).ok())
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
     let mut user_arg = username;

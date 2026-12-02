@@ -117,7 +117,7 @@ async fn main() -> Result<()> {
             "example requires a fixed loopback port",
         ));
     }
-    let password = std::env::var("GAMJA_CONSOLE_PASSWORD").map_err(|_| {
+    let password = std::env::var(model::env::CONSOLE_PASSWORD).map_err(|_| {
         Error::InvalidArgument("set GAMJA_CONSOLE_PASSWORD for this isolated example")
     })?;
     let provider: Arc<dyn Provider> = Arc::new(PreviewProvider { bind });

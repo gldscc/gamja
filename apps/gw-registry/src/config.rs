@@ -5,7 +5,7 @@ use gateway_kit::{
     BaseConfig, BaseConfigWire, BaseSpec, EnvReader, OriginSecurity, RuntimeLimits, TransferBounds,
     TransferLimits, TransferLimitsWire, load_env, loopback_addr, read_config,
 };
-use model::{DatasetId, Error, Result};
+use model::{DatasetId, Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
@@ -17,7 +17,7 @@ use transport::BootstrapConfig;
 
 const BASE_SPEC: BaseSpec = BaseSpec {
     service_name: "gamja-gw-registry",
-    bind_env_key: "GAMJA_REGISTRY_BIND",
+    bind_env_key: gamja_env::REGISTRY_BIND,
     invalid_bind_err: "invalid GAMJA_REGISTRY_BIND",
     config_too_large_err: "gamja-gw-registry config exceeds 128 KiB",
     config_utf8_err: "gamja-gw-registry config must be UTF-8",
@@ -294,7 +294,7 @@ impl RegistryGatewayConfig {
         self.base.apply_env(&env, &BASE_SPEC)?;
         self.origin.apply_env(
             &env,
-            &["GAMJA_REGISTRY_PUBLIC_ORIGIN", "GAMJA_PUBLIC_ORIGIN"],
+            &[gamja_env::REGISTRY_PUBLIC_ORIGIN, gamja_env::PUBLIC_ORIGIN],
         )?;
         if let Some(v) = env.get("GAMJA_REGISTRY_WORK_DIR") {
             self.work_directory = Some(PathBuf::from(v));

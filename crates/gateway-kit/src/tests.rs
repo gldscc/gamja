@@ -153,9 +153,9 @@ fn base_config_and_runtime_limits_env_and_validation() {
     base.validate(&base_spec).unwrap();
     let env = EnvReader::new(|k| match k {
         "GAMJA_DUMMY_BIND" => Some("127.0.0.1:8124".into()),
-        "GAMJA_METRICS_BIND" => Some("off".into()),
-        "GAMJA_DRAIN_TIMEOUT_SECS" => Some("45".into()),
-        "GAMJA_AGENT_WAIT_SECS" => Some("12".into()),
+        model::env::METRICS_BIND => Some("off".into()),
+        model::env::DRAIN_TIMEOUT_SECS => Some("45".into()),
+        model::env::AGENT_WAIT_SECS => Some("12".into()),
         _ => None,
     });
     base.apply_env(&env, &base_spec).unwrap();
@@ -215,13 +215,13 @@ fn origin_security_and_stream_transfer_limits_validate_and_apply_env() {
 
     let env = EnvReader::new(|k| match k {
         "GAMJA_TEST_ORIGIN" => Some("http://127.0.0.1:8080".into()),
-        "GAMJA_ALLOW_INSECURE_LOOPBACK" => Some("true".into()),
-        "GAMJA_TRUSTED_PROXY_IPS" => Some("10.0.0.1".into()),
-        "GAMJA_TRUSTED_PROXY_CIDRS" => Some("10.0.0.0/8".into()),
+        model::env::ALLOW_INSECURE_LOOPBACK => Some("true".into()),
+        model::env::TRUSTED_PROXY_IPS => Some("10.0.0.1".into()),
+        model::env::TRUSTED_PROXY_CIDRS => Some("10.0.0.0/8".into()),
         _ => None,
     });
     origin
-        .apply_env(&env, &["GAMJA_TEST_ORIGIN", "GAMJA_PUBLIC_ORIGIN"])
+        .apply_env(&env, &["GAMJA_TEST_ORIGIN", model::env::PUBLIC_ORIGIN])
         .unwrap();
     assert_eq!(origin.parse_origin(lo).unwrap().scheme(), "http");
     assert!(origin.parse_origin(public).is_err());

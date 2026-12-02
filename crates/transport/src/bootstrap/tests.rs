@@ -1,4 +1,5 @@
 use super::*;
+use model::env;
 use pki::{
     CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
 };
@@ -22,39 +23,39 @@ fn bootstrap_config_pinned_verifier_and_group_endpoints() -> Result<()> {
     for bad in [
         &[][..],
         &[
-            ("GAMJA_CONTROLLER", "https://127.0.0.1:7443"),
-            ("GAMJA_AGENT", "127.0.0.1:7000"),
+            (env::CONTROLLER, "https://127.0.0.1:7443"),
+            (env::AGENT, "127.0.0.1:7000"),
         ],
-        &[("GAMJA_AGENT", "10.0.0.5:7000")],
-        &[("GAMJA_CONTROLLER", "http://127.0.0.1:7443")],
-        &[("GAMJA_AGENT", "gamja-agent:7000")],
+        &[(env::AGENT, "10.0.0.5:7000")],
+        &[(env::CONTROLLER, "http://127.0.0.1:7443")],
+        &[(env::AGENT, "gamja-agent:7000")],
     ] {
         assert!(env_from(bad).is_err());
     }
     assert!(matches!(
         env_from(&[
             (
-                "GAMJA_CONTROLLER",
+                env::CONTROLLER,
                 "https://127.0.0.1:7443,https://127.0.0.1:7444"
             ),
-            ("GAMJA_PKI_DIR", "/tmp/gamja-test-pki"),
-            ("GAMJA_NODE_ID", "gw-s3-1")
+            (env::PKI_DIR, "/tmp/gamja-test-pki"),
+            (env::NODE_ID, "gw-s3-1")
         ])?
         .mode,
         BootstrapMode::Cluster { .. }
     ));
     assert!(matches!(
         env_from(&[
-            ("GAMJA_AGENT", "127.0.0.1:7000"),
-            ("GAMJA_AGENT_TOKEN", "direct-loopback-bearer-token-32bytes")
+            (env::AGENT, "127.0.0.1:7000"),
+            (env::AGENT_TOKEN, "direct-loopback-bearer-token-32bytes")
         ])?
         .mode,
         BootstrapMode::DirectAgent { .. }
     ));
     assert!(matches!(
         env_from(&[
-            ("GAMJA_AGENT", "gamja-agent:7000"),
-            ("GAMJA_TLS_DIR", "/etc/gamja/tls")
+            (env::AGENT, "gamja-agent:7000"),
+            (env::TLS_DIR, "/etc/gamja/tls")
         ])?
         .mode,
         BootstrapMode::DirectAgent { .. }

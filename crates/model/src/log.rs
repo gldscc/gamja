@@ -5,7 +5,10 @@
 //! - `GAMJA_LOG_LEVEL`: `debug`, `info` (default), `warn`, or `error`.
 #![forbid(unsafe_code)]
 
-use crate::time::{UtcDateTime, now_ms};
+use crate::{
+    env::{LOG_FORMAT, LOG_LEVEL},
+    time::{UtcDateTime, now_ms},
+};
 use std::{
     fmt::{self, Write as FmtWrite},
     io::{self, Write as IoWrite},
@@ -40,7 +43,7 @@ impl LogFormat {
     pub fn current() -> Self {
         static FORMAT: OnceLock<LogFormat> = OnceLock::new();
         *FORMAT.get_or_init(|| {
-            std::env::var("GAMJA_LOG_FORMAT")
+            std::env::var(LOG_FORMAT)
                 .ok()
                 .and_then(|raw| Self::parse(&raw))
                 .unwrap_or(Self::Text)
@@ -98,7 +101,7 @@ impl LogLevel {
     pub fn min_level() -> Self {
         static LEVEL: OnceLock<LogLevel> = OnceLock::new();
         *LEVEL.get_or_init(|| {
-            std::env::var("GAMJA_LOG_LEVEL")
+            std::env::var(LOG_LEVEL)
                 .ok()
                 .and_then(|raw| Self::parse(&raw))
                 .unwrap_or(Self::Info)
