@@ -8,12 +8,134 @@ use super::{
 use crate::{SCAN_PAGE, WRITE_WAIT};
 use contracts::branch::{
     AsOfPoint, BranchDiffEntry, BranchId, BranchPort, BranchRef, BranchScope, BranchStatus,
-    CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+    CreateBranchReq, DeleteBranchReq, DiffBranchReq, MAX_BRANCH_ID_BYTES, MAX_BRANCH_SCOPE_BYTES,
+    MergeBranchReq, MergeReport,
 };
-use model::{Error, Result, time::unix_now_ms};
+use model::{
+    Error, Result,
+    binary::{BinaryReader, BinaryWriter, Endian, seal_blake3_frame_with, verify_blake3_frame},
+    time::unix_now_ms,
+};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use volume::{Snapshot, Store, Transaction};
+
+const BRANCH_REF_MAGIC: &[u8; 6] = b"GJBR01";
+const BRANCH_REF_VERSION: u16 = 1;
+const BRANCH_REF_MIN_BODY_BYTES: usize = 2 + 2 + 1 + 1 + 2 + 8 * 4 + 1;
+
+/// Encodes a [`BranchRef`] into the canonical `GJBR01` BLAKE3-sealed binary frame shared with `table`.
+pub(super) fn encode_branch_ref(meta: &BranchRef) -> Result<Vec<u8>> {
+    meta.scope.validate()?;
+    seal_blake3_frame_with(BRANCH_REF_MAGIC, 96, |out| {
+        let mut w = BinaryWriter::from_vec(std::mem::take(out));
+        let res = (|| -> Result<()> {
+            w.write_u16_be(BRANCH_REF_VERSION);
+            w.write_str_u16(
+                meta.branch_id.as_str(),
+                MAX_BRANCH_ID_BYTES,
+                "branch_id",
+                Endian::Big,
+            )?;
+            w.write_opt_str_u16(
+                meta.parent_branch.as_ref().map(BranchId::as_str),
+                MAX_BRANCH_ID_BYTES,
+                "parent_branch",
+                Endian::Big,
+            )?;
+            let scope_tag = match &meta.scope {
+                BranchScope::Bucket(_) => 0u8,
+                BranchScope::Table(_) => 1u8,
+                BranchScope::Volume(_) => 2u8,
+                BranchScope::Namespace(_) => 3u8,
+            };
+            w.write_u8(scope_tag);
+            w.write_str_u16(
+                meta.scope.target(),
+                MAX_BRANCH_SCOPE_BYTES,
+                "branch_scope",
+                Endian::Big,
+            )?;
+            w.write_u64_be(meta.base_generation);
+            w.write_u64_be(meta.base_timestamp_ms);
+            w.write_u64_be(meta.created_at_ms);
+            w.write_u64_be(meta.overlay_key_count);
+            w.write_u8(match meta.status {
+                BranchStatus::Active => 0,
+                BranchStatus::Merged => 1,
+                BranchStatus::Deleted => 2,
+            });
+            Ok(())
+        })();
+        *out = w.into_bytes();
+        res
+    })
+}
+
+/// Decodes and BLAKE3-verifies a `GJBR01` [`BranchRef`] frame (hard-cut: rejects legacy JSON).
+pub(super) fn decode_branch_ref(bytes: &[u8]) -> Result<BranchRef> {
+    let body = verify_blake3_frame(bytes, BRANCH_REF_MAGIC, BRANCH_REF_MIN_BODY_BYTES)?;
+    let mut r = BinaryReader::new(body, "BranchRef");
+    let version = r.read_u16_be()?;
+    if version != BRANCH_REF_VERSION {
+        return Err(Error::Corruption(format!(
+            "corrupt BranchRef: unsupported version {version}"
+        )));
+    }
+    let branch_id_str = r.read_str_u16(MAX_BRANCH_ID_BYTES, "branch_id", Endian::Big)?;
+    let branch_id = BranchId::parse(branch_id_str)
+        .map_err(|_| Error::Corruption("invalid branch_id in BranchRef frame".into()))?;
+    let parent_branch = r
+        .read_opt_str_u16(MAX_BRANCH_ID_BYTES, "parent_branch", Endian::Big)?
+        .map(|s| {
+            BranchId::parse(s)
+                .map_err(|_| Error::Corruption("invalid parent_branch in BranchRef frame".into()))
+        })
+        .transpose()?;
+    let scope_tag = r.read_u8()?;
+    let target = r
+        .read_str_u16(MAX_BRANCH_SCOPE_BYTES, "branch_scope", Endian::Big)?
+        .to_owned();
+    let scope = match scope_tag {
+        0 => BranchScope::Bucket(target),
+        1 => BranchScope::Table(target),
+        2 => BranchScope::Volume(target),
+        3 => BranchScope::Namespace(target),
+        other => {
+            return Err(Error::Corruption(format!(
+                "corrupt BranchRef: unknown scope tag {other}"
+            )));
+        }
+    };
+    scope
+        .validate()
+        .map_err(|_| Error::Corruption("invalid scope in BranchRef frame".into()))?;
+    let base_generation = r.read_u64_be()?;
+    let base_timestamp_ms = r.read_u64_be()?;
+    let created_at_ms = r.read_u64_be()?;
+    let overlay_key_count = r.read_u64_be()?;
+    let status = match r.read_u8()? {
+        0 => BranchStatus::Active,
+        1 => BranchStatus::Merged,
+        2 => BranchStatus::Deleted,
+        other => {
+            return Err(Error::Corruption(format!(
+                "corrupt BranchRef: unknown status tag {other}"
+            )));
+        }
+    };
+    r.finish()?;
+    Ok(BranchRef {
+        branch_id,
+        parent_branch,
+        scope,
+        base_generation,
+        base_timestamp_ms,
+        created_at_ms,
+        overlay_key_count,
+        status,
+    })
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct BranchInternalState {
@@ -180,8 +302,7 @@ impl BranchStore {
                 overlay_key_count: 0,
                 status: BranchStatus::Active,
             };
-            let encoded_ref =
-                serde_json::to_vec(&branch_ref).map_err(|e| Error::Backend(Box::new(e)))?;
+            let encoded_ref = encode_branch_ref(&branch_ref)?;
             let state = BranchInternalState {
                 base_main_write_gen,
                 base_target_overlay_gen,
@@ -268,8 +389,7 @@ impl BranchStore {
         self.store.transaction_wait(WRITE_WAIT, |tx| {
             let meta_key = keys::branch_meta_key(&req.branch_id);
             if let Some(raw) = tx.get(&meta_key)? {
-                let current: BranchRef =
-                    serde_json::from_slice(&raw).map_err(|e| Error::Backend(Box::new(e)))?;
+                let current = decode_branch_ref(&raw)?;
                 tx.delete(&keys::branch_pin_key(
                     current.base_generation,
                     &req.branch_id,
@@ -380,9 +500,7 @@ pub(super) fn get_branch_from_snapshot(snap: &Snapshot, branch_id: &BranchId) ->
     let Some(raw) = snap.get(&key)? else {
         return Err(Error::NotFound);
     };
-    let parsed: BranchRef =
-        serde_json::from_slice(&raw).map_err(|e| Error::Backend(Box::new(e)))?;
-    Ok(parsed)
+    decode_branch_ref(&raw)
 }
 
 pub(super) fn list_branches_from_snapshot(
@@ -403,8 +521,7 @@ pub(super) fn list_branches_from_snapshot(
             if !key.starts_with(keys::BRANCH_PREFIX) {
                 return Ok(out);
             }
-            let item: BranchRef =
-                serde_json::from_slice(value).map_err(|e| Error::Backend(Box::new(e)))?;
+            let item = decode_branch_ref(value)?;
             if scope.is_none_or(|wanted| &item.scope == wanted) {
                 out.push(item);
             }
@@ -425,7 +542,7 @@ pub(super) fn get_branch_in_tx(
     let Some(raw) = tx.get(&key)? else {
         return Err(Error::NotFound);
     };
-    serde_json::from_slice(&raw).map_err(|e| Error::Backend(Box::new(e)))
+    decode_branch_ref(&raw)
 }
 
 pub(super) fn read_internal_state_tx(

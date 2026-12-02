@@ -2,12 +2,14 @@
 //! and lock-free atomic vector performance metrics.
 
 mod cache;
+pub(crate) mod codec;
 
 pub use cache::ColdPostingCache;
 pub(crate) use cache::{
     ColdSparseCache, DEFAULT_COLD_CACHE_BYTES, approx_posting_list_mem_bytes,
     approx_sparse_bucket_mem_bytes,
 };
+pub use codec::{ColdListExtent, ColdVectorManifest};
 
 use crate::{
     engine::{
@@ -22,7 +24,6 @@ use contracts::{
     table::TableId,
 };
 use model::{Error, Result, ShardedCounter};
-use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write,
@@ -37,8 +38,6 @@ use vector::{
 };
 use volume::Snapshot;
 
-const COLD_MANIFEST_MAGIC: &[u8; 6] = b"GJSCV1";
-
 /// Hexagonal port bridging `TableEngine` Cold Tier 2 `LRC(12,2,2)` sealing and direct
 /// sub-range reading without introducing a `pool` dependency into `crates/table`.
 pub trait ColdVectorTierPort: Send + Sync {
@@ -52,45 +51,6 @@ pub trait ColdVectorTierPort: Send + Sync {
         expected_digest: Option<[u8; 32]>,
         output: &mut dyn Write,
     ) -> Result<u64>;
-}
-
-/// Byte span and BLAKE3 integrity descriptor of one sealed posting list and its companion
-/// raw vector array inside a Cold Tier 2 erasure-coded segment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ColdListExtent {
-    pub offset: u64,
-    pub byte_len: u32,
-    pub digest: [u8; 32],
-    pub raw_offset: u64,
-    pub raw_byte_len: u32,
-    pub raw_digest: [u8; 32],
-}
-
-/// Persisted Cold Tier 2 segment manifest for one SPFresh vector index.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ColdVectorManifest {
-    pub segment_id: SegmentId,
-    pub stripe_manifest: StripeManifest,
-    pub lists: BTreeMap<PostingListId, ColdListExtent>,
-}
-
-impl ColdVectorManifest {
-    pub fn meta_key(table_id: TableId, vidx_id: u32) -> Result<Vec<u8>> {
-        keys::spfresh_cold_meta_key(table_id, vidx_id)
-    }
-
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        let json = serde_json::to_vec(self).map_err(|e| {
-            Error::Corruption(format!("failed to serialize ColdVectorManifest: {e}"))
-        })?;
-        Ok(model::binary::seal_blake3_frame(COLD_MANIFEST_MAGIC, &json))
-    }
-
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let body = model::binary::verify_blake3_frame(bytes, COLD_MANIFEST_MAGIC, 0)?;
-        serde_json::from_slice(body)
-            .map_err(|e| Error::Corruption(format!("failed to decode ColdVectorManifest: {e}")))
-    }
 }
 
 /// Result summary returned by [`TableEngine::seal_cold_vector_lists`].

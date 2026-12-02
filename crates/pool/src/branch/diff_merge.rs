@@ -3,7 +3,7 @@
 
 use super::{
     catalog::{
-        get_branch_from_snapshot, get_branch_in_tx, read_internal_state_tx,
+        encode_branch_ref, get_branch_from_snapshot, get_branch_in_tx, read_internal_state_tx,
         read_main_last_write_gen_tx, record_main_preimage_if_pinned,
     },
     keys::{self, OverlayEntry},
@@ -291,8 +291,7 @@ pub(super) fn merge_branch(
                 }
             }
             tstate.last_overlay_gen = write_gen;
-            let encoded_tref =
-                serde_json::to_vec(&tref).map_err(|e| Error::Backend(Box::new(e)))?;
+            let encoded_tref = encode_branch_ref(&tref)?;
             tx.put(&keys::branch_meta_key(&req.target_branch), &encoded_tref)?;
             tx.put(
                 &keys::branch_state_key(&req.target_branch),
@@ -301,8 +300,7 @@ pub(super) fn merge_branch(
         }
 
         source_ref.status = BranchStatus::Merged;
-        let encoded_src =
-            serde_json::to_vec(&source_ref).map_err(|e| Error::Backend(Box::new(e)))?;
+        let encoded_src = encode_branch_ref(&source_ref)?;
         tx.put(&keys::branch_meta_key(&req.source_branch), &encoded_src)?;
 
         Ok(MergeReport {

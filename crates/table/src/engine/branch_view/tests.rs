@@ -226,3 +226,55 @@ fn multi_page_zero_copy_merged_scan_and_point_reads_match_reference() {
         ]
     );
 }
+
+#[test]
+fn branch_ref_hardcut_rejects_corrupt_bad_magic_and_legacy_json() {
+    let (_dir, store) = temp_store("branch_ref_hardcut.img", 32 << 20).unwrap();
+    let bid = create_branch_meta(&store, "exp/hardcut", None, "orders", Some(1), 5_000);
+    let mkey = branch_meta_key(&bid);
+    let raw = store.get(&mkey).unwrap().expect("stored GJBR01 frame");
+    assert!(raw.starts_with(b"GJBR01"));
+    let parsed = decode_branch_ref(&raw).unwrap();
+    assert_eq!(parsed.branch_id, bid);
+
+    let sel = BranchSelector {
+        branch_name: Some("exp/hardcut".into()),
+        as_of_ms: None,
+    };
+
+    // Corrupted payload fails BLAKE3 verification.
+    let mut corrupted = raw.to_vec();
+    let mid = corrupted.len() / 2;
+    corrupted[mid] ^= 0x01;
+    store
+        .transaction_wait(Duration::from_secs(5), |tx| tx.put(&mkey, &corrupted))
+        .unwrap();
+    let snap = store.snapshot().unwrap();
+    assert!(matches!(
+        ResolvedBranchView::open(&snap, &sel),
+        Err(Error::Corruption(_))
+    ));
+
+    // Bad magic fails closed.
+    let mut bad_magic = raw.to_vec();
+    bad_magic[..6].copy_from_slice(b"BADMAG");
+    store
+        .transaction_wait(Duration::from_secs(5), |tx| tx.put(&mkey, &bad_magic))
+        .unwrap();
+    let snap = store.snapshot().unwrap();
+    assert!(matches!(
+        ResolvedBranchView::open(&snap, &sel),
+        Err(Error::Corruption(_))
+    ));
+
+    // Legacy JSON is strictly rejected without fallback.
+    let legacy_json = serde_json::to_vec(&parsed).unwrap();
+    store
+        .transaction_wait(Duration::from_secs(5), |tx| tx.put(&mkey, &legacy_json))
+        .unwrap();
+    let snap = store.snapshot().unwrap();
+    assert!(matches!(
+        ResolvedBranchView::open(&snap, &sel),
+        Err(Error::Corruption(_))
+    ));
+}

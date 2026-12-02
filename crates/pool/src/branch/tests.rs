@@ -535,3 +535,94 @@ fn block_volume_cow_branch_clone_isolation_diff_and_restore() -> model::Result<(
     branch_vol.delete()?;
     Ok(())
 }
+
+#[test]
+fn branch_ref_binary_frame_hardcut_rejects_corrupt_bad_magic_and_legacy_json() -> model::Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("branch-hardcut.img"), 32 << 20);
+    let branches = BranchStore::new(Arc::clone(&store));
+
+    let samples = [
+        contracts::branch::BranchRef {
+            branch_id: BranchId::parse("exp/bin-1")?,
+            parent_branch: Some(BranchId::parse("parent/v1")?),
+            scope: BranchScope::Table("orders".into()),
+            base_generation: 7,
+            base_timestamp_ms: 1_700_000_000_123,
+            created_at_ms: 1_700_000_000_456,
+            overlay_key_count: 19,
+            status: BranchStatus::Active,
+        },
+        contracts::branch::BranchRef {
+            branch_id: BranchId::parse("exp/bin-2")?,
+            parent_branch: None,
+            scope: BranchScope::Bucket("analytics".into()),
+            base_generation: 1,
+            base_timestamp_ms: 10,
+            created_at_ms: 20,
+            overlay_key_count: 0,
+            status: BranchStatus::Merged,
+        },
+        contracts::branch::BranchRef {
+            branch_id: BranchId::parse("exp/bin-3")?,
+            parent_branch: None,
+            scope: BranchScope::Volume("vol-1".into()),
+            base_generation: 2,
+            base_timestamp_ms: 30,
+            created_at_ms: 40,
+            overlay_key_count: 5,
+            status: BranchStatus::Deleted,
+        },
+        contracts::branch::BranchRef {
+            branch_id: BranchId::parse("exp/bin-4")?,
+            parent_branch: None,
+            scope: BranchScope::Namespace("ns-a".into()),
+            base_generation: 3,
+            base_timestamp_ms: 50,
+            created_at_ms: 60,
+            overlay_key_count: 8,
+            status: BranchStatus::Active,
+        },
+    ];
+    for meta in &samples {
+        let encoded = catalog::encode_branch_ref(meta)?;
+        assert!(encoded.starts_with(b"GJBR01"));
+        assert_eq!(catalog::decode_branch_ref(&encoded)?, *meta);
+    }
+
+    // Verify stored catalog entry uses GJBR01 binary frame and rejects tampering / legacy JSON.
+    let bid = BranchId::parse("exp/stored")?;
+    let created = create_branch(&branches, &bid, None, BranchScope::Table("t1".into()))?;
+    let meta_key = keys::branch_meta_key(&bid);
+    let stored = store.get(&meta_key)?.expect("stored branch meta");
+    assert!(stored.starts_with(b"GJBR01"));
+
+    // Corrupt a byte inside the stored frame -> Error::Corruption.
+    let mut corrupted = stored.to_vec();
+    let mid = corrupted.len() / 2;
+    corrupted[mid] ^= 0x55;
+    store.transaction(|tx| tx.put(&meta_key, &corrupted))?;
+    assert!(matches!(
+        branches.get_branch(&bid),
+        Err(model::Error::Corruption(_))
+    ));
+
+    // Bad magic -> Error::Corruption.
+    let mut bad_magic = stored.to_vec();
+    bad_magic[..6].copy_from_slice(b"NOPE01");
+    store.transaction(|tx| tx.put(&meta_key, &bad_magic))?;
+    assert!(matches!(
+        branches.get_branch(&bid),
+        Err(model::Error::Corruption(_))
+    ));
+
+    // Legacy JSON stored directly at \x82branch/<id> -> Error::Corruption (no fallback).
+    let legacy_json = serde_json::to_vec(&created).unwrap();
+    store.transaction(|tx| tx.put(&meta_key, &legacy_json))?;
+    assert!(matches!(
+        branches.get_branch(&bid),
+        Err(model::Error::Corruption(_))
+    ));
+    Ok(())
+}

@@ -5,10 +5,12 @@ mod keys;
 mod merge_iter;
 mod tx;
 
+#[cfg(test)]
+pub(crate) use keys::encode_branch_ref;
 pub(crate) use keys::{
     BRANCH_PIN_PREFIX, BRANCH_TS_PREFIX, OVERLAY_TOMBSTONE, branch_hist_key, branch_meta_key,
-    branch_overlay_key, branch_ts_key, decode_overlay_value, encode_live_overlay,
-    resolve_as_of_snap,
+    branch_overlay_key, branch_ts_key, decode_branch_ref, decode_overlay_value,
+    encode_live_overlay, resolve_as_of_snap,
 };
 pub use keys::{is_main_latest_context, is_main_latest_selector, selector_from_context};
 pub(crate) use tx::{
@@ -21,7 +23,7 @@ use crate::engine::codec::{
 };
 use bytes::Bytes;
 use contracts::{
-    branch::{AsOfPoint, BranchId, BranchRef, BranchSelector, BranchStatus},
+    branch::{AsOfPoint, BranchId, BranchSelector, BranchStatus},
     table::{Item, TableId},
 };
 use history_iter::HistoryRangeScanner;
@@ -56,8 +58,7 @@ impl ResolvedBranchView {
         let mut root_base_gen = snap.generation();
         for depth in 0..MAX_BRANCH_DEPTH {
             let raw = snap.get(&branch_meta_key(&cur))?.ok_or(Error::NotFound)?;
-            let meta: BranchRef =
-                serde_json::from_slice(&raw).map_err(|e| Error::Backend(Box::new(e)))?;
+            let meta = decode_branch_ref(&raw)?;
             if meta.status == BranchStatus::Deleted {
                 return Err(Error::NotFound);
             }

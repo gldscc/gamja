@@ -1,6 +1,6 @@
 use crate::engine::{
     TableEngine,
-    branch_view::{BRANCH_PIN_PREFIX, branch_meta_key},
+    branch_view::{BRANCH_PIN_PREFIX, branch_meta_key, encode_branch_ref},
 };
 use contracts::{
     branch::{BranchId, BranchRef, BranchScope, BranchStatus},
@@ -391,7 +391,7 @@ pub fn create_branch_meta(
                 overlay_key_count: 0,
                 status: BranchStatus::Active,
             };
-            tx.put(&branch_meta_key(&bid), &serde_json::to_vec(&meta).unwrap())?;
+            tx.put(&branch_meta_key(&bid), &encode_branch_ref(&meta)?)?;
             let mut pin = Vec::from(BRANCH_PIN_PREFIX);
             pin.extend_from_slice(bid.as_bytes());
             tx.put(&pin, &base_generation.to_be_bytes())?;

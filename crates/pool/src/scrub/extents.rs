@@ -1,9 +1,9 @@
-use super::{BitRotScrubber, ScrubReport};
+use super::{BitRotScrubber, ScrubFinding, ScrubPassSummary, ScrubReport};
 use crate::{
     blob::gc::{self as blob_gc, Locator},
     gc::visit_group_payloads_checked,
 };
-use contracts::{events::EventSeverity, replication::ShardDigest};
+use contracts::replication::ShardDigest;
 use model::{Error, Result, STRIPE_CHUNK_BYTES};
 use volume::{Address, Snapshot};
 
@@ -49,19 +49,17 @@ impl BitRotScrubber {
                     verify_extent_readable(&snap, addr, len, &mut buf)
                 {
                     report.corruptions_detected += 1;
-                    report.events.push(self.make_event(
-                        "scrub.corruption_detected",
-                        EventSeverity::Warning,
-                        format!("extent:{}:{}:{}", addr.device, addr.segment, addr.offset),
-                        serde_json::json!({
-                            "device": addr.device,
-                            "segment": addr.segment,
-                            "generation": addr.generation,
-                            "offset": addr.offset,
-                            "bytes": len,
-                            "detail": detail,
-                        }),
-                    ));
+                    self.record_finding(
+                        &mut report,
+                        ScrubFinding::ExtentCorruption {
+                            device: addr.device,
+                            segment: addr.segment,
+                            generation: addr.generation,
+                            offset: addr.offset,
+                            bytes: len as u64,
+                            detail,
+                        },
+                    )?;
                 }
             }
         } else {
@@ -88,16 +86,11 @@ impl BitRotScrubber {
         }
 
         if extents_pass_done && locators_pass_done {
-            report.events.push(self.make_event(
-                "scrub.pass_completed",
-                EventSeverity::Info,
-                "local-extents",
-                serde_json::json!({
-                    "scope": "extents",
-                    "extents_checked": report.extents_checked,
-                    "corruptions_detected": report.corruptions_detected,
-                }),
-            ));
+            let finding = ScrubFinding::PassCompleted(ScrubPassSummary::Extents {
+                extents_checked: report.extents_checked,
+                corruptions_detected: report.corruptions_detected,
+            });
+            self.record_finding(&mut report, finding)?;
         }
 
         Ok(report)
@@ -134,17 +127,15 @@ impl BitRotScrubber {
             report.extents_checked += 1;
             if let Err(Error::Corruption(detail)) = blob_gc::chunk(snap, loc) {
                 report.corruptions_detected += 1;
-                report.events.push(self.make_event(
-                    "scrub.corruption_detected",
-                    EventSeverity::Warning,
-                    format!("locator:{}:{handle}", dataset.0),
-                    serde_json::json!({
-                        "dataset": dataset.0,
-                        "handle": handle,
-                        "hash": ShardDigest(loc.hash).to_hex(),
-                        "detail": detail,
-                    }),
-                ));
+                self.record_finding(
+                    report,
+                    ScrubFinding::LocatorCorruption {
+                        dataset: dataset.0,
+                        handle,
+                        hash: ShardDigest(loc.hash).to_hex(),
+                        detail,
+                    },
+                )?;
             }
         }
         Ok((last_key, finished))

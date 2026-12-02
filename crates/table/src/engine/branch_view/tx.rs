@@ -2,8 +2,8 @@
 
 use super::keys::{
     OVERLAY_TOMBSTONE, branch_blob_chunk_key, branch_hist_key, branch_hist_prefix, branch_meta_key,
-    branch_overlay_key, branch_state_key, decode_overlay_value, decode_overlay_value_owner,
-    encode_live_overlay,
+    branch_overlay_key, branch_state_key, decode_branch_ref, decode_overlay_value,
+    decode_overlay_value_owner, encode_branch_ref, encode_live_overlay,
 };
 use crate::{
     engine::codec::{
@@ -14,7 +14,7 @@ use crate::{
 };
 use bytes::Bytes;
 use contracts::{
-    branch::{BranchId, BranchRef, BranchSelector, BranchStatus},
+    branch::{BranchId, BranchSelector, BranchStatus},
     table::{Item, TableId, TableKey, TableSchema, encode_item_into},
 };
 use model::{Error, Result};
@@ -137,8 +137,7 @@ pub(crate) fn apply_branch_transition(
     let meta_raw = tx
         .get(&branch_meta_key(branch_id))?
         .ok_or(Error::NotFound)?;
-    let mut meta: BranchRef =
-        serde_json::from_slice(&meta_raw).map_err(|e| Error::Backend(Box::new(e)))?;
+    let mut meta = decode_branch_ref(&meta_raw)?;
     if meta.status != BranchStatus::Active {
         return Err(Error::Conflict(format!(
             "branch '{}' is not active",
@@ -217,7 +216,7 @@ pub(crate) fn apply_branch_transition(
     }
 
     meta.overlay_key_count = meta.overlay_key_count.saturating_add(added);
-    let encoded_meta = serde_json::to_vec(&meta).map_err(|e| Error::Backend(Box::new(e)))?;
+    let encoded_meta = encode_branch_ref(&meta)?;
     tx.put(&branch_meta_key(branch_id), &encoded_meta)?;
     let state_key = branch_state_key(branch_id);
     let mut state_bytes = [0u8; 24];
