@@ -38,7 +38,7 @@ struct ChunkReader {
 fn copy_scratch_bytes(logical: u64) -> usize {
     // A RAW copy needs one input buffer. Account for old and new capacities
     // during growth, plus the allocation bookkeeping.
-    let maximum = logical.min(::blob::chunking::MAX_BYTES as u64) as usize;
+    let maximum = logical.min(model::cdc::MAX_BYTES as u64) as usize;
     2 * maximum.next_power_of_two() + 4096
 }
 
@@ -53,14 +53,14 @@ impl ChunkReader {
     fn read<'a>(&'a mut self, snapshot: &Snapshot, location: Locator) -> Result<&'a [u8]> {
         let stored = location.stored_bytes as usize;
         if stored == 0
-            || stored > ::blob::chunking::MAX_BYTES
+            || stored > model::cdc::MAX_BYTES
             || location.logical_bytes == 0
-            || location.logical_bytes as usize > ::blob::chunking::MAX_BYTES
+            || location.logical_bytes as usize > model::cdc::MAX_BYTES
         {
             return Err(format::corrupt("native chunk exceeds bounded length"));
         }
         if stored > self.encoded.capacity() {
-            let capacity = stored.next_power_of_two().min(::blob::chunking::MAX_BYTES);
+            let capacity = stored.next_power_of_two().min(model::cdc::MAX_BYTES);
             self.encoded.reserve_exact(capacity - self.encoded.len());
         }
         self.encoded.resize(stored, 0);

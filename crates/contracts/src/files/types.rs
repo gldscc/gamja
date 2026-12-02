@@ -3,6 +3,9 @@ use crate::FileProperty;
 use model::DatasetId;
 use serde::{Deserialize, Serialize};
 
+/// Canonical POSIX root directory inode number for exported filesystems and projections.
+pub const ROOT_INODE: u64 = 1;
+
 /// Maximum entries requested or returned in one bounded directory listing page.
 pub const MAX_DIR_PAGE_LIMIT: usize = 128;
 

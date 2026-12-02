@@ -4,10 +4,8 @@ use super::{
     LocalShardStore,
     header::{HEADER_BYTES, encode_header, read_header_and_check_len},
 };
-use contracts::replication::{
-    ReplicaId, STRIPE_CHUNK_BYTES, ShardDigest, ShardKey, ShardMeta, ShardStore,
-};
-use model::{ChunkId, Error, Result, fs::sync_dir};
+use contracts::replication::{ReplicaId, ShardDigest, ShardKey, ShardMeta, ShardStore};
+use model::{ChunkId, Error, Result, STRIPE_CHUNK_BYTES, fs::sync_dir};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},

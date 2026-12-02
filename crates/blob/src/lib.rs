@@ -4,4 +4,4 @@
 pub mod chunking;
 pub mod compression;
 
-pub const RECORD_BYTES: usize = chunking::MAX_BYTES;
+pub const RECORD_BYTES: usize = model::cdc::MAX_BYTES;

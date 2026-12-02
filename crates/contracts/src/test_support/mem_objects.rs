@@ -1,6 +1,6 @@
 //! Thread-safe in-memory [`ObjectService`] and [`ObjectPublication`] fake for tests.
 
-use crate::{ObjectPublication, ObjectService};
+use crate::{ObjectPublication, ObjectService, branch::BRANCH_ENVELOPE_PREFIX};
 use model::{
     ChunkId, DatasetId, Error, FileReference, ObjectCondition, ObjectInfo, ObjectPage,
     PublicationRequest, Result,
@@ -11,7 +11,6 @@ use std::{
     sync::{Mutex, MutexGuard},
 };
 
-const BRANCH_ENVELOPE_PREFIX: &str = "\x1ebr\x1e";
 const DEFAULT_MTIME_UNIX_SECS: u64 = 1_700_000_000;
 
 #[derive(Clone)]

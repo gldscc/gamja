@@ -8,7 +8,7 @@ use model::{
 use std::{io::Write, sync::Arc};
 
 use super::branch::is_main_latest_selector;
-use contracts::branch::{BranchId, BranchSelector, MAIN_BRANCH};
+use contracts::branch::{BRANCH_ENVELOPE_PREFIX, BranchId, BranchSelector, MAIN_BRANCH};
 
 const BRANCH_OBJ_PREFIX: &[u8] = b"\x82obj/";
 const BRANCH_OBJ_RECORD_MAGIC: &[u8; 8] = b"\x82BROBJ1\0";
@@ -18,9 +18,6 @@ const TAG_LIVE_INLINE: u8 = 1;
 /// Maximum inline object payload stored directly in a branch overlay entry.
 /// Larger payloads use `BlobPort` + `put_receipt` when available.
 pub const MAX_INLINE_BRANCH_OBJECT_BYTES: usize = 48 * 1024;
-
-/// Envelope sentinel prefix used to carry `(branch_name, as_of_ms)` across `ObjectService`.
-pub const BRANCH_ENVELOPE_PREFIX: &str = "\x1ebr\x1e";
 
 /// `BlobPort` adapter with `Send + Sync` bounds required by `ReadBody` and `ObjectService`.
 pub trait SyncBlobPort: BlobPort + Send + Sync {}

@@ -17,8 +17,8 @@ use crate::{
 use contracts::{
     branch::BranchSelector,
     table::{
-        DeleteItemReq, DeleteItemResp, PutItemReq, PutItemResp, TableBranchContext, TableKey,
-        UpdateItemReq, UpdateItemResp,
+        DeleteItemReq, DeleteItemResp, PutItemReq, PutItemResp, TABLE_KEY_PREFIX,
+        TableBranchContext, TableKey, UpdateItemReq, UpdateItemResp,
     },
 };
 use model::{Error, Result};
@@ -49,7 +49,7 @@ impl TableEngine {
         }
         let mut keys_to_capture: Vec<(&[u8], Option<Vec<u8>>)> = Vec::new();
         for m in mutations {
-            if m.key.starts_with(keys::TABLE_KEY_PREFIX) {
+            if m.key.starts_with(TABLE_KEY_PREFIX) {
                 let encoded = match snap.get(m.key)? {
                     Some(v) => Some(encode_live_overlay(&v)?),
                     None => None,

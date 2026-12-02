@@ -46,8 +46,7 @@ pub fn remove(
         let needed = estimate
             .pages_upper_bound()?
             .div_ceil(per / PAGE_BYTES as u64)
-            + (total + chunks * PAGE_BYTES as u64)
-                .div_ceil(per - ::blob::chunking::MAX_BYTES as u64)
+            + (total + chunks * PAGE_BYTES as u64).div_ceil(per - model::cdc::MAX_BYTES as u64)
             + 2;
         if session.group().empty_segment_capacity(per as usize)? < needed {
             return Err(Error::ResourceExhausted(

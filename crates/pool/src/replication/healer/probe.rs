@@ -1,6 +1,6 @@
 use super::{ClusterSnapshot, MAX_IN_MEMORY_HEAL_BYTES};
-use contracts::replication::{ReplicaId, STRIPE_CHUNK_BYTES, ShardKey, StripeManifest};
-use model::{Error, Result};
+use contracts::replication::{ReplicaId, ShardKey, StripeManifest};
+use model::{Error, Result, STRIPE_CHUNK_BYTES};
 use placement::replication::ReplicaTarget;
 use std::{
     collections::{BTreeMap, BTreeSet},

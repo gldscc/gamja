@@ -4,6 +4,7 @@ pub mod atomic;
 pub mod binary;
 pub mod cache;
 pub mod cache_padded;
+pub mod cdc;
 pub mod crypto;
 pub mod encoding;
 pub mod fs;
@@ -37,6 +38,9 @@ pub use sync::{LockExt, MutexExt, RwLockExt};
 pub use token_bucket::{AtomicTokenBucket, RateLimitDecision};
 
 use std::{error::Error as StdError, fmt, io as std_io};
+
+/// Cache-friendly stripe chunk size (`64 KiB`) shared by erasure coding and replication streaming.
+pub const STRIPE_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DatasetId(pub u64);

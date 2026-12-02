@@ -17,8 +17,8 @@ use std::{
 
 use super::branch_codec::dataset_obj_key;
 pub use super::branch_codec::{
-    BRANCH_ENVELOPE_PREFIX, MAX_INLINE_BRANCH_OBJECT_BYTES, SyncBlobPort, SyncNamespacePort,
-    decode_branch_object_key, encode_branch_object_key,
+    MAX_INLINE_BRANCH_OBJECT_BYTES, SyncBlobPort, SyncNamespacePort, decode_branch_object_key,
+    encode_branch_object_key,
 };
 
 /// Synchronous branch overlay operations backed by `pool::branch::BranchOverlayView`.

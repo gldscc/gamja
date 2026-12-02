@@ -28,7 +28,7 @@ impl Read for Zeros {
 fn payload_corruption_bounds_hash_index_range_isolation_and_cleanup_hooks() -> Result<()> {
     {
         let f = Fixture::new()?;
-        let data: Vec<u8> = (0..3 * blob::chunking::MAX_BYTES + 17)
+        let data: Vec<u8> = (0..3 * model::cdc::MAX_BYTES + 17)
             .map(|n| (n % 251) as u8)
             .collect();
         let prepared = receipt(&f.blob, 1, &data)?;

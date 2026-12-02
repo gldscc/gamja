@@ -1,13 +1,12 @@
 mod scan;
 pub use scan::Scanner;
 
-use std::io::{self, Read};
+use std::io::Read;
 
-use model::{Error, Result};
-
-pub const MIN_BYTES: usize = 16 * 1024;
-pub const TARGET_BYTES: usize = 64 * 1024;
-pub const MAX_BYTES: usize = 256 * 1024;
+use model::{
+    Error, Result,
+    cdc::{MAX_BYTES, MIN_BYTES, TARGET_BYTES, stream_chunks_with},
+};
 
 /// Chunk an already resident immutable input without a streaming window or tail compaction.
 pub fn slice(source: &[u8], mut consume: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
@@ -25,28 +24,8 @@ pub fn first(source: &[u8]) -> Result<usize> {
 }
 
 /// FastCDC with one reusable maximum-size buffer and no per-chunk allocation.
-pub fn stream(input: &mut dyn Read, mut consume: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
-    let mut buffer = vec![0u8; MAX_BYTES];
-    let mut length = 0;
-    let mut eof = false;
-    while !eof || length != 0 {
-        while !eof && length < MAX_BYTES {
-            match input.read(&mut buffer[length..]) {
-                Ok(0) => eof = true,
-                Ok(read) => length += read,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(Error::Io(error)),
-            }
-        }
-        if length == 0 {
-            break;
-        }
-        let cut = first(&buffer[..length])?;
-        consume(&buffer[..cut])?;
-        buffer.copy_within(cut..length, 0);
-        length -= cut;
-    }
-    Ok(())
+pub fn stream(input: &mut dyn Read, consume: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    stream_chunks_with(input, MAX_BYTES, first, consume)
 }
 
 #[cfg(test)]

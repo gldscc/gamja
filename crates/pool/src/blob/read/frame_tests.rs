@@ -202,7 +202,7 @@ fn owned_and_pinned_frames_retain_views_loans_and_reuse_buffers_until_drop() {
         assert_eq!(out, raw);
         assert_eq!(ptr.get_or_insert(out.as_ptr()), &out.as_ptr());
         growths += usize::from(cap != cr.encoded.capacity());
-        assert!(cr.encoded.capacity() <= ::blob::chunking::MAX_BYTES);
+        assert!(cr.encoded.capacity() <= model::cdc::MAX_BYTES);
     }
     assert_eq!(growths, 1);
     let mut corrupt = location;

@@ -1,10 +1,7 @@
 //! Row, LSI, TTL, CDC, and composite table key codecs.
 
-use super::{
-    TABLE_KEY_PREFIX, append_table_header, check_key_len, decode_order_key, decode_pk_slash_sk,
-    prefix_end,
-};
-use contracts::table::{KeyScalar, TableId, TableKey};
+use super::{append_table_header, check_key_len, decode_order_key, decode_pk_slash_sk, prefix_end};
+use contracts::table::{KeyScalar, TABLE_KEY_PREFIX, TableId, TableKey};
 use model::{Error, Result};
 
 const ROW_TAG: &[u8] = b"/row/";

@@ -16,7 +16,7 @@ struct Generated {
 }
 impl Read for Generated {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
-        assert!(b.len() <= blob::chunking::MAX_BYTES);
+        assert!(b.len() <= model::cdc::MAX_BYTES);
         if self.position == self.length {
             return if self.fail {
                 Err(io::Error::other("injected stream interruption"))
@@ -37,7 +37,7 @@ impl Read for Generated {
 fn native_blob_atomic_dedup_decisions_budget_and_interrupted_prefix_resume() -> Result<()> {
     {
         let f = Fixture::new()?;
-        for (length, expected_chunks) in [(0, 0), (65536, 1), (blob::chunking::MAX_BYTES + 1, 2)] {
+        for (length, expected_chunks) in [(0, 0), (65536, 1), (model::cdc::MAX_BYTES + 1, 2)] {
             let bytes = vec![0; length];
             let mut chunks = 0;
             blob::chunking::slice(&bytes, |_| {

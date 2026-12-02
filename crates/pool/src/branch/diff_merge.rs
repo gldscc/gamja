@@ -3,12 +3,13 @@
 
 use super::{
     catalog::{
-        WRITE_WAIT, get_branch_from_snapshot, get_branch_in_tx, read_internal_state_tx,
+        get_branch_from_snapshot, get_branch_in_tx, read_internal_state_tx,
         read_main_last_write_gen_tx, record_main_preimage_if_pinned,
     },
     keys::{self, OverlayEntry},
     overlay::read_base_at,
 };
+use crate::{SCAN_PAGE, WRITE_WAIT};
 use contracts::branch::{
     BranchDiffEntry, BranchDiffKind, BranchId, BranchRef, BranchStatus, DiffBranchReq,
     MAX_BRANCH_DIFF_LIMIT, MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
@@ -17,7 +18,6 @@ use model::{Error, Result};
 use std::{cmp::Ordering, sync::Arc};
 use volume::{Snapshot, Store, Transaction};
 
-const SCAN_PAGE: usize = volume::tree::MAX_SCAN;
 type OverlayRow = (Vec<u8>, Option<Vec<u8>>);
 type PeekRow<'a> = (&'a [u8], Option<&'a [u8]>);
 

@@ -7,7 +7,6 @@ mod state;
 pub use fs::UnifiedExports;
 pub use state::ProjectionMountContext;
 
-const ROOT_INODE: u64 = 1;
 const PROJ_ROOT_SHARD: u32 = 0x00F0_0000;
 const PROJ_FIRST_SHARD: u32 = PROJ_ROOT_SHARD + 1;
 const PROJ_MAX_SHARD: u32 = 0x00FF_FFFF;

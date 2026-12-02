@@ -29,6 +29,7 @@ use gamja_agent::{
     runtime::{SHIELD_STATE_NS, ShieldEventSink, with_shield_principal},
     table_runtime::AUTO_RAG_STATE_NS,
 };
+use model::cdc::FastCdcParams;
 use model::{DatasetId, Error, ObjectCondition, Result};
 use objects::encode_branch_object_key;
 use placement::MediaClass;
@@ -47,7 +48,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use table::auto_rag::FastCdcParams;
 use transport::{AgentClient, BlockClient, ClientConfig, ObjectClient, StateClient, TableClient};
 use volume::Limits;
 

@@ -2,14 +2,14 @@
 
 use contracts::{
     ObjectService,
-    branch::{AsOfPoint, BranchId, BranchSelector},
+    branch::{AsOfPoint, BRANCH_ENVELOPE_PREFIX, BranchId, BranchSelector},
     puts::VerifiedBufferedPut,
     shard::ReadReply,
 };
 use model::{DatasetId, ObjectCondition, ObjectInfo, ObjectPage, PreparedReceipt, Result};
 use objects::{
-    BRANCH_ENVELOPE_PREFIX, BranchedObjectService, ObjectBranchStore, ObjectBranchView,
-    decode_branch_object_key, encode_branch_object_key,
+    BranchedObjectService, ObjectBranchStore, ObjectBranchView, decode_branch_object_key,
+    encode_branch_object_key,
 };
 use pool::branch::{BranchOverlayView, BranchStore};
 use std::{

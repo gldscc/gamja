@@ -2,8 +2,8 @@
 //! `volume::Store` keyspace encoding and 1-hop `\x82ext/` overflow persistence for Auto-RAG.
 
 use contracts::auto_rag::{
-    AUTO_RAG_DLQ_PREFIX, AutoRagDlqEntry, AutoRagObjectEvent, AutoRagPolicy, AutoRagStats,
-    DocChunkIndexRecord,
+    AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX,
+    AutoRagDlqEntry, AutoRagObjectEvent, AutoRagPolicy, AutoRagStats, DocChunkIndexRecord,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -13,9 +13,6 @@ use volume::{
     tree::MAX_VALUE_BYTES,
 };
 
-pub(crate) const POLICY_PREFIX: &[u8] = b"\x82rag_policy/";
-pub(crate) const STATS_PREFIX: &[u8] = b"\x82rag_stats/";
-pub(crate) const IDX_PREFIX: &[u8] = b"\x82rag_idx/";
 const EXT_IDX_TAG: &[u8] = b"rag_idx/";
 const EXT_DLQ_TAG: &[u8] = b"rag_dlq/";
 const INLINE_TAG: u8 = 0;
@@ -30,15 +27,15 @@ pub(crate) struct PersistedDlqRecord {
 }
 
 pub(crate) fn policy_key(policy_id: &str) -> Vec<u8> {
-    [POLICY_PREFIX, policy_id.as_bytes()].concat()
+    [AUTO_RAG_POLICY_PREFIX, policy_id.as_bytes()].concat()
 }
 
 pub(crate) fn stats_key(policy_id: &str) -> Vec<u8> {
-    [STATS_PREFIX, policy_id.as_bytes()].concat()
+    [AUTO_RAG_STATS_PREFIX, policy_id.as_bytes()].concat()
 }
 
 pub(crate) fn idx_policy_prefix(policy_id: &str) -> Vec<u8> {
-    [IDX_PREFIX, policy_id.as_bytes(), b"/"].concat()
+    [AUTO_RAG_IDX_PREFIX, policy_id.as_bytes(), b"/"].concat()
 }
 
 pub(crate) fn object_digest_hex(bucket: &str, object_key: &str) -> String {

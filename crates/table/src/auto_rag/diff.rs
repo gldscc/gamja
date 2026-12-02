@@ -1,70 +1,13 @@
 #![forbid(unsafe_code)]
-//! Deterministic FastCDC Gear-hash source chunking and BLAKE3 incremental diffing.
+//! Deterministic FastCDC Gear-hash source chunking and BLAKE3 incremental diffing
+//! backed by [`model::cdc`].
 
-use std::collections::HashSet;
-use std::sync::OnceLock;
+use model::cdc::{FastCdcParams, GearTable};
+use std::{collections::HashSet, sync::OnceLock};
 
-/// Default minimum FastCDC source chunk length (`16 KiB`).
-pub const FASTCDC_MIN_BYTES: usize = 16 * 1024;
-/// Default target FastCDC source chunk length (`64 KiB`).
-pub const FASTCDC_TARGET_BYTES: usize = 64 * 1024;
-/// Default maximum FastCDC source chunk length (`256 KiB`).
-pub const FASTCDC_MAX_BYTES: usize = 256 * 1024;
-
-// 17-bit strict mask (~1/131072) for [min..target) and 15-bit relaxed mask (~1/32768) for [target..max).
-const STRICT_MASK: u64 = 0x0000_0000_5935_b353;
-const RELAXED_MASK: u64 = 0x0000_0000_5935_3351;
-
-/// Variable-length FastCDC chunking boundaries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FastCdcParams {
-    pub min_bytes: usize,
-    pub target_bytes: usize,
-    pub max_bytes: usize,
-}
-
-impl Default for FastCdcParams {
-    fn default() -> Self {
-        Self {
-            min_bytes: FASTCDC_MIN_BYTES,
-            target_bytes: FASTCDC_TARGET_BYTES,
-            max_bytes: FASTCDC_MAX_BYTES,
-        }
-    }
-}
-
-impl FastCdcParams {
-    /// Construct bounded FastCDC parameters (`1 <= min_bytes <= target_bytes <= max_bytes`).
-    pub fn new(min_bytes: usize, target_bytes: usize, max_bytes: usize) -> Self {
-        let min_b = min_bytes.max(64);
-        let target_b = target_bytes.max(min_b);
-        let max_b = max_bytes.max(target_b);
-        Self {
-            min_bytes: min_b,
-            target_bytes: target_b,
-            max_bytes: max_b,
-        }
-    }
-}
-
-struct GearTables {
-    gear: [u64; 256],
-}
-
-fn gear_tables() -> &'static GearTables {
-    static TABLES: OnceLock<GearTables> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        let mut gear = [0u64; 256];
-        for (i, slot) in gear.iter_mut().enumerate() {
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(b"gamja/table/auto-rag-fastcdc-gear/v1/");
-            hasher.update(&[i as u8]);
-            let digest = hasher.finalize();
-            let b = digest.as_bytes();
-            *slot = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-        }
-        GearTables { gear }
-    })
+fn gear_table() -> &'static GearTable {
+    static TABLE: OnceLock<GearTable> = OnceLock::new();
+    TABLE.get_or_init(|| GearTable::from_blake3_domain(b"gamja/table/auto-rag-fastcdc-gear/v1/"))
 }
 
 /// Compute BLAKE3 lowercase hex digest for a byte slice.
@@ -72,28 +15,9 @@ pub fn blake3_hex(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
-/// Find the next FastCDC cut length in `input` (`1..=input.len().min(params.max_bytes)`).
+/// Find the next FastCDC cut length in `input` (`0..=input.len().min(params.max_bytes)`).
 pub fn cut_next(input: &[u8], params: FastCdcParams) -> usize {
-    let len = input.len().min(params.max_bytes);
-    if len <= params.min_bytes {
-        return len;
-    }
-    let gear = &gear_tables().gear;
-    let mut hash = 0u64;
-    let normal_end = len.min(params.target_bytes);
-    for (idx, &byte) in input[params.min_bytes..normal_end].iter().enumerate() {
-        hash = (hash << 1).wrapping_add(gear[byte as usize]);
-        if (hash & STRICT_MASK) == 0 {
-            return params.min_bytes + idx + 1;
-        }
-    }
-    for (idx, &byte) in input[normal_end..len].iter().enumerate() {
-        hash = (hash << 1).wrapping_add(gear[byte as usize]);
-        if (hash & RELAXED_MASK) == 0 {
-            return normal_end + idx + 1;
-        }
-    }
-    len
+    gear_table().cut_next(input, params)
 }
 
 fn snap_cut_to_utf8_boundary(text: &str, cut: usize) -> usize {
@@ -209,5 +133,27 @@ pub fn diff_source_chunks(
         unchanged_flags,
         changed_count,
         unchanged_count,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fastcdc_source_chunk_boundaries_are_deterministic_and_utf8_safe() {
+        let doc: String = (0..180)
+            .map(|i| format!("## 섹션 {i:03}\n감자 스토리지 FastCDC 문서 본문 {i:04} 🚀\n\n"))
+            .collect();
+        let params = FastCdcParams::new(1024, 2048, 4096);
+        let first = split_fastcdc_source_chunks(doc.as_bytes(), params);
+        let second = split_fastcdc_source_chunks(doc.as_bytes(), params);
+        assert_eq!(first, second);
+        assert!(first.len() >= 3);
+        let reassembled: Vec<u8> = first.iter().flat_map(|c| c.bytes.iter().copied()).collect();
+        assert_eq!(reassembled, doc.as_bytes());
+        for chunk in &first {
+            assert!(std::str::from_utf8(chunk.bytes).is_ok());
+        }
     }
 }

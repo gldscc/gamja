@@ -1,6 +1,7 @@
 //! Tier 2 self-healing reconciler policy, safety brakes, and operational status contracts.
 
-use super::{AuthorityTerm, ReplicaGroupId, ReplicaId, STRIPE_CHUNK_BYTES};
+use super::{AuthorityTerm, ReplicaGroupId, ReplicaId};
+use model::STRIPE_CHUNK_BYTES;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 

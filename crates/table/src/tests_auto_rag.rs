@@ -1,8 +1,7 @@
 use crate::{
     auto_rag::{
-        AutoRagWorker, ChunkEmbedder, ContentFormat, FastCdcParams, approx_token_count,
-        chunk_bytes, chunk_text, ensure_rag_table, split_fastcdc_source_chunks,
-        stream_chunk_reader,
+        AutoRagWorker, ChunkEmbedder, ContentFormat, approx_token_count, chunk_bytes, chunk_text,
+        ensure_rag_table, split_fastcdc_source_chunks, stream_chunk_reader,
     },
     test_support::{hybrid_req, temp_engine},
 };
@@ -11,7 +10,7 @@ use contracts::{
     events::{CloudEvent, EventSeverity},
     table::{KeyScalar, TableId, VectorSearchPort},
 };
-use model::{Error, Result};
+use model::{Error, Result, cdc::FastCdcParams};
 use serde_json::json;
 use std::{
     io::Cursor,

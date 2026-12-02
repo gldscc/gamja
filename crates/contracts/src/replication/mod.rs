@@ -58,9 +58,6 @@ pub const MAX_SHARDS_PER_STRIPE: usize = 32;
 /// Maximum logical byte length of one sealed immutable Tier 2 segment (64 MiB).
 pub const MAX_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Cache-friendly stripe chunk size (64 KiB) matching `erasure::STRIPE_CHUNK_BYTES`.
-pub const STRIPE_CHUNK_BYTES: usize = 64 * 1024;
-
 /// Strict majority quorum size (`floor(r / 2) + 1`) for a group of `replicas` voters.
 pub const fn quorum_size(replicas: usize) -> usize {
     replicas / 2 + 1

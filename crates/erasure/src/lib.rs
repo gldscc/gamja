@@ -19,10 +19,6 @@ pub use lrc::{LocalReconstructionCode, LrcDecodePlan};
 pub use model::{ChunkId, Error, Result};
 pub use rs::{ReedSolomon, RsDecodePlan};
 
-/// Cache-friendly stripe chunk size (64 KiB) for zero-allocation-per-stripe
-/// streaming over 64 MiB immutable segments.
-pub const STRIPE_CHUNK_BYTES: usize = 64 * 1024;
-
 /// Common interface implemented by [`ReedSolomon`] and [`LocalReconstructionCode`].
 #[forbid(unsafe_code)]
 pub trait ErasureCodec {
@@ -148,7 +144,7 @@ pub struct RecoveryReport {
 }
 
 /// Incremental per-shard BLAKE3 hasher for streaming 64 MiB immutable segments
-/// in [`STRIPE_CHUNK_BYTES`] slices.
+/// in [`model::STRIPE_CHUNK_BYTES`] slices.
 #[forbid(unsafe_code)]
 #[derive(Debug, Clone)]
 pub struct ShardHasher {

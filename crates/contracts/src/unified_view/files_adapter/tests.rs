@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    files::FilesMetaPort,
+    files::{FilesMetaPort, ROOT_INODE},
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, ProjectedDirPage, ProjectedInode,
         ProjectedInodeKind, ProjectionActor, ProjectionId, ProjectionMode, ProjectionPort,

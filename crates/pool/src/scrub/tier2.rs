@@ -5,12 +5,9 @@ use crate::{
 };
 use contracts::{
     events::EventSeverity,
-    replication::{
-        ReplicaId, STRIPE_CHUNK_BYTES, ShardDigest, ShardKey, ShardStore, StripeManifest,
-        StripeState,
-    },
+    replication::{ReplicaId, ShardDigest, ShardKey, ShardStore, StripeManifest, StripeState},
 };
-use model::{ChunkId, Error, Result};
+use model::{ChunkId, Error, Result, STRIPE_CHUNK_BYTES};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},

@@ -3,11 +3,8 @@ use crate::{
     blob::gc::{self as blob_gc, Locator},
     gc::visit_group_payloads_checked,
 };
-use contracts::{
-    events::EventSeverity,
-    replication::{STRIPE_CHUNK_BYTES, ShardDigest},
-};
-use model::{Error, Result};
+use contracts::{events::EventSeverity, replication::ShardDigest};
+use model::{Error, Result, STRIPE_CHUNK_BYTES};
 use volume::{Address, Snapshot};
 
 impl BitRotScrubber {

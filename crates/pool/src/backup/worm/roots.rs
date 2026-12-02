@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 //! WORM keyspace codecs, branch-lock inspection, and offline/online GC root marking.
 
-use crate::roots::{RootReason, RootReference};
+use crate::{
+    SCAN_PAGE,
+    roots::{RootReason, RootReference},
+};
 use contracts::security_shield::{WORM_LOCK_PREFIX, WormLockRecord};
 use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
 use volume::Snapshot;
@@ -13,8 +16,6 @@ pub const WORM_RCPT_PREFIX: &[u8] = b"\x82worm_rcpt/";
 pub(super) const WORM_SNAP_PREFIX: &[u8] = b"\x82worm_snap/";
 pub(super) const WORM_OBJ_PREFIX: &[u8] = b"\x82worm_obj/";
 pub(super) const WORM_BLK_PREFIX: &[u8] = b"\x82worm_blk/";
-
-const SCAN_PAGE: usize = volume::tree::MAX_SCAN;
 
 /// Return the highest `base_generation` pinned by any active WORM lock (`\x82worm_pin/`).
 ///

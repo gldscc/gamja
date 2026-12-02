@@ -1,11 +1,11 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use super::service::BRANCH_ENVELOPE_PREFIX;
 use super::{
     BranchMiddleware, BranchingObjectService, HDR_GAMJA_AS_OF, HDR_GAMJA_BRANCH,
     parse_branch_headers,
 };
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
+use contracts::branch::BRANCH_ENVELOPE_PREFIX;
 use contracts::{
     ObjectService, StateCondition, StateMutation, StatePage, StateStore, StateValue,
     branch::BranchSelector,

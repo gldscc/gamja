@@ -185,8 +185,8 @@ fn collect_marked(
         let available = session
             .group()
             .empty_segment_capacity((SEGMENT_BYTES - PAGE_BYTES as u64) as usize)?;
-        let data_segments = copy_bound
-            .div_ceil(SEGMENT_BYTES - PAGE_BYTES as u64 - ::blob::chunking::MAX_BYTES as u64);
+        let data_segments =
+            copy_bound.div_ceil(SEGMENT_BYTES - PAGE_BYTES as u64 - model::cdc::MAX_BYTES as u64);
         if available
             < metadata_segments
                 .checked_add(data_segments)

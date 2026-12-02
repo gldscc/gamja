@@ -27,7 +27,7 @@ fn four_cut_blocks() -> Vec<Vec<u8>> {
                 .finalize_xof()
                 .fill(&mut bytes);
             for cut in 0..3 {
-                let start = cut * (blob::chunking::MIN_BYTES + 14) + blob::chunking::MIN_BYTES;
+                let start = cut * (model::cdc::MIN_BYTES + 14) + model::cdc::MIN_BYTES;
                 bytes[start..start + CUT.len()].copy_from_slice(&CUT);
             }
             let mut count = 0;

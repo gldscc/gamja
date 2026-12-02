@@ -7,6 +7,7 @@ mod write;
 pub(super) use read::read_base_at;
 
 use super::{catalog::get_branch_from_snapshot, keys};
+use crate::SCAN_PAGE;
 use contracts::branch::{AsOfPoint, BranchId, BranchStatus};
 use model::{Error, Result};
 use std::sync::Arc;
@@ -14,7 +15,6 @@ use volume::{Snapshot, Store};
 
 /// Maximum nested parent branch chain depth supported by [`BranchOverlayView`].
 pub const MAX_BRANCH_DEPTH: usize = 16;
-pub(super) const SCAN_PAGE: usize = volume::tree::MAX_SCAN;
 
 /// Zero-overhead dispatch view: `main` + `Latest` bypasses directly to `&Snapshot` (0ns).
 pub enum BranchView<'a> {

@@ -26,6 +26,11 @@ pub mod throttle;
 
 use std::{sync::Arc, time::Duration};
 
+/// Canonical bounded page size for internal B+Tree prefix scans inside `pool`.
+pub(crate) const SCAN_PAGE: usize = volume::tree::MAX_SCAN;
+/// Canonical writer admission timeout for synchronous metadata transactions inside `pool`.
+pub(crate) const WRITE_WAIT: Duration = Duration::from_secs(2);
+
 /// Narrow hexagonal storage port decoupling auxiliary pool services (`scrub`, `quota_ilm`,
 /// `telemetry_rollup`, `backup::worm`) from [`Pool`] internals.
 pub trait PoolStorageAccess: Send + Sync {

@@ -10,7 +10,7 @@ use contracts::{
     table::{TableId, TableSchema},
 };
 use gateway_kit::ShutdownSignal;
-use model::{DatasetId, Error, Result, io};
+use model::{DatasetId, Error, Result, cdc::FastCdcParams, io};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -21,8 +21,7 @@ use std::{
 };
 use table::{
     auto_rag::{
-        AutoRagProcessOutcome, AutoRagWorker, ChunkEmbedder, FastCdcParams, ReplayDlqReport,
-        ensure_rag_table,
+        AutoRagProcessOutcome, AutoRagWorker, ChunkEmbedder, ReplayDlqReport, ensure_rag_table,
     },
     engine::TableEngine,
 };
