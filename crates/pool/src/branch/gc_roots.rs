@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 //! Online/offline GC root marking and generation pin inspection for active COW branches.
 
-use super::keys::{self, OverlayEntry};
+use super::keys as pool_keys;
 use crate::{
     SCAN_PAGE,
     blob::{format as blob_format, keys as blob_keys},
     roots::{RootReason, RootReference},
 };
+use branch::keys::{self, OverlayEntry};
 use model::Result;
 use volume::{Snapshot, extent::ExtentRef};
 
@@ -195,7 +196,7 @@ fn visit_overlay_receipts(
                 return Ok(());
             }
             if let OverlayEntry::Live(payload) = keys::decode_overlay_value(value)?
-                && let Some((receipt, _)) = keys::decode_receipt_payload(payload)?
+                && let Some((receipt, _)) = pool_keys::decode_receipt_payload(payload)?
             {
                 emit(RootReference {
                     receipt,

@@ -3,10 +3,7 @@
 use crate::{
     engine::{
         TableEngine,
-        branch_view::{
-            ResolvedBranchView, is_main_latest_context, is_main_latest_selector,
-            selector_from_context,
-        },
+        branch_view::{TableBranchViewExt, is_main_latest_context, selector_from_context},
         codec::{decode_lsi_value, parse_pk_ord_from_row_key},
         projection::enforce_split_range_snapshot,
         scanner::{
@@ -16,6 +13,7 @@ use crate::{
     },
     keys,
 };
+use branch::{ResolvedBranchView, is_main_latest_selector};
 use contracts::{
     branch::BranchSelector,
     table::{

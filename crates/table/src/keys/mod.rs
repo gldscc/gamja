@@ -31,17 +31,7 @@ pub fn deterministic_index_id(name: &str) -> u32 {
 }
 
 /// Computes the exclusive lexicographical upper bound for all keys starting with `prefix`.
-pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
-    let mut end = prefix.to_vec();
-    for idx in (0..end.len()).rev() {
-        if end[idx] != u8::MAX {
-            end[idx] += 1;
-            end.truncate(idx + 1);
-            return Some(end);
-        }
-    }
-    None
-}
+pub use branch::keys::prefix_end;
 
 pub(super) fn check_key_len(key: Vec<u8>) -> Result<Vec<u8>> {
     if key.len() > volume::tree::MAX_KEY_BYTES {

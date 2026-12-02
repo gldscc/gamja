@@ -1,15 +1,17 @@
 #![forbid(unsafe_code)]
 //! `O(|delta|)` branch diff and atomic multi-strategy branch merge.
 
-use super::{
-    catalog::{
-        encode_branch_ref, get_branch_from_snapshot, get_branch_in_tx, read_internal_state_tx,
-        read_main_last_write_gen_tx, record_main_preimage_if_pinned,
-    },
-    keys::{self, OverlayEntry},
-    overlay::read_base_at,
+use super::catalog::{
+    get_branch_in_tx, read_internal_state_tx, read_main_last_write_gen_tx,
+    record_main_preimage_if_pinned,
 };
 use crate::{SCAN_PAGE, WRITE_WAIT};
+use branch::{
+    codec::{BranchInternalState, encode_branch_ref},
+    iter::{OverlayRangeScanner, ScanRange},
+    keys::{self, OverlayEntry},
+    view::{get_branch_from_snapshot, read_base_at},
+};
 use contracts::branch::{
     BranchDiffEntry, BranchDiffKind, BranchId, BranchRef, BranchStatus, DiffBranchReq,
     MAX_BRANCH_DIFF_LIMIT, MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
@@ -19,7 +21,6 @@ use std::{cmp::Ordering, sync::Arc};
 use volume::{Snapshot, Store, Transaction};
 
 type OverlayRow = (Vec<u8>, Option<Vec<u8>>);
-type PeekRow<'a> = (&'a [u8], Option<&'a [u8]>);
 
 /// Scan ONLY `\x82br/<source>\0` and `\x82br/<target>\0` overlay key ranges (`O(|delta|)`).
 pub(super) fn diff_branches(
@@ -38,23 +39,32 @@ pub(super) fn diff_branches(
         .map(model::hex::decode_vec)
         .transpose()?
         .unwrap_or_default();
+    let end_bytes = keys::prefix_end(&prefix_bytes);
+    let range = ScanRange {
+        start_inclusive: &prefix_bytes,
+        end_exclusive: end_bytes.as_deref(),
+        after_exclusive: None,
+        forward: true,
+    };
     let limit = req.limit.unwrap_or(MAX_BRANCH_DIFF_LIMIT);
 
-    let mut src_iter = DeltaOverlayScanner::new(&snap, &req.source_branch, &prefix_bytes);
-    let mut dst_iter = DeltaOverlayScanner::new(&snap, &req.target_branch, &prefix_bytes);
+    let mut src_iter = OverlayRangeScanner::new(&snap, &req.source_branch, range)?;
+    let mut dst_iter = OverlayRangeScanner::new(&snap, &req.target_branch, range)?;
     let mut entries = Vec::new();
 
     while entries.len() < limit {
+        src_iter.ensure_buffered()?;
+        dst_iter.ensure_buffered()?;
         enum TakeSide {
             Src,
             Dst,
             Both,
         }
-        let side = match (src_iter.peek()?, dst_iter.peek()?) {
+        let side = match (src_iter.head_key(), dst_iter.head_key()) {
             (None, None) => break,
             (Some(_), None) => TakeSide::Src,
             (None, Some(_)) => TakeSide::Dst,
-            (Some((sk, _)), Some((dk, _))) => match sk.cmp(dk) {
+            (Some(sk), Some(dk)) => match sk.cmp(dk) {
                 Ordering::Less => TakeSide::Src,
                 Ordering::Greater => TakeSide::Dst,
                 Ordering::Equal => TakeSide::Both,
@@ -62,17 +72,34 @@ pub(super) fn diff_branches(
         };
         let (user_key, src_val, dst_val) = match side {
             TakeSide::Src => {
-                let (k, v) = src_iter.take()?;
-                (k, Some(v), None)
+                let Some((k, v)) = src_iter.head_entry() else {
+                    break;
+                };
+                let row = (k.to_vec(), v.map(<[u8]>::to_vec));
+                src_iter.discard_head();
+                (row.0, Some(row.1), None)
             }
             TakeSide::Dst => {
-                let (k, v) = dst_iter.take()?;
-                (k, None, Some(v))
+                let Some((k, v)) = dst_iter.head_entry() else {
+                    break;
+                };
+                let row = (k.to_vec(), v.map(<[u8]>::to_vec));
+                dst_iter.discard_head();
+                (row.0, None, Some(row.1))
             }
             TakeSide::Both => {
-                let (k, sv) = src_iter.take()?;
-                let (_, dv) = dst_iter.take()?;
-                (k, Some(sv), Some(dv))
+                let Some((k, sv)) = src_iter.head_entry() else {
+                    break;
+                };
+                let Some((_, dv)) = dst_iter.head_entry() else {
+                    break;
+                };
+                let key = k.to_vec();
+                let s = sv.map(<[u8]>::to_vec);
+                let d = dv.map(<[u8]>::to_vec);
+                src_iter.discard_head();
+                dst_iter.discard_head();
+                (key, Some(s), Some(d))
             }
         };
 
@@ -127,7 +154,7 @@ fn classify_diff(
         (Some(Some(s)), None) => {
             let base = read_base_at(snap, None, target_ref.base_generation, user_key)?;
             match base {
-                Some(bv) if bv == *s => return Ok(None),
+                Some(bv) if bv.as_ref() == s.as_slice() => return Ok(None),
                 Some(bv) => BranchDiffEntry {
                     key_hex,
                     kind: BranchDiffKind::Modified,
@@ -154,7 +181,7 @@ fn classify_diff(
         (None, Some(Some(t))) => {
             let base = read_base_at(snap, None, source_ref.base_generation, user_key)?;
             match base {
-                Some(sv) if sv == *t => return Ok(None),
+                Some(sv) if sv.as_ref() == t.as_slice() => return Ok(None),
                 Some(sv) => BranchDiffEntry {
                     key_hex,
                     kind: BranchDiffKind::Modified,
@@ -321,8 +348,8 @@ fn check_fast_forward_precondition(
     tx: &mut Transaction<'_>,
     target_branch: &BranchId,
     source_ref: &BranchRef,
-    source_state: super::catalog::BranchInternalState,
-    target_state_opt: Option<&(BranchRef, super::catalog::BranchInternalState)>,
+    source_state: BranchInternalState,
+    target_state_opt: Option<&(BranchRef, BranchInternalState)>,
 ) -> Result<()> {
     if target_branch.is_main() {
         let current_main_gen = read_main_last_write_gen_tx(tx)?;
@@ -437,91 +464,4 @@ fn collect_branch_overlay(store: &Arc<Store>, branch_id: &BranchId) -> Result<Ve
         }
     }
     Ok(entries)
-}
-
-struct DeltaOverlayScanner<'a> {
-    snap: &'a Snapshot,
-    branch_prefix: Vec<u8>,
-    scan_prefix: Vec<u8>,
-    cursor: Option<Vec<u8>>,
-    exhausted: bool,
-    buf: Vec<(Vec<u8>, Option<Vec<u8>>)>,
-    pos: usize,
-}
-
-impl<'a> DeltaOverlayScanner<'a> {
-    fn new(snap: &'a Snapshot, branch_id: &BranchId, user_prefix: &[u8]) -> Self {
-        if branch_id.is_main() {
-            return Self {
-                snap,
-                branch_prefix: Vec::new(),
-                scan_prefix: Vec::new(),
-                cursor: None,
-                exhausted: true,
-                buf: Vec::new(),
-                pos: 0,
-            };
-        }
-        let branch_prefix = keys::branch_overlay_prefix(branch_id);
-        let mut scan_prefix = Vec::with_capacity(branch_prefix.len() + user_prefix.len());
-        scan_prefix.extend_from_slice(&branch_prefix);
-        scan_prefix.extend_from_slice(user_prefix);
-        let exhausted = !snap.may_contain_prefix(&scan_prefix);
-        Self {
-            snap,
-            branch_prefix,
-            scan_prefix,
-            cursor: None,
-            exhausted,
-            buf: Vec::new(),
-            pos: 0,
-        }
-    }
-
-    fn refill(&mut self) -> Result<()> {
-        if self.exhausted || self.pos < self.buf.len() {
-            return Ok(());
-        }
-        self.buf.clear();
-        self.pos = 0;
-        let page = self
-            .snap
-            .scan_prefix(&self.scan_prefix, self.cursor.as_deref(), SCAN_PAGE)?;
-        if page.entries.is_empty() {
-            self.exhausted = true;
-            return Ok(());
-        }
-        for (k, v) in &page.entries {
-            let Some(uk) = k.strip_prefix(self.branch_prefix.as_slice()) else {
-                self.exhausted = true;
-                break;
-            };
-            let val = match keys::decode_overlay_value(v)? {
-                OverlayEntry::Live(bytes) => Some(bytes.to_vec()),
-                OverlayEntry::Tombstone => None,
-            };
-            self.buf.push((uk.to_vec(), val));
-        }
-        if page.next_cursor.is_none() {
-            self.exhausted = true;
-        } else {
-            self.cursor = page.next_cursor.clone();
-        }
-        Ok(())
-    }
-
-    fn peek(&mut self) -> Result<Option<PeekRow<'_>>> {
-        self.refill()?;
-        Ok(self
-            .buf
-            .get(self.pos)
-            .map(|(k, v)| (k.as_slice(), v.as_deref())))
-    }
-
-    fn take(&mut self) -> Result<OverlayRow> {
-        self.refill()?;
-        let item = std::mem::take(&mut self.buf[self.pos]);
-        self.pos += 1;
-        Ok(item)
-    }
 }

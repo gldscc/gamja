@@ -1,4 +1,4 @@
-//! Composable `SearchBranch` execution stages for payload pre-filtering,
+//! Composable `SearchLeg` execution stages for payload pre-filtering,
 //! dense SPFresh + `vec_delta`, sparse Block-Max WAND, and ColBERT `MaxSim`.
 
 mod dense;
@@ -7,12 +7,12 @@ mod sparse;
 mod tests;
 
 use self::{
-    dense::{DenseBranchInput, run_dense_branch},
-    sparse::{MultivecBranchInput, SparseBranchInput, run_multivec_branch, run_sparse_branch},
+    dense::{DenseLegInput, run_dense_leg},
+    sparse::{MultivecLegInput, SparseLegInput, run_multivec_leg, run_sparse_leg},
 };
 use super::{
     HybridSearchScratch,
-    fusion::{DenseBranchHits, FilterConstraint, FilterStage, PayloadFilterState},
+    fusion::{DenseLegHits, FilterConstraint, FilterStage, PayloadFilterState},
 };
 use crate::engine::{TableEngine, hybrid::codec::convert_payload_predicate};
 use contracts::table::{
@@ -23,7 +23,7 @@ use std::sync::Arc;
 use vector::{FilterExecutionPlan, OptimizerConfig};
 use volume::Snapshot;
 
-pub(crate) enum SearchBranch<'a> {
+pub(crate) enum SearchLeg<'a> {
     PayloadPreFilter {
         predicate: &'a PayloadPredicate,
         schema: &'a TableSchema,
@@ -49,9 +49,9 @@ pub(crate) enum SearchBranch<'a> {
     },
 }
 
-pub(crate) enum BranchOutput {
+pub(crate) enum LegOutput {
     PreFilter(FilterStage),
-    Dense(DenseBranchHits),
+    Dense(DenseLegHits),
     Sparse(Vec<(u64, f32)>),
     MultiVector {
         hits: Vec<(u64, f32)>,
@@ -59,7 +59,7 @@ pub(crate) enum BranchOutput {
     },
 }
 
-impl BranchOutput {
+impl LegOutput {
     pub(crate) fn into_prefilter(self) -> FilterStage {
         match self {
             Self::PreFilter(stage) => stage,
@@ -67,10 +67,10 @@ impl BranchOutput {
         }
     }
 
-    pub(crate) fn into_dense(self) -> DenseBranchHits {
+    pub(crate) fn into_dense(self) -> DenseLegHits {
         match self {
             Self::Dense(hits) => hits,
-            _ => DenseBranchHits::Empty,
+            _ => DenseLegHits::Empty,
         }
     }
 
@@ -89,39 +89,39 @@ impl BranchOutput {
     }
 }
 
-pub(super) struct BranchExecCtx<'a> {
+pub(super) struct LegExecCtx<'a> {
     pub(super) engine: &'a TableEngine,
     pub(super) snap: &'a Snapshot,
     pub(super) table_id: TableId,
 }
 
-pub(crate) fn execute_branch(
+pub(crate) fn execute_leg(
     engine: &TableEngine,
     snap: &Snapshot,
     table_id: TableId,
-    branch: SearchBranch<'_>,
+    leg: SearchLeg<'_>,
     filter: &FilterStage,
     scratch: &mut HybridSearchScratch,
-) -> Result<BranchOutput> {
-    let ctx = BranchExecCtx {
+) -> Result<LegOutput> {
+    let ctx = LegExecCtx {
         engine,
         snap,
         table_id,
     };
-    match branch {
-        SearchBranch::PayloadPreFilter { predicate, schema } => Ok(BranchOutput::PreFilter(
+    match leg {
+        SearchLeg::PayloadPreFilter { predicate, schema } => Ok(LegOutput::PreFilter(
             plan_payload_filter(engine, snap, schema, predicate)?,
         )),
-        SearchBranch::DenseSpfresh {
+        SearchLeg::DenseSpfresh {
             spec,
             query,
             leg_k,
             nprobe,
             oversample,
             needs_doc_ids,
-        } => Ok(BranchOutput::Dense(run_dense_branch(
+        } => Ok(LegOutput::Dense(run_dense_leg(
             &ctx,
-            DenseBranchInput {
+            DenseLegInput {
                 spec,
                 query,
                 leg_k,
@@ -132,14 +132,14 @@ pub(crate) fn execute_branch(
             filter,
             &mut scratch.vec_buf,
         )?)),
-        SearchBranch::SparseBlockMaxWand {
+        SearchLeg::SparseBlockMaxWand {
             spec,
             text_query,
             sparse_vector,
             leg_k,
-        } => Ok(BranchOutput::Sparse(run_sparse_branch(
+        } => Ok(LegOutput::Sparse(run_sparse_leg(
             &ctx,
-            SparseBranchInput {
+            SparseLegInput {
                 spec,
                 text_query,
                 sparse_vector,
@@ -148,14 +148,14 @@ pub(crate) fn execute_branch(
             filter,
             scratch,
         )?)),
-        SearchBranch::MultiVectorMaxSim {
+        SearchLeg::MultiVectorMaxSim {
             spec,
             query_vectors,
             top_k,
         } => {
-            let (hits, index_len) = run_multivec_branch(
+            let (hits, index_len) = run_multivec_leg(
                 &ctx,
-                MultivecBranchInput {
+                MultivecLegInput {
                     spec,
                     query_vectors,
                     top_k,
@@ -163,7 +163,7 @@ pub(crate) fn execute_branch(
                 filter,
                 scratch,
             )?;
-            Ok(BranchOutput::MultiVector { hits, index_len })
+            Ok(LegOutput::MultiVector { hits, index_len })
         }
     }
 }

@@ -66,7 +66,7 @@ Every `gamja-agent` persists objects, files, blocks, tables, vectors, and operat
 - **Content-defined chunking & dedup (`pool::blob`)**: Large objects stream through FastCDC (`16/64/256 KiB`), `model::io::Blake3Sink`, per-dataset exact chunk deduplication, Zstd/RAW compression, and short 64-bit handle manifests (`NBS1`/`NBS2`).
 - **Online Epoch GC**: [`crates/pool/src/gc/online/`](../crates/pool/src/gc/online/mod.rs) runs non-blocking 3-phase reclamation: (1) snapshot mark into disk-backed `OnlineMarks` (`O(1)` RAM), (2) CAS micro-batch compaction under adaptive disk-usage thresholds (`< 50%` live at `< 75%` disk usage, `< 70%` at `75..85%`, `< 85%` at `>= 85%`) and token-bucket rate limits, and (3) epoch-deferred segment release once `min_active_reader_gen > G_retire`.
 - **Zero-Copy COW Branching, Unified Projections, and WORM Shield**:
-  - **Branching**: `O(1)` COW branches (`\x82branch/`, `\x82br/<branch_id>\0`, `\x82branch_hist/`) support `AsOfPoint::Generation`/`TimestampMs` time-travel, `BranchView::MainFast` zero-overhead `main` bypass, `O(|delta|)` diffing, 3-strategy atomic merging (`FastForward`, `SourceWins`, `FailOnConflict`), and `O(1)` COW block volume cloning.
+  - **Branching**: `O(1)` COW branches (`crates/branch` SSOT: `\x82branch/`, `\x82br/<branch_id>\0`, `\x82branch_hist/`) support `AsOfPoint::Generation`/`TimestampMs` time-travel, `BranchView::MainFast` zero-overhead `main` bypass, `O(|delta|)` diffing, 3-strategy atomic merging (`FastForward`, `SourceWins`, `FailOnConflict`), and `O(1)` COW block volume cloning.
   - **Unified Projections**: Mount S3 buckets (`S3Bucket`) and OCI image layers (`OciRepositoryTag`) into a virtual POSIX tree (`\x82proj/`, `\x82proj_inode/`, `0` bytes copied) with `O(log chunks)` `partition_point` seek, fail-closed RBAC scoping, and optional `CowBranchOverlay` write isolation.
   - **Ransomware Shield & WORM Locks**: Lock-free `<50 ns` sliding-window compression-ratio detection (`ShieldDetector`, pre-compressed extension/magic whitelisting) pairs with fail-closed `WormLockStore` (`\x82worm_lock/`, `\x82worm_pin/`, `\x82worm_rcpt/`) that blocks expiration before `retain_until_ms` and verifies BLAKE3 integrity on restore.
 
@@ -87,7 +87,7 @@ Internal persisted records use magic-prefixed, deterministic, checksummed binary
 | `GJTXH1` | `crates/table/src/engine/tx_2pc.rs` | 2PC transaction idempotency request hash & state |
 | `GJSCV2` | `crates/table/src/engine/vector_tiering/codec.rs` | Cold Tier 2 dense SPFresh vector segment manifest |
 | `GJSCS2` | `crates/table/src/engine/hybrid/codec.rs` | Cold Tier 2 sparse BM25/SPLADE segment manifest |
-| `GJBR01` | `crates/pool/src/branch/catalog.rs` | BLAKE3-sealed COW `BranchRef` catalog entry |
+| `GJBR01` | `crates/branch/src/codec.rs` | BLAKE3-sealed COW `BranchRef` catalog entry |
 
 ## 5. 2-Tier Asymmetric Replication and Zero-Knob Auto EC
 

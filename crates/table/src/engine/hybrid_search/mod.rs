@@ -2,15 +2,15 @@
 //! `SparseBlockMaxWand` / `MultiVectorMaxSim` -> `FusionStrategy` & conditional hydration)
 //! with thread-local scratch buffer reuse.
 
-mod branches;
 mod fusion;
+mod legs;
 
 use self::{
-    branches::{BranchOutput, SearchBranch, execute_branch},
     fusion::{
-        DenseBranchHits, FilterStage, HybridResponseContext, build_hybrid_plan_info,
+        DenseLegHits, FilterStage, HybridResponseContext, build_hybrid_plan_info,
         materialize_hybrid_response, materialize_multivec_items,
     },
+    legs::{LegOutput, SearchLeg, execute_leg},
 };
 use crate::engine::TableEngine;
 use contracts::table::{
@@ -119,11 +119,11 @@ impl TableEngine {
 
         with_hybrid_scratch(|scratch| {
             let filter_stage = match &req.payload_filter {
-                Some(predicate) => execute_branch(
+                Some(predicate) => execute_leg(
                     self,
                     &snap,
                     req.table_id,
-                    SearchBranch::PayloadPreFilter {
+                    SearchLeg::PayloadPreFilter {
                         predicate,
                         schema: &schema,
                     },
@@ -227,11 +227,11 @@ impl TableEngine {
         }
         with_hybrid_scratch(|scratch| {
             let filter_stage = match &req.payload_filter {
-                Some(predicate) => execute_branch(
+                Some(predicate) => execute_leg(
                     self,
                     &snap,
                     req.table_id,
-                    SearchBranch::PayloadPreFilter {
+                    SearchLeg::PayloadPreFilter {
                         predicate,
                         schema: &schema,
                     },
@@ -255,11 +255,11 @@ impl TableEngine {
                 });
             }
 
-            let (ranked, index_len) = execute_branch(
+            let (ranked, index_len) = execute_leg(
                 self,
                 &snap,
                 req.table_id,
-                SearchBranch::MultiVectorMaxSim {
+                SearchLeg::MultiVectorMaxSim {
                     spec: mv_spec,
                     query_vectors: &req.query_vectors,
                     top_k: req.top_k,
@@ -330,7 +330,7 @@ fn execute_dense_and_sparse(
     filter_stage: &FilterStage,
     scratch: &mut HybridSearchScratch,
     parallel: bool,
-) -> Result<(DenseBranchHits, Vec<(u64, f32)>)> {
+) -> Result<(DenseLegHits, Vec<(u64, f32)>)> {
     let sparse_active = input.text_query.is_some() || input.sparse_vector.is_some();
     if parallel
         && let (Some(d_spec), Some(d_query), Some(s_spec)) =
@@ -341,11 +341,11 @@ fn execute_dense_and_sparse(
             HybridSearchScratch::with_vec_buf(std::mem::take(&mut scratch.vec_buf));
         let (dense_res, sparse_res) = std::thread::scope(|scope| {
             let dense_handle = scope.spawn(|| {
-                execute_branch(
+                execute_leg(
                     engine,
                     snap,
                     input.table_id,
-                    SearchBranch::DenseSpfresh {
+                    SearchLeg::DenseSpfresh {
                         spec: d_spec,
                         query: d_query,
                         leg_k: input.leg_k,
@@ -356,13 +356,13 @@ fn execute_dense_and_sparse(
                     filter_stage,
                     &mut dense_scratch,
                 )
-                .map(BranchOutput::into_dense)
+                .map(LegOutput::into_dense)
             });
-            let sparse_res = execute_branch(
+            let sparse_res = execute_leg(
                 engine,
                 snap,
                 input.table_id,
-                SearchBranch::SparseBlockMaxWand {
+                SearchLeg::SparseBlockMaxWand {
                     spec: s_spec,
                     text_query: input.text_query,
                     sparse_vector: input.sparse_vector,
@@ -371,7 +371,7 @@ fn execute_dense_and_sparse(
                 filter_stage,
                 scratch,
             )
-            .map(BranchOutput::into_sparse);
+            .map(LegOutput::into_sparse);
             let dense_res = dense_handle.join().unwrap_or_else(|_| {
                 Err(Error::Corruption(
                     "hybrid dense search worker thread panicked".into(),
@@ -384,11 +384,11 @@ fn execute_dense_and_sparse(
     }
 
     let dense_hits = match (input.dense_spec, input.dense_vec) {
-        (Some(spec), Some(query)) => execute_branch(
+        (Some(spec), Some(query)) => execute_leg(
             engine,
             snap,
             input.table_id,
-            SearchBranch::DenseSpfresh {
+            SearchLeg::DenseSpfresh {
                 spec,
                 query,
                 leg_k: input.leg_k,
@@ -400,15 +400,15 @@ fn execute_dense_and_sparse(
             scratch,
         )?
         .into_dense(),
-        _ => DenseBranchHits::Empty,
+        _ => DenseLegHits::Empty,
     };
 
     let sparse_hits = match input.sparse_spec {
-        Some(spec) if sparse_active => execute_branch(
+        Some(spec) if sparse_active => execute_leg(
             engine,
             snap,
             input.table_id,
-            SearchBranch::SparseBlockMaxWand {
+            SearchLeg::SparseBlockMaxWand {
                 spec,
                 text_query: input.text_query,
                 sparse_vector: input.sparse_vector,

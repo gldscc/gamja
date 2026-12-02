@@ -95,13 +95,13 @@ impl FilterStage {
     }
 }
 
-pub(crate) enum DenseBranchHits {
+pub(crate) enum DenseLegHits {
     Empty,
     Unmapped(Vec<(f32, TableKey)>),
     Mapped(Vec<(u64, f32)>),
 }
 
-impl DenseBranchHits {
+impl DenseLegHits {
     #[inline]
     pub(crate) fn len(&self) -> usize {
         match self {
@@ -167,7 +167,7 @@ pub(crate) struct HybridResponseContext<'a> {
     pub req: &'a HybridQueryReq,
     pub dense_active: bool,
     pub sparse_active: bool,
-    pub dense_hits: DenseBranchHits,
+    pub dense_hits: DenseLegHits,
     pub sparse_hits: &'a [(u64, f32)],
     pub p_cache: Option<&'a CachedPayloadIndex>,
 }
@@ -175,7 +175,7 @@ pub(crate) struct HybridResponseContext<'a> {
 pub(crate) fn materialize_hybrid_response(
     ctx: HybridResponseContext<'_>,
 ) -> Result<Vec<HybridScoredItem>> {
-    if let DenseBranchHits::Unmapped(raw_dense) = ctx.dense_hits {
+    if let DenseLegHits::Unmapped(raw_dense) = ctx.dense_hits {
         return materialize_dense_only_items(ctx.engine, ctx.snap, ctx.req, raw_dense);
     }
     let fused = fuse_results(

@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 model = { path = "../model" }
+branch = { path = "../branch" }
 contracts = { path = "../contracts", features = ["object", "files", "block", "table", "control"] }
 replication = { path = "../replication" }
 placement = { path = "../placement" }

@@ -1,0 +1,491 @@
+use super::*;
+use contracts::branch::{
+    AsOfPoint, BranchId, BranchRef, BranchScope, BranchSelector, BranchStatus,
+};
+use model::Error;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use volume::{Limits, Store, device::Group};
+
+fn temp_store(name: &str, size_bytes: u64) -> (tempfile::TempDir, Arc<Store>) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let group = Group::create_image(dir.path().join(name), size_bytes).expect("create image");
+    let store = Arc::new(Store::new(group, Limits::default()).expect("open store"));
+    (dir, store)
+}
+
+fn put_branch_meta(
+    store: &Store,
+    name: &str,
+    parent: Option<&str>,
+    base_gen: u64,
+    status: BranchStatus,
+) -> BranchId {
+    let bid = BranchId::parse(name).expect("branch id");
+    let parent_branch = parent.map(|p| BranchId::parse(p).expect("parent id"));
+    let meta = BranchRef {
+        branch_id: bid.clone(),
+        parent_branch,
+        scope: BranchScope::Table("orders".into()),
+        base_generation: base_gen,
+        base_timestamp_ms: 1_000,
+        created_at_ms: 1_000,
+        overlay_key_count: 0,
+        status,
+    };
+    let encoded = codec::encode_branch_ref(&meta).expect("encode branch ref");
+    store
+        .transaction_wait(Duration::from_secs(5), |tx| {
+            tx.put(&keys::branch_meta_key(&bid), &encoded)
+        })
+        .expect("put branch meta");
+    bid
+}
+
+#[test]
+fn keyspace_round_trips_and_internal_key_classification() {
+    let bid = BranchId::parse("team/exp-1").unwrap();
+    assert_eq!(
+        keys::branch_meta_key(&bid),
+        b"\x82branch/team/exp-1".as_slice()
+    );
+    assert_eq!(
+        keys::branch_state_key(&bid),
+        b"\x82branch_state/team/exp-1".as_slice()
+    );
+
+    let pin = keys::branch_pin_key(42, &bid);
+    assert_eq!(
+        keys::decode_branch_pin_key(&pin).unwrap(),
+        (42, bid.clone())
+    );
+    assert!(matches!(
+        keys::decode_branch_pin_key(b"\x82branch_pin/short"),
+        Err(Error::Corruption(_))
+    ));
+
+    let ts = keys::branch_ts_key(1_700_000_000_000, 99);
+    assert_eq!(
+        keys::decode_branch_ts_key(&ts).unwrap(),
+        (1_700_000_000_000, 99)
+    );
+    assert!(ts.as_slice() < keys::branch_ts_upper_bound(1_700_000_000_000).as_slice());
+    assert!(matches!(
+        keys::decode_branch_ts_key(b"\x82branch_ts/bad"),
+        Err(Error::Corruption(_))
+    ));
+
+    let okey = keys::branch_overlay_key(&bid, b"app/k\x00v").unwrap();
+    assert!(okey.starts_with(&keys::branch_overlay_prefix(&bid)));
+    assert_eq!(
+        keys::decode_branch_overlay_key(&okey).unwrap(),
+        (bid.clone(), b"app/k\x00v".as_slice())
+    );
+    assert!(matches!(
+        keys::decode_branch_overlay_key(b"\x82br/missing-delim"),
+        Err(Error::Corruption(_))
+    ));
+
+    let hkey = keys::branch_hist_key(b"app/k\x00v", 123).unwrap();
+    assert!(hkey.starts_with(&keys::branch_hist_prefix(b"app/k\x00v").unwrap()));
+    assert_eq!(
+        keys::decode_branch_hist_key(&hkey).unwrap(),
+        (b"app/k\x00v".as_slice(), 123)
+    );
+    assert!(matches!(
+        keys::decode_branch_hist_key(b"\x82branch_hist/short"),
+        Err(Error::Corruption(_))
+    ));
+
+    let live = keys::encode_live_value(b"payload").unwrap();
+    assert_eq!(
+        keys::decode_overlay_value(&live).unwrap(),
+        keys::OverlayEntry::Live(b"payload")
+    );
+    assert_eq!(
+        keys::decode_overlay_value(&keys::encode_tombstone()).unwrap(),
+        keys::OverlayEntry::Tombstone
+    );
+    assert!(matches!(
+        keys::decode_overlay_value(&[]),
+        Err(Error::Corruption(_))
+    ));
+    assert!(matches!(
+        keys::decode_overlay_value(&[keys::OVERLAY_TOMBSTONE, 1]),
+        Err(Error::Corruption(_))
+    ));
+    assert!(matches!(
+        keys::decode_overlay_value(&[0x7F]),
+        Err(Error::Corruption(_))
+    ));
+
+    for internal in [
+        keys::branch_meta_key(&bid),
+        keys::branch_state_key(&bid),
+        pin,
+        ts.to_vec(),
+        okey,
+        hkey,
+        keys::BRANCH_MAIN_LAST_GEN_KEY.to_vec(),
+    ] {
+        assert!(keys::is_internal_branch_key(&internal));
+    }
+    assert!(!keys::is_internal_branch_key(b"app/user-key"));
+    assert_eq!(
+        keys::prefix_end(b"ab\xff").as_deref(),
+        Some(b"ac".as_slice())
+    );
+    assert_eq!(keys::prefix_end(b"\xff\xff"), None);
+}
+
+#[test]
+fn gjbr01_codec_round_trips_and_rejects_corruption_and_legacy_json() {
+    let samples = [
+        BranchRef {
+            branch_id: BranchId::parse("exp/bin-1").unwrap(),
+            parent_branch: Some(BranchId::parse("parent/v1").unwrap()),
+            scope: BranchScope::Table("orders".into()),
+            base_generation: 7,
+            base_timestamp_ms: 1_700_000_000_123,
+            created_at_ms: 1_700_000_000_456,
+            overlay_key_count: 19,
+            status: BranchStatus::Active,
+        },
+        BranchRef {
+            branch_id: BranchId::parse("exp/bin-2").unwrap(),
+            parent_branch: None,
+            scope: BranchScope::Bucket("analytics".into()),
+            base_generation: 1,
+            base_timestamp_ms: 10,
+            created_at_ms: 20,
+            overlay_key_count: 0,
+            status: BranchStatus::Merged,
+        },
+        BranchRef {
+            branch_id: BranchId::parse("exp/bin-3").unwrap(),
+            parent_branch: None,
+            scope: BranchScope::Volume("vol-1".into()),
+            base_generation: 2,
+            base_timestamp_ms: 30,
+            created_at_ms: 40,
+            overlay_key_count: 5,
+            status: BranchStatus::Deleted,
+        },
+        BranchRef {
+            branch_id: BranchId::parse("exp/bin-4").unwrap(),
+            parent_branch: None,
+            scope: BranchScope::Namespace("ns-a".into()),
+            base_generation: 3,
+            base_timestamp_ms: 50,
+            created_at_ms: 60,
+            overlay_key_count: 8,
+            status: BranchStatus::Active,
+        },
+    ];
+    for meta in &samples {
+        let encoded = codec::encode_branch_ref(meta).unwrap();
+        assert!(encoded.starts_with(codec::BRANCH_REF_MAGIC));
+        assert_eq!(codec::decode_branch_ref(&encoded).unwrap(), *meta);
+    }
+
+    let valid = codec::encode_branch_ref(&samples[0]).unwrap();
+    let mut bitflip = valid.clone();
+    let mid = bitflip.len() / 2;
+    bitflip[mid] ^= 0x55;
+    assert!(matches!(
+        codec::decode_branch_ref(&bitflip),
+        Err(Error::Corruption(_))
+    ));
+
+    let mut bad_magic = valid.clone();
+    bad_magic[..6].copy_from_slice(b"NOPE01");
+    assert!(matches!(
+        codec::decode_branch_ref(&bad_magic),
+        Err(Error::Corruption(_))
+    ));
+
+    let legacy_json = serde_json::to_vec(&samples[0]).unwrap();
+    assert!(matches!(
+        codec::decode_branch_ref(&legacy_json),
+        Err(Error::Corruption(_))
+    ));
+
+    let state = codec::BranchInternalState {
+        base_main_write_gen: 11,
+        base_target_overlay_gen: 22,
+        last_overlay_gen: 33,
+    };
+    assert_eq!(
+        codec::BranchInternalState::decode(&state.encode()).unwrap(),
+        state
+    );
+    assert!(matches!(
+        codec::BranchInternalState::decode(&[0u8; 8]),
+        Err(Error::Corruption(_))
+    ));
+}
+
+#[test]
+fn ancestor_resolution_as_of_depth_limit_and_main_fast_path() {
+    let (_dir, store) = temp_store("branch-resolve.img", 32 << 20);
+    let gen_v1 = store
+        .transaction_wait(Duration::from_secs(5), |tx| {
+            let g1 = tx.generation();
+            tx.put(b"k", b"v1")?;
+            tx.put(&keys::branch_ts_key(1_000, g1), &g1.to_be_bytes())?;
+            Ok(g1)
+        })
+        .unwrap();
+    let gen_after_v1 = store.generation().unwrap();
+    store
+        .transaction_wait(Duration::from_secs(5), |tx| {
+            tx.put(b"k", b"v2")?;
+            tx.put(
+                &keys::branch_ts_key(2_000, gen_after_v1),
+                &gen_after_v1.to_be_bytes(),
+            )
+        })
+        .unwrap();
+
+    let snap = store.snapshot().unwrap();
+    assert!(matches!(
+        BranchView::open(&store, &snap, None, None).unwrap(),
+        BranchView::MainFast(_)
+    ));
+    assert!(matches!(
+        BranchView::open(
+            &store,
+            &snap,
+            Some(&BranchId::main()),
+            Some(AsOfPoint::Latest)
+        )
+        .unwrap(),
+        BranchView::MainFast(_)
+    ));
+    assert!(is_main_latest_selector(None));
+    assert!(is_main_latest_selector(Some(&BranchSelector::default())));
+
+    assert_eq!(
+        resolve_as_of_snapshot(&snap, AsOfPoint::TimestampMs(1_500)).unwrap(),
+        gen_v1
+    );
+    assert_eq!(
+        resolve_as_of_snapshot(&snap, AsOfPoint::TimestampMs(2_500)).unwrap(),
+        gen_after_v1
+    );
+    assert!(matches!(
+        resolve_as_of_snapshot(&snap, AsOfPoint::TimestampMs(500)),
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        resolve_as_of_snapshot(&snap, AsOfPoint::Generation(snap.generation() + 1)),
+        Err(Error::NotFound)
+    ));
+
+    put_branch_meta(&store, "deleted-b", None, 1, BranchStatus::Deleted);
+    let snap = store.snapshot().unwrap();
+    assert!(matches!(
+        ResolvedBranchView::open(
+            &snap,
+            &BranchSelector {
+                branch_name: Some("deleted-b".into()),
+                as_of_ms: None,
+            }
+        ),
+        Err(Error::NotFound)
+    ));
+
+    // Chain exceeding MAX_BRANCH_DEPTH fails cleanly.
+    let mut prev: Option<String> = None;
+    for i in 0..=MAX_BRANCH_DEPTH {
+        let name = format!("d{i}");
+        put_branch_meta(&store, &name, prev.as_deref(), 1, BranchStatus::Active);
+        prev = Some(name);
+    }
+    let snap = store.snapshot().unwrap();
+    assert!(matches!(
+        ResolvedBranchView::open(
+            &snap,
+            &BranchSelector {
+                branch_name: prev,
+                as_of_ms: None,
+            }
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn overlay_precedence_tombstones_cow_history_and_multipage_scans() {
+    let (_dir, store) = temp_store("branch-iter.img", 64 << 20);
+    store
+        .transaction_wait(Duration::from_secs(5), |tx| {
+            for i in 1..=8u8 {
+                tx.put(
+                    format!("u/{i:02}").as_bytes(),
+                    format!("base-{i:02}").as_bytes(),
+                )?;
+            }
+            tx.put(b"\x82branch/ignored", b"internal")
+        })
+        .unwrap();
+    let as_of = store.generation().unwrap();
+    let parent = put_branch_meta(&store, "parent", None, as_of, BranchStatus::Active);
+    let child = put_branch_meta(&store, "child", Some("parent"), as_of, BranchStatus::Active);
+
+    store
+        .transaction_wait(Duration::from_secs(5), |tx| {
+            tx.put(
+                &keys::branch_hist_key(b"u/02", as_of)?,
+                &keys::encode_live_value(b"stale-hist")?,
+            )?;
+            tx.put(
+                &keys::branch_hist_key(b"u/02", as_of + 1)?,
+                &keys::encode_tombstone(),
+            )?;
+            tx.put(
+                &keys::branch_hist_key(b"u/03", as_of + 1)?,
+                &keys::encode_live_value(b"hist-03")?,
+            )?;
+            tx.put(
+                &keys::branch_hist_key(b"u/07", as_of + 1)?,
+                &keys::encode_tombstone(),
+            )?;
+            tx.put(
+                &keys::branch_overlay_key(&parent, b"u/02")?,
+                &keys::encode_live_value(b"parent-02")?,
+            )?;
+            tx.put(
+                &keys::branch_overlay_key(&parent, b"u/04")?,
+                &keys::encode_live_value(b"parent-04")?,
+            )?;
+            tx.put(
+                &keys::branch_overlay_key(&parent, b"u/05")?,
+                &keys::encode_tombstone(),
+            )?;
+            tx.put(
+                &keys::branch_overlay_key(&parent, b"u/09")?,
+                &keys::encode_live_value(b"parent-09")?,
+            )?;
+            tx.put(
+                &keys::branch_overlay_key(&child, b"u/04")?,
+                &keys::encode_tombstone(),
+            )?;
+            tx.put(
+                &keys::branch_overlay_key(&child, b"u/06")?,
+                &keys::encode_live_value(b"child-06")?,
+            )?;
+            tx.put(
+                &keys::branch_overlay_key(&child, b"u/07")?,
+                &keys::encode_live_value(b"child-07")?,
+            )
+        })
+        .unwrap();
+
+    let snap = store.snapshot().unwrap();
+    let view = ResolvedBranchView::open(
+        &snap,
+        &BranchSelector {
+            branch_name: Some("child".into()),
+            as_of_ms: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(view.chain, vec![child.clone(), parent.clone()]);
+    assert_eq!(view.as_of_gen, as_of);
+
+    let reference: BTreeMap<Vec<u8>, Vec<u8>> = [
+        ("u/01", "base-01"),
+        ("u/02", "parent-02"),
+        ("u/03", "hist-03"),
+        ("u/06", "child-06"),
+        ("u/07", "child-07"),
+        ("u/08", "base-08"),
+        ("u/09", "parent-09"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect();
+
+    for i in 1..=9u8 {
+        let k = format!("u/{i:02}").into_bytes();
+        assert_eq!(
+            view.get_key(&snap, &k).unwrap().as_deref(),
+            reference.get(&k).map(Vec::as_slice)
+        );
+    }
+
+    for (start, end, after, fwd) in [
+        (b"u/01".as_slice(), Some(b"u/99".as_slice()), None, true),
+        (b"u/01", Some(b"u/99"), Some(b"u/04".as_slice()), true),
+        (b"u/01", Some(b"u/99"), None, false),
+        (b"u/01", Some(b"u/99"), Some(b"u/06"), false),
+    ] {
+        let mut got = vec![];
+        view.scan_merged_range(&snap, start, end, after, fwd, |k, v| {
+            got.push((k.to_vec(), v.to_vec()));
+            Ok(true)
+        })
+        .unwrap();
+        let mut exp: Vec<_> = reference
+            .iter()
+            .filter(|(k, _)| {
+                k.as_slice() >= start
+                    && end.is_none_or(|e| k.as_slice() < e)
+                    && match after {
+                        Some(a) if fwd => k.as_slice() > a,
+                        Some(a) => k.as_slice() < a,
+                        None => true,
+                    }
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if !fwd {
+            exp.reverse();
+        }
+        assert_eq!(got, exp);
+    }
+
+    // Verify HistoryIter directly in forward and reverse directions.
+    let mut hist_fwd = HistoryIter::new(
+        &snap,
+        as_of,
+        ScanRange {
+            start_inclusive: b"u/01",
+            end_exclusive: Some(b"u/99"),
+            after_exclusive: None,
+            forward: true,
+        },
+    )
+    .unwrap();
+    let mut h_items = Vec::new();
+    loop {
+        hist_fwd.ensure_buffered().unwrap();
+        let Some((k, v)) = hist_fwd.head_entry() else {
+            break;
+        };
+        h_items.push((k.to_vec(), v.map(<[u8]>::to_vec)));
+        hist_fwd.discard_head();
+    }
+    assert_eq!(
+        h_items,
+        vec![
+            (b"u/02".to_vec(), None),
+            (b"u/03".to_vec(), Some(b"hist-03".to_vec())),
+            (b"u/07".to_vec(), None),
+        ]
+    );
+
+    // Verify BranchOverlayView::scan_merged & MainFast scan_prefix filtering.
+    let overlay_view = BranchOverlayView::open(Arc::clone(&store), &child, None).unwrap();
+    assert_eq!(
+        overlay_view.scan_merged(b"u/", None, 64).unwrap(),
+        reference.into_iter().collect::<Vec<_>>()
+    );
+    let fast = BranchView::open(&store, &snap, None, None).unwrap();
+    let fast_scanned = fast.scan_prefix(b"", None, 64).unwrap();
+    assert!(
+        fast_scanned
+            .iter()
+            .all(|(k, _)| !keys::is_internal_branch_key(k))
+    );
+}

@@ -4,13 +4,14 @@ use super::matches_payload_pred;
 use crate::{
     engine::{
         TableEngine,
-        branch_view::ResolvedBranchView,
+        branch_view::TableBranchViewExt,
         codec::to_vector_metric,
         hybrid::codec::{convert_payload_predicate, extract_payload_attrs, to_bm25_params},
         sparse::ops::merge_query_weights,
     },
     keys,
 };
+use branch::ResolvedBranchView;
 use contracts::{
     branch::BranchSelector,
     table::{

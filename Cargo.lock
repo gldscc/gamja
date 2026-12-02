@@ -272,6 +272,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "branch"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "contracts",
+ "model",
+ "serde_json",
+ "tempfile",
+ "volume",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2206,6 +2218,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "blake3",
+ "branch",
  "bytes",
  "contracts",
  "fastcdc",
@@ -3249,6 +3262,7 @@ version = "0.1.0"
 dependencies = [
  "arc-swap",
  "blake3",
+ "branch",
  "bytes",
  "contracts",
  "model",

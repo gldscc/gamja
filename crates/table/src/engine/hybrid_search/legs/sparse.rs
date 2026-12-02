@@ -1,4 +1,4 @@
-use super::BranchExecCtx;
+use super::LegExecCtx;
 use crate::{
     engine::{
         hybrid_search::{
@@ -14,22 +14,22 @@ use model::Result;
 use std::{collections::HashSet, sync::Arc};
 use vector::sparse::PostingList;
 
-pub(super) struct SparseBranchInput<'a> {
+pub(super) struct SparseLegInput<'a> {
     pub(super) spec: &'a SparseIndexSpec,
     pub(super) text_query: Option<&'a str>,
     pub(super) sparse_vector: Option<&'a [(u32, f32)]>,
     pub(super) top_k: usize,
 }
 
-pub(super) struct MultivecBranchInput<'a> {
+pub(super) struct MultivecLegInput<'a> {
     pub(super) spec: &'a MultiVectorIndexSpec,
     pub(super) query_vectors: &'a [Vec<f32>],
     pub(super) top_k: usize,
 }
 
-pub(super) fn run_sparse_branch(
-    ctx: &BranchExecCtx<'_>,
-    input: SparseBranchInput<'_>,
+pub(super) fn run_sparse_leg(
+    ctx: &LegExecCtx<'_>,
+    input: SparseLegInput<'_>,
     filter: &FilterStage,
     scratch: &mut HybridSearchScratch,
 ) -> Result<Vec<(u64, f32)>> {
@@ -87,9 +87,9 @@ pub(super) fn run_sparse_branch(
     ))
 }
 
-pub(super) fn run_multivec_branch(
-    ctx: &BranchExecCtx<'_>,
-    input: MultivecBranchInput<'_>,
+pub(super) fn run_multivec_leg(
+    ctx: &LegExecCtx<'_>,
+    input: MultivecLegInput<'_>,
     filter: &FilterStage,
     scratch: &mut HybridSearchScratch,
 ) -> Result<(Vec<(u64, f32)>, usize)> {

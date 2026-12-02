@@ -46,5 +46,6 @@ check_forbidden gamja             all    table vector s3 nfs registry webdav aut
 check_forbidden gamja             direct table vector s3 nfs registry webdav auth dashboard filesystem objects metadata kv erasure hooks autopilot gateway-kit replication
 check_forbidden pki               all    transport gateway-kit hyper quinn
 check_forbidden transport         all    gateway-kit
-check_forbidden replication       all    pool s3 nfs registry webdav auth dashboard tonic hooks autopilot
-echo "All 11 MSA binary, transport-layer, and replication DAG isolation checks PASSED."
+check_forbidden replication       all    pool branch s3 nfs registry webdav auth dashboard tonic hooks autopilot
+check_forbidden branch            all    pool table objects replication filesystem erasure vector s3 nfs registry webdav auth dashboard tonic hooks autopilot gateway-kit kv metadata placement pki streaming
+echo "All 11 MSA binary, transport-layer, replication, and branch DAG isolation checks PASSED."

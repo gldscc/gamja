@@ -1,5 +1,13 @@
-use super::*;
 use crate::test_support::{create_branch_meta, temp_store};
+use branch::{
+    ResolvedBranchView,
+    codec::decode_branch_ref,
+    keys::{
+        OVERLAY_TOMBSTONE, branch_hist_key, branch_meta_key, branch_overlay_key, encode_live_value,
+    },
+};
+use contracts::branch::BranchSelector;
+use model::Error;
 use std::{collections::BTreeMap, time::Duration};
 
 #[test]
@@ -23,35 +31,35 @@ fn scan_merged_range_matches_reference_and_supports_early_exit() {
         .transaction_wait(Duration::from_secs(5), |tx| {
             tx.put(
                 &branch_hist_key(b"u/02", as_of)?,
-                &encode_live_overlay(b"stale-hist")?,
+                &encode_live_value(b"stale-hist")?,
             )?;
             tx.put(&branch_hist_key(b"u/02", as_of + 1)?, &[OVERLAY_TOMBSTONE])?;
             tx.put(
                 &branch_hist_key(b"u/03", as_of + 1)?,
-                &encode_live_overlay(b"hist-03")?,
+                &encode_live_value(b"hist-03")?,
             )?;
             tx.put(&branch_hist_key(b"u/07", as_of + 1)?, &[OVERLAY_TOMBSTONE])?;
             tx.put(
                 &branch_overlay_key(&parent, b"u/02")?,
-                &encode_live_overlay(b"parent-02")?,
+                &encode_live_value(b"parent-02")?,
             )?;
             tx.put(
                 &branch_overlay_key(&parent, b"u/04")?,
-                &encode_live_overlay(b"parent-04")?,
+                &encode_live_value(b"parent-04")?,
             )?;
             tx.put(&branch_overlay_key(&parent, b"u/05")?, &[OVERLAY_TOMBSTONE])?;
             tx.put(
                 &branch_overlay_key(&parent, b"u/09")?,
-                &encode_live_overlay(b"parent-09")?,
+                &encode_live_value(b"parent-09")?,
             )?;
             tx.put(&branch_overlay_key(&child, b"u/04")?, &[OVERLAY_TOMBSTONE])?;
             tx.put(
                 &branch_overlay_key(&child, b"u/06")?,
-                &encode_live_overlay(b"child-06")?,
+                &encode_live_value(b"child-06")?,
             )?;
             tx.put(
                 &branch_overlay_key(&child, b"u/07")?,
-                &encode_live_overlay(b"child-07")?,
+                &encode_live_value(b"child-07")?,
             )
         })
         .unwrap();
@@ -163,7 +171,7 @@ fn multi_page_zero_copy_merged_scan_and_point_reads_match_reference() {
             for i in (0..280u16).step_by(7) {
                 let k = format!("k/{i:04}").into_bytes();
                 let v = format!("child-{i:04}").into_bytes();
-                tx.put(&branch_overlay_key(&child, &k)?, &encode_live_overlay(&v)?)?;
+                tx.put(&branch_overlay_key(&child, &k)?, &encode_live_value(&v)?)?;
                 reference.insert(k, v);
             }
             for i in [1u16, 127, 128, 200, 255, 279] {

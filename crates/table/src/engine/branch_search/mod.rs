@@ -6,8 +6,9 @@ mod multivec;
 
 use crate::engine::{
     TableEngine,
-    branch_view::{is_main_latest_context, is_main_latest_selector, selector_from_context},
+    branch_view::{is_main_latest_context, selector_from_context},
 };
+use branch::is_main_latest_selector;
 use contracts::{
     branch::BranchSelector,
     table::{

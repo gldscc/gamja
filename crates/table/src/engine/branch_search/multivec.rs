@@ -4,12 +4,13 @@ use super::{TopKEntry, matches_payload_pred, push_top_k};
 use crate::{
     engine::{
         TableEngine,
-        branch_view::ResolvedBranchView,
+        branch_view::TableBranchViewExt,
         codec::to_vector_metric,
         hybrid::codec::{convert_payload_predicate, extract_payload_attrs},
     },
     keys,
 };
+use branch::ResolvedBranchView;
 use contracts::{
     branch::BranchSelector,
     table::{
