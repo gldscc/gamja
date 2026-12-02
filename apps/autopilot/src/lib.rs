@@ -21,8 +21,8 @@ use subscriber::EventSubscriberHandle;
 use transport::{BootstrapHandle, ControllerClient, MetricsServerHandle, bootstrap};
 
 const USAGE: &str = "Usage:
-  gamja-autopilot serve [config.toml|config.json]
-  gamja-autopilot check-config [config.toml|config.json]
+  gamja-autopilot serve [config.toml]
+  gamja-autopilot check-config [config.toml]
   gamja-autopilot probe <http://127.0.0.1:9090/readyz|livez>
 
 Standalone Gamja AI Ops Autopilot (:8082 HTTP API + :9090 OpenMetrics/probes).
@@ -30,8 +30,8 @@ Sole component holding GAMJA_AI_API_KEY and external LLM egress.";
 
 const CLI_SPEC: CliSpec = CliSpec::new("gamja-autopilot", USAGE)
     .with_subcommand_usages(
-        "usage: gamja-autopilot serve [config.toml|config.json]",
-        "usage: gamja-autopilot check-config [config.toml|config.json]",
+        "usage: gamja-autopilot serve [config.toml]",
+        "usage: gamja-autopilot check-config [config.toml]",
         "usage: gamja-autopilot probe <http://127.0.0.1:9090/readyz|livez>",
     )
     .with_help_on_empty(true);

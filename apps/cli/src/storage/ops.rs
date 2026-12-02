@@ -14,7 +14,7 @@ use contracts::{
     block::{Attachment, BlockAdmin, VolumeId},
     routing::{OwnerEpoch, ShardId},
 };
-use model::{Error, Result};
+use model::{Error, Result, env as gamja_env};
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
@@ -25,21 +25,21 @@ use volume::{
 };
 
 pub(super) fn dispatch_live_device_op(request: DeviceOpRequest) -> Result<()> {
-    if let Some(raw_addr) = env_non_empty("GAMJA_AGENT") {
+    if let Some(raw_addr) = env_non_empty(gamja_env::AGENT) {
         let addr = raw_addr
             .parse()
             .map_err(|e| Error::invalid_input("invalid GAMJA_AGENT socket address", e))?;
         let client = if let Some(dir) =
-            env_non_empty("GAMJA_TLS_DIR").or_else(|| env_non_empty("GAMJA_PKI_DIR"))
+            env_non_empty(gamja_env::TLS_DIR).or_else(|| env_non_empty(gamja_env::PKI_DIR))
         {
             let (ca, cert, key) = read_tls_dir(Path::new(&dir))?;
-            let cfg = match env_non_empty("GAMJA_AGENT_TOKEN") {
+            let cfg = match env_non_empty(gamja_env::AGENT_TOKEN) {
                 Some(tok) => transport::ClientConfig::new(addr, &tok),
                 None => transport::ClientConfig::mtls(addr),
             };
             transport::AgentClient::with_tls(cfg, &ca, &cert, &key)?
         } else {
-            let tok = env_non_empty("GAMJA_AGENT_TOKEN").ok_or(Error::InvalidArgument(
+            let tok = env_non_empty(gamja_env::AGENT_TOKEN).ok_or(Error::InvalidArgument(
                 "replace-device/remove-device over loopback GAMJA_AGENT requires GAMJA_AGENT_TOKEN",
             ))?;
             transport::AgentClient::with_config(transport::ClientConfig::new(addr, &tok))?

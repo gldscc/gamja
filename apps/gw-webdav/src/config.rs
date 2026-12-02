@@ -6,7 +6,7 @@ use gateway_kit::{
     default_metrics_bind, default_nfs_host, default_nfs_port, default_public_origin,
     default_workers, load_env, loopback_addr, read_config,
 };
-use model::{Error, Result};
+use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, SocketAddr},
@@ -16,7 +16,7 @@ use transport::BootstrapConfig;
 
 const BASE_SPEC: BaseSpec = BaseSpec {
     service_name: "gamja-gw-webdav",
-    bind_env_key: "GAMJA_WEBDAV_BIND",
+    bind_env_key: gamja_env::WEBDAV_BIND,
     invalid_bind_err: "invalid GAMJA_WEBDAV_BIND",
     config_too_large_err: "gamja-gw-webdav config exceeds 128 KiB",
     config_utf8_err: "gamja-gw-webdav config must be UTF-8",
@@ -192,7 +192,7 @@ impl WebdavGatewayConfig {
         let env = EnvReader::new(get);
         self.base_mut().apply_env(&env, &BASE_SPEC)?;
         self.origin_view_mut()
-            .apply_env(&env, &["GAMJA_PUBLIC_ORIGIN"])?;
+            .apply_env(&env, &[gamja_env::PUBLIC_ORIGIN])?;
         env.set_bool("GAMJA_WEBDAV_READ_ONLY", &mut self.read_only)?;
         env.set_parsed(
             "GAMJA_WEBDAV_MAX_FILE_BYTES",

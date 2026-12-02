@@ -473,6 +473,7 @@ fn online_gc_rpc_prometheus_metrics_and_env_overrides() -> Result<()> {
         ),
         (300, 32, 900, 120)
     );
+    assert!(env_cfg(&[("GAMJA_DEVICE", is), ("GAMJA_AGENT_TOKEN", tok),]).is_err());
     assert!(
         env_cfg(&[
             ("GAMJA_DEVICES", is),

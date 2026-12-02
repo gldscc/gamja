@@ -1,4 +1,4 @@
-//! Configuration for standalone `gamja-autopilot` (TOML/JSON + env overrides).
+//! Configuration for standalone `gamja-autopilot` (TOML + env overrides).
 
 use autopilot::{
     AutopilotConfig, DEFAULT_DEEP_MODEL, DEFAULT_FAST_MODEL, DEFAULT_OPENAI_COMPAT_BASE_URL,
@@ -9,7 +9,7 @@ use gateway_kit::{
     EnvReader, check_distinct_port, default_metrics_bind, loopback_addr, parse_bool_env,
     read_bounded_utf8_config, resolve_relative_path,
 };
-use model::{Error, Result};
+use model::{Error, Result, env};
 use pki::{DEFAULT_RENEW_BEFORE_SECS, JoinToken, validate_node_id};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -88,7 +88,7 @@ impl Default for AutopilotAppConfig {
 }
 
 impl AutopilotAppConfig {
-    /// Load TOML or JSON config from `path`, apply environment overrides, and validate.
+    /// Load TOML config from `path`, apply environment overrides, and validate.
     pub fn read(path: &Path) -> Result<Self> {
         let text = read_bounded_utf8_config(
             path,
@@ -106,16 +106,10 @@ impl AutopilotAppConfig {
         Ok(cfg)
     }
 
-    /// Parse TOML or JSON config string without applying env overrides.
+    /// Parse TOML config string without applying env overrides.
     pub fn parse_str(text: &str) -> Result<Self> {
-        let trimmed = text.trim_start();
-        if trimmed.starts_with('{') {
-            serde_json::from_str(trimmed)
-                .map_err(|_| Error::InvalidArgument("invalid gamja-autopilot JSON config"))
-        } else {
-            toml::from_str(text)
-                .map_err(|_| Error::InvalidArgument("invalid gamja-autopilot TOML config"))
-        }
+        toml::from_str(text)
+            .map_err(|e| Error::invalid_input("invalid gamja-autopilot TOML config", e))
     }
 
     /// Load configuration purely from process environment variables.
@@ -134,28 +128,21 @@ impl AutopilotAppConfig {
     /// Apply environment variable overrides onto an existing configuration.
     pub fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        if let Some(v) = env.get_any(&["GAMJA_AUTOPILOT_LISTEN_ADDR", "GAMJA_AUTOPILOT_BIND"]) {
-            self.listen_addr = v
-                .parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_AUTOPILOT_LISTEN_ADDR"))?;
-        }
-        env.set_metrics_bind_keys(
-            &["GAMJA_AUTOPILOT_METRICS_ADDR", "GAMJA_METRICS_BIND"],
-            &mut self.metrics_addr,
-            "invalid GAMJA_METRICS_BIND",
+        env.set_parsed(
+            env::AUTOPILOT_BIND,
+            &mut self.listen_addr,
+            "invalid GAMJA_AUTOPILOT_BIND",
         )?;
-        env.set_csv_mapped("GAMJA_CONTROLLER", &mut self.controller_endpoints, |s| {
+        env.set_metrics_bind(&mut self.metrics_addr)?;
+        env.set_csv_mapped(env::CONTROLLER, &mut self.controller_endpoints, |s| {
             Ok(s.trim_end_matches('/').to_owned())
         })?;
-        if let Some(v) = env.get_any(&["GAMJA_AUTOPILOT_TLS_DIR", "GAMJA_PKI_DIR", "GAMJA_TLS_DIR"])
-        {
-            self.tls_dir = Some(PathBuf::from(v));
-        }
-        if let Some(v) = env.get("GAMJA_JOIN_TOKEN") {
+        env.set_opt_path(env::PKI_DIR, &mut self.tls_dir);
+        if let Some(v) = env.get(env::JOIN_TOKEN) {
             self.join_token = Some(SecretString::new(v));
         }
-        env.set_str_any(&["GAMJA_NODE_ID", "HOSTNAME"], &mut self.node_id);
-        if let Some(v) = env.get("GAMJA_AUTOPILOT_API_TOKEN") {
+        env.set_str_any(&[env::NODE_ID, "HOSTNAME"], &mut self.node_id);
+        if let Some(v) = env.get(env::AUTOPILOT_API_TOKEN) {
             self.api_token = Some(SecretString::new(v));
         }
         env.set_parsed(
@@ -164,7 +151,7 @@ impl AutopilotAppConfig {
             "invalid GAMJA_AUTOPILOT_EVENT_POLL_INTERVAL_MS",
         )?;
         env.set_parsed(
-            "GAMJA_DRAIN_TIMEOUT_SECS",
+            env::DRAIN_TIMEOUT_SECS,
             &mut self.drain_timeout_seconds,
             "invalid GAMJA_DRAIN_TIMEOUT_SECS",
         )?;

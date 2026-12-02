@@ -25,7 +25,7 @@ use contracts::{
         AdminOpKind, AdminOpRequest, AuditListRequest, JoinTokenSpec, PeerRole, validate_node_id,
     },
 };
-use model::{Error, Result};
+use model::{Error, Result, env};
 use std::{
     ffi::OsString,
     net::SocketAddr,
@@ -105,16 +105,16 @@ impl ConnectionFlags {
     fn apply_env_defaults(&mut self) -> Result<()> {
         if self.controller_seeds.is_empty()
             && self.agent_addr.is_none()
-            && let Some(raw) = env_non_empty("GAMJA_CONTROLLER")
+            && let Some(raw) = env_non_empty(env::CONTROLLER)
         {
             self.controller_seeds.extend(split_csv(&raw));
         }
         if self.pki_dir.is_none() {
-            self.pki_dir = env_non_empty("GAMJA_PKI_DIR").map(PathBuf::from);
+            self.pki_dir = env_non_empty(env::PKI_DIR).map(PathBuf::from);
         }
         if self.agent_addr.is_none()
             && self.controller_seeds.is_empty()
-            && let Some(raw) = env_non_empty("GAMJA_AGENT")
+            && let Some(raw) = env_non_empty(env::AGENT)
         {
             self.agent_addr = Some(
                 raw.parse()
@@ -122,16 +122,16 @@ impl ConnectionFlags {
             );
         }
         if self.tls_dir.is_none() {
-            self.tls_dir = env_non_empty("GAMJA_TLS_DIR").map(PathBuf::from);
+            self.tls_dir = env_non_empty(env::TLS_DIR).map(PathBuf::from);
         }
         if self.token.is_none() {
-            self.token = env_non_empty("GAMJA_AGENT_TOKEN");
+            self.token = env_non_empty(env::AGENT_TOKEN);
         }
         if self.console_url.is_none() {
-            self.console_url = env_non_empty("GAMJA_CONSOLE");
+            self.console_url = env_non_empty(env::CONSOLE);
         }
         if self.autopilot_url.is_none() {
-            self.autopilot_url = env_non_empty("GAMJA_AUTOPILOT_URL");
+            self.autopilot_url = env_non_empty(env::AUTOPILOT_URL);
         }
         Ok(())
     }

@@ -1,9 +1,8 @@
 //! Tokio runtime construction, OS shutdown signal handling, and async/sync gateway runners.
 
-use model::{Error, Result};
+use model::{Error, Result, env};
 use std::{future::Future, time::Duration};
 
-const IO_WORKER_THREADS_ENV: &str = "GAMJA_IO_WORKER_THREADS";
 pub(crate) const DEFAULT_IO_WORKER_MIN: usize = 2;
 pub(crate) const DEFAULT_IO_WORKER_MAX: usize = 16;
 pub(crate) const ENV_IO_WORKER_MAX: usize = 64;
@@ -13,7 +12,7 @@ pub(crate) const ENV_IO_WORKER_MAX: usize = 64;
 /// Defaults to `std::thread::available_parallelism().clamp(2, 16)` (falling back to `2` when
 /// unavailable) and honors a valid `GAMJA_IO_WORKER_THREADS` override (`>= 1`, clamped to `1..=64`).
 pub fn default_io_worker_threads() -> usize {
-    resolve_io_worker_threads(std::env::var(IO_WORKER_THREADS_ENV).ok().as_deref())
+    resolve_io_worker_threads(std::env::var(env::IO_WORKER_THREADS).ok().as_deref())
 }
 
 pub(crate) fn resolve_io_worker_threads(env_override: Option<&str>) -> usize {

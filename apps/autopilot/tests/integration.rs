@@ -478,9 +478,14 @@ async fn config_probes_auth_and_native_fallback() -> Result<()> {
             true,
         ),
         (
-            "ok.json",
-            r#"{"listen_addr":"127.0.0.1:8083","metrics_addr":null,"event_poll_interval_ms":500}"#,
+            "ok_no_metrics.toml",
+            "listen_addr=\"127.0.0.1:8083\"\nevent_poll_interval_ms=500\n",
             true,
+        ),
+        (
+            "bad_json.json",
+            r#"{"listen_addr":"127.0.0.1:8083","metrics_addr":null,"event_poll_interval_ms":500}"#,
+            false,
         ),
         ("bad_poll.toml", "event_poll_interval_ms=0\n", false),
         (
@@ -504,14 +509,25 @@ async fn config_probes_auth_and_native_fallback() -> Result<()> {
         );
     }
     let env_cfg = AutopilotAppConfig::from_env_with(|k| match k {
-        "GAMJA_AUTOPILOT_LISTEN_ADDR" => Some("127.0.0.1:18082".into()),
-        "GAMJA_METRICS_BIND" => Some("off".into()),
-        "GAMJA_CONTROLLER" => Some("https://127.0.0.1:7443".into()),
-        "GAMJA_AUTOPILOT_API_TOKEN" => Some("tok-123".into()),
+        model::env::AUTOPILOT_BIND => Some("127.0.0.1:18082".into()),
+        model::env::METRICS_BIND => Some("off".into()),
+        model::env::CONTROLLER => Some("https://127.0.0.1:7443".into()),
+        model::env::PKI_DIR => Some("/run/gamja/pki".into()),
+        model::env::AUTOPILOT_API_TOKEN => Some("tok-123".into()),
         "GAMJA_AI_PROVIDER" => Some("openai_compat".into()),
         "GAMJA_AI_BASE_URL" => Some("http://127.0.0.1:11434/v1".into()),
         _ => None,
     })?;
+    let legacy_ignored = AutopilotAppConfig::from_env_with(|k| match k {
+        "GAMJA_AUTOPILOT_LISTEN_ADDR" => Some("127.0.0.1:18083".into()),
+        "GAMJA_AUTOPILOT_METRICS_ADDR" => Some("127.0.0.1:19090".into()),
+        "GAMJA_AUTOPILOT_TLS_DIR" => Some("/tmp/legacy-ap-tls".into()),
+        model::env::TLS_DIR => Some("/tmp/direct-tls".into()),
+        _ => None,
+    })?;
+    assert_eq!(legacy_ignored.listen_addr.port(), 8082);
+    assert_eq!(legacy_ignored.metrics_addr.map(|a| a.port()), Some(9090));
+    assert!(legacy_ignored.tls_dir.is_none());
     let node = AutopilotNode::start(AutopilotAppConfig {
         listen_addr: lo0(),
         metrics_addr: Some(lo0()),
@@ -547,6 +563,7 @@ POST /v1/autopilot/tickets | 200 | {"cluster":"p","zone":"a","subject":"node-01"
     assert!(
         env_cfg.listen_addr.port() == 18082
             && env_cfg.metrics_addr.is_none()
+            && env_cfg.tls_dir.as_deref() == Some(std::path::Path::new("/run/gamja/pki"))
             && env_cfg.ai.is_llm_enabled()
             && m.contains("gamja_autopilot_tickets_total 1")
             && m.contains("gamja_autopilot_ask_total 1")

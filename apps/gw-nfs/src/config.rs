@@ -6,7 +6,7 @@ use gateway_kit::{
     loopback_addr, read_config,
 };
 use ipnet::IpNet;
-use model::{Error, Result};
+use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, SocketAddr},
@@ -16,7 +16,7 @@ use transport::BootstrapConfig;
 
 const BASE_SPEC: BaseSpec = BaseSpec {
     service_name: "gamja-gw-nfs",
-    bind_env_key: "GAMJA_NFS_BIND",
+    bind_env_key: gamja_env::NFS_BIND,
     invalid_bind_err: "invalid GAMJA_NFS_BIND",
     config_too_large_err: "gamja-gw-nfs config exceeds 128 KiB",
     config_utf8_err: "gamja-gw-nfs config must be UTF-8",
@@ -175,7 +175,7 @@ impl NfsGatewayConfig {
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
         self.base_mut().apply_env(&env, &BASE_SPEC)?;
-        if let Some(ds) = env.parse::<u64>("GAMJA_NFS_DATASET", "invalid GAMJA_NFS_DATASET")? {
+        if let Some(ds) = env.parse::<u64>(gamja_env::NFS_DATASET, "invalid GAMJA_NFS_DATASET")? {
             self.state_dataset = ds;
             self.root_dataset = Some(ds);
         }
@@ -255,9 +255,9 @@ mod tests {
         assert!(toml::from_str::<NfsGatewayConfig>("unknown_key = 1\n").is_err());
 
         let from_env = NfsGatewayConfig::from_env_with(|k| match k {
-            "GAMJA_NFS_BIND" => Some("127.0.0.1:2050".into()),
-            "GAMJA_METRICS_BIND" => Some("off".into()),
-            "GAMJA_DRAIN_TIMEOUT_SECS" => Some("60".into()),
+            gamja_env::NFS_BIND => Some("127.0.0.1:2050".into()),
+            gamja_env::METRICS_BIND => Some("off".into()),
+            gamja_env::DRAIN_TIMEOUT_SECS => Some("60".into()),
             _ => None,
         })
         .unwrap();

@@ -23,8 +23,8 @@ fn parses_and_validates_saml_scim_autopilot_and_workload_oidc_config() {
 
     let def = ConsoleConfig::default();
     let env = ConsoleConfig::from_env_with(|k| match k {
-        "GAMJA_AUTOPILOT_URL" => Some("http://127.0.0.1:8082/".into()),
-        "GAMJA_AUTOPILOT_API_TOKEN" => Some("ap-token-123".into()),
+        gamja_env::AUTOPILOT_URL => Some("http://127.0.0.1:8082/".into()),
+        gamja_env::AUTOPILOT_API_TOKEN => Some("ap-token-123".into()),
         _ => None,
     })
     .unwrap();

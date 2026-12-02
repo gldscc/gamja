@@ -6,7 +6,7 @@ use gateway_kit::{
     TransferLimitsWire, default_timeout_secs, default_true, default_workers, load_env,
     loopback_addr, read_config, resolve_relative_path, split_csv_entries,
 };
-use model::{Error, Result};
+use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -17,7 +17,7 @@ use transport::BootstrapConfig;
 
 const BASE_SPEC: BaseSpec = BaseSpec {
     service_name: "gamja-gw-s3",
-    bind_env_key: "GAMJA_S3_BIND",
+    bind_env_key: gamja_env::S3_BIND,
     invalid_bind_err: "invalid GAMJA_S3_BIND",
     config_too_large_err: "gamja-gw-s3 config exceeds 128 KiB",
     config_utf8_err: "gamja-gw-s3 config must be UTF-8",
@@ -241,7 +241,7 @@ impl S3GatewayConfig {
         self.base.apply_env(&env, &BASE_SPEC)?;
         env.set_path("GAMJA_S3_WORK_DIR", &mut self.work_directory);
         env.apply_origin_security_env(
-            &["GAMJA_PUBLIC_ORIGIN"],
+            &[gamja_env::PUBLIC_ORIGIN],
             &mut self.access.auth.public_origin,
             &mut self.access.auth.allow_insecure_loopback,
             &mut self.access.auth.trusted_proxy_ips,

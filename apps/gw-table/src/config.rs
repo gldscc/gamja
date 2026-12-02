@@ -6,7 +6,7 @@ use gateway_kit::{
     default_connections, default_drain_secs, default_metrics_bind, default_timeout_secs,
     default_true, load_env, loopback_addr, read_config, resolve_relative_path, split_csv_entries,
 };
-use model::{Error, Result};
+use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -18,7 +18,7 @@ use transport::BootstrapConfig;
 
 const BASE_SPEC: BaseSpec = BaseSpec {
     service_name: "gamja-gw-table",
-    bind_env_key: "GAMJA_TABLE_BIND",
+    bind_env_key: gamja_env::TABLE_BIND,
     invalid_bind_err: "invalid GAMJA_TABLE_BIND",
     config_too_large_err: "gamja-gw-table config exceeds 128 KiB",
     config_utf8_err: "gamja-gw-table config must be UTF-8",
@@ -365,7 +365,7 @@ impl TableGatewayConfig {
         env.set_path("GAMJA_TABLE_WORK_DIR", &mut self.work_directory);
         env.set_str("GAMJA_TABLE_REGION", &mut self.region);
         env.apply_origin_security_env(
-            &["GAMJA_PUBLIC_ORIGIN"],
+            &[gamja_env::PUBLIC_ORIGIN],
             &mut self.auth.public_origin,
             &mut self.auth.allow_insecure_loopback,
             &mut self.auth.trusted_proxy_ips,

@@ -17,7 +17,7 @@ use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, OriginSecurity, OriginSecurityView,
     OriginSecurityViewMut, load_env, read_config, resolve_relative_path,
 };
-use model::{Error, Result};
+use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::{
     net::{IpAddr, SocketAddr},
@@ -32,7 +32,7 @@ use types::{
 
 pub(super) const BASE_SPEC: BaseSpec = BaseSpec {
     service_name: "gamja-console",
-    bind_env_key: "GAMJA_CONSOLE_BIND",
+    bind_env_key: gamja_env::CONSOLE_BIND,
     invalid_bind_err: "invalid GAMJA_CONSOLE_BIND",
     config_too_large_err: "gamja-console config exceeds 128 KiB",
     config_utf8_err: "gamja-console config must be UTF-8",

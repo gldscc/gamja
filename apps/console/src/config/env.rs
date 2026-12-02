@@ -5,7 +5,7 @@ use super::{
     types::{SamlSettings, ScimSettings},
 };
 use gateway_kit::{EnvReader, split_csv_entries};
-use model::{Error, Result};
+use model::{Error, Result, env as gamja_env};
 use std::path::PathBuf;
 
 impl ConsoleConfig {
@@ -13,7 +13,7 @@ impl ConsoleConfig {
         let env = EnvReader::new(get);
         self.base_mut().apply_env(&env, &BASE_SPEC)?;
         self.origin_view_mut()
-            .apply_env(&env, &["GAMJA_PUBLIC_ORIGIN"])?;
+            .apply_env(&env, &[gamja_env::PUBLIC_ORIGIN])?;
         env.set_opt_str("GAMJA_S3_ENDPOINT", &mut self.s3_endpoint);
         env.set_opt_str("GAMJA_TABLE_ENDPOINT", &mut self.table_endpoint);
         env.set_opt_str("GAMJA_WEBDAV_ENDPOINT", &mut self.webdav_endpoint);
@@ -48,8 +48,11 @@ impl ConsoleConfig {
             })?;
         }
         self.apply_auth_env(&env)?;
-        env.set_opt_str("GAMJA_AUTOPILOT_URL", &mut self.autopilot_url);
-        env.set_opt_str("GAMJA_AUTOPILOT_API_TOKEN", &mut self.autopilot_api_token);
+        env.set_opt_str(gamja_env::AUTOPILOT_URL, &mut self.autopilot_url);
+        env.set_opt_str(
+            gamja_env::AUTOPILOT_API_TOKEN,
+            &mut self.autopilot_api_token,
+        );
         Ok(())
     }
 

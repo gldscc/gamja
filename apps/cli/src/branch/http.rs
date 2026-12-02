@@ -101,10 +101,10 @@ impl BackendFlags {
             image_path: None,
             console_url,
             user_space: false,
-            username: env_non_empty("GAMJA_CONSOLE_USER"),
-            password: env_non_empty("GAMJA_CONSOLE_PASSWORD"),
-            cookie: env_non_empty("GAMJA_CONSOLE_COOKIE"),
-            csrf: env_non_empty("GAMJA_CONSOLE_CSRF"),
+            username: env_non_empty(model::env::CONSOLE_USER),
+            password: env_non_empty(model::env::CONSOLE_PASSWORD),
+            cookie: env_non_empty(model::env::CONSOLE_COOKIE),
+            csrf: env_non_empty(model::env::CONSOLE_CSRF),
             json_flag: false,
         }
     }
