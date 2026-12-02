@@ -184,6 +184,19 @@ fn mtls_client_config(
     Ok(Arc::new(cfg))
 }
 
+/// Build an HTTP/1.1 `rustls::ClientConfig` trusting Mozilla WebPKI root certificates (no client cert).
+pub fn client_tls_webpki() -> Result<Arc<ClientConfig>> {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut cfg = ClientConfig::builder_with_provider(ring_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|_| Error::InvalidArgument("failed to initialize HTTPS TLS client config"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
+    Ok(Arc::new(cfg))
+}
+
 /// Build an HTTP/1.1 `rustls::ClientConfig` trusting only the PEM CA bundle `ca_pem` (no client cert).
 pub fn client_tls_ca(ca_pem: &[u8]) -> Result<Arc<ClientConfig>> {
     let roots = parse_root_cert_store(ca_pem)?;
@@ -304,5 +317,6 @@ mod tests {
             client_tls_ca(bad_pem),
             Err(Error::InvalidArgument(_))
         ));
+        assert!(client_tls_webpki().is_ok());
     }
 }

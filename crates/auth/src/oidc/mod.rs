@@ -410,7 +410,7 @@ pub(super) fn issuer_slot(issuer: &str) -> usize {
 }
 
 pub(crate) struct Client {
-    http: reqwest::Client,
+    http: transport::http_client::HttpClient,
     discovery: DiscoveryCache,
     discovery_refresh: [Mutex<()>; MAX_CACHED_ISSUERS],
     keys: KeyCache,
@@ -419,15 +419,15 @@ pub(crate) struct Client {
 
 impl Client {
     pub fn new() -> Result<Self> {
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(5))
-            .connect_timeout(Duration::from_secs(2))
-            .pool_idle_timeout(Duration::from_secs(30))
-            .pool_max_idle_per_host(1)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .build()
-            .map_err(|e| Error::Backend(Box::new(e)))?;
+        let http =
+            transport::http_client::HttpClient::new(transport::http_client::HttpClientConfig {
+                tls: transport::http_client::TlsMode::WebPki,
+                connect_timeout: Duration::from_secs(2),
+                request_timeout: Duration::from_secs(5),
+                pool_idle_timeout: Duration::from_secs(30),
+                pool_max_idle_per_host: 1,
+                ..transport::http_client::HttpClientConfig::default()
+            })?;
         Ok(Self {
             http,
             discovery: DiscoveryCache::default(),

@@ -9,6 +9,7 @@ use crate::{
 use contracts::events::{CloudEvent, HookConfig};
 use model::ExponentialBackoff;
 use std::sync::atomic::Ordering;
+use transport::http_client::{Bytes, HttpRequest};
 
 enum HookGateOutcome {
     Deliver(HookConfig, Option<HookSecret>),
@@ -112,27 +113,32 @@ impl HookEngine {
 
         for attempt in 1..=total_attempts {
             attempts_run = attempt;
-            let mut req = self
-                .http
-                .post(url)
+            let req = HttpRequest::post(url)
                 .header("Content-Type", "application/json")
-                .header("X-Gamja-Event-Id", &event.id)
-                .header("X-Gamja-Event-Type", &event.event_type)
-                .body(payload_bytes.to_vec());
-            if let Some(sig) = signature {
-                req = req.header(GAMJA_SIGNATURE_HEADER, sig);
-            }
+                .and_then(|r| r.header("X-Gamja-Event-Id", &event.id))
+                .and_then(|r| r.header("X-Gamja-Event-Type", &event.event_type))
+                .and_then(|r| match signature {
+                    Some(sig) => r.header(GAMJA_SIGNATURE_HEADER, sig),
+                    None => Ok(r),
+                })
+                .map(|r| r.body(Bytes::copy_from_slice(payload_bytes)));
 
-            match req.send().await {
-                Ok(resp) => {
-                    let code = resp.status().as_u16();
-                    last_http_status = Some(code);
-                    if resp.status().is_success() {
-                        delivered = true;
-                        break;
+            match req {
+                Ok(req) => match self.http.send(req).await {
+                    Ok(resp) => {
+                        let code = resp.status.as_u16();
+                        last_http_status = Some(code);
+                        if resp.status.is_success() {
+                            delivered = true;
+                            break;
+                        }
+                        last_error = format!("HTTP {code}");
                     }
-                    last_error = format!("HTTP {code}");
-                }
+                    Err(err) => {
+                        last_http_status = None;
+                        last_error = format!("transport error: {err}");
+                    }
+                },
                 Err(err) => {
                     last_http_status = None;
                     last_error = format!("transport error: {err}");

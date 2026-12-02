@@ -221,7 +221,10 @@ fn cli_dx_context_output_completions_diag_backup_ask_and_sse() {
 
     let (addr, srv) = mock_http(4, |req, _| {
         if req.contains("POST /v1/autopilot/ask") {
-            assert!(req.contains("Authorization: Bearer ap-tok-1"));
+            assert!(
+                req.to_ascii_lowercase().contains("authorization:")
+                    && req.contains("Bearer ap-tok-1")
+            );
             ("application/json", r#"{"configured":true,"mode":"enabled","model_used":"google/gemini-2.5-flash","escalated_to_deep":false,"steps_taken":1,"answer":"Direct gamja-autopilot verified.","blocked_cards":[]}"#.into())
         } else if req.contains("POST /console/api/autopilot/ask") {
             ("application/json", r#"{"model_used":"gemini-2.5-flash","escalated_to_deep":false,"steps_taken":2,"answer":"NVMe-02 spike.","blocked_cards":[{"card_id":"card-1","action":"drain_node","target":"agent-2","status":"pending"}]}"#.into())

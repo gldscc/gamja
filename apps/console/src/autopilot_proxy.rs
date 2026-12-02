@@ -6,12 +6,12 @@
 //! `GET /console/api/autopilot/status` returns a clean `200` standalone-disabled JSON payload
 //! (`tier2_approval_mode: "manual_only"`) and `POST` endpoints return `503 Service Unavailable`.
 
-use crate::shared::{proxy_transport::ProxyTransport, validate_segment_id};
+use crate::shared::validate_segment_id;
 use bytes::Bytes;
-use http::{HeaderValue, Method, Request, StatusCode};
-use http_body_util::Full;
+use http::{HeaderValue, Method, StatusCode};
 use model::{Error, Result};
 use std::time::Duration;
+use transport::http_client::{HttpClient, HttpClientConfig, HttpRequest, TlsMode};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -30,7 +30,7 @@ pub struct AutopilotProxyReply {
 
 #[derive(Clone)]
 struct AutopilotTarget {
-    authority: String,
+    origin: String,
     base_path: String,
     api_token: Option<Zeroizing<String>>,
 }
@@ -39,6 +39,7 @@ struct AutopilotTarget {
 #[derive(Clone)]
 pub struct AutopilotProxy {
     target: Option<AutopilotTarget>,
+    http: HttpClient,
 }
 
 /// Validate a configured `autopilot_url` (`http://` base URL without credentials, query, or fragment).
@@ -54,7 +55,14 @@ impl AutopilotProxy {
             Some(raw) => Some(parse_autopilot_target(raw, api_token)?),
             None => None,
         };
-        Ok(Self { target })
+        let http = HttpClient::new(HttpClientConfig {
+            tls: TlsMode::PlaintextOnly,
+            connect_timeout: CONNECT_TIMEOUT,
+            request_timeout: REQUEST_TIMEOUT,
+            max_response_bytes: MAX_PROXY_RESPONSE_BYTES,
+            ..HttpClientConfig::default()
+        })?;
+        Ok(Self { target, http })
     }
 
     /// Dispatch a validated `/console/api/autopilot/*` request to standalone `gamja-autopilot`,
@@ -71,7 +79,15 @@ impl AutopilotProxy {
         let Some(target) = &self.target else {
             return Ok(unconfigured_reply(&method));
         };
-        send_upstream(target, method, &upstream_path, body_bytes, principal).await
+        send_upstream(
+            &self.http,
+            target,
+            method,
+            &upstream_path,
+            body_bytes,
+            principal,
+        )
+        .await
     }
 }
 
@@ -95,14 +111,14 @@ fn parse_autopilot_target(raw: &str, api_token: Option<&str>) -> Result<Autopilo
     let port = parsed
         .port_or_known_default()
         .ok_or(Error::InvalidArgument("GAMJA_AUTOPILOT_URL missing port"))?;
-    let authority = format!("{host}:{port}");
+    let origin = format!("http://{host}:{port}");
     let base_path = parsed.path().trim_end_matches('/').to_owned();
     let token = api_token
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| Zeroizing::new(s.to_owned()));
     Ok(AutopilotTarget {
-        authority,
+        origin,
         base_path,
         api_token: token,
     })
@@ -196,24 +212,25 @@ fn unconfigured_reply(method: &Method) -> AutopilotProxyReply {
 }
 
 async fn send_upstream(
+    http: &HttpClient,
     target: &AutopilotTarget,
     method: Method,
     upstream_path: &str,
     body_bytes: Bytes,
     principal: &str,
 ) -> Result<AutopilotProxyReply> {
-    let uri_path = format!("{}{}", target.base_path, upstream_path);
-    let mut builder = Request::builder()
-        .method(method.clone())
-        .uri(&uri_path)
-        .header(http::header::HOST, &target.authority);
+    let url = format!("{}{}{}", target.origin, target.base_path, upstream_path);
+    let mut req = HttpRequest::new(method.clone(), url).body(body_bytes);
     if method == Method::POST {
-        builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+        req = req.header_value(
+            http::header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
     }
     if let Some(tok) = &target.api_token {
         let auth_val = format!("Bearer {}", tok.as_str());
         if let Ok(hv) = HeaderValue::from_str(&auth_val) {
-            builder = builder.header(http::header::AUTHORIZATION, hv);
+            req = req.header_value(http::header::AUTHORIZATION, hv);
         }
     }
     let actor = principal.trim();
@@ -221,25 +238,17 @@ async fn send_upstream(
         && actor.len() <= 128
         && let Ok(hv) = HeaderValue::from_str(actor)
     {
-        builder = builder.header(contracts::headers::ACTOR, hv);
+        req = req.header_value(http::HeaderName::from_static(contracts::headers::ACTOR), hv);
     }
-    let req = builder
-        .body(Full::new(body_bytes))
-        .map_err(|_| Error::InvalidArgument("invalid autopilot proxy request"))?;
 
-    let (status, content_type, collected) = match ProxyTransport::send_buffered_tcp(
-        target.authority.as_str(),
-        Some(CONNECT_TIMEOUT),
-        REQUEST_TIMEOUT,
-        req,
-        MAX_PROXY_RESPONSE_BYTES,
-    )
-    .await
-    {
+    let resp = match http.send(req).await {
         Ok(reply) => reply,
         Err(_) => return Ok(unreachable_reply()),
     };
-    if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+    if matches!(
+        resp.status,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    ) {
         return Ok(json_reply(
             StatusCode::SERVICE_UNAVAILABLE,
             serde_json::json!({
@@ -250,10 +259,15 @@ async fn send_upstream(
             }),
         ));
     }
+    let content_type = resp
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("application/json; charset=utf-8"));
     Ok(AutopilotProxyReply {
-        status,
+        status: resp.status,
         content_type,
-        body: collected,
+        body: resp.body,
     })
 }
 

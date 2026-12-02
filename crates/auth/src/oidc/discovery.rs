@@ -141,15 +141,10 @@ impl Client {
         {
             return Err(Error::InvalidArgument("disallowed metadata URL"));
         }
-        let bytes = bounded_document(
-            self.http
-                .get(parsed)
-                .send()
-                .await
-                .map_err(|_| upstream("metadata transport unavailable"))?,
-            max_bytes,
-        )
-        .await?;
+        let req =
+            transport::http_client::HttpRequest::get(parsed.as_str()).max_response_bytes(max_bytes);
+        let bytes =
+            fetch_bounded_document(&self.http, req, "metadata transport unavailable").await?;
         String::from_utf8(bytes).map_err(|_| Error::InvalidArgument("metadata must be UTF-8"))
     }
 
@@ -170,15 +165,15 @@ impl Client {
             return Err("issuer URL must use https:// (or loopback http:// in dev)".to_owned());
         }
         let discovery_url = format!("{trimmed}/.well-known/openid-configuration");
+        let req =
+            transport::http_client::HttpRequest::get(&discovery_url).max_response_bytes(32 * 1024);
         let resp = self
             .http
-            .get(&discovery_url)
-            .send()
+            .send(req)
             .await
             .map_err(|e| format!("OIDC discovery request failed: {e}"))?;
-        let bytes = bounded_document(resp, 32 * 1024)
-            .await
-            .map_err(|e| format!("OIDC discovery fetch error: {e}"))?;
+        let bytes =
+            bounded_document(resp).map_err(|e| format!("OIDC discovery fetch error: {e}"))?;
         let doc: Discovery = serde_json::from_slice(&bytes)
             .map_err(|_| "invalid OIDC discovery JSON document".to_owned())?;
         if doc.issuer.trim_end_matches('/') != trimmed {
@@ -229,13 +224,10 @@ impl Client {
             spec.issuer.trim_end_matches('/')
         );
         spec.endpoint(&url, allow_http, false)?;
-        let bytes = bounded_document(
-            self.http
-                .get(url)
-                .send()
-                .await
-                .map_err(|_| upstream("OIDC discovery transport unavailable"))?,
-            32 * 1024,
+        let bytes = fetch_bounded_document(
+            &self.http,
+            transport::http_client::HttpRequest::get(url).max_response_bytes(32 * 1024),
+            "OIDC discovery transport unavailable",
         )
         .await?;
         let value: Discovery = serde_json::from_slice(&bytes)
@@ -320,13 +312,11 @@ impl Client {
                 (parsed, false)
             };
             let jwks_uri_str = jwks_url.as_str().to_owned();
-            let bytes = bounded_document(
-                self.http
-                    .get(jwks_url)
-                    .send()
-                    .await
-                    .map_err(|_| upstream("OIDC JWKS transport unavailable"))?,
-                64 * 1024,
+            let bytes = fetch_bounded_document(
+                &self.http,
+                transport::http_client::HttpRequest::get(&jwks_uri_str)
+                    .max_response_bytes(64 * 1024),
+                "OIDC JWKS transport unavailable",
             )
             .await?;
             let entries = keys::parse(&bytes, cache_algorithms)
@@ -389,21 +379,24 @@ impl Client {
             }
             form.finish()
         };
-        let mut request = self
-            .http
-            .post(metadata.token_endpoint)
+        let mut request = transport::http_client::HttpRequest::post(metadata.token_endpoint)
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(form_body);
+            .map_err(|_| Error::Unauthorized)?
+            .body(transport::http_client::Bytes::from(form_body))
+            .max_response_bytes(64 * 1024);
         if !config.client_secret_post
             && let Some(secret) = &config.client_secret
         {
-            request = request.basic_auth(component(&config.client_id), Some(component(secret)));
+            request = request
+                .basic_auth(&component(&config.client_id), Some(&component(secret)))
+                .map_err(|_| Error::Unauthorized)?;
         }
-        let bytes = bounded(
-            request.send().await.map_err(|_| Error::Unauthorized)?,
-            64 * 1024,
-        )
-        .await?;
+        let resp = self
+            .http
+            .send(request)
+            .await
+            .map_err(|_| Error::Unauthorized)?;
+        let bytes = bounded(resp)?;
         #[derive(Deserialize)]
         struct Tokens {
             id_token: String,
@@ -424,8 +417,22 @@ fn upstream(message: &'static str) -> Error {
     Error::Backend(Box::new(std::io::Error::other(message)))
 }
 
-async fn bounded_document(response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
-    bounded(response, max).await.map_err(|error| {
+async fn fetch_bounded_document(
+    http: &transport::http_client::HttpClient,
+    req: transport::http_client::HttpRequest,
+    transport_err: &'static str,
+) -> Result<Vec<u8>> {
+    match http.send(req).await {
+        Ok(resp) => bounded_document(resp),
+        Err(transport::http_client::HttpClientError::BodyTooLarge(_)) => {
+            Err(upstream("OIDC provider document unavailable or oversized"))
+        }
+        Err(_) => Err(upstream(transport_err)),
+    }
+}
+
+fn bounded_document(response: transport::http_client::HttpResponse) -> Result<Vec<u8>> {
+    bounded(response).map_err(|error| {
         if matches!(error, Error::Unauthorized) {
             upstream("OIDC provider document unavailable or oversized")
         } else {
@@ -434,35 +441,16 @@ async fn bounded_document(response: reqwest::Response, max: usize) -> Result<Vec
     })
 }
 
-async fn bounded(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
-    if response.status().is_server_error()
-        || response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+fn bounded(response: transport::http_client::HttpResponse) -> Result<Vec<u8>> {
+    if response.status.is_server_error()
+        || response.status == transport::http_client::StatusCode::TOO_MANY_REQUESTS
     {
         return Err(upstream("OIDC provider unavailable"));
     }
-    if !response.status().is_success()
-        || response
-            .content_length()
-            .is_some_and(|len| len > max as u64)
-    {
+    if !response.status.is_success() {
         return Err(Error::Unauthorized);
     }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| upstream("OIDC response interrupted"))?
-    {
-        if bytes
-            .len()
-            .checked_add(chunk.len())
-            .is_none_or(|len| len > max)
-        {
-            return Err(Error::Unauthorized);
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    Ok(response.body.to_vec())
 }
 
 #[cfg(test)]

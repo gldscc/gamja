@@ -1,0 +1,260 @@
+//! Per-origin idle HTTP/1.1 connection pool, DNS/IP resolution, and TCP/TLS dialer.
+
+use super::{HostResolver, HttpClientConfig, HttpClientError, TlsMode, wire::ParsedUrl};
+use bytes::Bytes;
+use http_body_util::Full;
+use hyper::client::conn::http1::{self, SendRequest};
+use hyper_util::rt::TokioIo;
+use parking_lot::Mutex;
+use pki::parse_server_name;
+use std::{
+    collections::{HashMap, VecDeque},
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+
+const POOL_READY_GRACE: Duration = Duration::from_millis(50);
+
+struct PooledConn {
+    sender: SendRequest<Full<Bytes>>,
+    last_used: Instant,
+}
+
+#[derive(Clone)]
+pub(super) struct ConnectionPool {
+    tls: Option<TlsConnector>,
+    resolver: Option<Arc<dyn HostResolver>>,
+    idle_timeout: Duration,
+    max_idle_per_host: usize,
+    max_targets: usize,
+    max_header_bytes: usize,
+    idle: Arc<Mutex<HashMap<String, VecDeque<PooledConn>>>>,
+}
+
+impl ConnectionPool {
+    pub(super) fn new(cfg: &HttpClientConfig) -> model::Result<Self> {
+        let tls = match &cfg.tls {
+            TlsMode::WebPki => Some(TlsConnector::from(pki::client_tls_webpki()?)),
+            TlsMode::Custom(client_cfg) => Some(TlsConnector::from(Arc::clone(client_cfg))),
+            TlsMode::PlaintextOnly => None,
+        };
+        Ok(Self {
+            tls,
+            resolver: cfg.resolver.clone(),
+            idle_timeout: cfg.pool_idle_timeout,
+            max_idle_per_host: cfg.pool_max_idle_per_host,
+            max_targets: cfg.pool_max_targets.max(1),
+            max_header_bytes: cfg.max_header_bytes.max(4096),
+            idle: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    pub(super) fn pooling_enabled(&self) -> bool {
+        self.max_idle_per_host > 0
+    }
+
+    pub(super) async fn checkout_or_connect(
+        &self,
+        parsed: &ParsedUrl,
+        connect_timeout: Duration,
+    ) -> std::result::Result<(SendRequest<Full<Bytes>>, bool), HttpClientError> {
+        if self.pooling_enabled() {
+            while let Some(mut sender) = self.pop_idle(&parsed.origin) {
+                if !sender.is_closed() && sender.ready().await.is_ok() {
+                    return Ok((sender, true));
+                }
+            }
+        }
+        let sender = self.connect_fresh(parsed, connect_timeout).await?;
+        Ok((sender, false))
+    }
+
+    pub(super) async fn connect_fresh(
+        &self,
+        parsed: &ParsedUrl,
+        connect_timeout: Duration,
+    ) -> std::result::Result<SendRequest<Full<Bytes>>, HttpClientError> {
+        let tls = if parsed.is_https {
+            Some(self.tls.as_ref().ok_or_else(|| {
+                HttpClientError::Tls("HTTPS requested on plaintext-only HTTP client".into())
+            })?)
+        } else {
+            None
+        };
+
+        let addrs = resolve_addrs(
+            self.resolver.as_deref(),
+            &parsed.host,
+            parsed.port,
+            parsed.is_https,
+            connect_timeout,
+        )
+        .await?;
+
+        let tcp = tokio::time::timeout(connect_timeout, connect_any(&addrs))
+            .await
+            .map_err(|_| HttpClientError::Timeout)??;
+        let _ = streaming::net::configure_low_latency_tcp(&tcp);
+
+        if let Some(connector) = tls {
+            let server_name = parse_server_name(&parsed.host)
+                .map_err(|_| HttpClientError::InvalidUrl("invalid TLS server name"))?;
+            let tls_stream =
+                tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp))
+                    .await
+                    .map_err(|_| HttpClientError::Timeout)?
+                    .map_err(|e| HttpClientError::Tls(format!("TLS handshake failed: {e}")))?;
+            handshake_http1(tls_stream, self.max_header_bytes, connect_timeout).await
+        } else {
+            handshake_http1(tcp, self.max_header_bytes, connect_timeout).await
+        }
+    }
+
+    fn pop_idle(&self, origin: &str) -> Option<SendRequest<Full<Bytes>>> {
+        let mut guard = self.idle.lock();
+        let now = Instant::now();
+        let mut selected = None;
+        let mut remove_entry = false;
+        if let Some(queue) = guard.get_mut(origin) {
+            while let Some(conn) = queue.pop_back() {
+                if now.duration_since(conn.last_used) > self.idle_timeout || conn.sender.is_closed()
+                {
+                    continue;
+                }
+                if conn.sender.is_ready() {
+                    selected = Some(conn.sender);
+                    break;
+                }
+            }
+            if queue.is_empty() {
+                remove_entry = true;
+            }
+        }
+        if remove_entry {
+            guard.remove(origin);
+        }
+        selected
+    }
+
+    pub(super) async fn maybe_checkin(&self, origin: &str, mut sender: SendRequest<Full<Bytes>>) {
+        if !self.pooling_enabled() {
+            return;
+        }
+        if !sender.is_closed() && !sender.is_ready() {
+            let _ = tokio::time::timeout(POOL_READY_GRACE, sender.ready()).await;
+        }
+        if sender.is_closed() || !sender.is_ready() {
+            return;
+        }
+        let mut guard = self.idle.lock();
+        let now = Instant::now();
+        if !guard.contains_key(origin) && guard.len() >= self.max_targets {
+            guard.retain(|_, q| {
+                q.retain(|c| {
+                    now.duration_since(c.last_used) <= self.idle_timeout && !c.sender.is_closed()
+                });
+                !q.is_empty()
+            });
+            if guard.len() >= self.max_targets
+                && let Some(oldest) = guard
+                    .iter()
+                    .filter_map(|(k, q)| q.back().map(|c| (k.clone(), c.last_used)))
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k)
+            {
+                guard.remove(&oldest);
+            }
+        }
+        let queue = guard.entry(origin.to_owned()).or_default();
+        queue.retain(|c| {
+            now.duration_since(c.last_used) <= self.idle_timeout && !c.sender.is_closed()
+        });
+        while queue.len() >= self.max_idle_per_host {
+            queue.pop_front();
+        }
+        queue.push_back(PooledConn {
+            sender,
+            last_used: now,
+        });
+    }
+}
+
+async fn handshake_http1<S>(
+    stream: S,
+    max_header_bytes: usize,
+    connect_timeout: Duration,
+) -> std::result::Result<SendRequest<Full<Bytes>>, HttpClientError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = tokio::time::timeout(
+        connect_timeout,
+        http1::Builder::new()
+            .max_buf_size(max_header_bytes)
+            .handshake(TokioIo::new(stream)),
+    )
+    .await
+    .map_err(|_| HttpClientError::Timeout)?
+    .map_err(|e| HttpClientError::Connect(format!("HTTP/1.1 handshake failed: {e}")))?;
+
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    sender
+        .ready()
+        .await
+        .map_err(|e| HttpClientError::Connect(format!("HTTP/1.1 connection closed: {e}")))?;
+    Ok(sender)
+}
+
+async fn resolve_addrs(
+    custom: Option<&dyn HostResolver>,
+    host: &str,
+    port: u16,
+    is_https: bool,
+    timeout: Duration,
+) -> std::result::Result<Vec<SocketAddr>, HttpClientError> {
+    if let Some(resolver) = custom {
+        let addrs = tokio::time::timeout(timeout, resolver.resolve(host, port, is_https))
+            .await
+            .map_err(|_| HttpClientError::Timeout)??;
+        if addrs.is_empty() {
+            return Err(HttpClientError::Connect(
+                "DNS resolver returned no addresses".into(),
+            ));
+        }
+        return Ok(addrs);
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let addrs: Vec<SocketAddr> =
+        tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| HttpClientError::Timeout)?
+            .map_err(|e| HttpClientError::Connect(format!("DNS resolution failed: {e}")))?
+            .collect();
+    if addrs.is_empty() {
+        return Err(HttpClientError::Connect(
+            "DNS resolution returned no addresses".into(),
+        ));
+    }
+    Ok(addrs)
+}
+
+async fn connect_any(addrs: &[SocketAddr]) -> std::result::Result<TcpStream, HttpClientError> {
+    let mut last_err = None;
+    for &addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(HttpClientError::Connect(match last_err {
+        Some(err) => format!("TCP connect failed: {err}"),
+        None => "TCP connect failed: no addresses".to_owned(),
+    }))
+}

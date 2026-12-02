@@ -5,6 +5,7 @@
 pub mod bootstrap;
 pub mod client;
 pub mod control;
+pub mod http_client;
 pub mod http_server;
 pub mod metrics;
 pub mod replication;

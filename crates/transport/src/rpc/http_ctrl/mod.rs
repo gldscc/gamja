@@ -1,16 +1,16 @@
 //! Async/Sync `hyper` + `tokio-rustls` HTTP/1.1 mTLS client for `:7443` `gamja-controller`.
 
-mod pool;
-mod wire;
-
-use super::block_on_rpc;
-use crate::bootstrap::parse_https_origin;
+use crate::{
+    bootstrap::parse_https_origin,
+    http_client::{HttpClient, HttpClientConfig, HttpClientError, HttpRequest, TlsMode},
+};
 use bytes::Bytes;
+use http::header::CONTENT_TYPE;
 use hyper::Method;
 use model::{Error, Result};
-use pool::CtrlConnectionPool;
 use std::{sync::Arc, time::Duration};
-use wire::{build_http_request, is_stale_connection_error, read_bounded_response};
+
+const CTRL_MAX_IDLE_PER_ORIGIN: usize = 4;
 
 /// Bounded HTTP/1.1 response from `:7443` `gamja-controller`.
 pub(crate) struct HttpCtrlResponse {
@@ -19,17 +19,25 @@ pub(crate) struct HttpCtrlResponse {
     pub body: Vec<u8>,
 }
 
-/// Thread-safe `:7443` HTTPS mTLS client backed by `hyper` 1.x + `tokio-rustls`.
+/// Thread-safe `:7443` HTTPS mTLS client backed by [`HttpClient`].
 #[derive(Clone)]
 pub(crate) struct HttpCtrlClient {
-    pool: CtrlConnectionPool,
+    http: HttpClient,
 }
 
 impl HttpCtrlClient {
     pub(crate) fn new(tls_config: Arc<rustls::ClientConfig>) -> Self {
-        Self {
-            pool: CtrlConnectionPool::new(tls_config),
-        }
+        let cfg = HttpClientConfig {
+            tls: TlsMode::Custom(tls_config),
+            https_only: true,
+            pool_max_idle_per_host: CTRL_MAX_IDLE_PER_ORIGIN,
+            ..HttpClientConfig::default()
+        };
+        let http = match HttpClient::new(cfg) {
+            Ok(client) => client,
+            Err(_) => unreachable!("Custom TLS mode construction is infallible"),
+        };
+        Self { http }
     }
 
     pub(crate) fn post_json(
@@ -70,58 +78,46 @@ impl HttpCtrlClient {
         max_reply_bytes: usize,
         timeout: Duration,
     ) -> Result<HttpCtrlResponse> {
-        let origin = origin.to_owned();
-        let path = path.to_owned();
-        let this = self.clone();
-        block_on_rpc(async move {
-            tokio::time::timeout(
-                timeout,
-                this.request_async(method, &origin, &path, body, max_reply_bytes),
+        let _ = parse_https_origin(origin)?;
+        let url = format!("{}{}", origin.trim_end_matches('/'), path);
+        let req = HttpRequest::new(method, url)
+            .header_value(
+                CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json"),
             )
-            .await
-            .map_err(|_| {
+            .body(Bytes::from(body))
+            .timeout(timeout)
+            .max_response_bytes(max_reply_bytes);
+
+        let resp = self.http.send_blocking(req).map_err(|err| match err {
+            HttpClientError::InvalidUrl(_) | HttpClientError::InvalidRequest(_) => {
+                Error::InvalidArgument("invalid controller HTTP request")
+            }
+            HttpClientError::BodyTooLarge(_) => {
+                Error::Corruption("controller reply exceeds limit".into())
+            }
+            HttpClientError::Timeout => {
                 Error::OutcomeUnknown(format!("controller request timed out reaching {origin}"))
-            })?
+            }
+            HttpClientError::Tls(_)
+            | HttpClientError::Connect(_)
+            | HttpClientError::Transport(_) => {
+                Error::OutcomeUnknown(format!("controller transport error reaching {origin}"))
+            }
+        })?;
+
+        let leader_hint = resp
+            .headers
+            .get(contracts::headers::LEADER)
+            .and_then(|v| v.to_str().ok())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        Ok(HttpCtrlResponse {
+            status: resp.status.as_u16(),
+            leader_hint,
+            body: resp.body.to_vec(),
         })
-    }
-
-    async fn request_async(
-        &self,
-        method: Method,
-        origin: &str,
-        path: &str,
-        body: Vec<u8>,
-        max_reply_bytes: usize,
-    ) -> Result<HttpCtrlResponse> {
-        let (host, port, authority) = parse_https_origin(origin)?;
-        let body = Bytes::from(body);
-        let (mut sender, reused) = self.pool.checkout_or_connect(origin, &host, port).await?;
-
-        let req = build_http_request(&method, path, &authority, body.clone())?;
-        let resp = match sender.send_request(req).await {
-            Ok(resp) => resp,
-            Err(err) if reused && is_stale_connection_error(&err) => {
-                drop(sender);
-                sender = self.pool.connect_fresh(origin, &host, port).await?;
-                let retry_req = build_http_request(&method, path, &authority, body)?;
-                sender.send_request(retry_req).await.map_err(|_| {
-                    Error::OutcomeUnknown(format!("controller transport error reaching {origin}"))
-                })?
-            }
-            Err(_) => {
-                return Err(Error::OutcomeUnknown(format!(
-                    "controller transport error reaching {origin}"
-                )));
-            }
-        };
-
-        let reply = read_bounded_response(resp, max_reply_bytes).await?;
-
-        if sender.ready().await.is_ok() {
-            self.pool.checkin(origin, sender);
-        }
-
-        Ok(reply)
     }
 }
 
@@ -129,7 +125,7 @@ impl HttpCtrlClient {
 mod tests {
     use super::*;
     use http_body_util::{BodyExt, Full};
-    use hyper::{Request, Response, body::SizeHint, header::CONTENT_LENGTH, service::service_fn};
+    use hyper::{Request, Response, header::CONTENT_LENGTH, service::service_fn};
     use hyper_util::rt::TokioIo;
     use parking_lot::Mutex;
     use pki::PeerRole;
@@ -138,7 +134,6 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
-    use wire::bounded_reply_capacity;
 
     fn test_mtls() -> Result<(tokio_rustls::TlsAcceptor, Arc<rustls::ClientConfig>)> {
         let p =
@@ -201,15 +196,6 @@ mod tests {
 
     #[test]
     fn keep_alive_retry_fresh_abort_truncated_stream_and_reply_bounds() -> Result<()> {
-        for (cl, sh, max, exp) in [
-            (Some(1024), SizeHint::new(), 4096, 1024),
-            (Some(100_000), SizeHint::new(), 4096, 4096),
-            (None, SizeHint::new(), 4096, 0),
-            (None, SizeHint::with_exact(512), 256, 256),
-        ] {
-            assert_eq!(bounded_reply_capacity(cl, &sh, max), exp);
-        }
-
         let (acc, cli_tls) = test_mtls()?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

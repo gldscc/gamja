@@ -30,9 +30,9 @@ pub use contracts::controller::{
     SPIFFE_TRUST_DOMAIN, validate_cluster_id, validate_node_id,
 };
 pub use tls::{
-    ALPN_HTTP11, ClientTlsConfig, client_tls_ca, client_tls_with, parse_cert_chain,
-    parse_root_cert_store, parse_server_name, peer_writer_identity, ring_crypto_provider,
-    ring_signature_algorithms,
+    ALPN_HTTP11, ClientTlsConfig, client_tls_ca, client_tls_webpki, client_tls_with,
+    parse_cert_chain, parse_root_cert_store, parse_server_name, peer_writer_identity,
+    ring_crypto_provider, ring_signature_algorithms,
 };
 pub use token::{JoinToken, hash_join_secret, verify_join_secret};
 pub use x509::{
