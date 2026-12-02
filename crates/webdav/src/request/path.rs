@@ -1,4 +1,5 @@
-use model::{Error, Result};
+use model::{Error, Result, encoding, hex};
+
 pub fn decode(raw: &str) -> Result<String> {
     if raw.len() > 16 * 1024 || !raw.starts_with('/') {
         return Err(Error::InvalidArgument("invalid DAV path"));
@@ -7,15 +8,13 @@ pub fn decode(raw: &str) -> Result<String> {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
-            if i + 2 >= bytes.len()
-                || !bytes[i + 1].is_ascii_hexdigit()
-                || !bytes[i + 2].is_ascii_hexdigit()
-            {
+            let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2)) else {
                 return Err(Error::InvalidArgument("invalid percent encoding"));
-            }
-            let x = u8::from_str_radix(&raw[i + 1..i + 3], 16)
-                .map_err(|_| Error::InvalidArgument("invalid DAV escape"))?;
-            if matches!(x, b'/' | b'\\' | 0) {
+            };
+            let (Some(hi), Some(lo)) = (hex::nibble(hi), hex::nibble(lo)) else {
+                return Err(Error::InvalidArgument("invalid percent encoding"));
+            };
+            if matches!((hi << 4) | lo, b'/' | b'\\' | 0) {
                 return Err(Error::InvalidArgument(
                     "encoded DAV separators are forbidden",
                 ));
@@ -25,10 +24,7 @@ pub fn decode(raw: &str) -> Result<String> {
             i += 1;
         }
     }
-    let value = percent_encoding::percent_decode_str(raw)
-        .decode_utf8()
-        .map_err(|_| Error::InvalidArgument("DAV paths must be UTF8"))?
-        .into_owned();
+    let value = encoding::percent_decode_utf8(raw)?;
     let value = value.trim_end_matches('/');
     if value.split('/').skip(1).count() > 66 {
         return Err(Error::InvalidArgument(
@@ -47,26 +43,16 @@ pub fn decode(raw: &str) -> Result<String> {
     }
     Ok(value.into())
 }
+
 pub fn url(path: &str) -> String {
     format!(
         "/{}",
         path.split('/')
             .filter(|s| !s.is_empty())
-            .map(
-                |s| percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC)
-                    .to_string()
-            )
+            .map(|s| encoding::uri_encode(s.as_bytes()))
             .collect::<Vec<_>>()
             .join("/")
     )
-}
-pub fn xml(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
 }
 #[cfg(test)]
 mod tests {

@@ -2,6 +2,7 @@ import { Copy, Globe } from 'lucide-react';
 import { useToast } from '@/components/shared/ToastProvider';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import type { UserEndpointsResponse } from '@/lib/types';
 
 export interface ServiceEndpointsCardProps {
@@ -10,6 +11,7 @@ export interface ServiceEndpointsCardProps {
 
 export function ServiceEndpointsCard({ endpoints }: ServiceEndpointsCardProps) {
   const { toast } = useToast();
+  const { copy } = useCopyToClipboard();
 
   const endpointRows = [
     { key: 'S3', value: endpoints?.s3 || '-' },
@@ -39,9 +41,7 @@ export function ServiceEndpointsCard({ endpoints }: ServiceEndpointsCardProps) {
               size="sm"
               disabled={ep.value === '-'}
               onClick={() =>
-                void navigator.clipboard
-                  .writeText(ep.value)
-                  .then(() => toast(`${ep.key} endpoint copied.`))
+                void copy(ep.value, { onSuccess: () => toast(`${ep.key} endpoint copied.`) })
               }
             >
               <Copy className="h-3.5 w-3.5" />

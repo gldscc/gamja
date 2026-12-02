@@ -172,20 +172,13 @@ pub fn read_file(path: &Path, maximum: usize) -> Result<Vec<u8>> {
 }
 
 pub fn identity(value: &str) -> Result<[u8; 16]> {
-    if value.len() != 32 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Error::InvalidArgument(
-            "CSI identity must have 32 hexadecimal digits",
-        ));
-    }
-    let bytes = u128::from_str_radix(value, 16)
-        .map_err(|_| Error::InvalidArgument("invalid CSI identity"))?
-        .to_be_bytes();
-    if bytes == [0; 16] {
-        return Err(Error::InvalidArgument("CSI identity cannot be zero"));
-    }
-    Ok(bytes)
+    model::hex::parse_nonzero_u128(value)
+        .map(u128::to_be_bytes)
+        .ok_or(Error::InvalidArgument(
+            "CSI identity must be 32 non-zero hexadecimal digits",
+        ))
 }
 
 pub fn hex(bytes: [u8; 16]) -> String {
-    format!("{:032x}", u128::from_be_bytes(bytes))
+    model::hex::encode(&bytes)
 }

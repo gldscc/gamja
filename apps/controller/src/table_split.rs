@@ -414,12 +414,13 @@ fn build_replica_targets(agents: &[Arc<AgentRecord>]) -> Vec<ReplicaTarget> {
     let mut seen_pools = BTreeSet::new();
     let mut out = Vec::with_capacity(agents.len());
     for agent in agents {
-        let candidate_pool =
-            if is_valid_hex_pool_id(&agent.pool_id) && !seen_pools.contains(&agent.pool_id) {
-                agent.pool_id.clone()
-            } else {
-                agent.replica_id.to_hex()
-            };
+        let candidate_pool = if model::hex::parse_nonzero_u128_lower(&agent.pool_id).is_some()
+            && !seen_pools.contains(&agent.pool_id)
+        {
+            agent.pool_id.clone()
+        } else {
+            agent.replica_id.to_hex()
+        };
         if !seen_pools.insert(candidate_pool.clone()) {
             continue;
         }
@@ -469,12 +470,4 @@ fn build_replica_targets(agents: &[Arc<AgentRecord>]) -> Vec<ReplicaTarget> {
         });
     }
     out
-}
-
-fn is_valid_hex_pool_id(pool: &str) -> bool {
-    pool.len() == 32
-        && pool
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && u128::from_str_radix(pool, 16).is_ok_and(|v| v != 0)
 }

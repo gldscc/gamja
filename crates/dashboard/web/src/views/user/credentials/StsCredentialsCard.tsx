@@ -12,6 +12,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { ApiError, issueUserStsCredentials } from '@/lib/api';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, StsCredentialsResponse } from '@/lib/types';
@@ -23,6 +24,7 @@ export interface StsCredentialsCardProps {
 
 export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProps) {
   const { toast } = useToast();
+  const { copy } = useCopyToClipboard();
   const [stsScope, setStsScope] = React.useState<'all' | 's3' | 'dynamodb'>('all');
   const [stsDuration, setStsDuration] = React.useState('3600');
   const [stsSessionName, setStsSessionName] = React.useState('');
@@ -115,9 +117,9 @@ export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProp
                 variant="secondary"
                 size="sm"
                 onClick={() =>
-                  void navigator.clipboard
-                    .writeText(stsExportSnippet)
-                    .then(() => toast('Export snippet copied.', 'success'))
+                  void copy(stsExportSnippet, {
+                    onSuccess: () => toast('Export snippet copied.', 'success'),
+                  })
                 }
               >
                 <Copy className="h-3.5 w-3.5" />

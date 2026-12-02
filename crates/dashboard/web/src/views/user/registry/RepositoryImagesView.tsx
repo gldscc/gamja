@@ -14,6 +14,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { byteText } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, RegistryImage, RegistryQueryResponse } from '@/lib/types';
@@ -63,6 +64,7 @@ export function RepositoryImagesView({
   onDeleteImage,
 }: RepositoryImagesViewProps) {
   const { toast } = useToast();
+  const { copy } = useCopyToClipboard();
   const [imagePage, setImagePage] = React.useState(1);
   const [imagePageSize, setImagePageSize] = React.useState(10);
 
@@ -226,9 +228,10 @@ export function RepositoryImagesView({
                   variant="secondary"
                   size="sm"
                   onClick={() =>
-                    void navigator.clipboard
-                      .writeText(item.cmd)
-                      .then(() => toast(`Copied docker ${(item.label ?? '').toLowerCase()} command.`))
+                    void copy(item.cmd, {
+                      onSuccess: () =>
+                        toast(`Copied docker ${(item.label ?? '').toLowerCase()} command.`),
+                    })
                   }
                 >
                   <Copy className="h-3.5 w-3.5" />

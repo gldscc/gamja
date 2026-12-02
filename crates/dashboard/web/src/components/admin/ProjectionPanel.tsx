@@ -22,6 +22,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { ApiError, deleteAdminProjection, listAdminProjections } from '@/lib/api';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { byteText } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { ProjectionRef } from '@/lib/types';
@@ -36,6 +37,7 @@ export function ProjectionPanel({
   refreshSignal = 0,
 }: ProjectionPanelProps) {
   const { toast } = useToast();
+  const { copy } = useCopyToClipboard();
   const [projections, setProjections] = React.useState<ProjectionRef[]>([]);
   const [kindFilter, setKindFilter] = React.useState<'all' | 's3_bucket' | 'oci_repository_tag'>('all');
   const [page, setPage] = React.useState(1);
@@ -135,10 +137,9 @@ export function ProjectionPanel({
                         variant="ghost"
                         className="h-6 w-6 text-[#595959] hover:text-[#161616]"
                         onClick={() =>
-                          void navigator.clipboard
-                            ?.writeText(p.export_path)
-                            .then(() => toast(`Copied ${p.export_path}`))
-                            .catch(() => {})
+                          void copy(p.export_path, {
+                            onSuccess: () => toast(`Copied ${p.export_path}`),
+                          })
                         }
                         aria-label={`Copy export path ${p.projection_id}`}
                       >

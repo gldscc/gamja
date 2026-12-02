@@ -128,14 +128,24 @@ pub fn percent_decode_bytes(raw: &[u8]) -> Vec<u8> {
     decoded
 }
 
-/// Strict form/URL percent-decoding into UTF-8: decodes `+` as space and rejects
-/// malformed `%` sequences or invalid UTF-8 with `Error::InvalidArgument`.
-pub fn percent_decode_form_utf8(raw: &str) -> Result<String> {
-    let decoded = percent_decode_inner(raw.as_bytes(), true, |_| {
+fn percent_decode_utf8_with(raw: &str, plus_as_space: bool) -> Result<String> {
+    let decoded = percent_decode_inner(raw.as_bytes(), plus_as_space, |_| {
         Err(Error::InvalidArgument("invalid percent-encoding"))
     })?;
     String::from_utf8(decoded)
         .map_err(|_| Error::InvalidArgument("invalid UTF-8 in URL path/query"))
+}
+
+/// Strict URL/path percent-decoding into UTF-8: preserves `+` literally and rejects
+/// malformed `%` sequences or invalid UTF-8 with `Error::InvalidArgument`.
+pub fn percent_decode_utf8(raw: &str) -> Result<String> {
+    percent_decode_utf8_with(raw, false)
+}
+
+/// Strict form/URL percent-decoding into UTF-8: decodes `+` as space and rejects
+/// malformed `%` sequences or invalid UTF-8 with `Error::InvalidArgument`.
+pub fn percent_decode_form_utf8(raw: &str) -> Result<String> {
+    percent_decode_utf8_with(raw, true)
 }
 
 #[cfg(test)]
@@ -162,6 +172,26 @@ mod tests {
     fn percent_decode_bytes_is_lossy_and_preserves_plus() {
         assert_eq!(percent_decode_bytes(b"a+b%20c%2fd%ZZ%2"), b"a+b c/d%ZZ%2");
         assert_eq!(percent_decode_bytes(b"%ff%00"), vec![0xff, 0x00]);
+    }
+
+    #[test]
+    fn percent_decode_utf8_preserves_plus_and_rejects_invalid_inputs() {
+        assert_eq!(
+            percent_decode_utf8("hello+world%2F%EA%B0%90").unwrap(),
+            "hello+world/감"
+        );
+        assert!(matches!(
+            percent_decode_utf8("bad%2"),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            percent_decode_utf8("bad%ZZ"),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            percent_decode_utf8("%FF"),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 
     #[test]

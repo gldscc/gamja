@@ -221,14 +221,6 @@ pub(super) fn set_cookie(
     );
     Ok(())
 }
-pub(super) fn escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
 pub(super) fn sts_error(error: &Error) -> Response<Full<Bytes>> {
     let (status, code, message) = if crate::quarantine::QuarantineSet::is_quarantine_error(error) {
         (403, "AccessDenied", contracts::QUARANTINED_MSG)
