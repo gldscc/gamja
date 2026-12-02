@@ -19,9 +19,7 @@ use contracts::{
     test_support::MemObjects,
 };
 use gamja_gw_s3::{
-    S3GatewayConfig, S3GatewayNode,
-    config::{BootstrapSettings, StaticCredential},
-    outbox::AUTO_RAG_STATE_NS,
+    S3GatewayConfig, S3GatewayNode, config::BootstrapSettings, outbox::AUTO_RAG_STATE_NS,
 };
 use model::{DatasetId, Error, Result};
 use std::{
@@ -364,7 +362,7 @@ fn base_cfg(work_dir: &std::path::Path, agent_addr: SocketAddr) -> S3GatewayConf
         bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
         metrics_bind: None,
         work_directory: work_dir.to_path_buf(),
-        static_credentials: vec![StaticCredential {
+        static_credentials: vec![s3::Credential {
             access_key: AK.into(),
             secret_key: SK.into(),
             buckets: vec!["demo".into()],
@@ -403,7 +401,7 @@ fn probe_status(addr: SocketAddr, path: &str) -> u16 {
 
 #[tokio::test]
 async fn s3_gateway_sigv4_probes_and_branch_isolation_rbac() -> Result<()> {
-    let cred = |ak: &str, sk: &str, b: &str, write: bool| StaticCredential {
+    let cred = |ak: &str, sk: &str, b: &str, write: bool| s3::Credential {
         access_key: ak.into(),
         secret_key: sk.into(),
         buckets: vec![b.into()],

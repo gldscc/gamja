@@ -1,11 +1,10 @@
 //! Configuration schema types and default values for `gamja-console`.
 
+use gateway_kit::loopback_addr;
 pub(super) use gateway_kit::{
     default_agent_wait_secs, default_drain_secs, default_metrics_bind, default_nfs_host,
     default_nfs_port, default_public_origin,
 };
-use gateway_kit::{default_true, loopback_addr};
-use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf};
 
 pub(super) const fn default_bind() -> SocketAddr {
@@ -34,38 +33,6 @@ pub(super) const fn default_upload_ttl_secs() -> u64 {
 }
 
 pub type BootstrapSettings = transport::BootstrapSettings;
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RepositoryGrant {
-    pub repository: String,
-    #[serde(default)]
-    pub pull: bool,
-    #[serde(default)]
-    pub push: bool,
-    #[serde(default)]
-    pub delete: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RegistryRole {
-    pub name: String,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-    #[serde(default)]
-    pub allow_any_authenticated: bool,
-    #[serde(default)]
-    pub subjects_any: Vec<String>,
-    #[serde(default)]
-    pub groups_any: Vec<String>,
-    #[serde(default)]
-    pub roles_any: Vec<String>,
-    #[serde(default)]
-    pub catalog: bool,
-    #[serde(default)]
-    pub repositories: Vec<RepositoryGrant>,
-}
 
 pub type SamlSettings = auth::SamlFileSettings;
 

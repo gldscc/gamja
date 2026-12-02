@@ -19,11 +19,10 @@ pub(crate) use part::upload;
 pub(crate) use records::initialize;
 pub(crate) use session::{abort, cleanup_state, create};
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
+use contracts::object_meta::ObjectMeta;
 use serde::{Deserialize, Serialize};
-
-use crate::object::ObjectMeta;
 
 const SESSION_CHARGE: u64 = 64 * 1024;
 const PART_CHARGE: u64 = 4096;
@@ -79,7 +78,7 @@ struct StoredPart {
     etag: String,
     modified: u64,
     #[serde(default)]
-    checksums: HashMap<String, String>,
+    checksums: BTreeMap<String, String>,
 }
 
 #[derive(Serialize, Deserialize)]

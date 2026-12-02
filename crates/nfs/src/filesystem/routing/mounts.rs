@@ -1,8 +1,9 @@
 use super::{Access, EXPORT_ROOT, InodeAddress, MountRouter, RoutedFileSystem};
 use crate::{
-    filesystem::{Attributes, DirectoryEntry, DirectoryPage, FileSystem, Kind, Time},
+    filesystem::FileSystem,
     wire::{BAD_COOKIE, NOENT, NfsError, ROFS, Result, STALE, component},
 };
+use contracts::files::{DirEntry, DirPage, FileAttributes, FileKind, FileTime};
 use contracts::routing::{OwnerMap, ShardId};
 use model::Error;
 use std::{
@@ -118,20 +119,20 @@ impl MountRouter for MountTable {
         self.id
     }
 
-    fn root_attributes(&self) -> Result<Attributes> {
-        Ok(Attributes {
+    fn root_attributes(&self) -> Result<FileAttributes> {
+        Ok(FileAttributes {
             inode: EXPORT_ROOT,
             generation: 1,
-            kind: Kind::Directory,
+            kind: FileKind::Directory,
             size: 0,
             mode: 0o555,
             uid: 0,
             gid: 0,
             nlink: 2 + self.root.len() as u32,
             change: self.owners.epoch(),
-            atime: Time::default(),
-            mtime: Time::default(),
-            ctime: Time::default(),
+            atime: FileTime::default(),
+            mtime: FileTime::default(),
+            ctime: FileTime::default(),
             exclusive_verifier: None,
         })
     }
@@ -140,7 +141,7 @@ impl MountRouter for MountTable {
         Ok(self.names.get(name).copied())
     }
 
-    fn root_readdir(&self, after: u64, limit: usize) -> Result<DirectoryPage> {
+    fn root_readdir(&self, after: u64, limit: usize) -> Result<DirPage> {
         let start = if after == 0 {
             0
         } else {
@@ -153,14 +154,14 @@ impl MountRouter for MountTable {
         let entries = self.root[start..]
             .iter()
             .take(limit)
-            .map(|entry| DirectoryEntry {
+            .map(|entry| DirEntry {
                 cookie: entry.cookie,
                 name: entry.name.to_string(),
                 inode: entry.inode,
             })
             .collect::<Vec<_>>();
         let eof = start + entries.len() == self.root.len();
-        Ok(DirectoryPage { entries, eof })
+        Ok(DirPage { entries, eof })
     }
 
     fn with_owner<T>(

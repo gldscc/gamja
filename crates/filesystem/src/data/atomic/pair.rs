@@ -26,6 +26,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use contracts::files::{FileKind, FileSetAttributes};
     use model::{DatasetId, OperationId};
     use std::{sync::mpsc, thread, time::Duration};
 
@@ -119,7 +120,7 @@ mod tests {
         let mk = |f: &Files, n, k| f.create_node(1, n, k, &Default::default(), None).unwrap();
 
         // 1. Change counter overflow aborts 2-block and 4-block publisher mutations cleanly.
-        let ov = mk(&files, "pair", Kind::File);
+        let ov = mk(&files, "pair", FileKind::File);
         for count in [2, 4] {
             let change = u64::MAX - count as u64 + 1;
             let mut node = files.raw_node(ov).unwrap();
@@ -156,7 +157,7 @@ mod tests {
 
         // 2. Prepared batches recheck export identity, generation, and private stages before publish.
         let writes = [(0, data.as_slice()), (BLOCK_BYTES as u64, data.as_slice())];
-        let exp_i = mk(&files, "export-binding", Kind::File);
+        let exp_i = mk(&files, "export-binding", FileKind::File);
         let prepared = files.prepare_batch(exp_i, &writes).unwrap().unwrap();
         let other = Files::initialize(
             kv::Database::raw(store.clone(), b"other-export").unwrap(),
@@ -181,7 +182,7 @@ mod tests {
                 } else {
                     "generation"
                 },
-                Kind::File,
+                FileKind::File,
             );
             let p = files.prepare_batch(i, &writes).unwrap().unwrap();
             let tx = files.database.begin_write().unwrap();
@@ -210,11 +211,11 @@ mod tests {
         }
 
         // 3. Preparation allows concurrent chmod and checks authorization before publisher mutates.
-        let prep_i = mk(&files, "prepare", Kind::File);
+        let prep_i = mk(&files, "prepare", FileKind::File);
         files
             .setattr(
                 prep_i,
-                &SetAttributes {
+                &FileSetAttributes {
                     size: Some((6 * BLOCK_BYTES) as u64),
                     ..Default::default()
                 },
@@ -241,7 +242,7 @@ mod tests {
             ch_tx
                 .send(f2.setattr(
                     prep_i,
-                    &SetAttributes {
+                    &FileSetAttributes {
                         mode: Some(0),
                         size: Some(0),
                         ..Default::default()
@@ -271,8 +272,8 @@ mod tests {
 
         // 4. write_batch reloads node after concurrent namespace rename during encoding.
         let (parent, moved) = (
-            mk(&gated, "directory", Kind::Directory),
-            mk(&gated, "before", Kind::File),
+            mk(&gated, "directory", FileKind::Directory),
+            mk(&gated, "before", FileKind::File),
         );
         let f3 = gated.clone();
         let worker = thread::spawn(move || {

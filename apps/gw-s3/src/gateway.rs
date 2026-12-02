@@ -155,17 +155,7 @@ async fn build_s3_config(
         pipeline.outbox.seed_buckets(&s3_cfg.buckets);
     }
     s3_cfg.bucket_directory = Some(Arc::clone(&pipeline.catalog));
-    s3_cfg.credentials = config
-        .static_credentials
-        .iter()
-        .map(|c| s3::Credential {
-            access_key: c.access_key.clone(),
-            secret_key: c.secret_key.clone(),
-            buckets: c.buckets.clone(),
-            read: c.read,
-            write: c.write,
-        })
-        .collect();
+    s3_cfg.credentials = config.static_credentials.clone();
     s3_cfg.credential_provider = Some(Arc::new(GatewayCredentialProvider {
         authority,
         static_credentials: s3_cfg.credentials.clone(),

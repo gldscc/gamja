@@ -1,6 +1,7 @@
 use super::*;
 use crate::filesystem::FileSystem;
-use crate::filesystem::{Attributes, DirectoryPage, Kind, SetAttributes};
+use contracts::files::{DirPage, FileAttributes, FileKind, FileSetAttributes};
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 macro_rules! stubs {
@@ -21,12 +22,12 @@ impl FileSystem for Backend {
     fn root(&self) -> u64 {
         1
     }
-    fn getattr(&self, inode: u64) -> Result<Attributes> {
+    fn getattr(&self, inode: u64) -> Result<FileAttributes> {
         (inode == 1)
-            .then_some(Attributes {
+            .then_some(FileAttributes {
                 inode,
                 generation: 1,
-                kind: Kind::File,
+                kind: FileKind::File,
                 size: 65536,
                 mode: 0o666,
                 uid: 501,
@@ -58,12 +59,12 @@ impl FileSystem for Backend {
     stubs! {
         fn lookup(u64, &str) -> Result<u64>;
         fn parent(u64) -> Result<u64>;
-        fn readdir(u64, u64, usize) -> Result<DirectoryPage>;
-        fn create(u64, &str, Kind, &SetAttributes, Option<[u8; 8]>) -> Result<u64>;
+        fn readdir(u64, u64, usize) -> Result<DirPage>;
+        fn create(u64, &str, FileKind, &FileSetAttributes, Option<[u8; 8]>) -> Result<u64>;
         fn remove(u64, &str) -> Result<()>;
         fn rename(u64, &str, u64, &str) -> Result<()>;
         fn read(u64, u64, &mut [u8]) -> Result<usize>;
-        fn setattr(u64, &SetAttributes) -> Result<()>;
+        fn setattr(u64, &FileSetAttributes) -> Result<()>;
         fn commit(u64, u64, u32) -> Result<()>;
         fn readlink(u64) -> Result<String>;
         fn link(u64, u64, &str) -> Result<()>;

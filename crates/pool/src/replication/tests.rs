@@ -6,6 +6,7 @@ use crate::test_support::{
     DispatchWorkers, ManualClock, create_image, grp_id, open_shared_runtime, pattern_bytes, rep_id,
     seg_id,
 };
+use contracts::files::{FileKind, FileSetAttributes};
 use contracts::{
     block::{Access, Attachment, BlockAdmin, BlockOwner, SECTOR_BYTES, VolumeId},
     replication::{
@@ -16,10 +17,7 @@ use contracts::{
     },
     routing::{OwnerEpoch, ShardId},
 };
-use filesystem::{
-    BLOCK_BYTES,
-    model::{Kind, SetAttributes},
-};
+use filesystem::BLOCK_BYTES;
 use model::{DatasetId, Error, ObjectCondition, ObjectReference, Result};
 use std::{
     collections::BTreeSet,
@@ -69,8 +67,8 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
             fs.create_node(
                 fs.root(),
                 "shared.bin",
-                Kind::File,
-                &SetAttributes::default(),
+                FileKind::File,
+                &FileSetAttributes::default(),
                 None,
             )
             .map_err(|e| Error::Backend(Box::new(e)))?,

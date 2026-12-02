@@ -1,6 +1,7 @@
 use super::*;
 use crate::format::RETIRED_TREES;
 use contracts::FileProperty;
+use contracts::files::{EntryCondition, FileAttributes, FileKind};
 use std::{
     sync::{atomic::AtomicBool, mpsc},
     thread,
@@ -14,7 +15,7 @@ fn prop(namespace: &str, name: &str, value: &str) -> FileProperty {
         value: value.into(),
     }
 }
-fn vc(a: &Attributes) -> EntryCondition {
+fn vc(a: &FileAttributes) -> EntryCondition {
     EntryCondition::Version {
         inode: a.inode,
         generation: a.generation,
@@ -37,7 +38,7 @@ fn properties_collection_tree_copy_move_cancel_and_retirement_reopen() {
     let fs = setup(dir.path());
     fs.resume_reclamation();
     let file = fs
-        .create_node(1, "doc.txt", Kind::File, &Default::default(), None)
+        .create_node(1, "doc.txt", FileKind::File, &Default::default(), None)
         .unwrap();
     let a0 = fs.getattr(file).unwrap();
 
@@ -65,7 +66,7 @@ fn properties_collection_tree_copy_move_cancel_and_retirement_reopen() {
     assert!(fs.file_properties(file).unwrap().is_empty());
 
     let folder = fs
-        .create_node(1, "folder", Kind::Directory, &Default::default(), None)
+        .create_node(1, "folder", FileKind::Directory, &Default::default(), None)
         .unwrap();
     let fa = fs.getattr(folder).unwrap();
     let cp = prop("urn:example", "owner", "team");
@@ -74,7 +75,7 @@ fn properties_collection_tree_copy_move_cancel_and_retirement_reopen() {
         .unwrap();
     assert!(fa1.change > fa.change && fs.file_properties(folder).unwrap() == vec![cp]);
     let old = fs
-        .create_node(1, "target", Kind::Directory, &Default::default(), None)
+        .create_node(1, "target", FileKind::Directory, &Default::default(), None)
         .unwrap();
     let (prior, _) = fs
         .replace_object_properties(
@@ -88,10 +89,16 @@ fn properties_collection_tree_copy_move_cancel_and_retirement_reopen() {
         .unwrap();
     fs.open_inode(prior.inode).unwrap();
     let source = fs
-        .create_node(1, "source", Kind::Directory, &Default::default(), None)
+        .create_node(1, "source", FileKind::Directory, &Default::default(), None)
         .unwrap();
     let nested = fs
-        .create_node(source, "nested", Kind::Directory, &Default::default(), None)
+        .create_node(
+            source,
+            "nested",
+            FileKind::Directory,
+            &Default::default(),
+            None,
+        )
         .unwrap();
     let new_prop = prop("urn:example", "k", "new");
     fs.replace_object_properties(
@@ -104,7 +111,7 @@ fn properties_collection_tree_copy_move_cancel_and_retirement_reopen() {
     )
     .unwrap();
 
-    let edit = |sa: &Attributes, ta: &Attributes, epoch| TreeEdit {
+    let edit = |sa: &FileAttributes, ta: &FileAttributes, epoch| TreeEdit {
         source: TreeEntry {
             parent: 1,
             name: "source",

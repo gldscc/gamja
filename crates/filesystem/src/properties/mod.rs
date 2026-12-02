@@ -1,5 +1,6 @@
 //! Bounded inode-owned properties: rename/hard links retain them; inode reclamation removes them.
 use crate::{FileSystem, directory::common::*, format::*, model::*};
+use contracts::files::{EntryCondition, FileAttributes, FileKind};
 use contracts::{BlobPort, FileProperty, NamespacePort};
 use kv::WriteTransaction;
 use std::collections::BTreeMap;
@@ -117,7 +118,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         name: &str,
         condition: EntryCondition,
         changes: &[(bool, FileProperty)],
-    ) -> Result<Attributes> {
+    ) -> Result<FileAttributes> {
         if changes.len() > 64 {
             return Err(Error::Resource);
         }
@@ -170,7 +171,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 }
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
-    pub fn copy_directory_properties(&self, edit: TreeEdit<'_>) -> Result<Attributes> {
+    pub fn copy_directory_properties(&self, edit: TreeEdit<'_>) -> Result<FileAttributes> {
         let TreeEdit {
             source:
                 TreeEntry {
@@ -197,7 +198,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             let mut dst = node_in(&tx, entry(&tx, to, target)?.ok_or(Error::NotFound)?.0)?;
             crate::object::check_condition(sc, Some(&src))?;
             crate::object::check_condition(tc, Some(&dst))?;
-            if src.attrs.kind != Kind::Directory || dst.attrs.kind != Kind::Directory {
+            if src.attrs.kind != FileKind::Directory || dst.attrs.kind != FileKind::Directory {
                 return Err(Error::NotDirectory);
             }
             copy_in(&tx, src.attrs.inode, dst.attrs.inode)?;

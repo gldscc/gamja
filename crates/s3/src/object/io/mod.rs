@@ -1,10 +1,9 @@
-use super::{
-    ObjectMeta, condition_matches, encode_meta, now, publish_object, read_meta, storage_error,
-};
+use super::{condition_matches, encode_meta, now, publish_object, read_meta, storage_error};
 use crate::{
     Gateway,
     server::{StagedBody, internal, staging::reserve_buffered},
 };
+use contracts::object_meta::ObjectMeta;
 use model::io::trace::read_failure;
 use model::{DatasetId, ObjectCondition, ObjectInfo};
 use s3s::{

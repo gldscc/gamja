@@ -1,5 +1,6 @@
 use super::*;
-use filesystem::model::{Kind, SetAttributes};
+use contracts::files::{FileKind, FileSetAttributes};
+
 use volume::Limits;
 
 #[test]
@@ -20,8 +21,8 @@ fn cold_files_move_preserves_inode_slots_and_receipts_across_interruption() -> R
         .create_node(
             1,
             "original",
-            Kind::File,
-            &SetAttributes {
+            FileKind::File,
+            &FileSetAttributes {
                 uid: Some(101),
                 mode: Some(0o640),
                 ..Default::default()

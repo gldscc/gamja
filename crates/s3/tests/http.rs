@@ -880,7 +880,7 @@ async fn real_filesystem_shared_namespace_is_visible_in_both_directions() {
         412
     );
 
-    let kind = filesystem::model::Kind::File;
+    let kind = contracts::files::FileKind::File;
     let native = fs
         .create_node(1, "native", kind, &Default::default(), None)
         .unwrap();

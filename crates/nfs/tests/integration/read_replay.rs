@@ -1,5 +1,6 @@
 //! Exact pure READs are revalidated; compound mutations retain complete RPC replay semantics.
 use crate::support::*;
+use contracts::files::{FileKind, FileSetAttributes};
 use nfs::{Config, filesystem::*, wire};
 use nfs_v4::{ArgOp, CompoundArgs, CompoundRes, OpenClaim4, OpenFlag4, OpenOwner4, ResOpData};
 use onc_xdr::{Pack, Unpack};
@@ -48,11 +49,11 @@ struct Fix {
 fn fixture() -> Fix {
     let dir = tempfile::tempdir().unwrap();
     let fs = Arc::new(MemoryFs::new());
-    let sa = SetAttributes {
+    let sa = FileSetAttributes {
         mode: Some(0o666),
         ..Default::default()
     };
-    let inode = fs.create(1, "file", Kind::File, &sa, None).unwrap();
+    let inode = fs.create(1, "file", FileKind::File, &sa, None).unwrap();
     fs.write(inode, 0, b"first!!").unwrap();
     let mut cfg = Config::new(dir.path().join("state"));
     cfg.max_reply_bytes = cfg.max_io_bytes as usize + 4096;
@@ -93,7 +94,7 @@ fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
     assert_eq!(read_data(&c.raw(&read, Some(101))), b"changed");
     fs.setattr(
         inode,
-        &SetAttributes {
+        &FileSetAttributes {
             mode: Some(0),
             ..Default::default()
         },
@@ -102,7 +103,7 @@ fn pure_read_reexecutes_without_replay_cache_while_mutations_replay_exactly() {
     assert_eq!(res(&c.raw(&read, Some(101))).status, wire::ACCESS);
     fs.setattr(
         inode,
-        &SetAttributes {
+        &FileSetAttributes {
             mode: Some(0o666),
             ..Default::default()
         },

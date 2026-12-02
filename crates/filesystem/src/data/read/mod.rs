@@ -1,5 +1,6 @@
 use crate::{FileSystem, format::*, model::*};
 use ::model::PreparedReceipt;
+use contracts::files::FileKind;
 use contracts::{BlobPort, NamespacePort};
 use std::io::Cursor;
 
@@ -90,8 +91,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if output.len() > MAX_IO {
             return Err(Error::Invalid);
         }
-        if node.attrs.kind != Kind::File {
-            return Err(if node.attrs.kind == Kind::Directory {
+        if node.attrs.kind != FileKind::File {
+            return Err(if node.attrs.kind == FileKind::Directory {
                 Error::IsDirectory
             } else {
                 Error::Invalid

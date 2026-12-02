@@ -1,4 +1,5 @@
 use crate::{format::*, model::*};
+use contracts::files::FileKind;
 use kv::WriteTransaction;
 
 pub(crate) fn node_in(tx: &WriteTransaction, inode: u64) -> Result<Node> {
@@ -47,7 +48,7 @@ pub(crate) fn put_node(tx: &WriteTransaction, node: &Node) -> Result<()> {
 }
 pub(crate) fn directory(tx: &WriteTransaction, inode: u64) -> Result<Node> {
     let node = node_in(tx, inode)?;
-    if node.attrs.kind != Kind::Directory {
+    if node.attrs.kind != FileKind::Directory {
         return Err(Error::NotDirectory);
     }
     if node.attrs.nlink == 0 {

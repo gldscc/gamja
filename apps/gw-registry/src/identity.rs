@@ -1,7 +1,8 @@
 //! Docker Basic credentials carrying external OIDC JWT with repository-specific RBAC.
 
-use crate::config::{RegistryGatewayConfig, RegistryRole};
+use crate::config::RegistryGatewayConfig;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use contracts::registry::RegistryRole;
 use http::{
     HeaderMap,
     header::{AUTHORIZATION, HOST},

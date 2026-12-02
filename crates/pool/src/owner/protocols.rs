@@ -185,7 +185,7 @@ impl Pool {
                         |blob, snapshot, receipt| {
                             let head = blob
                                 .store()
-                                .reserve_memory(size_of::<filesystem::model::Attributes>())?;
+                                .reserve_memory(size_of::<contracts::files::FileAttributes>())?;
                             blob.pinned_body(snapshot, receipt, head, false)
                         },
                         NativeBlob::read_frames_at,

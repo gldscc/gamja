@@ -19,14 +19,33 @@ use super::staging::Quota;
 pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
 pub type PutMemoryReserve = dyn Fn(usize) -> Result<Box<dyn std::any::Any + Send>> + Send + Sync;
 
+const fn default_true() -> bool {
+    true
+}
+
 /// A grant is explicitly scoped to named configured buckets. Empty grants allow nothing.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Credential {
     pub access_key: String,
     pub secret_key: String,
     pub buckets: Vec<String>,
+    #[serde(default = "default_true")]
     pub read: bool,
+    #[serde(default = "default_true")]
     pub write: bool,
+}
+
+impl std::fmt::Debug for Credential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
+            .field("access_key", &self.access_key)
+            .field("secret_key", &contracts::REDACTED)
+            .field("buckets", &self.buckets)
+            .field("read", &self.read)
+            .field("write", &self.write)
+            .finish()
+    }
 }
 
 #[derive(Clone)]

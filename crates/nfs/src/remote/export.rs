@@ -1,16 +1,14 @@
 //! Single-export [`FileSystem`] implementation over `Arc<dyn FilesPort>`.
 
-use super::{map_attrs, map_files_error, map_kind_to_port, map_set_attrs};
+use super::map_files_error;
 use crate::{
-    filesystem::{
-        Attributes, DirectoryEntry, DirectoryPage, FileSystem, Kind, PreparedWriteBatch,
-        SetAttributes, WriteGroupError, WriteGroupResult,
-    },
+    filesystem::{FileSystem, PreparedWriteBatch, WriteGroupError, WriteGroupResult},
     wire::{NfsError, Result},
 };
 use contracts::files::{
-    FilesExportInfo, FilesPort, MAX_DIR_PAGE_LIMIT, MAX_WRITE_GROUP_OPS,
-    WriteGroupError as PortWriteGroupError, WritePrecondition, WriteSlice,
+    DirPage, FileAttributes, FileKind, FileSetAttributes, FilesExportInfo, FilesPort,
+    MAX_DIR_PAGE_LIMIT, MAX_WRITE_GROUP_OPS, WriteGroupError as PortWriteGroupError,
+    WritePrecondition, WriteSlice,
 };
 use model::DatasetId;
 use std::{collections::BTreeMap, sync::Arc};
@@ -48,7 +46,10 @@ struct RemotePreparedWriteGroup<'a> {
 }
 
 impl PreparedWriteBatch for RemotePreparedWriteGroup<'_> {
-    fn publish(self: Box<Self>, check: &dyn Fn(&Attributes) -> Result<()>) -> Result<Vec<usize>> {
+    fn publish(
+        self: Box<Self>,
+        check: &dyn Fn(&FileAttributes) -> Result<()>,
+    ) -> Result<Vec<usize>> {
         self.publish_group(check).map_err(|failure| match failure {
             WriteGroupError::Rejected { error, .. } | WriteGroupError::Failed(error) => error,
         })
@@ -56,7 +57,7 @@ impl PreparedWriteBatch for RemotePreparedWriteGroup<'_> {
 
     fn publish_group(
         self: Box<Self>,
-        check: &dyn Fn(&Attributes) -> Result<()>,
+        check: &dyn Fn(&FileAttributes) -> Result<()>,
     ) -> WriteGroupResult {
         // Verify caller-supplied attribute checks per unique inode before dispatching the
         // remote write_group_slices, and bind each WriteSlice's expected_generation so the owner
@@ -67,14 +68,13 @@ impl PreparedWriteBatch for RemotePreparedWriteGroup<'_> {
             if preconditions.contains_key(&inode) {
                 continue;
             }
-            let attrs =
-                self.port
-                    .getattr(inode)
-                    .map(map_attrs)
-                    .map_err(|e| WriteGroupError::Rejected {
-                        inode,
-                        error: map_files_error(e),
-                    })?;
+            let attrs = self
+                .port
+                .getattr(inode)
+                .map_err(|e| WriteGroupError::Rejected {
+                    inode,
+                    error: map_files_error(e),
+                })?;
             check(&attrs).map_err(|error| WriteGroupError::Rejected { inode, error })?;
             preconditions.insert(
                 inode,
@@ -123,11 +123,8 @@ impl FileSystem for RemoteExport {
         self.info.root
     }
 
-    fn getattr(&self, inode: u64) -> Result<Attributes> {
-        self.port
-            .getattr(inode)
-            .map(map_attrs)
-            .map_err(map_files_error)
+    fn getattr(&self, inode: u64) -> Result<FileAttributes> {
+        self.port.getattr(inode).map_err(map_files_error)
     }
 
     fn lookup(&self, directory: u64, name: &str) -> Result<u64> {
@@ -138,21 +135,9 @@ impl FileSystem for RemoteExport {
         self.port.parent(inode).map_err(map_files_error)
     }
 
-    fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirectoryPage> {
+    fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage> {
         self.port
             .readdir(directory, after_cookie, limit.min(MAX_DIR_PAGE_LIMIT))
-            .map(|page| DirectoryPage {
-                entries: page
-                    .entries
-                    .into_iter()
-                    .map(|entry| DirectoryEntry {
-                        cookie: entry.cookie,
-                        name: entry.name,
-                        inode: entry.inode,
-                    })
-                    .collect(),
-                eof: page.eof,
-            })
             .map_err(map_files_error)
     }
 
@@ -160,18 +145,12 @@ impl FileSystem for RemoteExport {
         &self,
         directory: u64,
         name: &str,
-        kind: Kind,
-        attributes: &SetAttributes,
+        kind: FileKind,
+        attributes: &FileSetAttributes,
         exclusive_verifier: Option<[u8; 8]>,
     ) -> Result<u64> {
         self.port
-            .create(
-                directory,
-                name,
-                map_kind_to_port(kind),
-                &map_set_attrs(attributes),
-                exclusive_verifier,
-            )
+            .create(directory, name, kind, attributes, exclusive_verifier)
             .map_err(map_files_error)
     }
 
@@ -320,9 +299,9 @@ impl FileSystem for RemoteExport {
         }) as Box<dyn PreparedWriteBatch + 'a>))
     }
 
-    fn setattr(&self, inode: u64, attributes: &SetAttributes) -> Result<()> {
+    fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> Result<()> {
         self.port
-            .setattr(inode, &map_set_attrs(attributes))
+            .setattr(inode, attributes)
             .map_err(map_files_error)
     }
 

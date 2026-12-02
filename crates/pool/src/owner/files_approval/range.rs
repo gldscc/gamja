@@ -70,7 +70,7 @@ pub(super) fn decode<'a>(
         generation: read64(20)?,
         predecessor_change: read64(28)?,
         offset: read64(36)?,
-        timestamp: Time {
+        timestamp: contracts::files::FileTime {
             seconds: read64(44)? as i64,
             nanos: model::binary::read_u32_be(&bytes[52..56])?,
         },

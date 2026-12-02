@@ -4,10 +4,11 @@ use super::{
     PROJ_FIRST_SHARD, PROJ_ROOT_COOKIE, PROJ_ROOT_SHARD,
     state::{ProjectionExportsState, ProjectionMountContext},
 };
+use contracts::files::{DirEntry, DirPage, FileAttributes, FileKind, FileSetAttributes};
 use contracts::{QuarantineSet, routing::ShardId};
 use model::{Error, Result as ModelResult};
 use nfs::{
-    Attributes, DirectoryEntry, DirectoryPage, FileSystem, Kind, PreparedWriteBatch, SetAttributes,
+    FileSystem, PreparedWriteBatch,
     filesystem::routing::{DIRECTORY_PAGE_MAX, EXPORT_ROOT, InodeAddress},
     remote::RemoteExports,
     wire::{EXIST, INVAL, NOENT, NfsError, ROFS, Result as NfsResult, STALE, XDEV},
@@ -76,7 +77,7 @@ struct ProjPreparedBatch<'a> {
 impl PreparedWriteBatch for ProjPreparedBatch<'_> {
     fn publish(
         self: Box<Self>,
-        check: &dyn Fn(&Attributes) -> NfsResult<()>,
+        check: &dyn Fn(&FileAttributes) -> NfsResult<()>,
     ) -> NfsResult<Vec<usize>> {
         let shard = self.shard;
         self.inner.publish(&|attrs| {
@@ -106,7 +107,7 @@ impl FileSystem for UnifiedExports {
         self.base.root()
     }
 
-    fn getattr(&self, inode: u64) -> NfsResult<Attributes> {
+    fn getattr(&self, inode: u64) -> NfsResult<FileAttributes> {
         if inode == EXPORT_ROOT {
             let mut attrs = self.base.getattr(EXPORT_ROOT)?;
             if self.projections.is_some() {
@@ -117,19 +118,19 @@ impl FileSystem for UnifiedExports {
         if inode == self.proj_dir_inode {
             let state = self.proj_state()?;
             let count = state.list_accessible()?.len();
-            return Ok(Attributes {
+            return Ok(FileAttributes {
                 inode: self.proj_dir_inode,
                 generation: 1,
-                kind: Kind::Directory,
+                kind: FileKind::Directory,
                 size: 0,
                 mode: 0o555,
                 uid: 0,
                 gid: 0,
                 nlink: 2 + count as u32,
                 change: (count as u64).max(1),
-                atime: nfs::Time::default(),
-                mtime: nfs::Time::default(),
-                ctime: nfs::Time::default(),
+                atime: contracts::files::FileTime::default(),
+                mtime: contracts::files::FileTime::default(),
+                ctime: contracts::files::FileTime::default(),
                 exclusive_verifier: None,
             });
         }
@@ -194,13 +195,13 @@ impl FileSystem for UnifiedExports {
         self.base.parent(inode)
     }
 
-    fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> NfsResult<DirectoryPage> {
+    fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> NfsResult<DirPage> {
         if limit == 0 || limit > DIRECTORY_PAGE_MAX {
             return Err(NfsError(INVAL));
         }
         if directory == EXPORT_ROOT {
             if after_cookie >= PROJ_ROOT_COOKIE {
-                return Ok(DirectoryPage {
+                return Ok(DirPage {
                     entries: Vec::new(),
                     eof: true,
                 });
@@ -208,7 +209,7 @@ impl FileSystem for UnifiedExports {
             let mut page = self.base.readdir(EXPORT_ROOT, after_cookie, limit)?;
             if self.projections.is_some() && page.eof {
                 if page.entries.len() < limit {
-                    page.entries.push(DirectoryEntry {
+                    page.entries.push(DirEntry {
                         cookie: PROJ_ROOT_COOKIE,
                         name: "proj".to_owned(),
                         inode: self.proj_dir_inode,
@@ -229,18 +230,18 @@ impl FileSystem for UnifiedExports {
                     continue;
                 }
                 if entries.len() == limit {
-                    return Ok(DirectoryPage {
+                    return Ok(DirPage {
                         entries,
                         eof: false,
                     });
                 }
-                entries.push(DirectoryEntry {
+                entries.push(DirEntry {
                     cookie,
                     name: id.as_str().to_owned(),
                     inode: InodeAddress::encode(shard, export.root())?,
                 });
             }
-            return Ok(DirectoryPage { entries, eof: true });
+            return Ok(DirPage { entries, eof: true });
         }
         if let Some(mut page) = self.with_projection(directory, false, |shard, local, e| {
             let mut page = e.readdir(local, after_cookie, limit)?;
@@ -262,8 +263,8 @@ impl FileSystem for UnifiedExports {
         &self,
         directory: u64,
         name: &str,
-        kind: Kind,
-        attributes: &SetAttributes,
+        kind: FileKind,
+        attributes: &FileSetAttributes,
         exclusive_verifier: Option<[u8; 8]>,
     ) -> NfsResult<u64> {
         if directory == EXPORT_ROOT && name == "proj" && self.projections.is_some() {
@@ -401,7 +402,7 @@ impl FileSystem for UnifiedExports {
         })
     }
 
-    fn setattr(&self, inode: u64, attributes: &SetAttributes) -> NfsResult<()> {
+    fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> NfsResult<()> {
         if let Some(()) =
             self.with_projection(inode, true, |_, local, e| e.setattr(local, attributes))?
         {

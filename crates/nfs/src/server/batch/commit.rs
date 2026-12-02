@@ -166,7 +166,7 @@ fn backend_write(
     principal: &crate::rpc::Principal,
 ) -> Option<WriteGroupResult> {
     let first = handles[0];
-    let check = |attrs: &crate::Attributes| {
+    let check = |attrs: &contracts::files::FileAttributes| {
         if !handles.contains(&(attrs.inode, attrs.generation))
             || handles
                 .iter()

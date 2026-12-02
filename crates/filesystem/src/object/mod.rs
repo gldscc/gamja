@@ -13,7 +13,7 @@ pub use read::VersionBaseFramesRequest;
 pub(crate) mod ledger;
 
 pub(crate) enum StageOutcome {
-    New(crate::model::Attributes, ::model::ChunkId),
+    New(contracts::files::FileAttributes, ::model::ChunkId),
     Published(::model::ObjectInfo),
     Replay(::model::ObjectInfo),
 }

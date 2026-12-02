@@ -4,7 +4,7 @@ use s3s::{
     S3Result,
     dto::{ETag, ETagCondition},
 };
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 pub(crate) fn reject_unsupported_headers(headers: &http::HeaderMap) -> S3Result<()> {
     for (name, value) in headers {
         let name = name.as_str();
@@ -59,7 +59,7 @@ pub(crate) fn reject_unsupported_headers(headers: &http::HeaderMap) -> S3Result<
     Ok(())
 }
 
-pub(crate) fn full_checksums(input: &mut dyn std::io::Read) -> S3Result<HashMap<String, String>> {
+pub(crate) fn full_checksums(input: &mut dyn std::io::Read) -> S3Result<BTreeMap<String, String>> {
     use s3s::crypto::Checksum as _;
     let mut hasher = s3s::checksum::ChecksumHasher {
         crc32: Some(s3s::crypto::Crc32::new()),
@@ -92,7 +92,7 @@ pub(crate) fn full_checksums(input: &mut dyn std::io::Read) -> S3Result<HashMap<
     .collect())
 }
 
-pub(crate) fn validate_metadata(metadata: &HashMap<String, String>) -> S3Result<()> {
+pub(crate) fn validate_metadata(metadata: &BTreeMap<String, String>) -> S3Result<()> {
     let size = metadata
         .iter()
         .try_fold(0usize, |size, (key, value)| {

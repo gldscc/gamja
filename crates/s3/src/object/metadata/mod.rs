@@ -1,60 +1,10 @@
-use contracts::object_meta::{self, ObjectMeta as WireObjectMeta, S3_METADATA_VERSION};
+use contracts::object_meta::{self, ObjectMeta, S3_METADATA_VERSION};
 use model::{DatasetId, ObjectCondition, ObjectInfo};
 use s3s::{S3Result, dto::Timestamp};
-use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
     io::Read,
     time::{SystemTime, UNIX_EPOCH},
 };
-#[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct ObjectMeta {
-    pub version: u8,
-    pub etag: String,
-    pub content_type: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content_encoding: Option<String>,
-    pub metadata: HashMap<String, String>,
-    pub modified: u64,
-    #[serde(default)]
-    pub checksums: HashMap<String, String>,
-}
-
-impl From<&ObjectMeta> for WireObjectMeta {
-    fn from(meta: &ObjectMeta) -> Self {
-        Self {
-            checksums: meta
-                .checksums
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect::<BTreeMap<_, _>>(),
-            content_encoding: meta.content_encoding.clone(),
-            content_type: meta.content_type.clone(),
-            etag: meta.etag.clone(),
-            metadata: meta
-                .metadata
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect::<BTreeMap<_, _>>(),
-            modified: meta.modified,
-            version: meta.version,
-        }
-    }
-}
-
-impl From<WireObjectMeta> for ObjectMeta {
-    fn from(meta: WireObjectMeta) -> Self {
-        Self {
-            version: meta.version,
-            etag: meta.etag,
-            content_type: meta.content_type,
-            content_encoding: meta.content_encoding,
-            metadata: meta.metadata.into_iter().collect(),
-            modified: meta.modified,
-            checksums: meta.checksums.into_iter().collect(),
-        }
-    }
-}
 
 pub(crate) fn storage_error(error: model::Error) -> s3s::S3Error {
     match error {
@@ -83,8 +33,7 @@ pub(crate) fn encode_meta(metadata: &ObjectMeta) -> S3Result<Vec<u8>> {
             "Invalid persisted Content-Encoding"
         ));
     }
-    let wire = WireObjectMeta::from(metadata);
-    object_meta::encode(&wire).map_err(|error| match error {
+    object_meta::encode(metadata).map_err(|error| match error {
         model::Error::InvalidArgument(_) | model::Error::InvalidInput(_) => {
             s3s::s3_error!(MetadataTooLarge)
         }
@@ -127,5 +76,5 @@ pub(crate) fn read_meta(object: &ObjectInfo) -> S3Result<ObjectMeta> {
     {
         return Err(s3s::s3_error!(InternalError));
     }
-    Ok(ObjectMeta::from(meta))
+    Ok(meta)
 }

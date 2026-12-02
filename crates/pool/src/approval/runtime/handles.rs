@@ -8,7 +8,7 @@ use crate::{
 };
 use bytes::Bytes;
 use contracts::admission::Credit;
-use filesystem::model::Attributes;
+use contracts::files::FileAttributes;
 use model::{
     DatasetId, Error, ObjectCondition, ObjectInfo, Result,
     io::trace::{self, Stage, Trace},
@@ -132,7 +132,7 @@ impl Runtime {
         inode: u64,
         offset: u64,
         output: &mut [u8],
-        check: impl FnOnce(&Attributes) -> filesystem::model::Result<()>,
+        check: impl FnOnce(&FileAttributes) -> filesystem::model::Result<()>,
     ) -> Result<usize> {
         self.require_healthy()?;
         let files = self.bound.pool.filesystem(dataset, false)?;
@@ -283,7 +283,7 @@ impl FileWrite<'_> {
     pub fn submit(
         self,
         body: Bytes,
-        check: impl Fn(&Attributes) -> filesystem::model::Result<()> + Send + 'static,
+        check: impl Fn(&FileAttributes) -> filesystem::model::Result<()> + Send + 'static,
     ) -> Result<Completion> {
         let validator_bytes = size_of_val(&check);
         self.pending.submit(

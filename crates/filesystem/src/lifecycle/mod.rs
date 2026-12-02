@@ -1,4 +1,5 @@
 use crate::{FileSystem, format::*, model::*};
+use contracts::files::FileKind;
 use contracts::{BlobPort, NamespacePort};
 use std::sync::atomic::Ordering;
 
@@ -158,7 +159,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             Err(Error::Stale) => return Ok(()),
             Err(e) => return Err(e),
         };
-        if node.attrs.kind == Kind::Directory {
+        if node.attrs.kind == FileKind::Directory {
             let tx = self.database.begin_read().map_err(backend)?;
             if tx
                 .open_table(RETIRED_TREES)

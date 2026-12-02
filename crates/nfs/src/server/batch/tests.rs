@@ -280,8 +280,14 @@ fn cross_inode_group_returns_member_results_and_never_splits_an_uncertain_commit
             .cross_inode_write_groups = true;
         f.fs.prepare_enabled.store(true, Ordering::Relaxed);
         let other =
-            f.fs.create(1, "other", crate::Kind::File, &Default::default(), None)
-                .unwrap();
+            f.fs.create(
+                1,
+                "other",
+                contracts::files::FileKind::File,
+                &Default::default(),
+                None,
+            )
+            .unwrap();
         let ofh = server::operations::handle(
             (other, 1),
             &f.server.shared.state.lock().unwrap(),

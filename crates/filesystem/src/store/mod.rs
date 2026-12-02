@@ -1,5 +1,6 @@
 use crate::{format::*, model::*, object::ledger::OBJECT_OPERATIONS};
 use ::model::{CachePadded, CommittedObject, DatasetId, OperationDecision, PreparedReceipt};
+use contracts::files::{FileAttributes, FileKind, FileTime};
 use contracts::{BlobPort, NamespacePort};
 use kv::Database;
 use std::{
@@ -116,15 +117,15 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             system
                 .insert("export_lo", cursor.read_u64_be()?)
                 .map_err(backend)?;
-            let now = Time::now();
+            let now = FileTime::now();
             let root = Node {
                 data_change: 1,
                 base: None,
                 base_visible: 0,
-                attrs: Attributes {
+                attrs: FileAttributes {
                     inode: 1,
                     generation: 1,
-                    kind: Kind::Directory,
+                    kind: FileKind::Directory,
                     size: 0,
                     mode: 0o755,
                     uid: 0,
@@ -292,7 +293,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn dataset_id(&self) -> DatasetId {
         self.dataset
     }
-    pub fn getattr(&self, inode: u64) -> Result<Attributes> {
+    pub fn getattr(&self, inode: u64) -> Result<FileAttributes> {
         let (tx, pending) = self.read_transaction_for_inode(inode)?;
         let (node, _) = self.projected_node_at(&tx, inode, pending)?;
         Ok(node.attrs)
@@ -300,7 +301,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn parent(&self, inode: u64) -> Result<u64> {
         self.require_approval_healthy()?;
         let node = self.node(inode)?;
-        if node.attrs.kind != Kind::Directory {
+        if node.attrs.kind != FileKind::Directory {
             return Err(Error::NotDirectory);
         }
         Ok(node.parent)
@@ -308,7 +309,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn readlink(&self, inode: u64) -> Result<String> {
         self.require_approval_healthy()?;
         let node = self.node(inode)?;
-        if node.attrs.kind != Kind::Symlink {
+        if node.attrs.kind != FileKind::Symlink {
             return Err(Error::Invalid);
         }
         Ok(node.target)
@@ -456,7 +457,7 @@ mod tests {
                 fs.create_node(
                     1,
                     &format!("f-{i:02}"),
-                    Kind::File,
+                    FileKind::File,
                     &Default::default(),
                     None,
                 )

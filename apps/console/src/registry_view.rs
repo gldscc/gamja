@@ -1,11 +1,11 @@
 //! Remote OCI registry browser adapter over `PooledObjectClient("protocol:registry")`
 //! and `PooledStateClient("registry")` (zero local storage state).
 
-use crate::{config::RegistryRole, encode_hex};
+use crate::encode_hex;
 use auth::{identity::Identity, user::registry::Grants};
 use contracts::{
     ObjectService, StateStore,
-    registry::{Image, Manifest, Page, Registry},
+    registry::{Image, Manifest, Page, Registry, RegistryRole},
     usage::{MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage},
 };
 use http::HeaderMap;

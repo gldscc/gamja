@@ -1,9 +1,10 @@
 //! Authorize bounded Files writes against an admitted approval view.
 use super::*;
+use contracts::files::{FileAttributes, FileKind, FileTime};
 use std::ops::Range;
 
-fn eligible_inode(tx: &kv::ReadTransaction, attrs: &Attributes) -> Result<bool> {
-    if attrs.kind != Kind::File || attrs.nlink == 0 {
+fn eligible_inode(tx: &kv::ReadTransaction, attrs: &FileAttributes) -> Result<bool> {
+    if attrs.kind != FileKind::File || attrs.nlink == 0 {
         return Ok(false);
     }
     Ok(tx
@@ -24,8 +25,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         pending: Option<ApprovedView>,
         inode: u64,
         range: Range<u64>,
-        timestamp: Time,
-        check: impl FnOnce(&Attributes) -> Result<()>,
+        timestamp: FileTime,
+        check: impl FnOnce(&FileAttributes) -> Result<()>,
     ) -> Result<Option<ApprovedWrite>> {
         let bytes = range
             .end
@@ -39,8 +40,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let tx = self.database.begin_read_at(snapshot).map_err(backend)?;
         let (node, _) = self.projected_node_at(&tx, inode, pending)?;
         check(&node.attrs)?;
-        if node.attrs.kind != Kind::File {
-            return Err(if node.attrs.kind == Kind::Directory {
+        if node.attrs.kind != FileKind::File {
+            return Err(if node.attrs.kind == FileKind::Directory {
                 Error::IsDirectory
             } else {
                 Error::Invalid

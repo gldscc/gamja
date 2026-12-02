@@ -1,5 +1,6 @@
 use crate::model::*;
 use ::model::{ChunkId, DatasetId, OperationId, PreparedReceipt};
+use contracts::files::{FileAttributes, FileKind, FileTime};
 use kv::TableDefinition;
 
 pub(crate) const TREE_OWNERS: TableDefinition<u64, u64> = TableDefinition::new("tree_owners");
@@ -110,9 +111,9 @@ pub(crate) fn encode_node(n: &Node) -> Vec<u8> {
         b.extend(v.to_be_bytes());
     }
     b.push(match a.kind {
-        Kind::File => 0,
-        Kind::Directory => 1,
-        Kind::Symlink => 2,
+        FileKind::File => 0,
+        FileKind::Directory => 1,
+        FileKind::Symlink => 2,
     });
     for v in [a.mode, a.uid, a.gid, a.nlink] {
         b.extend(v.to_be_bytes());
@@ -149,22 +150,22 @@ pub(crate) fn decode_node(b: &[u8]) -> Result<Node> {
     let change = cursor.read_u64_be()?;
     let parent = cursor.read_u64_be()?;
     let kind = match cursor.read_u8()? {
-        0 => Kind::File,
-        1 => Kind::Directory,
-        2 => Kind::Symlink,
+        0 => FileKind::File,
+        1 => FileKind::Directory,
+        2 => FileKind::Symlink,
         _ => return Err(corrupt("invalid inode kind")),
     };
     let mode = cursor.read_u32_be()?;
     let uid = cursor.read_u32_be()?;
     let gid = cursor.read_u32_be()?;
     let nlink = cursor.read_u32_be()?;
-    fn time(cursor: &mut ::model::binary::ByteCursor<'_>) -> Result<Time> {
+    fn time(cursor: &mut ::model::binary::ByteCursor<'_>) -> Result<FileTime> {
         let seconds = i64::from_be_bytes(cursor.read_bytes()?);
         let nanos = cursor.read_u32_be()?;
         if nanos >= 1_000_000_000 {
             return Err(corrupt("invalid inode time"));
         }
-        Ok(Time { seconds, nanos })
+        Ok(FileTime { seconds, nanos })
     }
     let atime = time(&mut cursor)?;
     let mtime = time(&mut cursor)?;
@@ -181,7 +182,7 @@ pub(crate) fn decode_node(b: &[u8]) -> Result<Node> {
         1 => {
             let base = decode_receipt(cursor.read_slice(RECEIPT_BYTES)?)?;
             let visible = cursor.read_u64_be()?;
-            if kind != Kind::File || visible > base.logical_bytes {
+            if kind != FileKind::File || visible > base.logical_bytes {
                 return Err(corrupt("invalid base extent"));
             }
             (Some(base), visible)
@@ -197,7 +198,7 @@ pub(crate) fn decode_node(b: &[u8]) -> Result<Node> {
         data_change,
         base,
         base_visible,
-        attrs: Attributes {
+        attrs: FileAttributes {
             inode,
             generation,
             kind,

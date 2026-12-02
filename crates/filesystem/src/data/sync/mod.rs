@@ -1,4 +1,5 @@
 use crate::{FileSystem, model::*};
+use contracts::files::FileKind;
 use contracts::{BlobPort, NamespacePort};
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
@@ -16,7 +17,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// re-entering `FilesApproval::commit_approved`.
     pub fn validate_commit(&self, inode: u64, offset: u64, count: u32) -> Result<()> {
         offset.checked_add(count as u64).ok_or(Error::Invalid)?;
-        if self.getattr(inode)?.kind != Kind::File {
+        if self.getattr(inode)?.kind != FileKind::File {
             return Err(Error::Invalid);
         }
         Ok(())

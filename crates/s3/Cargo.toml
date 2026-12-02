@@ -31,6 +31,7 @@ hex.workspace = true
 constant_time_eq.workspace = true
 
 [dev-dependencies]
+contracts = { path = "../contracts", features = ["files"] }
 hmac.workspace = true
 http-body-util.workspace = true
 objects = { path = "../objects" }

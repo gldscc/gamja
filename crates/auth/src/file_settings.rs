@@ -1,6 +1,8 @@
 //! Shared serializable authentication file-settings schemas and [`Config`] builders.
 
-use crate::{Config, Mapping, OidcConfig, SamlConfig, WorkloadOidcConfig, oidc, rbac};
+use crate::{
+    AuthNetworkConfig, Config, Mapping, OidcConfig, SamlConfig, WorkloadOidcConfig, oidc, rbac,
+};
 use contracts::ops::WorkloadOidcIssuerConfig;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -21,29 +23,6 @@ const fn default_session_ttl_secs() -> u64 {
 
 const fn default_credential_ttl_secs() -> u64 {
     3600
-}
-
-/// Top-level origin and reverse-proxy trust inputs passed by gateways whose
-/// `public_origin` / `trusted_proxy_*` fields sit outside `[auth]`.
-#[derive(Clone, Copy, Debug)]
-pub struct AuthOriginContext<'a> {
-    pub public_origin: &'a str,
-    pub allow_insecure_loopback: bool,
-    pub trusted_proxy_ips: &'a [IpAddr],
-    pub trusted_proxy_cidrs: &'a [String],
-    pub s3_endpoint: Option<&'a str>,
-}
-
-impl<'a> AuthOriginContext<'a> {
-    pub fn new(public_origin: &'a str) -> Self {
-        Self {
-            public_origin,
-            allow_insecure_loopback: false,
-            trusted_proxy_ips: &[],
-            trusted_proxy_cidrs: &[],
-            s3_endpoint: None,
-        }
-    }
 }
 
 /// Minimal OIDC token-verification settings for resource-server gateways (`gw-registry`, `gw-webdav`).
@@ -150,14 +129,15 @@ impl Default for OriginAuthFileSettings {
 impl OriginAuthFileSettings {
     /// Validate and build a [`Config`] from this self-contained `[auth]` block.
     pub fn to_auth_config(&self) -> Result<Config> {
+        let network = AuthNetworkConfig::from_parts(
+            &self.public_origin,
+            self.allow_insecure_loopback,
+            &self.trusted_proxy_ips,
+            &self.trusted_proxy_cidrs,
+            None,
+        )?;
         build_auth_config_inner(
-            AuthOriginContext {
-                public_origin: &self.public_origin,
-                allow_insecure_loopback: self.allow_insecure_loopback,
-                trusted_proxy_ips: &self.trusted_proxy_ips,
-                trusted_proxy_cidrs: &self.trusted_proxy_cidrs,
-                s3_endpoint: None,
-            },
+            network,
             AuthConfigParts {
                 rbac: self.rbac.as_ref(),
                 mapping_files: &self.mapping_files,
@@ -180,9 +160,9 @@ pub struct RegistryAuthFileSettings {
 
 impl RegistryAuthFileSettings {
     /// Validate and build a [`Config`] using top-level gateway origin/proxy settings.
-    pub fn to_auth_config(&self, origin: AuthOriginContext<'_>) -> Result<Config> {
+    pub fn to_auth_config(&self, network: AuthNetworkConfig) -> Result<Config> {
         build_auth_config_inner(
-            origin,
+            network,
             AuthConfigParts {
                 rbac: self.rbac.as_ref(),
                 oidc: self.oidc.as_ref().map(OidcBuildInput::from_verifier),
@@ -206,9 +186,9 @@ pub struct WebdavAuthFileSettings {
 
 impl WebdavAuthFileSettings {
     /// Validate and build a [`Config`] using top-level gateway origin/proxy settings.
-    pub fn to_auth_config(&self, origin: AuthOriginContext<'_>) -> Result<Config> {
+    pub fn to_auth_config(&self, network: AuthNetworkConfig) -> Result<Config> {
         build_auth_config_inner(
-            origin,
+            network,
             AuthConfigParts {
                 rbac: self.rbac.as_ref(),
                 oidc: self.oidc.as_ref().map(OidcBuildInput::from_verifier),
@@ -268,9 +248,9 @@ impl Default for AuthFileSettings {
 
 impl AuthFileSettings {
     /// Validate and build a [`Config`] using top-level gateway origin/proxy settings.
-    pub fn to_auth_config(&self, origin: AuthOriginContext<'_>) -> Result<Config> {
+    pub fn to_auth_config(&self, network: AuthNetworkConfig) -> Result<Config> {
         build_auth_config_inner(
-            origin,
+            network,
             AuthConfigParts {
                 rbac: self.rbac.as_ref(),
                 oidc: self.oidc.as_ref().map(OidcBuildInput::from_client),
@@ -340,21 +320,10 @@ impl<'a> OidcBuildInput<'a> {
 }
 
 fn build_auth_config_inner(
-    origin: AuthOriginContext<'_>,
+    network: AuthNetworkConfig,
     parts: AuthConfigParts<'_>,
 ) -> Result<Config> {
-    let mut cfg = Config::new(origin.public_origin)?;
-    cfg.allow_insecure_loopback = origin.allow_insecure_loopback;
-    cfg.s3_endpoint = origin.s3_endpoint.map(str::to_owned);
-    cfg.trusted_proxy_ips = origin.trusted_proxy_ips.to_vec();
-    cfg.trusted_proxy_cidrs = origin
-        .trusted_proxy_cidrs
-        .iter()
-        .map(|c| {
-            c.parse()
-                .map_err(|e| Error::invalid_input("invalid trusted proxy CIDR", e))
-        })
-        .collect::<Result<_>>()?;
+    let mut cfg = Config::from_network(network);
     if let Some(secs) = parts.session_ttl_seconds {
         cfg.session_ttl = Duration::from_secs(secs);
     }
@@ -557,7 +526,7 @@ mod tests {
             }),
         };
         assert_eq!(
-            reg.to_auth_config(AuthOriginContext::new("https://registry.gamja.local"))?
+            reg.to_auth_config(AuthNetworkConfig::new("https://registry.gamja.local")?)?
                 .oidc
                 .unwrap()
                 .allowed_algorithms,
@@ -586,8 +555,8 @@ mod tests {
             }],
             ..Default::default()
         };
-        let mut ctx = AuthOriginContext::new("https://console.gamja.local");
-        ctx.s3_endpoint = Some("https://s3.gamja.local");
+        let mut ctx = AuthNetworkConfig::new("https://console.gamja.local")?;
+        ctx.s3_endpoint = Some("https://s3.gamja.local".into());
         let cfg = full.to_auth_config(ctx)?;
         assert_eq!(
             (cfg.session_ttl.as_secs(), cfg.credential_max_ttl.as_secs()),
@@ -647,13 +616,13 @@ mod tests {
             ..Default::default()
         };
         let err = settings
-            .to_auth_config(AuthOriginContext {
-                public_origin: "http://127.0.0.1:8080",
-                allow_insecure_loopback: true,
-                s3_endpoint: None,
-                trusted_proxy_ips: &[],
-                trusted_proxy_cidrs: &[],
-            })
+            .to_auth_config(AuthNetworkConfig::from_parts(
+                "http://127.0.0.1:8080",
+                true,
+                &[],
+                &[],
+                None,
+            )?)
             .err()
             .expect("invalid mapping JSON must fail");
         let _ = std::fs::remove_file(&bad_mapping);
@@ -662,16 +631,16 @@ mod tests {
         assert!(msg.contains("invalid identity mapping JSON"), "{msg}");
         assert!(msg.contains("line 1"), "{msg}");
 
-        let cidr_err = AuthFileSettings::default()
-            .to_auth_config(AuthOriginContext {
-                public_origin: "http://127.0.0.1:8080",
-                allow_insecure_loopback: true,
-                s3_endpoint: None,
-                trusted_proxy_ips: &[],
-                trusted_proxy_cidrs: &["not-a-cidr".into()],
-            })
-            .err()
-            .expect("invalid CIDR must fail");
+        let cidr_err = AuthNetworkConfig::from_parts(
+            "http://127.0.0.1:8080",
+            true,
+            &[],
+            &["not-a-cidr".into()],
+            None,
+        )
+        .and_then(|net| AuthFileSettings::default().to_auth_config(net))
+        .err()
+        .expect("invalid CIDR must fail");
         assert!(matches!(cidr_err, Error::InvalidInput(_)));
         assert!(
             cidr_err.to_string().contains("invalid trusted proxy CIDR:"),

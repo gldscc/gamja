@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
+use contracts::files::FileKind;
 use contracts::{BlobPort, MAX_OBJECT_BATCH, NamespacePort, ObjectService};
-use filesystem::model::Kind;
 use model::{Error, ObjectPage, Result};
 
 use crate::{FileObjects, map_error};
@@ -74,7 +74,7 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
                 }
                 Err(error) => return Err(map_error(error)),
             };
-            if attributes.kind == Kind::Directory {
+            if attributes.kind == FileKind::Directory {
                 if path.starts_with(prefix)
                     || prefix
                         .strip_prefix(path.as_str())
@@ -86,7 +86,7 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
                         path_len: path.len(),
                     });
                 }
-            } else if attributes.kind == Kind::File
+            } else if attributes.kind == FileKind::File
                 && path.starts_with(prefix)
                 && after.is_none_or(|after| path.as_str() > after)
                 && (candidates.len() < candidate_limit

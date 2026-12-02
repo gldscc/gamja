@@ -1,4 +1,5 @@
 use crate::{FileSystem, format::*, model::*};
+use contracts::files::{EntryCondition, FileKind};
 use contracts::{BlobPort, NamespacePort};
 
 use super::common::*;
@@ -40,7 +41,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             if let Some(condition) = condition {
                 crate::object::check_condition(condition, Some(&node))?;
             }
-            if node.attrs.kind == Kind::Directory {
+            if node.attrs.kind == FileKind::Directory {
                 if !is_empty(&tx, inode)? {
                     return Err(Error::NotEmpty);
                 }
@@ -75,7 +76,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             let tx = self.begin_write()?;
             let mut parent_node = directory(&tx, parent)?;
             let mut node = node_in(&tx, inode)?;
-            if node.attrs.kind == Kind::Directory {
+            if node.attrs.kind == FileKind::Directory {
                 return Err(Error::Permission);
             }
             if node.attrs.nlink == 0 {

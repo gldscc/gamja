@@ -1,5 +1,6 @@
 use super::*;
 use crate::directory::common::*;
+use contracts::files::{DirEntry, EntryCondition, FileAttributes, FileKind, FileSetAttributes};
 use std::{
     collections::VecDeque,
     io::{self, Read},
@@ -13,7 +14,7 @@ impl Drop for Active<'_> {
 }
 struct Input<'a, M, B> {
     fs: &'a FileSystem<M, B>,
-    a: Attributes,
+    a: FileAttributes,
     offset: u64,
     cancel: &'a AtomicBool,
 }
@@ -48,12 +49,12 @@ struct Frame {
     generation: u64,
     change: u64,
     after: Option<String>,
-    pending: VecDeque<DirectoryEntry>,
+    pending: VecDeque<DirEntry>,
     eof: bool,
 }
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// Build privately with bounded DFS state, then replace the collection in one durable root.
-    pub fn copy_tree(&self, edit: TreeEdit<'_>, cancel: &AtomicBool) -> Result<Attributes> {
+    pub fn copy_tree(&self, edit: TreeEdit<'_>, cancel: &AtomicBool) -> Result<FileAttributes> {
         self.require_approval_healthy()?;
         self.stages_active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -83,7 +84,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         result
     }
 
-    fn stage_copy_root(&self, edit: &TreeEdit<'_>) -> Result<(u64, Attributes)> {
+    fn stage_copy_root(&self, edit: &TreeEdit<'_>) -> Result<(u64, FileAttributes)> {
         let from = edit.source.parent;
         let source = edit.source.name;
         let to = edit.target.parent;
@@ -98,7 +99,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             let source_id = entry(&tx, from, source)?.ok_or(Error::NotFound)?.0;
             let src = node_in(&tx, source_id)?;
             crate::object::check_condition(edit.source.condition, Some(&src))?;
-            if src.attrs.kind != Kind::Directory {
+            if src.attrs.kind != FileKind::Directory {
                 return Err(Error::NotDirectory);
             }
             directory(&tx, to)?;
@@ -107,7 +108,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 .transpose()?;
             crate::object::check_condition(edit.target.condition, existing.as_ref())?;
             if let Some(existing) = existing {
-                if existing.attrs.kind != Kind::Directory {
+                if existing.attrs.kind != FileKind::Directory {
                     return Err(Error::NotDirectory);
                 }
                 let mut ancestor = source_id;
@@ -165,7 +166,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     fn populate_staged_tree(
         &self,
         root: u64,
-        source_attrs: &Attributes,
+        source_attrs: &FileAttributes,
         recursive: bool,
         cancel: &AtomicBool,
     ) -> Result<()> {
@@ -209,8 +210,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             let parent = frame.target;
             let a = self.getattr(child.inode)?;
             match a.kind {
-                Kind::Symlink => return Err(Error::Invalid),
-                Kind::Directory => {
+                FileKind::Symlink => return Err(Error::Invalid),
+                FileKind::Directory => {
                     if stack.len() >= 64 {
                         return Err(Error::Resource);
                     }
@@ -225,7 +226,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                         eof: false,
                     });
                 }
-                Kind::File => {
+                FileKind::File => {
                     self.copy_staged_file(parent, &child.name, &a, cancel)?;
                 }
             }
@@ -238,13 +239,13 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         root: u64,
         parent: u64,
         name: &str,
-        attrs: &Attributes,
+        attrs: &FileAttributes,
     ) -> Result<u64> {
         let child_target = self.create_node(
             parent,
             name,
-            Kind::Directory,
-            &SetAttributes {
+            FileKind::Directory,
+            &FileSetAttributes {
                 mode: Some(attrs.mode & 0o777),
                 uid: Some(attrs.uid),
                 gid: Some(attrs.gid),
@@ -279,7 +280,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         &self,
         parent: u64,
         name: &str,
-        attrs: &Attributes,
+        attrs: &FileAttributes,
         cancel: &AtomicBool,
     ) -> Result<()> {
         let (_, metadata) =
@@ -316,7 +317,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         edit: &TreeEdit<'_>,
         root: u64,
         cancel: &AtomicBool,
-    ) -> Result<Attributes> {
+    ) -> Result<FileAttributes> {
         let from = edit.source.parent;
         let source = edit.source.name;
         let to = edit.target.parent;
@@ -341,7 +342,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 existing.as_ref().map(|(_, _, node)| node),
             )?;
             if let Some((id, cookie, mut old)) = existing {
-                if old.attrs.kind != Kind::Directory {
+                if old.attrs.kind != FileKind::Directory {
                     return Err(Error::NotDirectory);
                 }
                 old.attrs.nlink = 0;

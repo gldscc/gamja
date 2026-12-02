@@ -1,6 +1,7 @@
 use crate::{FileSystem, model::*};
 use ::model::DatasetId;
 use contracts::NamespacePort;
+use contracts::files::{EntryCondition, FileKind, FileSetAttributes};
 use metadata::MetadataStore;
 use std::sync::Arc;
 
@@ -42,7 +43,7 @@ fn reopen(path: &std::path::Path) -> Fs {
     )
     .unwrap()
 }
-fn mk(fs: &Fs, parent: u64, name: &str, kind: Kind) -> u64 {
+fn mk(fs: &Fs, parent: u64, name: &str, kind: FileKind) -> u64 {
     fs.create_node(parent, name, kind, &Default::default(), None)
         .unwrap()
 }
@@ -51,7 +52,7 @@ fn mk(fs: &Fs, parent: u64, name: &str, kind: Kind) -> u64 {
 fn sparse_ranges_truncate_reextension_and_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let fs = setup(dir.path());
-    let inode = mk(&fs, 1, "file", Kind::File);
+    let inode = mk(&fs, 1, "file", FileKind::File);
     fs.write(inode, 65530, b"abcdefghijklmnop").unwrap();
     let mut read = vec![9; 65560];
     assert_eq!(fs.read(inode, 0, &mut read).unwrap(), 65546);
@@ -59,7 +60,7 @@ fn sparse_ranges_truncate_reextension_and_reopen() {
     for sz in [65533, 65560] {
         fs.setattr(
             inode,
-            &SetAttributes {
+            &FileSetAttributes {
                 size: Some(sz),
                 ..Default::default()
             },
@@ -86,14 +87,14 @@ fn stable_inode_rename_hardlink_unlink_open_and_receipt_scan() {
     let dir = tempfile::tempdir().unwrap();
     let fs = setup(dir.path());
     let (a, b) = (
-        mk(&fs, 1, "dir", Kind::Directory),
-        mk(&fs, 1, "dest", Kind::Directory),
+        mk(&fs, 1, "dir", FileKind::Directory),
+        mk(&fs, 1, "dest", FileKind::Directory),
     );
     let (child, replaced) = (
-        mk(&fs, a, "child", Kind::Directory),
-        mk(&fs, b, "empty", Kind::Directory),
+        mk(&fs, a, "child", FileKind::Directory),
+        mk(&fs, b, "empty", FileKind::Directory),
     );
-    let inode = mk(&fs, child, "file", Kind::File);
+    let inode = mk(&fs, child, "file", FileKind::File);
     fs.write(inode, 0, b"payload").unwrap();
     let g = fs.getattr(inode).unwrap().generation;
     let nl = |fs: &Fs, i| fs.getattr(i).unwrap().nlink;
@@ -142,7 +143,7 @@ fn stable_inode_rename_hardlink_unlink_open_and_receipt_scan() {
     assert!(matches!(fs.getattr(inode), Err(Error::Stale)));
 
     // Dirty block for missing inode is rejected by snapshot receipt scan.
-    let scanned = mk(&fs, 1, "scanned", Kind::File);
+    let scanned = mk(&fs, 1, "scanned", FileKind::File);
     fs.write(scanned, 0, b"first").unwrap();
     fs.write(scanned, BLOCK_BYTES as u64, b"second").unwrap();
     let tx = fs.database.begin_write().unwrap();
@@ -229,17 +230,19 @@ fn directory_symlinks_export_identity_and_recovery_backlog_validation() {
     }
     drop(reopened);
 
-    let sa = SetAttributes {
+    let sa = FileSetAttributes {
         symlink_target: Some("../target".into()),
         ..Default::default()
     };
-    let sym = fs.create_node(1, "sym", Kind::Symlink, &sa, None).unwrap();
+    let sym = fs
+        .create_node(1, "sym", FileKind::Symlink, &sa, None)
+        .unwrap();
     assert_eq!(fs.readlink(sym).unwrap(), "../target");
     let excl = fs
         .create_node(
             1,
             "exclusive",
-            Kind::File,
+            FileKind::File,
             &Default::default(),
             Some([7; 8]),
         )
@@ -248,7 +251,7 @@ fn directory_symlinks_export_identity_and_recovery_backlog_validation() {
         fs.create_node(
             1,
             "exclusive",
-            Kind::File,
+            FileKind::File,
             &Default::default(),
             Some([7; 8])
         )
@@ -259,19 +262,19 @@ fn directory_symlinks_export_identity_and_recovery_backlog_validation() {
         fs.create_node(
             1,
             "exclusive",
-            Kind::File,
+            FileKind::File,
             &Default::default(),
             Some([8; 8])
         )
         .is_err()
     );
     assert!(
-        fs.create_node(1, "../escape", Kind::File, &Default::default(), None)
+        fs.create_node(1, "../escape", FileKind::File, &Default::default(), None)
             .is_err()
     );
 
     for i in 0..35 {
-        mk(&fs, 1, &format!("entry-{i:02}"), Kind::File);
+        mk(&fs, 1, &format!("entry-{i:02}"), FileKind::File);
     }
     let (mut cursor, mut ids) = (0, Vec::new());
     loop {

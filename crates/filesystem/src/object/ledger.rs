@@ -4,6 +4,7 @@ use ::model::{
     ChunkId, FileReference, MAX_PUBLICATION_RESULT_BYTES, ObjectInfo, PublicationRequest,
     decode_publication_result, encode_publication_result,
 };
+use contracts::files::FileAttributes;
 use contracts::{BlobPort, NamespacePort};
 use kv::WriteTransaction;
 
@@ -46,7 +47,7 @@ pub(crate) fn commit_in(
     tx: &WriteTransaction<'_>,
     export_id: [u8; 16],
     request: &PublicationRequest,
-    attributes: &Attributes,
+    attributes: &FileAttributes,
     hash: ChunkId,
 ) -> Result<ObjectInfo> {
     let object = ObjectInfo::from_file(

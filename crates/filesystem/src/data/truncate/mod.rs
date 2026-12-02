@@ -1,8 +1,9 @@
 use crate::{FileSystem, format::*, model::*};
+use contracts::files::{FileKind, FileSetAttributes};
 use contracts::{BlobPort, NamespacePort};
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
-    pub fn setattr(&self, inode: u64, attributes: &SetAttributes) -> Result<()> {
+    pub fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> Result<()> {
         if attributes.symlink_target.is_some()
             || attributes.atime.is_some_and(|t| t.nanos >= 1_000_000_000)
             || attributes.mtime.is_some_and(|t| t.nanos >= 1_000_000_000)
@@ -16,7 +17,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 .map_err(|_| Error::Resource)?;
             self.finish_truncate(inode)?;
             let node = self.node(inode)?;
-            if attributes.size.is_some() && node.attrs.kind != Kind::File {
+            if attributes.size.is_some() && node.attrs.kind != FileKind::File {
                 return Err(Error::Invalid);
             }
             let mut prepared = Vec::new();

@@ -1,4 +1,5 @@
 //! Independent NFSWolf v4 client codecs exercise the TCP server, not its own request parser.
+use contracts::files::{DirEntry, DirPage, FileAttributes, FileKind, FileSetAttributes, FileTime};
 use nfs::{
     Config, RunningServer, Server,
     filesystem::*,
@@ -51,7 +52,7 @@ impl WriteGate {
 
 #[derive(Clone)]
 pub struct Node {
-    pub attrs: Attributes,
+    pub attrs: FileAttributes,
     pub parent: u64,
     pub bytes: Vec<u8>,
     pub children: BTreeMap<String, u64>,
@@ -157,14 +158,17 @@ fn apply_write(node: &mut Node, off: u64, data: &[u8]) {
     node.attrs.change += 1;
 }
 impl nfs::PreparedWriteBatch for ReadyWrites {
-    fn publish(self: Box<Self>, check: &dyn Fn(&Attributes) -> Result<()>) -> Result<Vec<usize>> {
+    fn publish(
+        self: Box<Self>,
+        check: &dyn Fn(&FileAttributes) -> Result<()>,
+    ) -> Result<Vec<usize>> {
         self.publish_group(check).map_err(|f| match f {
             WriteGroupError::Rejected { error, .. } | WriteGroupError::Failed(error) => error,
         })
     }
     fn publish_group(
         self: Box<Self>,
-        check: &dyn Fn(&Attributes) -> Result<()>,
+        check: &dyn Fn(&FileAttributes) -> Result<()>,
     ) -> WriteGroupResult {
         let mut ns = self.nodes.lock().unwrap();
         for &(inode, _, _) in &self.writes {
@@ -198,12 +202,12 @@ impl nfs::PreparedWriteBatch for ReadyWrites {
 
 impl MemoryFs {
     pub fn new() -> Self {
-        let t = Time::default();
+        let t = FileTime::default();
         let root = Node {
-            attrs: Attributes {
+            attrs: FileAttributes {
                 inode: 1,
                 generation: 1,
-                kind: Kind::Directory,
+                kind: FileKind::Directory,
                 size: 0,
                 mode: 0o755,
                 uid: 1000,
@@ -264,7 +268,7 @@ impl FileSystem for MemoryFs {
     fn root(&self) -> u64 {
         1
     }
-    fn getattr(&self, inode: u64) -> Result<Attributes> {
+    fn getattr(&self, inode: u64) -> Result<FileAttributes> {
         self.getattr_calls.fetch_add(1, Ordering::Relaxed);
         let hook = self.getattr_hook.lock().unwrap().clone();
         if let Some(h) = hook {
@@ -298,7 +302,7 @@ impl FileSystem for MemoryFs {
             .ok_or(NfsError(wire::NOENT))?
             .parent)
     }
-    fn readdir(&self, dir: u64, after: u64, limit: usize) -> Result<DirectoryPage> {
+    fn readdir(&self, dir: u64, after: u64, limit: usize) -> Result<DirPage> {
         let ns = self.nodes.lock().unwrap();
         let node = ns.get(&dir).ok_or(NfsError(wire::NOENT))?;
         let entries: Vec<_> = node
@@ -307,21 +311,21 @@ impl FileSystem for MemoryFs {
             .enumerate()
             .filter(|(i, _)| (*i as u64 + 1) > after)
             .take(limit)
-            .map(|(i, (name, &inode))| DirectoryEntry {
+            .map(|(i, (name, &inode))| DirEntry {
                 cookie: i as u64 + 1,
                 name: name.clone(),
                 inode,
             })
             .collect();
         let eof = entries.last().map_or(after, |e| e.cookie) >= node.children.len() as u64;
-        Ok(DirectoryPage { entries, eof })
+        Ok(DirPage { entries, eof })
     }
     fn create(
         &self,
         dir: u64,
         name: &str,
-        kind: Kind,
-        set: &SetAttributes,
+        kind: FileKind,
+        set: &FileSetAttributes,
         ver: Option<[u8; 8]>,
     ) -> Result<u64> {
         let mut ns = self.nodes.lock().unwrap();
@@ -534,7 +538,7 @@ impl FileSystem for MemoryFs {
             Ok(writes.iter().map(|(_, b)| b.len()).collect())
         })
     }
-    fn setattr(&self, inode: u64, set: &SetAttributes) -> Result<()> {
+    fn setattr(&self, inode: u64, set: &FileSetAttributes) -> Result<()> {
         let mut ns = self.nodes.lock().unwrap();
         let n = ns.get_mut(&inode).ok_or(NfsError(wire::NOENT))?;
         if let Some(sz) = set.size {

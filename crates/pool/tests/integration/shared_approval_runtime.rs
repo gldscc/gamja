@@ -1,5 +1,6 @@
 use crate::support::{CountingSink, Workers, create_image, read_object};
 use bytes::Bytes;
+use contracts::files::{FileKind, FileSetAttributes};
 use contracts::{
     admission::Credits,
     block::{
@@ -9,10 +10,7 @@ use contracts::{
     puts::PutPreparation,
     routing::{OwnerEpoch, ShardId},
 };
-use filesystem::{
-    BLOCK_BYTES,
-    model::{Error as FsError, Kind, SetAttributes},
-};
+use filesystem::{BLOCK_BYTES, model::Error as FsError};
 use model::{ChunkId, DatasetId, Error, ObjectCondition, PublicationRequest, Result, io::Class};
 use pool::{
     OfflinePool, Pool, SYSTEM_DATASET,
@@ -66,8 +64,8 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
             .create_node(
                 files.root(),
                 "f",
-                Kind::File,
-                &SetAttributes::default(),
+                FileKind::File,
+                &FileSetAttributes::default(),
                 None,
             )
             .map_err(|e| Error::Backend(Box::new(e)))?;
@@ -397,8 +395,8 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
             .create_node(
                 files.root(),
                 "alpha",
-                Kind::File,
-                &SetAttributes::default(),
+                FileKind::File,
+                &FileSetAttributes::default(),
                 None,
             )
             .map_err(|e| Error::Backend(Box::new(e)))?;
@@ -439,7 +437,7 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
         files
             .setattr(
                 inode,
-                &SetAttributes {
+                &FileSetAttributes {
                     size: Some(5),
                     ..Default::default()
                 },
@@ -458,8 +456,8 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
             .create_node(
                 files.root(),
                 "ghost",
-                Kind::File,
-                &SetAttributes::default(),
+                FileKind::File,
+                &FileSetAttributes::default(),
                 None,
             )
             .map_err(|e| Error::Backend(Box::new(e)))?;
@@ -686,8 +684,8 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
         .create_node(
             files.root(),
             "note.txt",
-            Kind::File,
-            &SetAttributes::default(),
+            FileKind::File,
+            &FileSetAttributes::default(),
             None,
         )
         .map_err(|e| Error::Backend(Box::new(e)))?;

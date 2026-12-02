@@ -1,7 +1,8 @@
 use crate::{FileSystem, format::*, model::*};
+use contracts::files::{DirEntry, DirPage, FileKind};
 use contracts::{BlobPort, NamespacePort};
 
-pub(crate) fn decode_named_entry(key: &[u8], value: &[u8]) -> Result<DirectoryEntry> {
+pub(crate) fn decode_named_entry(key: &[u8], value: &[u8]) -> Result<DirEntry> {
     if !(9..=263).contains(&key.len()) || value.len() != 16 {
         return Err(corrupt("invalid directory entry"));
     }
@@ -9,7 +10,7 @@ pub(crate) fn decode_named_entry(key: &[u8], value: &[u8]) -> Result<DirectoryEn
         .map_err(|_| corrupt("invalid directory name"))?
         .to_owned();
     let mut cursor = ::model::binary::ByteCursor::new(value);
-    Ok(DirectoryEntry {
+    Ok(DirEntry {
         inode: cursor.read_u64_be()?,
         cookie: cursor.read_u64_be()?,
         name,
@@ -17,17 +18,12 @@ pub(crate) fn decode_named_entry(key: &[u8], value: &[u8]) -> Result<DirectoryEn
 }
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
-    pub fn readdir_names(
-        &self,
-        inode: u64,
-        after: Option<&str>,
-        limit: usize,
-    ) -> Result<DirectoryPage> {
+    pub fn readdir_names(&self, inode: u64, after: Option<&str>, limit: usize) -> Result<DirPage> {
         self.require_approval_healthy()?;
         if limit == 0 || limit > 128 || after.is_some_and(|s| s.len() > 255 || s.contains('/')) {
             return Err(Error::Invalid);
         }
-        if self.node(inode)?.attrs.kind != Kind::Directory {
+        if self.node(inode)?.attrs.kind != FileKind::Directory {
             return Err(Error::NotDirectory);
         }
         let tx = self.database.begin_read().map_err(backend)?;
@@ -59,7 +55,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if !eof {
             entries.pop();
         }
-        Ok(DirectoryPage { entries, eof })
+        Ok(DirPage { entries, eof })
     }
     pub fn lookup(&self, parent: u64, name: &str) -> Result<u64> {
         self.require_approval_healthy()?;
@@ -73,7 +69,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         name: &str,
     ) -> Result<u64> {
         let node = self.node_at(tx, parent)?;
-        if node.attrs.kind != Kind::Directory {
+        if node.attrs.kind != FileKind::Directory {
             return Err(Error::NotDirectory);
         }
         if name == "." {
@@ -94,12 +90,12 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         }
         Ok(::model::binary::read_u64_be(&b[..8])?)
     }
-    pub fn readdir(&self, inode: u64, after: u64, limit: usize) -> Result<DirectoryPage> {
+    pub fn readdir(&self, inode: u64, after: u64, limit: usize) -> Result<DirPage> {
         self.require_approval_healthy()?;
         if limit == 0 || limit > 128 {
             return Err(Error::Invalid);
         }
-        if self.node(inode)?.attrs.kind != Kind::Directory {
+        if self.node(inode)?.attrs.kind != FileKind::Directory {
             return Err(Error::NotDirectory);
         }
         let tx = self.database.begin_read().map_err(backend)?;
@@ -127,7 +123,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             let name = std::str::from_utf8(&data[8..])
                 .map_err(|_| corrupt("invalid directory name"))?
                 .to_owned();
-            entries.push(DirectoryEntry {
+            entries.push(DirEntry {
                 cookie,
                 name,
                 inode: child,
@@ -140,6 +136,6 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if !eof {
             entries.pop();
         }
-        Ok(DirectoryPage { entries, eof })
+        Ok(DirPage { entries, eof })
     }
 }

@@ -1,6 +1,7 @@
 use super::*;
 use crate::tests::blob::TestBlob;
 use ::model::{ChunkId, DatasetId, OperationDecision, OperationId};
+use contracts::files::{FileAttributes, FileKind, FileSetAttributes, FileTime};
 use contracts::frames::{Bytes, FrameCredit, FrameSink, VerifiedBlobSource};
 use metadata::MetadataStore;
 use std::io::{Read, Write};
@@ -68,14 +69,20 @@ impl FrameSink for NoRead {
     }
 }
 
-fn create_file<B: BlobPort>(files: &FileSystem<MetadataStore, B>, name: &str) -> Attributes {
+fn create_file<B: BlobPort>(files: &FileSystem<MetadataStore, B>, name: &str) -> FileAttributes {
     let i = files
-        .create_node(files.root(), name, Kind::File, &Default::default(), None)
+        .create_node(
+            files.root(),
+            name,
+            FileKind::File,
+            &Default::default(),
+            None,
+        )
         .unwrap();
     files
         .setattr(
             i,
-            &SetAttributes {
+            &FileSetAttributes {
                 size: Some(2 * BLOCK_BYTES as u64),
                 ..Default::default()
             },
@@ -87,7 +94,7 @@ fn create_file<B: BlobPort>(files: &FileSystem<MetadataStore, B>, name: &str) ->
 #[test]
 fn approved_write_bounds_projection_staging_and_foreign_receipt_rejection() {
     // 1. ApprovedWrite::end bounds & overflow checks.
-    let ts = |seconds| Time { seconds, nanos: 0 };
+    let ts = |seconds| FileTime { seconds, nanos: 0 };
     let base = ApprovedWrite {
         inode: 2,
         generation: 1,
@@ -148,7 +155,7 @@ fn approved_write_bounds_projection_staging_and_foreign_receipt_rejection() {
         .create_node(
             files.root(),
             "sparse",
-            Kind::File,
+            FileKind::File,
             &Default::default(),
             None,
         )

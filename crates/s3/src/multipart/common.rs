@@ -1,15 +1,16 @@
 //! Shared multipart validation, checksums, composite ETag assembly, and S3 DTO builders.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use base64::Engine;
+use contracts::object_meta::ObjectMeta;
 use md5::{Digest as _, Md5};
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 use sha2::Sha256;
 
 use super::{Session, StoredPart};
 use crate::{
-    object::{ObjectMeta, reject_unsupported_headers, timestamp, validate_body, validate_metadata},
+    object::{reject_unsupported_headers, timestamp, validate_body, validate_metadata},
     server::{StagedBody, internal, safe_id},
 };
 
@@ -27,7 +28,7 @@ pub(super) struct NewSessionParams {
     pub(super) created: u64,
     pub(super) content_type: Option<String>,
     pub(super) content_encoding: Option<String>,
-    pub(super) metadata: HashMap<String, String>,
+    pub(super) metadata: BTreeMap<String, String>,
     pub(super) checksum_algorithm: Option<ChecksumAlgorithm>,
 }
 
@@ -35,7 +36,7 @@ pub(super) fn validate_create_request(
     headers: &http::HeaderMap,
     key: &str,
     content_encoding: Option<&str>,
-    metadata: &HashMap<String, String>,
+    metadata: &BTreeMap<String, String>,
 ) -> S3Result<Option<String>> {
     reject_unsupported_headers(headers)?;
     let content_encoding = crate::object::encoding::request(content_encoding, headers, false)?;
@@ -94,8 +95,8 @@ pub(super) fn validate_upload_part_request(req: &S3Request<UploadPartInput>) -> 
     safe_id(&req.input.upload_id)
 }
 
-pub(super) fn staged_checksums(staged: &StagedBody) -> HashMap<String, String> {
-    let mut checksums = HashMap::from([
+pub(super) fn staged_checksums(staged: &StagedBody) -> BTreeMap<String, String> {
+    let mut checksums = BTreeMap::from([
         (
             "crc32".to_owned(),
             base64::engine::general_purpose::STANDARD.encode(staged.crc32.to_be_bytes()),
@@ -123,7 +124,7 @@ pub(super) fn validate_staged_part(
     content_length: Option<i64>,
     headers: &http::HeaderMap,
     trailing_headers: Option<s3s::TrailingHeaders>,
-) -> S3Result<(String, HashMap<String, String>)> {
+) -> S3Result<(String, BTreeMap<String, String>)> {
     if content_length.is_some_and(|length| length < 0 || length as u64 != staged.bytes) {
         return Err(s3s::s3_error!(IncompleteBody));
     }
@@ -133,7 +134,7 @@ pub(super) fn validate_staged_part(
 
 pub(super) fn upload_part_output(
     etag: String,
-    checksums: &HashMap<String, String>,
+    checksums: &BTreeMap<String, String>,
 ) -> S3Response<UploadPartOutput> {
     S3Response::new(UploadPartOutput {
         e_tag: Some(ETag::Strong(etag)),
@@ -183,7 +184,7 @@ impl RequestChecksums {
             || self.sha256.is_some()
     }
 
-    pub(super) fn verify_full(&self, actual: &HashMap<String, String>) -> S3Result<()> {
+    pub(super) fn verify_full(&self, actual: &BTreeMap<String, String>) -> S3Result<()> {
         for (name, expected) in self.named() {
             if let Some(expected) = expected
                 && actual.get(name) != Some(expected)
@@ -346,7 +347,7 @@ pub(super) fn complete_output(
     bucket: String,
     key: String,
     etag: String,
-    checksums: &HashMap<String, String>,
+    checksums: &BTreeMap<String, String>,
 ) -> S3Response<CompleteMultipartUploadOutput> {
     S3Response::new(CompleteMultipartUploadOutput {
         bucket: Some(bucket),

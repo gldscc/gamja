@@ -1,10 +1,11 @@
 use super::*;
 use crate::{
-    filesystem::{FileSystem, Kind, SetAttributes},
+    filesystem::FileSystem,
     rpc,
     server::{self, Config, Server},
     state::{Lock, LockRange, Open, OwnerKey},
 };
+use contracts::files::{FileKind, FileSetAttributes};
 use nfs_v4::{ArgOp, AttrRequest, CompoundArgs, CompoundRes, ResOpData};
 use onc_xdr::{Pack, Unpack};
 use std::{
@@ -36,7 +37,13 @@ impl Fixture {
         let fs = Arc::new(MemoryFs::new());
         fs.pair_supported.store(supported, Ordering::Relaxed);
         let inode = fs
-            .create(1, "file", Kind::File, &SetAttributes::default(), None)
+            .create(
+                1,
+                "file",
+                FileKind::File,
+                &FileSetAttributes::default(),
+                None,
+            )
             .unwrap();
         let mut cfg = Config::new(dir.path().join("state"));
         (cfg.max_io_bytes, cfg.max_record_bytes) = (bytes as u32, bytes + 4096);

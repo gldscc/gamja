@@ -2,8 +2,9 @@
 use crate::{
     ApprovedView, FileSystem,
     format::{backend, corrupt},
-    model::{Attributes, Result},
+    model::Result,
 };
+use contracts::files::FileAttributes;
 use std::sync::Arc;
 
 /// Scope of a COW mutation barrier relative to pending Files journal approvals.
@@ -26,7 +27,7 @@ pub enum ApprovedWriteOutcome {
 }
 
 /// Pure attribute check evaluated against the selected projected inode state.
-pub type ApprovedWriteCheck = Box<dyn Fn(&Attributes) -> Result<()> + Send>;
+pub type ApprovedWriteCheck = Box<dyn Fn(&FileAttributes) -> Result<()> + Send>;
 
 /// Port implemented by a Pool's shared approval runtime for one `FileSystem` dataset.
 ///
