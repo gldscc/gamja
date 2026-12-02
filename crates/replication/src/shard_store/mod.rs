@@ -12,11 +12,12 @@ pub use header::LocalShardEntry;
 use contracts::replication::{ReplicaId, ShardKey};
 use header::{HEADER_BYTES, parse_shard_filename, read_header_and_check_len};
 use io::{ensure_dir, sweep_orphans};
-use model::{CachePadded, Error, Result};
+use model::{CachePadded, Result};
+use parking_lot::{Mutex, MutexGuard};
 use std::{
     fs::{self, File},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::UNIX_EPOCH,
 };
 use volume::Store;
@@ -82,7 +83,7 @@ impl LocalShardStore {
                 let Some(key) = parse_shard_filename(name) else {
                     continue;
                 };
-                let _stripe_lock = self.lock_stripe(key)?;
+                let _stripe_lock = self.lock_stripe(key);
                 let path = item.path();
                 let mut file = match File::open(&path) {
                     Ok(file) => file,
@@ -145,14 +146,12 @@ impl LocalShardStore {
         Ok((count, bytes))
     }
 
-    pub(super) fn lock_stripe(&self, key: ShardKey) -> Result<std::sync::MutexGuard<'_, ()>> {
+    pub(super) fn lock_stripe(&self, key: ShardKey) -> MutexGuard<'_, ()> {
         let idx = (usize::from(key.segment.0[0])
             ^ usize::from(key.segment.0[15])
             ^ usize::from(key.shard_index))
             % LOCK_STRIPES;
-        self.locks[idx]
-            .lock()
-            .map_err(|_| Error::OutcomeUnknown("local shard store lock poisoned".into()))
+        self.locks[idx].lock()
     }
 }
 

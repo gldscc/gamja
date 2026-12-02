@@ -88,7 +88,7 @@ impl ShardStore for LocalShardStore {
 
     fn put_shard(&self, meta: ShardMeta, input: &mut dyn Read) -> Result<()> {
         meta.validate()?;
-        let _stripe_lock = self.lock_stripe(meta.key)?;
+        let _stripe_lock = self.lock_stripe(meta.key);
         let final_path = self.shard_path(meta.key);
         let bucket_dir = final_path.parent().ok_or(Error::InvalidArgument(
             "shard path must have a bucket parent directory",
@@ -168,7 +168,7 @@ impl ShardStore for LocalShardStore {
 
     fn get_shard(&self, key: ShardKey, output: &mut dyn Write) -> Result<ShardMeta> {
         key.validate()?;
-        let _stripe_lock = self.lock_stripe(key)?;
+        let _stripe_lock = self.lock_stripe(key);
         let (mut file, meta) = self.open_shard_with_meta(key)?;
         let _mem = self.store.reserve_memory(STRIPE_CHUNK_BYTES)?;
         let mut buf = vec![0u8; STRIPE_CHUNK_BYTES];
@@ -203,7 +203,7 @@ impl ShardStore for LocalShardStore {
         output: &mut dyn Write,
     ) -> Result<ShardMeta> {
         key.validate()?;
-        let _stripe_lock = self.lock_stripe(key)?;
+        let _stripe_lock = self.lock_stripe(key);
         let (mut file, meta) = self.open_shard_with_meta(key)?;
         let end = offset
             .checked_add(length)
@@ -234,7 +234,7 @@ impl ShardStore for LocalShardStore {
 
     fn head_shard(&self, key: ShardKey, verify_checksum: bool) -> Result<ShardMeta> {
         key.validate()?;
-        let _stripe_lock = self.lock_stripe(key)?;
+        let _stripe_lock = self.lock_stripe(key);
         let (mut file, meta) = self.open_shard_with_meta(key)?;
         if verify_checksum {
             self.scrub_file(&mut file, &meta)?;
@@ -244,7 +244,7 @@ impl ShardStore for LocalShardStore {
 
     fn delete_shard(&self, key: ShardKey) -> Result<()> {
         key.validate()?;
-        let _stripe_lock = self.lock_stripe(key)?;
+        let _stripe_lock = self.lock_stripe(key);
         let path = self.shard_path(key);
         match fs::remove_file(&path) {
             Ok(()) => {

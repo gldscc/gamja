@@ -27,13 +27,7 @@ impl BitRotScrubber {
             return Ok(report);
         }
 
-        let after = {
-            let cursors = self
-                .cursors
-                .lock()
-                .map_err(|_| Error::OutcomeUnknown("scrub cursor lock poisoned".into()))?;
-            cursors.stripe_after
-        };
+        let after = self.cursors.lock().stripe_after;
 
         let mut batch = manifests.list_manifests(after, self.config.max_stripes_per_tick)?;
         if batch.is_empty() && after.is_some() {
@@ -45,13 +39,7 @@ impl BitRotScrubber {
         } else {
             batch.last().map(|m| m.segment)
         };
-        {
-            let mut cursors = self
-                .cursors
-                .lock()
-                .map_err(|_| Error::OutcomeUnknown("scrub cursor lock poisoned".into()))?;
-            cursors.stripe_after = next_cursor;
-        }
+        self.cursors.lock().stripe_after = next_cursor;
 
         let reader = ErasureReader::borrowed(self.storage.raw_volume_store(), stores);
         for manifest in batch {

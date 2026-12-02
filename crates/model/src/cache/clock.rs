@@ -1,18 +1,19 @@
-//! Zero-`unsafe`, zero-external-dependency bounded CLOCK (Second-Chance) cache.
+//! Bounded CLOCK (Second-Chance) cache and cache-line-padded sharded wrapper.
 //!
 //! [`ClockCache::get`] takes `&self` and updates only a per-entry [`AtomicBool`]
 //! reference bit, allowing `RwLock<ClockCache<K, V>>` read hits to scale
 //! concurrently across all cores without write-lock upgrades.
 
+use super::shard_index;
 use crate::{
     CachePadded, RwLockExt,
     time::{Clock, SystemClock},
 };
 use std::{
     borrow::Borrow,
-    collections::{HashMap, hash_map::DefaultHasher},
+    collections::HashMap,
     fmt,
-    hash::{Hash, Hasher},
+    hash::Hash,
     sync::{
         Arc, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, Ordering},
@@ -40,11 +41,18 @@ pub struct ClockCache<K, V> {
 impl<K: Eq + Hash, V> ClockCache<K, V> {
     /// Creates a bounded cache retaining at most `capacity.max(1)` entries.
     pub fn new(capacity: usize) -> Self {
+        Self::with_capacity_hint(capacity, capacity.clamp(1, 256))
+    }
+
+    /// Creates a bounded cache retaining at most `capacity.max(1)` entries,
+    /// preallocating up to `initial_cap.min(capacity.max(1))` backing slots.
+    pub fn with_capacity_hint(capacity: usize, initial_cap: usize) -> Self {
         let cap = capacity.max(1);
+        let hint = initial_cap.min(cap);
         Self {
             capacity: cap,
-            index: HashMap::with_capacity(cap.min(256)),
-            slots: Vec::with_capacity(cap.min(256)),
+            index: HashMap::with_capacity(hint),
+            slots: Vec::with_capacity(hint),
             free: Vec::new(),
             hand: 0,
         }
@@ -68,6 +76,27 @@ impl<K: Eq + Hash, V> ClockCache<K, V> {
         self.index.is_empty()
     }
 
+    /// Returns `true` if `key` is present without modifying its reference bit.
+    #[inline]
+    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        self.index.contains_key(key)
+    }
+
+    /// Looks up `key` without modifying its CLOCK reference bit.
+    #[inline]
+    pub fn peek<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let idx = *self.index.get(key)?;
+        self.slots.get(idx)?.as_ref().map(|slot| &slot.value)
+    }
+
     /// Looks up `key` under a shared reference, setting the entry's reference bit.
     pub fn get<Q>(&self, key: &Q) -> Option<&V>
     where
@@ -78,6 +107,28 @@ impl<K: Eq + Hash, V> ClockCache<K, V> {
         let slot = self.slots.get(idx)?.as_ref()?;
         slot.referenced.store(true, Ordering::Relaxed);
         Some(&slot.value)
+    }
+
+    /// Looks up `key` and sets the CLOCK reference bit only when `pred` accepts the value.
+    pub(super) fn get_if<Q>(&self, key: &Q, pred: impl FnOnce(&V) -> bool) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Eq + Hash + ?Sized,
+    {
+        let idx = *self.index.get(key)?;
+        let slot = self.slots.get(idx)?.as_ref()?;
+        if !pred(&slot.value) {
+            return None;
+        }
+        slot.referenced.store(true, Ordering::Relaxed);
+        Some(&slot.value)
+    }
+
+    /// Iterates over all currently cached values without touching reference bits.
+    pub fn values(&self) -> impl Iterator<Item = &V> {
+        self.slots
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|entry| &entry.value))
     }
 
     /// Inserts or updates `(key, value)`, returning the previous value if `key` existed.
@@ -122,12 +173,44 @@ impl<K: Eq + Hash, V> ClockCache<K, V> {
         Some(slot.value)
     }
 
+    /// Retains only entries for which `keep(&key, &value)` returns `true`, returning the number
+    /// of evicted entries.
+    pub fn retain<F>(&mut self, mut keep: F) -> usize
+    where
+        F: FnMut(&K, &V) -> bool,
+    {
+        let mut removed = 0usize;
+        for idx in 0..self.slots.len() {
+            let evict = match self.slots[idx].as_ref() {
+                Some(slot) => !keep(&slot.key, &slot.value),
+                None => false,
+            };
+            if evict && let Some(slot) = self.slots[idx].take() {
+                self.index.remove(&slot.key);
+                self.free.push(idx);
+                removed += 1;
+            }
+        }
+        if self.index.is_empty() {
+            self.slots.clear();
+            self.free.clear();
+            self.hand = 0;
+        }
+        removed
+    }
+
     /// Drops all cached entries.
     pub fn clear(&mut self) {
         self.index.clear();
         self.slots.clear();
         self.free.clear();
         self.hand = 0;
+    }
+
+    pub(super) fn iter_values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+        self.slots
+            .iter_mut()
+            .filter_map(|slot| slot.as_mut().map(|entry| &mut entry.value))
     }
 
     fn evict_one(&mut self) {
@@ -259,22 +342,11 @@ impl<K: Eq + Hash, V> ShardedClockCache<K, V> {
     }
 
     #[inline]
-    fn shard_index<Q: Hash + ?Sized>(&self, key: &Q) -> usize {
-        if self.shard_mask == 0 {
-            return 0;
-        }
-        let mut hasher = DefaultHasher::new();
-        key.hash(&mut hasher);
-        let h = hasher.finish();
-        ((h ^ (h >> 32)) as usize) & self.shard_mask
-    }
-
-    #[inline]
     fn read_shard<Q: Hash + ?Sized>(
         &self,
         key: &Q,
     ) -> RwLockReadGuard<'_, ClockCache<K, CacheEntry<V>>> {
-        self.shards[self.shard_index(key)].read_or_recover()
+        self.shards[shard_index(key, self.shard_mask)].read_or_recover()
     }
 
     #[inline]
@@ -282,7 +354,7 @@ impl<K: Eq + Hash, V> ShardedClockCache<K, V> {
         &self,
         key: &Q,
     ) -> RwLockWriteGuard<'_, ClockCache<K, CacheEntry<V>>> {
-        self.shards[self.shard_index(key)].write_or_recover()
+        self.shards[shard_index(key, self.shard_mask)].write_or_recover()
     }
 
     #[inline]

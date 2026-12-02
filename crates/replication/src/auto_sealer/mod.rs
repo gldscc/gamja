@@ -19,6 +19,7 @@ use contracts::replication::{
 use model::{
     BandwidthBucket, Error, Result, STRIPE_CHUNK_BYTES, fs::ensure_private_dir as ensure_dir, io,
 };
+use parking_lot::Mutex;
 use placement::{ClusterMap, PlacementPolicy};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -26,7 +27,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},

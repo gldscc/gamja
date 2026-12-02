@@ -14,11 +14,12 @@ use contracts::{
     replication::{ReplicaId, ShardStore},
 };
 use model::{Error, Result, io};
+use parking_lot::Mutex;
 use replication::ManifestStore;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},

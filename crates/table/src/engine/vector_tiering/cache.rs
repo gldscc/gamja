@@ -1,13 +1,6 @@
 use contracts::table::TableId;
-use model::CachePadded;
-use parking_lot::RwLock;
-use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-    },
-};
+use model::ShardedWeightedClockCache;
+use std::{collections::BTreeMap, sync::Arc};
 use vector::{
     sparse::PostingList as SparsePostingList,
     spfresh::{PostingList, PostingListId},
@@ -16,294 +9,51 @@ use vector::{
 pub(crate) const DEFAULT_COLD_CACHE_BYTES: usize = 16 * 1024 * 1024;
 pub(crate) type ColdCacheKey = (TableId, u32, PostingListId, u64);
 
-struct S3CacheEntry<V> {
-    value: V,
-    bytes: usize,
-    freq: AtomicU8,
-    in_main: bool,
-}
-
-struct S3FifoState<V> {
-    max_bytes: usize,
-    small_bytes: usize,
-    main_bytes: usize,
-    ghost_bytes: usize,
-    entries: HashMap<ColdCacheKey, S3CacheEntry<V>>,
-    small_queue: VecDeque<ColdCacheKey>,
-    main_queue: VecDeque<ColdCacheKey>,
-    ghost_queue: VecDeque<(ColdCacheKey, usize)>,
-    ghost_set: HashSet<ColdCacheKey>,
-}
-
-impl<V: Clone> S3FifoState<V> {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            max_bytes,
-            small_bytes: 0,
-            main_bytes: 0,
-            ghost_bytes: 0,
-            entries: HashMap::new(),
-            small_queue: VecDeque::new(),
-            main_queue: VecDeque::new(),
-            ghost_queue: VecDeque::new(),
-            ghost_set: HashSet::new(),
-        }
-    }
-
-    fn total_bytes(&self) -> usize {
-        self.small_bytes + self.main_bytes
-    }
-
-    fn small_cap(&self) -> usize {
-        (self.max_bytes / 10).max(1)
-    }
-
-    fn get(&self, key: &ColdCacheKey) -> Option<V> {
-        let entry = self.entries.get(key)?;
-        // Saturate at 3 without dirtying the cache line once hot.
-        let _ = entry
-            .freq
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |f| {
-                (f < 3).then_some(f + 1)
-            });
-        Some(entry.value.clone())
-    }
-
-    fn insert(&mut self, key: ColdCacheKey, value: V, bytes: usize) {
-        if self.max_bytes == 0 || bytes > self.max_bytes {
-            return;
-        }
-        if let Some(existing) = self.entries.get_mut(&key) {
-            let freq = existing.freq.get_mut();
-            *freq = freq.saturating_add(1).min(3);
-            existing.value = value;
-            return;
-        }
-        while self.total_bytes().saturating_add(bytes) > self.max_bytes {
-            if !self.evict_one() {
-                break;
-            }
-        }
-        if self.ghost_set.remove(&key) {
-            self.main_bytes = self.main_bytes.saturating_add(bytes);
-            self.main_queue.push_back(key);
-            self.entries.insert(
-                key,
-                S3CacheEntry {
-                    value,
-                    bytes,
-                    freq: AtomicU8::new(0),
-                    in_main: true,
-                },
-            );
-        } else {
-            self.small_bytes = self.small_bytes.saturating_add(bytes);
-            self.small_queue.push_back(key);
-            self.entries.insert(
-                key,
-                S3CacheEntry {
-                    value,
-                    bytes,
-                    freq: AtomicU8::new(0),
-                    in_main: false,
-                },
-            );
-        }
-    }
-
-    fn evict_one(&mut self) -> bool {
-        let main_cap = self.max_bytes.saturating_sub(self.small_cap());
-        if self.small_bytes > self.small_cap() || self.main_queue.is_empty() {
-            while let Some(k) = self.small_queue.pop_front() {
-                let Some(entry) = self.entries.get_mut(&k) else {
-                    continue;
-                };
-                if entry.in_main {
-                    continue;
-                }
-                if *entry.freq.get_mut() > 0 {
-                    *entry.freq.get_mut() = 0;
-                    entry.in_main = true;
-                    let b = entry.bytes;
-                    self.small_bytes = self.small_bytes.saturating_sub(b);
-                    self.main_bytes = self.main_bytes.saturating_add(b);
-                    self.main_queue.push_back(k);
-                    if self.main_bytes > main_cap {
-                        return self.evict_from_main();
-                    }
-                    continue;
-                }
-                if let Some(removed) = self.entries.remove(&k) {
-                    self.small_bytes = self.small_bytes.saturating_sub(removed.bytes);
-                    self.push_ghost(k, removed.bytes);
-                    return true;
-                }
-            }
-        }
-        self.evict_from_main()
-    }
-
-    fn evict_from_main(&mut self) -> bool {
-        while let Some(k) = self.main_queue.pop_front() {
-            let Some(entry) = self.entries.get_mut(&k) else {
-                continue;
-            };
-            let freq = entry.freq.get_mut();
-            if *freq > 0 {
-                *freq -= 1;
-                self.main_queue.push_back(k);
-                continue;
-            }
-            if let Some(removed) = self.entries.remove(&k) {
-                self.main_bytes = self.main_bytes.saturating_sub(removed.bytes);
-                return true;
-            }
-        }
-        false
-    }
-
-    fn push_ghost(&mut self, key: ColdCacheKey, bytes: usize) {
-        if self.ghost_set.insert(key) {
-            self.ghost_bytes = self.ghost_bytes.saturating_add(bytes);
-            self.ghost_queue.push_back((key, bytes));
-            while self.ghost_bytes > self.max_bytes {
-                if let Some((old_k, old_b)) = self.ghost_queue.pop_front() {
-                    self.ghost_set.remove(&old_k);
-                    self.ghost_bytes = self.ghost_bytes.saturating_sub(old_b);
-                } else {
-                    break;
-                }
-            }
-        }
-    }
-
-    fn invalidate_matching(&mut self, pred: impl Fn(TableId, u32) -> bool) {
-        let Self {
-            small_bytes,
-            main_bytes,
-            ghost_bytes,
-            entries,
-            small_queue,
-            main_queue,
-            ghost_queue,
-            ghost_set,
-            ..
-        } = self;
-        entries.retain(|&(tid, vid, _, _), e| {
-            let keep = !pred(tid, vid);
-            if !keep {
-                if e.in_main {
-                    *main_bytes = main_bytes.saturating_sub(e.bytes);
-                } else {
-                    *small_bytes = small_bytes.saturating_sub(e.bytes);
-                }
-            }
-            keep
-        });
-        small_queue.retain(|&(tid, vid, _, _)| !pred(tid, vid));
-        main_queue.retain(|&(tid, vid, _, _)| !pred(tid, vid));
-        ghost_set.retain(|&(tid, vid, _, _)| !pred(tid, vid));
-        ghost_queue.retain(|&((tid, vid, _, _), b)| {
-            let keep = !pred(tid, vid);
-            if !keep {
-                *ghost_bytes = ghost_bytes.saturating_sub(b);
-            }
-            keep
-        });
-    }
-
-    fn invalidate_index(&mut self, table_id: TableId, idx_id: u32) {
-        self.invalidate_matching(|tid, vid| tid == table_id && vid == idx_id);
-    }
-}
-
 const COLD_CACHE_SHARDS: usize = 16;
 const MIN_BYTES_PER_COLD_SHARD: usize = 4096;
 
-#[inline]
-fn cold_shard_index(key: &ColdCacheKey, mask: usize) -> usize {
-    if mask == 0 {
-        return 0;
-    }
-    let prefix =
-        model::splitmix64(key.0.0) ^ model::splitmix64(u64::from(key.1)) ^ model::splitmix64(key.3);
-    let lid = key.2 ^ (key.2 >> 8) ^ (key.2 >> 16);
-    ((prefix as usize) ^ (lid as usize)) & mask
+struct ColdCache<V> {
+    inner: ShardedWeightedClockCache<ColdCacheKey, V>,
 }
 
-struct ShardedS3Fifo<V> {
-    shards: [CachePadded<RwLock<S3FifoState<V>>>; COLD_CACHE_SHARDS],
-    shard_mask: usize,
-}
-
-impl<V: Clone> ShardedS3Fifo<V> {
+impl<V: Clone> ColdCache<V> {
     fn new(max_bytes: usize) -> Self {
-        let use_multi = max_bytes >= COLD_CACHE_SHARDS * MIN_BYTES_PER_COLD_SHARD;
-        let shard_mask = if use_multi { COLD_CACHE_SHARDS - 1 } else { 0 };
-        let shards = if use_multi {
-            let base = max_bytes / COLD_CACHE_SHARDS;
-            let rem = max_bytes % COLD_CACHE_SHARDS;
-            std::array::from_fn(|idx| {
-                CachePadded::new(RwLock::new(S3FifoState::new(base + usize::from(idx < rem))))
-            })
-        } else {
-            std::array::from_fn(|idx| {
-                let budget = if idx == 0 { max_bytes } else { 0 };
-                CachePadded::new(RwLock::new(S3FifoState::new(budget)))
-            })
-        };
-        Self { shards, shard_mask }
-    }
-
-    #[inline]
-    fn shard(&self, key: &ColdCacheKey) -> &RwLock<S3FifoState<V>> {
-        &self.shards[cold_shard_index(key, self.shard_mask)]
+        Self {
+            inner: ShardedWeightedClockCache::with_shards_and_min(
+                max_bytes,
+                COLD_CACHE_SHARDS,
+                MIN_BYTES_PER_COLD_SHARD,
+            ),
+        }
     }
 
     fn get(&self, key: &ColdCacheKey) -> Option<V> {
-        self.shard(key).read().get(key)
+        self.inner.get(key)
     }
 
     fn insert(&self, key: ColdCacheKey, value: V, approx_bytes: usize) {
-        self.shard(&key).write().insert(key, value, approx_bytes);
+        self.inner.insert(key, value, approx_bytes);
     }
 
     fn invalidate_index(&self, table_id: TableId, idx_id: u32) {
-        for idx in 0..=self.shard_mask {
-            self.shards[idx].write().invalidate_index(table_id, idx_id);
-        }
+        self.inner
+            .retain(|&(tid, vid, _, _), _| !(tid == table_id && vid == idx_id));
     }
 
     fn invalidate_table(&self, table_id: TableId) {
-        for idx in 0..=self.shard_mask {
-            self.shards[idx]
-                .write()
-                .invalidate_matching(|tid, _| tid == table_id);
-        }
-    }
-
-    fn cached_bytes(&self) -> usize {
-        (0..=self.shard_mask)
-            .map(|idx| self.shards[idx].read().total_bytes())
-            .sum()
-    }
-
-    fn cached_count(&self) -> usize {
-        (0..=self.shard_mask)
-            .map(|idx| self.shards[idx].read().entries.len())
-            .sum()
+        self.inner.retain(|&(tid, _, _, _), _| tid != table_id);
     }
 }
 
-/// Bounded 16-shard S3-FIFO (Small FIFO + Main FIFO + Ghost queue) cache for Cold Tier 2 posting lists.
+/// Bounded 16-shard byte-budgeted CLOCK cache for Cold Tier 2 posting lists.
 pub struct ColdPostingCache {
-    state: ShardedS3Fifo<Arc<PostingList>>,
+    state: ColdCache<Arc<PostingList>>,
 }
 
 impl ColdPostingCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
-            state: ShardedS3Fifo::new(max_bytes),
+            state: ColdCache::new(max_bytes),
         }
     }
 
@@ -324,25 +74,25 @@ impl ColdPostingCache {
     }
 
     pub fn cached_bytes(&self) -> usize {
-        self.state.cached_bytes()
+        self.state.inner.used_bytes()
     }
 
     pub fn cached_count(&self) -> usize {
-        self.state.cached_count()
+        self.state.inner.len()
     }
 }
 
 pub(crate) type CachedSparseBucket = Arc<BTreeMap<u32, Arc<SparsePostingList>>>;
 
-/// Bounded 16-shard S3-FIFO cache for Cold Tier 2 sharded sparse posting buckets.
+/// Bounded 16-shard byte-budgeted CLOCK cache for Cold Tier 2 sharded sparse posting buckets.
 pub(crate) struct ColdSparseCache {
-    state: ShardedS3Fifo<CachedSparseBucket>,
+    state: ColdCache<CachedSparseBucket>,
 }
 
 impl ColdSparseCache {
     pub fn new(max_bytes: usize) -> Self {
         Self {
-            state: ShardedS3Fifo::new(max_bytes),
+            state: ColdCache::new(max_bytes),
         }
     }
 
@@ -416,7 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn s3fifo_promotion_ghost_invalidation_and_sharded_budgets() {
+    fn weighted_clock_eviction_invalidation_and_sharded_budgets() {
         let tid = TableId(1);
         let cache = ColdPostingCache::new(100);
         let (k1, k2, k3, k4) = (
@@ -477,32 +227,31 @@ mod tests {
         assert!(sc.get(&(tid, 2, 1, 1)).is_some() && sc.get(&(tid, 2, 2, 1)).is_none());
 
         // 16-shard byte budgets + index/table invalidation.
-        assert_eq!(
-            std::mem::align_of::<CachePadded<RwLock<S3FifoState<Arc<PostingList>>>>>(),
-            model::CACHE_LINE_ALIGN
-        );
         let budget = COLD_CACHE_SHARDS * MIN_BYTES_PER_COLD_SHARD;
         let (sp_c, ss_c) = (ColdPostingCache::new(budget), ColdSparseCache::new(budget));
         assert_eq!(
-            (sp_c.state.shard_mask, ss_c.state.shard_mask),
-            (COLD_CACHE_SHARDS - 1, COLD_CACHE_SHARDS - 1)
+            (
+                sp_c.state.inner.shard_count(),
+                ss_c.state.inner.shard_count()
+            ),
+            (COLD_CACHE_SHARDS, COLD_CACHE_SHARDS)
         );
-        for lid in 0..64u32 {
+        for lid in 0..256u32 {
             sp_c.insert((TableId(9), 1, lid, 1), dummy_pl(lid), 1536);
             ss_c.insert((TableId(9), 2, lid, 1), dummy_sb(lid), 1536);
         }
-        assert!(sp_c.cached_bytes() <= budget && ss_c.state.cached_bytes() <= budget);
-        assert!(sp_c.state.shards.iter().all(|sh| {
-            let g = sh.read();
-            g.total_bytes() <= MIN_BYTES_PER_COLD_SHARD && !g.entries.is_empty()
-        }));
+        assert!(sp_c.cached_bytes() <= budget && ss_c.state.inner.used_bytes() <= budget);
+        for idx in 0..COLD_CACHE_SHARDS {
+            assert!(sp_c.state.inner.shard_used_bytes(idx).unwrap() <= MIN_BYTES_PER_COLD_SHARD);
+            assert!(sp_c.state.inner.shard_len(idx).unwrap() > 0);
+        }
         sp_c.invalidate_index(TableId(9), 1);
         ss_c.invalidate_table(TableId(9));
         assert_eq!(
             (
                 sp_c.cached_bytes(),
                 sp_c.cached_count(),
-                ss_c.state.cached_bytes()
+                ss_c.state.inner.used_bytes()
             ),
             (0, 0, 0)
         );

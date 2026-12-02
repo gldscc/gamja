@@ -16,10 +16,7 @@ impl BitRotScrubber {
 
         let snap = self.storage.snapshot()?;
         let (start_offset, locator_after) = {
-            let cursors = self
-                .cursors
-                .lock()
-                .map_err(|_| Error::OutcomeUnknown("scrub cursor lock poisoned".into()))?;
+            let cursors = self.cursors.lock();
             (cursors.extent_offset, cursors.locator_after.clone())
         };
 
@@ -73,10 +70,7 @@ impl BitRotScrubber {
         drop(snap);
 
         {
-            let mut cursors = self
-                .cursors
-                .lock()
-                .map_err(|_| Error::OutcomeUnknown("scrub cursor lock poisoned".into()))?;
+            let mut cursors = self.cursors.lock();
             cursors.extent_offset = if extents_pass_done { 0 } else { end_offset };
             cursors.locator_after = if locators_pass_done {
                 None

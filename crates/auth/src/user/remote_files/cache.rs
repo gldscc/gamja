@@ -1,4 +1,4 @@
-//! Lock-free container-list and export-info caches (`ArcSwap`/`ArcSwapOption`)
+//! TTL-bounded container-list and export-info caches backed by [`model::TtlClockCache`],
 //! plus cache-backed share opening and stale-entry retry logic.
 
 use super::{
@@ -6,35 +6,30 @@ use super::{
     io::{SingleShareAdapter, map_files_error},
     policy::RemoteFilesPolicy,
 };
-use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     containers::{Container, Directory as CatalogDirectory, Kind as ContainerKind},
     files::{FilesExportInfo, FilesPort},
 };
-use model::{DatasetId, Error, MutexExt, Result};
+use model::{DatasetId, Error, MutexExt, Result, RwLockExt, TtlClockCache};
 use std::{
-    collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// Default TTL for cached catalog container lists.
 pub const SHARE_CACHE_TTL: Duration = Duration::from_secs(3);
+const EXPORT_INFO_CACHE_CAP: usize = 1024;
+const EXPORT_INFO_CACHE_TTL: Duration = Duration::from_secs(3600);
 
-struct CachedContainerList {
-    items: Arc<[Container]>,
-    cached_at: Instant,
-}
-
-/// Lock-free TTL cache for catalog container lists (`ArcSwapOption` on the hot read path).
+/// TTL cache for catalog container lists backed by [`TtlClockCache`].
 pub struct ContainerListCache {
     kind: ContainerKind,
     ttl_ms: AtomicU64,
     epoch: AtomicU64,
-    entry: ArcSwapOption<CachedContainerList>,
+    cache: RwLock<TtlClockCache<(), Arc<[Container]>>>,
     write_lock: Mutex<()>,
 }
 
@@ -44,28 +39,23 @@ impl ContainerListCache {
             kind,
             ttl_ms: AtomicU64::new(ttl.as_millis() as u64),
             epoch: AtomicU64::new(0),
-            entry: ArcSwapOption::empty(),
+            cache: RwLock::new(TtlClockCache::new(1, ttl)),
             write_lock: Mutex::new(()),
         }
     }
 
-    /// Returns `(containers, from_cache)` using a wait-free `ArcSwapOption` load when warm.
+    /// Returns `(containers, from_cache)` using a shared read lock on warm hits.
     pub fn get_or_load(&self, catalog: &dyn CatalogDirectory) -> Result<(Arc<[Container]>, bool)> {
-        let ttl = Duration::from_millis(self.ttl_ms.load(Ordering::Acquire));
-        if !ttl.is_zero() {
-            let guard = self.entry.load();
-            if let Some(cached) = guard.as_ref().filter(|c| c.cached_at.elapsed() < ttl) {
-                return Ok((Arc::clone(&cached.items), true));
-            }
+        if self.ttl_ms.load(Ordering::Acquire) > 0
+            && let Some(items) = self.cache.read_or_recover().get(&())
+        {
+            return Ok((Arc::clone(items), true));
         }
         let start_epoch = self.epoch.load(Ordering::Acquire);
         let items: Arc<[Container]> = catalog.containers(self.kind)?.into();
         let _guard = self.write_lock.lock_or_recover();
         if self.epoch.load(Ordering::Acquire) == start_epoch {
-            self.entry.store(Some(Arc::new(CachedContainerList {
-                items: Arc::clone(&items),
-                cached_at: Instant::now(),
-            })));
+            self.cache.write_or_recover().insert((), Arc::clone(&items));
         }
         Ok((items, false))
     }
@@ -74,7 +64,7 @@ impl ContainerListCache {
     pub fn invalidate(&self) {
         let _guard = self.write_lock.lock_or_recover();
         self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.entry.store(None);
+        self.cache.write_or_recover().clear();
     }
 
     /// Invalidates and immediately reloads the container list from `catalog`.
@@ -87,18 +77,22 @@ impl ContainerListCache {
     /// Updates the cache TTL dynamically (for example in tests or runtime tuning).
     pub fn set_ttl(&self, ttl: Duration) {
         self.ttl_ms.store(ttl.as_millis() as u64, Ordering::Release);
+        self.cache.write_or_recover().set_ttl(ttl);
     }
 }
 
 pub(super) struct ExportInfoCache {
-    entries: ArcSwap<HashMap<DatasetId, FilesExportInfo>>,
+    cache: RwLock<TtlClockCache<DatasetId, FilesExportInfo>>,
     write_lock: Mutex<()>,
 }
 
 impl ExportInfoCache {
     pub(super) fn new() -> Self {
         Self {
-            entries: ArcSwap::from_pointee(HashMap::new()),
+            cache: RwLock::new(TtlClockCache::new(
+                EXPORT_INFO_CACHE_CAP,
+                EXPORT_INFO_CACHE_TTL,
+            )),
             write_lock: Mutex::new(()),
         }
     }
@@ -108,29 +102,22 @@ impl ExportInfoCache {
         dataset: DatasetId,
         files: &Arc<dyn FilesPort>,
     ) -> Result<FilesExportInfo> {
-        if let Some(info) = self.entries.load().get(&dataset).copied() {
+        if let Some(&info) = self.cache.read_or_recover().get(&dataset) {
             return Ok(info);
         }
         let info = files.export_info().map_err(map_files_error)?;
         let _guard = self.write_lock.lock_or_recover();
-        let current = self.entries.load();
-        if let Some(existing) = current.get(&dataset).copied() {
+        let mut cache = self.cache.write_or_recover();
+        if let Some(&existing) = cache.get(&dataset) {
             return Ok(existing);
         }
-        let mut next = (**current).clone();
-        next.insert(dataset, info);
-        self.entries.store(Arc::new(next));
+        cache.insert(dataset, info);
         Ok(info)
     }
 
     pub(super) fn remove(&self, dataset: DatasetId) {
         let _guard = self.write_lock.lock_or_recover();
-        let current = self.entries.load();
-        if current.contains_key(&dataset) {
-            let mut next = (**current).clone();
-            next.remove(&dataset);
-            self.entries.store(Arc::new(next));
-        }
+        self.cache.write_or_recover().remove(&dataset);
     }
 }
 

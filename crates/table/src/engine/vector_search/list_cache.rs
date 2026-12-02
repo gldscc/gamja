@@ -1,14 +1,9 @@
-//! Bounded 16-shard CLOCK (second-chance) hot SPFresh posting-list cache.
+//! Bounded 16-shard CLOCK (second-chance) hot SPFresh posting-list cache
+//! backed by [`model::cache::ClockCache`].
 
-use model::CachePadded;
+use model::{CachePadded, ClockCache};
 use parking_lot::RwLock;
-use std::{
-    collections::HashMap,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::sync::Arc;
 use vector::spfresh::{PostingList, PostingListId};
 use volume::Address;
 
@@ -24,81 +19,33 @@ pub(super) struct CachedPostingEntry {
     pub(super) raw_byte_len: u32,
 }
 
-struct ClockSlot {
-    list_id: PostingListId,
-    entry: CachedPostingEntry,
-    referenced: AtomicBool,
-}
-
 /// Bounded hot posting-list cache with lock-free read-hit CLOCK (second-chance) eviction.
 pub(super) struct BoundedListMap {
     max_lists: usize,
-    slots: Vec<ClockSlot>,
-    index: HashMap<PostingListId, usize>,
-    hand: usize,
+    inner: ClockCache<PostingListId, CachedPostingEntry>,
 }
 
 impl BoundedListMap {
     fn with_capacity(max_lists: usize, initial_cap: usize) -> Self {
-        let cap = initial_cap.min(max_lists);
         Self {
             max_lists,
-            slots: Vec::with_capacity(cap),
-            index: HashMap::with_capacity(cap),
-            hand: 0,
+            inner: ClockCache::with_capacity_hint(max_lists, initial_cap),
         }
     }
 
     #[inline]
     pub(super) fn get(&self, list_id: &PostingListId) -> Option<&CachedPostingEntry> {
-        let &slot_idx = self.index.get(list_id)?;
-        let slot = &self.slots[slot_idx];
-        // Set the CLOCK reference bit under the shared read lock with zero write-lock upgrades.
-        if !slot.referenced.load(Ordering::Relaxed) {
-            slot.referenced.store(true, Ordering::Relaxed);
+        if self.max_lists == 0 {
+            return None;
         }
-        Some(&slot.entry)
-    }
-
-    fn evict_clock_slot(&mut self) -> usize {
-        let len = self.slots.len();
-        debug_assert!(len > 0);
-        loop {
-            if self.hand >= len {
-                self.hand = 0;
-            }
-            let idx = self.hand;
-            self.hand = (idx + 1) % len;
-            if self.slots[idx].referenced.swap(false, Ordering::Relaxed) {
-                continue;
-            }
-            return idx;
-        }
+        self.inner.get(list_id)
     }
 
     pub(super) fn insert_missing(&mut self, list_id: PostingListId, entry: CachedPostingEntry) {
-        if self.max_lists == 0 || self.index.contains_key(&list_id) {
+        if self.max_lists == 0 || self.inner.contains_key(&list_id) {
             return;
         }
-        if self.slots.len() < self.max_lists {
-            let slot_idx = self.slots.len();
-            self.slots.push(ClockSlot {
-                list_id,
-                entry,
-                referenced: AtomicBool::new(false),
-            });
-            self.index.insert(list_id, slot_idx);
-            return;
-        }
-        let victim_idx = self.evict_clock_slot();
-        let old_id = self.slots[victim_idx].list_id;
-        self.index.remove(&old_id);
-        self.slots[victim_idx] = ClockSlot {
-            list_id,
-            entry,
-            referenced: AtomicBool::new(false),
-        };
-        self.index.insert(list_id, victim_idx);
+        self.inner.insert(list_id, entry);
     }
 
     fn get_or_insert(
@@ -106,10 +53,8 @@ impl BoundedListMap {
         list_id: PostingListId,
         entry: CachedPostingEntry,
     ) -> CachedPostingEntry {
-        if let Some(&slot_idx) = self.index.get(&list_id) {
-            let slot = &self.slots[slot_idx];
-            slot.referenced.store(true, Ordering::Relaxed);
-            return slot.entry.clone();
+        if let Some(existing) = self.get(&list_id) {
+            return existing.clone();
         }
         self.insert_missing(list_id, entry.clone());
         entry
@@ -117,24 +62,26 @@ impl BoundedListMap {
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.slots.len()
+        if self.max_lists == 0 {
+            0
+        } else {
+            self.inner.len()
+        }
     }
 
     #[cfg(test)]
     pub(super) fn contains_key(&self, list_id: &PostingListId) -> bool {
-        self.index.contains_key(list_id)
+        self.max_lists > 0 && self.inner.contains_key(list_id)
     }
 
     #[cfg(test)]
     fn values(&self) -> impl Iterator<Item = &CachedPostingEntry> {
-        self.slots.iter().map(|slot| &slot.entry)
+        self.inner.values()
     }
 
     #[cfg(test)]
     fn clear(&mut self) {
-        self.slots.clear();
-        self.index.clear();
-        self.hand = 0;
+        self.inner.clear();
     }
 }
 

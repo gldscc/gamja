@@ -21,6 +21,7 @@ blake3.workspace = true
 bytes.workspace = true
 fastcdc = "5.0.0"
 getrandom.workspace = true
+parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["sync", "macros"] }

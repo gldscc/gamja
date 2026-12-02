@@ -214,8 +214,7 @@ impl AutoSealer {
     }
 
     pub(super) fn try_reserve_nonblocking(&self, needed_bytes: u64) -> Result<bool> {
-        let mut bucket = self.throttle.lock().map_err(|_| poisoned())?;
-        Ok(bucket.try_acquire(needed_bytes))
+        Ok(self.throttle.lock().try_acquire(needed_bytes))
     }
 
     pub(super) fn acquire_bandwidth(&self, bytes: u64) -> Result<bool> {
@@ -225,10 +224,8 @@ impl AutoSealer {
         if !self.config.sleep_on_throttle {
             return self.try_reserve_nonblocking(bytes);
         }
-        BandwidthBucket::acquire_mutex_interruptible(&self.throttle, bytes, &self.stop)
+        BandwidthBucket::acquire_interruptible_with(bytes, &self.stop, |rem| {
+            Ok(self.throttle.lock().try_consume_bounded(rem))
+        })
     }
-}
-
-fn poisoned() -> Error {
-    Error::OutcomeUnknown("Tier 2 auto-sealer throttle mutex poisoned".into())
 }

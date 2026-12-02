@@ -88,14 +88,14 @@ pub(crate) struct MemoizedPage {
     proof: std::sync::OnceLock<PageProof>,
     /// Serializes only the cold first-time verification race when a raw page is upgraded
     /// to a verified proof; verified hits never touch this mutex.
-    verify_gate: std::sync::Mutex<()>,
+    verify_gate: parking_lot::Mutex<()>,
 }
 impl MemoizedPage {
     pub(crate) fn new(bytes: [u8; PAGE_BYTES]) -> Self {
         Self {
             bytes,
             proof: std::sync::OnceLock::new(),
-            verify_gate: std::sync::Mutex::new(()),
+            verify_gate: parking_lot::Mutex::new(()),
         }
     }
     pub(crate) fn bytes(&self) -> &[u8; PAGE_BYTES] {
@@ -109,10 +109,7 @@ impl MemoizedPage {
         if let Some(proof) = self.proof.get() {
             return Ok(proof);
         }
-        let _guard = self
-            .verify_gate
-            .lock()
-            .map_err(|_| crate::Error::Corruption("page proof lock poisoned".into()))?;
+        let _guard = self.verify_gate.lock();
         if let Some(proof) = self.proof.get() {
             return Ok(proof);
         }
