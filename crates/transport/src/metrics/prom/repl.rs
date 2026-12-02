@@ -6,6 +6,15 @@ pub(super) fn render_replication_metrics(
     st: &AgentStatus,
     snapshot_fenced: bool,
 ) {
+    render_quorum_metrics(enc, st, snapshot_fenced);
+    let Some(repl) = &st.replication else {
+        return;
+    };
+    render_peer_metrics(enc, &repl.peers);
+    render_ec_and_reconcile_metrics(enc, repl);
+}
+
+fn render_quorum_metrics(enc: &mut PrometheusEncoder, st: &AgentStatus, snapshot_fenced: bool) {
     // Tier 1 Replication & Tier 2 Erasure Coding metrics
     let repl_term = st
         .replication
@@ -47,16 +56,14 @@ pub(super) fn render_replication_metrics(
         "Whether this replica is currently authority-fenced (1=fenced, 0=active).",
     )
     .value(u8::from(repl_fenced));
+}
 
-    let Some(repl) = &st.replication else {
-        return;
-    };
-
+fn render_peer_metrics(enc: &mut PrometheusEncoder, peers: &[contracts::replication::PeerStatus]) {
     let mut reachable = enc.gauge(
         "gamja_repl_peer_reachable",
         "Whether each replication peer is reachable (1=yes, 0=no).",
     );
-    for peer in &repl.peers {
+    for peer in peers {
         reachable
             .labeled()
             .label("peer_node", &peer.node)
@@ -68,14 +75,19 @@ pub(super) fn render_replication_metrics(
         "gamja_repl_peer_durable_order",
         "Highest durable log order acknowledged by each peer.",
     );
-    for peer in &repl.peers {
+    for peer in peers {
         durable
             .labeled()
             .label("peer_node", &peer.node)
             .label("peer_replica", peer.replica)
             .finish(peer.durable_order);
     }
+}
 
+fn render_ec_and_reconcile_metrics(
+    enc: &mut PrometheusEncoder,
+    repl: &contracts::replication::ReplicationStatus,
+) {
     enc.gauge(
         "gamja_ec_local_shards",
         "Number of Tier 2 erasure-coded shards stored locally.",

@@ -50,7 +50,7 @@ impl TableGatewayNode {
     /// Bootstrap against `gamja-controller` / `gamja-agent` and start `:8000` + `:9090`.
     pub async fn start(config: TableGatewayConfig) -> Result<Self> {
         config.validate()?;
-        std::fs::create_dir_all(&config.work_directory)?;
+        tokio::fs::create_dir_all(&config.work_directory).await?;
 
         let boot_cfg = config.build_bootstrap_config()?;
         let wait_timeout = Duration::from_secs(config.agent_wait_seconds);

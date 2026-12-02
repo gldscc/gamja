@@ -23,7 +23,7 @@ parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true
-tokio = { workspace = true, features = ["rt", "net", "time", "signal", "sync", "macros"] }
+tokio = { workspace = true, features = ["fs", "rt", "net", "time", "signal", "sync", "macros"] }
 toml.workspace = true
 zeroize.workspace = true
 

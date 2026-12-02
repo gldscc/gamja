@@ -40,6 +40,57 @@ fn files_shard_index(dataset: u64) -> usize {
     ((mixed ^ (mixed >> 32)) as usize) & (FILES_SHARDS - 1)
 }
 
+fn load_or_init_control(
+    records: &dyn StateStore,
+    config: &AgentConfig,
+    is_follower: bool,
+) -> Result<ControlRecord> {
+    let mut control: ControlRecord = if let Some(raw) = records.load("control")? {
+        decode(&raw)?
+    } else {
+        let initial = ControlRecord {
+            root_dataset: config.nfs_root.as_ref().map(|n| n.dataset),
+            next: 1 << 63,
+            slot: 1,
+            epoch: 0,
+        };
+        if !is_follower {
+            records.apply(&[StateMutation {
+                key: "control".into(),
+                condition: StateCondition::Missing,
+                value: Some(encode(&initial)?),
+            }])?;
+        }
+        initial
+    };
+    if let Some(nfs) = &config.nfs_root {
+        if control.root_dataset.is_some_and(|id| id != nfs.dataset) {
+            return Err(Error::InvalidArgument(
+                "NFS root dataset cannot change after catalog initialization",
+            ));
+        }
+        if control.root_dataset.is_none() {
+            control.root_dataset = Some(nfs.dataset);
+            if !is_follower {
+                records.save("control", &encode(&control)?)?;
+            }
+        }
+    }
+    Ok(control)
+}
+
+fn load_active_index_primary(records: &dyn StateStore, key: &str) -> Result<String> {
+    let bytes = records
+        .load(key)?
+        .ok_or_else(|| Error::Corruption("missing container index".into()))?;
+    if bytes.len() > 4096 {
+        return Err(Error::Corruption("oversized container index".into()));
+    }
+    std::str::from_utf8(&bytes)
+        .map_err(|_| Error::Corruption("invalid container index".into()))
+        .map(str::to_owned)
+}
+
 /// Pool-owned container directory, share filesystem cache, and admission gate coordinator.
 pub struct Catalog {
     pub(in crate::catalog) pool: Arc<pool::approval::Owner>,
@@ -67,42 +118,12 @@ impl Catalog {
     ) -> Result<Arc<Self>> {
         let records = pool.protocol_records("containers")?;
         let is_follower = pool.runtime().is_follower();
-        let mut control: ControlRecord = if let Some(raw) = records.load("control")? {
-            decode(&raw)?
-        } else {
-            let initial = ControlRecord {
-                root_dataset: config.nfs_root.as_ref().map(|n| n.dataset),
-                next: 1 << 63,
-                slot: 1,
-                epoch: 0,
-            };
-            if !is_follower {
-                records.apply(&[StateMutation {
-                    key: "control".into(),
-                    condition: StateCondition::Missing,
-                    value: Some(encode(&initial)?),
-                }])?;
-            }
-            initial
-        };
-        if let Some(nfs) = &config.nfs_root {
-            if control.root_dataset.is_some_and(|id| id != nfs.dataset) {
-                return Err(Error::InvalidArgument(
-                    "NFS root dataset cannot change after catalog initialization",
-                ));
-            }
-            if control.root_dataset.is_none() {
-                control.root_dataset = Some(nfs.dataset);
-                if !is_follower {
-                    records.save("control", &encode(&control)?)?;
-                }
-            }
-        }
+        let control = load_or_init_control(records.as_ref(), config, is_follower)?;
         let objects =
             pool.user_objects_with_threshold(config.storage.small_object_threshold_bytes)?;
         let this = Arc::new(Self {
             pool,
-            records: records.clone(),
+            records,
             objects,
             uploads,
             active: ArcSwap::from_pointee(ActiveSet::default()),
@@ -116,20 +137,31 @@ impl Catalog {
             buckets_enabled: config.datasets.buckets_enabled,
             shares_enabled: config.datasets.shares_enabled,
         });
+        this.register_root_nfs_files(root_nfs_files)?;
+        this.seed_configured_containers(config)?;
+        this.recover_active_containers(is_follower)?;
+        Ok(this)
+    }
+
+    fn register_root_nfs_files(&self, root_nfs_files: Option<Arc<pool::Files>>) -> Result<()> {
         if let Some(f) = root_nfs_files {
             f.set_inode_limit(LOCAL_INODE_MAX).map_err(map_fs)?;
             let dataset_id = f.dataset_id().0;
-            if this
+            if self
                 .files_shard(dataset_id)
                 .write()
                 .insert(dataset_id, FileEntry::new(f)?)
                 .is_none()
             {
-                this.files_count.fetch_add(1, Ordering::Relaxed);
+                self.files_count.fetch_add(1, Ordering::Relaxed);
             }
         }
+        Ok(())
+    }
+
+    fn seed_configured_containers(&self, config: &AgentConfig) -> Result<()> {
         for (name, dataset) in &config.datasets.buckets {
-            this.seed(Container {
+            self.seed(Container {
                 kind: Kind::Bucket,
                 name: name.clone(),
                 id: name.clone(),
@@ -141,7 +173,7 @@ impl Catalog {
         }
         if let Some(nfs) = &config.nfs_root {
             let name = format!("dataset-{}", nfs.dataset);
-            this.seed(Container {
+            self.seed(Container {
                 kind: Kind::Share,
                 name: name.clone(),
                 id: name,
@@ -151,73 +183,16 @@ impl Catalog {
                 read_only: nfs.read_only,
             })?;
         }
+        Ok(())
+    }
+
+    fn recover_active_containers(&self, is_follower: bool) -> Result<()> {
         for phase in ["active", "creating"] {
             let mut after = None;
             loop {
-                let page = this.records.list("active/", after.as_deref(), 128)?;
-                for k in page.keys {
-                    let primary = {
-                        let bytes = this
-                            .records
-                            .load(&k)?
-                            .ok_or_else(|| Error::Corruption("missing container index".into()))?;
-                        if bytes.len() > 4096 {
-                            return Err(Error::Corruption("oversized container index".into()));
-                        }
-                        std::str::from_utf8(&bytes)
-                            .map_err(|_| Error::Corruption("invalid container index".into()))?
-                            .to_owned()
-                    };
-                    if k != format!("active/{primary}") {
-                        return Err(Error::Corruption(
-                            "container active index key disagrees with record".into(),
-                        ));
-                    }
-                    let mut record: ContainerRecord =
-                        decode(&this.records.load(&primary)?.ok_or_else(|| {
-                            Error::Corruption("missing container record".into())
-                        })?)?;
-                    if primary != container_key(record.container.kind, &record.container.name) {
-                        return Err(Error::Corruption("container key and name disagree".into()));
-                    }
-                    if record.phase != phase {
-                        if record.phase != "active" && record.phase != "creating" {
-                            return Err(Error::Corruption("invalid active container phase".into()));
-                        }
-                        continue;
-                    }
-                    this.active.load().validate_insert(&record.container)?;
-                    if record.phase == "creating" {
-                        if is_follower {
-                            continue;
-                        }
-                        if let Err(error) = this.initialize(&record) {
-                            if capacity_error(&error) || matches!(error, Error::Conflict(_)) {
-                                model::log::warn(
-                                    "gamja-agent",
-                                    "container creation awaiting capacity",
-                                    &[model::log::Field::display("error", &error)],
-                                );
-                                continue;
-                            }
-                            return Err(error);
-                        }
-                        record.phase = "active".into();
-                        this.records.save(&primary, &encode(&record)?)?;
-                    }
-                    if record.container.kind == Kind::Share {
-                        this.filesystem(&record.container)?;
-                    }
-                    let route = this.cached_route(&record.container)?;
-                    this.update_active(|active| {
-                        if active.len() >= MAX_ACTIVE * 2 {
-                            return Err(Error::ResourceExhausted(
-                                "active container limit exceeded".into(),
-                            ));
-                        }
-                        active.insert(record.container, route)?;
-                        Ok(())
-                    })?;
+                let page = self.records.list("active/", after.as_deref(), 128)?;
+                for key in page.keys {
+                    self.recover_container_entry(&key, phase, is_follower)?;
                 }
                 after = page.next_cursor;
                 if after.is_none() {
@@ -225,7 +200,63 @@ impl Catalog {
                 }
             }
         }
-        Ok(this)
+        Ok(())
+    }
+
+    fn recover_container_entry(&self, key: &str, phase: &str, is_follower: bool) -> Result<()> {
+        let primary = load_active_index_primary(self.records.as_ref(), key)?;
+        if key != format!("active/{primary}") {
+            return Err(Error::Corruption(
+                "container active index key disagrees with record".into(),
+            ));
+        }
+        let mut record: ContainerRecord = decode(
+            &self
+                .records
+                .load(&primary)?
+                .ok_or_else(|| Error::Corruption("missing container record".into()))?,
+        )?;
+        if primary != container_key(record.container.kind, &record.container.name) {
+            return Err(Error::Corruption("container key and name disagree".into()));
+        }
+        if record.phase != phase {
+            if record.phase != "active" && record.phase != "creating" {
+                return Err(Error::Corruption("invalid active container phase".into()));
+            }
+            return Ok(());
+        }
+        self.active.load().validate_insert(&record.container)?;
+        if record.phase == "creating" {
+            if is_follower {
+                return Ok(());
+            }
+            if let Err(error) = self.initialize(&record) {
+                if capacity_error(&error) || matches!(error, Error::Conflict(_)) {
+                    model::log::warn(
+                        "gamja-agent",
+                        "container creation awaiting capacity",
+                        &[model::log::Field::display("error", &error)],
+                    );
+                    return Ok(());
+                }
+                return Err(error);
+            }
+            record.phase = "active".into();
+            self.records.save(&primary, &encode(&record)?)?;
+        }
+        if record.container.kind == Kind::Share {
+            self.filesystem(&record.container)?;
+        }
+        let route = self.cached_route(&record.container)?;
+        self.update_active(|active| {
+            if active.len() >= MAX_ACTIVE * 2 {
+                return Err(Error::ResourceExhausted(
+                    "active container limit exceeded".into(),
+                ));
+            }
+            active.insert(record.container, route)?;
+            Ok(())
+        })
     }
 
     fn seed(&self, c: Container) -> Result<()> {

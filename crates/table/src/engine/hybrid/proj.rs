@@ -122,6 +122,8 @@ fn extract_sparse_terms(
     }
 }
 
+type SparseBucketMap = BTreeMap<u32, (BTreeMap<u32, PostingList>, u64, bool)>;
+
 fn project_sparse_index(
     tx: &mut TableWriteTx,
     table_id: TableId,
@@ -142,25 +144,10 @@ fn project_sparse_index(
     }
 
     let meta_key = keys::sparse_meta_key(table_id, sidx_id)?;
-    let mut meta = match tx.get(&meta_key)? {
-        Some(raw) => SparseIndexMeta::decode(&raw)?,
-        None => SparseIndexMeta::default(),
-    };
-    if let Some(old) = &old_doc {
-        meta.total_doc_len = meta.total_doc_len.saturating_sub(u64::from(old.doc_len));
-        meta.doc_count = meta.doc_count.saturating_sub(1);
-    }
-    if let Some((new_dl, _)) = &new_sparse {
-        meta.total_doc_len = meta.total_doc_len.saturating_add(u64::from(*new_dl));
-        meta.doc_count = meta.doc_count.saturating_add(1);
-    }
-    meta.version = meta.version.saturating_add(1);
-
+    let meta = update_sparse_meta(tx, &meta_key, old_doc.as_ref(), new_sparse.as_ref())?;
     let avg_dl = meta.avg_doc_len();
     let params = to_bm25_params(spec.metric)?;
-    let doc_id_u64 = u64::from(doc_id);
     let new_dl = new_sparse.as_ref().map_or(1, |(dl, _)| *dl);
-
     let new_terms_map: BTreeMap<u32, f32> = new_sparse
         .as_ref()
         .map(|(_, terms)| terms.iter().copied().collect())
@@ -170,8 +157,66 @@ fn project_sparse_index(
         .map(|d| d.term_ids.iter().copied().collect())
         .unwrap_or_default();
 
+    let mut buckets =
+        load_touched_sparse_buckets(tx, table_id, sidx_id, &old_term_ids, &new_terms_map)?;
+    update_sparse_postings(
+        tx,
+        &SparsePostingTarget {
+            table_id,
+            sidx_id,
+            doc_id,
+            new_dl,
+            avg_dl,
+            params,
+        },
+        &mut buckets,
+        &old_term_ids,
+        &new_terms_map,
+    )?;
+    flush_sparse_buckets(tx, table_id, sidx_id, buckets)?;
+    persist_sparse_doc_and_meta(tx, &sdoc_key, &meta_key, new_sparse, &meta)
+}
+
+struct SparsePostingTarget {
+    table_id: TableId,
+    sidx_id: u32,
+    doc_id: u32,
+    new_dl: u32,
+    avg_dl: f32,
+    params: vector::sparse::Bm25Params,
+}
+
+fn update_sparse_meta(
+    tx: &TableWriteTx,
+    meta_key: &[u8],
+    old_doc: Option<&SparseDocRecord>,
+    new_sparse: Option<&ExtractedSparseTerms>,
+) -> Result<SparseIndexMeta> {
+    let mut meta = match tx.get(meta_key)? {
+        Some(raw) => SparseIndexMeta::decode(&raw)?,
+        None => SparseIndexMeta::default(),
+    };
+    if let Some(old) = old_doc {
+        meta.total_doc_len = meta.total_doc_len.saturating_sub(u64::from(old.doc_len));
+        meta.doc_count = meta.doc_count.saturating_sub(1);
+    }
+    if let Some((new_dl, _)) = new_sparse {
+        meta.total_doc_len = meta.total_doc_len.saturating_add(u64::from(*new_dl));
+        meta.doc_count = meta.doc_count.saturating_add(1);
+    }
+    meta.version = meta.version.saturating_add(1);
+    Ok(meta)
+}
+
+fn load_touched_sparse_buckets(
+    tx: &TableWriteTx,
+    table_id: TableId,
+    sidx_id: u32,
+    old_term_ids: &BTreeSet<u32>,
+    new_terms_map: &BTreeMap<u32, f32>,
+) -> Result<SparseBucketMap> {
     let mut touched_buckets = BTreeSet::new();
-    for &tid in &old_term_ids {
+    for &tid in old_term_ids {
         touched_buckets.insert(keys::sparse_bucket_id(tid));
     }
     for &tid in new_terms_map.keys() {
@@ -179,7 +224,7 @@ fn project_sparse_index(
     }
 
     let cold_manifest = load_cold_sparse_tx(tx, table_id, sidx_id)?;
-    let mut buckets: BTreeMap<u32, (BTreeMap<u32, PostingList>, u64, bool)> = BTreeMap::new();
+    let mut buckets: SparseBucketMap = BTreeMap::new();
     for bucket_id in touched_buckets {
         let ext_key = keys::sparse_extent_key(table_id, sidx_id, bucket_id)?;
         let old_ext_len = tx.extent_byte_len(&ext_key)?.unwrap_or(0);
@@ -198,19 +243,29 @@ fn project_sparse_index(
             buckets.insert(bucket_id, (BTreeMap::new(), 0, false));
         }
     }
+    Ok(buckets)
+}
 
+fn update_sparse_postings(
+    tx: &TableWriteTx,
+    target: &SparsePostingTarget,
+    buckets: &mut SparseBucketMap,
+    old_term_ids: &BTreeSet<u32>,
+    new_terms_map: &BTreeMap<u32, f32>,
+) -> Result<()> {
+    let doc_id_u64 = u64::from(target.doc_id);
     let mut lookup_dl = |id: u64| -> Result<u32> {
         if id == doc_id_u64 {
-            return Ok(new_dl);
+            return Ok(target.new_dl);
         }
-        let k = keys::sparse_doc_key(table_id, sidx_id, id as u32)?;
+        let k = keys::sparse_doc_key(target.table_id, target.sidx_id, id as u32)?;
         match tx.get(&k)? {
             Some(raw) => Ok(SparseDocRecord::decode(&raw)?.doc_len.max(1)),
             None => Ok(1),
         }
     };
 
-    for tid in old_term_ids {
+    for &tid in old_term_ids {
         if new_terms_map.contains_key(&tid) {
             continue;
         }
@@ -218,29 +273,43 @@ fn project_sparse_index(
         if let Some((bucket_map, _, _)) = buckets.get_mut(&bucket_id)
             && let Some(list) = bucket_map.get_mut(&tid)
         {
-            posting_list_remove(list, doc_id_u64, avg_dl, params, &mut lookup_dl)?;
+            posting_list_remove(
+                list,
+                doc_id_u64,
+                target.avg_dl,
+                target.params,
+                &mut lookup_dl,
+            )?;
             if list.blocks.is_empty() {
                 bucket_map.remove(&tid);
             }
         }
     }
 
-    for (tid, weight) in &new_terms_map {
-        let bucket_id = keys::sparse_bucket_id(*tid);
+    for (&tid, &weight) in new_terms_map {
+        let bucket_id = keys::sparse_bucket_id(tid);
         if let Some((bucket_map, _, _)) = buckets.get_mut(&bucket_id) {
-            let list = bucket_map.entry(*tid).or_default();
+            let list = bucket_map.entry(tid).or_default();
             posting_list_upsert(
                 list,
                 doc_id_u64,
-                *weight,
-                new_dl,
-                avg_dl,
-                params,
+                weight,
+                target.new_dl,
+                target.avg_dl,
+                target.params,
                 &mut lookup_dl,
             )?;
         }
     }
+    Ok(())
+}
 
+fn flush_sparse_buckets(
+    tx: &mut TableWriteTx,
+    table_id: TableId,
+    sidx_id: u32,
+    buckets: SparseBucketMap,
+) -> Result<()> {
     for (bucket_id, (bucket_map, old_ext_len, was_cold)) in buckets {
         let ext_key = keys::sparse_extent_key(table_id, sidx_id, bucket_id)?;
         if bucket_map.is_empty() {
@@ -258,21 +327,29 @@ fn project_sparse_index(
             remove_cold_bucket_tx(tx, table_id, sidx_id, bucket_id)?;
         }
     }
+    Ok(())
+}
 
+fn persist_sparse_doc_and_meta(
+    tx: &mut TableWriteTx,
+    sdoc_key: &[u8],
+    meta_key: &[u8],
+    new_sparse: Option<ExtractedSparseTerms>,
+    meta: &SparseIndexMeta,
+) -> Result<()> {
     match new_sparse {
         Some((dl, terms)) => {
             let rec = SparseDocRecord {
                 doc_len: dl,
                 term_ids: terms.into_iter().map(|(t, _)| t).collect(),
             };
-            tx.put(&sdoc_key, &rec.encode()?)?;
+            tx.put(sdoc_key, &rec.encode()?)?;
         }
         None => {
-            tx.delete(&sdoc_key)?;
+            tx.delete(sdoc_key)?;
         }
     }
-    tx.put(&meta_key, &meta.encode())?;
-    Ok(())
+    tx.put(meta_key, &meta.encode())
 }
 
 fn load_cold_sparse_tx(

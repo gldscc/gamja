@@ -1,5 +1,11 @@
 #![forbid(unsafe_code)]
 
+mod multivec;
+mod payload;
+mod simd;
+mod sparse;
+mod spfresh_sota;
+
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -10,7 +16,7 @@ use crate::{
     Quantizer, QuantizerKind, RaBitQ4Quantizer, RawEncoding, SearchParams, SearchScratch,
     f16::{f16_to_f32, f32_to_f16},
     kmeans::train_kmeans,
-    simd,
+    simd as simd_ops,
     spfresh::{
         CentroidDirectory, DIRECTORY_MAGIC, InMemoryPostingStorage, POSTING_MAGIC, PostingList,
         PostingListId, SpfreshConfig, SpfreshSearchCtx, VectorDelete, VectorRecordId, VectorUpsert,
@@ -47,7 +53,7 @@ impl TestRng {
 
     pub(crate) fn next_unit_vec(&mut self, dim: usize) -> Vec<f32> {
         let mut v: Vec<f32> = (0..dim).map(|_| self.next_f32_signed()).collect();
-        let inv = 1.0 / simd::dot_f32(&v, &v).sqrt().max(1e-6);
+        let inv = 1.0 / simd_ops::dot_f32(&v, &v).sqrt().max(1e-6);
         v.iter_mut().for_each(|x| *x *= inv);
         v
     }
@@ -207,7 +213,7 @@ fn quantizer_roundtrip_rabitq_accuracy_and_kmeans() {
     qi8.encode(&a, &mut c8, &mut m8).unwrap();
     qi8.decode(&c8, &m8, &mut dec).unwrap();
     assert!(max_err(&a, &dec) < 0.05);
-    let exact_l2 = simd::l2_squared_f32(&a, &b);
+    let exact_l2 = simd_ops::l2_squared_f32(&a, &b);
     let p8 = qi8.prepare_query(&b).unwrap();
     let approx_i8 = qi8.score_prepared(&p8, DistanceMetric::L2, &c8, &m8, &mut scratch);
     assert!((approx_i8 - exact_l2).abs() / exact_l2.max(1.0) < 0.03);
@@ -220,19 +226,19 @@ fn quantizer_roundtrip_rabitq_accuracy_and_kmeans() {
     let (mut c4, mut m4) = (vec![0u8; q4.code_bytes()], vec![0u8; q4.meta_bytes()]);
     q4.encode(&a, &mut c4, &mut m4).unwrap();
     q4.decode(&c4, &m4, &mut dec).unwrap();
-    assert!(simd::cosine_distance_f32(&a, &dec) < 0.02);
+    assert!(simd_ops::cosine_distance_f32(&a, &dec) < 0.02);
     let p4 = q4.prepare_query(&b).unwrap();
     for (metric, exact, tol) in [
         (DistanceMetric::L2, exact_l2, 0.05 * exact_l2.max(1.0)),
         (
             DistanceMetric::Cosine,
-            simd::cosine_distance_f32(&a, &b),
+            simd_ops::cosine_distance_f32(&a, &b),
             0.05,
         ),
         (
             DistanceMetric::Dot,
-            -simd::dot_f32(&a, &b),
-            0.05 * simd::dot_f32(&a, &b).abs().max(1.0),
+            -simd_ops::dot_f32(&a, &b),
+            0.05 * simd_ops::dot_f32(&a, &b).abs().max(1.0),
         ),
     ] {
         let got = q4.score_prepared(&p4, metric, &c4, &m4, &mut scratch);

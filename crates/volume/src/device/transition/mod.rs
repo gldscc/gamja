@@ -26,6 +26,34 @@ impl Group {
         image_capacity: Option<u64>,
         mut progress: impl FnMut(u64, u64) -> Result<()>,
     ) -> Result<ReplacementStats> {
+        let path = path.as_ref();
+        let (index, mut record) = self.prepare_replacement_record(id, path)?;
+        let target = self.open_and_verify_target(path, image_capacity, &mut record)?;
+        self.stage_pending_target(&target, &record)?;
+        let source = self.devices[index].physical.file.clone();
+        let member = self.committed.members[index].clone();
+        let copied = copy_verified_ranges(
+            &source,
+            &target.file,
+            &record,
+            &member,
+            Some(self),
+            Some(&mut progress),
+        )?;
+        self.external_sync(&target.file)?;
+        if target.image {
+            io::parent_sync(&target.path)?;
+        }
+        let (old_path, generation) = self.fence_source_and_activate(index, target, &mut record)?;
+        Ok(ReplacementStats {
+            copied_bytes: copied,
+            generation,
+            source: old_path,
+            target: self.devices[index].physical.path.clone(),
+        })
+    }
+
+    fn prepare_replacement_record(&mut self, id: u32, path: &Path) -> Result<(usize, Record)> {
         self.healthy()?;
         if !self.mode.maintenance {
             return Err(Error::Conflict(
@@ -41,7 +69,7 @@ impl Group {
             .position(|d| d.header.id == id)
             .ok_or(Error::NotFound)?;
         for d in &self.devices {
-            if d.physical.same(path.as_ref())? {
+            if d.physical.same(path)? {
                 return Err(Error::Conflict(
                     "replacement target is already a member".into(),
                 ));
@@ -56,7 +84,7 @@ impl Group {
                 "replacement source path must be bounded UTF8",
             ))?
             .to_owned();
-        let mut record = Record {
+        let record = Record {
             source: source_name,
             original_path_hash: self.replacement_anchor(index)?,
             phase: Phase::PendingTarget,
@@ -67,14 +95,23 @@ impl Group {
             tail: self.committed.members[index].tail,
             root_digest: *blake3::hash(&self.committed.encode()?).as_bytes(),
         };
+        Ok((index, record))
+    }
+
+    fn open_and_verify_target(
+        &mut self,
+        path: &Path,
+        image_capacity: Option<u64>,
+        record: &mut Record,
+    ) -> Result<Physical> {
         let (target, fresh) = if let Some(capacity) = image_capacity {
-            if path.as_ref().exists() {
-                (Physical::open(path.as_ref())?, false)
+            if path.exists() {
+                (Physical::open(path)?, false)
             } else {
-                (Physical::create_image(path.as_ref(), capacity)?, true)
+                (Physical::create_image(path, capacity)?, true)
             }
         } else {
-            (Physical::open(path.as_ref())?, false)
+            (Physical::open(path)?, false)
         };
         if target.capacity < record.capacity || target.image != image_capacity.is_some() {
             return Err(Error::InvalidArgument(
@@ -83,74 +120,37 @@ impl Group {
         }
         self.configure_new_io_file(&target.file)?;
         if !fresh {
-            let mut prior = [0; PAGE_BYTES];
-            let mut header = [0; PAGE_BYTES];
-            io::read(&target.file, TARGET_OFFSET, &mut prior)?;
-            io::read(&target.file, 0, &mut header)?;
-            if DeviceHeader::decode(&header).is_ok() {
-                return Err(Error::Conflict(
-                    "replacement target is an active device".into(),
-                ));
-            }
-            if let Ok(pending) = Record::decode(&prior) {
-                record.nonce = pending.nonce;
-                // A durable retry attempt can advance the source root while the
-                // source still owns every byte. Recopy from that current root.
-                let source_advanced = pending.generation < record.generation
-                    && pending.source == record.source
-                    && pending.original_path_hash == record.original_path_hash
-                    && pending.header == record.header
-                    && pending.capacity == record.capacity;
-                if pending.phase != Phase::PendingTarget
-                    || !(pending.same_transfer(&record) || source_advanced)
-                {
-                    return Err(Error::Conflict(
-                        "replacement target does not match the pending transfer".into(),
-                    ));
-                }
-                if header != prior {
-                    // The first intent write can persist before the header mirror. No
-                    // payload writes precede the mirror, so everything else must be zero.
-                    target.require_blank_except(Some(TARGET_OFFSET))?;
-                }
-            } else {
-                target.require_blank()?;
-            }
+            verify_existing_target(&target, record)?;
         }
-        if !target.same(path.as_ref())? {
+        if !target.same(path)? {
             return Err(Error::Conflict(
                 "replacement destination changed after verification".into(),
             ));
         }
-        {
-            let pending = record.encode()?;
-            self.external_write(&target.file, TARGET_OFFSET, &pending)?;
-            self.external_write(&target.file, 0, &pending)?;
-        }
-        self.external_sync(&target.file)?;
-        let source = self.devices[index].physical.file.clone();
-        let member = self.committed.members[index].clone();
-        let copied = copy_verified_ranges(
-            &source,
-            &target.file,
-            &record,
-            &member,
-            Some(self),
-            Some(&mut progress),
-        )?;
-        self.external_sync(&target.file)?;
-        if target.image {
-            io::parent_sync(&target.path)?;
-        }
+        Ok(target)
+    }
+
+    fn stage_pending_target(&mut self, target: &Physical, record: &Record) -> Result<()> {
+        let pending = record.encode()?;
+        self.external_write(&target.file, TARGET_OFFSET, &pending)?;
+        self.external_write(&target.file, 0, &pending)?;
+        self.external_sync(&target.file)
+    }
+
+    fn fence_source_and_activate(
+        &mut self,
+        index: usize,
+        target: Physical,
+        record: &mut Record,
+    ) -> Result<(PathBuf, u64)> {
         // No callback/cancellation point is allowed between durable source fencing and activation.
-        {
-            record.phase = Phase::RetiredSource;
-            let retired = record.encode()?;
-            self.write_page(index, INTENT_OFFSET, &retired)?;
-            self.flush(index)?;
-            self.write_page(index, 0, &retired)?;
-            self.flush(index)?;
-        }
+        record.phase = Phase::RetiredSource;
+        let retired = record.encode()?;
+        self.write_page(index, INTENT_OFFSET, &retired)?;
+        self.flush(index)?;
+        self.write_page(index, 0, &retired)?;
+        self.flush(index)?;
+
         let target_header = record.target_header();
         self.external_write(&target.file, 0, &target_header.encode())?;
         self.external_sync(&target.file)?;
@@ -165,12 +165,7 @@ impl Group {
         record.phase = Phase::ActivatedTarget;
         self.write_page(index, TARGET_OFFSET, &record.encode()?)?;
         self.flush(index)?;
-        Ok(ReplacementStats {
-            copied_bytes: copied,
-            generation,
-            source: old.path,
-            target: self.devices[index].physical.path.clone(),
-        })
+        Ok((old.path, generation))
     }
 
     fn replacement_anchor(&self, index: usize) -> Result<Option<[u8; 32]>> {
@@ -288,6 +283,43 @@ impl Group {
         target.file.sync_all()?;
         Ok(true)
     }
+}
+
+fn verify_existing_target(target: &Physical, record: &mut Record) -> Result<()> {
+    let mut prior = [0; PAGE_BYTES];
+    let mut header = [0; PAGE_BYTES];
+    io::read(&target.file, TARGET_OFFSET, &mut prior)?;
+    io::read(&target.file, 0, &mut header)?;
+    if DeviceHeader::decode(&header).is_ok() {
+        return Err(Error::Conflict(
+            "replacement target is an active device".into(),
+        ));
+    }
+    if let Ok(pending) = Record::decode(&prior) {
+        record.nonce = pending.nonce;
+        // A durable retry attempt can advance the source root while the
+        // source still owns every byte. Recopy from that current root.
+        let source_advanced = pending.generation < record.generation
+            && pending.source == record.source
+            && pending.original_path_hash == record.original_path_hash
+            && pending.header == record.header
+            && pending.capacity == record.capacity;
+        if pending.phase != Phase::PendingTarget
+            || !(pending.same_transfer(record) || source_advanced)
+        {
+            return Err(Error::Conflict(
+                "replacement target does not match the pending transfer".into(),
+            ));
+        }
+        if header != prior {
+            // The first intent write can persist before the header mirror. No
+            // payload writes precede the mirror, so everything else must be zero.
+            target.require_blank_except(Some(TARGET_OFFSET))?;
+        }
+    } else {
+        target.require_blank()?;
+    }
+    Ok(())
 }
 
 fn copy_verified_ranges(
