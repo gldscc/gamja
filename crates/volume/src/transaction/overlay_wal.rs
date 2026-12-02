@@ -6,7 +6,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use model::binary::{ByteCursor, checked_u32_len, read_bytes, read_u32_le, read_u64_le};
+use model::binary::{
+    ByteCursor, checked_u32_len,
+    framed_log::{
+        FrameScanStep, TailRecoveryPolicy, decide_tail_action, frame_blake3_checksum,
+        verify_frame_blake3,
+    },
+    read_bytes, read_u32_le, read_u64_le,
+};
 
 use super::delta_overlay::OverlayOp;
 use crate::{
@@ -159,79 +166,30 @@ impl OverlayWal {
         let mut recovered = BTreeMap::new();
         let mut offset = PAGE_BYTES as u64;
         let mut expected_seq = 1u64;
-        let mut header_buf = [0u8; FRAME_HEADER_BYTES];
         let mut body = Vec::new();
         while offset < len {
-            if offset + FRAME_HEADER_BYTES as u64 > len {
-                file.set_len(offset)?;
-                file.sync_all()?;
-                break;
-            }
-            file.read_exact_at(&mut header_buf, offset)?;
-            if header_buf[0..4] == [0; 4] {
-                if offset < len {
-                    file.set_len(offset)?;
-                    file.sync_all()?;
+            match scan_next_wal_frame(&file, offset, len, checkpoint_seq, expected_seq, &mut body)?
+            {
+                FrameScanStep::TruncateTail { offset: trunc_at } => {
+                    if trunc_at < len {
+                        file.set_len(trunc_at)?;
+                        file.sync_all()?;
+                    }
+                    offset = trunc_at;
+                    break;
                 }
-                break;
+                FrameScanStep::Frame {
+                    header: op_count,
+                    next_offset,
+                    ..
+                } => {
+                    decode_wal_ops(&body, op_count, &mut recovered)?;
+                    expected_seq = expected_seq.checked_add(1).ok_or_else(|| {
+                        Error::ResourceExhausted("overlay WAL sequence overflow".into())
+                    })?;
+                    offset = next_offset;
+                }
             }
-            if &header_buf[0..4] != FRAME_MAGIC {
-                return Err(Error::Corruption(
-                    "invalid delta overlay WAL frame magic".into(),
-                ));
-            }
-            let frame_ckpt = read_u64_le(&header_buf[4..12])?;
-            let frame_seq = read_u64_le(&header_buf[12..20])?;
-            let op_count = read_u32_le(&header_buf[20..24])? as usize;
-            let body_len = read_u32_le(&header_buf[24..28])? as usize;
-            let expected_digest: [u8; 32] = read_bytes(&header_buf[28..60])?;
-            if frame_ckpt < checkpoint_seq {
-                // Interrupted checkpoint truncate after header advance.
-                file.set_len(PAGE_BYTES as u64)?;
-                file.sync_all()?;
-                offset = PAGE_BYTES as u64;
-                break;
-            }
-            if frame_ckpt != checkpoint_seq {
-                return Err(Error::Corruption(
-                    "delta overlay WAL checkpoint epoch mismatch".into(),
-                ));
-            }
-            if frame_seq != expected_seq {
-                return Err(Error::Corruption(
-                    "delta overlay WAL sequence mismatch".into(),
-                ));
-            }
-            if body_len > MAX_WAL_FRAME_BODY {
-                return Err(Error::Corruption(
-                    "delta overlay WAL frame exceeds size limit".into(),
-                ));
-            }
-            let frame_end = offset + FRAME_HEADER_BYTES as u64 + body_len as u64;
-            if frame_end > len {
-                // Torn un-acknowledged trailing frame: truncate cleanly to last valid frame.
-                file.set_len(offset)?;
-                file.sync_all()?;
-                break;
-            }
-            body.resize(body_len, 0);
-            file.read_exact_at(&mut body, offset + FRAME_HEADER_BYTES as u64)?;
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(&header_buf[0..28]);
-            hasher.update(&body);
-            if hasher.finalize().as_bytes() != &expected_digest {
-                return Err(Error::Corruption(
-                    "delta overlay WAL frame checksum mismatch".into(),
-                ));
-            }
-            decode_wal_ops(&body, op_count, &mut recovered)?;
-            expected_seq = expected_seq
-                .checked_add(1)
-                .ok_or_else(|| Error::ResourceExhausted("overlay WAL sequence overflow".into()))?;
-            let padded = (FRAME_HEADER_BYTES + body_len).next_multiple_of(PAGE_BYTES);
-            offset = offset
-                .checked_add(padded as u64)
-                .ok_or_else(|| Error::ResourceExhausted("overlay WAL offset overflow".into()))?;
         }
         wal.next_seq = expected_seq;
         wal.write_offset = offset;
@@ -354,10 +312,8 @@ impl OverlayWal {
             debug_assert_eq!(pos, FRAME_HEADER_BYTES + body_len);
             frame[pos..padded_len].fill(0);
 
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(&frame[0..28]);
-            hasher.update(&frame[FRAME_HEADER_BYTES..pos]);
-            frame[28..60].copy_from_slice(hasher.finalize().as_bytes());
+            let checksum = frame_blake3_checksum(&frame[0..28], &frame[FRAME_HEADER_BYTES..pos]);
+            frame[28..60].copy_from_slice(&checksum);
         }
 
         let file = self
@@ -407,6 +363,94 @@ impl OverlayWal {
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
+}
+
+fn scan_next_wal_frame(
+    file: &IoFile,
+    offset: u64,
+    len: u64,
+    checkpoint_seq: u64,
+    expected_seq: u64,
+    body: &mut Vec<u8>,
+) -> Result<FrameScanStep<usize>> {
+    if offset + FRAME_HEADER_BYTES as u64 > len {
+        return decide_tail_action(
+            TailRecoveryPolicy::TruncateTornTail,
+            offset,
+            "truncated delta overlay WAL frame header",
+        );
+    }
+    let mut header_buf = [0u8; FRAME_HEADER_BYTES];
+    file.read_exact_at(&mut header_buf, offset)?;
+    if header_buf[0..4] == [0; 4] {
+        return decide_tail_action(
+            TailRecoveryPolicy::TruncateTornTail,
+            offset,
+            "zeroed delta overlay WAL tail",
+        );
+    }
+    if &header_buf[0..4] != FRAME_MAGIC {
+        return Err(Error::Corruption(
+            "invalid delta overlay WAL frame magic".into(),
+        ));
+    }
+    let frame_ckpt = read_u64_le(&header_buf[4..12])?;
+    let frame_seq = read_u64_le(&header_buf[12..20])?;
+    let op_count = read_u32_le(&header_buf[20..24])? as usize;
+    let body_len = read_u32_le(&header_buf[24..28])? as usize;
+    let expected_digest: [u8; 32] = read_bytes(&header_buf[28..60])?;
+    if frame_ckpt < checkpoint_seq {
+        // Interrupted checkpoint truncate after header advance.
+        return decide_tail_action(
+            TailRecoveryPolicy::TruncateTornTail,
+            PAGE_BYTES as u64,
+            "interrupted delta overlay WAL checkpoint",
+        );
+    }
+    if frame_ckpt != checkpoint_seq {
+        return Err(Error::Corruption(
+            "delta overlay WAL checkpoint epoch mismatch".into(),
+        ));
+    }
+    if frame_seq != expected_seq {
+        return Err(Error::Corruption(
+            "delta overlay WAL sequence mismatch".into(),
+        ));
+    }
+    if body_len > MAX_WAL_FRAME_BODY {
+        return Err(Error::Corruption(
+            "delta overlay WAL frame exceeds size limit".into(),
+        ));
+    }
+    let body_offset = offset + FRAME_HEADER_BYTES as u64;
+    let frame_end = body_offset + body_len as u64;
+    if frame_end > len {
+        // Torn un-acknowledged trailing frame: truncate cleanly to last valid frame.
+        return decide_tail_action(
+            TailRecoveryPolicy::TruncateTornTail,
+            offset,
+            "truncated delta overlay WAL frame body",
+        );
+    }
+    body.resize(body_len, 0);
+    file.read_exact_at(body, body_offset)?;
+    if !verify_frame_blake3(&header_buf[0..28], body, &expected_digest) {
+        return decide_tail_action(
+            TailRecoveryPolicy::StrictSealed,
+            offset,
+            "delta overlay WAL frame checksum mismatch",
+        );
+    }
+    let padded = (FRAME_HEADER_BYTES + body_len).next_multiple_of(PAGE_BYTES);
+    let next_offset = offset
+        .checked_add(padded as u64)
+        .ok_or_else(|| Error::ResourceExhausted("overlay WAL offset overflow".into()))?;
+    Ok(FrameScanStep::Frame {
+        header: op_count,
+        body_offset,
+        body_len,
+        next_offset,
+    })
 }
 
 fn decode_wal_ops(

@@ -86,6 +86,24 @@ impl CloudEvent {
         }
     }
 
+    /// Serialize a typed `data` payload into JSON, construct a [`CloudEvent`],
+    /// and validate it fail-closed before returning.
+    pub fn from_typed<T: Serialize>(
+        id: impl Into<String>,
+        source: impl Into<String>,
+        event_type: impl Into<String>,
+        time_ms: u64,
+        subject: impl Into<String>,
+        severity: EventSeverity,
+        data: &T,
+    ) -> Result<Self> {
+        let value = serde_json::to_value(data)
+            .map_err(|_| Error::InvalidArgument("failed to serialize CloudEvent typed data"))?;
+        let event = Self::new(id, source, event_type, time_ms, subject, severity, value);
+        event.validate()?;
+        Ok(event)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.specversion != CLOUD_EVENT_SPEC_VERSION {
             return Err(Error::InvalidArgument(
@@ -585,6 +603,26 @@ mod tests {
             .validate()
             .is_err()
         );
+
+        #[derive(Serialize)]
+        struct TypedPayload<'a> {
+            node: &'a str,
+            count: u32,
+        }
+        let typed = CloudEvent::from_typed(
+            "evt-typed",
+            "gamja-pool/sealer",
+            "placement.scheme_upgraded",
+            1234,
+            "tier2",
+            EventSeverity::Info,
+            &TypedPayload {
+                node: "n1",
+                count: 3,
+            },
+        )?;
+        assert_eq!(typed.data["node"], json!("n1"));
+        assert_eq!(typed.data["count"], json!(3));
         Ok(())
     }
 }

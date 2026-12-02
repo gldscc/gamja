@@ -12,8 +12,10 @@ mod retention;
 
 pub use backfill::FetchSlice;
 
-use codec::{encode_batch, encode_frame_header};
-use contracts::replication::{MAX_REPLICATED_BATCH_PAYLOAD_BYTES, ReplicatedBatch};
+use codec::encode_frame_header;
+use contracts::replication::{
+    MAX_REPLICATED_BATCH_PAYLOAD_BYTES, ReplicatedBatch, codec::encode_batch,
+};
 use log::{
     EncodedFrame, Inner, SegmentAppendTarget, append_frame_to_active_segment, ensure_dir,
     load_segments_from_dir, poisoned,
@@ -116,7 +118,7 @@ impl CatchupLog {
         }
         let frame_len = FRAME_HEADER_BYTES + body.len();
         let _memory = self.store.reserve_memory(frame_len)?;
-        let header = encode_frame_header(first_order, last_order, batch.term, digest, &body);
+        let header = encode_frame_header(first_order, last_order, batch.term, digest, &body)?;
 
         let mut inner = self.inner.lock().map_err(|_| poisoned())?;
 
@@ -344,7 +346,8 @@ mod tests {
 
     #[test]
     fn tail_recovery_policy_enforces_strict_sealed_vs_torn_tail_truncation() -> Result<()> {
-        use log::{TailRecoveryPolicy, recover_segment};
+        use log::recover_segment;
+        use model::binary::framed_log::TailRecoveryPolicy;
         use std::io::Write;
 
         assert_eq!(

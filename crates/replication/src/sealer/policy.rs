@@ -4,6 +4,7 @@ use contracts::{
         AutoSchemeResolution, ErasurePolicy, ErasureScheme, resolve_auto_erasure_scheme,
     },
 };
+use model::Result;
 use placement::replication::ReplicaTarget;
 use serde::Serialize;
 use std::{
@@ -51,7 +52,7 @@ pub(super) fn resolve_auto_seal_scheme(
     targets: &[ReplicaTarget],
     single_node_disk_ec: bool,
     current_tier2_floor: Option<ErasureScheme>,
-) -> AutoSealDecision {
+) -> Result<AutoSealDecision> {
     let healthy_targets: Vec<&ReplicaTarget> = targets
         .iter()
         .filter(|t| !t.unhealthy && !t.draining)
@@ -85,9 +86,9 @@ pub(super) fn resolve_auto_seal_scheme(
         single_node_backing_devices,
         single_node_disk_ec,
         current_tier2_floor,
-    );
+    )?;
 
-    AutoSealDecision { resolution, events }
+    Ok(AutoSealDecision { resolution, events })
 }
 
 fn build_resolution_events(
@@ -96,7 +97,7 @@ fn build_resolution_events(
     single_node_backing_devices: usize,
     single_node_disk_ec: bool,
     current_tier2_floor: Option<ErasureScheme>,
-) -> Vec<CloudEvent> {
+) -> Result<Vec<CloudEvent>> {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -113,15 +114,15 @@ fn build_resolution_events(
             reason: reason.as_str(),
             next_upgrade_hint: resolution.next_upgrade_hint.as_str(),
         };
-        events.push(CloudEvent::new(
+        events.push(CloudEvent::from_typed(
             format!("sealer-{now_ms}-{seq}"),
             "gamja-pool/sealer",
             "placement.scheme_upgrade_blocked",
             now_ms,
             "tier2-erasure-policy",
             EventSeverity::Warning,
-            serde_json::to_value(payload).unwrap_or(serde_json::Value::Null),
-        ));
+            &payload,
+        )?);
     } else if let Some(new_scheme) = resolution.tier2_scheme
         && Some(new_scheme) != current_tier2_floor
     {
@@ -135,15 +136,15 @@ fn build_resolution_events(
             tier1_replicas: resolution.tier1_replicas,
             next_upgrade_hint: resolution.next_upgrade_hint.as_str(),
         };
-        events.push(CloudEvent::new(
+        events.push(CloudEvent::from_typed(
             format!("sealer-{now_ms}-{seq}"),
             "gamja-pool/sealer",
             "placement.scheme_upgraded",
             now_ms,
             "tier2-erasure-policy",
             EventSeverity::Info,
-            serde_json::to_value(payload).unwrap_or(serde_json::Value::Null),
-        ));
+            &payload,
+        )?);
     }
-    events
+    Ok(events)
 }

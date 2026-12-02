@@ -24,7 +24,8 @@ fn make_nodes(count: usize) -> Vec<ReplicaTarget> {
 fn auto_policy_scales_tier1_and_tier2_across_cluster_sizes() {
     for nodes in [1usize, 2] {
         let decision =
-            SegmentSealer::resolve_scheme(ErasurePolicy::Auto, &make_nodes(nodes), false, None);
+            SegmentSealer::resolve_scheme(ErasurePolicy::Auto, &make_nodes(nodes), false, None)
+                .unwrap();
         assert_eq!(
             (
                 decision.resolution.tier1_replicas,
@@ -47,7 +48,8 @@ fn auto_policy_scales_tier1_and_tier2_across_cluster_sizes() {
         (20, ErasureScheme::LRC_12_2_2),
     ] {
         let decision =
-            SegmentSealer::resolve_scheme(ErasurePolicy::Auto, &make_nodes(nodes), false, None);
+            SegmentSealer::resolve_scheme(ErasurePolicy::Auto, &make_nodes(nodes), false, None)
+                .unwrap();
         assert_eq!(
             (
                 decision.resolution.tier1_replicas,
@@ -71,7 +73,8 @@ fn auto_policy_scales_tier1_and_tier2_across_cluster_sizes() {
         &make_nodes(6),
         false,
         Some(ErasureScheme::RS_4_2),
-    );
+    )
+    .unwrap();
     assert_eq!(steady.resolution.tier2_scheme, Some(ErasureScheme::RS_4_2));
     assert!(steady.events.is_empty());
 
@@ -80,7 +83,8 @@ fn auto_policy_scales_tier1_and_tier2_across_cluster_sizes() {
         &make_nodes(10),
         false,
         Some(ErasureScheme::RS_4_2),
-    );
+    )
+    .unwrap();
     assert_eq!(up_8_2.resolution.tier2_scheme, Some(ErasureScheme::RS_8_2));
     assert_eq!(up_8_2.events.len(), 1);
     assert_eq!(up_8_2.events[0].event_type, "placement.scheme_upgraded");
@@ -118,7 +122,8 @@ fn auto_policy_handles_single_node_disk_ec_and_fail_closed_downgrade_guard() {
         &[make_node_target(1, "node-01", &["d0", "d1", "d2"])],
         true,
         None,
-    );
+    )
+    .unwrap();
     assert_eq!(
         (
             d3.resolution.tier2_scheme,
@@ -131,7 +136,8 @@ fn auto_policy_handles_single_node_disk_ec_and_fail_closed_downgrade_guard() {
         make_node_target(1, "node-01", &["d0", "d1"]),
         make_node_target(2, "node-01", &["d2", "d3"]),
     ];
-    let d4 = SegmentSealer::resolve_scheme(ErasurePolicy::Auto, &one_node_4disks, true, None);
+    let d4 =
+        SegmentSealer::resolve_scheme(ErasurePolicy::Auto, &one_node_4disks, true, None).unwrap();
     assert_eq!(
         (
             d4.resolution.tier1_replicas,
@@ -151,7 +157,8 @@ fn auto_policy_handles_single_node_disk_ec_and_fail_closed_downgrade_guard() {
         )],
         true,
         None,
-    );
+    )
+    .unwrap();
     assert_eq!(
         (
             d6.resolution.tier2_scheme,
@@ -168,7 +175,8 @@ fn auto_policy_handles_single_node_disk_ec_and_fail_closed_downgrade_guard() {
         &targets,
         false,
         Some(ErasureScheme::RS_4_2),
-    );
+    )
+    .unwrap();
     assert!(
         blocked.resolution.tier2_scheme.is_none()
             && blocked.resolution.upgrade_blocked_reason.is_some()

@@ -1,7 +1,16 @@
-use super::{MAX_CATCHUP_LOG_BYTES, backend};
+use super::MAX_CATCHUP_LOG_BYTES;
 use bytes::Bytes;
-use contracts::replication::{AuthorityTerm, ReplicatedBatch};
-use model::{Error, Result};
+use contracts::replication::{
+    AuthorityTerm, ReplicatedBatch,
+    codec::{decode_batch, encode_batch},
+};
+use model::{
+    Error, Result,
+    binary::framed_log::{
+        FrameScanStep, TailRecoveryPolicy, encode_magic_frame, magic_frame_header_len,
+        scan_magic_frame_slice, truncate_file_durable,
+    },
+};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
@@ -13,7 +22,8 @@ use std::{
     },
 };
 
-const FRAME_HEADER_BYTES: usize = 36;
+const FRAME_MAGIC: &[u8; 8] = b"GJCC0001";
+const FRAME_HEADER_BYTES: usize = magic_frame_header_len(FRAME_MAGIC.len());
 
 /// Hard ceiling on `catchup.log` file size read into memory on replay (`4 * MAX_CATCHUP_LOG_BYTES`,
 /// 16 MiB) to defend against corrupted or externally bloated log files causing unbounded OOM.
@@ -44,76 +54,15 @@ pub(super) fn batch_entry_term(batch: &ReplicatedBatch) -> AuthorityTerm {
 }
 
 fn encode_frame(batch: &ReplicatedBatch) -> Result<Bytes> {
-    let payload = serde_json::to_vec(batch).map_err(backend)?;
-    let frame_len = FRAME_HEADER_BYTES.saturating_add(payload.len());
-    if frame_len > MAX_CATCHUP_LOG_BYTES {
+    let body = encode_batch(batch)?;
+    let max_body_bytes = MAX_CATCHUP_LOG_BYTES.saturating_sub(FRAME_HEADER_BYTES);
+    if body.len() > max_body_bytes {
         return Err(Error::ResourceExhausted(
             "single replicated batch exceeds 4 MiB catch-up log bound".into(),
         ));
     }
-    let checksum = blake3::hash(&payload);
-    let mut frame = Vec::with_capacity(frame_len);
-    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    frame.extend_from_slice(checksum.as_bytes());
-    frame.extend_from_slice(&payload);
+    let frame = encode_magic_frame(FRAME_MAGIC, &body, max_body_bytes, "catchup_batch")?;
     Ok(Bytes::from(frame))
-}
-
-enum DecodedFrame {
-    Batch {
-        order: u64,
-        batch: ReplicatedBatch,
-        frame: Bytes,
-        next_pos: usize,
-    },
-    TruncatedTail,
-}
-
-fn decode_next_frame(raw: &[u8], frame_start: usize) -> Result<DecodedFrame> {
-    if raw.len() - frame_start < FRAME_HEADER_BYTES {
-        // Truncated tail frame after crash -> truncate cleanly.
-        return Ok(DecodedFrame::TruncatedTail);
-    }
-    let Some(len_bytes) = raw
-        .get(frame_start..frame_start + 4)
-        .and_then(|s| <[u8; 4]>::try_from(s).ok())
-    else {
-        return Ok(DecodedFrame::TruncatedTail);
-    };
-    let Some(checksum) = raw
-        .get(frame_start + 4..frame_start + FRAME_HEADER_BYTES)
-        .and_then(|s| <[u8; 32]>::try_from(s).ok())
-    else {
-        return Ok(DecodedFrame::TruncatedTail);
-    };
-    let len = u32::from_be_bytes(len_bytes) as usize;
-    let payload_start = frame_start + FRAME_HEADER_BYTES;
-    if len == 0 || len > MAX_CATCHUP_LOG_BYTES || raw.len() - payload_start < len {
-        // Torn tail frame -> truncate cleanly.
-        return Ok(DecodedFrame::TruncatedTail);
-    }
-    let frame_end = payload_start + len;
-    let payload = &raw[payload_start..frame_end];
-    if blake3::hash(payload).as_bytes() != &checksum {
-        if frame_end == raw.len() {
-            // Torn tail frame checksum mismatch -> truncate cleanly.
-            return Ok(DecodedFrame::TruncatedTail);
-        }
-        return Err(Error::Corruption(
-            "catchup.log mid-file BLAKE3 corruption detected".into(),
-        ));
-    }
-    let batch: ReplicatedBatch = serde_json::from_slice(payload)
-        .map_err(|_| Error::Corruption("corrupt ReplicatedBatch in catchup.log".into()))?;
-    batch.validate()?;
-    let order = batch.last_order();
-    let frame = Bytes::copy_from_slice(&raw[frame_start..frame_end]);
-    Ok(DecodedFrame::Batch {
-        order,
-        batch,
-        frame,
-        next_pos: frame_end,
-    })
 }
 
 fn replay_log_file(path: &Path) -> Result<(BatchMap, usize)> {
@@ -142,15 +91,26 @@ fn replay_log_file_bounded(path: &Path, max_bytes: usize) -> Result<(BatchMap, u
 
     let mut pos = 0usize;
     let mut valid_end = 0usize;
+    let max_body_bytes = MAX_CATCHUP_LOG_BYTES.saturating_sub(FRAME_HEADER_BYTES);
     while pos < raw.len() {
-        match decode_next_frame(&raw, pos)? {
-            DecodedFrame::TruncatedTail => break,
-            DecodedFrame::Batch {
-                order,
-                batch,
-                frame,
-                next_pos,
+        match scan_magic_frame_slice(
+            &raw,
+            pos,
+            FRAME_MAGIC,
+            max_body_bytes,
+            TailRecoveryPolicy::TruncateTornTail,
+        )? {
+            FrameScanStep::TruncateTail { .. } => break,
+            FrameScanStep::Frame {
+                header: body,
+                next_offset,
+                ..
             } => {
+                let next_pos = usize::try_from(next_offset)
+                    .map_err(|_| Error::Corruption("catchup.log frame offset overflow".into()))?;
+                let batch = decode_batch(body)?;
+                let order = batch.last_order();
+                let frame = Bytes::copy_from_slice(&raw[pos..next_pos]);
                 approx_bytes += next_pos - pos;
                 batches.insert(order, (batch, frame));
                 pos = next_pos;
@@ -160,8 +120,7 @@ fn replay_log_file_bounded(path: &Path, max_bytes: usize) -> Result<(BatchMap, u
     }
     if valid_end < raw.len() {
         let file = OpenOptions::new().write(true).open(path)?;
-        file.set_len(valid_end as u64)?;
-        file.sync_all()?;
+        truncate_file_durable(&file, valid_end as u64)?;
     }
     Ok((batches, approx_bytes))
 }
@@ -334,7 +293,31 @@ impl CatchupLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use contracts::replication::{ReplicaGroupId, ReplicaId, ReplicatedEntry};
+    use model::ChunkId;
     use tempfile::tempdir;
+
+    fn sample_batch(order: u64) -> ReplicatedBatch {
+        let payload = Bytes::from(vec![(order & 0xff) as u8; 64]);
+        let prev = order.saturating_sub(1);
+        ReplicatedBatch {
+            group: ReplicaGroupId([7; 16]),
+            term: AuthorityTerm(1),
+            leader: ReplicaId([1; 16]),
+            prev_order: prev,
+            prev_term: AuthorityTerm(if prev == 0 { 0 } else { 1 }),
+            leader_commit: prev,
+            entries: vec![ReplicatedEntry {
+                order,
+                epoch: 1,
+                origin_incarnation: [1; 16],
+                origin_sequence: order,
+                mutation: b"CTL1".to_vec(),
+                payload_hash: ChunkId::from_bytes(&payload),
+                payload,
+            }],
+        }
+    }
 
     #[test]
     fn replay_log_file_rejects_oversized_file_without_unbounded_read() {
@@ -358,6 +341,70 @@ mod tests {
         assert!(matches!(
             replay_log_file_bounded(&small_path, 64),
             Err(Error::ResourceExhausted(_))
+        ));
+    }
+
+    #[test]
+    fn replay_rejects_legacy_json_truncates_torn_tail_and_detects_mid_file_corruption() {
+        let dir = tempdir().unwrap();
+        let batch1 = sample_batch(1);
+        let batch2 = sample_batch(2);
+
+        // 1. Legacy raw JSON and legacy 36-byte framed JSON must fail closed with Corruption.
+        let raw_json_path = dir.path().join("legacy-raw.log");
+        fs::write(&raw_json_path, serde_json::to_vec(&batch1).unwrap()).unwrap();
+        assert!(matches!(
+            CatchupLog::open(raw_json_path),
+            Err(Error::Corruption(_))
+        ));
+
+        let legacy_json_payload = serde_json::to_vec(&batch1).unwrap();
+        let mut legacy_framed = Vec::new();
+        legacy_framed.extend_from_slice(&(legacy_json_payload.len() as u32).to_be_bytes());
+        legacy_framed.extend_from_slice(blake3::hash(&legacy_json_payload).as_bytes());
+        legacy_framed.extend_from_slice(&legacy_json_payload);
+        let legacy_framed_path = dir.path().join("legacy-framed.log");
+        fs::write(&legacy_framed_path, &legacy_framed).unwrap();
+        assert!(matches!(
+            CatchupLog::open(legacy_framed_path),
+            Err(Error::Corruption(_))
+        ));
+
+        // 2. Torn trailing frame (truncated bytes or tail checksum mismatch) truncates cleanly.
+        let torn_path = dir.path().join("torn-tail.log");
+        {
+            let mut log = CatchupLog::open(torn_path.clone()).unwrap();
+            log.append(batch1.clone(), 0).unwrap();
+            log.append(batch2.clone(), 1).unwrap();
+        }
+        let full_bytes = fs::read(&torn_path).unwrap();
+        let frame1_len = encode_frame(&batch1).unwrap().len();
+
+        // Truncated second frame body -> recovers batch 1 and truncates file to frame1_len.
+        fs::write(&torn_path, &full_bytes[..full_bytes.len() - 5]).unwrap();
+        let recovered = CatchupLog::open(torn_path.clone()).unwrap();
+        assert_eq!(recovered.batches.len(), 1);
+        assert!(recovered.get(1).is_some());
+        assert_eq!(fs::metadata(&torn_path).unwrap().len(), frame1_len as u64);
+
+        // Tail frame with corrupted checksum -> recovers batch 1 and truncates file to frame1_len.
+        let mut bad_tail = full_bytes.clone();
+        let last_byte = bad_tail.len() - 1;
+        bad_tail[last_byte] ^= 0xFF;
+        fs::write(&torn_path, &bad_tail).unwrap();
+        let recovered_tail = CatchupLog::open(torn_path.clone()).unwrap();
+        assert_eq!(recovered_tail.batches.len(), 1);
+        assert!(recovered_tail.get(1).is_some());
+        assert_eq!(fs::metadata(&torn_path).unwrap().len(), frame1_len as u64);
+
+        // 3. Mid-file BLAKE3 corruption fails closed with Corruption.
+        let mid_corrupt_path = dir.path().join("mid-corrupt.log");
+        let mut mid_corrupt = full_bytes;
+        mid_corrupt[FRAME_HEADER_BYTES] ^= 0xFF;
+        fs::write(&mid_corrupt_path, &mid_corrupt).unwrap();
+        assert!(matches!(
+            CatchupLog::open(mid_corrupt_path),
+            Err(Error::Corruption(_))
         ));
     }
 }

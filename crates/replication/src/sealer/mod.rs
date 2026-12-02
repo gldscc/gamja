@@ -70,7 +70,7 @@ impl SegmentSealer {
         targets: &[ReplicaTarget],
         single_node_disk_ec: bool,
         current_tier2_floor: Option<ErasureScheme>,
-    ) -> AutoSealDecision {
+    ) -> Result<AutoSealDecision> {
         policy::resolve_auto_seal_scheme(policy, targets, single_node_disk_ec, current_tier2_floor)
     }
 
