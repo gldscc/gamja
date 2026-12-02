@@ -335,37 +335,37 @@ fn build_auth_config_inner(
 ) -> Result<Config> {
     let mut cfg = Config::from_network(network);
     if let Some(secs) = parts.session_ttl_seconds {
-        cfg.session_ttl = Duration::from_secs(secs);
+        cfg.limits.session_ttl = Duration::from_secs(secs);
     }
     if let Some(secs) = parts.credential_max_ttl_seconds {
-        cfg.credential_max_ttl = Duration::from_secs(secs);
+        cfg.limits.credential_max_ttl = Duration::from_secs(secs);
     }
-    cfg.rbac = parts
+    cfg.providers.rbac = parts
         .rbac
         .map(|s| rbac::Policy::new(s.clone()))
         .transpose()?
         .map(Arc::new);
     if let Some(oidc) = parts.oidc {
-        cfg.oidc = Some(build_oidc_config(oidc)?);
+        cfg.providers.oidc = Some(build_oidc_config(oidc)?);
     }
-    cfg.workload_oidc = parts
+    cfg.providers.workload_oidc = parts
         .workload_oidc_issuers
         .iter()
         .map(WorkloadOidcConfig::try_from)
         .collect::<Result<_>>()?;
     if let Some(saml) = parts.saml {
-        cfg.saml = Some(build_saml_config(saml)?);
+        cfg.providers.saml = Some(build_saml_config(saml)?);
     }
     if let Some(scim) = parts.scim {
-        cfg.scim.enabled = scim.enabled;
+        cfg.providers.scim.enabled = scim.enabled;
         if let Some(env_name) = &scim.bearer_token_env
             && let Ok(secret) = std::env::var(env_name)
             && !secret.is_empty()
         {
-            cfg.scim.static_bearer_token = Some(Zeroizing::new(secret));
+            cfg.providers.scim.static_bearer_token = Some(Zeroizing::new(secret));
         }
     }
-    cfg.bootstrap_admin_password = resolve_bootstrap_admin_password(
+    cfg.providers.bootstrap_admin_password = resolve_bootstrap_admin_password(
         parts.bootstrap_admin_password,
         parts.bootstrap_admin_password_file,
         parts.bootstrap_admin_password_env,
@@ -380,7 +380,7 @@ fn build_auth_config_inner(
         }
         let mapping: Mapping = serde_json::from_slice(&bytes)
             .map_err(|e| Error::invalid_input("invalid identity mapping JSON", e))?;
-        cfg.initial_mappings.push(mapping);
+        cfg.providers.initial_mappings.push(mapping);
     }
     cfg.validate()?;
     Ok(cfg)
@@ -503,7 +503,7 @@ mod tests {
             (3600, 3600)
         );
         assert_eq!(
-            origin_def.to_auth_config()?.public_origin.as_str(),
+            origin_def.to_auth_config()?.network.public_origin.as_str(),
             "https://gamja.local/"
         );
 
@@ -518,6 +518,7 @@ mod tests {
         };
         assert_eq!(
             reg.to_auth_config(AuthNetworkConfig::new("https://registry.gamja.local")?)?
+                .providers
                 .oidc
                 .unwrap()
                 .allowed_algorithms,
@@ -550,27 +551,38 @@ mod tests {
         ctx.s3_endpoint = Some("https://s3.gamja.local".into());
         let cfg = full.to_auth_config(ctx)?;
         assert_eq!(
-            (cfg.session_ttl.as_secs(), cfg.credential_max_ttl.as_secs()),
+            (
+                cfg.limits.session_ttl.as_secs(),
+                cfg.limits.credential_max_ttl.as_secs()
+            ),
             (1800, 900)
         );
-        assert_eq!(cfg.s3_endpoint.as_deref(), Some("https://s3.gamja.local"));
         assert_eq!(
-            cfg.bootstrap_admin_password.as_deref().map(String::as_str),
+            cfg.network.s3_endpoint.as_deref(),
+            Some("https://s3.gamja.local")
+        );
+        assert_eq!(
+            cfg.providers
+                .bootstrap_admin_password
+                .as_deref()
+                .map(String::as_str),
             Some("console-test-password-123")
         );
         assert_eq!(
-            cfg.workload_oidc[0].allowed_algorithms,
+            cfg.providers.workload_oidc[0].allowed_algorithms,
             vec![oidc::JwtAlgorithm::RS256]
         );
 
         let origin_wl: OriginAuthFileSettings = serde_json::from_str(r#"{"public_origin":"https://s3.gamja.local","workload_oidc_issuers":[{"name":"k8s-prod","issuer_url":"https://kubernetes.default.svc.cluster.local","audiences":["sts.gamja.internal"],"jwks_uri_override":"https://10.96.0.1:443/openid/v1/jwks","enabled":true}]}"#).unwrap();
         let wl_cfg = origin_wl.to_auth_config()?;
         assert_eq!(
-            wl_cfg.workload_oidc[0].allowed_algorithms,
+            wl_cfg.providers.workload_oidc[0].allowed_algorithms,
             WorkloadOidcConfig::default_algorithms()
         );
         assert_eq!(
-            wl_cfg.workload_oidc[0].jwks_uri_override.as_deref(),
+            wl_cfg.providers.workload_oidc[0]
+                .jwks_uri_override
+                .as_deref(),
             Some("https://10.96.0.1:443/openid/v1/jwks")
         );
 

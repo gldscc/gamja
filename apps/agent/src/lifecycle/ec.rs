@@ -21,27 +21,29 @@ impl ReplicationCluster {
     pub fn trigger_reconcile(&self) -> Result<ReconcileReport> {
         self.require_active_primary()?;
         let _maint = self.enter_maintenance(MaintenanceKind::Rebalance);
-        let _guard = self.reconcile_lock.lock();
+        let _guard = self.locks.reconcile_lock.lock();
         let snapshot = self.build_cluster_snapshot()?;
-        self.healer.sweep(self.runtime.as_ref(), &snapshot)
+        self.repair
+            .healer
+            .sweep(self.engines.runtime.as_ref(), &snapshot)
     }
 
     pub fn seal_segment(&self, req: SealSegmentRequest) -> Result<SealSegmentReport> {
         req.validate()?;
         self.require_active_primary()?;
         let _maint = (!req.dry_run).then(|| self.enter_maintenance(MaintenanceKind::AutoSealer));
-        let _guard = self.auto_seal_lock.lock();
+        let _guard = self.locks.auto_seal_lock.lock();
         let snapshot = self.build_cluster_snapshot()?;
-        let report = self.auto_sealer.sweep_store_with_options(
-            self.runtime.as_ref(),
+        let report = self.repair.auto_sealer.sweep_store_with_options(
+            self.engines.runtime.as_ref(),
             &snapshot,
-            Some(self.local_shards.as_ref()),
+            Some(self.engines.local_shards.as_ref()),
             req.segment,
             req.scheme,
             req.dry_run,
         )?;
         let detail = if req.dry_run {
-            let manifests = self.runtime.count_stripe_manifests()?;
+            let manifests = self.engines.runtime.count_stripe_manifests()?;
             format!(
                 "dry_run ok; existing stripe manifests={manifests} inspected={} already_sealed={} skipped_insufficient_domains={}",
                 report.segments_inspected,
@@ -71,12 +73,12 @@ impl ReplicationCluster {
     pub fn trigger_auto_seal(&self) -> Result<AutoSealReport> {
         self.require_active_primary()?;
         let _maint = self.enter_maintenance(MaintenanceKind::AutoSealer);
-        let _guard = self.auto_seal_lock.lock();
+        let _guard = self.locks.auto_seal_lock.lock();
         let snapshot = self.build_cluster_snapshot()?;
-        self.auto_sealer.sweep_store(
-            self.runtime.as_ref(),
+        self.repair.auto_sealer.sweep_store(
+            self.engines.runtime.as_ref(),
             &snapshot,
-            Some(self.local_shards.as_ref()),
+            Some(self.engines.local_shards.as_ref()),
         )
     }
 
@@ -84,27 +86,28 @@ impl ReplicationCluster {
         if self.require_active_primary().is_err() {
             return Ok(None);
         }
-        let Some(_guard) = self.auto_seal_lock.try_lock() else {
+        let Some(_guard) = self.locks.auto_seal_lock.try_lock() else {
             return Ok(None);
         };
         let _maint = self.enter_maintenance(MaintenanceKind::AutoSealer);
         let snapshot = self.build_cluster_snapshot()?;
-        self.auto_sealer
+        self.repair
+            .auto_sealer
             .sweep_store(
-                self.runtime.as_ref(),
+                self.engines.runtime.as_ref(),
                 &snapshot,
-                Some(self.local_shards.as_ref()),
+                Some(self.engines.local_shards.as_ref()),
             )
             .map(Some)
     }
 
     pub fn trigger_orphan_gc(&self) -> Result<OrphanGcTickReport> {
-        let _guard = self.orphan_gc_lock.lock();
+        let _guard = self.locks.orphan_gc_lock.lock();
         self.run_orphan_gc_locked()
     }
 
     pub fn try_orphan_gc_tick(&self) -> Result<Option<OrphanGcTickReport>> {
-        let Some(_guard) = self.orphan_gc_lock.try_lock() else {
+        let Some(_guard) = self.locks.orphan_gc_lock.try_lock() else {
             return Ok(None);
         };
         self.run_orphan_gc_locked().map(Some)
@@ -112,27 +115,30 @@ impl ReplicationCluster {
 
     pub fn retire_stripe(&self, segment: SegmentId) -> Result<RetireStripeReport> {
         self.require_active_primary()?;
-        let _guard = self.orphan_gc_lock.lock();
-        self.orphan_gc
-            .retire_stripe(self.runtime.as_ref(), segment, self.clock.now_ms())
+        let _guard = self.locks.orphan_gc_lock.lock();
+        self.repair.orphan_gc.retire_stripe(
+            self.engines.runtime.as_ref(),
+            segment,
+            self.engines.clock.now_ms(),
+        )
     }
 
     fn run_orphan_gc_locked(&self) -> Result<OrphanGcTickReport> {
-        self.runtime.require_healthy()?;
-        let now_ms = self.clock.now_ms();
+        self.engines.runtime.require_healthy()?;
+        let now_ms = self.engines.clock.now_ms();
         let pending_sweep = if self.require_active_primary().is_ok() {
             let stores = self.shard_store_map();
-            Some(self.orphan_gc.sweep_pending_deletes_checked(
+            Some(self.repair.orphan_gc.sweep_pending_deletes_checked(
                 &stores,
-                Some(self.runtime.as_ref()),
+                Some(self.engines.runtime.as_ref()),
                 now_ms,
             )?)
         } else {
             None
         };
-        let reverse_scrub = self.orphan_gc.reverse_scrub_local(
-            &self.local_shards,
-            self.runtime.as_ref(),
+        let reverse_scrub = self.repair.orphan_gc.reverse_scrub_local(
+            &self.engines.local_shards,
+            self.engines.runtime.as_ref(),
             now_ms,
         )?;
         Ok(OrphanGcTickReport {
@@ -142,9 +148,12 @@ impl ReplicationCluster {
     }
 
     pub fn shard_store_map(&self) -> BTreeMap<ReplicaId, Arc<dyn ShardStore>> {
-        let state = self.role_state.load();
+        let state = self.role.role_state.load();
         let mut stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
-        stores.insert(self.config.replica_id, self.local_shards.clone());
+        stores.insert(
+            self.meta.config.replica_id,
+            self.engines.local_shards.clone(),
+        );
         for peer in &state.peers {
             stores.insert(peer.config.replica_id, peer.client.clone());
         }
@@ -158,27 +167,28 @@ impl ReplicationCluster {
         scheme: Option<ErasureScheme>,
     ) -> Result<StripeManifest> {
         self.require_active_primary()?;
-        let _guard = self.reconcile_lock.lock();
+        let _guard = self.locks.reconcile_lock.lock();
         let snapshot = self.build_cluster_snapshot()?;
         let exclude = std::collections::BTreeSet::new();
-        self.sealer.seal_bytes(
+        self.repair.sealer.seal_bytes(
             bytes,
             SealRequest {
-                group: self.config.group_id,
+                group: self.meta.config.group_id,
                 segment,
-                scheme: scheme.unwrap_or(self.config.erasure),
+                scheme: scheme.unwrap_or(self.meta.config.erasure),
                 targets: &snapshot.targets,
                 exclude_replicas: &exclude,
                 stores: &snapshot.stores,
-                manifests: self.runtime.as_ref(),
+                manifests: self.engines.runtime.as_ref(),
             },
         )
     }
 
     fn build_cluster_snapshot(&self) -> Result<ClusterSnapshot> {
-        let peers = self.role_state.load().peers.clone();
-        let (_, local_shard_bytes) = self.local_shards.stats()?;
+        let peers = self.role.role_state.load().peers.clone();
+        let (_, local_shard_bytes) = self.engines.local_shards.stats()?;
         let pool_capacity: u64 = self
+            .engines
             .runtime
             .pool()
             .stats()
@@ -213,12 +223,12 @@ impl ReplicationCluster {
         let mut targets = Vec::with_capacity(1 + peers.len());
         let mut stores = BTreeMap::<_, Arc<dyn ShardStore>>::new();
         targets.push(ReplicaTarget {
-            replica: self.config.replica_id,
-            pool: self.pool_id_hex.clone(),
-            node: self.node_id.clone(),
+            replica: self.meta.config.replica_id,
+            pool: self.meta.pool_id_hex.clone(),
+            node: self.meta.node_id.clone(),
             zone: None,
-            rack: self.rack.clone(),
-            backing_devices: self.config.backing_devices.clone(),
+            rack: self.meta.rack.clone(),
+            backing_devices: self.meta.config.backing_devices.clone(),
             capacity_bytes: local_capacity,
             unavailable_bytes: local_unavailable,
             weight: 1,
@@ -229,7 +239,10 @@ impl ReplicationCluster {
             draining: false,
             unhealthy: false,
         });
-        stores.insert(self.config.replica_id, self.local_shards.clone());
+        stores.insert(
+            self.meta.config.replica_id,
+            self.engines.local_shards.clone(),
+        );
 
         for (peer, reachable) in peers.iter().zip(reachability) {
             targets.push(ReplicaTarget {

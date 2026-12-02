@@ -320,7 +320,7 @@ pub(super) fn spawn_controller_loops(
 ) -> Result<()> {
     let hb_admin = admin.clone();
     let hb_tree = tree_state.clone();
-    let interval = Duration::from_millis(config.heartbeat_interval_ms);
+    let interval = Duration::from_millis(config.network.heartbeat_interval_ms);
     if let Ok(reply) = ctrl.discover(&DiscoverRequest {
         since_revision: 0,
         wait_timeout_ms: 0,

@@ -31,30 +31,32 @@ impl ReplicationCluster {
         max_observed_order: u64,
     ) -> Result<u64> {
         let durable_order = match self
+            .engines
             .applier
             .promote_to_term(target_term, max_observed_order)
         {
             Ok(order) => order,
             Err(err) => {
-                let actual_term = self.applier.current_term()?;
+                let actual_term = self.engines.applier.current_term()?;
                 if actual_term != target_term {
                     if actual_term > target_term {
                         let _ = self.fence_local_at_term(actual_term);
                     }
                     return Err(err);
                 }
-                let order = self.applier.applied_order();
+                let order = self.engines.applier.applied_order();
                 if order < max_observed_order {
                     return Err(Error::Conflict(format!(
                         "elected winner durable order {order} lags behind required {max_observed_order}"
                     )));
                 }
-                let last_entry_term = AuthorityTerm(self.runtime.last_term());
+                let last_entry_term = AuthorityTerm(self.engines.runtime.last_term());
                 if order > 0 && last_entry_term > AuthorityTerm::ZERO {
-                    self.state
+                    self.engines
+                        .state
                         .record_committed(target_term, order, last_entry_term)?;
                 } else {
-                    self.state.advance_term(target_term)?;
+                    self.engines.state.advance_term(target_term)?;
                 }
                 order
             }
@@ -70,16 +72,19 @@ impl ReplicationCluster {
                 client: peer.client.clone(),
             })
             .collect();
-        let mut quorum_cfg =
-            QuorumConfig::new(self.config.group_id, self.config.replica_id, target_term);
-        quorum_cfg.rpc_timeout = self.config.rpc_timeout();
+        let mut quorum_cfg = QuorumConfig::new(
+            self.meta.config.group_id,
+            self.meta.config.replica_id,
+            target_term,
+        );
+        quorum_cfg.rpc_timeout = self.meta.config.rpc_timeout();
         let coord = QuorumCoordinator::new(
             quorum_cfg,
             coord_peers,
-            self.state.clone(),
-            self.catchup.clone(),
-            self.runtime.last_order(),
-            AuthorityTerm(self.runtime.last_term()),
+            self.engines.state.clone(),
+            self.engines.catchup.clone(),
+            self.engines.runtime.last_order(),
+            AuthorityTerm(self.engines.runtime.last_term()),
         )?;
 
         if let Err(err) = coord.read_fence(durable_order) {
@@ -87,14 +92,14 @@ impl ReplicationCluster {
             return Err(err);
         }
 
-        self.applier.attach_coordinator(&coord);
-        let prev_rt_coord = self.runtime.replace_quorum(coord.clone());
+        self.engines.applier.attach_coordinator(&coord);
+        let prev_rt_coord = self.engines.runtime.replace_quorum(coord.clone());
         let prev_role_coord = {
-            let _write = self.role_state_lock.lock();
-            let mut next = (**self.role_state.load()).clone();
+            let _write = self.role.role_state_lock.lock();
+            let mut next = (**self.role.role_state.load()).clone();
             next.role = ReplicationRole::Primary;
             let prev = next.coordinator.replace(coord);
-            self.role_state.store(Arc::new(next));
+            self.role.role_state.store(Arc::new(next));
             prev
         };
         if let Some(old) = prev_role_coord {
@@ -114,7 +119,7 @@ impl ReplicationCluster {
     ) -> GroupPromotionOutcome {
         GroupPromotionOutcome {
             epoch: params.epoch,
-            group_id: self.config.group_id,
+            group_id: self.meta.config.group_id,
             new_term: params.new_term,
             winner_replica: params.winner_replica,
             winner_node_id: params.winner_node_id,
@@ -129,8 +134,8 @@ impl ReplicationCluster {
 
     pub(super) fn fence_local_at_term(&self, term: AuthorityTerm) -> Result<()> {
         self.demote_to_follower_on_higher_term(term);
-        self.runtime.set_follower_mode();
-        let _ = self.state.advance_term(term)?;
+        self.engines.runtime.set_follower_mode();
+        let _ = self.engines.state.advance_term(term)?;
         Ok(())
     }
 }

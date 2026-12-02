@@ -188,7 +188,7 @@ mod tests {
 
     async fn test_user_ops(state: Option<Arc<dyn StateStore>>) -> UserOpsService {
         let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
-        cfg.allow_insecure_loopback = true;
+        cfg.network.allow_insecure_loopback = true;
         let authority = Authority::new(Arc::new(TestStateStore::mem()), cfg)
             .await
             .unwrap();

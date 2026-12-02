@@ -5,12 +5,13 @@ mod limits;
 mod security;
 
 pub use base::{
-    BaseConfig, BaseSpec, BaseView, BaseViewMut, MAX_DRAIN_TIMEOUT_SECS, MIN_DRAIN_TIMEOUT_SECS,
+    BaseConfig, BaseConfigWire, BaseSpec, BaseView, BaseViewMut, MAX_DRAIN_TIMEOUT_SECS,
+    MIN_DRAIN_TIMEOUT_SECS,
 };
 pub use limits::{
     MAX_IO_WORKER_THREADS, MAX_STREAM_BUFFER_BYTES, MAX_STREAM_BUFFER_COUNT,
     MIN_STREAM_BUFFER_BYTES, MIN_STREAM_BUFFER_COUNT, RuntimeLimits, TransferBounds,
-    TransferLimits,
+    TransferLimits, TransferLimitsWire,
 };
 pub use security::{OriginSecurity, OriginSecurityView, OriginSecurityViewMut};
 

@@ -61,7 +61,7 @@ async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
     let srv = Running::start_cfg(store.clone(), dir.path(), |c| {
-        (c.request_timeout, c.max_active_requests) = (Duration::from_secs(2), 1);
+        (c.limits.request_timeout, c.limits.max_active_requests) = (Duration::from_secs(2), 1);
     })
     .await;
     let first = put_prefix(&srv, "active", b"ab", 1, "close").await;
@@ -87,7 +87,7 @@ async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
     let srv = Running::start_cfg(store.clone(), dir.path(), |c| {
-        (c.request_timeout, c.max_active_requests) = (Duration::from_millis(100), 1);
+        (c.limits.request_timeout, c.limits.max_active_requests) = (Duration::from_millis(100), 1);
     })
     .await;
     let active = put_prefix(&srv, "slow", b"ab", 1, "close").await;
@@ -129,7 +129,7 @@ async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation
         )),
         parts: store.clone(),
     };
-    let srv = Running::start_cfg(store, dir.path(), |c| c.persistent_state = st).await;
+    let srv = Running::start_cfg(store, dir.path(), |c| c.multipart.persistent_state = st).await;
     tokio::time::timeout(Duration::from_secs(2), ready)
         .await
         .unwrap()
@@ -144,8 +144,8 @@ async fn bounded_admission_queues_timeouts_paused_cleanup_and_keepalive_rotation
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::default());
     let srv = Running::start_cfg(store.clone(), dir.path(), |c| {
-        c.request_timeout = Duration::from_secs(3);
-        (c.max_active_requests, c.max_connections) = (1, 1);
+        c.limits.request_timeout = Duration::from_secs(3);
+        (c.limits.max_active_requests, c.limits.max_connections) = (1, 1);
     })
     .await;
     let mut first = put_prefix(&srv, "active-first", b"abcdef", 3, "keep-alive").await;

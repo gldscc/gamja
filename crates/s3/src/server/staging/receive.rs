@@ -82,7 +82,7 @@ impl Gateway {
             .filter(|&length| {
                 length != 0
                     && length <= contracts::MAX_BUFFERED_PUT_BYTES
-                    && length as u64 <= self.state.config.max_object_bytes
+                    && length as u64 <= self.state.config.limits.max_object_bytes
             });
         let prepared = if let Some(length) = bounded {
             self.state
@@ -132,7 +132,10 @@ impl Gateway {
             PlannedBacking::Prepared { expected, put } => {
                 let charge = (multithread && expected >= (2 * preparation::QUEUE_BYTES) as u64)
                     .then(|| {
-                        self.state.config.memory_reserve.as_ref()?(preparation::QUEUE_BYTES).ok()
+                        self.state.config.admission.memory_reserve.as_ref()?(
+                            preparation::QUEUE_BYTES,
+                        )
+                        .ok()
                     })
                     .flatten();
                 (
@@ -152,7 +155,7 @@ impl Gateway {
                 let staged = self
                     .blocking(move || {
                         StagedBody::new_spill(
-                            &state.config.multipart_dir.join("temporary"),
+                            &state.config.multipart.multipart_dir.join("temporary"),
                             state.quota.clone(),
                         )
                     })
@@ -190,7 +193,9 @@ impl Gateway {
         let batch_charge = digest_activity
             .as_ref()
             .filter(|activity| activity.has_peer())
-            .and_then(|_| self.state.config.memory_reserve.as_ref()?(md5_batch::WINDOW).ok());
+            .and_then(|_| {
+                self.state.config.admission.memory_reserve.as_ref()?(md5_batch::WINDOW).ok()
+            });
         let md5_batched = batch_charge.is_some();
         let mut hashes = BodyHashes::new(headers, wire_digest, batch_charge);
         let known_empty = expected_len == Some(0)
@@ -239,7 +244,7 @@ impl Gateway {
                 let next = staged
                     .bytes
                     .checked_add(length)
-                    .filter(|next| *next <= self.state.config.max_object_bytes)
+                    .filter(|next| *next <= self.state.config.limits.max_object_bytes)
                     .ok_or_else(|| s3s::s3_error!(EntityTooLarge))?;
                 let expected_limit = match &sink {
                     ReceiveSink::Buffered(buf) => Some(buf.expected),

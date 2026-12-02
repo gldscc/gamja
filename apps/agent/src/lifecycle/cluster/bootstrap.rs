@@ -1,4 +1,8 @@
-use super::{ActiveRoleState, PeerEndpoint, PeerTls, ReplicationCluster, ReplicationOpenParams};
+use super::{
+    ActiveRoleState, ClusterControlState, ClusterMeta, ClusterOpLocks, PeerEndpoint, PeerTls,
+    RepairEngines, ReplicationCluster, ReplicationEngines, ReplicationOpenParams,
+    RoleCoordinatorState,
+};
 use crate::{
     config::{EcSettings, ReplicationConfig, ReplicationRole, encode_hex},
     lifecycle::promote::probe_higher_peer_term,
@@ -175,11 +179,14 @@ fn install_step_down_hook(cluster: &Arc<ReplicationCluster>) {
     // Permanently demote to Follower whenever an incoming higher-term ReadFence or
     // ReplicateBatch arrives from a newly promoted Primary.
     let weak = Arc::downgrade(cluster);
-    cluster.applier.set_step_down_hook(Arc::new(move |higher| {
-        if let Some(c) = weak.upgrade() {
-            c.demote_to_follower_on_higher_term(higher);
-        }
-    }));
+    cluster
+        .engines
+        .applier
+        .set_step_down_hook(Arc::new(move |higher| {
+            if let Some(c) = weak.upgrade() {
+                c.demote_to_follower_on_higher_term(higher);
+            }
+        }));
 }
 
 impl ReplicationCluster {
@@ -238,36 +245,48 @@ impl ReplicationCluster {
         });
 
         let cluster = Arc::new(Self {
-            config: config.clone(),
-            ec: *ec,
-            node_id: node_id.to_owned(),
-            rack: (!rack.is_empty()).then(|| rack.to_owned()),
-            pool_id_hex,
-            runtime,
-            state,
-            catchup,
-            clock: repair.clock,
-            local_shards,
-            healer: repair.healer,
-            sealer: repair.sealer,
-            auto_sealer: repair.auto_sealer,
-            orphan_gc: repair.orphan_gc,
-            applier,
-            role_state: ArcSwap::from_pointee(ActiveRoleState {
-                role: live_role,
-                coordinator,
-                peers,
-            }),
-            role_state_lock: Mutex::new(()),
-            retired_coordinators: Mutex::new(Vec::new()),
-            tls: ArcSwapOption::new(peer_tls.map(Arc::new)),
-            bearer: bearer.map(|b| Zeroizing::new(b.to_owned())),
-            heartbeat_wake,
-            maintenance: ArcSwapOption::empty(),
-            promote_lock: Mutex::new(()),
-            reconcile_lock: Mutex::new(()),
-            auto_seal_lock: Mutex::new(()),
-            orphan_gc_lock: Mutex::new(()),
+            meta: ClusterMeta {
+                config: config.clone(),
+                ec: *ec,
+                node_id: node_id.to_owned(),
+                rack: (!rack.is_empty()).then(|| rack.to_owned()),
+                pool_id_hex,
+            },
+            engines: ReplicationEngines {
+                runtime,
+                state,
+                catchup,
+                clock: repair.clock,
+                local_shards,
+                applier,
+            },
+            repair: RepairEngines {
+                healer: repair.healer,
+                sealer: repair.sealer,
+                auto_sealer: repair.auto_sealer,
+                orphan_gc: repair.orphan_gc,
+            },
+            role: RoleCoordinatorState {
+                role_state: ArcSwap::from_pointee(ActiveRoleState {
+                    role: live_role,
+                    coordinator,
+                    peers,
+                }),
+                role_state_lock: Mutex::new(()),
+                retired_coordinators: Mutex::new(Vec::new()),
+            },
+            control: ClusterControlState {
+                tls: ArcSwapOption::new(peer_tls.map(Arc::new)),
+                bearer: bearer.map(|b| Zeroizing::new(b.to_owned())),
+                heartbeat_wake,
+                maintenance: ArcSwapOption::empty(),
+            },
+            locks: ClusterOpLocks {
+                promote_lock: Mutex::new(()),
+                reconcile_lock: Mutex::new(()),
+                auto_seal_lock: Mutex::new(()),
+                orphan_gc_lock: Mutex::new(()),
+            },
         });
 
         install_step_down_hook(&cluster);

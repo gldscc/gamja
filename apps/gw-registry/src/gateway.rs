@@ -52,7 +52,7 @@ impl RegistryGatewayNode {
         config.validate()?;
 
         let boot_cfg = config.build_bootstrap_config()?;
-        let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
+        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
         let bootstrap_handle = bootstrap_gateway_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
@@ -73,7 +73,7 @@ impl RegistryGatewayNode {
         let gateway =
             registry::Gateway::with_persistent_state(persistent_state, reg_cfg, authorizer)?;
 
-        let listener = TcpListener::bind(config.bind).await?;
+        let listener = TcpListener::bind(config.base.bind).await?;
         let registry_addr = listener.local_addr()?;
 
         let (stop, mut stopping) = watch::channel(false);
@@ -93,12 +93,12 @@ impl RegistryGatewayNode {
 
         let ready = Arc::new(AtomicBool::new(true));
         let (metrics, metrics_addr) =
-            start_gateway_metrics(config.metrics_bind, ready.clone(), pool)?;
+            start_gateway_metrics(config.base.metrics_bind, ready.clone(), pool)?;
 
         Ok(Self {
             registry_addr,
             metrics_addr,
-            drain_timeout: Duration::from_secs(config.drain_timeout_seconds),
+            drain_timeout: Duration::from_secs(config.base.drain_timeout_seconds),
             ready,
             stop,
             exited: Some(exited),

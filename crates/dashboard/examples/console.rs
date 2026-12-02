@@ -123,9 +123,9 @@ async fn main() -> Result<()> {
     let provider: Arc<dyn Provider> = Arc::new(PreviewProvider { bind });
     let ui = Dashboard::new(provider, Settings::default()).await?;
     let mut config = auth::Config::new(&format!("http://{bind}"))?;
-    config.allow_insecure_loopback = true;
-    config.bootstrap_admin_password = Some(zeroize::Zeroizing::new(password));
-    config.console = Some(ui);
+    config.network.allow_insecure_loopback = true;
+    config.providers.bootstrap_admin_password = Some(zeroize::Zeroizing::new(password));
+    config.ports.console = Some(ui);
     let authority = auth::Authority::new(Arc::new(MemoryState::default()), config).await?;
     let listener = authority.serve(bind).await?;
     eprintln!("Local: http://{}/console/", listener.local_addr());

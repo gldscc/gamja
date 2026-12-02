@@ -23,7 +23,7 @@ fn cfg(p: &pool::Pool, work: &std::path::Path) -> Config {
             parts: p.tenant_protocol_objects("web-multipart-parts").unwrap(),
         },
     );
-    (c.max_object_bytes, c.max_spool_bytes) = (20 << 20, 50 << 20);
+    (c.limits.max_object_bytes, c.limits.max_spool_bytes) = (20 << 20, 50 << 20);
     c
 }
 fn src(name: &str, size: u64) -> Source {
@@ -166,7 +166,7 @@ async fn web_multipart_reopen_checksum_activity_migration_and_durable_queue() {
     put_part(&web, "owner", "cond.bin", &s2.id, 1, small, ck(small))
         .await
         .unwrap();
-    let pers = g.state.config.persistent_state.clone();
+    let pers = g.state.config.multipart.persistent_state.clone();
     assert!(
         super::activity(pers.clone())
             .unwrap()
@@ -190,7 +190,7 @@ async fn web_multipart_reopen_checksum_activity_migration_and_durable_queue() {
     );
 
     let mut c = cfg(&p, &work);
-    c.multipart_ttl = std::time::Duration::from_secs(1);
+    c.multipart.multipart_ttl = std::time::Duration::from_secs(1);
     let g = Gateway::native_uploads(p.user_objects(), c).unwrap();
     let web = g.uploads();
     let prior = p

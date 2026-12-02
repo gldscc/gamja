@@ -75,9 +75,9 @@ async fn registry_sessions_enforce_native_grants_and_rbac_intersection() {
     });
     let base_cfg = || {
         let mut c = idp.config();
-        c.initial_mappings.clear();
-        c.console = Some(Arc::new(NullConsole));
-        c.user_registry = Some(cat.clone());
+        c.providers.initial_mappings.clear();
+        c.ports.console = Some(Arc::new(NullConsole));
+        c.ports.user_registry = Some(cat.clone());
         c
     };
     let (q, cmd) = (
@@ -131,7 +131,7 @@ async fn registry_sessions_enforce_native_grants_and_rbac_intersection() {
     // Claim RBAC intersects native permissions: denies create/delete even when native allows.
     cat.enabled.store(true, Ordering::SeqCst);
     let mut rcfg = base_cfg();
-    rcfg.rbac = Some(rbac_policy(
+    rcfg.providers.rbac = Some(rbac_policy(
         &["groups"],
         "g, groups:operators, role:reader\np, role:reader, registry, catalog, *, allow\np, role:reader, registry, pull, team/*, allow\np, role:reader, registry, delete, *, deny",
     ));

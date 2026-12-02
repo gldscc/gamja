@@ -221,13 +221,13 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
         format!("{origin}/auth/saml/metadata"),
     );
     let mut cfg = loopback_cfg(&origin, Some(pw));
-    cfg.console = Some(Arc::new(NullConsole));
-    cfg.saml = Some(saml.saml_config(issuer, Some(aud.clone())));
-    cfg.rbac = Some(rbac_policy(
+    cfg.ports.console = Some(Arc::new(NullConsole));
+    cfg.providers.saml = Some(saml.saml_config(issuer, Some(aud.clone())));
+    cfg.providers.rbac = Some(rbac_policy(
         &["groups"],
         "p, role:team-a, buckets, get, team-a, allow\np, role:team-a, objects, get, team-a/*, allow\np, role:team-a, objects, put, team-a/*, allow\np, role:team-a, buckets, get, shared, allow\np, role:team-a, objects, get, shared/public/*, allow\np, role:team-a, shares, get, share-a, allow\np, role:team-a, files, list, share-a/*, allow\np, role:team-a, files, get, share-a/*, allow\np, role:team-a, registry, catalog, *, allow\np, role:team-a, registry, pull, team-a/*, allow\ng, groups:team-a, role:team-a\n",
     ));
-    cfg.user_catalog = Some(Arc::new(MockCatalog(BTreeMap::from([
+    cfg.ports.user_catalog = Some(Arc::new(MockCatalog(BTreeMap::from([
         ("team-a".into(), vec![("a.bin".into(), 1000)]),
         (
             "shared".into(),
@@ -238,7 +238,7 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
         ),
         ("secret-bucket".into(), vec![("top".into(), 8_888_888)]),
     ]))));
-    cfg.user_files = Some(Arc::new(StubFiles {
+    cfg.ports.user_files = Some(Arc::new(StubFiles {
         shares: vec![
             share("share-a", "A", false, "/a"),
             share("share-secret", "S", false, "/s"),
@@ -248,7 +248,7 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
             vec![node("r.md", "file", 400)],
         )]),
     }));
-    cfg.user_registry = Some(Arc::new(MockReg(
+    cfg.ports.user_registry = Some(Arc::new(MockReg(
         vec!["team-a/app".into(), "corp/secret".into()],
         BTreeMap::from([
             (
@@ -265,7 +265,7 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
             ),
         ]),
     )));
-    cfg.user_usage = Some(Arc::new(LeakyUsage(vec![
+    cfg.ports.user_usage = Some(Arc::new(LeakyUsage(vec![
         sp(StorageSpaceKind::Bucket, "team-a", 1000, None, 1, false),
         sp(
             StorageSpaceKind::Bucket,
@@ -380,9 +380,9 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
         format!("{origin}/auth/saml/metadata"),
     );
     let mut cfg = loopback_cfg(&origin, Some(pw));
-    cfg.console = Some(Arc::new(NullConsole));
-    cfg.saml = Some(saml.saml_config(issuer, Some(aud.clone())));
-    cfg.rbac = Some(rbac_policy(
+    cfg.ports.console = Some(Arc::new(NullConsole));
+    cfg.providers.saml = Some(saml.saml_config(issuer, Some(aud.clone())));
+    cfg.providers.rbac = Some(rbac_policy(
         &["groups"],
         "p, role:tail, buckets, get, z-tail, allow\np, role:tail, objects, get, z-tail/*, allow\ng, groups:tail, role:tail\n",
     ));
@@ -390,8 +390,8 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
         .map(|i| (format!("a-hid-{i:03}"), vec![("x".into(), 10)]))
         .collect();
     bmap.insert("z-tail".into(), vec![("ok.txt".into(), 777)]);
-    cfg.user_catalog = Some(Arc::new(MockCatalog(bmap)));
-    cfg.user_registry = Some(Arc::new(MockReg(
+    cfg.ports.user_catalog = Some(Arc::new(MockCatalog(bmap)));
+    cfg.ports.user_registry = Some(Arc::new(MockReg(
         vec!["team-a/web".into()],
         BTreeMap::from([(
             "team-a/web".into(),
@@ -446,22 +446,22 @@ async fn user_usage_enforces_rbac_prefix_filtering_layer_dedup_iam_wildcards_and
     let idp = MockIdp::start_with("charlie", &["one-char"], "console", None, None).await;
     let (addr, origin) = free_addr();
     let mut cfg = loopback_cfg(&origin, Some(pw));
-    cfg.console = Some(Arc::new(NullConsole));
+    cfg.ports.console = Some(Arc::new(NullConsole));
     let mut oidc = OidcConfig::new(&idp.issuer, "console");
     oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
-    cfg.oidc = Some(oidc);
-    cfg.initial_mappings = vec![Mapping {
+    cfg.providers.oidc = Some(oidc);
+    cfg.providers.initial_mappings = vec![Mapping {
         role_arn: "arn:aws:iam::123456789012:role/one-char".into(), issuer: idp.issuer.clone(),
         subjects_any: vec![], groups_any: vec!["one-char".into()], roles_any: vec![],
         allow_any_authenticated: false, console_admin: false, enabled: true,
         policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"arn:aws:s3:::shared"},{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/?"}]}"#.into(),
         trusted_principals: vec![], external_id: None,
     }];
-    cfg.user_catalog = Some(Arc::new(MockCatalog(BTreeMap::from([(
+    cfg.ports.user_catalog = Some(Arc::new(MockCatalog(BTreeMap::from([(
         "shared".into(),
         vec![("a".into(), 111), ("secret.bin".into(), 9_999_999)],
     )]))));
-    cfg.user_usage = Some(Arc::new(LeakyUsage(vec![sp(
+    cfg.ports.user_usage = Some(Arc::new(LeakyUsage(vec![sp(
         StorageSpaceKind::Bucket,
         "shared",
         10_000_110,

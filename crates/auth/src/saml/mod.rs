@@ -162,6 +162,7 @@ impl SamlConfig {
 impl Authority {
     pub(super) fn saml_acs_url(&self) -> Result<url::Url> {
         self.config
+            .network
             .public_origin
             .join("auth/saml/acs")
             .map_err(|_| Error::Unauthorized)
@@ -170,7 +171,7 @@ impl Authority {
     pub fn saml_metadata(&self) -> Result<String> {
         let sp_id = self.with_external_auth(|ext| {
             let config = ext.saml.as_ref().ok_or(Error::NotFound)?;
-            Ok::<_, Error>(config.resolved_sp_entity_id(&self.config.public_origin))
+            Ok::<_, Error>(config.resolved_sp_entity_id(&self.config.network.public_origin))
         })?;
         let acs = self.saml_acs_url()?;
         Ok(format!(
@@ -203,11 +204,11 @@ impl Authority {
                 binding,
                 expires: crate::now()? + 300,
             },
-            self.config.max_flows,
+            self.config.limits.max_flows,
         )
         .await?;
         let issue_instant = crate::http::iso8601(crate::now()?);
-        let sp_id = config.resolved_sp_entity_id(&self.config.public_origin);
+        let sp_id = config.resolved_sp_entity_id(&self.config.network.public_origin);
         let acs = self.saml_acs_url()?;
         let authn_request = format!(
             "<samlp:AuthnRequest xmlns:samlp=\"urn:oasis:names:tc:SAML:2.0:protocol\" \

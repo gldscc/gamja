@@ -5,22 +5,28 @@ use super::{
     default_rpc_bind, default_workers,
     helpers::{parse_hex16, valid_domain_id},
 };
-use contracts::replication::ReplicaId;
-use gateway_kit::check_distinct_port;
+use contracts::{replication::ReplicaId, secret::REDACTED};
+use gateway_kit::{check_distinct_port, default_true};
 use model::{Error, Result};
 use placement::{MediaClass, TierRole};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
 
 /// Node identity, failure-domain rack, replica ID, and expected pool identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AgentIdentityConfig {
+    #[serde(default = "default_node_id")]
     pub node_id: String,
+    #[serde(default)]
     pub rack: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replica_id: Option<ReplicaId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_pool_id: Option<String>,
 }
 
@@ -54,13 +60,19 @@ impl AgentIdentityConfig {
 }
 
 /// RPC listener bind, advertised address, metrics bind, heartbeat, and worker/drain bounds.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AgentNetworkConfig {
+    #[serde(default = "default_rpc_bind")]
     pub rpc_bind: SocketAddr,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advertise_addr: Option<String>,
+    #[serde(default = "default_metrics_bind")]
     pub metrics_bind: Option<SocketAddr>,
+    #[serde(default = "default_heartbeat_ms")]
     pub heartbeat_interval_ms: u64,
+    #[serde(default = "default_workers")]
     pub max_blocking_workers: usize,
+    #[serde(default = "default_drain_secs")]
     pub drain_timeout_seconds: u64,
 }
 
@@ -90,12 +102,31 @@ impl AgentNetworkConfig {
 }
 
 /// Static mTLS directory, loopback bearer token, and console admin permission settings.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AgentSecurityConfig {
+    /// Optional standalone static mTLS directory (`ca.crt`, `tls.crt`, `tls.key`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_dir: Option<PathBuf>,
+    /// Optional loopback bearer token (standalone single-node dev / direct mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// Optional path to a file holding the loopback bearer token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_file: Option<PathBuf>,
+    /// Allow `PeerRole::Console` to invoke `/v1/agent/admin` in direct standalone mode.
+    #[serde(default)]
     pub allow_console_admin: bool,
+}
+
+impl fmt::Debug for AgentSecurityConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentSecurityConfig")
+            .field("tls_dir", &self.tls_dir)
+            .field("token", &self.token.as_ref().map(|_| REDACTED))
+            .field("token_file", &self.token_file)
+            .field("allow_console_admin", &self.allow_console_admin)
+            .finish()
+    }
 }
 
 impl AgentSecurityConfig {
@@ -111,13 +142,18 @@ impl AgentSecurityConfig {
 }
 
 /// Block devices, approval directory, join candidates, and seeded bucket/share exposure settings.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct AgentDatasetConfig {
     pub devices: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_directory: Option<PathBuf>,
+    #[serde(default)]
     pub join_candidates: Vec<PathBuf>,
+    #[serde(default = "default_true")]
     pub buckets_enabled: bool,
+    #[serde(default = "default_true")]
     pub shares_enabled: bool,
+    #[serde(default)]
     pub buckets: BTreeMap<String, u64>,
 }
 

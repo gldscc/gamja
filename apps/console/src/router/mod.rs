@@ -57,9 +57,13 @@ impl RouterConfig {
     pub fn from_console(cfg: &ConsoleConfig) -> Result<Self> {
         let auth_cfg = cfg.build_auth_config()?;
         Ok(Self {
-            public_origin: auth_cfg.public_origin.origin().ascii_serialization(),
+            public_origin: auth_cfg
+                .network
+                .public_origin
+                .origin()
+                .ascii_serialization(),
             trusted_proxy_ips: cfg.trusted_proxy_ips.clone(),
-            trusted_proxy_cidrs: auth_cfg.trusted_proxy_cidrs,
+            trusted_proxy_cidrs: auth_cfg.network.trusted_proxy_cidrs,
         })
     }
 

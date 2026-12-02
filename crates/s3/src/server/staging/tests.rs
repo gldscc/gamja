@@ -73,16 +73,16 @@ fn test_config(dir: &Path) -> Config {
         dir.to_owned(),
         crate::test_support::in_memory_persistent_state(),
     );
-    cfg.buckets.insert("bucket".into(), DatasetId(1));
-    cfg.credentials.push(Credential {
+    cfg.security.buckets.insert("bucket".into(), DatasetId(1));
+    cfg.security.credentials.push(Credential {
         access_key: "key".into(),
         secret_key: "secret".into(),
         buckets: vec!["bucket".into()],
         read: true,
         write: true,
     });
-    cfg.max_object_bytes = 2 << 20;
-    cfg.max_spool_bytes = 4 << 20;
+    cfg.limits.max_object_bytes = 2 << 20;
+    cfg.limits.max_spool_bytes = 4 << 20;
     cfg
 }
 
@@ -261,7 +261,7 @@ async fn receive_put_uses_buffered_memory_reserve_and_falls_back_to_spill() {
     let dir = tempfile::tempdir().unwrap();
     let (used, calls, reserve) = memory_reserve_tracker(Some(8));
     let mut cfg = test_config(dir.path());
-    cfg.memory_reserve = Some(reserve);
+    cfg.admission.memory_reserve = Some(reserve);
     let gw = Gateway::new(Arc::new(StubStorage::default()), cfg).unwrap();
 
     // 1. Bounded known-size PUT stages in memory with zero temp files.
@@ -404,7 +404,7 @@ async fn receive_part_and_download_staged_avoid_disk_spill_when_bounded() {
         range_data: source.clone(),
     });
     let mut cfg = test_config(dir.path());
-    cfg.memory_reserve = Some(reserve);
+    cfg.admission.memory_reserve = Some(reserve);
     let gw = Gateway::new(storage, cfg).unwrap();
 
     // Bounded multipart part stages in memory without disk spill.

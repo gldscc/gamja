@@ -24,14 +24,15 @@ pub struct IdentityAuthorizer {
 
 impl IdentityAuthorizer {
     pub fn new(authority: Arc<auth::Authority>, config: &RegistryGatewayConfig) -> Result<Self> {
-        let origin = config.origin()?;
+        let origin = config.origin_url()?;
         Ok(Self {
             authority,
             roles: config.roles.clone(),
             host: origin[url::Position::BeforeHost..url::Position::AfterPort].to_owned(),
             default_port: if origin.scheme() == "https" { 443 } else { 80 },
-            proxy_ips: config.trusted_proxy_ips.clone(),
+            proxy_ips: config.origin.trusted_proxy_ips.clone(),
             proxy_networks: config
+                .origin
                 .trusted_proxy_cidrs
                 .iter()
                 .map(|cidr| {
@@ -39,7 +40,8 @@ impl IdentityAuthorizer {
                         .map_err(|_| Error::InvalidArgument("invalid registry proxy network"))
                 })
                 .collect::<Result<_>>()?,
-            insecure_loopback: config.allow_insecure_loopback && config.bind.ip().is_loopback(),
+            insecure_loopback: config.origin.allow_insecure_loopback
+                && config.base.bind.ip().is_loopback(),
         })
     }
 

@@ -17,36 +17,16 @@ impl AgentConfig {
 
     /// Deterministic env-only constructor for unit testing.
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let identity = AgentIdentityConfig::default();
-        let network = AgentNetworkConfig::default();
-        let security = AgentSecurityConfig::default();
-        let datasets = AgentDatasetConfig::default();
         let mut cfg = Self {
-            node_id: identity.node_id,
-            rack: identity.rack,
-            replica_id: identity.replica_id,
-            devices: datasets.devices,
-            approval_directory: datasets.approval_directory,
-            expected_pool_id: identity.expected_pool_id,
-            rpc_bind: network.rpc_bind,
-            advertise_addr: network.advertise_addr,
-            metrics_bind: network.metrics_bind,
-            heartbeat_interval_ms: network.heartbeat_interval_ms,
+            identity: AgentIdentityConfig::default(),
+            network: AgentNetworkConfig::default(),
+            security: AgentSecurityConfig::default(),
+            datasets: AgentDatasetConfig::default(),
             limits: MemoryLimits::default(),
             storage: StorageSettings::default(),
             gc: GcSettings::default(),
             ec: EcSettings::default(),
-            max_blocking_workers: network.max_blocking_workers,
-            drain_timeout_seconds: network.drain_timeout_seconds,
-            join_candidates: datasets.join_candidates,
             cluster: None,
-            tls_dir: security.tls_dir,
-            token: security.token,
-            token_file: security.token_file,
-            allow_console_admin: security.allow_console_admin,
-            buckets_enabled: datasets.buckets_enabled,
-            shares_enabled: datasets.shares_enabled,
-            buckets: datasets.buckets,
             nfs_root: None,
             block: Some(BlockConfig::default()),
             replication: None,
@@ -68,31 +48,34 @@ impl AgentConfig {
         &mut self,
         env: &EnvReader<F>,
     ) -> Result<()> {
-        env.set_str_any(&["GAMJA_NODE_ID", "HOSTNAME"], &mut self.node_id);
-        env.set_str("GAMJA_RACK", &mut self.rack);
+        env.set_str_any(&["GAMJA_NODE_ID", "HOSTNAME"], &mut self.identity.node_id);
+        env.set_str("GAMJA_RACK", &mut self.identity.rack);
         if let Some(v) = env.get("GAMJA_REPLICA_ID") {
-            self.replica_id = Some(ReplicaId(parse_hex16(&v)?));
+            self.identity.replica_id = Some(ReplicaId(parse_hex16(&v)?));
         }
         if let Some(v) = env.get_any(&["GAMJA_DEVICES", "GAMJA_DEVICE"]) {
-            self.devices = v
+            self.datasets.devices = v
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from)
                 .collect();
         }
-        env.set_opt_path("GAMJA_APPROVAL_DIR", &mut self.approval_directory);
-        env.set_opt_str("GAMJA_EXPECTED_POOL_ID", &mut self.expected_pool_id);
+        env.set_opt_path("GAMJA_APPROVAL_DIR", &mut self.datasets.approval_directory);
+        env.set_opt_str(
+            "GAMJA_EXPECTED_POOL_ID",
+            &mut self.identity.expected_pool_id,
+        );
         env.set_parsed(
             "GAMJA_AGENT_BIND",
-            &mut self.rpc_bind,
+            &mut self.network.rpc_bind,
             "invalid GAMJA_AGENT_BIND",
         )?;
-        env.set_opt_str("GAMJA_AGENT_ADVERTISE", &mut self.advertise_addr);
-        env.set_metrics_bind(&mut self.metrics_bind)?;
+        env.set_opt_str("GAMJA_AGENT_ADVERTISE", &mut self.network.advertise_addr);
+        env.set_metrics_bind(&mut self.network.metrics_bind)?;
         env.set_parsed(
             "GAMJA_HEARTBEAT_INTERVAL_MS",
-            &mut self.heartbeat_interval_ms,
+            &mut self.network.heartbeat_interval_ms,
             "invalid GAMJA_HEARTBEAT_INTERVAL_MS",
         )?;
         env.set_opt_parsed(
@@ -102,27 +85,29 @@ impl AgentConfig {
         )?;
         env.set_parsed(
             "GAMJA_MAX_BLOCKING_WORKERS",
-            &mut self.max_blocking_workers,
+            &mut self.network.max_blocking_workers,
             "invalid GAMJA_MAX_BLOCKING_WORKERS",
         )?;
         env.set_parsed(
             "GAMJA_DRAIN_TIMEOUT_SECS",
-            &mut self.drain_timeout_seconds,
+            &mut self.network.drain_timeout_seconds,
             "invalid GAMJA_DRAIN_TIMEOUT_SECS",
         )?;
-        env.set_csv_mapped("GAMJA_JOIN_CANDIDATES", &mut self.join_candidates, |s| {
-            Ok(PathBuf::from(s))
-        })?;
-        env.set_opt_path("GAMJA_TLS_DIR", &mut self.tls_dir);
-        env.set_opt_str("GAMJA_AGENT_TOKEN", &mut self.token);
-        env.set_opt_path("GAMJA_AGENT_TOKEN_FILE", &mut self.token_file);
+        env.set_csv_mapped(
+            "GAMJA_JOIN_CANDIDATES",
+            &mut self.datasets.join_candidates,
+            |s| Ok(PathBuf::from(s)),
+        )?;
+        env.set_opt_path("GAMJA_TLS_DIR", &mut self.security.tls_dir);
+        env.set_opt_str("GAMJA_AGENT_TOKEN", &mut self.security.token);
+        env.set_opt_path("GAMJA_AGENT_TOKEN_FILE", &mut self.security.token_file);
         env.set_bool(
             "GAMJA_AGENT_ALLOW_CONSOLE_ADMIN",
-            &mut self.allow_console_admin,
+            &mut self.security.allow_console_admin,
         )?;
         env.insert_u64_map(
             "GAMJA_BUCKETS",
-            &mut self.buckets,
+            &mut self.datasets.buckets,
             "GAMJA_BUCKETS entries must be <name>=<dataset_id>",
             "invalid bucket dataset id",
         )
@@ -299,7 +284,7 @@ impl AgentConfig {
                 ..
             } = boot.mode
             {
-                self.node_id = node_id;
+                self.identity.node_id = node_id;
                 self.cluster = Some(ClusterConfig {
                     controller_seeds,
                     join_token: join_token.map(|t| t.to_string()),

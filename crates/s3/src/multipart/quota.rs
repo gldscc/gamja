@@ -19,8 +19,8 @@ pub(super) fn update(
                 "Native multipart quota underflow"
             ));
         }
-        if slots > 0 && next_slots > state.config.max_multipart_uploads as i128
-            || bytes > 0 && next_bytes > state.config.max_spool_bytes as i128
+        if slots > 0 && next_slots > state.config.multipart.max_multipart_uploads as i128
+            || bytes > 0 && next_bytes > state.config.limits.max_spool_bytes as i128
         {
             return Err(s3s::s3_error!(SlowDown, "Native multipart quota exceeded"));
         }
@@ -53,7 +53,7 @@ fn delete_data(
 ) -> S3Result<()> {
     crate::server::safe_id(upload)?;
     crate::server::safe_id(data)?;
-    match state.config.persistent_state.parts.delete_object(
+    match state.config.multipart.persistent_state.parts.delete_object(
         model::DatasetId(dataset),
         &data_key(upload, data),
         model::ObjectCondition::Any,
@@ -167,6 +167,7 @@ pub(super) fn reap_upload(
     }
     let pending = state
         .config
+        .multipart
         .persistent_state
         .records
         .list(&format!("q/{id}/"), None, 1)
@@ -182,6 +183,7 @@ pub(super) fn reap_upload(
     let prefix = format!("p/{id}/");
     let page = state
         .config
+        .multipart
         .persistent_state
         .records
         .list(&prefix, None, (*remaining).clamp(1, 128))
@@ -198,7 +200,7 @@ pub(super) fn reap_upload(
         if part.value.dataset != upload.value.dataset
             || part.value.part.version != 1
             || !(1..=10000).contains(&part.value.part.number)
-            || part.value.part.bytes > state.config.max_object_bytes
+            || part.value.part.bytes > state.config.limits.max_object_bytes
         {
             return Err(s3s::s3_error!(InternalError));
         }
@@ -219,6 +221,7 @@ pub(super) fn reap_upload(
     }
     if !state
         .config
+        .multipart
         .persistent_state
         .records
         .list(&prefix, None, 1)

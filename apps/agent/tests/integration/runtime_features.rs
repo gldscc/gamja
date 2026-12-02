@@ -63,10 +63,11 @@ fn open_agent(
     drop(Pool::create_image(&img, 64 << 20, Limits::default())?);
     let mut cfg = base_cfg(&img, TOK, false);
     if let Some((b, ds)) = bucket {
-        (cfg.buckets_enabled, cfg.buckets) = (true, BTreeMap::from([(b.into(), ds)]));
+        (cfg.datasets.buckets_enabled, cfg.datasets.buckets) =
+            (true, BTreeMap::from([(b.into(), ds)]));
     }
     if block {
-        cfg.shares_enabled = true;
+        cfg.datasets.shares_enabled = true;
         cfg.block = Some(BlockConfig {
             shard: 1,
             local_writer: Some("11".repeat(16)),
@@ -147,8 +148,11 @@ fn agent_zero_knob_telemetry_ring_microstore_and_scrubber() -> Result<()> {
         memory_bytes: Some(32 << 20),
         ..MemoryLimits::default()
     };
-    (cfg.buckets_enabled, cfg.buckets, cfg.gc.scrub_interval_secs) =
-        (true, BTreeMap::from([("ops".into(), 1)]), 1);
+    (
+        cfg.datasets.buckets_enabled,
+        cfg.datasets.buckets,
+        cfg.gc.scrub_interval_secs,
+    ) = (true, BTreeMap::from([("ops".into(), 1)]), 1);
     (
         cfg.storage.media_class,
         cfg.storage.nvme_shards_per_disk,
@@ -278,7 +282,7 @@ fn agent_parallel_rpo_zero_quorum_promotion_with_stale_primary_fence() -> Result
             "node_id=\"g1-node-{i}\"\nrack=\"rack-{i}\"\nreplica_id=\"{}\"\ndevices=[{:?}]\nrpc_bind=\"{}\"\ntoken=\"{TOK}\"\nallow_console_admin=true\nbuckets_enabled=false\nshares_enabled=false\n[limits]\nmemory_bytes={}\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n[ec]\nauto_seal_enabled=false\nauto_seal_interval_secs=0\norphan_scrub_interval_secs=0\n[block]\nshard=1\nlocal_writer=\"{whex}\"\n[replication]\nreplica_id=\"{}\"\ngroup_id=\"{}\"\nrole=\"{role}\"\nterm=1\nshard_directory={:?}\ncatchup_directory={:?}\nmax_catchup_bytes={}\nrpc_timeout_ms=1000\n[replication.reconcile]\ngrace_window_secs=0\nsweep_interval_ms=0\nverify_checksums_on_scrub=false\n{peers}",
             mk_rep(i).to_hex(), img.to_str().unwrap(), a[(i - 1) as usize], 32u64 << 20, mk_rep(i).to_hex(), grp.to_hex(), root.join("shards").to_str().unwrap(), root.join("catchup").to_str().unwrap(), 16u64 << 20
         )).unwrap();
-        cfg.metrics_bind = None;
+        cfg.network.metrics_bind = None;
         let n = AgentNode::start(cfg).unwrap();
         (mk_rep(i), n.rpc_addr(), n)
     }).collect();

@@ -41,7 +41,7 @@ pub(super) fn start_rpc_and_metrics(
     let store_for_mem = storage.owner.raw_store();
     let mut server_cfg =
         if tls_tuple.is_some() {
-            let mut cfg = ServerConfig::mtls(config.rpc_bind);
+            let mut cfg = ServerConfig::mtls(config.network.rpc_bind);
             if let Some(ref tok) = storage.bearer_token {
                 cfg.auth_mode = AuthMode::MtlsAndBearer;
                 cfg.token = tok.to_string();
@@ -51,12 +51,12 @@ pub(super) fn start_rpc_and_metrics(
             let tok = storage.bearer_token.as_deref().map(String::as_str).ok_or(
                 Error::InvalidArgument("loopback gamja-agent requires bearer token"),
             )?;
-            let mut cfg = ServerConfig::loopback(config.rpc_bind.port(), tok);
-            cfg.bind = config.rpc_bind;
+            let mut cfg = ServerConfig::loopback(config.network.rpc_bind.port(), tok);
+            cfg.bind = config.network.rpc_bind;
             cfg
         };
-    server_cfg.allow_console_admin = config.allow_console_admin;
-    server_cfg.max_workers = (config.max_blocking_workers * 2)
+    server_cfg.allow_console_admin = config.security.allow_console_admin;
+    server_cfg.max_workers = (config.network.max_blocking_workers * 2)
         .max(storage.zero_knob.background_worker_threads)
         .clamp(4, 32);
     server_cfg.max_connections = storage.zero_knob.max_connections.clamp(1, 1024);
@@ -84,13 +84,14 @@ pub(super) fn start_rpc_and_metrics(
     let rpc_metrics: Arc<RpcMetrics> = server.rpc_metrics();
     rpc_agent_admin.attach_rpc_metrics(rpc_metrics.clone());
     let advertised = config
+        .network
         .advertise_addr
         .clone()
         .unwrap_or_else(|| rpc_addr.to_string());
     repl_shield.admin.set_rpc_addr(advertised);
     *storage.server_slot.lock() = Some(server);
 
-    let metrics = if let Some(metrics_bind) = config.metrics_bind {
+    let metrics = if let Some(metrics_bind) = config.network.metrics_bind {
         let admin_for_metrics = repl_shield.admin.clone();
         let store_for_metrics = storage.owner.raw_store();
         let rpc_for_metrics = rpc_metrics.clone();

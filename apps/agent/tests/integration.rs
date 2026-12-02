@@ -68,7 +68,7 @@ pub(crate) fn base_cfg(image: &Path, token: &str, metrics: bool) -> AgentConfig 
         token
     ))
     .unwrap();
-    c.metrics_bind = metrics.then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+    c.network.metrics_bind = metrics.then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
     c
 }
 

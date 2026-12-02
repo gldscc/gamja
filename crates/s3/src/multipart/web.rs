@@ -124,7 +124,7 @@ impl Uploads {
     ) -> S3Result<WebSession> {
         let g = self.gateway()?;
         if source.size == 0
-            || source.size > g.state.config.max_object_bytes
+            || source.size > g.state.config.limits.max_object_bytes
             || source.name.is_empty()
             || source.name.len() > 255
             || source.fingerprint.len() != 64
@@ -167,7 +167,10 @@ impl Uploads {
             if upload.value.dataset != target.dataset {
                 return Err(s3s::s3_error!(NoSuchUpload));
             }
-            let session = view(&upload.value, state.config.multipart_ttl.as_secs())?;
+            let session = view(
+                &upload.value,
+                state.config.multipart.multipart_ttl.as_secs(),
+            )?;
             if matches!(upload.value.phase, Phase::Done | Phase::Aborting)
                 || upload
                     .value
@@ -183,6 +186,7 @@ impl Uploads {
             }
             let page = state
                 .config
+                .multipart
                 .persistent_state
                 .records
                 .list(&format!("p/{id}/"), Some(&part_key(&id, after)), 64)
@@ -205,7 +209,10 @@ impl Uploads {
                             .is_some_and(|w| w.completion.is_some())
                     {
                         return Ok(Status {
-                            session: view(&current.value, state.config.multipart_ttl.as_secs())?,
+                            session: view(
+                                &current.value,
+                                state.config.multipart.multipart_ttl.as_secs(),
+                            )?,
                             parts: Vec::new(),
                             next_part: None,
                         });
@@ -246,6 +253,7 @@ impl Uploads {
             }
             let page = state
                 .config
+                .multipart
                 .persistent_state
                 .records
                 .list(&prefix, after.as_deref(), 20)
@@ -255,6 +263,7 @@ impl Uploads {
                 let id = {
                     let raw = state
                         .config
+                        .multipart
                         .persistent_state
                         .records
                         .load(k)
@@ -273,7 +282,10 @@ impl Uploads {
                     && upload.value.session.owner == target.owner
                     && !matches!(upload.value.phase, Phase::Done | Phase::Aborting)
                 {
-                    sessions.push(view(&upload.value, state.config.multipart_ttl.as_secs())?);
+                    sessions.push(view(
+                        &upload.value,
+                        state.config.multipart.multipart_ttl.as_secs(),
+                    )?);
                 }
             }
             Ok(Page {
@@ -345,6 +357,7 @@ impl Uploads {
         let lease = g
             .state
             .config
+            .admission
             .memory_reserve
             .as_ref()
             .map(|r| r(10000 * (std::mem::size_of::<CompletedPart>() + 128) + 128 * 1024))

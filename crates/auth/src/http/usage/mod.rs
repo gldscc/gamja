@@ -15,13 +15,13 @@ pub(super) const PAGE_LIMIT: usize = 64;
 
 impl Authority {
     pub(super) async fn user_usage(&self, cookie: &str) -> Result<Response<Full<Bytes>>> {
-        if self.config.console.is_none() {
+        if self.config.ports.console.is_none() {
             return Err(Error::NotFound);
         }
         let _permit = self.enter()?;
         let (access, identity, range) = self.session_access_with_context(cookie, None).await?;
 
-        let Some(usage_provider) = self.config.user_usage.clone() else {
+        let Some(usage_provider) = self.config.ports.user_usage.clone() else {
             return catalog_json(&unavailable_usage_report(now_ms()));
         };
 
@@ -40,7 +40,7 @@ impl Authority {
             .map(|t| (t.id.clone(), t.read_only))
             .collect();
 
-        let can_catalog_registry = if self.config.user_registry.is_some() {
+        let can_catalog_registry = if self.config.ports.user_registry.is_some() {
             range.spaces.registry.can_catalog
         } else {
             access
@@ -52,7 +52,7 @@ impl Authority {
         // Pass only target names (never identity claims) so providers avoid scanning
         // unauthorized buckets/shares when catalog/files ports are wired.
         let scope = UsageScope {
-            buckets: self.config.user_catalog.as_ref().map(|_| {
+            buckets: self.config.ports.user_catalog.as_ref().map(|_| {
                 range
                     .spaces
                     .buckets
@@ -61,7 +61,7 @@ impl Authority {
                     .map(|t| t.name.clone())
                     .collect()
             }),
-            shares: self.config.user_files.as_ref().map(|_| {
+            shares: self.config.ports.user_files.as_ref().map(|_| {
                 range
                     .spaces
                     .files
@@ -83,9 +83,9 @@ impl Authority {
             .try_acquire_owned()
             .map_err(|_| Error::ResourceExhausted("usage workers busy".into()))?;
 
-        let user_catalog = self.config.user_catalog.clone();
-        let user_files = self.config.user_files.clone();
-        let user_registry = self.config.user_registry.clone();
+        let user_catalog = self.config.ports.user_catalog.clone();
+        let user_files = self.config.ports.user_files.clone();
+        let user_registry = self.config.ports.user_registry.clone();
 
         let report = tokio::task::spawn_blocking(move || -> Result<_> {
             let _permit = permit;

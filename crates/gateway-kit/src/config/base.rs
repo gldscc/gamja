@@ -25,6 +25,35 @@ pub struct BaseSpec {
     pub port_collision_err: &'static str,
 }
 
+/// Deserialization helper for gateways composing [`BaseConfig`] with a service-specific
+/// default listener `bind` port.
+#[derive(Deserialize)]
+pub struct BaseConfigWire {
+    #[serde(default)]
+    pub bind: Option<SocketAddr>,
+    #[serde(default = "default_metrics_bind")]
+    pub metrics_bind: Option<SocketAddr>,
+    #[serde(default = "default_drain_secs")]
+    pub drain_timeout_seconds: u64,
+    #[serde(default = "default_agent_wait_secs")]
+    pub agent_wait_seconds: u64,
+    #[serde(default)]
+    pub bootstrap: Option<BootstrapSettings>,
+}
+
+impl BaseConfigWire {
+    /// Materialize [`BaseConfig`], falling back to `default_bind` when `bind` was omitted.
+    pub fn into_base(self, default_bind: SocketAddr) -> BaseConfig {
+        BaseConfig {
+            bind: self.bind.unwrap_or(default_bind),
+            metrics_bind: self.metrics_bind,
+            drain_timeout_seconds: self.drain_timeout_seconds,
+            agent_wait_seconds: self.agent_wait_seconds,
+            bootstrap: self.bootstrap,
+        }
+    }
+}
+
 /// Shared base configuration fields common to all stateless Gamja gateways:
 /// listener bind, optional Prometheus metrics bind, graceful drain timeout,
 /// initial agent readiness wait, and optional cluster/direct bootstrap settings.

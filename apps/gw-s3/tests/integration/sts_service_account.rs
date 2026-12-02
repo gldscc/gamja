@@ -251,16 +251,16 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
         external_id: None,
     };
     let mut auth_cfg = Config::new("http://127.0.0.1:8080")?;
-    auth_cfg.allow_insecure_loopback = true;
-    auth_cfg.bootstrap_admin_password =
+    auth_cfg.network.allow_insecure_loopback = true;
+    auth_cfg.providers.bootstrap_admin_password =
         Some(zeroize::Zeroizing::new("GwS3-Admin-Pass-1234!".into()));
-    auth_cfg.rbac = Some(Arc::new(rbac::Policy::new(rbac_cfg.clone())?));
-    auth_cfg.workload_oidc = vec![WorkloadOidcConfig::new(
+    auth_cfg.providers.rbac = Some(Arc::new(rbac::Policy::new(rbac_cfg.clone())?));
+    auth_cfg.providers.workload_oidc = vec![WorkloadOidcConfig::new(
         "k8s-prod",
         &k8s_issuer,
         vec!["gamja-sts".into()],
     )];
-    auth_cfg.initial_mappings = vec![
+    auth_cfg.providers.initial_mappings = vec![
         mk_map(
             r_entry,
             &["system:serviceaccount:prod-apps:s3-worker"],
@@ -288,9 +288,9 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
     let auth_addr = auth_srv.local_addr();
 
     let mut gw_cfg = base_cfg(&dir.path().join("spool"), agent.address());
-    gw_cfg.static_credentials.clear();
-    gw_cfg.use_identity_authority = true;
-    gw_cfg.auth.rbac = Some(rbac_cfg);
+    gw_cfg.access.static_credentials.clear();
+    gw_cfg.access.use_identity_authority = true;
+    gw_cfg.access.auth.rbac = Some(rbac_cfg);
     let gw = S3GatewayNode::start(gw_cfg).await?;
     let (s3_addr, client) = (gw.s3_addr(), reqwest::Client::new());
     let s3 = |m, p, b, c| send_signed(&client, m, s3_addr, p, "", b, &[], c);

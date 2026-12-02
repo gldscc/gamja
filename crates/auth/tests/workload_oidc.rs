@@ -49,7 +49,7 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
     let mut cfg = base_cfg();
     let mut p = OidcConfig::new(&k8s_idp.issuer, "sts.gamja.internal");
     p.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
-    cfg.oidc = Some(p);
+    cfg.providers.oidc = Some(p);
     let auth = Authority::new(Arc::new(Memory::default()), cfg).await?;
     let probe = auth.test_oidc_discovery(&k8s_idp.issuer).await;
     assert!(probe.ok && probe.authorization_endpoint.is_none() && probe.token_endpoint.is_none());
@@ -86,14 +86,14 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
     let mut cfg = base_cfg();
     let mut p = OidcConfig::new(&sso_idp.issuer, "gamja-console");
     p.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
-    cfg.oidc = Some(p);
+    cfg.providers.oidc = Some(p);
     let mut sh_wl = WorkloadOidcConfig::new(
         "same-idp",
         &sso_idp.issuer,
         vec!["sts.gamja.internal".into()],
     );
     sh_wl.allowed_algorithms = vec![JwtAlgorithm::ES384];
-    cfg.workload_oidc = vec![
+    cfg.providers.workload_oidc = vec![
         WorkloadOidcConfig::new("k8s-prod", &k8s2.issuer, vec!["sts.gamja.internal".into()]),
         sh_wl,
     ];
@@ -101,8 +101,8 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
         &["groups", "k8s_namespace", "k8s_service_account"],
         "g, k8s_namespace:prod-apps, role:wl\np, role:wl, objects, get, *, allow",
     );
-    cfg.rbac = Some(rbac.clone());
-    cfg.initial_mappings = vec![Mapping {
+    cfg.providers.rbac = Some(rbac.clone());
+    cfg.providers.initial_mappings = vec![Mapping {
         role_arn: "arn:aws:iam::123456789012:role/k8s-pay".into(), issuer: k8s2.issuer.clone(),
         subjects_any: vec!["system:serviceaccount:prod-apps:pay".into()], groups_any: vec![], roles_any: vec![],
         allow_any_authenticated: false, console_admin: false, enabled: true,
@@ -187,7 +187,7 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
     );
     dis.enabled = false;
     let mut cfg = base_cfg();
-    cfg.workload_oidc = vec![wl, dis];
+    cfg.providers.workload_oidc = vec![wl, dis];
     let auth = Authority::new(Arc::new(Memory::default()), cfg).await?;
     assert_eq!(
         auth.verify_identity(&ed_jwt(
@@ -297,7 +297,7 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
     let mut cfg = base_cfg();
     let mut p0 = OidcConfig::new(&srvs[0].issuer, "p-aud");
     p0.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
-    cfg.oidc = Some(p0);
+    cfg.providers.oidc = Some(p0);
     for (i, s) in srvs.iter().enumerate().skip(1) {
         let mut w = WorkloadOidcConfig::new(
             format!("w{i}"),
@@ -305,7 +305,7 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
             vec!["sts.gamja.internal".into()],
         );
         w.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
-        cfg.workload_oidc.push(w);
+        cfg.providers.workload_oidc.push(w);
     }
     let auth = Authority::new(Arc::new(Memory::default()), cfg).await?;
     for i in 0..17usize {
@@ -339,7 +339,7 @@ async fn k8s_discovery_workload_sa_override_bounded_cache_reload_and_es384() -> 
         saml: None,
         scim: auth::ScimConfig::new(),
         admin_claim: None,
-        workload_oidc: settings.to_auth_config()?.workload_oidc,
+        workload_oidc: settings.to_auth_config()?.providers.workload_oidc,
     })
     .await?;
     assert_eq!(auth.jwks_cache_stats().await, (0, 0));

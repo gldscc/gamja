@@ -627,8 +627,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn presign_object_issues_sts_sigv4_urls_verified_natively_by_s3_gateway() {
         let mut auth_cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
-        auth_cfg.allow_insecure_loopback = true;
-        auth_cfg.bootstrap_admin_password =
+        auth_cfg.network.allow_insecure_loopback = true;
+        auth_cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
         let authority = Authority::new(Arc::new(TestStateStore::mem()), auth_cfg)
             .await
@@ -659,9 +659,16 @@ mod tests {
                 parts: objects.clone(),
             },
         );
-        s3_cfg.buckets.insert("bucket-a".into(), DatasetId(11));
-        s3_cfg.buckets.insert("bucket-b".into(), DatasetId(22));
-        s3_cfg.credential_provider = Some(Arc::new(AuthorityS3Provider(Arc::clone(&authority))));
+        s3_cfg
+            .security
+            .buckets
+            .insert("bucket-a".into(), DatasetId(11));
+        s3_cfg
+            .security
+            .buckets
+            .insert("bucket-b".into(), DatasetId(22));
+        s3_cfg.security.credential_provider =
+            Some(Arc::new(AuthorityS3Provider(Arc::clone(&authority))));
         let gw = s3::Gateway::new(objects.clone(), s3_cfg).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let s3_addr = listener.local_addr().unwrap();

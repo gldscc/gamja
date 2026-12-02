@@ -29,6 +29,7 @@ pub fn resolve_zero_knob_limits(
         .or(sys_mem.cgroup_limit_bytes);
     let cpu_cores = std::thread::available_parallelism().map_or(1, |n| n.get());
     let nvme_disks = config
+        .datasets
         .devices
         .len()
         .max(config.storage.microstore_disks.len())

@@ -32,7 +32,7 @@ impl Authority {
             }
             ("GET", "/auth/saml/start") => {
                 let start = self.saml_start().await?;
-                let secure = self.config.public_origin.scheme() == "https";
+                let secure = self.config.network.public_origin.scheme() == "https";
                 self.redirect_with_pending_cookie(
                     &start,
                     "gamja_saml_pending",
@@ -47,7 +47,7 @@ impl Authority {
                 let session = self
                     .saml_acs(saml_resp, relay_state, ctx.saml_pending)
                     .await?;
-                let secure = self.config.public_origin.scheme() == "https";
+                let secure = self.config.network.public_origin.scheme() == "https";
                 self.complete_external_login_response(
                     &session,
                     ctx.console_navigation,
@@ -107,7 +107,7 @@ impl Authority {
             cookie_name,
             &start.pending_cookie,
             samesite,
-            self.config.public_origin.scheme() == "https",
+            self.config.network.public_origin.scheme() == "https",
             300,
         )?;
         Ok(response)
@@ -130,14 +130,14 @@ impl Authority {
         } else {
             json(session)?
         };
-        let secure = self.config.public_origin.scheme() == "https";
+        let secure = self.config.network.public_origin.scheme() == "https";
         set_cookie(
             &mut response,
             "gamja_session",
             &session.cookie,
             "Strict",
             secure,
-            self.config.session_ttl.as_secs(),
+            self.config.limits.session_ttl.as_secs(),
         )?;
         set_cookie(
             &mut response,

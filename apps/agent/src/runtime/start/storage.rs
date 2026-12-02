@@ -55,7 +55,7 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         "gamja-agent",
         "zero-knob tuning",
         &[
-            model::log::Field::str("node_id", &config.node_id),
+            model::log::Field::str("node_id", &config.identity.node_id),
             model::log::Field::u64("ram", zero_knob.hardware.effective_ram_bytes),
             model::log::Field::usize("max_conn", zero_knob.max_connections),
             model::log::Field::u64("memtable", zero_knob.memtable_budget_bytes),
@@ -88,8 +88,8 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
     let bearer_token = config.read_bearer_token()?;
 
     let owner = Arc::new(pool::approval::Owner::open_for_serving(
-        &config.devices,
-        config.approval_directory.as_deref(),
+        &config.datasets.devices,
+        config.datasets.approval_directory.as_deref(),
         limits.clone(),
     )?);
     let pool_id = owner.id();
@@ -113,13 +113,13 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
         store.enable_device_queue_with_limits(&limits)?;
         store.enable_commit_queue()?;
         Some(Credits::new(
-            config.max_blocking_workers,
+            config.network.max_blocking_workers,
             limits.memory_bytes,
             limits.max_transfer_bytes,
             [
                 config.block.is_some(),
-                config.buckets_enabled,
-                config.shares_enabled || config.nfs_root.is_some(),
+                config.datasets.buckets_enabled,
+                config.datasets.shares_enabled || config.nfs_root.is_some(),
             ],
         )?)
     } else {
@@ -128,13 +128,15 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
 
     let heartbeat_wake = ShutdownSignal::new();
     let maintenance = ActiveMaintenanceTracker::new();
-    let tree_state = Arc::new(TreeSyncState::new(config.node_id.clone()));
+    let tree_state = Arc::new(TreeSyncState::new(config.identity.node_id.clone()));
 
     let microstore_config = config
         .storage
-        .build_microstore_config(config.approval_directory.clone(), limits.clone());
+        .build_microstore_config(config.datasets.approval_directory.clone(), limits.clone());
     let microstore_router = if config.storage.uses_microstore_router() {
-        let disks = config.storage.resolve_microstore_disks(&config.devices);
+        let disks = config
+            .storage
+            .resolve_microstore_disks(&config.datasets.devices);
         Some(Arc::new(pool::MicroStoreRouter::open(
             microstore_config.clone(),
             disks,
@@ -144,7 +146,7 @@ pub(super) fn open_storage_plane(config: &AgentConfig) -> Result<StoragePlane> {
     };
 
     let approval_workers =
-        ApprovalWorkers::start(&[(owner.as_ref(), config.max_blocking_workers)])?;
+        ApprovalWorkers::start(&[(owner.as_ref(), config.network.max_blocking_workers)])?;
     let root_files = open_root_files(config, &owner)?;
 
     Ok(StoragePlane {

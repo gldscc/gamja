@@ -69,18 +69,12 @@ impl Authority {
     pub async fn new(records: Arc<dyn StateStore>, mut config: Config) -> Result<Arc<Self>> {
         config.validate()?;
         let master = records::initialize(records.clone()).await?;
-        let password = config.bootstrap_admin_password.take();
-        let initial = std::mem::take(&mut config.initial_mappings);
+        let password = config.providers.bootstrap_admin_password.take();
+        let initial = std::mem::take(&mut config.providers.initial_mappings);
         let oidc_client = oidc::Client::new()?;
-        let initial_rbac = config.rbac.clone();
-        let max_credentials = config.max_credentials;
-        let initial_external_auth = Arc::new(ExternalAuthState {
-            oidc: config.oidc.clone(),
-            saml: config.saml.clone(),
-            scim: config.scim.clone(),
-            admin_claim: None,
-            workload_oidc: config.workload_oidc.clone(),
-        });
+        let initial_rbac = config.providers.rbac.clone();
+        let max_credentials = config.limits.max_credentials;
+        let initial_external_auth = Arc::new(config.providers.to_external_auth_state());
         let this = Arc::new(Self {
             records,
             config,
@@ -140,10 +134,10 @@ impl Authority {
     pub async fn quiesce(&self, timeout: Duration) -> Result<()> {
         self.closing.store(true, Ordering::Release);
         tokio::time::timeout(timeout, async {
-            if let Some(dav) = &self.config.webdav {
+            if let Some(dav) = &self.config.ports.webdav {
                 dav.quiesce(timeout).await?;
             }
-            if let Some(console) = &self.config.console {
+            if let Some(console) = &self.config.ports.console {
                 console.quiesce(timeout).await?;
             }
             let _requests = self.requests.clone().acquire_many_owned(8).await;

@@ -470,15 +470,15 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
             parts: Arc::new(TestObjects::default()),
         },
     );
-    cfg.buckets.insert("demo".into(), DatasetId(1));
-    cfg.credentials.push(s3::Credential {
+    cfg.security.buckets.insert("demo".into(), DatasetId(1));
+    cfg.security.credentials.push(s3::Credential {
         access_key: "AKWRITE01".into(),
         secret_key: "SKWRITE01".into(),
         buckets: vec!["demo".into()],
         read: true,
         write: true,
     });
-    cfg.credentials.push(s3::Credential {
+    cfg.security.credentials.push(s3::Credential {
         access_key: "AKREAD01".into(),
         secret_key: "SKREAD01".into(),
         buckets: vec!["demo".into()],

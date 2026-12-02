@@ -264,7 +264,7 @@ impl Authority {
                 .key(
                     &candidate.spec(),
                     &cache_algorithms,
-                    self.config.allow_insecure_loopback,
+                    self.config.network.allow_insecure_loopback,
                     kid,
                     header.alg,
                 )

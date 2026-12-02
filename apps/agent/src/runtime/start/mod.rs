@@ -30,7 +30,7 @@ impl AgentNode {
 
         Ok(Self {
             identity: AgentIdentity {
-                node_id: config.node_id,
+                node_id: config.identity.node_id,
                 pool_id: storage.pool_id,
                 replica_id: data.replica_id,
                 rpc_addr: rpc_metrics.rpc_addr,
@@ -49,7 +49,7 @@ impl AgentNode {
                 replication: repl_shield.replication,
             },
             runtime: RuntimeSupervision {
-                drain_timeout: Duration::from_secs(config.drain_timeout_seconds),
+                drain_timeout: Duration::from_secs(config.network.drain_timeout_seconds),
                 zero_knob: storage.zero_knob,
                 scrubber: data.scrubber,
                 maintenance: storage.maintenance,

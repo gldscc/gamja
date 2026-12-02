@@ -103,7 +103,7 @@ impl Authority {
         session_policy_json: Option<&str>,
     ) -> Result<TemporaryCredentials> {
         let _permit = self.enter()?;
-        if duration_seconds > self.config.credential_max_ttl.as_secs()
+        if duration_seconds > self.config.limits.credential_max_ttl.as_secs()
             || !(900..=3600).contains(&duration_seconds)
         {
             return Err(Error::InvalidArgument(
@@ -121,7 +121,7 @@ impl Authority {
             .filter(|mapping| mapping.matches(&identity))
             .ok_or(Error::Unauthorized)?;
         let expires = (crate::now()?
-            + duration_seconds.min(self.config.credential_max_ttl.as_secs()))
+            + duration_seconds.min(self.config.limits.credential_max_ttl.as_secs()))
         .min(token_exp);
         if expires <= crate::now()? {
             return Err(Error::Unauthorized);
@@ -360,10 +360,10 @@ mod tests {
 
     async fn test_auth(store: Arc<MemState>) -> Arc<Authority> {
         let mut cfg = Config::new("https://auth.example.test").unwrap();
-        cfg.oidc = Some(OidcConfig::new(ISS, "console"));
-        cfg.bootstrap_admin_password =
+        cfg.providers.oidc = Some(OidcConfig::new(ISS, "console"));
+        cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
-        cfg.initial_mappings = vec![role_mapping(true)];
+        cfg.providers.initial_mappings = vec![role_mapping(true)];
         Authority::new(store, cfg).await.unwrap()
     }
 

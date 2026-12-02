@@ -16,8 +16,8 @@ impl Space {
 impl Authority {
     pub(super) fn storage_port(&self, space: Space) -> Result<Arc<dyn Storage>> {
         match space {
-            Space::Files => self.config.user_files.clone(),
-            Space::Objects => self.config.user_objects.clone(),
+            Space::Files => self.config.ports.user_files.clone(),
+            Space::Objects => self.config.ports.user_objects.clone(),
         }
         .ok_or(Error::NotFound)
     }

@@ -117,6 +117,7 @@ impl Uploads {
                 // A retry observes the same durable checksum. Do not rewrite it with another value.
                 if state
                     .config
+                    .multipart
                     .persistent_state
                     .records
                     .load(&format!("w/{id}"))
@@ -140,7 +141,7 @@ impl Uploads {
         let state = g.state.clone();
         let next = g
             .blocking(move || {
-                let records = &state.config.persistent_state.records;
+                let records = &state.config.multipart.persistent_state.records;
                 let page = records.list("w/", None, 1).map_err(error)?;
                 let Some(key) = page.keys.first() else {
                     return Ok(None);
@@ -191,6 +192,7 @@ impl Uploads {
                         let Some(mut upload) = load::<Upload>(&state, &upload_key(&id))? else {
                             state
                                 .config
+                                .multipart
                                 .persistent_state
                                 .records
                                 .remove(&format!("w/{id}"))

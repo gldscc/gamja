@@ -46,61 +46,97 @@ impl Deref for TableRuntimeMetricsSnapshot {
     }
 }
 
+macro_rules! define_atomic_counters {
+    ($(
+        $(#[$meta:meta])*
+        pub struct $name:ident {
+            $($field:ident),* $(,)?
+        }
+    )*) => {
+        $(
+            $(#[$meta])*
+            #[derive(Default)]
+            pub struct $name {
+                $(pub $field: AtomicU64,)*
+            }
+        )*
+    };
+}
+
+define_atomic_counters! {
+    /// Table read/write/error/latency, inventory, split, CDC, TTL, and GSI counters.
+    pub struct TableOpsCounters {
+        read_ops_total,
+        write_ops_total,
+        errors_total,
+        latency_ns_total,
+        items_total,
+        total_bytes,
+        partition_splits_total,
+        cdc_events_pending,
+        ttl_reaped_total,
+        gsi_applied_total,
+    }
+
+    /// Vector segment, compaction, Cold Tier 2 LRC cache, and SPFresh structural counters.
+    pub struct VectorStorageCounters {
+        segments_total,
+        segment_bytes,
+        compactions_total,
+        compacted_vectors_total,
+        bg_compacted_total,
+        hot_extent_bytes,
+        cold_lrc_range_bytes_total,
+        cold_lrc_segment_bytes,
+        cold_cache_hits_total,
+        cold_cache_misses_total,
+        spfresh_splits_total,
+        spfresh_merges_total,
+    }
+
+    /// Vector query, RaBitQ4 fastscan, cascade screening/rerank, and micro-batch counters.
+    pub struct VectorQueryCounters {
+        queries_total,
+        oversample_sum,
+        nprobe_sum,
+        rabitq4_fastscan_queries_total,
+        cascade_stage1_screened_total,
+        cascade_stage1_kept_total,
+        cascade_stage2_scored_total,
+        cascade_rerank_evaluated_total,
+        cascade_rerank_early_stopped_total,
+        microbatch_fused_batches_total,
+        microbatch_fused_queries_total,
+        microbatch_bypassed_total,
+    }
+}
+
 /// Lock-free counters updated on Table/Vector operations and background sweeps.
 #[derive(Default)]
 pub struct TableRuntimeMetrics {
-    pub read_ops_total: AtomicU64,
-    pub write_ops_total: AtomicU64,
-    pub errors_total: AtomicU64,
-    pub latency_ns_total: AtomicU64,
-    pub items_total: AtomicU64,
-    pub total_bytes: AtomicU64,
-    pub partition_splits_total: AtomicU64,
-    pub cdc_events_pending: AtomicU64,
-    pub ttl_reaped_total: AtomicU64,
-    pub gsi_applied_total: AtomicU64,
-    pub vector_queries_total: AtomicU64,
-    pub vector_oversample_sum: AtomicU64,
-    pub vector_nprobe_sum: AtomicU64,
-    pub vector_segments_total: AtomicU64,
-    pub vector_segment_bytes: AtomicU64,
-    pub vector_compactions_total: AtomicU64,
-    pub vector_compacted_vectors_total: AtomicU64,
-    pub bg_vector_compacted_total: AtomicU64,
-    pub vector_hot_extent_bytes: AtomicU64,
-    pub vector_cold_lrc_range_bytes_total: AtomicU64,
-    pub vector_cold_lrc_segment_bytes: AtomicU64,
-    pub vector_cold_cache_hits_total: AtomicU64,
-    pub vector_cold_cache_misses_total: AtomicU64,
-    pub vector_spfresh_splits_total: AtomicU64,
-    pub vector_spfresh_merges_total: AtomicU64,
-    pub vector_rabitq4_fastscan_queries_total: AtomicU64,
-    pub vector_cascade_stage1_screened_total: AtomicU64,
-    pub vector_cascade_stage1_kept_total: AtomicU64,
-    pub vector_cascade_stage2_scored_total: AtomicU64,
-    pub vector_cascade_rerank_evaluated_total: AtomicU64,
-    pub vector_cascade_rerank_early_stopped_total: AtomicU64,
-    pub vector_microbatch_fused_batches_total: AtomicU64,
-    pub vector_microbatch_fused_queries_total: AtomicU64,
-    pub vector_microbatch_bypassed_total: AtomicU64,
+    pub ops: TableOpsCounters,
+    pub vector_storage: VectorStorageCounters,
+    pub vector_query: VectorQueryCounters,
 }
 
 impl TableRuntimeMetrics {
     pub fn record_read(&self, elapsed_ns: u64, ok: bool) {
-        self.read_ops_total.fetch_add(1, Ordering::Relaxed);
-        self.latency_ns_total
+        self.ops.read_ops_total.fetch_add(1, Ordering::Relaxed);
+        self.ops
+            .latency_ns_total
             .fetch_add(elapsed_ns, Ordering::Relaxed);
         if !ok {
-            self.errors_total.fetch_add(1, Ordering::Relaxed);
+            self.ops.errors_total.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     pub fn record_write(&self, elapsed_ns: u64, ok: bool) {
-        self.write_ops_total.fetch_add(1, Ordering::Relaxed);
-        self.latency_ns_total
+        self.ops.write_ops_total.fetch_add(1, Ordering::Relaxed);
+        self.ops
+            .latency_ns_total
             .fetch_add(elapsed_ns, Ordering::Relaxed);
         if !ok {
-            self.errors_total.fetch_add(1, Ordering::Relaxed);
+            self.ops.errors_total.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -111,15 +147,20 @@ impl TableRuntimeMetrics {
         nprobe: Option<usize>,
         ok: bool,
     ) {
-        self.vector_queries_total.fetch_add(1, Ordering::Relaxed);
-        self.vector_oversample_sum
+        self.vector_query
+            .queries_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.vector_query
+            .oversample_sum
             .fetch_add(oversample.unwrap_or(0) as u64, Ordering::Relaxed);
-        self.vector_nprobe_sum
+        self.vector_query
+            .nprobe_sum
             .fetch_add(nprobe.unwrap_or(0) as u64, Ordering::Relaxed);
-        self.latency_ns_total
+        self.ops
+            .latency_ns_total
             .fetch_add(elapsed_ns, Ordering::Relaxed);
         if !ok {
-            self.errors_total.fetch_add(1, Ordering::Relaxed);
+            self.ops.errors_total.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -131,38 +172,47 @@ impl TableRuntimeMetrics {
         ok: bool,
         background: bool,
     ) {
-        self.vector_compactions_total
+        self.vector_storage
+            .compactions_total
             .fetch_add(1, Ordering::Relaxed);
-        self.latency_ns_total
+        self.ops
+            .latency_ns_total
             .fetch_add(elapsed_ns, Ordering::Relaxed);
         if ok {
-            self.vector_compacted_vectors_total
+            self.vector_storage
+                .compacted_vectors_total
                 .fetch_add(compacted_vectors, Ordering::Relaxed);
             if background {
-                self.bg_vector_compacted_total
+                self.vector_storage
+                    .bg_compacted_total
                     .fetch_add(compacted_vectors, Ordering::Relaxed);
             }
-            self.vector_segment_bytes
+            self.vector_storage
+                .segment_bytes
                 .store(segment_bytes, Ordering::Relaxed);
         } else {
-            self.errors_total.fetch_add(1, Ordering::Relaxed);
+            self.ops.errors_total.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     pub fn record_split(&self) {
-        self.partition_splits_total.fetch_add(1, Ordering::Relaxed);
+        self.ops
+            .partition_splits_total
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_ttl_reaped(&self, count: usize) {
         if count > 0 {
-            self.ttl_reaped_total
+            self.ops
+                .ttl_reaped_total
                 .fetch_add(count as u64, Ordering::Relaxed);
         }
     }
 
     pub fn record_gsi_applied(&self, count: usize) {
         if count > 0 {
-            self.gsi_applied_total
+            self.ops
+                .gsi_applied_total
                 .fetch_add(count as u64, Ordering::Relaxed);
         }
     }
@@ -204,14 +254,17 @@ impl TableRuntimeMetrics {
                 }
             }
         }
-        self.items_total.store(items, Ordering::Relaxed);
-        self.total_bytes.store(bytes, Ordering::Relaxed);
-        self.cdc_events_pending
+        self.ops.items_total.store(items, Ordering::Relaxed);
+        self.ops.total_bytes.store(bytes, Ordering::Relaxed);
+        self.ops
+            .cdc_events_pending
             .store(cdc_pending, Ordering::Relaxed);
-        self.vector_segments_total
+        self.vector_storage
+            .segments_total
             .store(segments, Ordering::Relaxed);
         if segment_bytes > 0 {
-            self.vector_segment_bytes
+            self.vector_storage
+                .segment_bytes
                 .store(segment_bytes, Ordering::Relaxed);
         }
         self.sync_vector_perf(engine);
@@ -220,37 +273,40 @@ impl TableRuntimeMetrics {
 
     pub fn sync_vector_perf(&self, engine: &TableEngine) {
         let perf = engine.vector_perf_metrics();
-        self.vector_hot_extent_bytes
+        let vs = &self.vector_storage;
+        vs.hot_extent_bytes
             .store(perf.hot_extent_bytes, Ordering::Relaxed);
-        self.vector_cold_lrc_range_bytes_total
+        vs.cold_lrc_range_bytes_total
             .store(perf.cold_lrc_range_bytes_total, Ordering::Relaxed);
-        self.vector_cold_lrc_segment_bytes
+        vs.cold_lrc_segment_bytes
             .store(perf.cold_lrc_segment_bytes, Ordering::Relaxed);
-        self.vector_cold_cache_hits_total
+        vs.cold_cache_hits_total
             .store(perf.cold_cache_hits_total, Ordering::Relaxed);
-        self.vector_cold_cache_misses_total
+        vs.cold_cache_misses_total
             .store(perf.cold_cache_misses_total, Ordering::Relaxed);
-        self.vector_spfresh_splits_total
+        vs.spfresh_splits_total
             .store(perf.spfresh_splits_total, Ordering::Relaxed);
-        self.vector_spfresh_merges_total
+        vs.spfresh_merges_total
             .store(perf.spfresh_merges_total, Ordering::Relaxed);
-        self.vector_rabitq4_fastscan_queries_total
+
+        let vq = &self.vector_query;
+        vq.rabitq4_fastscan_queries_total
             .store(perf.rabitq4_fastscan_queries_total, Ordering::Relaxed);
-        self.vector_cascade_stage1_screened_total
+        vq.cascade_stage1_screened_total
             .store(perf.cascade_stage1_screened_total, Ordering::Relaxed);
-        self.vector_cascade_stage1_kept_total
+        vq.cascade_stage1_kept_total
             .store(perf.cascade_stage1_kept_total, Ordering::Relaxed);
-        self.vector_cascade_stage2_scored_total
+        vq.cascade_stage2_scored_total
             .store(perf.cascade_stage2_scored_total, Ordering::Relaxed);
-        self.vector_cascade_rerank_evaluated_total
+        vq.cascade_rerank_evaluated_total
             .store(perf.cascade_rerank_evaluated_total, Ordering::Relaxed);
-        self.vector_cascade_rerank_early_stopped_total
+        vq.cascade_rerank_early_stopped_total
             .store(perf.cascade_rerank_early_stopped_total, Ordering::Relaxed);
-        self.vector_microbatch_fused_batches_total
+        vq.microbatch_fused_batches_total
             .store(perf.microbatch_fused_batches_total, Ordering::Relaxed);
-        self.vector_microbatch_fused_queries_total
+        vq.microbatch_fused_queries_total
             .store(perf.microbatch_fused_queries_total, Ordering::Relaxed);
-        self.vector_microbatch_bypassed_total
+        vq.microbatch_bypassed_total
             .store(perf.microbatch_bypassed_total, Ordering::Relaxed);
     }
 
@@ -266,29 +322,30 @@ impl TableRuntimeMetrics {
     ) -> TableTelemetrySummary {
         let tables = self.collect_inventory(engine);
         let perf = engine.vector_perf_metrics();
+        let (ops, vs, vq) = (&self.ops, &self.vector_storage, &self.vector_query);
         rpc_table.read_ops_total = rpc_table
             .read_ops_total
-            .max(self.read_ops_total.load(Ordering::Relaxed));
+            .max(ops.read_ops_total.load(Ordering::Relaxed));
         rpc_table.write_ops_total = rpc_table
             .write_ops_total
-            .max(self.write_ops_total.load(Ordering::Relaxed));
+            .max(ops.write_ops_total.load(Ordering::Relaxed));
         rpc_table.vector_queries_total = rpc_table
             .vector_queries_total
-            .max(self.vector_queries_total.load(Ordering::Relaxed));
-        rpc_table.items_total = self.items_total.load(Ordering::Relaxed);
-        rpc_table.total_bytes = self.total_bytes.load(Ordering::Relaxed);
-        rpc_table.cdc_events_pending = self.cdc_events_pending.load(Ordering::Relaxed);
-        rpc_table.vector_segments = self.vector_segments_total.load(Ordering::Relaxed);
-        let snap_seg_bytes = self.vector_segment_bytes.load(Ordering::Relaxed);
+            .max(vq.queries_total.load(Ordering::Relaxed));
+        rpc_table.items_total = ops.items_total.load(Ordering::Relaxed);
+        rpc_table.total_bytes = ops.total_bytes.load(Ordering::Relaxed);
+        rpc_table.cdc_events_pending = ops.cdc_events_pending.load(Ordering::Relaxed);
+        rpc_table.vector_segments = vs.segments_total.load(Ordering::Relaxed);
+        let snap_seg_bytes = vs.segment_bytes.load(Ordering::Relaxed);
         if snap_seg_bytes > 0 {
             rpc_table.vector_segment_bytes = snap_seg_bytes;
         }
         rpc_table.vector_compacted_delta_total = rpc_table
             .vector_compacted_delta_total
-            .saturating_add(self.bg_vector_compacted_total.load(Ordering::Relaxed));
+            .saturating_add(vs.bg_compacted_total.load(Ordering::Relaxed));
         rpc_table.partition_splits_total = rpc_table
             .partition_splits_total
-            .max(self.partition_splits_total.load(Ordering::Relaxed));
+            .max(ops.partition_splits_total.load(Ordering::Relaxed));
         rpc_table.vector_hot_extent_bytes = perf.hot_extent_bytes;
         rpc_table.vector_cold_lrc_range_bytes_total = perf.cold_lrc_range_bytes_total;
         rpc_table.vector_cold_lrc_segment_bytes = perf.cold_lrc_segment_bytes;
@@ -302,71 +359,62 @@ impl TableRuntimeMetrics {
     }
 
     pub fn snapshot(&self) -> TableRuntimeMetricsSnapshot {
+        let (ops, vs, vq) = (&self.ops, &self.vector_storage, &self.vector_query);
         let summary = TableTelemetrySummary {
-            read_ops_total: self.read_ops_total.load(Ordering::Relaxed),
-            write_ops_total: self.write_ops_total.load(Ordering::Relaxed),
-            items_total: self.items_total.load(Ordering::Relaxed),
-            total_bytes: self.total_bytes.load(Ordering::Relaxed),
-            partition_splits_total: self.partition_splits_total.load(Ordering::Relaxed),
-            cdc_events_pending: self.cdc_events_pending.load(Ordering::Relaxed),
-            vector_queries_total: self.vector_queries_total.load(Ordering::Relaxed),
-            vector_segments: self.vector_segments_total.load(Ordering::Relaxed),
-            vector_segment_bytes: self.vector_segment_bytes.load(Ordering::Relaxed),
-            vector_compacted_delta_total: self
-                .vector_compacted_vectors_total
+            read_ops_total: ops.read_ops_total.load(Ordering::Relaxed),
+            write_ops_total: ops.write_ops_total.load(Ordering::Relaxed),
+            items_total: ops.items_total.load(Ordering::Relaxed),
+            total_bytes: ops.total_bytes.load(Ordering::Relaxed),
+            partition_splits_total: ops.partition_splits_total.load(Ordering::Relaxed),
+            cdc_events_pending: ops.cdc_events_pending.load(Ordering::Relaxed),
+            vector_queries_total: vq.queries_total.load(Ordering::Relaxed),
+            vector_segments: vs.segments_total.load(Ordering::Relaxed),
+            vector_segment_bytes: vs.segment_bytes.load(Ordering::Relaxed),
+            vector_compacted_delta_total: vs.compacted_vectors_total.load(Ordering::Relaxed),
+            vector_hot_extent_bytes: vs.hot_extent_bytes.load(Ordering::Relaxed),
+            vector_cold_lrc_range_bytes_total: vs
+                .cold_lrc_range_bytes_total
                 .load(Ordering::Relaxed),
-            vector_hot_extent_bytes: self.vector_hot_extent_bytes.load(Ordering::Relaxed),
-            vector_cold_lrc_range_bytes_total: self
-                .vector_cold_lrc_range_bytes_total
-                .load(Ordering::Relaxed),
-            vector_cold_lrc_segment_bytes: self
-                .vector_cold_lrc_segment_bytes
-                .load(Ordering::Relaxed),
-            vector_cold_cache_hits_total: self.vector_cold_cache_hits_total.load(Ordering::Relaxed),
-            vector_cold_cache_misses_total: self
-                .vector_cold_cache_misses_total
-                .load(Ordering::Relaxed),
-            vector_spfresh_splits_total: self.vector_spfresh_splits_total.load(Ordering::Relaxed),
-            vector_spfresh_merges_total: self.vector_spfresh_merges_total.load(Ordering::Relaxed),
-            vector_rabitq4_fastscan_queries_total: self
-                .vector_rabitq4_fastscan_queries_total
+            vector_cold_lrc_segment_bytes: vs.cold_lrc_segment_bytes.load(Ordering::Relaxed),
+            vector_cold_cache_hits_total: vs.cold_cache_hits_total.load(Ordering::Relaxed),
+            vector_cold_cache_misses_total: vs.cold_cache_misses_total.load(Ordering::Relaxed),
+            vector_spfresh_splits_total: vs.spfresh_splits_total.load(Ordering::Relaxed),
+            vector_spfresh_merges_total: vs.spfresh_merges_total.load(Ordering::Relaxed),
+            vector_rabitq4_fastscan_queries_total: vq
+                .rabitq4_fastscan_queries_total
                 .load(Ordering::Relaxed),
             ..Default::default()
         };
         TableRuntimeMetricsSnapshot {
             summary,
-            errors_total: self.errors_total.load(Ordering::Relaxed),
-            latency_ns_total: self.latency_ns_total.load(Ordering::Relaxed),
-            ttl_reaped_total: self.ttl_reaped_total.load(Ordering::Relaxed),
-            gsi_applied_total: self.gsi_applied_total.load(Ordering::Relaxed),
-            vector_oversample_sum: self.vector_oversample_sum.load(Ordering::Relaxed),
-            vector_nprobe_sum: self.vector_nprobe_sum.load(Ordering::Relaxed),
-            vector_compactions_total: self.vector_compactions_total.load(Ordering::Relaxed),
-            bg_vector_compacted_total: self.bg_vector_compacted_total.load(Ordering::Relaxed),
-            vector_cascade_stage1_screened_total: self
-                .vector_cascade_stage1_screened_total
+            errors_total: ops.errors_total.load(Ordering::Relaxed),
+            latency_ns_total: ops.latency_ns_total.load(Ordering::Relaxed),
+            ttl_reaped_total: ops.ttl_reaped_total.load(Ordering::Relaxed),
+            gsi_applied_total: ops.gsi_applied_total.load(Ordering::Relaxed),
+            vector_oversample_sum: vq.oversample_sum.load(Ordering::Relaxed),
+            vector_nprobe_sum: vq.nprobe_sum.load(Ordering::Relaxed),
+            vector_compactions_total: vs.compactions_total.load(Ordering::Relaxed),
+            bg_vector_compacted_total: vs.bg_compacted_total.load(Ordering::Relaxed),
+            vector_cascade_stage1_screened_total: vq
+                .cascade_stage1_screened_total
                 .load(Ordering::Relaxed),
-            vector_cascade_stage1_kept_total: self
-                .vector_cascade_stage1_kept_total
+            vector_cascade_stage1_kept_total: vq.cascade_stage1_kept_total.load(Ordering::Relaxed),
+            vector_cascade_stage2_scored_total: vq
+                .cascade_stage2_scored_total
                 .load(Ordering::Relaxed),
-            vector_cascade_stage2_scored_total: self
-                .vector_cascade_stage2_scored_total
+            vector_cascade_rerank_evaluated_total: vq
+                .cascade_rerank_evaluated_total
                 .load(Ordering::Relaxed),
-            vector_cascade_rerank_evaluated_total: self
-                .vector_cascade_rerank_evaluated_total
+            vector_cascade_rerank_early_stopped_total: vq
+                .cascade_rerank_early_stopped_total
                 .load(Ordering::Relaxed),
-            vector_cascade_rerank_early_stopped_total: self
-                .vector_cascade_rerank_early_stopped_total
+            vector_microbatch_fused_batches_total: vq
+                .microbatch_fused_batches_total
                 .load(Ordering::Relaxed),
-            vector_microbatch_fused_batches_total: self
-                .vector_microbatch_fused_batches_total
+            vector_microbatch_fused_queries_total: vq
+                .microbatch_fused_queries_total
                 .load(Ordering::Relaxed),
-            vector_microbatch_fused_queries_total: self
-                .vector_microbatch_fused_queries_total
-                .load(Ordering::Relaxed),
-            vector_microbatch_bypassed_total: self
-                .vector_microbatch_bypassed_total
-                .load(Ordering::Relaxed),
+            vector_microbatch_bypassed_total: vq.microbatch_bypassed_total.load(Ordering::Relaxed),
         }
     }
 }

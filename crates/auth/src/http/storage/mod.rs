@@ -32,7 +32,7 @@ impl Authority {
         B: BodyExt<Data = Bytes> + Unpin,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        if self.config.console.is_none() {
+        if self.config.ports.console.is_none() {
             return Err(Error::NotFound);
         }
         let _request = self.enter()?;
@@ -85,6 +85,7 @@ impl Authority {
         let access = self.session_access(cookie, None).await?;
         let mut shares = self
             .config
+            .ports
             .user_files
             .as_ref()
             .map_or_else(Vec::new, |f| f.shares());
@@ -98,7 +99,7 @@ impl Authority {
             ));
         }
         shares.retain(|s| access.resource("shares", "get", &s.id));
-        let webdav_shares: Vec<_> = if self.config.webdav.is_some() {
+        let webdav_shares: Vec<_> = if self.config.ports.webdav.is_some() {
             shares
                 .iter()
                 .filter(|s| access.resource("files", "list", &format!("{}/", s.id)))
@@ -109,9 +110,9 @@ impl Authority {
         };
         json(&serde_json::json!({
             "shares": shares,
-            "max_upload_bytes": self.config.uploads.as_ref().map_or(MAX_UPLOAD, |p| p.max_bytes()),
-            "resumable": self.config.uploads.is_some(),
-            "webdav_endpoint": self.config.webdav.as_ref().map(|_| format!("{}/dav/", self.config.public_origin.origin().ascii_serialization())),
+            "max_upload_bytes": self.config.ports.uploads.as_ref().map_or(MAX_UPLOAD, |p| p.max_bytes()),
+            "resumable": self.config.ports.uploads.is_some(),
+            "webdav_endpoint": self.config.ports.webdav.as_ref().map(|_| format!("{}/dav/", self.config.network.public_origin.origin().ascii_serialization())),
             "webdav_shares": webdav_shares,
         }))
     }

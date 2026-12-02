@@ -74,6 +74,7 @@ fn build_object_pipeline(
     let catalog: Arc<dyn contracts::containers::Directory> = Arc::new(pool.pooled_catalog());
 
     let initial_buckets: BTreeMap<String, DatasetId> = config
+        .access
         .buckets
         .iter()
         .map(|(k, &v)| (k.clone(), DatasetId(v)))
@@ -111,11 +112,11 @@ async fn build_identity_authority(
     pool: &transport::AgentPool,
     config: &S3GatewayConfig,
 ) -> Result<Option<Arc<auth::Authority>>> {
-    if !config.use_identity_authority || !config.static_credentials.is_empty() {
+    if !config.access.use_identity_authority || !config.access.static_credentials.is_empty() {
         return Ok(None);
     }
     let identity_state = Arc::new(pool.pooled_state("identity")?);
-    let auth_cfg = config.auth.to_auth_config()?;
+    let auth_cfg = config.access.auth.to_auth_config()?;
     Ok(Some(auth::Authority::new(identity_state, auth_cfg).await?))
 }
 
@@ -131,12 +132,13 @@ async fn build_s3_config(
             parts: Arc::clone(&pipeline.s3_parts),
         },
     );
-    s3_cfg.buckets = config
+    s3_cfg.security.buckets = config
+        .access
         .buckets
         .iter()
         .map(|(k, &v)| (k.clone(), DatasetId(v)))
         .collect();
-    if !config.static_credentials.is_empty() {
+    if !config.access.static_credentials.is_empty() {
         let cat = Arc::clone(&pipeline.catalog);
         let listed = tokio::task::spawn_blocking(move || {
             contracts::containers::Directory::containers(
@@ -148,32 +150,34 @@ async fn build_s3_config(
         .map_err(|_| Error::ResourceExhausted("catalog list worker failed".into()))??;
         for entry in listed {
             s3_cfg
+                .security
                 .buckets
                 .entry(entry.name)
                 .or_insert(DatasetId(entry.dataset));
         }
-        pipeline.outbox.seed_buckets(&s3_cfg.buckets);
+        pipeline.outbox.seed_buckets(&s3_cfg.security.buckets);
     }
-    s3_cfg.bucket_directory = Some(Arc::clone(&pipeline.catalog));
-    s3_cfg.credentials = config.static_credentials.clone();
-    s3_cfg.credential_provider = Some(Arc::new(GatewayCredentialProvider {
+    s3_cfg.security.bucket_directory = Some(Arc::clone(&pipeline.catalog));
+    s3_cfg.security.credentials = config.access.static_credentials.clone();
+    s3_cfg.security.credential_provider = Some(Arc::new(GatewayCredentialProvider {
         authority,
-        static_credentials: s3_cfg.credentials.clone(),
+        static_credentials: s3_cfg.security.credentials.clone(),
         quarantine: Arc::clone(&pipeline.quarantine),
         writers: Arc::clone(&pipeline.writers),
         shield: Arc::clone(&pipeline.shield),
     }));
-    s3_cfg.max_connections = config.max_connections;
-    s3_cfg.max_active_requests = config.max_active_requests;
-    s3_cfg.storage_workers = config.storage_workers;
-    s3_cfg.read_workers = config.read_workers;
-    s3_cfg.stream_buffer_bytes = config.stream_buffer_bytes;
-    s3_cfg.stream_buffer_count = config.stream_buffer_count;
-    s3_cfg.max_object_bytes = config.max_object_bytes;
-    s3_cfg.max_spool_bytes = config.max_spool_bytes;
-    s3_cfg.max_multipart_uploads = config.max_multipart_uploads;
-    s3_cfg.request_timeout = Duration::from_secs(config.request_timeout_seconds);
-    s3_cfg.multipart_ttl = Duration::from_secs(config.multipart_ttl_seconds);
+    s3_cfg.limits.max_connections = config.limits.stream.max_connections;
+    s3_cfg.limits.max_active_requests = config.limits.stream.max_active_requests;
+    s3_cfg.limits.storage_workers = config.limits.stream.storage_workers;
+    s3_cfg.limits.read_workers = config.limits.read_workers;
+    s3_cfg.limits.stream_buffer_bytes = config.limits.stream.stream_buffer_bytes;
+    s3_cfg.limits.stream_buffer_count = config.limits.stream.stream_buffer_count;
+    s3_cfg.limits.max_object_bytes = config.limits.max_object_bytes;
+    s3_cfg.limits.max_spool_bytes = config.limits.stream.max_spool_bytes;
+    s3_cfg.limits.request_timeout =
+        Duration::from_secs(config.limits.stream.request_timeout_seconds);
+    s3_cfg.multipart.max_multipart_uploads = config.limits.max_multipart_uploads;
+    s3_cfg.multipart.multipart_ttl = Duration::from_secs(config.limits.multipart_ttl_seconds);
     Ok(s3_cfg)
 }
 
@@ -236,7 +240,7 @@ impl S3GatewayNode {
         std::fs::create_dir_all(&config.work_directory)?;
 
         let boot_cfg = config.build_bootstrap_config()?;
-        let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
+        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
         let bootstrap_handle = bootstrap_gateway_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
@@ -245,7 +249,7 @@ impl S3GatewayNode {
         let s3_cfg = build_s3_config(&config, &pipeline, authority.clone()).await?;
 
         let gateway = s3::Gateway::new(pipeline.objects, s3_cfg)?;
-        let listener = TcpListener::bind(config.bind).await?;
+        let listener = TcpListener::bind(config.base.bind).await?;
         let s3_addr = listener.local_addr()?;
 
         let (stop, stopping) = watch::channel(false);
@@ -260,12 +264,12 @@ impl S3GatewayNode {
 
         let ready = Arc::new(AtomicBool::new(true));
         let (metrics, metrics_addr) =
-            start_gateway_metrics(config.metrics_bind, ready.clone(), pool)?;
+            start_gateway_metrics(config.base.metrics_bind, ready.clone(), pool)?;
 
         Ok(Self {
             s3_addr,
             metrics_addr,
-            drain_timeout: Duration::from_secs(config.drain_timeout_seconds),
+            drain_timeout: Duration::from_secs(config.base.drain_timeout_seconds),
             ready,
             stop,
             exited: Some(exited),

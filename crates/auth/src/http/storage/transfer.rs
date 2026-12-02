@@ -75,7 +75,7 @@ impl Authority {
         }
     }
     async fn file_download(&self, request: Request<Incoming>) -> Result<Reply> {
-        if self.config.console.is_none() {
+        if self.config.ports.console.is_none() {
             return Err(Error::NotFound);
         }
         let _request = self.enter()?;
@@ -142,7 +142,7 @@ impl Authority {
                 buffer_count: 2,
             },
             node.size,
-            self.config.memory_reserve.as_ref(),
+            self.config.ports.memory_reserve.as_ref(),
         )?;
         let files = self.storage_port(space)?;
         let _completion = spawn_sync(move || {
@@ -219,6 +219,7 @@ impl Authority {
             .map_err(|_| Error::ResourceExhausted("file transfers busy".into()))?;
         let lease = self
             .config
+            .ports
             .memory_reserve
             .as_ref()
             .map(|r| r(4 * (length.min(64 * 1024) as usize + 256) + 4096))

@@ -59,7 +59,7 @@ impl Gateway {
         if self.state.is_closing() {
             return Err(Error::Conflict("S3 gateway is quiescing".into()));
         }
-        let connections = Arc::new(Semaphore::new(self.state.config.max_connections));
+        let connections = Arc::new(Semaphore::new(self.state.config.limits.max_connections));
         let runtime = Arc::new(build_http_runtime(self, middleware));
         let mut tasks = JoinSet::new();
         let (stopping, _) = watch::channel(false);
@@ -74,7 +74,7 @@ impl Gateway {
                 }
                 _ = tasks.join_next(), if !tasks.is_empty() => {},
                 (socket, _) = streaming::net::accept_resilient(&listener),
-                    if tasks.len() < self.state.config.max_connections =>
+                    if tasks.len() < self.state.config.limits.max_connections =>
                 {
                     let Ok(connection) = connections.clone().try_acquire_owned() else {
                         drop(socket);
@@ -92,7 +92,7 @@ impl Gateway {
         }
         drop(listener);
         drain_shutdown(
-            self.state.config.request_timeout,
+            self.state.config.limits.request_timeout,
             stopping,
             &mut tasks,
             maintenance,
@@ -104,11 +104,11 @@ impl Gateway {
 
 fn build_s3_service(gateway: &Gateway) -> S3Service {
     let mut builder = S3ServiceBuilder::new(gateway.clone());
-    if let Some(provider) = &gateway.state.config.credential_provider {
+    if let Some(provider) = &gateway.state.config.security.credential_provider {
         builder.set_auth(crate::authentication::provider::Signer(provider.clone()));
     } else {
         let mut auth = s3s::auth::SimpleAuth::new();
-        for grant in &gateway.state.config.credentials {
+        for grant in &gateway.state.config.security.credentials {
             auth.register(grant.access_key.clone(), grant.secret_key.clone().into());
         }
         builder.set_auth(auth);
@@ -116,7 +116,7 @@ fn build_s3_service(gateway: &Gateway) -> S3Service {
     builder.set_access(crate::authentication::Access(gateway.state.clone()));
     let mut config = s3s::config::S3Config::default();
     config.xml_max_body_size = 2 * 1024 * 1024;
-    config.put_object_max_size = Some(gateway.state.config.max_object_bytes);
+    config.put_object_max_size = Some(gateway.state.config.limits.max_object_bytes);
     config.aws_chunked_stream_max_chunk_size = 1024 * 1024;
     config.enable_sig_v2 = false;
     config.sig_v4_allowed_services = vec!["s3".to_owned()];
@@ -133,33 +133,37 @@ fn build_http_runtime(
 ) -> HttpRuntime {
     let cfg = &gateway.state.config;
     let service = build_s3_service(gateway);
-    let requests = Arc::new(Semaphore::new(cfg.max_active_requests));
+    let requests = Arc::new(Semaphore::new(cfg.limits.max_active_requests));
     let ingress = cfg
+        .admission
         .node_credits
         .as_ref()
-        .filter(|_| cfg.staged_credits)
+        .filter(|_| cfg.admission.staged_credits)
         .map(|credits| {
             Arc::new(Semaphore::new(
                 credits
                     .class_launch_capacity(Class::S3)
-                    .min(cfg.max_active_requests),
+                    .min(cfg.limits.max_active_requests),
             ))
         });
     // Idle peers may reuse this many sockets; the existing active-request capacity remains
     // available for fresh clients. Never evict an idle socket after its response was sent.
     let reusable = Arc::new(Semaphore::new(
-        cfg.max_connections
-            .saturating_sub(cfg.max_active_requests.min(cfg.max_connections)),
+        cfg.limits.max_connections.saturating_sub(
+            cfg.limits
+                .max_active_requests
+                .min(cfg.limits.max_connections),
+        ),
     ));
     HttpRuntime {
         service,
         requests,
         reusable,
         ingress,
-        credits: cfg.node_credits.clone(),
+        credits: cfg.admission.node_credits.clone(),
         middleware,
-        timeout: cfg.request_timeout,
-        window: cfg.stream_buffer_bytes * cfg.stream_buffer_count,
+        timeout: cfg.limits.request_timeout,
+        window: cfg.limits.stream_buffer_bytes * cfg.limits.stream_buffer_count,
     }
 }
 
@@ -362,7 +366,7 @@ async fn tick_cleanup(state: &Arc<State>, maintenance: &mut Option<JoinHandle<S3
     // Background expiry must not stall accept or queue ahead of foreground work.
     if maintenance.is_none()
         && !state.is_closing()
-        && state.workers.available_permits() == state.config.storage_workers
+        && state.workers.available_permits() == state.config.limits.storage_workers
         && let Ok(permit) = state.workers.clone().try_acquire_owned()
     {
         let state = state.clone();

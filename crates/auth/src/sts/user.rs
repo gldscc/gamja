@@ -118,6 +118,7 @@ impl Authority {
 
         let max_ttl = self
             .config
+            .limits
             .credential_max_ttl
             .as_secs()
             .min(USER_STS_MAX_DURATION_SECS);
@@ -245,10 +246,10 @@ mod tests {
     async fn user_sts_validates_enforces_scopes_rbac_quarantine_and_revoke() -> Result<()> {
         let idp = MockOidcIdp::start().await;
         let mut cfg = loopback_cfg();
-        cfg.oidc = Some(idp.oidc_config());
-        cfg.bootstrap_admin_password =
+        cfg.providers.oidc = Some(idp.oidc_config());
+        cfg.providers.bootstrap_admin_password =
             Some(zeroize::Zeroizing::new("Admin-Test-Pass-1234!".into()));
-        cfg.rbac = Some(Arc::new(RbacPolicy::new(RbacSettings {
+        cfg.providers.rbac = Some(Arc::new(RbacPolicy::new(RbacSettings {
             scopes: vec!["groups".into()],
             default_role: None,
             policy_csv: "g, groups:devs, role:dev\n\
@@ -456,7 +457,7 @@ mod tests {
     #[tokio::test]
     async fn user_sts_intersects_mapping_policy_when_rbac_unconfigured() -> Result<()> {
         let mut cfg = Config::new("https://auth.example.test")?;
-        cfg.oidc = Some(crate::OidcConfig::new(
+        cfg.providers.oidc = Some(crate::OidcConfig::new(
             "https://idp.example.test",
             "console",
         ));
@@ -468,7 +469,7 @@ mod tests {
         mapping.issuer = "https://idp.example.test".into();
         mapping.subjects_any = vec!["bob".into()];
         mapping.allow_any_authenticated = false;
-        cfg.initial_mappings = vec![mapping];
+        cfg.providers.initial_mappings = vec![mapping];
         let auth = Authority::new(Arc::new(MemState::default()), cfg).await?;
 
         let bob = auth

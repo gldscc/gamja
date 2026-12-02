@@ -473,19 +473,20 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
         "arn:aws:iam::123456789012:role/k8s-table-hop2",
     );
     let mut cfg = Config::new("http://127.0.0.1:8080")?;
-    cfg.allow_insecure_loopback = true;
-    cfg.bootstrap_admin_password = Some(zeroize::Zeroizing::new("GwTable-Admin-Pass-1234!".into()));
-    cfg.rbac = Some(Arc::new(rbac::Policy::new(rbac::Settings {
+    cfg.network.allow_insecure_loopback = true;
+    cfg.providers.bootstrap_admin_password =
+        Some(zeroize::Zeroizing::new("GwTable-Admin-Pass-1234!".into()));
+    cfg.providers.rbac = Some(Arc::new(rbac::Policy::new(rbac::Settings {
         scopes: vec!["groups".into(), "k8s_namespace".into(), "k8s_service_account".into()],
         default_role: None,
         policy_csv: "g, k8s_namespace:prod-apps, role:k8s-table\ng, groups:admins, role:admin\np, role:k8s-table, tables, *, orders*, allow\np, role:k8s-table, vectors, *, orders*, allow\np, role:k8s-table, credentials, create, *, allow\np, role:admin, *, *, *, allow\n".into(),
     })?));
-    cfg.workload_oidc = vec![WorkloadOidcConfig::new(
+    cfg.providers.workload_oidc = vec![WorkloadOidcConfig::new(
         "k8s-table",
         &iss,
         vec!["gamja-sts".into()],
     )];
-    cfg.initial_mappings = vec![
+    cfg.providers.initial_mappings = vec![
         mapping(
             r_ent,
             &iss,

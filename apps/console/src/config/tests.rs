@@ -13,8 +13,8 @@ fn parses_and_validates_saml_scim_autopilot_and_workload_oidc_config() {
     cfg.auth.saml = None;
     let ac = cfg.build_auth_config().unwrap();
     assert!(
-        ac.workload_oidc[0].audiences == ["gamja-sts"]
-            && ac.workload_oidc[0].jwks_uri_override.as_deref()
+        ac.providers.workload_oidc[0].audiences == ["gamja-sts"]
+            && ac.providers.workload_oidc[0].jwks_uri_override.as_deref()
                 == Some("https://10.96.0.1:443/openid/v1/jwks")
     );
 

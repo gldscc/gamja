@@ -127,15 +127,15 @@ pub(super) fn init_data_services(
         .replication
         .as_ref()
         .map(|r| r.replica_id)
-        .or(config.replica_id)
-        .unwrap_or_else(|| derive_replica_id(storage.pool_id, &config.node_id));
+        .or(config.identity.replica_id)
+        .unwrap_or_else(|| derive_replica_id(storage.pool_id, &config.identity.node_id));
 
     let online_gc = Arc::new(pool::gc::OnlineGcEngine::for_runtime(
         owner.runtime().clone(),
         config.gc.to_online_gc_config(),
     )?);
     let scrub_cfg = pool::ScrubConfig {
-        source: format!("gamja-agent/{}", config.node_id),
+        source: format!("gamja-agent/{}", config.identity.node_id),
         max_extents_per_tick: (storage.zero_knob.scrub_iops_cap as usize).clamp(64, 4096),
         ..pool::ScrubConfig::default()
     };
@@ -216,8 +216,8 @@ pub(super) fn init_replication_and_shield(
         .as_ref()
         .map(|repl_cfg| {
             ReplicationCluster::open(crate::lifecycle::ReplicationOpenParams {
-                node_id: &config.node_id,
-                rack: &config.rack,
+                node_id: &config.identity.node_id,
+                rack: &config.identity.rack,
                 config: repl_cfg,
                 ec: &config.ec,
                 owner: storage.owner.as_ref(),
@@ -236,7 +236,7 @@ pub(super) fn init_replication_and_shield(
     }
 
     let shield = Arc::new(AgentShieldRuntime::new(
-        config.node_id.clone(),
+        config.identity.node_id.clone(),
         storage.owner.pool().blob(),
         data.catalog.clone(),
     ));
@@ -252,8 +252,8 @@ pub(super) fn init_replication_and_shield(
     let state_services = build_state_services(storage, data, &shield);
 
     let admin = Arc::new(AgentAdminService {
-        node_id: config.node_id.clone(),
-        rack: config.rack.clone(),
+        node_id: config.identity.node_id.clone(),
+        rack: config.identity.rack.clone(),
         replica_id: data.replica_id,
         pool_id_hex: encode_hex(&storage.pool_id),
         zone: config.storage.zone.clone(),
@@ -266,12 +266,14 @@ pub(super) fn init_replication_and_shield(
         online_gc: data.online_gc.clone(),
         replication: replication.clone(),
         maintenance: storage.maintenance.clone(),
-        join_candidates: config.join_candidates.clone(),
+        join_candidates: config.datasets.join_candidates.clone(),
         started: Instant::now(),
         node_state: ArcSwap::from_pointee(NodeState::Active),
         node_state_lock: Mutex::new(()),
-        rpc_addr: ArcSwap::from_pointee(config.rpc_bind.to_string()),
-        metrics_addr: ArcSwapOption::new(config.metrics_bind.map(|a| Arc::new(a.to_string()))),
+        rpc_addr: ArcSwap::from_pointee(config.network.rpc_bind.to_string()),
+        metrics_addr: ArcSwapOption::new(
+            config.network.metrics_bind.map(|a| Arc::new(a.to_string())),
+        ),
         heartbeat_wake: storage.heartbeat_wake.clone(),
         scrub_iops_limit: std::sync::atomic::AtomicU32::new(0),
     });

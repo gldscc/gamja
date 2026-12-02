@@ -47,17 +47,17 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_with_403_and_allows_
     let mut cfg = loopback_cfg(&origin, None);
     let mut oidc = OidcConfig::new(&idp.issuer, "gamja-console");
     oidc.allowed_algorithms = vec![JwtAlgorithm::EdDSA];
-    cfg.oidc = Some(oidc);
-    cfg.console = Some(Arc::new(NullConsole));
-    cfg.user_files = Some(Arc::new(StubFiles::shares_only(vec![share(
+    cfg.providers.oidc = Some(oidc);
+    cfg.ports.console = Some(Arc::new(NullConsole));
+    cfg.ports.user_files = Some(Arc::new(StubFiles::shares_only(vec![share(
         "share-a", "share-a", false, "/",
     )])));
-    cfg.containers = Some(Arc::new(MockContainers));
-    cfg.rbac = Some(rbac_policy(
+    cfg.ports.containers = Some(Arc::new(MockContainers));
+    cfg.providers.rbac = Some(rbac_policy(
         &["groups"],
         "g, groups:devs, role:dev\np, role:dev, shares, get, *, allow\np, role:dev, files, *, *, allow\np, role:dev, buckets, *, *, allow\np, role:dev, objects, *, *, allow",
     ));
-    cfg.initial_mappings = vec![Mapping {
+    cfg.providers.initial_mappings = vec![Mapping {
         role_arn: role_arn.into(),
         issuer: idp.issuer.clone(),
         subjects_any: vec!["mallory".into()],

@@ -55,7 +55,7 @@ impl ReplicationCluster {
         let target_term = AuthorityTerm(epoch.min_term);
         let started = Instant::now();
 
-        let _promote_guard = self.promote_lock.lock();
+        let _promote_guard = self.locks.promote_lock.lock();
 
         let ctx = match self.prepare_epoch_promotion(epoch, target_term, started)? {
             EpochPrep::Noop => return Ok(None),
@@ -64,7 +64,7 @@ impl ReplicationCluster {
         };
 
         let total_replicas = 1 + ctx.quorum_peers.len();
-        let local_order = self.applier.applied_order();
+        let local_order = self.engines.applier.applied_order();
 
         // Stage 1: Peer probe (`ReadFence(target_term)` across quorum peers).
         let confirmed_peers =
@@ -107,8 +107,8 @@ impl ReplicationCluster {
         Ok(Some(self.build_promotion_outcome(OutcomeParams {
             epoch: epoch.epoch,
             new_term: target_term,
-            winner_replica: self.config.replica_id,
-            winner_node_id: self.node_id.clone(),
+            winner_replica: self.meta.config.replica_id,
+            winner_node_id: self.meta.node_id.clone(),
             durable_order,
             quorum_confirmed: election.quorum_confirmed,
             total_replicas,
@@ -125,7 +125,7 @@ impl ReplicationCluster {
         started: Instant,
     ) -> Result<EpochPrep> {
         let (current_role, existing_peers) = {
-            let guard = self.role_state.load();
+            let guard = self.role.role_state.load();
             (guard.role, guard.peers.clone())
         };
         let quorum_peers: Vec<PeerEndpoint> = existing_peers
@@ -151,7 +151,7 @@ impl ReplicationCluster {
 
         // If this replica itself is fenced/unavailable in the new epoch, step down and fence
         // stale-term writes immediately!
-        if unavailable.contains(&self.config.replica_id) {
+        if unavailable.contains(&self.meta.config.replica_id) {
             self.fence_local_at_term(target_term)?;
             return Ok(EpochPrep::Noop);
         }
@@ -165,16 +165,16 @@ impl ReplicationCluster {
         }
 
         // Idempotent shortcut if this node already committed Primary at `>= target_term`.
-        let durable_term = self.applier.current_term()?;
+        let durable_term = self.engines.applier.current_term()?;
         if current_role == ReplicationRole::Primary && durable_term >= target_term {
             let total_replicas = 1 + quorum_peers.len();
             return Ok(EpochPrep::Outcome(self.build_promotion_outcome(
                 OutcomeParams {
                     epoch: epoch.epoch,
                     new_term: durable_term,
-                    winner_replica: self.config.replica_id,
-                    winner_node_id: self.node_id.clone(),
-                    durable_order: self.applier.applied_order(),
+                    winner_replica: self.meta.config.replica_id,
+                    winner_node_id: self.meta.node_id.clone(),
+                    durable_order: self.engines.applier.applied_order(),
                     quorum_confirmed: total_replicas,
                     total_replicas,
                     promoted_locally: true,
