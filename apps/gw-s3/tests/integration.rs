@@ -224,11 +224,11 @@ async fn send_signed(
     let (date, hash) = (amz_date_now(), sha256_hex(body));
     let mut hdrs = vec![
         ("host", host.as_str()),
-        ("x-amz-content-sha256", &hash),
-        ("x-amz-date", &date),
+        (contracts::headers::amz::CONTENT_SHA256, &hash),
+        (contracts::headers::amz::DATE, &date),
     ];
     if let Some(t) = tok {
-        hdrs.push(("x-amz-security-token", t));
+        hdrs.push((contracts::headers::amz::SECURITY_TOKEN, t));
     }
     for (k, v) in extra {
         if !k.starts_with("x-gamja-") && *k != "content-type" {
@@ -250,12 +250,12 @@ async fn send_signed(
     let mut req = client
         .request(method.parse().unwrap(), url)
         .header("host", &host)
-        .header("x-amz-date", &date)
-        .header("x-amz-content-sha256", &hash)
+        .header(contracts::headers::amz::DATE, &date)
+        .header(contracts::headers::amz::CONTENT_SHA256, &hash)
         .header("authorization", authz)
         .body(body.to_vec());
     if let Some(t) = tok {
-        req = req.header("x-amz-security-token", t);
+        req = req.header(contracts::headers::amz::SECURITY_TOKEN, t);
     }
     for (k, v) in extra {
         req = req.header(*k, *v);
@@ -430,14 +430,23 @@ async fn s3_gateway_sigv4_probes_and_branch_isolation_rbac() -> Result<()> {
     let go = |m, b, hdrs, c| send_signed(&h.client, m, addr, "/demo/k.txt", "", b, hdrs, c);
 
     let bad_as_of = [
-        ("x-gamja-branch", "feat-a"),
-        ("x-gamja-as-of", "not-a-timestamp"),
+        (contracts::headers::BRANCH, "feat-a"),
+        (contracts::headers::AS_OF, "not-a-timestamp"),
     ];
-    let ro_as_of = [("x-gamja-branch", "feat-a"), ("x-gamja-as-of", "1000")];
-    let feat = [("x-gamja-branch", "feat-a")];
+    let ro_as_of = [
+        (contracts::headers::BRANCH, "feat-a"),
+        (contracts::headers::AS_OF, "1000"),
+    ];
+    let feat = [(contracts::headers::BRANCH, "feat-a")];
     for (m, b, hdrs, c, want) in [
         ("PUT", b"main-v1".as_slice(), &[][..], w, 200),
-        ("GET", b"", &[("x-gamja-branch", "bad branch")][..], w, 400),
+        (
+            "GET",
+            b"",
+            &[(contracts::headers::BRANCH, "bad branch")][..],
+            w,
+            400,
+        ),
         ("GET", b"", &bad_as_of[..], w, 400),
         ("PUT", b"feat-v2", &feat[..], w, 200),
         ("PUT", b"feat-v2", &ro_as_of[..], w, 400),
@@ -446,7 +455,10 @@ async fn s3_gateway_sigv4_probes_and_branch_isolation_rbac() -> Result<()> {
     ] {
         assert_eq!(go(m, b, hdrs, c).await.status(), want);
     }
-    let main_h = [("x-gamja-branch", "main"), ("x-gamja-as-of", "latest")];
+    let main_h = [
+        (contracts::headers::BRANCH, "main"),
+        (contracts::headers::AS_OF, "latest"),
+    ];
     for (hdrs, want) in [
         (&[][..], b"main-v1".as_slice()),
         (&main_h[..], b"main-v1"),

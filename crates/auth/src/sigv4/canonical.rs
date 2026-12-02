@@ -104,7 +104,7 @@ pub(super) fn parse_authorization(raw: &str) -> Result<ParsedAuth<'_>, SigV4Erro
 }
 
 pub(super) fn verify_payload_hash(headers: &HeaderMap, body: &[u8]) -> Result<String, SigV4Error> {
-    match single_header_str(headers, "x-amz-content-sha256")? {
+    match single_header_str(headers, contracts::headers::amz::CONTENT_SHA256)? {
         Some(UNSIGNED_PAYLOAD) => Ok(UNSIGNED_PAYLOAD.to_owned()),
         Some(supplied) => {
             let supplied_bytes = hex_decode_32(supplied).map_err(|_| {

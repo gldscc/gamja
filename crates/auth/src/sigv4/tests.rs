@@ -19,8 +19,8 @@ fn signed_headers(svc: &str, method: &str, path: &str, query: &str, body: &[u8])
         query,
         &[
             ("host", "127.0.0.1:8000"),
-            ("x-amz-content-sha256", &hash),
-            ("x-amz-date", AMZ_DATE),
+            (contracts::headers::amz::CONTENT_SHA256, &hash),
+            (contracts::headers::amz::DATE, AMZ_DATE),
         ],
         AMZ_DATE,
         &hash,
@@ -28,8 +28,8 @@ fn signed_headers(svc: &str, method: &str, path: &str, query: &str, body: &[u8])
     let mut map = HeaderMap::new();
     for (k, v) in [
         ("host", "127.0.0.1:8000"),
-        ("x-amz-content-sha256", hash.as_str()),
-        ("x-amz-date", AMZ_DATE),
+        (contracts::headers::amz::CONTENT_SHA256, hash.as_str()),
+        (contracts::headers::amz::DATE, AMZ_DATE),
         ("authorization", auth.as_str()),
     ] {
         map.insert(
@@ -603,8 +603,11 @@ fn prop_sigv4_canonicalization_idempotence_order_invariance_and_roundtrip_verify
 
             let mut map = HeaderMap::new();
             map.insert("host", "127.0.0.1:8000".parse().unwrap());
-            map.insert("x-amz-date", amz_date.parse().unwrap());
-            map.insert("x-amz-content-sha256", body_hash.parse().unwrap());
+            map.insert(contracts::headers::amz::DATE, amz_date.parse().unwrap());
+            map.insert(
+                contracts::headers::amz::CONTENT_SHA256,
+                body_hash.parse().unwrap(),
+            );
             map.insert(
                 "x-custom-meta",
                 http::HeaderValue::from_str(&extra_val).unwrap(),
@@ -872,7 +875,10 @@ fn sigv4_debug_redacts_secret_key_session_token_and_auth_headers() {
     assert!(!presign_dbg.contains(session_tok));
 
     let mut hdrs = HeaderMap::new();
-    hdrs.insert("x-amz-security-token", session_tok.parse().unwrap());
+    hdrs.insert(
+        contracts::headers::amz::SECURITY_TOKEN,
+        session_tok.parse().unwrap(),
+    );
     let sig_req = req("POST", "/secret-op", "", &hdrs, b"sensitive-body");
     let req_dbg = format!("{sig_req:?}");
     assert!(!req_dbg.contains(session_tok));

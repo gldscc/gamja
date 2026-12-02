@@ -32,7 +32,7 @@ impl Drop for AbortOnDrop {
 }
 
 pub(super) fn agent(ca: &Path) -> Result<Agent> {
-    let pem = crate::config::read_file(ca, 128 * 1024)?;
+    let pem = crate::config::read_file(ca, contracts::validation::MAX_PEM_BYTES)?;
     let tls = client_tls_ca(&pem)?;
     Ok(Agent { tls })
 }

@@ -820,7 +820,7 @@ POST /console/api/user/autorag/create | 403 | {"policy_id":"rx","source_bucket":
                 .client
                 .get(format!("{}/console/api/user/tables", fx.h.origin))
                 .header("Cookie", &fx.b.cookie)
-                .header("x-gamja-branch", "exp/a-bucket")
+                .header(contracts::headers::BRANCH, "exp/a-bucket")
                 .send()
                 .await
                 .unwrap()

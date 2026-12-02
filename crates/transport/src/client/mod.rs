@@ -228,16 +228,16 @@ impl Connection {
             headers.insert(hyper::header::AUTHORIZATION, authorization.clone());
         }
         if let Some(epoch) = &self.object_owner_epoch {
-            headers.insert(wire::OBJECT_OWNER_EPOCH_HEADER, epoch.clone());
+            headers.insert(contracts::headers::OWNER_EPOCH, epoch.clone());
         }
         if let Some(scope) = &self.object_scope {
-            headers.insert(wire::OBJECT_SCOPE_HEADER, scope.clone());
+            headers.insert(contracts::headers::OBJECT_SCOPE, scope.clone());
         }
         if let Some(ns) = &self.state_namespace {
-            headers.insert(wire::STATE_NS_HEADER, ns.clone());
+            headers.insert(contracts::headers::STATE_NS, ns.clone());
         }
         if let Some(ds) = &self.files_dataset {
-            headers.insert(wire::FILES_DATASET_HEADER, ds.clone());
+            headers.insert(contracts::headers::DATASET, ds.clone());
         }
         Ok(headers)
     }

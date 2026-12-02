@@ -188,12 +188,9 @@ fn build_storage_backends(
         let reg_objects: Arc<dyn ObjectService> =
             Arc::new(pool.pooled_objects(None, Some("protocol:registry"))?);
         let reg_records = Arc::new(pool.pooled_state("registry")?);
-        let reg_work = config.upload_work_directory.join("registry-view");
-        std::fs::create_dir_all(&reg_work)?;
         Some(RemoteRegistryView::new(
             reg_objects,
             reg_records,
-            reg_work,
             reg_endpoint.clone(),
             config.registry_roles.clone(),
         )?)

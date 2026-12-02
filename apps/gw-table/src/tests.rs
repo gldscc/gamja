@@ -225,8 +225,11 @@ async fn sigv4_deny_wins_and_http_gateway_roundtrip() {
     let mut hdrs = http::HeaderMap::new();
     for (k, v) in [
         ("host", "127.0.0.1:8000"),
-        ("x-amz-date", dt.as_str()),
-        ("x-amz-content-sha256", &crate::auth_sigv4::sha256_hex(body)),
+        (contracts::headers::amz::DATE, dt.as_str()),
+        (
+            contracts::headers::amz::CONTENT_SHA256,
+            &crate::auth_sigv4::sha256_hex(body),
+        ),
         ("x-amz-target", "DynamoDB_20120810.PutItem"),
         ("authorization", az.as_str()),
     ] {

@@ -47,9 +47,10 @@ pub(super) fn load_existing_pki(pki_dir: &Path) -> Result<Option<PkiMaterial>> {
     if !ca_path.is_file() || !cert_path.is_file() || !key_path.is_file() {
         return Ok(None);
     }
-    let ca_pem = read_file(&ca_path, 128 * 1024)?.to_vec();
-    let cert_pem = read_file(&cert_path, 128 * 1024)?.to_vec();
-    let key_pem = read_file(&key_path, 128 * 1024)?;
+    use contracts::validation::MAX_PEM_BYTES;
+    let ca_pem = read_file(&ca_path, MAX_PEM_BYTES)?.to_vec();
+    let cert_pem = read_file(&cert_path, MAX_PEM_BYTES)?.to_vec();
+    let key_pem = read_file(&key_path, MAX_PEM_BYTES)?;
     let certs = parse_cert_chain(&cert_pem)
         .map_err(|e| Error::invalid_input("persisted tls.crt is invalid PEM", e))?;
     let expires_at_secs = cert_not_after_unix_secs(certs[0].as_ref())?;

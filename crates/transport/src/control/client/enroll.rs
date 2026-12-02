@@ -120,9 +120,10 @@ impl ControllerClient {
 
     /// Connect using persisted `{ca.crt, tls.crt, tls.key}` inside `pki_dir`.
     pub fn connect_mtls_files(seeds: Vec<String>, pki_dir: &Path) -> Result<Self> {
-        let ca = read_file(&pki_dir.join("ca.crt"), 128 * 1024)?;
-        let cert = read_file(&pki_dir.join("tls.crt"), 128 * 1024)?;
-        let key = read_file(&pki_dir.join("tls.key"), 128 * 1024)?;
+        use contracts::validation::MAX_PEM_BYTES;
+        let ca = read_file(&pki_dir.join("ca.crt"), MAX_PEM_BYTES)?;
+        let cert = read_file(&pki_dir.join("tls.crt"), MAX_PEM_BYTES)?;
+        let key = read_file(&pki_dir.join("tls.key"), MAX_PEM_BYTES)?;
         Self::connect_mtls(seeds, &ca, &cert, &key)
     }
 

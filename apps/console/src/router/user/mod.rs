@@ -134,7 +134,7 @@ impl RouterState {
         let query = req.uri().query().unwrap_or("").to_owned();
         let branch_hdr = req
             .headers()
-            .get("x-gamja-branch")
+            .get(contracts::headers::BRANCH)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
         if let Some(ref b) = branch_hdr {

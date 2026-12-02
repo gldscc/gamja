@@ -350,11 +350,11 @@ async fn signed(
     );
     let mut sh = vec![
         ("host", host.as_str()),
-        ("x-amz-content-sha256", &hash),
-        ("x-amz-date", &dt),
+        (contracts::headers::amz::CONTENT_SHA256, &hash),
+        (contracts::headers::amz::DATE, &dt),
     ];
     if let Some(t) = c.2.as_deref() {
-        sh.push(("x-amz-security-token", t));
+        sh.push((contracts::headers::amz::SECURITY_TOKEN, t));
     }
     if let Some(t) = tgt {
         sh.push(("x-amz-target", t));

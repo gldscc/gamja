@@ -33,23 +33,24 @@ impl BodyHashes {
         wire_digest: Option<[u8; 32]>,
         batch_charge: Option<Box<dyn Send>>,
     ) -> Self {
+        use contracts::headers::amz;
         use s3s::crypto::Checksum as _;
         let wanted = |name: &str, algorithm: &str| {
             headers.contains_key(name)
                 || headers
-                    .get("x-amz-trailer")
+                    .get(amz::TRAILER)
                     .and_then(|value| value.to_str().ok())
                     .is_some_and(|value| value.split(',').any(|part| part.trim() == name))
                 || headers
-                    .get("x-amz-sdk-checksum-algorithm")
+                    .get(amz::SDK_CHECKSUM_ALGORITHM)
                     .is_some_and(|value| value == algorithm)
                 || headers
-                    .get("x-amz-checksum-algorithm")
+                    .get(amz::CHECKSUM_ALGORITHM)
                     .is_some_and(|value| value == algorithm)
         };
-        let crc32c = wanted("x-amz-checksum-crc32c", "CRC32C").then(s3s::crypto::Crc32c::new);
+        let crc32c = wanted(amz::CHECKSUM_CRC32C, "CRC32C").then(s3s::crypto::Crc32c::new);
         let crc64nvme =
-            wanted("x-amz-checksum-crc64nvme", "CRC64NVME").then(s3s::crypto::Crc64Nvme::new);
+            wanted(amz::CHECKSUM_CRC64NVME, "CRC64NVME").then(s3s::crypto::Crc64Nvme::new);
         let additional =
             (crc32c.is_some() || crc64nvme.is_some()).then(|| s3s::checksum::ChecksumHasher {
                 crc32c,

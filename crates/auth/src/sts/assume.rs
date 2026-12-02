@@ -197,7 +197,8 @@ impl Authority {
     ) -> Result<(String, SigningSession)> {
         let verifier = SigV4Verifier::new(STS_SIGV4_REGION, &["sts"], STS_SIGV4_CLOCK_SKEW_SECS);
         let validated = verifier.parse_and_validate_at(request, now_secs)?;
-        let supplied_token = single_optional_header(request.headers, "x-amz-security-token")?;
+        let supplied_token =
+            single_optional_header(request.headers, contracts::headers::amz::SECURITY_TOKEN)?;
         let access_key = validated.access_key().to_owned();
         let session = self
             .signing_session_inner(&access_key)
@@ -330,11 +331,11 @@ mod tests {
             let (hash, host) = (sha256_hex(body.as_bytes()), self.1.to_string());
             let mut hdrs = vec![
                 ("host", host.as_str()),
-                ("x-amz-content-sha256", &hash),
-                ("x-amz-date", &amz),
+                (contracts::headers::amz::CONTENT_SHA256, &hash),
+                (contracts::headers::amz::DATE, &amz),
             ];
             if let Some(t) = tok {
-                hdrs.push(("x-amz-security-token", t));
+                hdrs.push((contracts::headers::amz::SECURITY_TOKEN, t));
             }
             let az = sign_v4(
                 SigV4Credentials {
@@ -354,11 +355,11 @@ mod tests {
                 .0
                 .post(format!("http://{}{path}", self.1))
                 .header("content-type", "application/x-www-form-urlencoded")
-                .header("x-amz-date", &amz)
-                .header("x-amz-content-sha256", &hash)
+                .header(contracts::headers::amz::DATE, &amz)
+                .header(contracts::headers::amz::CONTENT_SHA256, &hash)
                 .header("authorization", az);
             if let Some(t) = tok {
-                r = r.header("x-amz-security-token", t);
+                r = r.header(contracts::headers::amz::SECURITY_TOKEN, t);
             }
             r.body(body).send().await.unwrap()
         }

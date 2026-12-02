@@ -102,7 +102,7 @@ fn admission_bounds_workers_connections_and_keepalive_request_deadlines() -> Res
         "/v1/objects",
         &req,
         Some(TOKEN),
-        &[("x-gamja-owner-epoch", "1")],
+        &[(contracts::headers::OWNER_EPOCH, "1")],
         None,
         true,
     )?;
@@ -112,7 +112,7 @@ fn admission_bounds_workers_connections_and_keepalive_request_deadlines() -> Res
     let mut p2 = encode_req_head(
         "/v1/objects",
         Some(TOKEN),
-        &[("x-gamja-owner-epoch", "1")],
+        &[(contracts::headers::OWNER_EPOCH, "1")],
         Some(req.len() as u64),
     )?;
     p2.extend_from_slice(&req);

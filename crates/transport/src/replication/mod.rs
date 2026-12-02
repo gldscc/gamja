@@ -2,9 +2,9 @@
 //! Replication protocol.
 //!
 //! - **Tier 1 (Quorum)**: `ReplicateBatch` (streaming upload up to 8 MiB), `ReadFence`,
-//!   and `FetchLog` (framed `GAMJAB01` stream up to 4 MiB).
+//!   and `FetchLog` (framed `GJRPCSTM` stream up to 4 MiB).
 //! - **Tier 2 (Erasure Shards)**: `PutShard` (streaming upload with O(64 KiB) server RAM),
-//!   `GetShard` / `GetShardRange` (framed 64 KiB `GAMJAB01` streaming), `HeadShard`
+//!   `GetShard` / `GetShardRange` (framed 64 KiB `GJRPCSTM` streaming), `HeadShard`
 //!   (with optional on-disk BLAKE3 scrub), and `DeleteShard`.
 
 mod client;

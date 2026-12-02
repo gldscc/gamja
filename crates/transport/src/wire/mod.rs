@@ -16,14 +16,10 @@ pub(crate) const MAX_STRING: usize = 4096;
 pub(crate) const MAX_ERROR: usize = 2048;
 pub(crate) const MAX_METADATA: usize = 16 * 1024;
 pub(crate) const FRAME_BYTES: usize = 64 * 1024;
-pub(crate) const REQUEST_MAGIC: &[u8; 8] = b"GAMJAR01";
-pub(crate) const RESPONSE_MAGIC: &[u8; 8] = b"GAMJAS01";
-pub(crate) const STREAM_MAGIC: &[u8; 8] = b"GAMJAB01";
+pub(crate) const REQUEST_MAGIC: &[u8; 8] = b"GJRPCREQ";
+pub(crate) const RESPONSE_MAGIC: &[u8; 8] = b"GJRPCRSP";
+pub(crate) const STREAM_MAGIC: &[u8; 8] = b"GJRPCSTM";
 pub(crate) const VERSION: u16 = 1;
-pub(crate) const OBJECT_OWNER_EPOCH_HEADER: &str = "x-gamja-owner-epoch";
-pub(crate) const OBJECT_SCOPE_HEADER: &str = "x-gamja-object-scope";
-pub(crate) const STATE_NS_HEADER: &str = "x-gamja-state-ns";
-pub(crate) const FILES_DATASET_HEADER: &str = "x-gamja-dataset";
 pub(crate) const OBJECT_ACTIVATION_PATH: &str = "/v1/objects/activation";
 pub(crate) const OBJECT_CLONE_PATH: &str = "/v1/objects/clone";
 const RESPONSE_PREFIX_BYTES: usize = RESPONSE_MAGIC.len() + 2 + 1;
@@ -90,5 +86,20 @@ pub(crate) fn terminal_cursor(
             }
             Ok((object.dataset_id, object.receipt.operation_id))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_magics_are_distinct_and_non_colliding_with_volume() {
+        assert_eq!(REQUEST_MAGIC, b"GJRPCREQ");
+        assert_eq!(RESPONSE_MAGIC, b"GJRPCRSP");
+        assert_eq!(STREAM_MAGIC, b"GJRPCSTM");
+        assert_ne!(REQUEST_MAGIC, RESPONSE_MAGIC);
+        assert_ne!(REQUEST_MAGIC, STREAM_MAGIC);
+        assert_ne!(RESPONSE_MAGIC, STREAM_MAGIC);
     }
 }

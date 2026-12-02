@@ -140,7 +140,7 @@ impl ApiState {
         let path = req.uri().path().to_owned();
         let actor_hdr = req
             .headers()
-            .get("x-gamja-actor")
+            .get(contracts::headers::ACTOR)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| trim_non_empty_max_len(s, MAX_IDENTIFIER_BYTES))
             .map(str::to_owned);

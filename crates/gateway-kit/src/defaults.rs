@@ -388,7 +388,10 @@ mod tests {
 
     #[test]
     fn defaults_env_reader_bounded_file_and_port_validation() -> Result<()> {
-        assert_eq!(default_metrics_bind(), Some(loopback_addr(9090)));
+        assert_eq!(
+            default_metrics_bind(),
+            Some(loopback_addr(DEFAULT_METRICS_PORT))
+        );
         assert_eq!(
             (
                 default_drain_secs(),
@@ -482,7 +485,11 @@ mod tests {
         ));
         check_distinct_port(loopback_addr(9000), default_metrics_bind(), "clash")?;
         assert!(matches!(
-            check_distinct_port(loopback_addr(9090), default_metrics_bind(), "clash"),
+            check_distinct_port(
+                loopback_addr(DEFAULT_METRICS_PORT),
+                default_metrics_bind(),
+                "clash"
+            ),
             Err(Error::InvalidArgument("clash"))
         ));
         Ok(())

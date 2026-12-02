@@ -129,7 +129,7 @@ impl SigV4Verifier {
             .parse_and_validate_at(request, now_secs)
             .map_err(map_sigv4_error)?;
 
-        let supplied_token = header_str(request.headers, "x-amz-security-token")?;
+        let supplied_token = header_str(request.headers, contracts::headers::amz::SECURITY_TOKEN)?;
         let resource = self.resource_arn(table_name);
         let access_key = validated.access_key();
 
@@ -306,8 +306,11 @@ pub fn sign_v4(
     let payload_hash = sha256_hex(body);
     let mut headers = vec![
         ("host", host),
-        ("x-amz-content-sha256", payload_hash.as_str()),
-        ("x-amz-date", amz_date),
+        (
+            contracts::headers::amz::CONTENT_SHA256,
+            payload_hash.as_str(),
+        ),
+        (contracts::headers::amz::DATE, amz_date),
     ];
     if let Some(t) = target {
         headers.push(("x-amz-target", t));

@@ -121,7 +121,7 @@ async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
     )
     .await;
     let addr = srv.address;
-    let tok = [("x-amz-security-token", TOKEN)];
+    let tok = [(contracts::headers::amz::SECURITY_TOKEN, TOKEN)];
 
     assert_eq!(
         srv.st("PUT", "/test-bucket/public", b"data", &tok).await,
@@ -139,7 +139,10 @@ async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
             want
         );
     }
-    for h in [&[][..], &[("x-amz-security-token", "bad")][..]] {
+    for h in [
+        &[][..],
+        &[(contracts::headers::amz::SECURITY_TOKEN, "bad")][..],
+    ] {
         assert_eq!(srv.st("GET", "/test-bucket/public", &[], h).await, 400);
     }
     let unk = ("AWS-unknown-key", Some(SECRET));
@@ -161,7 +164,7 @@ async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
     );
 
     let comb = format!("{TOKEN},{TOKEN}");
-    let ch = [("x-amz-security-token", comb.as_str())];
+    let ch = [(contracts::headers::amz::SECURITY_TOKEN, comb.as_str())];
     let mut dup = signed_headers(
         addr,
         "GET",
@@ -170,11 +173,11 @@ async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
         &ch,
         (ACCESS, Some(SECRET)),
     );
-    dup.remove("x-amz-security-token");
+    dup.remove(contracts::headers::amz::SECURITY_TOKEN);
     let mut dv: Vec<_> = dup.into_iter().collect();
     dv.extend([
-        ("x-amz-security-token".into(), TOKEN.into()),
-        ("x-amz-security-token".into(), TOKEN.into()),
+        (contracts::headers::amz::SECURITY_TOKEN.into(), TOKEN.into()),
+        (contracts::headers::amz::SECURITY_TOKEN.into(), TOKEN.into()),
     ]);
     let r = send(addr, "GET", "/test-bucket/public", vec![], dv).await;
     assert!(r.status == 400 && r.text().contains("InvalidToken"));
@@ -193,7 +196,7 @@ async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
         200
     );
     let cp_p = [
-        ("x-amz-security-token", TOKEN),
+        (contracts::headers::amz::SECURITY_TOKEN, TOKEN),
         ("x-amz-copy-source", "/test-bucket/private/key"),
     ];
     for (m, p, h) in [
@@ -239,7 +242,7 @@ async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
     }
     *prov.denied.lock().unwrap() = None;
     let cp = [
-        ("x-amz-security-token", TOKEN),
+        (contracts::headers::amz::SECURITY_TOKEN, TOKEN),
         ("x-amz-copy-source", "/test-bucket/public"),
     ];
     assert_eq!(srv.st("PUT", "/test-bucket/copy", &[], &cp).await, 200);
@@ -332,7 +335,7 @@ async fn temp_creds_presign_actions_dynamic_buckets_and_multipart_renewal() {
     )
     .await;
     let id = srv.init_mpu("joined", &tok).await;
-    let ren = [("x-amz-security-token", RENEWED_TOKEN)];
+    let ren = [(contracts::headers::amz::SECURITY_TOKEN, RENEWED_TOKEN)];
     let cred = (RENEWED, Some(RENEWED_SECRET));
     let p1 = format!("/test-bucket/joined?partNumber=1&uploadId={id}");
     let part = request_using(srv.address, "PUT", &p1, b"renewed".to_vec(), &ren, cred).await;

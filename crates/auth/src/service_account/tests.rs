@@ -117,8 +117,8 @@ impl Api {
             "",
             &[
                 ("host", "127.0.0.1"),
-                ("x-amz-content-sha256", &hash),
-                ("x-amz-date", &dt),
+                (contracts::headers::amz::CONTENT_SHA256, &hash),
+                (contracts::headers::amz::DATE, &dt),
             ],
             &dt,
             &hash,
@@ -127,8 +127,8 @@ impl Api {
             .post(format!("{}/sts", self.1))
             .header("host", "127.0.0.1")
             .header("content-type", "application/x-www-form-urlencoded")
-            .header("x-amz-date", dt)
-            .header("x-amz-content-sha256", hash)
+            .header(contracts::headers::amz::DATE, dt)
+            .header(contracts::headers::amz::CONTENT_SHA256, hash)
             .header("authorization", az)
             .body(body.to_owned())
             .send()
@@ -450,8 +450,8 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
             "",
             &[
                 ("host", "gamja.local"),
-                ("x-amz-content-sha256", &ph),
-                ("x-amz-date", &amz),
+                (contracts::headers::amz::CONTENT_SHA256, &ph),
+                (contracts::headers::amz::DATE, &amz),
             ],
             &amz,
             &ph,
@@ -459,8 +459,8 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
         let mut h = http::HeaderMap::new();
         for (k, v) in [
             ("host", "gamja.local"),
-            ("x-amz-content-sha256", &ph),
-            ("x-amz-date", &amz),
+            (contracts::headers::amz::CONTENT_SHA256, &ph),
+            (contracts::headers::amz::DATE, &amz),
             ("authorization", &az),
         ] {
             h.insert(

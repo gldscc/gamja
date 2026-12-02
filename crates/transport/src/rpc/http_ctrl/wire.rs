@@ -37,7 +37,7 @@ pub(super) async fn read_bounded_response(
     let status = resp.status().as_u16();
     let leader_hint = resp
         .headers()
-        .get("x-gamja-leader")
+        .get(contracts::headers::LEADER)
         .and_then(|v| v.to_str().ok())
         .filter(|s| !s.is_empty())
         .map(str::to_owned);

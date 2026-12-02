@@ -182,9 +182,9 @@ async fn sts_post(
         let (date, hash) = (amz_date_now(), sha256_hex(body.as_bytes()));
         let hdrs = [
             ("host", host.as_str()),
-            ("x-amz-content-sha256", &hash),
-            ("x-amz-date", &date),
-            ("x-amz-security-token", tok),
+            (contracts::headers::amz::CONTENT_SHA256, &hash),
+            (contracts::headers::amz::DATE, &date),
+            (contracts::headers::amz::SECURITY_TOKEN, tok),
         ];
         let creds = SigV4Credentials {
             access_key: ak,
@@ -195,9 +195,9 @@ async fn sts_post(
         let authz = sign_v4(creds, "POST", "/sts", "", &hdrs, &date, &hash);
         req = req
             .header("host", &host)
-            .header("x-amz-date", &date)
-            .header("x-amz-content-sha256", &hash)
-            .header("x-amz-security-token", tok)
+            .header(contracts::headers::amz::DATE, &date)
+            .header(contracts::headers::amz::CONTENT_SHA256, &hash)
+            .header(contracts::headers::amz::SECURITY_TOKEN, tok)
             .header("authorization", authz);
     }
     req.body(body).send().await.unwrap()

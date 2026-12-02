@@ -1,6 +1,6 @@
 use super::{build_doctor_report, build_preflight_report, collect_host_info, now_ms};
 use crate::{context::ContextsFile, remote::ConnectionFlags};
-use contracts::ops::RollupWindow;
+use contracts::{ops::RollupWindow, validation::MAX_CONFIG_BYTES};
 use model::{Error, Result};
 use pool::{TELEMETRY_RING_CAPACITY_BYTES, TelemetryRingBuffer};
 use serde::Serialize;
@@ -10,7 +10,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const MAX_READ_CONFIG_BYTES: usize = 256 * 1024;
 const USTAR_BLOCK: usize = 512;
 
 #[derive(Serialize)]
@@ -61,9 +60,9 @@ pub(super) fn build_diag_bundle(
         let mut raw = Vec::new();
         let mut f = File::open(cfg_path)?;
         std::io::Read::by_ref(&mut f)
-            .take((MAX_READ_CONFIG_BYTES + 1) as u64)
+            .take((MAX_CONFIG_BYTES + 1) as u64)
             .read_to_end(&mut raw)?;
-        if raw.len() > MAX_READ_CONFIG_BYTES {
+        if raw.len() > MAX_CONFIG_BYTES {
             return Err(Error::InvalidArgument("diag --config exceeds 256 KiB"));
         }
         let text_cfg = String::from_utf8_lossy(&raw);

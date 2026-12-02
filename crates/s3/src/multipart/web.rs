@@ -338,7 +338,7 @@ impl Uploads {
         };
         let mut r = request(input, target, None);
         r.headers.insert(
-            "x-amz-checksum-sha256",
+            contracts::headers::amz::CHECKSUM_SHA256,
             sha256.parse().map_err(|_| s3s::s3_error!(BadDigest))?,
         );
         super::upload(&self.gateway()?, r).await?;

@@ -349,12 +349,15 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
     ] {
         for (hdrs, exp) in [
             (&[][..], 400u16),
-            (&[("x-gamja-owner-epoch", "0")][..], 400),
+            (&[(contracts::headers::OWNER_EPOCH, "0")][..], 400),
             (
-                &[("x-gamja-owner-epoch", "7"), ("x-gamja-owner-epoch", "7")][..],
+                &[
+                    (contracts::headers::OWNER_EPOCH, "7"),
+                    (contracts::headers::OWNER_EPOCH, "7"),
+                ][..],
                 400,
             ),
-            (&[("x-gamja-owner-epoch", "6")][..], 409),
+            (&[(contracts::headers::OWNER_EPOCH, "6")][..], 409),
         ] {
             assert_eq!(send_status(l.address(), route, hdrs, 65536)?, exp);
         }
@@ -363,7 +366,7 @@ fn object_owner_enforces_epoch_payload_budget_and_activation_auth() -> Result<()
         send_status(
             l.address(),
             "/v1/objects/activation",
-            &[("x-gamja-owner-epoch", "7")],
+            &[(contracts::headers::OWNER_EPOCH, "7")],
             65536
         )?,
         400

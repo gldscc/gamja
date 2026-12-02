@@ -1,5 +1,6 @@
 use crate::server::StagedBody;
 use base64::Engine;
+use contracts::headers::amz;
 use s3s::{
     S3Result,
     dto::{ETag, ETagCondition},
@@ -18,16 +19,15 @@ pub(crate) fn reject_unsupported_headers(headers: &http::HeaderMap) -> S3Result<
                 "Requested object metadata feature is not supported"
             ));
         }
-        if matches!(
-            name,
-            "x-amz-checksum-algorithm" | "x-amz-sdk-checksum-algorithm"
-        ) && !matches!(
-            value.to_str().ok(),
-            Some("CRC32" | "CRC32C" | "CRC64NVME" | "MD5" | "SHA256")
-        ) {
+        if matches!(name, amz::CHECKSUM_ALGORITHM | amz::SDK_CHECKSUM_ALGORITHM)
+            && !matches!(
+                value.to_str().ok(),
+                Some("CRC32" | "CRC32C" | "CRC64NVME" | "MD5" | "SHA256")
+            )
+        {
             return Err(s3s::s3_error!(NotImplemented));
         }
-        if name == "x-amz-checksum-type" && value != "FULL_OBJECT" {
+        if name == amz::CHECKSUM_TYPE && value != "FULL_OBJECT" {
             return Err(s3s::s3_error!(NotImplemented));
         }
         if name.starts_with("x-amz-server-side-encryption")
@@ -40,14 +40,14 @@ pub(crate) fn reject_unsupported_headers(headers: &http::HeaderMap) -> S3Result<
             || name.starts_with("x-amz-checksum-")
                 && !matches!(
                     name,
-                    "x-amz-checksum-crc32"
-                        | "x-amz-checksum-crc32c"
-                        | "x-amz-checksum-crc64nvme"
-                        | "x-amz-checksum-md5"
-                        | "x-amz-checksum-sha256"
-                        | "x-amz-checksum-algorithm"
-                        | "x-amz-checksum-type"
-                        | "x-amz-checksum-mode"
+                    amz::CHECKSUM_CRC32
+                        | amz::CHECKSUM_CRC32C
+                        | amz::CHECKSUM_CRC64NVME
+                        | amz::CHECKSUM_MD5
+                        | amz::CHECKSUM_SHA256
+                        | amz::CHECKSUM_ALGORITHM
+                        | amz::CHECKSUM_TYPE
+                        | amz::CHECKSUM_MODE
                 )
         {
             return Err(s3s::s3_error!(
@@ -117,15 +117,15 @@ pub(crate) fn validate_body(
                 base64::engine::general_purpose::STANDARD.encode(staged.md5),
             ),
             (
-                "x-amz-checksum-md5",
+                amz::CHECKSUM_MD5,
                 base64::engine::general_purpose::STANDARD.encode(staged.md5),
             ),
             (
-                "x-amz-checksum-sha256",
+                amz::CHECKSUM_SHA256,
                 base64::engine::general_purpose::STANDARD.encode(staged.sha256),
             ),
             (
-                "x-amz-checksum-crc32",
+                amz::CHECKSUM_CRC32,
                 base64::engine::general_purpose::STANDARD.encode(staged.crc32.to_be_bytes()),
             ),
         ] {
@@ -136,8 +136,8 @@ pub(crate) fn validate_body(
             }
         }
         for (header, expected) in [
-            ("x-amz-checksum-crc32c", staged.crc32c.as_deref()),
-            ("x-amz-checksum-crc64nvme", staged.crc64nvme.as_deref()),
+            (amz::CHECKSUM_CRC32C, staged.crc32c.as_deref()),
+            (amz::CHECKSUM_CRC64NVME, staged.crc64nvme.as_deref()),
         ] {
             if let Some(value) = headers.get(header)
                 && expected.is_none_or(|expected| value.as_bytes() != expected.as_bytes())
@@ -146,7 +146,7 @@ pub(crate) fn validate_body(
             }
         }
         if let Some(hash) = headers
-            .get("x-amz-content-sha256")
+            .get(amz::CONTENT_SHA256)
             .and_then(|value| value.to_str().ok())
             && hash.len() == 64
             && !hash.eq_ignore_ascii_case(&hex::encode(staged.sha256))

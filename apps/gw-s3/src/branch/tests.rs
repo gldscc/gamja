@@ -1,11 +1,9 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use super::{
-    BranchMiddleware, BranchingObjectService, HDR_GAMJA_AS_OF, HDR_GAMJA_BRANCH,
-    parse_branch_headers,
-};
+use super::{BranchMiddleware, BranchingObjectService, parse_branch_headers};
 use auth::sigv4::{SigV4Credentials, sha256_hex, sign_v4};
 use contracts::branch::BRANCH_ENVELOPE_PREFIX;
+use contracts::headers::{AS_OF, BRANCH, amz};
 use contracts::{
     ObjectService, StateCondition, StateMutation, StatePage, StateStore, StateValue,
     branch::BranchSelector,
@@ -234,8 +232,8 @@ fn signed_raw_request(
     let hash = sha256_hex(body);
     let hdrs = [
         ("host", host),
-        ("x-amz-content-sha256", hash.as_str()),
-        ("x-amz-date", date.as_str()),
+        (amz::CONTENT_SHA256, hash.as_str()),
+        (amz::DATE, date.as_str()),
     ];
     let cred = SigV4Credentials {
         access_key: ak,
@@ -305,10 +303,10 @@ fn middleware_header_parsing_and_validation() {
     // Main/latest passthrough yields zero scope and zero response headers.
     for hdrs in [
         vec![],
-        vec![(HDR_GAMJA_BRANCH.into(), "main".into())],
+        vec![(BRANCH.into(), "main".into())],
         vec![
-            (HDR_GAMJA_BRANCH.into(), "main".into()),
-            (HDR_GAMJA_AS_OF.into(), "latest".into()),
+            (BRANCH.into(), "main".into()),
+            (AS_OF.into(), "latest".into()),
         ],
     ] {
         let sel = parse_branch_headers(&hdrs).unwrap();
@@ -321,8 +319,8 @@ fn middleware_header_parsing_and_validation() {
 
     // Valid branch + as-of scope and response headers.
     let br_hdrs = vec![
-        (HDR_GAMJA_BRANCH.into(), "feat-a".into()),
-        (HDR_GAMJA_AS_OF.into(), "1700000000000".into()),
+        (BRANCH.into(), "feat-a".into()),
+        (AS_OF.into(), "1700000000000".into()),
     ];
     let decision = mw
         .on_request(&RequestMeta::from_slice("GET", "/demo/k.txt", &br_hdrs))
@@ -336,10 +334,7 @@ fn middleware_header_parsing_and_validation() {
     assert_eq!(sel.as_of_ms, Some(1_700_000_000_000));
     assert_eq!(
         decision.response_headers,
-        vec![
-            (HDR_GAMJA_BRANCH, "feat-a".into()),
-            (HDR_GAMJA_AS_OF, "1700000000000".into()),
-        ]
+        vec![(BRANCH, "feat-a".into()), (AS_OF, "1700000000000".into()),]
     );
 
     // POST on historical as-of is rejected with 400 InvalidArgument.
@@ -354,27 +349,15 @@ fn middleware_header_parsing_and_validation() {
         ("/demo/bad\x1ekey", vec![]),
         ("/demo/bad%1ekey", vec![]),
         ("/demo/bad%1Ekey", vec![]),
+        ("/demo/k.txt", vec![(BRANCH.into(), "bad branch".into())]),
         (
             "/demo/k.txt",
-            vec![(HDR_GAMJA_BRANCH.into(), "bad branch".into())],
+            vec![(BRANCH.into(), "a".into()), (BRANCH.into(), "b".into())],
         ),
+        ("/demo/k.txt", vec![(AS_OF.into(), "not-a-ts".into())]),
         (
             "/demo/k.txt",
-            vec![
-                (HDR_GAMJA_BRANCH.into(), "a".into()),
-                (HDR_GAMJA_BRANCH.into(), "b".into()),
-            ],
-        ),
-        (
-            "/demo/k.txt",
-            vec![(HDR_GAMJA_AS_OF.into(), "not-a-ts".into())],
-        ),
-        (
-            "/demo/k.txt",
-            vec![
-                (HDR_GAMJA_AS_OF.into(), "10".into()),
-                (HDR_GAMJA_AS_OF.into(), "20".into()),
-            ],
+            vec![(AS_OF.into(), "10".into()), (AS_OF.into(), "20".into())],
         ),
     ] {
         let err = mw
@@ -525,7 +508,7 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
         "/demo/main.txt",
         "",
         b"exp-pipe-payload",
-        &[(HDR_GAMJA_BRANCH, "exp")],
+        &[(BRANCH, "exp")],
         "AKWRITE01",
         "SKWRITE01",
     ));
@@ -557,7 +540,7 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
         "/demo/main.txt",
         "",
         b"",
-        &[(HDR_GAMJA_BRANCH, "exp"), ("Range", "bytes=4-7")],
+        &[(BRANCH, "exp"), ("Range", "bytes=4-7")],
         "AKREAD01",
         "SKREAD01",
     );
@@ -574,7 +557,7 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
         "/demo",
         "list-type=2",
         b"",
-        &[(HDR_GAMJA_BRANCH, "exp")],
+        &[(BRANCH, "exp")],
         "AKREAD01",
         "SKREAD01",
     );
@@ -593,7 +576,7 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
         "/demo/main.txt",
         "",
         b"nope",
-        &[(HDR_GAMJA_BRANCH, "exp"), (HDR_GAMJA_AS_OF, "1000")],
+        &[(BRANCH, "exp"), (AS_OF, "1000")],
         "AKWRITE01",
         "SKWRITE01",
     );
@@ -607,7 +590,7 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
         "/demo/main.txt",
         "",
         b"nope",
-        &[(HDR_GAMJA_BRANCH, "exp"), (HDR_GAMJA_AS_OF, "1000")],
+        &[(BRANCH, "exp"), (AS_OF, "1000")],
         "AKREAD01",
         "SKREAD01",
     );
@@ -622,7 +605,7 @@ async fn inprocess_s3_middleware_pipelined_branch_isolation_range_list_and_rbac(
         "/demo/main.txt",
         "",
         b"",
-        &[(HDR_GAMJA_BRANCH, "exp"), ("Connection", "close")],
+        &[(BRANCH, "exp"), ("Connection", "close")],
         "AKWRITE01",
         "SKWRITE01",
     );

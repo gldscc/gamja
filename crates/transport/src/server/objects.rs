@@ -9,7 +9,7 @@ use model::{Error, ObjectVersion, Result, io::Class};
 use std::{num::NonZeroU64, sync::Arc};
 
 pub(super) fn check_epoch(headers: &HeaderMap, expected: NonZeroU64) -> Result<()> {
-    let mut epochs = headers.get_all(wire::OBJECT_OWNER_EPOCH_HEADER).iter();
+    let mut epochs = headers.get_all(contracts::headers::OWNER_EPOCH).iter();
     let value = epochs
         .next()
         .ok_or(Error::InvalidArgument("missing object owner epoch"))?;

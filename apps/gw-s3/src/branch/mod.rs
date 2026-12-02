@@ -7,13 +7,13 @@ mod tests;
 
 pub use service::BranchingObjectService;
 
-use contracts::branch::{BranchId, BranchSelector, MAIN_BRANCH};
+use contracts::{
+    branch::{BranchId, BranchSelector, MAIN_BRANCH},
+    headers::{AS_OF, BRANCH},
+};
 use model::{Error, Result, encoding::percent_decode_form_utf8};
 use s3::{HttpMiddleware, MiddlewareDecision, MiddlewareError, RequestMeta};
 use std::sync::Arc;
-
-pub const HDR_GAMJA_BRANCH: &str = "x-gamja-branch";
-pub const HDR_GAMJA_AS_OF: &str = "x-gamja-as-of";
 
 /// Parse and validate `x-gamja-branch` and `x-gamja-as-of` from HTTP header pairs.
 #[cfg(test)]
@@ -24,13 +24,13 @@ pub fn parse_branch_headers(headers: &[(String, String)]) -> Result<BranchSelect
     let mut seen_as_of = false;
 
     for (k, v) in headers {
-        if k.eq_ignore_ascii_case(HDR_GAMJA_BRANCH) {
+        if k.eq_ignore_ascii_case(BRANCH) {
             if seen_branch {
                 return Err(Error::InvalidArgument("duplicate x-gamja-branch header"));
             }
             seen_branch = true;
             branch_name = parse_branch_value(v)?;
-        } else if k.eq_ignore_ascii_case(HDR_GAMJA_AS_OF) {
+        } else if k.eq_ignore_ascii_case(AS_OF) {
             if seen_as_of {
                 return Err(Error::InvalidArgument("duplicate x-gamja-as-of header"));
             }
@@ -69,7 +69,7 @@ fn parse_as_of_value(raw: &str) -> Result<Option<u64>> {
 fn parse_branch_headers_from_meta(req: &RequestMeta<'_>) -> Result<BranchSelector> {
     let mut branch_name = None;
     let mut seen_branch = false;
-    for val in req.header_values(HDR_GAMJA_BRANCH) {
+    for val in req.header_values(BRANCH) {
         if seen_branch {
             return Err(Error::InvalidArgument("duplicate x-gamja-branch header"));
         }
@@ -80,7 +80,7 @@ fn parse_branch_headers_from_meta(req: &RequestMeta<'_>) -> Result<BranchSelecto
 
     let mut as_of_ms = None;
     let mut seen_as_of = false;
-    for val in req.header_values(HDR_GAMJA_AS_OF) {
+    for val in req.header_values(AS_OF) {
         if seen_as_of {
             return Err(Error::InvalidArgument("duplicate x-gamja-as-of header"));
         }
@@ -146,7 +146,7 @@ impl HttpMiddleware for BranchMiddleware {
 
         let mut response_headers = Vec::with_capacity(1 + usize::from(selector.as_of_ms.is_some()));
         response_headers.push((
-            HDR_GAMJA_BRANCH,
+            BRANCH,
             selector
                 .branch_name
                 .as_deref()
@@ -154,7 +154,7 @@ impl HttpMiddleware for BranchMiddleware {
                 .to_owned(),
         ));
         if let Some(ts) = selector.as_of_ms {
-            response_headers.push((HDR_GAMJA_AS_OF, ts.to_string()));
+            response_headers.push((AS_OF, ts.to_string()));
         }
 
         Ok(MiddlewareDecision {

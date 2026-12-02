@@ -591,8 +591,8 @@ mod tests {
         for (k, v) in [
             (CONTENT_TYPE.as_str(), "application/x-gamja-rpc"),
             (AUTHORIZATION.as_str(), &format!("Bearer {tok}")),
-            (wire::OBJECT_OWNER_EPOCH_HEADER, "7"),
-            (wire::OBJECT_SCOPE_HEADER, "user"),
+            (contracts::headers::OWNER_EPOCH, "7"),
+            (contracts::headers::OBJECT_SCOPE, "user"),
         ] {
             hdrs.insert(
                 hyper::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
