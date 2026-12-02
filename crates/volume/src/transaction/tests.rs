@@ -30,13 +30,14 @@ fn observability_hooks_track_snapshot_age_free_segments_and_memory_telemetry() -
     let snap2 = snap1.try_clone()?;
     assert!(matches!(snap1.pin.handle, PinHandle::EpochSlot { .. }));
     assert!(matches!(snap2.pin.handle, PinHandle::Overflow(_)));
-    assert_eq!(store.inner.read_views.active_epoch_slot_count(), 1);
-    assert_eq!(store.inner.read_views.active_overflow_view_count(), 1);
+    assert_eq!(store.inner.reads.views.active_epoch_slot_count(), 1);
+    assert_eq!(store.inner.reads.views.active_overflow_view_count(), 1);
     assert_eq!(store.activity().read_views, 2);
     if let Some(backdated) = Instant::now().checked_sub(Duration::from_secs(7)) {
         store
             .inner
-            .read_views
+            .reads
+            .views
             .backdate_pin_for_test(&snap1.pin.handle, backdated);
     }
     assert!(store.oldest_pinned_snapshot_age_secs() >= 7);
@@ -271,7 +272,7 @@ fn store_lock_poison_fences_fail_closed() -> Result<()> {
         dir.path(),
         "poison-pending.img",
         |s| {
-            let _p = s.inner.pending_free.lock().unwrap();
+            let _p = s.inner.reclaim.pending_free.lock().unwrap();
             panic!("poison pending");
         },
         |store| {
@@ -287,7 +288,7 @@ fn store_lock_poison_fences_fail_closed() -> Result<()> {
         dir.path(),
         "poison-pin.img",
         |s| {
-            let _p = s.inner.pin_policy.lock().unwrap();
+            let _p = s.inner.reads.pin_policy.lock().unwrap();
             panic!("poison pin");
         },
         |store| {
@@ -637,8 +638,8 @@ fn epoch_slot_table_overflow_nested_and_gt_256_concurrent_views() -> Result<()> 
     assert!(matches!(first.pin.handle, PinHandle::EpochSlot { .. }));
     assert!(matches!(second.pin.handle, PinHandle::Overflow(_)));
     assert!(matches!(third.pin.handle, PinHandle::Overflow(_)));
-    assert_eq!(store.inner.read_views.active_epoch_slot_count(), 1);
-    assert_eq!(store.inner.read_views.active_overflow_view_count(), 2);
+    assert_eq!(store.inner.reads.views.active_epoch_slot_count(), 1);
+    assert_eq!(store.inner.reads.views.active_overflow_view_count(), 2);
     assert_eq!(store.activity().read_views, 3);
 
     drop(first);
@@ -671,8 +672,8 @@ fn epoch_slot_table_overflow_nested_and_gt_256_concurrent_views() -> Result<()> 
 
     open_barrier.wait();
     assert_eq!(store.activity().read_views, total_threads);
-    let epoch_active = store.inner.read_views.active_epoch_slot_count();
-    let overflow_active = store.inner.read_views.active_overflow_view_count();
+    let epoch_active = store.inner.reads.views.active_epoch_slot_count();
+    let overflow_active = store.inner.reads.views.active_overflow_view_count();
     assert!(epoch_active <= EPOCH_SLOT_COUNT);
     assert!(overflow_active >= total_threads - EPOCH_SLOT_COUNT);
     assert_eq!(epoch_active + overflow_active, total_threads);

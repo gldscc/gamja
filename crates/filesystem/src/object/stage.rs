@@ -42,7 +42,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 .value()
                 .checked_add(1)
                 .ok_or(Error::Resource)?;
-            if next > self.inode_limit.load(Ordering::Acquire) {
+            if next > self.lifecycle.inode_limit.load(Ordering::Acquire) {
                 return Err(Error::Resource);
             }
             system.insert("next_inode", next).map_err(backend)?;
@@ -80,7 +80,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         Ok(inode)
     }
     fn abandon_stage(&self, inode: u64) -> Result<()> {
-        let _inode = self.locks[inode as usize % 64]
+        let _inode = self.locks.inodes[inode as usize % 64]
             .write()
             .map_err(|_| Error::Resource)?;
         let tx = self.begin_write()?;
@@ -196,16 +196,17 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         validate_application_metadata(metadata)?;
         name_key(parent, name)?;
         self.require_approval_healthy()?;
-        self.stages_active
+        self.lifecycle
+            .stages_active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 if n < 4 { Some(n + 1) } else { None }
             })
             .map_err(|_| Error::Resource)?;
-        let _permit = Permit(&self.stages_active);
+        let _permit = Permit(&self.lifecycle.stages_active);
         let (inode, hash) = {
-            let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
+            let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
             let inode = self.begin_stage()?;
-            let hash = if let Some(writer) = &self.atomic_writer {
+            let hash = if let Some(writer) = &self.adapters.atomic_writer {
                 let prepared = (|| {
                     let operation = self.allocator.allocate_operation(self.dataset)?;
                     let intent = operation_key(self.dataset, operation);
@@ -298,7 +299,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         ) {
             Ok(outcome) => {
                 if matches!(outcome, super::StageOutcome::Replay(_))
-                    && let Ok(_recovery) = self.recovery.read()
+                    && let Ok(_recovery) = self.locks.recovery.read()
                 {
                     let _ = self.abandon_stage(inode);
                 }
@@ -306,7 +307,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             }
             Err(error @ Error::Storage(::model::Error::OutcomeUnknown(_))) => Err(error),
             Err(error) => {
-                if let Ok(_recovery) = self.recovery.read() {
+                if let Ok(_recovery) = self.locks.recovery.read() {
                     let _ = self.abandon_stage(inode);
                 }
                 Err(error)

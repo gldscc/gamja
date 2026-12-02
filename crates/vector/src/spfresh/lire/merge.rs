@@ -56,14 +56,14 @@ impl LireState {
                 "cannot merge when no sibling posting list exists",
             ))?;
 
-        let mut vec_buf = vec![0.0f32; small.dim];
+        let mut vec_buf = vec![0.0f32; small.spec.dim];
         let mut merged_records = Vec::with_capacity(small.len());
         let (new_count, new_ver) = {
             let sibling = load_list_mut(&mut self.lists, storage, sibling_id)?;
             for slot in 0..small.len() {
                 let rec_id = small.record_ids[slot];
-                let new_ver = small.record_versions[slot].saturating_add(1);
-                let pk_hash = small.pk_hashes[slot];
+                let new_ver = small.slot_meta.record_versions[slot].saturating_add(1);
+                let pk_hash = small.slot_meta.pk_hashes[slot];
                 small.extract_raw_f32(slot, &mut vec_buf)?;
                 sibling.append_vector_with_scratch(
                     rec_id,

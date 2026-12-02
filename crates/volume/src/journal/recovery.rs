@@ -63,7 +63,7 @@ impl Shard {
 
     fn read_approval(&self, sequence: u64, checkpoint: u64) -> Result<Option<Record>> {
         let minimum = checkpoint.max(sequence.saturating_sub(SLOTS));
-        let result = proof::read(&self.log, offsets(sequence)[0], self.identity, minimum)?;
+        let result = proof::read(&self.io.log, offsets(sequence)[0], self.identity, minimum)?;
         if result
             .as_ref()
             .is_some_and(|record| record.sequence() != sequence)
@@ -96,11 +96,11 @@ impl Shard {
                 continue;
             }
             let seq = base_seq + idx as u64;
-            proof::clear_slot(&self.log, offsets(seq)[0])?;
+            proof::clear_slot(&self.io.log, offsets(seq)[0])?;
             cleared = true;
         }
         if cleared {
-            self.log.sync_data()?;
+            self.io.log.sync_data()?;
         }
         Ok(())
     }
@@ -148,7 +148,7 @@ impl Shard {
                 }
             }
         }
-        self.segments.recover_tail(tail.tail)?;
+        self.io.segments.recover_tail(tail.tail)?;
         Ok(tail)
     }
 
@@ -208,7 +208,8 @@ impl Shard {
         let mut read = 0;
         while read < record.bytes {
             let n = (record.bytes - read).min(PAGE_BYTES as u64) as usize;
-            self.segments
+            self.io
+                .segments
                 .read(record.offset + read, &mut scratch[..n])
                 .map_err(segments::missing_segment)
                 .map_err(|e| match e {

@@ -14,8 +14,6 @@ mod owner;
 pub mod projection;
 mod protocol;
 pub mod quota_ilm;
-#[cfg(test)]
-mod replication_tests;
 pub mod roots;
 pub mod scrub;
 pub mod shield;

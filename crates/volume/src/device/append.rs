@@ -6,6 +6,7 @@ impl Group {
         self.flush_metadata_pair()?;
         let (index, offset) = self.allocation(bytes.len(), false)?;
         if self
+            .staging
             .pending
             .as_ref()
             .is_some_and(|p| p.device != index || offset != p.offset + p.used as u64)
@@ -15,7 +16,7 @@ impl Group {
         let address = self.start_allocation(index, offset, false)?;
         let mut consumed = 0;
         while consumed < bytes.len() {
-            let pending = match self.pending.as_mut() {
+            let pending = match self.staging.pending.as_mut() {
                 Some(pending) => pending,
                 None => {
                     let at = offset + consumed as u64;
@@ -26,7 +27,7 @@ impl Group {
                         self.finish_allocation(index, at + full as u64);
                         continue;
                     }
-                    self.pending.insert(Pending {
+                    self.staging.pending.insert(Pending {
                         device: index,
                         offset: at,
                         used: 0,
@@ -54,9 +55,9 @@ impl Group {
         let (index, offset) = self.allocation(PAGE_BYTES, true)?;
         self.prepare_metadata_pair(index, offset)?;
         let address = self.start_allocation(index, offset, true)?;
-        if !self.maintenance
-            && self.fault.is_none()
-            && let Some(pair) = self.metadata_pair.as_mut()
+        if !self.mode.maintenance
+            && self.health.fault.is_none()
+            && let Some(pair) = self.staging.metadata_pair.as_mut()
         {
             if pair.used == 0 {
                 pair.device = index;
@@ -88,7 +89,7 @@ impl Group {
         let mut position = format::physical(address)?;
         let mut consumed = 0;
         while consumed < output.len() {
-            if let Some(pair) = &self.metadata_pair
+            if let Some(pair) = &self.staging.metadata_pair
                 && pair.used != 0
                 && pair.device == index
                 && position >= pair.offset
@@ -101,7 +102,7 @@ impl Group {
                 consumed += count;
                 continue;
             }
-            if let Some(pending) = &self.pending
+            if let Some(pending) = &self.staging.pending
                 && pending.device == index
                 && position >= pending.offset
                 && position < pending.offset + PAGE_BYTES as u64
@@ -114,7 +115,7 @@ impl Group {
                 consumed += count;
                 continue;
             }
-            let count = if let Some(p) = &self.pending
+            let count = if let Some(p) = &self.staging.pending
                 && p.device == index
                 && position < p.offset
             {
@@ -122,7 +123,7 @@ impl Group {
             } else {
                 output.len() - consumed
             };
-            let count = if let Some(pair) = &self.metadata_pair
+            let count = if let Some(pair) = &self.staging.metadata_pair
                 && pair.used != 0
                 && pair.device == index
                 && position < pair.offset

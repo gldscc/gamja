@@ -56,20 +56,43 @@ pub struct BarrierCounts {
     pub proof: u64,
 }
 
-pub struct Shard {
-    identity: Identity,
+struct ShardIo {
     segments: Arc<Segments>,
     log: IoFile,
+    aligned_pool: AlignedPool,
+}
+
+struct ShardSync {
     // One append or group-commit batch owns the unpublished tail while checkpoints advance their cut.
     writer: Mutex<()>,
     state: OrderedMutex<SHARD_STATE_LOCK_LEVEL, State>,
     fenced: AtomicBool,
-    payload_barriers: AtomicU64,
-    proof_barriers: AtomicU64,
-    aligned_pool: AlignedPool,
-    store: Arc<Store>,
+}
+
+struct ShardBarriers {
+    payload: AtomicU64,
+    proof: AtomicU64,
     #[cfg(test)]
     fail_proof_write: AtomicBool,
+}
+
+impl ShardBarriers {
+    fn new() -> Self {
+        Self {
+            payload: AtomicU64::new(0),
+            proof: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_proof_write: AtomicBool::new(false),
+        }
+    }
+}
+
+pub struct Shard {
+    identity: Identity,
+    io: ShardIo,
+    sync: ShardSync,
+    barriers: ShardBarriers,
+    store: Arc<Store>,
 }
 
 pub struct Append<'a> {
@@ -136,7 +159,7 @@ impl Shard {
         }
         let snapshot = store.snapshot()?;
         for shard in shards {
-            if store.inner.journal_segments[usize::from(shard)]
+            if store.inner.journal.segments[usize::from(shard)]
                 .get()
                 .is_some()
             {
@@ -201,7 +224,9 @@ impl Shard {
             Ok(())
         })?;
         for shard in &prepared {
-            shard.store.bind_journal_segments(shard.segments.clone())?;
+            shard
+                .store
+                .bind_journal_segments(shard.io.segments.clone())?;
         }
         Ok(prepared)
     }
@@ -243,20 +268,21 @@ impl Shard {
         let segments = Arc::new(Segments::open(directory, identity, io_directory)?);
         Ok(Self {
             identity,
-            log,
-            segments,
-            writer: Mutex::new(()),
-            state: OrderedMutex::new(State {
-                committed: zero,
-                checkpointed: zero,
-            }),
-            fenced: AtomicBool::new(false),
-            payload_barriers: AtomicU64::new(0),
-            proof_barriers: AtomicU64::new(0),
-            aligned_pool: AlignedPool::new(2, 2 * 1024 * 1024),
+            io: ShardIo {
+                segments,
+                log,
+                aligned_pool: AlignedPool::new(2, 2 * 1024 * 1024),
+            },
+            sync: ShardSync {
+                writer: Mutex::new(()),
+                state: OrderedMutex::new(State {
+                    committed: zero,
+                    checkpointed: zero,
+                }),
+                fenced: AtomicBool::new(false),
+            },
+            barriers: ShardBarriers::new(),
             store,
-            #[cfg(test)]
-            fail_proof_write: AtomicBool::new(false),
         })
     }
 
@@ -294,24 +320,25 @@ impl Shard {
         let segments = Arc::new(Segments::open(directory, identity, io_directory)?);
         let mut this = Self {
             identity,
-            log,
-            segments,
-            writer: Mutex::new(()),
-            state: OrderedMutex::new(State {
-                committed: checkpointed,
-                checkpointed,
-            }),
-            fenced: AtomicBool::new(false),
-            payload_barriers: AtomicU64::new(0),
-            proof_barriers: AtomicU64::new(0),
-            aligned_pool: AlignedPool::new(2, 2 * 1024 * 1024),
+            io: ShardIo {
+                segments,
+                log,
+                aligned_pool: AlignedPool::new(2, 2 * 1024 * 1024),
+            },
+            sync: ShardSync {
+                writer: Mutex::new(()),
+                state: OrderedMutex::new(State {
+                    committed: checkpointed,
+                    checkpointed,
+                }),
+                fenced: AtomicBool::new(false),
+            },
+            barriers: ShardBarriers::new(),
             store,
-            #[cfg(test)]
-            fail_proof_write: AtomicBool::new(false),
         };
         if repair {
             let committed = this.recover(checkpointed)?;
-            let Ok(state) = this.state.get_mut() else {
+            let Ok(state) = this.sync.state.get_mut() else {
                 this.fence();
                 return Err(Error::OutcomeUnknown(
                     "shard state lock poisoned; journal fenced".into(),
@@ -320,15 +347,15 @@ impl Shard {
             state.committed = committed;
         } else {
             this.verify_settled(checkpointed)?;
-            this.segments.publish(checkpointed.tail);
+            this.io.segments.publish(checkpointed.tail);
         }
-        this.store.bind_journal_segments(this.segments.clone())?;
+        this.store.bind_journal_segments(this.io.segments.clone())?;
         Ok(this)
     }
 
     fn state(&self) -> Result<OrderedMutexGuard<'_, SHARD_STATE_LOCK_LEVEL, State>> {
         self.healthy()?;
-        let state = self.state.lock().map_err(|_| {
+        let state = self.sync.state.lock().map_err(|_| {
             self.fence();
             Error::OutcomeUnknown("shard state lock poisoned; journal fenced".into())
         })?;
@@ -338,7 +365,7 @@ impl Shard {
 
     /// Reject publication and new projections until an uncertain shard is reopened.
     pub fn healthy(&self) -> Result<()> {
-        if self.fenced.load(Ordering::Acquire) {
+        if self.sync.fenced.load(Ordering::Acquire) {
             return Err(Error::OutcomeUnknown(
                 "shard journal is fenced; reopen".into(),
             ));
@@ -348,19 +375,21 @@ impl Shard {
 
     /// Stop serving this owner after its projection worker has failed.
     pub fn fence(&self) {
-        self.fenced.store(true, Ordering::Release);
+        self.sync.fenced.store(true, Ordering::Release);
     }
 
     pub fn barrier_counts(&self) -> BarrierCounts {
         BarrierCounts {
-            payload: self.payload_barriers.load(Ordering::Relaxed),
-            proof: self.proof_barriers.load(Ordering::Relaxed),
+            payload: self.barriers.payload.load(Ordering::Relaxed),
+            proof: self.barriers.proof.load(Ordering::Relaxed),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn inject_proof_write_failure(&self) {
-        self.fail_proof_write.store(true, Ordering::Release);
+        self.barriers
+            .fail_proof_write
+            .store(true, Ordering::Release);
     }
 
     /// Read an already-issued immutable extent into the caller's existing byte budget.
@@ -389,12 +418,13 @@ impl Shard {
         if extent
             .offset
             .checked_add(extent.bytes)
-            .is_none_or(|end| !self.segments.published(end))
+            .is_none_or(|end| !self.io.segments.published(end))
         {
             return Err(corrupt("referenced extent has no durable publication"));
         }
         if !out.is_empty() {
-            self.segments
+            self.io
+                .segments
                 .read(extent.offset + offset, out)
                 .map_err(segments::missing_segment)?;
         }
@@ -438,7 +468,9 @@ impl Shard {
         {
             return Err(corrupt("journal locator is outside its approved record"));
         }
-        self.segments.payload_address(extent.offset + offset, bytes)
+        self.io
+            .segments
+            .payload_address(extent.offset + offset, bytes)
     }
 
     fn operation_id_at(&self, offset: usize, part: u8) -> Result<u128> {
@@ -490,7 +522,7 @@ impl Shard {
             .as_ref()
             .map(|trace| trace.span(Stage::ShardWriterWait));
         self.healthy()?;
-        self.writer.lock().map_err(|_| {
+        self.sync.writer.lock().map_err(|_| {
             self.fence();
             Error::OutcomeUnknown("shard writer lock poisoned; journal fenced".into())
         })

@@ -10,7 +10,7 @@ pub(super) struct MetadataPair {
 impl Group {
     /// Caller holds a Store-lifetime General lease for exactly BYTES payload storage.
     pub(crate) fn enable_metadata_pair(&mut self) {
-        self.metadata_pair = Some(MetadataPair {
+        self.staging.metadata_pair = Some(MetadataPair {
             bytes: Box::new(AlignedPair::zeroed()),
             device: 0,
             offset: 0,
@@ -18,10 +18,10 @@ impl Group {
         });
     }
     pub(super) fn prepare_metadata_pair(&mut self, index: usize, offset: u64) -> Result<()> {
-        let flush = self.metadata_pair.as_ref().is_some_and(|pair| {
+        let flush = self.staging.metadata_pair.as_ref().is_some_and(|pair| {
             pair.used != 0
-                && (self.maintenance
-                    || self.fault.is_some()
+                && (self.mode.maintenance
+                    || self.health.fault.is_some()
                     || pair.device != index
                     || pair.offset + pair.used as u64 != offset)
         });
@@ -31,7 +31,7 @@ impl Group {
         Ok(())
     }
     pub(super) fn flush_metadata_pair(&mut self) -> Result<()> {
-        let Some(mut pair) = self.metadata_pair.take() else {
+        let Some(mut pair) = self.staging.metadata_pair.take() else {
             return Ok(());
         };
         let result = if pair.used == 0 {
@@ -42,7 +42,7 @@ impl Group {
         if result.is_ok() {
             pair.used = 0;
         }
-        self.metadata_pair = Some(pair);
+        self.staging.metadata_pair = Some(pair);
         result
     }
 }
@@ -85,7 +85,7 @@ mod tests {
             let next = group.append_page(&[8; PAGE_BYTES]).unwrap();
             assert!(reader.validate_read(next, PAGE_BYTES).is_err());
             let bytes = group.append_bytes(b"payload").unwrap();
-            assert_eq!(group.metadata_pair.as_ref().unwrap().used, 0);
+            assert_eq!(group.staging.metadata_pair.as_ref().unwrap().used, 0);
             group.commit(None).unwrap();
             drop((reader, group));
             let group = Group::open(&[path]).unwrap();
@@ -135,7 +135,16 @@ mod tests {
             )
             .unwrap();
             assert_eq!(minimal.budget_stats().used_bytes, 0);
-            assert!(minimal.inner.group.lock().unwrap().metadata_pair.is_none());
+            assert!(
+                minimal
+                    .inner
+                    .group
+                    .lock()
+                    .unwrap()
+                    .staging
+                    .metadata_pair
+                    .is_none()
+            );
 
             let store = crate::Store::new(
                 Group::create_image(dir.path().join("norm"), 8 << 20).unwrap(),
@@ -153,7 +162,10 @@ mod tests {
                         .group()
                         .scratch_pages(3, |index| Ok([index as u8; PAGE_BYTES]))?;
                     assert_eq!(scratch.read_page(2)?, [2; PAGE_BYTES]);
-                    assert_eq!(session.group().metadata_pair.as_ref().unwrap().used, 0);
+                    assert_eq!(
+                        session.group().staging.metadata_pair.as_ref().unwrap().used,
+                        0
+                    );
                     Ok(())
                 })
                 .unwrap();

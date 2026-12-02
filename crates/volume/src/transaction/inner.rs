@@ -37,31 +37,43 @@ pub(crate) struct PublishedView {
     pub(crate) filter: Arc<crate::tree::filter::PrefixFilter>,
 }
 
-pub(crate) struct Inner {
-    pub journal_segments: [OnceLock<Arc<crate::journal::Segments>>; crate::journal::DEVICES],
+pub(crate) struct JournalBackings {
+    pub segments: [OnceLock<Arc<crate::journal::Segments>>; crate::journal::DEVICES],
     pub(crate) approved_backings: OnceLock<BTreeSet<String>>,
-    pub(super) node_journal_admission: OnceLock<Arc<NodeJournalAdmission>>,
-    pub metrics: crate::telemetry::Metrics,
-    pub(crate) delta_overlay: delta_overlay::DeltaOverlayManager,
-    pub group: OrderedMutex<LOCK_LEVEL_GROUP, Group>,
+    pub(super) node_admission: OnceLock<Arc<NodeJournalAdmission>>,
+}
+
+pub(crate) struct ReadState {
     pub(crate) published: ArcSwapOption<PublishedView>,
     pub(crate) filter_state: parking_lot::Mutex<Arc<crate::tree::filter::PrefixFilter>>,
-    pub budget: Budget,
-    pub cache: Arc<cache::Cache>,
-    pub(crate) read_views: Arc<ReadViewRegistry>,
-    pub admission: OrderedMutex<LOCK_LEVEL_ADMISSION, Admission>,
+    pub(crate) views: Arc<ReadViewRegistry>,
     /// Sharded EBR epoch read-guard: physical snapshot reads hold their thread's shard read lock
     /// while checking `SnapshotPin::revoked`; pin revocation acquires and releases write locks
     /// across all 64 shards so no revoked snapshot can have an in-flight physical read when
     /// segments are reclaimed.
-    pub(crate) read_epoch: [PaddedEpochShard; EPOCH_SHARDS],
+    pub(crate) epoch: [PaddedEpochShard; EPOCH_SHARDS],
     pub(crate) pin_policy: OrderedMutex<LOCK_LEVEL_PIN_POLICY, SnapshotPinPolicy>,
+}
+
+pub(crate) struct ReclaimState {
     /// Closed segments verified unreachable at `retired_at` generation, awaiting epoch advancement.
     pub(crate) pending_free: OrderedMutex<LOCK_LEVEL_PENDING_FREE, BTreeMap<SegmentRef, u64>>,
     pub(crate) pending_free_count: AtomicU64,
+    pub(crate) last_pending_free_segments: AtomicU64,
+}
+
+pub(crate) struct Inner {
+    pub(crate) journal: JournalBackings,
+    pub metrics: crate::telemetry::Metrics,
+    pub(crate) delta_overlay: delta_overlay::DeltaOverlayManager,
+    pub group: OrderedMutex<LOCK_LEVEL_GROUP, Group>,
+    pub(crate) reads: ReadState,
+    pub budget: Budget,
+    pub cache: Arc<cache::Cache>,
+    pub admission: OrderedMutex<LOCK_LEVEL_ADMISSION, Admission>,
+    pub(crate) reclaim: ReclaimState,
     pub changed: Condvar,
     pub fenced: AtomicBool,
-    pub last_pending_free_segments: AtomicU64,
     pub id: [u8; 16],
     pub(super) _metadata_pair_lease: Option<crate::budget::Lease>,
 }
@@ -90,7 +102,7 @@ impl Inner {
     pub(crate) fn lock_pending_free(
         &self,
     ) -> Result<OrderedMutexGuard<'_, LOCK_LEVEL_PENDING_FREE, BTreeMap<SegmentRef, u64>>> {
-        self.pending_free.lock().map_err(|_| {
+        self.reclaim.pending_free.lock().map_err(|_| {
             self.fenced.store(true, Ordering::Release);
             lock_error()
         })
@@ -99,7 +111,7 @@ impl Inner {
     pub(crate) fn lock_pin_policy(
         &self,
     ) -> Result<OrderedMutexGuard<'_, LOCK_LEVEL_PIN_POLICY, SnapshotPinPolicy>> {
-        self.pin_policy.lock().map_err(|_| {
+        self.reads.pin_policy.lock().map_err(|_| {
             self.fenced.store(true, Ordering::Release);
             lock_error()
         })
@@ -230,7 +242,7 @@ impl Drop for AdmissionLease {
     fn drop(&mut self) {
         if matches!(self.kind, Kind::View) {
             if let Some(pin) = self.view_pin.take()
-                && self.inner.read_views.release_view(&pin)
+                && self.inner.reads.views.release_view(&pin)
             {
                 // Drain waits on `changed` while holding the admission mutex; acquire it before notifying.
                 let _admission = self.inner.lock_admission();
@@ -241,7 +253,7 @@ impl Drop for AdmissionLease {
         let Ok(mut admission) = self.inner.lock_admission() else {
             self.inner.changed.notify_all();
             if matches!(self.kind, Kind::Collection)
-                && let Some(node) = self.inner.node_journal_admission.get()
+                && let Some(node) = self.inner.journal.node_admission.get()
             {
                 node.notify_waiters();
             }
@@ -263,13 +275,13 @@ impl Drop for AdmissionLease {
             || (matches!(self.kind, Kind::Writer) && admission.waiters != 0)
             || (matches!(self.kind, Kind::Journal)
                 && admission.journal_waiters != 0
-                && self.inner.node_journal_admission.get().is_none())
+                && self.inner.journal.node_admission.get().is_none())
         {
             self.inner.changed.notify_all();
         }
         drop(admission);
         if matches!(self.kind, Kind::Collection)
-            && let Some(node) = self.inner.node_journal_admission.get()
+            && let Some(node) = self.inner.journal.node_admission.get()
         {
             node.notify_waiters();
         }

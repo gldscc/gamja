@@ -238,7 +238,8 @@ impl Store {
             return Err(Error::Conflict("journal admission already in use".into()));
         }
         self.inner
-            .node_journal_admission
+            .journal
+            .node_admission
             .set(node)
             .map_err(|_| Error::Conflict("journal admission is already configured".into()))
     }
@@ -259,7 +260,7 @@ impl Store {
 
     pub(crate) fn admit_journal(&self) -> Result<Permit> {
         let mut local = self.journal_state()?;
-        let Some(node) = self.inner.node_journal_admission.get() else {
+        let Some(node) = self.inner.journal.node_admission.get() else {
             local.reserve_journal()?;
             return Ok(Permit::new(self.inner.clone(), Kind::Journal));
         };
@@ -279,7 +280,7 @@ impl Store {
     /// Wait for local append capacity without taking a permit. A configured node
     /// queue still owns cross-Pool admission, including any configured wait.
     pub fn wait_for_local_journal_capacity(&self, timeout: Duration) -> Result<Option<bool>> {
-        if timeout.is_zero() || self.inner.node_journal_admission.get().is_some() {
+        if timeout.is_zero() || self.inner.journal.node_admission.get().is_some() {
             return Ok(None);
         }
         let start = Instant::now();
@@ -360,7 +361,8 @@ impl Store {
 
     pub fn journal_queue_stats(&self) -> CommitQueueStats {
         self.inner
-            .node_journal_admission
+            .journal
+            .node_admission
             .get()
             .map_or_else(CommitQueueStats::default, |node| node.stats())
     }

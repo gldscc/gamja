@@ -71,7 +71,7 @@ pub trait AtomicBlockWriter: Send + Sync {
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn with_atomic_writer(mut self, writer: Arc<dyn AtomicBlockWriter>) -> Result<Self> {
-        self.atomic_writer = Some(writer);
+        self.adapters.atomic_writer = Some(writer);
         Ok(self)
     }
     pub(crate) fn write_atomic(
@@ -82,15 +82,15 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         input: &[u8],
         stage: bool,
     ) -> Result<usize> {
-        let writer = self.atomic_writer.as_ref().ok_or(Error::Invalid)?;
+        let writer = self.adapters.atomic_writer.as_ref().ok_or(Error::Invalid)?;
         if input.len() > MAX_IO {
             return Err(Error::Invalid);
         }
         let end = offset
             .checked_add(input.len() as u64)
             .ok_or(Error::Invalid)?;
-        let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
-        let _inode = self.locks[inode as usize % 64]
+        let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
+        let _inode = self.locks.inodes[inode as usize % 64]
             .write()
             .map_err(|_| Error::Resource)?;
         self.finish_truncate(inode)?;

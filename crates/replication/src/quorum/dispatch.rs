@@ -15,30 +15,30 @@ impl QuorumCoordinator {
         if self.shared.is_deposed() || self.shared.is_draining() {
             return Err(Error::Conflict(format!(
                 "Tier 1 primary (term {}) stepped down; current term is {}",
-                self.shared.term,
+                self.shared.identity.term,
                 self.current_term()
             )));
         }
-        Ok(self.shared.term)
+        Ok(self.shared.identity.term)
     }
 
     /// Pre-write authority check returning an RAII guard that keeps `planned_step_down`
     /// waiting until the admitted batch settles.
     pub fn begin_batch_guard(&self) -> Result<(AuthorityTerm, BatchGuard)> {
-        let mut lifecycle = self.shared.lifecycle.lock().map_err(|_| {
+        let mut lifecycle = self.shared.lifecycle.state.lock().map_err(|_| {
             self.shared.fence_poisoned();
             Error::OutcomeUnknown("quorum lifecycle lock poisoned".into())
         })?;
         if self.shared.is_deposed() || lifecycle.draining {
             return Err(Error::Conflict(format!(
                 "Tier 1 primary (term {}) stepped down; current term is {}",
-                self.shared.term,
+                self.shared.identity.term,
                 self.current_term()
             )));
         }
         lifecycle.in_flight += 1;
         Ok((
-            self.shared.term,
+            self.shared.identity.term,
             BatchGuard {
                 shared: self.shared.clone(),
             },
@@ -51,18 +51,19 @@ impl QuorumCoordinator {
         let (prev_order, prev_term) = {
             let guard = self
                 .shared
+                .lifecycle
                 .last_cursor
                 .lock()
                 .map_err(|_| Error::OutcomeUnknown("quorum cursor lock poisoned".into()))?;
             *guard
         };
         let batch = ReplicatedBatch {
-            group: self.shared.group,
-            term: self.shared.term,
-            leader: self.shared.replica,
+            group: self.shared.identity.group,
+            term: self.shared.identity.term,
+            leader: self.shared.identity.replica,
             prev_order,
             prev_term,
-            leader_commit: self.shared.committed_order.load(Ordering::Acquire),
+            leader_commit: self.shared.progress.committed_order.load(Ordering::Acquire),
             entries,
         };
         self.replicate_batch(batch)
@@ -78,9 +79,9 @@ impl QuorumCoordinator {
         let batch_term = batch.term;
 
         // Append durably to local catch-up log before fanning out so `LogGap` backfill can serve it.
-        self.shared.catchup.append(&batch)?;
+        self.shared.storage.catchup.append(&batch)?;
 
-        if self.shared.quorum <= 1 || self.shared.peers.is_empty() {
+        if self.shared.identity.quorum <= 1 || self.shared.peers.is_empty() {
             self.advance_committed(last_order, batch_term);
             return Ok(());
         }
@@ -97,13 +98,13 @@ impl QuorumCoordinator {
     /// Returns `Ok(())` once `1 + confirmed >= q`; steps down and returns `Conflict` on `StaleTerm`.
     pub fn read_fence(&self, read_order: u64) -> Result<()> {
         self.begin_batch()?;
-        if self.shared.quorum <= 1 || self.shared.peers.is_empty() {
+        if self.shared.identity.quorum <= 1 || self.shared.peers.is_empty() {
             return Ok(());
         }
         let request = ReadFenceRequest {
-            group: self.shared.group,
-            term: self.shared.term,
-            leader: self.shared.replica,
+            group: self.shared.identity.group,
+            term: self.shared.identity.term,
+            leader: self.shared.identity.replica,
             read_order,
         };
         request.validate()?;
@@ -113,9 +114,9 @@ impl QuorumCoordinator {
 
     fn validate_batch_identity(&self, batch: &ReplicatedBatch) -> Result<()> {
         batch.validate()?;
-        if batch.group != self.shared.group
-            || batch.term != self.shared.term
-            || batch.leader != self.shared.replica
+        if batch.group != self.shared.identity.group
+            || batch.term != self.shared.identity.term
+            || batch.leader != self.shared.identity.replica
         {
             return Err(Error::InvalidArgument(
                 "ReplicatedBatch identity does not match QuorumCoordinator",
@@ -130,7 +131,7 @@ impl QuorumCoordinator {
     }
 
     fn enter_replication_in_flight(&self) -> Result<BatchGuard> {
-        let mut lifecycle = self.shared.lifecycle.lock().map_err(|_| {
+        let mut lifecycle = self.shared.lifecycle.state.lock().map_err(|_| {
             self.shared.fence_poisoned();
             Error::OutcomeUnknown("quorum lifecycle lock poisoned".into())
         })?;
@@ -166,7 +167,10 @@ impl QuorumCoordinator {
         last_order: u64,
         batch_term: AuthorityTerm,
     ) -> Result<()> {
-        match votes.wait(self.shared.quorum, self.shared.rpc_timeout) {
+        match votes.wait(
+            self.shared.identity.quorum,
+            self.shared.identity.rpc_timeout,
+        ) {
             VoteOutcome::QuorumReached => {
                 self.advance_committed(last_order, batch_term);
                 Ok(())
@@ -175,12 +179,12 @@ impl QuorumCoordinator {
                 self.shared.handle_stale_term(higher);
                 Err(Error::OutcomeUnknown(format!(
                     "Tier 1 primary (term {}) deposed by higher term {higher}",
-                    self.shared.term
+                    self.shared.identity.term
                 )))
             }
             VoteOutcome::QuorumLost => Err(Error::OutcomeUnknown(format!(
                 "Tier 1 quorum unreachable (need {} of {})",
-                self.shared.quorum,
+                self.shared.identity.quorum,
                 1 + self.shared.peers.len()
             ))),
             VoteOutcome::TimedOut => Err(Error::OutcomeUnknown(
@@ -196,18 +200,21 @@ impl QuorumCoordinator {
     }
 
     fn settle_read_fence_votes(&self, votes: &VoteState) -> Result<()> {
-        match votes.wait(self.shared.quorum, self.shared.rpc_timeout) {
+        match votes.wait(
+            self.shared.identity.quorum,
+            self.shared.identity.rpc_timeout,
+        ) {
             VoteOutcome::QuorumReached => Ok(()),
             VoteOutcome::StaleTerm(higher) => {
                 self.shared.handle_stale_term(higher);
                 Err(Error::Conflict(format!(
                     "Tier 1 primary (term {}) deposed during read fence by term {higher}",
-                    self.shared.term
+                    self.shared.identity.term
                 )))
             }
             VoteOutcome::QuorumLost => Err(Error::Conflict(format!(
                 "Tier 1 read fence lost quorum (need {} of {})",
-                self.shared.quorum,
+                self.shared.identity.quorum,
                 1 + self.shared.peers.len()
             ))),
             VoteOutcome::TimedOut => Err(Error::Conflict("Tier 1 read fence timed out".into())),
@@ -221,7 +228,7 @@ impl QuorumCoordinator {
     }
 
     fn advance_committed(&self, last_order: u64, term: AuthorityTerm) {
-        match self.shared.last_cursor.lock() {
+        match self.shared.lifecycle.last_cursor.lock() {
             Ok(mut cursor) => {
                 if last_order > cursor.0 {
                     *cursor = (last_order, term);
@@ -233,6 +240,7 @@ impl QuorumCoordinator {
             }
         }
         self.shared
+            .progress
             .committed_order
             .fetch_max(last_order, Ordering::AcqRel);
     }

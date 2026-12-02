@@ -1,7 +1,7 @@
 use super::{
     SpfreshScanResult, SpfreshScanSpec,
     delta::{DeltaQuerySpec, DeltaScanOutput, cmp_table_key, scan_hot_vec_delta},
-    rerank::{collect_hits, resolve_spfresh_key},
+    rerank::{RerankCollectCtx, collect_hits, resolve_spfresh_key},
 };
 use crate::{
     engine::{
@@ -47,12 +47,14 @@ impl TableEngine {
         let mut candidates = scan.delta_candidates;
         if let Some(spfresh) = scan.spfresh_scan {
             collect_hits(
-                snap,
-                &spfresh.cached,
-                table_id,
-                scan.vidx_id,
-                &spfresh.hits,
-                &scan.delta_shadowed,
+                RerankCollectCtx {
+                    snap,
+                    cached: &spfresh.cached,
+                    table_id,
+                    vidx_id: scan.vidx_id,
+                    hits: &spfresh.hits,
+                    shadowed: &scan.delta_shadowed,
+                },
                 &mut candidates,
             )?;
         }

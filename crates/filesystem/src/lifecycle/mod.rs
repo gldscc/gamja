@@ -35,13 +35,13 @@ pub(crate) fn collect_inode_block_keys(
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn has_active_references(&self) -> Result<bool> {
         let mut any_open = false;
-        for shard in &self.opened {
+        for shard in &self.locks.opened {
             if !shard.lock().map_err(|_| Error::Resource)?.is_empty() {
                 any_open = true;
                 break;
             }
         }
-        Ok(any_open || self.stages_active.load(Ordering::Acquire) > 0)
+        Ok(any_open || self.lifecycle.stages_active.load(Ordering::Acquire) > 0)
     }
     pub fn set_inode_limit(&self, limit: u64) -> Result<()> {
         let tx = self.database.begin_read().map_err(backend)?;
@@ -55,7 +55,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         {
             return Err(Error::Resource);
         }
-        self.inode_limit
+        self.lifecycle
+            .inode_limit
             .fetch_min(limit, std::sync::atomic::Ordering::AcqRel);
         Ok(())
     }
@@ -85,7 +86,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             let next = batch.last().map(|(id, _)| *id);
             for (id, links) in batch {
                 if id != 1 && links == 0 {
-                    let _inode = self.locks[id as usize % 64]
+                    let _inode = self.locks.inodes[id as usize % 64]
                         .write()
                         .map_err(|_| Error::Resource)?;
                     self.reclaim_unlinked(id)?;
@@ -95,12 +96,12 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         })
     }
     fn reserve_open_slot(&self) -> Result<()> {
-        let mut current = self.opened_count.load(Ordering::Acquire);
+        let mut current = self.locks.opened_count.load(Ordering::Acquire);
         loop {
             if current >= MAX_OPENED_INODES {
                 return Err(Error::Resource);
             }
-            match self.opened_count.compare_exchange_weak(
+            match self.locks.opened_count.compare_exchange_weak(
                 current,
                 current + 1,
                 Ordering::AcqRel,
@@ -114,7 +115,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 
     pub fn open_inode(&self, inode: u64) -> Result<()> {
         self.require_approval_healthy()?;
-        let _inode = self.locks[inode as usize % 64]
+        let _inode = self.locks.inodes[inode as usize % 64]
             .write()
             .map_err(|_| Error::Resource)?;
         self.node(inode)?;
@@ -132,7 +133,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
     pub fn close_inode(&self, inode: u64) -> Result<()> {
         let dropped_to_zero = {
-            let _inode = self.locks[inode as usize % 64]
+            let _inode = self.locks.inodes[inode as usize % 64]
                 .write()
                 .map_err(|_| Error::Resource)?;
             let mut opened = self
@@ -143,7 +144,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             *count -= 1;
             if *count == 0 {
                 opened.remove(&inode);
-                self.opened_count.fetch_sub(1, Ordering::Release);
+                self.locks.opened_count.fetch_sub(1, Ordering::Release);
                 true
             } else {
                 false
@@ -153,7 +154,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Ok(());
         }
         self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
-            let _inode = self.locks[inode as usize % 64]
+            let _inode = self.locks.inodes[inode as usize % 64]
                 .write()
                 .map_err(|_| Error::Resource)?;
             self.reclaim_unlinked(inode)
@@ -165,6 +166,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub(crate) fn reclaim_unlinked_inner(&self, inode: u64, force: bool) -> Result<()> {
         if !force
             && !self
+                .lifecycle
                 .reclaim_allowed
                 .load(std::sync::atomic::Ordering::Acquire)
         {

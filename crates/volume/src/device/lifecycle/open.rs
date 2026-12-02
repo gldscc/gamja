@@ -79,7 +79,6 @@ impl Group {
             members: vec![member],
         };
         let mut result = Self {
-            commit_metrics: None,
             devices: vec![Device {
                 physical,
                 header: header.clone(),
@@ -96,21 +95,15 @@ impl Group {
             }],
             committed,
             root_slot: 0,
-            pending: None,
-            metadata_pair: None,
-            poisoned: false,
-            fault: None,
-            events: 0,
-            reader: Mutex::new(None),
-            pins: Arc::new(AtomicUsize::new(0)),
-            maintenance: false,
-            writer_revocation: false,
-            metadata_headroom: None,
-            excluded: None,
-            scratch_serial: Arc::new(AtomicU64::new(1)),
-            prev_root_slot_gen: 0,
-            prev_root_slot_bank_differs: false,
-            last_bank_swap_gen: 1,
+            staging: CommitStaging::new(),
+            health: HealthState::new(),
+            readers: ReaderState::new(),
+            mode: GroupMode::new(),
+            bank_history: BankSwapHistory {
+                prev_root_slot_gen: 0,
+                prev_root_slot_bank_differs: false,
+                last_bank_swap_gen: 1,
+            },
         };
         result.write_page(0, 0, &header.encode())?;
         result.write_page(0, format::ACTIVATION_OFFSET, &[0; PAGE_BYTES])?;
@@ -180,25 +173,18 @@ impl Group {
     fn from_recovered(devices: Vec<Device>, committed: Root, root_slot: usize) -> Self {
         let initial_gen = committed.generation;
         Self {
-            commit_metrics: None,
             devices,
             committed,
             root_slot,
-            pending: None,
-            metadata_pair: None,
-            poisoned: false,
-            fault: None,
-            events: 0,
-            reader: Mutex::new(None),
-            pins: Arc::new(AtomicUsize::new(0)),
-            maintenance: false,
-            writer_revocation: false,
-            metadata_headroom: None,
-            excluded: None,
-            scratch_serial: Arc::new(AtomicU64::new(1)),
-            prev_root_slot_gen: 0,
-            prev_root_slot_bank_differs: true,
-            last_bank_swap_gen: initial_gen,
+            staging: CommitStaging::new(),
+            health: HealthState::new(),
+            readers: ReaderState::new(),
+            mode: GroupMode::new(),
+            bank_history: BankSwapHistory {
+                prev_root_slot_gen: 0,
+                prev_root_slot_bank_differs: true,
+                last_bank_swap_gen: initial_gen,
+            },
         }
     }
 
@@ -377,7 +363,7 @@ mod tests {
         let mut group = Group::create_image(&source, capacity)?;
         let original = group.append_page(&[3; PAGE_BYTES])?;
         group.commit_app_data(Some(original))?;
-        group.maintenance = true;
+        group.mode.maintenance = true;
         group.replace_device(0, &target, Some(capacity), |_, _| Ok(()))?;
         drop(group);
 
@@ -574,7 +560,7 @@ mod tests {
             file.read_exact_at(&mut page, offset)?;
             assert_eq!(page, zero);
             let repaired = Group::open(paths)?;
-            assert_eq!((repaired.root(), repaired.events), (Some(root), 2));
+            assert_eq!((repaired.root(), repaired.health.events), (Some(root), 2));
             drop(repaired);
             drop(Group::open_without_repair(paths)?);
         }

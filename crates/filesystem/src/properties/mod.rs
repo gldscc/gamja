@@ -123,7 +123,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Err(Error::Resource);
         }
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
-            let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
+            let _namespace = self.locks.namespace.lock().map_err(|_| Error::Resource)?;
             let tx = self.begin_write()?;
             let inode = if parent == self.root() && name == "." {
                 parent
@@ -189,7 +189,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             ..
         } = edit;
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
-            let _ns = self.namespace.lock().map_err(|_| Error::Resource)?;
+            let _ns = self.locks.namespace.lock().map_err(|_| Error::Resource)?;
             let tx = self.begin_write()?;
             if crate::trees::epoch_in(&tx)? != epoch {
                 return Err(Error::Conflict);

@@ -13,21 +13,33 @@ pub use append::PostingListAppendScratch;
 use super::{PostingListId, SpfreshConfig, VectorRecordId};
 use crate::{DistanceMetric, QuantizerKind, RawEncoding, fastscan::FastScanBlock32};
 
+/// Configuration and quantization layout shared by every record in a [`PostingList`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostingListSpec {
+    pub dim: usize,
+    pub metric: DistanceMetric,
+    pub quantizer_kind: QuantizerKind,
+    pub raw_encoding: RawEncoding,
+    pub rotation_seed: u64,
+}
+
+/// Per-slot parallel metadata columns aligned 1:1 with [`PostingList::record_ids`].
+#[derive(Debug, Clone, Default)]
+pub struct PostingSlotMeta {
+    pub record_versions: Vec<u64>,
+    pub pk_hashes: Vec<u64>,
+}
+
 /// In-memory and serializable SPFresh posting list storing FastScan32 / standard
 /// quantized codes alongside raw rerank vectors.
 #[derive(Debug, Clone)]
 pub struct PostingList {
     pub list_id: PostingListId,
     pub version: u64,
-    pub dim: usize,
-    pub metric: DistanceMetric,
-    pub quantizer_kind: QuantizerKind,
-    pub raw_encoding: RawEncoding,
-    pub rotation_seed: u64,
+    pub spec: PostingListSpec,
     pub centroid: Vec<f32>,
     pub record_ids: Vec<VectorRecordId>,
-    pub record_versions: Vec<u64>,
-    pub pk_hashes: Vec<u64>,
+    pub slot_meta: PostingSlotMeta,
     pub packed_fastscan: Vec<FastScanBlock32>,
     pub rabitq4_metas: Vec<u8>,
     /// Derived in-memory 1-bit sign codes (`binary_code_bytes(padded_dim)` per slot); not serialized.
@@ -56,15 +68,16 @@ impl PostingList {
         Self {
             list_id,
             version,
-            dim: config.dim,
-            metric: config.metric,
-            quantizer_kind: config.quantizer_kind,
-            raw_encoding: config.raw_encoding,
-            rotation_seed: config.rotation_seed,
+            spec: PostingListSpec {
+                dim: config.dim,
+                metric: config.metric,
+                quantizer_kind: config.quantizer_kind,
+                raw_encoding: config.raw_encoding,
+                rotation_seed: config.rotation_seed,
+            },
             centroid,
             record_ids: Vec::new(),
-            record_versions: Vec::new(),
-            pk_hashes: Vec::new(),
+            slot_meta: PostingSlotMeta::default(),
             packed_fastscan: Vec::new(),
             rabitq4_metas: Vec::new(),
             rabitq1_codes: Vec::new(),

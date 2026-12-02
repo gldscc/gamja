@@ -47,8 +47,12 @@ impl Store {
             Ok(result) => {
                 if let Ok(stats) = &result {
                     self.inner.lock_pending_free()?.clear();
-                    self.inner.pending_free_count.store(0, Ordering::Release);
                     self.inner
+                        .reclaim
+                        .pending_free_count
+                        .store(0, Ordering::Release);
+                    self.inner
+                        .reclaim
                         .last_pending_free_segments
                         .store(stats.free_segments, Ordering::Relaxed);
                 }
@@ -118,8 +122,12 @@ impl Store {
         let (result, remember) = match attempt {
             Ok(Ok(stats)) => {
                 self.inner.lock_pending_free()?.clear();
-                self.inner.pending_free_count.store(0, Ordering::Release);
                 self.inner
+                    .reclaim
+                    .pending_free_count
+                    .store(0, Ordering::Release);
+                self.inner
+                    .reclaim
                     .last_pending_free_segments
                     .store(stats.free_segments, Ordering::Relaxed);
                 let _ = self.inner.rebuild_filter_if_dirty_deletes(&group);
@@ -265,7 +273,7 @@ impl Store {
         let mut admission = self.inner.lock_admission()?;
         admission.set_draining();
         self.inner.changed.notify_all();
-        if let Some(node) = self.inner.node_journal_admission.get() {
+        if let Some(node) = self.inner.journal.node_admission.get() {
             // Node waiters check their own owner's state while holding the node queue lock.
             drop(admission);
             node.notify_waiters();

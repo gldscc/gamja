@@ -150,26 +150,93 @@ pub struct FaultInjection {
     pub action: FaultAction,
 }
 
-pub struct Group {
-    pub(crate) commit_metrics: Option<Arc<crate::telemetry::CommitMetrics>>,
-    devices: Vec<Device>,
-    committed: Root,
-    root_slot: usize,
+struct CommitStaging {
+    commit_metrics: Option<Arc<crate::telemetry::CommitMetrics>>,
     pending: Option<Pending>,
     metadata_pair: Option<metadata_pair::MetadataPair>,
+}
+
+impl CommitStaging {
+    fn new() -> Self {
+        Self {
+            commit_metrics: None,
+            pending: None,
+            metadata_pair: None,
+        }
+    }
+}
+
+struct HealthState {
     poisoned: bool,
     fault: Option<FaultInjection>,
     events: usize,
+}
+
+impl HealthState {
+    fn new() -> Self {
+        Self {
+            poisoned: false,
+            fault: None,
+            events: 0,
+        }
+    }
+}
+
+struct ReaderState {
     reader: Mutex<Option<SnapshotReader>>,
     pins: Arc<AtomicUsize>,
+    scratch_serial: Arc<AtomicU64>,
+}
+
+impl ReaderState {
+    fn new() -> Self {
+        Self {
+            reader: Mutex::new(None),
+            pins: Arc::new(AtomicUsize::new(0)),
+            scratch_serial: Arc::new(AtomicU64::new(1)),
+        }
+    }
+}
+
+struct GroupMode {
     maintenance: bool,
     writer_revocation: bool,
     metadata_headroom: Option<bool>,
     excluded: Option<u32>,
-    scratch_serial: Arc<AtomicU64>,
+}
+
+impl GroupMode {
+    fn new() -> Self {
+        Self {
+            maintenance: false,
+            writer_revocation: false,
+            metadata_headroom: None,
+            excluded: None,
+        }
+    }
+}
+
+struct BankSwapHistory {
     prev_root_slot_gen: u64,
     prev_root_slot_bank_differs: bool,
     last_bank_swap_gen: u64,
+}
+
+pub struct Group {
+    devices: Vec<Device>,
+    committed: Root,
+    root_slot: usize,
+    staging: CommitStaging,
+    health: HealthState,
+    readers: ReaderState,
+    mode: GroupMode,
+    bank_history: BankSwapHistory,
+}
+
+impl Group {
+    pub(crate) fn set_commit_metrics(&mut self, metrics: Arc<crate::telemetry::CommitMetrics>) {
+        self.staging.commit_metrics = Some(metrics);
+    }
 }
 
 /// Identifies one immutable physical segment allocation on a member device.

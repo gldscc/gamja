@@ -186,17 +186,33 @@ where
     (true, screened, kept)
 }
 
+/// Parameter object for [`score_block_lanes`].
+pub(crate) struct LaneScoreCtx<'a, F> {
+    pub(crate) list: &'a PostingList,
+    pub(crate) block: FastScanBlockSlice<'a>,
+    pub(crate) query: CascadeListQuery<'a>,
+    pub(crate) allow_id: Option<&'a mut F>,
+    pub(crate) dedup_map: &'a mut IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
+}
+
+/// Parameter object for [`scan_rabitq4_list_blocks`].
+pub(crate) struct BlockScanCtx<'a, F> {
+    pub(crate) list: &'a PostingList,
+    pub(crate) list_id: PostingListId,
+    pub(crate) block_masks: &'a [u32],
+    pub(crate) query: CascadeListQuery<'a>,
+    pub(crate) allow_id: Option<&'a mut F>,
+    pub(crate) dedup_map: &'a mut IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
+}
+
 /// Scores active lanes in one `FastScanBlock32` (`acc_u32` already computed) and updates `dedup_map`.
-pub(crate) fn score_block_lanes<F>(
-    list: &PostingList,
-    block: FastScanBlockSlice<'_>,
-    query: CascadeListQuery<'_>,
-    mut allow_id: Option<&mut F>,
-    dedup_map: &mut IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
-) -> usize
+pub(crate) fn score_block_lanes<F>(mut ctx: LaneScoreCtx<'_, F>) -> usize
 where
     F: FnMut(u64) -> bool,
 {
+    let list = ctx.list;
+    let block = ctx.block;
+    let query = ctx.query;
     let total = list.len();
     let mut scored = 0usize;
     let mut mask = block.lane_mask;
@@ -208,11 +224,11 @@ where
             break;
         }
         let id = list.record_ids[slot];
-        if allow_id.as_deref_mut().is_some_and(|allow| !allow(id)) {
+        if ctx.allow_id.as_deref_mut().is_some_and(|allow| !allow(id)) {
             continue;
         }
         scored += 1;
-        let rec_ver = list.record_versions[slot];
+        let rec_ver = list.slot_meta.record_versions[slot];
         let m_slice = &list.rabitq4_metas[slot * 16..(slot + 1) * 16];
         let res_norm_sq = read_f32_le(m_slice, 0);
         let vec_norm_sq = read_f32_le(m_slice, 4);
@@ -234,24 +250,18 @@ where
                 vec_norm_sq,
             ),
         };
-        record_latest_approx(dedup_map, id, rec_ver, approx_dist, block.list_id, slot);
+        record_latest_approx(ctx.dedup_map, id, rec_ver, approx_dist, block.list_id, slot);
     }
     scored
 }
 
 /// Scans all blocks of a `RaBitQ4` `PostingList` using `FastScan64` on adjacent active pairs
 /// and `FastScan32` on single active blocks, skipping all-zero Stage 1 blocks.
-pub(crate) fn scan_rabitq4_list_blocks<F>(
-    list: &PostingList,
-    list_id: PostingListId,
-    block_masks: &[u32],
-    query: CascadeListQuery<'_>,
-    mut allow_id: Option<&mut F>,
-    dedup_map: &mut IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>,
-) -> usize
+pub(crate) fn scan_rabitq4_list_blocks<F>(mut ctx: BlockScanCtx<'_, F>) -> usize
 where
     F: FnMut(u64) -> bool,
 {
+    let list = ctx.list;
     let num_blocks = list.packed_fastscan.len();
     let mut scored = 0usize;
     let mut acc_u32 = [0u32; FASTSCAN_BLOCK_LANES];
@@ -259,61 +269,62 @@ where
     let mut block_idx = 0usize;
 
     while block_idx < num_blocks {
-        let mask0 = block_masks[block_idx];
+        let mask0 = ctx.block_masks[block_idx];
         if mask0 == 0 {
             block_idx += 1;
             continue;
         }
-        if block_idx + 1 < num_blocks && block_masks[block_idx + 1] != 0 {
+        if block_idx + 1 < num_blocks && ctx.block_masks[block_idx + 1] != 0 {
             FastScanBlock32::accumulate_pair(
                 &list.packed_fastscan[block_idx],
                 &list.packed_fastscan[block_idx + 1],
-                &query.prepared.rabitq4_lut,
+                &ctx.query.prepared.rabitq4_lut,
                 &mut acc_u64,
             );
             let mut lo = [0u32; FASTSCAN_BLOCK_LANES];
             let mut hi = [0u32; FASTSCAN_BLOCK_LANES];
             lo.copy_from_slice(&acc_u64[..FASTSCAN_BLOCK_LANES]);
             hi.copy_from_slice(&acc_u64[FASTSCAN_BLOCK_LANES..]);
-            scored += score_block_lanes(
+            scored += score_block_lanes(LaneScoreCtx {
                 list,
-                FastScanBlockSlice {
-                    list_id,
+                block: FastScanBlockSlice {
+                    list_id: ctx.list_id,
                     start_slot: block_idx * FASTSCAN_BLOCK_LANES,
                     lane_mask: mask0,
                     acc_u32: &lo,
                 },
-                query,
-                allow_id.as_deref_mut(),
-                dedup_map,
-            );
-            scored += score_block_lanes(
+                query: ctx.query,
+                allow_id: ctx.allow_id.as_deref_mut(),
+                dedup_map: ctx.dedup_map,
+            });
+            scored += score_block_lanes(LaneScoreCtx {
                 list,
-                FastScanBlockSlice {
-                    list_id,
+                block: FastScanBlockSlice {
+                    list_id: ctx.list_id,
                     start_slot: (block_idx + 1) * FASTSCAN_BLOCK_LANES,
-                    lane_mask: block_masks[block_idx + 1],
+                    lane_mask: ctx.block_masks[block_idx + 1],
                     acc_u32: &hi,
                 },
-                query,
-                allow_id.as_deref_mut(),
-                dedup_map,
-            );
+                query: ctx.query,
+                allow_id: ctx.allow_id.as_deref_mut(),
+                dedup_map: ctx.dedup_map,
+            });
             block_idx += 2;
         } else {
-            list.packed_fastscan[block_idx].accumulate(&query.prepared.rabitq4_lut, &mut acc_u32);
-            scored += score_block_lanes(
+            list.packed_fastscan[block_idx]
+                .accumulate(&ctx.query.prepared.rabitq4_lut, &mut acc_u32);
+            scored += score_block_lanes(LaneScoreCtx {
                 list,
-                FastScanBlockSlice {
-                    list_id,
+                block: FastScanBlockSlice {
+                    list_id: ctx.list_id,
                     start_slot: block_idx * FASTSCAN_BLOCK_LANES,
                     lane_mask: mask0,
                     acc_u32: &acc_u32,
                 },
-                query,
-                allow_id.as_deref_mut(),
-                dedup_map,
-            );
+                query: ctx.query,
+                allow_id: ctx.allow_id.as_deref_mut(),
+                dedup_map: ctx.dedup_map,
+            });
             block_idx += 1;
         }
     }

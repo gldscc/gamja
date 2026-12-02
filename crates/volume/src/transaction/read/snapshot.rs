@@ -37,7 +37,7 @@ impl Snapshot {
     }
 
     pub(super) fn enter_read_epoch(&self) -> Result<parking_lot::RwLockReadGuard<'_, ()>> {
-        let guard = self.inner.read_epoch[current_epoch_shard()].0.read();
+        let guard = self.inner.reads.epoch[current_epoch_shard()].0.read();
         if self.pin.is_revoked() {
             return Err(pin_expired());
         }
@@ -72,14 +72,14 @@ impl Snapshot {
         reader: SnapshotReader,
     ) -> Result<Self> {
         let memory = inner.reserve(VIEW_BYTES, Class::General)?;
-        let pin_handle = inner.read_views.acquire_view_pin(
+        let pin_handle = inner.reads.views.acquire_view_pin(
             &inner,
             inner.budget.limits().max_read_views,
             true,
             reader.generation(),
         )?;
         let overlay = inner.delta_overlay.snapshot();
-        let pin = SnapshotPinRef::new(pin_handle.clone(), inner.read_views.clone());
+        let pin = SnapshotPinRef::new(pin_handle.clone(), inner.reads.views.clone());
         Ok(Self {
             tree: Tree::new(reader.root()),
             filter: Arc::new(PrefixFilter::all_present()),
@@ -104,14 +104,14 @@ impl Snapshot {
         self.check_pin()?;
         let memory = self.inner.reserve(VIEW_BYTES, Class::General)?;
         let _epoch = self.enter_read_epoch()?;
-        let pin_handle = self.inner.read_views.admit_clone_in_shard(
+        let pin_handle = self.inner.reads.views.admit_clone_in_shard(
             self.pin_shard_idx(),
             self.inner.budget.limits().max_read_views,
             self.reader.generation(),
             &self.pin.handle,
         )?;
         drop(_epoch);
-        let pin = SnapshotPinRef::new(pin_handle.clone(), self.inner.read_views.clone());
+        let pin = SnapshotPinRef::new(pin_handle.clone(), self.inner.reads.views.clone());
         Ok(Self {
             reader: self.reader.clone(),
             tree: self.tree,

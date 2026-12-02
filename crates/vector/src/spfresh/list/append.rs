@@ -82,19 +82,19 @@ impl PostingList {
         vec: &[f32],
         scratch: &mut PostingListAppendScratch,
     ) -> Result<()> {
-        if vec.len() != self.dim || self.centroid.len() != self.dim {
+        if vec.len() != self.spec.dim || self.centroid.len() != self.spec.dim {
             return Err(Error::InvalidArgument(
                 "posting list append vector dimension mismatch",
             ));
         }
 
         let slot = self.record_ids.len();
-        match self.quantizer_kind {
+        match self.spec.quantizer_kind {
             QuantizerKind::RaBitQ4 => {
                 let (rq, residual, per_vec_code, rotated_scratch) =
-                    scratch.rabitq4_parts(self.dim, self.rotation_seed);
+                    scratch.rabitq4_parts(self.spec.dim, self.spec.rotation_seed);
                 let padded_dim = rq.padded_dim();
-                residual.resize(self.dim, 0.0);
+                residual.resize(self.spec.dim, 0.0);
                 for ((r, &x), &c) in residual
                     .iter_mut()
                     .zip(vec.iter())
@@ -137,7 +137,7 @@ impl PostingList {
                 );
             }
             QuantizerKind::Float32 | QuantizerKind::Float16 | QuantizerKind::Int8Scalar => {
-                let q = make_quantizer(self.quantizer_kind, self.dim);
+                let q = make_quantizer(self.spec.quantizer_kind, self.spec.dim);
                 let code_len = q.code_bytes();
                 let meta_len = q.meta_bytes();
                 let code_start = self.std_codes.len();
@@ -156,14 +156,14 @@ impl PostingList {
             }
         }
 
-        let raw_stride = self.raw_encoding.bytes_per_vec(self.dim);
+        let raw_stride = self.spec.raw_encoding.bytes_per_vec(self.spec.dim);
         let raw_start = self.raw_vecs.len();
         self.raw_vecs.resize(raw_start + raw_stride, 0);
-        encode_raw(self.raw_encoding, vec, &mut self.raw_vecs[raw_start..]);
+        encode_raw(self.spec.raw_encoding, vec, &mut self.raw_vecs[raw_start..]);
 
         self.record_ids.push(id);
-        self.record_versions.push(record_version);
-        self.pk_hashes.push(pk_hash);
+        self.slot_meta.record_versions.push(record_version);
+        self.slot_meta.pk_hashes.push(pk_hash);
         self.version = self.version.saturating_add(1);
         Ok(())
     }

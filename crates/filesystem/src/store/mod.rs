@@ -13,23 +13,67 @@ use std::{
 
 pub(crate) const OPENED_SHARDS: usize = 16;
 
+pub(crate) struct FsLocks {
+    pub(crate) inodes: [CachePadded<RwLock<()>>; 64],
+    pub(crate) opened: [CachePadded<Mutex<HashMap<u64, u32>>>; OPENED_SHARDS],
+    pub(crate) opened_count: AtomicUsize,
+    pub(crate) namespace: Mutex<()>,
+    pub(crate) recovery: RwLock<()>,
+}
+
+impl FsLocks {
+    fn new() -> Self {
+        Self {
+            inodes: std::array::from_fn(|_| CachePadded::new(RwLock::new(()))),
+            opened: std::array::from_fn(|_| CachePadded::new(Mutex::new(HashMap::new()))),
+            opened_count: AtomicUsize::new(0),
+            namespace: Mutex::new(()),
+            recovery: RwLock::new(()),
+        }
+    }
+}
+
+pub(crate) struct FsLifecycle {
+    pub(crate) reclaim_allowed: AtomicBool,
+    pub(crate) stages_active: AtomicUsize,
+    pub(crate) inode_limit: std::sync::atomic::AtomicU64,
+}
+
+impl FsLifecycle {
+    fn new(reclaim_allowed: bool) -> Self {
+        Self {
+            reclaim_allowed: AtomicBool::new(reclaim_allowed),
+            stages_active: AtomicUsize::new(0),
+            inode_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
+pub(crate) struct FsAdapters<B> {
+    pub(crate) atomic_writer: Option<Arc<dyn crate::AtomicBlockWriter>>,
+    pub(crate) native_reads: Option<crate::object::NativeReads<B>>,
+    pub(crate) approval: Option<Arc<dyn crate::FilesApproval>>,
+}
+
+impl<B> Default for FsAdapters<B> {
+    fn default() -> Self {
+        Self {
+            atomic_writer: None,
+            native_reads: None,
+            approval: None,
+        }
+    }
+}
+
 pub struct FileSystem<M, B> {
     pub(crate) database: Database,
     pub(crate) allocator: Arc<M>,
     pub(crate) blob: Arc<B>,
     pub(crate) dataset: DatasetId,
     export_identity: [u8; 16],
-    pub(crate) locks: [CachePadded<RwLock<()>>; 64],
-    pub(crate) opened: [CachePadded<Mutex<HashMap<u64, u32>>>; OPENED_SHARDS],
-    pub(crate) opened_count: AtomicUsize,
-    pub(crate) namespace: Mutex<()>,
-    pub(crate) recovery: RwLock<()>,
-    pub(crate) reclaim_allowed: AtomicBool,
-    pub(crate) stages_active: AtomicUsize,
-    pub(crate) inode_limit: std::sync::atomic::AtomicU64,
-    pub(crate) atomic_writer: Option<Arc<dyn crate::AtomicBlockWriter>>,
-    pub(crate) native_reads: Option<crate::object::NativeReads<B>>,
-    pub(crate) approval: Option<Arc<dyn crate::FilesApproval>>,
+    pub(crate) locks: FsLocks,
+    pub(crate) lifecycle: FsLifecycle,
+    pub(crate) adapters: FsAdapters<B>,
 }
 
 impl<M, B> FileSystem<M, B> {
@@ -39,7 +83,7 @@ impl<M, B> FileSystem<M, B> {
 
     #[inline]
     pub(crate) fn opened_shard(&self, inode: u64) -> &Mutex<HashMap<u64, u32>> {
-        &self.opened[(inode as usize) & (OPENED_SHARDS - 1)]
+        &self.locks.opened[(inode as usize) & (OPENED_SHARDS - 1)]
     }
 }
 
@@ -167,17 +211,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             blob,
             dataset,
             export_identity,
-            locks: std::array::from_fn(|_| CachePadded::new(RwLock::new(()))),
-            opened: std::array::from_fn(|_| CachePadded::new(Mutex::new(HashMap::new()))),
-            opened_count: AtomicUsize::new(0),
-            namespace: Mutex::new(()),
-            recovery: RwLock::new(()),
-            reclaim_allowed: AtomicBool::new(true),
-            stages_active: AtomicUsize::new(0),
-            inode_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
-            atomic_writer: None,
-            native_reads: None,
-            approval: None,
+            locks: FsLocks::new(),
+            lifecycle: FsLifecycle::new(true),
+            adapters: FsAdapters::default(),
         })
     }
 
@@ -212,17 +248,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             blob,
             dataset,
             export_identity,
-            locks: std::array::from_fn(|_| CachePadded::new(RwLock::new(()))),
-            opened: std::array::from_fn(|_| CachePadded::new(Mutex::new(HashMap::new()))),
-            opened_count: AtomicUsize::new(0),
-            namespace: Mutex::new(()),
-            recovery: RwLock::new(()),
-            reclaim_allowed: AtomicBool::new(false),
-            stages_active: AtomicUsize::new(0),
-            inode_limit: std::sync::atomic::AtomicU64::new(u64::MAX),
-            atomic_writer: None,
-            native_reads: None,
-            approval: None,
+            locks: FsLocks::new(),
+            lifecycle: FsLifecycle::new(false),
+            adapters: FsAdapters::default(),
         };
         fs.reconcile()?;
         Ok(fs)
@@ -230,11 +258,15 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 
     /// Set before accepting NFS clients; old leases may not have been reclaimed yet.
     pub fn suspend_reclamation(&self) {
-        self.reclaim_allowed.store(false, Ordering::Release);
+        self.lifecycle
+            .reclaim_allowed
+            .store(false, Ordering::Release);
     }
     /// Call only after the gateway's complete restart grace interval.
     pub fn resume_reclamation(&self) {
-        self.reclaim_allowed.store(true, Ordering::Release);
+        self.lifecycle
+            .reclaim_allowed
+            .store(true, Ordering::Release);
     }
 
     pub fn root(&self) -> u64 {
@@ -334,8 +366,12 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
 
     pub fn reconcile(&self) -> Result<usize> {
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
-            let _recovery = self.recovery.try_write().map_err(|_| Error::Resource)?;
-            if self.stages_active.load(Ordering::Acquire) > 0 {
+            let _recovery = self
+                .locks
+                .recovery
+                .try_write()
+                .map_err(|_| Error::Resource)?;
+            if self.lifecycle.stages_active.load(Ordering::Acquire) > 0 {
                 return Err(Error::Resource);
             }
             self.recover_intents()?;
@@ -492,9 +528,10 @@ mod tests {
             }
         });
         assert!(
-            !fs.has_active_references().unwrap() && fs.opened_count.load(Ordering::Acquire) == 0
+            !fs.has_active_references().unwrap()
+                && fs.locks.opened_count.load(Ordering::Acquire) == 0
         );
-        assert!(fs.opened.iter().all(|s| s.lock().unwrap().is_empty()));
+        assert!(fs.locks.opened.iter().all(|s| s.lock().unwrap().is_empty()));
         assert!(matches!(fs.close_inode(inodes[0]), Err(Error::Stale)));
     }
 }

@@ -86,9 +86,9 @@ pub(crate) fn validate_posting_list(
     list_id: PostingListId,
     list: &PostingList,
 ) -> Result<()> {
-    if list.dim != dir.config.dim
-        || list.metric != dir.config.metric
-        || list.quantizer_kind != dir.config.quantizer_kind
+    if list.spec.dim != dir.config.dim
+        || list.spec.metric != dir.config.metric
+        || list.spec.quantizer_kind != dir.config.quantizer_kind
     {
         return Err(Error::Corruption(format!(
             "posting list {list_id} configuration mismatch with directory"

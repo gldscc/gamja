@@ -17,7 +17,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         condition: Option<EntryCondition>,
     ) -> Result<()> {
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
-            let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
+            let _namespace = self.locks.namespace.lock().map_err(|_| Error::Resource)?;
             let inode = match self.lookup(parent, name) {
                 Ok(inode) => inode,
                 Err(Error::NotFound) if condition.is_some() => {
@@ -28,7 +28,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 }
                 Err(error) => return Err(error),
             };
-            let _inode = self.locks[inode as usize % 64]
+            let _inode = self.locks.inodes[inode as usize % 64]
                 .write()
                 .map_err(|_| Error::Resource)?;
             let tx = self.begin_write()?;
@@ -69,8 +69,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     }
     pub fn link(&self, inode: u64, parent: u64, name: &str) -> Result<()> {
         self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
-            let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
-            let _inode = self.locks[inode as usize % 64]
+            let _namespace = self.locks.namespace.lock().map_err(|_| Error::Resource)?;
+            let _inode = self.locks.inodes[inode as usize % 64]
                 .write()
                 .map_err(|_| Error::Resource)?;
             let tx = self.begin_write()?;

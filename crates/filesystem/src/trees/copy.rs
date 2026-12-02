@@ -56,16 +56,17 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// Build privately with bounded DFS state, then replace the collection in one durable root.
     pub fn copy_tree(&self, edit: TreeEdit<'_>, cancel: &AtomicBool) -> Result<FileAttributes> {
         self.require_approval_healthy()?;
-        self.stages_active
+        self.lifecycle
+            .stages_active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < 4).then_some(n + 1)
             })
             .map_err(|_| Error::Resource)?;
-        let _active = Active(&self.stages_active);
+        let _active = Active(&self.lifecycle.stages_active);
 
         let (root, source_attrs) = self.stage_copy_root(&edit)?;
         if let Err(error) = self.populate_staged_tree(root, &source_attrs, edit.recursive, cancel) {
-            if let Ok(_recovery) = self.recovery.read() {
+            if let Ok(_recovery) = self.locks.recovery.read() {
                 let _ = self.retire_stage(root);
             }
             return Err(error);
@@ -77,7 +78,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 result,
                 Err(Error::Storage(::model::Error::OutcomeUnknown(_)))
             )
-            && let Ok(_recovery) = self.recovery.read()
+            && let Ok(_recovery) = self.locks.recovery.read()
         {
             let _ = self.retire_stage(root);
         }
@@ -90,8 +91,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let to = edit.target.parent;
         let target = edit.target.name;
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
-            let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
-            let _ns = self.namespace.lock().map_err(|_| Error::Resource)?;
+            let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
+            let _ns = self.locks.namespace.lock().map_err(|_| Error::Resource)?;
             let tx = self.begin_write()?;
             if epoch_in(&tx)? != edit.epoch {
                 return Err(Error::Conflict);
@@ -132,7 +133,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     .value()
                     .checked_add(1)
                     .ok_or(Error::Resource)?;
-                if id > self.inode_limit.load(Ordering::Acquire) {
+                if id > self.lifecycle.inode_limit.load(Ordering::Acquire) {
                     return Err(Error::Resource);
                 }
                 sys.insert("next_inode", id).map_err(backend)?;
@@ -254,7 +255,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             },
             None,
         )?;
-        let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
+        let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
         let tx = self.begin_write()?;
         tx.open_table(TREE_OWNERS)
             .map_err(backend)?
@@ -300,7 +301,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             &metadata,
             &props,
         )?;
-        let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
+        let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
         let tx = self.begin_write()?;
         let mut n = node_in(&tx, created.inode)?;
         n.attrs.mode = attrs.mode & 0o777;
@@ -323,8 +324,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let to = edit.target.parent;
         let target = edit.target.name;
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
-            let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
-            let _ns = self.namespace.lock().map_err(|_| Error::Resource)?;
+            let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
+            let _ns = self.locks.namespace.lock().map_err(|_| Error::Resource)?;
             let tx = self.begin_write()?;
             if epoch_in(&tx)? != edit.epoch || cancel.load(Ordering::Acquire) {
                 return Err(Error::Conflict);

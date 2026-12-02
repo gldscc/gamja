@@ -125,7 +125,7 @@ impl Group {
         }
         let capacity = physical.capacity;
         let index = self.devices.len();
-        self.metadata_headroom = None;
+        self.mode.metadata_headroom = None;
         self.devices.push(Device {
             physical,
             header: header.clone(),
@@ -159,7 +159,7 @@ impl Group {
             Ok(())
         })();
         if let Err(error) = prepare {
-            self.poisoned = true;
+            self.health.poisoned = true;
             return Err(Error::OutcomeUnknown(format!(
                 "membership may have committed; reopen authoritative device set: {error}"
             )));
@@ -189,15 +189,15 @@ impl Group {
         }
         self.devices[index].needs_flush = true;
         if let Err(error) = self.devices[index].physical.file.set_len(capacity) {
-            self.poisoned = true;
+            self.health.poisoned = true;
             return Err(error.into());
         }
         if let Err(error) = self.devices[index].physical.refresh() {
-            self.poisoned = true;
+            self.health.poisoned = true;
             return Err(error);
         }
         self.devices[index].capacity = capacity;
-        self.metadata_headroom = None;
+        self.mode.metadata_headroom = None;
         self.commit(self.root())
     }
     /// Re-query real capacity. Larger CSI/block geometry is adopted only by an explicit commit.
@@ -211,19 +211,19 @@ impl Group {
         let capacity = match self.devices[index].physical.refresh() {
             Ok(capacity) => capacity,
             Err(error) => {
-                self.poisoned = true;
+                self.health.poisoned = true;
                 return Err(error);
             }
         };
         if capacity < self.devices[index].capacity {
-            self.poisoned = true;
+            self.health.poisoned = true;
             return Err(Error::Corruption("device shrank".into()));
         }
         if capacity == self.devices[index].capacity {
             return Ok(self.generation());
         }
         self.devices[index].capacity = capacity;
-        self.metadata_headroom = None;
+        self.mode.metadata_headroom = None;
         self.commit(self.root())
     }
     pub fn remove_device(&mut self, id: u32) -> Result<()> {
@@ -241,12 +241,12 @@ impl Group {
     }
     pub fn exclude_device(&mut self, id: u32) -> Result<()> {
         self.healthy()?;
-        if !self.maintenance || id == 0 || !self.devices.iter().any(|d| d.header.id == id) {
+        if !self.mode.maintenance || id == 0 || !self.devices.iter().any(|d| d.header.id == id) {
             return Err(Error::InvalidArgument(
                 "evacuation requires a non-control member and drained maintenance",
             ));
         }
-        self.excluded = Some(id);
+        self.mode.excluded = Some(id);
         self.seal_metadata_segments()
     }
     /// Trusted schema callback must reject every non-tree physical reference to this member.
@@ -256,7 +256,7 @@ impl Group {
         visit: impl FnOnce(&SnapshotReader) -> Result<()>,
     ) -> Result<u64> {
         self.healthy()?;
-        if !self.maintenance || id == 0 {
+        if !self.mode.maintenance || id == 0 {
             return Err(Error::InvalidArgument(
                 "control member requires replacement, not removal",
             ));
@@ -336,7 +336,7 @@ mod tests {
             let capacity = 64 << 20;
             let mut group = Group::create_image(&control, capacity)?;
             let member_id = group.join_image(&member, capacity)?;
-            group.maintenance = true;
+            group.mode.maintenance = true;
             group.remove_device(member_id)?;
             drop(group);
 

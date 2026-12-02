@@ -119,7 +119,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let end = offset
             .checked_add(input.len() as u64)
             .ok_or(Error::Invalid)?;
-        if !stage && let Some(approval) = &self.approval {
+        if !stage && let Some(approval) = &self.adapters.approval {
             if input.is_empty() {
                 let (tx, pending) = self.read_transaction_for_inode(inode)?;
                 let (node, _) = self.projected_node_at(&tx, inode, pending)?;
@@ -157,7 +157,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         input: &[u8],
         stage: bool,
     ) -> Result<usize> {
-        if self.atomic_writer.is_some() {
+        if self.adapters.atomic_writer.is_some() {
             return self.write_atomic(inode, generation, offset, input, stage);
         }
         if input.len() > MAX_IO {
@@ -166,8 +166,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let end = offset
             .checked_add(input.len() as u64)
             .ok_or(Error::Invalid)?;
-        let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
-        let _inode = self.locks[inode as usize % 64]
+        let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
+        let _inode = self.locks.inodes[inode as usize % 64]
             .write()
             .map_err(|_| Error::Resource)?;
         self.finish_truncate(inode)?;

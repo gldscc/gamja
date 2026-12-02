@@ -5,10 +5,10 @@ pub(super) const MAX_BATCH_BLOCKS: usize = 4;
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// Existing native transaction capacity; no setting or admission limit is increased.
     pub fn max_atomic_write_blocks(&self) -> Option<usize> {
-        if self.approval.is_some() {
+        if self.adapters.approval.is_some() {
             return None;
         }
-        let writer = self.atomic_writer.as_ref()?;
+        let writer = self.adapters.atomic_writer.as_ref()?;
         let store = self.database.raw_store();
         let limits = store.limits();
         if limits.memory_bytes < 32 * 1024 * 1024
@@ -100,9 +100,9 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         end: u64,
     ) -> Result<()> {
         self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
-            let writer = self.atomic_writer.as_ref().ok_or(Error::Invalid)?;
-            let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
-            let _inode = self.locks[inode as usize % 64]
+            let writer = self.adapters.atomic_writer.as_ref().ok_or(Error::Invalid)?;
+            let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
+            let _inode = self.locks.inodes[inode as usize % 64]
                 .write()
                 .map_err(|_| Error::Resource)?;
             self.finish_truncate(inode)?;

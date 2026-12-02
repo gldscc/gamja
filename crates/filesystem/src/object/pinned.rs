@@ -116,6 +116,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Ok(0);
         }
         let native = self
+            .adapters
             .native_reads
             .as_ref()
             .ok_or_else(|| corrupt("approved overwrite has no native reader"))?;
@@ -149,7 +150,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         whole: WholeBody<B>,
         frames: FrameRange<B>,
     ) -> Self {
-        self.native_reads = Some(NativeReads {
+        self.adapters.native_reads = Some(NativeReads {
             copy,
             whole,
             frames,
@@ -162,7 +163,7 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
     pub fn pin_file(&self, inode: u64) -> Result<PinnedFile> {
         let (transaction, pending) = self.read_transaction_for_inode(inode)?;
         let (node, pending) = self.projected_node_at(&transaction, inode, pending)?;
-        let body = match &self.native_reads {
+        let body = match &self.adapters.native_reads {
             Some(native) if node.attrs.kind == FileKind::File => {
                 Some(self.pin_body(transaction, &node, native, false, pending)?)
             }
@@ -173,7 +174,7 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
 
     pub fn pin_object(&self, validated_key: &str) -> Result<Option<PinnedObject>> {
         self.require_approval_healthy()?;
-        let Some(native) = &self.native_reads else {
+        let Some(native) = &self.adapters.native_reads else {
             return Ok(None);
         };
         let (transaction, pending) = self.read_transaction_for_dataset()?;
@@ -191,7 +192,7 @@ impl<M: NamespacePort, B: BlobPort + Send + Sync + 'static> FileSystem<M, B> {
     /// Select the same native version as a pinned object read, without preparing its body.
     pub fn head_native_object(&self, validated_key: &str) -> Result<Option<NativeObjectHead>> {
         self.require_approval_healthy()?;
-        if self.native_reads.is_none() {
+        if self.adapters.native_reads.is_none() {
             return Ok(None);
         }
         let (transaction, pending) = self.read_transaction_for_dataset()?;

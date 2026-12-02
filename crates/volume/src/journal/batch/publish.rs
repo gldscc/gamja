@@ -7,7 +7,7 @@ use super::super::{
 use crate::{
     Error, PAGE_BYTES, Result,
     budget::MemoryLease,
-    device::{DirectOp, IoOp, JournalPhase, direct_io, frame_io as frames},
+    device::{DirectOp, IoFile, IoOp, JournalPhase, direct_io, frame_io as frames},
 };
 use std::{borrow::Cow, sync::atomic::Ordering};
 
@@ -45,73 +45,84 @@ impl Shard {
         let group_padded =
             (plan.planned[last_idx].0 + plan.planned[last_idx].1 - first_offset) as usize;
         let proof_bytes = count * 2 * PAGE_BYTES;
-        let segment = match self.segments.append_file(first_offset) {
+        let segment = match self.io.segments.append_file(first_offset) {
             Ok(segment) => segment,
             Err(error) => {
-                self.fenced.store(true, Ordering::Release);
+                self.sync.fenced.store(true, Ordering::Release);
                 return Err(error);
             }
         };
-        let max_transfer = segment.max_transfer().min(self.log.max_transfer());
+        let max_transfer = segment.max_transfer().min(self.io.log.max_transfer());
         let Some(total_bytes) = group_padded.checked_add(proof_bytes) else {
             return Ok(FusedPublish::Fallback(stamp));
         };
         if total_bytes > max_transfer {
             return Ok(FusedPublish::Fallback(stamp));
         }
-        let Ok(mut payload_buf) = self.aligned_pool.checkout(&self.store, group_padded) else {
+        let Ok(mut payload_buf) = self.io.aligned_pool.checkout(&self.store, group_padded) else {
             return Ok(FusedPublish::Fallback(stamp));
         };
-        let mut proof_buf = match self.aligned_pool.checkout(&self.store, proof_bytes) {
+        let mut proof_buf = match self.io.aligned_pool.checkout(&self.store, proof_bytes) {
             Ok(buf) => buf,
             Err(_) => {
-                self.aligned_pool.checkin(payload_buf);
+                self.io.aligned_pool.checkin(payload_buf);
                 return Ok(FusedPublish::Fallback(stamp));
             }
         };
 
-        let mut dst = 0usize;
-        for &idx in &plan.non_empty[..plan.non_empty_len] {
-            let item = &items[idx];
-            if !item.descriptor.is_empty() {
-                let end = dst + item.descriptor.len();
-                payload_buf[dst..end].copy_from_slice(item.descriptor);
-                dst = end;
-            }
-            for frame in item.frames {
-                let end = dst + frame.len();
-                payload_buf[dst..end].copy_from_slice(frame);
-                dst = end;
-            }
-            let pad = (plan.planned[idx].1 - plan.sizes[idx]) as usize;
-            if pad != 0 {
-                payload_buf[dst..dst + pad].fill(0);
-                dst += pad;
-            }
-        }
-        debug_assert_eq!(dst, group_padded);
+        fill_fused_payload_buf(items, plan, payload_buf.as_mut_slice(), group_padded);
 
-        if let Err(error) = stamp(items).and_then(|()| self.healthy()) {
-            self.aligned_pool.checkin(payload_buf);
-            self.aligned_pool.checkin(proof_buf);
-            return Err(error);
-        }
-
-        let (records, running_cut) = match self.build_batch_records(items, plan) {
+        let prepared = stamp(items)
+            .and_then(|()| self.healthy())
+            .and_then(|()| self.build_batch_records(items, plan))
+            .and_then(|(records, running_cut)| {
+                proof::encode_batch_into(&records, proof_buf.as_mut_slice())?;
+                Ok((records, running_cut))
+            });
+        let (records, running_cut) = match prepared {
             Ok(built) => built,
             Err(error) => {
-                self.aligned_pool.checkin(payload_buf);
-                self.aligned_pool.checkin(proof_buf);
+                self.io.aligned_pool.checkin(payload_buf);
+                self.io.aligned_pool.checkin(proof_buf);
                 return Err(error);
             }
         };
-        if let Err(error) = proof::encode_batch_into(&records, proof_buf.as_mut_slice()) {
-            self.aligned_pool.checkin(payload_buf);
-            self.aligned_pool.checkin(proof_buf);
-            return Err(error);
-        }
 
-        let seg_at = first_offset % crate::SEGMENT_BYTES;
+        let submit_result = self.submit_fused_io(
+            &segment,
+            first_offset % crate::SEGMENT_BYTES,
+            payload_buf.as_slice(),
+            proof_buf.as_slice(),
+            &records,
+            total_bytes,
+        );
+        self.io.aligned_pool.checkin(payload_buf);
+        self.io.aligned_pool.checkin(proof_buf);
+        submit_result?;
+
+        let published = records
+            .into_iter()
+            .zip(reply_memories.drain(..))
+            .map(|(record, memory)| PublishedRecord {
+                record: record.into_owned(),
+                _memory: memory,
+            })
+            .collect();
+        Ok(FusedPublish::Applied((published, running_cut)))
+    }
+
+    fn submit_fused_io(
+        &self,
+        segment: &IoFile,
+        seg_at: u64,
+        payload_buf: &[u8],
+        proof_buf: &[u8],
+        records: &[RecordData<'_>],
+        total_bytes: usize,
+    ) -> Result<()> {
+        let count = records.len();
+        let group_padded = payload_buf.len();
+        let proof_bytes = proof_buf.len();
         let start_slot = proof_slot(records[0].sequence()) as usize;
         let first_run = count.min(SLOTS as usize - start_slot);
         let second_run = count - first_run;
@@ -120,29 +131,29 @@ impl Shard {
         let at0 = offsets(records[0].sequence())[0];
 
         let mut batch_res = None;
-        let submit_result = self.log.observe_journal_phase(JournalPhase::Proof, || {
-            self.log.queued(IoOp::DurableWrite, total_bytes, || {
+        let submit_result = self.io.log.observe_journal_phase(JournalPhase::Proof, || {
+            self.io.log.queued(IoOp::DurableWrite, total_bytes, || {
                 let res = if second_run == 0 {
                     let mut ops = [
                         DirectOp::Write {
-                            file: &segment,
+                            file: segment,
                             offset: seg_at,
-                            buf: payload_buf.as_slice(),
+                            buf: payload_buf,
                             link: true,
                         },
                         DirectOp::Fsync {
-                            file: &segment,
+                            file: segment,
                             datasync: true,
                             link: true,
                         },
                         DirectOp::Write {
-                            file: &self.log,
+                            file: &self.io.log,
                             offset: at0,
-                            buf: proof_buf.as_slice(),
+                            buf: proof_buf,
                             link: true,
                         },
                         DirectOp::Fsync {
-                            file: &self.log,
+                            file: &self.io.log,
                             datasync: true,
                             link: false,
                         },
@@ -152,30 +163,30 @@ impl Shard {
                     let at1 = offsets(records[first_run].sequence())[0];
                     let mut ops = [
                         DirectOp::Write {
-                            file: &segment,
+                            file: segment,
                             offset: seg_at,
-                            buf: payload_buf.as_slice(),
+                            buf: payload_buf,
                             link: true,
                         },
                         DirectOp::Fsync {
-                            file: &segment,
+                            file: segment,
                             datasync: true,
                             link: true,
                         },
                         DirectOp::Write {
-                            file: &self.log,
+                            file: &self.io.log,
                             offset: at0,
-                            buf: &proof_buf.as_slice()[..first_bytes],
+                            buf: &proof_buf[..first_bytes],
                             link: true,
                         },
                         DirectOp::Write {
-                            file: &self.log,
+                            file: &self.io.log,
                             offset: at1,
-                            buf: &proof_buf.as_slice()[first_bytes..],
+                            buf: &proof_buf[first_bytes..],
                             link: true,
                         },
                         DirectOp::Fsync {
-                            file: &self.log,
+                            file: &self.io.log,
                             datasync: true,
                             link: false,
                         },
@@ -199,33 +210,23 @@ impl Shard {
                 check.map(|()| total_bytes)
             })
         });
-        self.aligned_pool.checkin(payload_buf);
-        self.aligned_pool.checkin(proof_buf);
 
         if let Err(io_err) = submit_result {
-            self.fenced.store(true, Ordering::Release);
+            self.sync.fenced.store(true, Ordering::Release);
             let pre_proof = batch_res.as_ref().is_none_or(|res| {
                 res.check_exact(0, group_padded).is_err() || res.result(1).is_err()
             });
             if pre_proof {
                 return Err(Error::Io(io_err));
             }
-            self.payload_barriers.fetch_add(1, Ordering::Relaxed);
+            self.barriers.payload.fetch_add(1, Ordering::Relaxed);
             return Err(Error::OutcomeUnknown(format!(
                 "shard publication may have reached storage: {io_err}"
             )));
         }
-        self.payload_barriers.fetch_add(1, Ordering::Relaxed);
-        self.proof_barriers.fetch_add(1, Ordering::Relaxed);
-        let published = records
-            .into_iter()
-            .zip(reply_memories.drain(..))
-            .map(|(record, memory)| PublishedRecord {
-                record: record.into_owned(),
-                _memory: memory,
-            })
-            .collect();
-        Ok(FusedPublish::Applied((published, running_cut)))
+        self.barriers.payload.fetch_add(1, Ordering::Relaxed);
+        self.barriers.proof.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
 
     pub(super) fn publish_unfused(
@@ -254,7 +255,7 @@ impl Shard {
             }
             let group_indices = &plan.non_empty[pos..end_pos];
             let stage_result: Result<()> = (|| {
-                let segment = self.segments.append_file(first_offset)?;
+                let segment = self.io.segments.append_file(first_offset)?;
                 let at = first_offset % crate::SEGMENT_BYTES;
                 let slices = group_indices.iter().flat_map(|&idx| {
                     let pad = (plan.planned[idx].1 - plan.sizes[idx]) as usize;
@@ -271,11 +272,11 @@ impl Shard {
                     frames::write(&segment, at, slices)?;
                     segment.observe_journal_phase(JournalPhase::Payload, || segment.sync_data())?;
                 }
-                self.payload_barriers.fetch_add(1, Ordering::Relaxed);
+                self.barriers.payload.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             })();
             if let Err(error) = stage_result {
-                self.fenced.store(true, Ordering::Release);
+                self.sync.fenced.store(true, Ordering::Release);
                 return Err(error);
             }
             pos = end_pos;
@@ -287,7 +288,7 @@ impl Shard {
 
         let (records, running_cut) = self.build_batch_records(items, plan)?;
         if let Err(e) = self.write_approval_batch(&records) {
-            self.fenced.store(true, Ordering::Release);
+            self.sync.fenced.store(true, Ordering::Release);
             return Err(Error::OutcomeUnknown(format!(
                 "shard publication may have reached storage: {e}"
             )));
@@ -333,13 +334,41 @@ impl Shard {
 
     pub(super) fn write_approval_batch(&self, records: &[RecordData<'_>]) -> std::io::Result<()> {
         #[cfg(test)]
-        if self.fail_proof_write.swap(false, Ordering::AcqRel) {
+        if self.barriers.fail_proof_write.swap(false, Ordering::AcqRel) {
             return Err(std::io::Error::other("injected proof write failure"));
         }
-        let result = proof::publish_batch(&self.log, records);
+        let result = proof::publish_batch(&self.io.log, records);
         if result.is_ok() {
-            self.proof_barriers.fetch_add(1, Ordering::Relaxed);
+            self.barriers.proof.fetch_add(1, Ordering::Relaxed);
         }
         result
     }
+}
+
+fn fill_fused_payload_buf(
+    items: &[BatchPayload<'_>],
+    plan: &BatchPlan,
+    payload_buf: &mut [u8],
+    expected_len: usize,
+) {
+    let mut dst = 0usize;
+    for &idx in &plan.non_empty[..plan.non_empty_len] {
+        let item = &items[idx];
+        if !item.descriptor.is_empty() {
+            let end = dst + item.descriptor.len();
+            payload_buf[dst..end].copy_from_slice(item.descriptor);
+            dst = end;
+        }
+        for frame in item.frames {
+            let end = dst + frame.len();
+            payload_buf[dst..end].copy_from_slice(frame);
+            dst = end;
+        }
+        let pad = (plan.planned[idx].1 - plan.sizes[idx]) as usize;
+        if pad != 0 {
+            payload_buf[dst..dst + pad].fill(0);
+            dst += pad;
+        }
+    }
+    debug_assert_eq!(dst, expected_len);
 }

@@ -28,6 +28,7 @@ impl Store {
         }
         let active_cursors = self
             .inner
+            .reads
             .published
             .load()
             .as_ref()
@@ -59,6 +60,7 @@ impl Store {
             }
         }
         self.inner
+            .reclaim
             .pending_free_count
             .store(queue.len() as u64, Ordering::Release);
         Ok(newly_queued)
@@ -75,7 +77,13 @@ impl Store {
         if self.is_fenced() {
             return Err(fenced());
         }
-        if self.inner.pending_free_count.load(Ordering::Acquire) == 0 {
+        if self
+            .inner
+            .reclaim
+            .pending_free_count
+            .load(Ordering::Acquire)
+            == 0
+        {
             return Ok(OnlineReclaimStats::default());
         }
 
@@ -156,6 +164,7 @@ impl Store {
                     self.inner.finish_online_commit(&group, Ok(()), None)?;
                     if let Ok(free) = group.pending_free_segments() {
                         self.inner
+                            .reclaim
                             .last_pending_free_segments
                             .store(free, Ordering::Relaxed);
                     }
@@ -176,6 +185,7 @@ impl Store {
                 queue.remove(&seg);
             }
             self.inner
+                .reclaim
                 .pending_free_count
                 .store(queue.len() as u64, Ordering::Release);
         }
@@ -205,20 +215,25 @@ impl Store {
 
     /// Segments currently queued in the epoch-deferred `pending_free` buffer awaiting reader release.
     pub fn queued_pending_free_segments(&self) -> u64 {
-        self.inner.pending_free_count.load(Ordering::Acquire)
+        self.inner
+            .reclaim
+            .pending_free_count
+            .load(Ordering::Acquire)
     }
 
     /// Previously allocated segments already marked reusable in the active on-disk free-segment bank.
     pub fn reusable_free_segments(&self) -> u64 {
-        if let Some(view) = self.inner.published.load().as_ref()
+        if let Some(view) = self.inner.reads.published.load().as_ref()
             && let Ok(count) = view.reader.pending_free_segments()
         {
             self.inner
+                .reclaim
                 .last_pending_free_segments
                 .store(count, Ordering::Relaxed);
             return count;
         }
         self.inner
+            .reclaim
             .last_pending_free_segments
             .load(Ordering::Relaxed)
     }

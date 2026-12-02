@@ -262,7 +262,7 @@ fn remove_if_present(path: &Path) -> Result<bool> {
 
 impl Store {
     pub(super) fn bind_journal_segments(&self, segments: Arc<Segments>) -> Result<()> {
-        self.inner.journal_segments[usize::from(segments.identity.shard)]
+        self.inner.journal.segments[usize::from(segments.identity.shard)]
             .set(segments)
             .map_err(|_| corrupt("journal segment address space is already bound"))
     }
@@ -283,7 +283,8 @@ impl crate::Maintenance<'_> {
         let mut removed = 0;
         for segments in store
             .inner
-            .journal_segments
+            .journal
+            .segments
             .iter()
             .filter_map(|slot| slot.get())
         {
@@ -295,7 +296,8 @@ impl crate::Maintenance<'_> {
 
 impl crate::transaction::Inner {
     pub(crate) fn journal_segment_bytes(&self, address: Address) -> Result<u64> {
-        self.journal_segments
+        self.journal
+            .segments
             .get(index(address.device))
             .and_then(|slot| slot.get())
             .ok_or_else(|| corrupt("journal segment address space is unbound"))?
@@ -303,7 +305,7 @@ impl crate::transaction::Inner {
     }
 
     pub(crate) fn read_journal_segment(&self, address: Address, output: &mut [u8]) -> Result<()> {
-        self.journal_segments[index(address.device)]
+        self.journal.segments[index(address.device)]
             .get()
             .ok_or_else(|| corrupt("journal segment address space is unbound"))?
             .read_address(address, output)

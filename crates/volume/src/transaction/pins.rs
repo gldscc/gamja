@@ -278,7 +278,7 @@ impl Store {
             // Fail closed if fenced or admission is poisoned so callers never assume zero active readers.
             return Some(0);
         }
-        self.inner.read_views.min_active_reader_gen()
+        self.inner.reads.views.min_active_reader_gen()
     }
 
     pub(super) fn min_active_reader_gen_checked(&self) -> Result<Option<u64>> {
@@ -289,7 +289,7 @@ impl Store {
             self.inner.fenced.store(true, Ordering::Release);
             return Err(super::lock_error());
         }
-        Ok(self.inner.read_views.min_active_reader_gen())
+        Ok(self.inner.reads.views.min_active_reader_gen())
     }
 
     /// Age in seconds of the oldest currently pinned un-revoked read `Snapshot` (`0` if none active).
@@ -297,7 +297,10 @@ impl Store {
         if self.is_fenced() || self.inner.admission.is_poisoned() {
             return 0;
         }
-        self.inner.read_views.oldest_pinned_age_secs(Instant::now())
+        self.inner
+            .reads
+            .views
+            .oldest_pinned_age_secs(Instant::now())
     }
 
     /// Count active un-revoked read snapshots whose age at `now` exceeds the effective pin TTL
@@ -307,7 +310,7 @@ impl Store {
             return 0;
         }
         let ttl = self.snapshot_pin_policy().effective_ttl(disk_usage_pct);
-        self.inner.read_views.count_expired_pins(now, ttl)
+        self.inner.reads.views.count_expired_pins(now, ttl)
     }
 
     /// Revoke zombie read `Snapshot` pins exceeding their effective TTL for `disk_usage_pct`.
@@ -326,11 +329,11 @@ impl Store {
             return 0;
         }
         let ttl = self.snapshot_pin_policy().effective_ttl(disk_usage_pct);
-        let expired = self.inner.read_views.expire_stale_pins(now, ttl);
+        let expired = self.inner.reads.views.expire_stale_pins(now, ttl);
         if expired > 0 {
             // Barrier: wait for all in-flight physical reads across every epoch shard to complete
             // so no revoked snapshot can ever observe a subsequently reclaimed extent.
-            for shard in &self.inner.read_epoch {
+            for shard in &self.inner.reads.epoch {
                 let barrier = shard.0.write();
                 drop(barrier);
             }

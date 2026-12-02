@@ -125,127 +125,9 @@ impl TableEngine {
 
         let default_nprobe = nlist.clamp(1, 8);
         let nprobe = spec.req_nprobe.unwrap_or(default_nprobe).min(nlist).max(1);
-
-        if let Some(pk) = spec.target_pk {
-            let pk_ord = pk.encode_order_key()?;
-            let Some(pk_entry) = cached.pk_index.get(&pk_ord) else {
-                return Ok(None);
-            };
-            if shadowed.is_empty() {
-                let search_k = spec
-                    .top_k
-                    .saturating_mul(spec.filter_multiplier)
-                    .min(pk_entry.vec_ids.len())
-                    .max(1);
-                let allow_id = build_allow_id(&cached, Some(pk_ord), None, spec.bitset);
-                let (hits, probed) = self.run_spfresh_search(
-                    snap,
-                    &cached,
-                    SpfreshRunSpec {
-                        table_id: spec.table_id,
-                        vidx_id: spec.vidx_id,
-                        query: spec.query,
-                        params: SearchParams {
-                            k: search_k,
-                            nprobe,
-                            oversample: spec.oversample,
-                        },
-                        candidate_lists: Some(&pk_entry.lists),
-                        allow_id,
-                    },
-                )?;
-                return Ok(Some(SpfreshScanResult {
-                    cached,
-                    hits,
-                    probed,
-                }));
-            }
-
-            let shadowed_ids = resolve_shadowed_ids(snap, spec.table_id, spec.vidx_id, shadowed)?;
-            let mut active_count = 0usize;
-            let mut active_lists = Vec::with_capacity(pk_entry.lists.len());
-            for (&vid, &lid) in pk_entry.vec_ids.iter().zip(&pk_entry.vec_lists) {
-                if !shadowed_ids.contains(&vid) {
-                    active_count += 1;
-                    active_lists.push(lid);
-                }
-            }
-            if active_count == 0 {
-                return Ok(None);
-            }
-            active_lists.sort_unstable();
-            active_lists.dedup();
-            let search_k = spec
-                .top_k
-                .saturating_mul(spec.filter_multiplier)
-                .min(active_count)
-                .max(1);
-            let allow_id = build_allow_id(&cached, Some(pk_ord), Some(shadowed_ids), spec.bitset);
-            let (hits, probed) = self.run_spfresh_search(
-                snap,
-                &cached,
-                SpfreshRunSpec {
-                    table_id: spec.table_id,
-                    vidx_id: spec.vidx_id,
-                    query: spec.query,
-                    params: SearchParams {
-                        k: search_k,
-                        nprobe,
-                        oversample: spec.oversample,
-                    },
-                    candidate_lists: Some(&active_lists),
-                    allow_id,
-                },
-            )?;
-            return Ok(Some(SpfreshScanResult {
-                cached,
-                hits,
-                probed,
-            }));
-        }
-
-        if !shadowed.is_empty() && shadowed.len() <= 1024 {
-            let shadowed_ids = resolve_shadowed_ids(snap, spec.table_id, spec.vidx_id, shadowed)?;
-            let remaining = total_vecs.saturating_sub(shadowed_ids.len());
-            if remaining == 0 {
-                return Ok(None);
-            }
-            let search_k = spec
-                .top_k
-                .saturating_mul(spec.filter_multiplier)
-                .min(remaining)
-                .max(1);
-            let allow_id = build_allow_id(&cached, None, Some(shadowed_ids), spec.bitset);
-            let (hits, probed) = self.run_spfresh_search(
-                snap,
-                &cached,
-                SpfreshRunSpec {
-                    table_id: spec.table_id,
-                    vidx_id: spec.vidx_id,
-                    query: spec.query,
-                    params: SearchParams {
-                        k: search_k,
-                        nprobe,
-                        oversample: spec.oversample,
-                    },
-                    candidate_lists: None,
-                    allow_id,
-                },
-            )?;
-            return Ok(Some(SpfreshScanResult {
-                cached,
-                hits,
-                probed,
-            }));
-        }
-
-        let search_k = spec
-            .top_k
-            .saturating_mul(spec.filter_multiplier)
-            .saturating_add(shadowed.len())
-            .min(total_vecs)
-            .max(spec.top_k.min(total_vecs));
-        let allow_id = build_allow_id(&cached, None, None, spec.bitset);
+        let Some(plan) = plan_spfresh_scan(snap, &cached, &spec, shadowed, total_vecs)? else {
+            return Ok(None);
+        };
         let (hits, probed) = self.run_spfresh_search(
             snap,
             &cached,
@@ -254,12 +136,12 @@ impl TableEngine {
                 vidx_id: spec.vidx_id,
                 query: spec.query,
                 params: SearchParams {
-                    k: search_k,
+                    k: plan.search_k,
                     nprobe,
                     oversample: spec.oversample,
                 },
-                candidate_lists: None,
-                allow_id,
+                candidate_lists: plan.candidate_lists.as_deref(),
+                allow_id: plan.allow_id,
             },
         )?;
         Ok(Some(SpfreshScanResult {
@@ -322,4 +204,92 @@ impl TableEngine {
         }
         Ok((hits, probed))
     }
+}
+
+struct SpfreshScanPlan {
+    search_k: usize,
+    candidate_lists: Option<Vec<PostingListId>>,
+    allow_id: Option<AllowIdFn>,
+}
+
+fn plan_spfresh_scan(
+    snap: &Snapshot,
+    cached: &Arc<CachedSpfreshIndex>,
+    spec: &SpfreshScanSpec<'_>,
+    shadowed: &HashSet<TableKey>,
+    total_vecs: usize,
+) -> Result<Option<SpfreshScanPlan>> {
+    let bitset = spec.bitset.clone();
+    if let Some(pk) = spec.target_pk {
+        let pk_ord = pk.encode_order_key()?;
+        let Some(pk_entry) = cached.pk_index.get(&pk_ord) else {
+            return Ok(None);
+        };
+        if shadowed.is_empty() {
+            let search_k = spec
+                .top_k
+                .saturating_mul(spec.filter_multiplier)
+                .min(pk_entry.vec_ids.len())
+                .max(1);
+            return Ok(Some(SpfreshScanPlan {
+                search_k,
+                candidate_lists: Some(pk_entry.lists.clone()),
+                allow_id: build_allow_id(cached, Some(pk_ord), None, bitset),
+            }));
+        }
+        let shadowed_ids = resolve_shadowed_ids(snap, spec.table_id, spec.vidx_id, shadowed)?;
+        let mut active_count = 0usize;
+        let mut active_lists = Vec::with_capacity(pk_entry.lists.len());
+        for (&vid, &lid) in pk_entry.vec_ids.iter().zip(&pk_entry.vec_lists) {
+            if !shadowed_ids.contains(&vid) {
+                active_count += 1;
+                active_lists.push(lid);
+            }
+        }
+        if active_count == 0 {
+            return Ok(None);
+        }
+        active_lists.sort_unstable();
+        active_lists.dedup();
+        let search_k = spec
+            .top_k
+            .saturating_mul(spec.filter_multiplier)
+            .min(active_count)
+            .max(1);
+        return Ok(Some(SpfreshScanPlan {
+            search_k,
+            candidate_lists: Some(active_lists),
+            allow_id: build_allow_id(cached, Some(pk_ord), Some(shadowed_ids), bitset),
+        }));
+    }
+
+    if !shadowed.is_empty() && shadowed.len() <= 1024 {
+        let shadowed_ids = resolve_shadowed_ids(snap, spec.table_id, spec.vidx_id, shadowed)?;
+        let remaining = total_vecs.saturating_sub(shadowed_ids.len());
+        if remaining == 0 {
+            return Ok(None);
+        }
+        let search_k = spec
+            .top_k
+            .saturating_mul(spec.filter_multiplier)
+            .min(remaining)
+            .max(1);
+        return Ok(Some(SpfreshScanPlan {
+            search_k,
+            candidate_lists: None,
+            allow_id: build_allow_id(cached, None, Some(shadowed_ids), bitset),
+        }));
+    }
+
+    let search_k = spec
+        .top_k
+        .saturating_mul(spec.filter_multiplier)
+        .saturating_add(shadowed.len())
+        .min(total_vecs)
+        .max(spec.top_k.min(total_vecs));
+    Ok(Some(SpfreshScanPlan {
+        search_k,
+        candidate_lists: None,
+        allow_id: build_allow_id(cached, None, None, bitset),
+    }))
 }
