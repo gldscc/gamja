@@ -238,7 +238,12 @@ impl Identity {
 }
 
 impl<'a> RecordData<'a> {
-    pub(super) fn encode(&self) -> Page {
+    pub(super) fn encode(&self) -> Result<Page> {
+        if self.mutation.len() > MAX_MUTATION_BYTES {
+            return Err(Error::InvalidArgument("publication mutation exceeds page"));
+        }
+        let mutation_len =
+            model::binary::checked_u32_len(self.mutation.len(), "journal_record_mutation")?;
         let mut page = [0; PAGE_BYTES];
         page[..8].copy_from_slice(RECORD_MAGIC);
         page[8..24].copy_from_slice(&self.incarnation);
@@ -246,12 +251,12 @@ impl<'a> RecordData<'a> {
         page[32..40].copy_from_slice(&self.offset.to_be_bytes());
         page[40..48].copy_from_slice(&self.bytes.to_be_bytes());
         page[48..80].copy_from_slice(&self.payload_hash);
-        page[80..84].copy_from_slice(&(self.mutation.len() as u32).to_be_bytes());
+        page[80..84].copy_from_slice(&mutation_len.to_be_bytes());
         page[84..92].copy_from_slice(&self.batch_start.to_be_bytes());
         page[92..94].copy_from_slice(&self.batch_len.to_be_bytes());
         // Bytes 94..96 are reserved zero padding.
         page[MUTATION..MUTATION + self.mutation.len()].copy_from_slice(&self.mutation);
-        seal(page)
+        Ok(seal(page))
     }
 }
 
@@ -302,5 +307,29 @@ impl Record {
             return Err(corrupt("invalid publication range or sequence"));
         }
         Ok(Some(record))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_encode_rejects_oversized_mutation_without_truncation() {
+        let oversized = vec![0xAB; MAX_MUTATION_BYTES + 1];
+        let record = RecordData {
+            incarnation: [1; 16],
+            offset: HEADER,
+            bytes: 0,
+            payload_hash: [2; 32],
+            mutation: Cow::Borrowed(&oversized),
+            batch_start: 1,
+            batch_len: 1,
+            cut: Cursor {
+                sequence: 1,
+                tail: HEADER,
+            },
+        };
+        assert!(matches!(record.encode(), Err(Error::InvalidArgument(_))));
     }
 }

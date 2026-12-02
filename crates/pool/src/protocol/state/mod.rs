@@ -28,7 +28,10 @@ impl Records {
             return Err(Error::InvalidArgument("invalid protocol scope"));
         }
         let mut prefix = b"\x81pool/protocol/v1/".to_vec();
-        prefix.push(scope.len() as u8);
+        prefix.push(model::binary::checked_u8_len(
+            scope.len(),
+            "protocol_scope",
+        )?);
         prefix.extend(scope.as_bytes());
         prefix.push(0);
         let records = Self {
@@ -238,7 +241,9 @@ impl StateStore for Records {
         row.extend(receipt.content_hash.0);
         row.extend(receipt.logical_bytes.to_be_bytes());
         row.extend(object.generation.to_be_bytes());
-        row.extend((body_key.len() as u16).to_be_bytes());
+        row.extend(
+            model::binary::checked_u16_len(body_key.len(), "protocol_body_key")?.to_be_bytes(),
+        );
         row.extend(body_key.as_bytes());
         self.store
             .transaction_wait(crate::blob::WRITER_WAIT, |tx| {

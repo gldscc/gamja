@@ -23,10 +23,11 @@ pub(super) fn corrupt(message: &str) -> Error {
 
 pub(super) fn encode_descriptor(object: &ObjectInfo, encoded: &EncodedBlob) -> Result<Vec<u8>> {
     let object = encode_publication_result(object)?;
+    let object_len = model::binary::checked_u32_len(object.len(), "journal_object_descriptor")?;
     let mut bytes = Vec::with_capacity(4 + object.len() + encoded.chunks.len() * FRAME_BYTES);
-    bytes.extend((object.len() as u32).to_be_bytes());
+    bytes.extend(object_len.to_be_bytes());
     bytes.extend(object);
-    Frame::encode_specs(encoded, &mut bytes);
+    Frame::encode_specs(encoded, &mut bytes)?;
     Ok(bytes)
 }
 
@@ -60,13 +61,15 @@ pub(super) fn descriptor_parts(bytes: &[u8]) -> Result<(&[u8], &[[u8; FRAME_BYTE
 }
 
 impl Entry {
-    pub fn mutation(key: [u8; 32], description: &[u8]) -> [u8; MUTATION_BYTES] {
+    pub fn mutation(key: [u8; 32], description: &[u8]) -> Result<[u8; MUTATION_BYTES]> {
+        let description_len =
+            model::binary::checked_u32_len(description.len(), "journal_entry_description")?;
         let mut mutation = [0; MUTATION_BYTES];
         mutation[..4].copy_from_slice(super::OBJ2_MAGIC);
         mutation[4..36].copy_from_slice(&key);
-        mutation[36..40].copy_from_slice(&(description.len() as u32).to_be_bytes());
+        mutation[36..40].copy_from_slice(&description_len.to_be_bytes());
         mutation[40..].copy_from_slice(blake3::hash(description).as_bytes());
-        mutation
+        Ok(mutation)
     }
 
     pub(super) fn decode_shared(record: &Record, mutation: &[u8]) -> Result<Self> {

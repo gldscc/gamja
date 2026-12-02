@@ -750,3 +750,90 @@ fn readdir_page_cow_overlay_reflects_mutations_and_tombstones() -> Result<()> {
     assert!(after_tomb.eof);
     Ok(())
 }
+
+#[test]
+fn projection_ref_binary_codec_roundtrips_and_rejects_corrupt_or_legacy_json() -> Result<()> {
+    use contracts::unified_view::ProjectionRef;
+
+    let samples = [
+        ProjectionRef {
+            projection_id: ProjectionId::parse("proj-s3-ro")?,
+            export_path: "/lake/s3".into(),
+            source: ProjectionSource::S3Bucket {
+                bucket: "training-data".into(),
+                prefix: "2026/".into(),
+            },
+            mode: ProjectionMode::ReadOnly,
+            rbac: owner_rbac(true),
+            file_count: 42,
+            dir_count: 7,
+            total_bytes: 1_048_576,
+            copied_bytes: 0,
+            created_at_ms: 1_700_000_000_000,
+        },
+        ProjectionRef {
+            projection_id: ProjectionId::parse("proj-oci-cow")?,
+            export_path: "/oci/weights".into(),
+            source: ProjectionSource::OciRepositoryTag {
+                repository: "org/llama".into(),
+                reference: "v3.1".into(),
+            },
+            mode: ProjectionMode::CowBranchOverlay {
+                branch_id: BranchId::parse("exp/proj-oci")?,
+            },
+            rbac: owner_rbac(false),
+            file_count: 3,
+            dir_count: 2,
+            total_bytes: 65_536,
+            copied_bytes: 0,
+            created_at_ms: 1_700_000_009_000,
+        },
+    ];
+
+    for sample in samples {
+        let encoded = keys::encode_projection_ref(&sample)?;
+        assert_eq!(&encoded[..8], b"GJPREF01");
+        assert_eq!(keys::decode_projection_ref(&encoded)?, sample);
+
+        // Legacy JSON payload must be rejected fail-closed.
+        let legacy_json = serde_json::to_vec(&sample).unwrap();
+        assert!(matches!(
+            keys::decode_projection_ref(&legacy_json),
+            Err(Error::Corruption(_))
+        ));
+
+        // Bad magic must fail closed.
+        let mut bad_magic = encoded.clone();
+        bad_magic[0] ^= 0xFF;
+        assert!(matches!(
+            keys::decode_projection_ref(&bad_magic),
+            Err(Error::Corruption(_))
+        ));
+
+        // Wrong version with valid BLAKE3 trailer must fail closed.
+        let mut wrong_ver_body = encoded[8..encoded.len() - 32].to_vec();
+        wrong_ver_body[0..2].copy_from_slice(&2u16.to_be_bytes());
+        let wrong_ver = model::binary::seal_blake3_frame(&encoded[..8], &wrong_ver_body);
+        assert!(matches!(
+            keys::decode_projection_ref(&wrong_ver),
+            Err(Error::Corruption(_))
+        ));
+
+        // Body & BLAKE3 trailer corruption must fail closed.
+        for flip_at in [10, encoded.len() - 1] {
+            let mut corrupted = encoded.clone();
+            corrupted[flip_at] ^= 0x40;
+            assert!(matches!(
+                keys::decode_projection_ref(&corrupted),
+                Err(Error::Corruption(_))
+            ));
+        }
+
+        // Truncated payload must fail closed.
+        assert!(matches!(
+            keys::decode_projection_ref(&encoded[..encoded.len() - 1]),
+            Err(Error::Corruption(_))
+        ));
+    }
+    Ok(())
+}

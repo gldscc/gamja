@@ -101,25 +101,30 @@ impl<T: AsRef<[u8]>> ValueData<T> {
             Self::Packed { .. } => Address::ENCODED_BYTES + 32,
         }
     }
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         match self {
             Self::Inline(bytes) => {
+                let len =
+                    model::binary::checked_u32_len(bytes.as_ref().len(), "tree_inline_value")?;
                 out.push(0);
-                out.extend_from_slice(&(bytes.as_ref().len() as u32).to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
                 out.extend_from_slice(bytes.as_ref());
             }
             Self::External { length, first } => {
+                let len = model::binary::checked_u32_len(*length, "tree_external_value")?;
                 out.push(1);
-                out.extend_from_slice(&(*length as u32).to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
                 out.extend_from_slice(&first.encode());
             }
             Self::Packed { page, digest } => {
+                let len = model::binary::checked_u32_len(PAGE_BYTES, "tree_packed_value")?;
                 out.push(2);
-                out.extend_from_slice(&(PAGE_BYTES as u32).to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
                 out.extend_from_slice(&page.encode());
                 out.extend_from_slice(digest);
             }
         }
+        Ok(())
     }
     pub fn read<R: PageRead + ?Sized>(&self, reader: &R) -> Result<Vec<u8>> {
         match self {
@@ -185,3 +190,27 @@ fn read_packed<R: PageRead + ?Sized>(
 }
 #[cfg(test)]
 std::thread_local! {static INLINE_READ_COPIES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn value_encode_fails_closed_on_u32_length_overflow() {
+        let ext = Value::External {
+            length: (u32::MAX as usize) + 1,
+            first: Address {
+                device: 0,
+                segment: 0,
+                offset: 4096,
+                generation: 1,
+            },
+        };
+        let mut out = Vec::new();
+        assert!(matches!(
+            ext.encode(&mut out),
+            Err(crate::Error::InvalidInput(_))
+        ));
+    }
+}

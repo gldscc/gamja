@@ -2,6 +2,7 @@
 //! Storage-Native Auto-RAG domain contracts, SSRF-validated embed endpoint config,
 //! policy bounds, incremental chunk tracking, and DLQ records.
 
+pub mod codec;
 mod ssrf;
 
 #[cfg(feature = "control")]

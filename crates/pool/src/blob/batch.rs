@@ -291,10 +291,14 @@ pub(crate) fn append_and_publish(
                     .payload
                     .as_ref()
                     .ok_or_else(|| format::corrupt("new native chunk lacks encoded payload"))?;
+                let stored_len = model::binary::checked_u32_len(
+                    payload.as_slice().len(),
+                    "blob_chunk_stored_bytes",
+                )?;
                 (
                     tx.append_bytes(payload.as_slice())?,
                     payload.codec(),
-                    payload.as_slice().len() as u32,
+                    stored_len,
                 )
             };
             entry.location = Some(Locator {

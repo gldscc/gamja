@@ -259,7 +259,8 @@ impl Block {
         }
         let mut bytes = [0; Self::MAX_ENCODED_BYTES];
         let length = Self::encoded_len(items.len());
-        bytes[..2].copy_from_slice(&[1, items.len() as u8]);
+        let item_count = model::binary::checked_u8_len(items.len(), "manifest_block_items")?;
+        bytes[..2].copy_from_slice(&[1, item_count]);
         for (entry, item) in bytes[2..length]
             .as_chunks_mut::<12>()
             .0
@@ -315,4 +316,21 @@ pub(crate) fn handle(b: &[u8]) -> Result<u64> {
         return Err(corrupt("zero native handle"));
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_encode_fails_closed_when_item_count_exceeds_bound() {
+        let items = vec![
+            Item {
+                handle: 1,
+                length: 64,
+            };
+            usize::from(u8::MAX) + 1
+        ];
+        assert!(matches!(Block::encode(&items), Err(Error::Corruption(_))));
+    }
 }

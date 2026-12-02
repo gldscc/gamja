@@ -3,10 +3,13 @@
 
 use contracts::auto_rag::{
     AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX,
-    AutoRagDlqEntry, AutoRagObjectEvent, AutoRagPolicy, AutoRagStats, DocChunkIndexRecord,
+    AutoRagPolicy, AutoRagStats, DocChunkIndexRecord,
+    codec::{
+        AutoRagDlqRecord, decode_chunk_index, decode_dlq_record, decode_policy, decode_stats,
+        encode_policy, encode_stats,
+    },
 };
 use model::{Error, Result};
-use serde::{Deserialize, Serialize};
 use volume::{
     Snapshot, Transaction,
     extent::{EXTENT_REF_PREFIX, ExtentRef},
@@ -19,12 +22,6 @@ const INLINE_TAG: u8 = 0;
 const EXTENT_TAG: u8 = 1;
 const INLINE_THRESHOLD_BYTES: usize = 48 * 1024;
 const EXTENT_FLAG_AUTO_RAG: u32 = 0x5241;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct PersistedDlqRecord {
-    pub(crate) entry: AutoRagDlqEntry,
-    pub(crate) event: AutoRagObjectEvent,
-}
 
 pub(crate) fn policy_key(policy_id: &str) -> Vec<u8> {
     [AUTO_RAG_POLICY_PREFIX, policy_id.as_bytes()].concat()
@@ -86,8 +83,7 @@ pub(crate) fn ext_dlq_key(policy_id: &str, entry_id: &str) -> Vec<u8> {
     .concat()
 }
 
-pub(crate) fn encode_json_inline<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(value).map_err(|e| Error::Backend(Box::new(e)))?;
+fn check_inline_bound(bytes: Vec<u8>) -> Result<Vec<u8>> {
     if bytes.len() > MAX_VALUE_BYTES {
         return Err(Error::InvalidArgument(
             "serialized Auto-RAG metadata exceeds Store max value bytes",
@@ -96,8 +92,12 @@ pub(crate) fn encode_json_inline<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(crate) fn decode_json_inline<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T> {
-    serde_json::from_slice(bytes).map_err(|e| Error::Corruption(format!("invalid rag json: {e}")))
+pub(crate) fn encode_policy_inline(policy: &AutoRagPolicy) -> Result<Vec<u8>> {
+    check_inline_bound(encode_policy(policy)?)
+}
+
+pub(crate) fn encode_stats_inline(stats: &AutoRagStats) -> Result<Vec<u8>> {
+    check_inline_bound(encode_stats(stats)?)
 }
 
 pub(crate) fn write_tagged_bytes_tx(
@@ -133,24 +133,29 @@ pub(crate) fn delete_tagged_tx(tx: &mut Transaction<'_>, key: &[u8], ext_key: &[
     tx.delete(ext_key)
 }
 
-pub(crate) fn read_tagged_json_snap<T: for<'de> Deserialize<'de>>(
+fn read_tagged_bytes_snap<T>(
     snap: &Snapshot,
     raw: &[u8],
+    decode: fn(&[u8]) -> Result<T>,
 ) -> Result<T> {
     let Some((&tag, rest)) = raw.split_first() else {
         return Err(Error::Corruption("empty tagged Auto-RAG record".into()));
     };
     match tag {
-        INLINE_TAG => decode_json_inline(rest),
+        INLINE_TAG => decode(rest),
         EXTENT_TAG => {
             let ext_raw = snap.get(rest)?.ok_or(Error::NotFound)?;
             let ext = ExtentRef::decode(&ext_raw)?;
             let mut buf = vec![0u8; ext.byte_len as usize];
             snap.read_bytes(ext.address, &mut buf)?;
-            decode_json_inline(&buf)
+            decode(&buf)
         }
         _ => Err(Error::Corruption("unknown Auto-RAG record tag".into())),
     }
+}
+
+pub(crate) fn read_tagged_dlq_snap(snap: &Snapshot, raw: &[u8]) -> Result<AutoRagDlqRecord> {
+    read_tagged_bytes_snap(snap, raw, decode_dlq_record)
 }
 
 pub(crate) fn load_idx_snap(
@@ -161,14 +166,18 @@ pub(crate) fn load_idx_snap(
 ) -> Result<Option<DocChunkIndexRecord>> {
     let key = idx_key(policy_id, bucket, object_key);
     match snap.get(&key)? {
-        Some(raw) => Ok(Some(read_tagged_json_snap(snap, &raw)?)),
+        Some(raw) => Ok(Some(read_tagged_bytes_snap(
+            snap,
+            &raw,
+            decode_chunk_index,
+        )?)),
         None => Ok(None),
     }
 }
 
 pub(crate) fn load_stats_snap(snap: &Snapshot, policy_id: &str) -> Result<AutoRagStats> {
     match snap.get(&stats_key(policy_id))? {
-        Some(raw) => decode_json_inline(&raw),
+        Some(raw) => decode_stats(&raw),
         None => Ok(AutoRagStats {
             policy_id: policy_id.to_owned(),
             ..AutoRagStats::default()
@@ -178,7 +187,7 @@ pub(crate) fn load_stats_snap(snap: &Snapshot, policy_id: &str) -> Result<AutoRa
 
 pub(crate) fn load_stats_tx(tx: &mut Transaction<'_>, policy_id: &str) -> Result<AutoRagStats> {
     match tx.get(&stats_key(policy_id))? {
-        Some(raw) => decode_json_inline(&raw),
+        Some(raw) => decode_stats(&raw),
         None => Ok(AutoRagStats {
             policy_id: policy_id.to_owned(),
             ..AutoRagStats::default()
@@ -187,13 +196,13 @@ pub(crate) fn load_stats_tx(tx: &mut Transaction<'_>, policy_id: &str) -> Result
 }
 
 pub(crate) fn save_stats_tx(tx: &mut Transaction<'_>, stats: &AutoRagStats) -> Result<()> {
-    let encoded = encode_json_inline(stats)?;
+    let encoded = encode_stats_inline(stats)?;
     tx.put(&stats_key(&stats.policy_id), &encoded)
 }
 
 pub(crate) fn load_policy_snap(snap: &Snapshot, policy_id: &str) -> Result<Option<AutoRagPolicy>> {
     match snap.get(&policy_key(policy_id))? {
-        Some(raw) => Ok(Some(decode_json_inline(&raw)?)),
+        Some(raw) => Ok(Some(decode_policy(&raw)?)),
         None => Ok(None),
     }
 }

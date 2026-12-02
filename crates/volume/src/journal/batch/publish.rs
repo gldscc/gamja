@@ -105,7 +105,11 @@ impl Shard {
                 return Err(error);
             }
         };
-        proof::encode_batch_into(&records, proof_buf.as_mut_slice());
+        if let Err(error) = proof::encode_batch_into(&records, proof_buf.as_mut_slice()) {
+            self.aligned_pool.checkin(payload_buf);
+            self.aligned_pool.checkin(proof_buf);
+            return Err(error);
+        }
 
         let seg_at = first_offset % crate::SEGMENT_BYTES;
         let start_slot = proof_slot(records[0].sequence()) as usize;

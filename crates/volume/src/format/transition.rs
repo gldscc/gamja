@@ -38,7 +38,14 @@ pub struct Record {
     pub root_digest: [u8; 32],
 }
 impl Record {
-    pub fn encode(&self) -> [u8; PAGE_BYTES] {
+    pub fn encode(&self) -> Result<[u8; PAGE_BYTES]> {
+        let name = self.source.as_bytes();
+        if name.is_empty() || name.len() > MAX_SOURCE_BYTES {
+            return Err(Error::InvalidArgument(
+                "replacement source path exceeds transition record bound",
+            ));
+        }
+        let name_len = model::binary::checked_u16_len(name.len(), "transition_source")?;
         let mut p = base(MAGIC);
         put32(&mut p, 12, self.phase as u32);
         put32(&mut p, 16, self.header.id);
@@ -52,14 +59,13 @@ impl Record {
         put64(&mut p, 88, self.tail);
         put64(&mut p, 96, self.header.initial_capacity);
         p[104..136].copy_from_slice(&self.root_digest);
-        let name = self.source.as_bytes();
-        p[136..138].copy_from_slice(&(name.len() as u16).to_be_bytes());
+        p[136..138].copy_from_slice(&name_len.to_be_bytes());
         let extension = SOURCE_AT + name.len();
         p[SOURCE_AT..extension].copy_from_slice(name);
         if let Some(anchor) = self.original_path_hash {
             p[extension..extension + anchor.len()].copy_from_slice(&anchor);
         }
-        checksum(p)
+        Ok(checksum(p))
     }
     pub fn decode(p: &[u8; PAGE_BYTES]) -> Result<Self> {
         verify(p, MAGIC)?;
@@ -190,7 +196,7 @@ mod tests {
             (Phase::ActivatedTarget, 3),
         ] {
             record.phase = phase;
-            let page = record.encode();
+            let page = record.encode()?;
             assert_eq!(get32(&page, 12)?, wire);
             assert_eq!(Record::decode(&page)?, record);
             assert!(pending.same_transfer(&record));
@@ -205,12 +211,20 @@ mod tests {
         assert!(!pending.same_transfer(&record));
         assert!(!pending.matches_retired_source(&record));
 
-        let mut page = record.encode();
+        let mut page = record.encode()?;
         put32(&mut page, 12, 4);
         assert!(matches!(
             Record::decode(&checksum(page)),
             Err(Error::Corruption(_))
         ));
+
+        let mut oversized = record.clone();
+        oversized.source = "a".repeat(MAX_SOURCE_BYTES + 1);
+        assert!(oversized.encode().is_err());
+
+        let mut overflow_u16 = record;
+        overflow_u16.source = "a".repeat(usize::from(u16::MAX) + 1);
+        assert!(overflow_u16.encode().is_err());
         Ok(())
     }
 }

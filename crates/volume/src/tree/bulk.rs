@@ -123,7 +123,7 @@ impl BulkBuilder {
         if layer.count == 0 {
             layer.min = Some(child.min.clone());
         }
-        child.min.encode(&mut layer.payload);
+        child.min.encode(&mut layer.payload)?;
         layer.payload.extend_from_slice(&child.address.encode());
         layer.count += 1;
         Ok(())

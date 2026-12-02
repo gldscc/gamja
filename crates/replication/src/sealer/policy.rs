@@ -5,6 +5,7 @@ use contracts::{
     },
 };
 use placement::replication::ReplicaTarget;
+use serde::Serialize;
 use std::{
     collections::BTreeSet,
     sync::atomic::{AtomicU64, Ordering},
@@ -12,6 +13,27 @@ use std::{
 };
 
 static SEAL_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Serialize)]
+struct SchemeUpgradeBlockedPayload<'a> {
+    healthy_nodes: usize,
+    single_node_backing_devices: usize,
+    single_node_disk_ec: bool,
+    current_tier2_floor: Option<ErasureScheme>,
+    reason: &'a str,
+    next_upgrade_hint: &'a str,
+}
+
+#[derive(Serialize)]
+struct SchemeUpgradedPayload<'a> {
+    healthy_nodes: usize,
+    single_node_backing_devices: usize,
+    single_node_disk_ec: bool,
+    previous_floor: Option<ErasureScheme>,
+    new_scheme: ErasureScheme,
+    tier1_replicas: usize,
+    next_upgrade_hint: &'a str,
+}
 
 /// Result of resolving [`ErasurePolicy`] against current cluster targets, including any emitted
 /// CloudEvents for scheme upgrades or fail-closed downgrade guard blocks.
@@ -83,6 +105,14 @@ fn build_resolution_events(
     let mut events = Vec::new();
     if let Some(reason) = &resolution.upgrade_blocked_reason {
         let seq = SEAL_EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let payload = SchemeUpgradeBlockedPayload {
+            healthy_nodes,
+            single_node_backing_devices,
+            single_node_disk_ec,
+            current_tier2_floor,
+            reason: reason.as_str(),
+            next_upgrade_hint: resolution.next_upgrade_hint.as_str(),
+        };
         events.push(CloudEvent::new(
             format!("sealer-{now_ms}-{seq}"),
             "gamja-pool/sealer",
@@ -90,19 +120,21 @@ fn build_resolution_events(
             now_ms,
             "tier2-erasure-policy",
             EventSeverity::Warning,
-            serde_json::json!({
-                "healthy_nodes": healthy_nodes,
-                "single_node_backing_devices": single_node_backing_devices,
-                "single_node_disk_ec": single_node_disk_ec,
-                "current_tier2_floor": current_tier2_floor,
-                "reason": reason,
-                "next_upgrade_hint": resolution.next_upgrade_hint,
-            }),
+            serde_json::to_value(payload).unwrap_or(serde_json::Value::Null),
         ));
     } else if let Some(new_scheme) = resolution.tier2_scheme
         && Some(new_scheme) != current_tier2_floor
     {
         let seq = SEAL_EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let payload = SchemeUpgradedPayload {
+            healthy_nodes,
+            single_node_backing_devices,
+            single_node_disk_ec: resolution.single_node_disk_ec,
+            previous_floor: current_tier2_floor,
+            new_scheme,
+            tier1_replicas: resolution.tier1_replicas,
+            next_upgrade_hint: resolution.next_upgrade_hint.as_str(),
+        };
         events.push(CloudEvent::new(
             format!("sealer-{now_ms}-{seq}"),
             "gamja-pool/sealer",
@@ -110,15 +142,7 @@ fn build_resolution_events(
             now_ms,
             "tier2-erasure-policy",
             EventSeverity::Info,
-            serde_json::json!({
-                "healthy_nodes": healthy_nodes,
-                "single_node_backing_devices": single_node_backing_devices,
-                "single_node_disk_ec": resolution.single_node_disk_ec,
-                "previous_floor": current_tier2_floor,
-                "new_scheme": new_scheme,
-                "tier1_replicas": resolution.tier1_replicas,
-                "next_upgrade_hint": resolution.next_upgrade_hint,
-            }),
+            serde_json::to_value(payload).unwrap_or(serde_json::Value::Null),
         ));
     }
     events

@@ -47,16 +47,20 @@ pub(crate) struct Header {
     pub used: usize,
 }
 pub(super) fn encode(header: Header, payload: &[u8]) -> Result<[u8; PAGE_BYTES]> {
-    if payload.len() > BODY_BYTES || header.count > u16::MAX as usize {
+    if payload.len() > BODY_BYTES {
         return Err(corrupt("tree page encoding exceeds bounds"));
     }
+    let count =
+        u16::try_from(header.count).map_err(|_| corrupt("tree page encoding exceeds bounds"))?;
+    let used =
+        u16::try_from(payload.len()).map_err(|_| corrupt("tree page encoding exceeds bounds"))?;
     let mut page = [0; PAGE_BYTES];
     page[..8].copy_from_slice(MAGIC);
     page[8..10].copy_from_slice(&VERSION.to_le_bytes());
     page[10] = header.kind;
     page[11] = header.level;
-    page[12..14].copy_from_slice(&(header.count as u16).to_le_bytes());
-    page[14..16].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+    page[12..14].copy_from_slice(&count.to_le_bytes());
+    page[14..16].copy_from_slice(&used.to_le_bytes());
     page[HEADER_BYTES..HEADER_BYTES + payload.len()].copy_from_slice(payload);
     let mut hash = blake3::Hasher::new();
     hash.update(&page[..16]);
@@ -160,5 +164,39 @@ impl<'a> Decoder<'a> {
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_page_encode_fails_closed_on_overflowing_count_or_payload() {
+        assert!(matches!(
+            encode(
+                Header {
+                    kind: LEAF,
+                    level: 0,
+                    count: usize::from(u16::MAX) + 1,
+                    used: 0,
+                },
+                &[],
+            ),
+            Err(Error::Corruption(_))
+        ));
+        let oversized = vec![0u8; BODY_BYTES + 1];
+        assert!(matches!(
+            encode(
+                Header {
+                    kind: LEAF,
+                    level: 0,
+                    count: 1,
+                    used: oversized.len(),
+                },
+                &oversized,
+            ),
+            Err(Error::Corruption(_))
+        ));
     }
 }

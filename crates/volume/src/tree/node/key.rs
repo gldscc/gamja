@@ -138,11 +138,12 @@ impl<T: AsRef<[u8]>> KeyData<T> {
             _ => Ok(self.read(reader)?.cmp(&other.read(reader)?)),
         }
     }
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
         match self {
             Self::Inline(bytes) => {
+                let len = model::binary::checked_u16_len(bytes.as_ref().len(), "tree_inline_key")?;
                 out.push(0);
-                out.extend_from_slice(&(bytes.as_ref().len() as u16).to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
                 out.extend_from_slice(bytes.as_ref());
             }
             Self::External {
@@ -150,12 +151,14 @@ impl<T: AsRef<[u8]>> KeyData<T> {
                 digest,
                 first,
             } => {
+                let len = model::binary::checked_u16_len(*length, "tree_external_key")?;
                 out.push(1);
-                out.extend_from_slice(&(*length as u16).to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
                 out.extend_from_slice(digest);
                 out.extend_from_slice(&first.encode());
             }
         }
+        Ok(())
     }
     pub fn visit<R: PageRead + ?Sized>(
         &self,
@@ -182,3 +185,35 @@ impl<T: AsRef<[u8]>> KeyData<T> {
 }
 #[cfg(test)]
 std::thread_local! {static INLINE_READ_COPIES: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_encode_fails_closed_on_u16_length_overflow() {
+        let over_u16 = usize::from(u16::MAX) + 1;
+        let ext = Key::External {
+            length: over_u16,
+            digest: [0x11; 32],
+            first: Address {
+                device: 0,
+                segment: 0,
+                offset: 4096,
+                generation: 1,
+            },
+        };
+        let mut out = Vec::new();
+        assert!(matches!(
+            ext.encode(&mut out),
+            Err(crate::Error::InvalidInput(_))
+        ));
+
+        let big = vec![b'k'; over_u16];
+        let inline_ref = KeyRef::Inline(&big);
+        assert!(matches!(
+            inline_ref.encode(&mut out),
+            Err(crate::Error::InvalidInput(_))
+        ));
+    }
+}

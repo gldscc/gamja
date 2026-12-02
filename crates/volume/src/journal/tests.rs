@@ -496,7 +496,7 @@ fn independent_shards_payload_hashing_and_proof_coalescing_checks() -> Result<()
     let [_, second] = offsets(sequence);
     let first_record = shard.record(prior.sequence(), 0)?.unwrap();
     let mut different = shard.record(sequence, 0)?.unwrap();
-    shard.log.write_all_at(&first_record.encode(), second)?;
+    shard.log.write_all_at(&first_record.encode()?, second)?;
     assert_eq!(
         shard
             .record(sequence, prior.sequence())?
@@ -505,7 +505,7 @@ fn independent_shards_payload_hashing_and_proof_coalescing_checks() -> Result<()
         b"second"
     );
     different.mutation.to_mut()[0] ^= 1;
-    shard.log.write_all_at(&different.encode(), second)?;
+    shard.log.write_all_at(&different.encode()?, second)?;
     assert!(
         matches!(shard.record(sequence, prior.sequence()), Err(Error::Corruption(m)) if m == "conflicting journal approval copies")
     );
@@ -903,7 +903,7 @@ fn zero_copy_batch_commit_borrowed_write_and_owned_replay() -> Result<()> {
             && borrowed_a.mutation().as_ptr() == ptr_a
             && borrowed_b.mutation().as_ptr() == ptr_b
     );
-    let decoded_a = Record::decode(&borrowed_a.encode(), shard.identity)?.expect("valid record");
+    let decoded_a = Record::decode(&borrowed_a.encode()?, shard.identity)?.expect("valid record");
     assert!(
         matches!(decoded_a.mutation, Cow::Owned(_))
             && (
