@@ -6,9 +6,13 @@ use super::{
     engine::OnlineGcEngine,
 };
 use crate::gc::{
-    for_each_native_locator,
-    mark::{self, OnlineMarks},
+    Stats, for_each_native_locator,
+    mark::OnlineMarks,
     native,
+    prune::{
+        LocatorAction, classify_locator, is_dead_committed_stage, retired_record,
+        shared_manifest_is_live,
+    },
 };
 use model::{DatasetId, Error, OperationId, Result};
 use std::{collections::BTreeSet, time::Instant};
@@ -16,10 +20,21 @@ use volume::{SegmentRef, Snapshot};
 
 #[derive(Default)]
 pub(super) struct PruneStats {
-    pub(super) pruned_locators: u64,
-    pub(super) relocated_resurrected: u64,
-    pub(super) relocated_bytes: u64,
+    pub(super) gc: Stats,
     pub(super) cas_skipped: u64,
+}
+
+enum DeleteTarget {
+    SharedManifest(Vec<u8>),
+    ManifestBlock(Vec<u8>),
+}
+
+impl DeleteTarget {
+    fn key(&self) -> &[u8] {
+        match self {
+            Self::SharedManifest(key) | Self::ManifestBlock(key) => key,
+        }
+    }
 }
 
 /// Prune dead stages/manifests and dead candidate-segment `(INDEX, LOCATOR)` pairs safely
@@ -75,10 +90,7 @@ pub(super) fn prune_dead_metadata(
         }
         let (dataset, op) = native::decode_stage(row.key())?;
         let stage = native::Stage::decode(row.value())?;
-        if stage.kind != native::StageKind::Committed
-            || marks.get(&mark::operation(dataset, op))?.is_some()
-            || native::retired(snap_mark, dataset, op)?.is_some()
-        {
+        if !is_dead_committed_stage(snap_mark, marks, dataset, op, &stage)? {
             continue;
         }
         dead_stages.push((dataset, op, stage));
@@ -104,7 +116,7 @@ pub(super) fn prune_dead_metadata(
         if !candidate_set.contains(&seg) {
             return Ok(());
         }
-        if marks.get(&mark::chunk(dataset, handle))?.is_some() {
+        if classify_locator(marks, dataset, handle, loc, true)? != LocatorAction::Prune {
             return Ok(());
         }
         dead_locators.push((dataset, handle, loc));
@@ -146,7 +158,6 @@ fn retire_dead_stage_batch(
         let snap_check = engine.store.snapshot()?;
         let g_check = snap_check.generation();
         let resurrected_ops = collect_resurrected_operations(snap_mark, &snap_check, batch)?;
-        // Collect manifest keys to prune (only for non-resurrected unshared/dead-shared bodies).
         let mut ops_to_retire = Vec::new();
         let mut keys_to_delete = Vec::new();
         for (dataset, op, stage) in batch {
@@ -154,18 +165,20 @@ fn retire_dead_stage_batch(
                 stats.cas_skipped += 1;
                 continue;
             }
-            let receipt = stage.receipt(*dataset, *op)?;
-            ops_to_retire.push((*dataset, *op, receipt));
+            let (ret_key, ret_val) = retired_record(*dataset, *op, stage)?;
+            ops_to_retire.push((*dataset, *op, ret_key, ret_val));
             let body = stage.manifest_id(*op);
             let body_still_live = if stage.shared.is_some() {
-                marks.get(&mark::manifest(*dataset, body))?.is_some()
+                shared_manifest_is_live(marks, *dataset, body)?
                     || resurrected_ops.contains(&(*dataset, OperationId(body.0)))
             } else {
                 false
             };
             if !body_still_live {
                 if stage.shared.is_some() {
-                    keys_to_delete.push(native::shared_manifest(*dataset, body).to_vec());
+                    keys_to_delete.push(DeleteTarget::SharedManifest(
+                        native::shared_manifest(*dataset, body).to_vec(),
+                    ));
                 }
                 let prefix = native::manifest_prefix(*dataset, body);
                 let mut export = snap_check.try_clone()?.export(Some(&prefix))?;
@@ -173,8 +186,7 @@ fn retire_dead_stage_batch(
                     if !row.key().starts_with(&prefix) {
                         break;
                     }
-                    keys_to_delete.push(row.key().to_vec());
-                    // Keep each micro-batch strictly bounded below max_write_operations.
+                    keys_to_delete.push(DeleteTarget::ManifestBlock(row.key().to_vec()));
                     if keys_to_delete.len() + ops_to_retire.len()
                         >= engine.store.limits().max_write_operations / 2
                     {
@@ -194,19 +206,27 @@ fn retire_dead_stage_batch(
             tx.abort()?;
             continue;
         }
-        for (dataset, op, receipt) in &ops_to_retire {
+        let mut retired_here = 0usize;
+        for (dataset, op, ret_key, ret_val) in &ops_to_retire {
             let stage_key = native::stage(*dataset, *op);
             if tx.get(&stage_key)?.is_some() {
-                tx.put(
-                    &native::retired_key(*dataset, *op),
-                    &native::encode_retired(receipt),
-                )?;
+                tx.put(ret_key, ret_val)?;
+                retired_here += 1;
             }
         }
-        for key in &keys_to_delete {
-            tx.delete(key)?;
+        for target in &keys_to_delete {
+            tx.delete(target.key())?;
         }
         tx.commit()?;
+        for _ in 0..retired_here {
+            stats.gc.record_retired_operation()?;
+        }
+        for target in &keys_to_delete {
+            match target {
+                DeleteTarget::SharedManifest(_) => stats.gc.record_pruned_shared_manifest()?,
+                DeleteTarget::ManifestBlock(_) => stats.gc.record_pruned_manifest_block()?,
+            }
+        }
         return Ok(());
     }
     stats.cas_skipped += batch.len() as u64;
@@ -278,7 +298,8 @@ fn prune_dead_locator_batch(
             return Ok(());
         }
 
-        let mut pruned_here = 0u64;
+        let mut pruned_locators_here = 0u64;
+        let mut pruned_hashes_here = 0u64;
         for &(dataset, handle, old_loc) in &prune_candidates {
             let loc_key = native::locator(dataset, handle);
             let old_bytes = old_loc.encode();
@@ -289,9 +310,10 @@ fn prune_dead_locator_batch(
                         && idx_val.as_ref() == handle.to_be_bytes().as_slice()
                     {
                         tx.delete(&idx_key)?;
+                        pruned_hashes_here += 1;
                     }
                     tx.delete(&loc_key)?;
-                    pruned_here += 1;
+                    pruned_locators_here += 1;
                 }
                 _ => {
                     stats.cas_skipped += 1;
@@ -299,7 +321,12 @@ fn prune_dead_locator_batch(
             }
         }
         tx.commit()?;
-        stats.pruned_locators = stats.pruned_locators.saturating_add(pruned_here);
+        for _ in 0..pruned_locators_here {
+            stats.gc.record_pruned_locator()?;
+        }
+        for _ in 0..pruned_hashes_here {
+            stats.gc.record_pruned_hash_entry()?;
+        }
         committed_prune = true;
         break;
     }
@@ -313,9 +340,7 @@ fn prune_dead_locator_batch(
     if !to_relocate.is_empty() {
         let total_bytes: u64 = to_relocate.iter().map(|(_, _, _, e)| e.len() as u64).sum();
         bucket.acquire(total_bytes, deadline, &engine.stop)?;
-        let (moved, bytes, skipped) = commit_relocate_batch(engine, &to_relocate)?;
-        stats.relocated_resurrected = stats.relocated_resurrected.saturating_add(moved);
-        stats.relocated_bytes = stats.relocated_bytes.saturating_add(bytes);
+        let skipped = commit_relocate_batch(engine, &to_relocate, &mut stats.gc)?;
         stats.cas_skipped = stats.cas_skipped.saturating_add(skipped);
     }
     Ok(())
@@ -331,7 +356,6 @@ fn collect_resurrected_handles(
     if snap_check.generation() == snap_mark.generation() {
         return Ok(resurrected);
     }
-    // 1. Any new or updated MANIFEST blocks directly expose referenced chunk handles.
     let manifest_prefix = native::kind_prefix(native::MANIFEST);
     snap_check.visit_prefix_changes(snap_mark, &manifest_prefix, |key, value| {
         if let Some(bytes) = value {
@@ -344,8 +368,6 @@ fn collect_resurrected_handles(
         Ok(())
     })?;
 
-    // 2. Any newly added/updated non-aborted STAGE (e.g. a shared-manifest clone) pins all
-    //    handles in its target manifest body.
     let stage_prefix = native::kind_prefix(native::STAGE);
     let mut touched_bodies = Vec::new();
     snap_check.visit_prefix_changes(snap_mark, &stage_prefix, |key, value| {
@@ -402,7 +424,6 @@ fn collect_resurrected_operations(
         resurrected.insert((dataset, OperationId(id.0)));
         Ok(())
     })?;
-    // Also guard against any stage whose namespace/metadata row changed concurrently.
     for (dataset, op, stage) in batch {
         if let Some(cur_bytes) = snap_check.get(&native::stage(*dataset, *op))? {
             if cur_bytes.as_ref() != stage.encode().as_ref() {

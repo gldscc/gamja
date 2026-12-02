@@ -1,0 +1,204 @@
+//! Cycle orchestration, dry-run inspection, and telemetry report publication.
+
+use super::{CompactionSummary, DryRunParams, ReclaimSummary};
+use crate::gc::{
+    mark::{self, OnlineMarks},
+    online::{
+        AdaptiveThresholdTier,
+        engine::{
+            OnlineGcEngine,
+            state::{compute_space_usage_pct, compute_store_disk_usage_pct},
+        },
+    },
+    trace::max_pinned_generation,
+};
+use contracts::agent::{OnlineGcReport, OnlineGcRequest};
+use model::{Error, MutexExt, Result};
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
+use volume::{Address, PAGE_BYTES};
+
+struct CycleTelemetry {
+    tier: AdaptiveThresholdTier,
+    disk_usage_pct: u8,
+    threshold_pct: u8,
+    compact: CompactionSummary,
+    reclaim: ReclaimSummary,
+    reclaimed_segments_total: u64,
+    reclaimed_bytes_total: u64,
+    expired_this_run: u64,
+}
+
+impl OnlineGcEngine {
+    pub(super) fn run_locked(
+        &self,
+        request: OnlineGcRequest,
+        disk_usage_override: Option<u8>,
+    ) -> Result<OnlineGcReport> {
+        let deadline = Instant::now()
+            .checked_add(Duration::from_millis(request.mark_timeout_ms))
+            .ok_or(Error::InvalidArgument("online GC deadline overflow"))?;
+        let check = || -> Result<()> {
+            if self.stop.load(Ordering::Acquire) {
+                return Err(Error::ResourceExhausted("online GC stopped".into()));
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::ResourceExhausted(
+                    "online GC mark/compaction deadline exceeded".into(),
+                ));
+            }
+            Ok(())
+        };
+
+        let initial_usage =
+            disk_usage_override.unwrap_or_else(|| compute_store_disk_usage_pct(&self.store));
+        let mut tier = AdaptiveThresholdTier::for_disk_usage_pct(initial_usage);
+        self.update_pressure_state(initial_usage, tier);
+
+        let (mut reclaimed_segments_total, mut reclaimed_bytes_total, mut expired_this_run) =
+            self.pre_mark_reclaim(request.dry_run, initial_usage)?;
+
+        // Phase 1: Non-Blocking Mark (normal Snapshot(G_mark) + OnlineMarks).
+        check()?;
+        let snap_mark = self.store.snapshot()?;
+        let g_mark = snap_mark.generation();
+        let active_cursors = snap_mark.active_cursor_segments();
+        let mut disk_usage_pct = initial_usage;
+        if disk_usage_override.is_none()
+            && let Ok(space) = snap_mark.space_stats()
+        {
+            disk_usage_pct = compute_space_usage_pct(space);
+            tier = AdaptiveThresholdTier::for_disk_usage_pct(disk_usage_pct);
+            self.update_pressure_state(disk_usage_pct, tier);
+        }
+        let threshold_pct = tier.live_ratio_threshold_pct();
+        let (mut marks, candidates) =
+            self.run_mark_phase(&snap_mark, g_mark, &active_cursors, threshold_pct, &check)?;
+
+        if request.dry_run {
+            let report = self.build_dry_run_report(
+                &snap_mark,
+                &mut marks,
+                DryRunParams {
+                    g_mark,
+                    active_cursors: &active_cursors,
+                    tier,
+                    disk_usage_pct,
+                    threshold_pct,
+                    candidate_count: candidates.len(),
+                },
+            )?;
+            drop(marks);
+            drop(snap_mark);
+            return Ok(report);
+        }
+
+        // Phase 2: CAS Micro-Batch Compaction + Safe Dead-Metadata Pruning.
+        let compact =
+            self.run_compaction_phase(&snap_mark, &mut marks, &candidates, tier, deadline, &check)?;
+
+        // CRITICAL: Drop `snap_mark` and `marks` BEFORE Phase 3 so our own mark snapshot never
+        // pins `min_active_reader_gen` and blocks reclaiming the segments we just retired!
+        drop(marks);
+        drop(snap_mark);
+
+        // Phase 3: Epoch-Deferred Reclamation.
+        let reclaim = self.reclaim_unreachable_segments(g_mark, disk_usage_pct, &check)?;
+        expired_this_run = expired_this_run.saturating_add(reclaim.expired_pins);
+        reclaimed_segments_total =
+            reclaimed_segments_total.saturating_add(reclaim.reclaimed_segments);
+        reclaimed_bytes_total = reclaimed_bytes_total.saturating_add(reclaim.reclaimed_bytes);
+
+        if disk_usage_override.is_none() {
+            let refreshed = compute_store_disk_usage_pct(&self.store);
+            let refreshed_tier = AdaptiveThresholdTier::for_disk_usage_pct(refreshed);
+            self.update_pressure_state(refreshed, refreshed_tier);
+        }
+
+        Ok(self.record_cycle_report(CycleTelemetry {
+            tier,
+            disk_usage_pct,
+            threshold_pct,
+            compact,
+            reclaim,
+            reclaimed_segments_total,
+            reclaimed_bytes_total,
+            expired_this_run,
+        }))
+    }
+
+    fn build_dry_run_report(
+        &self,
+        snap_mark: &volume::Snapshot,
+        marks: &mut OnlineMarks,
+        params: DryRunParams<'_>,
+    ) -> Result<OnlineGcReport> {
+        let max_branch_pin = max_pinned_generation(snap_mark)?;
+        let closed = snap_mark.allocated_closed_segments(params.g_mark)?;
+        let mut retained = params.active_cursors.len() as u64;
+        for seg in &closed {
+            let addr = Address {
+                device: seg.device,
+                segment: seg.segment,
+                generation: seg.generation,
+                offset: PAGE_BYTES as u32,
+            };
+            if max_branch_pin.is_some_and(|pin| seg.generation <= pin)
+                || marks.get(&mark::tree_segment(addr))?.is_some()
+                || marks.get(&mark::segment(addr))?.is_some()
+            {
+                retained = retained.saturating_add(1);
+            }
+        }
+        Ok(OnlineGcReport {
+            ran: false,
+            generation: params.g_mark,
+            free_segments: self.store.pending_free_segments(),
+            retained_segments: retained,
+            reclaimed_bytes: 0,
+            detail: format!(
+                "dry_run: tier={} usage={}% threshold={}% candidates={}",
+                params.tier.as_str(),
+                params.disk_usage_pct,
+                params.threshold_pct,
+                params.candidate_count,
+            ),
+        })
+    }
+
+    fn record_cycle_report(&self, telemetry: CycleTelemetry) -> OnlineGcReport {
+        self.runs_total.fetch_add(1, Ordering::Relaxed);
+        self.reclaimed_bytes_total
+            .fetch_add(telemetry.reclaimed_bytes_total, Ordering::Relaxed);
+        self.compacted_bytes_total
+            .fetch_add(telemetry.compact.compacted_bytes, Ordering::Relaxed);
+        self.compacted_chunks_total
+            .fetch_add(telemetry.compact.compacted_chunks, Ordering::Relaxed);
+
+        let report = OnlineGcReport {
+            ran: true,
+            generation: telemetry.reclaim.final_gen,
+            free_segments: self.store.pending_free_segments(),
+            retained_segments: telemetry.reclaim.retained_segments,
+            reclaimed_bytes: telemetry.reclaimed_bytes_total,
+            detail: format!(
+                "online GC tier={} usage={}% threshold={}% compacted_chunks={} compacted_bytes={} pruned_locators={} retired={} reclaimed_segments={} reclaimed_bytes={} cas_skipped={} expired_pins={}",
+                telemetry.tier.as_str(),
+                telemetry.disk_usage_pct,
+                telemetry.threshold_pct,
+                telemetry.compact.compacted_chunks,
+                telemetry.compact.compacted_bytes,
+                telemetry.compact.pruned_locators,
+                telemetry.reclaim.newly_retired,
+                telemetry.reclaimed_segments_total,
+                telemetry.reclaimed_bytes_total,
+                telemetry.compact.cas_skipped,
+                telemetry.expired_this_run,
+            ),
+        };
+        self.state.lock_or_recover().last_report = Some(report.clone());
+        report
+    }
+}

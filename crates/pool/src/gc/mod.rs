@@ -2,10 +2,12 @@
 mod mark;
 pub mod online;
 pub use online::{AdaptiveThresholdTier, OnlineGcConfig, OnlineGcEngine, OnlineGcSnapshot};
+mod prune;
 mod repack;
 pub use repack::repack_indexed;
 mod rewrite;
 mod trace;
+
 use crate::{Pool, blob::gc as native};
 use model::{Error, Result};
 use volume::{PAGE_BYTES, SEGMENT_BYTES, Snapshot, tree::BulkEstimate};
@@ -17,6 +19,7 @@ pub struct Options {
     /// Relocate payload extents with less than this percentage of live stored chunk bytes.
     pub relocate_below_percent: u8,
 }
+
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -26,6 +29,7 @@ impl Default for Options {
         }
     }
 }
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Stats {
     pub source_generation: u64,
@@ -46,23 +50,58 @@ pub struct Stats {
     pub reclaimed_journal_segments: u64,
     pub physical: volume::device::CollectionStats,
 }
-#[derive(Default)]
-struct Survey {
-    rows: u64,
-    stages: u64,
-    shared_manifests: u64,
-    locators: u64,
-    block_references: u64,
-    extent_refs: u64,
-    estimate: BulkEstimate,
+
+impl Stats {
+    pub(super) fn record_marked_operation(&mut self) -> Result<()> {
+        add(&mut self.marked_operations, 1)
+    }
+
+    pub(super) fn record_marked_shared_manifest(&mut self) -> Result<()> {
+        add(&mut self.marked_shared_manifests, 1)
+    }
+
+    pub(super) fn record_marked_chunk(&mut self) -> Result<()> {
+        add(&mut self.marked_chunks, 1)
+    }
+
+    pub(super) fn record_retired_operation(&mut self) -> Result<()> {
+        add(&mut self.retired_operations, 1)
+    }
+
+    pub(super) fn record_pruned_shared_manifest(&mut self) -> Result<()> {
+        add(&mut self.pruned_shared_manifests, 1)
+    }
+
+    pub(super) fn record_pruned_manifest_block(&mut self) -> Result<()> {
+        add(&mut self.pruned_manifest_blocks, 1)
+    }
+
+    pub(super) fn record_pruned_locator(&mut self) -> Result<()> {
+        add(&mut self.pruned_locators, 1)
+    }
+
+    pub(super) fn record_pruned_hash_entry(&mut self) -> Result<()> {
+        add(&mut self.pruned_hash_entries, 1)
+    }
+
+    pub(super) fn record_copied_chunk(&mut self, bytes: u64) -> Result<()> {
+        add(&mut self.copied_chunks, 1)?;
+        add(&mut self.copied_bytes, bytes)
+    }
+
+    pub(super) fn record_output_row(&mut self) -> Result<()> {
+        add(&mut self.output_rows, 1)
+    }
 }
-fn add(target: &mut u64, value: u64) -> Result<()> {
+
+pub(super) fn add(target: &mut u64, value: u64) -> Result<()> {
     *target = target
         .checked_add(value)
         .ok_or(Error::InvalidArgument("GC counter overflow"))?;
     Ok(())
 }
-fn corrupt(message: &str) -> Error {
+
+pub(super) fn corrupt(message: &str) -> Error {
     Error::Corruption(message.into())
 }
 
@@ -146,6 +185,7 @@ pub fn collect(pool: &Pool, options: Options) -> Result<Stats> {
         collect_with_publish_hook(pool, options, |_| Ok(()))
     })
 }
+
 pub(crate) fn collect_with_publish_hook(
     pool: &Pool,
     options: Options,
@@ -196,15 +236,8 @@ fn collect_marked(
     pool.raw_store().maintenance(|session| {
         let _memory = session.reserve_memory(6 * 1024 * 1024)?;
         let source = session.snapshot()?;
-        let survey = survey(&source)?;
-        let maximum = survey
-            .locators
-            .checked_mul(3)
-            .and_then(|count| count.checked_add(survey.stages))
-            .and_then(|count| count.checked_add(survey.shared_manifests))
-            .and_then(|count| count.checked_add(survey.block_references))
-            .and_then(|count| count.checked_add(survey.extent_refs.saturating_mul(2)))
-            .ok_or(Error::InvalidArgument("GC mark bound overflow"))?;
+        let survey = trace::survey_snapshot(&source, trace::SurveyMode::StrictOffline, &|| Ok(()))?;
+        let maximum = survey.mark_bound(0)?;
         let pages = mark::Marks::pages_for(maximum)?;
         if pages > options.max_mark_pages {
             return Err(Error::ResourceExhausted(
@@ -235,17 +268,32 @@ fn collect_marked(
             scratch_pages: pages,
             ..Default::default()
         };
-        trace::roots(&source, &mut marks, session.group(), &mut stats)?;
-        let has_block_references = survey.block_references != 0;
-        if has_block_references {
-            trace::block_segments(&source, &mut marks, session.group())?;
-        }
-        let relocation = trace::candidate(
-            &source,
-            &marks,
-            options.relocate_below_percent,
-            has_block_references,
-        )?;
+        let trace_outcome = {
+            let mut offline_marks = mark::OfflineMarks {
+                marks: &mut marks,
+                group: session.group(),
+            };
+            trace::live_set(
+                &source,
+                &mut offline_marks,
+                trace::TracePolicy {
+                    verify_payloads: true,
+                    has_block_references: survey.block_references != 0,
+                    check_every: 0,
+                    check: &|| Ok(()),
+                },
+                &mut stats,
+            )?
+        };
+        let relocation = {
+            let mut ro_marks = mark::ReadOnlyMarks(&marks);
+            trace::candidate(
+                &source,
+                &mut ro_marks,
+                options.relocate_below_percent,
+                trace_outcome.has_block_pins,
+            )?
+        };
         let copy_bound = relocation.as_ref().map_or(0, |plan| plan.copy_bound);
         let candidate = relocation.map(|plan| plan.address);
         // Scratch gets its own extents. No temporary mark page may share a final tree extent.
@@ -274,7 +322,9 @@ fn collect_marked(
         before_publish(session.group())?;
         stats.published_generation = session.group().commit(root.root())?;
         stats.reclaimed_journal_segments = reclaim(session, &mut |address| {
-            if has_block_references && marks.get(&mark::pinned_block_segment(address))?.is_some() {
+            if trace_outcome.has_block_pins
+                && marks.get(&mark::pinned_block_segment(address))?.is_some()
+            {
                 return Ok(true);
             }
             if candidate.is_some_and(|chosen| trace::same_segment(chosen, address)) {
@@ -288,97 +338,6 @@ fn collect_marked(
             .collect_segments(|reader, emit| visit_group_payloads(reader, reader.root(), emit))?;
         Ok(stats)
     })
-}
-fn survey(source: &Snapshot) -> Result<Survey> {
-    let mut survey = Survey::default();
-    let mut rows = source.try_clone()?.export(None)?;
-    while let Some(row) = rows.next_row()? {
-        add(&mut survey.rows, 1)?;
-        survey.estimate.add(row.key().len(), row.value().len())?;
-        if crate::block::approval::checkpointed_reference(row.key(), row.value())?.is_some() {
-            add(&mut survey.block_references, 1)?;
-        }
-        if let Some(kind) = row
-            .key()
-            .strip_prefix(native::PREFIX)
-            .and_then(|key| key.first())
-            .copied()
-        {
-            match kind {
-                native::SHARED_MANIFEST => {
-                    native::decode_shared_manifest_key(row.key())?;
-                    native::SharedManifest::decode(row.value())?;
-                    add(&mut survey.shared_manifests, 1)?;
-                }
-                native::STAGE => {
-                    let (dataset, operation) = native::decode_stage(row.key())?;
-                    let stage = native::Stage::decode(row.value())?;
-                    add(&mut survey.stages, 1)?;
-                    if stage.kind == native::StageKind::Committed
-                        && native::retired(source, dataset, operation)?.is_none()
-                    {
-                        survey
-                            .estimate
-                            .add(native::retired_key(dataset, operation).len(), 41)?;
-                    }
-                }
-                native::LOCATOR => {
-                    let (dataset, handle) = native::decode_locator(row.key())?;
-                    native::Locator::decode(dataset, handle, row.value())?;
-                    add(&mut survey.locators, 1)?;
-                }
-                native::INDEX => {
-                    native::decode_index_key(row.key())?;
-                    native::handle(row.value())?;
-                }
-                native::MANIFEST => {
-                    native::decode_manifest_key(row.key())?;
-                    native::Block::decode(row.value())?;
-                }
-                b'v' => {
-                    if row.key().len() != native::PREFIX.len() + 1 || row.value() != native::SCHEMA
-                    {
-                        return Err(corrupt("invalid native Blob schema"));
-                    }
-                }
-                b'o' => {
-                    if row.key().len() != native::PREFIX.len() + 1 || row.value().len() != 16 {
-                        return Err(corrupt("invalid native operation counter"));
-                    }
-                }
-                b'h' => {
-                    if row.key().len() != native::PREFIX.len() + 9 {
-                        return Err(corrupt("invalid native handle counter key"));
-                    }
-                    native::handle(row.value())?;
-                }
-                _ => return Err(corrupt("unknown native Blob physical-reference record")),
-            }
-        } else if row.key().starts_with(volume::extent::EXTENT_REF_PREFIX) {
-            volume::extent::ExtentRef::decode(row.value())?;
-            add(&mut survey.extent_refs, 1)?;
-        } else if row.key().starts_with(native::RETIRED) {
-            let (dataset, operation) = native::decode_retired_key(row.key())?;
-            let receipt = native::decode_retired(dataset, operation, row.value())?;
-            let stage = source
-                .get(&native::stage(dataset, operation))?
-                .ok_or_else(|| corrupt("retired body has no immutable stage identity"))?;
-            let stage = native::Stage::decode(&stage)?;
-            if stage.kind != native::StageKind::Committed
-                || stage.receipt(dataset, operation)? != receipt
-            {
-                return Err(corrupt(
-                    "retired body identity differs from committed stage",
-                ));
-            }
-        }
-    }
-    if source.get(trace::CURSOR)?.is_none() {
-        survey
-            .estimate
-            .add(trace::CURSOR.len(), volume::Address::ENCODED_BYTES)?;
-    }
-    Ok(survey)
 }
 
 /// Allocation-free conservative sweep for low-space recovery. Keeps every currently indexed
