@@ -275,7 +275,7 @@ pub(super) fn run_block(args: &[OsString]) -> Result<()> {
             pool.block_owner(shard_id).retire_volume(volume, epoch)
         }
         [cmd, certificate] if cmd == "peer-writer" => {
-            let cert = read_bounded(Path::new(certificate), 128 * 1024)?;
+            let cert = read_bounded(Path::new(certificate), contracts::validation::MAX_PEM_BYTES)?;
             let id = pki::peer_writer_identity(&cert)?;
             println!("{}", encode_hex(&id));
             Ok(())

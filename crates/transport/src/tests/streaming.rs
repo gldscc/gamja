@@ -3,7 +3,7 @@ use model::Error;
 
 #[test]
 fn streaming_uploads_enforce_wire_frames_limits_and_safe_retries() -> Result<()> {
-    assert_eq!(&Encoder::EMPTY_SUCCESS, b"GAMJAS01\x01\x00\x00");
+    assert_eq!(&Encoder::EMPTY_SUCCESS, b"GJRPCRSP\x01\x00\x00");
     wire::Decoder::response(&Encoder::EMPTY_SUCCESS)?.finish()?;
     let mut b1 = wire::stream::prefix().to_vec();
     b1.extend_from_slice(&wire::stream::data(b"data"));

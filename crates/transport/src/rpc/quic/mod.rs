@@ -148,10 +148,13 @@ mod tests {
             HeaderValue::from_static("application/x-gamja-rpc"),
         );
         h.insert(
-            wire::OBJECT_OWNER_EPOCH_HEADER,
+            contracts::headers::OWNER_EPOCH,
             HeaderValue::from_static("9"),
         );
-        h.insert(wire::OBJECT_SCOPE_HEADER, HeaderValue::from_static("user"));
+        h.insert(
+            contracts::headers::OBJECT_SCOPE,
+            HeaderValue::from_static("user"),
+        );
 
         assert_eq!(
             rpc.send(

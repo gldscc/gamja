@@ -731,7 +731,11 @@ pub async fn start_mock_autopilot_server(
         async move {
             if req.headers().get(http::header::AUTHORIZATION).and_then(|v| v.to_str().ok()) != Some(&format!("Bearer {token}")) { return json_http(401, r#"{"error":"unauthorized"}"#.into()); }
             let (m, path) = (req.method().clone(), req.uri().path().to_owned());
-            let actor = req.headers().get("x-gamja-actor").and_then(|v| v.to_str().ok()).map(str::to_owned);
+            let actor = req
+                .headers()
+                .get(contracts::headers::ACTOR)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
             let body = String::from_utf8_lossy(&req.into_body().collect().await.unwrap().to_bytes()).into_owned();
             cap.lock().unwrap().push((m.to_string(), path.clone(), actor.clone(), body.clone()));
             let act = actor.as_deref().unwrap_or("admin");

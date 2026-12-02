@@ -225,8 +225,14 @@ async fn body_hashes_and_put_buffer_preserve_contracts() {
     assert!(s1.crc32c.is_none() && s1.crc64nvme.is_none());
 
     let mut hdrs = http::HeaderMap::new();
-    hdrs.insert("x-amz-trailer", "x-amz-checksum-crc32c".parse().unwrap());
-    hdrs.insert("x-amz-checksum-algorithm", "CRC64NVME".parse().unwrap());
+    hdrs.insert(
+        contracts::headers::amz::TRAILER,
+        contracts::headers::amz::CHECKSUM_CRC32C.parse().unwrap(),
+    );
+    hdrs.insert(
+        contracts::headers::amz::CHECKSUM_ALGORITHM,
+        "CRC64NVME".parse().unwrap(),
+    );
     let mut h2 = BodyHashes::new(&hdrs, None, None);
     assert!(h2.additional.is_some());
     for part in [&payload[..10], &payload[10..]] {

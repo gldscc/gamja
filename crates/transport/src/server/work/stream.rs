@@ -119,7 +119,7 @@ pub(crate) fn stream(
     stream_response(permit, ReceiverStream::new(receiver))
 }
 
-/// Stream up to `max_length` bytes (`0..=max_length`) framed in `GAMJAB01`.
+/// Stream up to `max_length` bytes (`0..=max_length`) framed in `GJRPCSTM`.
 pub(crate) fn stream_bounded(
     permit: Work,
     max_length: u64,

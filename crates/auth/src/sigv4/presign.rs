@@ -6,6 +6,7 @@ use super::{
     crypto::{hmac_sha256, sha256_hex},
     derive_signing_key,
 };
+use contracts::headers::amz;
 use model::{
     Error, Result,
     encoding::{uri_encode, uri_encode_bytes},
@@ -18,9 +19,9 @@ pub const MAX_PRESIGN_EXPIRES_SECS: u64 = 604_800;
 const RESERVED_PRESIGN_PARAMS: &[&str] = &[
     "x-amz-algorithm",
     "x-amz-credential",
-    "x-amz-date",
+    amz::DATE,
     "x-amz-expires",
-    "x-amz-security-token",
+    amz::SECURITY_TOKEN,
     "x-amz-signature",
     "x-amz-signedheaders",
 ];

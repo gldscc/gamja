@@ -27,7 +27,7 @@ pub(crate) struct State {
     pub objects: Arc<dyn ObjectService>,
     pub records: Arc<dyn StateStore>,
     pub config: Config,
-    pub auth: Arc<dyn Authorizer>,
+    pub auth: Option<Arc<dyn Authorizer>>,
     pub workers: Arc<Semaphore>,
     pub requests: Arc<Semaphore>,
     pub memory: Arc<Semaphore>,
@@ -105,6 +105,12 @@ impl State {
     pub(crate) fn lock_counter(&self) -> MutexGuard<'_, ()> {
         self.counter.lock()
     }
+
+    pub(crate) fn authorizer(&self) -> Result<&dyn Authorizer> {
+        self.auth
+            .as_deref()
+            .ok_or_else(|| Error::new(403, "DENIED", "registry authorization unavailable"))
+    }
 }
 #[derive(Clone)]
 pub struct Gateway {
@@ -114,6 +120,63 @@ pub(crate) struct Memory {
     pub _local: tokio::sync::OwnedSemaphorePermit,
     pub _external: Option<Box<dyn Send>>,
 }
+
+pub(crate) fn init_state(
+    persistent_state: PersistentState,
+    config: Config,
+    auth: Option<Arc<dyn Authorizer>>,
+) -> DomainResult<Arc<State>> {
+    let PersistentState { objects, records } = persistent_state;
+    config.validate()?;
+    if records.load("control")?.is_none() {
+        let bytes = serde_json::to_vec(&Counters::default())
+            .map_err(|e| model::Error::Backend(Box::new(e)))?;
+        match records.apply(&[StateMutation {
+            key: "control".into(),
+            condition: StateCondition::Missing,
+            value: Some(bytes),
+        }]) {
+            Ok(()) | Err(model::Error::Conflict(_)) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    let raw = records
+        .load("control")?
+        .ok_or_else(|| model::Error::Corruption("registry control missing".into()))?;
+    if raw.len() > 1024 {
+        return Err(model::Error::Corruption(
+            "oversized registry control".into(),
+        ));
+    }
+    let counters: Counters = serde_json::from_slice(&raw)
+        .map_err(|_| model::Error::Corruption("registry control invalid".into()))?;
+    if counters.version != 1 {
+        return Err(model::Error::Corruption(
+            "unsupported registry control schema".into(),
+        ));
+    }
+    if counters.uploads > config.max_uploads || counters.bytes > config.max_spool_bytes {
+        return Err(model::Error::ResourceExhausted(
+            "registry persisted quota exceeds configured limits".into(),
+        ));
+    }
+    Ok(Arc::new(State {
+        workers: Arc::new(Semaphore::new(config.storage_workers)),
+        requests: Arc::new(Semaphore::new(config.max_active_requests)),
+        memory: Arc::new(Semaphore::new(config.manifest_memory_bytes)),
+        objects,
+        records,
+        config,
+        auth,
+        inflight_bytes: AtomicU64::new(0),
+        closed: AtomicBool::new(false),
+        uploads: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
+        repositories: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
+        cdc_chunks: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
+        counter: Mutex::new(()),
+    }))
+}
+
 impl Gateway {
     /// Construct a stateless OCI Distribution gateway backed by [`PersistentState`].
     /// Multiple gateway replicas may concurrently share the same [`PersistentState`] without
@@ -123,56 +186,8 @@ impl Gateway {
         config: Config,
         auth: Arc<dyn Authorizer>,
     ) -> DomainResult<Self> {
-        let PersistentState { objects, records } = persistent_state;
-        config.validate()?;
-        if records.load("control")?.is_none() {
-            let bytes = serde_json::to_vec(&Counters::default())
-                .map_err(|e| model::Error::Backend(Box::new(e)))?;
-            match records.apply(&[StateMutation {
-                key: "control".into(),
-                condition: StateCondition::Missing,
-                value: Some(bytes),
-            }]) {
-                Ok(()) | Err(model::Error::Conflict(_)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        let raw = records
-            .load("control")?
-            .ok_or_else(|| model::Error::Corruption("registry control missing".into()))?;
-        if raw.len() > 1024 {
-            return Err(model::Error::Corruption(
-                "oversized registry control".into(),
-            ));
-        }
-        let counters: Counters = serde_json::from_slice(&raw)
-            .map_err(|_| model::Error::Corruption("registry control invalid".into()))?;
-        if counters.version != 1 {
-            return Err(model::Error::Corruption(
-                "unsupported registry control schema".into(),
-            ));
-        }
-        if counters.uploads > config.max_uploads || counters.bytes > config.max_spool_bytes {
-            return Err(model::Error::ResourceExhausted(
-                "registry persisted quota exceeds configured limits".into(),
-            ));
-        }
         Ok(Self {
-            state: Arc::new(State {
-                workers: Arc::new(Semaphore::new(config.storage_workers)),
-                requests: Arc::new(Semaphore::new(config.max_active_requests)),
-                memory: Arc::new(Semaphore::new(config.manifest_memory_bytes)),
-                objects,
-                records,
-                config,
-                auth,
-                inflight_bytes: AtomicU64::new(0),
-                closed: AtomicBool::new(false),
-                uploads: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
-                repositories: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
-                cdc_chunks: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),
-                counter: Mutex::new(()),
-            }),
+            state: init_state(persistent_state, config, Some(auth))?,
         })
     }
 
@@ -326,23 +341,6 @@ mod tests {
         }
     }
 
-    struct AllowAll;
-    #[async_trait::async_trait]
-    impl Authorizer for AllowAll {
-        async fn authorize(
-            &self,
-            _: std::net::IpAddr,
-            _: &http::HeaderMap,
-            _: Option<&str>,
-            _: crate::Action,
-        ) -> DomainResult<Option<String>> {
-            Ok(Some("test".into()))
-        }
-        fn challenge(&self, _: Option<&str>, _: crate::Action) -> String {
-            "Basic realm=\"test\"".into()
-        }
-    }
-
     fn test_state() -> State {
         let config = Config::stateless(DatasetId(1));
         State {
@@ -352,7 +350,7 @@ mod tests {
             objects: Arc::new(NoopObjects),
             records: Arc::new(NoopRecords),
             config,
-            auth: Arc::new(AllowAll),
+            auth: None,
             inflight_bytes: AtomicU64::new(0),
             closed: AtomicBool::new(false),
             uploads: std::array::from_fn(|_| CachePadded::new(Mutex::new(()))),

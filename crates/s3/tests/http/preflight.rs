@@ -201,9 +201,15 @@ async fn content_encoding_copy_aws_chunked_and_native_multipart_reopen() {
         fr.extend(format!("\r\n0\r\n\r\nx-amz-checksum-crc32: {ck}\r\n\r\n").into_bytes());
         let h = [
             ("content-encoding", cod),
-            ("x-amz-content-sha256", "STREAMING-UNSIGNED-PAYLOAD-TRAILER"),
+            (
+                contracts::headers::amz::CONTENT_SHA256,
+                "STREAMING-UNSIGNED-PAYLOAD-TRAILER",
+            ),
             ("x-amz-decoded-content-length", &dec),
-            ("x-amz-trailer", "x-amz-checksum-crc32"),
+            (
+                contracts::headers::amz::TRAILER,
+                contracts::headers::amz::CHECKSUM_CRC32,
+            ),
         ];
         assert_eq!(
             srv.st("PUT", &format!("/test-bucket/{k}"), &fr, &h).await,

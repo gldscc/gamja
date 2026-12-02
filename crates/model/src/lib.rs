@@ -52,6 +52,11 @@ pub const STRIPE_CHUNK_BYTES: usize = 64 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DatasetId(pub u64);
 
+impl DatasetId {
+    /// Reserved dataset identifier for cluster-internal protocol/system metadata.
+    pub const SYSTEM: Self = Self(u64::MAX);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OperationId(pub u128);
 
@@ -240,5 +245,10 @@ mod tests {
             Error::Backend(Box::new(std_io::Error::other("backend"))).http_status(),
             503
         );
+    }
+
+    #[test]
+    fn dataset_id_system_is_max_u64() {
+        assert_eq!(DatasetId::SYSTEM, DatasetId(u64::MAX));
     }
 }

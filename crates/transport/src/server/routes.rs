@@ -580,7 +580,10 @@ mod tests {
     #[test]
     fn route_table_rbac_exhaustive_parity_across_all_roles() {
         let mut state_headers = HeaderMap::new();
-        state_headers.insert(wire::STATE_NS_HEADER, HeaderValue::from_static("identity"));
+        state_headers.insert(
+            contracts::headers::STATE_NS,
+            HeaderValue::from_static("identity"),
+        );
 
         for route in ROUTE_TABLE {
             // Unauthenticated loopback mode succeeds for every known route (with required scope header).

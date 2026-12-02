@@ -4,7 +4,6 @@ use super::{
     registry::ExtensionRbacPolicy,
     routes::{RouteRbacPolicy, RpcRoute},
 };
-use crate::wire;
 use hyper::HeaderMap;
 use model::{DatasetId, Error, Result};
 use pki::{PeerPrincipal, PeerRole};
@@ -200,7 +199,7 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a st
 }
 
 fn extract_object_scope(headers: &HeaderMap) -> Result<String> {
-    match single_header(headers, wire::OBJECT_SCOPE_HEADER)? {
+    match single_header(headers, contracts::headers::OBJECT_SCOPE)? {
         Some(scope) => {
             validate_object_scope(scope)?;
             Ok(scope.to_owned())
@@ -210,14 +209,14 @@ fn extract_object_scope(headers: &HeaderMap) -> Result<String> {
 }
 
 fn extract_state_namespace(headers: &HeaderMap) -> Result<String> {
-    let ns = single_header(headers, wire::STATE_NS_HEADER)?
+    let ns = single_header(headers, contracts::headers::STATE_NS)?
         .ok_or(Error::InvalidArgument("missing x-gamja-state-ns header"))?;
     validate_state_namespace(ns)?;
     Ok(ns.to_owned())
 }
 
 fn extract_optional_dataset(headers: &HeaderMap) -> Result<Option<DatasetId>> {
-    let Some(raw) = single_header(headers, wire::FILES_DATASET_HEADER)? else {
+    let Some(raw) = single_header(headers, contracts::headers::DATASET)? else {
         return Ok(None);
     };
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {

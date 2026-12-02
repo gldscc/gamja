@@ -33,6 +33,7 @@ use consensus::{ConsensusEngine, ConsensusRole};
 use contracts::{
     agent::NodeState,
     controller::{JoinTokenSpec, PeerRole},
+    validation::MAX_PEM_BYTES,
 };
 use failover::FailoverReconciler;
 use gateway_kit::SupervisedWorker;
@@ -64,9 +65,9 @@ impl ControllerNode {
         config.validate()?;
         let _ = ensure_single_node_pki(&config)?;
         let pki_dir = config.pki_dir();
-        let ca_pem = control::read_file(&pki_dir.join("ca.crt"), 128 * 1024)?.to_vec();
-        let cert_pem = control::read_file(&pki_dir.join("tls.crt"), 128 * 1024)?.to_vec();
-        let key_pem = control::read_file(&pki_dir.join("tls.key"), 128 * 1024)?;
+        let ca_pem = control::read_file(&pki_dir.join("ca.crt"), MAX_PEM_BYTES)?.to_vec();
+        let cert_pem = control::read_file(&pki_dir.join("tls.crt"), MAX_PEM_BYTES)?.to_vec();
+        let key_pem = control::read_file(&pki_dir.join("tls.key"), MAX_PEM_BYTES)?;
 
         let store = Arc::new(ControllerStore::open_with_capacity(
             &config.state_dir,

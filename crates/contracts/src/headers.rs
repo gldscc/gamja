@@ -1,0 +1,27 @@
+//! Canonical lowercase HTTP header names shared across gateways, transport, auth, and CLI.
+
+pub const LEADER: &str = "x-gamja-leader";
+pub const BRANCH: &str = "x-gamja-branch";
+pub const AS_OF: &str = "x-gamja-as-of";
+pub const ACTOR: &str = "x-gamja-actor";
+pub const OWNER_EPOCH: &str = "x-gamja-owner-epoch";
+pub const OBJECT_SCOPE: &str = "x-gamja-object-scope";
+pub const STATE_NS: &str = "x-gamja-state-ns";
+pub const DATASET: &str = "x-gamja-dataset";
+
+/// Shared AWS SigV4 / S3 `x-amz-*` HTTP header names (canonical lowercase).
+pub mod amz {
+    pub const DATE: &str = "x-amz-date";
+    pub const SECURITY_TOKEN: &str = "x-amz-security-token";
+    pub const CONTENT_SHA256: &str = "x-amz-content-sha256";
+    pub const TRAILER: &str = "x-amz-trailer";
+    pub const SDK_CHECKSUM_ALGORITHM: &str = "x-amz-sdk-checksum-algorithm";
+    pub const CHECKSUM_ALGORITHM: &str = "x-amz-checksum-algorithm";
+    pub const CHECKSUM_TYPE: &str = "x-amz-checksum-type";
+    pub const CHECKSUM_MODE: &str = "x-amz-checksum-mode";
+    pub const CHECKSUM_CRC32: &str = "x-amz-checksum-crc32";
+    pub const CHECKSUM_CRC32C: &str = "x-amz-checksum-crc32c";
+    pub const CHECKSUM_CRC64NVME: &str = "x-amz-checksum-crc64nvme";
+    pub const CHECKSUM_MD5: &str = "x-amz-checksum-md5";
+    pub const CHECKSUM_SHA256: &str = "x-amz-checksum-sha256";
+}

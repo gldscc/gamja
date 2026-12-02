@@ -328,8 +328,8 @@ pub(crate) async fn sigv4_request(
 
     let mut hdrs = vec![
         ("host", host.as_str()),
-        ("x-amz-content-sha256", ph.as_str()),
-        ("x-amz-date", amz.as_str()),
+        (contracts::headers::amz::CONTENT_SHA256, ph.as_str()),
+        (contracts::headers::amz::DATE, amz.as_str()),
     ];
     if let Some(t) = target {
         hdrs.push(("x-amz-target", t));
@@ -362,8 +362,8 @@ pub(crate) async fn sigv4_request(
             format!("http://{host}{path}"),
         )
         .header("host", &host)
-        .header("x-amz-date", &amz)
-        .header("x-amz-content-sha256", &ph)
+        .header(contracts::headers::amz::DATE, &amz)
+        .header(contracts::headers::amz::CONTENT_SHA256, &ph)
         .header("authorization", auth);
     if let Some(t) = target {
         req = req

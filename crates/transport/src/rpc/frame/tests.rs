@@ -66,7 +66,7 @@ fn gjrpc01_header_and_heads_roundtrip_and_tamper_rejection() {
 
     let mut h = HeaderMap::new();
     h.insert("authorization", "Bearer secret".parse().unwrap());
-    h.insert("x-gamja-owner-epoch", "7".parse().unwrap());
+    h.insert(contracts::headers::OWNER_EPOCH, "7".parse().unwrap());
     let req = RequestHead::from_parts("/v1/objects/write", Some(12345), &h).unwrap();
     let enc = req.encode().unwrap();
     assert_eq!(RequestHead::decode(&enc).unwrap(), (req.clone(), enc.len()));

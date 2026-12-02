@@ -26,9 +26,6 @@ const BASE_SPEC: BaseSpec = BaseSpec {
     port_collision_err: "registry bind and metrics_bind cannot share a port",
 };
 
-/// Matches `pool::SYSTEM_DATASET` (`DatasetId(u64::MAX)`) required by `protocol:registry` scope.
-pub const REGISTRY_SYSTEM_DATASET: DatasetId = DatasetId(u64::MAX);
-
 const fn default_bind() -> SocketAddr {
     loopback_addr(5000)
 }
@@ -138,7 +135,7 @@ impl RegistryStorageLimits {
     }
 
     pub fn build_registry_config(&self, public_origin: String) -> registry::Config {
-        let mut cfg = registry::Config::stateless(REGISTRY_SYSTEM_DATASET);
+        let mut cfg = registry::Config::stateless(DatasetId::SYSTEM);
         cfg.public_origin = Some(public_origin);
         cfg.max_connections = self.stream.max_connections;
         cfg.max_active_requests = self.stream.max_active_requests;

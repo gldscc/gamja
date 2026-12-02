@@ -42,7 +42,7 @@ pub(super) async fn handle(
             wire::repository(from)?;
             if gateway
                 .state
-                .auth
+                .authorizer()?
                 .authorize(peer, &headers, Some(from), Action::Pull)
                 .await
                 .ok()

@@ -8,32 +8,11 @@ use contracts::{
     registry::{Image, Manifest, Page, Registry, RegistryRole},
     usage::{MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage},
 };
-use http::HeaderMap;
 use model::{ChunkId, DatasetId, Error, Result};
-use registry::{Action, Authorizer};
-use std::{collections::BTreeSet, net::IpAddr, path::PathBuf, sync::Arc};
-
-struct DenyProtocolAuthorizer;
-
-#[async_trait::async_trait]
-impl Authorizer for DenyProtocolAuthorizer {
-    async fn authorize(
-        &self,
-        _peer: IpAddr,
-        _headers: &HeaderMap,
-        _repository: Option<&str>,
-        _action: Action,
-    ) -> Result<Option<String>> {
-        Ok(None)
-    }
-
-    fn challenge(&self, _repository: Option<&str>, _action: Action) -> String {
-        "Basic realm=\"Gamja Registry\", charset=\"UTF-8\"".into()
-    }
-}
+use registry::Action;
+use std::{collections::BTreeSet, sync::Arc};
 
 pub struct RemoteRegistryView {
-    _gateway: registry::Gateway,
     console: registry::console::Console,
     roles: Vec<RegistryRole>,
     endpoint: String,
@@ -44,18 +23,14 @@ impl RemoteRegistryView {
     pub fn new(
         objects: Arc<dyn ObjectService>,
         records: Arc<dyn StateStore>,
-        work_directory: PathBuf,
         endpoint: String,
         roles: Vec<RegistryRole>,
     ) -> Result<Arc<Self>> {
         let bytes = serde_json::to_vec(&roles).map_err(|e| Error::Backend(Box::new(e)))?;
         let revision = encode_hex(&ChunkId::from_bytes(&bytes).0);
-        let cfg = registry::Config::new(DatasetId(u64::MAX), work_directory);
-        let gateway =
-            registry::Gateway::new(objects, records, cfg, Arc::new(DenyProtocolAuthorizer))?;
-        let console = gateway.console();
+        let cfg = registry::Config::stateless(DatasetId::SYSTEM);
+        let console = registry::console::Console::new(objects, records, cfg)?;
         Ok(Arc::new(Self {
-            _gateway: gateway,
             console,
             roles,
             endpoint: endpoint.trim_end_matches('/').to_owned(),

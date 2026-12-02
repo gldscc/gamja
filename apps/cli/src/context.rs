@@ -5,7 +5,7 @@ use crate::{
     output::{OutputFormat, print_output},
     split_csv, text,
 };
-use contracts::events::mask_secret;
+use contracts::{events::mask_secret, validation::MAX_CONFIG_BYTES};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,8 +16,6 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
-
-const MAX_CONTEXTS_FILE_BYTES: usize = 256 * 1024;
 
 const CONTEXT_USAGE: &str = "Usage:
   gamja context list
@@ -102,7 +100,7 @@ impl ContextsFile {
             return Ok(Self::default());
         }
         let meta = fs::metadata(path)?;
-        if meta.len() > MAX_CONTEXTS_FILE_BYTES as u64 {
+        if meta.len() > MAX_CONFIG_BYTES as u64 {
             return Err(Error::InvalidArgument("contexts.toml exceeds 256 KiB"));
         }
         let raw = fs::read_to_string(path)?;

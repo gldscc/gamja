@@ -1,4 +1,4 @@
-use contracts::replication::ReplicaId;
+use contracts::{replication::ReplicaId, validation::MAX_PEM_BYTES};
 use model::{ChunkId, Error, Result};
 use std::{
     collections::BTreeSet,
@@ -9,7 +9,6 @@ use std::{
 use zeroize::Zeroizing;
 
 const MAX_TOKEN_BYTES: usize = 1026;
-const MAX_PEM_BYTES: usize = 128 * 1024;
 pub(super) const MIN_CATCHUP_BYTES: u64 = 64 * 1024;
 pub(super) const MAX_CATCHUP_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 pub(super) const MIN_RPC_TIMEOUT_MS: u64 = 100;

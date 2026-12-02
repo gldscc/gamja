@@ -1,24 +1,37 @@
-//! Weak console handle: metadata requests share registry admission and cannot create an owner cycle.
+//! Console handle: metadata requests share registry admission without creating an HTTP owner cycle.
 mod detail;
 use crate::{
+    Config, PersistentState,
     manifest::{self, Record, Tag},
-    server::{Gateway, State},
+    server::{Gateway, State, init_state},
     storage, wire,
 };
-use contracts::registry::{Image, Manifest, Page, Registry};
+use contracts::{
+    ObjectService, StateStore,
+    registry::{Image, Manifest, Page, Registry},
+};
 use model::{Error, Result};
 use std::sync::{Arc, Weak};
+
+#[derive(Clone)]
+enum ConsoleState {
+    Strong(Arc<State>),
+    Weak(Weak<State>),
+}
+
 #[derive(Clone)]
 pub struct Console {
-    state: Weak<State>,
+    state: ConsoleState,
 }
+
 impl Gateway {
     pub fn console(&self) -> Console {
         Console {
-            state: Arc::downgrade(&self.state),
+            state: ConsoleState::Weak(Arc::downgrade(&self.state)),
         }
     }
 }
+
 fn error(e: wire::Error) -> Error {
     match e.status {
         404 => Error::NotFound,
@@ -29,9 +42,26 @@ fn error(e: wire::Error) -> Error {
         _ => Error::Backend(Box::new(std::io::Error::other(e.message))),
     }
 }
+
 impl Console {
+    /// Construct a standalone registry metadata/console handle backed by `objects` and `records`
+    /// without starting an HTTP [`Gateway`] or requiring an HTTP [`Authorizer`](crate::Authorizer).
+    pub fn new(
+        objects: Arc<dyn ObjectService>,
+        records: Arc<dyn StateStore>,
+        config: Config,
+    ) -> Result<Self> {
+        let state = init_state(PersistentState::new(objects, records), config, None)?;
+        Ok(Self {
+            state: ConsoleState::Strong(state),
+        })
+    }
+
     fn work<T>(&self, bytes: usize, f: impl FnOnce(&State) -> wire::Result<T>) -> Result<T> {
-        let state = self.state.upgrade().ok_or(Error::NotFound)?;
+        let state = match &self.state {
+            ConsoleState::Strong(state) => Arc::clone(state),
+            ConsoleState::Weak(state) => state.upgrade().ok_or(Error::NotFound)?,
+        };
         if state.is_closed() {
             return Err(Error::ResourceExhausted("registry is draining".into()));
         }
@@ -213,5 +243,128 @@ impl Registry for Console {
             }
             manifest::remove(state, repo, reference, Some(revision))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::{StateCondition, StateMutation, StatePage, StateValue};
+    use model::{DatasetId, ObjectCondition, ObjectInfo, ObjectPage};
+    use parking_lot::Mutex;
+    use std::collections::BTreeMap;
+    use std::io::{Read, Write};
+
+    struct EmptyObjects;
+    impl ObjectService for EmptyObjects {
+        fn head_object(&self, _: DatasetId, _: &str) -> Result<ObjectInfo> {
+            Err(Error::NotFound)
+        }
+        fn put_object(
+            &self,
+            _: DatasetId,
+            _: &str,
+            _: &mut dyn Read,
+            _: ObjectCondition,
+            _: &[u8],
+        ) -> Result<ObjectInfo> {
+            Err(Error::NotFound)
+        }
+        fn get_range(&self, _: &ObjectInfo, _: u64, _: u64, _: &mut dyn Write) -> Result<()> {
+            Err(Error::NotFound)
+        }
+        fn delete_object(&self, _: DatasetId, _: &str, _: ObjectCondition) -> Result<()> {
+            Err(Error::NotFound)
+        }
+        fn list_objects(
+            &self,
+            _: DatasetId,
+            _: &str,
+            _: Option<&str>,
+            _: usize,
+        ) -> Result<ObjectPage> {
+            Ok(ObjectPage {
+                objects: Vec::new(),
+                next_cursor: None,
+            })
+        }
+        fn rename_object(&self, _: DatasetId, _: &str, _: &str) -> Result<()> {
+            Err(Error::NotFound)
+        }
+    }
+
+    #[derive(Default)]
+    struct MemRecords(Mutex<BTreeMap<String, Vec<u8>>>);
+    impl StateStore for MemRecords {
+        fn load(&self, key: &str) -> Result<Option<StateValue>> {
+            Ok(self.0.lock().get(key).cloned().map(StateValue::from))
+        }
+        fn save(&self, key: &str, value: &[u8]) -> Result<()> {
+            self.0.lock().insert(key.to_owned(), value.to_vec());
+            Ok(())
+        }
+        fn remove(&self, key: &str) -> Result<()> {
+            self.0.lock().remove(key);
+            Ok(())
+        }
+        fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
+            let guard = self.0.lock();
+            let mut keys = Vec::new();
+            for key in guard.keys() {
+                if key.starts_with(prefix) && after.is_none_or(|cursor| key.as_str() > cursor) {
+                    keys.push(key.clone());
+                    if keys.len() == limit {
+                        break;
+                    }
+                }
+            }
+            let next_cursor = if keys.len() == limit {
+                keys.last().cloned()
+            } else {
+                None
+            };
+            Ok(StatePage { keys, next_cursor })
+        }
+        fn apply(&self, mutations: &[StateMutation]) -> Result<()> {
+            let mut guard = self.0.lock();
+            for mutation in mutations {
+                let exists = guard.contains_key(&mutation.key);
+                match mutation.condition {
+                    StateCondition::Missing if exists => {
+                        return Err(Error::Conflict("key exists".into()));
+                    }
+                    StateCondition::Revision(rev)
+                        if guard
+                            .get(&mutation.key)
+                            .is_none_or(|cur| model::ChunkId::from_bytes(cur) != rev) =>
+                    {
+                        return Err(Error::Conflict("revision mismatch".into()));
+                    }
+                    _ => {}
+                }
+                match &mutation.value {
+                    Some(value) => {
+                        guard.insert(mutation.key.clone(), value.clone());
+                    }
+                    None => {
+                        guard.remove(&mutation.key);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn standalone_console_operates_without_gateway() {
+        let console = Console::new(
+            Arc::new(EmptyObjects),
+            Arc::new(MemRecords::default()),
+            Config::stateless(DatasetId::SYSTEM),
+        )
+        .unwrap();
+        console.create_repository("team/app").unwrap();
+        let page = console.repositories("", None, 10).unwrap();
+        assert_eq!(page.items, vec!["team/app".to_owned()]);
     }
 }

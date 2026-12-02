@@ -247,7 +247,7 @@ impl RouterState {
         } else {
             if let Some(branch_hdr) = req
                 .headers()
-                .get("x-gamja-branch")
+                .get(contracts::headers::BRANCH)
                 .and_then(|v| v.to_str().ok())
                 && req.uri().path().starts_with("/console/api/user/")
             {

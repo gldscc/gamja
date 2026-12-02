@@ -222,8 +222,10 @@ impl NfsGatewayConfig {
 
     pub fn validate(&self) -> Result<()> {
         self.parse_allowed_peers()?;
-        if self.state_dataset == u64::MAX
-            || self.root_dataset.is_some_and(|d| d == u64::MAX)
+        if self.state_dataset == model::DatasetId::SYSTEM.0
+            || self
+                .root_dataset
+                .is_some_and(|d| d == model::DatasetId::SYSTEM.0)
             || self.max_connections == 0
             || self.max_connections > 128
             || self.max_clients == 0

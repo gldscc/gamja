@@ -240,7 +240,7 @@ fn read_bounded_http_response<R: Read>(reader: R) -> Result<(u16, Option<String>
                 && value.to_ascii_lowercase().contains("chunked")
             {
                 chunked = true;
-            } else if name.eq_ignore_ascii_case("x-gamja-leader") && !value.is_empty() {
+            } else if name.eq_ignore_ascii_case(contracts::headers::LEADER) && !value.is_empty() {
                 leader_hint = Some(value.to_owned());
             }
         }

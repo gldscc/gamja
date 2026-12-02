@@ -6,6 +6,9 @@ use model::{Error, Result};
 /// Maximum UTF-8 byte length of a TOML/JSON configuration file read by daemons, gateways, or CLI.
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
+/// Maximum byte length of a PEM-encoded TLS certificate, CA bundle, or private key file.
+pub const MAX_PEM_BYTES: usize = 128 * 1024;
+
 /// Maximum UTF-8 byte length of an object key across storage, pool, and gateways.
 pub const MAX_OBJECT_KEY_BYTES: usize = 4096;
 

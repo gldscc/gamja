@@ -111,10 +111,11 @@ pub struct TlsFiles {
 
 impl TlsFiles {
     pub(super) fn read(&self) -> Result<[Zeroizing<Vec<u8>>; 3]> {
+        use contracts::validation::MAX_PEM_BYTES;
         Ok([
-            read_file(&self.ca_file, 128 * 1024)?,
-            read_file(&self.certificate_file, 128 * 1024)?,
-            read_file(&self.key_file, 128 * 1024)?,
+            read_file(&self.ca_file, MAX_PEM_BYTES)?,
+            read_file(&self.certificate_file, MAX_PEM_BYTES)?,
+            read_file(&self.key_file, MAX_PEM_BYTES)?,
         ])
     }
 }

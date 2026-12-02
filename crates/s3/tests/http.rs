@@ -563,10 +563,10 @@ fn signed_headers(
     let mut hdrs = BTreeMap::from([
         ("host".into(), addr.to_string()),
         (
-            "x-amz-content-sha256".into(),
+            contracts::headers::amz::CONTENT_SHA256.into(),
             hex::encode(Sha256::digest(body)),
         ),
-        ("x-amz-date".into(), amzdate.clone()),
+        (contracts::headers::amz::DATE.into(), amzdate.clone()),
     ]);
     for (k, v) in extra {
         hdrs.insert(k.to_ascii_lowercase(), (*v).to_owned());
@@ -589,7 +589,7 @@ fn signed_headers(
             .iter()
             .map(|(k, v)| format!("{k}:{}\n", v.trim()))
             .collect();
-        let ph = &hdrs["x-amz-content-sha256"];
+        let ph = &hdrs[contracts::headers::amz::CONTENT_SHA256];
         let canon = format!("{m}\n{uri}\n{qstr}\n{canon_h}\n{signed}\n{ph}");
         let scope = format!("{date}/us-east-1/s3/aws4_request");
         let ch = hex::encode(Sha256::digest(canon.as_bytes()));
@@ -696,12 +696,12 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
     let payload = vec![7u8; 5 << 20];
     let ck = crc64nvme(&payload);
     let ck_h = [
-        ("x-amz-checksum-crc64nvme", ck.as_str()),
-        ("x-amz-checksum-type", "FULL_OBJECT"),
+        (contracts::headers::amz::CHECKSUM_CRC64NVME, ck.as_str()),
+        (contracts::headers::amz::CHECKSUM_TYPE, "FULL_OBJECT"),
     ];
     let init_h = [
-        ("x-amz-checksum-algorithm", "CRC64NVME"),
-        ("x-amz-checksum-type", "FULL_OBJECT"),
+        (contracts::headers::amz::CHECKSUM_ALGORITHM, "CRC64NVME"),
+        (contracts::headers::amz::CHECKSUM_TYPE, "FULL_OBJECT"),
     ];
     let id = srv.init_mpu("raw-multi", &init_h).await;
     let p = srv
@@ -710,7 +710,7 @@ async fn native_multipart_reopen_ledger_replay_quota_recovery_and_cleanup() {
             &id,
             1,
             &payload,
-            &[("x-amz-checksum-crc64nvme", &ck)],
+            &[(contracts::headers::amz::CHECKSUM_CRC64NVME, &ck)],
         )
         .await;
     assert_eq!(p.status, 200);
@@ -870,12 +870,15 @@ async fn real_filesystem_shared_namespace_is_visible_in_both_directions() {
     assert_eq!(h1, Some(ChunkId::from_bytes(b"hello")));
 
     fs.write(inode, 0, b"world").unwrap();
-    let ckm = [("x-amz-checksum-mode", "ENABLED")];
+    let ckm = [(contracts::headers::amz::CHECKSUM_MODE, "ENABLED")];
     let get = srv.call("GET", "/test-bucket/dir/file", &[], &ckm).await;
     assert!(get.status == 200 && get.body == b"world");
     assert!(get.etag().starts_with("\"v1-") && get.etag() != old_etag);
     assert!(!get.headers.contains_key("x-amz-meta-source"));
-    assert!(!get.headers.contains_key("x-amz-checksum-sha256"));
+    assert!(
+        !get.headers
+            .contains_key(contracts::headers::amz::CHECKSUM_SHA256)
+    );
     assert_eq!(
         objs.head_object(DatasetId(1), "dir/file")
             .unwrap()
@@ -996,13 +999,13 @@ async fn signed_http_objects_iam_policy_crc64_and_multipart_abort() {
 
     let data = b"checksum payload";
     let ck = crc64nvme(data);
-    let ckh = [("x-amz-checksum-crc64nvme", ck.as_str())];
+    let ckh = [(contracts::headers::amz::CHECKSUM_CRC64NVME, ck.as_str())];
     let cput = srv.call("PUT", "/test-bucket/ck", data, &ckh).await;
-    assert!(cput.status == 200 && cput.hdr("x-amz-checksum-crc64nvme") == ck);
-    let ckm = [("x-amz-checksum-mode", "ENABLED")];
+    assert!(cput.status == 200 && cput.hdr(contracts::headers::amz::CHECKSUM_CRC64NVME) == ck);
+    let ckm = [(contracts::headers::amz::CHECKSUM_MODE, "ENABLED")];
     let chead = srv.call("HEAD", "/test-bucket/ck", &[], &ckm).await;
-    assert!(chead.status == 200 && chead.hdr("x-amz-checksum-crc64nvme") == ck);
-    let bad = [("x-amz-checksum-crc64nvme", "AAAAAAAAAAA=")];
+    assert!(chead.status == 200 && chead.hdr(contracts::headers::amz::CHECKSUM_CRC64NVME) == ck);
+    let bad = [(contracts::headers::amz::CHECKSUM_CRC64NVME, "AAAAAAAAAAA=")];
     assert_eq!(srv.st("PUT", "/test-bucket/bad-ck", data, &bad).await, 400);
 
     let aid = srv.init_mpu("abort", &[]).await;

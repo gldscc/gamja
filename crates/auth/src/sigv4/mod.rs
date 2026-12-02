@@ -202,9 +202,10 @@ impl SigV4Verifier {
         }
 
         let amz_date =
-            canonical::single_header_str(request.headers, "x-amz-date")?.ok_or_else(|| {
-                SigV4Error::new(SigV4ErrorKind::MissingDate, "missing x-amz-date header")
-            })?;
+            canonical::single_header_str(request.headers, contracts::headers::amz::DATE)?
+                .ok_or_else(|| {
+                    SigV4Error::new(SigV4ErrorKind::MissingDate, "missing x-amz-date header")
+                })?;
         let epoch_secs = parse_amz_date(amz_date, parsed.date)?;
         if self.max_clock_skew_secs > 0 && now_secs.abs_diff(epoch_secs) > self.max_clock_skew_secs
         {

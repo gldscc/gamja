@@ -128,7 +128,10 @@ fn signed_body_digest(gateway: &Gateway, req: &S3Request<PutObjectInput>) -> Opt
     {
         return None;
     }
-    let mut values = req.headers.get_all("x-amz-content-sha256").iter();
+    let mut values = req
+        .headers
+        .get_all(contracts::headers::amz::CONTENT_SHA256)
+        .iter();
     let value = values.next()?.as_bytes();
     if value.len() != 64 || values.next().is_some() {
         return None;

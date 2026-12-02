@@ -221,7 +221,7 @@ async fn send_upstream(
         && actor.len() <= 128
         && let Ok(hv) = HeaderValue::from_str(actor)
     {
-        builder = builder.header("x-gamja-actor", hv);
+        builder = builder.header(contracts::headers::ACTOR, hv);
     }
     let req = builder
         .body(Full::new(body_bytes))

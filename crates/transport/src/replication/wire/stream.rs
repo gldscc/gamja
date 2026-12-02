@@ -1,4 +1,4 @@
-//! Bounded streaming decoder for `GAMJAB01`-framed `FetchLogReply` responses.
+//! Bounded streaming decoder for `GJRPCSTM`-framed `FetchLogReply` responses.
 
 use super::{FETCH_LOG_REPLY_HEADER_BYTES, read_batch_body};
 use crate::wire::{Decoder, VERSION};
@@ -11,7 +11,7 @@ use model::{
 };
 use std::io::{self, BufReader, Read};
 
-/// Stream-decode one `GAMJAB01`-framed `FetchLogReply` directly from `reader` in one pass,
+/// Stream-decode one `GJRPCSTM`-framed `FetchLogReply` directly from `reader` in one pass,
 /// enforcing per-frame (`1..=FRAME_BYTES`) and total wire/payload ceilings without buffering
 /// the entire response in an intermediate `Vec<u8>`.
 pub(crate) fn read_fetch_log_reply_stream<R: Read>(

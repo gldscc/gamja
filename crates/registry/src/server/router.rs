@@ -93,17 +93,13 @@ pub(super) async fn route(
         Route::Upload(repo, _) => (Some(repo.as_str()), Action::Push),
         Route::Tags(repo) | Route::Referrers(repo, _) => (Some(repo.as_str()), Action::Pull),
     };
-    let principal = match gateway
-        .state
-        .auth
-        .authorize(peer, &headers, repo, action)
-        .await
-    {
+    let authorizer = gateway.state.authorizer()?;
+    let principal = match authorizer.authorize(peer, &headers, repo, action).await {
         Ok(Some(principal)) if !principal.is_empty() && principal.len() <= 256 => principal,
         Ok(_) => {
             let mut response =
                 Error::new(401, "UNAUTHORIZED", "registry authentication required").response();
-            let challenge = gateway.state.auth.challenge(repo, action);
+            let challenge = authorizer.challenge(repo, action);
             if challenge.len() > 4096 || http::HeaderValue::from_str(&challenge).is_err() {
                 return Err(Error::new(
                     500,

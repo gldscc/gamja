@@ -29,6 +29,7 @@ pub mod events;
 pub mod files;
 #[cfg(feature = "object")]
 pub mod frames;
+pub mod headers;
 #[cfg(feature = "control")]
 pub mod iam_actions;
 #[cfg(feature = "control")]

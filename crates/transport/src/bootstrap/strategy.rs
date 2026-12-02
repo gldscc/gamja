@@ -127,9 +127,10 @@ impl DirectAgentStrategy {
             ))?;
             return Ok(AgentPoolConfig::loopback(token.as_str()));
         };
-        let ca = read_file(&dir.join("ca.crt"), 128 * 1024)?;
-        let cert = read_file(&dir.join("tls.crt"), 128 * 1024)?;
-        let key = read_file(&dir.join("tls.key"), 128 * 1024)?;
+        use contracts::validation::MAX_PEM_BYTES;
+        let ca = read_file(&dir.join("ca.crt"), MAX_PEM_BYTES)?;
+        let cert = read_file(&dir.join("tls.crt"), MAX_PEM_BYTES)?;
+        let key = read_file(&dir.join("tls.key"), MAX_PEM_BYTES)?;
         let mut cfg = AgentPoolConfig::mtls(&ca, &cert, &key)?;
         if let Some(tok) = &self.bearer_token {
             cfg = cfg.with_token(tok.as_str());

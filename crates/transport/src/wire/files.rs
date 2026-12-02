@@ -1,8 +1,8 @@
 //! Wire framing for `/v1/files*` (`contracts::files::FilesPort`, commands `60..=79`).
 //!
-//! Control/metadata operations serialize POD DTOs cleanly inside `GAMJAR01`/`GAMJAS01`
+//! Control/metadata operations serialize POD DTOs cleanly inside `GJRPCREQ`/`GJRPCRSP`
 //! envelopes while preserving exact [`FilesError`] and [`WriteGroupError`] variants.
-//! Data transfers stream over `/v1/files/read` (`GAMJAB01`) and `/v1/files/write`
+//! Data transfers stream over `/v1/files/read` (`GJRPCSTM`) and `/v1/files/write`
 //! (length-prefixed header + raw payload bytes) with O(64 KiB) server memory.
 
 use super::{Decoder, Encoder, MAX_MESSAGE, MAX_METADATA};

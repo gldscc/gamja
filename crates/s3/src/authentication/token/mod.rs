@@ -1,7 +1,8 @@
+use contracts::headers::amz;
 use s3s::S3Result;
 
 pub(crate) fn extract(headers: &http::HeaderMap, uri: &http::Uri) -> S3Result<Option<String>> {
-    let values = headers.get_all("x-amz-security-token");
+    let values = headers.get_all(amz::SECURITY_TOKEN);
     let mut values = values.iter();
     let header = values
         .next()
@@ -29,7 +30,7 @@ pub(crate) fn extract(headers: &http::HeaderMap, uri: &http::Uri) -> S3Result<Op
             }
             let (name, value) = field.split_once('=').unwrap_or((field, ""));
             let name = decode(name)?;
-            if name.eq_ignore_ascii_case("X-Amz-Security-Token") {
+            if name.eq_ignore_ascii_case(amz::SECURITY_TOKEN) {
                 if query_token.is_some() {
                     return Err(s3s::s3_error!(
                         InvalidToken,
@@ -91,10 +92,10 @@ mod tests {
     #[test]
     fn rejects_duplicate_and_conflicting_tokens_and_decodes_presigned_token() {
         let mut h = http::HeaderMap::new();
-        h.append("x-amz-security-token", "same".parse().unwrap());
-        h.append("x-amz-security-token", "same".parse().unwrap());
+        h.append(amz::SECURITY_TOKEN, "same".parse().unwrap());
+        h.append(amz::SECURITY_TOKEN, "same".parse().unwrap());
         assert!(extract(&h, &"/".parse().unwrap()).is_err());
-        h.insert("x-amz-security-token", "one".parse().unwrap());
+        h.insert(amz::SECURITY_TOKEN, "one".parse().unwrap());
         assert!(extract(&h, &"/?X-Amz-Security-Token=two".parse().unwrap()).is_err());
         h.clear();
         for bad in [

@@ -152,11 +152,14 @@ pub(crate) fn signed_sts_headers(
     let payload_hash = sha256_hex(body);
     let mut pairs = vec![
         ("host", "127.0.0.1:8000"),
-        ("x-amz-content-sha256", payload_hash.as_str()),
-        ("x-amz-date", amz_date.as_str()),
+        (
+            contracts::headers::amz::CONTENT_SHA256,
+            payload_hash.as_str(),
+        ),
+        (contracts::headers::amz::DATE, amz_date.as_str()),
     ];
     if let Some(tok) = token {
-        pairs.push(("x-amz-security-token", tok));
+        pairs.push((contracts::headers::amz::SECURITY_TOKEN, tok));
     }
     let auth = sign_v4(
         SigV4Credentials {

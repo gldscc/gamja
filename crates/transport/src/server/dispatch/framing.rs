@@ -229,7 +229,7 @@ pub(super) async fn dispatch_controller_json(
     if let Some(leader) = reply.leader_hint
         && let Ok(val) = hyper::header::HeaderValue::from_str(&leader)
     {
-        resp.headers_mut().insert("x-gamja-leader", val);
+        resp.headers_mut().insert(contracts::headers::LEADER, val);
     }
     resp
 }
