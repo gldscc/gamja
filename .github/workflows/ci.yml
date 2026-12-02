@@ -103,7 +103,7 @@ jobs:
       - name: Verify 11-binary MSA Cargo DAG isolation
         run: |
           cargo fetch --locked
-          bash dev/checks/dag.sh
+          bash scripts/ci/dag.sh
 
       - name: Run workspace clippy (-D warnings)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -168,28 +168,28 @@ jobs:
           python3 --version
 
       - name: Build 11 MSA binaries
-        run: bash dev/checks/run.sh build bins
+        run: bash scripts/ci/run.sh build bins
 
       - name: Run fast workspace & MSA E2E test suite
         run: |
           rm -rf "$RUNNER_TEMP/gamja-fast" && mkdir -p "$RUNNER_TEMP/gamja-fast"
           GAMJA_TEST_FAST_SYNC=1 TMPDIR="$RUNNER_TEMP/gamja-fast" \
-            cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile fast
+            cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile fast
           rm -rf "$RUNNER_TEMP/gamja-fast"
 
       - name: Run real-sync durability test suite
         run: |
           rm -rf "$RUNNER_TEMP/gamja-durability" && mkdir -p "$RUNNER_TEMP/gamja-durability"
           GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-durability" \
-            cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile durability
+            cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile durability
           rm -rf "$RUNNER_TEMP/gamja-durability"
 
       - name: Run MSA deploy render checks and CLI/profile smoke
         run: |
-          bash dev/checks/run.sh --help >/dev/null
-          python3 dev/checks/affected.py list --json >/dev/null
-          cargo nextest list --config-file dev/nextest.toml --locked -p gamja --profile e2e >/dev/null
-          python3 dev/checks/deploy.py
+          bash scripts/ci/run.sh --help >/dev/null
+          python3 scripts/ci/affected.py list --json >/dev/null
+          cargo nextest list --config-file .config/nextest.toml --locked -p gamja --profile e2e >/dev/null
+          python3 scripts/ci/deploy.py
 
   heavy-nightly:
     name: Heavy Nightly Soak & Real-Disk Durability
@@ -234,18 +234,18 @@ jobs:
           npm --prefix crates/dashboard/web run build
 
       - name: Build 11 MSA binaries
-        run: bash dev/checks/run.sh build bins
+        run: bash scripts/ci/run.sh build bins
 
       - name: Run heavy soak & throughput stress suite
         run: |
           rm -rf "$RUNNER_TEMP/gamja-heavy" && mkdir -p "$RUNNER_TEMP/gamja-heavy"
           GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-heavy" \
-            cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile heavy --run-ignored only
+            cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile heavy --run-ignored only
           rm -rf "$RUNNER_TEMP/gamja-heavy"
 
       - name: Run real-disk durability soak suite
         run: |
           rm -rf "$RUNNER_TEMP/gamja-heavy-durability" && mkdir -p "$RUNNER_TEMP/gamja-heavy-durability"
           GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-heavy-durability" \
-            cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile durability
+            cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile durability
           rm -rf "$RUNNER_TEMP/gamja-heavy-durability"

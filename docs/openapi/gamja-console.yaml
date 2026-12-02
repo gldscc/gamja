@@ -1,0 +1,2287 @@
+openapi: 3.1.0
+info:
+  title: Gamja Console HTTP API
+  version: 0.3.0
+  summary: Stateless Gamja operations console, IAM/STS/SCIM endpoint, RBAC-scoped User Space, and 4-layer guarded Admin API.
+  description: |
+    Live HTTP/1.1 API exposed by `gamja-console` (`:8080`, paired with `:9090` `/livez`, `/readyz`, `/metrics`).
+
+    **Transport & CSRF security model:**
+    - Non-loopback requests require `X-Forwarded-Proto: https` from a configured trusted proxy (`trusted_proxy_ips` / `trusted_proxy_cidrs`); otherwise requests are rejected fail-closed with `403`.
+    - Browser session endpoints use an `HttpOnly; SameSite=Strict` session cookie (`gamja_session`). State-changing (`POST` / `PUT`) browser routes enforce strict `Origin` matching against `public_origin` plus the `X-Gamja-CSRF` header.
+    - User Space routes (`/console/api/user/*`) enforce per-resource RBAC and optional `X-Gamja-Branch` selector validation.
+    - Admin routes (`/console/api/admin/*`, `/console/api/ops/*`, `/console/api/events/*`, `/console/api/hooks*`, `/console/api/autopilot/*`, `/console/api/tables/*`) require an authenticated `console_admin` session.
+    - `gamja-console` compiles without `crates/autopilot` and holds zero LLM API keys; `/console/api/autopilot/*` proxies to standalone `gamja-autopilot` (`:8082`) only when `GAMJA_AUTOPILOT_URL` is configured.
+  license:
+    name: MIT
+servers:
+  - url: https://{consoleHost}
+    description: Production HTTPS Ingress (Zone 1)
+    variables:
+      consoleHost:
+        default: console.gamja.example.com
+  - url: http://127.0.0.1:8080
+    description: Local loopback listener
+
+tags:
+  - name: Auth & Identity
+    description: Session, OIDC, SAML 2.0, SCIM 2.0, RBAC, STS, and service account management.
+  - name: Admin Cluster & Guarded Ops
+    description: Cluster snapshots, placement preview, 4-layer guarded admin ops, telemetry, doctor, quotas, ILM, backups, and erasure summary.
+  - name: Admin Auth & Shield
+    description: Live external IdP (OIDC/SAML/SCIM) configuration and Ransomware Shield / WORM lock controls.
+  - name: Events & Hooks
+    description: Controller CloudEvent outbox polling, Server-Sent Events (SSE) stream, and webhook / DLQ management.
+  - name: Autopilot Proxy
+    description: Admin-only reverse proxy to optional standalone `gamja-autopilot` (`:8082`).
+  - name: Admin Data Management
+    description: Admin COW branches, Unified Projections, Storage-Native Auto-RAG, and hybrid/multi-vector table search.
+  - name: User Space
+    description: RBAC-scoped buckets, objects, file shares, OCI registry, tables/vector search, block volumes, webhooks, branches, projections, Auto-RAG, and STS credentials.
+
+components:
+  securitySchemes:
+    SessionCookie:
+      type: apiKey
+      in: cookie
+      name: gamja_session
+      description: HttpOnly session cookie issued by `/auth/local/login`, `/auth/oidc/callback`, or `/auth/saml/acs`.
+    CsrfToken:
+      type: apiKey
+      in: header
+      name: X-Gamja-CSRF
+      description: Required on mutating (`POST`, `PUT`) session-authenticated requests alongside matching `Origin`.
+    ScimBearer:
+      type: http
+      scheme: bearer
+      description: Scoped SCIM 2.0 bearer token for `/scim/v2/*` provisioning endpoints.
+  parameters:
+    BranchHeader:
+      name: X-Gamja-Branch
+      in: header
+      required: false
+      description: Optional COW branch selector validated against caller RBAC on `/console/api/user/*` routes.
+      schema:
+        type: string
+    SegmentId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+    TableName:
+      name: table
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+    PolicyId:
+      name: policy_id
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+    VolumeId:
+      name: volume_id
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+    SnapshotId:
+      name: snapshot_id
+      in: path
+      required: true
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+        message:
+          type: string
+      additionalProperties: true
+    JsonObject:
+      type: object
+      additionalProperties: true
+    AdminOpPreviewRequest:
+      type: object
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          description: Operation kind (e.g., node drain, scrub IOPS, rebalance throttle, promote term).
+        target:
+          type: string
+        params:
+          type: object
+          additionalProperties: true
+    AdminOpExecuteRequest:
+      type: object
+      required: [preview_id, confirmation_token]
+      properties:
+        preview_id:
+          type: string
+        confirmation_token:
+          type: string
+          description: 60-second HMAC-SHA256 confirmation token returned by `/console/api/admin/ops/preview`.
+        reason:
+          type: string
+    ShieldPolicy:
+      type: object
+      required:
+        - enabled
+        - compression_ratio_floor
+        - min_burst_ops
+        - min_burst_bytes
+        - window_secs
+        - auto_worm_freeze
+        - auto_quarantine_principal
+        - worm_retain_secs
+      properties:
+        enabled:
+          type: boolean
+        compression_ratio_floor:
+          type: number
+          minimum: 0.0
+          maximum: 1.0
+        min_burst_ops:
+          type: integer
+          minimum: 1
+        min_burst_bytes:
+          type: integer
+          minimum: 1
+        window_secs:
+          type: integer
+          minimum: 1
+        auto_worm_freeze:
+          type: boolean
+        auto_quarantine_principal:
+          type: boolean
+        worm_retain_secs:
+          type: integer
+          minimum: 60
+        exempt_principals:
+          type: array
+          items:
+            type: string
+        exempt_buckets:
+          type: array
+          items:
+            type: string
+    SealWormRequest:
+      type: object
+      required: [scope, reason, retain_secs]
+      properties:
+        scope:
+          type: string
+        snapshot_id:
+          type: string
+        branch_id:
+          type: string
+        reason:
+          type: string
+        retain_secs:
+          type: integer
+          minimum: 60
+    RestoreWormRequest:
+      type: object
+      required: [lock_id]
+      properties:
+        lock_id:
+          type: string
+        target_branch:
+          type: string
+    QuarantineRequest:
+      type: object
+      required: [principal_id, reason]
+      properties:
+        principal_id:
+          type: string
+        reason:
+          type: string
+        ttl_secs:
+          type: integer
+    UnquarantineRequest:
+      type: object
+      required: [principal_id]
+      properties:
+        principal_id:
+          type: string
+    CreateBranchReq:
+      type: object
+      required: [branch_id, scope]
+      properties:
+        branch_id:
+          type: string
+        parent_branch:
+          type: string
+        scope:
+          type: object
+          additionalProperties: true
+        as_of:
+          type: object
+          additionalProperties: true
+    DiffBranchReq:
+      type: object
+      required: [source_branch]
+      properties:
+        source_branch:
+          type: string
+        target_branch:
+          type: string
+          default: main
+        prefix_hex:
+          type: string
+        limit:
+          type: integer
+          minimum: 1
+    MergeBranchReq:
+      type: object
+      required: [source_branch, target_branch, strategy]
+      properties:
+        source_branch:
+          type: string
+        target_branch:
+          type: string
+        strategy:
+          type: string
+          enum: [FastForward, SourceWins, FailOnConflict]
+    DeleteBranchReq:
+      type: object
+      required: [branch_id]
+      properties:
+        branch_id:
+          type: string
+    ResolveAsOfBody:
+      type: object
+      properties:
+        as_of:
+          type: object
+          additionalProperties: true
+        ts_ms:
+          type: integer
+          format: int64
+        generation:
+          type: integer
+          format: int64
+    CreateProjectionReq:
+      type: object
+      required: [projection_id, source, mode]
+      properties:
+        projection_id:
+          type: string
+        source:
+          type: object
+          additionalProperties: true
+        mode:
+          type: string
+          enum: [ReadOnly, CowBranchOverlay]
+        rbac_scope:
+          type: object
+          additionalProperties: true
+    AutoRagUpsertReq:
+      type: object
+      required: [policy_id, bucket, target_table]
+      properties:
+        policy_id:
+          type: string
+        bucket:
+          type: string
+        prefix:
+          type: string
+        target_table:
+          type: string
+        enabled:
+          type: boolean
+        chunk_max_chars:
+          type: integer
+        embed_endpoint:
+          type: object
+          additionalProperties: true
+    HookUpsertRequest:
+      type: object
+      required: [id, url, events]
+      properties:
+        id:
+          type: string
+        url:
+          type: string
+          format: uri
+        format:
+          type: string
+          enum: [generic, slack, discord, pagerduty, opsgenie, teams]
+        events:
+          type: array
+          items:
+            type: string
+        secret:
+          type: string
+        enabled:
+          type: boolean
+    HookTestRequest:
+      type: object
+      required: [id]
+      properties:
+        id:
+          type: string
+        event_type:
+          type: string
+    HybridSearchReq:
+      type: object
+      properties:
+        query_vector:
+          type: array
+          items:
+            type: number
+            format: float
+        query_text:
+          type: string
+        top_k:
+          type: integer
+          minimum: 1
+        nprobe:
+          type: integer
+        oversample:
+          type: integer
+        include_item:
+          type: boolean
+        branch_name:
+          type: string
+        as_of_ms:
+          type: integer
+          format: int64
+        filter:
+          type: object
+          additionalProperties: true
+    MultiVecSearchReq:
+      type: object
+      required: [query_tokens]
+      properties:
+        query_tokens:
+          type: array
+          items:
+            type: array
+            items:
+              type: number
+              format: float
+        top_k:
+          type: integer
+          minimum: 1
+        branch_name:
+          type: string
+        as_of_ms:
+          type: integer
+          format: int64
+        filter:
+          type: object
+          additionalProperties: true
+
+paths:
+  # ---------------------------------------------------------------------------
+  # Auth, Identity, STS, and SCIM 2.0 (delegated in-process to auth::Authority)
+  # ---------------------------------------------------------------------------
+  /auth/status:
+    get:
+      tags: [Auth & Identity]
+      summary: Query auth provider availability and local admin recovery status
+      responses:
+        '200':
+          description: Auth status JSON
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
+  /auth/session:
+    get:
+      tags: [Auth & Identity]
+      summary: Return the authenticated session principal, roles, and CSRF token
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Active session info
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
+        '401':
+          description: Unauthenticated
+  /auth/local/login:
+    post:
+      tags: [Auth & Identity]
+      summary: Authenticate using the recovery-only local admin account
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username:
+                  type: string
+                password:
+                  type: string
+                  format: password
+      responses:
+        '200':
+          description: Session cookie issued
+        '401':
+          description: Invalid credentials
+  /auth/logout:
+    post:
+      tags: [Auth & Identity]
+      summary: Terminate the current browser session
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      responses:
+        '200':
+          description: Logged out
+  /auth/oidc/start:
+    get:
+      tags: [Auth & Identity]
+      summary: Initiate OIDC Authorization Code + PKCE login redirect
+      responses:
+        '302':
+          description: Redirect to configured OIDC IdP
+  /auth/oidc/callback:
+    get:
+      tags: [Auth & Identity]
+      summary: Complete OIDC callback and establish console session
+      parameters:
+        - name: code
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: state
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        '302':
+          description: Redirect to Console UI with session cookie
+  /auth/saml/metadata:
+    get:
+      tags: [Auth & Identity]
+      summary: Return SAML 2.0 Service Provider XML metadata
+      responses:
+        '200':
+          description: SAML SP metadata XML
+          content:
+            application/samlmetadata+xml:
+              schema:
+                type: string
+  /auth/saml/start:
+    get:
+      tags: [Auth & Identity]
+      summary: Initiate SAML 2.0 AuthnRequest redirect
+      responses:
+        '302':
+          description: Redirect to SAML IdP
+  /auth/saml/acs:
+    post:
+      tags: [Auth & Identity]
+      summary: SAML 2.0 Assertion Consumer Service endpoint
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [SAMLResponse]
+              properties:
+                SAMLResponse:
+                  type: string
+                RelayState:
+                  type: string
+      responses:
+        '302':
+          description: Redirect to Console UI with session cookie
+  /auth/rbac:
+    get:
+      tags: [Auth & Identity]
+      summary: List RBAC policies and external claim mappings
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: RBAC mappings JSON
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
+    post:
+      tags: [Auth & Identity]
+      summary: Upsert or delete RBAC mappings
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Updated RBAC state
+  /auth/rbac/simulate:
+    post:
+      tags: [Auth & Identity]
+      summary: Dry-run RBAC evaluation for a principal, action, and resource ARN
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Simulation result
+  /auth/directory:
+    get:
+      tags: [Auth & Identity]
+      summary: List SCIM-provisioned users and groups
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Directory snapshot
+  /auth/service-accounts:
+    get:
+      tags: [Auth & Identity]
+      summary: List managed `GJSA...` service accounts
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Service account list
+    post:
+      tags: [Auth & Identity]
+      summary: Create or manage `GJSA...` service accounts
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Service account response
+  /auth/dav/credentials:
+    post:
+      tags: [Auth & Identity]
+      summary: Mint short-lived WebDAV credentials for the signed-in principal
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      responses:
+        '200':
+          description: Issued WebDAV credentials
+  /sts:
+    post:
+      tags: [Auth & Identity]
+      summary: AWS STS-compatible endpoint (`AssumeRoleWithWebIdentity`, `AssumeRole`, `GetCallerIdentity`)
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [Action]
+              properties:
+                Action:
+                  type: string
+                  enum: [AssumeRoleWithWebIdentity, AssumeRole, GetCallerIdentity]
+                RoleArn:
+                  type: string
+                WebIdentityToken:
+                  type: string
+                RoleSessionName:
+                  type: string
+                DurationSeconds:
+                  type: integer
+      responses:
+        '200':
+          description: STS XML response
+          content:
+            application/xml:
+              schema:
+                type: string
+  /scim/v2/{resource}:
+    get:
+      tags: [Auth & Identity]
+      summary: SCIM 2.0 directory read (`Users`, `Groups`, `ServiceProviderConfig`, `ResourceTypes`, `Schemas`)
+      security:
+        - ScimBearer: []
+      parameters:
+        - name: resource
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: SCIM 2.0 JSON resource
+    post:
+      tags: [Auth & Identity]
+      summary: SCIM 2.0 user/group provisioning
+      security:
+        - ScimBearer: []
+      parameters:
+        - name: resource
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/scim+json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '201':
+          description: Resource created
+
+  # ---------------------------------------------------------------------------
+  # Admin Cluster Snapshot, Guarded Ops, Telemetry, Quotas, ILM, Backups
+  # ---------------------------------------------------------------------------
+  /console/api/snapshot:
+    get:
+      tags: [Admin Cluster & Guarded Ops]
+      summary: Get bounded dashboard overview snapshot (metrics, jobs, storage usage, 3-band history)
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Dashboard snapshot JSON
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
+  /console/api/cluster/snapshot:
+    get:
+      tags: [Admin Cluster & Guarded Ops]
+      summary: Get live cluster topology, node liveness, and quorum snapshot
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Cluster topology snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
+  /console/api/placement/preview:
+    post:
+      tags: [Admin Cluster & Guarded Ops]
+      summary: Preview hierarchical ClusterMap placement for a proposed topology change
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Placement preview result
+  /console/api/admin/audit:
+    get:
+      tags: [Admin Cluster & Guarded Ops]
+      summary: Query the controller BLAKE3 hash-chained admin audit log
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: after_seq
+          in: query
+          schema:
+            type: integer
+            format: int64
+            default: 0
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+      responses:
+        '200':
+          description: Audit log entries
+  /console/api/admin/ops/preview:
+    post:
+      tags: [Admin Cluster & Guarded Ops]
+      summary: Layer-1/2 dry-run preview for a guarded admin operation (issues 60s HMAC-SHA256 token)
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminOpPreviewRequest'
+      responses:
+        '200':
+          description: Preview impact summary and confirmation token
+  /console/api/admin/ops:
+    post:
+      tags: [Admin Cluster & Guarded Ops]
+      summary: Execute a previously previewed guarded admin operation with HMAC confirmation
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminOpExecuteRequest'
+      responses:
+        '200':
+          description: Execution outcome and audit sequence
+  /console/api/ops/telemetry:
+    get:
+      tags: [Admin Cluster & Guarded Ops]
+      summary: Fetch `_gamja_ops` telemetry rollups (`1m`, `5m`, or `1h` window)
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: window
+          in: query
+          schema:
+            type: string
+            enum: [1m, 5m, 1h]
+            default: 1m
+      responses:
+        '200':
+          description: Telemetry rollup series
+  /console/api/ops/doctor:
+    get:
+      tags: [Admin Cluster & Guarded Ops]
+      summary: Run live cluster health diagnostics (`gamja doctor` equivalent)
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Doctor diagnostics report
+  /console/api/ops/preflight:
+    get:
+      tags: [Admin Cluster & Guarded Ops]
+      summary: Run upgrade and maintenance preflight checks
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Preflight report
+  /console/api/ops/quotas:
+    get:
+      tags: [Admin Cluster & Guarded Ops]
+      summary: List configured tenant storage quotas
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: 'Quota list (`{ "quotas": [...] }`)'
+    post:
+      tags: [Admin Cluster & Guarded Ops]
+      summary: Create or update a tenant quota rule
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Upserted quota rule
+  /console/api/ops/ilm:
+    get:
+      tags: [Admin Cluster & Guarded Ops]
+      summary: List Information Lifecycle Management (ILM) policies
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: 'ILM policy list (`{ "policies": [...] }`)'
+    post:
+      tags: [Admin Cluster & Guarded Ops]
+      summary: Create or update an ILM lifecycle policy
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Upserted ILM policy
+  /console/api/ops/backups/schedules:
+    get:
+      tags: [Admin Cluster & Guarded Ops]
+      summary: List snapshot/backup schedules
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: 'Backup schedule list (`{ "schedules": [...] }`)'
+    post:
+      tags: [Admin Cluster & Guarded Ops]
+      summary: Create or update a snapshot/backup schedule
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Upserted backup schedule
+  /console/api/ops/erasure:
+    get:
+      tags: [Admin Cluster & Guarded Ops]
+      summary: Return Tier 1/Tier 2 auto-EC placement and stripe reconciliation summary
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Erasure policy and stripe health summary
+
+  # ---------------------------------------------------------------------------
+  # Admin Auth Config & Ransomware Shield / WORM
+  # ---------------------------------------------------------------------------
+  /console/api/admin/auth/config:
+    get:
+      tags: [Admin Auth & Shield]
+      summary: Retrieve live OIDC, SAML 2.0, and SCIM 2.0 configuration (secrets redacted)
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: External auth configuration
+    put:
+      tags: [Admin Auth & Shield]
+      summary: Update live OIDC, SAML 2.0, or SCIM 2.0 configuration
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Updated auth configuration
+  /console/api/admin/auth/oidc/test:
+    post:
+      tags: [Admin Auth & Shield]
+      summary: Test OIDC issuer discovery and JWKS reachability
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: OIDC discovery validation report
+  /console/api/admin/auth/scim/rotate:
+    post:
+      tags: [Admin Auth & Shield]
+      summary: Rotate the SCIM 2.0 provisioning bearer token
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      responses:
+        '200':
+          description: Newly minted SCIM bearer token (shown once)
+  /console/api/admin/shield/status:
+    get:
+      tags: [Admin Auth & Shield]
+      summary: Retrieve Ransomware Shield policy, active WORM locks, and quarantined principals
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Shield status reply
+  /console/api/admin/shield/policy:
+    post:
+      tags: [Admin Auth & Shield]
+      summary: Update Ransomware Shield detection & auto-freeze policy
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShieldPolicy'
+      responses:
+        '200':
+          description: Updated shield policy
+    put:
+      tags: [Admin Auth & Shield]
+      summary: Update Ransomware Shield detection & auto-freeze policy (idempotent PUT alias)
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ShieldPolicy'
+      responses:
+        '200':
+          description: Updated shield policy
+  /console/api/admin/shield/worm/seal:
+    post:
+      tags: [Admin Auth & Shield]
+      summary: Seal a fail-closed WORM snapshot lock pinning clean pre-infection generations
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SealWormRequest'
+      responses:
+        '200':
+          description: Sealed WORM lock record
+  /console/api/admin/shield/worm/restore:
+    post:
+      tags: [Admin Auth & Shield]
+      summary: Restore payloads from a BLAKE3-verified WORM snapshot lock
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RestoreWormRequest'
+      responses:
+        '200':
+          description: Restore summary
+  /console/api/admin/shield/quarantine:
+    post:
+      tags: [Admin Auth & Shield]
+      summary: Immediately quarantine a principal across all protocol gateways
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QuarantineRequest'
+      responses:
+        '200':
+          description: Quarantine record
+  /console/api/admin/shield/unquarantine:
+    post:
+      tags: [Admin Auth & Shield]
+      summary: Lift principal quarantine after incident clearance
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UnquarantineRequest'
+      responses:
+        '200':
+          description: Unquarantine confirmation
+
+  # ---------------------------------------------------------------------------
+  # Events, SSE Stream, Webhooks & DLQ
+  # ---------------------------------------------------------------------------
+  /console/api/events/outbox:
+    get:
+      tags: [Events & Hooks]
+      summary: Poll controller CloudEvent outbox entries
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: since_seq
+          in: query
+          schema:
+            type: integer
+            format: int64
+            default: 0
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            default: 50
+      responses:
+        '200':
+          description: 'Outbox events (`{ "events": [...] }`)'
+  /console/api/events/stream:
+    get:
+      tags: [Events & Hooks]
+      summary: Stream CloudEvents via Server-Sent Events (`text/event-stream`)
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: since_seq
+          in: query
+          schema:
+            type: integer
+            format: int64
+            default: 0
+        - name: once
+          in: query
+          description: Emit a single poll batch and close (for smoke/CI checks)
+          schema:
+            type: string
+            enum: ['0', '1', 'true', 'false']
+      responses:
+        '200':
+          description: 'SSE stream of `event: cloudevent` frames'
+          content:
+            text/event-stream:
+              schema:
+                type: string
+  /console/api/hooks:
+    get:
+      tags: [Events & Hooks]
+      summary: List configured cluster webhook subscriptions
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: 'Webhook list (`{ "hooks": [...] }`)'
+    post:
+      tags: [Events & Hooks]
+      summary: Create or update a webhook subscription
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HookUpsertRequest'
+      responses:
+        '200':
+          description: Saved webhook subscription
+  /console/api/hooks/test:
+    post:
+      tags: [Events & Hooks]
+      summary: Send a synthetic test CloudEvent to a configured webhook
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HookTestRequest'
+      responses:
+        '200':
+          description: Webhook delivery probe result
+  /console/api/hooks/{id}/delete:
+    post:
+      tags: [Events & Hooks]
+      summary: Delete a webhook subscription
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/SegmentId'
+      responses:
+        '200':
+          description: Deletion confirmation
+  /console/api/hooks/dlq:
+    get:
+      tags: [Events & Hooks]
+      summary: List failed webhook deliveries in the dead-letter queue
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: 'DLQ entries (`{ "entries": [...] }`)'
+  /console/api/hooks/dlq/{id}/replay:
+    post:
+      tags: [Events & Hooks]
+      summary: Replay a dead-letter webhook delivery entry
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/SegmentId'
+      responses:
+        '200':
+          description: Replay delivery result
+
+  # ---------------------------------------------------------------------------
+  # Admin Autopilot Proxy (forwarded to standalone gamja-autopilot :8082)
+  # ---------------------------------------------------------------------------
+  /console/api/autopilot/status:
+    get:
+      tags: [Autopilot Proxy]
+      summary: Query standalone `gamja-autopilot` status, circuit breaker, and audit head
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Autopilot status (returns clean disabled payload when `GAMJA_AUTOPILOT_URL` is unset)
+  /console/api/autopilot/prescriptions:
+    get:
+      tags: [Autopilot Proxy]
+      summary: List active Plane 1 Native Decision AI prescriptions
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Active prescriptions list
+  /console/api/autopilot/decide:
+    post:
+      tags: [Autopilot Proxy]
+      summary: Trigger on-demand Plane 1 deterministic decision evaluation
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Decision evaluation result
+        '503':
+          description: Standalone `gamja-autopilot` unconfigured or unreachable
+  /console/api/autopilot/tickets:
+    post:
+      tags: [Autopilot Proxy]
+      summary: Submit an incident ticket to Plane 1 Decision AI
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Ticket processing response
+        '503':
+          description: Autopilot unavailable
+  /console/api/autopilot/ask:
+    post:
+      tags: [Autopilot Proxy]
+      summary: Ask Plane 2 Admin Pilot a question grounded in scrubbed cluster state
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [question]
+              properties:
+                question:
+                  type: string
+      responses:
+        '200':
+          description: Pilot answer and referenced prescriptions
+        '503':
+          description: Autopilot unavailable
+  /console/api/autopilot/mode:
+    post:
+      tags: [Autopilot Proxy]
+      summary: Update Tier-2 approval mode (`auto_approve`, `advisory`, `manual_only`)
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [tier2_approval_mode]
+              properties:
+                tier2_approval_mode:
+                  type: string
+                  enum: [auto_approve, advisory, manual_only]
+      responses:
+        '200':
+          description: Updated autopilot mode
+        '503':
+          description: Autopilot unavailable
+  /console/api/autopilot/approvals/{id}/approve:
+    post:
+      tags: [Autopilot Proxy]
+      summary: Approve a pending Tier-2 human approval card
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/SegmentId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Approval execution result
+        '503':
+          description: Autopilot unavailable
+  /console/api/autopilot/approvals/{id}/reject:
+    post:
+      tags: [Autopilot Proxy]
+      summary: Reject a pending Tier-2 human approval card
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/SegmentId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Rejection confirmation
+        '503':
+          description: Autopilot unavailable
+
+  # ---------------------------------------------------------------------------
+  # Admin Data Management: Branches, Projections, Auto-RAG, Table Search
+  # ---------------------------------------------------------------------------
+  /console/api/admin/branches:
+    get:
+      tags: [Admin Data Management]
+      summary: List COW branches (optionally filtered by scope)
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: 'Branch list (`{ "branches": [...] }`)'
+    post:
+      tags: [Admin Data Management]
+      summary: Create an `O(1)` COW branch
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBranchReq'
+      responses:
+        '200':
+          description: Created `BranchRef`
+  /console/api/admin/branches/diff:
+    get:
+      tags: [Admin Data Management]
+      summary: Diff two COW branches via query parameters (`source`, `target`, `prefix_hex`, `limit`)
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: source
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: target
+          in: query
+          schema:
+            type: string
+            default: main
+        - name: prefix_hex
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Diff entries
+    post:
+      tags: [Admin Data Management]
+      summary: Diff two COW branches via JSON body
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DiffBranchReq'
+      responses:
+        '200':
+          description: Diff entries
+  /console/api/admin/branches/merge:
+    post:
+      tags: [Admin Data Management]
+      summary: Atomically merge a source branch into a target branch
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MergeBranchReq'
+      responses:
+        '200':
+          description: Merge report
+  /console/api/admin/branches/delete:
+    post:
+      tags: [Admin Data Management]
+      summary: Delete a COW branch and release its generation pin
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeleteBranchReq'
+      responses:
+        '200':
+          description: Deletion confirmation
+  /console/api/admin/branches/resolve-as-of:
+    get:
+      tags: [Admin Data Management]
+      summary: Resolve `ts_ms` or `generation` query parameter to a store generation
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: ts_ms
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: generation
+          in: query
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: 'Resolved generation (`{ "generation": 123 }`)'
+    post:
+      tags: [Admin Data Management]
+      summary: Resolve an `AsOfPoint` JSON payload to a store generation
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResolveAsOfBody'
+      responses:
+        '200':
+          description: Resolved generation
+  /console/api/admin/projections:
+    get:
+      tags: [Admin Data Management]
+      summary: List zero-copy S3/OCI Unified Projections
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: source_kind
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 'Projection list (`{ "projections": [...] }`)'
+    post:
+      tags: [Admin Data Management]
+      summary: Create a zero-copy Unified Projection (also accepted at `/console/api/admin/projections/create`)
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateProjectionReq'
+      responses:
+        '200':
+          description: Created projection
+  /console/api/admin/projections/{id}/delete:
+    post:
+      tags: [Admin Data Management]
+      summary: Delete a Unified Projection
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/SegmentId'
+      responses:
+        '200':
+          description: Deletion confirmation
+  /console/api/admin/autorag:
+    get:
+      tags: [Admin Data Management]
+      summary: List Storage-Native Auto-RAG policies and ingestion stats
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: bucket
+          in: query
+          schema:
+            type: string
+        - name: policy_id
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 'Policy status list (`{ "policies": [...] }`)'
+    post:
+      tags: [Admin Data Management]
+      summary: Create or update an Auto-RAG policy (also accepted at `/create` and `/upsert`)
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AutoRagUpsertReq'
+      responses:
+        '200':
+          description: Saved Auto-RAG policy
+  /console/api/admin/autorag/dlq:
+    get:
+      tags: [Admin Data Management]
+      summary: List Auto-RAG dead-letter queue entries across policies
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: policy_id
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 'DLQ entries (`{ "entries": [...] }`)'
+  /console/api/admin/autorag/{policy_id}:
+    get:
+      tags: [Admin Data Management]
+      summary: Get detailed status for a single Auto-RAG policy
+      security:
+        - SessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/PolicyId'
+      responses:
+        '200':
+          description: Policy status
+  /console/api/admin/autorag/{policy_id}/dlq:
+    get:
+      tags: [Admin Data Management]
+      summary: List DLQ entries for a single Auto-RAG policy
+      security:
+        - SessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/PolicyId'
+      responses:
+        '200':
+          description: Policy DLQ entries
+  /console/api/admin/autorag/{policy_id}/dlq/replay:
+    post:
+      tags: [Admin Data Management]
+      summary: Replay one or all DLQ entries for an Auto-RAG policy
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/PolicyId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                entry_id:
+                  type: string
+      responses:
+        '200':
+          description: Replay summary
+  /console/api/admin/autorag/{policy_id}/delete:
+    post:
+      tags: [Admin Data Management]
+      summary: Delete an Auto-RAG policy
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/PolicyId'
+      responses:
+        '200':
+          description: Deletion confirmation
+  /console/api/tables/{table}/hybrid-search:
+    post:
+      tags: [Admin Data Management]
+      summary: Execute admin hybrid dense+BM25 RRF search against a table
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TableName'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HybridSearchReq'
+      responses:
+        '200':
+          description: Ranked search hits
+  /console/api/tables/{table}/multivec-search:
+    post:
+      tags: [Admin Data Management]
+      summary: Execute admin ColBERT `MaxSim` multi-vector search against a table
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TableName'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MultiVecSearchReq'
+      responses:
+        '200':
+          description: Ranked multi-vector hits
+
+  # ---------------------------------------------------------------------------
+  # User Space (RBAC-scoped; supports optional X-Gamja-Branch header)
+  # ---------------------------------------------------------------------------
+  /console/api/user/endpoints:
+    get:
+      tags: [User Space]
+      summary: Return configured S3, Table/DynamoDB, Registry, WebDAV, and NFS endpoints
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Endpoint directory
+  /console/api/user/catalog:
+    get:
+      tags: [User Space]
+      summary: List RBAC-accessible buckets and file shares for the signed-in user
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Accessible containers
+  /console/api/user/usage:
+    get:
+      tags: [User Space]
+      summary: Query per-space storage usage visible to the signed-in user
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Usage summary
+  /console/api/user/containers:
+    post:
+      tags: [User Space]
+      summary: Create a bucket or file share within user RBAC permissions
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Container created
+  /console/api/user/objects/summary:
+    get:
+      tags: [User Space]
+      summary: Get object count and byte summary for a bucket
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: bucket
+          in: query
+          required: true
+          schema:
+            type: string
+        - $ref: '#/components/parameters/BranchHeader'
+      responses:
+        '200':
+          description: Bucket summary
+  /console/api/user/objects/copy:
+    post:
+      tags: [User Space]
+      summary: Server-side copy an object between authorized buckets/keys
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/BranchHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Copy result
+  /console/api/user/objects/presign:
+    post:
+      tags: [User Space]
+      summary: Generate a SigV4 presigned GET/PUT URL for an authorized object
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Presigned URL and expiry
+  /console/api/user/files/shares:
+    get:
+      tags: [User Space]
+      summary: List NFS/WebDAV file shares visible to the user
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: File share list
+  /console/api/user/files/rename:
+    post:
+      tags: [User Space]
+      summary: Rename or move a file/directory inside a share
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Rename confirmation
+  /console/api/user/registry/repositories:
+    post:
+      tags: [User Space]
+      summary: Create an OCI container repository within granted namespace
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Repository creation response
+  /console/api/user/sts/credentials:
+    post:
+      tags: [User Space]
+      summary: Issue short-lived S3/Table STS credentials for the authenticated user session
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Temporary AccessKeyId, SecretAccessKey, SessionToken, and expiration
+  /console/api/user/tables:
+    get:
+      tags: [User Space]
+      summary: List RBAC-accessible tables
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Table list
+    post:
+      tags: [User Space]
+      summary: Create a DynamoDB-compatible table (optionally with vector/sparse/multivec indexes)
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Created table descriptor
+  /console/api/user/tables/{table}/items/query:
+    post:
+      tags: [User Space]
+      summary: Query or scan items in an authorized table (supports `branch_name` and `as_of_ms`)
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TableName'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Matching items and pagination cursor
+  /console/api/user/tables/{table}/items/put:
+    post:
+      tags: [User Space]
+      summary: Put an item into an authorized table
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TableName'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Put confirmation
+  /console/api/user/tables/{table}/items/update:
+    post:
+      tags: [User Space]
+      summary: Update attributes on an item in an authorized table
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TableName'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Update confirmation
+  /console/api/user/tables/{table}/items/delete:
+    post:
+      tags: [User Space]
+      summary: Delete an item from an authorized table
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TableName'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Deletion confirmation
+  /console/api/user/tables/{table}/delete:
+    post:
+      tags: [User Space]
+      summary: Delete an authorized table
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TableName'
+      responses:
+        '200':
+          description: Table deleted
+  /console/api/user/tables/{table}/hybrid-search:
+    post:
+      tags: [User Space]
+      summary: Execute RBAC-authorized hybrid dense+BM25 RRF search
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TableName'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HybridSearchReq'
+      responses:
+        '200':
+          description: Ranked search hits
+  /console/api/user/tables/{table}/multivec-search:
+    post:
+      tags: [User Space]
+      summary: Execute RBAC-authorized ColBERT `MaxSim` multi-vector search
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/TableName'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MultiVecSearchReq'
+      responses:
+        '200':
+          description: Ranked multi-vector hits
+  /console/api/user/volumes:
+    get:
+      tags: [User Space]
+      summary: List RBAC-accessible block volumes
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Volume list
+  /console/api/user/volumes/{volume_id}/snapshots:
+    get:
+      tags: [User Space]
+      summary: List COW snapshots for a block volume
+      security:
+        - SessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/VolumeId'
+      responses:
+        '200':
+          description: 'Snapshot list (`{ "snapshots": [...] }`)'
+    post:
+      tags: [User Space]
+      summary: Create an `O(1)` COW snapshot for a block volume
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/VolumeId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/JsonObject'
+      responses:
+        '200':
+          description: Created snapshot metadata
+  /console/api/user/volumes/{volume_id}/snapshots/{snapshot_id}/restore:
+    post:
+      tags: [User Space]
+      summary: Restore a block volume from a snapshot
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/VolumeId'
+        - $ref: '#/components/parameters/SnapshotId'
+      responses:
+        '200':
+          description: Restore confirmation
+  /console/api/user/webhooks:
+    get:
+      tags: [User Space]
+      summary: List user-scoped webhook subscriptions
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: 'Webhook list (`{ "hooks": [...] }`)'
+    post:
+      tags: [User Space]
+      summary: Create or update a user-scoped webhook subscription
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HookUpsertRequest'
+      responses:
+        '200':
+          description: Saved webhook
+  /console/api/user/webhooks/test:
+    post:
+      tags: [User Space]
+      summary: Test a user-scoped webhook subscription
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/HookTestRequest'
+      responses:
+        '200':
+          description: Test delivery result
+  /console/api/user/webhooks/dlq:
+    get:
+      tags: [User Space]
+      summary: List user-scoped webhook DLQ entries
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: 'DLQ entries (`{ "entries": [...] }`)'
+  /console/api/user/webhooks/dlq/{id}/replay:
+    post:
+      tags: [User Space]
+      summary: Replay a user-scoped webhook DLQ entry
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/SegmentId'
+      responses:
+        '200':
+          description: Replay result
+  /console/api/user/webhooks/{id}/delete:
+    post:
+      tags: [User Space]
+      summary: Delete a user-scoped webhook subscription
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/SegmentId'
+      responses:
+        '200':
+          description: Deletion confirmation
+  /console/api/user/branches:
+    get:
+      tags: [User Space]
+      summary: List COW branches visible to the authenticated user
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: 'Branch list (`{ "branches": [...] }`)'
+    post:
+      tags: [User Space]
+      summary: Create a COW branch within user RBAC scope
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBranchReq'
+      responses:
+        '200':
+          description: Created `BranchRef`
+  /console/api/user/branches/diff:
+    get:
+      tags: [User Space]
+      summary: Diff two authorized COW branches via query parameters
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: source
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: target
+          in: query
+          schema:
+            type: string
+            default: main
+      responses:
+        '200':
+          description: Diff entries
+    post:
+      tags: [User Space]
+      summary: Diff two authorized COW branches via JSON body
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DiffBranchReq'
+      responses:
+        '200':
+          description: Diff entries
+  /console/api/user/branches/merge:
+    post:
+      tags: [User Space]
+      summary: Merge an authorized COW branch
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MergeBranchReq'
+      responses:
+        '200':
+          description: Merge report
+  /console/api/user/branches/delete:
+    post:
+      tags: [User Space]
+      summary: Delete an authorized COW branch
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeleteBranchReq'
+      responses:
+        '200':
+          description: Deletion confirmation
+  /console/api/user/branches/resolve-as-of:
+    get:
+      tags: [User Space]
+      summary: Resolve `ts_ms` or `generation` to a store generation
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: ts_ms
+          in: query
+          schema:
+            type: integer
+            format: int64
+        - name: generation
+          in: query
+          schema:
+            type: integer
+            format: int64
+      responses:
+        '200':
+          description: Resolved generation
+    post:
+      tags: [User Space]
+      summary: Resolve an `AsOfPoint` payload to a store generation
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResolveAsOfBody'
+      responses:
+        '200':
+          description: Resolved generation
+  /console/api/user/projections:
+    get:
+      tags: [User Space]
+      summary: List RBAC-accessible Unified Projections
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: source_kind
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 'Projection list (`{ "projections": [...] }`)'
+    post:
+      tags: [User Space]
+      summary: Mount a zero-copy Unified Projection (also accepted at `/create`)
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateProjectionReq'
+      responses:
+        '200':
+          description: Created projection
+  /console/api/user/projections/{id}/delete:
+    post:
+      tags: [User Space]
+      summary: Unmount a Unified Projection
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/SegmentId'
+      responses:
+        '200':
+          description: Deletion confirmation
+  /console/api/user/autorag:
+    get:
+      tags: [User Space]
+      summary: List RBAC-accessible Auto-RAG policies
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: bucket
+          in: query
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 'Policy status list (`{ "policies": [...] }`)'
+    post:
+      tags: [User Space]
+      summary: Create or update an Auto-RAG policy (also accepted at `/create` and `/upsert`)
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AutoRagUpsertReq'
+      responses:
+        '200':
+          description: Saved policy
+  /console/api/user/autorag/{policy_id}:
+    get:
+      tags: [User Space]
+      summary: Get status for an authorized Auto-RAG policy
+      security:
+        - SessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/PolicyId'
+      responses:
+        '200':
+          description: Policy status
+  /console/api/user/autorag/{policy_id}/dlq:
+    get:
+      tags: [User Space]
+      summary: List DLQ entries for an authorized Auto-RAG policy
+      security:
+        - SessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/PolicyId'
+      responses:
+        '200':
+          description: Policy DLQ entries
+  /console/api/user/autorag/{policy_id}/dlq/replay:
+    post:
+      tags: [User Space]
+      summary: Replay DLQ entries for an authorized Auto-RAG policy
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/PolicyId'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                entry_id:
+                  type: string
+      responses:
+        '200':
+          description: Replay summary
+  /console/api/user/autorag/{policy_id}/delete:
+    post:
+      tags: [User Space]
+      summary: Delete an authorized Auto-RAG policy
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      parameters:
+        - $ref: '#/components/parameters/PolicyId'
+      responses:
+        '200':
+          description: Deletion confirmation

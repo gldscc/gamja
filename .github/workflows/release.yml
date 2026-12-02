@@ -124,7 +124,7 @@ jobs:
           file: deploy/docker/${{ matrix.component }}/Dockerfile
           platforms: ${{ matrix.platform.docker_platform }}
           provenance: false
-          sbom: false
+          sbom: true
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.licenses=MIT

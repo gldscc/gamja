@@ -4,7 +4,7 @@ The root `.mise.toml` manages tool versions and 12 core tasks. From the reposito
 
 ## Unified 3-Verb Command Grammar (`build` · `test` · `check`)
 
-All local workflows use **three top-level verbs (`build`, `test`, `check`) paired with consistent target scopes (`affected`, `changed`, `<component|crate>`, `all`)**, with `dev/checks/run.sh` handling component and gate dispatch (run `bash dev/checks/run.sh --help` for full usage).
+All local workflows use **three top-level verbs (`build`, `test`, `check`) paired with consistent target scopes (`affected`, `changed`, `<component|crate>`, `all`)**, with `scripts/ci/run.sh` handling component and gate dispatch (run `bash scripts/ci/run.sh --help` for full usage).
 
 ### Build (`build`)
 
@@ -40,7 +40,7 @@ All local workflows use **three top-level verbs (`build`, `test`, `check`) paire
 | `mise run check changed` | `cargo fmt --all --check` + `clippy -D warnings` on directly modified crates only |
 | `mise run check <component\|crate>` | Run `clippy --all-targets -- -D warnings` on an individual MSA alias or workspace crate |
 | `mise run check:fmt` (`mise run check fmt`) | Check Rust workspace formatting (`cargo fmt --all --check`) |
-| `mise run check:lint` (`mise run check lint`) | Verify 11-binary MSA Cargo DAG isolation (`dev/checks/dag.sh`) + full-workspace `clippy --all-targets -- -D warnings` |
+| `mise run check:lint` (`mise run check lint`) | Verify 11-binary MSA Cargo DAG isolation (`scripts/ci/dag.sh`) + full-workspace `clippy --all-targets -- -D warnings` |
 | `mise run check:web` (`mise run check web`) | Run dashboard frontend TypeScript (`tsc`), Vitest suite, and Vite production build |
 | `mise run check:deploy` (`mise run check deploy [docker\|helm]`) | Build all 11 MSA binaries, render Helm charts (`deploy/controller`, `deploy/helm`, `charts/csi`) and 2-Zone Docker Compose profiles (including `compose.autopilot.yaml`), and validate configs with real `check-config` binaries |
 | `mise run check:all` (`mise run check all`) | Run `check:fmt` -> `check:lint` -> `check:deploy` sequentially |
@@ -63,13 +63,13 @@ The `<component|crate>` argument in `build`, `test`, and `check` accepts both th
 | `csi` | `gamja-csi` | Block CSI Controller & Node |
 | `cli` | `gamja` | Slim operator CLI · multi-process MSA E2E |
 
-## Component-Based Development Loop (`dev/checks/affected.py`)
+## Component-Based Development Loop (`scripts/ci/affected.py`)
 
-`dev/checks/affected.py` (pure Python 3 standard library) combines `git diff --name-only <base>...HEAD`, staged/unstaged changes, untracked files, and `cargo metadata --no-deps --format-version=1` to select only affected crates, exposing four verbs: `build`, `test`, `lint`, and `list`.
+`scripts/ci/affected.py` (pure Python 3 standard library) combines `git diff --name-only <base>...HEAD`, staged/unstaged changes, untracked files, and `cargo metadata --no-deps --format-version=1` to select only affected crates, exposing four verbs: `build`, `test`, `lint`, and `list`.
 
 ```sh
 # Inspect affected crates
-python3 dev/checks/affected.py list
+python3 scripts/ci/affected.py list
 
 # Test / check modified crates + transitive reverse dependents (default dev loop)
 mise run test
@@ -80,13 +80,13 @@ mise run test changed
 mise run check changed
 ```
 
-- When root `Cargo.toml`, `Cargo.lock`, or `dev/nextest.toml` changes, it safely falls back to `--workspace` unless `--changed-only` is passed.
+- When root `Cargo.toml`, `Cargo.lock`, or `.config/nextest.toml` changes, it safely falls back to `--workspace` unless `--changed-only` is passed.
 - When only documentation or deployment files change and 0 Rust crates are affected, it exits cleanly (`exit 0`).
 - To focus on a specific binary or crate, run `mise run test <component|crate>` (for example, `mise run test agent` or `mise run test volume`).
 
-## 3-Gate Workspace and CI Verification (`dev/nextest.toml`)
+## 3-Gate Workspace and CI Verification (`.config/nextest.toml`)
 
-Nextest profiles (`e2e`, `fast`, `durability`, `heavy`) map 1:1 to `mise run test:<gate>` (passed via `--config-file dev/nextest.toml`).
+Nextest profiles (`e2e`, `fast`, `durability`, `heavy`) map 1:1 to `mise run test:<gate>` (passed via `--config-file .config/nextest.toml`).
 
 | Gate | Command / Profile | `GAMJA_TEST_FAST_SYNC` | Scope & When to Run |
 | --- | --- | --- | --- |
@@ -109,18 +109,18 @@ CI runs on GitHub-hosted `ubuntu-24.04` cloud runners with `lld`, Rust `1.99.1`,
 1. **`ci`** (`push` to `main`, `pull_request` to `main`, `workflow_dispatch`):
    - `fmt` — `cargo fmt --all --check`
    - `web` — `crates/dashboard/web` `npm ci` + `typecheck` + `build` + `test` (`crates/dashboard/ui/dist` is built on demand and not tracked in Git)
-   - `lint` — `bash dev/checks/dag.sh` + `cargo clippy --locked --workspace --all-targets -- -D warnings`
+   - `lint` — `bash scripts/ci/dag.sh` + `cargo clippy --locked --workspace --all-targets -- -D warnings`
    - `test-and-deploy`:
-     - Build 11 MSA binaries (`bash dev/checks/run.sh build bins`)
-     - Run `GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile fast`
-     - Run `GAMJA_TEST_FAST_SYNC=0 cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile durability`
-     - Run CLI/profile smoke (`dev/checks/run.sh --help`, `dev/checks/affected.py list --json`, `cargo nextest list --config-file dev/nextest.toml --locked -p gamja --profile e2e`) and `python3 dev/checks/deploy.py` to validate 2-Zone Compose profiles and `deploy/controller`, `deploy/helm`, and `charts/csi` rendering against real `check-config` binaries (without touching a cluster)
+     - Build 11 MSA binaries (`bash scripts/ci/run.sh build bins`)
+     - Run `GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile fast`
+     - Run `GAMJA_TEST_FAST_SYNC=0 cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile durability`
+     - Run CLI/profile smoke (`scripts/ci/run.sh --help`, `scripts/ci/affected.py list --json`, `cargo nextest list --config-file .config/nextest.toml --locked -p gamja --profile e2e`) and `python3 scripts/ci/deploy.py` to validate 2-Zone Compose profiles and `deploy/controller`, `deploy/helm`, and `charts/csi` rendering against real `check-config` binaries (without touching a cluster)
 2. **`heavy-nightly`** (`schedule` / `workflow_dispatch`): builds the 11 MSA binaries and runs `test:heavy` (`--run-ignored only`) and `test:durability` with `GAMJA_TEST_FAST_SYNC=0`.
 
 ## Docker and Deployment Config Checks
 
 `mise run build docker` builds all 11 per-component images (`gamja-controller:local`, `gamja-agent:local`, `gamja-console:local`, `gamja-autopilot:local`, `gamja-gw-s3:local`, `gamja-gw-nfs:local`, `gamja-gw-registry:local`, `gamja-gw-webdav:local`, `gamja-gw-table:local`, `gamja-csi:local`, `gamja-cli:local`). To build a single component image, run `mise run build docker <component>` (for example, `mise run build docker agent`); each image tag can be overridden via `GAMJA_*_IMAGE` environment variables.
 
-Deployment validation (`mise run check deploy`, or `mise run check deploy helm` / `mise run check deploy docker`) builds all 11 MSA binaries and verifies rendered manifests using each component's actual `check-config` command. Compose rendering prefers the standalone CLI installed by mise and can be overridden with `GAMJA_COMPOSE_BIN`. To point at an existing binary directory directly, run `GAMJA_BIN_DIR=/path/to/target/debug mise exec -- python3 dev/checks/deploy.py`.
+Deployment validation (`mise run check deploy`, or `mise run check deploy helm` / `mise run check deploy docker`) builds all 11 MSA binaries and verifies rendered manifests using each component's actual `check-config` command. Compose rendering prefers the standalone CLI installed by mise and can be overridden with `GAMJA_COMPOSE_BIN`. To point at an existing binary directory directly, run `GAMJA_BIN_DIR=/path/to/target/debug mise exec -- python3 scripts/ci/deploy.py`.
 
 Deployment validation never starts containers or applies resources to a cluster. Live PVC attachment, failover, and Ingress behavior must be verified in a target deployment environment.

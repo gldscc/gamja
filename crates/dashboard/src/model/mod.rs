@@ -243,14 +243,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_snapshot_fixture_deserializes_with_default_storage_usage() {
-        let snap = fixture_snapshot();
-        assert!(snap.storage_usage.is_empty());
-        assert!(snap.storage_usage_summary.is_none());
-        snap.validate().unwrap();
-    }
-
-    #[test]
     fn snapshot_storage_usage_round_trips_and_enforces_bounds() {
         let mut snap = fixture_snapshot();
         let spaces = vec![

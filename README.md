@@ -83,14 +83,14 @@ Gamja splits into a **2-Zone / 4-Port** microservice architecture: Zone 1 (`gamj
 
 | Layer | Crates |
 | --- | --- |
-| **Contracts & Primitives** | `model` (IDs, lock-order guards), `contracts` (wire-safe ports & DTOs), `streaming` (bounded `Bytes` pools), `placement` (`O(log N)` `ClusterMap`) |
-| **Storage Engine & Pool** | `volume` (COW B+Tree, `OverlayWal`, `S3-FIFO`), `kv`, `blob` (FastCDC + Zstd), `erasure` (`RS`/`LRC`), `pool` (`MicroStoreRouter`, replication, GC, shield, WORM), `metadata`, `filesystem`, `objects`, `storage`, `node` |
+| **Contracts & Primitives** | `model` (IDs, binary codecs, FastCDC, backoff, `Blake3Sink`, lock-order guards), `contracts` (feature-isolated wire-safe ports & DTOs), `streaming` (bounded `Bytes` pools), `placement` (`O(log N)` `ClusterMap`), `pki` (ECDSA P-256 CA & SPIFFE mTLS) |
+| **Storage Engine & Pool** | `volume` (COW B+Tree, `OverlayWal`, `S3-FIFO`), `kv`, `erasure` (`RS`/`LRC`), `replication` (quorum replication, `CatchupLog`, `SegmentSealer`), `pool` (`MicroStoreRouter`, blob store, online GC, shield, WORM), `metadata`, `filesystem`, `objects` |
 | **Table, Vector & AI Ops** | `table` (NoSQL, 2PC, Auto-RAG), `vector` (`SPFresh`, `RaBitQ4`, `Block-Max WAND`, `MaxSim`), `hooks` (CloudEvents webhooks & DLQ), `autopilot` |
-| **Transport, Auth & Gateways** | `transport` (`GJRPC01` QUIC/TCP mTLS, `P0`/`P1`/`P2` QoS, `:9090` metrics), `auth` (OIDC/SAML/STS/IRSA/RBAC), `s3`, `nfs`, `webdav`, `registry`, `dashboard` |
+| **Transport, Auth & Gateways** | `transport` (`GJRPC01` QUIC/TCP mTLS, `RpcServiceExtension`, `P0`/`P1`/`P2` QoS, `:9090` metrics), `gateway-kit` (shared HTTP/TLS/ops runtime), `auth` (OIDC/SAML/STS/IRSA/RBAC), `s3`, `nfs`, `webdav`, `registry`, `dashboard` |
 
 ## Development & Verification
 
-Use `mise` and the repository verification harness documented in [dev/checks/README.md](dev/checks/README.md):
+Use `mise` and the repository verification harness documented in [scripts/ci/README.md](scripts/ci/README.md):
 
 ```sh
 mise install
@@ -100,7 +100,7 @@ mise run test:fast       # Workspace fast suite (GAMJA_TEST_FAST_SYNC=1)
 mise run test:durability # Crash, SIGKILL, and flush-barrier suite with real OS sync
 ```
 
-Additional guides: [Architecture](docs/architecture.md) · [Codebase Map](docs/codebase.md) · [Validation Plan](docs/validation.md) · [Deployment Overview](deploy/README.md) · [RAG SDK Examples](examples/rag/README.md).
+Additional guides: [Architecture](docs/architecture.md) · [Codebase Map](docs/codebase.md) · [Validation Plan](docs/validation.md) · [Alert Runbooks](docs/runbooks/alerts.md) · [Console OpenAPI Spec](docs/openapi/gamja-console.yaml) · [Deployment Overview](deploy/README.md) · [RAG SDK Examples](examples/rag/README.md).
 
 ## Security & License
 

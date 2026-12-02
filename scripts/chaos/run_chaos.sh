@@ -21,10 +21,10 @@ CLEANUP_RAN=0
 
 usage() {
   cat <<'EOF'
-Gamja Chaos & Fault-Injection Harness (dev/chaos/run_chaos.sh)
+Gamja Chaos & Fault-Injection Harness (scripts/chaos/run_chaos.sh)
 
 Usage:
-  dev/chaos/run_chaos.sh [options]
+  scripts/chaos/run_chaos.sh [options]
 
 Options:
   --list               Validate scenarios.json and list all chaos scenarios
@@ -36,10 +36,10 @@ Options:
   -h, --help           Show this help message
 
 Examples:
-  ./dev/chaos/run_chaos.sh --list
-  ./dev/chaos/run_chaos.sh --dry-run --quick --scenario leader_kill
-  ./dev/chaos/run_chaos.sh --quick --scenario bit_rot_corrupt_shard
-  ./dev/chaos/run_chaos.sh --lab
+  ./scripts/chaos/run_chaos.sh --list
+  ./scripts/chaos/run_chaos.sh --dry-run --quick --scenario leader_kill
+  ./scripts/chaos/run_chaos.sh --quick --scenario bit_rot_corrupt_shard
+  ./scripts/chaos/run_chaos.sh --lab
 EOF
 }
 
@@ -368,7 +368,7 @@ if [[ "${DRY_RUN}" -eq 1 ]]; then
       pkg_expr="package(${spkg}) & "
     fi
     echo "[dry-run] scenario=${sid} bounds=(cpus=${scpus}, mem=${smem}MiB, disk=${sdisk}MiB, timeout=${stimeout}s)"
-    echo "[dry-run]   cmd: GAMJA_TEST_FAST_SYNC=${FAST_SYNC_VAL} GAMJA_CHAOS_MODE=${MODE} GAMJA_CHAOS_SCENARIO=${sid} GAMJA_CHAOS_SCENARIOS_FILE=${SCENARIOS_FILE} cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile ${sprofile} -E '${pkg_expr}binary(${sbin}) & ${sfilter}'"
+    echo "[dry-run]   cmd: GAMJA_TEST_FAST_SYNC=${FAST_SYNC_VAL} GAMJA_CHAOS_MODE=${MODE} GAMJA_CHAOS_SCENARIO=${sid} GAMJA_CHAOS_SCENARIOS_FILE=${SCENARIOS_FILE} cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile ${sprofile} -E '${pkg_expr}binary(${sbin}) & ${sfilter}'"
   done <<<"${PLAN_LINES}"
   echo "[dry-run] cleanup_trap: enabled (pids + run-scoped docker containers/volumes/networks + tmpdir)"
   exit 0
@@ -415,7 +415,7 @@ while IFS='|' read -r sid sprofile spkg sbin sfilter scpus smem sdisk stimeout; 
   GAMJA_CHAOS_MAX_MEMORY_MIB="${smem}" \
   GAMJA_CHAOS_MAX_DISK_MIB="${sdisk}" \
   GAMJA_CHAOS_TIMEOUT_SECONDS="${stimeout}" \
-  cargo nextest run --config-file dev/nextest.toml --locked --workspace --profile "${sprofile}" -E "${pkg_expr}binary(${sbin}) & ${sfilter}"
+  cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile "${sprofile}" -E "${pkg_expr}binary(${sbin}) & ${sfilter}"
 done <<<"${PLAN_LINES}"
 
 echo "[done] all selected chaos scenarios completed cleanly (run_id=${RUN_ID})."

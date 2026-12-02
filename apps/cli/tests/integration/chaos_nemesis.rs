@@ -1,5 +1,5 @@
 //! Deterministic reproducible chaos & nemesis integration tests aligned 1:1 with
-//! `dev/chaos/scenarios.json`.
+//! `scripts/chaos/scenarios.json`.
 
 use contracts::{
     ObjectService,
@@ -38,7 +38,7 @@ use std::{
 };
 use volume::Limits;
 
-const SCENARIOS_JSON: &str = include_str!("../../../../dev/chaos/scenarios.json");
+const SCENARIOS_JSON: &str = include_str!("../../../../scripts/chaos/scenarios.json");
 
 fn load_sc(id: &str) -> (Value, Limits) {
     let m: Value = serde_json::from_str(SCENARIOS_JSON).unwrap();

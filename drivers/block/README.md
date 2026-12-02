@@ -1,6 +1,6 @@
 # Gamja Linux Block Path
 
-`apps/block-csi/src/kernel_map.rs` encodes the controller-published `PublishGrant` into a kernel map. Authority over volume layout, writer generation, and shard epochs resides with the controller and owners. `map.c` validates the map and computes the stripe shift and lane shift. When splitting a request, a single map is pinned; the logical offset is mapped to a lane via shift and mask first to obtain that lane's owner and local byte offset. The lane array order is part of the placement output and is independent of shard ID order.
+`apps/csi/src/kernel_map.rs` encodes the controller-published `PublishGrant` into a kernel map. Authority over volume layout, writer generation, and shard epochs resides with the controller and owners. `map.c` validates the map and computes the stripe shift and lane shift. When splitting a request, a single map is pinned; the logical offset is mapped to a lane via shift and mask first to obtain that lane's owner and local byte offset. The lane array order is part of the placement output and is independent of shard ID order.
 
 | Region | Length | Layout |
 | --- | ---: | --- |
@@ -29,7 +29,7 @@ CSI uses the Linux kernel block path (`/dev/gamja-block-control`, `/dev/gamja{mi
 
 On real Kubernetes PVCs, we verified `WRITE`/`FLUSH` on the same device after CSI Node termination as well as reattachment to another worker. During shard relocation with the volume queue halted, open devices and acknowledged data were preserved and the previous writer was fenced.
 
-`tests::kernel_decoder_matches_published_placement_and_relocated_lane` validates the C address calculator against maps published from Rust. On an isolated Linux worker, `dev/benchmarks/block-csi/kernel-map/check-linux.sh` verifies kernel map replacement and preservation of existing pins; this was verified by loading and unloading the test module on Linux arm64 6.8.0-117. In the same environment with the module loaded, `sudo python3 dev/benchmarks/block-csi/write_outcome.py <attach-helper>` tests `WRITE`/`FLUSH` blocking and grant replacement against responses from a TLS test owner.
+`tests::kernel_decoder_matches_published_placement_and_relocated_lane` compiles `drivers/block/tests/map_check.c` against `map.c` to validate the C address calculator against maps published from Rust. Kernel map replacement, pin preservation, and `WRITE`/`FLUSH` lane blocking with grant replacement were verified with the test module loaded on an isolated Linux arm64 6.8.0-117 worker.
 
 ## Request Latency Diagnostics
 
@@ -37,4 +37,4 @@ On real Kubernetes PVCs, we verified `WRITE`/`FLUSH` on the same device after CS
 
 Both events are disabled by default. A trace ID is issued only for requests where tracing is enabled, and response IDs are parsed only when the owner RPC event is active. Missing, duplicated, or malformed IDs leave request success/failure unchanged and record a diagnostic ID of `0`.
 
-Enabling both events in an isolated `tracefs` instance with a `snapshot:1 if elapsed_ns > 50000000` trigger on the request event preserves the ring buffer leading up to the first request exceeding `50 ms`. Separate Pool owner logs per capture and pass the snapshot, `--owner <pool>=<log>`, and `--wall-offset-ns <min> <max>` to `dev/benchmarks/block-csi/request_timing.py` to correlate them. The offset range between kernel monotonic time and the owner wall clock must be measured in the same capture. The collector excludes logs outside the RPC lifetime window and reports duplicate IDs within the window as ambiguous correlations. Logs from before and after an owner restart must be separated per process.
+Enabling both events in an isolated `tracefs` instance with a `snapshot:1 if elapsed_ns > 50000000` trigger on the request event preserves the ring buffer leading up to the first request exceeding `50 ms`, allowing correlation between kernel monotonic timestamps and Pool owner logs captured in the same window. Logs from before and after an owner restart must be separated per process.

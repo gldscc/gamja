@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKSPACE_TRIGGER_FILES = frozenset({
     "Cargo.toml",
     "Cargo.lock",
-    "dev/nextest.toml",
+    ".config/nextest.toml",
 })
 MSA_BIN_PACKAGES = (
     "gamja-controller",
@@ -244,7 +244,7 @@ def main() -> int:
                 return rc
         env = dict(os.environ, GAMJA_TEST_FAST_SYNC="1")
         return run_passthrough(
-            ["cargo", "nextest", "run", "--config-file", "dev/nextest.toml", "--locked", *pkg_flags, "--profile", "fast", *extra_args],
+            ["cargo", "nextest", "run", "--config-file", ".config/nextest.toml", "--locked", *pkg_flags, "--profile", "fast", *extra_args],
             env=env,
         )
 
