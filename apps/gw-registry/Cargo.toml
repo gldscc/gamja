@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 auth = { path = "../../crates/auth" }
-contracts = { path = "../../crates/contracts" }
+contracts = { path = "../../crates/contracts", features = ["object"] }
 gateway-kit = { path = "../../crates/gateway-kit" }
 model = { path = "../../crates/model" }
 registry = { path = "../../crates/registry" }

@@ -18,6 +18,9 @@ pub const MAX_IDENTIFIER_BYTES: usize = 128;
 /// Maximum ASCII byte length of an OCI repository name.
 pub const MAX_REPO_NAME_BYTES: usize = 255;
 
+/// Maximum ASCII byte length of a validated branch identifier.
+pub const MAX_BRANCH_ID_BYTES: usize = 128;
+
 /// Trim surrounding whitespace and return `Some(trimmed)` when non-empty and within `max_bytes`.
 pub fn trim_non_empty_max_len(raw: &str, max_bytes: usize) -> Option<&str> {
     let trimmed = raw.trim();
@@ -165,6 +168,37 @@ pub fn validate_oci_repository_name(repo: &str) -> Result<()> {
         })
     {
         return Err(Error::InvalidArgument("invalid OCI repository name"));
+    }
+    Ok(())
+}
+
+/// Validate a branch identifier (`1..=128` ASCII `[a-zA-Z0-9._/-]`, no leading/trailing/empty
+/// or `.`/`..` path segments).
+pub fn validate_branch_id(s: &str) -> Result<()> {
+    if s.is_empty() || s.len() > MAX_BRANCH_ID_BYTES {
+        return Err(Error::InvalidArgument(
+            "branch_id must be 1..=128 ASCII bytes",
+        ));
+    }
+    if s.starts_with('/') || s.ends_with('/') || s.contains("//") {
+        return Err(Error::InvalidArgument(
+            "branch_id must not have leading, trailing, or consecutive '/'",
+        ));
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+    {
+        return Err(Error::InvalidArgument(
+            "branch_id must contain only ASCII [a-zA-Z0-9._/-]",
+        ));
+    }
+    for segment in s.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(Error::InvalidArgument(
+                "branch_id must not contain empty, '.', or '..' segments",
+            ));
+        }
     }
     Ok(())
 }

@@ -461,7 +461,7 @@ macro_rules! delegate_files_io_port {
             version: ::core::option::Option<(u64, u64)>,
             offset: u64,
             length: u64,
-            output: &mut dyn $crate::delegate::__private::Write,
+            output: &mut dyn ::std::io::Write,
         ) -> $crate::files::FilesResult<u64> {
             $($prep)*
             $crate::$($seg)::+::read_stream($target, inode, version, offset, length, output)
@@ -494,7 +494,7 @@ macro_rules! delegate_files_io_port {
             condition: $crate::files::EntryCondition,
             application_metadata: &[u8],
             properties: ::core::option::Option<&[$crate::FileProperty]>,
-            input: &mut dyn $crate::delegate::__private::Read,
+            input: &mut dyn ::std::io::Read,
         ) -> $crate::files::FilesResult<$crate::files::FileAttributes> {
             $($prep)*
             $crate::$($seg)::+::replace_file(
@@ -742,7 +742,7 @@ macro_rules! delegate_files_tree_port {
         fn tree_edit(
             &$this,
             request: &$crate::files::TreeEditRequest,
-            cancel: &$crate::delegate::__private::AtomicBool,
+            cancel: &::std::sync::atomic::AtomicBool,
         ) -> $crate::files::FilesResult<$crate::files::FileAttributes> {
             $($prep)*
             $crate::files::FilesTreePort::tree_edit($target, request, cancel)

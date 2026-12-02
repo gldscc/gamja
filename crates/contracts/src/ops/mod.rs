@@ -3,6 +3,8 @@
 //! ILM, tenant quota, upgrade, and topology planning contracts.
 
 pub mod auth;
+#[cfg(any(feature = "control", feature = "table"))]
+pub mod table_telemetry;
 pub mod telemetry;
 
 use model::{Error, Result};

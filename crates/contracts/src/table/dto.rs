@@ -405,17 +405,7 @@ pub struct CompactVectorsResp {
     pub segment_bytes: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TableMetricsSnapshot {
-    pub table_id: TableId,
-    pub item_count: u64,
-    pub total_bytes: u64,
-    pub read_ops_total: u64,
-    pub write_ops_total: u64,
-    pub vector_queries_total: u64,
-    pub cdc_events_pending: u64,
-    pub captured_at_ms: u64,
-}
+pub use crate::ops::table_telemetry::TableMetricsSnapshot;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CdcEventKind {

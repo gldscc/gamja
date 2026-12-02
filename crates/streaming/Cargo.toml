@@ -13,7 +13,7 @@ http = ["dep:http-body-util"]
 bytes.workspace = true
 http-body-util = { workspace = true, optional = true }
 model = { path = "../model" }
-contracts = { path = "../contracts" }
+contracts = { path = "../contracts", features = ["object"] }
 tokio = { workspace = true, features = ["sync", "net", "time"] }
 
 [dev-dependencies]

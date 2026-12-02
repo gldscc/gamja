@@ -1,11 +1,5 @@
 use crate::{
     ObjectCloning, ObjectPublication, ObjectService,
-    files::{
-        DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
-        FileTime, FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort,
-        FilesResult, FilesTreePort, PropertyChange, TreeEditKind, TreeEditRequest, TreeEntrySpec,
-        WriteGroupError, WriteOp, WriteSlice,
-    },
     frames::{FrameCredit, FrameSink, VerifiedFrameSource},
     puts::{PutPreparation, VerifiedBufferedPut},
     shard::{Command, ReadBody, ReadReply, ReadRequest, Reply, ShardService},
@@ -626,335 +620,354 @@ fn routed_delegation_dispatches_by_dataset() -> Result<()> {
 
 // --- Files*Port delegation macro tests ---
 
-struct DummyFiles;
+#[cfg(feature = "files")]
+mod files_delegate_tests {
+    use crate::files::{
+        DirPage, EntryCondition, FileAttributes, FileKind, FileProperty, FileSetAttributes,
+        FileTime, FilesError, FilesExportInfo, FilesIoPort, FilesMetaPort, FilesPropertyPort,
+        FilesResult, FilesTreePort, PropertyChange, TreeEditKind, TreeEditRequest, TreeEntrySpec,
+        WriteGroupError, WriteOp, WriteSlice,
+    };
+    use std::{
+        io::Read,
+        sync::{Arc, atomic::AtomicBool},
+    };
 
-fn dummy_attrs(inode: u64) -> FileAttributes {
-    FileAttributes {
-        inode,
-        generation: 1,
-        kind: FileKind::File,
-        size: 0,
-        mode: 0o644,
-        uid: 0,
-        gid: 0,
-        nlink: 1,
-        change: 1,
-        atime: FileTime::default(),
-        mtime: FileTime::default(),
-        ctime: FileTime::default(),
-        exclusive_verifier: None,
-    }
-}
+    struct DummyFiles;
 
-impl FilesMetaPort for DummyFiles {
-    fn export_info(&self) -> FilesResult<FilesExportInfo> {
-        Ok(FilesExportInfo {
-            export_id: [7; 16],
-            root: 1,
-            dataset: 9,
-            write_batch_limit: Some(8),
-        })
+    fn dummy_attrs(inode: u64) -> FileAttributes {
+        FileAttributes {
+            inode,
+            generation: 1,
+            kind: FileKind::File,
+            size: 0,
+            mode: 0o644,
+            uid: 0,
+            gid: 0,
+            nlink: 1,
+            change: 1,
+            atime: FileTime::default(),
+            mtime: FileTime::default(),
+            ctime: FileTime::default(),
+            exclusive_verifier: None,
+        }
     }
-    fn getattr(&self, inode: u64) -> FilesResult<FileAttributes> {
-        Ok(dummy_attrs(inode))
-    }
-    fn lookup(&self, _directory: u64, _name: &str) -> FilesResult<u64> {
-        Ok(2)
-    }
-    fn parent(&self, _inode: u64) -> FilesResult<u64> {
-        Ok(1)
-    }
-    fn readdir(&self, _directory: u64, _after_cookie: u64, _limit: usize) -> FilesResult<DirPage> {
-        Ok(DirPage {
-            entries: Vec::new(),
-            eof: true,
-        })
-    }
-    fn readdir_names(
-        &self,
-        _directory: u64,
-        _after_name: Option<&str>,
-        _limit: usize,
-    ) -> FilesResult<DirPage> {
-        Ok(DirPage {
-            entries: Vec::new(),
-            eof: true,
-        })
-    }
-    fn create(
-        &self,
-        _directory: u64,
-        _name: &str,
-        _kind: FileKind,
-        _attributes: &FileSetAttributes,
-        _exclusive_verifier: Option<[u8; 8]>,
-    ) -> FilesResult<u64> {
-        Ok(3)
-    }
-    fn remove(&self, _directory: u64, _name: &str) -> FilesResult<()> {
-        Ok(())
-    }
-    fn remove_checked(
-        &self,
-        _directory: u64,
-        _name: &str,
-        _condition: EntryCondition,
-    ) -> FilesResult<()> {
-        Ok(())
-    }
-    fn rename(
-        &self,
-        _source_directory: u64,
-        _source: &str,
-        _target_directory: u64,
-        _target: &str,
-    ) -> FilesResult<()> {
-        Ok(())
-    }
-    fn rename_checked(
-        &self,
-        _source_directory: u64,
-        _source: &str,
-        _target_directory: u64,
-        _target: &str,
-        _source_condition: EntryCondition,
-        _target_condition: EntryCondition,
-    ) -> FilesResult<()> {
-        Ok(())
-    }
-    fn setattr(&self, _inode: u64, _attributes: &FileSetAttributes) -> FilesResult<()> {
-        Ok(())
-    }
-    fn readlink(&self, _inode: u64) -> FilesResult<String> {
-        Ok("target".into())
-    }
-    fn link(&self, _inode: u64, _directory: u64, _name: &str) -> FilesResult<()> {
-        Ok(())
-    }
-    fn open(&self, _inode: u64) -> FilesResult<()> {
-        Ok(())
-    }
-    fn close(&self, _inode: u64) -> FilesResult<()> {
-        Ok(())
-    }
-}
 
-impl FilesIoPort for DummyFiles {
-    fn commit(&self, _inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
-        Ok(())
-    }
-    fn read(&self, _inode: u64, _offset: u64, output: &mut [u8]) -> FilesResult<usize> {
-        let n = output.len().min(2);
-        output[..n].copy_from_slice(&b"ok"[..n]);
-        Ok(n)
-    }
-    fn read_version(
-        &self,
-        inode: u64,
-        _generation: u64,
-        _change: u64,
-        offset: u64,
-        output: &mut [u8],
-    ) -> FilesResult<usize> {
-        self.read(inode, offset, output)
-    }
-    fn write(&self, _inode: u64, _offset: u64, input: &[u8]) -> FilesResult<usize> {
-        Ok(input.len())
-    }
-    fn write_checked(
-        &self,
-        _inode: u64,
-        _generation: u64,
-        _change: u64,
-        _offset: u64,
-        input: &[u8],
-    ) -> FilesResult<usize> {
-        Ok(input.len())
-    }
-    fn replace_file(
-        &self,
-        _parent: u64,
-        _name: &str,
-        _condition: EntryCondition,
-        _application_metadata: &[u8],
-        _properties: Option<&[FileProperty]>,
-        _input: &mut dyn Read,
-    ) -> FilesResult<FileAttributes> {
-        Ok(dummy_attrs(4))
-    }
-    fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
-        Ok(ops.iter().map(|o| o.data.len()).collect())
-    }
-}
-
-impl FilesPropertyPort for DummyFiles {
-    fn properties_get(&self, _inode: u64) -> FilesResult<Vec<FileProperty>> {
-        Ok(Vec::new())
-    }
-    fn properties_patch(
-        &self,
-        _parent: u64,
-        _name: &str,
-        _condition: EntryCondition,
-        _changes: &[PropertyChange],
-    ) -> FilesResult<FileAttributes> {
-        Ok(dummy_attrs(2))
-    }
-    fn metadata_for_version(
-        &self,
-        _inode: u64,
-        _generation: u64,
-        _change: u64,
-    ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
-        Ok((None, Vec::new()))
-    }
-}
-
-impl FilesTreePort for DummyFiles {
-    fn tree_epoch(&self) -> FilesResult<u64> {
-        Ok(42)
-    }
-    fn tree_edit(
-        &self,
-        _request: &TreeEditRequest,
-        _cancel: &AtomicBool,
-    ) -> FilesResult<FileAttributes> {
-        Ok(dummy_attrs(5))
-    }
-}
-
-struct GuardedFiles {
-    inner: DummyFiles,
-    blocked: bool,
-}
-
-impl GuardedFiles {
-    fn check(&self) -> FilesResult<()> {
-        if self.blocked {
-            Err(FilesError::Permission)
-        } else {
+    impl FilesMetaPort for DummyFiles {
+        fn export_info(&self) -> FilesResult<FilesExportInfo> {
+            Ok(FilesExportInfo {
+                export_id: [7; 16],
+                root: 1,
+                dataset: 9,
+                write_batch_limit: Some(8),
+            })
+        }
+        fn getattr(&self, inode: u64) -> FilesResult<FileAttributes> {
+            Ok(dummy_attrs(inode))
+        }
+        fn lookup(&self, _directory: u64, _name: &str) -> FilesResult<u64> {
+            Ok(2)
+        }
+        fn parent(&self, _inode: u64) -> FilesResult<u64> {
+            Ok(1)
+        }
+        fn readdir(
+            &self,
+            _directory: u64,
+            _after_cookie: u64,
+            _limit: usize,
+        ) -> FilesResult<DirPage> {
+            Ok(DirPage {
+                entries: Vec::new(),
+                eof: true,
+            })
+        }
+        fn readdir_names(
+            &self,
+            _directory: u64,
+            _after_name: Option<&str>,
+            _limit: usize,
+        ) -> FilesResult<DirPage> {
+            Ok(DirPage {
+                entries: Vec::new(),
+                eof: true,
+            })
+        }
+        fn create(
+            &self,
+            _directory: u64,
+            _name: &str,
+            _kind: FileKind,
+            _attributes: &FileSetAttributes,
+            _exclusive_verifier: Option<[u8; 8]>,
+        ) -> FilesResult<u64> {
+            Ok(3)
+        }
+        fn remove(&self, _directory: u64, _name: &str) -> FilesResult<()> {
+            Ok(())
+        }
+        fn remove_checked(
+            &self,
+            _directory: u64,
+            _name: &str,
+            _condition: EntryCondition,
+        ) -> FilesResult<()> {
+            Ok(())
+        }
+        fn rename(
+            &self,
+            _source_directory: u64,
+            _source: &str,
+            _target_directory: u64,
+            _target: &str,
+        ) -> FilesResult<()> {
+            Ok(())
+        }
+        fn rename_checked(
+            &self,
+            _source_directory: u64,
+            _source: &str,
+            _target_directory: u64,
+            _target: &str,
+            _source_condition: EntryCondition,
+            _target_condition: EntryCondition,
+        ) -> FilesResult<()> {
+            Ok(())
+        }
+        fn setattr(&self, _inode: u64, _attributes: &FileSetAttributes) -> FilesResult<()> {
+            Ok(())
+        }
+        fn readlink(&self, _inode: u64) -> FilesResult<String> {
+            Ok("target".into())
+        }
+        fn link(&self, _inode: u64, _directory: u64, _name: &str) -> FilesResult<()> {
+            Ok(())
+        }
+        fn open(&self, _inode: u64) -> FilesResult<()> {
+            Ok(())
+        }
+        fn close(&self, _inode: u64) -> FilesResult<()> {
             Ok(())
         }
     }
-}
 
-impl FilesMetaPort for GuardedFiles {
-    crate::delegate_files_meta_port!(self => self.inner; export_info, close);
-    crate::delegate_files_meta_port!(self => guard self.check() => self.inner;
-        getattr, lookup, parent, readdir, readdir_names, create, remove, remove_checked,
-        rename, rename_checked, setattr, readlink, link, open,
-    );
-}
-
-impl FilesIoPort for GuardedFiles {
-    crate::delegate_files_io_port!(self => guard self.check() => self.inner; all);
-}
-
-impl FilesPropertyPort for GuardedFiles {
-    crate::delegate_files_property_port!(self => guard self.check() => self.inner; all);
-}
-
-impl FilesTreePort for GuardedFiles {
-    crate::delegate_files_tree_port!(self => guard self.check() => self.inner; all);
-}
-
-struct FallibleFiles {
-    inner: Option<Arc<DummyFiles>>,
-}
-
-impl FallibleFiles {
-    fn current(&self) -> FilesResult<Arc<DummyFiles>> {
-        self.inner.clone().ok_or(FilesError::Stale)
+    impl FilesIoPort for DummyFiles {
+        fn commit(&self, _inode: u64, _offset: u64, _count: u32) -> FilesResult<()> {
+            Ok(())
+        }
+        fn read(&self, _inode: u64, _offset: u64, output: &mut [u8]) -> FilesResult<usize> {
+            let n = output.len().min(2);
+            output[..n].copy_from_slice(&b"ok"[..n]);
+            Ok(n)
+        }
+        fn read_version(
+            &self,
+            inode: u64,
+            _generation: u64,
+            _change: u64,
+            offset: u64,
+            output: &mut [u8],
+        ) -> FilesResult<usize> {
+            self.read(inode, offset, output)
+        }
+        fn write(&self, _inode: u64, _offset: u64, input: &[u8]) -> FilesResult<usize> {
+            Ok(input.len())
+        }
+        fn write_checked(
+            &self,
+            _inode: u64,
+            _generation: u64,
+            _change: u64,
+            _offset: u64,
+            input: &[u8],
+        ) -> FilesResult<usize> {
+            Ok(input.len())
+        }
+        fn replace_file(
+            &self,
+            _parent: u64,
+            _name: &str,
+            _condition: EntryCondition,
+            _application_metadata: &[u8],
+            _properties: Option<&[FileProperty]>,
+            _input: &mut dyn Read,
+        ) -> FilesResult<FileAttributes> {
+            Ok(dummy_attrs(4))
+        }
+        fn write_group(&self, ops: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
+            Ok(ops.iter().map(|o| o.data.len()).collect())
+        }
     }
-}
 
-impl FilesMetaPort for FallibleFiles {
-    crate::delegate_files_meta_port!(self => try self.current(); all);
-}
-impl FilesIoPort for FallibleFiles {
-    crate::delegate_files_io_port!(self => try self.current(); all);
-}
-impl FilesPropertyPort for FallibleFiles {
-    crate::delegate_files_property_port!(self => try self.current(); all);
-}
-impl FilesTreePort for FallibleFiles {
-    crate::delegate_files_tree_port!(self => try self.current(); all);
-}
+    impl FilesPropertyPort for DummyFiles {
+        fn properties_get(&self, _inode: u64) -> FilesResult<Vec<FileProperty>> {
+            Ok(Vec::new())
+        }
+        fn properties_patch(
+            &self,
+            _parent: u64,
+            _name: &str,
+            _condition: EntryCondition,
+            _changes: &[PropertyChange],
+        ) -> FilesResult<FileAttributes> {
+            Ok(dummy_attrs(2))
+        }
+        fn metadata_for_version(
+            &self,
+            _inode: u64,
+            _generation: u64,
+            _change: u64,
+        ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
+            Ok((None, Vec::new()))
+        }
+    }
 
-#[test]
-fn files_port_delegation_macros_cover_direct_guarded_and_fallible_modes() {
-    let blocked = GuardedFiles {
+    impl FilesTreePort for DummyFiles {
+        fn tree_epoch(&self) -> FilesResult<u64> {
+            Ok(42)
+        }
+        fn tree_edit(
+            &self,
+            _request: &TreeEditRequest,
+            _cancel: &AtomicBool,
+        ) -> FilesResult<FileAttributes> {
+            Ok(dummy_attrs(5))
+        }
+    }
+
+    struct GuardedFiles {
         inner: DummyFiles,
-        blocked: true,
-    };
-    assert_eq!(blocked.export_info().unwrap().dataset, 9);
-    assert_eq!(blocked.getattr(1), Err(FilesError::Permission));
-    assert_eq!(
-        blocked.write_group(&[WriteOp {
-            inode: 2,
-            offset: 0,
-            data: b"ab".to_vec(),
-            precondition: None,
-        }]),
-        Err(WriteGroupError::Failed {
-            error: FilesError::Permission,
-        })
-    );
-    assert_eq!(
-        blocked.write_group_slices(&[WriteSlice {
-            inode: 2,
-            offset: 0,
-            data: b"ab",
-            precondition: None,
-        }]),
-        Err(WriteGroupError::Failed {
-            error: FilesError::Permission,
-        })
-    );
-    assert_eq!(blocked.properties_get(1), Err(FilesError::Permission));
-    assert_eq!(blocked.tree_epoch(), Err(FilesError::Permission));
+        blocked: bool,
+    }
 
-    let allowed = GuardedFiles {
-        inner: DummyFiles,
-        blocked: false,
-    };
-    assert_eq!(allowed.lookup(1, "x").unwrap(), 2);
-    assert_eq!(allowed.write(2, 0, b"xyz").unwrap(), 3);
-    assert_eq!(allowed.tree_epoch().unwrap(), 42);
-    let tree_req = TreeEditRequest {
-        kind: TreeEditKind::MoveTree,
-        source: TreeEntrySpec {
-            parent: 1,
-            name: "a".into(),
-            condition: EntryCondition::Any,
-        },
-        target: TreeEntrySpec {
-            parent: 1,
-            name: "b".into(),
-            condition: EntryCondition::Missing,
-        },
-        epoch: 42,
-        recursive: false,
-    };
-    assert_eq!(
-        allowed
-            .tree_edit(&tree_req, &AtomicBool::new(false))
-            .unwrap()
-            .inode,
-        5
-    );
+    impl GuardedFiles {
+        fn check(&self) -> FilesResult<()> {
+            if self.blocked {
+                Err(FilesError::Permission)
+            } else {
+                Ok(())
+            }
+        }
+    }
 
-    let stale = FallibleFiles { inner: None };
-    assert_eq!(stale.export_info(), Err(FilesError::Stale));
-    assert_eq!(
-        stale.write_group(&[]),
-        Err(WriteGroupError::Failed {
-            error: FilesError::Stale,
-        })
-    );
-    let live = FallibleFiles {
-        inner: Some(Arc::new(DummyFiles)),
-    };
-    assert_eq!(live.tree_epoch().unwrap(), 42);
-    assert_eq!(live.write_group(&[]).unwrap(), Vec::<usize>::new());
+    impl FilesMetaPort for GuardedFiles {
+        crate::delegate_files_meta_port!(self => self.inner; export_info, close);
+        crate::delegate_files_meta_port!(self => guard self.check() => self.inner;
+            getattr, lookup, parent, readdir, readdir_names, create, remove, remove_checked,
+            rename, rename_checked, setattr, readlink, link, open,
+        );
+    }
+
+    impl FilesIoPort for GuardedFiles {
+        crate::delegate_files_io_port!(self => guard self.check() => self.inner; all);
+    }
+
+    impl FilesPropertyPort for GuardedFiles {
+        crate::delegate_files_property_port!(self => guard self.check() => self.inner; all);
+    }
+
+    impl FilesTreePort for GuardedFiles {
+        crate::delegate_files_tree_port!(self => guard self.check() => self.inner; all);
+    }
+
+    struct FallibleFiles {
+        inner: Option<Arc<DummyFiles>>,
+    }
+
+    impl FallibleFiles {
+        fn current(&self) -> FilesResult<Arc<DummyFiles>> {
+            self.inner.clone().ok_or(FilesError::Stale)
+        }
+    }
+
+    impl FilesMetaPort for FallibleFiles {
+        crate::delegate_files_meta_port!(self => try self.current(); all);
+    }
+    impl FilesIoPort for FallibleFiles {
+        crate::delegate_files_io_port!(self => try self.current(); all);
+    }
+    impl FilesPropertyPort for FallibleFiles {
+        crate::delegate_files_property_port!(self => try self.current(); all);
+    }
+    impl FilesTreePort for FallibleFiles {
+        crate::delegate_files_tree_port!(self => try self.current(); all);
+    }
+
+    #[test]
+    fn files_port_delegation_macros_cover_direct_guarded_and_fallible_modes() {
+        let blocked = GuardedFiles {
+            inner: DummyFiles,
+            blocked: true,
+        };
+        assert_eq!(blocked.export_info().unwrap().dataset, 9);
+        assert_eq!(blocked.getattr(1), Err(FilesError::Permission));
+        assert_eq!(
+            blocked.write_group(&[WriteOp {
+                inode: 2,
+                offset: 0,
+                data: b"ab".to_vec(),
+                precondition: None,
+            }]),
+            Err(WriteGroupError::Failed {
+                error: FilesError::Permission,
+            })
+        );
+        assert_eq!(
+            blocked.write_group_slices(&[WriteSlice {
+                inode: 2,
+                offset: 0,
+                data: b"ab",
+                precondition: None,
+            }]),
+            Err(WriteGroupError::Failed {
+                error: FilesError::Permission,
+            })
+        );
+        assert_eq!(blocked.properties_get(1), Err(FilesError::Permission));
+        assert_eq!(blocked.tree_epoch(), Err(FilesError::Permission));
+
+        let allowed = GuardedFiles {
+            inner: DummyFiles,
+            blocked: false,
+        };
+        assert_eq!(allowed.lookup(1, "x").unwrap(), 2);
+        assert_eq!(allowed.write(2, 0, b"xyz").unwrap(), 3);
+        assert_eq!(allowed.tree_epoch().unwrap(), 42);
+        let tree_req = TreeEditRequest {
+            kind: TreeEditKind::MoveTree,
+            source: TreeEntrySpec {
+                parent: 1,
+                name: "a".into(),
+                condition: EntryCondition::Any,
+            },
+            target: TreeEntrySpec {
+                parent: 1,
+                name: "b".into(),
+                condition: EntryCondition::Missing,
+            },
+            epoch: 42,
+            recursive: false,
+        };
+        assert_eq!(
+            allowed
+                .tree_edit(&tree_req, &AtomicBool::new(false))
+                .unwrap()
+                .inode,
+            5
+        );
+
+        let stale = FallibleFiles { inner: None };
+        assert_eq!(stale.export_info(), Err(FilesError::Stale));
+        assert_eq!(
+            stale.write_group(&[]),
+            Err(WriteGroupError::Failed {
+                error: FilesError::Stale,
+            })
+        );
+        let live = FallibleFiles {
+            inner: Some(Arc::new(DummyFiles)),
+        };
+        assert_eq!(live.tree_epoch().unwrap(), 42);
+        assert_eq!(live.write_group(&[]).unwrap(), Vec::<usize>::new());
+    }
 }

@@ -183,25 +183,7 @@ fn validate_hook_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// Mask a secret string for safe display and API responses without leaking key material.
-pub fn mask_secret(raw: &str) -> String {
-    if raw.is_empty() {
-        return String::new();
-    }
-    let char_count = raw.chars().count();
-    if char_count <= 4 {
-        return "****".to_owned();
-    }
-    let suffix: String = raw
-        .chars()
-        .rev()
-        .take(4)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    format!("****{suffix}")
-}
+pub use crate::secret::mask_secret;
 
 /// Supported webhook delivery target formatting presets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

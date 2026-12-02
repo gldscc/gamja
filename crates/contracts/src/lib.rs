@@ -2,64 +2,100 @@
 //! Synchronous local ports; adapters must run blocking implementations off async executors.
 //! Implementations never share DB transactions or filesystem paths across these ports.
 
+#[cfg(feature = "object")]
 use std::{
     io::{Read, Write},
     sync::Arc,
 };
+
+#[cfg(any(feature = "control", feature = "async-admission"))]
 pub mod admission;
+#[cfg(feature = "control")]
 pub mod agent;
+#[cfg(feature = "table")]
 pub mod auto_rag;
+#[cfg(feature = "block")]
 pub mod block;
+#[cfg(feature = "object")]
 pub mod branch;
 pub mod containers;
+#[cfg(feature = "control")]
 pub mod controller;
+#[cfg(feature = "object")]
 pub mod delegate;
+#[cfg(feature = "control")]
 pub mod events;
+#[cfg(feature = "files")]
 pub mod files;
+#[cfg(feature = "object")]
 pub mod frames;
+#[cfg(feature = "control")]
 pub mod iam_actions;
+#[cfg(feature = "control")]
 pub mod iam_policy;
+#[cfg(feature = "object")]
 mod local;
+#[cfg(feature = "object")]
 pub mod object_meta;
 pub mod ops;
+#[cfg(feature = "object")]
 pub mod puts;
+#[cfg(feature = "control")]
 pub mod quarantine;
+#[cfg(feature = "object")]
 pub mod registry;
+#[cfg(feature = "control")]
 pub mod replication;
+#[cfg(any(feature = "block", feature = "control"))]
 pub mod routing;
 pub mod secret;
+#[cfg(feature = "object")]
 pub mod shard;
+#[cfg(any(feature = "control", feature = "table"))]
+mod shared_ids;
+#[cfg(feature = "control")]
 pub mod shield;
+#[cfg(feature = "control")]
 pub use shield::types as security_shield;
 pub mod state;
+#[cfg(feature = "table")]
 pub mod table;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+#[cfg(feature = "files")]
 pub mod unified_view;
+#[cfg(feature = "object")]
 pub mod uploads;
 pub mod usage;
 pub mod validation;
+
+#[cfg(feature = "table")]
 pub use auto_rag::{
     AUTO_RAG_DLQ_PREFIX, AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
     AutoRagStats, AutoRagStatusReply, CreateAutoRagPolicyReq, DocChunkIndexRecord,
     EmbedEndpointConfig, MAX_AUTO_RAG_CHUNK_TOKENS, MAX_AUTO_RAG_OBJECT_BYTES,
     MIN_AUTO_RAG_CHUNK_TOKENS, validate_embed_endpoint_url,
 };
+#[cfg(feature = "object")]
 pub use branch::{
     AsOfPoint, BranchDiffEntry, BranchDiffKind, BranchId, BranchPort, BranchRef, BranchScope,
     BranchSelector, BranchStatus, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MAIN_BRANCH,
     MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
 };
+#[cfg(feature = "control")]
 pub use quarantine::QuarantineSet;
 pub use secret::{REDACTED, SecretString, ct_eq};
+#[cfg(feature = "control")]
 pub use security_shield::{
     QUARANTINED_PRINCIPAL_MESSAGE, QuarantinedPrincipal, RANSOMWARE_SUSPECTED_EVENT_TYPE,
     RansomwareAlertPayload, ShieldPolicy, ShieldStatusReply, WORM_LOCK_PREFIX, WormLockRecord,
 };
+#[cfg(feature = "control")]
 pub use shield::{
     ShieldDetector, is_precompressed_format, is_ransom_note_key, is_ransomware_extension,
 };
 pub use state::{StateCondition, StateMutation, StatePage, StateStore, StateValue};
+#[cfg(feature = "files")]
 pub use unified_view::{
     CreateProjectionReq, DeleteProjectionReq, MountProjectionSpec, ProjectedChunkSpan,
     ProjectedFilesAdapter, ProjectedInode, ProjectedInodeKind, ProjectedSourceObject,
@@ -67,23 +103,29 @@ pub use unified_view::{
     ProjectionRef, ProjectionSource,
 };
 
+#[cfg(feature = "object")]
 use model::{
     CommittedObject, DatasetId, NamespacePage, ObjectCondition, ObjectInfo, ObjectPage,
     OperationCursor, OperationDecision, OperationId, PreparedReceipt, Result, UploadRequest,
 };
 
+#[cfg(feature = "object")]
 pub const MAX_DECISION_BATCH: usize = 128;
 
+#[cfg(feature = "object")]
 pub const MAX_OBJECT_BATCH: usize = 128;
+#[cfg(feature = "object")]
 pub const MAX_BUFFERED_PUT_BYTES: usize = 1024 * 1024;
 
 /// Shared embedded operation identity allocator; independent logical namespaces must not collide.
+#[cfg(feature = "object")]
 pub trait OperationAllocator: Send + Sync {
     fn allocate_operation(&self, dataset: DatasetId) -> Result<OperationId>;
 }
 
 /// Client-facing storage operations, independent of S3/NFS and concrete service implementations.
 /// Input and output are streamed on bounded blocking workers by network adapters.
+#[cfg(feature = "object")]
 pub trait ObjectService: Send + Sync {
     fn open_read(&self, _dataset: DatasetId, _key: &str) -> Option<Result<shard::ReadReply>> {
         None
@@ -177,6 +219,7 @@ pub trait ObjectService: Send + Sync {
 /// The receiver rechecks the exact source version and target condition atomically.
 /// Payload is not reread: callers requiring an external digest must verify actual
 /// source bytes first. No database transaction crosses this service boundary.
+#[cfg(feature = "object")]
 pub trait ObjectCloning: Send + Sync {
     fn domain_id(&self) -> [u8; 16];
     fn max_bytes(&self) -> u64;
@@ -191,6 +234,7 @@ pub trait ObjectCloning: Send + Sync {
 }
 
 /// Optional durable publication receiver. Results survive namespace overwrite/delete; bodies are not pinned.
+#[cfg(feature = "object")]
 pub trait ObjectPublication: Send + Sync {
     fn lookup_publication(&self, request: &model::PublicationRequest)
     -> Result<Option<ObjectInfo>>;
@@ -207,6 +251,7 @@ pub trait ObjectPublication: Send + Sync {
 /// Implementations reserve deterministic [`UploadRequest`] handles and commit them with
 /// a verified [`PreparedReceipt`], allowing [`NamespacePort`] adapters to serve
 /// [`ObjectPublication`] without pinning overwritten or deleted object bodies.
+#[cfg(feature = "object")]
 pub trait NamespacePublication: Send + Sync {
     fn lookup_publication(&self, request: &model::PublicationRequest)
     -> Result<Option<ObjectInfo>>;
@@ -224,6 +269,7 @@ pub trait NamespacePublication: Send + Sync {
 /// Owns operation allocation, conditional commits with opaque application metadata,
 /// object deletion, prefix-paginated listing, and atomic renames within a dataset.
 /// Conditional mismatches must surface [`model::Error::Conflict`] and missing keys [`model::Error::NotFound`].
+#[cfg(feature = "object")]
 pub trait NamespacePort: MetadataPort {
     /// Latest namespace object and application attributes. Native backends may fuse the row read.
     fn describe_object(&self, dataset: DatasetId, key: &str) -> Result<(CommittedObject, Vec<u8>)> {
@@ -260,9 +306,11 @@ pub trait NamespacePort: MetadataPort {
     fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()>;
 }
 
+#[cfg(feature = "object")]
 pub const MAX_DECISION_OUTBOX: usize = 4096;
 
 /// Durable bounded terminal-decision delivery queue, independent of retained operation history.
+#[cfg(feature = "object")]
 pub trait DecisionOutbox {
     fn scan_outbox(
         &self,
@@ -277,6 +325,7 @@ pub trait DecisionOutbox {
 /// Coordinates two-phase upload lifecycles (`PENDING` -> `COMMITTED` or `ABORTED`) with
 /// durable persistence and strictly ordered decision scans. Conflicting reuse of an
 /// [`OperationId`] returns [`model::Error::Conflict`], and `COMMITTED` decisions are irreversible.
+#[cfg(feature = "object")]
 pub trait MetadataPort {
     fn decision_outbox(&self) -> Option<&dyn DecisionOutbox> {
         None
@@ -308,6 +357,7 @@ pub trait MetadataPort {
 /// Implementations stream data without whole-object buffering, persist durable immutable
 /// payloads before returning a [`PreparedReceipt`], validate byte ranges with checked
 /// arithmetic, and apply coordinator [`OperationDecision`] records idempotently.
+#[cfg(feature = "object")]
 pub trait BlobPort {
     fn verified_frames(&self) -> Option<&dyn frames::VerifiedBlobSource> {
         None
@@ -337,6 +387,7 @@ pub trait BlobPort {
     fn apply_decision(&self, decision: &OperationDecision) -> Result<()>;
 }
 
+#[cfg(feature = "files")]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileProperty {

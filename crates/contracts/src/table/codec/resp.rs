@@ -483,7 +483,7 @@ impl<'a> Reader<'a> {
 mod tests {
     use super::*;
     use crate::{
-        replication::ReplicaGroupId,
+        shared_ids::ReplicaGroupId,
         table::{
             codec::{TABLE_WIRE_MAGIC, decode_rpc_response, encode_rpc_response},
             dto::{BatchWriteOp, BatchWriteTableOps},

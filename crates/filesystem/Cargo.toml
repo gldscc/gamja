@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 model = { path = "../model" }
-contracts = { path = "../contracts" }
+contracts = { path = "../contracts", features = ["object", "files"] }
 kv = { path="../kv" }
 getrandom.workspace = true
 blake3.workspace = true

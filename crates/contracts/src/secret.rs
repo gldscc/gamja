@@ -14,6 +14,26 @@ use std::{
 /// Placeholder emitted whenever a [`SecretString`] is formatted or serialized.
 pub const REDACTED: &str = "[REDACTED]";
 
+/// Mask a secret string for safe display and API responses without leaking key material.
+pub fn mask_secret(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let char_count = raw.chars().count();
+    if char_count <= 4 {
+        return "****".to_owned();
+    }
+    let suffix: String = raw
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("****{suffix}")
+}
+
 /// Constant-time byte slice equality check.
 ///
 /// Never short-circuits on differing byte values: folds XOR differences across the

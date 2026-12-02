@@ -7,7 +7,7 @@ publish.workspace = true
 
 [dependencies]
 model = { path = "../model" }
-contracts = { path = "../contracts" }
+contracts = { path = "../contracts", features = ["control"] }
 blake3.workspace = true
 constant_time_eq.workspace = true
 der = { version = "0.8.3", default-features = false, features = ["oid"] }
