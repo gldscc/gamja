@@ -148,8 +148,8 @@ fn aggregates_structured_agent_telemetry_builds_view_and_parses_hybrid_inputs() 
     assert!(
         v.sparse_indexes[0].metric == "BM25"
             && v.sparse_indexes[0].k1_millis == Some(1200)
-            && v.payload_indexes[0].field_type == "TagSet"
-            && v.multi_vector_indexes[0].compression == "RaBitQ4"
+            && v.payload_indexes[0].field_type == PayloadFieldType::TagSet
+            && v.multi_vector_indexes[0].compression == QuantizationKind::RaBitQ4
     );
     let merged = merge_telemetry(None, &[v]).expect("fallback merge from TablePort metrics");
     assert_eq!(
@@ -182,4 +182,93 @@ fn aggregates_structured_agent_telemetry_builds_view_and_parses_hybrid_inputs() 
             value: PayloadValue::Keyword("v".into())
         }
     );
+}
+
+#[test]
+fn table_overview_view_preserves_dashboard_web_json_wire_shape() {
+    let schema: TableSchema = serde_json::from_str(
+        r#"{
+            "id": 7,
+            "name": "docs_rag",
+            "key_schema": {
+                "partition_key": {"name": "pk", "kind": "String"},
+                "sort_key": {"name": "sk", "kind": "Number"}
+            },
+            "lsis": [],
+            "gsis": [],
+            "vector_indexes": [{
+                "name": "vec_idx",
+                "vector_attr": "embedding",
+                "dimension": 384,
+                "metric": "Cosine",
+                "quantization": "RaBitQ4",
+                "nlist": 16
+            }],
+            "sparse_indexes": [{
+                "name": "bm25_idx",
+                "attribute": "body",
+                "metric": {"Bm25": {"k1_millis": 1200, "b_millis": 750}},
+                "tokenizer": "UnicodeWordCjk2Gram"
+            }],
+            "payload_indexes": [{
+                "name": "tenant_idx",
+                "attribute": "tenant",
+                "field_type": "Keyword"
+            }],
+            "multi_vector_indexes": [{
+                "name": "colbert_idx",
+                "attribute": "tokens",
+                "dimensions": 128,
+                "metric": "Dot",
+                "compression": "Float32"
+            }],
+            "ttl": null,
+            "throughput": {"read_capacity_units": 100, "write_capacity_units": 50},
+            "created_at_ms": 1700000000000
+        }"#,
+    )
+    .unwrap();
+    let view = models::build_table_view(schema, None, None);
+    let encoded = serde_json::to_value(&view).unwrap();
+
+    assert_eq!(
+        encoded["partition_key"],
+        serde_json::json!({"name": "pk", "kind": "String"})
+    );
+    assert_eq!(
+        encoded["sort_key"],
+        serde_json::json!({"name": "sk", "kind": "Number"})
+    );
+    assert_eq!(
+        encoded["vector_indexes"],
+        serde_json::json!([{
+            "name": "vec_idx",
+            "vector_attr": "embedding",
+            "dimension": 384,
+            "metric": "Cosine",
+            "quantization": "RaBitQ4",
+            "nlist": 16
+        }])
+    );
+    assert_eq!(
+        encoded["payload_indexes"],
+        serde_json::json!([{
+            "name": "tenant_idx",
+            "attribute": "tenant",
+            "field_type": "Keyword"
+        }])
+    );
+    assert_eq!(
+        encoded["multi_vector_indexes"],
+        serde_json::json!([{
+            "name": "colbert_idx",
+            "attribute": "tokens",
+            "dimensions": 128,
+            "metric": "Dot",
+            "compression": "Float32"
+        }])
+    );
+
+    let decoded: TableOverviewView = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, view);
 }

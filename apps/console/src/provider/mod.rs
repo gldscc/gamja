@@ -10,7 +10,7 @@ pub use usage::ConsoleUsageProvider;
 pub use views::{AgentCardView, ClusterView};
 
 use contracts::{
-    agent::{AgentAdmin, DeviceOpRequest, DeviceTelemetry},
+    agent::{AgentAdmin, CapacityAnalysisDto, DeviceOpRequest, DeviceTelemetry},
     usage::{StorageUsageProvider, StorageUsageReport, UsageScope},
 };
 use dashboard::{
@@ -28,31 +28,16 @@ use transport::{AgentPool, ControllerClient};
 pub(super) const DEFAULT_SNAPSHOT_PIN_TTL_SECS: u64 = 1_800;
 const USAGE_CACHE_TTL: Duration = Duration::from_secs(15);
 
-pub(super) fn map_devices(raw: Vec<DeviceTelemetry>) -> Vec<Device> {
-    raw.into_iter()
-        .take(32)
-        .map(|d| Device {
-            path: d.path,
-            error: d.error,
-            id: d.id,
-            uuid: d.uuid,
-            kind: d.kind,
-            state: d.state,
-            capacity_bytes: d.capacity_bytes,
-            observed_capacity_bytes: d.observed_capacity_bytes,
-            committed_bytes: d.committed_bytes,
-            pending_bytes: d.pending_bytes,
-            logical_sector_bytes: d.logical_sector_bytes,
-            physical_sector_bytes: d.physical_sector_bytes,
-        })
-        .collect()
+pub(super) fn map_devices(mut raw: Vec<DeviceTelemetry>) -> Vec<DeviceTelemetry> {
+    raw.truncate(32);
+    raw
 }
 
 pub struct ClusterProvider {
     pub(super) pool: AgentPool,
     pub(super) controller: Option<ControllerClient>,
     pub(super) performance: Mutex<Option<PerformanceWindow>>,
-    pub(super) analysis: Mutex<Option<CapacityAnalysis>>,
+    pub(super) analysis: Mutex<Option<CapacityAnalysisDto>>,
     usage: Option<Arc<dyn StorageUsageProvider>>,
     usage_cache: Mutex<Option<(Instant, StorageUsageReport)>>,
     pub(super) started: Instant,
@@ -123,22 +108,8 @@ impl Provider for ClusterProvider {
         let client = self.pool.agent_client()?;
         match command {
             Command::Analyze => {
-                let dto = client.analyze_capacity()?;
-                let analysis = CapacityAnalysis {
-                    allocated_extent_bytes: dto.allocated_extent_bytes,
-                    reusable_extent_bytes: dto.reusable_extent_bytes,
-                    unallocated_extent_bytes: dto.unallocated_extent_bytes,
-                    reserved_bytes: dto.reserved_bytes,
-                    captured_at_ms: dto.captured_at_ms,
-                    generation: dto.generation,
-                    unique_logical_bytes: dto.unique_logical_bytes,
-                    stored_payload_bytes: dto.stored_payload_bytes,
-                    manifest_references: dto.manifest_references,
-                    unique_chunks: dto.unique_chunks,
-                    referenced_logical_bytes: dto.referenced_logical_bytes,
-                    metadata_record_bytes: dto.metadata_record_bytes,
-                };
-                *self.analysis.lock_or_recover() = Some(analysis.clone());
+                let analysis = client.analyze_capacity()?;
+                *self.analysis.lock_or_recover() = Some(analysis);
                 Ok(Outcome {
                     detail: format!("Capacity analyzed at generation {}", analysis.generation),
                     analysis: Some(analysis),

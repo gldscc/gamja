@@ -14,7 +14,7 @@ use contracts::{
     ops::OverviewTelemetryBands,
     replication::{ReplicaId, ReplicationStatus, quorum_size},
 };
-use dashboard::{model::Device, provider::now_ms};
+use dashboard::provider::now_ms;
 use model::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -97,7 +97,7 @@ pub struct AgentCardView {
     pub memory: ElasticMemoryStats,
     pub replication: Option<ReplicationStatus>,
     #[serde(default)]
-    pub devices: Vec<Device>,
+    pub devices: Vec<DeviceTelemetry>,
 }
 
 impl ClusterProvider {
@@ -151,7 +151,7 @@ impl ClusterProvider {
             .collect();
         let (tables, table_telemetry) =
             collect_table_observability(&self.pool, Some(controller), &live_io, &group_leaders);
-        let analysis_guard = self.analysis.lock().ok().and_then(|g| g.clone());
+        let analysis_guard = self.analysis.lock().ok().and_then(|g| *g);
         let usage_report = self.cached_usage();
         let telemetry_bands = build_overview_telemetry_bands(TelemetryInputs {
             agents: &agents,
@@ -254,7 +254,7 @@ impl ClusterProvider {
             s,
             telemetry.devices,
         )];
-        let analysis_guard = self.analysis.lock().ok().and_then(|g| g.clone());
+        let analysis_guard = self.analysis.lock().ok().and_then(|g| *g);
         let usage_report = self.cached_usage();
         let telemetry_bands = build_overview_telemetry_bands(TelemetryInputs {
             agents: &agents,

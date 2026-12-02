@@ -1,4 +1,5 @@
 //! Bounded read-only telemetry. Missing measurements remain null rather than fabricated zeros.
+use contracts::agent::{CapacityAnalysisDto, DeviceTelemetry};
 pub use contracts::usage::{
     MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage, StorageUsageSummary,
 };
@@ -12,7 +13,7 @@ pub struct Snapshot {
     pub volume: Volume,
     pub memory: Memory,
     pub performance: Performance,
-    pub devices: Vec<Device>,
+    pub devices: Vec<DeviceTelemetry>,
     pub services: Vec<Service>,
     pub jobs: Vec<Job>,
     pub notices: Vec<Notice>,
@@ -23,7 +24,7 @@ pub struct Snapshot {
     #[serde(default)]
     pub history_six_hours: Vec<Sample>,
     #[serde(default)]
-    pub analysis: Option<CapacityAnalysis>,
+    pub analysis: Option<CapacityAnalysisDto>,
     #[serde(default)]
     pub management: Vec<String>,
     #[serde(default)]
@@ -51,21 +52,6 @@ pub enum CandidateState {
     UnverifiedDevice,
     UnverifiedImage,
     Unavailable,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CapacityAnalysis {
-    pub allocated_extent_bytes: u64,
-    pub reusable_extent_bytes: u64,
-    pub unallocated_extent_bytes: u64,
-    pub reserved_bytes: u64,
-    pub captured_at_ms: u64,
-    pub generation: u64,
-    pub unique_logical_bytes: u64,
-    pub stored_payload_bytes: u64,
-    pub manifest_references: u64,
-    pub unique_chunks: u64,
-    pub referenced_logical_bytes: u64,
-    pub metadata_record_bytes: u64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Runtime {
@@ -108,23 +94,6 @@ pub struct Performance {
     pub errors_per_second: Option<f64>,
     pub compression_ratio: Option<f64>,
     pub dedup_ratio: Option<f64>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Device {
-    #[serde(default)]
-    pub path: Option<String>,
-    #[serde(default)]
-    pub error: Option<String>,
-    pub id: u32,
-    pub uuid: String,
-    pub kind: String,
-    pub state: String,
-    pub capacity_bytes: u64,
-    pub observed_capacity_bytes: u64,
-    pub committed_bytes: u64,
-    pub pending_bytes: u64,
-    pub logical_sector_bytes: u32,
-    pub physical_sector_bytes: u32,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Service {
@@ -374,5 +343,93 @@ mod tests {
             bad_text.validate(),
             Err(::model::Error::InvalidArgument(_))
         ));
+    }
+
+    #[test]
+    fn device_telemetry_and_capacity_analysis_preserve_dashboard_web_wire_json() {
+        let mut snap = fixture_snapshot();
+        // Fixture devices omit optional path/error; DeviceTelemetry must accept both omitted and explicit null.
+        assert_eq!(snap.devices.len(), 3);
+        assert_eq!(snap.devices[0].id, 0);
+        assert_eq!(snap.devices[0].kind, "block");
+        assert!(snap.devices[0].path.is_none());
+        assert!(snap.devices[0].error.is_none());
+
+        let with_explicit_nulls: DeviceTelemetry = serde_json::from_value(serde_json::json!({
+            "path": null,
+            "error": null,
+            "id": 7,
+            "uuid": "dev-uuid-7",
+            "kind": "nvme",
+            "state": "ready",
+            "capacity_bytes": 1000,
+            "observed_capacity_bytes": 1000,
+            "committed_bytes": 250,
+            "pending_bytes": 10,
+            "logical_sector_bytes": 4096,
+            "physical_sector_bytes": 4096,
+        }))
+        .unwrap();
+        assert_eq!(with_explicit_nulls.id, 7);
+        assert!(with_explicit_nulls.path.is_none());
+
+        snap.devices.push(DeviceTelemetry {
+            path: Some("/dev/nvme0n1".into()),
+            error: Some("smart-warn".into()),
+            ..with_explicit_nulls
+        });
+        snap.analysis = Some(CapacityAnalysisDto {
+            allocated_extent_bytes: 1_000,
+            reusable_extent_bytes: 200,
+            unallocated_extent_bytes: 3_000,
+            reserved_bytes: 128,
+            captured_at_ms: 1_794_582_000_000,
+            generation: 42,
+            unique_logical_bytes: 900,
+            stored_payload_bytes: 450,
+            manifest_references: 12,
+            unique_chunks: 34,
+            referenced_logical_bytes: 1_800,
+            metadata_record_bytes: 64,
+        });
+        snap.validate().unwrap();
+
+        let encoded = serde_json::to_value(&snap).unwrap();
+        let last_dev = encoded["devices"].as_array().unwrap().last().unwrap();
+        assert_eq!(last_dev["id"], 7);
+        assert_eq!(last_dev["uuid"], "dev-uuid-7");
+        assert_eq!(last_dev["path"], "/dev/nvme0n1");
+        assert_eq!(last_dev["error"], "smart-warn");
+        assert_eq!(last_dev["logical_sector_bytes"], 4096);
+        assert_eq!(last_dev["physical_sector_bytes"], 4096);
+        // Optional fields omitted when None (matches TypeScript `path?: string | null`).
+        assert!(encoded["devices"][0].get("path").is_none());
+        assert!(encoded["devices"][0].get("error").is_none());
+
+        let analysis_obj = encoded["analysis"].as_object().unwrap();
+        for key in [
+            "allocated_extent_bytes",
+            "reusable_extent_bytes",
+            "unallocated_extent_bytes",
+            "reserved_bytes",
+            "captured_at_ms",
+            "generation",
+            "unique_logical_bytes",
+            "stored_payload_bytes",
+            "manifest_references",
+            "unique_chunks",
+            "referenced_logical_bytes",
+            "metadata_record_bytes",
+        ] {
+            assert!(
+                analysis_obj.contains_key(key),
+                "missing CapacityAnalysis key {key}"
+            );
+        }
+        assert_eq!(analysis_obj.len(), 12);
+
+        let decoded: Snapshot = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.analysis, snap.analysis);
+        assert_eq!(decoded.devices, snap.devices);
     }
 }
