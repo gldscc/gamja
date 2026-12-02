@@ -26,6 +26,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { byteText, formatUnixUtc } from '@/lib/format';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { t } from '@/lib/i18n';
 import type { BucketObject, Locale, UploadSession, UserCatalogResponse } from '@/lib/types';
 
@@ -87,6 +88,7 @@ export function ObjectBrowserPanel({
   onDeleteObject,
 }: ObjectBrowserPanelProps) {
   const { toast } = useToast();
+  const { copy } = useCopyToClipboard();
   const [objectPageSize, setObjectPageSize] = React.useState(10);
   const [resumeSessionTarget, setResumeSessionTarget] = React.useState<UploadSession | null>(null);
 
@@ -413,7 +415,7 @@ export function ObjectBrowserPanel({
               size="sm"
               onClick={() => {
                 const cmd = `aws --endpoint-url '${s3Endpoint}' s3 ls 's3://${selectedBucket}/'`;
-                void navigator.clipboard.writeText(cmd).then(() => toast('Copied AWS CLI command.'));
+                void copy(cmd, { onSuccess: () => toast('Copied AWS CLI command.') });
               }}
             >
               <Copy className="h-3.5 w-3.5" />

@@ -29,6 +29,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { ApiError, copyUserObject, mkdir, presignUserObject, storageCommand } from '@/lib/api';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { t } from '@/lib/i18n';
 import type { BucketObject, Locale, PresignObjectResponse } from '@/lib/types';
 
@@ -66,6 +67,7 @@ export function ObjectActionDialogs({
   onReloadObjects,
 }: ObjectActionDialogsProps) {
   const { toast } = useToast();
+  const { copy } = useCopyToClipboard();
   const [folderName, setFolderName] = React.useState('');
   const [busy, setBusy] = React.useState(false);
 
@@ -345,9 +347,9 @@ export function ObjectActionDialogs({
                     variant="secondary"
                     size="sm"
                     onClick={() =>
-                      void navigator.clipboard
-                        .writeText(presignResult.url)
-                        .then(() => toast('Presigned URL copied.', 'success'))
+                      void copy(presignResult.url, {
+                        onSuccess: () => toast('Presigned URL copied.', 'success'),
+                      })
                     }
                   >
                     <Copy className="h-3.5 w-3.5" />

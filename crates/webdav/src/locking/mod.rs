@@ -21,10 +21,7 @@ impl Locks {
     pub(crate) fn new(scope: Arc<Scope>) -> Self {
         let prefix: Arc<str> = format!(
             "l/{}/",
-            percent_encoding::utf8_percent_encode(
-                &scope.binding().id,
-                percent_encoding::NON_ALPHANUMERIC
-            )
+            model::encoding::uri_encode(scope.binding().id.as_bytes())
         )
         .into();
         Self { scope, prefix }

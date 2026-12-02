@@ -2,6 +2,7 @@ import { Copy } from 'lucide-react';
 import { useToast } from '@/components/shared/ToastProvider';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import type { UserVolume } from '@/lib/types';
 
 export interface VolumeK8sYamlCardsProps {
@@ -10,6 +11,7 @@ export interface VolumeK8sYamlCardsProps {
 
 export function VolumeK8sYamlCards({ volume }: VolumeK8sYamlCardsProps) {
   const { toast } = useToast();
+  const { copy } = useCopyToClipboard();
   const scName = volume.storage_class || 'gamja-block';
   const pvcName = volume.pvc_name || volume.id;
   const capGiB = Math.max(1, Math.round((volume.capacity_bytes || 10 * 1024 ** 3) / 1024 ** 3));
@@ -46,9 +48,9 @@ spec:
             variant="secondary"
             size="sm"
             onClick={() =>
-              void navigator.clipboard
-                .writeText(storageClassYaml)
-                .then(() => toast('StorageClass YAML copied.'))
+              void copy(storageClassYaml, {
+                onSuccess: () => toast('StorageClass YAML copied.'),
+              })
             }
           >
             <Copy className="h-3.5 w-3.5" />
@@ -69,7 +71,7 @@ spec:
             variant="secondary"
             size="sm"
             onClick={() =>
-              void navigator.clipboard.writeText(pvcYaml).then(() => toast('PVC YAML copied.'))
+              void copy(pvcYaml, { onSuccess: () => toast('PVC YAML copied.') })
             }
           >
             <Copy className="h-3.5 w-3.5" />

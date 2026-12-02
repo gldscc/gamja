@@ -24,6 +24,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { ApiError, userHybridSearchTable, userMultiVecSearchTable } from '@/lib/api';
 import { formatTableKey } from '@/lib/format';
 import type {
@@ -56,6 +57,7 @@ export function VectorHybridWorkbench({
   branchRequestOptions,
 }: VectorHybridWorkbenchProps) {
   const { toast } = useToast();
+  const { copy } = useCopyToClipboard();
   const [vecMode, setVecMode] = React.useState<VectorMode>('dense_rabitq4');
   const [denseIndex, setDenseIndex] = React.useState(activeTable.vector_indexes[0]?.name ?? '');
   const [sparseIndex, setSparseIndex] = React.useState(activeTable.sparse_indexes[0]?.name ?? '');
@@ -405,9 +407,9 @@ hits = client.hybrid_search("${activeTable.name}", dense_vector=[0.1, 0.2, 0.3],
               variant="secondary"
               size="sm"
               onClick={() =>
-                void navigator.clipboard
-                  .writeText(boto3Snippet)
-                  .then(() => toast('boto3 snippet copied.'))
+                void copy(boto3Snippet, {
+                  onSuccess: () => toast('boto3 snippet copied.'),
+                })
               }
             >
               <Copy className="h-3.5 w-3.5" />
@@ -428,9 +430,9 @@ hits = client.hybrid_search("${activeTable.name}", dense_vector=[0.1, 0.2, 0.3],
               variant="secondary"
               size="sm"
               onClick={() =>
-                void navigator.clipboard
-                  .writeText(ragSnippet)
-                  .then(() => toast('gamja_rag snippet copied.'))
+                void copy(ragSnippet, {
+                  onSuccess: () => toast('gamja_rag snippet copied.'),
+                })
               }
             >
               <Copy className="h-3.5 w-3.5" />

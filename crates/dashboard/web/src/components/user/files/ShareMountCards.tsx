@@ -3,6 +3,7 @@ import { Copy, KeyRound } from 'lucide-react';
 import { useToast } from '@/components/shared/ToastProvider';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { createDavCredentials } from '@/lib/api';
 import type { DavCredentialsResponse, ShareInfo } from '@/lib/types';
 
@@ -14,6 +15,7 @@ export interface ShareMountCardsProps {
 
 export function ShareMountCards({ share, davEndpoint, csrfToken }: ShareMountCardsProps) {
   const { toast } = useToast();
+  const { copy } = useCopyToClipboard();
   const [davCreds, setDavCreds] = React.useState<DavCredentialsResponse | null>(null);
 
   React.useEffect(() => {
@@ -48,7 +50,7 @@ export function ShareMountCards({ share, davEndpoint, csrfToken }: ShareMountCar
             variant="secondary"
             size="sm"
             onClick={() =>
-              void navigator.clipboard.writeText(mountCmd).then(() => toast('Mount command copied.'))
+              void copy(mountCmd, { onSuccess: () => toast('Mount command copied.') })
             }
           >
             <Copy className="h-3.5 w-3.5" />
@@ -74,9 +76,9 @@ export function ShareMountCards({ share, davEndpoint, csrfToken }: ShareMountCar
                   ? `${davEndpoint}${encodeURIComponent(share.id)}/`
                   : `${window.location.origin}/dav/${encodeURIComponent(share.id)}/`;
                 const cmd = `sudo mount -t davfs '${baseUrl}' '/mnt/${share.id}'`;
-                void navigator.clipboard
-                  .writeText(cmd)
-                  .then(() => toast('WebDAV mount snippet copied.', 'success'));
+                void copy(cmd, {
+                  onSuccess: () => toast('WebDAV mount snippet copied.', 'success'),
+                });
               }}
             >
               <Copy className="h-3.5 w-3.5" />
@@ -101,9 +103,9 @@ export function ShareMountCards({ share, davEndpoint, csrfToken }: ShareMountCar
                   variant="secondary"
                   size="sm"
                   onClick={() =>
-                    void navigator.clipboard
-                      .writeText(davCreds.password)
-                      .then(() => toast('Password copied.'))
+                    void copy(davCreds.password, {
+                      onSuccess: () => toast('Password copied.'),
+                    })
                   }
                 >
                   Copy

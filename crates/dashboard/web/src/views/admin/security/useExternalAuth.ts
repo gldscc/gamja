@@ -10,6 +10,7 @@ import type {
   OidcDiscoveryTestResp,
 } from '@/components/admin/types';
 import { useToast } from '@/components/shared/ToastProvider';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { ApiError } from '@/lib/api';
 
 const INITIAL_AUTH_STATE: NormalizedExternalAuthState = {
@@ -46,7 +47,10 @@ export function useExternalAuth(csrfToken: string) {
   const [savingSection, setSavingSection] = React.useState<'oidc' | 'saml' | 'scim' | null>(null);
   const [rotatedToken, setRotatedToken] = React.useState<string | null>(null);
   const [rotateBusy, setRotateBusy] = React.useState(false);
-  const [copiedKey, setCopiedKey] = React.useState<string | null>(null);
+  const { copiedKey, copy } = useCopyToClipboard({
+    onSuccess: () => toast('Copied to clipboard', 'success'),
+    onError: () => toast('Clipboard unavailable', 'error'),
+  });
 
   React.useEffect(() => {
     let active = true;
@@ -58,15 +62,8 @@ export function useExternalAuth(csrfToken: string) {
     };
   }, []);
 
-  async function handleCopy(key: string, value: string) {
-    try {
-      await navigator.clipboard.writeText(value);
-      setCopiedKey(key);
-      toast('Copied to clipboard', 'success');
-      setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1500);
-    } catch {
-      toast('Clipboard unavailable', 'error');
-    }
+  function handleCopy(key: string, value: string) {
+    return copy(value, { key });
   }
 
   async function handleTestDiscovery() {

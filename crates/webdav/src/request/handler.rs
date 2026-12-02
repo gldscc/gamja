@@ -495,7 +495,7 @@ async fn root(
                     .filter(|s| depth && auth.permissions.allows(&s.id, "", "share"))
                     .map(|s| (s.id, s.name)),
             ) {
-                xml.push_str(&format!("<D:response><D:href>/dav{}/</D:href><D:propstat><D:prop><D:displayname>{}</D:displayname><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",path::url(&id).trim_end_matches('/'),path::xml(&name)));
+                xml.push_str(&format!("<D:response><D:href>/dav{}/</D:href><D:propstat><D:prop><D:displayname>{}</D:displayname><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>",path::url(&id).trim_end_matches('/'),model::encoding::xml_escape(&name)));
             }
             xml.push_str("</D:multistatus>");
             let mut r = response(207, xml);

@@ -162,18 +162,11 @@ pub(crate) fn valid_id(id: &str) -> bool {
 }
 
 pub(crate) fn pool_id(id: &str) -> Result<[u8; 16]> {
-    if id.len() == 32
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        && let Ok(value) = u128::from_str_radix(id, 16)
-        && value != 0
-    {
-        return Ok(value.to_be_bytes());
-    }
-    Err(Error::InvalidArgument(
-        "Pool ID must be 32 lowercase hexadecimal digits and nonzero",
-    ))
+    model::hex::parse_nonzero_u128_lower(id)
+        .map(u128::to_be_bytes)
+        .ok_or(Error::InvalidArgument(
+            "Pool ID must be 32 lowercase hexadecimal digits and nonzero",
+        ))
 }
 
 pub fn plan_file(path: &Path) -> Result<Plan> {

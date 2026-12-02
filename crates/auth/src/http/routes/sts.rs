@@ -2,14 +2,14 @@
 
 use crate::{
     Authority,
-    http::wire::{escape, field, form, iso8601, text},
+    http::wire::{field, form, iso8601, text},
     sigv4::SigV4Request,
     sts::assume::AssumeRoleRequest,
 };
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response};
-use model::{Error, Result};
+use model::{Error, Result, encoding::xml_escape as escape};
 use std::collections::BTreeMap;
 
 impl Authority {

@@ -3,6 +3,7 @@ import { Copy, FolderTree, Layers, Trash2 } from 'lucide-react';
 import { StatusPill } from '@/components/admin/StatusPill';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { useToast } from '@/components/shared/ToastProvider';
+import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -85,6 +86,7 @@ export function ProjectionMountSection({
   onMountOpenChange,
 }: ProjectionMountSectionProps) {
   const { toast } = useToast();
+  const { copy } = useCopyToClipboard();
   const [projections, setProjections] = React.useState<ProjectionRef[]>([]);
   const [endpoints, setEndpoints] = React.useState<UserEndpointsResponse | null>(null);
   const [page, setPage] = React.useState(1);
@@ -219,9 +221,7 @@ export function ProjectionMountSection({
   function copyExportPath(p: ProjectionRef) {
     const nfsPrefix = endpoints?.nfs ? `${endpoints.nfs.replace(/\/+$/, '')}:` : '';
     const text = nfsPrefix ? `${nfsPrefix}${p.export_path}` : p.export_path;
-    void Promise.resolve(navigator.clipboard?.writeText(text))
-      .then(() => toast(`Copied ${text}`))
-      .catch(() => {});
+    void copy(text, { onSuccess: () => toast(`Copied ${text}`) });
   }
 
   return (

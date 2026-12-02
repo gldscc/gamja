@@ -235,9 +235,7 @@ fn instance_id(directory: &Path) -> Result<u128> {
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix("instance-"))
-        .filter(|encoded| encoded.len() == 32)
-        .and_then(|encoded| u128::from_str_radix(encoded, 16).ok())
-        .filter(|&id| id != 0)
+        .and_then(model::hex::parse_nonzero_u128)
         .ok_or_else(invalid_binding)
 }
 

@@ -19,7 +19,6 @@ tokio = { workspace = true, features = ["sync", "rt", "time"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 url.workspace = true
-percent-encoding = "2"
 getrandom.workspace = true
 xmltree = "0.12"
 parking_lot.workspace = true

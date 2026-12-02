@@ -84,6 +84,26 @@ pub fn decode_vec(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+fn parse_nonzero_bytes(
+    decode: fn(&str, &'static str) -> Result<[u8; 16]>,
+    input: &str,
+) -> Option<u128> {
+    decode(input, "")
+        .ok()
+        .map(u128::from_be_bytes)
+        .filter(|&value| value != 0)
+}
+
+/// Parse a 32-digit case-insensitive hexadecimal string into a non-zero `u128`.
+pub fn parse_nonzero_u128(input: &str) -> Option<u128> {
+    parse_nonzero_bytes(decode_array_exact, input)
+}
+
+/// Parse a 32-digit lowercase hexadecimal string into a non-zero `u128`.
+pub fn parse_nonzero_u128_lower(input: &str) -> Option<u128> {
+    parse_nonzero_bytes(decode_array_lower, input)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,5 +153,30 @@ mod tests {
         );
         assert!(decode_vec("abc").is_err());
         assert!(decode_vec("abzz").is_err());
+    }
+
+    #[test]
+    fn parse_nonzero_u128_validates_length_digits_case_and_nonzero() {
+        let lower = "00112233445566778899aabbccddeeff";
+        let upper = "00112233445566778899AABBCCDDEEFF";
+        let expected = 0x0011_2233_4455_6677_8899_aabb_ccdd_eeff_u128;
+
+        assert_eq!(parse_nonzero_u128(lower), Some(expected));
+        assert_eq!(parse_nonzero_u128(upper), Some(expected));
+        assert_eq!(parse_nonzero_u128_lower(lower), Some(expected));
+        assert_eq!(parse_nonzero_u128_lower(upper), None);
+
+        for invalid in [
+            "",
+            "00000000000000000000000000000000",
+            "00112233445566778899aabbccddeef",
+            "00112233445566778899aabbccddeeff0",
+            "+0112233445566778899aabbccddeeff",
+            " 0112233445566778899aabbccddeeff",
+            "00112233445566778899aabbccddeefg",
+        ] {
+            assert_eq!(parse_nonzero_u128(invalid), None, "{invalid}");
+            assert_eq!(parse_nonzero_u128_lower(invalid), None, "{invalid}");
+        }
     }
 }
