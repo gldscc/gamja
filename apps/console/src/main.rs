@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 use gamja_console::{ConsoleConfig, ConsoleNode};
-use gateway_kit::{GatewayCliSpec, GatewayRuntime};
+use gateway_kit::{CliSpec, GatewayRuntime};
 use model::Result;
 use std::{env, ffi::OsString, process::ExitCode};
 
@@ -13,8 +13,7 @@ Stateless Gamja operations console, IAM/STS endpoint, user storage browser, and
 4-layer guarded cluster admin gateway (:8080 HTTP + :9090 probes/metrics).
 Connects to gamja-controller (:7443) or directly to gamja-agent (:7000).";
 
-const CLI_SPEC: GatewayCliSpec =
-    GatewayCliSpec::new("gamja-console", USAGE).with_help_on_empty(true);
+const CLI_SPEC: CliSpec = CliSpec::new("gamja-console", USAGE).with_help_on_empty(true);
 
 fn main() -> ExitCode {
     match run() {
@@ -28,7 +27,7 @@ fn main() -> ExitCode {
 
 fn run() -> Result<()> {
     let args: Vec<OsString> = env::args_os().skip(1).collect();
-    gateway_kit::run_gateway_cli(&CLI_SPEC, &args, serve)
+    gateway_kit::run_cli(&CLI_SPEC, &args, serve)
 }
 
 fn serve(config: ConsoleConfig) -> Result<()> {

@@ -1,6 +1,6 @@
 //! Shared `GAMJA_S3_META\0` object application-metadata wire codec.
 
-use model::{Error, ObjectInfo, Result, time::unix_now_secs, validate_application_metadata};
+use model::{Error, ObjectInfo, Result, time::now_secs, validate_meta};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -49,13 +49,13 @@ pub fn encode(metadata: &ObjectMeta) -> Result<Vec<u8>> {
     // Serialize through Value so key order stays canonical across process restarts.
     let value = serde_json::to_value(metadata).map_err(|error| Error::Backend(Box::new(error)))?;
     serde_json::to_writer(&mut bytes, &value).map_err(|error| Error::Backend(Box::new(error)))?;
-    validate_application_metadata(&bytes)?;
+    validate_meta(&bytes)?;
     Ok(bytes)
 }
 
 /// Decode a `GAMJA_S3_META\0` payload, returning `Ok(None)` when `bytes` lacks the magic prefix.
 pub fn decode(bytes: &[u8]) -> Result<Option<ObjectMeta>> {
-    validate_application_metadata(bytes)?;
+    validate_meta(bytes)?;
     let Some(payload) = bytes.strip_prefix(S3_METADATA_MAGIC) else {
         return Ok(None);
     };
@@ -101,7 +101,7 @@ pub fn encode_upload_metadata(content_type: &str) -> Result<Vec<u8>> {
     let mut tag = [0u8; 16];
     getrandom::fill(&mut tag).map_err(|error| Error::Backend(Box::new(error)))?;
     let hex = model::hex::encode(&tag);
-    let modified = unix_now_secs();
+    let modified = now_secs();
     let meta = ObjectMeta {
         checksums: BTreeMap::new(),
         content_encoding: None,
@@ -117,7 +117,7 @@ pub fn encode_upload_metadata(content_type: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use model::{DatasetId, FileReference, MAX_APPLICATION_METADATA_BYTES};
+    use model::{DatasetId, FileReference, MAX_META_BYTES};
 
     fn mk_obj(id: u64, key: &str, meta: Vec<u8>, mtime: Option<u64>) -> ObjectInfo {
         ObjectInfo::from_file(
@@ -221,10 +221,10 @@ mod tests {
         };
         assert!(encode(&bad).is_err());
         bad.version = S3_METADATA_VERSION;
-        bad.etag = "x".repeat(MAX_APPLICATION_METADATA_BYTES);
+        bad.etag = "x".repeat(MAX_META_BYTES);
         assert!(encode(&bad).is_err());
         let mut over = S3_METADATA_MAGIC.to_vec();
-        over.extend(std::iter::repeat_n(b'a', MAX_APPLICATION_METADATA_BYTES));
+        over.extend(std::iter::repeat_n(b'a', MAX_META_BYTES));
         assert!(decode(&over).is_err());
     }
 }

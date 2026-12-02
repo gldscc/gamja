@@ -11,7 +11,7 @@ use contracts::events::{
 use gateway_kit::{ShutdownSignal, SupervisedWorker};
 use hooks::{HookDispatcherConfig, HookEngine, HookError};
 use model::{Error, Result};
-use pki::unix_now_ms;
+use pki::now_ms;
 use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 
 /// Thread-safe wrapper synchronizing `crates/hooks::HookEngine` with Raft-persisted hook configs & DLQ.
@@ -57,7 +57,7 @@ impl ControllerHooks {
         if consensus.store().get_hook_internal(hook_id)?.is_none() {
             return Err(Error::NotFound);
         }
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let event = match custom_event {
             Some(evt) => {
                 evt.validate()?;

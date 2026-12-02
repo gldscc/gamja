@@ -1,9 +1,8 @@
 //! Tier 1 Quorum replication contracts for hot batched `ApprovalJournal` decisions.
 
 use super::{
-    AuthorityTerm, MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES, MAX_REPLICATED_BATCH_ENTRIES,
-    MAX_REPLICATED_BATCH_PAYLOAD_BYTES, MAX_REPLICATED_ENTRY_MUTATION_BYTES, ReplicaGroupId,
-    ReplicaId,
+    AuthorityTerm, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_ENTRY_BYTES, MAX_FETCH_LOG_BYTES,
+    MAX_FETCH_LOG_ENTRIES, ReplicaGroupId, ReplicaId,
 };
 use bytes::Bytes;
 use model::{ChunkId, Error, Result};
@@ -41,8 +40,8 @@ impl ReplicatedEntry {
             || self.origin_incarnation == [0; 16]
             || self.origin_sequence == 0
             || self.mutation.is_empty()
-            || self.mutation.len() > MAX_REPLICATED_ENTRY_MUTATION_BYTES
-            || self.payload.len() > MAX_REPLICATED_BATCH_PAYLOAD_BYTES
+            || self.mutation.len() > MAX_ENTRY_BYTES
+            || self.payload.len() > MAX_BATCH_BYTES
         {
             return Err(Error::InvalidArgument(
                 "invalid replicated approval entry bounds or identity",
@@ -70,7 +69,7 @@ pub struct ReplicatedBatch {
     pub prev_term: AuthorityTerm,
     /// Leader's known quorum-committed global order (piggybacked commit notification).
     pub leader_commit: u64,
-    /// `1..=MAX_REPLICATED_BATCH_ENTRIES` strictly contiguous entries.
+    /// `1..=MAX_BATCH_ENTRIES` strictly contiguous entries.
     pub entries: Vec<ReplicatedEntry>,
 }
 
@@ -86,7 +85,7 @@ impl ReplicatedBatch {
                 "invalid replicated batch predecessor cursor or term",
             ));
         }
-        if self.entries.is_empty() || self.entries.len() > MAX_REPLICATED_BATCH_ENTRIES {
+        if self.entries.is_empty() || self.entries.len() > MAX_BATCH_ENTRIES {
             return Err(Error::InvalidArgument(
                 "replicated batch entry count outside bound",
             ));
@@ -105,7 +104,7 @@ impl ReplicatedBatch {
             entry.validate()?;
             total_payload = total_payload
                 .checked_add(entry.payload.len())
-                .filter(|&sum| sum <= MAX_REPLICATED_BATCH_PAYLOAD_BYTES)
+                .filter(|&sum| sum <= MAX_BATCH_BYTES)
                 .ok_or(Error::InvalidArgument(
                     "replicated batch payload bytes exceed bound",
                 ))?;

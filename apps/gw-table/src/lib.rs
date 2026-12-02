@@ -28,7 +28,7 @@ mod tests;
 use config::TableGatewayConfig;
 use gateway::TableGatewayNode;
 
-use gateway_kit::{GatewayCliSpec, GatewayConfig, GatewayRuntime};
+use gateway_kit::{CliSpec, GatewayConfig, GatewayRuntime};
 use model::Result;
 use std::{ffi::OsString, path::Path};
 
@@ -46,7 +46,7 @@ impl GatewayConfig for TableGatewayConfig {
     }
 }
 
-const CLI_SPEC: GatewayCliSpec = GatewayCliSpec::new(
+const CLI_SPEC: CliSpec = CliSpec::new(
     "gamja-gw-table",
     "usage: gamja-gw-table <serve [config.toml] | check-config [config.toml] | probe <url>>",
 )
@@ -58,7 +58,7 @@ const CLI_SPEC: GatewayCliSpec = GatewayCliSpec::new(
 
 /// Execute the `gamja-gw-table` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
 pub fn run(args: &[OsString]) -> Result<()> {
-    gateway_kit::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
+    gateway_kit::run_cli(&CLI_SPEC, args, serve_blocking)
 }
 
 fn runtime_for_config(config: &TableGatewayConfig) -> GatewayRuntime {
@@ -67,7 +67,7 @@ fn runtime_for_config(config: &TableGatewayConfig) -> GatewayRuntime {
 
 fn serve_blocking(config: TableGatewayConfig) -> Result<()> {
     let runtime = runtime_for_config(&config);
-    gateway_kit::run_async_gateway_with_exit(
+    gateway_kit::run_async(
         runtime,
         || async move {
             let node = TableGatewayNode::start(config).await?;

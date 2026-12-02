@@ -12,13 +12,13 @@ use crate::{
     serde_defaults::default_true,
     table::{MAX_VECTOR_DIMENSION, TableName},
     validation::{
-        MAX_OBJECT_KEY_BYTES, validate_identifier, validate_no_control_chars,
-        validate_non_empty_no_control_chars, validate_source_bucket,
+        MAX_OBJECT_KEY_BYTES, non_empty_text, validate_identifier, validate_no_control_chars,
+        validate_source_bucket,
     },
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-pub use ssrf::validate_embed_endpoint_url;
+pub use ssrf::validate_embed_url;
 use std::fmt;
 
 /// Maximum byte length of an Auto-RAG policy or DLQ entry identifier.
@@ -31,22 +31,22 @@ pub const MIN_AUTO_RAG_CHUNK_TOKENS: usize = 16;
 pub const MAX_AUTO_RAG_CHUNK_TOKENS: usize = 4096;
 
 /// Default target chunk size in approximate tokens.
-pub const DEFAULT_AUTO_RAG_CHUNK_TOKENS: usize = 512;
+pub const DEFAULT_CHUNK_TOKENS: usize = 512;
 
 /// Default overlap between adjacent text chunks in approximate tokens.
-pub const DEFAULT_AUTO_RAG_CHUNK_OVERLAP: usize = 64;
+pub const DEFAULT_OVERLAP: usize = 64;
 
 /// Maximum object payload byte size accepted by an Auto-RAG policy (`256 MiB`).
 pub const MAX_AUTO_RAG_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Default object payload cap (`16 MiB`).
-pub const DEFAULT_AUTO_RAG_MAX_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Default sparse BM25 index name for Auto-RAG target tables.
-pub const DEFAULT_AUTO_RAG_SPARSE_INDEX: &str = "rag_bm25_idx";
+pub const DEFAULT_SPARSE_IDX: &str = "rag_bm25_idx";
 
 /// Default dense vector index name for Auto-RAG target tables.
-pub const DEFAULT_AUTO_RAG_VECTOR_INDEX: &str = "rag_dense_idx";
+pub const DEFAULT_VECTOR_IDX: &str = "rag_dense_idx";
 
 /// Reserved `volume::Store` keyspace prefix for Auto-RAG policy records.
 pub const AUTO_RAG_POLICY_PREFIX: &[u8] = b"\x82rag_policy/";
@@ -61,15 +61,15 @@ pub const AUTO_RAG_IDX_PREFIX: &[u8] = b"\x82rag_idx/";
 pub const AUTO_RAG_DLQ_PREFIX: &[u8] = b"\x82rag_dlq/";
 
 const fn default_chunk_tokens() -> usize {
-    DEFAULT_AUTO_RAG_CHUNK_TOKENS
+    DEFAULT_CHUNK_TOKENS
 }
 
 const fn default_chunk_overlap() -> usize {
-    DEFAULT_AUTO_RAG_CHUNK_OVERLAP
+    DEFAULT_OVERLAP
 }
 
 const fn default_max_object_bytes() -> u64 {
-    DEFAULT_AUTO_RAG_MAX_OBJECT_BYTES
+    DEFAULT_MAX_BYTES
 }
 
 fn zeroize_string(secret: &mut String) {
@@ -92,7 +92,7 @@ fn validate_bucket_name(bucket: &str) -> Result<()> {
 }
 
 fn validate_object_key(key: &str) -> Result<()> {
-    validate_non_empty_no_control_chars(key, MAX_OBJECT_KEY_BYTES, "invalid Auto-RAG object_key")
+    non_empty_text(key, MAX_OBJECT_KEY_BYTES, "invalid Auto-RAG object_key")
 }
 
 /// Optional external HTTP embedding service configuration with SSRF validation and zeroized secret.
@@ -111,15 +111,15 @@ pub struct EmbedEndpointConfig {
 impl EmbedEndpointConfig {
     /// Validate endpoint URL (SSRF), model name, vector dimensionality, and optional API key.
     pub fn validate(&self) -> Result<()> {
-        validate_embed_endpoint_url(&self.endpoint_url, self.allow_local_loopback)?;
-        validate_non_empty_no_control_chars(&self.model, 256, "invalid embed model name")?;
+        validate_embed_url(&self.endpoint_url, self.allow_local_loopback)?;
+        non_empty_text(&self.model, 256, "invalid embed model name")?;
         if self.dimensions == 0 || self.dimensions > MAX_VECTOR_DIMENSION as usize {
             return Err(Error::InvalidArgument(
                 "embed dimensions must be within 1..=16384",
             ));
         }
         if let Some(key) = &self.api_key {
-            validate_non_empty_no_control_chars(
+            non_empty_text(
                 key,
                 MAX_OBJECT_KEY_BYTES,
                 "embed api_key must be 1..=4096 non-control bytes",
@@ -231,18 +231,18 @@ impl AutoRagPolicy {
         Ok(())
     }
 
-    /// Return the configured sparse index name or [`DEFAULT_AUTO_RAG_SPARSE_INDEX`].
+    /// Return the configured sparse index name or [`DEFAULT_SPARSE_IDX`].
     pub fn effective_sparse_index_name(&self) -> &str {
         self.sparse_index_name
             .as_deref()
-            .unwrap_or(DEFAULT_AUTO_RAG_SPARSE_INDEX)
+            .unwrap_or(DEFAULT_SPARSE_IDX)
     }
 
-    /// Return the configured vector index name or [`DEFAULT_AUTO_RAG_VECTOR_INDEX`].
+    /// Return the configured vector index name or [`DEFAULT_VECTOR_IDX`].
     pub fn effective_vector_index_name(&self) -> &str {
         self.vector_index_name
             .as_deref()
-            .unwrap_or(DEFAULT_AUTO_RAG_VECTOR_INDEX)
+            .unwrap_or(DEFAULT_VECTOR_IDX)
     }
 
     /// Return true when `(bucket, object_key)` matches an enabled policy's bucket and prefix.
@@ -345,12 +345,12 @@ impl CreateAutoRagPolicyReq {
     /// Validate and materialize a timestamped [`AutoRagPolicy`].
     pub fn into_policy(self, now_ms: u64) -> Result<AutoRagPolicy> {
         let sparse_index_name = if self.sparse_bm25 && self.sparse_index_name.is_none() {
-            Some(DEFAULT_AUTO_RAG_SPARSE_INDEX.to_owned())
+            Some(DEFAULT_SPARSE_IDX.to_owned())
         } else {
             self.sparse_index_name
         };
         let vector_index_name = if self.dense_embed.is_some() && self.vector_index_name.is_none() {
-            Some(DEFAULT_AUTO_RAG_VECTOR_INDEX.to_owned())
+            Some(DEFAULT_VECTOR_IDX.to_owned())
         } else {
             self.vector_index_name
         };

@@ -7,8 +7,8 @@ use super::catalog::{
 };
 use crate::{SCAN_PAGE, WRITE_WAIT};
 use branch::{
-    codec::{BranchInternalState, encode_branch_ref},
-    iter::{OverlayRangeScanner, ScanRange},
+    codec::{State, encode_ref},
+    iter::{RangeScanner, ScanRange},
     keys::{self, OverlayEntry},
     view::{get_branch_from_snapshot, read_base_at},
 };
@@ -48,8 +48,8 @@ pub(super) fn diff_branches(
     };
     let limit = req.limit.unwrap_or(MAX_BRANCH_DIFF_LIMIT);
 
-    let mut src_iter = OverlayRangeScanner::new(&snap, &req.source_branch, range)?;
-    let mut dst_iter = OverlayRangeScanner::new(&snap, &req.target_branch, range)?;
+    let mut src_iter = RangeScanner::new(&snap, &req.source_branch, range)?;
+    let mut dst_iter = RangeScanner::new(&snap, &req.target_branch, range)?;
     let mut entries = Vec::new();
 
     while entries.len() < limit {
@@ -295,7 +295,7 @@ pub(super) fn merge_branch(
                     }
                 }
             }
-            tx.put(keys::BRANCH_MAIN_LAST_GEN_KEY, &write_gen.to_be_bytes())?;
+            tx.put(keys::MAIN_LAST_GEN, &write_gen.to_be_bytes())?;
             tx.put(
                 &keys::branch_ts_key(now_ms, write_gen),
                 &write_gen.to_be_bytes(),
@@ -318,7 +318,7 @@ pub(super) fn merge_branch(
                 }
             }
             tstate.last_overlay_gen = write_gen;
-            let encoded_tref = encode_branch_ref(&tref)?;
+            let encoded_tref = encode_ref(&tref)?;
             tx.put(&keys::branch_meta_key(&req.target_branch), &encoded_tref)?;
             tx.put(
                 &keys::branch_state_key(&req.target_branch),
@@ -327,7 +327,7 @@ pub(super) fn merge_branch(
         }
 
         source_ref.status = BranchStatus::Merged;
-        let encoded_src = encode_branch_ref(&source_ref)?;
+        let encoded_src = encode_ref(&source_ref)?;
         tx.put(&keys::branch_meta_key(&req.source_branch), &encoded_src)?;
 
         Ok(MergeReport {
@@ -348,8 +348,8 @@ fn check_fast_forward_precondition(
     tx: &mut Transaction<'_>,
     target_branch: &BranchId,
     source_ref: &BranchRef,
-    source_state: BranchInternalState,
-    target_state_opt: Option<&(BranchRef, BranchInternalState)>,
+    source_state: State,
+    target_state_opt: Option<&(BranchRef, State)>,
 ) -> Result<()> {
     if target_branch.is_main() {
         let current_main_gen = read_main_last_write_gen_tx(tx)?;

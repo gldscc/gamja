@@ -14,11 +14,8 @@ use crate::{
     keys,
 };
 use branch::{
-    ResolvedBranchView, is_main_latest_selector,
-    keys::{
-        BRANCH_PIN_PREFIX, BRANCH_TS_PREFIX, OVERLAY_TOMBSTONE, branch_hist_key, branch_ts_key,
-        encode_live_value,
-    },
+    View, is_main_latest_selector,
+    keys::{OVERLAY_TOMBSTONE, PIN, TS, branch_hist_key, branch_ts_key, encode_live_value},
 };
 use contracts::{
     branch::BranchSelector,
@@ -49,8 +46,7 @@ impl TableEngine {
         snap: &Snapshot,
         mutations: &[crate::engine::StagedMutation<'_>],
     ) -> Result<()> {
-        if !snap.may_contain_prefix(BRANCH_PIN_PREFIX) && !snap.may_contain_prefix(BRANCH_TS_PREFIX)
-        {
+        if !snap.may_contain_prefix(PIN) && !snap.may_contain_prefix(TS) {
             return Ok(());
         }
         let mut keys_to_capture: Vec<(&[u8], Option<Vec<u8>>)> = Vec::new();
@@ -90,7 +86,7 @@ impl TableEngine {
     ) -> Result<T> {
         let _guard = self.lock_write_shard(table_id);
         let snap = self.store.snapshot()?;
-        let view = ResolvedBranchView::open(&snap, sel)?;
+        let view = View::open(&snap, sel)?;
         enforce_split_range_snapshot(&snap, table_id, &key.pk)?;
         drop(snap);
 

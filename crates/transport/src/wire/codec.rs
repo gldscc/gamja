@@ -299,7 +299,7 @@ impl<'a> Decoder<'a> {
     }
     pub fn publication_result(&mut self) -> Result<model::ObjectInfo> {
         let length = self.u32()? as usize;
-        if length > model::MAX_PUBLICATION_RESULT_BYTES {
+        if length > model::MAX_RESULT_BYTES {
             return Err(Error::Corruption(
                 "remote publication result exceeds limit".into(),
             ));

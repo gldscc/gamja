@@ -39,7 +39,7 @@ pub(crate) fn mtls_pair(
     srv_role: pki::PeerRole,
     cli_role: pki::PeerRole,
 ) -> Result<MtlsPair> {
-    let now = pki::unix_now_secs();
+    let now = pki::now_secs();
     let (ca_mat, ca) = pki::CaAuthority::generate(cn, now)?;
     let skp = pki::generate_keypair_and_pop(|_| vec![])?;
     let ckp = pki::generate_keypair_and_pop(|_| vec![])?;

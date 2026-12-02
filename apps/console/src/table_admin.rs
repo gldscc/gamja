@@ -5,8 +5,8 @@ use crate::decode_hex;
 use contracts::{
     controller::{AdminOpReply, AuditListRequest},
     table::{
-        CompactVectorsReq, MAX_PARTITION_BOUNDARY_BYTES, PartitionDirectoryPort, PartitionId,
-        TableId, TableName, VectorSearchPort,
+        CompactVectorsReq, MAX_BOUNDARY_BYTES, PartitionDirectoryPort, PartitionId, TableId,
+        TableName, VectorSearchPort,
     },
 };
 use model::{Error, Result};
@@ -63,7 +63,7 @@ fn decode_variable_hex(input: &str) -> Result<Vec<u8>> {
         ));
     }
     let byte_len = trimmed.len() / 2;
-    if byte_len > MAX_PARTITION_BOUNDARY_BYTES {
+    if byte_len > MAX_BOUNDARY_BYTES {
         return Err(Error::InvalidArgument(
             "split_key_hex exceeds 2048 byte boundary limit",
         ));

@@ -161,7 +161,7 @@ fn handle_create_table(
     body: &Value,
     control: &dyn TableControlPlane,
 ) -> Result<Value, DynamoError> {
-    let now_ms = model::time::unix_now_ms();
+    let now_ms = model::time::now_ms();
     let (schema, initial_partitions) = decode_create_table(body, now_ms)?;
     let req = CreateTableRequest {
         schema,

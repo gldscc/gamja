@@ -2,7 +2,7 @@
 
 use autopilot::{
     AlertEvent, AuditEntry, CircuitBreakerStatus, CoalescedIncident, DecisionPrescription,
-    HumanApprovalCard, LlmProvider, Tier2ApprovalMode, unix_now_ms,
+    HumanApprovalCard, LlmProvider, Tier2ApprovalMode, now_ms,
 };
 use contracts::events::{CloudEvent, EventSeverity};
 use serde::{Deserialize, Serialize};
@@ -158,7 +158,7 @@ impl TicketIngestPayload {
         match self {
             Self::Alert(mut a) => {
                 if a.timestamp_ms == 0 {
-                    a.timestamp_ms = unix_now_ms();
+                    a.timestamp_ms = now_ms();
                 }
                 a
             }
@@ -178,7 +178,7 @@ impl TicketIngestPayload {
                 summary,
                 details,
             } => {
-                let ts = timestamp_ms.unwrap_or_else(unix_now_ms);
+                let ts = timestamp_ms.unwrap_or_else(now_ms);
                 AlertEvent {
                     event_id: format!("evt-{ts}"),
                     cluster,

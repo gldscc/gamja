@@ -24,7 +24,7 @@ use contracts::{
 };
 use gateway_kit::SupervisedWorker;
 use model::{ChunkId, Error, Result};
-use pki::{PeerPrincipal, unix_now_ms};
+use pki::{PeerPrincipal, now_ms};
 use std::{collections::BTreeMap, sync::Arc, thread, time::Duration};
 use transport::{
     ControllerHttpResponse, control::PromotionAuditReply, control::PromotionAuditRequest,
@@ -108,7 +108,7 @@ pub fn reconcile_once(consensus: &ConsensusEngine) -> Result<()> {
         return Ok(());
     }
 
-    let now_ms = unix_now_ms();
+    let now_ms = now_ms();
     let mut failed_agents: Vec<ReplicaId> = agents
         .iter()
         .filter(|a| !matches!(a.node_state, NodeState::Fenced | NodeState::Maintenance))
@@ -233,7 +233,7 @@ pub(crate) fn handle_promotion_audit(
     if let Err(err) = req.validate() {
         return error_response(err);
     }
-    let now_ms = unix_now_ms();
+    let now_ms = now_ms();
     let count = req.promotions.len();
     let audit = AuditInput {
         timestamp_ms: now_ms,
@@ -285,7 +285,7 @@ pub fn execute_force_recover(
 ) -> std::result::Result<ForceRecoverReply, ProposeError> {
     req.validate()?;
     let _ = consensus.require_leader()?;
-    let now_ms = unix_now_ms();
+    let now_ms = now_ms();
 
     let ForceRecoverTarget {
         group,
@@ -494,7 +494,7 @@ fn build_force_recover_agent_updates(
         node_state: Some(NodeState::Active),
         term: Some(reply.term),
         durable_order: Some(reply.durable_order),
-        heartbeat_ms: Some(unix_now_ms()),
+        heartbeat_ms: Some(now_ms()),
     });
     for &member_id in &group.members {
         if member_id == target_replica {

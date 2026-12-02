@@ -9,7 +9,7 @@ use crate::{
 };
 use contracts::events::CloudEvent;
 use model::Result;
-use pki::{PeerPrincipal, unix_now_ms};
+use pki::{PeerPrincipal, now_ms};
 use serde::Serialize;
 use transport::ControllerHttpResponse;
 
@@ -25,7 +25,7 @@ impl<'a> AdminOpContext<'a> {
         Self {
             consensus,
             peer,
-            now_ms: unix_now_ms(),
+            now_ms: now_ms(),
         }
     }
 

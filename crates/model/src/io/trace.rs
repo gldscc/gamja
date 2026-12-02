@@ -207,7 +207,7 @@ impl Trace {
                 status: 0.into(),
                 start,
                 wall_ns: {
-                    let (secs, nanos) = crate::time::unix_now_parts();
+                    let (secs, nanos) = crate::time::now_parts();
                     secs.saturating_mul(1_000_000_000)
                         .saturating_add(u64::from(nanos))
                 },

@@ -143,7 +143,7 @@ impl MetadataStore {
         metadata: &[u8],
     ) -> Result<CommittedObject> {
         request.validate()?;
-        validate_application_metadata(metadata)?;
+        validate_meta(metadata)?;
         if receipt.dataset_id != request.dataset_id || receipt.operation_id != request.operation_id
         {
             return Err(Error::InvalidArgument(

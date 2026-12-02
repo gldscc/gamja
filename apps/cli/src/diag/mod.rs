@@ -153,7 +153,7 @@ pub(super) fn build_preflight_report(
     conn: &ConnectionFlags,
     state_dir: Option<&Path>,
 ) -> Result<PreflightReport> {
-    let now_ms = unix_now_ms();
+    let now_ms = now_ms();
     let (host, limits) = collect_host_info();
     let mut checks = local_checks(&host, &limits, state_dir);
 
@@ -189,7 +189,7 @@ pub(super) fn build_doctor_report(
     conn: &ConnectionFlags,
     state_dir: Option<&Path>,
 ) -> Result<DoctorReport> {
-    let now_ms = unix_now_ms();
+    let now_ms = now_ms();
     let (host, limits) = collect_host_info();
     let mut checks = local_checks(&host, &limits, state_dir);
 
@@ -441,4 +441,4 @@ fn detect_hostname() -> String {
         .unwrap_or_else(|| "localhost".to_owned())
 }
 
-pub(super) use model::time::unix_now_ms;
+pub(super) use model::time::now_ms;

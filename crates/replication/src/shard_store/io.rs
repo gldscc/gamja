@@ -109,7 +109,7 @@ impl ShardStore for LocalShardStore {
         ensure_dir(bucket_dir)?;
 
         let _mem = self.store.reserve_memory(STRIPE_CHUNK_BYTES)?;
-        model::fs::write_file_atomic_durable_with(&final_path, None, |file| {
+        model::fs::atomic_write_with(&final_path, None, |file| {
             let header = encode_header(&meta);
             file.write_all(&header)?;
 
@@ -255,7 +255,7 @@ fn read_full_or_eof(file: &mut File, mut buf: &mut [u8]) -> std::io::Result<usiz
 }
 
 pub(super) fn ensure_dir(dir: &Path) -> Result<()> {
-    model::fs::ensure_private_dir_durable(dir, "shard store path is not a directory")
+    model::fs::ensure_dir(dir, "shard store path is not a directory")
 }
 
 pub(super) fn sweep_orphans(root: &Path) -> Result<()> {

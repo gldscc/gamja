@@ -192,7 +192,7 @@ fn dispatch_admin(
                 let result = admin.grant(volume, epoch, attachment);
                 if result
                     .as_ref()
-                    .is_err_and(|error| error.is_segment_reserve_exhausted())
+                    .is_err_and(|error| error.is_reserve_exhausted())
                 {
                     *recovery = true;
                 }

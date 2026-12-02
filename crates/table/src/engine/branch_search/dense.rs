@@ -11,7 +11,7 @@ use crate::{
     expr::CompiledFilter,
     keys,
 };
-use branch::ResolvedBranchView;
+use branch::View;
 use contracts::{
     branch::BranchSelector,
     table::{AttributeValue, VectorQueryReq, VectorQueryResp, VectorSearchHit},
@@ -56,7 +56,7 @@ pub(super) fn execute_vector_query_selector(
         .map(CompiledFilter::compile)
         .transpose()?;
     let snap = engine.store.snapshot()?;
-    let view = ResolvedBranchView::open(&snap, sel)?;
+    let view = View::open(&snap, sel)?;
     if let Some(pk) = target_pk.as_ref() {
         enforce_split_range_snapshot(&snap, req.table_id, pk)?;
     }

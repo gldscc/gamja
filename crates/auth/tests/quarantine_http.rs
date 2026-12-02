@@ -6,7 +6,7 @@ use common::{
     rbac_policy, share,
 };
 use contracts::{
-    QUARANTINED_PRINCIPAL_MESSAGE,
+    QUARANTINED_MSG,
     containers::{Container, Create, Directory as ContainerDirectory, Kind},
     security_shield::QuarantinedPrincipal,
 };
@@ -133,14 +133,7 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_with_403_and_allows_
     );
 
     let sts_blk = sts("s2").send().await.unwrap();
-    assert!(
-        sts_blk.status() == 403
-            && sts_blk
-                .text()
-                .await
-                .unwrap()
-                .contains(QUARANTINED_PRINCIPAL_MESSAGE)
-    );
+    assert!(sts_blk.status() == 403 && sts_blk.text().await.unwrap().contains(QUARANTINED_MSG));
     for (p, body) in [
         (
             "/console/api/user/files/mkdir",
@@ -152,7 +145,7 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_with_403_and_allows_
         ),
     ] {
         let r = h.post(p, sc, body).send().await.unwrap();
-        assert!(r.status() == 403 && r.text().await.unwrap() == QUARANTINED_PRINCIPAL_MESSAGE);
+        assert!(r.status() == 403 && r.text().await.unwrap() == QUARANTINED_MSG);
     }
     assert_eq!(
         h.post_st(

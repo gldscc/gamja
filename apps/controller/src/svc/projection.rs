@@ -8,7 +8,7 @@ use contracts::{
     unified_view::{CreateProjectionReq, DeleteProjectionReq, ProjectionId, ProjectionRef},
 };
 use model::Result;
-use pki::unix_now_ms;
+use pki::now_ms;
 use std::sync::Arc;
 
 /// Synchronous control-plane projection catalog service backed by controller Raft state.
@@ -31,7 +31,7 @@ impl<'a> ProjectionService<'a> {
     pub fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef> {
         req.validate()?;
         self.ctx.require_leader()?;
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let audit = self.ctx.audit(
             now_ms,
             "projection_create",
@@ -82,7 +82,7 @@ impl<'a> ProjectionService<'a> {
     pub fn delete_projection(&self, req: &DeleteProjectionReq) -> Result<()> {
         req.validate()?;
         self.ctx.require_leader()?;
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let audit = self.ctx.audit(
             now_ms,
             "projection_delete",

@@ -49,7 +49,7 @@ fn spiffe_uri_and_join_token_validation() -> Result<()> {
 
 #[test]
 fn embedded_p256_ca_signs_valid_x509v3_certs_for_webpki_rustls_and_openssl() -> Result<()> {
-    let now = unix_now_secs();
+    let now = now_secs();
     let (ca_mat, ca) = CaAuthority::generate("cluster-test-01", now)?;
     assert_eq!(
         cert_pem_sha256_pin(ca_mat.cert_pem.as_bytes())?,

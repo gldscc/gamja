@@ -7,7 +7,7 @@ use transport::probe_loopback;
 
 /// Static CLI metadata describing one MSA gateway or daemon binary.
 #[derive(Clone, Copy, Debug)]
-pub struct GatewayCliSpec {
+pub struct CliSpec {
     pub bin_name: &'static str,
     pub usage: &'static str,
     pub serve_usage: &'static str,
@@ -17,7 +17,7 @@ pub struct GatewayCliSpec {
     pub help_on_empty: bool,
 }
 
-impl GatewayCliSpec {
+impl CliSpec {
     /// Construct a CLI spec with uniform usage text across subcommands.
     pub const fn new(bin_name: &'static str, usage: &'static str) -> Self {
         Self {
@@ -45,7 +45,7 @@ impl GatewayCliSpec {
     }
 
     /// Override the stdout confirmation printed by `check-config` on success.
-    pub const fn with_check_config_ok_message(mut self, message: &'static str) -> Self {
+    pub const fn with_ok_msg(mut self, message: &'static str) -> Self {
         self.check_config_ok_message = Some(message);
         self
     }
@@ -59,7 +59,7 @@ impl GatewayCliSpec {
 
 /// Standard binary entrypoint wrapper: skips `argv[0]`, dispatches `args`, logs errors to stderr,
 /// and returns [`ExitCode::SUCCESS`] or [`ExitCode::FAILURE`].
-pub fn run_daemon_main<F>(bin_name: &str, dispatch: F) -> ExitCode
+pub fn run_daemon<F>(bin_name: &str, dispatch: F) -> ExitCode
 where
     F: FnOnce(&[OsString]) -> Result<()>,
 {
@@ -75,7 +75,7 @@ where
 
 /// Execute the standard stateless gateway CLI:
 /// `serve [config.toml]` | `check-config [config.toml]` | `probe <url>` | `help`.
-pub fn run_gateway_cli<C, F>(spec: &GatewayCliSpec, args: &[OsString], serve: F) -> Result<()>
+pub fn run_cli<C, F>(spec: &CliSpec, args: &[OsString], serve: F) -> Result<()>
 where
     C: GatewayConfig,
     F: FnOnce(C) -> Result<()>,

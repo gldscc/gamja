@@ -15,7 +15,7 @@ pub mod table_runtime;
 pub use config::AgentConfig;
 pub use runtime::AgentNode;
 
-use gateway_kit::{GatewayCliSpec, GatewayConfig};
+use gateway_kit::{CliSpec, GatewayConfig};
 use model::Result;
 use std::{ffi::OsString, path::Path, time::Duration};
 
@@ -33,7 +33,7 @@ impl GatewayConfig for AgentConfig {
     }
 }
 
-const CLI_SPEC: GatewayCliSpec = GatewayCliSpec::new(
+const CLI_SPEC: CliSpec = CliSpec::new(
     "gamja-agent",
     "usage: gamja-agent <serve [config.toml] | check-config [config.toml] | probe <url>>",
 )
@@ -42,13 +42,11 @@ const CLI_SPEC: GatewayCliSpec = GatewayCliSpec::new(
     "usage: gamja-agent check-config [config.toml]",
     "usage: gamja-agent probe <http://127.0.0.1:9090/readyz|livez>",
 )
-.with_check_config_ok_message(
-    "gamja-agent configuration is valid; no device was opened or formatted.",
-);
+.with_ok_msg("gamja-agent configuration is valid; no device was opened or formatted.");
 
 /// Execute the `gamja-agent` CLI (`serve [config.toml]` | `check-config [config.toml]` | `probe <url>`).
 pub fn run(args: &[OsString]) -> Result<()> {
-    gateway_kit::run_gateway_cli(&CLI_SPEC, args, serve_blocking)
+    gateway_kit::run_cli(&CLI_SPEC, args, serve_blocking)
 }
 
 fn serve_blocking(config: AgentConfig) -> Result<()> {

@@ -59,11 +59,7 @@ pub fn validate_no_control_chars(value: &str, max_bytes: usize, err: &'static st
 }
 
 /// Validate that `value` is non-empty, `<= max_bytes`, and contains no Unicode control characters.
-pub fn validate_non_empty_no_control_chars(
-    value: &str,
-    max_bytes: usize,
-    err: &'static str,
-) -> Result<()> {
+pub fn non_empty_text(value: &str, max_bytes: usize, err: &'static str) -> Result<()> {
     if value.is_empty() {
         return Err(Error::InvalidArgument(err));
     }
@@ -100,7 +96,7 @@ pub fn validate_object_key_len(key: &str) -> Result<()> {
 }
 
 /// Validate an object key is `1..=4096` bytes, NUL-free, and has no `".."` path traversal segment.
-pub fn validate_object_key_no_traversal(key: &str, err: &'static str) -> Result<()> {
+pub fn object_key(key: &str, err: &'static str) -> Result<()> {
     if key.is_empty()
         || key.len() > MAX_OBJECT_KEY_BYTES
         || key.contains('\0')
@@ -157,7 +153,7 @@ pub fn validate_source_bucket(bucket: &str, max_bytes: usize, err: &'static str)
 
 /// Validate an OCI repository name (`1..=255` ASCII `[a-z0-9._-/]`, no leading/trailing/empty
 /// or dot-traversal segments).
-pub fn validate_oci_repository_name(repo: &str) -> Result<()> {
+pub fn oci_repo(repo: &str) -> Result<()> {
     if repo.is_empty()
         || repo.len() > MAX_REPO_NAME_BYTES
         || repo.starts_with('/')
@@ -266,9 +262,9 @@ mod tests {
         assert!(validate_no_control_chars("", 16, "bad").is_ok());
         assert!(validate_no_control_chars("docs/prefix", 16, "bad").is_ok());
         assert!(validate_no_control_chars("bad\nline", 16, "bad").is_err());
-        assert!(validate_non_empty_no_control_chars("", 16, "bad").is_err());
-        assert!(validate_non_empty_no_control_chars("ok\0", 16, "bad").is_err());
-        assert!(validate_non_empty_no_control_chars("ok", 16, "bad").is_ok());
+        assert!(non_empty_text("", 16, "bad").is_err());
+        assert!(non_empty_text("ok\0", 16, "bad").is_err());
+        assert!(non_empty_text("ok", 16, "bad").is_ok());
 
         assert!(validate_segment_id("valid-id_1.0").is_ok());
         assert!(validate_segment_id("").is_err());
@@ -286,10 +282,10 @@ mod tests {
         assert!(validate_object_key_len(&over_key).is_err());
         assert!(validate_object_key_len("").is_err());
 
-        assert!(validate_object_key_no_traversal("dir/file.txt", "bad").is_ok());
-        assert!(validate_object_key_no_traversal("dir/..hidden", "bad").is_ok());
-        assert!(validate_object_key_no_traversal("dir/../secret", "bad").is_err());
-        assert!(validate_object_key_no_traversal("bad\0key", "bad").is_err());
+        assert!(object_key("dir/file.txt", "bad").is_ok());
+        assert!(object_key("dir/..hidden", "bad").is_ok());
+        assert!(object_key("dir/../secret", "bad").is_err());
+        assert!(object_key("bad\0key", "bad").is_err());
 
         assert!(validate_posix_object_key("a/b/c.txt").is_ok());
         assert!(validate_posix_object_key(&"x".repeat(MAX_POSIX_COMPONENT_BYTES)).is_ok());
@@ -313,12 +309,12 @@ mod tests {
         assert!(validate_source_bucket("bad/bucket", 256, "bad").is_err());
         assert!(validate_source_bucket("bad\tname", 256, "bad").is_err());
 
-        assert!(validate_oci_repository_name("team/app_v1.2-rc").is_ok());
-        assert!(validate_oci_repository_name("/leading").is_err());
-        assert!(validate_oci_repository_name("trailing/").is_err());
-        assert!(validate_oci_repository_name("a//b").is_err());
-        assert!(validate_oci_repository_name("a/../b").is_err());
-        assert!(validate_oci_repository_name("Team/App").is_err());
-        assert!(validate_oci_repository_name(&"r".repeat(256)).is_err());
+        assert!(oci_repo("team/app_v1.2-rc").is_ok());
+        assert!(oci_repo("/leading").is_err());
+        assert!(oci_repo("trailing/").is_err());
+        assert!(oci_repo("a//b").is_err());
+        assert!(oci_repo("a/../b").is_err());
+        assert!(oci_repo("Team/App").is_err());
+        assert!(oci_repo(&"r".repeat(256)).is_err());
     }
 }

@@ -2,10 +2,9 @@
 
 use contracts::secret::REDACTED;
 use gateway_kit::{
-    EnvReader, GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
-    GatewayRuntimeLimits, default_agent_wait_secs, default_connections, default_drain_secs,
-    default_metrics_bind, default_timeout_secs, default_true, load_gateway_config_from_env,
-    loopback_addr, read_gateway_config_file, resolve_relative_path, split_csv_entries,
+    BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, RuntimeLimits, default_agent_wait_secs,
+    default_connections, default_drain_secs, default_metrics_bind, default_timeout_secs,
+    default_true, load_env, loopback_addr, read_config, resolve_relative_path, split_csv_entries,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -17,7 +16,7 @@ use std::{
 };
 use transport::BootstrapConfig;
 
-const BASE_SPEC: GatewayBaseSpec = GatewayBaseSpec {
+const BASE_SPEC: BaseSpec = BaseSpec {
     service_name: "gamja-gw-table",
     bind_env_key: "GAMJA_TABLE_BIND",
     invalid_bind_err: "invalid GAMJA_TABLE_BIND",
@@ -252,8 +251,8 @@ pub struct TableGatewayConfig {
 
 impl Default for TableGatewayConfig {
     fn default() -> Self {
-        let base = GatewayBaseConfig::with_bind(default_bind());
-        let runtime = GatewayRuntimeLimits::with_blocking_workers(default_blocking_workers());
+        let base = BaseConfig::with_bind(default_bind());
+        let runtime = RuntimeLimits::with_blocking_workers(default_blocking_workers());
         let auth_cfg = TableAuthConfig::default();
         let throughput = TableThroughputLimits::default();
         Self {
@@ -286,8 +285,8 @@ impl Default for TableGatewayConfig {
 
 impl TableGatewayConfig {
     /// Borrow the shared base gateway settings (`bind`, metrics, drain, agent wait, bootstrap).
-    pub fn base(&self) -> GatewayBaseView<'_> {
-        GatewayBaseView {
+    pub fn base(&self) -> BaseView<'_> {
+        BaseView {
             bind: self.bind,
             metrics_bind: self.metrics_bind,
             drain_timeout_seconds: self.drain_timeout_seconds,
@@ -297,8 +296,8 @@ impl TableGatewayConfig {
     }
 
     /// Return the shared async runtime worker limits.
-    pub const fn runtime_limits(&self) -> GatewayRuntimeLimits {
-        GatewayRuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
+    pub const fn runtime_limits(&self) -> RuntimeLimits {
+        RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
     }
 
     /// Snapshot the connection, body-size, RCU/WCU, burst, and cache-capacity limits.
@@ -329,8 +328,8 @@ impl TableGatewayConfig {
         self
     }
 
-    fn base_mut(&mut self) -> GatewayBaseViewMut<'_> {
-        GatewayBaseViewMut {
+    fn base_mut(&mut self) -> BaseViewMut<'_> {
+        BaseViewMut {
             bind: &mut self.bind,
             metrics_bind: &mut self.metrics_bind,
             drain_timeout_seconds: &mut self.drain_timeout_seconds,
@@ -340,7 +339,7 @@ impl TableGatewayConfig {
     }
 
     pub fn read(path: &Path) -> Result<Self> {
-        read_gateway_config_file(
+        read_config(
             path,
             &BASE_SPEC,
             |text| {
@@ -357,7 +356,7 @@ impl TableGatewayConfig {
     }
 
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        load_gateway_config_from_env(get, Self::apply_env_with, Self::validate)
+        load_env(get, Self::apply_env_with, Self::validate)
     }
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {

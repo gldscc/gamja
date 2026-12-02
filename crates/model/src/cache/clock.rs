@@ -248,8 +248,8 @@ impl<K: Eq + Hash, V> ClockCache<K, V> {
     }
 }
 
-/// Default shard count for [`ShardedClockCache`].
-pub const DEFAULT_SHARDED_CACHE_SHARDS: usize = 16;
+/// Default shard count for [`ShardedCache`].
+pub const DEFAULT_SHARDS: usize = 16;
 
 #[derive(Debug, Clone)]
 struct CacheEntry<V> {
@@ -264,16 +264,16 @@ type CacheShard<K, V> = CachePadded<RwLock<ClockCache<K, CacheEntry<V>>>>;
 ///
 /// Read hits acquire only a shard-level shared `RwLock` read lock and set the underlying
 /// [`ClockCache`] atomic reference bit without write-lock upgrades.
-pub struct ShardedClockCache<K, V> {
+pub struct ShardedCache<K, V> {
     shard_mask: usize,
     shards: Box<[CacheShard<K, V>]>,
     ttl_ms: Option<u64>,
     clock: Option<Arc<dyn Clock>>,
 }
 
-impl<K: Eq + Hash, V> fmt::Debug for ShardedClockCache<K, V> {
+impl<K: Eq + Hash, V> fmt::Debug for ShardedCache<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ShardedClockCache")
+        f.debug_struct("ShardedCache")
             .field("shards", &self.shards.len())
             .field("capacity", &self.capacity())
             .field("len", &self.len())
@@ -282,11 +282,11 @@ impl<K: Eq + Hash, V> fmt::Debug for ShardedClockCache<K, V> {
     }
 }
 
-impl<K: Eq + Hash, V> ShardedClockCache<K, V> {
-    /// Creates a bounded sharded CLOCK cache with [`DEFAULT_SHARDED_CACHE_SHARDS`] shards
-    /// (falling back to 1 shard when `capacity < DEFAULT_SHARDED_CACHE_SHARDS`).
+impl<K: Eq + Hash, V> ShardedCache<K, V> {
+    /// Creates a bounded sharded CLOCK cache with [`DEFAULT_SHARDS`] shards
+    /// (falling back to 1 shard when `capacity < DEFAULT_SHARDS`).
     pub fn new(capacity: usize) -> Self {
-        Self::with_shards(capacity, DEFAULT_SHARDED_CACHE_SHARDS)
+        Self::with_shards(capacity, DEFAULT_SHARDS)
     }
 
     /// Creates a bounded sharded CLOCK cache with `shard_count` rounded up to a power of two
@@ -302,7 +302,7 @@ impl<K: Eq + Hash, V> ShardedClockCache<K, V> {
 
     /// Creates a bounded sharded CLOCK cache with deterministic TTL expiration driven by `clock`.
     pub fn with_ttl_and_clock(capacity: usize, ttl: Duration, clock: Arc<dyn Clock>) -> Self {
-        Self::with_shards_and_ttl(capacity, DEFAULT_SHARDED_CACHE_SHARDS, ttl, clock)
+        Self::with_shards_and_ttl(capacity, DEFAULT_SHARDS, ttl, clock)
     }
 
     /// Creates a bounded sharded CLOCK cache with explicit shard count, `ttl`, and `clock`.
@@ -364,7 +364,7 @@ impl<K: Eq + Hash, V> ShardedClockCache<K, V> {
         let now_ms = self
             .clock
             .as_ref()
-            .map_or_else(crate::time::unix_now_ms, |c| c.now_ms());
+            .map_or_else(crate::time::now_ms, |c| c.now_ms());
         Some(now_ms.saturating_add(ttl_ms))
     }
 
@@ -376,7 +376,7 @@ impl<K: Eq + Hash, V> ShardedClockCache<K, V> {
         let now_ms = self
             .clock
             .as_ref()
-            .map_or_else(crate::time::unix_now_ms, |c| c.now_ms());
+            .map_or_else(crate::time::now_ms, |c| c.now_ms());
         now_ms >= exp
     }
 
@@ -636,16 +636,16 @@ mod tests {
             crate::CACHE_LINE_ALIGN
         );
 
-        let small: ShardedClockCache<String, u32> = ShardedClockCache::new(4);
+        let small: ShardedCache<String, u32> = ShardedCache::new(4);
         assert_eq!(
             (small.shard_count(), small.capacity(), small.is_empty()),
             (1, 4, true)
         );
 
-        let cache: ShardedClockCache<Arc<str>, u64> = ShardedClockCache::new(64);
+        let cache: ShardedCache<Arc<str>, u64> = ShardedCache::new(64);
         assert_eq!(
             (cache.shard_count(), cache.total_capacity()),
-            (DEFAULT_SHARDED_CACHE_SHARDS, 64)
+            (DEFAULT_SHARDS, 64)
         );
 
         let barrier = Barrier::new(8);
@@ -666,14 +666,14 @@ mod tests {
             }
         });
         assert_eq!(cache.len(), 64);
-        for idx in 0..DEFAULT_SHARDED_CACHE_SHARDS {
+        for idx in 0..DEFAULT_SHARDS {
             assert_eq!(cache.shard_len(idx), Some(4));
         }
         cache.clear();
         assert!(cache.is_empty());
 
         // Single-flight get_or_try_insert_with across threads.
-        let init_cache: ShardedClockCache<String, usize> = ShardedClockCache::new(64);
+        let init_cache: ShardedCache<String, usize> = ShardedCache::new(64);
         let inits = std::sync::atomic::AtomicUsize::new(0);
         let init_bar = Barrier::new(8);
         std::thread::scope(|scope| {
@@ -698,8 +698,8 @@ mod tests {
 
         // Deterministic TTL expiration + refresh via Clock port.
         let clock = AtomicClock::new(10_000);
-        let ttl_cache: ShardedClockCache<String, u32> =
-            ShardedClockCache::with_ttl_and_clock(32, Duration::from_millis(500), clock.clone());
+        let ttl_cache: ShardedCache<String, u32> =
+            ShardedCache::with_ttl_and_clock(32, Duration::from_millis(500), clock.clone());
         assert_eq!(ttl_cache.insert("k".into(), 1), None);
         assert_eq!(ttl_cache.get("k"), Some(1));
         clock.advance(499);

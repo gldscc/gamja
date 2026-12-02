@@ -87,7 +87,7 @@ pub fn capture_error(failure: &mut Option<Error>, result: Result<()>) {
 }
 
 /// Shut down optional `BootstrapHandle` and `MetricsServerHandle` synchronously, capturing errors.
-pub fn shutdown_bootstrap_and_metrics(
+pub fn shutdown_all(
     boot: Option<BootstrapHandle>,
     metrics: Option<MetricsServerHandle>,
     failure: &mut Option<Error>,

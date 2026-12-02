@@ -60,12 +60,12 @@ pub(super) fn survey_online(
         if row.key().starts_with(volume::extent::EXTENT_REF_PREFIX) {
             add(&mut survey.extent_refs, 1)?;
         }
-        if row.key().starts_with(branch::keys::BRANCH_PIN_PREFIX)
+        if row.key().starts_with(branch::keys::PIN)
             || row.key().starts_with(crate::backup::WORM_PIN_PREFIX)
         {
             add(&mut survey.branch_pins, 1)?;
         }
-        if row.key().starts_with(branch::keys::BRANCH_OVERLAY_PREFIX)
+        if row.key().starts_with(branch::keys::OVERLAY)
             && let Ok((_, user_key)) = branch::keys::decode_branch_overlay_key(row.key())
             && user_key.starts_with(volume::extent::EXTENT_REF_PREFIX)
         {

@@ -603,7 +603,7 @@ mod tests {
                     Ok(addr) => {
                         live.entry(addr.segment).or_insert(addr);
                     }
-                    Err(error) if error.is_segment_reserve_exhausted() => break,
+                    Err(error) if error.is_reserve_exhausted() => break,
                     Err(error) => return Err(error),
                 }
             }
@@ -629,7 +629,7 @@ mod tests {
                 group
                     .append_page(&[0; PAGE_BYTES])
                     .unwrap_err()
-                    .is_segment_reserve_exhausted()
+                    .is_reserve_exhausted()
             );
             group.writer_revocation(false);
             drop(group);
@@ -650,7 +650,7 @@ mod tests {
         loop {
             match group.append_page(&[0; PAGE_BYTES]) {
                 Ok(_) => {}
-                Err(error) if error.is_segment_reserve_exhausted() => break,
+                Err(error) if error.is_reserve_exhausted() => break,
                 Err(error) => return Err(error),
             }
         }
@@ -670,7 +670,7 @@ mod tests {
             group
                 .append_page(&[0; PAGE_BYTES])
                 .unwrap_err()
-                .is_segment_reserve_exhausted()
+                .is_reserve_exhausted()
         );
         Ok(())
     }

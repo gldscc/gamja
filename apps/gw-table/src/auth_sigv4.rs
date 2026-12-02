@@ -104,7 +104,7 @@ impl SigV4Verifier {
         table_name: Option<&str>,
         is_write: bool,
     ) -> Result<AuthIdentity, DynamoError> {
-        let now_secs = model::time::unix_now_secs();
+        let now_secs = model::time::now_secs();
         self.verify_and_authorize_at(request, action, table_name, is_write, now_secs)
             .await
     }

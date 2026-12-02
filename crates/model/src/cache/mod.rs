@@ -1,20 +1,20 @@
 //! Zero-`unsafe`, zero-external-dependency bounded CLOCK (Second-Chance) caches.
 //!
-//! - [`ClockCache`] & [`ShardedClockCache`]: entry-count-bounded CLOCK caches with
+//! - [`ClockCache`] & [`ShardedCache`]: entry-count-bounded CLOCK caches with
 //!   `&self` atomic reference-bit tracking (plus optional [`crate::time::Clock`] TTL on
-//!   [`ShardedClockCache`]).
-//! - [`WeightedClockCache`] & [`ShardedWeightedClockCache`]: byte-budget-bounded CLOCK
+//!   [`ShardedCache`]).
+//! - [`WeightedCache`] & [`ShardedWeightedClockCache`]: byte-budget-bounded CLOCK
 //!   caches with O(1) amortized eviction and oversized-entry rejection.
-//! - [`TtlClockCache`] & [`ShardedTtlClockCache`]: entry-count-bounded monotonic
+//! - [`TtlCache`] & [`ShardedTtlClockCache`]: entry-count-bounded monotonic
 //!   [`std::time::Instant`] TTL CLOCK caches with lazy expiry and `purge_expired()`.
 
 mod clock;
 mod ttl;
 mod weighted;
 
-pub use clock::{ClockCache, DEFAULT_SHARDED_CACHE_SHARDS, ShardedClockCache};
-pub use ttl::{ShardedTtlClockCache, TtlClockCache};
-pub use weighted::{ShardedWeightedClockCache, WeightedClockCache};
+pub use clock::{ClockCache, DEFAULT_SHARDS, ShardedCache};
+pub use ttl::{ShardedTtlClockCache, TtlCache};
+pub use weighted::{ShardedWeightedClockCache, WeightedCache};
 
 #[inline]
 pub(super) fn shard_index<Q: std::hash::Hash + ?Sized>(key: &Q, shard_mask: usize) -> usize {

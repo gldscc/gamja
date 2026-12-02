@@ -123,7 +123,7 @@ impl Segments {
                 if create && matches!(&error, Error::Io(e) if e.kind() == ErrorKind::NotFound) =>
             {
                 // A crash can only leave a `.tmp-*` staging file or a complete, bound header.
-                model::fs::write_file_atomic_durable(&path, &self.header(segment), None)?;
+                model::fs::atomic_write(&path, &self.header(segment), None)?;
                 open_file(&path, false, &self.sync)?
             }
             Err(e) => return Err(e),

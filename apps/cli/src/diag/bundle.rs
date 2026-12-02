@@ -1,4 +1,4 @@
-use super::{build_doctor_report, build_preflight_report, collect_host_info, unix_now_ms};
+use super::{build_doctor_report, build_preflight_report, collect_host_info, now_ms};
 use crate::{context::ContextsFile, remote::ConnectionFlags};
 use contracts::ops::RollupWindow;
 use model::{Error, Result};
@@ -73,7 +73,7 @@ pub(super) fn build_diag_bundle(
         ));
     }
 
-    let mtime = unix_now_ms() / 1000;
+    let mtime = now_ms() / 1000;
     let file = File::create(out_path)?;
     let mut zstd_enc = zstd::stream::write::Encoder::new(file, 3)?;
     let mut entry_names = Vec::with_capacity(entries_to_pack.len());

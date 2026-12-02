@@ -13,7 +13,7 @@ use contracts::usage::{
     MAX_USAGE_SPACES, StorageSpaceKind, StorageSpaceUsage, StorageUsageProvider,
     StorageUsageReport, StorageUsageSummary, UsageScope, sort_spaces,
 };
-use model::{Result, time::unix_now_ms};
+use model::{Result, time::now_ms};
 use std::collections::BTreeMap;
 
 pub(super) struct UsageCollectContext<'a> {
@@ -51,7 +51,7 @@ pub(super) fn unavailable_usage_report(captured_at_ms: u64) -> StorageUsageRepor
 }
 
 pub(super) fn collect_usage_report(ctx: UsageCollectContext<'_>) -> Result<StorageUsageReport> {
-    let captured_at_ms = unix_now_ms();
+    let captured_at_ms = now_ms();
     let Some(provider) = ctx.usage_provider else {
         return Ok(unavailable_usage_report(captured_at_ms));
     };

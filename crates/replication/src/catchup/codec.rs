@@ -2,7 +2,7 @@ use super::{FRAME_HEADER_BYTES, FRAME_MAGIC, MAX_FRAME_BODY_BYTES};
 use contracts::replication::AuthorityTerm;
 use model::{
     ChunkId, Error, Result,
-    binary::{ByteCursor, checked_u32_len, framed_log::frame_blake3_checksum},
+    binary::{ByteCursor, checked_u32_len, frame},
 };
 
 pub(super) fn encode_frame_header(
@@ -20,7 +20,7 @@ pub(super) fn encode_frame_header(
     hdr[24..32].copy_from_slice(&term.get().to_be_bytes());
     hdr[32..64].copy_from_slice(&digest.0);
     hdr[64..68].copy_from_slice(&body_len.to_be_bytes());
-    let hash = frame_blake3_checksum(&hdr[..68], body);
+    let hash = frame::checksum(&hdr[..68], body);
     hdr[68..100].copy_from_slice(&hash);
     Ok(hdr)
 }

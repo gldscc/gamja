@@ -9,7 +9,7 @@ use contracts::{
 };
 use model::{
     DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage, PublicationRequest, Result,
-    validate_application_metadata,
+    validate_meta,
 };
 use std::{
     io::{Cursor, Read, Write},
@@ -57,7 +57,7 @@ impl SharedObjects {
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<()> {
-        validate_application_metadata(metadata)?;
+        validate_meta(metadata)?;
         crate::objects::journal::validate_key(key)?;
         if condition == ObjectCondition::Any {
             return Ok(());
@@ -114,7 +114,7 @@ impl SharedObjects {
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
         self.runtime.require_writable()?;
-        validate_application_metadata(metadata)?;
+        validate_meta(metadata)?;
         crate::objects::journal::validate_key(key)?;
         let current = match self.runtime.head_object(dataset, key) {
             Ok(object) => Some(object),

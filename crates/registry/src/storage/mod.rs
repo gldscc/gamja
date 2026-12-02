@@ -22,7 +22,7 @@ impl Default for Counters {
     }
 }
 pub(crate) fn now() -> u64 {
-    model::time::unix_now_secs()
+    model::time::now_secs()
 }
 pub(crate) fn encoded(value: &impl Serialize) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(value)

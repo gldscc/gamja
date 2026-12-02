@@ -3,7 +3,7 @@ use contracts::{
     auto_rag::{AutoRagEventKind, AutoRagObjectEvent},
     events::EventSeverity,
     security_shield::{
-        QuarantinedPrincipal, RANSOMWARE_SUSPECTED_EVENT_TYPE, RansomwareAlertPayload, ShieldPolicy,
+        QuarantinedPrincipal, RANSOMWARE_EVENT, RansomwareAlertPayload, ShieldPolicy,
     },
 };
 use gamja_gw_s3::outbox::{EVENT_OBJECT_DELETE, EVENT_OBJECT_PUT};
@@ -51,7 +51,7 @@ async fn wait_alert(h: &Harness) -> CloudEvent {
             .outbox
             .events()
             .into_iter()
-            .find(|e| e.event_type == RANSOMWARE_SUSPECTED_EVENT_TYPE)
+            .find(|e| e.event_type == RANSOMWARE_EVENT)
         {
             return e;
         }
@@ -66,7 +66,7 @@ fn no_alerts(h: &Harness) {
         h.outbox
             .events()
             .iter()
-            .all(|e| e.event_type != RANSOMWARE_SUSPECTED_EVENT_TYPE)
+            .all(|e| e.event_type != RANSOMWARE_EVENT)
     );
 }
 
@@ -278,7 +278,7 @@ async fn shield_benign_exemptions_and_ransomware_detection_plus_quarantine_403()
         (
             p.delete_ops,
             p.extension_mutated_ops,
-            p.has_definite_ransomware_signal()
+            p.has_ransomware_signal()
         ),
         (6, 6, true)
     );
@@ -309,7 +309,7 @@ async fn shield_benign_exemptions_and_ransomware_detection_plus_quarantine_403()
     assert!(p.burst_ops >= 8 && p.observed_ratio_pct >= 96);
     let mut saw = false;
     while let Ok(Ok(e)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
-        if e.event_type == RANSOMWARE_SUSPECTED_EVENT_TYPE {
+        if e.event_type == RANSOMWARE_EVENT {
             saw = true;
             break;
         }

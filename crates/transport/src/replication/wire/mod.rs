@@ -8,10 +8,9 @@ pub(crate) use stream::read_fetch_log_reply_stream;
 
 use crate::wire::{Decoder, Encoder, REQUEST_MAGIC, VERSION};
 use contracts::replication::{
-    AuthorityTerm, FetchLogReply, FetchLogRequest, MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES,
-    MAX_REPLICATED_BATCH_ENTRIES, MAX_REPLICATED_ENTRY_MUTATION_BYTES, ReadFenceReply,
-    ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicateReply, SegmentId, ShardDigest, ShardKey,
-    ShardMeta,
+    AuthorityTerm, FetchLogReply, FetchLogRequest, MAX_BATCH_ENTRIES, MAX_ENTRY_BYTES,
+    MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES, ReadFenceReply, ReadFenceRequest, ReplicaGroupId,
+    ReplicaId, ReplicateReply, SegmentId, ShardDigest, ShardKey, ShardMeta,
 };
 use model::{
     ChunkId, Error, Result,
@@ -43,10 +42,7 @@ pub(crate) const REPLICATE_PREFIX_BYTES: usize = REQUEST_HEADER_BYTES + BATCH_BO
 pub(crate) const ENTRY_META_HEADER_BYTES: usize = 44;
 pub(crate) const ENTRY_PAYLOAD_HEADER_BYTES: usize = 40;
 pub(crate) const REPLICATE_ENVELOPE_OVERHEAD: usize = REPLICATE_PREFIX_BYTES
-    + MAX_REPLICATED_BATCH_ENTRIES
-        * (ENTRY_META_HEADER_BYTES
-            + MAX_REPLICATED_ENTRY_MUTATION_BYTES
-            + ENTRY_PAYLOAD_HEADER_BYTES);
+    + MAX_BATCH_ENTRIES * (ENTRY_META_HEADER_BYTES + MAX_ENTRY_BYTES + ENTRY_PAYLOAD_HEADER_BYTES);
 
 pub(crate) const SHARD_META_BYTES: usize = 65;
 pub(crate) const PUT_SHARD_PREFIX_BYTES: usize = REQUEST_HEADER_BYTES + SHARD_META_BYTES;
@@ -54,10 +50,9 @@ pub(crate) const FETCH_LOG_REPLY_HEADER_BYTES: usize = 29;
 pub(crate) const MAX_FETCH_LOG_WIRE_BYTES: u64 = FETCH_LOG_REPLY_HEADER_BYTES as u64
     + (MAX_FETCH_LOG_ENTRIES as u64)
         * (BATCH_BODY_HEADER_BYTES as u64
-            + (MAX_REPLICATED_BATCH_ENTRIES as u64)
-                * ((ENTRY_META_HEADER_BYTES
-                    + MAX_REPLICATED_ENTRY_MUTATION_BYTES
-                    + ENTRY_PAYLOAD_HEADER_BYTES) as u64))
+            + (MAX_BATCH_ENTRIES as u64)
+                * ((ENTRY_META_HEADER_BYTES + MAX_ENTRY_BYTES + ENTRY_PAYLOAD_HEADER_BYTES)
+                    as u64))
     + MAX_FETCH_LOG_BYTES as u64;
 
 pub(crate) fn encode_request_header(cmd: u8) -> [u8; REQUEST_HEADER_BYTES] {

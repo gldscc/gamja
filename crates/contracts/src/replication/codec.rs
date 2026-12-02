@@ -1,9 +1,8 @@
 //! Canonical deterministic binary codec for [`ReplicatedBatch`] frames.
 
 use super::{
-    AuthorityTerm, MAX_REPLICATED_BATCH_ENTRIES, MAX_REPLICATED_BATCH_PAYLOAD_BYTES,
-    MAX_REPLICATED_ENTRY_MUTATION_BYTES, ReplicaGroupId, ReplicaId, ReplicatedBatch,
-    ReplicatedEntry,
+    AuthorityTerm, MAX_BATCH_BYTES, MAX_BATCH_ENTRIES, MAX_ENTRY_BYTES, ReplicaGroupId, ReplicaId,
+    ReplicatedBatch, ReplicatedEntry,
 };
 use bytes::Bytes;
 use model::{
@@ -55,7 +54,7 @@ pub fn decode_batch(bytes: &[u8]) -> Result<ReplicatedBatch> {
     let prev_term = AuthorityTerm(cursor.read_u64_be()?);
     let leader_commit = cursor.read_u64_be()?;
     let count = cursor.read_u32_be()? as usize;
-    if count == 0 || count > MAX_REPLICATED_BATCH_ENTRIES {
+    if count == 0 || count > MAX_BATCH_ENTRIES {
         return Err(Error::Corruption(
             "replicated batch entry count invalid".into(),
         ));
@@ -67,14 +66,14 @@ pub fn decode_batch(bytes: &[u8]) -> Result<ReplicatedBatch> {
         let origin_incarnation = cursor.read_bytes::<16>()?;
         let origin_sequence = cursor.read_u64_be()?;
         let mut_len = cursor.read_u32_be()? as usize;
-        if mut_len == 0 || mut_len > MAX_REPLICATED_ENTRY_MUTATION_BYTES {
+        if mut_len == 0 || mut_len > MAX_ENTRY_BYTES {
             return Err(Error::Corruption(
                 "replicated entry mutation length invalid".into(),
             ));
         }
         let mutation = cursor.read_slice(mut_len)?.to_vec();
         let payload_len = cursor.read_u32_be()? as usize;
-        if payload_len > MAX_REPLICATED_BATCH_PAYLOAD_BYTES {
+        if payload_len > MAX_BATCH_BYTES {
             return Err(Error::Corruption(
                 "replicated entry payload length invalid".into(),
             ));

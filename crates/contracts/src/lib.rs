@@ -75,7 +75,7 @@ pub use auto_rag::{
     AUTO_RAG_DLQ_PREFIX, AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
     AutoRagStats, AutoRagStatusReply, CreateAutoRagPolicyReq, DocChunkIndexRecord,
     EmbedEndpointConfig, MAX_AUTO_RAG_CHUNK_TOKENS, MAX_AUTO_RAG_OBJECT_BYTES,
-    MIN_AUTO_RAG_CHUNK_TOKENS, validate_embed_endpoint_url,
+    MIN_AUTO_RAG_CHUNK_TOKENS, validate_embed_url,
 };
 #[cfg(feature = "object")]
 pub use branch::{
@@ -88,9 +88,9 @@ pub use quarantine::QuarantineSet;
 pub use secret::{REDACTED, SecretString, ct_eq};
 #[cfg(feature = "control")]
 pub use security_shield::{
-    QUARANTINED_PRINCIPAL_MESSAGE, QuarantineTarget, QuarantinedPrincipal,
-    RANSOMWARE_SUSPECTED_EVENT_TYPE, RansomwareAlertPayload, ShieldPolicy, ShieldStatusReply,
-    WORM_LOCK_PREFIX, WormLockRecord, WormLockTarget,
+    QUARANTINED_MSG, QuarantineTarget, QuarantinedPrincipal, RANSOMWARE_EVENT,
+    RansomwareAlertPayload, ShieldPolicy, ShieldStatusReply, WORM_LOCK_PREFIX, WormLockRecord,
+    WormLockTarget,
 };
 #[cfg(feature = "control")]
 pub use shield::{

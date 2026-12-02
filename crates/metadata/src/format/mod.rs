@@ -14,4 +14,4 @@ pub const SCHEMA_VERSION: u64 = 2;
 pub(crate) const RECORD_VERSION: u8 = 2;
 pub(crate) const MAX_KEY_BYTES: usize = 4096;
 pub(crate) const MAX_RECORD_BYTES: usize =
-    2 + 8 + 16 + 8 + 2 + MAX_KEY_BYTES + 8 + 32 + 8 + 4 + MAX_APPLICATION_METADATA_BYTES;
+    2 + 8 + 16 + 8 + 2 + MAX_KEY_BYTES + 8 + 32 + 8 + 4 + MAX_META_BYTES;

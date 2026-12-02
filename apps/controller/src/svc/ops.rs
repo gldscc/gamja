@@ -13,14 +13,14 @@ use contracts::{
         DoctorCheckItem, DoctorCheckStatus, DoctorReport, PlacementPolicySummary, PreflightReport,
         TopologyPlanReport, UpgradePlanReport, UpgradeVerifyReport, compute_zero_knob_limits,
     },
-    replication::{ErasurePolicy, ReplicaRole, quorum_size, resolve_auto_erasure_scheme},
+    replication::{ErasurePolicy, ReplicaRole, quorum_size, resolve_scheme},
 };
 use model::Result;
-use pki::{PeerPrincipal, unix_now_ms};
+use pki::{PeerPrincipal, now_ms};
 use std::{collections::BTreeSet, sync::Arc};
 
 pub(crate) fn build_doctor_report(consensus: &ConsensusEngine) -> Result<DoctorReport> {
-    let now_ms = unix_now_ms();
+    let now_ms = now_ms();
     let store = consensus.store();
     let meta = store.raft_meta();
     let agents = consensus.ephemeral().merge_agents(store.list_agents()?);
@@ -138,7 +138,7 @@ pub(crate) fn build_doctor_report(consensus: &ConsensusEngine) -> Result<DoctorR
 }
 
 pub(crate) fn build_preflight_report(consensus: &ConsensusEngine) -> Result<PreflightReport> {
-    let now_ms = unix_now_ms();
+    let now_ms = now_ms();
     let sys_mem = volume::Limits::detect_system_memory();
     let host_ram = sys_mem.host_memory_bytes.unwrap_or(0);
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -279,7 +279,7 @@ pub(crate) fn build_topology_plan(consensus: &ConsensusEngine) -> Result<Topolog
         .iter()
         .filter_map(|g| g.erasure)
         .max_by_key(|s| (s.guaranteed_tolerable_losses(), s.parity_shards()));
-    let resolution = resolve_auto_erasure_scheme(
+    let resolution = resolve_scheme(
         primary_policy.erasure_policy,
         active_nodes,
         usize::from(active_nodes == 1),
@@ -454,7 +454,7 @@ pub(crate) fn verify_and_activate_upgrade(
             gate.min_node_version = target_version.to_owned();
         }
         gate.active_features = gate.supported_features.clone();
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         let audit = AuditInput {
             timestamp_ms: now_ms,
             actor: peer.node_id.clone(),

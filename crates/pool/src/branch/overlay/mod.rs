@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Pool-owned mutable overlay view delegating all read/resolution operations to [`branch::BranchOverlayView`].
+//! Pool-owned mutable overlay view delegating all read/resolution operations to [`branch::OverlayView`].
 
 mod write;
 
@@ -11,14 +11,14 @@ use volume::{Snapshot, Store};
 /// Isolated COW branch & time-travel overlay view over `volume::Store` with pool-owned mutations.
 #[derive(Clone)]
 pub struct BranchOverlayView {
-    inner: branch::BranchOverlayView,
+    inner: branch::OverlayView,
 }
 
 impl BranchOverlayView {
     /// Open a view for `branch_id` (optionally pinned to `as_of`).
     pub fn open(store: Arc<Store>, branch_id: &BranchId, as_of: Option<AsOfPoint>) -> Result<Self> {
         Ok(Self {
-            inner: branch::BranchOverlayView::open(store, branch_id, as_of)?,
+            inner: branch::OverlayView::open(store, branch_id, as_of)?,
         })
     }
 

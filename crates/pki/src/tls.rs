@@ -185,7 +185,7 @@ fn mtls_client_config(
 }
 
 /// Build an HTTP/1.1 `rustls::ClientConfig` trusting only the PEM CA bundle `ca_pem` (no client cert).
-pub fn https_client_config_with_ca(ca_pem: &[u8]) -> Result<Arc<ClientConfig>> {
+pub fn client_tls_ca(ca_pem: &[u8]) -> Result<Arc<ClientConfig>> {
     let roots = parse_root_cert_store(ca_pem)?;
     let mut cfg = ClientConfig::builder_with_provider(ring_crypto_provider())
         .with_safe_default_protocol_versions()
@@ -197,9 +197,7 @@ pub fn https_client_config_with_ca(ca_pem: &[u8]) -> Result<Arc<ClientConfig>> {
 }
 
 /// Build an HTTP/1.1 `rustls::ClientConfig` using a custom `ServerCertVerifier` (no client cert).
-pub fn https_client_config_with_verifier(
-    verifier: Arc<dyn ServerCertVerifier>,
-) -> Result<Arc<ClientConfig>> {
+pub fn client_tls_with(verifier: Arc<dyn ServerCertVerifier>) -> Result<Arc<ClientConfig>> {
     let mut cfg = ClientConfig::builder_with_provider(ring_crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|_| Error::InvalidArgument("failed to initialize custom TLS client config"))?
@@ -300,13 +298,10 @@ mod tests {
             parse_root_cert_store(b""),
             Err(Error::InvalidArgument(_))
         ));
-        assert!(matches!(
-            https_client_config_with_ca(b""),
-            Err(Error::InvalidArgument(_))
-        ));
+        assert!(matches!(client_tls_ca(b""), Err(Error::InvalidArgument(_))));
         let bad_pem = b"-----BEGIN CERTIFICATE-----\nnot-base64!!\n-----END CERTIFICATE-----\n";
         assert!(matches!(
-            https_client_config_with_ca(bad_pem),
+            client_tls_ca(bad_pem),
             Err(Error::InvalidArgument(_))
         ));
     }

@@ -11,12 +11,12 @@ use crate::table::{
     partition::{PartitionDirectorySnapshot, PartitionId, PartitionRange},
     schema::{
         AttributeType, DistanceMetric, GlobalSecondaryIndex, KeyAttribute, KeySchema,
-        LocalSecondaryIndex, MAX_GSIS_PER_TABLE, MAX_LSIS_PER_TABLE,
-        MAX_MULTI_VECTOR_INDEXES_PER_TABLE, MAX_PARTITION_BOUNDARY_BYTES, MAX_PARTITIONS_PER_TABLE,
-        MAX_PAYLOAD_INDEXES_PER_TABLE, MAX_PROJECTION_ATTRS, MAX_SPARSE_INDEXES_PER_TABLE,
-        MAX_VECTOR_DIMENSION, MAX_VECTOR_INDEXES_PER_TABLE, MultiVectorIndexSpec, PayloadFieldType,
-        PayloadIndexSpec, Projection, ProvisionedThroughput, QuantizationKind, SparseIndexSpec,
-        SparseMetric, SparseTokenizerMode, TableId, TableSchema, TtlSpec, VectorIndexSpec,
+        LocalSecondaryIndex, MAX_BOUNDARY_BYTES, MAX_GSIS_PER_TABLE, MAX_LSIS_PER_TABLE,
+        MAX_MULTIVEC_IDX, MAX_PARTITIONS_PER_TABLE, MAX_PAYLOAD_IDX, MAX_PROJECTION_ATTRS,
+        MAX_SPARSE_IDX, MAX_VECTOR_DIMENSION, MAX_VECTOR_IDX, MultiVectorIndexSpec,
+        PayloadFieldType, PayloadIndexSpec, Projection, ProvisionedThroughput, QuantizationKind,
+        SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableId, TableSchema, TtlSpec,
+        VectorIndexSpec,
     },
 };
 use model::{Error, Result};
@@ -340,9 +340,9 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn read_scalar(&mut self) -> Result<KeyScalar> {
         let scalar = match self.u8()? {
-            0 => KeyScalar::String(self.str(MAX_PARTITION_BOUNDARY_BYTES)?),
+            0 => KeyScalar::String(self.str(MAX_BOUNDARY_BYTES)?),
             1 => KeyScalar::Number(self.str(128)?),
-            2 => KeyScalar::Binary(self.bytes(MAX_PARTITION_BOUNDARY_BYTES)?),
+            2 => KeyScalar::Binary(self.bytes(MAX_BOUNDARY_BYTES)?),
             _ => return Err(corrupt("unknown key scalar tag")),
         };
         scalar.validate()?;
@@ -424,7 +424,7 @@ impl<'a> Reader<'a> {
                     projection: r.read_projection()?,
                 })
             })?,
-            vector_indexes: self.vec(MAX_VECTOR_INDEXES_PER_TABLE, |r| {
+            vector_indexes: self.vec(MAX_VECTOR_IDX, |r| {
                 let (name, vector_attr, dimension) = (r.str(255)?, r.str(255)?, r.u16()?);
                 let metric = r.read_distance_metric()?;
                 let quantization = r.read_quantization()?;
@@ -437,7 +437,7 @@ impl<'a> Reader<'a> {
                     nlist: r.u16()?,
                 })
             })?,
-            sparse_indexes: self.vec(MAX_SPARSE_INDEXES_PER_TABLE, |r| {
+            sparse_indexes: self.vec(MAX_SPARSE_IDX, |r| {
                 let (name, attribute) = (r.str(255)?, r.str(255)?);
                 let metric = match r.u8()? {
                     0 => SparseMetric::Bm25 {
@@ -459,7 +459,7 @@ impl<'a> Reader<'a> {
                     tokenizer,
                 })
             })?,
-            payload_indexes: self.vec(MAX_PAYLOAD_INDEXES_PER_TABLE, |r| {
+            payload_indexes: self.vec(MAX_PAYLOAD_IDX, |r| {
                 let (name, attribute) = (r.str(255)?, r.str(255)?);
                 let field_type = match r.u8()? {
                     0 => PayloadFieldType::Keyword,
@@ -474,7 +474,7 @@ impl<'a> Reader<'a> {
                     field_type,
                 })
             })?,
-            multi_vector_indexes: self.vec(MAX_MULTI_VECTOR_INDEXES_PER_TABLE, |r| {
+            multi_vector_indexes: self.vec(MAX_MULTIVEC_IDX, |r| {
                 Ok(MultiVectorIndexSpec {
                     name: r.str(255)?,
                     attribute: r.str(255)?,
@@ -501,8 +501,8 @@ impl<'a> Reader<'a> {
         Ok(PartitionRange {
             id: PartitionId(self.u64()?),
             table_id: TableId(self.u64()?),
-            start_key: self.bytes(MAX_PARTITION_BOUNDARY_BYTES)?,
-            end_key: self.opt(|r| r.bytes(MAX_PARTITION_BOUNDARY_BYTES))?,
+            start_key: self.bytes(MAX_BOUNDARY_BYTES)?,
+            end_key: self.opt(|r| r.bytes(MAX_BOUNDARY_BYTES))?,
             group_id: ReplicaGroupId(self.take()?),
             epoch: self.u64()?,
         })

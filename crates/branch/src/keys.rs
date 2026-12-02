@@ -7,19 +7,19 @@ use model::{Error, Result};
 use volume::Value;
 
 /// Catalog metadata key prefix: `\x82branch/<branch_id>`.
-pub const BRANCH_PREFIX: &[u8] = b"\x82branch/";
+pub const META: &[u8] = b"\x82branch/";
 /// Active generation pin prefix: `\x82branch_pin/<gen_u64_be>/<branch_id>`.
-pub const BRANCH_PIN_PREFIX: &[u8] = b"\x82branch_pin/";
+pub const PIN: &[u8] = b"\x82branch_pin/";
 /// Timestamp-to-generation index prefix: `\x82branch_ts/<ts_ms_u64_be><gen_u64_be>`.
-pub const BRANCH_TS_PREFIX: &[u8] = b"\x82branch_ts/";
+pub const TS: &[u8] = b"\x82branch_ts/";
 /// Per-branch overlay key prefix: `\x82br/<branch_id>\0<user_key>`.
-pub const BRANCH_OVERLAY_PREFIX: &[u8] = b"\x82br/";
+pub const OVERLAY: &[u8] = b"\x82br/";
 /// Historical COW pre-image prefix for time-travel reads: `\x82branch_hist/<user_key>\0<gen_u64_be>`.
-pub const BRANCH_HIST_PREFIX: &[u8] = b"\x82branch_hist/";
+pub const HIST: &[u8] = b"\x82branch_hist/";
 /// Per-branch internal state prefix: `\x82branch_state/<branch_id>`.
-pub const BRANCH_STATE_PREFIX: &[u8] = b"\x82branch_state/";
+pub const STATE: &[u8] = b"\x82branch_state/";
 /// Main trunk mutation tracker key.
-pub const BRANCH_MAIN_LAST_GEN_KEY: &[u8] = b"\x82branch_main/last_write_gen";
+pub const MAIN_LAST_GEN: &[u8] = b"\x82branch_main/last_write_gen";
 
 /// Overlay tombstone marker byte (`0x00`).
 pub const OVERLAY_TOMBSTONE: u8 = 0x00;
@@ -35,13 +35,13 @@ pub enum OverlayEntry<'a> {
 
 /// Returns `true` if `key` belongs to internal branch catalog/overlay metadata.
 pub fn is_internal_branch_key(key: &[u8]) -> bool {
-    key.starts_with(BRANCH_PREFIX)
-        || key.starts_with(BRANCH_PIN_PREFIX)
-        || key.starts_with(BRANCH_TS_PREFIX)
-        || key.starts_with(BRANCH_OVERLAY_PREFIX)
-        || key.starts_with(BRANCH_HIST_PREFIX)
-        || key.starts_with(BRANCH_STATE_PREFIX)
-        || key == BRANCH_MAIN_LAST_GEN_KEY
+    key.starts_with(META)
+        || key.starts_with(PIN)
+        || key.starts_with(TS)
+        || key.starts_with(OVERLAY)
+        || key.starts_with(HIST)
+        || key.starts_with(STATE)
+        || key == MAIN_LAST_GEN
 }
 
 /// Computes the exclusive lexicographical upper bound for all keys starting with `prefix`.
@@ -105,24 +105,24 @@ pub fn decode_overlay_value_owner(raw: Value) -> Result<Option<Bytes>> {
 
 /// Encode catalog metadata key: `\x82branch/<branch_id>`.
 pub fn branch_meta_key(branch_id: &BranchId) -> Vec<u8> {
-    let mut key = Vec::with_capacity(BRANCH_PREFIX.len() + branch_id.as_bytes().len());
-    key.extend_from_slice(BRANCH_PREFIX);
+    let mut key = Vec::with_capacity(META.len() + branch_id.as_bytes().len());
+    key.extend_from_slice(META);
     key.extend_from_slice(branch_id.as_bytes());
     key
 }
 
 /// Encode internal state key: `\x82branch_state/<branch_id>`.
 pub fn branch_state_key(branch_id: &BranchId) -> Vec<u8> {
-    let mut key = Vec::with_capacity(BRANCH_STATE_PREFIX.len() + branch_id.as_bytes().len());
-    key.extend_from_slice(BRANCH_STATE_PREFIX);
+    let mut key = Vec::with_capacity(STATE.len() + branch_id.as_bytes().len());
+    key.extend_from_slice(STATE);
     key.extend_from_slice(branch_id.as_bytes());
     key
 }
 
 /// Encode generation pin key: `\x82branch_pin/<gen_u64_be>/<branch_id>`.
 pub fn branch_pin_key(generation: u64, branch_id: &BranchId) -> Vec<u8> {
-    let mut key = Vec::with_capacity(BRANCH_PIN_PREFIX.len() + 8 + 1 + branch_id.as_bytes().len());
-    key.extend_from_slice(BRANCH_PIN_PREFIX);
+    let mut key = Vec::with_capacity(PIN.len() + 8 + 1 + branch_id.as_bytes().len());
+    key.extend_from_slice(PIN);
     key.extend_from_slice(&generation.to_be_bytes());
     key.push(b'/');
     key.extend_from_slice(branch_id.as_bytes());
@@ -132,7 +132,7 @@ pub fn branch_pin_key(generation: u64, branch_id: &BranchId) -> Vec<u8> {
 /// Decode `\x82branch_pin/<gen_u64_be>/<branch_id>`.
 pub fn decode_branch_pin_key(key: &[u8]) -> Result<(u64, BranchId)> {
     let rest = key
-        .strip_prefix(BRANCH_PIN_PREFIX)
+        .strip_prefix(PIN)
         .filter(|r| r.len() >= 10 && r[8] == b'/')
         .ok_or_else(|| Error::Corruption("invalid branch pin key".into()))?;
     let generation = model::binary::read_u64_be(&rest[..8])?;
@@ -146,10 +146,9 @@ pub fn decode_branch_pin_key(key: &[u8]) -> Result<(u64, BranchId)> {
 /// Encode timestamp-to-generation index key: `\x82branch_ts/<ts_ms_u64_be><gen_u64_be>`.
 pub fn branch_ts_key(timestamp_ms: u64, generation: u64) -> [u8; 27] {
     let mut key = [0u8; 27];
-    key[..BRANCH_TS_PREFIX.len()].copy_from_slice(BRANCH_TS_PREFIX);
-    key[BRANCH_TS_PREFIX.len()..BRANCH_TS_PREFIX.len() + 8]
-        .copy_from_slice(&timestamp_ms.to_be_bytes());
-    key[BRANCH_TS_PREFIX.len() + 8..].copy_from_slice(&generation.to_be_bytes());
+    key[..TS.len()].copy_from_slice(TS);
+    key[TS.len()..TS.len() + 8].copy_from_slice(&timestamp_ms.to_be_bytes());
+    key[TS.len() + 8..].copy_from_slice(&generation.to_be_bytes());
     key
 }
 
@@ -164,7 +163,7 @@ pub fn branch_ts_upper_bound(timestamp_ms: u64) -> [u8; 28] {
 /// Decode `\x82branch_ts/<ts_ms_u64_be><gen_u64_be>`.
 pub fn decode_branch_ts_key(key: &[u8]) -> Result<(u64, u64)> {
     let rest = key
-        .strip_prefix(BRANCH_TS_PREFIX)
+        .strip_prefix(TS)
         .filter(|r| r.len() == 16)
         .ok_or_else(|| Error::Corruption("invalid branch timestamp key".into()))?;
     let ts = model::binary::read_u64_be(&rest[..8])?;
@@ -176,9 +175,8 @@ pub fn decode_branch_ts_key(key: &[u8]) -> Result<(u64, u64)> {
 ///
 /// Using `\0` as delimiter guarantees prefix-free isolation even when `branch_id` contains `/`.
 pub fn branch_overlay_prefix(branch_id: &BranchId) -> Vec<u8> {
-    let mut prefix =
-        Vec::with_capacity(BRANCH_OVERLAY_PREFIX.len() + branch_id.as_bytes().len() + 1);
-    prefix.extend_from_slice(BRANCH_OVERLAY_PREFIX);
+    let mut prefix = Vec::with_capacity(OVERLAY.len() + branch_id.as_bytes().len() + 1);
+    prefix.extend_from_slice(OVERLAY);
     prefix.extend_from_slice(branch_id.as_bytes());
     prefix.push(0);
     prefix
@@ -186,7 +184,7 @@ pub fn branch_overlay_prefix(branch_id: &BranchId) -> Vec<u8> {
 
 /// Full overlay key: `\x82br/<branch_id>\0<user_key>`.
 pub fn branch_overlay_key(branch_id: &BranchId, user_key: &[u8]) -> Result<Vec<u8>> {
-    let prefix_len = BRANCH_OVERLAY_PREFIX.len() + branch_id.as_bytes().len() + 1;
+    let prefix_len = OVERLAY.len() + branch_id.as_bytes().len() + 1;
     let total = prefix_len
         .checked_add(user_key.len())
         .filter(|&len| len <= volume::tree::MAX_KEY_BYTES)
@@ -194,7 +192,7 @@ pub fn branch_overlay_key(branch_id: &BranchId, user_key: &[u8]) -> Result<Vec<u
             "branch overlay key exceeds tree key limit",
         ))?;
     let mut key = Vec::with_capacity(total);
-    key.extend_from_slice(BRANCH_OVERLAY_PREFIX);
+    key.extend_from_slice(OVERLAY);
     key.extend_from_slice(branch_id.as_bytes());
     key.push(0);
     key.extend_from_slice(user_key);
@@ -204,7 +202,7 @@ pub fn branch_overlay_key(branch_id: &BranchId, user_key: &[u8]) -> Result<Vec<u
 /// Decode `\x82br/<branch_id>\0<user_key>` into `(BranchId, user_key)`.
 pub fn decode_branch_overlay_key(key: &[u8]) -> Result<(BranchId, &[u8])> {
     let rest = key
-        .strip_prefix(BRANCH_OVERLAY_PREFIX)
+        .strip_prefix(OVERLAY)
         .ok_or_else(|| Error::Corruption("invalid branch overlay key prefix".into()))?;
     let sep = rest
         .iter()
@@ -219,7 +217,7 @@ pub fn decode_branch_overlay_key(key: &[u8]) -> Result<(BranchId, &[u8])> {
 
 /// Prefix for historical COW pre-images of `user_key`: `\x82branch_hist/<user_key>\0`.
 pub fn branch_hist_prefix(user_key: &[u8]) -> Result<Vec<u8>> {
-    let total = BRANCH_HIST_PREFIX
+    let total = HIST
         .len()
         .checked_add(user_key.len())
         .and_then(|n| n.checked_add(9))
@@ -228,7 +226,7 @@ pub fn branch_hist_prefix(user_key: &[u8]) -> Result<Vec<u8>> {
             "branch history key exceeds tree key limit",
         ))?;
     let mut key = Vec::with_capacity(total - 8);
-    key.extend_from_slice(BRANCH_HIST_PREFIX);
+    key.extend_from_slice(HIST);
     key.extend_from_slice(user_key);
     key.push(0);
     Ok(key)
@@ -244,7 +242,7 @@ pub fn branch_hist_key(user_key: &[u8], write_gen: u64) -> Result<Vec<u8>> {
 /// Decode `\x82branch_hist/<user_key>\0<write_gen_u64_be>`.
 pub fn decode_branch_hist_key(key: &[u8]) -> Result<(&[u8], u64)> {
     let rest = key
-        .strip_prefix(BRANCH_HIST_PREFIX)
+        .strip_prefix(HIST)
         .ok_or_else(|| Error::Corruption("invalid branch history key prefix".into()))?;
     if rest.len() < 9 || rest[rest.len() - 9] != 0 {
         return Err(Error::Corruption(

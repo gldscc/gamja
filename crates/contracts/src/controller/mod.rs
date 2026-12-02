@@ -28,7 +28,7 @@ pub use pki::{
 pub use topology::{
     AgentRecord, AggregatedLivenessReport, ClusterMapEpoch, ClusterSnapshot, ControllerPeerStatus,
     DiscoverReply, DiscoverRequest, DrainNodeReply, DrainNodeRequest, HeartbeatReply,
-    HeartbeatRequest, PlacementPolicyRecord, ReplicaGroupRecord, TopologyDelta,
+    HeartbeatRequest, MAX_LIVENESS_NODES, PlacementPolicyRecord, ReplicaGroupRecord, TopologyDelta,
     WatchTopologyDeltaReply, WatchTopologyDeltaRequest,
 };
 pub use tree::{TREE_FANOUT, TreePosition, compute_tree_position};

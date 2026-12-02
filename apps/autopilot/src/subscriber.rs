@@ -18,7 +18,7 @@ pub fn is_anomaly_event(event: &CloudEvent) -> bool {
     if matches!(
         event.severity,
         EventSeverity::Warning | EventSeverity::Critical
-    ) || event.event_type == contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE
+    ) || event.event_type == contracts::security_shield::RANSOMWARE_EVENT
     {
         return true;
     }
@@ -160,7 +160,7 @@ mod tests {
                 true,
             ),
             (
-                contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE,
+                contracts::security_shield::RANSOMWARE_EVENT,
                 "security.ransomware/user:mallory",
                 EventSeverity::Critical,
                 true,

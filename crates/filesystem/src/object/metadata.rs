@@ -38,7 +38,7 @@ pub(super) fn metadata_at(
         return Ok((None, Vec::new()));
     };
     let b = value.value();
-    if b.len() < 44 || b.len() > 44 + ::model::MAX_APPLICATION_METADATA_BYTES {
+    if b.len() < 44 || b.len() > 44 + ::model::MAX_META_BYTES {
         return Err(corrupt("invalid object application metadata"));
     }
     let mut cursor = ::model::binary::ByteCursor::new(b);

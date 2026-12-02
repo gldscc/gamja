@@ -18,7 +18,7 @@ use volume::{
 const BUCKET: DatasetId = DatasetId(41);
 
 fn is_space_exhausted(err: &Error) -> bool {
-    err.is_segment_reserve_exhausted()
+    err.is_reserve_exhausted()
         || matches!(err, Error::Io(io_err) if io_err.kind() == ErrorKind::StorageFull)
 }
 
@@ -154,7 +154,7 @@ fn segment_reserve_exhaustion_fails_closed_and_recovers_after_gc_reclaim() -> Re
         loop {
             match group.append_page(&[0; PAGE_BYTES]) {
                 Ok(_) => {}
-                Err(err) if err.is_segment_reserve_exhausted() => break,
+                Err(err) if err.is_reserve_exhausted() => break,
                 Err(err) => return Err(err),
             }
         }
@@ -177,7 +177,7 @@ fn segment_reserve_exhaustion_fails_closed_and_recovers_after_gc_reclaim() -> Re
         )
         .unwrap_err();
     assert!(
-        err.is_segment_reserve_exhausted(),
+        err.is_reserve_exhausted(),
         "expected segment_reserve_exhausted, got {err:?}"
     );
     assert_eq!(pool.raw_store().generation()?, gen_before);

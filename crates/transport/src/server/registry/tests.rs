@@ -5,9 +5,7 @@ use crate::{
     wire,
 };
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValue};
-use pki::{
-    CaAuthority, LeafCertSpec, PeerPrincipal, PeerRole, generate_keypair_and_pop, unix_now_secs,
-};
+use pki::{CaAuthority, LeafCertSpec, PeerPrincipal, PeerRole, generate_keypair_and_pop, now_secs};
 use std::{
     io::Read,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -121,7 +119,7 @@ fn issue_cert(
     role: PeerRole,
     node: &str,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    let now = unix_now_secs();
+    let now = now_secs();
     let kp = generate_keypair_and_pop(|_| b"ext-test-pop".to_vec())?;
     let dns = ["localhost".to_owned()];
     let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];
@@ -292,7 +290,7 @@ fn extension_rbac_policy_enforces_roles_and_fails_closed() {
 
 #[test]
 fn mtls_dynamic_extension_dispatch_rbac_framing_and_error_mapping() -> Result<()> {
-    let (mat, ca) = CaAuthority::generate("Gamja-Ext-Test-CA", unix_now_secs())?;
+    let (mat, ca) = CaAuthority::generate("Gamja-Ext-Test-CA", now_secs())?;
     let ca_pem = mat.cert_pem.into_bytes();
     let (srv_cert, srv_key) = issue_cert(&ca, 10, PeerRole::Agent, "agent-ext-1")?;
     let (console_cert, console_key) = issue_cert(&ca, 11, PeerRole::Console, "console-ext-1")?;

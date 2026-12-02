@@ -1,6 +1,6 @@
 //! Partition ID, range, and deterministic binary-search directory snapshot routing.
 
-use super::schema::{MAX_PARTITION_BOUNDARY_BYTES, MAX_PARTITIONS_PER_TABLE, TableId};
+use super::schema::{MAX_BOUNDARY_BYTES, MAX_PARTITIONS_PER_TABLE, TableId};
 pub use crate::shared_ids::ReplicaGroupId;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -51,13 +51,13 @@ impl PartitionRange {
         if self.epoch == 0 {
             return Err(Error::InvalidArgument("partition epoch must be nonzero"));
         }
-        if self.start_key.len() > MAX_PARTITION_BOUNDARY_BYTES {
+        if self.start_key.len() > MAX_BOUNDARY_BYTES {
             return Err(Error::InvalidArgument(
                 "partition start_key exceeds 2048 bytes",
             ));
         }
         if let Some(end) = &self.end_key {
-            if end.len() > MAX_PARTITION_BOUNDARY_BYTES {
+            if end.len() > MAX_BOUNDARY_BYTES {
                 return Err(Error::InvalidArgument(
                     "partition end_key exceeds 2048 bytes",
                 ));

@@ -12,7 +12,7 @@ use contracts::{
 };
 use gateway_kit::{ShutdownSignal, TaskSupervisor};
 use model::{DatasetId, Result};
-use pki::unix_now_ms;
+use pki::now_ms;
 use pool::BitRotScrubber;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use transport::{ControllerClient, control::GroupPromotionResult, control::PromotionAuditRequest};
@@ -92,7 +92,7 @@ pub(super) fn epoch_watch_loop(
                         durable_order: outcome.durable_order,
                         surviving_members: repl.surviving_members(&outcome.fenced_replicas),
                     }],
-                    reported_at_ms: unix_now_ms(),
+                    reported_at_ms: now_ms(),
                 };
                 if controller.report_promotion_audit(&audit_req).is_ok() {
                     last_handled_epoch = epoch_map.epoch;

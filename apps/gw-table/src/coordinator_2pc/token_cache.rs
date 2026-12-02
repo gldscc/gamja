@@ -2,7 +2,7 @@
 
 use crate::error::{DynamoError, DynamoErrorCode};
 use contracts::table::{TransactWriteReq, TransactWriteResp};
-use model::ShardedClockCache;
+use model::ShardedCache;
 use sha2::{Digest, Sha256};
 
 pub(super) const MAX_TOKEN_CACHE: usize = 4096;
@@ -15,13 +15,13 @@ struct CachedTokenOutcome {
 
 /// Sharded lock-partitioned cache mapping `ClientRequestToken` to its committed outcome and digest.
 pub(super) struct IdempotencyTokenCache {
-    cache: ShardedClockCache<String, CachedTokenOutcome>,
+    cache: ShardedCache<String, CachedTokenOutcome>,
 }
 
 impl IdempotencyTokenCache {
     pub(super) fn new() -> Self {
         Self {
-            cache: ShardedClockCache::new(MAX_TOKEN_CACHE),
+            cache: ShardedCache::new(MAX_TOKEN_CACHE),
         }
     }
 

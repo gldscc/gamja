@@ -13,7 +13,7 @@ use crate::{
     },
     keys,
 };
-use branch::{ResolvedBranchView, is_main_latest_selector};
+use branch::{View, is_main_latest_selector};
 use contracts::{
     branch::BranchSelector,
     table::{
@@ -48,7 +48,7 @@ impl TableEngine {
         let proj = self.prepare_get_item(req)?;
 
         let snap = self.store.snapshot()?;
-        let view = ResolvedBranchView::open(&snap, sel)?;
+        let view = View::open(&snap, sel)?;
         enforce_split_range_snapshot(&snap, req.table_id, &req.key.pk)?;
         let r_key = keys::row_key(req.table_id, &req.key)?;
         let item = match view.get_key(&snap, &r_key)? {
@@ -89,7 +89,7 @@ impl TableEngine {
         let prepared = self.prepare_query(req)?;
 
         let snap = self.store.snapshot()?;
-        let view = ResolvedBranchView::open(&snap, sel)?;
+        let view = View::open(&snap, sel)?;
         enforce_split_range_snapshot(&snap, req.table_id, &prepared.parsed.pk)?;
         let mut page =
             PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
@@ -193,7 +193,7 @@ impl TableEngine {
         let prepared = self.prepare_scan(req)?;
 
         let snap = self.store.snapshot()?;
-        let view = ResolvedBranchView::open(&snap, sel)?;
+        let view = View::open(&snap, sel)?;
         let row_pfx = keys::row_prefix(req.table_id)?;
         let row_end = keys::prefix_end(&row_pfx);
         let mut page =

@@ -25,7 +25,7 @@ use gamja_controller::{
     store::{ControllerCommand as Cmd, ControllerStore},
 };
 use model::{Error, Result};
-use pki::unix_now_ms;
+use pki::now_ms;
 use std::{
     net::{Ipv4Addr, SocketAddr},
     sync::Arc,
@@ -681,8 +681,8 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
 
     let grp = group_id(31);
     let (r_stale, r_new, r_fol) = (replica_id(31), replica_id(32), replica_id(33));
-    let now_ms = unix_now_ms();
-    let expired_ts = now_ms.saturating_sub(10_000);
+    let initial_now_ms = now_ms();
+    let expired_ts = initial_now_ms.saturating_sub(10_000);
 
     let mk_group_agent = |rid: ReplicaId, name: &str, role: ReplicaRole, term: u64, hb_ms: u64| {
         let mut st = sample_agent_status(
@@ -709,8 +709,20 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
     // Bootstrap group at term 1: r_stale (Primary, expired lease), r_new & r_fol (Followers, fresh leases).
     for rec in [
         mk_group_agent(r_stale, "writer-stale", ReplicaRole::Primary, 1, expired_ts),
-        mk_group_agent(r_new, "writer-new", ReplicaRole::Follower, 1, now_ms),
-        mk_group_agent(r_fol, "writer-fol", ReplicaRole::Follower, 1, now_ms),
+        mk_group_agent(
+            r_new,
+            "writer-new",
+            ReplicaRole::Follower,
+            1,
+            initial_now_ms,
+        ),
+        mk_group_agent(
+            r_fol,
+            "writer-fol",
+            ReplicaRole::Follower,
+            1,
+            initial_now_ms,
+        ),
     ] {
         node.consensus()
             .propose(Cmd::UpsertAgent {
@@ -734,7 +746,7 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
         }),
         "10ms leader grace window must elapse"
     );
-    let fresh_ms = unix_now_ms();
+    let fresh_ms = now_ms();
     ephemeral.record_alive(r_new, "writer-new", fresh_ms);
     ephemeral.record_alive(r_fol, "writer-fol", fresh_ms);
 
@@ -768,9 +780,9 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
                     durable_order: 10,
                     surviving_members: vec![r_new, r_fol],
                 }],
-                reported_at_ms: unix_now_ms(),
+                reported_at_ms: now_ms(),
                 audit: AuditInput {
-                    timestamp_ms: unix_now_ms(),
+                    timestamp_ms: now_ms(),
                     actor: "writer-new".into(),
                     actor_role: PeerRole::Agent,
                     action: "promotion_audit".into(),
@@ -825,7 +837,7 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
         "writer-stale",
         ReplicaRole::Primary,
         1,
-        unix_now_ms() + 300_000,
+        now_ms() + 300_000,
     );
     node.consensus()
         .propose(Cmd::UpsertAgent {

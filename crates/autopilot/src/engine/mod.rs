@@ -166,7 +166,7 @@ impl AutopilotEngine {
     }
 
     pub fn circuit_breaker_status(&self) -> CircuitBreakerStatus {
-        self.circuit_breaker.status(unix_now_ms())
+        self.circuit_breaker.status(now_ms())
     }
 
     pub fn circuit_breaker_status_at(&self, now_ms: u64) -> CircuitBreakerStatus {
@@ -465,7 +465,7 @@ fn format_prescription_summary(rx: &DecisionPrescription) -> String {
 }
 
 /// Current UNIX timestamp in milliseconds.
-pub use model::time::unix_now_ms;
+pub use model::time::now_ms;
 
 #[cfg(test)]
 mod tests {

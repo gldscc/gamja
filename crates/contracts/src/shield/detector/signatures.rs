@@ -4,7 +4,7 @@
 pub(super) const PPM_SCALE: u128 = 1_000_000;
 
 /// Maximum payload prefix length examined by [`estimate_compressed_bytes`].
-pub const SHIELD_COMPRESS_SAMPLE_BYTES: usize = 4096;
+pub const COMPRESS_SAMPLE_BYTES: usize = 4096;
 
 /// Known pre-compressed or inherently high-entropy file extensions excluded from false-positive bursts.
 pub const PRECOMPRESSED_EXTENSIONS: &[&str] = &[
@@ -128,13 +128,13 @@ pub(super) fn ratio_to_ppm(ratio: f64) -> u64 {
 /// Estimate compressed output size from a bounded payload prefix using zero heap allocations.
 ///
 /// Uses a fast 4-byte repeat filter followed by Shannon byte entropy over at most
-/// [`SHIELD_COMPRESS_SAMPLE_BYTES`] bytes to distinguish incompressible/encrypted payloads
+/// [`COMPRESS_SAMPLE_BYTES`] bytes to distinguish incompressible/encrypted payloads
 /// from normal compressible data without invoking a compressor.
 pub fn estimate_compressed_bytes(raw_bytes: u64, sample: &[u8]) -> u64 {
     if raw_bytes == 0 {
         return 0;
     }
-    let len = sample.len().min(SHIELD_COMPRESS_SAMPLE_BYTES);
+    let len = sample.len().min(COMPRESS_SAMPLE_BYTES);
     if len < 32 {
         return raw_bytes / 2;
     }

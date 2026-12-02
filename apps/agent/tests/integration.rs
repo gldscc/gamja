@@ -24,8 +24,7 @@ use gamja_agent::{AgentConfig, AgentNode};
 use model::{DatasetId, Error, ObjectCondition, Result};
 use parking_lot::Mutex;
 use pki::{
-    CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop,
-    unix_now_secs,
+    CaAuthority, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs,
 };
 use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
 use serde::de::DeserializeOwned;
@@ -394,7 +393,7 @@ fn static_mtls_agent_enforces_spiffe_role_rbac_and_config_guards() -> Result<()>
         32 << 20,
         volume::Limits::default(),
     )?);
-    let now = unix_now_secs();
+    let now = now_secs();
     let (_, ca) = CaAuthority::generate("agent-test-ca", now)?;
     let ca_pem = ca.cert_pem().as_bytes().to_vec();
     let (ac, ak) = sign_leaf(&ca, now, 2, PeerRole::Agent, "agent-mtls-1")?;

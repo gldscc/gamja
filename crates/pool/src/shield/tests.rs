@@ -274,7 +274,7 @@ fn encrypted_rename_suffix_triggers_burst_cooldown_and_definite_chains() {
             3_010_000 + i,
         ));
     }
-    assert!(post_ex.unwrap().has_definite_ransomware_signal());
+    assert!(post_ex.unwrap().has_ransomware_signal());
 
     // Extension + ransom-note classification + delete->create chain + ransom-note escalation.
     for ext in [
@@ -329,7 +329,7 @@ fn encrypted_rename_suffix_triggers_burst_cooldown_and_definite_chains() {
             chain.overwrite_ops,
             chain.extension_mutated_ops,
             chain.ransom_note_detected,
-            chain.has_definite_ransomware_signal()
+            chain.has_ransomware_signal()
         ),
         (6, 0, 6, false, true)
     );
@@ -348,10 +348,7 @@ fn encrypted_rename_suffix_triggers_burst_cooldown_and_definite_chains() {
         ));
     }
     let ov = ov.unwrap();
-    assert_eq!(
-        (ov.overwrite_ops, ov.has_definite_ransomware_signal()),
-        (6, false)
-    );
+    assert_eq!((ov.overwrite_ops, ov.has_ransomware_signal()), (6, false));
     let esc = d
         .record_write(obs(
             "user:evil2",
@@ -364,7 +361,7 @@ fn encrypted_rename_suffix_triggers_burst_cooldown_and_definite_chains() {
             4_100_050,
         ))
         .unwrap();
-    assert!(esc.ransom_note_detected && esc.has_definite_ransomware_signal());
+    assert!(esc.ransom_note_detected && esc.has_ransomware_signal());
 }
 
 #[test]

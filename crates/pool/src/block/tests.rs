@@ -462,7 +462,7 @@ fn fill_block_metadata(path: &Path) -> Result<()> {
     loop {
         match group.append_page(&[0; PAGE_BYTES]) {
             Ok(_) => {}
-            Err(e) if e.is_segment_reserve_exhausted() => break,
+            Err(e) if e.is_reserve_exhausted() => break,
             Err(e) => return Err(e),
         }
     }
@@ -562,7 +562,7 @@ fn block_revoke_reserve_headroom_collection_extent_and_failed_write_safety() -> 
             owner
                 .write_and_flush(current, 0, &[8; SECTOR_BYTES])
                 .unwrap_err()
-                .is_segment_reserve_exhausted()
+                .is_reserve_exhausted()
         );
         owner.detach(VOLUME, EPOCH, OLD)?;
         assert_eq!(store.generation()?, generation + 1);
@@ -570,7 +570,7 @@ fn block_revoke_reserve_headroom_collection_extent_and_failed_write_safety() -> 
             store
                 .transaction(|tx| tx.put(b"ordinary", b"value"))
                 .unwrap_err()
-                .is_segment_reserve_exhausted()
+                .is_reserve_exhausted()
         );
     }
 
@@ -601,7 +601,7 @@ fn block_revoke_reserve_headroom_collection_extent_and_failed_write_safety() -> 
             group
                 .append_page(&[0; PAGE_BYTES])
                 .unwrap_err()
-                .is_segment_reserve_exhausted()
+                .is_reserve_exhausted()
         );
         assert!(group.collect_segments(|_, _| Ok(()))?.free_segments >= 1);
         group.append_page(&[0; PAGE_BYTES])?;
@@ -639,7 +639,7 @@ fn block_revoke_reserve_headroom_collection_extent_and_failed_write_safety() -> 
         owner
             .detach(VOLUME, EPOCH, OLD)
             .unwrap_err()
-            .is_segment_reserve_exhausted()
+            .is_reserve_exhausted()
     );
     assert_eq!(pool.raw_store().generation()?, before);
     let mut page = [0; SECTOR_BYTES];

@@ -270,7 +270,7 @@ pub(super) fn age(now: Instant, touched: Instant) -> u64 {
 }
 
 pub(super) fn wall() -> Result<u64> {
-    Ok(model::time::unix_now_ms())
+    Ok(model::time::now_ms())
 }
 
 #[cfg(test)]

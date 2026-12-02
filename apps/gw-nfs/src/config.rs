@@ -1,9 +1,9 @@
 //! Configuration for `gamja-gw-nfs` (TOML + environment overrides + explicit CIDR allowlist).
 
 use gateway_kit::{
-    EnvReader, GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
-    default_agent_wait_secs, default_connections, default_drain_secs, default_metrics_bind,
-    default_true, load_gateway_config_from_env, loopback_addr, read_gateway_config_file,
+    BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, default_agent_wait_secs,
+    default_connections, default_drain_secs, default_metrics_bind, default_true, load_env,
+    loopback_addr, read_config,
 };
 use ipnet::IpNet;
 use model::{Error, Result};
@@ -14,7 +14,7 @@ use std::{
 };
 use transport::BootstrapConfig;
 
-const BASE_SPEC: GatewayBaseSpec = GatewayBaseSpec {
+const BASE_SPEC: BaseSpec = BaseSpec {
     service_name: "gamja-gw-nfs",
     bind_env_key: "GAMJA_NFS_BIND",
     invalid_bind_err: "invalid GAMJA_NFS_BIND",
@@ -101,7 +101,7 @@ pub struct NfsGatewayConfig {
 
 impl Default for NfsGatewayConfig {
     fn default() -> Self {
-        let base = GatewayBaseConfig::with_bind(default_bind());
+        let base = BaseConfig::with_bind(default_bind());
         Self {
             bind: base.bind,
             metrics_bind: base.metrics_bind,
@@ -126,8 +126,8 @@ impl Default for NfsGatewayConfig {
 
 impl NfsGatewayConfig {
     /// Borrow the shared base gateway settings (`bind`, metrics, drain, agent wait, bootstrap).
-    pub fn base(&self) -> GatewayBaseView<'_> {
-        GatewayBaseView {
+    pub fn base(&self) -> BaseView<'_> {
+        BaseView {
             bind: self.bind,
             metrics_bind: self.metrics_bind,
             drain_timeout_seconds: self.drain_timeout_seconds,
@@ -136,13 +136,13 @@ impl NfsGatewayConfig {
         }
     }
 
-    /// Materialize an owned [`GatewayBaseConfig`] snapshot of the shared base fields.
-    pub fn to_base_config(&self) -> GatewayBaseConfig {
+    /// Materialize an owned [`BaseConfig`] snapshot of the shared base fields.
+    pub fn to_base_config(&self) -> BaseConfig {
         self.base().to_owned_config()
     }
 
-    fn base_mut(&mut self) -> GatewayBaseViewMut<'_> {
-        GatewayBaseViewMut {
+    fn base_mut(&mut self) -> BaseViewMut<'_> {
+        BaseViewMut {
             bind: &mut self.bind,
             metrics_bind: &mut self.metrics_bind,
             drain_timeout_seconds: &mut self.drain_timeout_seconds,
@@ -152,7 +152,7 @@ impl NfsGatewayConfig {
     }
 
     pub fn read(path: &Path) -> Result<Self> {
-        read_gateway_config_file(
+        read_config(
             path,
             &BASE_SPEC,
             |text| {
@@ -169,7 +169,7 @@ impl NfsGatewayConfig {
     }
 
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        load_gateway_config_from_env(get, Self::apply_env_with, Self::validate)
+        load_env(get, Self::apply_env_with, Self::validate)
     }
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {

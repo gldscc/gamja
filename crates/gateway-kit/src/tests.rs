@@ -1,7 +1,7 @@
 use super::{
-    GatewayBaseConfig, GatewayBaseSpec, GatewayCliSpec, GatewayConfig, GatewayRuntime,
-    GatewayRuntimeLimits, OriginSecurityConfig, StreamTransferBounds, StreamTransferLimits,
-    capture_error, default_io_worker_threads, remaining_drain, run_gateway_cli,
+    BaseConfig, BaseSpec, CliSpec, GatewayConfig, GatewayRuntime, OriginSecurity, RuntimeLimits,
+    TransferBounds, TransferLimits, capture_error, default_io_worker_threads, remaining_drain,
+    run_cli,
     runtime::{
         DEFAULT_IO_WORKER_MAX, DEFAULT_IO_WORKER_MIN, ENV_IO_WORKER_MAX, resolve_io_worker_threads,
     },
@@ -32,8 +32,7 @@ impl GatewayConfig for DummyCfg {
     }
 }
 
-const SPEC: GatewayCliSpec =
-    GatewayCliSpec::new("dummy-gw", "usage: dummy-gw <serve|check-config|probe>");
+const SPEC: CliSpec = CliSpec::new("dummy-gw", "usage: dummy-gw <serve|check-config|probe>");
 fn args(xs: &[&str]) -> Vec<OsString> {
     xs.iter().map(OsString::from).collect()
 }
@@ -41,12 +40,10 @@ fn args(xs: &[&str]) -> Vec<OsString> {
 #[test]
 fn cli_io_worker_threads_and_gateway_runtime() {
     assert!(matches!(
-        run_gateway_cli::<DummyCfg, _>(&SPEC, &[], |_| Ok(())),
+        run_cli::<DummyCfg, _>(&SPEC, &[], |_| Ok(())),
         Err(Error::InvalidArgument(_))
     ));
-    let hs = SPEC
-        .with_help_on_empty(true)
-        .with_check_config_ok_message("custom ok");
+    let hs = SPEC.with_help_on_empty(true).with_ok_msg("custom ok");
     assert_eq!(hs.check_config_ok_message, Some("custom ok"));
     for (sp, a) in [
         (&hs, &[][..]),
@@ -54,14 +51,14 @@ fn cli_io_worker_threads_and_gateway_runtime() {
         (&SPEC, &["--help"]),
         (&SPEC, &["check-config", "t.toml"]),
     ] {
-        run_gateway_cli::<DummyCfg, _>(sp, &args(a), |_| Ok(())).unwrap();
+        run_cli::<DummyCfg, _>(sp, &args(a), |_| Ok(())).unwrap();
     }
     assert!(matches!(
-        run_gateway_cli::<DummyCfg, _>(&SPEC, &args(&["check-config"]), |_| Ok(())),
+        run_cli::<DummyCfg, _>(&SPEC, &args(&["check-config"]), |_| Ok(())),
         Err(Error::InvalidArgument(_))
     ));
     let ran = Cell::new(false);
-    run_gateway_cli::<DummyCfg, _>(&SPEC, &args(&["serve", "t.toml"]), |c| {
+    run_cli::<DummyCfg, _>(&SPEC, &args(&["serve", "t.toml"]), |c| {
         assert!(c.0);
         ran.set(true);
         Ok(())
@@ -142,7 +139,7 @@ fn cli_io_worker_threads_and_gateway_runtime() {
 
 #[test]
 fn base_config_and_runtime_limits_env_and_validation() {
-    let base_spec = GatewayBaseSpec {
+    let base_spec = BaseSpec {
         service_name: "dummy-gw",
         bind_env_key: "GAMJA_DUMMY_BIND",
         invalid_bind_err: "bad bind",
@@ -152,7 +149,7 @@ fn base_config_and_runtime_limits_env_and_validation() {
         invalid_limits_err: "bad limits",
         port_collision_err: "port clash",
     };
-    let mut base = GatewayBaseConfig::with_bind(crate::loopback_addr(8123));
+    let mut base = BaseConfig::with_bind(crate::loopback_addr(8123));
     base.validate(&base_spec).unwrap();
     let env = EnvReader::new(|k| match k {
         "GAMJA_DUMMY_BIND" => Some("127.0.0.1:8124".into()),
@@ -180,7 +177,7 @@ fn base_config_and_runtime_limits_env_and_validation() {
         Err(Error::InvalidArgument("port clash"))
     ));
 
-    let mut limits = GatewayRuntimeLimits::default();
+    let mut limits = RuntimeLimits::default();
     limits.validate(64, "bad limits").unwrap();
     assert_eq!(limits.into_runtime().max_blocking_workers(), Some(4));
     limits.max_blocking_workers = 0;
@@ -208,7 +205,7 @@ fn origin_security_and_stream_transfer_limits_validate_and_apply_env() {
     let lo = crate::loopback_addr(8080);
     let public = "0.0.0.0:8080".parse().unwrap();
 
-    let mut origin = OriginSecurityConfig::default();
+    let mut origin = OriginSecurity::default();
     assert_eq!(
         origin.parse_origin(lo).unwrap().as_str(),
         "https://gamja.local/"
@@ -230,28 +227,30 @@ fn origin_security_and_stream_transfer_limits_validate_and_apply_env() {
     assert!(origin.parse_origin(public).is_err());
     assert!(
         origin
-            .validate_non_loopback_https_proxy(public, "https proxy")
+            .as_view()
+            .check_https_proxy(public, "https proxy")
             .is_err()
     );
     origin.validate_proxy_exposure(public, "proxy").unwrap();
 
     origin.public_origin = "https://gateway.example.com".into();
     origin
-        .validate_non_loopback_https_proxy(public, "https proxy")
+        .as_view()
+        .check_https_proxy(public, "https proxy")
         .unwrap();
     origin.public_origin = "https://gateway.example.com/path".into();
     assert!(origin.parse_origin(lo).is_err());
 
-    let bounds = StreamTransferBounds::standard(128, 32, 16, 86_400, 1024, 1 << 40);
-    let mut stream = StreamTransferLimits::default();
+    let bounds = TransferBounds::standard(128, 32, 16, 86_400, 1024, 1 << 40);
+    let mut stream = TransferLimits::default();
     stream.validate(&bounds, "bad stream").unwrap();
 
     stream.max_connections = 0;
     assert!(stream.validate(&bounds, "bad stream").is_err());
-    stream = StreamTransferLimits::default();
+    stream = TransferLimits::default();
     stream.stream_buffer_bytes = 1024;
     assert!(stream.validate(&bounds, "bad stream").is_err());
-    stream = StreamTransferLimits::default();
+    stream = TransferLimits::default();
     stream.max_spool_bytes = 512;
     assert!(stream.validate(&bounds, "bad stream").is_err());
 }

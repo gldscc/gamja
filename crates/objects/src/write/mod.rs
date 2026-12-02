@@ -42,7 +42,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
         condition: ObjectCondition,
         metadata: &[u8],
     ) -> Result<ObjectInfo> {
-        model::validate_application_metadata(metadata)?;
+        model::validate_meta(metadata)?;
         let (parent, name) = self.resolve_parent(key, true)?;
         let condition = self.entry_condition(key, condition)?;
         let (attributes, hash) = self

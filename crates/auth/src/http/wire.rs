@@ -231,11 +231,7 @@ pub(super) fn escape(value: &str) -> String {
 }
 pub(super) fn sts_error(error: &Error) -> Response<Full<Bytes>> {
     let (status, code, message) = if crate::quarantine::QuarantineSet::is_quarantine_error(error) {
-        (
-            403,
-            "AccessDenied",
-            contracts::QUARANTINED_PRINCIPAL_MESSAGE,
-        )
+        (403, "AccessDenied", contracts::QUARANTINED_MSG)
     } else {
         let (status, code) = match error {
             Error::Unauthorized => (403, "AccessDenied"),
@@ -284,10 +280,10 @@ mod tests {
                 "Request denied",
             ),
             (
-                Error::Conflict(contracts::QUARANTINED_PRINCIPAL_MESSAGE.into()),
+                Error::Conflict(contracts::QUARANTINED_MSG.into()),
                 403,
                 "AccessDenied",
-                contracts::QUARANTINED_PRINCIPAL_MESSAGE,
+                contracts::QUARANTINED_MSG,
             ),
             (Error::NotFound, 503, "InternalFailure", "Request denied"),
         ];

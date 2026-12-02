@@ -10,7 +10,7 @@ use crate::{
     },
     keys,
 };
-use branch::ResolvedBranchView;
+use branch::View;
 use contracts::{
     branch::BranchSelector,
     table::{
@@ -51,7 +51,7 @@ pub(super) fn exec_multivec_query(
         .as_ref()
         .map(|p| convert_payload_predicate(p, &schema))
         .transpose()?;
-    let view = ResolvedBranchView::open(&snap, sel)?;
+    let view = View::open(&snap, sel)?;
     let metric = to_vector_metric(mv_spec.metric);
     let q_refs: Vec<&[f32]> = req.query_vectors.iter().map(Vec::as_slice).collect();
     let row_pfx = keys::row_prefix(req.table_id)?;

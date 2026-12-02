@@ -6,7 +6,7 @@ use super::{
     helpers::{parse_hex16, valid_domain_id},
 };
 use contracts::replication::ReplicaId;
-use gateway_kit::validate_distinct_metrics_port;
+use gateway_kit::check_distinct_port;
 use model::{Error, Result};
 use placement::{MediaClass, TierRole};
 use std::{
@@ -222,7 +222,7 @@ pub(super) fn validate_agent_network(
     if rpc_bind.ip().is_multicast() {
         return Err(Error::InvalidArgument("rpc_bind cannot be multicast"));
     }
-    validate_distinct_metrics_port(
+    check_distinct_port(
         rpc_bind,
         metrics_bind,
         "rpc_bind and metrics_bind cannot share a port",

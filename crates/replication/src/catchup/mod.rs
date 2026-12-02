@@ -13,9 +13,7 @@ mod retention;
 pub use backfill::FetchSlice;
 
 use codec::encode_frame_header;
-use contracts::replication::{
-    MAX_REPLICATED_BATCH_PAYLOAD_BYTES, ReplicatedBatch, codec::encode_batch,
-};
+use contracts::replication::{MAX_BATCH_BYTES, ReplicatedBatch, codec::encode_batch};
 use log::{
     EncodedFrame, Inner, SegmentAppendTarget, append_frame_to_active_segment, ensure_dir,
     load_segments_from_dir,
@@ -32,7 +30,7 @@ use volume::Store;
 pub const DEFAULT_MAX_CATCHUP_BYTES: u64 = 64 * 1024 * 1024;
 pub(super) const FRAME_MAGIC: &[u8; 8] = b"GJCL0001";
 pub(super) const FRAME_HEADER_BYTES: usize = 8 + 8 + 8 + 8 + 32 + 4 + 32; // 100 bytes
-pub(super) const MAX_FRAME_BODY_BYTES: usize = MAX_REPLICATED_BATCH_PAYLOAD_BYTES + 256 * 1024;
+pub(super) const MAX_FRAME_BODY_BYTES: usize = MAX_BATCH_BYTES + 256 * 1024;
 
 /// Bounded durable segmented catch-up log backed by BLAKE3-sealed frames.
 pub struct CatchupLog {
@@ -345,17 +343,11 @@ mod tests {
     #[test]
     fn tail_recovery_policy_enforces_strict_sealed_vs_torn_tail_truncation() -> Result<()> {
         use log::recover_segment;
-        use model::binary::framed_log::TailRecoveryPolicy;
+        use model::binary::frame::TailPolicy;
         use std::io::Write;
 
-        assert_eq!(
-            TailRecoveryPolicy::for_segment_position(0, 2),
-            TailRecoveryPolicy::StrictSealed
-        );
-        assert_eq!(
-            TailRecoveryPolicy::for_segment_position(1, 2),
-            TailRecoveryPolicy::TruncateTornTail
-        );
+        assert_eq!(TailPolicy::for_segment_position(0, 2), TailPolicy::Strict);
+        assert_eq!(TailPolicy::for_segment_position(1, 2), TailPolicy::Truncate);
 
         let dir = tempfile::tempdir()?;
         let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
@@ -371,11 +363,11 @@ mod tests {
         drop(f);
 
         assert!(matches!(
-            recover_segment(&seg_path, &store, TailRecoveryPolicy::StrictSealed),
+            recover_segment(&seg_path, &store, TailPolicy::Strict),
             Err(Error::Corruption(_))
         ));
 
-        let recovered = recover_segment(&seg_path, &store, TailRecoveryPolicy::TruncateTornTail)?;
+        let recovered = recover_segment(&seg_path, &store, TailPolicy::Truncate)?;
         assert_eq!(recovered.frames.len(), 1);
         assert_eq!(recovered.first_order, 1);
         assert_eq!(recovered.last_order, 1);

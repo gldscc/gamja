@@ -22,7 +22,7 @@ pub use telemetry::{
     CapacityWaterfall, ClusterTelemetrySummary, ElasticMemorySummary, LATENCY_HISTOGRAM_BUCKETS,
     MAX_MICRO_STORE_CELLS, MetricSample, MicroStoreCell, NodeTelemetrySnapshot,
     OverviewTelemetryBands, QosPipeStats, ReadWritePoint, ReadWriteSeries, RollupWindow,
-    WorkloadMix, compute_latency_percentiles_ms, default_latency_histogram,
+    WorkloadMix, default_latency_histogram, latency_percentiles_ms,
 };
 
 /// Reserved internal operations namespace prefix in data `volume::Store` (never Raft `controller.img`).

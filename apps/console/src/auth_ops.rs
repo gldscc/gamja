@@ -20,7 +20,7 @@ use contracts::{
         ScimRotateTokenResp, WorkloadOidcIssuerConfig,
     },
 };
-use model::{Error, Result, cache::ShardedClockCache};
+use model::{Error, Result, cache::ShardedCache};
 use parking_lot::Mutex;
 use std::{fmt::Write as _, future::Future, pin::Pin, sync::Arc};
 use transport::ControllerClient;
@@ -174,15 +174,15 @@ enum AuthSecretKey {
 }
 
 /// Bounded read-concurrent cache for live external-auth secrets, backed by
-/// [`model::cache::ShardedClockCache`].
+/// [`model::cache::ShardedCache`].
 struct AuthSecretCache {
-    cache: ShardedClockCache<AuthSecretKey, Zeroizing<String>>,
+    cache: ShardedCache<AuthSecretKey, Zeroizing<String>>,
 }
 
 impl AuthSecretCache {
     fn new(oidc_secret: Option<Zeroizing<String>>, scim_token: Option<Zeroizing<String>>) -> Self {
         let this = Self {
-            cache: ShardedClockCache::new(2),
+            cache: ShardedCache::new(2),
         };
         this.set_oidc_secret(oidc_secret);
         this.set_scim_token(scim_token);

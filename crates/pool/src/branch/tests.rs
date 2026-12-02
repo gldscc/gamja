@@ -586,9 +586,9 @@ fn branch_ref_binary_frame_hardcut_rejects_corrupt_bad_magic_and_legacy_json() -
         },
     ];
     for meta in &samples {
-        let encoded = branch::codec::encode_branch_ref(meta)?;
+        let encoded = branch::codec::encode_ref(meta)?;
         assert!(encoded.starts_with(b"GJBR01"));
-        assert_eq!(branch::codec::decode_branch_ref(&encoded)?, *meta);
+        assert_eq!(branch::codec::decode_ref(&encoded)?, *meta);
     }
 
     // Verify stored catalog entry uses GJBR01 binary frame and rejects tampering / legacy JSON.

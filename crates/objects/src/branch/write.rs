@@ -38,7 +38,7 @@ impl BranchedObjectService {
                 .put_object(dataset, key, input, condition, application_metadata);
         };
         ensure_mutable_branch(sel)?;
-        model::validate_application_metadata(application_metadata)?;
+        model::validate_meta(application_metadata)?;
         let view = self.open_branch_view(sel)?;
         self.check_condition(dataset, key, condition, sel)?;
         let okey = validate_branch_key(dataset, key)?;
@@ -59,7 +59,7 @@ impl BranchedObjectService {
             buf.extend_from_slice(&chunk[..n]);
         }
 
-        let modified = Some(model::time::unix_now_secs());
+        let modified = Some(model::time::now_secs());
         if !exceed_inline {
             let hash = model::ChunkId::from_bytes(&buf);
             let size = buf.len() as u64;

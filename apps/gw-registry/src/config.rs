@@ -2,12 +2,11 @@
 
 use contracts::registry::RegistryRole;
 use gateway_kit::{
-    EnvReader, GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
-    GatewayRuntimeLimits, OriginSecurityConfig, OriginSecurityView, OriginSecurityViewMut,
-    StreamTransferBounds, StreamTransferLimits, default_agent_wait_secs, default_connections,
-    default_drain_secs, default_metrics_bind, default_public_origin, default_spool_bytes,
-    default_stream_bytes, default_stream_count, default_workers, load_gateway_config_from_env,
-    loopback_addr, read_gateway_config_file,
+    BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, OriginSecurity, OriginSecurityView,
+    OriginSecurityViewMut, RuntimeLimits, TransferBounds, TransferLimits, default_agent_wait_secs,
+    default_connections, default_drain_secs, default_metrics_bind, default_public_origin,
+    default_spool_bytes, default_stream_bytes, default_stream_count, default_workers, load_env,
+    loopback_addr, read_config,
 };
 use model::{DatasetId, Error, Result};
 use serde::{Deserialize, Serialize};
@@ -19,7 +18,7 @@ use std::{
 };
 use transport::BootstrapConfig;
 
-const BASE_SPEC: GatewayBaseSpec = GatewayBaseSpec {
+const BASE_SPEC: BaseSpec = BaseSpec {
     service_name: "gamja-gw-registry",
     bind_env_key: "GAMJA_REGISTRY_BIND",
     invalid_bind_err: "invalid GAMJA_REGISTRY_BIND",
@@ -73,7 +72,7 @@ pub type AuthSettings = auth::RegistryAuthFileSettings;
 /// Connection, stream-buffer, manifest, blob, upload, and CDC storage limits for `gamja-gw-registry`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RegistryStorageLimits {
-    pub stream: StreamTransferLimits,
+    pub stream: TransferLimits,
     pub max_blob_bytes: u64,
     pub max_patch_bytes: u64,
     pub max_manifest_bytes: usize,
@@ -86,10 +85,10 @@ pub struct RegistryStorageLimits {
 impl Default for RegistryStorageLimits {
     fn default() -> Self {
         Self {
-            stream: StreamTransferLimits {
+            stream: TransferLimits {
                 max_active_requests: default_active(),
                 request_timeout_seconds: default_timeout_secs(),
-                ..StreamTransferLimits::default()
+                ..TransferLimits::default()
             },
             max_blob_bytes: default_blob_bytes(),
             max_patch_bytes: default_patch_bytes(),
@@ -103,8 +102,8 @@ impl Default for RegistryStorageLimits {
 }
 
 impl RegistryStorageLimits {
-    pub fn stream_bounds(&self) -> StreamTransferBounds {
-        StreamTransferBounds::standard(128, 32, 16, 86_400, self.max_blob_bytes, 1024u64.pow(4))
+    pub fn stream_bounds(&self) -> TransferBounds {
+        TransferBounds::standard(128, 32, 16, 86_400, self.max_blob_bytes, 1024u64.pow(4))
     }
 
     pub fn build_registry_config(&self, public_origin: String) -> registry::Config {
@@ -231,9 +230,9 @@ pub struct RegistryGatewayConfig {
 
 impl Default for RegistryGatewayConfig {
     fn default() -> Self {
-        let base = GatewayBaseConfig::with_bind(default_bind());
-        let runtime = GatewayRuntimeLimits::default();
-        let origin = OriginSecurityConfig::default();
+        let base = BaseConfig::with_bind(default_bind());
+        let runtime = RuntimeLimits::default();
+        let origin = OriginSecurity::default();
         let storage = RegistryStorageLimits::default();
         Self {
             bind: base.bind,
@@ -270,8 +269,8 @@ impl Default for RegistryGatewayConfig {
 
 impl RegistryGatewayConfig {
     /// Borrow the shared base gateway settings (`bind`, metrics, drain, agent wait, bootstrap).
-    pub fn base(&self) -> GatewayBaseView<'_> {
-        GatewayBaseView {
+    pub fn base(&self) -> BaseView<'_> {
+        BaseView {
             bind: self.bind,
             metrics_bind: self.metrics_bind,
             drain_timeout_seconds: self.drain_timeout_seconds,
@@ -280,14 +279,14 @@ impl RegistryGatewayConfig {
         }
     }
 
-    /// Materialize an owned [`GatewayBaseConfig`] snapshot of the shared base fields.
-    pub fn to_base_config(&self) -> GatewayBaseConfig {
+    /// Materialize an owned [`BaseConfig`] snapshot of the shared base fields.
+    pub fn to_base_config(&self) -> BaseConfig {
         self.base().to_owned_config()
     }
 
     /// Return the shared async runtime worker limits.
-    pub const fn runtime_limits(&self) -> GatewayRuntimeLimits {
-        GatewayRuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
+    pub const fn runtime_limits(&self) -> RuntimeLimits {
+        RuntimeLimits::new(self.max_blocking_workers, self.io_worker_threads)
     }
 
     /// Borrow the shared origin/TLS and trusted-proxy security fields.
@@ -301,12 +300,12 @@ impl RegistryGatewayConfig {
     }
 
     /// Snapshot the origin/TLS and trusted-proxy security domain settings.
-    pub fn origin_security(&self) -> OriginSecurityConfig {
+    pub fn origin_security(&self) -> OriginSecurity {
         self.origin_view().to_owned_config()
     }
 
-    /// Apply a cohesive [`OriginSecurityConfig`] block.
-    pub fn with_origin_security(mut self, origin: OriginSecurityConfig) -> Self {
+    /// Apply a cohesive [`OriginSecurity`] block.
+    pub fn with_origin_security(mut self, origin: OriginSecurity) -> Self {
         self.public_origin = origin.public_origin;
         self.allow_insecure_loopback = origin.allow_insecure_loopback;
         self.trusted_proxy_ips = origin.trusted_proxy_ips;
@@ -315,8 +314,8 @@ impl RegistryGatewayConfig {
     }
 
     /// Snapshot the shared streaming connection, worker, buffer, timeout, and spool limits.
-    pub const fn stream_limits(&self) -> StreamTransferLimits {
-        StreamTransferLimits {
+    pub const fn stream_limits(&self) -> TransferLimits {
+        TransferLimits {
             max_connections: self.max_connections,
             max_active_requests: self.max_active_requests,
             storage_workers: self.storage_workers,
@@ -360,8 +359,8 @@ impl RegistryGatewayConfig {
         self
     }
 
-    fn base_mut(&mut self) -> GatewayBaseViewMut<'_> {
-        GatewayBaseViewMut {
+    fn base_mut(&mut self) -> BaseViewMut<'_> {
+        BaseViewMut {
             bind: &mut self.bind,
             metrics_bind: &mut self.metrics_bind,
             drain_timeout_seconds: &mut self.drain_timeout_seconds,
@@ -380,7 +379,7 @@ impl RegistryGatewayConfig {
     }
 
     pub fn read(path: &Path) -> Result<Self> {
-        read_gateway_config_file(
+        read_config(
             path,
             &BASE_SPEC,
             |text| {
@@ -397,7 +396,7 @@ impl RegistryGatewayConfig {
     }
 
     pub fn from_env_with(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        load_gateway_config_from_env(get, Self::apply_env_with, Self::validate)
+        load_env(get, Self::apply_env_with, Self::validate)
     }
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
@@ -511,17 +510,17 @@ mod tests {
     #[test]
     fn registry_domain_sub_configs_round_trip_and_validate() {
         let storage = RegistryStorageLimits {
-            stream: StreamTransferLimits {
+            stream: TransferLimits {
                 max_connections: 16,
                 request_timeout_seconds: 90,
-                ..StreamTransferLimits::default()
+                ..TransferLimits::default()
             },
             ..RegistryStorageLimits::default()
         };
-        let origin = OriginSecurityConfig {
+        let origin = OriginSecurity {
             public_origin: "https://reg.example.com".to_owned(),
             trusted_proxy_cidrs: vec!["10.0.0.0/8".to_owned()],
-            ..OriginSecurityConfig::default()
+            ..OriginSecurity::default()
         };
         let cfg = RegistryGatewayConfig::default()
             .with_origin_security(origin.clone())

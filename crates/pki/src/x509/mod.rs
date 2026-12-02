@@ -18,6 +18,6 @@ pub(super) use der::{
 };
 pub(super) use parse::extract_subject_dn_der;
 pub use parse::{
-    cert_not_after_unix_secs, cert_pem_not_after_unix_secs, extract_peer_principal,
-    extract_peer_principal_from_pem, parse_spiffe_uri,
+    cert_expiry_secs, cert_not_after_unix_secs, extract_peer_principal, parse_spiffe_uri,
+    peer_principal,
 };

@@ -265,7 +265,7 @@ impl AutopilotEngine {
         ctx: &ReviewContext,
     ) {
         let card_id = card.card_id.clone();
-        let breaker_now_ms = super::unix_now_ms();
+        let breaker_now_ms = super::now_ms();
         match self.circuit_breaker.try_acquire(breaker_now_ms) {
             Ok(_) => {
                 self.store_card_review(&card_id, review.clone());

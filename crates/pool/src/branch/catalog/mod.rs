@@ -12,7 +12,7 @@ use contracts::branch::{
     AsOfPoint, BranchDiffEntry, BranchId, BranchPort, BranchRef, BranchScope, CreateBranchReq,
     DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
 };
-use model::{Result, time::unix_now_ms};
+use model::{Result, time::now_ms};
 use std::sync::Arc;
 use volume::Store;
 
@@ -28,7 +28,7 @@ impl BranchStore {
     pub fn new(store: Arc<Store>) -> Self {
         Self {
             store,
-            clock_ms: Arc::new(unix_now_ms),
+            clock_ms: Arc::new(now_ms),
         }
     }
 

@@ -11,7 +11,7 @@ use super::{
 use crate::{SCAN_PAGE, WRITE_WAIT, branch::diff_merge};
 use branch::{
     MAX_BRANCH_DEPTH,
-    codec::{BranchInternalState, decode_branch_ref, encode_branch_ref},
+    codec::{State, decode_ref, encode_ref},
     keys,
 };
 use contracts::branch::{
@@ -46,7 +46,7 @@ impl BranchStore {
         self.store.transaction_wait(WRITE_WAIT, |tx| {
             let write_gen = tx.generation().saturating_add(1);
             record_main_preimage(tx, key, write_gen)?;
-            tx.put(keys::BRANCH_MAIN_LAST_GEN_KEY, &write_gen.to_be_bytes())?;
+            tx.put(keys::MAIN_LAST_GEN, &write_gen.to_be_bytes())?;
             tx.put(
                 &keys::branch_ts_key(now_ms, write_gen),
                 &write_gen.to_be_bytes(),
@@ -67,7 +67,7 @@ impl BranchStore {
         self.store.transaction_wait(WRITE_WAIT, |tx| {
             let write_gen = tx.generation().saturating_add(1);
             record_main_preimage(tx, key, write_gen)?;
-            tx.put(keys::BRANCH_MAIN_LAST_GEN_KEY, &write_gen.to_be_bytes())?;
+            tx.put(keys::MAIN_LAST_GEN, &write_gen.to_be_bytes())?;
             tx.put(
                 &keys::branch_ts_key(now_ms, write_gen),
                 &write_gen.to_be_bytes(),
@@ -119,8 +119,8 @@ impl BranchStore {
                 overlay_key_count: 0,
                 status: BranchStatus::Active,
             };
-            let encoded_ref = encode_branch_ref(&branch_ref)?;
-            let state = BranchInternalState {
+            let encoded_ref = encode_ref(&branch_ref)?;
+            let state = State {
                 base_main_write_gen,
                 base_target_overlay_gen,
                 last_overlay_gen: 0,
@@ -194,7 +194,7 @@ impl BranchStore {
         self.store.transaction_wait(WRITE_WAIT, |tx| {
             let meta_key = keys::branch_meta_key(&req.branch_id);
             if let Some(raw) = tx.get(&meta_key)? {
-                let current = decode_branch_ref(&raw)?;
+                let current = decode_ref(&raw)?;
                 tx.delete(&keys::branch_pin_key(
                     current.base_generation,
                     &req.branch_id,

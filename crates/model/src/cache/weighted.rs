@@ -1,6 +1,6 @@
 //! Byte-budgeted CLOCK (Second-Chance) cache with O(1) amortized eviction.
 
-use super::{DEFAULT_SHARDED_CACHE_SHARDS, shard_index};
+use super::{DEFAULT_SHARDS, shard_index};
 use crate::CachePadded;
 use parking_lot::RwLock;
 use std::{
@@ -24,7 +24,7 @@ struct WeightedSlot<K, V> {
 /// Tracks `used_bytes()` against `max_bytes`. Entries larger than `max_bytes`
 /// (or any entry when `max_bytes == 0`) are rejected without evicting existing entries.
 #[derive(Debug)]
-pub struct WeightedClockCache<K, V> {
+pub struct WeightedCache<K, V> {
     max_bytes: usize,
     total_bytes: usize,
     index: HashMap<K, usize>,
@@ -33,7 +33,7 @@ pub struct WeightedClockCache<K, V> {
     hand: usize,
 }
 
-impl<K: Eq + Hash, V> WeightedClockCache<K, V> {
+impl<K: Eq + Hash, V> WeightedCache<K, V> {
     /// Creates an empty byte-budgeted CLOCK cache capped at `max_bytes`.
     pub fn new(max_bytes: usize) -> Self {
         Self {
@@ -275,9 +275,9 @@ impl<K: Eq + Hash, V> WeightedClockCache<K, V> {
     }
 }
 
-type WeightedShard<K, V> = CachePadded<RwLock<WeightedClockCache<K, V>>>;
+type WeightedShard<K, V> = CachePadded<RwLock<WeightedCache<K, V>>>;
 
-/// Cache-line-padded sharded [`WeightedClockCache`] for concurrent byte-budgeted workloads.
+/// Cache-line-padded sharded [`WeightedCache`] for concurrent byte-budgeted workloads.
 pub struct ShardedWeightedClockCache<K, V> {
     shard_mask: usize,
     shards: Box<[WeightedShard<K, V>]>,
@@ -295,10 +295,10 @@ impl<K: Eq + Hash, V> fmt::Debug for ShardedWeightedClockCache<K, V> {
 }
 
 impl<K: Eq + Hash, V> ShardedWeightedClockCache<K, V> {
-    /// Creates a sharded byte-budgeted CLOCK cache using up to [`DEFAULT_SHARDED_CACHE_SHARDS`]
-    /// shards, falling back to 1 shard when `max_bytes < DEFAULT_SHARDED_CACHE_SHARDS`.
+    /// Creates a sharded byte-budgeted CLOCK cache using up to [`DEFAULT_SHARDS`]
+    /// shards, falling back to 1 shard when `max_bytes < DEFAULT_SHARDS`.
     pub fn new(max_bytes: usize) -> Self {
-        Self::with_shards_and_min(max_bytes, DEFAULT_SHARDED_CACHE_SHARDS, 1)
+        Self::with_shards_and_min(max_bytes, DEFAULT_SHARDS, 1)
     }
 
     /// Creates a sharded byte-budgeted CLOCK cache with `shard_count` rounded up to a power
@@ -316,7 +316,7 @@ impl<K: Eq + Hash, V> ShardedWeightedClockCache<K, V> {
         let rem = max_bytes % actual_shards;
         let shards = (0..actual_shards)
             .map(|idx| {
-                CachePadded::new(RwLock::new(WeightedClockCache::new(
+                CachePadded::new(RwLock::new(WeightedCache::new(
                     base + usize::from(idx < rem),
                 )))
             })
@@ -410,7 +410,7 @@ mod tests {
 
     #[test]
     fn weighted_clock_cache_accounting_oversized_eviction_and_retain() {
-        let mut cache = WeightedClockCache::new(100);
+        let mut cache = WeightedCache::new(100);
         assert!(cache.is_empty() && cache.used_bytes() == 0 && cache.max_bytes() == 100);
 
         // Oversized entry rejected without altering cache state.
@@ -420,7 +420,7 @@ mod tests {
         assert!(cache.is_empty());
 
         // Zero-budget cache rejects everything.
-        let mut zero: WeightedClockCache<&str, i32> = WeightedClockCache::new(0);
+        let mut zero: WeightedCache<&str, i32> = WeightedCache::new(0);
         assert_eq!(zero.insert("a", 1, 0), None);
         assert_eq!(zero.try_insert("a", 1, 1), Err(1));
         assert!(zero.is_empty() && zero.used_bytes() == 0);

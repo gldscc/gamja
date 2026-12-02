@@ -228,7 +228,7 @@ impl MetadataStore {
 
 impl NativeObjectTarget<'_> {
     fn encoded_key(&self) -> Result<Vec<u8>> {
-        validate_application_metadata(self.metadata)?;
+        validate_meta(self.metadata)?;
         if self.key.is_empty() {
             return Err(Error::InvalidArgument("object key is empty"));
         }

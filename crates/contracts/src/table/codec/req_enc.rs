@@ -13,7 +13,7 @@ use crate::table::{
     },
     item::AttributeValue,
     partition::PartitionId,
-    schema::{MAX_PARTITION_BOUNDARY_BYTES, TableId},
+    schema::{MAX_BOUNDARY_BYTES, TableId},
 };
 use model::{Error, Result};
 use std::collections::BTreeMap;
@@ -348,7 +348,7 @@ impl Writer<'_> {
 
     fn write_route_key(&mut self, table_id: TableId, pk_bytes: &[u8]) -> Result<()> {
         table_id.validate()?;
-        if pk_bytes.len() > MAX_PARTITION_BOUNDARY_BYTES {
+        if pk_bytes.len() > MAX_BOUNDARY_BYTES {
             return Err(Error::InvalidArgument("route key exceeds 2048 bytes"));
         }
         self.u8(17);

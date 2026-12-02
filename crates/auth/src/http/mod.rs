@@ -197,7 +197,7 @@ impl Authority {
                     return sts_error(&error);
                 }
                 if crate::quarantine::QuarantineSet::is_quarantine_error(&error) {
-                    return text(403, contracts::QUARANTINED_PRINCIPAL_MESSAGE);
+                    return text(403, contracts::QUARANTINED_MSG);
                 }
                 let status = error.http_status();
                 text(

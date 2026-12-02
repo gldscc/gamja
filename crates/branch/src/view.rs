@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
-//! `as_of` timestamp/generation resolution, ancestor-chain lookup, [`ResolvedBranchView`],
-//! [`BranchOverlayView`], and zero-overhead [`BranchView::MainFast`] dispatch.
+//! `as_of` timestamp/generation resolution, ancestor-chain lookup, [`View`],
+//! [`OverlayView`], and zero-overhead [`BranchView::MainFast`] dispatch.
 
 use crate::{
-    codec::decode_branch_ref,
+    codec::decode_ref,
     iter::{ScanRange, scan_merged_layers},
     keys::{self, OverlayEntry},
 };
@@ -18,7 +18,7 @@ use volume::{Snapshot, Store};
 /// Maximum nested parent branch chain depth supported by branch overlay views.
 pub const MAX_BRANCH_DEPTH: usize = 16;
 
-/// Maximum number of entries returned by [`BranchOverlayView::scan_merged`].
+/// Maximum number of entries returned by [`OverlayView::scan_merged`].
 pub const MAX_MERGED_SCAN: usize = 4096;
 
 /// Returns `true` when `selector` targets the live `"main"` trunk (`0ns` fast path).
@@ -40,7 +40,7 @@ pub fn resolve_as_of_snapshot(snap: &Snapshot, as_of: AsOfPoint) -> Result<u64> 
             Ok(g)
         }
         AsOfPoint::TimestampMs(ts) => {
-            if !snap.may_contain_prefix(keys::BRANCH_TS_PREFIX) {
+            if !snap.may_contain_prefix(keys::TS) {
                 return Err(Error::NotFound);
             }
             let bound = keys::branch_ts_upper_bound(ts);
@@ -48,7 +48,7 @@ pub fn resolve_as_of_snapshot(snap: &Snapshot, as_of: AsOfPoint) -> Result<u64> 
             let Some((key, _)) = page.entries.first() else {
                 return Err(Error::NotFound);
             };
-            if !key.starts_with(keys::BRANCH_TS_PREFIX) {
+            if !key.starts_with(keys::TS) {
                 return Err(Error::NotFound);
             }
             let (entry_ts, entry_gen) = keys::decode_branch_ts_key(key)?;
@@ -78,7 +78,7 @@ pub fn get_branch_from_snapshot(snap: &Snapshot, branch_id: &BranchId) -> Result
     let Some(raw) = snap.get(&key)? else {
         return Err(Error::NotFound);
     };
-    decode_branch_ref(&raw)
+    decode_ref(&raw)
 }
 
 /// Read a base-layer key as of `as_of_gen`, using `base_snapshot` if pinned or `\x82branch_hist/`.
@@ -96,7 +96,7 @@ pub fn read_base_at(
     if snap.generation() == as_of_gen {
         return Ok(snap.get(key)?.map(Bytes::from_owner));
     }
-    if snap.may_contain_prefix(keys::BRANCH_HIST_PREFIX) {
+    if snap.may_contain_prefix(keys::HIST) {
         let hist_pfx = keys::branch_hist_prefix(key)?;
         let after = keys::branch_hist_key(key, as_of_gen)?;
         let page = snap.scan_prefix(&hist_pfx, Some(&after), 1)?;
@@ -114,12 +114,12 @@ pub fn read_base_at(
 
 /// Resolved ancestor overlay chain + base generation over an already-captured `volume::Snapshot`.
 #[derive(Clone, Debug)]
-pub struct ResolvedBranchView {
+pub struct View {
     pub chain: Vec<BranchId>,
     pub as_of_gen: u64,
 }
 
-impl ResolvedBranchView {
+impl View {
     /// Resolve a [`BranchSelector`] against `snap`.
     pub fn open(snap: &Snapshot, selector: &BranchSelector) -> Result<Self> {
         selector.validate()?;
@@ -204,7 +204,7 @@ impl ResolvedBranchView {
         forward: bool,
         visit: impl FnMut(&[u8], &[u8]) -> Result<bool>,
     ) -> Result<()> {
-        self.scan_merged_range_with_base(
+        self.scan_with_base(
             snap,
             None,
             start_inclusive,
@@ -217,7 +217,7 @@ impl ResolvedBranchView {
 
     /// Streaming k-way merged range scan with an optional pinned `base_snapshot`.
     #[allow(clippy::too_many_arguments)]
-    pub fn scan_merged_range_with_base(
+    pub fn scan_with_base(
         &self,
         snap: &Snapshot,
         base_snapshot: Option<&Snapshot>,
@@ -246,7 +246,7 @@ impl ResolvedBranchView {
 /// Zero-overhead dispatch view: `main` + `Latest` bypasses directly to `&Snapshot` (0ns).
 pub enum BranchView<'a> {
     MainFast(&'a Snapshot),
-    Overlay(BranchOverlayView),
+    Overlay(OverlayView),
 }
 
 impl<'a> BranchView<'a> {
@@ -264,7 +264,7 @@ impl<'a> BranchView<'a> {
             return Ok(Self::MainFast(snapshot));
         }
         let target = branch_id.cloned().unwrap_or_else(BranchId::main);
-        Ok(Self::Overlay(BranchOverlayView::open(
+        Ok(Self::Overlay(OverlayView::open(
             Arc::clone(store),
             &target,
             as_of,
@@ -303,18 +303,18 @@ impl<'a> BranchView<'a> {
 
 /// Isolated COW branch & time-travel read overlay view over `volume::Store`.
 #[derive(Clone)]
-pub struct BranchOverlayView {
+pub struct OverlayView {
     store: Arc<Store>,
     branch_id: BranchId,
-    resolved: ResolvedBranchView,
+    resolved: View,
     base_snapshot: Option<Arc<Snapshot>>,
 }
 
-impl BranchOverlayView {
+impl OverlayView {
     /// Open a view for `branch_id` (optionally pinned to `as_of`).
     pub fn open(store: Arc<Store>, branch_id: &BranchId, as_of: Option<AsOfPoint>) -> Result<Self> {
         let snap = store.snapshot()?;
-        let resolved = ResolvedBranchView::open_branch(&snap, branch_id, as_of)?;
+        let resolved = View::open_branch(&snap, branch_id, as_of)?;
         Ok(Self {
             store,
             branch_id: branch_id.clone(),
@@ -381,7 +381,7 @@ impl BranchOverlayView {
         let snap = self.store.snapshot()?;
         let end = keys::prefix_end(prefix);
         let mut out = Vec::with_capacity(limit.min(volume::tree::MAX_SCAN));
-        self.resolved.scan_merged_range_with_base(
+        self.resolved.scan_with_base(
             &snap,
             self.base_snapshot.as_deref(),
             prefix,

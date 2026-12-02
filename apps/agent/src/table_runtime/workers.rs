@@ -107,7 +107,7 @@ impl TableRuntime {
         if self.can_mutate().is_err() {
             return Ok(0);
         }
-        let now_secs = model::time::unix_now_secs();
+        let now_secs = model::time::now_secs();
         let tables = self.engine.list_tables()?;
         let reaper = TtlReaper::new(&self.engine);
         let mut total = 0usize;

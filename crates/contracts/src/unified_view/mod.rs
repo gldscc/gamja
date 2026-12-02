@@ -24,7 +24,7 @@ use std::{collections::BTreeSet, fmt, str::FromStr};
 pub const MAX_PROJECTION_ID_BYTES: usize = 128;
 
 /// Maximum entries accepted in a single [`MountProjectionSpec`].
-pub const MAX_PROJECTION_MOUNT_ENTRIES: usize = 16_384;
+pub const MAX_MOUNTS: usize = 16_384;
 
 /// Maximum principals or role names in a single [`ProjectionRbacScope`] list.
 pub const MAX_PROJECTION_RBAC_ENTRIES: usize = 256;
@@ -435,7 +435,7 @@ impl MountProjectionSpec {
         self.source.validate()?;
         self.mode.validate()?;
         self.rbac.validate()?;
-        if self.entries.len() > MAX_PROJECTION_MOUNT_ENTRIES {
+        if self.entries.len() > MAX_MOUNTS {
             return Err(Error::InvalidArgument(
                 "projection mount entries exceed maximum bound",
             ));

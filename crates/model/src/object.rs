@@ -4,7 +4,7 @@ use std::fmt;
 
 use crate::{ChunkId, CommittedObject, DatasetId, Error, PreparedReceipt, Result};
 
-pub const MAX_APPLICATION_METADATA_BYTES: usize = 16 * 1024;
+pub const MAX_META_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ObjectVersion(pub [u8; 32]);
@@ -56,7 +56,7 @@ pub struct ObjectInfo {
 
 impl ObjectInfo {
     pub fn from_blob(object: CommittedObject, application_metadata: Vec<u8>) -> Result<Self> {
-        validate_metadata(&application_metadata)?;
+        validate_meta(&application_metadata)?;
         if object.dataset_id != object.receipt.dataset_id
             || object.key.is_empty()
             || object.key.len() > 4096
@@ -95,7 +95,7 @@ impl ObjectInfo {
         application_metadata: Vec<u8>,
         modified_unix_seconds: Option<u64>,
     ) -> Result<Self> {
-        validate_metadata(&application_metadata)?;
+        validate_meta(&application_metadata)?;
         if key.is_empty() || key.len() > 4096 {
             return Err(Error::InvalidArgument(
                 "object key must contain 1..=4096 UTF-8 bytes",
@@ -129,12 +129,8 @@ pub struct ObjectPage {
     pub next_cursor: Option<String>,
 }
 
-pub fn validate_application_metadata(bytes: &[u8]) -> Result<()> {
-    validate_metadata(bytes)
-}
-
-fn validate_metadata(bytes: &[u8]) -> Result<()> {
-    if bytes.len() > MAX_APPLICATION_METADATA_BYTES {
+pub fn validate_meta(bytes: &[u8]) -> Result<()> {
+    if bytes.len() > MAX_META_BYTES {
         return Err(Error::InvalidArgument(
             "object application metadata exceeds 16 KiB",
         ));
@@ -191,7 +187,7 @@ mod tests {
                 },
                 10,
                 None,
-                vec![0; MAX_APPLICATION_METADATA_BYTES + 1],
+                vec![0; MAX_META_BYTES + 1],
                 None
             )
             .is_err()

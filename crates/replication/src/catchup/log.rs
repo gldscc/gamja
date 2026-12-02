@@ -2,10 +2,7 @@
 
 use super::{FRAME_HEADER_BYTES, codec::parse_frame_header};
 use contracts::replication::{AuthorityTerm, ReplicatedBatch, codec::decode_batch};
-use model::binary::framed_log::{
-    FrameScanStep, TailRecoveryPolicy, decide_tail_action, truncate_file_durable,
-    verify_frame_blake3,
-};
+use model::binary::frame::{self, FrameScanStep, TailPolicy};
 pub(super) use model::fs::sync_dir;
 use model::{ChunkId, Error, Result};
 use std::{
@@ -65,7 +62,7 @@ impl EncodedFrame<'_> {
 }
 
 pub(super) fn ensure_dir(dir: &Path) -> Result<()> {
-    model::fs::ensure_private_dir_durable(dir, "catchup path is not a directory")
+    model::fs::ensure_dir(dir, "catchup path is not a directory")
 }
 
 pub(super) fn load_segments_from_dir(
@@ -93,7 +90,7 @@ pub(super) fn load_segments_from_dir(
     let mut total_bytes = 0u64;
     let seg_count = seg_files.len();
     for (idx, (_, path)) in seg_files.into_iter().enumerate() {
-        let tail_policy = TailRecoveryPolicy::for_segment_position(idx, seg_count);
+        let tail_policy = TailPolicy::for_segment_position(idx, seg_count);
         let seg = recover_segment(&path, store, tail_policy)?;
         if seg.frames.is_empty() {
             let _ = fs::remove_file(&path);
@@ -190,11 +187,11 @@ fn scan_next_clog_frame(
     offset: u64,
     file_len: u64,
     store: &Store,
-    tail_policy: TailRecoveryPolicy,
+    tail_policy: TailPolicy,
 ) -> Result<FrameScanStep<FrameIndex>> {
     let remaining = file_len - offset;
     if remaining < FRAME_HEADER_BYTES as u64 {
-        return decide_tail_action(tail_policy, offset, "truncated catchup log frame header");
+        return frame::on_tail(tail_policy, offset, "truncated catchup log frame header");
     }
 
     let mut header_buf = [0u8; FRAME_HEADER_BYTES];
@@ -203,23 +200,23 @@ fn scan_next_clog_frame(
     let Ok((first_order, last_order, term, digest, body_len, expected_hash)) =
         parse_frame_header(&header_buf)
     else {
-        return decide_tail_action(tail_policy, offset, "corrupt catchup log frame header");
+        return frame::on_tail(tail_policy, offset, "corrupt catchup log frame header");
     };
 
     let total = FRAME_HEADER_BYTES as u64 + u64::from(body_len);
     if total > remaining {
-        return decide_tail_action(tail_policy, offset, "truncated catchup log frame body");
+        return frame::on_tail(tail_policy, offset, "truncated catchup log frame body");
     }
 
     let _mem = store.reserve_memory(body_len as usize)?;
     let mut body = vec![0u8; body_len as usize];
     file.read_exact(&mut body)?;
-    if !verify_frame_blake3(
+    if !frame::verify(
         &header_buf[..FRAME_HEADER_BYTES - 32],
         &body,
         &expected_hash,
     ) {
-        return decide_tail_action(
+        return frame::on_tail(
             tail_policy,
             offset,
             "catchup log frame BLAKE3 checksum mismatch",
@@ -255,7 +252,7 @@ fn scan_next_clog_frame(
 pub(super) fn recover_segment(
     path: &Path,
     store: &Store,
-    tail_policy: TailRecoveryPolicy,
+    tail_policy: TailPolicy,
 ) -> Result<Segment> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -268,7 +265,7 @@ pub(super) fn recover_segment(
     while offset < file_len {
         match scan_next_clog_frame(&mut file, offset, file_len, store, tail_policy)? {
             FrameScanStep::TruncateTail { offset: trunc_at } => {
-                truncate_file_durable(&file, trunc_at)?;
+                frame::truncate(&file, trunc_at)?;
                 break;
             }
             FrameScanStep::Frame {
@@ -324,7 +321,7 @@ pub(super) fn read_verified_frame(
     let _mem = store.reserve_memory(body_len as usize)?;
     let mut body = vec![0u8; body_len as usize];
     file.read_exact(&mut body)?;
-    if !verify_frame_blake3(&header[..FRAME_HEADER_BYTES - 32], &body, &expected_hash) {
+    if !frame::verify(&header[..FRAME_HEADER_BYTES - 32], &body, &expected_hash) {
         return Err(Error::Corruption(
             "catchup log frame failed BLAKE3 verification on read".into(),
         ));

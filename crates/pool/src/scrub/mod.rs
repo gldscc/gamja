@@ -268,7 +268,7 @@ impl BitRotScrubber {
     }
 
     fn make_event(&self, finding: &ScrubFinding) -> Result<CloudEvent> {
-        let now_ms = model::time::unix_now_ms();
+        let now_ms = model::time::now_ms();
         let seq = self.event_seq.fetch_add(1, Ordering::Relaxed);
         Ok(CloudEvent::new(
             format!("scrub-{now_ms}-{seq}"),

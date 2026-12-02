@@ -14,7 +14,7 @@ use contracts::controller::{
     AuditListReply, AuditListRequest, EnrollReply, EnrollRequest, IssuedJoinToken, JoinTokenSpec,
     JoinTokenSummary, RenewReply, RenewRequest, RevokeJoinTokenRequest,
 };
-use pki::{JoinToken, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerPrincipal, unix_now_secs};
+use pki::{JoinToken, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerPrincipal, now_secs};
 use transport::{ControllerHttpResponse, control::Owner, control::Placement};
 
 pub(crate) fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerHttpResponse {
@@ -25,7 +25,7 @@ pub(crate) fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerH
         return error_response(err);
     }
     let _sign_guard = state.ca_sign_lock.lock();
-    let now_secs = unix_now_secs();
+    let now_secs = now_secs();
     let now_ms = now_secs.saturating_mul(1_000);
 
     let token_rec = match state.consensus.store().get_join_token(&req.token_id) {
@@ -110,7 +110,7 @@ pub(crate) fn handle_renew(
         return error_response(err);
     }
     let _sign_guard = state.ca_sign_lock.lock();
-    let now_secs = unix_now_secs();
+    let now_secs = now_secs();
     let now_ms = now_secs.saturating_mul(1_000);
 
     let ca_root = match state.consensus.store().get_ca_root() {

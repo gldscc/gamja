@@ -30,14 +30,14 @@ pub use contracts::controller::{
     SPIFFE_TRUST_DOMAIN, validate_cluster_id, validate_node_id,
 };
 pub use tls::{
-    ALPN_HTTP11, ClientTlsConfig, https_client_config_with_ca, https_client_config_with_verifier,
-    parse_cert_chain, parse_root_cert_store, parse_server_name, peer_writer_identity,
-    ring_crypto_provider, ring_signature_algorithms,
+    ALPN_HTTP11, ClientTlsConfig, client_tls_ca, client_tls_with, parse_cert_chain,
+    parse_root_cert_store, parse_server_name, peer_writer_identity, ring_crypto_provider,
+    ring_signature_algorithms,
 };
 pub use token::{JoinToken, hash_join_secret, verify_join_secret};
 pub use x509::{
-    cert_not_after_unix_secs, cert_pem_not_after_unix_secs, extract_peer_principal,
-    extract_peer_principal_from_pem, parse_spiffe_uri,
+    cert_expiry_secs, cert_not_after_unix_secs, extract_peer_principal, parse_spiffe_uri,
+    peer_principal,
 };
 
 use model::{Error, Result};
@@ -87,4 +87,4 @@ pub fn cert_pem_sha256_pin(cert_pem: &[u8]) -> Result<[u8; 32]> {
 }
 
 /// Current UNIX timestamp in seconds and milliseconds.
-pub use model::time::{unix_now_ms, unix_now_secs};
+pub use model::time::{now_ms, now_secs};

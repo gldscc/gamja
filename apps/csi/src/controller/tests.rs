@@ -283,7 +283,7 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
         dir.path().join("controller.img"),
         Arc::new(AtomicBool::new(false)),
     );
-    let now = pki::unix_now_secs();
+    let now = pki::now_secs();
     let (_, ca) = pki::CaAuthority::generate("csi-test-cluster", now)?;
     let ca_pin = ca.sha256_pin();
     let sk = pki::generate_keypair_and_pop(|_| Vec::new())?;

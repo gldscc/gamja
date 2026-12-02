@@ -2,5 +2,5 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    gateway_kit::run_daemon_main("gamja-agent", gamja_agent::run)
+    gateway_kit::run_daemon("gamja-agent", gamja_agent::run)
 }

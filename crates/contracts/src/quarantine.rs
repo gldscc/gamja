@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Wait-free `ArcSwap` principal quarantine set for zero-ms ransomware containment.
 
-use crate::security_shield::{QUARANTINED_PRINCIPAL_MESSAGE, QuarantinedPrincipal};
+use crate::security_shield::{QUARANTINED_MSG, QuarantinedPrincipal};
 use arc_swap::ArcSwap;
 use model::{Error, Result};
 use std::{
@@ -96,12 +96,12 @@ impl QuarantineSet {
 
     /// Construct the canonical quarantine denial [`Error`].
     pub fn denied_error() -> Error {
-        Error::Conflict(QUARANTINED_PRINCIPAL_MESSAGE.to_owned())
+        Error::Conflict(QUARANTINED_MSG.to_owned())
     }
 
     /// Returns `true` when `error` represents a ransomware-shield principal quarantine denial.
     pub fn is_quarantine_error(error: &Error) -> bool {
-        matches!(error, Error::Conflict(msg) if msg == QUARANTINED_PRINCIPAL_MESSAGE)
+        matches!(error, Error::Conflict(msg) if msg == QUARANTINED_MSG)
     }
 }
 

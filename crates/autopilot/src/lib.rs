@@ -44,7 +44,7 @@ pub use decision::{
 };
 pub use engine::{
     ApprovedCardExecution, AutopilotEngine, AutopilotError, MAX_RETAINED_CARDS, OperatorAnswer,
-    TicketOutcome, unix_now_ms,
+    TicketOutcome, now_ms,
 };
 pub use playbooks::{
     BoxFuture, ClusterBackend, EvidenceBundle, EvidenceItem, EvidencePlaybook,

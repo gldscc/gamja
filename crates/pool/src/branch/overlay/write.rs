@@ -9,7 +9,7 @@ use crate::{
         keys as pool_keys,
     },
 };
-use branch::{codec::encode_branch_ref, keys};
+use branch::{codec::encode_ref, keys};
 use contracts::branch::BranchStatus;
 use model::{Error, PreparedReceipt, Result};
 
@@ -80,7 +80,7 @@ impl BranchOverlayView {
                 }
             }
             meta.overlay_key_count = meta.overlay_key_count.saturating_add(added_keys);
-            let encoded_meta = encode_branch_ref(&meta)?;
+            let encoded_meta = encode_ref(&meta)?;
             tx.put(&keys::branch_meta_key(&branch_id), &encoded_meta)?;
 
             let mut state = read_internal_state_tx(tx, &branch_id, meta.base_generation)?;

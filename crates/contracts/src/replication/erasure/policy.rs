@@ -65,7 +65,7 @@ fn format_next_upgrade_hint(healthy_nodes: usize, policy: ErasurePolicy) -> Stri
 
 /// Resolve Tier 1 replication factor and Tier 2 erasure scheme without manual tuning knobs,
 /// enforcing a fail-closed guard against silent durability downgrades.
-pub fn resolve_auto_erasure_scheme(
+pub fn resolve_scheme(
     policy: ErasurePolicy,
     healthy_nodes: usize,
     single_node_backing_devices: usize,

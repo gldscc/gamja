@@ -87,12 +87,12 @@ pub(super) async fn accept_tls_connection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop, unix_now_secs};
+    use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs};
     use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
     fn reload_tls_swaps_arcswap_acceptor_and_preserves_existing_on_error() -> Result<()> {
-        let now = unix_now_secs();
+        let now = now_secs();
         let (ca1_mat, ca1) = CaAuthority::generate("tls-reload-1", now)?;
         let kp1 = generate_keypair_and_pop(|_| Vec::new())?;
         let ips = [IpAddr::V4(Ipv4Addr::LOCALHOST)];

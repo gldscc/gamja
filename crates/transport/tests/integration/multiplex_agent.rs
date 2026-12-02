@@ -12,7 +12,7 @@ use contracts::{
 };
 use model::{ChunkId, DatasetId, Error, ObjectCondition, Result, io::Class};
 use nfs::remote::RemoteMountRouter;
-use pki::{PeerRole, extract_peer_principal_from_pem, peer_writer_identity};
+use pki::{PeerRole, peer_principal, peer_writer_identity};
 use pool::Pool;
 use std::{
     collections::BTreeMap,
@@ -465,7 +465,7 @@ fn mtls_rejects_client_certificate_without_spiffe_san() -> Result<()> {
         Err(Error::Unauthorized)
     ));
     assert!(matches!(
-        extract_peer_principal_from_pem(&no_spiffe.cert_pem),
+        peer_principal(&no_spiffe.cert_pem),
         Err(Error::Unauthorized)
     ));
     fx.shutdown()?;

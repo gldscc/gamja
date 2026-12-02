@@ -1,5 +1,5 @@
 use contracts::containers::{Container, Kind};
-use model::{DatasetId, ShardedClockCache, ShardedTtlClockCache};
+use model::{DatasetId, ShardedCache, ShardedTtlClockCache};
 use std::time::Duration;
 
 const MAX_RESOLUTION_CACHE_ENTRIES: usize = 4096;
@@ -21,7 +21,7 @@ impl<T> KindPair<T> {
 
 pub(super) struct ResolutionCache {
     entries: KindPair<ShardedTtlClockCache<String, DatasetId>>,
-    known_datasets: KindPair<ShardedClockCache<String, DatasetId>>,
+    known_datasets: KindPair<ShardedCache<String, DatasetId>>,
 }
 
 impl ResolutionCache {
@@ -40,11 +40,11 @@ impl ResolutionCache {
                 ),
             },
             known_datasets: KindPair {
-                buckets: ShardedClockCache::with_shards(
+                buckets: ShardedCache::with_shards(
                     MAX_RESOLUTION_CACHE_ENTRIES,
                     RESOLUTION_CACHE_SHARDS,
                 ),
-                shares: ShardedClockCache::with_shards(
+                shares: ShardedCache::with_shards(
                     MAX_RESOLUTION_CACHE_ENTRIES,
                     RESOLUTION_CACHE_SHARDS,
                 ),

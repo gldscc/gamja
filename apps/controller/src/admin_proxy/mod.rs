@@ -13,7 +13,7 @@ use crate::{
     consensus::{ConsensusEngine, ProposeError},
 };
 use contracts::controller::{AdminOpKind, AdminOpReply, AdminOpRequest, PeerRole};
-use pki::{PeerPrincipal, unix_now_ms};
+use pki::{PeerPrincipal, now_ms};
 
 pub(super) struct AdminOpMeta {
     pub(super) now_ms: u64,
@@ -55,7 +55,7 @@ pub fn execute_admin_op(
     // 2. Authorize
     let _ = consensus.require_leader()?;
     let meta = AdminOpMeta {
-        now_ms: unix_now_ms(),
+        now_ms: now_ms(),
         actor: req.actor.clone(),
         actor_role: caller.role,
         action: req.op.action_name().to_owned(),

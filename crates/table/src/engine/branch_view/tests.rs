@@ -1,7 +1,7 @@
 use crate::test_support::{create_branch_meta, temp_store};
 use branch::{
-    ResolvedBranchView,
-    codec::decode_branch_ref,
+    View,
+    codec::decode_ref,
     keys::{
         OVERLAY_TOMBSTONE, branch_hist_key, branch_meta_key, branch_overlay_key, encode_live_value,
     },
@@ -65,7 +65,7 @@ fn scan_merged_range_matches_reference_and_supports_early_exit() {
         .unwrap();
 
     let snap = store.snapshot().unwrap();
-    let view = ResolvedBranchView::open(
+    let view = View::open(
         &snap,
         &BranchSelector {
             branch_name: Some("child".into()),
@@ -184,7 +184,7 @@ fn multi_page_zero_copy_merged_scan_and_point_reads_match_reference() {
         .unwrap();
 
     let snap = store.snapshot().unwrap();
-    let view = ResolvedBranchView::open(
+    let view = View::open(
         &snap,
         &BranchSelector {
             branch_name: Some("child".into()),
@@ -242,7 +242,7 @@ fn branch_ref_hardcut_rejects_corrupt_bad_magic_and_legacy_json() {
     let mkey = branch_meta_key(&bid);
     let raw = store.get(&mkey).unwrap().expect("stored GJBR01 frame");
     assert!(raw.starts_with(b"GJBR01"));
-    let parsed = decode_branch_ref(&raw).unwrap();
+    let parsed = decode_ref(&raw).unwrap();
     assert_eq!(parsed.branch_id, bid);
 
     let sel = BranchSelector {
@@ -258,10 +258,7 @@ fn branch_ref_hardcut_rejects_corrupt_bad_magic_and_legacy_json() {
         .transaction_wait(Duration::from_secs(5), |tx| tx.put(&mkey, &corrupted))
         .unwrap();
     let snap = store.snapshot().unwrap();
-    assert!(matches!(
-        ResolvedBranchView::open(&snap, &sel),
-        Err(Error::Corruption(_))
-    ));
+    assert!(matches!(View::open(&snap, &sel), Err(Error::Corruption(_))));
 
     // Bad magic fails closed.
     let mut bad_magic = raw.to_vec();
@@ -270,10 +267,7 @@ fn branch_ref_hardcut_rejects_corrupt_bad_magic_and_legacy_json() {
         .transaction_wait(Duration::from_secs(5), |tx| tx.put(&mkey, &bad_magic))
         .unwrap();
     let snap = store.snapshot().unwrap();
-    assert!(matches!(
-        ResolvedBranchView::open(&snap, &sel),
-        Err(Error::Corruption(_))
-    ));
+    assert!(matches!(View::open(&snap, &sel), Err(Error::Corruption(_))));
 
     // Legacy JSON is strictly rejected without fallback.
     let legacy_json = serde_json::to_vec(&parsed).unwrap();
@@ -281,8 +275,5 @@ fn branch_ref_hardcut_rejects_corrupt_bad_magic_and_legacy_json() {
         .transaction_wait(Duration::from_secs(5), |tx| tx.put(&mkey, &legacy_json))
         .unwrap();
     let snap = store.snapshot().unwrap();
-    assert!(matches!(
-        ResolvedBranchView::open(&snap, &sel),
-        Err(Error::Corruption(_))
-    ));
+    assert!(matches!(View::open(&snap, &sel), Err(Error::Corruption(_))));
 }

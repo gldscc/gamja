@@ -11,7 +11,7 @@ use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
     PartitionId, PartitionRange, TableId, TableName, TablePort, TableSchema, VectorSearchPort,
 };
-use model::{Error, ShardedClockCache};
+use model::{Error, ShardedCache};
 use std::sync::Arc;
 #[cfg(test)]
 use transport::DirectoryFetcher;
@@ -31,8 +31,8 @@ pub struct LiveTableBackend {
     pub(crate) pool: AgentPool,
     controller: Option<ControllerClient>,
     pooled: PooledTableClient,
-    schemas_by_name: ShardedClockCache<Arc<str>, Arc<TableSchema>>,
-    schemas_by_id: ShardedClockCache<TableId, Arc<TableSchema>>,
+    schemas_by_name: ShardedCache<Arc<str>, Arc<TableSchema>>,
+    schemas_by_id: ShardedCache<TableId, Arc<TableSchema>>,
 }
 
 impl LiveTableBackend {
@@ -51,8 +51,8 @@ impl LiveTableBackend {
             pool,
             controller,
             pooled,
-            schemas_by_name: ShardedClockCache::new(cap),
-            schemas_by_id: ShardedClockCache::new(cap),
+            schemas_by_name: ShardedCache::new(cap),
+            schemas_by_id: ShardedCache::new(cap),
         }
     }
 
@@ -326,16 +326,16 @@ impl VectorGatewayBackend for LiveTableBackend {
 mod sharded_clock_tests {
     use super::*;
     use crate::test_support::make_schema;
-    use model::cache::DEFAULT_SHARDED_CACHE_SHARDS;
+    use model::cache::DEFAULT_SHARDS;
     use std::sync::Barrier;
 
     #[test]
     fn sharded_clock_cache_distributes_across_16_padded_shards_and_bounds_capacity() {
-        let by_name: ShardedClockCache<Arc<str>, Arc<TableSchema>> = ShardedClockCache::new(64);
-        let by_id: ShardedClockCache<TableId, Arc<TableSchema>> = ShardedClockCache::new(64);
+        let by_name: ShardedCache<Arc<str>, Arc<TableSchema>> = ShardedCache::new(64);
+        let by_id: ShardedCache<TableId, Arc<TableSchema>> = ShardedCache::new(64);
         assert_eq!(
             (by_name.shard_count(), by_id.shard_count()),
-            (DEFAULT_SHARDED_CACHE_SHARDS, DEFAULT_SHARDED_CACHE_SHARDS)
+            (DEFAULT_SHARDS, DEFAULT_SHARDS)
         );
         assert_eq!((by_name.total_capacity(), by_id.total_capacity()), (64, 64));
 
@@ -362,7 +362,7 @@ mod sharded_clock_tests {
         });
 
         assert_eq!((by_name.len(), by_id.len()), (64, 64));
-        for idx in 0..DEFAULT_SHARDED_CACHE_SHARDS {
+        for idx in 0..DEFAULT_SHARDS {
             assert_eq!(by_name.shard_len(idx), Some(4));
             assert_eq!(by_id.shard_len(idx), Some(4));
         }

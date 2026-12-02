@@ -9,7 +9,7 @@ use contracts::{
     replication::AuthorityTerm,
 };
 use gateway_kit::ShutdownSignal;
-use pki::unix_now_ms;
+use pki::now_ms;
 use std::{
     sync::Arc,
     thread,
@@ -190,7 +190,7 @@ impl ConsensusEngine {
             st.last_leader_contact = now;
         }
         // Start leader_grace_window (2 * heartbeat_interval) before running any failover checks.
-        self.ephemeral.on_become_leader(unix_now_ms());
+        self.ephemeral.on_become_leader(now_ms());
         // Immediately announce leadership and commit a Noop barrier + CA seed if needed.
         self.send_leader_heartbeats(AuthorityTerm(term));
         let _ = self.propose(ControllerCommand::Noop);

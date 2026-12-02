@@ -13,7 +13,7 @@ use contracts::{
     },
 };
 use model::Result;
-use pki::unix_now_ms;
+use pki::now_ms;
 use std::collections::BTreeMap;
 
 pub(crate) fn build_cluster_telemetry(
@@ -30,7 +30,7 @@ pub(crate) fn build_cluster_telemetry_from_planes(
 ) -> Result<ClusterTelemetrySummary> {
     let store = durable.store();
     let agents = ephemeral.merge_agents(store.list_agents()?);
-    let now_ms = unix_now_ms();
+    let now_ms = now_ms();
 
     let mut acc = TelemetryAccumulator::with_capacity(agents.len());
     for agent in &agents {

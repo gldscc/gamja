@@ -326,7 +326,7 @@ pub struct Status {
 }
 
 pub(crate) fn now() -> Result<u64> {
-    Ok(model::time::unix_now_secs())
+    Ok(model::time::now_secs())
 }
 
 pub(crate) fn random(bytes: usize) -> Result<String> {

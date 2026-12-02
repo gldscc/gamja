@@ -571,9 +571,7 @@ fn shield_boundaries_zero_fp_creates_and_definite_delete_locked_worm_seal() {
     }
     let alert = alert.expect("delete + .locked chain must emit definite ransomware alert");
     assert!(
-        alert.has_definite_ransomware_signal()
-            && alert.delete_ops == 8
-            && alert.extension_mutated_ops == 8
+        alert.has_ransomware_signal() && alert.delete_ops == 8 && alert.extension_mutated_ops == 8
     );
 
     worm.seal_worm_snapshot(&seal_req(

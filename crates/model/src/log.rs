@@ -5,7 +5,7 @@
 //! - `GAMJA_LOG_LEVEL`: `debug`, `info` (default), `warn`, or `error`.
 #![forbid(unsafe_code)]
 
-use crate::time::{UtcDateTime, unix_now_ms};
+use crate::time::{UtcDateTime, now_ms};
 use std::{
     fmt::{self, Write as FmtWrite},
     io::{self, Write as IoWrite},
@@ -464,7 +464,7 @@ pub fn log(level: LogLevel, component: &str, message: &str, fields: &[Field<'_>]
         return;
     }
     let format = LogFormat::current();
-    let timestamp_ms = unix_now_ms();
+    let timestamp_ms = now_ms();
     let mut line = String::with_capacity(98 + component.len() + message.len() + fields.len() * 24);
     format_record_into(
         format,

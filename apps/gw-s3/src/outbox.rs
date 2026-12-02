@@ -10,7 +10,7 @@ use contracts::{
     events::{CloudEvent, EventSeverity, MAX_EVENT_FIELD_BYTES},
     object_meta,
 };
-use model::{DatasetId, ObjectInfo, Result, time::unix_now_ms};
+use model::{DatasetId, ObjectInfo, Result, time::now_ms};
 use parking_lot::Mutex;
 use serde_json::json;
 use std::{
@@ -245,7 +245,7 @@ impl S3OutboxEmitter {
             dataset,
             bucket: self.buckets.try_get(dataset),
             key: key.to_owned(),
-            timestamp_ms: unix_now_ms(),
+            timestamp_ms: now_ms(),
             seq: self.seq.fetch_add(1, Ordering::Relaxed),
             op: OutboxOp::Put {
                 size: info.size,
@@ -265,7 +265,7 @@ impl S3OutboxEmitter {
             dataset,
             bucket: self.buckets.try_get(dataset),
             key: key.to_owned(),
-            timestamp_ms: unix_now_ms(),
+            timestamp_ms: now_ms(),
             seq: self.seq.fetch_add(1, Ordering::Relaxed),
             op: OutboxOp::Delete,
         };

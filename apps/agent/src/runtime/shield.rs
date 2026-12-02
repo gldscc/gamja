@@ -9,10 +9,10 @@ use contracts::{
     ObjectService, QuarantineSet,
     containers::{Directory, Kind as ContainerKind},
     events::CloudEvent,
-    security_shield::{RANSOMWARE_SUSPECTED_EVENT_TYPE, ShieldStatusReply},
+    security_shield::{RANSOMWARE_EVENT, ShieldStatusReply},
     shield::estimate_compressed_bytes,
 };
-use model::{DatasetId, Error, ObjectInfo, ObjectReference, Result, time::unix_now_ms};
+use model::{DatasetId, Error, ObjectInfo, ObjectReference, Result, time::now_ms};
 use parking_lot::Mutex;
 use pool::{WormLockStore, blob::NativeBlob, shield::ShieldDetector};
 use std::{
@@ -142,7 +142,7 @@ impl AgentShieldRuntime {
 
     pub fn record_external_event(&self, event: CloudEvent) -> Result<()> {
         event.validate()?;
-        if event.event_type != RANSOMWARE_SUSPECTED_EVENT_TYPE {
+        if event.event_type != RANSOMWARE_EVENT {
             return Err(Error::InvalidArgument("unexpected shield event type"));
         }
         self.publish_event(event);
@@ -204,7 +204,7 @@ impl AgentShieldRuntime {
         let magic = &sample[..sample.len().min(16)];
         let compressed_bytes = committed_stored_bytes(&self.blob, info, sample);
         let bucket = self.resolve_bucket(dataset);
-        let now_ms = unix_now_ms();
+        let now_ms = now_ms();
         if let Some(alert) = self
             .detector
             .record_write(contracts::shield::WriteObservation {
@@ -230,7 +230,7 @@ impl AgentShieldRuntime {
     pub(super) fn observe_delete(&self, principal: &str, dataset: DatasetId, key: &str) {
         let bucket = self.resolve_bucket(dataset);
         self.detector
-            .record_delete(principal, &bucket, key, unix_now_ms());
+            .record_delete(principal, &bucket, key, now_ms());
     }
 
     fn publish_event(&self, event: CloudEvent) {

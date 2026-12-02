@@ -75,7 +75,7 @@ pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> R
     }
 }
 
-pub(super) use model::time::unix_now_ms as now_ms;
+pub(super) use model::time::now_ms;
 
 fn effective_output_format(json_flag: bool, format: OutputFormat) -> OutputFormat {
     if json_flag {

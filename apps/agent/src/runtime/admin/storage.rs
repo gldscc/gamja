@@ -94,7 +94,7 @@ impl AgentAdminService {
 
     pub(super) fn analyze_capacity_inner(&self) -> Result<CapacityAnalysisDto> {
         let stats = self.pool.pool().blob().stats_with_check(|| Ok(()))?;
-        let captured_at_ms = model::time::unix_now_ms();
+        let captured_at_ms = model::time::now_ms();
         Ok(CapacityAnalysisDto {
             allocated_extent_bytes: stats.space.allocated_extent_bytes,
             reusable_extent_bytes: stats.space.reusable_extent_bytes,

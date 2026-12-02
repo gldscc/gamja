@@ -58,7 +58,7 @@ fn min_severity(severity: EventSeverity) -> RuleCondition {
 
 fn ransomware_event_condition() -> RuleCondition {
     any(vec![
-        kind(contracts::security_shield::RANSOMWARE_SUSPECTED_EVENT_TYPE),
+        kind(contracts::security_shield::RANSOMWARE_EVENT),
         kind("ransomware_suspected"),
     ])
 }

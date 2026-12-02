@@ -2,8 +2,7 @@
 
 use contracts::{BlobPort, NamespacePort, shard::ReadBody};
 use model::{
-    ChunkId, DatasetId, Error, FileReference, MAX_APPLICATION_METADATA_BYTES, ObjectInfo,
-    PreparedReceipt, Result,
+    ChunkId, DatasetId, Error, FileReference, MAX_META_BYTES, ObjectInfo, PreparedReceipt, Result,
 };
 use std::{io::Write, sync::Arc};
 
@@ -141,7 +140,7 @@ pub(crate) fn encode_inline_entry(
     application_metadata: &[u8],
     payload: &[u8],
 ) -> Result<Vec<u8>> {
-    model::validate_application_metadata(application_metadata)?;
+    model::validate_meta(application_metadata)?;
     if payload.len() > MAX_INLINE_BRANCH_OBJECT_BYTES {
         return Err(Error::InvalidArgument(
             "inline branch object payload exceeds limit",
@@ -193,7 +192,7 @@ pub(crate) fn encode_receipt_entry_meta(
     modified_secs: Option<u64>,
     application_metadata: &[u8],
 ) -> Result<Vec<u8>> {
-    model::validate_application_metadata(application_metadata)?;
+    model::validate_meta(application_metadata)?;
     let mut out = Vec::with_capacity(1 + 8 + 4 + application_metadata.len());
     match modified_secs {
         Some(ts) => {
@@ -245,7 +244,7 @@ pub(crate) fn decode_branch_entry(raw: &[u8]) -> Result<BranchObjectEntry> {
         };
         let meta_len =
             u32::from_be_bytes(model::binary::read_bytes::<4>(&meta_bytes[9..13])?) as usize;
-        if meta_len > MAX_APPLICATION_METADATA_BYTES || meta_bytes.len() != 13 + meta_len {
+        if meta_len > MAX_META_BYTES || meta_bytes.len() != 13 + meta_len {
             return Err(Error::Corruption("invalid branch receipt meta len".into()));
         }
         return Ok(BranchObjectEntry::LiveReceipt {
@@ -289,7 +288,7 @@ pub(crate) fn decode_branch_entry(raw: &[u8]) -> Result<BranchObjectEntry> {
                 u32::from_be_bytes(model::binary::read_bytes::<4>(&body[50..54])?) as usize;
             let meta_end = 54usize
                 .checked_add(meta_len)
-                .filter(|&end| meta_len <= MAX_APPLICATION_METADATA_BYTES && end + 4 <= body.len())
+                .filter(|&end| meta_len <= MAX_META_BYTES && end + 4 <= body.len())
                 .ok_or_else(|| Error::Corruption("invalid branch object metadata len".into()))?;
             let application_metadata = body[54..meta_end].to_vec();
             let payload_len = u32::from_be_bytes(model::binary::read_bytes::<4>(

@@ -1,6 +1,6 @@
 use crate::engine::TableEngine;
 use branch::{
-    codec::encode_branch_ref,
+    codec::encode_ref,
     keys::{branch_meta_key, branch_pin_key},
 };
 use contracts::{
@@ -392,7 +392,7 @@ pub fn create_branch_meta(
                 overlay_key_count: 0,
                 status: BranchStatus::Active,
             };
-            tx.put(&branch_meta_key(&bid), &encode_branch_ref(&meta)?)?;
+            tx.put(&branch_meta_key(&bid), &encode_ref(&meta)?)?;
             tx.put(
                 &branch_pin_key(base_generation, &bid),
                 &base_generation.to_be_bytes(),

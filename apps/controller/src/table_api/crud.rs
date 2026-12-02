@@ -16,7 +16,7 @@ use contracts::table::{
     VectorSearchPort,
 };
 use model::Error;
-use pki::{PeerPrincipal, unix_now_ms};
+use pki::{PeerPrincipal, now_ms};
 use serde::Serialize;
 use transport::{
     ControllerHttpResponse, CreateTableReply, DeleteTableReply, DescribeTableReply,
@@ -43,7 +43,7 @@ pub(super) fn handle_create_table(
     }
 
     let store = consensus.store();
-    let now_ms = unix_now_ms();
+    let now_ms = now_ms();
     let bounds = initial_partition_bounds(req.initial_partitions);
     let base_pid = store.allocate_partition_id().get();
 
@@ -183,7 +183,7 @@ pub(super) fn handle_delete_table(
         Err(err) => return error_response(err),
     };
     let audit = AuditInput {
-        timestamp_ms: unix_now_ms(),
+        timestamp_ms: now_ms(),
         actor: peer.node_id,
         actor_role: peer.role,
         action: "table_delete".into(),
