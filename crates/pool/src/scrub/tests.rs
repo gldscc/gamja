@@ -136,3 +136,25 @@ fn bitrot_scrubber_detects_and_repairs_silent_rs42_shard_corruption_and_scrubs_e
 fn bitrot_scrubber_repairs_lrc_12_2_2_silent_shard_corruption() -> Result<()> {
     run_repair(16, ErasureScheme::LRC_12_2_2, 2, 780 * 1024, 3, 512, false)
 }
+
+#[test]
+fn bitrot_scrubber_and_worm_store_accept_arc_pool_via_storage_access_port() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Arc::new(Pool::create_image(
+        dir.path().join("port-pool.img"),
+        64 << 20,
+        volume::Limits::default(),
+    )?);
+    let scrubber = BitRotScrubber::new(Arc::clone(&pool))?;
+    let report = scrubber.scrub_extents()?;
+    assert_eq!(report.corruptions_detected, 0);
+
+    let worm = crate::WormLockStore::new(Arc::clone(&pool));
+    assert!(worm.list_worm_locks()?.is_empty());
+
+    let ring = Arc::new(crate::TelemetryRingBuffer::open(dir.path().join("ring"))?);
+    let rollups = crate::TelemetryRollupStore::new(Arc::clone(&pool), ring);
+    rollups.record_sample(crate::TelemetrySample::point("port_metric", 60_000, 7))?;
+    assert_eq!(rollups.flush_pending()?.flushed_to_store, 1);
+    Ok(())
+}

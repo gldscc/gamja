@@ -1,5 +1,8 @@
 use super::{BitRotScrubber, MAX_IN_MEMORY_REPAIR_BYTES, ScrubReport};
-use crate::replication::{ErasureReader, ManifestStore};
+use crate::{
+    PoolStorageAccess,
+    replication::{ErasureReader, ManifestStore},
+};
 use contracts::{
     events::EventSeverity,
     replication::{
@@ -15,7 +18,7 @@ use std::{
     path::PathBuf,
     sync::Arc,
 };
-use volume::{Store, budget::MemoryLease};
+use volume::budget::MemoryLease;
 
 impl BitRotScrubber {
     pub(super) fn scrub_tier2_stripes_inner(
@@ -24,7 +27,7 @@ impl BitRotScrubber {
         stores: &BTreeMap<ReplicaId, Arc<dyn ShardStore>>,
     ) -> Result<ScrubReport> {
         let mut report = ScrubReport::default();
-        if self.store.is_fenced() || self.store.is_draining() {
+        if self.storage.is_fenced() || self.storage.is_draining() {
             return Ok(report);
         }
 
@@ -54,7 +57,7 @@ impl BitRotScrubber {
             cursors.stripe_after = next_cursor;
         }
 
-        let reader = ErasureReader::borrowed(self.store.clone(), stores);
+        let reader = ErasureReader::borrowed(self.storage.raw_volume_store(), stores);
         for manifest in batch {
             if manifest.state == StripeState::Retired {
                 continue;
@@ -124,7 +127,8 @@ impl BitRotScrubber {
                 continue;
             };
 
-            let mut repair_buf = ScrubRepairBuffer::new(&self.store, manifest.shard_bytes)?;
+            let mut repair_buf =
+                ScrubRepairBuffer::new(self.storage.as_ref(), manifest.shard_bytes)?;
             let repair_res = if bad_shards.len() <= 1 {
                 reader.read_shard_repaired(manifest, shard_idx, &mut repair_buf)
             } else {
@@ -240,9 +244,9 @@ enum ScrubRepairBuffer {
 }
 
 impl ScrubRepairBuffer {
-    fn new(store: &Store, shard_bytes: u64) -> Result<Self> {
+    fn new(storage: &dyn PoolStorageAccess, shard_bytes: u64) -> Result<Self> {
         if shard_bytes <= MAX_IN_MEMORY_REPAIR_BYTES
-            && let Ok(lease) = store.reserve_memory(shard_bytes as usize)
+            && let Ok(lease) = storage.reserve_memory(shard_bytes as usize)
         {
             return Ok(Self::Memory {
                 bytes: Vec::with_capacity(shard_bytes as usize),

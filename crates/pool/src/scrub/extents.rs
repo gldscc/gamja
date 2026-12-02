@@ -13,11 +13,11 @@ use volume::{Address, Snapshot};
 impl BitRotScrubber {
     pub(super) fn scrub_extents_inner(&self) -> Result<ScrubReport> {
         let mut report = ScrubReport::default();
-        if self.store.is_fenced() || self.store.is_draining() {
+        if self.storage.is_fenced() || self.storage.is_draining() {
             return Ok(report);
         }
 
-        let snap = self.store.snapshot()?;
+        let snap = self.storage.snapshot()?;
         let (start_offset, locator_after) = {
             let cursors = self
                 .cursors
@@ -44,7 +44,7 @@ impl BitRotScrubber {
         let extents_pass_done = end_offset >= all_extents.len();
 
         if self.config.verify_payload_read {
-            let max_step = STRIPE_CHUNK_BYTES.min(self.store.limits().max_transfer_bytes);
+            let max_step = STRIPE_CHUNK_BYTES.min(self.storage.limits().max_transfer_bytes);
             let mut buf = vec![0u8; max_step];
             for &(addr, len) in &all_extents[effective_start..end_offset] {
                 report.extents_checked += 1;

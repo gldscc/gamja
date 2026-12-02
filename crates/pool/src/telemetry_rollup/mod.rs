@@ -1,5 +1,5 @@
 //! `P2` 60-second `_gamja_ops` rollup aggregator/downsampler (`b"\x82ops/{1m,5m,1h}/..."`)
-//! backed by data `volume::Store` with non-blocking fallback to [`TelemetryRingBuffer`].
+//! backed by [`PoolStorageAccess`] with non-blocking fallback to [`TelemetryRingBuffer`].
 #![forbid(unsafe_code)]
 
 mod storage;
@@ -12,32 +12,37 @@ pub use types::{
     TelemetrySample, decode_rollup_key, encode_rollup_key,
 };
 
-use crate::telemetry_ring::TelemetryRingBuffer;
+use crate::{IntoPoolStorageAccess, PoolStorageAccess, telemetry_ring::TelemetryRingBuffer};
 use model::{Error, Result, io};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex, atomic::AtomicU64},
 };
 use types::MAX_PENDING_BUCKETS;
-use volume::Store;
 
-/// `P2` 60-second `_gamja_ops` rollup aggregator & downsampler backed by data `volume::Store`
-/// (`b"\x82ops/{1m,5m,1h}/..."`) with non-blocking fallback to `TelemetryRingBuffer`.
+/// `P2` 60-second `_gamja_ops` rollup aggregator & downsampler decoupled behind
+/// [`PoolStorageAccess`] (`b"\x82ops/{1m,5m,1h}/..."`) with non-blocking fallback to `TelemetryRingBuffer`.
 pub struct TelemetryRollupStore {
-    pub(super) store: Arc<Store>,
+    pub(super) storage: Arc<dyn PoolStorageAccess>,
     pub(super) ring: Arc<TelemetryRingBuffer>,
     pub(super) pending: Mutex<BTreeMap<(u64, String), RollupBucket>>,
     pub(super) replayed_ring_seq: AtomicU64,
 }
 
 impl TelemetryRollupStore {
-    pub fn new(store: Arc<Store>, ring: Arc<TelemetryRingBuffer>) -> Self {
+    /// Construct a rollup store backed by any [`PoolStorageAccess`] port (such as `Arc<Pool>` or `Arc<volume::Store>`).
+    pub fn new(storage: impl IntoPoolStorageAccess, ring: Arc<TelemetryRingBuffer>) -> Self {
         Self {
-            store,
+            storage: storage.into_storage_access(),
             ring,
             pending: Mutex::new(BTreeMap::new()),
             replayed_ring_seq: AtomicU64::new(0),
         }
+    }
+
+    /// Borrow the underlying [`PoolStorageAccess`] port.
+    pub fn storage(&self) -> &Arc<dyn PoolStorageAccess> {
+        &self.storage
     }
 
     pub fn ring(&self) -> &Arc<TelemetryRingBuffer> {

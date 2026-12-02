@@ -111,3 +111,146 @@ fn ilm_evaluator_skips_internal_prefixes_and_orders_deterministically() {
         ("logs/app.log", "data/archive.tar")
     );
 }
+
+#[test]
+fn quota_and_ilm_decouple_cleanly_behind_pool_storage_access_port() -> Result<()> {
+    use crate::{Pool, PoolStorageAccess};
+    use std::{sync::Arc, time::Duration};
+
+    struct FencedPort {
+        fenced: bool,
+        draining: bool,
+        capacity: u64,
+        committed: u64,
+    }
+
+    impl PoolStorageAccess for FencedPort {
+        fn is_fenced(&self) -> bool {
+            self.fenced
+        }
+        fn is_draining(&self) -> bool {
+            self.draining
+        }
+        fn get(&self, _: &[u8]) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn snapshot(&self) -> Result<volume::Snapshot> {
+            Err(model::Error::ResourceExhausted("unused".into()))
+        }
+        fn limits(&self) -> volume::Limits {
+            volume::Limits::default()
+        }
+        fn storage_stats(&self) -> Result<volume::device::Stats> {
+            Ok(volume::device::Stats {
+                id: [1u8; 16],
+                generation: 1,
+                app_root: None,
+                devices: vec![volume::device::DeviceStats {
+                    path: std::path::PathBuf::from("fake.img"),
+                    probe_error: None,
+                    id: 0,
+                    uuid: [2u8; 16],
+                    capacity: self.capacity,
+                    observed_capacity: self.capacity,
+                    committed_tail: self.committed,
+                    append_tail: self.committed,
+                    logical_sector: 4096,
+                    physical_sector: 4096,
+                    image: true,
+                }],
+                append_only: true,
+                buffered_io: false,
+                fenced: self.fenced,
+            })
+        }
+        fn reserve_memory(&self, _: usize) -> Result<volume::budget::MemoryLease> {
+            Err(model::Error::ResourceExhausted("unused".into()))
+        }
+        fn write_tx(
+            &self,
+            _: &mut dyn FnMut(&mut volume::Transaction<'_>) -> Result<()>,
+        ) -> Result<()> {
+            Err(model::Error::ResourceExhausted("unused".into()))
+        }
+        fn write_tx_wait(
+            &self,
+            _: Duration,
+            _: &mut dyn FnMut(&mut volume::Transaction<'_>) -> Result<()>,
+        ) -> Result<()> {
+            Err(model::Error::ResourceExhausted("unused".into()))
+        }
+        fn raw_volume_store(&self) -> Arc<volume::Store> {
+            unreachable!("not used by quota_ilm")
+        }
+    }
+
+    let enforcer = QuotaEnforcer::new();
+    let scope = QuotaScope::volume("vol-1");
+    enforcer.set_rule(
+        scope.clone(),
+        QuotaRule {
+            soft_bytes: Some(10_000),
+            hard_bytes: Some(20_000),
+            max_iops: Some(100),
+            max_bandwidth_bps: None,
+            warn_at_pct: 80,
+        },
+        0,
+    )?;
+
+    let fenced = FencedPort {
+        fenced: true,
+        draining: false,
+        capacity: 64 << 20,
+        committed: 1 << 20,
+    };
+    assert_eq!(
+        QuotaEnforcer::storage_capacity(&fenced)?,
+        (1 << 20, 64 << 20)
+    );
+    assert!(matches!(
+        enforcer.admit_write_for_storage(&fenced, &scope, 512, 512, 512, 10),
+        Err(model::Error::ResourceExhausted(_))
+    ));
+
+    let rules = vec![IlmRule {
+        id: "r1".into(),
+        prefix: "logs/".into(),
+        action: IlmAction::Expire { after_days: 1 },
+        enabled: true,
+    }];
+    let objects = vec![IlmObject {
+        dataset_id: 1,
+        key: "logs/old.txt".into(),
+        created_at_ms: 0,
+        size_bytes: 128,
+        storage_class: IlmStorageClass::Hot,
+    }];
+    assert!(
+        IlmEvaluator::evaluate_for_storage(&fenced, &rules, &objects, 10 * MS_PER_DAY)?
+            .to_expire
+            .is_empty()
+    );
+
+    // Real Pool implements PoolStorageAccess cleanly too.
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("quota-port.img"),
+        64 << 20,
+        volume::Limits::default(),
+    )?;
+    let (_, cap) = QuotaEnforcer::storage_capacity(&pool)?;
+    assert!(cap >= 64 << 20);
+    assert!(
+        enforcer
+            .admit_write_for_storage(&pool, &scope, 512, 512, 512, 10)?
+            .is_allowed()
+    );
+    assert_eq!(
+        IlmEvaluator::evaluate_for_storage(&pool, &rules, &objects, 10 * MS_PER_DAY)?
+            .to_expire
+            .len(),
+        1
+    );
+    Ok(())
+}

@@ -156,6 +156,10 @@ fn worm_lock_fail_closed_immutability_tamper_detection_and_reopen_durability() {
     );
 
     let snap = pool.raw_store().snapshot().unwrap();
+    let lock_raw = snap.get(b"\x82worm_lock/worm-inc-1").unwrap().unwrap();
+    assert_eq!(&lock_raw.as_slice()[..4], b"WML1");
+    let snap_hdr_raw = snap.get(b"\x82worm_snap/worm-inc-1").unwrap().unwrap();
+    assert_eq!(&snap_hdr_raw.as_slice()[..4], b"WMS1");
     let (blk_key, mut blk_val) =
         snap.scan_prefix(b"\x82worm_blk/", None, 4).unwrap().entries[0].clone();
     drop(snap);
@@ -165,6 +169,29 @@ fn worm_lock_fail_closed_immutability_tamper_detection_and_reopen_durability() {
         .unwrap();
     assert!(matches!(
         worm.restore_from_worm_lock("worm-inc-1"),
+        Err(Error::Corruption(_))
+    ));
+
+    // Legacy JSON or corrupted BLAKE3 trailer under WORM lock key must fail closed (hard-cut).
+    pool.raw_store()
+        .transaction(|tx| {
+            tx.put(
+                b"\x82worm_lock/legacy-json",
+                br#"{"lock_id":"legacy-json"}"#,
+            )
+        })
+        .unwrap();
+    assert!(matches!(
+        worm.get_worm_lock("legacy-json"),
+        Err(Error::Corruption(_))
+    ));
+    let mut corrupt_lock = lock_raw.as_slice().to_vec();
+    *corrupt_lock.last_mut().unwrap() ^= 0x80;
+    pool.raw_store()
+        .transaction(|tx| tx.put(b"\x82worm_lock/corrupt-trailer", &corrupt_lock))
+        .unwrap();
+    assert!(matches!(
+        worm.get_worm_lock("corrupt-trailer"),
         Err(Error::Corruption(_))
     ));
 }

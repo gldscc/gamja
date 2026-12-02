@@ -1,4 +1,5 @@
-//! Deterministic binary codecs (`RPM1`, `RSM1`, `RPD1`, `RPL1`) and key helpers for Tier 1/2 state.
+//! Deterministic sealed binary codecs (`RPM1`, `RSM1`, `RPD1`, `RPL1`) and key helpers
+//! for Tier 1/2 state built on [`model::binary`].
 
 use super::{
     MANIFEST_CODEC_MAGIC, MANIFEST_MUTATION_BYTES, MANIFEST_MUTATION_MAGIC, MAX_DOMAIN_ID_BYTES,
@@ -14,61 +15,11 @@ use contracts::replication::{
 };
 use model::{
     ChunkId, Error, Result,
-    binary::{read_bytes, read_u16_le, read_u64_be, read_u64_le},
+    binary::{
+        BLAKE3_TRAILER_LEN, BinaryReader, Endian, open_sealed_frame, read_bytes,
+        seal_versioned_frame,
+    },
 };
-
-struct BinaryReader<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-    label: &'static str,
-}
-
-impl<'a> BinaryReader<'a> {
-    fn new(bytes: &'a [u8], label: &'static str) -> Self {
-        Self {
-            bytes,
-            pos: 0,
-            label,
-        }
-    }
-
-    fn take(&mut self, len: usize) -> Result<&'a [u8]> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .filter(|&end| end <= self.bytes.len())
-            .ok_or_else(|| Error::Corruption(format!("truncated {}", self.label)))?;
-        let slice = &self.bytes[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
-        read_bytes::<N>(self.take(N)?)
-    }
-
-    fn u8(&mut self) -> Result<u8> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn u16(&mut self) -> Result<u16> {
-        Ok(u16::from_le_bytes(self.fixed::<2>()?))
-    }
-
-    fn u64(&mut self) -> Result<u64> {
-        Ok(u64::from_le_bytes(self.fixed::<8>()?))
-    }
-
-    fn finish(&self) -> Result<()> {
-        if self.pos != self.bytes.len() {
-            return Err(Error::Corruption(format!(
-                "trailing bytes in {}",
-                self.label
-            )));
-        }
-        Ok(())
-    }
-}
 
 pub(super) fn encode_manifest_mutation(
     segment: SegmentId,
@@ -83,23 +34,29 @@ pub(super) fn encode_manifest_mutation(
 }
 
 pub(super) fn decode_manifest_mutation(mutation: &[u8]) -> Result<(SegmentId, u64, u8)> {
-    if mutation.len() != MANIFEST_MUTATION_BYTES
-        || !mutation.starts_with(MANIFEST_MUTATION_MAGIC)
-        || !matches!(mutation[28], OP_PUT_MANIFEST | OP_DELETE_MANIFEST)
-    {
+    if mutation.len() != MANIFEST_MUTATION_BYTES {
         return Err(Error::Corruption(
             "invalid RPL1 stripe manifest mutation".into(),
         ));
     }
-    let segment = SegmentId(read_bytes::<16>(&mutation[4..20])?);
+    let mut r = BinaryReader::new(mutation, "RPL1 stripe manifest mutation");
+    r.expect_magic(MANIFEST_MUTATION_MAGIC)?;
+    let segment = SegmentId(r.read_bytes::<16>()?);
     segment.validate()?;
-    let manifest_epoch = read_u64_be(&mutation[20..28])?;
+    let manifest_epoch = r.read_u64_be()?;
     if manifest_epoch == 0 {
         return Err(Error::Corruption(
             "RPL1 stripe manifest epoch must be nonzero".into(),
         ));
     }
-    Ok((segment, manifest_epoch, mutation[28]))
+    let op = r.read_u8()?;
+    if !matches!(op, OP_PUT_MANIFEST | OP_DELETE_MANIFEST) {
+        return Err(Error::Corruption(
+            "invalid RPL1 stripe manifest mutation".into(),
+        ));
+    }
+    r.finish()?;
+    Ok((segment, manifest_epoch, op))
 }
 
 pub(super) fn check_manifest_cas(
@@ -164,15 +121,22 @@ pub(super) fn decode_stripe_key(key: &[u8]) -> Result<SegmentId> {
 
 pub(super) fn encode_meta(meta: &ReplMeta) -> Result<[u8; META_BINARY_BYTES]> {
     meta.validate()?;
-    let mut out = [0u8; META_BINARY_BYTES];
-    out[0..4].copy_from_slice(META_CODEC_MAGIC);
-    out[4..6].copy_from_slice(&meta.version.to_le_bytes());
-    out[6..22].copy_from_slice(&meta.group.0);
-    out[22..38].copy_from_slice(&meta.replica.0);
-    out[38..46].copy_from_slice(&meta.current_term.0.to_le_bytes());
-    out[46..54].copy_from_slice(&meta.committed_order.to_le_bytes());
-    out[54..62].copy_from_slice(&meta.committed_term.0.to_le_bytes());
-    Ok(out)
+    let body_len = META_BINARY_BYTES - META_CODEC_MAGIC.len() - 2 - BLAKE3_TRAILER_LEN;
+    let frame = seal_versioned_frame(
+        META_CODEC_MAGIC,
+        meta.version,
+        Endian::Little,
+        body_len,
+        |w| {
+            w.write_bytes(&meta.group.0);
+            w.write_bytes(&meta.replica.0);
+            w.write_u64_le(meta.current_term.0);
+            w.write_u64_le(meta.committed_order);
+            w.write_u64_le(meta.committed_term.0);
+            Ok(())
+        },
+    )?;
+    read_bytes::<META_BINARY_BYTES>(&frame)
 }
 
 pub(super) fn decode_meta(bytes: &[u8]) -> Result<ReplMeta> {
@@ -181,19 +145,22 @@ pub(super) fn decode_meta(bytes: &[u8]) -> Result<ReplMeta> {
             "corrupt replication metadata: invalid binary length".into(),
         ));
     }
-    if &bytes[0..4] != META_CODEC_MAGIC {
-        return Err(Error::Corruption(
-            "corrupt replication metadata: invalid magic".into(),
-        ));
-    }
+    let mut r = open_sealed_frame(
+        bytes,
+        META_CODEC_MAGIC,
+        ReplMeta::VERSION,
+        Endian::Little,
+        "replication metadata",
+    )?;
     let meta = ReplMeta {
-        version: read_u16_le(&bytes[4..6])?,
-        group: ReplicaGroupId(read_bytes::<16>(&bytes[6..22])?),
-        replica: ReplicaId(read_bytes::<16>(&bytes[22..38])?),
-        current_term: AuthorityTerm(read_u64_le(&bytes[38..46])?),
-        committed_order: read_u64_le(&bytes[46..54])?,
-        committed_term: AuthorityTerm(read_u64_le(&bytes[54..62])?),
+        version: ReplMeta::VERSION,
+        group: ReplicaGroupId(r.read_bytes::<16>()?),
+        replica: ReplicaId(r.read_bytes::<16>()?),
+        current_term: AuthorityTerm(r.read_u64_le()?),
+        committed_order: r.read_u64_le()?,
+        committed_term: AuthorityTerm(r.read_u64_le()?),
     };
+    r.finish()?;
     meta.validate()?;
     Ok(meta)
 }
@@ -209,61 +176,68 @@ pub(super) fn encode_manifest(manifest: &StripeManifest) -> Result<Vec<u8>> {
         .iter()
         .map(|s| 1 + 16 + 2 + s.node.len() + 32)
         .sum();
-    let total_len = 4 + 2 + 16 + 16 + 8 + scheme_bytes + 8 + 8 + 32 + 1 + 1 + 1 + shards_bytes;
+    let body_len = 16 + 16 + 8 + scheme_bytes + 8 + 8 + 32 + 1 + 1 + 1 + shards_bytes;
+    let total_len = MANIFEST_CODEC_MAGIC.len() + 2 + body_len + BLAKE3_TRAILER_LEN;
     if total_len > MAX_MANIFEST_BYTES {
         return Err(Error::InvalidArgument(
             "serialized stripe manifest exceeds 64 KiB bound",
         ));
     }
-    let mut out = Vec::with_capacity(total_len);
-    out.extend_from_slice(MANIFEST_CODEC_MAGIC);
-    out.extend_from_slice(&manifest.version.to_le_bytes());
-    out.extend_from_slice(&manifest.segment.0);
-    out.extend_from_slice(&manifest.group.0);
-    out.extend_from_slice(&manifest.manifest_epoch.to_le_bytes());
-    match manifest.scheme {
-        ErasureScheme::Rs {
-            data_shards,
-            parity_shards,
-        } => {
-            out.push(0);
-            out.push(data_shards);
-            out.push(parity_shards);
-        }
-        ErasureScheme::Lrc {
-            data_shards,
-            local_parities,
-            global_parities,
-        } => {
-            out.push(1);
-            out.push(data_shards);
-            out.push(local_parities);
-            out.push(global_parities);
-        }
-    }
-    out.extend_from_slice(&manifest.segment_bytes.to_le_bytes());
-    out.extend_from_slice(&manifest.shard_bytes.to_le_bytes());
-    out.extend_from_slice(manifest.segment_digest.as_bytes());
-    out.push(match manifest.state {
-        StripeState::Sealed => 0,
-        StripeState::Repairing => 1,
-        StripeState::Retired => 2,
-    });
-    out.push(u8::from(manifest.hot_local_released));
-    out.push(
-        u8::try_from(manifest.shards.len()).map_err(|_| {
-            Error::InvalidArgument("stripe manifest shard placement count exceeds u8")
-        })?,
-    );
-    for placement in &manifest.shards {
-        out.push(placement.shard_index);
-        out.extend_from_slice(&placement.replica.0);
-        let node_len = u16::try_from(placement.node.len())
-            .map_err(|_| Error::InvalidArgument("stripe manifest node id exceeds u16"))?;
-        out.extend_from_slice(&node_len.to_le_bytes());
-        out.extend_from_slice(placement.node.as_bytes());
-        out.extend_from_slice(placement.digest.as_bytes());
-    }
+    let out = seal_versioned_frame(
+        MANIFEST_CODEC_MAGIC,
+        manifest.version,
+        Endian::Little,
+        body_len,
+        |w| {
+            w.write_bytes(&manifest.segment.0);
+            w.write_bytes(&manifest.group.0);
+            w.write_u64_le(manifest.manifest_epoch);
+            match manifest.scheme {
+                ErasureScheme::Rs {
+                    data_shards,
+                    parity_shards,
+                } => {
+                    w.write_u8(0);
+                    w.write_u8(data_shards);
+                    w.write_u8(parity_shards);
+                }
+                ErasureScheme::Lrc {
+                    data_shards,
+                    local_parities,
+                    global_parities,
+                } => {
+                    w.write_u8(1);
+                    w.write_u8(data_shards);
+                    w.write_u8(local_parities);
+                    w.write_u8(global_parities);
+                }
+            }
+            w.write_u64_le(manifest.segment_bytes);
+            w.write_u64_le(manifest.shard_bytes);
+            w.write_bytes(manifest.segment_digest.as_bytes());
+            w.write_u8(match manifest.state {
+                StripeState::Sealed => 0,
+                StripeState::Repairing => 1,
+                StripeState::Retired => 2,
+            });
+            w.write_bool(manifest.hot_local_released);
+            w.write_u8(u8::try_from(manifest.shards.len()).map_err(|_| {
+                Error::InvalidArgument("stripe manifest shard placement count exceeds u8")
+            })?);
+            for placement in &manifest.shards {
+                w.write_u8(placement.shard_index);
+                w.write_bytes(&placement.replica.0);
+                w.write_str_u16(
+                    &placement.node,
+                    MAX_DOMAIN_ID_BYTES,
+                    "stripe manifest node",
+                    Endian::Little,
+                )?;
+                w.write_bytes(placement.digest.as_bytes());
+            }
+            Ok(())
+        },
+    )?;
     debug_assert_eq!(out.len(), total_len);
     Ok(out)
 }
@@ -274,30 +248,25 @@ pub(super) fn decode_manifest(bytes: &[u8]) -> Result<StripeManifest> {
             "stripe manifest exceeds 64 KiB bound".into(),
         ));
     }
-    let mut r = BinaryReader::new(bytes, "stripe manifest");
-    if &r.fixed::<4>()? != MANIFEST_CODEC_MAGIC {
-        return Err(Error::Corruption(
-            "corrupt stripe manifest: invalid magic".into(),
-        ));
-    }
-    let version = r.u16()?;
-    if version != StripeManifest::VERSION {
-        return Err(Error::Corruption(
-            "unsupported stripe manifest binary version".into(),
-        ));
-    }
-    let segment = SegmentId(r.fixed::<16>()?);
-    let group = ReplicaGroupId(r.fixed::<16>()?);
-    let manifest_epoch = r.u64()?;
-    let scheme = match r.u8()? {
+    let mut r = open_sealed_frame(
+        bytes,
+        MANIFEST_CODEC_MAGIC,
+        StripeManifest::VERSION,
+        Endian::Little,
+        "stripe manifest",
+    )?;
+    let segment = SegmentId(r.read_bytes::<16>()?);
+    let group = ReplicaGroupId(r.read_bytes::<16>()?);
+    let manifest_epoch = r.read_u64_le()?;
+    let scheme = match r.read_u8()? {
         0 => ErasureScheme::Rs {
-            data_shards: r.u8()?,
-            parity_shards: r.u8()?,
+            data_shards: r.read_u8()?,
+            parity_shards: r.read_u8()?,
         },
         1 => ErasureScheme::Lrc {
-            data_shards: r.u8()?,
-            local_parities: r.u8()?,
-            global_parities: r.u8()?,
+            data_shards: r.read_u8()?,
+            local_parities: r.read_u8()?,
+            global_parities: r.read_u8()?,
         },
         _ => {
             return Err(Error::Corruption(
@@ -306,10 +275,10 @@ pub(super) fn decode_manifest(bytes: &[u8]) -> Result<StripeManifest> {
         }
     };
     scheme.validate()?;
-    let segment_bytes = r.u64()?;
-    let shard_bytes = r.u64()?;
-    let segment_digest = ShardDigest(ChunkId(r.fixed::<32>()?));
-    let state = match r.u8()? {
+    let segment_bytes = r.read_u64_le()?;
+    let shard_bytes = r.read_u64_le()?;
+    let segment_digest = ShardDigest(ChunkId(r.read_bytes::<32>()?));
+    let state = match r.read_u8()? {
         0 => StripeState::Sealed,
         1 => StripeState::Repairing,
         2 => StripeState::Retired,
@@ -319,16 +288,8 @@ pub(super) fn decode_manifest(bytes: &[u8]) -> Result<StripeManifest> {
             ));
         }
     };
-    let hot_local_released = match r.u8()? {
-        0 => false,
-        1 => true,
-        _ => {
-            return Err(Error::Corruption(
-                "corrupt stripe manifest: invalid hot_local_released flag".into(),
-            ));
-        }
-    };
-    let shard_count = usize::from(r.u8()?);
+    let hot_local_released = r.read_bool()?;
+    let shard_count = usize::from(r.read_u8()?);
     if shard_count > MAX_SHARDS_PER_STRIPE || shard_count != scheme.total_shards() {
         return Err(Error::Corruption(
             "corrupt stripe manifest: shard count out of bounds".into(),
@@ -336,31 +297,25 @@ pub(super) fn decode_manifest(bytes: &[u8]) -> Result<StripeManifest> {
     }
     let mut shards = Vec::with_capacity(shard_count);
     for _ in 0..shard_count {
-        let shard_index = r.u8()?;
-        let replica = ReplicaId(r.fixed::<16>()?);
-        let node_len = usize::from(r.u16()?);
-        if node_len == 0 || node_len > MAX_DOMAIN_ID_BYTES {
+        let shard_index = r.read_u8()?;
+        let replica = ReplicaId(r.read_bytes::<16>()?);
+        let node = r.read_str_u16(MAX_DOMAIN_ID_BYTES, "node", Endian::Little)?;
+        if node.is_empty() {
             return Err(Error::Corruption(
-                "corrupt stripe manifest: node identifier length out of bounds".into(),
+                "corrupt stripe manifest: empty node identifier".into(),
             ));
         }
-        let node_bytes = r.take(node_len)?;
-        let node = std::str::from_utf8(node_bytes)
-            .map_err(|_| {
-                Error::Corruption("corrupt stripe manifest: invalid UTF-8 node id".into())
-            })?
-            .to_owned();
-        let digest = ShardDigest(ChunkId(r.fixed::<32>()?));
+        let digest = ShardDigest(ChunkId(r.read_bytes::<32>()?));
         shards.push(ShardPlacement {
             shard_index,
             replica,
-            node,
+            node: node.to_owned(),
             digest,
         });
     }
     r.finish()?;
     let manifest = StripeManifest {
-        version,
+        version: StripeManifest::VERSION,
         segment,
         group,
         manifest_epoch,
@@ -410,22 +365,30 @@ pub(super) fn encode_pending_delete(
     record: &StoredPendingShardDelete,
 ) -> Result<[u8; PENDING_DELETE_BINARY_BYTES]> {
     record.entry.validate()?;
-    let mut out = [0u8; PENDING_DELETE_BINARY_BYTES];
-    out[0..4].copy_from_slice(PENDING_DELETE_CODEC_MAGIC);
-    out[4..6].copy_from_slice(&PENDING_DELETE_CODEC_VERSION.to_le_bytes());
-    out[6..22].copy_from_slice(&record.entry.key.segment.0);
-    out[22] = record.entry.key.shard_index;
-    out[23..39].copy_from_slice(&record.entry.target_replica.0);
-    out[39..47].copy_from_slice(&record.entry.enqueued_at_ms.to_le_bytes());
-    out[47..55].copy_from_slice(&record.entry.grace_until_ms.to_le_bytes());
-    out[55] = match record.entry.reason {
-        OrphanReason::HealerRelocated => 0,
-        OrphanReason::StripeRetired => 1,
-        OrphanReason::ManifestSuperseded => 2,
-        OrphanReason::ReverseScrub => 3,
-    };
-    out[56..64].copy_from_slice(&record.shard_bytes.to_le_bytes());
-    Ok(out)
+    let body_len =
+        PENDING_DELETE_BINARY_BYTES - PENDING_DELETE_CODEC_MAGIC.len() - 2 - BLAKE3_TRAILER_LEN;
+    let frame = seal_versioned_frame(
+        PENDING_DELETE_CODEC_MAGIC,
+        PENDING_DELETE_CODEC_VERSION,
+        Endian::Little,
+        body_len,
+        |w| {
+            w.write_bytes(&record.entry.key.segment.0);
+            w.write_u8(record.entry.key.shard_index);
+            w.write_bytes(&record.entry.target_replica.0);
+            w.write_u64_le(record.entry.enqueued_at_ms);
+            w.write_u64_le(record.entry.grace_until_ms);
+            w.write_u8(match record.entry.reason {
+                OrphanReason::HealerRelocated => 0,
+                OrphanReason::StripeRetired => 1,
+                OrphanReason::ManifestSuperseded => 2,
+                OrphanReason::ReverseScrub => 3,
+            });
+            w.write_u64_le(record.shard_bytes);
+            Ok(())
+        },
+    )?;
+    read_bytes::<PENDING_DELETE_BINARY_BYTES>(&frame)
 }
 
 pub(super) fn decode_pending_delete(bytes: &[u8]) -> Result<StoredPendingShardDelete> {
@@ -434,18 +397,19 @@ pub(super) fn decode_pending_delete(bytes: &[u8]) -> Result<StoredPendingShardDe
             "corrupt pending shard delete: invalid binary length".into(),
         ));
     }
-    if &bytes[0..4] != PENDING_DELETE_CODEC_MAGIC {
-        return Err(Error::Corruption(
-            "corrupt pending shard delete: invalid magic".into(),
-        ));
-    }
-    let version = read_u16_le(&bytes[4..6])?;
-    if version != PENDING_DELETE_CODEC_VERSION {
-        return Err(Error::Corruption(
-            "unsupported pending shard delete binary version".into(),
-        ));
-    }
-    let reason = match bytes[55] {
+    let mut r = open_sealed_frame(
+        bytes,
+        PENDING_DELETE_CODEC_MAGIC,
+        PENDING_DELETE_CODEC_VERSION,
+        Endian::Little,
+        "pending shard delete",
+    )?;
+    let segment = SegmentId(r.read_bytes::<16>()?);
+    let shard_index = r.read_u8()?;
+    let target_replica = ReplicaId(r.read_bytes::<16>()?);
+    let enqueued_at_ms = r.read_u64_le()?;
+    let grace_until_ms = r.read_u64_le()?;
+    let reason = match r.read_u8()? {
         0 => OrphanReason::HealerRelocated,
         1 => OrphanReason::StripeRetired,
         2 => OrphanReason::ManifestSuperseded,
@@ -456,18 +420,20 @@ pub(super) fn decode_pending_delete(bytes: &[u8]) -> Result<StoredPendingShardDe
             ));
         }
     };
+    let shard_bytes = r.read_u64_le()?;
+    r.finish()?;
     let record = StoredPendingShardDelete {
         entry: PendingShardDelete {
             key: ShardKey {
-                segment: SegmentId(read_bytes::<16>(&bytes[6..22])?),
-                shard_index: bytes[22],
+                segment,
+                shard_index,
             },
-            target_replica: ReplicaId(read_bytes::<16>(&bytes[23..39])?),
-            enqueued_at_ms: read_u64_le(&bytes[39..47])?,
-            grace_until_ms: read_u64_le(&bytes[47..55])?,
+            target_replica,
+            enqueued_at_ms,
+            grace_until_ms,
             reason,
         },
-        shard_bytes: read_u64_le(&bytes[56..64])?,
+        shard_bytes,
     };
     record.entry.validate()?;
     Ok(record)

@@ -132,8 +132,7 @@ pub(super) fn list_worm_locks_from_snapshot(snap: &Snapshot) -> Result<Vec<WormL
             if !key.starts_with(WORM_LOCK_PREFIX) {
                 return Ok(out);
             }
-            let record: WormLockRecord = serde_json::from_slice(value)
-                .map_err(|_| Error::Corruption("corrupt WORM lock record".into()))?;
+            let record = super::codec::decode_worm_lock(value)?;
             out.push(record);
         }
         cursor = page.next_cursor.clone();

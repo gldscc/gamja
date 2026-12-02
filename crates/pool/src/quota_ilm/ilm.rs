@@ -1,3 +1,5 @@
+use crate::PoolStorageAccess;
+use model::Result;
 use serde::{Deserialize, Serialize};
 
 pub const MS_PER_DAY: u64 = 86_400_000;
@@ -92,6 +94,20 @@ impl IlmEvaluator {
         sort_planned_actions(&mut plan.to_cold);
         sort_planned_actions(&mut plan.to_expire);
         plan
+    }
+
+    /// Evaluate lifecycle rules through a [`PoolStorageAccess`] port, skipping background
+    /// lifecycle planning while the underlying pool storage is fenced or draining.
+    pub fn evaluate_for_storage(
+        storage: &dyn PoolStorageAccess,
+        rules: &[IlmRule],
+        objects: &[IlmObject],
+        now_ms: u64,
+    ) -> Result<IlmPlan> {
+        if storage.is_fenced() || storage.is_draining() {
+            return Ok(IlmPlan::default());
+        }
+        Ok(Self::evaluate(rules, objects, now_ms))
     }
 }
 
