@@ -94,41 +94,12 @@ impl ResolvedBranchView {
     }
 
     pub(crate) fn decode_row(&self, snap: &Snapshot, raw: &[u8]) -> Result<Item> {
-        let (&tag, rest) = raw
-            .split_first()
-            .ok_or_else(|| corrupt("empty stored branch row"))?;
-        match tag {
-            ROW_TAG_INLINE => decode_item_bytes(rest),
-            ROW_TAG_OVERFLOW => {
-                let (addr, len) = parse_overflow_ptr(rest)?;
-                let mut buf = vec![0u8; len];
-                snap.read_bytes(addr, &mut buf)?;
-                decode_item_bytes(&buf)
-            }
-            ROW_TAG_CHUNKED => {
-                if rest.len() < 48 {
-                    return Err(corrupt("invalid chunked branch row pointer"));
-                }
-                let table_id = TableId(model::binary::read_u64_be(&rest[..8])?);
-                let total_len = model::binary::read_u32_be(&rest[8..12])? as usize;
-                let chunk_count = model::binary::read_u32_be(&rest[12..16])?;
-                let mut key_hash = [0u8; 32];
-                key_hash.copy_from_slice(&rest[16..48]);
-                let mut buf = Vec::with_capacity(total_len);
-                for idx in 0..chunk_count {
-                    let ckey = branch_blob_chunk_key(table_id, &key_hash, idx)?;
-                    let chunk = self
-                        .get_key(snap, &ckey)?
-                        .ok_or_else(|| corrupt("missing branch blob chunk"))?;
-                    buf.extend_from_slice(&chunk);
-                }
-                if buf.len() != total_len {
-                    return Err(corrupt("branch chunked row length mismatch"));
-                }
-                decode_item_bytes(&buf)
-            }
-            _ => Err(corrupt("unknown stored branch row tag")),
-        }
+        decode_branch_row(
+            &mut (self, snap),
+            raw,
+            |(_, snap), addr, buf| snap.read_bytes(addr, buf),
+            |(view, snap), ckey| view.get_key(snap, ckey),
+        )
     }
 
     pub(crate) fn scan_merged_range(
@@ -220,6 +191,53 @@ impl ResolvedBranchView {
         }
         Ok(())
     }
+}
+
+pub(super) fn decode_branch_row<C: ?Sized>(
+    ctx: &mut C,
+    raw: &[u8],
+    read_overflow: impl FnOnce(&mut C, volume::Address, &mut [u8]) -> Result<()>,
+    mut get_chunk: impl FnMut(&mut C, &[u8]) -> Result<Option<Bytes>>,
+) -> Result<Item> {
+    let (&tag, rest) = raw
+        .split_first()
+        .ok_or_else(|| corrupt("empty stored branch row"))?;
+    match tag {
+        ROW_TAG_INLINE => decode_item_bytes(rest),
+        ROW_TAG_OVERFLOW => {
+            let (addr, len) = parse_overflow_ptr(rest)?;
+            let mut buf = vec![0u8; len];
+            read_overflow(ctx, addr, &mut buf)?;
+            decode_item_bytes(&buf)
+        }
+        ROW_TAG_CHUNKED => decode_chunked_branch_row(ctx, rest, &mut get_chunk),
+        _ => Err(corrupt("unknown stored branch row tag")),
+    }
+}
+
+fn decode_chunked_branch_row<C: ?Sized>(
+    ctx: &mut C,
+    rest: &[u8],
+    get_chunk: &mut impl FnMut(&mut C, &[u8]) -> Result<Option<Bytes>>,
+) -> Result<Item> {
+    if rest.len() < 48 {
+        return Err(corrupt("invalid chunked branch row pointer"));
+    }
+    let table_id = TableId(model::binary::read_u64_be(&rest[..8])?);
+    let total_len = model::binary::read_u32_be(&rest[8..12])? as usize;
+    let chunk_count = model::binary::read_u32_be(&rest[12..16])?;
+    let mut key_hash = [0u8; 32];
+    key_hash.copy_from_slice(&rest[16..48]);
+    let mut buf = Vec::with_capacity(total_len);
+    for idx in 0..chunk_count {
+        let ckey = branch_blob_chunk_key(table_id, &key_hash, idx)?;
+        let chunk = get_chunk(ctx, &ckey)?.ok_or_else(|| corrupt("missing branch blob chunk"))?;
+        buf.extend_from_slice(&chunk);
+    }
+    if buf.len() != total_len {
+        return Err(corrupt("branch chunked row length mismatch"));
+    }
+    decode_item_bytes(&buf)
 }
 
 fn read_base_at(snap: &Snapshot, as_of_gen: u64, key: &[u8]) -> Result<Option<Bytes>> {

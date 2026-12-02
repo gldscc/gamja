@@ -3,7 +3,6 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    cell::RefCell,
     collections::VecDeque,
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
@@ -14,6 +13,7 @@ use super::{
     CentroidDirectory, PostingListId,
     cascade::CascadeStats,
     list::PostingList,
+    loader::PostingListLoader,
     search::{
         SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_spfresh_with_cascade,
     },
@@ -155,14 +155,12 @@ impl MicroBatchFusion {
         query: &[f32],
         params: SearchParams,
         candidate_lists: Option<&[PostingListId]>,
-        mut load_list: L,
+        load_list: L,
     ) -> BatchItemResult
     where
         L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
     {
-        let dim = dir.config.dim;
-        let loaded_lists: RefCell<model::IntHashMap<PostingListId, Arc<PostingList>>> =
-            RefCell::new(model::IntHashMap::default());
+        let loader = PostingListLoader::new(dir.config.dim, load_list);
         self.search_with_rerank(
             SpfreshSearchCtx {
                 dir,
@@ -171,24 +169,8 @@ impl MicroBatchFusion {
                 candidate_lists,
             },
             None,
-            |list_id| {
-                let list = load_list(list_id)?;
-                loaded_lists.borrow_mut().insert(list_id, Arc::clone(&list));
-                Ok(list)
-            },
-            |targets, out_f32| {
-                let lists = loaded_lists.borrow();
-                for (idx, &(list_id, slot, record_id)) in targets.iter().enumerate() {
-                    let list = lists.get(&list_id).ok_or(Error::NotFound)?;
-                    if list.record_ids.get(slot) != Some(&record_id) {
-                        return Err(Error::Corruption(format!(
-                            "rerank slot mismatch for list {list_id} slot {slot}"
-                        )));
-                    }
-                    list.extract_raw_f32(slot, &mut out_f32[idx * dim..(idx + 1) * dim])?;
-                }
-                Ok(())
-            },
+            |list_id| loader.load(list_id),
+            |targets, out_f32| loader.fetch_rerank(targets, out_f32),
         )
     }
 

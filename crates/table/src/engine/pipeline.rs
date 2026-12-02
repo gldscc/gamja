@@ -19,8 +19,25 @@ use contracts::table::{
     PutItemReq, PutItemResp, TableId, TableKey, TableSchema, UpdateItemReq, UpdateItemResp,
 };
 use model::{Error, Result};
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 use volume::Snapshot;
+
+pub(crate) struct PreparedPut<'a> {
+    pub schema: Arc<TableSchema>,
+    pub key: TableKey,
+    pub cond: Option<CompiledCondition<'a>>,
+}
+
+pub(crate) struct PreparedUpdate<'a> {
+    pub schema: Arc<TableSchema>,
+    pub compiled_update: CompiledUpdate<'a>,
+    pub cond: Option<CompiledCondition<'a>>,
+}
+
+pub(crate) struct PreparedDelete<'a> {
+    pub schema: Arc<TableSchema>,
+    pub cond: Option<CompiledCondition<'a>>,
+}
 
 fn load_existing_row(
     tx: &TableWriteTx,
@@ -33,8 +50,8 @@ fn load_existing_row(
     })
 }
 
-fn check_condition(
-    cond: Option<&CompiledCondition>,
+pub(crate) fn check_condition(
+    cond: Option<&CompiledCondition<'_>>,
     old_item: Option<&Item>,
     failure_msg: &str,
 ) -> Result<()> {
@@ -81,15 +98,70 @@ fn resolve_batch_op<'a>(
 }
 
 impl TableEngine {
-    pub(crate) fn put_item_impl(&self, req: &PutItemReq) -> Result<PutItemResp> {
+    pub(crate) fn prepare_get_item(&self, req: &GetItemReq) -> Result<Option<CompiledProjection>> {
+        req.validate()?;
+        let schema = self.get_table_schema(req.table_id)?;
+        validate_key_against_schema(&req.key, &schema.key_schema)?;
+        if req.consistent_read {
+            let pk_ord = req.key.pk.encode_order_key()?;
+            self.bridge.read_fence(req.table_id, Some(&pk_ord))?;
+        }
+        req.projection_expr
+            .as_deref()
+            .map(|p| CompiledProjection::compile(p, &req.expr_attr_names))
+            .transpose()
+    }
+
+    pub(crate) fn prepare_put_item<'a>(&self, req: &'a PutItemReq) -> Result<PreparedPut<'a>> {
         req.validate()?;
         let schema = self.get_table_schema(req.table_id)?;
         let key = TableKey::from_item(&req.item, &schema.key_schema)?;
+        validate_key_against_schema(&key, &schema.key_schema)?;
         let cond = req
             .condition
             .as_ref()
             .map(CompiledCondition::compile)
             .transpose()?;
+        Ok(PreparedPut { schema, key, cond })
+    }
+
+    pub(crate) fn prepare_update_item<'a>(
+        &self,
+        req: &'a UpdateItemReq,
+    ) -> Result<PreparedUpdate<'a>> {
+        req.validate()?;
+        let schema = self.get_table_schema(req.table_id)?;
+        validate_key_against_schema(&req.key, &schema.key_schema)?;
+        let compiled_update = CompiledUpdate::compile(&req.update)?;
+        let cond = req
+            .condition
+            .as_ref()
+            .map(CompiledCondition::compile)
+            .transpose()?;
+        Ok(PreparedUpdate {
+            schema,
+            compiled_update,
+            cond,
+        })
+    }
+
+    pub(crate) fn prepare_delete_item<'a>(
+        &self,
+        req: &'a DeleteItemReq,
+    ) -> Result<PreparedDelete<'a>> {
+        req.validate()?;
+        let schema = self.get_table_schema(req.table_id)?;
+        validate_key_against_schema(&req.key, &schema.key_schema)?;
+        let cond = req
+            .condition
+            .as_ref()
+            .map(CompiledCondition::compile)
+            .transpose()?;
+        Ok(PreparedDelete { schema, cond })
+    }
+
+    pub(crate) fn put_item_impl(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        let PreparedPut { key, cond, .. } = self.prepare_put_item(req)?;
 
         let ctx = WriteContext {
             table_id: req.table_id,
@@ -130,18 +202,7 @@ impl TableEngine {
     }
 
     pub(crate) fn get_item_impl(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        req.validate()?;
-        let schema = self.get_table_schema(req.table_id)?;
-        validate_key_against_schema(&req.key, &schema.key_schema)?;
-        if req.consistent_read {
-            let pk_ord = req.key.pk.encode_order_key()?;
-            self.bridge.read_fence(req.table_id, Some(&pk_ord))?;
-        }
-        let proj = req
-            .projection_expr
-            .as_deref()
-            .map(|p| CompiledProjection::compile(p, &req.expr_attr_names))
-            .transpose()?;
+        let proj = self.prepare_get_item(req)?;
 
         let snap = self.store.snapshot()?;
         enforce_split_range_snapshot(&snap, req.table_id, &req.key.pk)?;
@@ -151,15 +212,11 @@ impl TableEngine {
     }
 
     pub(crate) fn update_item_impl(&self, req: &UpdateItemReq) -> Result<UpdateItemResp> {
-        req.validate()?;
-        let schema = self.get_table_schema(req.table_id)?;
-        validate_key_against_schema(&req.key, &schema.key_schema)?;
-        let compiled_update = CompiledUpdate::compile(&req.update)?;
-        let cond = req
-            .condition
-            .as_ref()
-            .map(CompiledCondition::compile)
-            .transpose()?;
+        let PreparedUpdate {
+            compiled_update,
+            cond,
+            ..
+        } = self.prepare_update_item(req)?;
 
         let ctx = WriteContext {
             table_id: req.table_id,
@@ -206,14 +263,7 @@ impl TableEngine {
     }
 
     pub(crate) fn delete_item_impl(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
-        req.validate()?;
-        let schema = self.get_table_schema(req.table_id)?;
-        validate_key_against_schema(&req.key, &schema.key_schema)?;
-        let cond = req
-            .condition
-            .as_ref()
-            .map(CompiledCondition::compile)
-            .transpose()?;
+        let PreparedDelete { cond, .. } = self.prepare_delete_item(req)?;
 
         let ctx = WriteContext {
             table_id: req.table_id,

@@ -10,6 +10,7 @@ pub mod cascade;
 pub mod codec;
 pub mod lire;
 pub mod list;
+pub mod loader;
 pub mod microbatch;
 pub mod search;
 
@@ -20,6 +21,7 @@ pub use lire::{
     apply_mutations,
 };
 pub use list::{PostingList, PostingListAppendScratch};
+pub use loader::PostingListLoader;
 pub use microbatch::{FusionScheduler, MicroBatchConfig, MicroBatchFusion, MicroBatchStats};
 pub use search::{
     SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_spfresh,

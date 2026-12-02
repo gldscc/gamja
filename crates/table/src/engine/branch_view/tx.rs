@@ -1,21 +1,21 @@
 //! Transaction-scoped branch overlay reads, row decoding, and mutation transitions.
 
-use super::keys::{
-    OVERLAY_TOMBSTONE, branch_blob_chunk_key, branch_hist_key, branch_hist_prefix, branch_meta_key,
-    branch_overlay_key, branch_state_key, decode_branch_ref, decode_overlay_value,
-    decode_overlay_value_owner, encode_branch_ref, encode_live_overlay,
+use super::{
+    decode_branch_row,
+    keys::{
+        OVERLAY_TOMBSTONE, branch_blob_chunk_key, branch_hist_key, branch_hist_prefix,
+        branch_meta_key, branch_overlay_key, branch_state_key, decode_branch_ref,
+        decode_overlay_value, decode_overlay_value_owner, encode_branch_ref, encode_live_overlay,
+    },
 };
 use crate::{
-    engine::codec::{
-        INLINE_ROW_LIMIT, ROW_TAG_CHUNKED, ROW_TAG_INLINE, ROW_TAG_OVERFLOW, corrupt,
-        decode_item_bytes, encode_lsi_value, parse_overflow_ptr,
-    },
+    engine::codec::{INLINE_ROW_LIMIT, ROW_TAG_CHUNKED, ROW_TAG_INLINE, encode_lsi_value},
     keys,
 };
 use bytes::Bytes;
 use contracts::{
     branch::{BranchId, BranchSelector, BranchStatus},
-    table::{Item, TableId, TableKey, TableSchema, encode_item_into},
+    table::{Item, TableKey, TableSchema, encode_item_into},
 };
 use model::{Error, Result};
 use volume::Transaction;
@@ -72,40 +72,12 @@ pub(crate) fn decode_row_in_tx(
     as_of_gen: u64,
     raw: &[u8],
 ) -> Result<Item> {
-    let (&tag, rest) = raw
-        .split_first()
-        .ok_or_else(|| corrupt("empty stored branch row"))?;
-    match tag {
-        ROW_TAG_INLINE => decode_item_bytes(rest),
-        ROW_TAG_OVERFLOW => {
-            let (addr, len) = parse_overflow_ptr(rest)?;
-            let mut buf = vec![0u8; len];
-            tx.read_bytes(addr, &mut buf)?;
-            decode_item_bytes(&buf)
-        }
-        ROW_TAG_CHUNKED => {
-            if rest.len() < 48 {
-                return Err(corrupt("invalid chunked branch row pointer"));
-            }
-            let table_id = TableId(model::binary::read_u64_be(&rest[..8])?);
-            let total_len = model::binary::read_u32_be(&rest[8..12])? as usize;
-            let chunk_count = model::binary::read_u32_be(&rest[12..16])?;
-            let mut key_hash = [0u8; 32];
-            key_hash.copy_from_slice(&rest[16..48]);
-            let mut buf = Vec::with_capacity(total_len);
-            for idx in 0..chunk_count {
-                let ckey = branch_blob_chunk_key(table_id, &key_hash, idx)?;
-                let chunk = get_key_in_tx(tx, chain, as_of_gen, &ckey)?
-                    .ok_or_else(|| corrupt("missing branch blob chunk"))?;
-                buf.extend_from_slice(&chunk);
-            }
-            if buf.len() != total_len {
-                return Err(corrupt("branch chunked row length mismatch"));
-            }
-            decode_item_bytes(&buf)
-        }
-        _ => Err(corrupt("unknown stored branch row tag")),
-    }
+    decode_branch_row(
+        tx,
+        raw,
+        |tx, addr, buf| tx.read_bytes(addr, buf),
+        |tx, ckey| get_key_in_tx(tx, chain, as_of_gen, ckey),
+    )
 }
 
 fn write_overlay_kv(

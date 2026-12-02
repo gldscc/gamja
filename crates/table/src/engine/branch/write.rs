@@ -9,20 +9,21 @@ use crate::{
             encode_live_overlay, get_key_in_tx, is_main_latest_context, is_main_latest_selector,
             require_writable_branch, selector_from_context,
         },
-        projection::{enforce_split_range_snapshot, validate_key_against_schema},
+        pipeline::{PreparedDelete, PreparedPut, PreparedUpdate, check_condition},
+        projection::enforce_split_range_snapshot,
     },
-    expr::{CompiledCondition, CompiledUpdate, compute_put_delete_return},
+    expr::{CompiledCondition, compute_put_delete_return},
     keys,
 };
 use contracts::{
     branch::BranchSelector,
     table::{
-        DeleteItemReq, DeleteItemResp, PutItemReq, PutItemResp, TABLE_KEY_PREFIX,
-        TableBranchContext, TableKey, UpdateItemReq, UpdateItemResp,
+        DeleteItemReq, DeleteItemResp, Item, PutItemReq, PutItemResp, TABLE_KEY_PREFIX,
+        TableBranchContext, TableId, TableKey, UpdateItemReq, UpdateItemResp,
     },
 };
 use model::{Error, Result};
-use volume::Snapshot;
+use volume::{Snapshot, Transaction};
 
 impl TableEngine {
     /// Record an explicit `as_of` millisecond timestamp pointing to the current `store.generation()`.
@@ -73,6 +74,34 @@ impl TableEngine {
         })
     }
 
+    fn execute_branch_item_write<T>(
+        &self,
+        table_id: TableId,
+        key: &TableKey,
+        sel: &BranchSelector,
+        cond: Option<&CompiledCondition<'_>>,
+        cond_failure_msg: &str,
+        mut apply: impl FnMut(&mut Transaction<'_>, Option<&Item>) -> Result<T>,
+    ) -> Result<T> {
+        let _guard = self.lock_write_shard(table_id);
+        let snap = self.store.snapshot()?;
+        let view = ResolvedBranchView::open(&snap, sel)?;
+        enforce_split_range_snapshot(&snap, table_id, &key.pk)?;
+        drop(snap);
+
+        let returned = self.store.transaction_wait(self.write_timeout, |tx| {
+            let r_key = keys::row_key(table_id, key)?;
+            let old_item = match get_key_in_tx(tx, &view.chain, view.as_of_gen, &r_key)? {
+                Some(raw) => Some(decode_row_in_tx(tx, &view.chain, view.as_of_gen, &raw)?),
+                None => None,
+            };
+            check_condition(cond, old_item.as_ref(), cond_failure_msg)?;
+            apply(tx, old_item.as_ref())
+        })?;
+        self.record_write(table_id);
+        Ok(returned)
+    }
+
     pub fn put_item_branch(
         &self,
         req: &PutItemReq,
@@ -95,44 +124,19 @@ impl TableEngine {
         }
         let sel = selector.ok_or(Error::InvalidArgument("missing selector"))?;
         let branch_id = require_writable_branch(sel)?;
-        req.validate()?;
-        let schema = self.get_table_schema(req.table_id)?;
-        let key = TableKey::from_item(&req.item, &schema.key_schema)?;
-        validate_key_against_schema(&key, &schema.key_schema)?;
-        let cond = req
-            .condition
-            .as_ref()
-            .map(CompiledCondition::compile)
-            .transpose()?;
+        let PreparedPut { schema, key, cond } = self.prepare_put_item(req)?;
 
-        let _guard = self.lock_write_shard(req.table_id);
-        let snap = self.store.snapshot()?;
-        let view = ResolvedBranchView::open(&snap, sel)?;
-        enforce_split_range_snapshot(&snap, req.table_id, &key.pk)?;
-        drop(snap);
-
-        let returned = self.store.transaction_wait(self.write_timeout, |tx| {
-            let r_key = keys::row_key(req.table_id, &key)?;
-            let old_item = match get_key_in_tx(tx, &view.chain, view.as_of_gen, &r_key)? {
-                Some(raw) => Some(decode_row_in_tx(tx, &view.chain, view.as_of_gen, &raw)?),
-                None => None,
-            };
-            if let Some(c) = &cond
-                && !c.eval_opt(old_item.as_ref())?
-            {
-                return Err(Error::Conflict("conditional put check failed".into()));
-            }
-            apply_branch_transition(
-                tx,
-                &branch_id,
-                &schema,
-                &key,
-                old_item.as_ref(),
-                Some(&req.item),
-            )?;
-            compute_put_delete_return(req.return_values, old_item.as_ref(), Some(&req.item))
-        })?;
-        self.record_write(req.table_id);
+        let returned = self.execute_branch_item_write(
+            req.table_id,
+            &key,
+            sel,
+            cond.as_ref(),
+            "conditional put check failed",
+            |tx, old_item| {
+                apply_branch_transition(tx, &branch_id, &schema, &key, old_item, Some(&req.item))?;
+                compute_put_delete_return(req.return_values, old_item, Some(&req.item))
+            },
+        )?;
         Ok(PutItemResp {
             attributes: returned,
         })
@@ -160,50 +164,36 @@ impl TableEngine {
         }
         let sel = selector.ok_or(Error::InvalidArgument("missing selector"))?;
         let branch_id = require_writable_branch(sel)?;
-        req.validate()?;
-        let schema = self.get_table_schema(req.table_id)?;
-        validate_key_against_schema(&req.key, &schema.key_schema)?;
-        let compiled_update = CompiledUpdate::compile(&req.update)?;
-        let cond = req
-            .condition
-            .as_ref()
-            .map(CompiledCondition::compile)
-            .transpose()?;
+        let PreparedUpdate {
+            schema,
+            compiled_update,
+            cond,
+        } = self.prepare_update_item(req)?;
 
-        let _guard = self.lock_write_shard(req.table_id);
-        let snap = self.store.snapshot()?;
-        let view = ResolvedBranchView::open(&snap, sel)?;
-        enforce_split_range_snapshot(&snap, req.table_id, &req.key.pk)?;
-        drop(snap);
-
-        let returned = self.store.transaction_wait(self.write_timeout, |tx| {
-            let r_key = keys::row_key(req.table_id, &req.key)?;
-            let old_item = match get_key_in_tx(tx, &view.chain, view.as_of_gen, &r_key)? {
-                Some(raw) => Some(decode_row_in_tx(tx, &view.chain, view.as_of_gen, &raw)?),
-                None => None,
-            };
-            if let Some(c) = &cond
-                && !c.eval_opt(old_item.as_ref())?
-            {
-                return Err(Error::Conflict("conditional update check failed".into()));
-            }
-            let (new_item, returned) = compiled_update.apply(
-                old_item.as_ref(),
-                &req.key,
-                &schema.key_schema,
-                req.return_values,
-            )?;
-            apply_branch_transition(
-                tx,
-                &branch_id,
-                &schema,
-                &req.key,
-                old_item.as_ref(),
-                Some(&new_item),
-            )?;
-            Ok(returned)
-        })?;
-        self.record_write(req.table_id);
+        let returned = self.execute_branch_item_write(
+            req.table_id,
+            &req.key,
+            sel,
+            cond.as_ref(),
+            "conditional update check failed",
+            |tx, old_item| {
+                let (new_item, returned) = compiled_update.apply(
+                    old_item,
+                    &req.key,
+                    &schema.key_schema,
+                    req.return_values,
+                )?;
+                apply_branch_transition(
+                    tx,
+                    &branch_id,
+                    &schema,
+                    &req.key,
+                    old_item,
+                    Some(&new_item),
+                )?;
+                Ok(returned)
+            },
+        )?;
         Ok(UpdateItemResp {
             attributes: returned,
         })
@@ -231,45 +221,21 @@ impl TableEngine {
         }
         let sel = selector.ok_or(Error::InvalidArgument("missing selector"))?;
         let branch_id = require_writable_branch(sel)?;
-        req.validate()?;
-        let schema = self.get_table_schema(req.table_id)?;
-        validate_key_against_schema(&req.key, &schema.key_schema)?;
-        let cond = req
-            .condition
-            .as_ref()
-            .map(CompiledCondition::compile)
-            .transpose()?;
+        let PreparedDelete { schema, cond } = self.prepare_delete_item(req)?;
 
-        let _guard = self.lock_write_shard(req.table_id);
-        let snap = self.store.snapshot()?;
-        let view = ResolvedBranchView::open(&snap, sel)?;
-        enforce_split_range_snapshot(&snap, req.table_id, &req.key.pk)?;
-        drop(snap);
-
-        let returned = self.store.transaction_wait(self.write_timeout, |tx| {
-            let r_key = keys::row_key(req.table_id, &req.key)?;
-            let old_item = match get_key_in_tx(tx, &view.chain, view.as_of_gen, &r_key)? {
-                Some(raw) => Some(decode_row_in_tx(tx, &view.chain, view.as_of_gen, &raw)?),
-                None => None,
-            };
-            if let Some(c) = &cond
-                && !c.eval_opt(old_item.as_ref())?
-            {
-                return Err(Error::Conflict("conditional delete check failed".into()));
-            }
-            if old_item.is_some() {
-                apply_branch_transition(
-                    tx,
-                    &branch_id,
-                    &schema,
-                    &req.key,
-                    old_item.as_ref(),
-                    None,
-                )?;
-            }
-            compute_put_delete_return(req.return_values, old_item.as_ref(), None)
-        })?;
-        self.record_write(req.table_id);
+        let returned = self.execute_branch_item_write(
+            req.table_id,
+            &req.key,
+            sel,
+            cond.as_ref(),
+            "conditional delete check failed",
+            |tx, old_item| {
+                if old_item.is_some() {
+                    apply_branch_transition(tx, &branch_id, &schema, &req.key, old_item, None)?;
+                }
+                compute_put_delete_return(req.return_values, old_item, None)
+            },
+        )?;
         Ok(DeleteItemResp {
             attributes: returned,
         })
