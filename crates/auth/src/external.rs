@@ -173,17 +173,12 @@ pub fn parse_saml_idp_metadata_xml(
     }
     pem.push_str("-----END CERTIFICATE-----\n");
 
+    let mut core = crate::SamlCore::new(entity_id, sso_url);
+    core.sp_entity_id = sp_entity_id.filter(|s| !s.trim().is_empty());
     let cfg = SamlConfig {
-        entity_id,
-        sso_url,
-        sp_entity_id: sp_entity_id.filter(|s| !s.trim().is_empty()),
+        core,
         idp_certificate_pem: pem,
-        groups_attribute: "groups".into(),
-        roles_attribute: "roles".into(),
-        email_attribute: "email".into(),
-        name_attribute: "displayName".into(),
         clock_skew_secs: 60,
-        label: None,
     };
     cfg.validate(allow_http)?;
     Ok(cfg)

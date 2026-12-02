@@ -458,7 +458,7 @@ fn build_config_from_authority(
                 enabled: true,
                 idp_metadata_url: None,
                 idp_metadata_xml: None,
-                sp_entity_id: s.sp_entity_id.clone(),
+                sp_entity_id: s.core.sp_entity_id.clone(),
                 acs_url: Some(format!("{base}/auth/saml/acs")),
             },
             None => SamlExternalAuthConfig {

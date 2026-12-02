@@ -1,7 +1,8 @@
 //! Shared serializable authentication file-settings schemas and [`Config`] builders.
 
 use crate::{
-    AuthNetworkConfig, Config, Mapping, OidcConfig, SamlConfig, WorkloadOidcConfig, oidc, rbac,
+    AuthNetworkConfig, Config, Mapping, OidcConfig, SamlConfig, SamlCore, WorkloadOidcConfig, oidc,
+    rbac,
 };
 use contracts::ops::WorkloadOidcIssuerConfig;
 use model::{Error, Result};
@@ -57,28 +58,41 @@ pub struct OidcFileSettings {
 
 /// File-based SAML 2.0 Service Provider settings.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(from = "SamlFileSettingsWire")]
 pub struct SamlFileSettings {
-    pub entity_id: String,
-    pub sso_url: String,
-    #[serde(default)]
-    pub sp_entity_id: Option<String>,
+    #[serde(flatten)]
+    pub core: SamlCore,
     #[serde(default)]
     pub idp_certificate_pem: Option<String>,
     #[serde(default)]
     pub idp_certificate_file: Option<PathBuf>,
     #[serde(default)]
-    pub groups_attribute: Option<String>,
-    #[serde(default)]
-    pub roles_attribute: Option<String>,
-    #[serde(default)]
-    pub email_attribute: Option<String>,
-    #[serde(default)]
-    pub name_attribute: Option<String>,
-    #[serde(default)]
     pub clock_skew_seconds: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct SamlFileSettingsWire {
+    #[serde(flatten)]
+    core: SamlCore,
     #[serde(default)]
-    pub label: Option<String>,
+    idp_certificate_pem: Option<String>,
+    #[serde(default)]
+    idp_certificate_file: Option<PathBuf>,
+    #[serde(default)]
+    clock_skew_seconds: Option<u64>,
+    #[serde(flatten)]
+    _deny_unknown: contracts::validation::RejectUnknownFields,
+}
+
+impl From<SamlFileSettingsWire> for SamlFileSettings {
+    fn from(w: SamlFileSettingsWire) -> Self {
+        Self {
+            core: w.core,
+            idp_certificate_pem: w.idp_certificate_pem,
+            idp_certificate_file: w.idp_certificate_file,
+            clock_skew_seconds: w.clock_skew_seconds,
+        }
+    }
 }
 
 /// File-based SCIM 2.0 provisioning settings.
@@ -418,28 +432,9 @@ fn build_saml_config(saml: &SamlFileSettings) -> Result<SamlConfig> {
         ));
     };
     Ok(SamlConfig {
-        entity_id: saml.entity_id.clone(),
-        sso_url: saml.sso_url.clone(),
-        sp_entity_id: saml.sp_entity_id.clone(),
+        core: saml.core.clone(),
         idp_certificate_pem: pem,
-        groups_attribute: saml
-            .groups_attribute
-            .clone()
-            .unwrap_or_else(|| "groups".into()),
-        roles_attribute: saml
-            .roles_attribute
-            .clone()
-            .unwrap_or_else(|| "roles".into()),
-        email_attribute: saml
-            .email_attribute
-            .clone()
-            .unwrap_or_else(|| "email".into()),
-        name_attribute: saml
-            .name_attribute
-            .clone()
-            .unwrap_or_else(|| "displayName".into()),
         clock_skew_secs: saml.clock_skew_seconds.unwrap_or(60),
-        label: saml.label.clone(),
     })
 }
 
@@ -648,22 +643,35 @@ mod tests {
         );
 
         let saml_cfg = SamlConfig {
-            entity_id: "https://idp.example.com".into(),
-            sso_url: "://bad-url".into(),
-            sp_entity_id: None,
+            core: SamlCore::new("https://idp.example.com", "://bad-url"),
             idp_certificate_pem: String::new(),
-            groups_attribute: "groups".into(),
-            roles_attribute: "roles".into(),
-            email_attribute: "email".into(),
-            name_attribute: "displayName".into(),
             clock_skew_secs: 60,
-            label: None,
         };
         let saml_err = saml_cfg.validate(true).unwrap_err();
         assert!(matches!(saml_err, Error::InvalidInput(_)));
         assert!(
             saml_err.to_string().contains("invalid SAML sso_url:"),
             "{saml_err}"
+        );
+
+        let saml_file: SamlFileSettings = serde_json::from_str(
+            r#"{
+                "entity_id": "https://idp.example.com",
+                "sso_url": "https://idp.example.com/sso",
+                "groups_attribute": null,
+                "clock_skew_seconds": 90,
+                "label": "Corp"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(saml_file.core.groups_attribute, "groups");
+        assert_eq!(saml_file.clock_skew_seconds, Some(90));
+        assert_eq!(saml_file.core.label.as_deref(), Some("Corp"));
+        assert!(
+            serde_json::from_str::<SamlFileSettings>(
+                r#"{"entity_id":"e","sso_url":"u","unexpected":true}"#
+            )
+            .is_err()
         );
         Ok(())
     }

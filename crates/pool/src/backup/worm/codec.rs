@@ -7,7 +7,9 @@ use super::{
     roots::{worm_blk_key, worm_obj_key, worm_pin_key, worm_snap_key},
 };
 use crate::backup::{BackupObjectEntry, BackupObjectInput, BlockExtent, validate_snapshot_id};
-use contracts::security_shield::{MAX_SHIELD_ID_BYTES, MAX_SHIELD_TEXT_BYTES, WormLockRecord};
+use contracts::security_shield::{
+    MAX_SHIELD_ID_BYTES, MAX_SHIELD_TEXT_BYTES, WormLockRecord, WormLockTarget,
+};
 use model::{
     Error, Result,
     binary::{
@@ -169,13 +171,14 @@ impl Decode for BackupObjectEntry {
 
 pub(super) fn encode_worm_lock(record: &WormLockRecord) -> Result<Vec<u8>> {
     record.validate()?;
+    let target = &record.target;
     let hint = 64
         + record.lock_id.len()
-        + record.scope.len()
-        + record.snapshot_id.len()
-        + record.branch_id.as_ref().map_or(0, String::len)
-        + record.reason.len()
-        + record.principal_id.len()
+        + target.scope.len()
+        + target.snapshot_id.len()
+        + target.branch_id.as_ref().map_or(0, String::len)
+        + target.reason.len()
+        + target.principal_id.len()
         + record.sealed_by.len();
     let frame = seal_versioned_frame(
         WORM_LOCK_MAGIC,
@@ -190,34 +193,34 @@ pub(super) fn encode_worm_lock(record: &WormLockRecord) -> Result<Vec<u8>> {
                 Endian::Little,
             )?;
             w.write_str_u16(
-                &record.scope,
+                &target.scope,
                 MAX_SHIELD_TEXT_BYTES,
                 "worm scope",
                 Endian::Little,
             )?;
             w.write_str_u16(
-                &record.snapshot_id,
+                &target.snapshot_id,
                 MAX_SHIELD_ID_BYTES,
                 "worm snapshot_id",
                 Endian::Little,
             )?;
             w.write_opt_str_u16(
-                record.branch_id.as_deref(),
+                target.branch_id.as_deref(),
                 MAX_WORM_BRANCH_ID_BYTES,
                 "worm branch_id",
                 Endian::Little,
             )?;
-            w.write_u64_le(record.base_generation);
+            w.write_u64_le(target.base_generation);
             w.write_u64_le(record.retain_until_ms);
             w.write_u64_le(record.sealed_at_ms);
             w.write_str_u16(
-                &record.reason,
+                &target.reason,
                 MAX_SHIELD_TEXT_BYTES,
                 "worm reason",
                 Endian::Little,
             )?;
             w.write_str_u16(
-                &record.principal_id,
+                &target.principal_id,
                 MAX_SHIELD_ID_BYTES,
                 "worm principal_id",
                 Endian::Little,
@@ -252,31 +255,43 @@ pub(super) fn decode_worm_lock(bytes: &[u8]) -> Result<WormLockRecord> {
         Endian::Little,
         "WORM lock record",
     )?;
+    let lock_id = r
+        .read_str_u16(MAX_SHIELD_ID_BYTES, "worm lock_id", Endian::Little)?
+        .to_owned();
+    let scope = r
+        .read_str_u16(MAX_SHIELD_TEXT_BYTES, "worm scope", Endian::Little)?
+        .to_owned();
+    let snapshot_id = r
+        .read_str_u16(MAX_SHIELD_ID_BYTES, "worm snapshot_id", Endian::Little)?
+        .to_owned();
+    let branch_id = r
+        .read_opt_str_u16(MAX_WORM_BRANCH_ID_BYTES, "worm branch_id", Endian::Little)?
+        .map(str::to_owned);
+    let base_generation = r.read_u64_le()?;
+    let retain_until_ms = r.read_u64_le()?;
+    let sealed_at_ms = r.read_u64_le()?;
+    let reason = r
+        .read_str_u16(MAX_SHIELD_TEXT_BYTES, "worm reason", Endian::Little)?
+        .to_owned();
+    let principal_id = r
+        .read_str_u16(MAX_SHIELD_ID_BYTES, "worm principal_id", Endian::Little)?
+        .to_owned();
+    let sealed_by = r
+        .read_str_u16(MAX_SHIELD_ID_BYTES, "worm sealed_by", Endian::Little)?
+        .to_owned();
     let record = WormLockRecord {
-        lock_id: r
-            .read_str_u16(MAX_SHIELD_ID_BYTES, "worm lock_id", Endian::Little)?
-            .to_owned(),
-        scope: r
-            .read_str_u16(MAX_SHIELD_TEXT_BYTES, "worm scope", Endian::Little)?
-            .to_owned(),
-        snapshot_id: r
-            .read_str_u16(MAX_SHIELD_ID_BYTES, "worm snapshot_id", Endian::Little)?
-            .to_owned(),
-        branch_id: r
-            .read_opt_str_u16(MAX_WORM_BRANCH_ID_BYTES, "worm branch_id", Endian::Little)?
-            .map(str::to_owned),
-        base_generation: r.read_u64_le()?,
-        retain_until_ms: r.read_u64_le()?,
-        sealed_at_ms: r.read_u64_le()?,
-        reason: r
-            .read_str_u16(MAX_SHIELD_TEXT_BYTES, "worm reason", Endian::Little)?
-            .to_owned(),
-        principal_id: r
-            .read_str_u16(MAX_SHIELD_ID_BYTES, "worm principal_id", Endian::Little)?
-            .to_owned(),
-        sealed_by: r
-            .read_str_u16(MAX_SHIELD_ID_BYTES, "worm sealed_by", Endian::Little)?
-            .to_owned(),
+        lock_id,
+        target: WormLockTarget {
+            scope,
+            snapshot_id,
+            branch_id,
+            base_generation,
+            principal_id,
+            reason,
+        },
+        retain_until_ms,
+        sealed_at_ms,
+        sealed_by,
     };
     r.finish()?;
     record
@@ -353,21 +368,16 @@ pub(super) fn build_and_validate_lock_record(req: &SealWormSnapshotReq) -> Resul
     if req.retain_secs == 0 {
         return Err(Error::InvalidArgument("worm retain_secs must be >= 1"));
     }
-    validate_snapshot_id(&req.snapshot_id)?;
+    validate_snapshot_id(&req.target.snapshot_id)?;
     let retain_until_ms = req
         .sealed_at_ms
         .checked_add(req.retain_secs.saturating_mul(1000))
         .ok_or(Error::InvalidArgument("worm retain_until_ms overflow"))?;
     let record = WormLockRecord {
         lock_id: req.lock_id.clone(),
-        scope: req.scope.clone(),
-        snapshot_id: req.snapshot_id.clone(),
-        branch_id: req.branch_id.clone(),
-        base_generation: req.base_generation,
+        target: req.target.clone(),
         retain_until_ms,
         sealed_at_ms: req.sealed_at_ms,
-        reason: req.reason.clone(),
-        principal_id: req.principal_id.clone(),
         sealed_by: req.sealed_by.clone(),
     };
     record.validate()?;
@@ -452,7 +462,7 @@ pub(super) fn append_manifest_and_pin_writes(
 ) -> Result<()> {
     let header = WormSnapshotHeader {
         lock_id: record.lock_id.clone(),
-        snapshot_id: record.snapshot_id.clone(),
+        snapshot_id: record.target.snapshot_id.clone(),
         object_count,
         total_bytes,
         manifest_blake3,
@@ -464,7 +474,7 @@ pub(super) fn append_manifest_and_pin_writes(
     pin_payload[..8].copy_from_slice(&record.sealed_at_ms.to_be_bytes());
     pin_payload[8..].copy_from_slice(&record.retain_until_ms.to_be_bytes());
     kv_writes.push((
-        worm_pin_key(record.base_generation, &record.lock_id),
+        worm_pin_key(record.target.base_generation, &record.lock_id),
         pin_payload.to_vec(),
     ));
     Ok(())
@@ -530,14 +540,16 @@ mod tests {
     fn sample_lock(branch_id: Option<&str>) -> WormLockRecord {
         WormLockRecord {
             lock_id: "worm-1".into(),
-            scope: "bucket:finance".into(),
-            snapshot_id: "snap-1".into(),
-            branch_id: branch_id.map(str::to_owned),
-            base_generation: 42,
+            target: WormLockTarget {
+                scope: "bucket:finance".into(),
+                snapshot_id: "snap-1".into(),
+                branch_id: branch_id.map(str::to_owned),
+                base_generation: 42,
+                principal_id: "user:mallory".into(),
+                reason: "ransomware suspected".into(),
+            },
             retain_until_ms: 4_600_000,
             sealed_at_ms: 1_000_000,
-            reason: "ransomware suspected".into(),
-            principal_id: "user:mallory".into(),
             sealed_by: "native-decision-engine".into(),
         }
     }

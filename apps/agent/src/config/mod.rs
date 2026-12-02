@@ -21,7 +21,7 @@ pub use zero_knob::{
     ZeroKnobRuntimeTuning, resolve_zero_knob_limits, resolve_zero_knob_limits_from,
 };
 
-use contracts::{replication::ReplicaId, secret::REDACTED};
+use contracts::{replication::ReplicaId, secret::REDACTED, validation::MAX_CONFIG_BYTES};
 use domains::{
     validate_agent_datasets, validate_agent_identity, validate_agent_network,
     validate_agent_security,
@@ -30,7 +30,7 @@ use gateway_kit::{
     default_drain_secs, default_metrics_bind, default_true, default_workers, loopback_addr,
     read_bounded_utf8_config,
 };
-use helpers::{MAX_CONFIG_BYTES, read_pem_file, read_token_file, resolve};
+use helpers::{read_pem_file, read_token_file, resolve};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{

@@ -308,8 +308,8 @@ impl UserOpsService {
                 }
             }
             Ok::<_, Error>((
-                matched_quota.map(|q| q.soft_bytes),
-                matched_quota.map(|q| q.hard_bytes),
+                matched_quota.map(|q| q.limits.soft_bytes),
+                matched_quota.map(|q| q.limits.hard_bytes),
                 rules,
             ))
         })

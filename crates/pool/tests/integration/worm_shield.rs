@@ -2,7 +2,7 @@ use crate::support::{pattern_bytes as pseudo_random_bytes, read_object};
 use contracts::{
     BlobPort,
     branch::{BranchId, BranchScope, CreateBranchReq, DeleteBranchReq},
-    security_shield::ShieldPolicy,
+    security_shield::{ShieldPolicy, WormLockTarget},
     shield::WriteObservation,
 };
 use model::{DatasetId, Error, ObjectCondition, ObjectReference};
@@ -32,14 +32,16 @@ fn seal_req(
 ) -> SealWormSnapshotReq {
     SealWormSnapshotReq {
         lock_id: lock_id.into(),
-        scope: scope.into(),
-        snapshot_id: snapshot_id.into(),
-        branch_id,
-        base_generation,
+        target: WormLockTarget {
+            scope: scope.into(),
+            snapshot_id: snapshot_id.into(),
+            branch_id,
+            base_generation,
+            principal_id: principal_id.into(),
+            reason: reason.into(),
+        },
         sealed_at_ms,
         retain_secs,
-        reason: reason.into(),
-        principal_id: principal_id.into(),
         sealed_by: "native-decision-engine".into(),
         objects,
         pinned_receipts,

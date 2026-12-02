@@ -1,10 +1,10 @@
 //! Shared gateway configuration contracts, base settings, views, runtime limits, and loaders.
 
 use crate::{
-    DEFAULT_CONFIG_BYTES, EnvReader, default_agent_wait_secs, default_drain_secs,
-    default_metrics_bind, default_workers, read_bounded_utf8_config, runtime::GatewayRuntime,
-    validate_distinct_metrics_port,
+    EnvReader, default_agent_wait_secs, default_drain_secs, default_metrics_bind, default_workers,
+    read_bounded_utf8_config, runtime::GatewayRuntime, validate_distinct_metrics_port,
 };
+use contracts::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::Path};
@@ -233,7 +233,7 @@ pub fn read_gateway_config_file<C>(
 ) -> Result<C> {
     let text = read_bounded_utf8_config(
         path,
-        DEFAULT_CONFIG_BYTES,
+        MAX_CONFIG_BYTES,
         spec.config_too_large_err,
         spec.config_utf8_err,
     )?;

@@ -222,10 +222,12 @@ async fn shield_benign_exemptions_and_ransomware_detection_plus_quarantine_403()
     assert!(!h.gw.is_quarantined(AK));
 
     let q_item = QuarantinedPrincipal {
-        principal_id: AK.into(),
-        reason: "ransomware".into(),
+        target: contracts::security_shield::QuarantineTarget {
+            principal_id: AK.into(),
+            reason: "ransomware".into(),
+            worm_lock_id: Some("worm-1".into()),
+        },
         incident_id: "inc-1".into(),
-        worm_lock_id: Some("worm-1".into()),
         quarantined_at_ms: 1_700_000_200,
         quarantined_by: "engine".into(),
     };

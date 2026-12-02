@@ -83,7 +83,7 @@ impl<'a> ShieldService<'a> {
         }
         let lock_id = match &req.lock_id {
             Some(id) => id.clone(),
-            None => derive_worm_lock_id(req.base_generation, &req.snapshot_id),
+            None => derive_worm_lock_id(req.target.base_generation, &req.target.snapshot_id),
         };
         let sealed_by = req
             .sealed_by
@@ -91,14 +91,9 @@ impl<'a> ShieldService<'a> {
             .unwrap_or_else(|| self.ctx.actor().to_owned());
         let lock = WormLockRecord {
             lock_id: lock_id.clone(),
-            scope: req.scope.clone(),
-            snapshot_id: req.snapshot_id.clone(),
-            branch_id: req.branch_id.clone(),
-            base_generation: req.base_generation,
+            target: req.target.clone(),
             retain_until_ms,
             sealed_at_ms,
-            reason: req.reason.clone(),
-            principal_id: req.principal_id.clone(),
             sealed_by,
         };
         lock.validate()?;
@@ -108,7 +103,10 @@ impl<'a> ShieldService<'a> {
             &lock.lock_id,
             format!(
                 "scope={} snap={} gen={} retain_until_ms={}",
-                lock.scope, lock.snapshot_id, lock.base_generation, lock.retain_until_ms
+                lock.target.scope,
+                lock.target.snapshot_id,
+                lock.target.base_generation,
+                lock.retain_until_ms
             ),
         );
         let outcome = self.ctx.propose(ControllerCommand::SealWormSnapshot {
@@ -130,8 +128,8 @@ impl<'a> ShieldService<'a> {
         let target_scope = req
             .target_scope
             .clone()
-            .unwrap_or_else(|| lock.scope.clone());
-        let target_generation = req.target_generation.unwrap_or(lock.base_generation);
+            .unwrap_or_else(|| lock.target.scope.clone());
+        let target_generation = req.target_generation.unwrap_or(lock.target.base_generation);
         let reason = req
             .reason
             .clone()
@@ -199,10 +197,8 @@ impl<'a> ShieldService<'a> {
             .clone()
             .unwrap_or_else(|| self.ctx.actor().to_owned());
         let record = QuarantinedPrincipal {
-            principal_id: req.principal_id.clone(),
-            reason: req.reason.clone(),
+            target: req.target.clone(),
             incident_id,
-            worm_lock_id: req.worm_lock_id.clone(),
             quarantined_at_ms: now_ms,
             quarantined_by,
         };
@@ -210,8 +206,11 @@ impl<'a> ShieldService<'a> {
         let audit = self.ctx.audit(
             now_ms,
             "shield_quarantine",
-            &record.principal_id,
-            format!("incident={} reason={}", record.incident_id, record.reason),
+            &record.target.principal_id,
+            format!(
+                "incident={} reason={}",
+                record.incident_id, record.target.reason
+            ),
         );
         let outcome = self.ctx.propose(ControllerCommand::QuarantinePrincipal {
             record: Box::new(record.clone()),

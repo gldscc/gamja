@@ -61,7 +61,7 @@ impl SecuritySnapshot {
             &mut self.quarantined_principals,
             delta.upsert_quarantined,
             delta.delete_quarantined,
-            |q| q.principal_id.as_str(),
+            |q| q.target.principal_id.as_str(),
         );
         self.shield_suspected_alerts_total = self
             .shield_suspected_alerts_total

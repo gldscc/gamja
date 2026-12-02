@@ -23,7 +23,10 @@ use self::{
 };
 use super::RestoredObject;
 use crate::{IntoPoolStorageAccess, PoolStorageAccess, SCAN_PAGE, WRITE_WAIT, roots::RootReason};
-use contracts::{ObjectService, security_shield::WormLockRecord};
+use contracts::{
+    ObjectService,
+    security_shield::{WormLockRecord, WormLockTarget},
+};
 use model::{DatasetId, Error, MutexExt, ObjectCondition, PreparedReceipt, Result};
 use std::{
     collections::BTreeMap,
@@ -36,14 +39,9 @@ use volume::{Snapshot, Store};
 #[derive(Clone, Debug)]
 pub struct SealWormSnapshotReq {
     pub lock_id: String,
-    pub scope: String,
-    pub snapshot_id: String,
-    pub branch_id: Option<String>,
-    pub base_generation: u64,
+    pub target: WormLockTarget,
     pub sealed_at_ms: u64,
     pub retain_secs: u64,
-    pub reason: String,
-    pub principal_id: String,
     pub sealed_by: String,
     pub objects: Vec<super::BackupObjectInput>,
     pub pinned_receipts: Vec<PreparedReceipt>,
@@ -111,7 +109,7 @@ impl WormLockStore {
         let (object_count, total_bytes, manifest_blake3) =
             encode_worm_objects(&record.lock_id, &sorted_objects, &mut kv_writes)?;
 
-        let receipts = self.collect_worm_receipts(req, record.base_generation)?;
+        let receipts = self.collect_worm_receipts(req, record.target.base_generation)?;
         for rcpt in &receipts {
             kv_writes.push((
                 worm_rcpt_key(&record.lock_id, rcpt),
@@ -202,7 +200,7 @@ impl WormLockStore {
                 return Err(Error::Unauthorized);
             }
             tx.delete(&lock_key)?;
-            tx.delete(&worm_pin_key(current.base_generation, lock_id))?;
+            tx.delete(&worm_pin_key(current.target.base_generation, lock_id))?;
             tx.delete(&worm_snap_key(lock_id))?;
             Ok(())
         })?;
@@ -218,11 +216,11 @@ impl WormLockStore {
         let remaining = self.list_worm_locks()?;
         if !remaining
             .iter()
-            .any(|other| other.base_generation == record.base_generation)
+            .any(|other| other.target.base_generation == record.target.base_generation)
         {
             self.pinned_snapshots
                 .lock_or_recover()
-                .remove(&record.base_generation);
+                .remove(&record.target.base_generation);
         }
 
         Ok(record)
@@ -237,7 +235,7 @@ impl WormLockStore {
             .get(&worm_snap_key(lock_id))?
             .ok_or_else(|| Error::Corruption("missing WORM snapshot manifest header".into()))?;
         let header = decode_worm_snapshot_header(&header_raw)?;
-        if header.lock_id != lock.lock_id || header.snapshot_id != lock.snapshot_id {
+        if header.lock_id != lock.lock_id || header.snapshot_id != lock.target.snapshot_id {
             return Err(Error::Corruption(
                 "WORM snapshot manifest header mismatch".into(),
             ));

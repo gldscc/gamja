@@ -20,11 +20,11 @@ pub use config::{
     load_gateway_config_from_env, read_gateway_config_file,
 };
 pub use defaults::{
-    DEFAULT_CONFIG_BYTES, DEFAULT_METRICS_PORT, EnvReader, default_agent_wait_secs,
-    default_connections, default_drain_secs, default_metrics_bind, default_nfs_host,
-    default_nfs_port, default_public_origin, default_spool_bytes, default_stream_bytes,
-    default_stream_count, default_timeout_secs, default_true, default_workers, loopback_addr,
-    parse_bool_env, read_bounded_utf8_config, resolve_relative_path, split_csv_entries,
+    DEFAULT_METRICS_PORT, EnvReader, default_agent_wait_secs, default_connections,
+    default_drain_secs, default_metrics_bind, default_nfs_host, default_nfs_port,
+    default_public_origin, default_spool_bytes, default_stream_bytes, default_stream_count,
+    default_timeout_secs, default_true, default_workers, loopback_addr, parse_bool_env,
+    read_bounded_utf8_config, resolve_relative_path, split_csv_entries,
     validate_distinct_metrics_port,
 };
 pub use lifecycle::{

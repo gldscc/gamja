@@ -271,4 +271,79 @@ fn table_overview_view_preserves_dashboard_web_json_wire_shape() {
 
     let decoded: TableOverviewView = serde_json::from_value(encoded).unwrap();
     assert_eq!(decoded, view);
+    assert_eq!(
+        serde_json::to_value(view.metrics).unwrap(),
+        serde_json::json!({
+            "item_count": null,
+            "total_bytes": null,
+            "read_ops_total": null,
+            "write_ops_total": null,
+            "vector_queries_total": null,
+            "cdc_events_pending": null,
+            "captured_at_ms": null
+        })
+    );
+    let populated_metrics = models::TableMetricsView(Some(TableMetricsSnapshot {
+        table_id: TableId(7),
+        item_count: 55,
+        total_bytes: 2048,
+        read_ops_total: 12,
+        write_ops_total: 4,
+        vector_queries_total: 6,
+        cdc_events_pending: 1,
+        captured_at_ms: 42,
+    }));
+    let metrics_wire = serde_json::to_value(populated_metrics).unwrap();
+    assert_eq!(
+        metrics_wire,
+        serde_json::json!({
+            "item_count": 55,
+            "total_bytes": 2048,
+            "read_ops_total": 12,
+            "write_ops_total": 4,
+            "vector_queries_total": 6,
+            "cdc_events_pending": 1,
+            "captured_at_ms": 42
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<models::TableMetricsView>(metrics_wire)
+            .unwrap()
+            .0
+            .unwrap()
+            .item_count,
+        55
+    );
+
+    // Verify Console hybrid & multi-vector search request/response JSON wire shapes.
+    let hreq: HybridSearchReq = serde_json::from_str(
+        r#"{"dense_index":"emb_idx","dense_vector":[0.1,0.2],"sparse_index":"  ","fusion":null,"payload_filter":{"Eq":{"attribute":"tenant","value":"acme"}},"top_k":5}"#,
+    )
+    .unwrap();
+    assert_eq!(hreq.0.dense_index.as_deref(), Some("emb_idx"));
+    assert_eq!(hreq.0.sparse_index, None);
+    assert_eq!(hreq.0.fusion, FusionStrategy::Rrf { k: 60 });
+    assert_eq!(hreq.0.top_k, 5);
+    assert!(hreq.0.include_item && hreq.0.explain);
+
+    let mreq: MultiVecSearchReq = serde_json::from_str(
+        r#"{"index_name":"colbert_idx","query_vectors":[[0.5,0.5]],"payload_filter":null}"#,
+    )
+    .unwrap();
+    assert_eq!(mreq.0.index_name, "colbert_idx");
+    assert_eq!(mreq.0.top_k, 10);
+    assert!(mreq.0.include_item && mreq.0.explain);
+
+    let hresp = query::HybridSearchResp {
+        table: "docs_rag".into(),
+        table_id: 7,
+        result: HybridQueryResp {
+            items: Vec::new(),
+            plan: None,
+        },
+    };
+    assert_eq!(
+        serde_json::to_value(&hresp).unwrap(),
+        serde_json::json!({"table": "docs_rag", "table_id": 7, "items": [], "plan": null})
+    );
 }

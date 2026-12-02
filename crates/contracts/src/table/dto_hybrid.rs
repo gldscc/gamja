@@ -278,23 +278,44 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_top_k() -> usize {
+    10
+}
+
+const fn default_rrf_fusion() -> FusionStrategy {
+    FusionStrategy::Rrf { k: 60 }
+}
+
 /// Hybrid dense + sparse (BM25/SPLADE) + payload-filtered search request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HybridQueryReq {
+    #[serde(default)]
     pub table_id: TableId,
+    #[serde(default)]
     pub dense_index: Option<String>,
+    #[serde(default)]
     pub dense_vector: Option<Vec<f32>>,
+    #[serde(default)]
     pub sparse_index: Option<String>,
+    #[serde(default)]
     pub sparse_vector: Option<Vec<(u32, f32)>>,
+    #[serde(default)]
     pub text_query: Option<String>,
+    #[serde(default = "default_rrf_fusion")]
     pub fusion: FusionStrategy,
+    #[serde(default)]
     pub payload_filter: Option<PayloadPredicate>,
+    #[serde(default = "default_top_k")]
     pub top_k: usize,
+    #[serde(default)]
     pub nprobe: Option<usize>,
+    #[serde(default)]
     pub ef_search: Option<usize>,
+    #[serde(default)]
     pub consistent_read: bool,
     #[serde(default = "default_true")]
     pub include_item: bool,
+    #[serde(default)]
     pub explain: bool,
 }
 
@@ -398,14 +419,19 @@ pub struct HybridQueryResp {
 /// ColBERT late-interaction (`MaxSim`) multi-vector query request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MultiVectorQueryReq {
+    #[serde(default)]
     pub table_id: TableId,
     pub index_name: String,
     pub query_vectors: Vec<Vec<f32>>,
+    #[serde(default)]
     pub payload_filter: Option<PayloadPredicate>,
+    #[serde(default = "default_top_k")]
     pub top_k: usize,
+    #[serde(default)]
     pub consistent_read: bool,
     #[serde(default = "default_true")]
     pub include_item: bool,
+    #[serde(default)]
     pub explain: bool,
 }
 

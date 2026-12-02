@@ -252,10 +252,10 @@ pub(super) fn print_status_table(reply: &ShieldStatusReply) {
             .map(|l| {
                 vec![
                     l.lock_id.clone(),
-                    l.scope.clone(),
-                    l.snapshot_id.clone(),
-                    l.base_generation.to_string(),
-                    l.principal_id.clone(),
+                    l.target.scope.clone(),
+                    l.target.snapshot_id.clone(),
+                    l.target.base_generation.to_string(),
+                    l.target.principal_id.clone(),
                 ]
             })
             .collect();
@@ -277,10 +277,10 @@ pub(super) fn print_status_table(reply: &ShieldStatusReply) {
             .iter()
             .map(|q| {
                 vec![
-                    q.principal_id.clone(),
+                    q.target.principal_id.clone(),
                     q.incident_id.clone(),
-                    q.worm_lock_id.as_deref().unwrap_or("-").to_owned(),
-                    q.reason.clone(),
+                    q.target.worm_lock_id.as_deref().unwrap_or("-").to_owned(),
+                    q.target.reason.clone(),
                 ]
             })
             .collect();

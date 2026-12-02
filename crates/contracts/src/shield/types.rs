@@ -203,21 +203,72 @@ impl ShieldPolicy {
     }
 }
 
-/// Fail-closed immutable WORM retention lock pinned over a pre-infection snapshot or branch.
+/// Shared target and attribution fields composed across [`WormLockRecord`],
+/// `transport::SealWormRequest`, and `pool::backup::SealWormSnapshotReq`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WormLockRecord {
-    pub lock_id: String,
+pub struct WormLockTarget {
     pub scope: String,
     pub snapshot_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_id: Option<String>,
     pub base_generation: u64,
+    pub principal_id: String,
+    pub reason: String,
+}
+
+impl WormLockTarget {
+    /// Validate scope, snapshot ID, optional branch ID, principal ID, and reason bounds.
+    pub fn validate(&self) -> Result<()> {
+        validate_non_empty_text(&self.scope, MAX_SHIELD_TEXT_BYTES, "invalid worm scope")?;
+        validate_path_safe_id(&self.snapshot_id, "invalid worm snapshot_id")?;
+        if let Some(branch_id) = &self.branch_id {
+            crate::validation::validate_branch_id(branch_id)?;
+        }
+        validate_non_empty_text(
+            &self.principal_id,
+            MAX_SHIELD_ID_BYTES,
+            "invalid worm principal_id",
+        )?;
+        validate_non_empty_text(&self.reason, MAX_SHIELD_TEXT_BYTES, "invalid worm reason")?;
+        Ok(())
+    }
+}
+
+/// Fail-closed immutable WORM retention lock pinned over a pre-infection snapshot or branch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "WormLockRecordWire")]
+pub struct WormLockRecord {
+    pub lock_id: String,
+    #[serde(flatten)]
+    pub target: WormLockTarget,
     pub retain_until_ms: u64,
     pub sealed_at_ms: u64,
-    pub reason: String,
-    pub principal_id: String,
     pub sealed_by: String,
+}
+
+#[derive(Deserialize)]
+struct WormLockRecordWire {
+    lock_id: String,
+    #[serde(flatten)]
+    target: WormLockTarget,
+    retain_until_ms: u64,
+    sealed_at_ms: u64,
+    sealed_by: String,
+    #[serde(flatten)]
+    _deny_unknown: crate::validation::RejectUnknownFields,
+}
+
+impl From<WormLockRecordWire> for WormLockRecord {
+    fn from(w: WormLockRecordWire) -> Self {
+        Self {
+            lock_id: w.lock_id,
+            target: w.target,
+            retain_until_ms: w.retain_until_ms,
+            sealed_at_ms: w.sealed_at_ms,
+            sealed_by: w.sealed_by,
+        }
+    }
 }
 
 impl WormLockRecord {
@@ -229,22 +280,12 @@ impl WormLockRecord {
     /// Validate identifier bounds and retention timestamps.
     pub fn validate(&self) -> Result<()> {
         validate_path_safe_id(&self.lock_id, "invalid worm lock_id")?;
-        validate_non_empty_text(&self.scope, MAX_SHIELD_TEXT_BYTES, "invalid worm scope")?;
-        validate_path_safe_id(&self.snapshot_id, "invalid worm snapshot_id")?;
-        if let Some(branch_id) = &self.branch_id {
-            crate::validation::validate_branch_id(branch_id)?;
-        }
+        self.target.validate()?;
         if self.retain_until_ms < self.sealed_at_ms {
             return Err(Error::InvalidArgument(
                 "worm retain_until_ms must be >= sealed_at_ms",
             ));
         }
-        validate_non_empty_text(&self.reason, MAX_SHIELD_TEXT_BYTES, "invalid worm reason")?;
-        validate_non_empty_text(
-            &self.principal_id,
-            MAX_SHIELD_ID_BYTES,
-            "invalid worm principal_id",
-        )?;
         validate_non_empty_text(
             &self.sealed_by,
             MAX_SHIELD_ID_BYTES,
@@ -254,21 +295,19 @@ impl WormLockRecord {
     }
 }
 
-/// Record of an attacker or anomalous principal quarantined by the ransomware shield.
+/// Shared principal, reason, and optional WORM lock reference composed across
+/// [`QuarantinedPrincipal`] and `transport::QuarantineRequest`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct QuarantinedPrincipal {
+pub struct QuarantineTarget {
     pub principal_id: String,
     pub reason: String,
-    pub incident_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worm_lock_id: Option<String>,
-    pub quarantined_at_ms: u64,
-    pub quarantined_by: String,
 }
 
-impl QuarantinedPrincipal {
-    /// Validate quarantine record bounds.
+impl QuarantineTarget {
+    /// Validate principal ID, reason, and optional WORM lock ID bounds.
     pub fn validate(&self) -> Result<()> {
         validate_non_empty_text(
             &self.principal_id,
@@ -280,10 +319,51 @@ impl QuarantinedPrincipal {
             MAX_SHIELD_TEXT_BYTES,
             "invalid quarantine reason",
         )?;
-        validate_identifier(&self.incident_id, "invalid quarantine incident_id")?;
         if let Some(lock_id) = &self.worm_lock_id {
             validate_path_safe_id(lock_id, "invalid quarantine worm_lock_id")?;
         }
+        Ok(())
+    }
+}
+
+/// Record of an attacker or anomalous principal quarantined by the ransomware shield.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "QuarantinedPrincipalWire")]
+pub struct QuarantinedPrincipal {
+    #[serde(flatten)]
+    pub target: QuarantineTarget,
+    pub incident_id: String,
+    pub quarantined_at_ms: u64,
+    pub quarantined_by: String,
+}
+
+#[derive(Deserialize)]
+struct QuarantinedPrincipalWire {
+    #[serde(flatten)]
+    target: QuarantineTarget,
+    incident_id: String,
+    quarantined_at_ms: u64,
+    quarantined_by: String,
+    #[serde(flatten)]
+    _deny_unknown: crate::validation::RejectUnknownFields,
+}
+
+impl From<QuarantinedPrincipalWire> for QuarantinedPrincipal {
+    fn from(w: QuarantinedPrincipalWire) -> Self {
+        Self {
+            target: w.target,
+            incident_id: w.incident_id,
+            quarantined_at_ms: w.quarantined_at_ms,
+            quarantined_by: w.quarantined_by,
+        }
+    }
+}
+
+impl QuarantinedPrincipal {
+    /// Validate quarantine record bounds.
+    pub fn validate(&self) -> Result<()> {
+        self.target.validate()?;
+        validate_identifier(&self.incident_id, "invalid quarantine incident_id")?;
         validate_non_empty_text(
             &self.quarantined_by,
             MAX_SHIELD_ID_BYTES,
@@ -553,14 +633,16 @@ mod tests {
     fn worm_lock_cloud_event_and_definite_ransomware_boundaries() -> Result<()> {
         let lock = WormLockRecord {
             lock_id: "worm-001".into(),
-            scope: "bucket:finance".into(),
-            snapshot_id: "pre-attack-snap-1".into(),
-            branch_id: Some("recovery/gen-42".into()),
-            base_generation: 42,
+            target: WormLockTarget {
+                scope: "bucket:finance".into(),
+                snapshot_id: "pre-attack-snap-1".into(),
+                branch_id: Some("recovery/gen-42".into()),
+                base_generation: 42,
+                principal_id: "user:alice".into(),
+                reason: "ransomware suspected".into(),
+            },
             retain_until_ms: 2_000_000,
             sealed_at_ms: 1_000_000,
-            reason: "ransomware suspected".into(),
-            principal_id: "user:alice".into(),
             sealed_by: "native-decision-engine".into(),
         };
         lock.validate()?;
@@ -569,6 +651,33 @@ mod tests {
                 && lock.can_expire_at(2_000_000)
                 && lock.can_expire_at(2_500_000)
         );
+        // Verify flattened wire JSON matches Dashboard Web & legacy persisted shape exactly.
+        let lock_json = serde_json::to_value(&lock).unwrap();
+        assert_eq!(
+            lock_json,
+            serde_json::json!({
+                "lock_id": "worm-001",
+                "scope": "bucket:finance",
+                "snapshot_id": "pre-attack-snap-1",
+                "branch_id": "recovery/gen-42",
+                "base_generation": 42,
+                "retain_until_ms": 2_000_000,
+                "sealed_at_ms": 1_000_000,
+                "reason": "ransomware suspected",
+                "principal_id": "user:alice",
+                "sealed_by": "native-decision-engine"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<WormLockRecord>(lock_json.clone()).unwrap(),
+            lock
+        );
+        let mut bad_lock_json = lock_json;
+        bad_lock_json
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown".into(), serde_json::json!(1));
+        assert!(serde_json::from_value::<WormLockRecord>(bad_lock_json).is_err());
 
         let base = RansomwareAlertPayload {
             principal_id: "user:mallory".into(),
@@ -615,17 +724,43 @@ mod tests {
         assert_eq!(evt.event_type, RANSOMWARE_SUSPECTED_EVENT_TYPE);
         assert_eq!(RansomwareAlertPayload::from_cloud_event(&evt)?, payload);
 
+        let qp = QuarantinedPrincipal {
+            target: QuarantineTarget {
+                principal_id: "user:mallory".into(),
+                reason: "ransomware burst".into(),
+                worm_lock_id: Some("worm-001".into()),
+            },
+            incident_id: "inc-001".into(),
+            quarantined_at_ms: 1_000_010,
+            quarantined_by: "native-decision-engine".into(),
+        };
+        let qp_json = serde_json::to_value(&qp).unwrap();
+        assert_eq!(
+            qp_json,
+            serde_json::json!({
+                "principal_id": "user:mallory",
+                "reason": "ransomware burst",
+                "incident_id": "inc-001",
+                "worm_lock_id": "worm-001",
+                "quarantined_at_ms": 1_000_010,
+                "quarantined_by": "native-decision-engine"
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<QuarantinedPrincipal>(qp_json.clone()).unwrap(),
+            qp
+        );
+        let mut bad_qp_json = qp_json;
+        bad_qp_json
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown".into(), serde_json::json!(true));
+        assert!(serde_json::from_value::<QuarantinedPrincipal>(bad_qp_json).is_err());
+
         ShieldStatusReply {
             policy: ShieldPolicy::default(),
             active_worm_locks: vec![lock],
-            quarantined_principals: vec![QuarantinedPrincipal {
-                principal_id: "user:mallory".into(),
-                reason: "ransomware burst".into(),
-                incident_id: "inc-001".into(),
-                worm_lock_id: Some("worm-001".into()),
-                quarantined_at_ms: 1_000_010,
-                quarantined_by: "native-decision-engine".into(),
-            }],
+            quarantined_principals: vec![qp],
             suspected_alerts_total: 1,
         }
         .validate()?;

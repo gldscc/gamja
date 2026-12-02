@@ -343,23 +343,48 @@ impl IlmPolicy {
     }
 }
 
-/// Per-tenant capacity, IOPS, and bandwidth enforcement quota.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Capacity, IOPS, bandwidth, and warning-threshold quota limits parameterized by limit
+/// representation (`Option<u64>` for optional pool enforcement rules, `u64` for wire DTOs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TenantQuota {
-    pub tenant_id: String,
-    pub soft_bytes: u64,
-    pub hard_bytes: u64,
-    pub max_iops: u64,
-    pub max_bandwidth_bps: u64,
+pub struct QuotaRule<T = Option<u64>> {
+    pub soft_bytes: T,
+    pub hard_bytes: T,
+    pub max_iops: T,
+    pub max_bandwidth_bps: T,
     pub warn_at_pct: u8,
 }
 
-impl TenantQuota {
+impl QuotaRule<Option<u64>> {
+    /// Validate optional capacity and rate-limit bounds for pool quota enforcement.
     pub fn validate(&self) -> Result<()> {
-        if self.tenant_id.is_empty() || self.tenant_id.len() > 128 {
-            return Err(Error::InvalidArgument("invalid tenant_id"));
+        if self.warn_at_pct == 0 || self.warn_at_pct > 100 {
+            return Err(Error::InvalidArgument(
+                "quota warn_at_pct must be in 1..=100",
+            ));
         }
+        if let (Some(soft), Some(hard)) = (self.soft_bytes, self.hard_bytes)
+            && soft > hard
+        {
+            return Err(Error::InvalidArgument(
+                "quota soft_bytes cannot exceed hard_bytes",
+            ));
+        }
+        if self.max_iops == Some(0) {
+            return Err(Error::InvalidArgument("quota max_iops must be >= 1"));
+        }
+        if self.max_bandwidth_bps == Some(0) {
+            return Err(Error::InvalidArgument(
+                "quota max_bandwidth_bps must be >= 1",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl QuotaRule<u64> {
+    /// Validate concrete tenant quota bounds.
+    pub fn validate(&self) -> Result<()> {
         if self.soft_bytes > self.hard_bytes {
             return Err(Error::InvalidArgument(
                 "tenant quota soft_bytes cannot exceed hard_bytes",
@@ -371,6 +396,42 @@ impl TenantQuota {
             ));
         }
         Ok(())
+    }
+}
+
+/// Per-tenant capacity, IOPS, and bandwidth enforcement quota.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "TenantQuotaWire")]
+pub struct TenantQuota {
+    pub tenant_id: String,
+    #[serde(flatten)]
+    pub limits: QuotaRule<u64>,
+}
+
+#[derive(Deserialize)]
+struct TenantQuotaWire {
+    tenant_id: String,
+    #[serde(flatten)]
+    limits: QuotaRule<u64>,
+    #[serde(flatten)]
+    _deny_unknown: crate::validation::RejectUnknownFields,
+}
+
+impl From<TenantQuotaWire> for TenantQuota {
+    fn from(w: TenantQuotaWire) -> Self {
+        Self {
+            tenant_id: w.tenant_id,
+            limits: w.limits,
+        }
+    }
+}
+
+impl TenantQuota {
+    pub fn validate(&self) -> Result<()> {
+        if self.tenant_id.is_empty() || self.tenant_id.len() > 128 {
+            return Err(Error::InvalidArgument("invalid tenant_id"));
+        }
+        self.limits.validate()
     }
 }
 
@@ -498,18 +559,60 @@ mod tests {
     fn quota_and_ilm_validation() {
         let quota = TenantQuota {
             tenant_id: "acme".into(),
-            soft_bytes: 100,
-            hard_bytes: 200,
-            max_iops: 500,
-            max_bandwidth_bps: 10_000_000,
-            warn_at_pct: 80,
+            limits: QuotaRule {
+                soft_bytes: 100,
+                hard_bytes: 200,
+                max_iops: 500,
+                max_bandwidth_bps: 10_000_000,
+                warn_at_pct: 80,
+            },
         };
         assert!(quota.validate().is_ok());
+        // Verify flattened TenantQuota wire JSON matches Dashboard Web / Controller API exactly.
+        let wire = serde_json::to_value(&quota).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "tenant_id": "acme",
+                "soft_bytes": 100,
+                "hard_bytes": 200,
+                "max_iops": 500,
+                "max_bandwidth_bps": 10_000_000,
+                "warn_at_pct": 80
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<TenantQuota>(wire.clone()).unwrap(),
+            quota
+        );
+        let mut with_extra = wire;
+        with_extra
+            .as_object_mut()
+            .unwrap()
+            .insert("unknown".into(), serde_json::json!(1));
+        assert!(serde_json::from_value::<TenantQuota>(with_extra).is_err());
+
         let bad_quota = TenantQuota {
-            soft_bytes: 300,
+            limits: QuotaRule {
+                soft_bytes: 300,
+                ..quota.limits
+            },
             ..quota
         };
         assert!(bad_quota.validate().is_err());
+
+        let rule = QuotaRule {
+            soft_bytes: Some(100),
+            hard_bytes: Some(200),
+            max_iops: Some(10),
+            max_bandwidth_bps: None,
+            warn_at_pct: 80,
+        };
+        assert!(rule.validate().is_ok());
+        assert_eq!(
+            serde_json::from_value::<QuotaRule>(serde_json::to_value(rule).unwrap()).unwrap(),
+            rule
+        );
 
         let policy = IlmPolicy {
             policy_id: "default-ilm".into(),

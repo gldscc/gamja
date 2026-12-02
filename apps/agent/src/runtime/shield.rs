@@ -274,14 +274,16 @@ fn committed_stored_bytes(blob: &NativeBlob, info: &ObjectInfo, sample: &[u8]) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::security_shield::QuarantinedPrincipal;
+    use contracts::security_shield::{QuarantineTarget, QuarantinedPrincipal};
 
     fn sample(id: &str, inc: &str) -> QuarantinedPrincipal {
         QuarantinedPrincipal {
-            principal_id: id.into(),
-            reason: "burst".into(),
+            target: QuarantineTarget {
+                principal_id: id.into(),
+                reason: "burst".into(),
+                worm_lock_id: Some("w1".into()),
+            },
             incident_id: inc.into(),
-            worm_lock_id: Some("w1".into()),
             quarantined_at_ms: 1_700_000_000_000,
             quarantined_by: "engine".into(),
         }
@@ -305,7 +307,7 @@ mod tests {
         assert_eq!(
             set.list()
                 .into_iter()
-                .map(|r| r.principal_id)
+                .map(|r| r.target.principal_id)
                 .collect::<Vec<_>>(),
             vec!["user:alice", "user:zoe"]
         );
@@ -318,7 +320,7 @@ mod tests {
             &check_quarantine_read(&set, "user:alice").unwrap_err()
         ));
         let mut bad = sample("user:bad", "bad");
-        bad.principal_id.clear();
+        bad.target.principal_id.clear();
         assert!(set.replace_list(vec![bad]).is_err() && set.is_quarantined("user:alice"));
         set.replace_list(vec![sample("user:mallory", "inc-3")])
             .unwrap();

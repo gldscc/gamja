@@ -1,6 +1,7 @@
 //! Offline local storage configuration loader (`gamja storage ...`).
 
 use crate::decode_hex;
+use contracts::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};
 use serde::Deserialize;
 use std::{
@@ -9,8 +10,6 @@ use std::{
     path::{Path, PathBuf},
 };
 use volume::Limits;
-
-const MAX_CONFIG_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]

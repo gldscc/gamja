@@ -408,9 +408,9 @@ fn start_mock_controller(
                     g.audit.push(e.clone());
                     raw_ok(format!(r#"{{"ok":true,"audit_seq":{},"audit_hash":"{}","outcome":"ok","detail":{},"payload_json":null}}"#, e.seq, hex32(e.entry_hash), to_j(&detail)))
                 }
-                "/v1/ctrl/ops/shield/worm/seal" => { let s: transport::SealWormRequest = serde_json::from_slice(&req.body).unwrap(); let lock = WormLockRecord { lock_id: s.lock_id.unwrap_or_else(|| format!("worm-{}", s.base_generation)), scope: s.scope, snapshot_id: s.snapshot_id, branch_id: s.branch_id, base_generation: s.base_generation, retain_until_ms: now_ms + s.retain_secs * 1000, sealed_at_ms: now_ms, reason: s.reason, principal_id: s.principal_id, sealed_by: s.sealed_by.unwrap_or_else(|| "autopilot".into()) }; g.sealed_worms.push(lock.clone()); ok(&lock) }
-                "/v1/ctrl/ops/shield/quarantine" => { let q: transport::QuarantineRequest = serde_json::from_slice(&req.body).unwrap(); let rec = QuarantinedPrincipal { principal_id: q.principal_id, reason: q.reason, incident_id: q.incident_id.unwrap_or_else(|| "inc-1".into()), worm_lock_id: q.worm_lock_id, quarantined_at_ms: now_ms, quarantined_by: q.quarantined_by.unwrap_or_else(|| "autopilot".into()) }; g.quarantined.push(rec.clone()); ok(&rec) }
-                "/v1/ctrl/ops/shield/worm/restore" => { let r: transport::RestoreWormRequest = serde_json::from_slice(&req.body).unwrap(); g.restored_worms.push(r.lock_id.clone()); let lock = g.sealed_worms.iter().find(|l| l.lock_id == r.lock_id).cloned().unwrap(); raw_ok(format!(r#"{{"restored":true,"target_scope":{},"target_generation":{},"lock":{},"restored_at_ms":{now_ms}}}"#, to_j(&r.target_scope.unwrap_or_else(|| lock.scope.clone())), r.target_generation.unwrap_or(lock.base_generation), to_j(&lock))) }
+                "/v1/ctrl/ops/shield/worm/seal" => { let s: transport::SealWormRequest = serde_json::from_slice(&req.body).unwrap(); let lock = WormLockRecord { lock_id: s.lock_id.unwrap_or_else(|| format!("worm-{}", s.target.base_generation)), target: s.target, retain_until_ms: now_ms + s.retain_secs * 1000, sealed_at_ms: now_ms, sealed_by: s.sealed_by.unwrap_or_else(|| "autopilot".into()) }; g.sealed_worms.push(lock.clone()); ok(&lock) }
+                "/v1/ctrl/ops/shield/quarantine" => { let q: transport::QuarantineRequest = serde_json::from_slice(&req.body).unwrap(); let rec = QuarantinedPrincipal { target: q.target, incident_id: q.incident_id.unwrap_or_else(|| "inc-1".into()), quarantined_at_ms: now_ms, quarantined_by: q.quarantined_by.unwrap_or_else(|| "autopilot".into()) }; g.quarantined.push(rec.clone()); ok(&rec) }
+                "/v1/ctrl/ops/shield/worm/restore" => { let r: transport::RestoreWormRequest = serde_json::from_slice(&req.body).unwrap(); g.restored_worms.push(r.lock_id.clone()); let lock = g.sealed_worms.iter().find(|l| l.lock_id == r.lock_id).cloned().unwrap(); raw_ok(format!(r#"{{"restored":true,"target_scope":{},"target_generation":{},"lock":{},"restored_at_ms":{now_ms}}}"#, to_j(&r.target_scope.unwrap_or_else(|| lock.target.scope.clone())), r.target_generation.unwrap_or(lock.target.base_generation), to_j(&lock))) }
                 _ => Chr::json(404, br#"{"error":"not found"}"#.to_vec()),
             }
         })
@@ -892,7 +892,7 @@ async fn keyless_two_plane_and_ransomware_shield_e2e() -> Result<()> {
     .await;
     assert!(
         st.s.lock().unwrap().sealed_worms.len() == 1
-            && st.s.lock().unwrap().quarantined[0].principal_id == "user:mallory"
+            && st.s.lock().unwrap().quarantined[0].target.principal_id == "user:mallory"
             && ask(api, &format!("confirm {rcid}")).await["decision_status"] == "approved"
             && st.s.lock().unwrap().restored_worms.as_slice() == ["worm-42"]
     );

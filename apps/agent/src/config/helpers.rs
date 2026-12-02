@@ -8,7 +8,6 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(super) const MAX_CONFIG_BYTES: usize = 256 * 1024;
 const MAX_TOKEN_BYTES: usize = 1026;
 const MAX_PEM_BYTES: usize = 128 * 1024;
 pub(super) const MIN_CATCHUP_BYTES: u64 = 64 * 1024;

@@ -1,6 +1,7 @@
 //! Ransomware Shield Tier-1/Tier-2 blocking executors over `transport::ControllerClient`.
 
 use autopilot::{Tier1Action, Tier2Action};
+use contracts::security_shield::{QuarantineTarget, WormLockTarget};
 use transport::{ControllerClient, QuarantineRequest, RestoreWormRequest, SealWormRequest};
 
 pub(crate) fn seal_worm_snapshot_blocking(
@@ -21,15 +22,17 @@ pub(crate) fn seal_worm_snapshot_blocking(
     if let Some(ctrl) = controller {
         let req = SealWormRequest {
             lock_id: None,
-            scope: scope.clone(),
-            snapshot_id: snapshot_id.clone(),
-            branch_id: None,
-            base_generation: *base_generation,
+            target: WormLockTarget {
+                scope: scope.clone(),
+                snapshot_id: snapshot_id.clone(),
+                branch_id: None,
+                base_generation: *base_generation,
+                principal_id: principal_id.clone(),
+                reason: reason.clone(),
+            },
             retain_secs: *retain_secs,
             sealed_at_ms: None,
             retain_until_ms: None,
-            principal_id: principal_id.clone(),
-            reason: reason.clone(),
             sealed_by: Some("native-decision-engine".to_owned()),
         };
         let record = ctrl.shield_seal_worm(&req).map_err(|e| e.to_string())?;
@@ -67,16 +70,18 @@ pub(crate) fn quarantine_principal_blocking(
     };
     if let Some(ctrl) = controller {
         let req = QuarantineRequest {
-            principal_id: principal_id.clone(),
-            reason: reason.clone(),
+            target: QuarantineTarget {
+                principal_id: principal_id.clone(),
+                reason: reason.clone(),
+                worm_lock_id: worm_lock_id.clone(),
+            },
             incident_id: Some(incident_id.clone()),
-            worm_lock_id: worm_lock_id.clone(),
             quarantined_by: Some("native-decision-engine".to_owned()),
         };
         let record = ctrl.shield_quarantine(&req).map_err(|e| e.to_string())?;
         return Ok(serde_json::json!({
             "quarantined": true,
-            "principal_id": record.principal_id,
+            "principal_id": record.target.principal_id,
             "record": record,
         }));
     }

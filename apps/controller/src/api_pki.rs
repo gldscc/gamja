@@ -12,10 +12,10 @@ use crate::{
 };
 use contracts::controller::{
     AuditListReply, AuditListRequest, EnrollReply, EnrollRequest, IssuedJoinToken, JoinTokenSpec,
-    RenewReply, RenewRequest, RevokeJoinTokenRequest,
+    JoinTokenSummary, RenewReply, RenewRequest, RevokeJoinTokenRequest,
 };
 use model::MutexExt;
-use pki::{JoinToken, PeerPrincipal, unix_now_secs};
+use pki::{JoinToken, LEAF_CERT_TTL_SECS, LeafCertSpec, PeerPrincipal, unix_now_secs};
 use transport::{ControllerHttpResponse, control::Owner, control::Placement};
 
 pub(crate) fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerHttpResponse {
@@ -42,15 +42,20 @@ pub(crate) fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerH
         Ok(None) => return error_json(503, "controller Root CA is not initialized"),
         Err(err) => return error_response(err),
     };
+    let parsed_ips = match LeafCertSpec::parse_ip_sans(&req.ip_addrs) {
+        Ok(ips) => ips,
+        Err(err) => return error_response(err),
+    };
     let (signed, cert_record) = match ca::sign_workload_leaf(
         &ca_root,
-        &ca::WorkloadLeafSpec {
+        &LeafCertSpec {
             serial: ca_root.next_serial,
-            role: token_rec.role,
+            role: token_rec.summary.role,
             node_id: &req.node_id,
             dns_names: &req.dns_names,
-            ip_addrs: &req.ip_addrs,
+            ip_addrs: &parsed_ips,
             pubkey_sec1: &req.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
             now_unix_secs: now_secs,
         },
     ) {
@@ -61,9 +66,9 @@ pub(crate) fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerH
     let audit = AuditInput {
         timestamp_ms: now_ms,
         actor: req.node_id.clone(),
-        actor_role: token_rec.role,
+        actor_role: token_rec.summary.role,
         action: "cert_enroll".into(),
-        target: format!("{}:{}", token_rec.role.as_str(), req.node_id),
+        target: format!("{}:{}", token_rec.summary.role.as_str(), req.node_id),
         confirmation_digest: None,
         outcome: "ok".into(),
         detail: format!("serial={}", signed.serial),
@@ -84,7 +89,7 @@ pub(crate) fn handle_enroll(state: &ApiState, req: EnrollRequest) -> ControllerH
 
     ok_json(&EnrollReply {
         cluster_id: ca_root.cluster_id.clone(),
-        role: token_rec.role,
+        role: token_rec.summary.role,
         node_id: req.node_id,
         serial: signed.serial,
         ca_cert_pem: ca_root.root_cert_pem.clone(),
@@ -114,15 +119,20 @@ pub(crate) fn handle_renew(
         Ok(None) => return error_json(503, "controller Root CA is not initialized"),
         Err(err) => return error_response(err),
     };
+    let parsed_ips = match LeafCertSpec::parse_ip_sans(&req.ip_addrs) {
+        Ok(ips) => ips,
+        Err(err) => return error_response(err),
+    };
     let (signed, cert_record) = match ca::sign_workload_leaf(
         &ca_root,
-        &ca::WorkloadLeafSpec {
+        &LeafCertSpec {
             serial: ca_root.next_serial,
             role: peer.role,
             node_id: &peer.node_id,
             dns_names: &req.dns_names,
-            ip_addrs: &req.ip_addrs,
+            ip_addrs: &parsed_ips,
             pubkey_sec1: &req.pubkey_sec1,
+            ttl_secs: LEAF_CERT_TTL_SECS,
             now_unix_secs: now_secs,
         },
     ) {
@@ -181,9 +191,8 @@ pub(crate) fn handle_issue_token(
                 )
             })?;
             let token = JoinToken::generate(ca.ca_sha256_pin)?;
-            let record = JoinTokenRecord {
+            let summary = JoinTokenSummary {
                 token_id: token.token_id,
-                secret_hash: token.secret_hash(),
                 role: s.role,
                 node_hint: s.node_hint.clone(),
                 created_by: ctx.peer.node_id.clone(),
@@ -193,7 +202,10 @@ pub(crate) fn handle_issue_token(
                 used_count: 0,
                 revoked: false,
             };
-            let summary = record.summary();
+            let record = JoinTokenRecord {
+                summary: summary.clone(),
+                secret_hash: token.secret_hash(),
+            };
             let target = s
                 .node_hint
                 .unwrap_or_else(|| format!("role:{}", s.role.as_str()));

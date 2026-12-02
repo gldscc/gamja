@@ -377,7 +377,7 @@ impl Authority {
                 .config
                 .saml
                 .as_ref()
-                .map(|s| s.entity_id.clone())
+                .map(|s| s.core.entity_id.clone())
                 .unwrap_or_else(|| "https://saml.example.com/idp".into()),
             IdentityProvider::Scim => "scim://directory".into(),
             IdentityProvider::Local => "local".into(),

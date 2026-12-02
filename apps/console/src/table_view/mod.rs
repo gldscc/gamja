@@ -201,29 +201,14 @@ fn merge_telemetry(
     let mut sum_cdc = 0u64;
 
     for t in tables {
-        if let Some(v) = t.metrics.item_count {
+        if let Some(m) = t.metrics.0 {
             has_rpc_metrics = true;
-            sum_items = sum_items.saturating_add(v);
-        }
-        if let Some(v) = t.metrics.total_bytes {
-            has_rpc_metrics = true;
-            sum_bytes = sum_bytes.saturating_add(v);
-        }
-        if let Some(v) = t.metrics.read_ops_total {
-            has_rpc_metrics = true;
-            sum_reads = sum_reads.saturating_add(v);
-        }
-        if let Some(v) = t.metrics.write_ops_total {
-            has_rpc_metrics = true;
-            sum_writes = sum_writes.saturating_add(v);
-        }
-        if let Some(v) = t.metrics.vector_queries_total {
-            has_rpc_metrics = true;
-            sum_vqueries = sum_vqueries.saturating_add(v);
-        }
-        if let Some(v) = t.metrics.cdc_events_pending {
-            has_rpc_metrics = true;
-            sum_cdc = sum_cdc.saturating_add(v);
+            sum_items = sum_items.saturating_add(m.item_count);
+            sum_bytes = sum_bytes.saturating_add(m.total_bytes);
+            sum_reads = sum_reads.saturating_add(m.read_ops_total);
+            sum_writes = sum_writes.saturating_add(m.write_ops_total);
+            sum_vqueries = sum_vqueries.saturating_add(m.vector_queries_total);
+            sum_cdc = sum_cdc.saturating_add(m.cdc_events_pending);
         }
     }
 

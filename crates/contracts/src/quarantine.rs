@@ -46,7 +46,7 @@ impl QuarantineSet {
     /// Atomically insert or update a quarantined principal record.
     pub fn quarantine(&self, record: QuarantinedPrincipal) -> Result<()> {
         record.validate()?;
-        let key: Arc<str> = Arc::from(record.principal_id.as_str());
+        let key: Arc<str> = Arc::from(record.target.principal_id.as_str());
         self.inner.rcu(|current| {
             let mut next = (**current).clone();
             next.insert(Arc::clone(&key), record.clone());
@@ -70,7 +70,7 @@ impl QuarantineSet {
         let mut next = HashMap::with_capacity(records.len());
         for record in records {
             record.validate()?;
-            let key: Arc<str> = Arc::from(record.principal_id.as_str());
+            let key: Arc<str> = Arc::from(record.target.principal_id.as_str());
             next.insert(key, record);
         }
         self.inner.store(Arc::new(next));
@@ -80,7 +80,7 @@ impl QuarantineSet {
     /// Snapshot all currently quarantined principals sorted by `principal_id`.
     pub fn list(&self) -> Vec<QuarantinedPrincipal> {
         let mut items: Vec<QuarantinedPrincipal> = self.inner.load().values().cloned().collect();
-        items.sort_unstable_by(|a, b| a.principal_id.cmp(&b.principal_id));
+        items.sort_unstable_by(|a, b| a.target.principal_id.cmp(&b.target.principal_id));
         items
     }
 
@@ -108,13 +108,16 @@ impl QuarantineSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::security_shield::QuarantineTarget;
 
     fn rec(p: &str, inc: &str) -> QuarantinedPrincipal {
         QuarantinedPrincipal {
-            principal_id: p.into(),
-            reason: "ransomware suspected".into(),
+            target: QuarantineTarget {
+                principal_id: p.into(),
+                reason: "ransomware suspected".into(),
+                worm_lock_id: Some("worm-1".into()),
+            },
             incident_id: inc.into(),
-            worm_lock_id: Some("worm-1".into()),
             quarantined_at_ms: 1_700_000_000_000,
             quarantined_by: "native-decision-engine".into(),
         }
@@ -138,7 +141,7 @@ mod tests {
         assert_eq!(
             set.list()
                 .iter()
-                .map(|r| r.principal_id.as_str())
+                .map(|r| r.target.principal_id.as_str())
                 .collect::<Vec<_>>(),
             ["alice", "mallory", "zoe"]
         );
@@ -152,12 +155,12 @@ mod tests {
                 && set
                     .list()
                     .iter()
-                    .map(|r| r.principal_id.as_str())
+                    .map(|r| r.target.principal_id.as_str())
                     .collect::<Vec<_>>()
                     == ["alpha", "zeta"]
         );
         let mut bad = rec("bad", "inc-bad");
-        bad.principal_id.clear();
+        bad.target.principal_id.clear();
         assert!(set.replace_list(vec![bad]).is_err() && set.is_quarantined("alpha"));
 
         assert!(!set.block_reads());

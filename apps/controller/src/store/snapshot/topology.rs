@@ -203,9 +203,10 @@ impl TopologySnapshot {
         let mut changed_ids = BTreeSet::new();
         let mut upserted_ids = BTreeSet::new();
         for tok in upsert {
-            changed_ids.insert(tok.token_id);
-            upserted_ids.insert(tok.token_id);
-            tokens.insert(tok.token_id, Arc::new(tok));
+            let token_id = tok.summary.token_id;
+            changed_ids.insert(token_id);
+            upserted_ids.insert(token_id);
+            tokens.insert(token_id, Arc::new(tok));
         }
         for tok_id in evict {
             if tokens.remove(&tok_id).is_some() {

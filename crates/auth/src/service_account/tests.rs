@@ -568,10 +568,12 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
     let r1 = store.inline_calls();
     for pid in [eph.access_key.clone(), "alice".into()] {
         auth.quarantine_principal(QuarantinedPrincipal {
-            principal_id: pid.clone(),
-            reason: "c".into(),
+            target: contracts::security_shield::QuarantineTarget {
+                principal_id: pid.clone(),
+                reason: "c".into(),
+                worm_lock_id: None,
+            },
             incident_id: "i".into(),
-            worm_lock_id: None,
             quarantined_at_ms: 1000,
             quarantined_by: "s".into(),
         })?;

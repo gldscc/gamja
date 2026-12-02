@@ -2,7 +2,7 @@
 
 use super::{SHIELD_USAGE, now_ms};
 use crate::{ArgCursor, branch::http::BackendFlags, remote::ConnectionFlags};
-use contracts::security_shield::ShieldPolicy;
+use contracts::security_shield::{QuarantineTarget, ShieldPolicy, WormLockTarget};
 use model::{Error, Result};
 use std::ffi::OsString;
 use transport::{QuarantineRequest, RestoreWormRequest, SealWormRequest, UnquarantineRequest};
@@ -212,12 +212,14 @@ pub(super) fn parse_quarantine_args(
     }
 
     let req = QuarantineRequest {
-        principal_id: principal_id.ok_or(Error::InvalidArgument(
-            "shield quarantine requires --principal <id>",
-        ))?,
-        reason: reason.unwrap_or_else(|| "quarantined by gamja cli".to_owned()),
+        target: QuarantineTarget {
+            principal_id: principal_id.ok_or(Error::InvalidArgument(
+                "shield quarantine requires --principal <id>",
+            ))?,
+            reason: reason.unwrap_or_else(|| "quarantined by gamja cli".to_owned()),
+            worm_lock_id,
+        },
         incident_id,
-        worm_lock_id,
         quarantined_by: Some(conn.operator_actor()),
     };
     req.validate()?;
@@ -293,17 +295,19 @@ pub(super) fn parse_worm_seal_args(
     let ts = now_ms();
     let req = SealWormRequest {
         lock_id,
-        scope: scope.ok_or(Error::InvalidArgument(
-            "shield worm-seal requires --scope <scope>",
-        ))?,
-        snapshot_id: snapshot_id.unwrap_or_else(|| format!("worm-snap-{ts}")),
-        branch_id: None,
-        base_generation: generation,
+        target: WormLockTarget {
+            scope: scope.ok_or(Error::InvalidArgument(
+                "shield worm-seal requires --scope <scope>",
+            ))?,
+            snapshot_id: snapshot_id.unwrap_or_else(|| format!("worm-snap-{ts}")),
+            branch_id: None,
+            base_generation: generation,
+            principal_id: principal_id.unwrap_or_else(|| conn.operator_actor()),
+            reason: reason.unwrap_or_else(|| "operator-initiated WORM seal".to_owned()),
+        },
         retain_secs,
         sealed_at_ms: None,
         retain_until_ms: None,
-        principal_id: principal_id.unwrap_or_else(|| conn.operator_actor()),
-        reason: reason.unwrap_or_else(|| "operator-initiated WORM seal".to_owned()),
         sealed_by: Some(conn.operator_actor()),
     };
     req.validate()?;

@@ -30,7 +30,10 @@ async fn authority_live_external_auth_reload_and_saml_xml_validation() -> Result
 </EntityDescriptor>"#;
     let saml_cfg = parse_saml_idp_metadata_xml(saml_xml, Some("urn:gamja:sp".into()), true)?;
     assert_eq!(
-        (saml_cfg.entity_id.as_str(), saml_cfg.sso_url.as_str()),
+        (
+            saml_cfg.core.entity_id.as_str(),
+            saml_cfg.core.sso_url.as_str()
+        ),
         ("https://idp.example.com/saml", "http://127.0.0.1:9443/sso")
     );
 

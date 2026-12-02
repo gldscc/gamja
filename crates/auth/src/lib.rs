@@ -37,7 +37,7 @@ pub use file_settings::{
 pub use oidc::{OidcConfig, WorkloadOidcConfig};
 pub use policy::Mapping;
 pub use quarantine::QuarantineSet;
-pub use saml::SamlConfig;
+pub use saml::{SamlConfig, SamlCore};
 pub use scim::ScimConfig;
 pub use session::{ConsoleSession, LoginStart};
 pub use sigv4::{SigV4Credentials, SigV4Error, SigV4Request, SigV4Verifier};

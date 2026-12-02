@@ -3,6 +3,9 @@
 
 use model::{Error, Result};
 
+/// Maximum UTF-8 byte length of a TOML/JSON configuration file read by daemons, gateways, or CLI.
+pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
+
 /// Maximum UTF-8 byte length of an object key across storage, pool, and gateways.
 pub const MAX_OBJECT_KEY_BYTES: usize = 4096;
 
@@ -201,6 +204,41 @@ pub fn validate_branch_id(s: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Zero-allocation serde marker that rejects any unconsumed keys after `#[serde(flatten)]`.
+///
+/// Serde forbids combining `#[serde(deny_unknown_fields)]` directly with `#[serde(flatten)]`
+/// and ignores `deny_unknown_fields` on flattened sub-structs. Placing a `#[serde(flatten)]`
+/// field of this type as the final field of a private deserialization wrapper restores strict
+/// unknown-field rejection for JSON, TOML, and other serde formats.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RejectUnknownFields;
+
+impl<'de> serde::Deserialize<'de> for RejectUnknownFields {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = RejectUnknownFields;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("no unknown fields")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                if let Some(key) = map.next_key::<String>()? {
+                    return Err(serde::de::Error::custom(format!("unknown field `{key}`")));
+                }
+                Ok(RejectUnknownFields)
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ fn parses_and_validates_saml_scim_autopilot_and_workload_oidc_config() {
         "allow_insecure_loopback = true\npublic_origin = \"http://localhost:8080/\"\n[auth.saml]\nentity_id = \"https://idp.example.com/saml\"\nsso_url = \"https://idp.example.com/sso\"\nidp_certificate_pem = \"\"\"{pem}\"\"\"\nlabel = \"Corp SAML\"\n[auth.scim]\nenabled = true\n[[auth.workload_oidc_issuers]]\nname = \"k8s-prod\"\nissuer_url = \"https://kubernetes.default.svc.cluster.local\"\naudiences = [\"gamja-sts\"]\nallowed_algorithms = [\"RS256\", \"ES256\", \"EdDSA\"]\njwks_uri_override = \"https://10.96.0.1:443/openid/v1/jwks\"\nenabled = true\n"
     )).unwrap();
     assert!(
-        cfg.auth.saml.as_ref().unwrap().label.as_deref() == Some("Corp SAML")
+        cfg.auth.saml.as_ref().unwrap().core.label.as_deref() == Some("Corp SAML")
             && cfg.auth.scim.as_ref().unwrap().enabled
     );
     cfg.auth.saml = None;

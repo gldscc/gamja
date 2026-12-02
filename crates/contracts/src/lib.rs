@@ -87,8 +87,9 @@ pub use quarantine::QuarantineSet;
 pub use secret::{REDACTED, SecretString, ct_eq};
 #[cfg(feature = "control")]
 pub use security_shield::{
-    QUARANTINED_PRINCIPAL_MESSAGE, QuarantinedPrincipal, RANSOMWARE_SUSPECTED_EVENT_TYPE,
-    RansomwareAlertPayload, ShieldPolicy, ShieldStatusReply, WORM_LOCK_PREFIX, WormLockRecord,
+    QUARANTINED_PRINCIPAL_MESSAGE, QuarantineTarget, QuarantinedPrincipal,
+    RANSOMWARE_SUSPECTED_EVENT_TYPE, RansomwareAlertPayload, ShieldPolicy, ShieldStatusReply,
+    WORM_LOCK_PREFIX, WormLockRecord, WormLockTarget,
 };
 #[cfg(feature = "control")]
 pub use shield::{
