@@ -37,6 +37,7 @@ pub use write::Transaction;
 pub(crate) use epoch::{PaddedEpochShard, ReadViewRegistry, ViewSlotGuard};
 use epoch::{READ_VIEW_SHARDS, current_epoch_shard, current_view_shard};
 pub(crate) use inner::{
-    Admission, Inner, Kind, LOCK_LEVEL_ADMISSION, LOCK_LEVEL_DELTA_OVERLAY, LOCK_LEVEL_GROUP,
-    Permit, PublishedView, fenced, lock_error, reserve_working,
+    Admission, Inner, JournalBackings, Kind, LOCK_LEVEL_ADMISSION, LOCK_LEVEL_DELTA_OVERLAY,
+    LOCK_LEVEL_GROUP, Permit, PublishedView, ReadState, ReclaimState, fenced, lock_error,
+    reserve_working,
 };

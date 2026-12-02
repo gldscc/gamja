@@ -62,71 +62,71 @@ pub struct ColdSealReport {
     pub deleted_hot_bytes: u64,
 }
 
-/// Lock-free atomic vector storage and Cold Tier 2 performance counters exposed on [`TableEngine`].
-#[derive(Debug, Default)]
-pub struct AtomicVectorPerfMetrics {
-    pub hot_extent_bytes: AtomicU64,
-    pub cold_lrc_range_bytes_total: ShardedCounter,
-    pub cold_lrc_segment_bytes: AtomicU64,
-    pub cold_cache_hits_total: ShardedCounter,
-    pub cold_cache_misses_total: ShardedCounter,
-    pub spfresh_splits_total: ShardedCounter,
-    pub spfresh_merges_total: ShardedCounter,
-    pub rabitq4_fastscan_queries_total: ShardedCounter,
-    pub cascade_stage1_screened_total: ShardedCounter,
-    pub cascade_stage1_kept_total: ShardedCounter,
-    pub cascade_stage2_scored_total: ShardedCounter,
-    pub cascade_rerank_evaluated_total: ShardedCounter,
-    pub cascade_rerank_early_stopped_total: ShardedCounter,
-    pub(crate) retired_microbatch_fused_batches: ShardedCounter,
-    pub(crate) retired_microbatch_fused_queries: ShardedCounter,
-    pub(crate) retired_microbatch_bypassed: ShardedCounter,
-    pub(crate) item_hydration_reads_total: ShardedCounter,
+macro_rules! define_vector_perf_metrics {
+    (
+        atomic_gauges: [ $( $gauge_vis:vis $gauge:ident ),* $(,)? ],
+        sharded_counters: [ $( $counter_vis:vis $counter:ident ),* $(,)? ],
+        mapped_counters: [ $( $atomic_vis:vis $atomic_name:ident => $snap_name:ident ),* $(,)? ],
+        atomic_only: [ $( $only_vis:vis $only_name:ident : $only_ty:ty ),* $(,)? ],
+    ) => {
+        /// Lock-free atomic vector storage and Cold Tier 2 performance counters exposed on [`TableEngine`].
+        #[derive(Debug, Default)]
+        pub struct AtomicVectorPerfMetrics {
+            $( $gauge_vis $gauge: AtomicU64, )*
+            $( $counter_vis $counter: ShardedCounter, )*
+            $( $atomic_vis $atomic_name: ShardedCounter, )*
+            $( $only_vis $only_name: $only_ty, )*
+        }
+
+        /// Point-in-time snapshot of [`AtomicVectorPerfMetrics`].
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub struct VectorPerfMetricsSnapshot {
+            $( pub $gauge: u64, )*
+            $( pub $counter: u64, )*
+            $( pub $snap_name: u64, )*
+        }
+
+        impl AtomicVectorPerfMetrics {
+            pub fn snapshot(&self) -> VectorPerfMetricsSnapshot {
+                VectorPerfMetricsSnapshot {
+                    $( $gauge: self.$gauge.load(Ordering::Relaxed), )*
+                    $( $counter: self.$counter.get(), )*
+                    $( $snap_name: self.$atomic_name.get(), )*
+                }
+            }
+        }
+    };
 }
 
-/// Point-in-time snapshot of [`AtomicVectorPerfMetrics`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct VectorPerfMetricsSnapshot {
-    pub hot_extent_bytes: u64,
-    pub cold_lrc_range_bytes_total: u64,
-    pub cold_lrc_segment_bytes: u64,
-    pub cold_cache_hits_total: u64,
-    pub cold_cache_misses_total: u64,
-    pub spfresh_splits_total: u64,
-    pub spfresh_merges_total: u64,
-    pub rabitq4_fastscan_queries_total: u64,
-    pub cascade_stage1_screened_total: u64,
-    pub cascade_stage1_kept_total: u64,
-    pub cascade_stage2_scored_total: u64,
-    pub cascade_rerank_evaluated_total: u64,
-    pub cascade_rerank_early_stopped_total: u64,
-    pub microbatch_fused_batches_total: u64,
-    pub microbatch_fused_queries_total: u64,
-    pub microbatch_bypassed_total: u64,
+define_vector_perf_metrics! {
+    atomic_gauges: [
+        pub hot_extent_bytes,
+        pub cold_lrc_segment_bytes,
+    ],
+    sharded_counters: [
+        pub cold_lrc_range_bytes_total,
+        pub cold_cache_hits_total,
+        pub cold_cache_misses_total,
+        pub spfresh_splits_total,
+        pub spfresh_merges_total,
+        pub rabitq4_fastscan_queries_total,
+        pub cascade_stage1_screened_total,
+        pub cascade_stage1_kept_total,
+        pub cascade_stage2_scored_total,
+        pub cascade_rerank_evaluated_total,
+        pub cascade_rerank_early_stopped_total,
+    ],
+    mapped_counters: [
+        pub(crate) retired_microbatch_fused_batches => microbatch_fused_batches_total,
+        pub(crate) retired_microbatch_fused_queries => microbatch_fused_queries_total,
+        pub(crate) retired_microbatch_bypassed => microbatch_bypassed_total,
+    ],
+    atomic_only: [
+        pub(crate) item_hydration_reads_total: ShardedCounter,
+    ],
 }
 
 impl AtomicVectorPerfMetrics {
-    pub fn snapshot(&self) -> VectorPerfMetricsSnapshot {
-        VectorPerfMetricsSnapshot {
-            hot_extent_bytes: self.hot_extent_bytes.load(Ordering::Relaxed),
-            cold_lrc_range_bytes_total: self.cold_lrc_range_bytes_total.get(),
-            cold_lrc_segment_bytes: self.cold_lrc_segment_bytes.load(Ordering::Relaxed),
-            cold_cache_hits_total: self.cold_cache_hits_total.get(),
-            cold_cache_misses_total: self.cold_cache_misses_total.get(),
-            spfresh_splits_total: self.spfresh_splits_total.get(),
-            spfresh_merges_total: self.spfresh_merges_total.get(),
-            rabitq4_fastscan_queries_total: self.rabitq4_fastscan_queries_total.get(),
-            cascade_stage1_screened_total: self.cascade_stage1_screened_total.get(),
-            cascade_stage1_kept_total: self.cascade_stage1_kept_total.get(),
-            cascade_stage2_scored_total: self.cascade_stage2_scored_total.get(),
-            cascade_rerank_evaluated_total: self.cascade_rerank_evaluated_total.get(),
-            cascade_rerank_early_stopped_total: self.cascade_rerank_early_stopped_total.get(),
-            microbatch_fused_batches_total: self.retired_microbatch_fused_batches.get(),
-            microbatch_fused_queries_total: self.retired_microbatch_fused_queries.get(),
-            microbatch_bypassed_total: self.retired_microbatch_bypassed.get(),
-        }
-    }
-
     #[inline]
     pub(crate) fn record_cascade(&self, stats: &vector::spfresh::CascadeStats) {
         if stats.stage1_screened > 0 {

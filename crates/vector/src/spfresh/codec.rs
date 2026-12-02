@@ -7,7 +7,7 @@ use model::int_hash_set_with_capacity;
 
 use super::{
     CentroidDirectory, DIRECTORY_MAGIC, DirEntry, POSTING_MAGIC, PostingListId, SpfreshConfig,
-    list::PostingList,
+    list::{PostingList, PostingListSpec, PostingSlotMeta},
 };
 use crate::{
     DistanceMetric, Error, Quantizer, QuantizerKind, RaBitQ4Quantizer, RawEncoding, Result,
@@ -169,12 +169,13 @@ impl CentroidDirectory {
 }
 
 pub(crate) fn encode_posting_list(list: &PostingList) -> Result<Vec<u8>> {
-    if list.dim == 0 || list.dim > u32::MAX as usize {
+    let spec = &list.spec;
+    if spec.dim == 0 || spec.dim > u32::MAX as usize {
         return Err(Error::InvalidArgument(
             "posting list dimension must be in 1..=u32::MAX",
         ));
     }
-    if list.centroid.len() != list.dim {
+    if list.centroid.len() != spec.dim {
         return Err(Error::InvalidArgument(
             "posting list centroid dimension mismatch",
         ));
@@ -182,12 +183,12 @@ pub(crate) fn encode_posting_list(list: &PostingList) -> Result<Vec<u8>> {
     let count = list.record_ids.len();
     let count_u32 = u32::try_from(count)
         .map_err(|_| Error::InvalidArgument("posting list count exceeds u32::MAX"))?;
-    if list.record_versions.len() != count || list.pk_hashes.len() != count {
+    if list.slot_meta.record_versions.len() != count || list.slot_meta.pk_hashes.len() != count {
         return Err(Error::InvalidArgument(
             "posting list metadata array length mismatch",
         ));
     }
-    let raw_stride = list.raw_encoding.bytes_per_vec(list.dim);
+    let raw_stride = spec.raw_encoding.bytes_per_vec(spec.dim);
     if list.raw_vecs.len() != count * raw_stride {
         return Err(Error::InvalidArgument(
             "posting list raw_vecs length mismatch",
@@ -197,7 +198,7 @@ pub(crate) fn encode_posting_list(list: &PostingList) -> Result<Vec<u8>> {
     let (block_bytes, expected_blocks) = validate_posting_code_lengths(list, count)?;
 
     let body_len = (POSTING_HEADER_LEN - POSTING_MAGIC.len())
-        + list.dim * 4
+        + spec.dim * 4
         + count * 24
         + expected_blocks * block_bytes
         + list.rabitq4_metas.len()
@@ -209,22 +210,22 @@ pub(crate) fn encode_posting_list(list: &PostingList) -> Result<Vec<u8>> {
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&list.list_id.to_le_bytes());
         out.extend_from_slice(&list.version.to_le_bytes());
-        out.extend_from_slice(&(list.dim as u32).to_le_bytes());
-        out.push(list.metric as u8);
-        out.push(list.quantizer_kind as u8);
-        out.push(list.raw_encoding as u8);
+        out.extend_from_slice(&(spec.dim as u32).to_le_bytes());
+        out.push(spec.metric as u8);
+        out.push(spec.quantizer_kind as u8);
+        out.push(spec.raw_encoding as u8);
         out.push(0);
-        out.extend_from_slice(&list.rotation_seed.to_le_bytes());
+        out.extend_from_slice(&spec.rotation_seed.to_le_bytes());
         out.extend_from_slice(&count_u32.to_le_bytes());
 
         write_f32_slice(&list.centroid, out);
         for &id in &list.record_ids {
             out.extend_from_slice(&id.to_le_bytes());
         }
-        for &ver in &list.record_versions {
+        for &ver in &list.slot_meta.record_versions {
             out.extend_from_slice(&ver.to_le_bytes());
         }
-        for &pk in &list.pk_hashes {
+        for &pk in &list.slot_meta.pk_hashes {
             out.extend_from_slice(&pk.to_le_bytes());
         }
         for block in &list.packed_fastscan {
@@ -349,15 +350,19 @@ pub(crate) fn decode_posting_list(bytes: &[u8]) -> Result<PostingList> {
     Ok(PostingList {
         list_id,
         version: list_version,
-        dim,
-        metric,
-        quantizer_kind,
-        raw_encoding,
-        rotation_seed,
+        spec: PostingListSpec {
+            dim,
+            metric,
+            quantizer_kind,
+            raw_encoding,
+            rotation_seed,
+        },
         centroid,
         record_ids,
-        record_versions,
-        pk_hashes,
+        slot_meta: PostingSlotMeta {
+            record_versions,
+            pk_hashes,
+        },
         packed_fastscan,
         rabitq4_metas,
         rabitq1_codes,
@@ -368,9 +373,9 @@ pub(crate) fn decode_posting_list(bytes: &[u8]) -> Result<PostingList> {
 }
 
 fn validate_posting_code_lengths(list: &PostingList, count: usize) -> Result<(usize, usize)> {
-    match list.quantizer_kind {
+    match list.spec.quantizer_kind {
         QuantizerKind::RaBitQ4 => {
-            let rq = RaBitQ4Quantizer::with_seed(list.dim, list.rotation_seed);
+            let rq = RaBitQ4Quantizer::with_seed(list.spec.dim, list.spec.rotation_seed);
             let padded_dim = rq.padded_dim();
             let block_bytes = FastScanBlock32::block_bytes(padded_dim);
             let expected_blocks = count.div_ceil(FASTSCAN_BLOCK_LANES);
@@ -399,7 +404,7 @@ fn validate_posting_code_lengths(list: &PostingList, count: usize) -> Result<(us
             Ok((block_bytes, expected_blocks))
         }
         QuantizerKind::Float32 | QuantizerKind::Float16 | QuantizerKind::Int8Scalar => {
-            let q = make_quantizer(list.quantizer_kind, list.dim);
+            let q = make_quantizer(list.spec.quantizer_kind, list.spec.dim);
             if !list.packed_fastscan.is_empty() || !list.rabitq4_metas.is_empty() {
                 return Err(Error::InvalidArgument(
                     "non-RaBitQ4 posting list must have empty fastscan/rabitq4 fields",

@@ -74,12 +74,12 @@ pub trait FilesApproval: Send + Sync {
 impl<M, B> FileSystem<M, B> {
     /// Attach a shared approval port to this filesystem instance.
     pub fn with_approval(mut self, approval: Arc<dyn FilesApproval>) -> Self {
-        self.approval = Some(approval);
+        self.adapters.approval = Some(approval);
         self
     }
 
     pub(crate) fn require_approval_healthy(&self) -> Result<()> {
-        if let Some(approval) = &self.approval {
+        if let Some(approval) = &self.adapters.approval {
             approval.require_healthy()?;
         }
         Ok(())
@@ -89,7 +89,7 @@ impl<M, B> FileSystem<M, B> {
         &self,
         inode: u64,
     ) -> Result<(kv::ReadTransaction, Option<ApprovedView>)> {
-        if let Some(approval) = &self.approval {
+        if let Some(approval) = &self.adapters.approval {
             approval.require_healthy()?;
             let (snapshot, pending) = approval.capture_inode(inode)?;
             let tx = self.database.begin_read_at(snapshot).map_err(backend)?;
@@ -102,7 +102,7 @@ impl<M, B> FileSystem<M, B> {
     pub(crate) fn read_transaction_for_dataset(
         &self,
     ) -> Result<(kv::ReadTransaction, Option<ApprovedView>)> {
-        if let Some(approval) = &self.approval {
+        if let Some(approval) = &self.adapters.approval {
             approval.require_healthy()?;
             let (snapshot, pending) = approval.capture_dataset()?;
             let tx = self.database.begin_read_at(snapshot).map_err(backend)?;
@@ -117,7 +117,7 @@ impl<M, B> FileSystem<M, B> {
         scope: CowBarrierScope,
         run: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        let Some(approval) = &self.approval else {
+        let Some(approval) = &self.adapters.approval else {
             return run();
         };
         approval.require_healthy()?;

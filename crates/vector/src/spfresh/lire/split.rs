@@ -165,8 +165,8 @@ impl LireState {
         let dim = self.dir.config.dim;
         for &slot in slots {
             let rec_id = parent.record_ids[slot];
-            let new_ver = parent.record_versions[slot].saturating_add(1);
-            let pk_hash = parent.pk_hashes[slot];
+            let new_ver = parent.slot_meta.record_versions[slot].saturating_add(1);
+            let pk_hash = parent.slot_meta.pk_hashes[slot];
             let vec = &raw_flat[slot * dim..(slot + 1) * dim];
             child.append_vector_with_scratch(
                 rec_id,

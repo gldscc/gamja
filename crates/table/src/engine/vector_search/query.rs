@@ -1,7 +1,7 @@
 use super::{
     SpfreshScanSpec,
     delta::{DeltaQuerySpec, DeltaScanOutput, cmp_table_key, scan_hot_vec_delta},
-    rerank::collect_hits,
+    rerank::{RerankCollectCtx, collect_hits},
 };
 use crate::{
     engine::{
@@ -131,12 +131,14 @@ impl TableEngine {
         )? {
             probed_lists = scan.probed;
             collect_hits(
-                snap,
-                &scan.cached,
-                req.table_id,
-                vidx_id,
-                &scan.hits,
-                &delta_shadowed,
+                RerankCollectCtx {
+                    snap,
+                    cached: &scan.cached,
+                    table_id: req.table_id,
+                    vidx_id,
+                    hits: &scan.hits,
+                    shadowed: &delta_shadowed,
+                },
                 &mut candidates,
             )?;
         }

@@ -1,11 +1,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub(crate) mod replication;
 
-use crate::{
-    Pool,
-    approval::{Owner, Runtime},
-    block::NativeBlockShard,
-};
+use crate::{Pool, approval::Runtime, block::NativeBlockShard};
 use bytes::Bytes;
 use contracts::files::{FileKind, FileSetAttributes};
 use contracts::{
@@ -21,10 +17,7 @@ use std::{
     collections::BTreeMap,
     io::{Cursor, Read},
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Arc,
     thread,
     time::Duration,
 };
@@ -61,10 +54,6 @@ pub(crate) fn create_image(dir: &Path, name: &str, bytes: u64, limits: Limits) -
     let path = dir.join(name);
     drop(Pool::create_image(&path, bytes, limits)?);
     Ok(path)
-}
-
-pub(crate) fn open_shared_runtime(image: &Path) -> Result<Arc<Runtime>> {
-    Ok(Owner::open_for_serving(&[image.to_path_buf()], None, Limits::default())?.into_runtime())
 }
 
 pub(crate) fn make_target_ex(
@@ -139,29 +128,6 @@ impl DispatchWorkers {
             let _ = h.join().expect("worker panicked");
         }
         Ok(())
-    }
-}
-
-pub(crate) struct ManualClock(pub(crate) AtomicU64);
-
-impl ManualClock {
-    pub(crate) fn new(start_ms: u64) -> Arc<Self> {
-        Arc::new(Self(AtomicU64::new(start_ms)))
-    }
-    pub(crate) fn now(&self) -> u64 {
-        self.0.load(Ordering::Acquire)
-    }
-    pub(crate) fn advance_ms(&self, delta_ms: u64) {
-        self.0.fetch_add(delta_ms, Ordering::AcqRel);
-    }
-    pub(crate) fn advance_secs(&self, secs: u64) {
-        self.advance_ms(secs * 1000);
-    }
-}
-
-impl ::replication::Clock for ManualClock {
-    fn now_ms(&self) -> u64 {
-        self.now()
     }
 }
 

@@ -216,11 +216,9 @@ pub(in crate::transaction) fn collect_scan_prefix(
     after: Option<&[u8]>,
     limit: usize,
 ) -> Result<Scan> {
-    let tree = &snapshot.tree;
     let filter = &snapshot.filter;
     let overlay = &snapshot.overlay;
     let inner = &snapshot.inner;
-    let reader = snapshot;
     if limit == 0
         || limit > tree::MAX_SCAN
         || prefix.len() > tree::MAX_KEY_BYTES
@@ -243,117 +241,72 @@ pub(in crate::transaction) fn collect_scan_prefix(
         });
     }
 
+    let mut lease = reserve_scan_lease(inner, limit)?;
+    let mut entries = Vec::with_capacity(limit);
+    let max_result_bytes = inner.budget.limits().max_result_bytes;
+    let tree_may_have = filter.may_contain_prefix(prefix);
+    let mut state = PrefixScanState {
+        prefix,
+        after,
+        limit,
+        max_result_bytes,
+        lease: &mut lease,
+        entries: &mut entries,
+    };
+
+    let more = if !tree_may_have {
+        scan_prefix_overlay_only(inner, overlay, &mut state)?
+    } else if overlay.is_empty() {
+        scan_prefix_tree_only(snapshot, &mut state)?
+    } else {
+        scan_prefix_merged(snapshot, &mut state)?
+    };
+
+    finalize_scan(lease, entries, more, max_result_bytes)
+}
+
+struct PrefixScanState<'a> {
+    prefix: &'a [u8],
+    after: Option<&'a [u8]>,
+    limit: usize,
+    max_result_bytes: usize,
+    lease: &'a mut Lease,
+    entries: &'a mut Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+fn reserve_scan_lease(inner: &Inner, limit: usize) -> Result<Lease> {
     let base = size_of::<tree::ScanPage>()
         + limit * size_of::<(Vec<u8>, Vec<u8>)>()
         + tree::MAX_KEY_BYTES
         + ALLOCATION_OVERHEAD;
-    let budget = &inner.budget;
-    let mut lease = inner.reserve(base, Class::General)?;
-    let mut entries = Vec::with_capacity(limit);
-    let tree_may_have = filter.may_contain_prefix(prefix);
+    inner.reserve(base, Class::General)
+}
 
-    let next_tree_row = |cursor: &mut tree::Cursor, skip_overlay: bool| {
-        cursor.next_prefix_where(reader, prefix, |key| {
-            !skip_overlay || !overlay.contains_key(key)
-        })
-    };
-
-    let mut overlay_iter = if let Some(a) = after
-        && a >= prefix
+fn push_scan_row(
+    lease: &mut Lease,
+    entries: &mut Vec<(Vec<u8>, Vec<u8>)>,
+    row: Row,
+    max_result_bytes: usize,
+) -> Result<()> {
+    if lease
+        .bytes()
+        .checked_sub(tree::MAX_KEY_BYTES)
+        .and_then(|bytes| bytes.checked_add(row.lease.bytes()))
+        .is_none_or(|bytes| bytes > max_result_bytes)
     {
-        overlay.range_scan(Some(a), false)
-    } else {
-        overlay.range_scan_from(prefix)
-    };
-    let mut next_overlay = || -> Option<(&[u8], &[u8])> {
-        overlay_iter
-            .next()
-            .filter(|(key, _)| key.starts_with(prefix))
-    };
+        return Err(crate::budget::exhausted());
+    }
+    entries.push((row.key, row.value));
+    lease.merge(row.lease);
+    Ok(())
+}
 
-    let more = if !tree_may_have {
-        while entries.len() < limit {
-            let Some((key, value)) = next_overlay() else {
-                break;
-            };
-            let row = retain_row(inner, key, value)?;
-            if lease
-                .bytes()
-                .checked_sub(tree::MAX_KEY_BYTES)
-                .and_then(|bytes| bytes.checked_add(row.lease.bytes()))
-                .is_none_or(|bytes| bytes > budget.limits().max_result_bytes)
-            {
-                return Err(crate::budget::exhausted());
-            }
-            entries.push((row.key, row.value));
-            lease.merge(row.lease);
-        }
-        entries.len() == limit && next_overlay().is_some()
-    } else if overlay.is_empty() {
-        let mut cursor = tree.cursor_prefix(prefix, after)?;
-        while entries.len() < limit {
-            let Some((key, value)) = next_tree_row(&mut cursor, false)? else {
-                break;
-            };
-            let row = retain_row(inner, &key, &value)?;
-            if lease
-                .bytes()
-                .checked_sub(tree::MAX_KEY_BYTES)
-                .and_then(|bytes| bytes.checked_add(row.lease.bytes()))
-                .is_none_or(|bytes| bytes > budget.limits().max_result_bytes)
-            {
-                return Err(crate::budget::exhausted());
-            }
-            entries.push((row.key, row.value));
-            lease.merge(row.lease);
-        }
-        entries.len() == limit && next_tree_row(&mut cursor, false)?.is_some()
-    } else {
-        let mut cursor = tree.cursor_prefix(prefix, after)?;
-        let mut overlay_next = next_overlay();
-        let mut stored: Option<super::super::Row> = None;
-        while entries.len() < limit {
-            if stored.is_none() {
-                stored = next_tree_row(&mut cursor, true)?
-                    .map(|(k, v)| retain_row(inner, &k, &v))
-                    .transpose()?;
-            }
-            let row = match (overlay_next, stored.take()) {
-                (Some((key, value)), Some(stored_row)) => {
-                    if key < stored_row.key.as_slice() {
-                        stored = Some(stored_row);
-                        let row = retain_row(inner, key, value)?;
-                        overlay_next = next_overlay();
-                        row
-                    } else {
-                        stored_row
-                    }
-                }
-                (Some((key, value)), None) => {
-                    let row = retain_row(inner, key, value)?;
-                    overlay_next = next_overlay();
-                    row
-                }
-                (None, Some(stored_row)) => stored_row,
-                (None, None) => break,
-            };
-            if lease
-                .bytes()
-                .checked_sub(tree::MAX_KEY_BYTES)
-                .and_then(|bytes| bytes.checked_add(row.lease.bytes()))
-                .is_none_or(|bytes| bytes > budget.limits().max_result_bytes)
-            {
-                return Err(crate::budget::exhausted());
-            }
-            entries.push((row.key, row.value));
-            lease.merge(row.lease);
-        }
-        entries.len() == limit
-            && (overlay_next.is_some()
-                || stored.is_some()
-                || next_tree_row(&mut cursor, true)?.is_some())
-    };
-
+fn finalize_scan(
+    mut lease: Lease,
+    entries: Vec<(Vec<u8>, Vec<u8>)>,
+    more: bool,
+    max_result_bytes: usize,
+) -> Result<Scan> {
     let next_cursor = if more {
         entries.last().map(|(key, _)| key.clone())
     } else {
@@ -361,7 +314,7 @@ pub(in crate::transaction) fn collect_scan_prefix(
     };
     let actual =
         lease.bytes() - tree::MAX_KEY_BYTES + next_cursor.as_ref().map_or(0, Vec::capacity);
-    if actual > budget.limits().max_result_bytes {
+    if actual > max_result_bytes {
         return Err(crate::budget::exhausted());
     }
     lease.resize(actual)?;
@@ -372,6 +325,110 @@ pub(in crate::transaction) fn collect_scan_prefix(
         },
         _lease: lease,
     })
+}
+
+fn prefix_overlay_iter<'a>(
+    overlay: &'a OverlaySnapshot,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+) -> impl Iterator<Item = (&'a [u8], &'a [u8])> {
+    if let Some(a) = after
+        && a >= prefix
+    {
+        overlay.range_scan(Some(a), false)
+    } else {
+        overlay.range_scan_from(prefix)
+    }
+}
+
+fn scan_prefix_overlay_only(
+    inner: &Inner,
+    overlay: &OverlaySnapshot,
+    state: &mut PrefixScanState<'_>,
+) -> Result<bool> {
+    let mut overlay_iter = prefix_overlay_iter(overlay, state.prefix, state.after);
+    let mut next_overlay = || -> Option<(&[u8], &[u8])> {
+        overlay_iter
+            .next()
+            .filter(|(key, _)| key.starts_with(state.prefix))
+    };
+    while state.entries.len() < state.limit {
+        let Some((key, value)) = next_overlay() else {
+            break;
+        };
+        let row = retain_row(inner, key, value)?;
+        push_scan_row(state.lease, state.entries, row, state.max_result_bytes)?;
+    }
+    Ok(state.entries.len() == state.limit && next_overlay().is_some())
+}
+
+fn scan_prefix_tree_only(
+    snapshot: &super::Snapshot,
+    state: &mut PrefixScanState<'_>,
+) -> Result<bool> {
+    let mut cursor = snapshot.tree.cursor_prefix(state.prefix, state.after)?;
+    while state.entries.len() < state.limit {
+        let Some((key, value)) = cursor.next_prefix_where(snapshot, state.prefix, |_| true)? else {
+            break;
+        };
+        let row = retain_row(&snapshot.inner, &key, &value)?;
+        push_scan_row(state.lease, state.entries, row, state.max_result_bytes)?;
+    }
+    Ok(state.entries.len() == state.limit
+        && cursor
+            .next_prefix_where(snapshot, state.prefix, |_| true)?
+            .is_some())
+}
+
+fn scan_prefix_merged(snapshot: &super::Snapshot, state: &mut PrefixScanState<'_>) -> Result<bool> {
+    let overlay = &snapshot.overlay;
+    let inner = &snapshot.inner;
+    let mut cursor = snapshot.tree.cursor_prefix(state.prefix, state.after)?;
+    let mut overlay_iter = prefix_overlay_iter(overlay, state.prefix, state.after);
+    let mut next_overlay = || -> Option<(&[u8], &[u8])> {
+        overlay_iter
+            .next()
+            .filter(|(key, _)| key.starts_with(state.prefix))
+    };
+    let mut overlay_next = next_overlay();
+    let mut stored: Option<Row> = None;
+    let next_stored = |cur: &mut tree::Cursor| -> Result<Option<Row>> {
+        cur.next_prefix_where(snapshot, state.prefix, |key| !overlay.contains_key(key))?
+            .map(|(k, v)| retain_row(inner, &k, &v))
+            .transpose()
+    };
+
+    while state.entries.len() < state.limit {
+        if stored.is_none() {
+            stored = next_stored(&mut cursor)?;
+        }
+        let row = match (overlay_next, stored.take()) {
+            (Some((key, value)), Some(stored_row)) => {
+                if key < stored_row.key.as_slice() {
+                    stored = Some(stored_row);
+                    let row = retain_row(inner, key, value)?;
+                    overlay_next = next_overlay();
+                    row
+                } else {
+                    stored_row
+                }
+            }
+            (Some((key, value)), None) => {
+                let row = retain_row(inner, key, value)?;
+                overlay_next = next_overlay();
+                row
+            }
+            (None, Some(stored_row)) => stored_row,
+            (None, None) => break,
+        };
+        push_scan_row(state.lease, state.entries, row, state.max_result_bytes)?;
+    }
+    Ok(state.entries.len() == state.limit
+        && (overlay_next.is_some()
+            || stored.is_some()
+            || cursor
+                .next_prefix_where(snapshot, state.prefix, |key| !overlay.contains_key(key))?
+                .is_some()))
 }
 
 pub(in crate::transaction) fn collect_scan(
@@ -391,12 +448,8 @@ pub(in crate::transaction) fn collect_scan(
             "raw scan must contain 1..=128 entries",
         ));
     }
-    let base = size_of::<tree::ScanPage>()
-        + limit * size_of::<(Vec<u8>, Vec<u8>)>()
-        + tree::MAX_KEY_BYTES
-        + ALLOCATION_OVERHEAD;
-    let budget = &inner.budget;
-    let mut lease = inner.reserve(base, Class::General)?;
+    let max_result_bytes = inner.budget.limits().max_result_bytes;
+    let mut lease = reserve_scan_lease(inner, limit)?;
     let mut entries = Vec::with_capacity(limit);
     let mut cursor = if reverse {
         tree.cursor_reverse(after)?
@@ -408,16 +461,7 @@ pub(in crate::transaction) fn collect_scan(
             let Some(row) = next_row(reader, inner, &mut cursor)? else {
                 break;
             };
-            if lease
-                .bytes()
-                .checked_sub(tree::MAX_KEY_BYTES)
-                .and_then(|bytes| bytes.checked_add(row.lease.bytes()))
-                .is_none_or(|bytes| bytes > budget.limits().max_result_bytes)
-            {
-                return Err(crate::budget::exhausted());
-            }
-            entries.push((row.key, row.value));
-            lease.merge(row.lease);
+            push_scan_row(&mut lease, &mut entries, row, max_result_bytes)?;
         }
         entries.len() == limit && next_row(reader, inner, &mut cursor)?.is_some()
     } else {
@@ -453,16 +497,7 @@ pub(in crate::transaction) fn collect_scan(
                 (None, Some(stored_row)) => stored_row,
                 (None, None) => break,
             };
-            if lease
-                .bytes()
-                .checked_sub(tree::MAX_KEY_BYTES)
-                .and_then(|bytes| bytes.checked_add(row.lease.bytes()))
-                .is_none_or(|bytes| bytes > budget.limits().max_result_bytes)
-            {
-                return Err(crate::budget::exhausted());
-            }
-            entries.push((row.key, row.value));
-            lease.merge(row.lease);
+            push_scan_row(&mut lease, &mut entries, row, max_result_bytes)?;
         }
         entries.len() == limit
             && (overlay_next.is_some()
@@ -470,22 +505,5 @@ pub(in crate::transaction) fn collect_scan(
                 || next_row_where(reader, inner, &mut cursor, |key| !overlay.contains_key(key))?
                     .is_some())
     };
-    let next_cursor = if more {
-        entries.last().map(|(key, _)| key.clone())
-    } else {
-        None
-    };
-    let actual =
-        lease.bytes() - tree::MAX_KEY_BYTES + next_cursor.as_ref().map_or(0, Vec::capacity);
-    if actual > budget.limits().max_result_bytes {
-        return Err(crate::budget::exhausted());
-    }
-    lease.resize(actual)?;
-    Ok(Scan {
-        page: tree::ScanPage {
-            entries,
-            next_cursor,
-        },
-        _lease: lease,
-    })
+    finalize_scan(lease, entries, more, max_result_bytes)
 }

@@ -193,6 +193,24 @@ impl InstrumentedShardStore {
         })
     }
 
+    pub(crate) fn set_offline(&self, v: bool) {
+        self.offline.store(v, Ordering::Release);
+    }
+
+    pub(crate) fn reset_counts(&self) {
+        self.get_calls.store(0, Ordering::Release);
+        self.head_calls.store(0, Ordering::Release);
+        self.put_calls.store(0, Ordering::Release);
+    }
+
+    pub(crate) fn get_calls(&self) -> usize {
+        self.get_calls.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn put_calls(&self) -> usize {
+        self.put_calls.load(Ordering::Acquire)
+    }
+
     fn check(&self) -> Result<()> {
         if self.offline.load(Ordering::Acquire) {
             Err(sim_offline("simulated shard node offline"))
@@ -293,6 +311,17 @@ impl ShardCluster {
         })
     }
 
+    pub(crate) fn reset_counts(&self) {
+        self.inst_stores.values().for_each(|s| s.reset_counts());
+    }
+
+    pub(crate) fn snapshot(&self) -> ClusterSnapshot {
+        ClusterSnapshot {
+            targets: self.targets.clone(),
+            stores: self.stores.clone(),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn seal(
         &self,
@@ -342,5 +371,27 @@ pub(crate) fn dummy_batch(
             payload_hash: model::ChunkId::from_bytes(&payload),
             payload,
         }],
+    }
+}
+
+pub(crate) struct ManualClock(pub(crate) AtomicU64);
+
+impl ManualClock {
+    pub(crate) fn new(start_ms: u64) -> Arc<Self> {
+        Arc::new(Self(AtomicU64::new(start_ms)))
+    }
+
+    pub(crate) fn advance_ms(&self, delta_ms: u64) {
+        self.0.fetch_add(delta_ms, Ordering::AcqRel);
+    }
+
+    pub(crate) fn advance_secs(&self, secs: u64) {
+        self.advance_ms(secs * 1000);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
     }
 }

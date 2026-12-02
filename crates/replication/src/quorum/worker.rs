@@ -90,7 +90,7 @@ fn handle_peer_replicate(
                             votes.record_success();
                         }
                         Ok(ReplicateReply::StaleTerm { current_term })
-                            if current_term > shared.term =>
+                            if current_term > shared.identity.term =>
                         {
                             shared.handle_stale_term(current_term);
                             votes.record_stale_term(current_term);
@@ -101,7 +101,7 @@ fn handle_peer_replicate(
                     }
                 }
                 BackfillResult::StaleTerm(higher) => {
-                    if higher > shared.term {
+                    if higher > shared.identity.term {
                         shared.handle_stale_term(higher);
                         votes.record_stale_term(higher);
                     } else {
@@ -145,9 +145,11 @@ fn backfill_peer(
         if cursor >= target_prev_order {
             return BackfillResult::CaughtUp { restamped_term };
         }
-        let Ok(slice) = shared
-            .catchup
-            .fetch(cursor, MAX_FETCH_LOG_ENTRIES, MAX_FETCH_LOG_BYTES)
+        let Ok(slice) =
+            shared
+                .storage
+                .catchup
+                .fetch(cursor, MAX_FETCH_LOG_ENTRIES, MAX_FETCH_LOG_BYTES)
         else {
             return BackfillResult::Failed;
         };
@@ -166,7 +168,7 @@ fn backfill_peer(
                 }
             }
             // If this committed historical batch originated in an earlier term, re-wrap it
-            // under this leader's active authority term so a follower already at `shared.term`
+            // under this leader's active authority term so a follower already at `shared.identity.term`
             // accepts the backfill while still checking the authentic predecessor term on the
             // first backfilled batch.
             if let Some(prev) = restamped_term
@@ -175,12 +177,12 @@ fn backfill_peer(
             {
                 missing.prev_term = prev;
             }
-            if missing.term < shared.term {
-                missing.term = shared.term;
-                missing.leader = shared.replica;
-                restamped_term = Some(shared.term);
+            if missing.term < shared.identity.term {
+                missing.term = shared.identity.term;
+                missing.leader = shared.identity.replica;
+                restamped_term = Some(shared.identity.term);
             }
-            missing.leader_commit = shared.committed_order.load(Ordering::Acquire);
+            missing.leader_commit = shared.progress.committed_order.load(Ordering::Acquire);
             match client.replicate_batch(&missing) {
                 Ok(ReplicateReply::Accepted { durable_order, .. }) => {
                     track.reachable.store(true, Ordering::Release);
@@ -193,7 +195,7 @@ fn backfill_peer(
                     }
                 }
                 Ok(ReplicateReply::StaleTerm { current_term }) => {
-                    if current_term > shared.term {
+                    if current_term > shared.identity.term {
                         return BackfillResult::StaleTerm(current_term);
                     }
                     return BackfillResult::Failed;
@@ -203,7 +205,7 @@ fn backfill_peer(
                     last_durable_order,
                     ..
                 }) => {
-                    if term > shared.term {
+                    if term > shared.identity.term {
                         return BackfillResult::StaleTerm(term);
                     }
                     if last_durable_order < cursor {

@@ -12,7 +12,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         offset: u64,
         output: &mut [u8],
     ) -> Result<usize> {
-        let _inode = self.locks[inode as usize % 64]
+        let _inode = self.locks.inodes[inode as usize % 64]
             .write()
             .map_err(|_| Error::Resource)?;
         let (tx, pending) = self.read_transaction_for_inode(inode)?;
@@ -58,7 +58,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Ok(false);
         };
         let receipt = {
-            let _inode = self.locks[inode as usize % 64]
+            let _inode = self.locks.inodes[inode as usize % 64]
                 .write()
                 .map_err(|_| Error::Resource)?;
             let (transaction, pending) = self.read_transaction_for_inode(inode)?;

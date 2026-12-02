@@ -6,7 +6,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     /// All writes already persist data and metadata with FILE_SYNC semantics.
     pub fn commit(&self, inode: u64, offset: u64, count: u32) -> Result<()> {
         offset.checked_add(count as u64).ok_or(Error::Invalid)?;
-        if let Some(approval) = &self.approval {
+        if let Some(approval) = &self.adapters.approval {
             approval.require_healthy()?;
             return approval.commit_approved(inode, offset, count);
         }

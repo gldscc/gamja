@@ -21,11 +21,11 @@ impl PostingList {
     /// remains contiguous and valid. Returns `(record_version, pk_hash, raw_f32)` if found.
     pub fn remove_record(&mut self, id: VectorRecordId) -> Option<(u64, u64, Vec<f32>)> {
         let slot = self.record_ids.iter().position(|&rid| rid == id)?;
-        let mut raw_vec = vec![0.0f32; self.dim];
+        let mut raw_vec = vec![0.0f32; self.spec.dim];
         self.extract_raw_f32(slot, &mut raw_vec).ok()?;
 
-        let rec_ver = self.record_versions[slot];
-        let pk_hash = self.pk_hashes[slot];
+        let rec_ver = self.slot_meta.record_versions[slot];
+        let pk_hash = self.slot_meta.pk_hashes[slot];
         self.remove_slot_at(slot);
         Some((rec_ver, pk_hash, raw_vec))
     }
@@ -53,7 +53,7 @@ impl PostingList {
 
         let targets: IntHashSet<VectorRecordId> = ids.iter().copied().collect();
         let strides = self.payload_strides();
-        let is_rabitq4 = self.quantizer_kind == QuantizerKind::RaBitQ4;
+        let is_rabitq4 = self.spec.quantizer_kind == QuantizerKind::RaBitQ4;
 
         let mut len = self.record_ids.len();
         let mut i = 0;
@@ -97,7 +97,7 @@ impl PostingList {
         let strides = self.payload_strides();
         if slot != last {
             self.copy_slot(slot, last, strides);
-        } else if self.quantizer_kind == QuantizerKind::RaBitQ4 {
+        } else if self.spec.quantizer_kind == QuantizerKind::RaBitQ4 {
             self.clear_fastscan_lane(last);
         }
         self.truncate_slots(last, strides);
@@ -105,15 +105,15 @@ impl PostingList {
     }
 
     fn payload_strides(&self) -> PayloadStrides {
-        let (std_code, std_meta) = match self.quantizer_kind {
+        let (std_code, std_meta) = match self.spec.quantizer_kind {
             QuantizerKind::RaBitQ4 => (0, 0),
             QuantizerKind::Float32 | QuantizerKind::Float16 | QuantizerKind::Int8Scalar => {
-                let q = make_quantizer(self.quantizer_kind, self.dim);
+                let q = make_quantizer(self.spec.quantizer_kind, self.spec.dim);
                 (q.code_bytes(), q.meta_bytes())
             }
         };
         PayloadStrides {
-            raw: self.raw_encoding.bytes_per_vec(self.dim),
+            raw: self.spec.raw_encoding.bytes_per_vec(self.spec.dim),
             bin: self.binary_code_stride(),
             std_code,
             std_meta,
@@ -122,8 +122,8 @@ impl PostingList {
 
     fn copy_slot(&mut self, dst: usize, src: usize, strides: PayloadStrides) {
         self.record_ids[dst] = self.record_ids[src];
-        self.record_versions[dst] = self.record_versions[src];
-        self.pk_hashes[dst] = self.pk_hashes[src];
+        self.slot_meta.record_versions[dst] = self.slot_meta.record_versions[src];
+        self.slot_meta.pk_hashes[dst] = self.slot_meta.pk_hashes[src];
 
         if strides.raw > 0 {
             self.raw_vecs.copy_within(
@@ -132,7 +132,7 @@ impl PostingList {
             );
         }
 
-        match self.quantizer_kind {
+        match self.spec.quantizer_kind {
             QuantizerKind::RaBitQ4 => {
                 const META_STRIDE: usize = 16;
                 self.rabitq4_metas.copy_within(
@@ -166,11 +166,11 @@ impl PostingList {
 
     fn truncate_slots(&mut self, new_len: usize, strides: PayloadStrides) {
         self.record_ids.truncate(new_len);
-        self.record_versions.truncate(new_len);
-        self.pk_hashes.truncate(new_len);
+        self.slot_meta.record_versions.truncate(new_len);
+        self.slot_meta.pk_hashes.truncate(new_len);
         self.raw_vecs.truncate(new_len * strides.raw);
 
-        match self.quantizer_kind {
+        match self.spec.quantizer_kind {
             QuantizerKind::RaBitQ4 => {
                 const META_STRIDE: usize = 16;
                 self.rabitq4_metas.truncate(new_len * META_STRIDE);

@@ -7,8 +7,9 @@ mod stage1;
 
 pub(crate) use rerank::{RerankContext, RerankScratch, rerank_with_early_stopping};
 pub(crate) use stage1::{
-    FastScanBlockSlice, Stage1Scratch, ensure_cos_table, fill_block_masks_from_s1,
-    scan_rabitq4_list_blocks, score_block_lanes, stage1_score_candidates, stage1_screen_list,
+    BlockScanCtx, FastScanBlockSlice, LaneScoreCtx, Stage1Scratch, ensure_cos_table,
+    fill_block_masks_from_s1, scan_rabitq4_list_blocks, score_block_lanes, stage1_score_candidates,
+    stage1_screen_list,
 };
 
 use std::{

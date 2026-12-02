@@ -5,7 +5,7 @@ use crate::{
     keys,
 };
 use contracts::table::{TableId, TableName, TableSchema, decode_table_schema};
-use model::{Error, Result};
+use model::{CachePadded, Error, Result};
 use parking_lot::{Mutex, MutexGuard};
 use std::sync::{
     Arc,
@@ -26,11 +26,11 @@ pub(super) struct SchemaCatalog {
     schemas: Arc<CowMap<TableId, CachedTableSchema>>,
     names: Arc<CowMap<String, TableId>>,
     ddl_lock: Arc<Mutex<()>>,
-    ddl_epoch: Arc<AtomicU64>,
-    ddl_gen: Arc<AtomicU64>,
-    known_gen: Arc<AtomicU64>,
+    ddl_epoch: Arc<CachePadded<AtomicU64>>,
+    ddl_gen: Arc<CachePadded<AtomicU64>>,
+    known_gen: Arc<CachePadded<AtomicU64>>,
     #[cfg(test)]
-    snap_lookups: Arc<AtomicU64>,
+    snap_lookups: Arc<CachePadded<AtomicU64>>,
 }
 
 impl SchemaCatalog {
@@ -39,11 +39,11 @@ impl SchemaCatalog {
             schemas: Arc::new(CowMap::new()),
             names: Arc::new(CowMap::new()),
             ddl_lock: Arc::new(Mutex::new(())),
-            ddl_epoch: Arc::new(AtomicU64::new(0)),
-            ddl_gen: Arc::new(AtomicU64::new(0)),
-            known_gen: Arc::new(AtomicU64::new(0)),
+            ddl_epoch: Arc::new(CachePadded::new(AtomicU64::new(0))),
+            ddl_gen: Arc::new(CachePadded::new(AtomicU64::new(0))),
+            known_gen: Arc::new(CachePadded::new(AtomicU64::new(0))),
             #[cfg(test)]
-            snap_lookups: Arc::new(AtomicU64::new(0)),
+            snap_lookups: Arc::new(CachePadded::new(AtomicU64::new(0))),
         }
     }
 

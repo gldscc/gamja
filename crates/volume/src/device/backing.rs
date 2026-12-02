@@ -39,6 +39,7 @@ impl Store {
             ));
         }
         self.inner
+            .journal
             .approved_backings
             .set(expected.clone())
             .map_err(|_| Error::Conflict("Store backing devices are already approved".into()))

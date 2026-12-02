@@ -377,7 +377,7 @@ fn spfresh_lire_split_merge_and_zero_duplicates() {
                 assert!(seen.insert(rid));
                 assert_eq!(
                     live_locs.get(&rid),
-                    Some(&(e.list_id, list.record_versions[slot]))
+                    Some(&(e.list_id, list.slot_meta.record_versions[slot]))
                 );
             }
         }

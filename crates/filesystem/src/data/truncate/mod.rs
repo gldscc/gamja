@@ -16,8 +16,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             return Err(Error::Invalid);
         }
         self.with_cow_barrier(crate::CowBarrierScope::Inode(inode), || {
-            let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
-            let _inode = self.locks[inode as usize % 64]
+            let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
+            let _inode = self.locks.inodes[inode as usize % 64]
                 .write()
                 .map_err(|_| Error::Resource)?;
             self.finish_truncate(inode)?;

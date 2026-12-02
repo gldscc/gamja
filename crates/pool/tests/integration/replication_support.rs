@@ -1,0 +1,482 @@
+use crate::support::create_image;
+use contracts::replication::{
+    AuthorityTerm, ErasureScheme, FetchLogReply, FetchLogRequest, QuorumReplica, ReadFenceReply,
+    ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicateReply, ReplicatedBatch, SegmentId,
+    ShardKey, ShardMeta, ShardStore, StripeManifest,
+};
+use model::{Error, Result};
+use placement::{MediaClass, TierRole, default_primary_affinity, replication::ReplicaTarget};
+use pool::approval::{Owner, Runtime};
+use replication::*;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::OpenOptions,
+    io::{Read, Seek, SeekFrom, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
+};
+use volume::Limits;
+
+pub fn id16(n: u8) -> [u8; 16] {
+    let mut b = [0u8; 16];
+    b[15] = n;
+    b
+}
+
+pub fn rep_id(n: u8) -> ReplicaId {
+    ReplicaId(id16(n))
+}
+
+pub fn grp_id(n: u8) -> ReplicaGroupId {
+    ReplicaGroupId(id16(n))
+}
+
+pub fn seg_id(n: u8) -> SegmentId {
+    SegmentId(id16(n))
+}
+
+pub fn open_shared_runtime(image: &Path) -> Result<Arc<Runtime>> {
+    Ok(Owner::open_for_serving(&[image.to_path_buf()], None, Limits::default())?.into_runtime())
+}
+
+pub fn make_target(idx: u8, rack: &str) -> ReplicaTarget {
+    ReplicaTarget {
+        replica: rep_id(idx),
+        pool: format!("{idx:032x}"),
+        node: format!("node-{idx:02}"),
+        zone: None,
+        rack: Some(rack.to_owned()),
+        backing_devices: vec![format!("nvme-{idx:02}")],
+        capacity_bytes: 100 << 30,
+        unavailable_bytes: 0,
+        weight: 1,
+        media_class: MediaClass::default(),
+        tier_role: TierRole::default(),
+        labels: BTreeMap::new(),
+        primary_affinity: default_primary_affinity(),
+        draining: false,
+        unhealthy: false,
+    }
+}
+
+pub struct DispatchWorkers {
+    runtime: Arc<Runtime>,
+    handles: Vec<thread::JoinHandle<Result<()>>>,
+}
+
+impl DispatchWorkers {
+    pub fn start(runtime: &Arc<Runtime>, count: usize) -> Self {
+        let handles = (0..count)
+            .map(|_| {
+                let rt = runtime.clone();
+                thread::spawn(move || -> Result<()> {
+                    while !rt.is_closed_and_idle()? {
+                        match rt.dispatch_batch(Duration::from_millis(10)) {
+                            Ok(_) => {}
+                            Err(Error::OutcomeUnknown(_)) => break,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        Self {
+            runtime: runtime.clone(),
+            handles,
+        }
+    }
+
+    pub fn shutdown(self) -> Result<()> {
+        let _ = self.runtime.close_admission();
+        for h in self.handles {
+            let _ = h.join().expect("worker panicked");
+        }
+        Ok(())
+    }
+}
+
+pub struct ManualClock(pub AtomicU64);
+
+impl ManualClock {
+    pub fn new(start_ms: u64) -> Arc<Self> {
+        Arc::new(Self(AtomicU64::new(start_ms)))
+    }
+
+    pub fn advance_secs(&self, secs: u64) {
+        self.0.fetch_add(secs * 1000, Ordering::AcqRel);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+pub fn sim_offline(msg: &str) -> Error {
+    Error::Io(std::io::Error::new(
+        std::io::ErrorKind::ConnectionRefused,
+        msg,
+    ))
+}
+
+pub struct FaultyQuorumPeer {
+    pub replica: ReplicaId,
+    inner: Mutex<Option<Arc<dyn QuorumReplica>>>,
+    offline: AtomicBool,
+    delay_ms: AtomicU64,
+    force_stale_term: AtomicU64,
+}
+
+impl FaultyQuorumPeer {
+    pub fn new(inner: Arc<dyn QuorumReplica>) -> Arc<Self> {
+        Arc::new(Self {
+            replica: inner.replica_id(),
+            inner: Mutex::new(Some(inner)),
+            offline: AtomicBool::new(false),
+            delay_ms: AtomicU64::new(0),
+            force_stale_term: AtomicU64::new(0),
+        })
+    }
+
+    pub fn detach(&self) {
+        self.set_offline(true);
+        *self.inner.lock().unwrap() = None;
+    }
+
+    fn inner_arc(&self) -> Result<Arc<dyn QuorumReplica>> {
+        self.inner
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| sim_offline("simulated peer crashed/detached"))
+    }
+
+    pub fn set_offline(&self, v: bool) {
+        self.offline.store(v, Ordering::Release);
+    }
+
+    pub fn set_delay_ms(&self, ms: u64) {
+        self.delay_ms.store(ms, Ordering::Release);
+    }
+
+    pub fn set_force_stale_term(&self, term: u64) {
+        self.force_stale_term.store(term, Ordering::Release);
+    }
+
+    fn check_online(&self) -> Result<Option<AuthorityTerm>> {
+        if self.offline.load(Ordering::Acquire) {
+            return Err(sim_offline("simulated peer offline"));
+        }
+        let stale = self.force_stale_term.load(Ordering::Acquire);
+        Ok((stale > 0).then_some(AuthorityTerm(stale)))
+    }
+}
+
+impl QuorumReplica for FaultyQuorumPeer {
+    fn replica_id(&self) -> ReplicaId {
+        self.replica
+    }
+
+    fn replicate_batch(&self, batch: &ReplicatedBatch) -> Result<ReplicateReply> {
+        let delay = self.delay_ms.load(Ordering::Acquire);
+        if delay > 0 {
+            thread::sleep(Duration::from_millis(delay));
+        }
+        if let Some(current_term) = self.check_online()? {
+            return Ok(ReplicateReply::StaleTerm { current_term });
+        }
+        self.inner_arc()?.replicate_batch(batch)
+    }
+
+    fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
+        if let Some(current_term) = self.check_online()? {
+            return Ok(ReadFenceReply::StaleTerm { current_term });
+        }
+        self.inner_arc()?.read_fence(request)
+    }
+
+    fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
+        if self.offline.load(Ordering::Acquire) {
+            return Err(sim_offline("simulated peer offline"));
+        }
+        self.inner_arc()?.fetch_log(request)
+    }
+}
+
+pub struct InstrumentedShardStore {
+    pub inner: Arc<LocalShardStore>,
+    offline: AtomicBool,
+    get_calls: AtomicUsize,
+    head_calls: AtomicUsize,
+    put_calls: AtomicUsize,
+}
+
+impl InstrumentedShardStore {
+    pub fn new(inner: Arc<LocalShardStore>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            offline: AtomicBool::new(false),
+            get_calls: AtomicUsize::new(0),
+            head_calls: AtomicUsize::new(0),
+            put_calls: AtomicUsize::new(0),
+        })
+    }
+
+    fn check(&self) -> Result<()> {
+        if self.offline.load(Ordering::Acquire) {
+            Err(sim_offline("simulated shard node offline"))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl ShardStore for InstrumentedShardStore {
+    fn replica_id(&self) -> ReplicaId {
+        self.inner.replica_id()
+    }
+
+    fn put_shard(&self, meta: ShardMeta, input: &mut dyn Read) -> Result<()> {
+        self.put_calls.fetch_add(1, Ordering::AcqRel);
+        self.check()?;
+        self.inner.put_shard(meta, input)
+    }
+
+    fn get_shard(&self, key: ShardKey, output: &mut dyn Write) -> Result<ShardMeta> {
+        self.get_calls.fetch_add(1, Ordering::AcqRel);
+        self.check()?;
+        self.inner.get_shard(key, output)
+    }
+
+    fn get_shard_range(
+        &self,
+        key: ShardKey,
+        off: u64,
+        len: u64,
+        out: &mut dyn Write,
+    ) -> Result<ShardMeta> {
+        self.get_calls.fetch_add(1, Ordering::AcqRel);
+        self.check()?;
+        self.inner.get_shard_range(key, off, len, out)
+    }
+
+    fn head_shard(&self, key: ShardKey, verify: bool) -> Result<ShardMeta> {
+        self.head_calls.fetch_add(1, Ordering::AcqRel);
+        self.check()?;
+        self.inner.head_shard(key, verify)
+    }
+
+    fn delete_shard(&self, key: ShardKey) -> Result<()> {
+        self.check()?;
+        self.inner.delete_shard(key)
+    }
+}
+
+pub struct FailingManifestStore;
+
+impl ManifestStore for FailingManifestStore {
+    fn get_manifest(&self, _: SegmentId) -> Result<Option<StripeManifest>> {
+        Err(sim_offline("simulated manifest outage"))
+    }
+    fn list_manifests(&self, _: Option<SegmentId>, _: usize) -> Result<Vec<StripeManifest>> {
+        Err(sim_offline("simulated manifest outage"))
+    }
+    fn commit_manifest(&self, _: &StripeManifest, _: Option<u64>) -> Result<()> {
+        Err(sim_offline("simulated manifest outage"))
+    }
+    fn delete_manifest(&self, _: SegmentId, _: Option<u64>) -> Result<bool> {
+        Err(sim_offline("simulated manifest outage"))
+    }
+    fn count_manifests(&self) -> Result<u64> {
+        Err(sim_offline("simulated manifest outage"))
+    }
+}
+
+pub fn flip_bit_on_disk(path: &Path, payload_offset: u64) -> Result<()> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    file.seek(SeekFrom::Start(4096 + payload_offset))?;
+    let mut byte = [0u8; 1];
+    file.read_exact(&mut byte)?;
+    byte[0] ^= 0x80;
+    file.seek(SeekFrom::Start(4096 + payload_offset))?;
+    file.write_all(&byte)?;
+    file.sync_data()?;
+    Ok(())
+}
+
+pub struct ReplicaNode {
+    pub img: PathBuf,
+    pub rt: Arc<Runtime>,
+    pub state: Arc<ReplState>,
+    pub log: Arc<CatchupLog>,
+    pub applier: Arc<ReplicaApplier>,
+    pub peer: Arc<FaultyQuorumPeer>,
+}
+
+impl ReplicaNode {
+    pub fn open(
+        dir: &Path,
+        tag: &str,
+        group: ReplicaGroupId,
+        idx: u8,
+        create: bool,
+    ) -> Result<Self> {
+        let img = if create {
+            create_image(dir, &format!("{tag}.img"), 128 << 20, Limits::default())?
+        } else {
+            dir.join(format!("{tag}.img"))
+        };
+        let rt = open_shared_runtime(&img)?;
+        let state = Arc::new(ReplState::new(rt.pool().raw_store()));
+        let log = Arc::new(CatchupLog::open(
+            dir.join(format!("clog-{tag}")),
+            rt.pool().raw_store(),
+            DEFAULT_MAX_CATCHUP_BYTES,
+        )?);
+        let applier = Arc::new(ReplicaApplier::new(
+            group,
+            rep_id(idx),
+            rt.clone(),
+            state.clone(),
+            log.clone(),
+        )?);
+        let peer = FaultyQuorumPeer::new(applier.clone());
+        Ok(Self {
+            img,
+            rt,
+            state,
+            log,
+            applier,
+            peer,
+        })
+    }
+}
+
+pub fn start_quorum(
+    group: ReplicaGroupId,
+    primary_idx: u8,
+    term: u64,
+    primary: &ReplicaNode,
+    followers: &[&ReplicaNode],
+    init_order: u64,
+    init_term: AuthorityTerm,
+) -> Result<Arc<QuorumCoordinator>> {
+    let peers = followers
+        .iter()
+        .map(|f| QuorumPeer {
+            replica: f.peer.replica,
+            node: format!("n-{}", f.peer.replica.0[15]),
+            client: f.peer.clone(),
+        })
+        .collect();
+    let coord = QuorumCoordinator::new(
+        QuorumConfig::new(group, rep_id(primary_idx), AuthorityTerm(term)),
+        peers,
+        primary.state.clone(),
+        primary.log.clone(),
+        init_order,
+        init_term,
+    )?;
+    primary.applier.attach_coordinator(&coord);
+    primary.rt.attach_quorum(coord.clone())?;
+    Ok(coord)
+}
+
+pub struct ShardCluster {
+    pub targets: Vec<ReplicaTarget>,
+    pub raw_stores: BTreeMap<ReplicaId, Arc<LocalShardStore>>,
+    pub stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>>,
+}
+
+impl ShardCluster {
+    pub fn open(dir: &Path, store: &Arc<volume::Store>, count: u8, racks: u8) -> Result<Self> {
+        let mut targets = Vec::new();
+        let mut raw_stores = BTreeMap::new();
+        let mut stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
+        for idx in 1..=count {
+            let rack = if racks == 0 {
+                format!("rack-{idx}")
+            } else {
+                format!("rack-{}", (idx - 1) % racks)
+            };
+            targets.push(make_target(idx, &rack));
+            let local = Arc::new(LocalShardStore::open(
+                rep_id(idx),
+                dir.join(format!("shards-{idx:02}")),
+                store.clone(),
+            )?);
+            let inst = InstrumentedShardStore::new(local.clone());
+            raw_stores.insert(rep_id(idx), local);
+            stores.insert(rep_id(idx), inst);
+        }
+        Ok(Self {
+            targets,
+            raw_stores,
+            stores,
+        })
+    }
+
+    pub fn seal(
+        &self,
+        sealer: &SegmentSealer,
+        group: ReplicaGroupId,
+        seg: SegmentId,
+        scheme: ErasureScheme,
+        payload: &[u8],
+        manifests: &dyn ManifestStore,
+    ) -> Result<StripeManifest> {
+        let exclude = BTreeSet::new();
+        sealer.seal_bytes(
+            payload,
+            SealRequest {
+                group,
+                segment: seg,
+                scheme,
+                targets: &self.targets,
+                exclude_replicas: &exclude,
+                stores: &self.stores,
+                manifests,
+            },
+        )
+    }
+
+    pub fn snapshot(&self) -> ClusterSnapshot {
+        ClusterSnapshot {
+            targets: self.targets.clone(),
+            stores: self.stores.clone(),
+        }
+    }
+}
+
+pub fn dummy_batch(
+    group: ReplicaGroupId,
+    term: u64,
+    order: u64,
+    prev_term: u64,
+    payload: bytes::Bytes,
+) -> ReplicatedBatch {
+    ReplicatedBatch {
+        group,
+        term: AuthorityTerm(term),
+        leader: rep_id(1),
+        prev_order: order - 1,
+        prev_term: AuthorityTerm(prev_term),
+        leader_commit: order,
+        entries: vec![contracts::replication::ReplicatedEntry {
+            order,
+            epoch: 1,
+            origin_incarnation: [1; 16],
+            origin_sequence: order,
+            mutation: b"BLK1dummy".to_vec(),
+            payload_hash: model::ChunkId::from_bytes(&payload),
+            payload,
+        }],
+    }
+}

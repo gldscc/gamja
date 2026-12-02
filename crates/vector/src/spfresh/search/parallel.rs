@@ -9,8 +9,9 @@ use model::{IntHashMap, int_hash_map_with_capacity};
 use super::super::{
     PostingListId, VectorRecordId,
     cascade::{
-        CascadeListQuery, CascadeStats, OrderedF32, STAGE1_MIN_LIST_LEN, fill_block_masks_from_s1,
-        push_bounded, record_latest_approx, scan_rabitq4_list_blocks, stage1_score_candidates,
+        BlockScanCtx, CascadeListQuery, CascadeStats, OrderedF32, STAGE1_MIN_LIST_LEN,
+        fill_block_masks_from_s1, push_bounded, record_latest_approx, scan_rabitq4_list_blocks,
+        stage1_score_candidates,
     },
     list::PostingList,
 };
@@ -187,14 +188,14 @@ fn run_stage2_chunk(
             query_norm_sq,
             centroid_dot_q: s1.centroid_dot_q,
         };
-        scored += scan_rabitq4_list_blocks(
+        scored += scan_rabitq4_list_blocks(BlockScanCtx {
             list,
-            *list_id,
-            &s1.block_masks,
-            list_query,
-            no_filter.take(),
-            &mut dedup_map,
-        );
+            list_id: *list_id,
+            block_masks: &s1.block_masks,
+            query: list_query,
+            allow_id: no_filter.take(),
+            dedup_map: &mut dedup_map,
+        });
     }
     Stage2WorkerOut { scored, dedup_map }
 }
@@ -223,14 +224,14 @@ where
         .collect();
 
     let ranges = partition_lists_by_vecs(ctx.lists, ctx.workers);
-    let shared_prepared = &scratch.prepared;
+    let shared_prepared = &scratch.query.prepared;
     let s1_ctx = Stage1ChunkCtx {
         metric: ctx.metric,
         query: ctx.query,
         query_norm_sq: ctx.query_norm_sq,
         rq: ctx.rq,
         shared_prepared,
-        cos_table: &scratch.cos_table,
+        cos_table: &scratch.stage1.cos_table,
     };
 
     let mut stage1_chunks = std::thread::scope(|s| -> Result<Vec<Vec<ParallelListStage1>>> {
@@ -269,13 +270,17 @@ where
             }
             for &s1_upper in &list_s1.s1_uppers {
                 push_bounded(
-                    &mut scratch.s1_upper_heap,
+                    &mut scratch.stage1.upper_heap,
                     OrderedF32(s1_upper),
                     ctx.candidate_cap,
                 );
             }
-            let s1_tau = if scratch.s1_upper_heap.len() >= ctx.candidate_cap {
-                scratch.s1_upper_heap.peek().map_or(f32::INFINITY, |w| w.0)
+            let s1_tau = if scratch.stage1.upper_heap.len() >= ctx.candidate_cap {
+                scratch
+                    .stage1
+                    .upper_heap
+                    .peek()
+                    .map_or(f32::INFINITY, |w| w.0)
             } else {
                 f32::INFINITY
             };
@@ -323,7 +328,7 @@ where
         stats.stage2_scored += scored;
         for (id, (rec_ver, approx_dist, list_id, slot)) in worker_dedup {
             record_latest_approx(
-                &mut scratch.dedup_map,
+                &mut scratch.rerank.dedup_map,
                 id,
                 rec_ver,
                 approx_dist,

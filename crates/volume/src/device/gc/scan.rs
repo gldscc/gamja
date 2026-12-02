@@ -161,6 +161,7 @@ impl Group {
 
     pub(in crate::device) fn clear_reader(&self) -> Result<()> {
         *self
+            .readers
             .reader
             .lock()
             .map_err(|_| Error::Corruption("snapshot cache poisoned".into()))? = None;
@@ -168,7 +169,7 @@ impl Group {
     }
 
     pub(in crate::device) fn no_readers(&self) -> Result<()> {
-        if self.pins.load(Ordering::Acquire) != 0 {
+        if self.readers.pins.load(Ordering::Acquire) != 0 {
             Err(Error::ResourceExhausted(
                 "physical collection requires all direct readers to drop".into(),
             ))

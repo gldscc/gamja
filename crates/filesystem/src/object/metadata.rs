@@ -19,7 +19,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         generation: u64,
         change: u64,
     ) -> Result<(Option<ChunkId>, Vec<u8>)> {
-        let _inode = self.locks[inode as usize % 64]
+        let _inode = self.locks.inodes[inode as usize % 64]
             .write()
             .map_err(|_| Error::Resource)?;
         let (tx, pending) = self.read_transaction_for_inode(inode)?;

@@ -23,6 +23,7 @@ impl Group {
     pub fn snapshot_reader(&self) -> Result<SnapshotReader> {
         self.healthy()?;
         let mut cached = self
+            .readers
             .reader
             .lock()
             .map_err(|_| Error::Corruption("snapshot cache poisoned".into()))?;
@@ -53,9 +54,9 @@ impl Group {
                 inventory: d.inventory.clone(),
             })
             .collect();
-        self.pins.fetch_add(1, Ordering::AcqRel);
+        self.readers.pins.fetch_add(1, Ordering::AcqRel);
         SnapshotReader {
-            pins: self.pins.clone(),
+            pins: self.readers.pins.clone(),
             inner: Arc::new(Snapshot { root, devices }),
         }
     }
@@ -97,7 +98,7 @@ impl Group {
                 .collect(),
             append_only: false,
             buffered_io: cfg!(not(target_os = "linux")),
-            fenced: self.poisoned,
+            fenced: self.health.poisoned,
         }
     }
 
@@ -138,14 +139,14 @@ impl Group {
     }
 
     pub(crate) fn last_bank_swap_gen(&self) -> u64 {
-        self.last_bank_swap_gen
+        self.bank_history.last_bank_swap_gen
     }
 
     /// True when the inactive recovery root slot may still reference the opposite allocation bank
     /// or an older root prior to `max_retired_at`, requiring a root-same checkpoint commit first.
     pub(crate) fn needs_pre_reclaim_commit(&self, max_retired_at: u64) -> bool {
-        self.prev_root_slot_bank_differs
-            || self.prev_root_slot_gen < max_retired_at
+        self.bank_history.prev_root_slot_bank_differs
+            || self.bank_history.prev_root_slot_gen < max_retired_at
             || self.generation() <= max_retired_at
     }
 }

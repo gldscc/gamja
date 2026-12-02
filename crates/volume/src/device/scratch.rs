@@ -9,7 +9,7 @@ impl Group {
         mut initialize: impl FnMut(u64) -> Result<[u8; PAGE_BYTES]>,
     ) -> Result<ScratchPages> {
         self.healthy()?;
-        if !self.maintenance {
+        if !self.mode.maintenance {
             return Err(Error::Conflict(
                 "scratch requires drained maintenance capability".into(),
             ));
@@ -44,7 +44,7 @@ impl Group {
                 header: d.header.clone(),
             })
             .collect();
-        self.pins.fetch_add(1, Ordering::AcqRel);
+        self.readers.pins.fetch_add(1, Ordering::AcqRel);
         Ok(ScratchPages {
             inner: Arc::new(Inner {
                 group: self.id(),
@@ -52,9 +52,9 @@ impl Group {
                 runs,
                 devices,
                 pages,
-                pins: self.pins.clone(),
-                serial: self.scratch_serial.load(Ordering::Acquire),
-                current_serial: self.scratch_serial.clone(),
+                pins: self.readers.pins.clone(),
+                serial: self.readers.scratch_serial.load(Ordering::Acquire),
+                current_serial: self.readers.scratch_serial.clone(),
             }),
         })
     }
@@ -65,10 +65,10 @@ impl Group {
         bytes: &[u8; PAGE_BYTES],
     ) -> Result<()> {
         self.healthy()?;
-        if !self.maintenance
+        if !self.mode.maintenance
             || scratch.inner.group != self.id()
             || scratch.inner.generation != self.generation()
-            || scratch.inner.serial != self.scratch_serial.load(Ordering::Acquire)
+            || scratch.inner.serial != self.readers.scratch_serial.load(Ordering::Acquire)
         {
             return Err(Error::Conflict(
                 "scratch capability expired or belongs to another group".into(),

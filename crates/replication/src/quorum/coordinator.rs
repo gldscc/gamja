@@ -2,7 +2,10 @@
 
 use super::{
     QuorumConfig, QuorumPeer,
-    state::{LifecycleState, PeerQueue, PeerTrack, SharedState},
+    state::{
+        LifecycleState, PeerQueue, PeerTrack, QuorumIdentity, QuorumLifecycle, QuorumProgress,
+        QuorumStorage, SharedState,
+    },
     worker::peer_worker_loop,
 };
 use crate::{CatchupLog, ReplState};
@@ -61,23 +64,28 @@ impl QuorumCoordinator {
             .collect();
 
         let shared = Arc::new(SharedState {
-            group: config.group,
-            replica: config.replica,
-            term: config.term,
-            quorum,
-            rpc_timeout: config.rpc_timeout,
-            state,
-            catchup,
-            current_term: AtomicU64::new(meta.current_term.get()),
-            committed_order: AtomicU64::new(meta.committed_order.max(initial_order)),
-            stepped_down: AtomicBool::new(false),
-            fenced: AtomicBool::new(false),
-            lifecycle: OrderedMutex::new(LifecycleState {
-                draining: false,
-                in_flight: 0,
-            }),
-            lifecycle_changed: Condvar::new(),
-            last_cursor: OrderedMutex::new((initial_order, initial_term)),
+            identity: QuorumIdentity {
+                group: config.group,
+                replica: config.replica,
+                term: config.term,
+                quorum,
+                rpc_timeout: config.rpc_timeout,
+            },
+            storage: QuorumStorage { state, catchup },
+            progress: QuorumProgress {
+                current_term: AtomicU64::new(meta.current_term.get()),
+                committed_order: AtomicU64::new(meta.committed_order.max(initial_order)),
+                stepped_down: AtomicBool::new(false),
+                fenced: AtomicBool::new(false),
+            },
+            lifecycle: QuorumLifecycle {
+                state: OrderedMutex::new(LifecycleState {
+                    draining: false,
+                    in_flight: 0,
+                }),
+                changed: Condvar::new(),
+                last_cursor: OrderedMutex::new((initial_order, initial_term)),
+            },
             peers: peer_tracks,
         });
 
@@ -90,7 +98,7 @@ impl QuorumCoordinator {
     }
 
     pub fn group(&self) -> ReplicaGroupId {
-        self.shared.group
+        self.shared.identity.group
     }
 
     #[cfg(test)]
@@ -99,23 +107,23 @@ impl QuorumCoordinator {
     }
 
     pub fn replica(&self) -> ReplicaId {
-        self.shared.replica
+        self.shared.identity.replica
     }
 
     pub fn term(&self) -> AuthorityTerm {
-        self.shared.term
+        self.shared.identity.term
     }
 
     pub fn current_term(&self) -> AuthorityTerm {
-        AuthorityTerm(self.shared.current_term.load(Ordering::Acquire))
+        AuthorityTerm(self.shared.progress.current_term.load(Ordering::Acquire))
     }
 
     pub fn committed_order(&self) -> u64 {
-        self.shared.committed_order.load(Ordering::Acquire)
+        self.shared.progress.committed_order.load(Ordering::Acquire)
     }
 
     pub fn quorum_size(&self) -> usize {
-        self.shared.quorum
+        self.shared.identity.quorum
     }
 
     pub fn is_stepped_down(&self) -> bool {
@@ -125,15 +133,15 @@ impl QuorumCoordinator {
     /// Whether this coordinator was deposed specifically by observing a strictly higher term
     /// (as opposed to a same-term `planned_step_down`).
     pub fn is_deposed_by_higher_term(&self) -> bool {
-        self.current_term() > self.shared.term
+        self.current_term() > self.shared.identity.term
     }
 
     pub fn catchup_log(&self) -> &Arc<CatchupLog> {
-        &self.shared.catchup
+        &self.shared.storage.catchup
     }
 
     pub fn repl_state(&self) -> &Arc<ReplState> {
-        &self.shared.state
+        &self.shared.storage.state
     }
 
     /// Return current reachability and durable progress for all configured peers.

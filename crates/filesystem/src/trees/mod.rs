@@ -48,7 +48,7 @@ pub(crate) fn retire_in(tx: &WriteTransaction, inode: u64) -> Result<()> {
 }
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn live_epoch(&self) -> Result<u64> {
-        let (tx, pending) = if let Some(approval) = &self.approval {
+        let (tx, pending) = if let Some(approval) = &self.adapters.approval {
             approval.require_healthy()?;
             let (snapshot, pending) = approval.pending_dataset_count()?;
             (

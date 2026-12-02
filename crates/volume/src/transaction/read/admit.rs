@@ -84,7 +84,7 @@ impl Store {
             self.inner.fenced.store(true, Ordering::Release);
             return Err(lock_error());
         }
-        let mut guard = self.inner.read_views.acquire_view_guard(
+        let mut guard = self.inner.reads.views.acquire_view_guard(
             &self.inner,
             self.limits().max_read_views,
             false,
@@ -115,13 +115,13 @@ impl Store {
         seq: u64,
         skip_if_generation: Option<u64>,
     ) -> Result<EpochAdmitOutcome> {
-        let slot = self.inner.read_views.epoch_slot(idx);
+        let slot = self.inner.reads.views.epoch_slot(idx);
         loop {
             if slot.seq.load(Ordering::Acquire) != seq {
                 return Err(pin_expired());
             }
             let overlay_before = self.inner.delta_overlay.load();
-            let published = self.inner.published.load();
+            let published = self.inner.reads.published.load();
             let view = published
                 .as_ref()
                 .ok_or_else(|| Error::ResourceExhausted("raw store is draining".into()))?;
@@ -142,7 +142,7 @@ impl Store {
             // then re-check `published` so `min_active_reader_gen` cannot miss this reader.
             slot.publish_generation(generation);
             std::sync::atomic::fence(Ordering::SeqCst);
-            let published_after = self.inner.published.load();
+            let published_after = self.inner.reads.published.load();
             if published_after
                 .as_ref()
                 .is_some_and(|recheck| Arc::ptr_eq(view, recheck))
@@ -162,10 +162,10 @@ impl Store {
         skip_if_generation: Option<u64>,
     ) -> Result<Option<AdmittedView>> {
         let shard_idx = current_view_shard();
-        let mut shard = self.inner.read_views.lock_shard(shard_idx);
+        let mut shard = self.inner.reads.views.lock_shard(shard_idx);
         let (reader, filter, overlay) = loop {
             let overlay_before = self.inner.delta_overlay.load();
-            let published = self.inner.published.load();
+            let published = self.inner.reads.published.load();
             let view = published
                 .as_ref()
                 .ok_or_else(|| Error::ResourceExhausted("raw store is draining".into()))?;
@@ -202,7 +202,7 @@ impl Store {
         overlay: Arc<OverlaySnapshot>,
         pin_handle: PinHandle,
     ) -> AdmittedView {
-        let pin = SnapshotPinRef::new(pin_handle.clone(), self.inner.read_views.clone());
+        let pin = SnapshotPinRef::new(pin_handle.clone(), self.inner.reads.views.clone());
         (
             reader,
             filter,
@@ -256,7 +256,7 @@ impl Inner {
         if self.fenced.load(Ordering::Acquire) {
             return Err(fenced());
         }
-        let view = self.published.load();
+        let view = self.reads.published.load();
         let published = view
             .as_ref()
             .ok_or_else(|| Error::ResourceExhausted("raw store is draining".into()))?;
@@ -274,7 +274,7 @@ impl Inner {
             let publish = || {
                 let reader = group.snapshot_reader()?;
                 let filter = if let Some((tree, ops)) = mutations {
-                    let mut next_filter = (**self.filter_state.lock()).clone();
+                    let mut next_filter = (**self.reads.filter_state.lock()).clone();
                     let cached = CachedReader {
                         reader: &reader,
                         cache: &self.cache,
@@ -282,12 +282,13 @@ impl Inner {
                     };
                     next_filter.apply_mutations(&cached, &tree, ops)?;
                     let filter = Arc::new(next_filter);
-                    *self.filter_state.lock() = filter.clone();
+                    *self.reads.filter_state.lock() = filter.clone();
                     filter
                 } else {
-                    self.filter_state.lock().clone()
+                    self.reads.filter_state.lock().clone()
                 };
-                self.published
+                self.reads
+                    .published
                     .store(Some(Arc::new(PublishedView { reader, filter })));
                 Ok::<_, Error>(value)
             };
@@ -307,7 +308,7 @@ impl Inner {
         &self,
         group: &Group,
     ) -> Result<()> {
-        let mut guard = self.filter_state.lock();
+        let mut guard = self.reads.filter_state.lock();
         if guard.deletes_since_rebuild() == 0 {
             return Ok(());
         }
@@ -326,6 +327,6 @@ impl Inner {
 
     // Only after admission has closed and all online users have left.
     pub(in crate::transaction) fn retire_published_reader(&self) {
-        self.published.store(None);
+        self.reads.published.store(None);
     }
 }

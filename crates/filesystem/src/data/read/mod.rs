@@ -74,7 +74,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if output.len() > MAX_IO {
             return Err(Error::Invalid);
         }
-        let _inode = self.locks[inode as usize % 64]
+        let _inode = self.locks.inodes[inode as usize % 64]
             .read()
             .map_err(|_| Error::Resource)?;
         let (tx, pending) = self.read_transaction_for_inode(inode)?;

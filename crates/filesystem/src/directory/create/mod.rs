@@ -27,7 +27,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if kind != FileKind::File && attributes.size.unwrap_or(0) != 0 {
             return Err(Error::Invalid);
         }
-        let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
+        let _namespace = self.locks.namespace.lock().map_err(|_| Error::Resource)?;
         let tx = self.begin_write()?;
         let mut parent_node = directory(&tx, parent)?;
         if let Some((inode, _)) = entry(&tx, parent, name)? {
@@ -49,7 +49,12 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 .value()
                 .checked_add(1)
                 .ok_or(Error::Resource)?;
-            if id > self.inode_limit.load(std::sync::atomic::Ordering::Acquire) {
+            if id
+                > self
+                    .lifecycle
+                    .inode_limit
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
                 return Err(Error::Resource);
             }
             sys.insert("next_inode", id).map_err(backend)?;

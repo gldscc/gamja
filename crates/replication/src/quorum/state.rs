@@ -190,14 +190,14 @@ pub struct BatchGuard {
 
 impl Drop for BatchGuard {
     fn drop(&mut self) {
-        let Ok(mut guard) = self.shared.lifecycle.lock() else {
+        let Ok(mut guard) = self.shared.lifecycle.state.lock() else {
             self.shared.fence_poisoned();
-            self.shared.lifecycle_changed.notify_all();
+            self.shared.lifecycle.changed.notify_all();
             return;
         };
         guard.in_flight = guard.in_flight.saturating_sub(1);
         if guard.in_flight == 0 {
-            self.shared.lifecycle_changed.notify_all();
+            self.shared.lifecycle.changed.notify_all();
         }
     }
 }
@@ -279,48 +279,65 @@ pub(super) struct PeerTrack {
     pub(super) queue: Arc<PeerQueue>,
 }
 
-pub(super) struct SharedState {
+pub(super) struct QuorumIdentity {
     pub(super) group: ReplicaGroupId,
     pub(super) replica: ReplicaId,
     pub(super) term: AuthorityTerm,
     pub(super) quorum: usize,
     pub(super) rpc_timeout: Duration,
+}
+
+pub(super) struct QuorumStorage {
     pub(super) state: Arc<ReplState>,
     pub(super) catchup: Arc<CatchupLog>,
+}
+
+pub(super) struct QuorumProgress {
     pub(super) current_term: AtomicU64,
     pub(super) committed_order: AtomicU64,
     pub(super) stepped_down: AtomicBool,
     pub(super) fenced: AtomicBool,
-    pub(super) lifecycle: OrderedMutex<LIFECYCLE_LOCK_LEVEL, LifecycleState>,
-    pub(super) lifecycle_changed: Condvar,
+}
+
+pub(super) struct QuorumLifecycle {
+    pub(super) state: OrderedMutex<LIFECYCLE_LOCK_LEVEL, LifecycleState>,
+    pub(super) changed: Condvar,
     pub(super) last_cursor: OrderedMutex<CURSOR_LOCK_LEVEL, (u64, AuthorityTerm)>,
+}
+
+pub(super) struct SharedState {
+    pub(super) identity: QuorumIdentity,
+    pub(super) storage: QuorumStorage,
+    pub(super) progress: QuorumProgress,
+    pub(super) lifecycle: QuorumLifecycle,
     pub(super) peers: Vec<Arc<PeerTrack>>,
 }
 
 impl SharedState {
     pub(super) fn fence_poisoned(&self) {
-        self.fenced.store(true, Ordering::Release);
-        self.stepped_down.store(true, Ordering::Release);
+        self.progress.fenced.store(true, Ordering::Release);
+        self.progress.stepped_down.store(true, Ordering::Release);
     }
 
     pub(super) fn handle_stale_term(&self, higher_term: AuthorityTerm) {
-        if higher_term <= self.term {
+        if higher_term <= self.identity.term {
             return;
         }
-        self.stepped_down.store(true, Ordering::Release);
-        self.current_term
+        self.progress.stepped_down.store(true, Ordering::Release);
+        self.progress
+            .current_term
             .fetch_max(higher_term.get(), Ordering::AcqRel);
-        let _ = self.state.advance_term(higher_term);
+        let _ = self.storage.state.advance_term(higher_term);
     }
 
     pub(super) fn is_deposed(&self) -> bool {
-        self.fenced.load(Ordering::Acquire)
-            || self.stepped_down.load(Ordering::Acquire)
-            || self.current_term.load(Ordering::Acquire) > self.term.get()
+        self.progress.fenced.load(Ordering::Acquire)
+            || self.progress.stepped_down.load(Ordering::Acquire)
+            || self.progress.current_term.load(Ordering::Acquire) > self.identity.term.get()
     }
 
     pub(super) fn is_draining(&self) -> bool {
-        let Ok(guard) = self.lifecycle.lock() else {
+        let Ok(guard) = self.lifecycle.state.lock() else {
             self.fence_poisoned();
             return true;
         };
@@ -335,7 +352,7 @@ impl SharedState {
         model::OrderedMutexGuard<'a, LIFECYCLE_LOCK_LEVEL, LifecycleState>,
         std::sync::WaitTimeoutResult,
     )> {
-        lock_order::wait_timeout(&self.lifecycle_changed, guard, timeout)
+        lock_order::wait_timeout(&self.lifecycle.changed, guard, timeout)
     }
 }
 
@@ -369,7 +386,7 @@ mod tests {
         let shared = coord.shared_for_test().clone();
         assert!(
             thread::spawn(move || {
-                let _guard = shared.lifecycle.lock().unwrap();
+                let _guard = shared.lifecycle.state.lock().unwrap();
                 panic!("poison");
             })
             .join()
@@ -379,7 +396,14 @@ mod tests {
             coord.begin_batch_guard(),
             Err(Error::OutcomeUnknown(_))
         ));
-        assert!(coord.is_stepped_down() && coord.shared_for_test().fenced.load(Ordering::Acquire));
+        assert!(
+            coord.is_stepped_down()
+                && coord
+                    .shared_for_test()
+                    .progress
+                    .fenced
+                    .load(Ordering::Acquire)
+        );
         assert!(matches!(coord.begin_batch(), Err(Error::Conflict(_))));
         Ok(())
     }

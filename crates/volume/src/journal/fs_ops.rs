@@ -59,7 +59,7 @@ pub(in crate::journal) fn create_directory(
 ) -> Result<(IoFile, Option<IoFile>)> {
     use rustix::fs::{Mode, OFlags, mkdirat, openat};
 
-    let (file, parent) = if store.inner.approved_backings.get().is_some() {
+    let (file, parent) = if store.inner.journal.approved_backings.get().is_some() {
         let mut parent = IoFile::new(File::open(parent_path(directory))?);
         store.attach_journal_io_file(&mut parent)?;
         let name = directory

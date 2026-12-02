@@ -30,6 +30,8 @@ mod shard_store;
 mod state;
 
 #[cfg(test)]
+mod behavior_tests;
+#[cfg(test)]
 pub(crate) mod test_support;
 
 use std::time::Duration;

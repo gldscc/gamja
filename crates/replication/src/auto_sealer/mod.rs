@@ -17,7 +17,8 @@ use contracts::replication::{
     AutoSealStats, ErasureScheme, ReplicaGroupId, ReplicaId, SegmentId, ShardStore, StripeManifest,
 };
 use model::{
-    BandwidthBucket, Error, Result, STRIPE_CHUNK_BYTES, fs::ensure_private_dir as ensure_dir, io,
+    BandwidthBucket, CachePadded, Error, Result, STRIPE_CHUNK_BYTES,
+    fs::ensure_private_dir as ensure_dir, io,
 };
 use parking_lot::Mutex;
 use placement::{ClusterMap, PlacementPolicy};
@@ -123,13 +124,13 @@ pub struct AutoSealer {
     pub(super) sealer: Arc<SegmentSealer>,
     pub(super) scratch_root: PathBuf,
     pub(super) config: AutoSealerConfig,
-    pub(super) stop: AtomicBool,
+    pub(super) stop: CachePadded<AtomicBool>,
     pub(super) throttle: Mutex<BandwidthBucket>,
-    sealed_segments_total: AtomicU64,
-    sealed_bytes_total: AtomicU64,
-    pub(super) skipped_insufficient_domains_total: AtomicU64,
-    pub(super) errors_total: AtomicU64,
-    last_seal_unix_ms: AtomicU64,
+    sealed_segments_total: CachePadded<AtomicU64>,
+    sealed_bytes_total: CachePadded<AtomicU64>,
+    pub(super) skipped_insufficient_domains_total: CachePadded<AtomicU64>,
+    pub(super) errors_total: CachePadded<AtomicU64>,
+    last_seal_unix_ms: CachePadded<AtomicU64>,
 }
 
 impl AutoSealer {
@@ -151,12 +152,12 @@ impl AutoSealer {
             scratch_root: tmp_root,
             throttle: Mutex::new(bucket),
             config,
-            stop: AtomicBool::new(false),
-            sealed_segments_total: AtomicU64::new(0),
-            sealed_bytes_total: AtomicU64::new(0),
-            skipped_insufficient_domains_total: AtomicU64::new(0),
-            errors_total: AtomicU64::new(0),
-            last_seal_unix_ms: AtomicU64::new(0),
+            stop: CachePadded::new(AtomicBool::new(false)),
+            sealed_segments_total: CachePadded::new(AtomicU64::new(0)),
+            sealed_bytes_total: CachePadded::new(AtomicU64::new(0)),
+            skipped_insufficient_domains_total: CachePadded::new(AtomicU64::new(0)),
+            errors_total: CachePadded::new(AtomicU64::new(0)),
+            last_seal_unix_ms: CachePadded::new(AtomicU64::new(0)),
         })
     }
 

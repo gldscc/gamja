@@ -233,13 +233,13 @@ pub(super) fn checkpoint<'store>(
                 .ok_or_else(|| filesystem::model::Error::Storage(corrupt()))?;
             writer
                 .with_native(|raw| {
-                    stage_fragment(
-                        raw,
+                    stage_fragment(StageFragmentInput {
+                        tx: raw,
                         pool,
-                        &payload,
+                        payload: &payload,
                         fragment,
                         source,
-                        PreparedReceipt {
+                        receipt: PreparedReceipt {
                             dataset_id: files.dataset_id(),
                             operation_id: OperationId(
                                 payload.operation_id_for(decision, part as u8),
@@ -247,8 +247,8 @@ pub(super) fn checkpoint<'store>(
                             content_hash: hash,
                             logical_bytes: BLOCK_BYTES as u64,
                         },
-                        &mut edge_scratch,
-                    )
+                        edge_scratch: &mut edge_scratch,
+                    })
                 })
                 .map_err(filesystem::model::Error::Storage)
         })
@@ -256,15 +256,26 @@ pub(super) fn checkpoint<'store>(
     writer.into_staged_native()
 }
 
-fn stage_fragment(
-    tx: &mut Transaction<'_>,
-    pool: &Pool,
-    payload: &Payload<'_>,
+struct StageFragmentInput<'a, 'p, 'store> {
+    tx: &'a mut Transaction<'store>,
+    pool: &'a Pool,
+    payload: &'a Payload<'p>,
     fragment: WriteFragment,
     source: Option<WriteSource>,
-    mut receipt: PreparedReceipt,
-    edge_scratch: &mut Option<(Vec<u8>, MemoryLease)>,
-) -> Result<PreparedReceipt> {
+    receipt: PreparedReceipt,
+    edge_scratch: &'a mut Option<(Vec<u8>, MemoryLease)>,
+}
+
+fn stage_fragment(input: StageFragmentInput<'_, '_, '_>) -> Result<PreparedReceipt> {
+    let StageFragmentInput {
+        tx,
+        pool,
+        payload,
+        fragment,
+        source,
+        mut receipt,
+        edge_scratch,
+    } = input;
     let start = fragment.payload.start as u64;
     let hash = receipt.content_hash;
     let frame = |hash| [crate::blob::journal::Frame::raw(hash, BLOCK_BYTES as u32)];

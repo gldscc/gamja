@@ -14,10 +14,13 @@ use std::{
 impl QuorumCoordinator {
     /// Notify this primary to step down after observing a strictly higher authority term.
     pub fn step_down(&self, higher_term: AuthorityTerm) {
-        if higher_term > self.shared.term {
+        if higher_term > self.shared.identity.term {
             self.shared.handle_stale_term(higher_term);
         } else {
-            self.shared.stepped_down.store(true, Ordering::Release);
+            self.shared
+                .progress
+                .stepped_down
+                .store(true, Ordering::Release);
         }
     }
 
@@ -44,36 +47,36 @@ impl QuorumCoordinator {
 
     fn validate_step_down_term(&self, expected_term: AuthorityTerm) -> Result<()> {
         expected_term.validate()?;
-        if expected_term != self.shared.term {
+        if expected_term != self.shared.identity.term {
             return Err(Error::Conflict(format!(
                 "planned step-down expected_term {expected_term} does not match active primary term {}",
-                self.shared.term
+                self.shared.identity.term
             )));
         }
         let observed = self.current_term();
-        if observed > self.shared.term {
+        if observed > self.shared.identity.term {
             return Err(Error::Conflict(format!(
                 "Tier 1 primary (term {}) was already deposed by higher term {observed}",
-                self.shared.term
+                self.shared.identity.term
             )));
         }
         Ok(())
     }
 
     fn drain_in_flight_batches(&self, deadline: Instant) -> Result<Option<(AuthorityTerm, u64)>> {
-        let mut lifecycle = self.shared.lifecycle.lock().map_err(|_| {
+        let mut lifecycle = self.shared.lifecycle.state.lock().map_err(|_| {
             self.shared.fence_poisoned();
             Error::OutcomeUnknown("quorum lifecycle lock poisoned".into())
         })?;
         if self.shared.is_deposed() && lifecycle.in_flight == 0 {
             let current = self.current_term();
-            if current > self.shared.term {
+            if current > self.shared.identity.term {
                 return Err(Error::Conflict(format!(
                     "Tier 1 primary (term {}) was already deposed by higher term {current}",
-                    self.shared.term
+                    self.shared.identity.term
                 )));
             }
-            return Ok(Some((self.shared.term, self.committed_order())));
+            return Ok(Some((self.shared.identity.term, self.committed_order())));
         }
         lifecycle.draining = true;
         while lifecycle.in_flight > 0 {
@@ -124,16 +127,19 @@ impl QuorumCoordinator {
 
     fn persist_step_down_cursor(&self) -> Result<(AuthorityTerm, u64)> {
         let current = self.current_term();
-        if current > self.shared.term {
-            self.shared.stepped_down.store(true, Ordering::Release);
+        if current > self.shared.identity.term {
+            self.shared
+                .progress
+                .stepped_down
+                .store(true, Ordering::Release);
             return Err(Error::Conflict(format!(
                 "Tier 1 primary (term {}) was deposed by higher term {current} during step-down",
-                self.shared.term
+                self.shared.identity.term
             )));
         }
 
         let (last_order, last_term) = {
-            let guard = self.shared.last_cursor.lock().map_err(|_| {
+            let guard = self.shared.lifecycle.last_cursor.lock().map_err(|_| {
                 self.shared.fence_poisoned();
                 Error::OutcomeUnknown("quorum cursor lock poisoned".into())
             })?;
@@ -141,11 +147,16 @@ impl QuorumCoordinator {
         };
         let final_order = self.committed_order().max(last_order);
         if final_order > 0 && last_term > AuthorityTerm::ZERO {
-            self.shared
-                .state
-                .record_committed(self.shared.term, final_order, last_term)?;
+            self.shared.storage.state.record_committed(
+                self.shared.identity.term,
+                final_order,
+                last_term,
+            )?;
         }
-        self.shared.stepped_down.store(true, Ordering::Release);
-        Ok((self.shared.term, final_order))
+        self.shared
+            .progress
+            .stepped_down
+            .store(true, Ordering::Release);
+        Ok((self.shared.identity.term, final_order))
     }
 }

@@ -18,9 +18,9 @@ use crate::{
 };
 
 use super::{
-    Admission, CacheTelemetry, Export, Inner, Kind, PaddedEpochShard, Permit, PublishedView,
-    ReadViewRegistry, Scan, SnapshotPinPolicy, Value, cache, delta_overlay, fenced, read,
-    reserve_working,
+    Admission, CacheTelemetry, Export, Inner, JournalBackings, Kind, PaddedEpochShard, Permit,
+    PublishedView, ReadState, ReadViewRegistry, ReclaimState, Scan, SnapshotPinPolicy, Value,
+    cache, delta_overlay, fenced, read, reserve_working,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -64,7 +64,7 @@ impl Store {
             transactions: state.writers,
             journal_appends: state.journal_appends,
             journal_waiters: state.journal_waiters,
-            read_views: self.inner.read_views.active_views(),
+            read_views: self.inner.reads.views.active_views(),
             write_waiters: state.waiters,
             draining: state.draining,
         }
@@ -105,7 +105,7 @@ impl Store {
         let cache = cache::Cache::new(&budget)?;
         let metadata_pair_lease = Self::try_enable_metadata_pair(&mut group, &budget)?;
         let commit_metrics = Arc::new(crate::telemetry::CommitMetrics::default());
-        group.commit_metrics = Some(commit_metrics.clone());
+        group.set_commit_metrics(commit_metrics.clone());
         let lock_domain = LockDomain::fresh();
         let delta_overlay = delta_overlay::DeltaOverlayManager::open(
             &mut group,
@@ -119,28 +119,34 @@ impl Store {
         let read_views = Arc::new(ReadViewRegistry::default());
         let store = Self {
             inner: Arc::new(Inner {
-                journal_segments: std::array::from_fn(|_| OnceLock::new()),
-                node_journal_admission: OnceLock::new(),
-                approved_backings: OnceLock::new(),
+                journal: JournalBackings {
+                    segments: std::array::from_fn(|_| OnceLock::new()),
+                    approved_backings: OnceLock::new(),
+                    node_admission: OnceLock::new(),
+                },
                 metrics: crate::telemetry::Metrics::with_commit(commit_metrics),
                 delta_overlay,
                 group: OrderedMutex::new_in(lock_domain, group),
-                published: ArcSwapOption::from_pointee(PublishedView {
-                    reader: published,
-                    filter: initial_filter.clone(),
-                }),
-                filter_state: parking_lot::Mutex::new(initial_filter),
+                reads: ReadState {
+                    published: ArcSwapOption::from_pointee(PublishedView {
+                        reader: published,
+                        filter: initial_filter.clone(),
+                    }),
+                    filter_state: parking_lot::Mutex::new(initial_filter),
+                    views: Arc::clone(&read_views),
+                    epoch: std::array::from_fn(|_| PaddedEpochShard::default()),
+                    pin_policy: OrderedMutex::new_in(lock_domain, SnapshotPinPolicy::default()),
+                },
                 budget,
                 cache,
-                read_views: Arc::clone(&read_views),
                 admission: OrderedMutex::new_in(lock_domain, Admission::new(read_views)),
-                read_epoch: std::array::from_fn(|_| PaddedEpochShard::default()),
-                pin_policy: OrderedMutex::new_in(lock_domain, SnapshotPinPolicy::default()),
-                pending_free: OrderedMutex::new_in(lock_domain, BTreeMap::new()),
-                pending_free_count: AtomicU64::new(0),
+                reclaim: ReclaimState {
+                    pending_free: OrderedMutex::new_in(lock_domain, BTreeMap::new()),
+                    pending_free_count: AtomicU64::new(0),
+                    last_pending_free_segments: AtomicU64::new(0),
+                },
                 changed: Condvar::new(),
                 fenced: AtomicBool::new(false),
-                last_pending_free_segments: AtomicU64::new(0),
                 id,
                 _metadata_pair_lease: metadata_pair_lease,
             }),
@@ -185,11 +191,14 @@ impl Store {
                 &snapshot.tree,
                 max_filter_bytes,
             )?);
-            *self.inner.filter_state.lock() = built.clone();
-            self.inner.published.store(Some(Arc::new(PublishedView {
-                reader: snapshot.reader.clone(),
-                filter: built,
-            })));
+            *self.inner.reads.filter_state.lock() = built.clone();
+            self.inner
+                .reads
+                .published
+                .store(Some(Arc::new(PublishedView {
+                    reader: snapshot.reader.clone(),
+                    filter: built,
+                })));
         }
         Ok(())
     }
@@ -235,7 +244,7 @@ impl Store {
     }
 
     pub fn is_draining(&self) -> bool {
-        self.inner.read_views.is_draining() || self.inner.admission.is_poisoned()
+        self.inner.reads.views.is_draining() || self.inner.admission.is_poisoned()
     }
 
     pub(crate) fn admit(&self, kind: Kind) -> Result<Permit> {

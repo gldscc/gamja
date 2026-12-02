@@ -27,7 +27,7 @@ impl Group {
         mut progress: impl FnMut(u64, u64) -> Result<()>,
     ) -> Result<ReplacementStats> {
         self.healthy()?;
-        if !self.maintenance {
+        if !self.mode.maintenance {
             return Err(Error::Conflict(
                 "replacement requires drained maintenance".into(),
             ));
@@ -211,7 +211,7 @@ impl Group {
             })
         };
         if result.is_err() {
-            self.poisoned = true;
+            self.health.poisoned = true;
         }
         result
     }
@@ -232,7 +232,7 @@ impl Group {
             })
         };
         if result.is_err() {
-            self.poisoned = true;
+            self.health.poisoned = true;
         }
         result
     }
@@ -358,7 +358,7 @@ impl VerifiedCopy<'_, '_, '_> {
         io::read(self.target, at, verify)?;
         if bytes != verify {
             let message = if let Some(group) = self.group.as_deref_mut() {
-                group.poisoned = true;
+                group.health.poisoned = true;
                 "replacement copy verification failed"
             } else {
                 "recovered copy verification failed"
@@ -397,7 +397,7 @@ mod tests {
             let mut group = Group::create_image(&source, capacity)?;
             let acknowledged = group.append_page(&[11; PAGE_BYTES])?;
             group.commit_app_data(Some(acknowledged))?;
-            group.maintenance = true;
+            group.mode.maintenance = true;
             assert_eq!(group.committed.members[0].free_cursor, 0);
             let before = io::read_syscalls();
             let mut reads_at_completion = None;
@@ -426,7 +426,7 @@ mod tests {
         group.append_page(&[11; PAGE_BYTES])?;
         group.commit_app_data(None)?;
         group.collect_segments(|_, _| Ok(()))?;
-        group.maintenance = true;
+        group.mode.maintenance = true;
         let member = &group.committed.members[0];
         let older = crate::space::blank(member.id, member.bank, 1, 0);
         let file = std::fs::OpenOptions::new().write(true).open(&source)?;

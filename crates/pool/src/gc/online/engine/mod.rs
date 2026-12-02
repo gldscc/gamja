@@ -5,7 +5,7 @@ mod state;
 
 use super::{AdaptiveThresholdTier, OnlineGcConfig};
 use crate::{Pool, approval::Runtime, blob::NativeBlob};
-use model::Result;
+use model::{CachePadded, Result};
 use state::{EngineState, compute_store_disk_usage_pct};
 use std::sync::{
     Arc, Mutex,
@@ -20,12 +20,12 @@ pub struct OnlineGcEngine {
     pub(in crate::gc::online) runtime: Option<Arc<Runtime>>,
     pub(in crate::gc::online) config: OnlineGcConfig,
     run_lock: Mutex<()>,
-    pub(in crate::gc::online) stop: AtomicBool,
-    runs_total: AtomicU64,
-    reclaimed_bytes_total: AtomicU64,
-    compacted_bytes_total: AtomicU64,
-    compacted_chunks_total: AtomicU64,
-    expired_pins_total: AtomicU64,
+    pub(in crate::gc::online) stop: CachePadded<AtomicBool>,
+    runs_total: CachePadded<AtomicU64>,
+    reclaimed_bytes_total: CachePadded<AtomicU64>,
+    compacted_bytes_total: CachePadded<AtomicU64>,
+    compacted_chunks_total: CachePadded<AtomicU64>,
+    expired_pins_total: CachePadded<AtomicU64>,
     state: Mutex<EngineState>,
 }
 
@@ -63,12 +63,12 @@ impl OnlineGcEngine {
             runtime,
             config,
             run_lock: Mutex::new(()),
-            stop: AtomicBool::new(false),
-            runs_total: AtomicU64::new(0),
-            reclaimed_bytes_total: AtomicU64::new(0),
-            compacted_bytes_total: AtomicU64::new(0),
-            compacted_chunks_total: AtomicU64::new(0),
-            expired_pins_total: AtomicU64::new(0),
+            stop: CachePadded::new(AtomicBool::new(false)),
+            runs_total: CachePadded::new(AtomicU64::new(0)),
+            reclaimed_bytes_total: CachePadded::new(AtomicU64::new(0)),
+            compacted_bytes_total: CachePadded::new(AtomicU64::new(0)),
+            compacted_chunks_total: CachePadded::new(AtomicU64::new(0)),
+            expired_pins_total: CachePadded::new(AtomicU64::new(0)),
             state: Mutex::new(EngineState {
                 adaptive_threshold_tier: initial_tier,
                 disk_usage_pct: initial_pct,

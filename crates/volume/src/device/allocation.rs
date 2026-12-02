@@ -40,7 +40,7 @@ impl Group {
     fn separate_classes(&self) -> bool {
         self.devices
             .iter()
-            .filter(|d| Some(d.header.id) != self.excluded)
+            .filter(|d| Some(d.header.id) != self.mode.excluded)
             .map(|d| (d.capacity - format::DATA_START) / SEGMENT_BYTES)
             .sum::<u64>()
             >= 4
@@ -54,9 +54,9 @@ impl Group {
         let kind = AllocationKind::from_metadata_flag(metadata);
         let plan = AllocationPlan::resolve(AllocationContext {
             kind,
-            maintenance: self.maintenance,
+            maintenance: self.mode.maintenance,
             separate_classes: self.separate_classes(),
-            writer_revocation: self.writer_revocation,
+            writer_revocation: self.mode.writer_revocation,
         });
         if plan.requires_metadata_headroom && !self.has_metadata_headroom()? {
             return Err(Error::segment_reserve_exhausted());
@@ -81,7 +81,7 @@ impl Group {
         let (order, len) = self.ordered_device_indices(plan.kind);
         for &i in &order[..len] {
             let d = &self.devices[i];
-            if Some(d.header.id) == self.excluded {
+            if Some(d.header.id) == self.mode.excluded {
                 continue;
             }
             let high = (d.tail - format::DATA_START).div_ceil(SEGMENT_BYTES);
@@ -119,7 +119,7 @@ impl Group {
         req: ActiveCursorRequest,
     ) -> Result<Option<(usize, u64)>> {
         for (i, d) in self.devices.iter().enumerate() {
-            if Some(d.header.id) == self.excluded {
+            if Some(d.header.id) == self.mode.excluded {
                 continue;
             }
             let active = match req.class {
@@ -168,7 +168,7 @@ impl Group {
     ) -> ([usize; format::MAX_DEVICES], usize) {
         let mut order: [usize; format::MAX_DEVICES] = std::array::from_fn(|i| i);
         let len = self.devices.len();
-        if kind == AllocationKind::Data && !self.maintenance && len > 1 {
+        if kind == AllocationKind::Data && !self.mode.maintenance && len > 1 {
             // Balance newly opened payload segments by the initialized fraction of each member.
             // Existing payload and the metadata placement order stay stable.
             order[..len].sort_unstable_by(|&left, &right| {
@@ -217,7 +217,7 @@ impl Group {
             .lock()
             .map_err(|_| Error::Corruption("segment cache poisoned".into()))?
             .insert((req.candidate, generation));
-        self.metadata_headroom = None;
+        self.mode.metadata_headroom = None;
         Ok((req.device_index, base + PAGE_BYTES as u64))
     }
     pub(super) fn start_allocation(
@@ -257,11 +257,11 @@ impl Group {
     // A revoke can open the penultimate extent. Even after reopen, ordinary writes
     // cannot borrow that cursor while only the collector's reserve remains.
     fn has_metadata_headroom(&mut self) -> Result<bool> {
-        if let Some(ready) = self.metadata_headroom {
+        if let Some(ready) = self.mode.metadata_headroom {
             return Ok(ready);
         }
         let ready = self.count_empty_extents(PAGE_BYTES, 2)? == 2;
-        self.metadata_headroom = Some(ready);
+        self.mode.metadata_headroom = Some(ready);
         Ok(ready)
     }
 
@@ -276,7 +276,7 @@ impl Group {
         }
         let mut total = 0;
         for d in &self.devices {
-            if Some(d.header.id) == self.excluded {
+            if Some(d.header.id) == self.mode.excluded {
                 continue;
             }
             let high = (d.tail - format::DATA_START).div_ceil(SEGMENT_BYTES);
@@ -319,7 +319,7 @@ impl Group {
     /// Separate temporary/old metadata from the rebuilt root without closing live payload tails.
     pub fn seal_metadata_segments(&mut self) -> Result<()> {
         self.healthy()?;
-        if !self.maintenance {
+        if !self.mode.maintenance {
             return Err(Error::Conflict(
                 "sealing metadata requires drained maintenance capability".into(),
             ));
@@ -333,7 +333,7 @@ impl Group {
     /// Retire only the selected payload extent. Other live data cursors remain appendable.
     pub fn retire_data_segment(&mut self, address: Address) -> Result<bool> {
         self.healthy()?;
-        if !self.maintenance {
+        if !self.mode.maintenance {
             return Err(Error::Conflict(
                 "retiring data requires drained maintenance capability".into(),
             ));
@@ -356,7 +356,7 @@ impl Group {
     /// Retire append cursors before a full metadata/payload relocation. Uncommitted until commit.
     pub fn seal_active_segments(&mut self) -> Result<()> {
         self.healthy()?;
-        if !self.maintenance {
+        if !self.mode.maintenance {
             return Err(Error::Conflict(
                 "sealing segments requires drained maintenance capability".into(),
             ));
@@ -408,14 +408,14 @@ impl Group {
         Some(*hash.finalize().as_bytes())
     }
     pub(crate) fn writer_revocation(&mut self, enabled: bool) {
-        self.writer_revocation = enabled;
+        self.mode.writer_revocation = enabled;
     }
 
     pub(crate) fn maintenance_mode(&mut self, value: bool) {
-        self.metadata_headroom = None;
-        self.maintenance = value;
+        self.mode.metadata_headroom = None;
+        self.mode.maintenance = value;
         if !value {
-            self.excluded = None;
+            self.mode.excluded = None;
         }
     }
 }

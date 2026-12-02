@@ -141,7 +141,7 @@ fn segmented_binding_slot_validation_and_held_directory_open() -> Result<()> {
         });
         let unknown = unknown.unwrap();
         assert!(SHARDS.iter().all(|&id| {
-            store.inner.journal_segments[usize::from(id)]
+            store.inner.journal.segments[usize::from(id)]
                 .get()
                 .is_none()
         }));
@@ -485,9 +485,9 @@ fn independent_shards_payload_hashing_and_proof_coalescing_checks() -> Result<()
     let newest = shard.append(&[])?.publish(b"second")?;
     let sequence = newest.sequence();
     for (transfer, operations) in [(2 * PAGE_BYTES, 1), (PAGE_BYTES, 2)] {
-        shard.log.isolate_queue_for_test(transfer)?;
+        shard.io.log.isolate_queue_for_test(transfer)?;
         assert_eq!(shard.record(sequence, 0)?.unwrap().mutation(), b"second");
-        let reads = shard.log.queue_stats().unwrap().by_op[crate::device::IoOp::Read as usize];
+        let reads = shard.io.log.queue_stats().unwrap().by_op[crate::device::IoOp::Read as usize];
         assert_eq!(
             (reads.operations, reads.completed_bytes),
             (operations, 2 * HEADER)
@@ -496,7 +496,7 @@ fn independent_shards_payload_hashing_and_proof_coalescing_checks() -> Result<()
     let [_, second] = offsets(sequence);
     let first_record = shard.record(prior.sequence(), 0)?.unwrap();
     let mut different = shard.record(sequence, 0)?.unwrap();
-    shard.log.write_all_at(&first_record.encode()?, second)?;
+    shard.io.log.write_all_at(&first_record.encode()?, second)?;
     assert_eq!(
         shard
             .record(sequence, prior.sequence())?
@@ -505,11 +505,11 @@ fn independent_shards_payload_hashing_and_proof_coalescing_checks() -> Result<()
         b"second"
     );
     different.mutation.to_mut()[0] ^= 1;
-    shard.log.write_all_at(&different.encode()?, second)?;
+    shard.io.log.write_all_at(&different.encode()?, second)?;
     assert!(
         matches!(shard.record(sequence, prior.sequence()), Err(Error::Corruption(m)) if m == "conflicting journal approval copies")
     );
-    shard.log.set_len(second + 1)?;
+    shard.io.log.set_len(second + 1)?;
     assert!(
         matches!(shard.record(sequence, prior.sequence()), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof)
     );
@@ -537,8 +537,8 @@ fn ring_recovery_torn_pages_gaps_rotation_and_empty_append_cut() -> Result<()> {
         let seg_path = path.join("payload-0000000000000000");
         assert!(fs::metadata(&seg_path)?.len() > tail);
         drop(unfinished);
-        shard.log.write_all_at(b"torn", offsets(1)[0])?;
-        shard.log.sync_data()?;
+        shard.io.log.write_all_at(b"torn", offsets(1)[0])?;
+        shard.io.log.sync_data()?;
         drop((shard, store));
 
         let store = reopen_pool(dir.path());
@@ -549,9 +549,9 @@ fn ring_recovery_torn_pages_gaps_rotation_and_empty_append_cut() -> Result<()> {
         assert_eq!(&read, b"published");
         shard.append(b"second")?.publish(b"m2")?;
         for off in offsets(1) {
-            shard.log.write_all_at(&[0; PAGE_BYTES], off)?;
+            shard.io.log.write_all_at(&[0; PAGE_BYTES], off)?;
         }
-        shard.log.sync_data()?;
+        shard.io.log.sync_data()?;
         drop(shard);
         assert!(matches!(
             Shard::open(&path, store, 0),
@@ -580,13 +580,19 @@ fn ring_recovery_torn_pages_gaps_rotation_and_empty_append_cut() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let (path, store) = (dir.path().join("ring"), create_pool(dir.path()));
         let shard = Shard::create_segmented(&path, store.clone(), 0)?;
-        assert_eq!(&page_at(&shard.log, 0)?[..8], LOG_MAGIC);
+        assert_eq!(&page_at(&shard.io.log, 0)?[..8], LOG_MAGIC);
         let (small, large) = (vec![7; 64], vec![8; MAX_MUTATION_BYTES]);
         shard.append(b"first")?.publish(&small)?;
         shard.append(b"second")?.publish(&large)?;
-        shard.log.write_all_at(&[0xFD; PAGE_BYTES], offsets(1)[0])?;
-        shard.log.write_all_at(&[0xFD; PAGE_BYTES], offsets(2)[1])?;
-        shard.log.sync_all()?;
+        shard
+            .io
+            .log
+            .write_all_at(&[0xFD; PAGE_BYTES], offsets(1)[0])?;
+        shard
+            .io
+            .log
+            .write_all_at(&[0xFD; PAGE_BYTES], offsets(2)[1])?;
+        shard.io.log.sync_all()?;
         drop(shard.append(b"unapproved")?);
         drop((shard, store));
 
@@ -668,7 +674,7 @@ fn ring_recovery_torn_pages_gaps_rotation_and_empty_append_cut() -> Result<()> {
     let (path, store) = (dir.path().join("empty"), create_pool(dir.path()));
     let shard = Shard::create_segmented(&path, store.clone(), 0)?;
     let first_record = shard.append(b"body")?.publish(b"old")?;
-    let first = shard.segments.append_file(HEADER)?;
+    let first = shard.io.segments.append_file(HEADER)?;
     first.set_len(crate::SEGMENT_BYTES)?;
     first.sync_data()?;
     store.transaction(|tx| {
@@ -686,8 +692,8 @@ fn ring_recovery_torn_pages_gaps_rotation_and_empty_append_cut() -> Result<()> {
     let empty = shard.append(&[])?.publish(b"admin")?;
     let next = path.join("payload-0000000000000001");
     assert!((empty.sequence(), empty.payload_bytes()) == (2, 0) && !next.exists());
-    shard.log.write_all_at(b"torn", offsets(2)[0])?;
-    shard.log.sync_data()?;
+    shard.io.log.write_all_at(b"torn", offsets(2)[0])?;
+    shard.io.log.sync_data()?;
     drop((empty, shard));
 
     let shard = Shard::open(&path, reopen_pool(dir.path()), 0)?;
@@ -716,7 +722,7 @@ fn batch_publish_uses_single_proof_barrier_and_wraps_ring_cleanly() -> Result<()
     store.transaction(|tx| shard.stage_checkpoint_cursor(tx, start, committed))?;
     shard.state()?.checkpointed = committed;
 
-    shard.log.isolate_queue_for_test(16 * PAGE_BYTES)?;
+    shard.io.log.isolate_queue_for_test(16 * PAGE_BYTES)?;
     let (mut m0, mut m1, mut m2, mut m3) = (*b"m0", *b"m1", *b"m2", *b"m3");
     let (b0, b2, b3) = ([1u8; 13], [2u8; PAGE_BYTES + 7], [3u8; 5]);
     let (f0, f2, f3) = ([b0.as_slice()], [b2.as_slice()], [b3.as_slice()]);
@@ -755,7 +761,7 @@ fn batch_publish_uses_single_proof_barrier_and_wraps_ring_cleanly() -> Result<()
             (SLOTS - 1 + idx as u64, SLOTS - 1, 4, 0)
         );
     }
-    let stats = shard.log.queue_stats().unwrap();
+    let stats = shard.io.log.queue_stats().unwrap();
     assert_eq!(
         stats.by_op[crate::device::IoOp::Flush as usize].operations
             + stats.by_op[crate::device::IoOp::DurableWrite as usize].operations,
@@ -818,9 +824,9 @@ fn torn_tail_batch_truncates_cleanly_while_mid_gap_fails_closed() -> Result<()> 
         ];
         shard.publish_batch(&mut batch, |_| Ok(()))?;
         for off in offsets(missing_seq) {
-            shard.log.write_all_at(&[0; PAGE_BYTES], off)?;
+            shard.io.log.write_all_at(&[0; PAGE_BYTES], off)?;
         }
-        shard.log.sync_data()?;
+        shard.io.log.sync_data()?;
         drop((shard, store));
 
         let store = reopen_pool(dir.path());
@@ -859,9 +865,9 @@ fn torn_tail_batch_truncates_cleanly_while_mid_gap_fails_closed() -> Result<()> 
     )?;
     shard.append(b"p3")?.publish(b"m3")?;
     for off in offsets(2) {
-        shard.log.write_all_at(&[0; PAGE_BYTES], off)?;
+        shard.io.log.write_all_at(&[0; PAGE_BYTES], off)?;
     }
-    shard.log.sync_data()?;
+    shard.io.log.sync_data()?;
     drop((shard, store));
     assert!(matches!(
         Shard::open(&path, reopen_pool(dir.path()), 0),
@@ -978,7 +984,7 @@ fn shard_state_and_writer_poison_fail_closed_with_fencing() -> Result<()> {
         thread::spawn({
             let s = Arc::clone(&shard1);
             move || {
-                let _g = s.state.lock().unwrap();
+                let _g = s.sync.state.lock().unwrap();
                 panic!("poison");
             }
         })
@@ -986,9 +992,9 @@ fn shard_state_and_writer_poison_fail_closed_with_fencing() -> Result<()> {
         .is_err()
     );
     assert!(
-        shard1.state.is_poisoned()
+        shard1.sync.state.is_poisoned()
             && matches!(shard1.has_pending(), Err(Error::OutcomeUnknown(_)))
-            && shard1.fenced.load(Ordering::Acquire)
+            && shard1.sync.fenced.load(Ordering::Acquire)
     );
     assert!(
         matches!(shard1.healthy(), Err(Error::OutcomeUnknown(_)))
@@ -1012,7 +1018,7 @@ fn shard_state_and_writer_poison_fail_closed_with_fencing() -> Result<()> {
         thread::spawn({
             let s = Arc::clone(&shard2);
             move || {
-                let _g = s.writer.lock().unwrap();
+                let _g = s.sync.writer.lock().unwrap();
                 panic!("poison");
             }
         })
@@ -1020,12 +1026,12 @@ fn shard_state_and_writer_poison_fail_closed_with_fencing() -> Result<()> {
         .is_err()
     );
     assert!(
-        shard2.writer.is_poisoned()
+        shard2.sync.writer.is_poisoned()
             && matches!(
                 shard2.append(b"after").map(|_| ()),
                 Err(Error::OutcomeUnknown(_))
             )
-            && shard2.fenced.load(Ordering::Acquire)
+            && shard2.sync.fenced.load(Ordering::Acquire)
     );
     assert!(matches!(shard2.healthy(), Err(Error::OutcomeUnknown(_))));
     Ok(())

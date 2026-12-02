@@ -36,7 +36,7 @@ impl NativeListingNode<'_> {
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
     pub fn native_listing(&self) -> Result<Option<NativeListing<'_, M, B>>> {
         self.require_approval_healthy()?;
-        if self.native_reads.is_none() {
+        if self.adapters.native_reads.is_none() {
             return Ok(None);
         }
         let (transaction, pending) = self.read_transaction_for_dataset()?;

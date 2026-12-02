@@ -48,8 +48,8 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let (publication, properties) = extra;
         let (parent, name) = target;
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
-            let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
-            let _namespace = self.namespace.lock().map_err(|_| Error::Resource)?;
+            let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
+            let _namespace = self.locks.namespace.lock().map_err(|_| Error::Resource)?;
             let tx = self.begin_write()?;
             if let Some(request) = publication
                 && let Some(object) = super::ledger::lookup_in(&tx, request)?
@@ -140,7 +140,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             };
             tx.commit().map_err(uncertain)?;
             if let Some(id) = old_id {
-                let _inode = self.locks[id as usize % 64]
+                let _inode = self.locks.inodes[id as usize % 64]
                     .write()
                     .map_err(|_| Error::Resource)?;
                 self.reclaim_unlinked(id)?;

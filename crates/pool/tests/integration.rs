@@ -32,6 +32,10 @@ mod ops_engines;
 mod owner;
 #[path = "integration/pinned_reads.rs"]
 mod pinned_reads;
+#[path = "integration/replication.rs"]
+mod replication_integration;
+#[path = "integration/replication_support.rs"]
+mod replication_support;
 #[path = "integration/shared_approval_runtime.rs"]
 mod shared_approval_runtime;
 #[path = "integration/small_objects.rs"]

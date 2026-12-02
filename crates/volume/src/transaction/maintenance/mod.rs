@@ -73,6 +73,7 @@ impl Store {
         }
         if let Ok(pending) = group.pending_free_segments() {
             self.inner
+                .reclaim
                 .last_pending_free_segments
                 .store(pending, Ordering::Relaxed);
         }

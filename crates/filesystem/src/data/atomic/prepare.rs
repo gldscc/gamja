@@ -100,6 +100,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             .map_err(|_| Error::Resource)?;
         counts.resize(writes.len(), BLOCK_BYTES);
         let Some(plan) = self
+            .adapters
             .atomic_writer
             .as_ref()
             .ok_or(Error::Invalid)?
@@ -168,7 +169,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             Ok(
                 (|| -> std::result::Result<Vec<usize>, PreparedGroupError> {
                     prepared.plan.refresh()?;
-                    let _recovery = self.recovery.read().map_err(|_| Error::Resource)?;
+                    let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
                     let targets = &prepared.targets[..count];
                     let mut stripes = targets
                         .iter()
@@ -179,7 +180,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                             break;
                         }
                         *guard = Some(
-                            self.locks[stripes.trailing_zeros() as usize]
+                            self.locks.inodes[stripes.trailing_zeros() as usize]
                                 .write()
                                 .map_err(|_| Error::Resource)?,
                         );

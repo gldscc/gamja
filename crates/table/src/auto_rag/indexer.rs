@@ -168,14 +168,14 @@ impl<'a> AutoRagIndexer<'a> {
             &attrs.body_attr,
             attrs.vec_attr_dim.as_ref(),
         );
-        let (mut planned, skipped_unchanged_chunks) = plan_chunks(
-            &req,
-            &source_chunks,
-            &diff_res.unchanged_flags,
-            &by_source_hash,
-            &by_chunk_hash,
-            attrs.vec_attr_dim.is_some(),
-        );
+        let (mut planned, skipped_unchanged_chunks) = plan_chunks(ChunkPlanInput {
+            req: &req,
+            source_chunks: &source_chunks,
+            unchanged_flags: &diff_res.unchanged_flags,
+            by_source_hash: &by_source_hash,
+            by_chunk_hash: &by_chunk_hash,
+            requires_dense_emb: attrs.vec_attr_dim.is_some(),
+        });
         if let Some((_, expected_dim)) = &attrs.vec_attr_dim {
             self.populate_missing_embeddings(&mut planned, *expected_dim)?;
         }
@@ -322,20 +322,23 @@ fn build_chunk_record(
     }
 }
 
-fn plan_chunks(
-    req: &IndexObjectRequest<'_>,
-    source_chunks: &[SourceChunk<'_>],
-    unchanged_flags: &[bool],
-    by_source_hash: &HashMap<String, Vec<CachedChunk>>,
-    by_chunk_hash: &HashMap<String, CachedChunk>,
+struct ChunkPlanInput<'a> {
+    req: &'a IndexObjectRequest<'a>,
+    source_chunks: &'a [SourceChunk<'a>],
+    unchanged_flags: &'a [bool],
+    by_source_hash: &'a HashMap<String, Vec<CachedChunk>>,
+    by_chunk_hash: &'a HashMap<String, CachedChunk>,
     requires_dense_emb: bool,
-) -> (Vec<PlannedChunk>, u64) {
+}
+
+fn plan_chunks(input: ChunkPlanInput<'_>) -> (Vec<PlannedChunk>, u64) {
+    let req = input.req;
     let format = ContentFormat::detect(req.content_type, req.object_key);
     let mut planned: Vec<PlannedChunk> = Vec::new();
     let mut skipped_unchanged_chunks = 0u64;
 
-    for (src, &is_unchanged) in source_chunks.iter().zip(unchanged_flags.iter()) {
-        if is_unchanged && let Some(cached_list) = by_source_hash.get(&src.blake3_hex) {
+    for (src, &is_unchanged) in input.source_chunks.iter().zip(input.unchanged_flags.iter()) {
+        if is_unchanged && let Some(cached_list) = input.by_source_hash.get(&src.blake3_hex) {
             for cached in cached_list {
                 skipped_unchanged_chunks = skipped_unchanged_chunks.saturating_add(1);
                 planned.push(PlannedChunk {
@@ -361,8 +364,8 @@ fn plan_chunks(
         );
         for tc in chunks {
             let ch_hash = diff::blake3_hex(tc.text.as_bytes());
-            let cached_emb = if let Some(cached) = by_chunk_hash.get(&ch_hash) {
-                if !requires_dense_emb || cached.emb.is_some() {
+            let cached_emb = if let Some(cached) = input.by_chunk_hash.get(&ch_hash) {
+                if !input.requires_dense_emb || cached.emb.is_some() {
                     skipped_unchanged_chunks = skipped_unchanged_chunks.saturating_add(1);
                 }
                 cached.emb.clone()

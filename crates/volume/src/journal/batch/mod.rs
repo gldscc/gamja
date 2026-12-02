@@ -112,7 +112,7 @@ impl Shard {
             if bytes == 0 {
                 return Ok(None);
             }
-            let segment = self.segments.append_file(offset)?;
+            let segment = self.io.segments.append_file(offset)?;
             let at = offset % crate::SEGMENT_BYTES;
             let pad = (padded - bytes) as usize;
             frames::write(
@@ -122,7 +122,7 @@ impl Shard {
             )?;
             Ok::<_, Error>(Some(segment))
         })();
-        let segment = write.inspect_err(|_| self.fenced.store(true, Ordering::Release))?;
+        let segment = write.inspect_err(|_| self.sync.fenced.store(true, Ordering::Release))?;
         Ok(Append {
             shard: self,
             cursor,
@@ -249,7 +249,7 @@ impl Shard {
         let fail_injected = {
             #[cfg(test)]
             {
-                self.fail_proof_write.load(Ordering::Acquire)
+                self.barriers.fail_proof_write.load(Ordering::Acquire)
             }
             #[cfg(not(test))]
             {
@@ -269,11 +269,11 @@ impl Shard {
         };
 
         let mut state = self.state().map_err(|error| {
-            self.fenced.store(true, Ordering::Release);
+            self.sync.fenced.store(true, Ordering::Release);
             Error::OutcomeUnknown(format!("shard publication reached storage: {error}"))
         })?;
         state.committed = running_cut;
-        self.segments.publish(state.committed.tail);
+        self.io.segments.publish(state.committed.tail);
         drop(state);
 
         Ok(published)
@@ -298,10 +298,10 @@ impl Append<'_> {
             .resize(mutation.len() + std::mem::size_of::<PublishedRecord>())?;
         if let Some(file) = self.segment.as_ref() {
             if let Err(e) = file.observe_journal_phase(JournalPhase::Payload, || file.sync_data()) {
-                self.shard.fenced.store(true, Ordering::Release);
+                self.shard.sync.fenced.store(true, Ordering::Release);
                 return Err(e.into());
             }
-            self.shard.payload_barriers.fetch_add(1, Ordering::Relaxed);
+            self.shard.barriers.payload.fetch_add(1, Ordering::Relaxed);
         }
         self.shard.healthy()?;
         let sequence = self.cursor.sequence + 1;
@@ -320,17 +320,17 @@ impl Append<'_> {
             .shard
             .write_approval_batch(std::slice::from_ref(&record))
         {
-            self.shard.fenced.store(true, Ordering::Release);
+            self.shard.sync.fenced.store(true, Ordering::Release);
             return Err(Error::OutcomeUnknown(format!(
                 "shard publication may have reached storage: {e}"
             )));
         }
         let mut state = self.shard.state().map_err(|error| {
-            self.shard.fenced.store(true, Ordering::Release);
+            self.shard.sync.fenced.store(true, Ordering::Release);
             Error::OutcomeUnknown(format!("shard publication reached storage: {error}"))
         })?;
         state.committed = record.cut;
-        self.shard.segments.publish(state.committed.tail);
+        self.shard.io.segments.publish(state.committed.tail);
         drop(state);
         Ok(PublishedRecord {
             record: record.into_owned(),

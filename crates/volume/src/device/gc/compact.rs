@@ -43,7 +43,7 @@ impl Group {
             self.devices[i].bank_digest = *digest.finalize().as_bytes();
             self.devices[i].free_cursor = 0;
         }
-        self.metadata_headroom = None;
+        self.mode.metadata_headroom = None;
         stats.generation = self.commit(self.root())?;
         Ok(stats)
     }
@@ -68,7 +68,7 @@ impl Group {
     /// Caller (`Store::reclaim_eligible_segments`) MUST ensure:
     /// 1. Every segment in `segments` was verified unreachable at `G_retire` and no active
     ///    un-revoked reader holds a generation `<= G_retire`.
-    /// 2. No active un-revoked reader holds a generation `< self.last_bank_swap_gen()` so
+    /// 2. No active un-revoked reader holds a generation `< self.bank_history.last_bank_swap_gen()` so
     ///    overwriting `1 - current_bank` cannot disturb any live snapshot reader.
     /// 3. `needs_pre_reclaim_commit(max_retired_at)` is already satisfied so both recovery root
     ///    slots reference `current_bank` and generations `>= max_retired_at`.
@@ -94,7 +94,7 @@ impl Group {
             .ok_or_else(|| Error::ResourceExhausted("GC epoch exhausted".into()))?;
         self.rewrite_reclaimed_banks(epoch, &per_device)?;
 
-        self.metadata_headroom = None;
+        self.mode.metadata_headroom = None;
         let generation = self.commit(self.root())?;
         Ok(OnlineReclaimStats {
             reclaimed_segments,

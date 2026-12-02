@@ -7,7 +7,7 @@ use std::sync::Arc;
 use super::super::{
     CentroidDirectory, PostingListId,
     cascade::{
-        CascadeListQuery, CascadeStats, RerankContext, RerankScratch, Stage1Scratch,
+        BlockScanCtx, CascadeListQuery, CascadeStats, RerankContext, RerankScratch, Stage1Scratch,
         ensure_cos_table, record_latest_approx, rerank_with_early_stopping,
         scan_rabitq4_list_blocks, stage1_screen_list,
     },
@@ -195,10 +195,10 @@ where
         query,
         params.nprobe,
         candidate_lists,
-        &mut scratch.centroid_dists,
-        &mut scratch.seen_list_ids,
+        &mut scratch.query.centroid_dists,
+        &mut scratch.query.seen_list_ids,
     )?;
-    if scratch.centroid_dists.is_empty() {
+    if scratch.query.centroid_dists.is_empty() {
         return Ok((Vec::new(), 0, CascadeStats::default()));
     }
 
@@ -208,24 +208,25 @@ where
         (!is_rabitq4).then(|| make_quantizer(dir.config.quantizer_kind, dim));
 
     if let Some(rq) = &rabitq4 {
-        ensure_cos_table(rq.padded_dim(), &mut scratch.cos_table);
+        ensure_cos_table(rq.padded_dim(), &mut scratch.stage1.cos_table);
         if dir.config.metric != DistanceMetric::L2 {
-            rq.prepare_query_into(query, &mut scratch.prepared)?;
+            rq.prepare_query_into(query, &mut scratch.query.prepared)?;
         }
     } else if let Some(q) = &std_quantizer {
-        q.prepare_query_into(query, &mut scratch.prepared)?;
+        q.prepare_query_into(query, &mut scratch.query.prepared)?;
     }
 
     let query_norm_sq = simd::dot_f32(query, query);
     let candidate_cap = params.k.saturating_mul(params.oversample).max(params.k);
-    scratch.dedup_map.clear();
-    scratch.loaded_lists.clear();
-    scratch.s1_upper_heap.clear();
+    scratch.rerank.dedup_map.clear();
+    scratch.rerank.loaded_lists.clear();
+    scratch.stage1.upper_heap.clear();
     let mut probed_lists = 0usize;
     let mut stats = CascadeStats::default();
 
     let workers =
-        if allow_parallel && is_rabitq4 && scratch.centroid_dists.len() >= PARALLEL_MIN_LISTS {
+        if allow_parallel && is_rabitq4 && scratch.query.centroid_dists.len() >= PARALLEL_MIN_LISTS
+        {
             std::thread::available_parallelism()
                 .map_or(1, |n| n.get())
                 .min(MAX_SEARCH_WORKERS)
@@ -236,10 +237,10 @@ where
     if workers > 1
         && let Some(rq) = &rabitq4
     {
-        let mut loaded = Vec::with_capacity(scratch.centroid_dists.len());
+        let mut loaded = Vec::with_capacity(scratch.query.centroid_dists.len());
         let mut total_vecs = 0usize;
-        for idx in 0..scratch.centroid_dists.len() {
-            let list_id = scratch.centroid_dists[idx].1;
+        for idx in 0..scratch.query.centroid_dists.len() {
+            let list_id = scratch.query.centroid_dists[idx].1;
             let list = load_list(list_id)?;
             probed_lists += 1;
             if list.is_empty() {
@@ -266,7 +267,7 @@ where
                 &mut stats,
             )?;
             for (list_id, list) in loaded {
-                scratch.loaded_lists.insert(list_id, list);
+                scratch.rerank.loaded_lists.insert(list_id, list);
             }
         } else {
             let list_ctx = Rabitq4SerialCtx {
@@ -295,8 +296,8 @@ where
             candidate_cap,
             rq,
         });
-        for idx in 0..scratch.centroid_dists.len() {
-            let list_id = scratch.centroid_dists[idx].1;
+        for idx in 0..scratch.query.centroid_dists.len() {
+            let list_id = scratch.query.centroid_dists[idx].1;
             let list = load_list(list_id)?;
             probed_lists += 1;
             if list.is_empty() {
@@ -320,15 +321,15 @@ where
         }
     }
 
-    if scratch.dedup_map.is_empty() {
-        scratch.loaded_lists.clear();
+    if scratch.rerank.dedup_map.is_empty() {
+        scratch.rerank.loaded_lists.clear();
         return Ok((Vec::new(), probed_lists, stats));
     }
 
-    scratch.rerank_targets.clear();
-    scratch.rerank_targets.reserve(candidate_cap);
-    scratch.rerank_vecs.clear();
-    scratch.rerank_vecs.reserve(candidate_cap * dim);
+    scratch.rerank.rerank_targets.clear();
+    scratch.rerank.rerank_targets.reserve(candidate_cap);
+    scratch.rerank.rerank_vecs.clear();
+    scratch.rerank.rerank_vecs.reserve(candidate_cap * dim);
 
     let rerank_ctx = RerankContext {
         dir,
@@ -337,22 +338,22 @@ where
         k: params.k,
         candidate_cap,
         rabitq4: rabitq4.as_ref(),
-        shared_prepared: &scratch.prepared,
-        loaded_lists: &scratch.loaded_lists,
+        shared_prepared: &scratch.query.prepared,
+        loaded_lists: &scratch.rerank.loaded_lists,
     };
     let mut rerank_scratch = RerankScratch {
-        dedup_map: &mut scratch.dedup_map,
-        approx_heap: &mut scratch.approx_heap,
-        shortlist: &mut scratch.shortlist,
-        rerank_targets: &mut scratch.rerank_targets,
-        rerank_vecs: &mut scratch.rerank_vecs,
-        rerank_heap: &mut scratch.rerank_heap,
-        query_residual: &mut scratch.query_residual,
-        temp_prepared: &mut scratch.temp_prepared,
+        dedup_map: &mut scratch.rerank.dedup_map,
+        approx_heap: &mut scratch.rerank.approx_heap,
+        shortlist: &mut scratch.rerank.shortlist,
+        rerank_targets: &mut scratch.rerank.rerank_targets,
+        rerank_vecs: &mut scratch.rerank.rerank_vecs,
+        rerank_heap: &mut scratch.rerank.rerank_heap,
+        query_residual: &mut scratch.query.query_residual,
+        temp_prepared: &mut scratch.query.temp_prepared,
     };
     let (hits, evaluated, early_stopped) =
         rerank_with_early_stopping(&rerank_ctx, &mut rerank_scratch, &mut rerank_fetch)?;
-    scratch.loaded_lists.clear();
+    scratch.rerank.loaded_lists.clear();
     stats.rerank_evaluated = evaluated;
     stats.rerank_early_stopped = early_stopped;
     scratch.reserved_bytes = scratch.reserved_bytes.max(scratch.reserved_bytes());
@@ -380,16 +381,16 @@ where
     F: FnMut(u64) -> bool,
 {
     if ctx.metric == DistanceMetric::L2 {
-        scratch.query_residual.clear();
+        scratch.query.query_residual.clear();
         for (&q, &c) in ctx.query.iter().zip(list.centroid.iter()) {
-            scratch.query_residual.push(q - c);
+            scratch.query.query_residual.push(q - c);
         }
         ctx.rq
-            .prepare_query_into(&scratch.query_residual, &mut scratch.prepared)?;
+            .prepare_query_into(&scratch.query.query_residual, &mut scratch.query.prepared)?;
     }
     let centroid_dot_q = simd::dot_f32(ctx.query, &list.centroid);
     let list_query = CascadeListQuery {
-        prepared: &scratch.prepared,
+        prepared: &scratch.query.prepared,
         metric: ctx.metric,
         query_norm_sq: ctx.query_norm_sq,
         centroid_dot_q,
@@ -398,25 +399,25 @@ where
         &list,
         list_query,
         ctx.candidate_cap,
-        &scratch.cos_table,
+        &scratch.stage1.cos_table,
         allow_id,
         Stage1Scratch {
-            s1_upper_heap: &mut scratch.s1_upper_heap,
-            s1_candidates: &mut scratch.s1_candidates,
-            block_masks: &mut scratch.block_masks,
+            s1_upper_heap: &mut scratch.stage1.upper_heap,
+            s1_candidates: &mut scratch.stage1.candidates,
+            block_masks: &mut scratch.stage1.block_masks,
         },
     );
     stats.stage1_screened += screened;
     stats.stage1_kept += kept;
-    stats.stage2_scored += scan_rabitq4_list_blocks(
-        &list,
+    stats.stage2_scored += scan_rabitq4_list_blocks(BlockScanCtx {
+        list: &list,
         list_id,
-        &scratch.block_masks,
-        list_query,
-        (!s1_ran).then_some(allow_id),
-        &mut scratch.dedup_map,
-    );
-    scratch.loaded_lists.insert(list_id, list);
+        block_masks: &scratch.stage1.block_masks,
+        query: list_query,
+        allow_id: (!s1_ran).then_some(allow_id),
+        dedup_map: &mut scratch.rerank.dedup_map,
+    });
+    scratch.rerank.loaded_lists.insert(list_id, list);
     Ok(())
 }
 
@@ -439,18 +440,18 @@ fn score_std_list_serial<F>(
             continue;
         }
         stats.stage2_scored += 1;
-        let rec_ver = list.record_versions[slot];
+        let rec_ver = list.slot_meta.record_versions[slot];
         let c_slice = &list.std_codes[slot * code_stride..(slot + 1) * code_stride];
         let m_slice = &list.std_metas[slot * meta_stride..(slot + 1) * meta_stride];
         let approx_dist = q.score_prepared(
-            &scratch.prepared,
+            &scratch.query.prepared,
             metric,
             c_slice,
             m_slice,
-            &mut scratch.decode_scratch,
+            &mut scratch.rerank.decode_scratch,
         );
         record_latest_approx(
-            &mut scratch.dedup_map,
+            &mut scratch.rerank.dedup_map,
             id,
             rec_ver,
             approx_dist,

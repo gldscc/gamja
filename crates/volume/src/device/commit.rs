@@ -83,14 +83,15 @@ impl Group {
                 .iter()
                 .any(|new| new.id == old.id && new.bank != old.bank)
         });
-        self.prev_root_slot_gen = self.committed.generation;
-        self.prev_root_slot_bank_differs = bank_changed;
+        self.bank_history.prev_root_slot_gen = self.committed.generation;
+        self.bank_history.prev_root_slot_bank_differs = bank_changed;
         if bank_changed {
-            self.last_bank_swap_gen = generation;
+            self.bank_history.last_bank_swap_gen = generation;
         }
         self.committed = next;
         self.root_slot = slot;
         *self
+            .readers
             .reader
             .lock()
             .map_err(|_| Error::Corruption("snapshot cache poisoned".into()))? = None;
@@ -114,8 +115,8 @@ impl Group {
                     dirty_len += 1;
                 }
             }
-            if group.fault.is_none() && dirty_len > 1 {
-                group.events += dirty_len;
+            if group.health.fault.is_none() && dirty_len > 1 {
+                group.health.events += dirty_len;
                 let mut ops: Vec<DirectOp<'_>> = Vec::with_capacity(dirty_len);
                 let mut modes = [false; format::MAX_DEVICES];
                 for (pos, &index) in dirty[..dirty_len].iter().enumerate() {
@@ -146,20 +147,20 @@ impl Group {
                 if let Some(res) = batch_res {
                     for (pos, &index) in dirty[..dirty_len].iter().enumerate() {
                         let failed = res.result(pos).is_err();
-                        if let Some(metrics) = &group.commit_metrics {
+                        if let Some(metrics) = &group.staging.commit_metrics {
                             metrics.flush(modes[pos], failed);
                         }
                         if !failed {
                             group.devices[index].needs_flush = false;
                         }
                     }
-                } else if let Some(metrics) = &group.commit_metrics {
+                } else if let Some(metrics) = &group.staging.commit_metrics {
                     for &data_only in &modes[..dirty_len] {
                         metrics.flush(data_only, true);
                     }
                 }
                 if let Some(err) = submit_err {
-                    group.poisoned = true;
+                    group.health.poisoned = true;
                     return Err(Error::from(err));
                 }
                 return Ok(());
@@ -171,7 +172,7 @@ impl Group {
         })?;
         self.write_witness_pair(&Witness::for_root(root, &bytes), slot, app_data)
             .map_err(|error| {
-                self.poisoned = true;
+                self.health.poisoned = true;
                 Error::OutcomeUnknown(format!(
                     "root publication may have reached stable storage: {error}"
                 ))
@@ -181,19 +182,20 @@ impl Group {
     pub fn rollback_uncommitted(&mut self) -> Result<()> {
         self.healthy()?;
         let serial = self
+            .readers
             .scratch_serial
             .load(Ordering::Acquire)
             .checked_add(1)
             .ok_or_else(|| Error::ResourceExhausted("scratch epoch exhausted".into()))?;
-        self.scratch_serial.store(serial, Ordering::Release);
+        self.readers.scratch_serial.store(serial, Ordering::Release);
         let base = &self.committed;
         if self.devices.len() != base.members.len() {
             return Err(Error::Conflict(
                 "cannot roll back a membership transition".into(),
             ));
         }
-        self.pending = None;
-        if let Some(pair) = &mut self.metadata_pair {
+        self.staging.pending = None;
+        if let Some(pair) = &mut self.staging.metadata_pair {
             pair.used = 0;
         }
         // Rollback discards reachability, while submitted writes still need a flush.
@@ -203,7 +205,7 @@ impl Group {
                     != (member.tail - format::DATA_START).div_ceil(SEGMENT_BYTES)
                 || device.bank != member.bank
             {
-                self.metadata_headroom = None;
+                self.mode.metadata_headroom = None;
             }
             device.restore_committed(member);
         }

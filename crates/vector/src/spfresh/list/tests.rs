@@ -43,8 +43,16 @@ fn build(
 
 fn assert_lists_eq(a: &PostingList, b: &PostingList) {
     assert_eq!(
-        (&a.record_ids, &a.record_versions, &a.pk_hashes),
-        (&b.record_ids, &b.record_versions, &b.pk_hashes)
+        (
+            &a.record_ids,
+            &a.slot_meta.record_versions,
+            &a.slot_meta.pk_hashes
+        ),
+        (
+            &b.record_ids,
+            &b.slot_meta.record_versions,
+            &b.slot_meta.pk_hashes
+        )
     );
     assert_eq!(
         (&a.raw_vecs, &a.rabitq4_metas, &a.rabitq1_codes),
@@ -61,20 +69,23 @@ fn assert_lists_eq(a: &PostingList, b: &PostingList) {
 
 fn assert_aligned(list: &PostingList, expected: &HashMap<u64, (u64, u64, Vec<f32>)>) {
     assert_eq!(list.len(), expected.len());
-    let mut cfg = SpfreshConfig::new(list.dim, list.metric, list.quantizer_kind);
-    cfg.raw_encoding = list.raw_encoding;
-    cfg.rotation_seed = list.rotation_seed;
+    let mut cfg = SpfreshConfig::new(list.spec.dim, list.spec.metric, list.spec.quantizer_kind);
+    cfg.raw_encoding = list.spec.raw_encoding;
+    cfg.rotation_seed = list.spec.rotation_seed;
     let mut reference = PostingList::new(&cfg, list.list_id, list.version, list.centroid.clone());
-    let (mut seen, mut ext) = (HashSet::new(), vec![0.0f32; list.dim]);
+    let (mut seen, mut ext) = (HashSet::new(), vec![0.0f32; list.spec.dim]);
     for (slot, &id) in list.record_ids.iter().enumerate() {
         assert!(seen.insert(id));
         let (ver, pk, vec) = &expected[&id];
         assert_eq!(
-            (list.record_versions[slot], list.pk_hashes[slot]),
+            (
+                list.slot_meta.record_versions[slot],
+                list.slot_meta.pk_hashes[slot]
+            ),
             (*ver, *pk)
         );
         list.extract_raw_f32(slot, &mut ext).unwrap();
-        match list.raw_encoding {
+        match list.spec.raw_encoding {
             RawEncoding::Float32 => assert_eq!(&ext, vec),
             RawEncoding::Float16 => assert!(ext.iter().zip(vec).all(|(g, o)| (g - o).abs() < 0.02)),
         }

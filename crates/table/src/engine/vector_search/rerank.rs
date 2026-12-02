@@ -231,19 +231,23 @@ pub(super) fn resolve_spfresh_key(
     decode_spfresh_table_key(&raw_key)
 }
 
+pub(super) struct RerankCollectCtx<'a> {
+    pub(super) snap: &'a Snapshot,
+    pub(super) cached: &'a CachedSpfreshIndex,
+    pub(super) table_id: TableId,
+    pub(super) vidx_id: u32,
+    pub(super) hits: &'a [SearchHit],
+    pub(super) shadowed: &'a HashSet<TableKey>,
+}
+
 pub(super) fn collect_hits(
-    snap: &Snapshot,
-    cached: &CachedSpfreshIndex,
-    table_id: TableId,
-    vidx_id: u32,
-    hits: &[SearchHit],
-    shadowed: &HashSet<TableKey>,
+    ctx: RerankCollectCtx<'_>,
     out: &mut Vec<(f32, TableKey)>,
 ) -> Result<()> {
-    out.reserve(hits.len());
-    for hit in hits {
-        let key = resolve_spfresh_key(snap, cached, table_id, vidx_id, hit.id)?;
-        if !shadowed.contains(&key) {
+    out.reserve(ctx.hits.len());
+    for hit in ctx.hits {
+        let key = resolve_spfresh_key(ctx.snap, ctx.cached, ctx.table_id, ctx.vidx_id, hit.id)?;
+        if !ctx.shadowed.contains(&key) {
             out.push((hit.distance, key));
         }
     }

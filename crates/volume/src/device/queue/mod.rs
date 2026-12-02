@@ -73,14 +73,14 @@ impl Store {
                 .map_err(|_| Error::Corruption("device group lock poisoned".into()))?;
             group.configure_io_queue(limits)?;
         }
-        for segments in self.inner.journal_segments.iter().filter_map(OnceLock::get) {
+        for segments in self.inner.journal.segments.iter().filter_map(OnceLock::get) {
             segments.enable_io_queue(limits)?;
         }
         Ok(())
     }
 
     pub(crate) fn attach_journal_io_file(&self, file: &mut IoFile) -> Result<()> {
-        if let Some(expected) = self.inner.approved_backings.get() {
+        if let Some(expected) = self.inner.journal.approved_backings.get() {
             if !file.metadata()?.is_dir()
                 || !file
                     .stable_backing_id()
@@ -111,7 +111,7 @@ impl Store {
             .lock()
             .map_err(|_| Error::Corruption("device group lock poisoned".into()))?
             .device_io_stats();
-        for segments in self.inner.journal_segments.iter().filter_map(OnceLock::get) {
+        for segments in self.inner.journal.segments.iter().filter_map(OnceLock::get) {
             if let Some(other) = segments.device_io_stats()
                 && !stats.iter().any(|seen| seen.domain == other.domain)
             {

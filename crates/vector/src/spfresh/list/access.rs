@@ -12,25 +12,25 @@ impl PostingList {
     /// Returns the per-vector byte stride of derived 1-bit sign codes (`0` when not `RaBitQ4`).
     #[inline]
     pub fn binary_code_stride(&self) -> usize {
-        if self.quantizer_kind != QuantizerKind::RaBitQ4 || self.packed_fastscan.is_empty() {
+        if self.spec.quantizer_kind != QuantizerKind::RaBitQ4 || self.packed_fastscan.is_empty() {
             return 0;
         }
         binary_code_bytes(self.packed_fastscan[0].padded_dim())
     }
 
-    /// Decodes the raw rerank vector at `slot` into `out` (`len == self.dim`).
+    /// Decodes the raw rerank vector at `slot` into `out` (`len == self.spec.dim`).
     pub fn extract_raw_f32(&self, slot: usize, out: &mut [f32]) -> Result<()> {
         if slot >= self.len() {
             return Err(Error::InvalidArgument("posting list slot out of bounds"));
         }
-        if out.len() != self.dim {
+        if out.len() != self.spec.dim {
             return Err(Error::InvalidArgument(
                 "extract_raw_f32 output dimension mismatch",
             ));
         }
-        let raw_stride = self.raw_encoding.bytes_per_vec(self.dim);
+        let raw_stride = self.spec.raw_encoding.bytes_per_vec(self.spec.dim);
         let raw_slice = &self.raw_vecs[slot * raw_stride..(slot + 1) * raw_stride];
-        decode_raw_to_f32(self.raw_encoding, raw_slice, out);
+        decode_raw_to_f32(self.spec.raw_encoding, raw_slice, out);
         Ok(())
     }
 

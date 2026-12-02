@@ -9,12 +9,12 @@ impl Group {
     ) -> Result<T> {
         let operation =
             |group: &mut Self| super::queue::observe_commit_stage(stage, || operation(group));
-        if self.commit_metrics.is_none() {
+        if self.staging.commit_metrics.is_none() {
             return operation(self);
         }
         let started = std::time::Instant::now();
         let result = operation(self);
-        if let Some(metrics) = &self.commit_metrics {
+        if let Some(metrics) = &self.staging.commit_metrics {
             metrics.observe(stage, started.elapsed(), result.is_err());
         }
         result
@@ -23,7 +23,7 @@ impl Group {
         let device = &mut self.devices[index];
         device.needs_flush = true;
         let result = io::write(&device.physical.file, offset, bytes);
-        if let Some(metrics) = &self.commit_metrics {
+        if let Some(metrics) = &self.staging.commit_metrics {
             metrics.write(bytes.len(), result.is_err());
         }
         result
@@ -38,7 +38,7 @@ impl Group {
         self.committed.app_root
     }
     pub fn is_fenced(&self) -> bool {
-        self.poisoned
+        self.health.poisoned
     }
     pub fn inject_fault(&mut self, fault: Option<FaultInjection>) -> Result<()> {
         if fault.is_some_and(|f| {
@@ -46,16 +46,16 @@ impl Group {
         }) {
             return Err(Error::InvalidArgument("invalid fault injection"));
         }
-        self.fault = fault;
-        self.events = 0;
+        self.health.fault = fault;
+        self.health.events = 0;
         Ok(())
     }
     pub fn io_events(&self) -> usize {
-        self.events
+        self.health.events
     }
 
     pub(super) fn healthy(&self) -> Result<()> {
-        if self.poisoned {
+        if self.health.poisoned {
             Err(Error::OutcomeUnknown(
                 "device group fenced after I/O failure; reopen before mutation or new snapshots"
                     .into(),
@@ -65,9 +65,13 @@ impl Group {
         }
     }
     pub(super) fn event(&mut self) -> Option<FaultAction> {
-        self.events += 1;
-        if self.fault.is_some_and(|f| f.event == self.events) {
-            self.fault.take().map(|f| f.action)
+        self.health.events += 1;
+        if self
+            .health
+            .fault
+            .is_some_and(|f| f.event == self.health.events)
+        {
+            self.health.fault.take().map(|f| f.action)
         } else {
             None
         }
@@ -85,7 +89,7 @@ impl Group {
             let device = &mut self.devices[index];
             device.needs_flush = true;
             let tear = io::tear_write(&device.physical.file, offset, &page[..bytes]);
-            if let Some(metrics) = &self.commit_metrics {
+            if let Some(metrics) = &self.staging.commit_metrics {
                 metrics.write(bytes, tear.is_err());
             }
             tear.and_then(|_| Err(injected()))
@@ -99,7 +103,7 @@ impl Group {
             })
         };
         if result.is_err() {
-            self.poisoned = true;
+            self.health.poisoned = true;
         }
         result
     }
@@ -108,16 +112,16 @@ impl Group {
     pub(super) fn write_pages(&mut self, index: usize, offset: u64, bytes: &[u8]) -> Result<()> {
         debug_assert_eq!(offset % PAGE_BYTES as u64, 0);
         debug_assert_eq!(bytes.len() % PAGE_BYTES, 0);
-        if self.fault.is_some() {
+        if self.health.fault.is_some() {
             for (n, page) in bytes.as_chunks::<PAGE_BYTES>().0.iter().enumerate() {
                 self.write_page(index, offset + (n * PAGE_BYTES) as u64, page)?;
             }
             return Ok(());
         }
-        self.events += bytes.len() / PAGE_BYTES;
+        self.health.events += bytes.len() / PAGE_BYTES;
         let result = self.write_measured(index, offset, bytes);
         if result.is_err() {
-            self.poisoned = true;
+            self.health.poisoned = true;
         }
         result
     }
@@ -140,7 +144,7 @@ impl Group {
             } else {
                 physical.file.sync_all()
             };
-            if let Some(metrics) = &self.commit_metrics {
+            if let Some(metrics) = &self.staging.commit_metrics {
                 metrics.flush(data_only, sync.is_err());
             }
             sync.map_err(Error::from).and_then(|_| {
@@ -154,7 +158,7 @@ impl Group {
         if result.is_ok() {
             self.devices[index].needs_flush = false;
         } else {
-            self.poisoned = true;
+            self.health.poisoned = true;
         }
         result
     }
@@ -167,12 +171,12 @@ impl Group {
         let page = witness.encode();
         let [first, second] = format::WITNESS_BANKS[slot];
         let physical = &self.devices[0].physical;
-        if self.fault.is_none() && physical.file.max_transfer() >= 2 * PAGE_BYTES {
+        if self.health.fault.is_none() && physical.file.max_transfer() >= 2 * PAGE_BYTES {
             let pair = AlignedPair::from_pair(&page);
             let data_only = cfg!(target_os = "linux") && physical.image && app_data;
             let result = self.measure(Stage::WitnessB, |group| {
                 // Preserve the logical event count used by the injected page path.
-                group.events += 3;
+                group.health.events += 3;
                 let file = &group.devices[0].physical.file;
                 let result = file.queued(IoOp::DurableWrite, 2 * PAGE_BYTES, || {
                     io::record_write_syscall();
@@ -194,7 +198,7 @@ impl Group {
                     res.result(1)?;
                     Ok(2 * PAGE_BYTES)
                 });
-                if let Some(metrics) = &group.commit_metrics {
+                if let Some(metrics) = &group.staging.commit_metrics {
                     metrics.write(2 * PAGE_BYTES, result.is_err());
                     metrics.flush(data_only, result.is_err());
                 }
@@ -203,7 +207,7 @@ impl Group {
             if result.is_ok() {
                 self.devices[0].needs_flush = false;
             } else {
-                self.poisoned = true;
+                self.health.poisoned = true;
             }
             return result;
         }
@@ -214,7 +218,7 @@ impl Group {
         })
     }
     pub(super) fn flush_pending(&mut self) -> Result<()> {
-        if let Some(pending) = self.pending.take() {
+        if let Some(pending) = self.staging.pending.take() {
             self.write_page(pending.device, pending.offset, &pending.bytes)?;
             self.finish_allocation(pending.device, pending.offset + PAGE_BYTES as u64);
         }
