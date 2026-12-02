@@ -1,5 +1,6 @@
 //! Canonical CloudEvents 1.0 audit and control-plane event envelope (`unsafe_code` forbidden).
 
+use crate::serde_defaults::default_true;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -150,10 +151,6 @@ pub const MAX_HOOK_DEDUP_WINDOW_SECS: u64 = 86_400;
 
 /// Maximum outbox replay batch limit.
 pub const MAX_OUTBOX_REPLAY_LIMIT: usize = 4096;
-
-const fn default_true() -> bool {
-    true
-}
 
 const fn default_outbox_replay_limit() -> usize {
     128

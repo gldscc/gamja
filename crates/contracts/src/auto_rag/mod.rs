@@ -8,6 +8,7 @@ mod ssrf;
 use crate::events::CloudEvent;
 use crate::{
     secret::mask_secret,
+    serde_defaults::default_true,
     table::{MAX_VECTOR_DIMENSION, TableName},
     validation::{
         MAX_OBJECT_KEY_BYTES, validate_identifier, validate_no_control_chars,
@@ -57,10 +58,6 @@ pub const AUTO_RAG_IDX_PREFIX: &[u8] = b"\x82rag_idx/";
 
 /// Reserved `volume::Store` keyspace prefix for Auto-RAG dead-letter queue entries.
 pub const AUTO_RAG_DLQ_PREFIX: &[u8] = b"\x82rag_dlq/";
-
-const fn default_true() -> bool {
-    true
-}
 
 const fn default_chunk_tokens() -> usize {
     DEFAULT_AUTO_RAG_CHUNK_TOKENS

@@ -49,6 +49,7 @@ pub mod replication;
 #[cfg(any(feature = "block", feature = "control"))]
 pub mod routing;
 pub mod secret;
+pub mod serde_defaults;
 #[cfg(feature = "object")]
 pub mod shard;
 #[cfg(any(feature = "control", feature = "table"))]

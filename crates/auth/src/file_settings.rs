@@ -4,7 +4,7 @@ use crate::{
     AuthNetworkConfig, Config, Mapping, OidcConfig, SamlConfig, SamlCore, WorkloadOidcConfig, oidc,
     rbac,
 };
-use contracts::ops::WorkloadOidcIssuerConfig;
+use contracts::{ops::WorkloadOidcIssuerConfig, serde_defaults::default_public_origin};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io::Read, net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
@@ -13,10 +13,6 @@ use zeroize::Zeroizing;
 const MAX_SAML_CERT_BYTES: usize = 32 * 1024;
 const MAX_BOOTSTRAP_PASSWORD_BYTES: usize = 4096;
 const MAX_MAPPING_BYTES: usize = 60 * 1024;
-
-fn default_public_origin() -> String {
-    "https://gamja.local".to_owned()
-}
 
 const fn default_session_ttl_secs() -> u64 {
     3600

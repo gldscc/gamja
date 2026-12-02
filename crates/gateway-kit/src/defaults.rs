@@ -50,15 +50,7 @@ pub const fn default_workers() -> usize {
     4
 }
 
-/// Serde default helper returning `true`.
-pub const fn default_true() -> bool {
-    true
-}
-
-/// Default HTTP public origin (`https://gamja.local`).
-pub fn default_public_origin() -> String {
-    "https://gamja.local".to_owned()
-}
+pub use contracts::serde_defaults::{default_public_origin, default_true};
 
 /// Default advertised NFS share host (`localhost`).
 pub fn default_nfs_host() -> String {

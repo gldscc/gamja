@@ -2,8 +2,8 @@
 
 use gateway_kit::{
     EnvReader, GatewayBaseConfig, GatewayBaseSpec, GatewayBaseView, GatewayBaseViewMut,
-    default_agent_wait_secs, default_drain_secs, default_metrics_bind, default_true,
-    load_gateway_config_from_env, loopback_addr, read_gateway_config_file,
+    default_agent_wait_secs, default_connections, default_drain_secs, default_metrics_bind,
+    default_true, load_gateway_config_from_env, loopback_addr, read_gateway_config_file,
 };
 use ipnet::IpNet;
 use model::{Error, Result};
@@ -36,9 +36,6 @@ fn default_allowed_peers() -> Vec<String> {
 }
 const fn default_dataset() -> u64 {
     1
-}
-const fn default_connections() -> usize {
-    32
 }
 const fn default_clients() -> usize {
     128

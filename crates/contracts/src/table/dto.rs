@@ -7,6 +7,7 @@ use super::{
     item::{AttributeValue, Item, TableKey, validate_item},
     schema::{MAX_VECTOR_DIMENSION, PartitionId, TableId, validate_dynamo_identifier},
 };
+use crate::serde_defaults::default_true;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -317,10 +318,6 @@ pub struct VectorQueryReq {
     pub include_vector: bool,
     #[serde(default = "default_true")]
     pub include_item: bool,
-}
-
-const fn default_true() -> bool {
-    true
 }
 
 impl VectorQueryReq {
