@@ -12,8 +12,8 @@ pub mod types;
 mod verify;
 
 pub use dossier::{
-    DossierAssembleInput, DossierClusterSummary, DossierMaintenanceStatus, DossierTargetMetrics,
-    DossierTimelineEvent, Tier2EvidenceDossier,
+    AssembleInput, ClusterSummary, MaintenanceStatus, TargetMetrics, Tier2EvidenceDossier,
+    TimelineEvent,
 };
 pub use engine::DecisionEngine;
 pub use features::ClusterFeatureVector;

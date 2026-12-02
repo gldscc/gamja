@@ -13,7 +13,8 @@ use crate::{
         parse_optional_json, propose_error_response, require_roles, run_blocking,
     },
     consensus::ConsensusEngine,
-    ops_ctrl, ops_telemetry,
+    ops_telemetry,
+    svc::ops as ops_svc,
 };
 use contracts::{
     controller::PeerRole,
@@ -320,7 +321,7 @@ async fn handle_ops_diagnostics_routes(
             let consensus = consensus.clone();
             run_blocking(
                 "doctor worker failed",
-                move || match ops_ctrl::build_doctor_report(&consensus) {
+                move || match ops_svc::build_doctor_report(&consensus) {
                     Ok(report) => ok_json(&report),
                     Err(err) => error_response(err),
                 },
@@ -334,7 +335,7 @@ async fn handle_ops_diagnostics_routes(
             let consensus = consensus.clone();
             run_blocking(
                 "preflight worker failed",
-                move || match ops_ctrl::build_preflight_report(&consensus) {
+                move || match ops_svc::build_preflight_report(&consensus) {
                     Ok(report) => ok_json(&report),
                     Err(err) => error_response(err),
                 },
@@ -345,7 +346,7 @@ async fn handle_ops_diagnostics_routes(
             if let Err(resp) = require_readable(consensus, &req, OPS_READ_ROLES) {
                 return resp;
             }
-            match ops_ctrl::build_topology_plan(consensus) {
+            match ops_svc::build_topology_plan(consensus) {
                 Ok(plan) => ok_json(&plan),
                 Err(err) => error_response(err),
             }
@@ -364,7 +365,7 @@ async fn handle_ops_diagnostics_routes(
             if let Err(err) = consensus.require_readable_quorum() {
                 return propose_error_response(err);
             }
-            match ops_ctrl::build_upgrade_plan(consensus, &body.target_version) {
+            match ops_svc::build_upgrade_plan(consensus, &body.target_version) {
                 Ok(plan) => ok_json(&plan),
                 Err(err) => error_response(err),
             }
@@ -379,7 +380,7 @@ async fn handle_ops_diagnostics_routes(
                     if let Err(err) = body.validate() {
                         return error_response(err);
                     }
-                    match ops_ctrl::verify_and_activate_upgrade(
+                    match ops_svc::verify_and_activate_upgrade(
                         &consensus,
                         &peer,
                         &body.target_version,

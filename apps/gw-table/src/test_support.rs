@@ -6,7 +6,7 @@ use crate::{
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
     gateway::{GatewayApp, serve_http},
     mapper::TableControlPlane,
-    vector_http::VectorGatewayBackend,
+    vector::VectorGatewayBackend,
 };
 use contracts::{
     replication::ReplicaGroupId,

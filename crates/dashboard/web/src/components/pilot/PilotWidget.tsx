@@ -1,9 +1,9 @@
 import { DecisionAiCardDrawer } from '@/components/pilot/DecisionAiCardDrawer';
 import { t } from '@/lib/i18n';
-import { PilotDecisionBar, PilotHeader } from './PilotHeader';
-import { PilotInputBar } from './PilotInputBar';
-import { PilotMessageList } from './PilotMessageList';
-import { PilotPrescriptionsSection } from './PilotPrescriptionsSection';
+import { Header, PilotDecisionBar } from './Header';
+import { InputBar } from './InputBar';
+import { MessageList } from './MessageList';
+import { PrescriptionsSection } from './PrescriptionsSection';
 import { isAutopilotActive, type PilotWidgetProps } from './pilotTypes';
 import { usePilotSession } from './usePilotSession';
 
@@ -73,7 +73,7 @@ export function PilotWidget(props: PilotWidgetProps) {
         aria-label={t('autopilot.title', undefined, locale)}
         className="fixed right-3 bottom-3 z-40 flex h-[min(560px,calc(100vh-1.5rem))] w-[min(392px,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-xl border border-[#e7e7e7] bg-[#ffffff] text-[#161616] shadow-2xl"
       >
-        <PilotHeader
+        <Header
           isLlmEnabled={isLlmEnabled}
           modePillLabel={modePillLabel}
           activeViewLabel={activeViewLabel}
@@ -95,7 +95,7 @@ export function PilotWidget(props: PilotWidgetProps) {
           onTier2ModeChange={(nextMode) => void session.handleTier2ModeChange(nextMode)}
         />
 
-        <PilotPrescriptionsSection
+        <PrescriptionsSection
           open={session.prescriptionsOpen}
           totalCount={session.activePrescriptions.length}
           visiblePrescriptions={session.visiblePrescriptions}
@@ -109,14 +109,14 @@ export function PilotWidget(props: PilotWidgetProps) {
           onInspect={session.openInspector}
         />
 
-        <PilotMessageList
+        <MessageList
           messages={session.messages}
           loading={session.busy || session.analyzing}
           locale={locale}
           scrollEndRef={session.scrollEndRef}
         />
 
-        <PilotInputBar
+        <InputBar
           suggestedChips={session.suggestedChips}
           input={session.input}
           disabled={session.busy || session.analyzing}

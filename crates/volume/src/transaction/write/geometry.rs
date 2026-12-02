@@ -42,7 +42,7 @@ impl Transaction<'_> {
         }
         if result.is_ok() {
             self.closed = true;
-            return self.inner.finish_online_commit(&self.group, result);
+            return self.inner.finish_online_commit(&self.group, result, None);
         }
         result
     }

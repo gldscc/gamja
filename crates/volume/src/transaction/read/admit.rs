@@ -48,7 +48,7 @@ impl Store {
 
     /// Return no new value when the caller cached this key at the exact published generation.
     /// Both paths require ordinary read admission. A miss reads from the captured root.
-    pub fn get_if_published_generation_changed(
+    pub fn get_if_gen_changed(
         &self,
         key: &[u8],
         generation: u64,
@@ -268,46 +268,25 @@ impl Inner {
         &self,
         group: &Group,
         commit: Result<T>,
+        mutations: Option<(Tree, &[Mutation<'_>])>,
     ) -> Result<T> {
         let result = commit.and_then(|value| {
             let publish = || {
                 let reader = group.snapshot_reader()?;
-                let filter = self.filter_state.lock().clone();
-                self.published
-                    .store(Some(Arc::new(PublishedView { reader, filter })));
-                Ok::<_, Error>(value)
-            };
-            publish().map_err(|error| {
-                Error::OutcomeUnknown(format!(
-                    "durable root could not be published to readers: {error}"
-                ))
-            })
-        });
-        if result.is_err() {
-            self.fenced.store(true, Ordering::Release);
-        }
-        result
-    }
-
-    pub(in crate::transaction) fn finish_online_commit_with_mutations<T>(
-        &self,
-        group: &Group,
-        commit: Result<T>,
-        tree: Tree,
-        mutations: &[Mutation<'_>],
-    ) -> Result<T> {
-        let result = commit.and_then(|value| {
-            let publish = || {
-                let reader = group.snapshot_reader()?;
-                let mut next_filter = (**self.filter_state.lock()).clone();
-                let cached = CachedReader {
-                    reader: &reader,
-                    cache: &self.cache,
-                    budget: &self.budget,
+                let filter = if let Some((tree, ops)) = mutations {
+                    let mut next_filter = (**self.filter_state.lock()).clone();
+                    let cached = CachedReader {
+                        reader: &reader,
+                        cache: &self.cache,
+                        budget: &self.budget,
+                    };
+                    next_filter.apply_mutations(&cached, &tree, ops)?;
+                    let filter = Arc::new(next_filter);
+                    *self.filter_state.lock() = filter.clone();
+                    filter
+                } else {
+                    self.filter_state.lock().clone()
                 };
-                next_filter.apply_mutations(&cached, &tree, mutations)?;
-                let filter = Arc::new(next_filter);
-                *self.filter_state.lock() = filter.clone();
                 self.published
                     .store(Some(Arc::new(PublishedView { reader, filter })));
                 Ok::<_, Error>(value)

@@ -6,7 +6,7 @@ use crate::{
         collect_referenced_prescriptions, execute_conversational_directive,
         parse_conversational_directive,
     },
-    backend::AutopilotControllerBackend,
+    backend::ControllerBackend,
 };
 use autopilot::{
     AlertEvent, ApprovalCardStatus, AuditLog, AutopilotConfig, AutopilotEngine, AutopilotError,
@@ -30,14 +30,14 @@ pub use crate::dto::{
 
 /// Thread-safe standalone Autopilot service coordinating `AutopilotEngine` and metrics.
 pub struct AutopilotService {
-    backend: Arc<AutopilotControllerBackend>,
+    backend: Arc<ControllerBackend>,
     engine: Mutex<AutopilotEngine>,
     card_windows: std::sync::Mutex<HashMap<String, Instant>>,
     metrics: Arc<AutopilotMetrics>,
 }
 
 impl AutopilotService {
-    pub fn new(config: AutopilotConfig, backend: Arc<AutopilotControllerBackend>) -> Result<Self> {
+    pub fn new(config: AutopilotConfig, backend: Arc<ControllerBackend>) -> Result<Self> {
         let llm_enabled = config.is_llm_enabled();
         let engine = AutopilotEngine::new(config, backend.clone())
             .map_err(|e| Error::Backend(Box::new(e)))?;
@@ -493,7 +493,7 @@ fn decision_ai_actor(engine: &AutopilotEngine) -> String {
 }
 
 struct ActorRestoreGuard<'a> {
-    backend: &'a AutopilotControllerBackend,
+    backend: &'a ControllerBackend,
     restore_actor: String,
 }
 
@@ -555,7 +555,7 @@ mod tests {
     async fn card_windows_prune_expired_and_remove_decided_cards() {
         let svc = AutopilotService::new(
             AutopilotConfig::default(),
-            Arc::new(AutopilotControllerBackend::new(None)),
+            Arc::new(ControllerBackend::new(None)),
         )
         .unwrap();
         for n in ["node-01", "node-02", "node-03"] {
@@ -601,7 +601,7 @@ mod tests {
 
     #[tokio::test]
     async fn approve_card_restores_decision_ai_actor_on_error() {
-        let backend = Arc::new(AutopilotControllerBackend::new(None));
+        let backend = Arc::new(ControllerBackend::new(None));
         let svc = AutopilotService::new(AutopilotConfig::default(), backend.clone()).unwrap();
         let err = svc.approve_card("missing-card", "alice").await.unwrap_err();
         assert!(matches!(err, Error::NotFound));

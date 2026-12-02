@@ -6,7 +6,7 @@ use crate::{
         TableEngine,
         branch_view::ResolvedBranchView,
         codec::to_vector_metric,
-        hybrid_codec::{convert_payload_predicate, extract_payload_attrs},
+        hybrid::codec::{convert_payload_predicate, extract_payload_attrs},
     },
     keys,
 };
@@ -20,7 +20,7 @@ use contracts::{
 use model::{Error, Result};
 use std::collections::BinaryHeap;
 
-pub(super) fn execute_multi_vector_query_selector(
+pub(super) fn exec_multivec_query(
     engine: &TableEngine,
     req: &MultiVectorQueryReq,
     sel: &BranchSelector,

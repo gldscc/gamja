@@ -3,15 +3,13 @@
 
 mod ask_confirm;
 mod backend;
-mod backend_ops;
-mod backend_shield;
 mod config;
 mod dto;
 mod server;
 mod service;
 mod subscriber;
 
-pub use backend::AutopilotControllerBackend;
+pub use backend::ControllerBackend;
 pub use config::AutopilotAppConfig;
 pub use service::AutopilotService;
 
@@ -150,7 +148,7 @@ impl AutopilotNode {
     ) -> Result<Self> {
         let drain_timeout = Duration::from_secs(config.drain_timeout_seconds);
         let poll_interval = Duration::from_millis(config.event_poll_interval_ms);
-        let backend = Arc::new(AutopilotControllerBackend::new(controller.clone()));
+        let backend = Arc::new(ControllerBackend::new(controller.clone()));
         let service = Arc::new(AutopilotService::new(config.ai, backend)?);
 
         let api_server = start_api_server(
@@ -208,7 +206,7 @@ impl AutopilotNode {
         {
             first_err = Some(e);
         }
-        transport::shutdown_bootstrap_and_metrics_async(
+        transport::shutdown_runtime_async(
             self.bootstrap.take(),
             self.ops_server.take(),
             &mut first_err,

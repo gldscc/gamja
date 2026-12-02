@@ -8,22 +8,16 @@ mod admin_proxy;
 pub mod api;
 mod api_pki;
 pub mod audit;
-pub mod autopilot_ctrl;
-pub mod autorag_ctrl;
-pub mod branch_ctrl;
 mod ca;
 pub mod config;
 pub mod consensus;
 pub mod failover;
-mod hooks_ctrl;
 pub mod liveness;
 mod ops_api;
-mod ops_ctrl;
 mod ops_telemetry;
-pub mod projection_ctrl;
 mod service_ctx;
-pub mod shield_ctrl;
 pub mod store;
+pub mod svc;
 mod table_api;
 mod table_split;
 mod tree;
@@ -116,7 +110,7 @@ impl ControllerNode {
 
         consensus.start_background()?;
         let failover = Some(FailoverReconciler::start(consensus.clone())?);
-        let hooks_worker = Some(hooks_ctrl::start_outbox_dispatcher(consensus.clone())?);
+        let hooks_worker = Some(svc::hooks::start_outbox_dispatcher(consensus.clone())?);
 
         Ok(Self {
             config,

@@ -16,7 +16,7 @@ pub use config::{
 };
 pub use lifecycle::{
     bootstrap_gateway_async, bootstrap_gateway_sync, capture_error, remaining_drain,
-    shutdown_bootstrap_and_metrics, shutdown_bootstrap_and_metrics_async, start_gateway_metrics,
+    shutdown_bootstrap_and_metrics, shutdown_runtime_async, start_gateway_metrics,
 };
 pub use runtime::{
     GatewayRuntime, default_io_worker_threads, run_async_gateway, run_async_gateway_with_exit,

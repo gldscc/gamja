@@ -2,7 +2,7 @@ use super::BranchExecCtx;
 use crate::{
     engine::{
         codec::{SpfreshMapEntry, decode_vec_delta_into, to_vector_metric},
-        hybrid_cache::{CachedPayloadIndex, resolve_doc_key_from_snap},
+        hybrid::cache::{CachedPayloadIndex, resolve_doc_key_from_snap},
         hybrid_search::fusion::{DenseBranchHits, FilterConstraint, FilterStage},
         vector_search::{CachedSpfreshIndex, DenseHybridQuery, LoadedSearchList},
     },

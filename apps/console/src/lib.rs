@@ -12,28 +12,25 @@ mod autopilot_proxy;
 mod autorag_ops;
 mod branch_ops;
 pub mod config;
-mod console;
-mod http_router;
 mod ops_proxy;
 mod projection_ops;
 mod provider;
 mod registry_view;
+mod router;
+mod server;
 pub(crate) mod shared;
 mod table_admin;
 mod table_view;
 mod uploads;
-mod user_autorag;
-mod user_branches;
+mod user;
 mod user_ops;
-mod user_projections;
 mod user_storage;
-mod user_storage_ops;
 mod user_table_codec;
 mod user_tables_ops;
 mod user_volumes_hooks;
 
 pub use config::ConsoleConfig;
-pub use console::ConsoleNode;
+pub use server::ConsoleNode;
 
 impl transport::GatewayConfig for ConsoleConfig {
     fn read(path: &std::path::Path) -> model::Result<Self> {

@@ -1,7 +1,9 @@
 use super::{
     decode_variable_hex, encode_split_key_for_schema, parse_compact_flags, parse_split_flags,
-    vector_parse::{build_create_table_request, build_hybrid_query_req, build_multivec_query_req},
-    vector_specs::{parse_dense_spec, parse_multivec_spec, parse_payload_spec, parse_sparse_spec},
+    vector::{
+        parse::{build_create_table_request, build_hybrid_query_req, build_multivec_query_req},
+        specs::{parse_dense_spec, parse_multivec_spec, parse_payload_spec, parse_sparse_spec},
+    },
 };
 use crate::output::{OutputFormat, render_value};
 use contracts::table::{

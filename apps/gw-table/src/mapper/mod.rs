@@ -8,13 +8,13 @@ mod transact;
 use crate::{
     admission::TableAdmissionController,
     coordinator_2pc::{PartitionExecutor, TransactCoordinator},
-    dynamo_json::{
+    dynamo::{
         decode_attr_names, decode_attr_values, decode_create_table, encode_item,
         encode_table_description,
     },
     error::{DynamoError, DynamoErrorMapper},
     gateway::gateway_backend::is_partition_retryable_error,
-    vector_http::{
+    vector::{
         VectorGatewayBackend, handle_target_compact_vectors, handle_target_hybrid_search,
         handle_target_multivec_search, handle_target_query_vectors,
     },

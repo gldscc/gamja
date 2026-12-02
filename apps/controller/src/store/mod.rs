@@ -5,16 +5,6 @@
 //! - Zero `pool` dependency, zero external database.
 
 mod apply;
-mod apply_agents;
-mod apply_autopilot;
-mod apply_autorag;
-mod apply_branches;
-mod apply_cluster;
-mod apply_ops;
-mod apply_pki;
-mod apply_projections;
-mod apply_shield;
-mod apply_tables;
 mod catchup;
 mod commands;
 mod queries;

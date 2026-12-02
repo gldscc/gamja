@@ -2,23 +2,29 @@
 //! for `gamja-controller:7443` multi-seed quorum HA, enrollment, discovery, tokens, and audit.
 
 mod client;
+mod ops;
+pub mod shield;
+mod tables;
 mod types;
 
 pub use client::ControllerClient;
+pub use ops::{
+    HookDlqReplayRequest, HookIdRequest, OutboxListRequest, RebalanceThrottleRecord,
+    RuntimeLimitsReply, ScrubIopsLimitRecord, TelemetryQueryRequest, UpgradeTargetRequest,
+};
+pub use shield::{
+    DeleteWormRequest, QuarantineRequest, RestoreWormReply, RestoreWormRequest, SealWormRequest,
+    UnquarantineReply, UnquarantineRequest,
+};
+pub use tables::{
+    CreateTableReply, CreateTableRequest, DeleteTableReply, DeleteTableRequest, DescribeTableReply,
+    DescribeTableRequest, ListTablesReply, ListTablesRequest, SplitPartitionReply,
+    SplitPartitionRequest, TableDirectoryRequest,
+};
 pub use types::{
     ClientSettings, ErasureStatusReply, GroupPromotionResult, LivenessDeltaReply, Owner, Placement,
     PlacementPolicyGetRequest, PromotionAuditReply, PromotionAuditRequest, Request, TlsFiles,
     TreePositionReply, TreePositionRequest, owner_proof, read_file, read_token,
-};
-
-pub use crate::control_ops::{
-    HookDlqReplayRequest, HookIdRequest, OutboxListRequest, RebalanceThrottleRecord,
-    RuntimeLimitsReply, ScrubIopsLimitRecord, TelemetryQueryRequest, UpgradeTargetRequest,
-};
-pub use crate::control_tables::{
-    CreateTableReply, CreateTableRequest, DeleteTableReply, DeleteTableRequest, DescribeTableReply,
-    DescribeTableRequest, ListTablesReply, ListTablesRequest, SplitPartitionReply,
-    SplitPartitionRequest, TableDirectoryRequest,
 };
 
 use crate::{

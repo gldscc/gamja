@@ -5,7 +5,7 @@ use crate::{
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorMapper},
     mapper::TableControlPlane,
-    vector_http::VectorGatewayBackend,
+    vector::VectorGatewayBackend,
 };
 use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, PartitionDirectoryPort, PartitionDirectorySnapshot,

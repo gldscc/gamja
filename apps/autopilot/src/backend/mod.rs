@@ -1,11 +1,13 @@
 //! Read-only + bounded operational `ClusterBackend` over `transport::ControllerClient`.
 
+mod ops;
+mod shield;
 mod snapshot;
 mod tier0;
 
-use crate::{
-    backend_ops::{execute_tier1_blocking, execute_tier2_blocking},
-    backend_shield::{
+use self::{
+    ops::{execute_tier1_blocking, execute_tier2_blocking},
+    shield::{
         quarantine_principal_blocking, restore_worm_snapshot_blocking, seal_worm_snapshot_blocking,
     },
 };
@@ -23,18 +25,18 @@ const DEFAULT_DECISION_AI_ACTOR: &str = "decision-ai:autopilot";
 /// - Checks `in_flight_maintenance` before suggesting or applying autonomous remediations.
 /// - Executes Tier-1 safe actions and Decision AI / human-approved Tier-2 actions cleanly.
 #[derive(Clone)]
-pub struct AutopilotControllerBackend {
+pub struct ControllerBackend {
     controller: Option<ControllerClient>,
     active_actor: Arc<RwLock<String>>,
 }
 
-impl Default for AutopilotControllerBackend {
+impl Default for ControllerBackend {
     fn default() -> Self {
         Self::new(None)
     }
 }
 
-impl AutopilotControllerBackend {
+impl ControllerBackend {
     pub fn new(controller: Option<ControllerClient>) -> Self {
         Self {
             controller,
@@ -103,7 +105,7 @@ impl AutopilotControllerBackend {
     }
 }
 
-impl ClusterBackend for AutopilotControllerBackend {
+impl ClusterBackend for ControllerBackend {
     fn execute_tier0<'a>(
         &'a self,
         tool: &'a Tier0Tool,

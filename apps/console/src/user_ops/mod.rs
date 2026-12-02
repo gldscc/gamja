@@ -7,7 +7,7 @@ mod tables;
 
 pub use crate::shared::error_mapper::{ApiResult, UserApiError};
 pub(crate) use crate::shared::{now_ms, now_secs, validate_segment};
-pub use crate::user_storage_ops::{
+pub use crate::user::storage_ops::{
     CopyObjectRequest, CreateRepositoryRequest, PresignObjectRequest, RenameFileRequest,
 };
 pub(crate) use backend::{InMemoryUserStateBackend, StateStoreUserStateBackend, UserStateBackend};
@@ -123,7 +123,7 @@ impl UserOpsService {
 
     pub(crate) async fn delegate_authority_post(
         &self,
-        auth: &crate::http_router::user_routes::UserHttpAuth,
+        auth: &crate::router::user::UserHttpAuth,
         path: &str,
         payload: &Value,
     ) -> ApiResult<Value> {

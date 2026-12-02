@@ -10,10 +10,10 @@ use contracts::{
 };
 use gamja_controller::{
     ControllerNode,
-    autopilot_ctrl::{evaluate_gray_failure_brake, isolate_gray_failure_candidates},
     config::DEFAULT_STATE_CAPACITY_BYTES,
     failover::reconcile_once,
     store::ControllerCommand as Cmd,
+    svc::autopilot::{evaluate_gray_failure_brake, isolate_gray_failure_candidates},
 };
 use model::{Error, Result};
 use std::{

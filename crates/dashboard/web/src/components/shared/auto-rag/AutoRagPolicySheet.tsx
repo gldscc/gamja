@@ -20,7 +20,7 @@ import {
 import { Switch } from '@/components/ui/switch';
 import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
-import { AutoRagDenseEmbedFields } from './AutoRagDenseEmbedFields';
+import { DenseEmbedFields } from './DenseEmbedFields';
 import type { AutoRagFormState } from './autoRagForm';
 
 export interface AutoRagPolicySheetProps {
@@ -153,7 +153,7 @@ export function AutoRagPolicySheet({
             </div>
 
             {form.ragMode === 'hybrid' && (
-              <AutoRagDenseEmbedFields form={form} locale={locale} onPatch={onPatch} />
+              <DenseEmbedFields form={form} locale={locale} onPatch={onPatch} />
             )}
 
             <div className="flex items-center justify-between pt-1">

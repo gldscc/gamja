@@ -5,7 +5,7 @@ use crate::{
         run_blocking,
     },
     consensus::ConsensusEngine,
-    shield_ctrl::ControllerShieldService,
+    svc::shield::ShieldService,
 };
 use contracts::{controller::PeerRole, security_shield::ShieldPolicy};
 use model::Error;
@@ -160,7 +160,7 @@ async fn dispatch_admin_command<Req, F>(
 ) -> ControllerHttpResponse
 where
     Req: DeserializeOwned + Send + 'static,
-    F: FnOnce(&ControllerShieldService<'_>, Req) -> ControllerHttpResponse + Send + 'static,
+    F: FnOnce(&ShieldService<'_>, Req) -> ControllerHttpResponse + Send + 'static,
 {
     let peer = match authenticate_peer(&req, OPS_ADMIN_ROLES) {
         Ok(peer) => peer,
@@ -186,11 +186,11 @@ async fn run_shield_service<F>(
     op: F,
 ) -> ControllerHttpResponse
 where
-    F: FnOnce(&ControllerShieldService<'_>) -> ControllerHttpResponse + Send + 'static,
+    F: FnOnce(&ShieldService<'_>) -> ControllerHttpResponse + Send + 'static,
 {
     let consensus = Arc::clone(consensus);
     run_blocking(worker_label, move || {
-        let svc = ControllerShieldService::new(&consensus, peer.node_id, peer.role);
+        let svc = ShieldService::new(&consensus, peer.node_id, peer.role);
         op(&svc)
     })
     .await

@@ -4,7 +4,7 @@ use super::{
     parse::PolicyUpdates, present_policy, present_status, print_policy_table, print_status_table,
 };
 use crate::{
-    branch_http::{BackendFlags, ShieldBackend, console_get, console_post},
+    branch::http::{BackendFlags, ShieldBackend, console_get, console_post},
     output::OutputFormat,
     remote::ConnectionFlags,
 };

@@ -1,6 +1,6 @@
 import * as React from 'react';
-import { AdminBranchPanel } from '@/components/admin/AdminBranchPanel';
-import { AdminProjectionPanel } from '@/components/admin/AdminProjectionPanel';
+import { BranchPanel } from '@/components/admin/BranchPanel';
+import { ProjectionPanel } from '@/components/admin/ProjectionPanel';
 import {
   loadIlmPolicies,
   loadNodeSnapshotSafe,
@@ -71,12 +71,12 @@ export function DataView({
           />
         </TabsContent>
       </Tabs>
-      <AdminBranchPanel
+      <BranchPanel
         csrfToken={csrfToken}
         defaultScopeKind={tab === 'tables' ? 'table' : 'bucket'}
         refreshSignal={snapshot.captured_at_ms}
       />
-      <AdminProjectionPanel
+      <ProjectionPanel
         csrfToken={csrfToken}
         refreshSignal={snapshot.captured_at_ms}
       />

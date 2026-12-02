@@ -2,16 +2,16 @@
 //! non-hydrated pushdown + top-K BatchGet hydration, and HybridSearch/MultiVectorSearch HTTP + RBAC.
 
 use crate::{
-    dynamo_json::{
+    dynamo::{
         decode_attr_value, decode_create_table, decode_item, encode_item, encode_table_description,
     },
     test_support::{
         MapCluster, TestTablePort, http_post_json, impl_table_port, make_schema, split_dir,
         start_gateway,
     },
-    vector_http::{
-        execute_vector_query_with_stats,
-        vector_hybrid::{
+    vector::{
+        http::execute_vector_query_with_stats,
+        hybrid::{
             execute_hybrid_query_with_stats, merge_hybrid_responses, merge_multivec_responses,
         },
     },

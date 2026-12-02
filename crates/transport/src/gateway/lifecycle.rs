@@ -101,7 +101,7 @@ pub fn shutdown_bootstrap_and_metrics(
 }
 
 /// Shut down optional `BootstrapHandle` and `MetricsServerHandle` from an async context.
-pub async fn shutdown_bootstrap_and_metrics_async(
+pub async fn shutdown_runtime_async(
     boot: Option<BootstrapHandle>,
     metrics: Option<MetricsServerHandle>,
     failure: &mut Option<Error>,

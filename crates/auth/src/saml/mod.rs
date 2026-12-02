@@ -315,7 +315,7 @@ AssertionConsumerServiceURL=\"{}\">\
     fn build_saml_identity(
         &self,
         config: &SamlConfig,
-        ext: &crate::external_auth::ExternalAuthState,
+        ext: &crate::external::ExternalAuthState,
         assertion: &xml::Element,
         issuer: String,
         subject: String,
@@ -374,8 +374,7 @@ AssertionConsumerServiceURL=\"{}\">\
             claims,
         };
         identity.validate()?;
-        let admin_match =
-            crate::external_auth::matches_admin_claim(&identity, ext.admin_claim.as_ref());
+        let admin_match = crate::external::matches_admin_claim(&identity, ext.admin_claim.as_ref());
         if !has_rbac && !admin_match {
             return Err(Error::Unauthorized);
         }

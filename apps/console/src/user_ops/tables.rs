@@ -2,7 +2,7 @@
 
 use super::{ApiResult, UserOpsService};
 use crate::{
-    http_router::user_routes::UserHttpAuth,
+    router::user::UserHttpAuth,
     shared::proxy_transport::ProxyTransport,
     user_tables_ops::{
         CreateUserTableRequest, TableItemsQueryRequest, TableItemsResponse, UserTablesResponse,

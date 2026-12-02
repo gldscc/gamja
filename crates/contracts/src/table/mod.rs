@@ -6,11 +6,6 @@
 
 pub mod branch_rpc;
 pub mod codec;
-mod codec_hybrid;
-mod codec_req_dec;
-mod codec_req_enc;
-mod codec_resp;
-mod codec_schema;
 mod dto;
 mod dto_hybrid;
 pub mod expr;

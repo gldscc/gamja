@@ -5,7 +5,7 @@ use crate::{
             HybridSearchScratch,
             fusion::{FilterConstraint, FilterStage},
         },
-        sparse_ops::{SparseScoreMode, merge_query_weights, wand_search_lists_with_scratch},
+        sparse::ops::{SparseScoreMode, merge_query_weights, wand_search_lists_with_scratch},
     },
     keys,
 };

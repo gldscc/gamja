@@ -1,6 +1,6 @@
 use crate::{
     engine::{
-        codec::decode_vec_delta_into, hybrid_cache::resolve_doc_id_from_snap,
+        codec::decode_vec_delta_into, hybrid::cache::resolve_doc_id_from_snap,
         store_io::scan_snapshot_prefix,
     },
     keys,

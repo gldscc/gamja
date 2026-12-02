@@ -12,9 +12,9 @@ import type { TableOverviewView } from '@/lib/types';
 import { VectorQueryForm } from './vector-workbench/VectorQueryForm';
 import { VectorResultsTable } from './vector-workbench/VectorResultsTable';
 import {
-  useVectorWorkbenchState,
+  useWorkbenchState,
   type WorkbenchPresetMode,
-} from './vector-workbench/useVectorWorkbenchState';
+} from './vector-workbench/useWorkbenchState';
 
 export function VectorWorkbench({
   tables,
@@ -25,7 +25,7 @@ export function VectorWorkbench({
   selectedTableName?: string;
   csrfToken: string;
 }) {
-  const state = useVectorWorkbenchState({ tables, selectedTableName, csrfToken });
+  const state = useWorkbenchState({ tables, selectedTableName, csrfToken });
   const hits = state.result?.items ?? [];
 
   return (

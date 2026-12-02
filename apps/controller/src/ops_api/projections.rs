@@ -5,7 +5,7 @@ use crate::{
         propose_error_response, require_roles, run_blocking,
     },
     consensus::ConsensusEngine,
-    projection_ctrl::ControllerProjectionService,
+    svc::projection::ProjectionService,
 };
 use contracts::unified_view::{CreateProjectionReq, DeleteProjectionReq, ProjectionId};
 use serde::Deserialize;
@@ -44,7 +44,7 @@ pub(super) async fn handle_projection_request(
             };
             let consensus = Arc::clone(consensus);
             run_blocking("projection list worker failed", move || {
-                let svc = ControllerProjectionService::new(&consensus, peer.node_id, peer.role);
+                let svc = ProjectionService::new(&consensus, peer.node_id, peer.role);
                 match svc.list_projections_arc() {
                     Ok(mut projections) => {
                         if let Some(kind) = body.source_kind.as_deref() {
@@ -70,7 +70,7 @@ pub(super) async fn handle_projection_request(
             };
             let consensus = Arc::clone(consensus);
             run_blocking("projection get worker failed", move || {
-                let svc = ControllerProjectionService::new(&consensus, peer.node_id, peer.role);
+                let svc = ProjectionService::new(&consensus, peer.node_id, peer.role);
                 match svc.get_projection_arc(&body.projection_id) {
                     Ok(projection) => ok_json(&*projection),
                     Err(err) => error_response(err),
@@ -94,7 +94,7 @@ pub(super) async fn handle_projection_request(
             }
             let consensus = Arc::clone(consensus);
             run_blocking("projection create worker failed", move || {
-                let svc = ControllerProjectionService::new(&consensus, peer.node_id, peer.role);
+                let svc = ProjectionService::new(&consensus, peer.node_id, peer.role);
                 match svc.create_projection(&body) {
                     Ok(created) => ok_json(&created),
                     Err(err) => error_response(err),
@@ -118,7 +118,7 @@ pub(super) async fn handle_projection_request(
             }
             let consensus = Arc::clone(consensus);
             run_blocking("projection delete worker failed", move || {
-                let svc = ControllerProjectionService::new(&consensus, peer.node_id, peer.role);
+                let svc = ProjectionService::new(&consensus, peer.node_id, peer.role);
                 match svc.delete_projection(&body) {
                     Ok(()) => ok_json(&serde_json::json!({
                         "deleted": true,

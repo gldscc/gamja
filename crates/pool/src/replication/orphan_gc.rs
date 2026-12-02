@@ -197,9 +197,7 @@ impl OrphanShardGc {
                 )
             })
             .collect();
-        let count = self
-            .state
-            .enqueue_pending_shard_deletes_with_bytes(&entries)?;
+        let count = self.state.enqueue_shard_deletes(&entries)?;
         Ok(RetireStripeReport {
             retired: true,
             enqueued_shards: count as u64,
@@ -233,7 +231,7 @@ impl OrphanShardGc {
             let mut report = SweepPendingDeletesReport::default();
             let pending = self
                 .state
-                .list_pending_shard_deletes_with_bytes(MAX_PENDING_DELETE_SCAN_LIMIT)?;
+                .list_shard_deletes(MAX_PENDING_DELETE_SCAN_LIMIT)?;
             let mut manifest_cache: BTreeMap<SegmentId, Option<StripeManifest>> = BTreeMap::new();
             let mut processed_rpcs = 0usize;
 

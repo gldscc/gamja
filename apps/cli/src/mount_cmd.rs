@@ -2,7 +2,7 @@
 
 use crate::{
     ArgCursor,
-    branch_http::{
+    branch::http::{
         BackendFlags, ProjectionBackend, console_get, console_post, encode_query_component,
     },
     output::OutputFormat,

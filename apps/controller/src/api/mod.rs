@@ -31,9 +31,10 @@ use crate::{
         handle_list_audit, handle_list_tokens, handle_register_owner, handle_renew,
         handle_revoke_token,
     },
-    autopilot_ctrl,
     consensus::ConsensusEngine,
-    failover, tree,
+    failover,
+    svc::autopilot,
+    tree,
 };
 use contracts::{
     controller::{
@@ -341,7 +342,7 @@ async fn handle_topology_and_autopilot_route(
                 ADMIN_ROLES,
                 "drain worker failed",
                 move |peer, body: DrainNodeRequest| {
-                    autopilot_ctrl::handle_drain(&state.consensus, &peer, body)
+                    autopilot::handle_drain(&state.consensus, &peer, body)
                 },
             )
             .await
@@ -352,7 +353,7 @@ async fn handle_topology_and_autopilot_route(
                 ADMIN_ROLES,
                 "placement-policy worker failed",
                 move |peer, body: PlacementPolicyRecord| {
-                    autopilot_ctrl::handle_upsert_placement_policy(&state.consensus, &peer, body)
+                    autopilot::handle_upsert_placement_policy(&state.consensus, &peer, body)
                 },
             )
             .await
@@ -363,7 +364,7 @@ async fn handle_topology_and_autopilot_route(
                 READ_AND_AGENT_ROLES,
                 "placement-policy get worker failed",
                 move |_, body: PlacementPolicyGetRequest| {
-                    autopilot_ctrl::handle_get_placement_policy(&state.consensus, body)
+                    autopilot::handle_get_placement_policy(&state.consensus, body)
                 },
             )
             .await
@@ -373,13 +374,13 @@ async fn handle_topology_and_autopilot_route(
                 req,
                 READ_AND_AGENT_ROLES,
                 "erasure-status worker failed",
-                move || autopilot_ctrl::handle_erasure_status(&state.consensus),
+                move || autopilot::handle_erasure_status(&state.consensus),
             )
             .await
         }
         "/v1/ctrl/events" => {
             dispatch_roles_only(req, ADMIN_ROLES, "events worker failed", move || {
-                autopilot_ctrl::handle_list_events(&state.consensus)
+                autopilot::handle_list_events(&state.consensus)
             })
             .await
         }

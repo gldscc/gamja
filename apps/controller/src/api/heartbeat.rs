@@ -3,8 +3,8 @@ use super::{
     response::{error_json, error_response, ok_json, propose_error_response},
 };
 use crate::{
-    autopilot_ctrl,
     store::{ControllerCommand, ControllerStore},
+    svc::autopilot,
 };
 use contracts::{
     agent::{AgentStatus, NodeState},
@@ -155,7 +155,7 @@ fn apply_gray_failure_brake(
         .liveness()
         .merge_agents(store.list_agents().unwrap_or_default());
     let all_groups = store.list_replica_groups().unwrap_or_default();
-    let decision = autopilot_ctrl::evaluate_gray_failure_brake(
+    let decision = autopilot::evaluate_gray_failure_brake(
         &state.consensus,
         &all_agents,
         &all_groups,

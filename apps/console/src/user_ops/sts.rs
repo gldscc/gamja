@@ -6,7 +6,7 @@
 //! `QuarantineSet` checks.
 
 use super::{ApiResult, UserApiError, UserOpsService};
-use crate::{http_router::user_routes::UserHttpAuth, user_tables_ops::eval_effective_rules};
+use crate::{router::user::UserHttpAuth, user_tables_ops::eval_effective_rules};
 use auth::sts::{IssueUserStsRequest, UserStsScope};
 use serde::{Deserialize, Serialize};
 

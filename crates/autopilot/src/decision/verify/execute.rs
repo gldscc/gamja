@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     decision::{
-        dossier::{DossierAssembleInput, Tier2EvidenceDossier},
+        dossier::{AssembleInput, Tier2EvidenceDossier},
         engine::PrescriptionStatus,
     },
     playbooks::ClusterBackend,
@@ -38,7 +38,7 @@ pub(in crate::decision) async fn issue_tier2_card(
             blast_radius,
             rollback_hint: policy_rb,
         } => {
-            let dossier = Tier2EvidenceDossier::assemble(DossierAssembleInput {
+            let dossier = Tier2EvidenceDossier::assemble(AssembleInput {
                 alert: req.alert,
                 action: &gated,
                 blast_radius: &blast_radius,

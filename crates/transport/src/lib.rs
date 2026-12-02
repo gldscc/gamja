@@ -5,9 +5,6 @@
 pub mod bootstrap;
 pub mod client;
 pub mod control;
-mod control_ops;
-pub mod control_shield;
-mod control_tables;
 pub mod gateway;
 pub mod gateway_defaults;
 pub mod http_server;
@@ -34,18 +31,16 @@ pub use client::{
 };
 pub use control::{
     ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply, DeleteTableRequest,
-    DescribeTableReply, DescribeTableRequest, ListTablesReply, ListTablesRequest,
-    SplitPartitionReply, SplitPartitionRequest, TableDirectoryRequest,
-};
-pub use control_shield::{
-    DeleteWormRequest, QuarantineRequest, RestoreWormReply, RestoreWormRequest, SealWormRequest,
-    UnquarantineReply, UnquarantineRequest,
+    DeleteWormRequest, DescribeTableReply, DescribeTableRequest, ListTablesReply,
+    ListTablesRequest, QuarantineRequest, RestoreWormReply, RestoreWormRequest, SealWormRequest,
+    SplitPartitionReply, SplitPartitionRequest, TableDirectoryRequest, UnquarantineReply,
+    UnquarantineRequest,
 };
 pub use gateway::{
     GatewayCliSpec, GatewayConfig, GatewayRuntime, bootstrap_gateway_async, bootstrap_gateway_sync,
     capture_error, remaining_drain, run_async_gateway, run_async_gateway_with_exit,
     run_daemon_main, run_gateway_cli, run_sync_gateway, shutdown_bootstrap_and_metrics,
-    shutdown_bootstrap_and_metrics_async, start_gateway_metrics, wait_shutdown_signal,
+    shutdown_runtime_async, start_gateway_metrics, wait_shutdown_signal,
 };
 pub use gateway_defaults::{
     DEFAULT_CONFIG_BYTES, DEFAULT_METRICS_PORT, EnvReader, default_agent_wait_secs,

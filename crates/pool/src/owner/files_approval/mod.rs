@@ -228,22 +228,15 @@ impl Mutation {
         let (snapshot, pending) = view.capture(request.dataset, request.inode)?;
         Pool::check_files_move_with(request.dataset, |key| snapshot.get(key))?;
         let range = request.offset..request.offset + request.bytes as u64;
-        let edit = if allow_fallback {
-            files
-                .describe_approved_write_or_fallback(
-                    snapshot,
-                    pending,
-                    request.inode,
-                    range,
-                    now,
-                    &check,
-                )
-                .map_err(file_error)?
-                .ok_or_else(|| Error::Backend(Box::new(ApprovedWriteFallback)))?
-        } else {
-            files
-                .describe_approved_write(snapshot, pending, request.inode, range, now, &check)
-                .map_err(file_error)?
+        let edit = match files
+            .describe_approved_write(snapshot, pending, request.inode, range, now, &check)
+            .map_err(file_error)?
+        {
+            Some(edit) => edit,
+            None if allow_fallback => {
+                return Err(Error::Backend(Box::new(ApprovedWriteFallback)));
+            }
+            None => return Err(file_error(filesystem::model::Error::Conflict)),
         };
         let fragments = range::count(request.offset, request.bytes);
         let cost = range::checkpoint_cost(files, edit)?;

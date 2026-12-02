@@ -10,7 +10,7 @@ import {
 } from '@/components/ui/select';
 import type { TableOverviewView } from '@/lib/types';
 import { PayloadFilterFields } from './PayloadFilterFields';
-import type { VectorWorkbenchState } from './useVectorWorkbenchState';
+import type { VectorWorkbenchState } from './useWorkbenchState';
 
 export interface VectorQueryFormProps {
   tables: TableOverviewView[];

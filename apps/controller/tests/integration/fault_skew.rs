@@ -818,7 +818,7 @@ fn clock_skew_and_expired_lease_writer_fencing_prevents_split_brain() -> Result<
     );
     assert_eq!(resp2.status, 200);
 
-    // Attempt 3: Forward clock-skewed UpsertAgent at stale term 1 -> apply_agents MUST still fence it!
+    // Attempt 3: Forward clock-skewed UpsertAgent at stale term 1 -> apply::agents MUST still fence it!
     let skewed_upsert = mk_group_agent(
         r_stale,
         "writer-stale",

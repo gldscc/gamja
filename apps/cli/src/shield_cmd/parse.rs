@@ -1,7 +1,7 @@
 //! CLI flag parsing and policy update helpers for `gamja shield`.
 
 use super::{SHIELD_USAGE, now_ms};
-use crate::{ArgCursor, branch_http::BackendFlags, remote::ConnectionFlags};
+use crate::{ArgCursor, branch::http::BackendFlags, remote::ConnectionFlags};
 use contracts::security_shield::ShieldPolicy;
 use model::{Error, Result};
 use std::ffi::OsString;

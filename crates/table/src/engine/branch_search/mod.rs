@@ -92,7 +92,7 @@ impl TableEngine {
             return self.multi_vector_query_impl(req);
         }
         let sel = selector.ok_or(Error::InvalidArgument("missing selector"))?;
-        multivec::execute_multi_vector_query_selector(self, req, sel)
+        multivec::exec_multivec_query(self, req, sel)
     }
 }
 

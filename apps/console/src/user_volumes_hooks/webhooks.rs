@@ -2,8 +2,8 @@
 
 use crate::{
     encode_hex,
-    http_router::user_routes::UserHttpAuth,
     ops_proxy::{HookTestRequest, OpsProxyService},
+    router::user::UserHttpAuth,
     shared::proxy_transport::ProxyTransport,
     user_ops::{ApiResult, UserApiError, UserOpsService, validate_segment},
 };

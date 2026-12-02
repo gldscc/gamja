@@ -3,13 +3,13 @@
 pub mod assume;
 mod cache;
 mod token;
-pub mod user_sts;
+pub mod user;
 
 pub(crate) use cache::{CachedServiceAccountInput, CachedSigningSession, StsSessionCache};
 pub(crate) use token::key;
 pub(super) use token::{Issued, validate_session_name};
 pub use token::{SigningCredential, SigningSession, TemporaryCredentials};
-pub use user_sts::{IssueUserStsRequest, UserStsCredentials, UserStsScope};
+pub use user::{IssueUserStsRequest, UserStsCredentials, UserStsScope};
 
 use crate::{
     Authority,
@@ -88,17 +88,11 @@ impl Authority {
         session_name: &str,
         duration_seconds: u64,
     ) -> Result<TemporaryCredentials> {
-        self.assume_role_with_web_identity_with_policy(
-            token,
-            role,
-            session_name,
-            duration_seconds,
-            None,
-        )
-        .await
+        self.assume_web_identity_with_policy(token, role, session_name, duration_seconds, None)
+            .await
     }
 
-    pub async fn assume_role_with_web_identity_with_policy(
+    pub async fn assume_web_identity_with_policy(
         &self,
         token: &str,
         role: &str,

@@ -1,6 +1,6 @@
 //! Shared HTTP status and JSON/text error mapping for `gamja-console`.
 
-use super::response_helpers::{BoxBody, boxed_text};
+use super::http::{BoxBody, boxed_text};
 use http::{Response, StatusCode};
 use model::Error;
 

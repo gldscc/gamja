@@ -1,7 +1,7 @@
 //! Argument parsing and policy ID validation for `gamja rag ...`.
 
 use crate::{
-    ArgCursor, branch_http::BackendFlags, output::OutputFormat, remote::ConnectionFlags, text,
+    ArgCursor, branch::http::BackendFlags, output::OutputFormat, remote::ConnectionFlags, text,
 };
 use contracts::auto_rag::{
     CreateAutoRagPolicyReq, DEFAULT_AUTO_RAG_CHUNK_OVERLAP, DEFAULT_AUTO_RAG_CHUNK_TOKENS,

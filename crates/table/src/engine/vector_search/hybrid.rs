@@ -7,7 +7,7 @@ use crate::{
     engine::{
         TableEngine,
         codec::to_vector_metric,
-        hybrid_cache::{CachedPayloadIndex, resolve_doc_id_from_snap},
+        hybrid::cache::{CachedPayloadIndex, resolve_doc_id_from_snap},
     },
     keys,
 };

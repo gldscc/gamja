@@ -1,12 +1,12 @@
 //! One authoritative COW root per Group, with explicit fully drained collection capability.
 //! Writer guards are for trusted bounded metadata operations, never client streams.
+mod admission;
 mod cache;
 #[forbid(unsafe_code)]
 mod delta_overlay;
 mod epoch;
 mod export;
 mod inner;
-mod journal_admission;
 mod lifecycle;
 mod maintenance;
 #[forbid(unsafe_code)]
@@ -20,10 +20,10 @@ mod store;
 mod tests;
 mod write;
 
+pub use admission::NodeJournalAdmission;
 pub use cache::CacheTelemetry;
 pub use delta_overlay::{OverlayFlushStats, OverlayOp};
 pub use export::{Export, Row};
-pub use journal_admission::NodeJournalAdmission;
 pub use maintenance::Maintenance;
 pub use pins::{
     DEFAULT_HIGH_PRESSURE_PIN_TTL, DEFAULT_SNAPSHOT_PIN_TTL, HIGH_PRESSURE_DISK_USAGE_PCT,

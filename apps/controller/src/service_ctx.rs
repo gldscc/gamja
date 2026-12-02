@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Shared Raft quorum-guard, proposal error-mapping, and audit-record context for
-//! synchronous control-plane services (`autorag_ctrl`, `branch_ctrl`, `projection_ctrl`, `shield_ctrl`).
+//! synchronous control-plane services (`svc::autorag`, `svc::branch`, `svc::projection`, `svc::shield`).
 
 use crate::{
     audit::AuditInput,

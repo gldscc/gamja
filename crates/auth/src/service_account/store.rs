@@ -443,7 +443,7 @@ impl Authority {
                                 p.bind(&record.owner_identity)
                                     .allows("admin", "access", "*")
                             })
-                            || crate::external_auth::matches_admin_claim(
+                            || crate::external::matches_admin_claim(
                                 &record.owner_identity,
                                 admin_claim.as_ref(),
                             );

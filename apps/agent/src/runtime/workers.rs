@@ -1,0 +1,349 @@
+use super::{
+    admin::AgentAdminService,
+    maintenance::ActiveMaintenanceTracker,
+    telemetry::AgentTelemetryEngine,
+    tree::{HeartbeatTarget, TreeSyncState},
+};
+use crate::{AgentConfig, catalog::Catalog, lifecycle::ReplicationCluster};
+use contracts::{
+    agent::{AgentAdmin, MaintenanceKind, OnlineGcRequest},
+    containers::{Directory, Kind as ContainerKind},
+    controller::{DiscoverRequest, WatchTopologyDeltaRequest},
+};
+use model::{DatasetId, Result};
+use pool::BitRotScrubber;
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use transport::{
+    ControllerClient, ShutdownSignal, TaskSupervisor,
+    control::{GroupPromotionResult, PromotionAuditRequest},
+    pki::unix_now_ms,
+};
+
+pub(super) fn epoch_watch_loop(
+    controller: ControllerClient,
+    admin: Arc<AgentAdminService>,
+    tree_state: Arc<TreeSyncState>,
+    replication: Option<Arc<ReplicationCluster>>,
+    signal: ShutdownSignal,
+) {
+    let mut last_revision = 0u64;
+    let mut last_handled_epoch = 0u64;
+    while !signal.is_stopped() {
+        let req = WatchTopologyDeltaRequest {
+            since_revision: last_revision,
+            wait_timeout_ms: 1_000,
+            max_delta_entries: None,
+        };
+        let Ok(reply) = controller.watch_topology_delta(&req) else {
+            if !signal.wait_interval(Duration::from_millis(250)) {
+                break;
+            }
+            continue;
+        };
+        if signal.is_stopped() {
+            break;
+        }
+        last_revision = reply.revision;
+
+        let epoch_map = if let Some(full) = reply.full_snapshot {
+            tree_state.sync_from_epoch(&full);
+            Some(full)
+        } else if let Some(delta) = reply.delta {
+            let needs_epoch = delta.requires_full_resync
+                || reply.epoch > last_handled_epoch
+                || !delta.unavailable_replicas.is_empty();
+            if needs_epoch {
+                controller
+                    .tree_position(Some(admin.node_id()))
+                    .ok()
+                    .map(|tp| {
+                        tree_state.sync_from_epoch(&tp.cluster_map_epoch);
+                        tp.cluster_map_epoch
+                    })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let Some(epoch_map) = epoch_map else {
+            continue;
+        };
+        if epoch_map.epoch <= last_handled_epoch {
+            continue;
+        }
+        let Some(repl) = &replication else {
+            last_handled_epoch = epoch_map.epoch;
+            continue;
+        };
+
+        match repl.promote_from_cluster_epoch(&epoch_map) {
+            Ok(Some(outcome))
+                if outcome.promoted_locally
+                    && outcome.new_term
+                        == contracts::replication::AuthorityTerm(epoch_map.min_term) =>
+            {
+                let audit_req = PromotionAuditRequest {
+                    epoch: outcome.epoch,
+                    reporter_node_id: admin.node_id().to_owned(),
+                    promotions: vec![GroupPromotionResult {
+                        group_id: outcome.group_id,
+                        new_leader: outcome.winner_replica,
+                        term: outcome.new_term,
+                        durable_order: outcome.durable_order,
+                        surviving_members: repl.surviving_members(&outcome.fenced_replicas),
+                    }],
+                    reported_at_ms: unix_now_ms(),
+                };
+                if controller.report_promotion_audit(&audit_req).is_ok() {
+                    last_handled_epoch = epoch_map.epoch;
+                }
+                admin.wake_heartbeat();
+            }
+            Ok(Some(_)) | Ok(None) => {
+                last_handled_epoch = epoch_map.epoch;
+                admin.wake_heartbeat();
+            }
+            Err(err) => {
+                model::log::warn(
+                    "gamja-agent",
+                    "quorum self-promotion failed closed",
+                    &[
+                        model::log::Field::u64("epoch", epoch_map.epoch),
+                        model::log::Field::display("error", &err),
+                    ],
+                );
+                last_handled_epoch = epoch_map.epoch;
+                admin.wake_heartbeat();
+            }
+        }
+    }
+}
+
+pub(super) fn heartbeat_loop(
+    controller: ControllerClient,
+    admin: Arc<AgentAdminService>,
+    tree_state: Arc<TreeSyncState>,
+    signal: ShutdownSignal,
+    interval: Duration,
+) {
+    let mut last_revision = 0u64;
+    let mut last_limits_revision = 0u64;
+    while signal.wait_interval(interval) {
+        if let Ok(reply) = controller.discover(&DiscoverRequest {
+            since_revision: last_revision,
+            wait_timeout_ms: 0,
+        }) && (reply.revision > last_revision || tree_state.live_node_count() == 0)
+        {
+            last_revision = reply.revision;
+            tree_state.sync_from_agents(&reply.agents);
+        }
+
+        if signal.is_stopped() {
+            break;
+        }
+        if let Ok(status) = admin.status() {
+            let req = admin.build_heartbeat_request(status);
+            match tree_state.select_heartbeat_target() {
+                HeartbeatTarget::DirectController => {
+                    sync_heartbeat_reply(&controller, &admin, &req, &mut last_limits_revision);
+                }
+                HeartbeatTarget::TreeParent { node_id, rpc_addr } => {
+                    if !probe_parent_reachable(&rpc_addr) {
+                        tree_state.mark_parent_failed(&node_id);
+                    }
+                    if signal.is_stopped() {
+                        break;
+                    }
+                    sync_heartbeat_reply(&controller, &admin, &req, &mut last_limits_revision);
+                }
+                HeartbeatTarget::FallbackParent { node_id, rpc_addr } => {
+                    if !probe_parent_reachable(&rpc_addr) {
+                        tree_state.mark_parent_failed(&node_id);
+                    }
+                    if signal.is_stopped() {
+                        break;
+                    }
+                    sync_heartbeat_reply(&controller, &admin, &req, &mut last_limits_revision);
+                }
+            }
+        }
+    }
+}
+
+fn sync_heartbeat_reply(
+    controller: &ControllerClient,
+    admin: &AgentAdminService,
+    req: &contracts::controller::HeartbeatRequest,
+    last_limits_revision: &mut u64,
+) {
+    let Ok(reply) = controller.heartbeat(req) else {
+        return;
+    };
+    if let Some(desired) = reply.desired_state {
+        admin.sync_desired_state(desired);
+    }
+    if reply.revision > *last_limits_revision {
+        *last_limits_revision = reply.revision;
+        if let Ok(limits) = controller.get_runtime_limits() {
+            let found = limits
+                .scrub_iops_limits
+                .into_iter()
+                .find(|r| r.target_node_id == admin.node_id())
+                .map(|r| r.iops_limit);
+            admin.set_scrub_iops_limit(found);
+        }
+    }
+}
+
+/// Bounded TCP reachability probe invoked exclusively from the dedicated `gamja-agent-hb` OS thread.
+fn probe_parent_reachable(rpc_addr: &str) -> bool {
+    let Ok(addr) = rpc_addr.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok()
+}
+
+pub(super) fn maintenance_loop(
+    catalog: Arc<Catalog>,
+    root_files: Option<Arc<pool::Files>>,
+    signal: ShutdownSignal,
+) {
+    let mut share_cursors: BTreeMap<u32, Option<u64>> = BTreeMap::new();
+    let mut root_cursor: Option<u64> = None;
+    let mut idx = 0usize;
+    while signal.wait_interval(Duration::from_secs(1)) {
+        let _ = catalog.retire_step();
+        if let Ok(shares) = catalog.containers(ContainerKind::Share) {
+            share_cursors.retain(|slot, _| shares.iter().any(|c| c.slot == *slot));
+            let managed: Vec<_> = shares.into_iter().filter(|c| c.slot != 0).collect();
+            if !managed.is_empty() {
+                let c = &managed[idx % managed.len()];
+                idx = idx.wrapping_add(1);
+                if let Ok(_lease) = catalog.enter(DatasetId(c.dataset))
+                    && let Ok(fs) = catalog.filesystem(c)
+                {
+                    let cursor = share_cursors.get(&c.slot).copied().flatten();
+                    let _ = fs.reconcile();
+                    fs.resume_reclamation();
+                    if let Ok(next) = fs.reap_orphans(cursor, 32) {
+                        share_cursors.insert(c.slot, next);
+                    }
+                }
+            }
+        }
+        if signal.is_stopped() {
+            break;
+        }
+        if let Some(root) = &root_files {
+            let _ = root.reconcile();
+            root.resume_reclamation();
+            if let Ok(next) = root.reap_orphans(root_cursor, 32) {
+                root_cursor = next;
+            }
+        }
+    }
+    catalog.suspend_reclamation();
+    if let Some(root) = &root_files {
+        root.suspend_reclamation();
+    }
+}
+
+pub(super) fn online_gc_loop(
+    engine: Arc<pool::gc::OnlineGcEngine>,
+    maintenance: Arc<ActiveMaintenanceTracker>,
+    signal: ShutdownSignal,
+    interval: Duration,
+    _lease: volume::budget::MemoryLease,
+) {
+    while signal.wait_interval(interval) {
+        let _guard = maintenance.enter(MaintenanceKind::OnlineGc);
+        if let Err(err) = engine.try_run_once(OnlineGcRequest::default()) {
+            model::log::warn(
+                "gamja-agent",
+                "background online GC sweep skipped",
+                &[model::log::Field::display("error", &err)],
+            );
+        }
+    }
+}
+
+pub(super) fn scrubber_loop(
+    scrubber: Arc<BitRotScrubber>,
+    replication: Option<Arc<ReplicationCluster>>,
+    maintenance: Arc<ActiveMaintenanceTracker>,
+    signal: ShutdownSignal,
+    interval: Duration,
+    _lease: volume::budget::MemoryLease,
+) {
+    while signal.wait_interval(interval) {
+        let _guard = maintenance.enter(MaintenanceKind::Scrub);
+        let res = if let Some(repl) = &replication {
+            let stores = repl.shard_store_map();
+            scrubber.scrub_once(Some(repl.runtime().as_ref()), Some(&stores))
+        } else {
+            scrubber.scrub_once(None, None)
+        };
+        if let Err(err) = res {
+            model::log::warn(
+                "gamja-agent",
+                "background P2 bit-rot scrub tick skipped",
+                &[model::log::Field::display("error", &err)],
+            );
+        }
+    }
+}
+
+pub(super) fn telemetry_loop(
+    engine: Arc<AgentTelemetryEngine>,
+    signal: ShutdownSignal,
+    interval: Duration,
+) {
+    while signal.wait_interval(interval) {
+        if let Err(err) = engine.sample_once() {
+            model::log::warn(
+                "gamja-agent",
+                "background P2 telemetry sampling skipped",
+                &[model::log::Field::display("error", &err)],
+            );
+        }
+    }
+}
+
+pub(super) fn spawn_controller_loops(
+    ctrl: ControllerClient,
+    admin: &Arc<AgentAdminService>,
+    tree_state: &Arc<TreeSyncState>,
+    replication: &Option<Arc<ReplicationCluster>>,
+    workers: &TaskSupervisor,
+    heartbeat_wake: ShutdownSignal,
+    config: &AgentConfig,
+) -> Result<()> {
+    let hb_admin = admin.clone();
+    let hb_tree = tree_state.clone();
+    let interval = Duration::from_millis(config.heartbeat_interval_ms);
+    if let Ok(reply) = ctrl.discover(&DiscoverRequest {
+        since_revision: 0,
+        wait_timeout_ms: 0,
+    }) {
+        hb_tree.sync_from_agents(&reply.agents);
+    }
+    if let Ok(status) = hb_admin.status() {
+        let req = hb_admin.build_heartbeat_request(status);
+        let _ = ctrl.heartbeat(&req);
+    }
+    let epoch_ctrl = ctrl.clone();
+    let epoch_admin = admin.clone();
+    let epoch_tree = tree_state.clone();
+    let epoch_repl = replication.clone();
+    workers.spawn("gamja-agent-epoch", move |signal| {
+        epoch_watch_loop(epoch_ctrl, epoch_admin, epoch_tree, epoch_repl, signal);
+        Ok(())
+    })?;
+    workers.spawn_with_signal("gamja-agent-hb", heartbeat_wake, move |signal| {
+        heartbeat_loop(ctrl, hb_admin, hb_tree, signal, interval);
+        Ok(())
+    })?;
+    Ok(())
+}

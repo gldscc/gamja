@@ -2,8 +2,8 @@ mod bootstrap;
 mod role;
 
 use crate::{
-    agent::ActiveMaintenanceTracker,
     config::{EcSettings, ReplicationConfig, ReplicationPeer, ReplicationRole},
+    runtime::ActiveMaintenanceTracker,
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
@@ -100,7 +100,7 @@ impl ReplicationCluster {
     pub(super) fn enter_maintenance(
         &self,
         kind: MaintenanceKind,
-    ) -> Option<crate::agent::MaintenanceGuard> {
+    ) -> Option<crate::runtime::MaintenanceGuard> {
         self.maintenance.load().as_ref().map(|m| m.enter(kind))
     }
 

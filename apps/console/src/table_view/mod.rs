@@ -11,8 +11,7 @@ mod tests;
 
 pub use models::{TableClusterTelemetry, TableOverviewView};
 pub use query::{
-    ConsoleHybridSearchRequest, ConsoleMultiVecSearchRequest, execute_hybrid_search,
-    execute_multivec_search,
+    HybridSearchReq, MultiVecSearchReq, execute_hybrid_search, execute_multivec_search,
 };
 
 use contracts::{

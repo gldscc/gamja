@@ -3,7 +3,7 @@
 use super::{CreateVolumeSnapshotRequest, StoredVolumeRecord, UserVolumesResponse, VolumeSnapshot};
 use crate::{
     encode_hex,
-    http_router::user_routes::UserHttpAuth,
+    router::user::UserHttpAuth,
     user_ops::{ApiResult, UserApiError, UserOpsService, now_ms, validate_segment},
     user_tables_ops::eval_effective_rules,
 };

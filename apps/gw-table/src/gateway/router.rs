@@ -10,7 +10,7 @@ use crate::{
     coordinator_2pc::{PartitionExecutor, TransactCoordinator},
     error::{DYNAMO_JSON_CONTENT_TYPE, DynamoError, DynamoErrorMapper},
     mapper::{TableControlPlane, dispatch_target, inspect_target_auth},
-    vector_http::{
+    vector::{
         VectorGatewayBackend, extract_table_name_field, handle_rest_hybrid_search,
         handle_rest_multivec_search, handle_rest_vector_query,
     },
