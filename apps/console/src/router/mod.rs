@@ -517,7 +517,7 @@ mod tests {
     fn openapi_spec_documents_every_exact_console_router_route() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let spec_path = manifest_dir.join("../../docs/openapi/gamja-console.yaml");
-        let spec_yaml = fs::read_to_string(&spec_path)
+        let spec_yaml = model::fs::read_text(&spec_path, 4 * 1024 * 1024)
             .unwrap_or_else(|err| panic!("failed to read {}: {err}", spec_path.display()));
         let openapi_paths = parse_openapi_paths(&spec_yaml).unwrap_or_else(|dups| {
             panic!(
@@ -544,7 +544,7 @@ mod tests {
 
         let mut registered: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for file in source_files {
-            let content = fs::read_to_string(&file)
+            let content = model::fs::read_text(&file, 4 * 1024 * 1024)
                 .unwrap_or_else(|err| panic!("failed to read {}: {err}", file.display()));
             let rel = file
                 .strip_prefix(manifest_dir)
