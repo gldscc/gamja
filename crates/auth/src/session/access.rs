@@ -32,6 +32,13 @@ impl Authority {
                 }
             }
             Principal::External { identity, role_arn } => {
+                if self
+                    .scim_enrichment(&identity)
+                    .await?
+                    .is_some_and(|s| !s.active)
+                {
+                    return Err(Error::Unauthorized);
+                }
                 if self.with_external_auth(|ext| {
                     ext.admin_claim.as_ref().is_some_and(|_| {
                         matches!(role_arn.as_str(), "oidc:admin_claim" | "saml:admin_claim")

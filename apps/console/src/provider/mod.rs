@@ -130,9 +130,10 @@ impl Provider for ClusterProvider {
                 candidate,
                 capacity_bytes: capacity,
             })),
-            Command::Drain => {
-                device_op_outcome(client.device_op(DeviceOpRequest::Drain { timeout_ms: None }))
-            }
+            Command::Drain => device_op_outcome(client.device_op(DeviceOpRequest::Drain {
+                device: None,
+                timeout_ms: None,
+            })),
             Command::Replace {
                 device,
                 candidate,

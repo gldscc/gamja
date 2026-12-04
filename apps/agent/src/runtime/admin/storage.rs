@@ -6,6 +6,10 @@ use contracts::agent::{
     NodeState, OnlineGcReport, OnlineGcRequest, StoreActivity,
 };
 use model::{Error, Result};
+use std::time::{Duration, Instant};
+
+const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_DRAIN_TIMEOUT_MS: u64 = 3_600_000;
 
 impl AgentAdminService {
     pub(super) fn build_telemetry(&self) -> Result<AgentTelemetry> {
@@ -152,14 +156,10 @@ impl AgentAdminService {
                     submitted: false,
                 })
             }
-            DeviceOpRequest::Drain { .. } => {
-                self.set_state_local(NodeState::Draining);
-                Ok(DeviceOpOutcome {
-                    detail: "Agent transitioned to draining state".into(),
-                    analysis: None,
-                    submitted: true,
-                })
-            }
+            DeviceOpRequest::Drain { device, timeout_ms } => match device {
+                Some(device) => self.evacuate_device(device, timeout_ms),
+                None => self.drain_node(timeout_ms),
+            },
             DeviceOpRequest::Replace {
                 device, candidate, ..
             } => {
@@ -179,24 +179,105 @@ impl AgentAdminService {
                     submitted: false,
                 })
             }
-            DeviceOpRequest::Remove { device } => {
-                if device == 0 {
-                    return Err(Error::InvalidArgument(
-                        "control member 0 requires replacement rather than removal".into(),
+            DeviceOpRequest::Remove { device } => self.evacuate_device(device, None),
+        }
+    }
+
+    fn drain_node(&self, timeout_ms: Option<u64>) -> Result<DeviceOpOutcome> {
+        let timeout = parse_drain_timeout(timeout_ms)?;
+        if self.store.is_fenced() {
+            return Err(Error::Conflict("storage store is fenced".into()));
+        }
+        self.set_state_local(NodeState::Draining);
+        let detail = if let Some(ms) = timeout_ms {
+            let generation = self.store.drain(timeout)?;
+            format!("Agent drained at generation {generation} (timeout_ms={ms})")
+        } else {
+            "Agent transitioned to draining state".into()
+        };
+        Ok(DeviceOpOutcome {
+            detail,
+            analysis: None,
+            submitted: true,
+        })
+    }
+
+    fn evacuate_device(&self, device: u32, timeout_ms: Option<u64>) -> Result<DeviceOpOutcome> {
+        let timeout = parse_drain_timeout(timeout_ms)?;
+        if self.store.is_fenced() {
+            return Err(Error::Conflict("storage store is fenced".into()));
+        }
+        let devices = self.store.stats()?.devices;
+        if device == 0 {
+            return Err(Error::InvalidArgument(
+                "control member 0 requires replacement rather than evacuation".into(),
+            ));
+        }
+        if !devices.iter().any(|d| d.id == device) {
+            return Err(Error::NotFound);
+        }
+        if devices.len() < 2 {
+            return Err(Error::Conflict(
+                "cannot evacuate the sole storage member".into(),
+            ));
+        }
+
+        let _maint = self.maintenance.enter(MaintenanceKind::Rebalance);
+        self.set_state_local(NodeState::Draining);
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or_else(|| Error::InvalidArgument("drain timeout overflow".into()))?;
+        let runtime = self.pool.runtime();
+        runtime.settle_pending(|| {
+            if Instant::now() >= deadline {
+                return Err(Error::ResourceExhausted(
+                    "device evacuation checkpoint exceeded drain timeout".into(),
+                ));
+            }
+            Ok(runtime.pending_status()?.total > 0)
+        })?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::ResourceExhausted(
+                "device evacuation exceeded drain timeout".into(),
+            ));
+        }
+        self.store.drain(remaining)?;
+
+        let stats = pool::evacuation::remove_with_limit_mbps(
+            self.pool.pool(),
+            device,
+            self.rebalance_throttle_mbps(),
+            |_copied, _total| {
+                if Instant::now() >= deadline {
+                    return Err(Error::ResourceExhausted(
+                        "device evacuation exceeded drain timeout".into(),
                     ));
                 }
-                if !self.store.stats()?.devices.iter().any(|d| d.id == device) {
-                    return Err(Error::NotFound);
-                }
-                Ok(DeviceOpOutcome {
-                    detail: format!(
-                        "Device {device} eligible for offline removal after agent drain"
-                    ),
-                    analysis: None,
-                    submitted: false,
-                })
-            }
-        }
+                Ok(())
+            },
+        )?;
+        Ok(DeviceOpOutcome {
+            detail: format!(
+                "Device {device} evacuated and removed at generation {} ({} chunks, {} bytes relocated across {} rows)",
+                stats.generation, stats.copied_chunks, stats.copied_bytes, stats.rows
+            ),
+            analysis: None,
+            submitted: true,
+        })
+    }
+}
+
+fn parse_drain_timeout(timeout_ms: Option<u64>) -> Result<Duration> {
+    match timeout_ms {
+        None => Ok(DEFAULT_DRAIN_TIMEOUT),
+        Some(0) => Err(Error::InvalidArgument(
+            "drain timeout_ms must be greater than zero".into(),
+        )),
+        Some(ms) if ms > MAX_DRAIN_TIMEOUT_MS => Err(Error::InvalidArgument(
+            format!("drain timeout_ms exceeds maximum ({MAX_DRAIN_TIMEOUT_MS})").into(),
+        )),
+        Some(ms) => Ok(Duration::from_millis(ms)),
     }
 }
 

@@ -15,6 +15,12 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::{StateCondition, StateMutation};
 use model::{ChunkId, Error, Result};
 
+pub(crate) fn matches_scim_user(user: &ScimUserRecord, identity: &Identity) -> bool {
+    user.external_id.as_deref() == Some(identity.subject.as_str())
+        || user.user_name == identity.subject
+        || (identity.email.is_some() && user.email == identity.email)
+}
+
 fn collect_effective_groups(user: &ScimUserRecord, all_groups: &[ScimGroupRecord]) -> Vec<String> {
     let mut groups = user.groups.clone();
     for grp in all_groups {
@@ -105,11 +111,7 @@ impl Authority {
         if users.is_empty() {
             return Ok(None);
         }
-        let matched = users.into_iter().find(|u| {
-            u.external_id.as_deref() == Some(identity.subject.as_str())
-                || u.user_name == identity.subject
-                || (identity.email.is_some() && u.email == identity.email)
-        });
+        let matched = users.into_iter().find(|u| matches_scim_user(u, identity));
         let Some(user) = matched else {
             return Ok(None);
         };
@@ -249,7 +251,9 @@ impl Authority {
             condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
             value: Some(records::encode(&record)?),
         }])
-        .await
+        .await?;
+        self.sts_cache.invalidate_all();
+        Ok(())
     }
 
     pub async fn set_scim_user_active(
@@ -275,6 +279,8 @@ impl Authority {
             condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
             value: Some(records::encode(&record)?),
         }])
-        .await
+        .await?;
+        self.sts_cache.invalidate_all();
+        Ok(())
     }
 }
