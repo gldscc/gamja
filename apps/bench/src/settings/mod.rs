@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::{env, ffi::OsString, path::PathBuf};
 
 pub const MAX_ITERATIONS: usize = 100_000;
-pub const USAGE: &str = "Usage: gamja-bench <NEW-directory> [--iterations N] [--bytes N] [--groups N]\n  [--range-bytes N] [--seed N] [--cache-bytes N] [--capacity-bytes N] [--json] [--native] [--vector-bench] [--kv-bench]\n\nSerial closed-loop native storage API benchmark (or ANN/Hybrid/MaxSim with --vector-bench, KV hotpath with --kv-bench) over a NEW regular sparse image.\nExisting paths are always refused. Real block devices, network and production SLOs are not measured.";
+pub const USAGE: &str = "Usage: gamja-bench <NEW-directory> [--iterations N] [--bytes N] [--groups N]\n  [--range-bytes N] [--seed N] [--cache-bytes N] [--capacity-bytes N] [--json] [--native] [--vector-bench] [--kv-bench] [--suite] [--filter all|vector|storage|table|s3]\n\nSerial closed-loop native storage API benchmark (or ANN/Hybrid/MaxSim with --vector-bench, KV hotpath with --kv-bench, full runtime hot-path suite with --suite) over a NEW regular sparse image.\nExisting paths are always refused. Real block devices, network and production SLOs are not measured.";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Settings {
@@ -25,6 +25,8 @@ pub struct Args {
     pub json: bool,
     pub vector_bench: bool,
     pub kv_bench: bool,
+    pub suite_bench: bool,
+    pub suite_filter: String,
 }
 
 pub fn arguments() -> Result<Option<Args>> {
@@ -54,6 +56,8 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Args>> {
     let mut json = false;
     let mut vector_bench = false;
     let mut kv_bench = false;
+    let mut suite_bench = false;
+    let mut suite_filter = "all".to_owned();
     let mut capacity_bytes = None;
     let mut i = 1;
     let mut seen = std::collections::BTreeSet::new();
@@ -66,6 +70,7 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Args>> {
             || option == "--native"
             || option == "--vector-bench"
             || option == "--kv-bench"
+            || option == "--suite"
         {
             if option == "--json" {
                 json = true;
@@ -73,6 +78,8 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Args>> {
                 vector_bench = true;
             } else if option == "--kv-bench" {
                 kv_bench = true;
+            } else if option == "--suite" {
+                suite_bench = true;
             }
             i += 1;
             continue;
@@ -86,6 +93,13 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Args>> {
             "--range-bytes" => range = Some(number(value)?),
             "--seed" => seed = number(value)?,
             "--cache-bytes" => metadata_cache_bytes = number(value)?,
+            "--filter" => {
+                let raw = value.to_str().ok_or("filter must be UTF-8")?;
+                if !matches!(raw, "all" | "vector" | "storage" | "table" | "s3") {
+                    return Err("filter must be one of: all, vector, storage, table, s3".into());
+                }
+                suite_filter = raw.to_owned();
+            }
             _ => return Err(USAGE.into()),
         }
         i += 2;
@@ -103,8 +117,9 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Args>> {
         concurrency: 1,
         rss_sample_interval_ms: 100,
     };
-    if vector_bench && kv_bench {
-        return Err("--vector-bench and --kv-bench are mutually exclusive".into());
+    let mode_count = usize::from(vector_bench) + usize::from(kv_bench) + usize::from(suite_bench);
+    if mode_count > 1 {
+        return Err("--vector-bench, --kv-bench, and --suite are mutually exclusive".into());
     }
     settings.validate()?;
     Ok(Some(Args {
@@ -113,6 +128,8 @@ fn parse(arguments: Vec<OsString>) -> Result<Option<Args>> {
         json,
         vector_bench,
         kv_bench,
+        suite_bench,
+        suite_filter,
     }))
 }
 impl Settings {

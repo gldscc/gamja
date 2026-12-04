@@ -25,22 +25,32 @@ pub(super) unsafe fn l2_squared_f32(a: &[f32], b: &[f32]) -> f32 {
     let mut offset = 0usize;
     let mut acc0 = vdupq_n_f32(0.0);
     let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
+    let mut acc3 = vdupq_n_f32(0.0);
 
-    while offset + 8 <= len {
-        // SAFETY: `offset + 8 <= len` keeps all 4-lane loads in bounds.
-        let (a0, a1, b0, b1) = unsafe {
+    while offset + 16 <= len {
+        // SAFETY: `offset + 16 <= len` keeps all four 4-lane loads in bounds.
+        let (a0, a1, a2, a3, b0, b1, b2, b3) = unsafe {
             (
                 vld1q_f32(ap.add(offset)),
                 vld1q_f32(ap.add(offset + 4)),
+                vld1q_f32(ap.add(offset + 8)),
+                vld1q_f32(ap.add(offset + 12)),
                 vld1q_f32(bp.add(offset)),
                 vld1q_f32(bp.add(offset + 4)),
+                vld1q_f32(bp.add(offset + 8)),
+                vld1q_f32(bp.add(offset + 12)),
             )
         };
         let d0 = vsubq_f32(a0, b0);
         let d1 = vsubq_f32(a1, b1);
+        let d2 = vsubq_f32(a2, b2);
+        let d3 = vsubq_f32(a3, b3);
         acc0 = vfmaq_f32(acc0, d0, d0);
         acc1 = vfmaq_f32(acc1, d1, d1);
-        offset += 8;
+        acc2 = vfmaq_f32(acc2, d2, d2);
+        acc3 = vfmaq_f32(acc3, d3, d3);
+        offset += 16;
     }
     while offset + 4 <= len {
         // SAFETY: `offset + 4 <= len` keeps the 4-lane loads in bounds.
@@ -49,7 +59,7 @@ pub(super) unsafe fn l2_squared_f32(a: &[f32], b: &[f32]) -> f32 {
         acc0 = vfmaq_f32(acc0, d0, d0);
         offset += 4;
     }
-    let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+    let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
     if offset < len {
         sum += l2_squared_f32_scalar(&a[offset..], &b[offset..]);
     }
@@ -64,20 +74,28 @@ pub(super) unsafe fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let mut offset = 0usize;
     let mut acc0 = vdupq_n_f32(0.0);
     let mut acc1 = vdupq_n_f32(0.0);
+    let mut acc2 = vdupq_n_f32(0.0);
+    let mut acc3 = vdupq_n_f32(0.0);
 
-    while offset + 8 <= len {
-        // SAFETY: `offset + 8 <= len` keeps all 4-lane loads in bounds.
-        let (a0, a1, b0, b1) = unsafe {
+    while offset + 16 <= len {
+        // SAFETY: `offset + 16 <= len` keeps all four 4-lane loads in bounds.
+        let (a0, a1, a2, a3, b0, b1, b2, b3) = unsafe {
             (
                 vld1q_f32(ap.add(offset)),
                 vld1q_f32(ap.add(offset + 4)),
+                vld1q_f32(ap.add(offset + 8)),
+                vld1q_f32(ap.add(offset + 12)),
                 vld1q_f32(bp.add(offset)),
                 vld1q_f32(bp.add(offset + 4)),
+                vld1q_f32(bp.add(offset + 8)),
+                vld1q_f32(bp.add(offset + 12)),
             )
         };
         acc0 = vfmaq_f32(acc0, a0, b0);
         acc1 = vfmaq_f32(acc1, a1, b1);
-        offset += 8;
+        acc2 = vfmaq_f32(acc2, a2, b2);
+        acc3 = vfmaq_f32(acc3, a3, b3);
+        offset += 16;
     }
     while offset + 4 <= len {
         // SAFETY: `offset + 4 <= len` keeps the 4-lane loads in bounds.
@@ -85,7 +103,7 @@ pub(super) unsafe fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
         acc0 = vfmaq_f32(acc0, a0, b0);
         offset += 4;
     }
-    let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+    let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
     if offset < len {
         sum += dot_f32_scalar(&a[offset..], &b[offset..]);
     }
@@ -98,21 +116,42 @@ pub(super) unsafe fn cosine_parts_f32(a: &[f32], b: &[f32]) -> (f32, f32, f32) {
     let ap = a.as_ptr();
     let bp = b.as_ptr();
     let mut offset = 0usize;
-    let mut dot_acc = vdupq_n_f32(0.0);
-    let mut na_acc = vdupq_n_f32(0.0);
-    let mut nb_acc = vdupq_n_f32(0.0);
+    let mut dot0 = vdupq_n_f32(0.0);
+    let mut dot1 = vdupq_n_f32(0.0);
+    let mut na0 = vdupq_n_f32(0.0);
+    let mut na1 = vdupq_n_f32(0.0);
+    let mut nb0 = vdupq_n_f32(0.0);
+    let mut nb1 = vdupq_n_f32(0.0);
 
+    while offset + 8 <= len {
+        // SAFETY: `offset + 8 <= len` keeps all four 4-lane loads in bounds.
+        let (a0, a1, b0, b1) = unsafe {
+            (
+                vld1q_f32(ap.add(offset)),
+                vld1q_f32(ap.add(offset + 4)),
+                vld1q_f32(bp.add(offset)),
+                vld1q_f32(bp.add(offset + 4)),
+            )
+        };
+        dot0 = vfmaq_f32(dot0, a0, b0);
+        dot1 = vfmaq_f32(dot1, a1, b1);
+        na0 = vfmaq_f32(na0, a0, a0);
+        na1 = vfmaq_f32(na1, a1, a1);
+        nb0 = vfmaq_f32(nb0, b0, b0);
+        nb1 = vfmaq_f32(nb1, b1, b1);
+        offset += 8;
+    }
     while offset + 4 <= len {
         // SAFETY: `offset + 4 <= len` keeps both 4-lane loads in bounds.
         let (va, vb) = unsafe { (vld1q_f32(ap.add(offset)), vld1q_f32(bp.add(offset))) };
-        dot_acc = vfmaq_f32(dot_acc, va, vb);
-        na_acc = vfmaq_f32(na_acc, va, va);
-        nb_acc = vfmaq_f32(nb_acc, vb, vb);
+        dot0 = vfmaq_f32(dot0, va, vb);
+        na0 = vfmaq_f32(na0, va, va);
+        nb0 = vfmaq_f32(nb0, vb, vb);
         offset += 4;
     }
-    let mut dot = vaddvq_f32(dot_acc);
-    let mut na = vaddvq_f32(na_acc);
-    let mut nb = vaddvq_f32(nb_acc);
+    let mut dot = vaddvq_f32(vaddq_f32(dot0, dot1));
+    let mut na = vaddvq_f32(vaddq_f32(na0, na1));
+    let mut nb = vaddvq_f32(vaddq_f32(nb0, nb1));
     for (&x, &y) in a[offset..].iter().zip(b[offset..].iter()) {
         dot += x * y;
         na += x * x;

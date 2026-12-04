@@ -11,11 +11,181 @@ use s3s::{
     dto::{ETag, ETagCondition, StreamingBlob},
 };
 use std::io::Write;
+struct InlineBytesStream {
+    bytes: Option<bytes::Bytes>,
+    _charge: parking_lot::Mutex<Box<dyn Send>>,
+}
+
+impl futures_util::Stream for InlineBytesStream {
+    type Item = std::io::Result<bytes::Bytes>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        std::task::Poll::Ready(self.bytes.take().map(Ok))
+    }
+}
+
 pub(crate) struct OpenedRead {
     pub(crate) read: contracts::shard::ReadReply,
     permit: tokio::sync::OwnedSemaphorePermit,
 }
+
+pub(crate) struct GetReadRequest {
+    pub(crate) dataset: DatasetId,
+    pub(crate) key: String,
+    pub(crate) range: Option<s3s::dto::Range>,
+    pub(crate) if_match: Option<ETagCondition>,
+    pub(crate) if_none_match: Option<ETagCondition>,
+}
+
+pub(crate) enum GetReadBody {
+    Inline {
+        bytes: bytes::Bytes,
+        charge: Option<Box<dyn Send>>,
+    },
+    Stream(Box<OpenedRead>),
+}
+
+pub(crate) struct PreparedGet {
+    pub(crate) meta: ObjectMeta,
+    pub(crate) full_size: u64,
+    pub(crate) range: std::ops::Range<u64>,
+    pub(crate) body: GetReadBody,
+}
+
 impl Gateway {
+    /// Opens a `GetObject` read and, for bounded bodies (`<= stream_buffer_bytes` or empty),
+    /// completes the payload copy inside the same blocking worker hop to eliminate a second
+    /// `spawn_blocking` dispatch and `frame_channel` allocation.
+    pub(crate) async fn open_get(&self, req: GetReadRequest) -> S3Result<PreparedGet> {
+        let permit = self.acquire_worker(true).await?;
+        let storage = self.state.storage.clone();
+        let inline_limit = self.state.config.limits.stream_buffer_bytes as u64;
+        let memory_reserve = self.state.config.admission.memory_reserve.clone();
+        crate::server::storage_task(move || {
+            let request = contracts::shard::ReadRequest {
+                dataset: req.dataset,
+                key: &req.key,
+                expected_version: None,
+            };
+            let read = contracts::shard::read(&storage, request)
+                .inspect_err(|error| read_failure("s3_read_select", 0, 0, error))
+                .map_err(storage_error)?;
+            let meta = read_meta(&read.object)?;
+            let etag = ETag::Strong(meta.etag.clone());
+            if req
+                .if_match
+                .as_ref()
+                .is_some_and(|condition| !condition_matches(condition, &etag))
+            {
+                return Err(s3s::s3_error!(PreconditionFailed));
+            }
+            if req
+                .if_none_match
+                .as_ref()
+                .is_some_and(|condition| condition_matches(condition, &etag))
+            {
+                return Err(s3s::s3_error!(NotModified));
+            }
+            let full_size = read.object.size;
+            let range = match req.range {
+                Some(range) => range
+                    .check(full_size)
+                    .map_err(|_| s3s::s3_error!(InvalidRange))?,
+                None => 0..full_size,
+            };
+            let length = range.end - range.start;
+            if length == 0 {
+                return Ok(PreparedGet {
+                    meta,
+                    full_size,
+                    range,
+                    body: GetReadBody::Inline {
+                        bytes: bytes::Bytes::new(),
+                        charge: None,
+                    },
+                });
+            }
+            if length <= inline_limit
+                && let Ok(len_usize) = usize::try_from(length)
+            {
+                let charge = match memory_reserve.as_ref() {
+                    Some(reserve) => Some(
+                        reserve(len_usize)
+                            .inspect_err(|error| {
+                                read_failure("s3_output_reservation", length, 0, error);
+                            })
+                            .map_err(storage_error)?,
+                    ),
+                    None => None,
+                };
+                let mut buf = Vec::with_capacity(len_usize);
+                let mut writer = LimitedWriter {
+                    inner: &mut buf,
+                    remaining: length,
+                };
+                if let Err(error) = read.body.copy(range.start, length, &mut writer) {
+                    read_failure(
+                        "s3_read_body",
+                        length,
+                        length.saturating_sub(writer.remaining),
+                        &error,
+                    );
+                    return Err(storage_error(error));
+                }
+                if writer.remaining != 0 {
+                    return Err(s3s::s3_error!(
+                        InternalError,
+                        "Storage returned truncated data"
+                    ));
+                }
+                drop(permit);
+                return Ok(PreparedGet {
+                    meta,
+                    full_size,
+                    range,
+                    body: GetReadBody::Inline {
+                        bytes: bytes::Bytes::from(buf),
+                        charge,
+                    },
+                });
+            }
+            Ok(PreparedGet {
+                meta,
+                full_size,
+                range,
+                body: GetReadBody::Stream(Box::new(OpenedRead { read, permit })),
+            })
+        })
+        .await
+        .map_err(|_| s3s::s3_error!(InternalError))?
+    }
+
+    pub(crate) fn finish_get_body(
+        &self,
+        body: GetReadBody,
+        offset: u64,
+        length: u64,
+    ) -> S3Result<StreamingBlob> {
+        match body {
+            GetReadBody::Inline {
+                bytes,
+                charge: None,
+            } => Ok(StreamingBlob::from(bytes)),
+            GetReadBody::Inline {
+                bytes,
+                charge: Some(charge),
+            } => Ok(StreamingBlob::wrap(InlineBytesStream {
+                bytes: Some(bytes),
+                _charge: parking_lot::Mutex::new(charge),
+            })),
+            GetReadBody::Stream(opened) => self.stream_read_body(*opened, offset, length),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) async fn open_with_meta(
         &self,
         dataset: DatasetId,

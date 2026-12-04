@@ -102,7 +102,7 @@ enum OutboxOp {
 enum QueuedOutboxItem {
     Object {
         dataset: DatasetId,
-        bucket: Option<String>,
+        bucket: Option<Arc<str>>,
         key: String,
         timestamp_ms: u64,
         seq: u64,
@@ -112,7 +112,7 @@ enum QueuedOutboxItem {
 }
 
 struct BucketNameCache {
-    buckets: ArcSwap<BTreeMap<DatasetId, String>>,
+    buckets: ArcSwap<BTreeMap<DatasetId, Arc<str>>>,
     write_lock: Mutex<()>,
     catalog: Option<Arc<dyn Directory + Send + Sync>>,
 }
@@ -124,7 +124,7 @@ impl BucketNameCache {
     ) -> Self {
         let mut map = BTreeMap::new();
         for (name, &ds) in initial {
-            map.insert(ds, name.clone());
+            map.insert(ds, Arc::<str>::from(name.as_str()));
         }
         Self {
             buckets: ArcSwap::from_pointee(map),
@@ -133,13 +133,13 @@ impl BucketNameCache {
         }
     }
 
-    fn try_get(&self, dataset: DatasetId) -> Option<String> {
+    fn try_get(&self, dataset: DatasetId) -> Option<Arc<str>> {
         self.buckets.load().get(&dataset).cloned()
     }
 
-    async fn resolve_async(&self, dataset: DatasetId) -> Option<String> {
+    async fn resolve_async(&self, dataset: DatasetId) -> Option<Arc<str>> {
         if let Some(name) = self.buckets.load().get(&dataset) {
-            return Some(name.clone());
+            return Some(Arc::clone(name));
         }
         let catalog = self.catalog.as_ref()?.clone();
         let listed = tokio::task::spawn_blocking(move || catalog.containers(ContainerKind::Bucket))
@@ -149,11 +149,11 @@ impl BucketNameCache {
         let _guard = self.write_lock.lock();
         let current = self.buckets.load();
         if let Some(name) = current.get(&dataset) {
-            return Some(name.clone());
+            return Some(Arc::clone(name));
         }
         let mut next = (**current).clone();
         for entry in listed {
-            next.insert(DatasetId(entry.dataset), entry.name);
+            next.insert(DatasetId(entry.dataset), Arc::<str>::from(entry.name));
         }
         let resolved = next.get(&dataset).cloned();
         self.buckets.store(Arc::new(next));
@@ -230,7 +230,7 @@ impl S3OutboxEmitter {
         let _guard = self.buckets.write_lock.lock();
         let mut next = (**self.buckets.buckets.load()).clone();
         for (name, &ds) in buckets {
-            next.insert(ds, name.clone());
+            next.insert(ds, Arc::<str>::from(name.as_str()));
         }
         self.buckets.buckets.store(Arc::new(next));
     }
@@ -282,10 +282,10 @@ impl S3OutboxEmitter {
         format!("s3-shield-{ts_ms:013}-{seq:06}")
     }
 
-    pub(crate) fn bucket_name(&self, dataset: DatasetId) -> String {
+    pub(crate) fn bucket_name(&self, dataset: DatasetId) -> Arc<str> {
         self.buckets
             .try_get(dataset)
-            .unwrap_or_else(|| format!("dataset-{}", dataset.0))
+            .unwrap_or_else(|| Arc::<str>::from(format!("dataset-{}", dataset.0)))
     }
 
     fn try_enqueue(&self, item: QueuedOutboxItem) {
@@ -457,9 +457,13 @@ fn build_cloud_event(
 }
 
 fn should_emit_key(key: &str) -> bool {
-    !key.is_empty()
-        && !key.starts_with(BRANCH_ENVELOPE_PREFIX)
-        && !key.chars().any(char::is_control)
+    if key.is_empty() || key.starts_with(BRANCH_ENVELOPE_PREFIX) {
+        return false;
+    }
+    if key.is_ascii() {
+        return key.as_bytes().iter().all(|&b| b >= 0x20 && b != 0x7f);
+    }
+    !key.chars().any(char::is_control)
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> String {

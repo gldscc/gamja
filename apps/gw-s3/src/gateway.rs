@@ -20,7 +20,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -120,6 +120,43 @@ async fn build_identity_authority(
     Ok(Some(auth::Authority::new(identity_state, auth_cfg).await?))
 }
 
+const MAX_GATEWAY_BUFFER_RESERVE_BYTES: usize = 64 * 1024 * 1024;
+
+struct GatewayMemoryCharge {
+    used: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for GatewayMemoryCharge {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::AcqRel);
+    }
+}
+
+fn bounded_gateway_memory_reserve(limit_bytes: usize) -> Arc<s3::MemoryReserve> {
+    let used = Arc::new(AtomicUsize::new(0));
+    Arc::new(move |bytes: usize| {
+        let mut cur = used.load(Ordering::Acquire);
+        loop {
+            let next = cur
+                .checked_add(bytes)
+                .filter(|&n| n <= limit_bytes)
+                .ok_or_else(|| {
+                    Error::ResourceExhausted("gateway staging memory reserve exhausted".into())
+                })?;
+            match used.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    return Ok(Box::new(GatewayMemoryCharge {
+                        used: Arc::clone(&used),
+                        bytes,
+                    }) as Box<dyn Send>);
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    })
+}
+
 async fn build_s3_config(
     config: &S3GatewayConfig,
     pipeline: &S3ObjectPipeline,
@@ -159,13 +196,19 @@ async fn build_s3_config(
     }
     s3_cfg.security.bucket_directory = Some(Arc::clone(&pipeline.catalog));
     s3_cfg.security.credentials = config.access.static_credentials.clone();
-    s3_cfg.security.credential_provider = Some(Arc::new(GatewayCredentialProvider {
+    s3_cfg.security.credential_provider = Some(Arc::new(GatewayCredentialProvider::new(
         authority,
-        static_credentials: s3_cfg.security.credentials.clone(),
-        quarantine: Arc::clone(&pipeline.quarantine),
-        writers: Arc::clone(&pipeline.writers),
-        shield: Arc::clone(&pipeline.shield),
-    }));
+        &s3_cfg.security.credentials,
+        Arc::clone(&pipeline.quarantine),
+        Arc::clone(&pipeline.writers),
+        Arc::clone(&pipeline.shield),
+    )));
+    let reserve_limit = usize::try_from(config.limits.stream.max_spool_bytes)
+        .unwrap_or(MAX_GATEWAY_BUFFER_RESERVE_BYTES)
+        .min(MAX_GATEWAY_BUFFER_RESERVE_BYTES);
+    if reserve_limit > 0 {
+        s3_cfg.admission.memory_reserve = Some(bounded_gateway_memory_reserve(reserve_limit));
+    }
     s3_cfg.limits.max_connections = config.limits.stream.max_connections;
     s3_cfg.limits.max_active_requests = config.limits.stream.max_active_requests;
     s3_cfg.limits.storage_workers = config.limits.stream.storage_workers;

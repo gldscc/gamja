@@ -151,13 +151,35 @@ impl RaBitQ4Quantizer {
         let scale = read_f32_le(meta, 8);
         let offset = read_f32_le(meta, 12);
 
-        let mut sum_qk = 0.0f32;
-        for (pair_idx, &byte) in code.iter().enumerate() {
-            let q0 = prepared.floats[2 * pair_idx];
-            let q1 = prepared.floats[2 * pair_idx + 1];
-            let k0 = (byte & 0x0F) as f32;
-            let k1 = (byte >> 4) as f32;
-            sum_qk += q0 * k0 + q1 * k1;
+        let mut acc_lo = [0.0f32; 8];
+        let mut acc_hi = [0.0f32; 8];
+        let (code_chunks, code_rem) = code.as_chunks::<8>();
+        let (q_chunks, q_rem) = prepared.floats.as_chunks::<16>();
+        for (cc, qc) in code_chunks.iter().zip(q_chunks.iter()) {
+            let mut k_lo = [0u8; 8];
+            let mut k_hi = [0u8; 8];
+            let mut q_lo = [0.0f32; 8];
+            let mut q_hi = [0.0f32; 8];
+            for i in 0..8 {
+                k_lo[i] = cc[i] & 0x0F;
+                k_hi[i] = cc[i] >> 4;
+                q_lo[i] = qc[2 * i];
+                q_hi[i] = qc[2 * i + 1];
+            }
+            for i in 0..8 {
+                acc_lo[i] += q_lo[i] * f32::from(k_lo[i]);
+            }
+            for i in 0..8 {
+                acc_hi[i] += q_hi[i] * f32::from(k_hi[i]);
+            }
+        }
+        let mut sum_qk = ((acc_lo[0] + acc_lo[1]) + (acc_lo[2] + acc_lo[3]))
+            + ((acc_lo[4] + acc_lo[5]) + (acc_lo[6] + acc_lo[7]))
+            + ((acc_hi[0] + acc_hi[1]) + (acc_hi[2] + acc_hi[3]))
+            + ((acc_hi[4] + acc_hi[5]) + (acc_hi[6] + acc_hi[7]));
+        let (q_pairs, _) = q_rem.as_chunks::<2>();
+        for (&byte, &[q0, q1]) in code_rem.iter().zip(q_pairs.iter()) {
+            sum_qk += q0 * f32::from(byte & 0x0F) + q1 * f32::from(byte >> 4);
         }
         let est_dot = offset * prepared.rabitq4_lut.sum_q() + scale * sum_qk;
         (est_dot, res_norm_sq, vec_norm_sq)
@@ -340,21 +362,46 @@ pub(crate) fn exact_4bit_dot_and_norm_sq(
     scale: f32,
     offset: f32,
 ) -> (f32, f32) {
-    let mut sum_qk = 0.0f32;
-    let mut sum_q = 0.0f32;
-    let mut sum_k = 0.0f32;
-    let mut sum_kk = 0.0f32;
-    for (pair_idx, block) in blocks.iter().enumerate() {
-        let byte = block.0[lane];
-        let k0 = (byte & 0x0F) as f32;
-        let k1 = (byte >> 4) as f32;
-        let q0 = rotated_query[2 * pair_idx];
-        let q1 = rotated_query[2 * pair_idx + 1];
-        sum_qk += q0 * k0 + q1 * k1;
-        sum_q += q0 + q1;
-        sum_k += k0 + k1;
-        sum_kk += k0 * k0 + k1 * k1;
+    assert!(lane < 32, "FastScanBlock32 lane out of bounds");
+    let mut qk_acc = [0.0f32; 8];
+    let mut q_acc = [0.0f32; 4];
+    let mut k_acc = [0u32; 4];
+    let mut kk_acc = [0u32; 4];
+    let (b_chunks, b_rem) = blocks.as_chunks::<4>();
+    let (q_chunks, q_rem) = rotated_query.as_chunks::<8>();
+    for (bc, qc) in b_chunks.iter().zip(q_chunks.iter()) {
+        for j in 0..4 {
+            let byte = bc[j].0[lane];
+            let k0_u = u32::from(byte & 0x0F);
+            let k1_u = u32::from(byte >> 4);
+            let k0 = k0_u as f32;
+            let k1 = k1_u as f32;
+            let q0 = qc[2 * j];
+            let q1 = qc[2 * j + 1];
+            qk_acc[2 * j] += q0 * k0;
+            qk_acc[2 * j + 1] += q1 * k1;
+            q_acc[j] += q0 + q1;
+            k_acc[j] += k0_u + k1_u;
+            kk_acc[j] += k0_u * k0_u + k1_u * k1_u;
+        }
     }
+    let mut sum_qk = ((qk_acc[0] + qk_acc[1]) + (qk_acc[2] + qk_acc[3]))
+        + ((qk_acc[4] + qk_acc[5]) + (qk_acc[6] + qk_acc[7]));
+    let mut sum_q = (q_acc[0] + q_acc[1]) + (q_acc[2] + q_acc[3]);
+    let mut sum_k_u = (k_acc[0] + k_acc[1]) + (k_acc[2] + k_acc[3]);
+    let mut sum_kk_u = (kk_acc[0] + kk_acc[1]) + (kk_acc[2] + kk_acc[3]);
+    let (q_pairs, _) = q_rem.as_chunks::<2>();
+    for (block, &[q0, q1]) in b_rem.iter().zip(q_pairs.iter()) {
+        let byte = block.0[lane];
+        let k0_u = u32::from(byte & 0x0F);
+        let k1_u = u32::from(byte >> 4);
+        sum_qk += q0 * (k0_u as f32) + q1 * (k1_u as f32);
+        sum_q += q0 + q1;
+        sum_k_u += k0_u + k1_u;
+        sum_kk_u += k0_u * k0_u + k1_u * k1_u;
+    }
+    let sum_k = sum_k_u as f32;
+    let sum_kk = sum_kk_u as f32;
     let padded_dim = (blocks.len() * 2) as f32;
     let dot_4bit = offset * sum_q + scale * sum_qk;
     let norm_r_hat_sq =

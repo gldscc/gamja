@@ -1,8 +1,17 @@
 //! Portable safe scalar vector distance, scoring, and FastScan32 LUT kernels.
+//!
+//! Uses exact fixed-size chunking (`as_chunks::<8>()` / `as_chunks::<16>()`) with
+//! independent lane accumulators so LLVM emits pipelined NEON/AVX2 FMA code with
+//! zero bounds checks and `#![forbid(unsafe_code)]`.
 
 #![forbid(unsafe_code)]
 
 use crate::{f16::f16_to_f32, fastscan::AlignedBlock32};
+
+#[inline]
+fn sum8_f32(acc: [f32; 8]) -> f32 {
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+}
 
 #[inline]
 pub(crate) fn finish_cosine_distance(dot: f32, norm_a_sq: f32, norm_b_sq: f32) -> f32 {
@@ -14,57 +23,103 @@ pub(crate) fn finish_cosine_distance(dot: f32, norm_a_sq: f32, norm_b_sq: f32) -
     1.0 - sim
 }
 
-pub(crate) fn l2_squared_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
-    let mut sum = 0.0f32;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+/// Safe auto-vectorized squared L2 distance using 8 independent `f32` accumulators.
+pub fn l2_squared_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0.0f32; 8];
+    let (a_chunks, a_rem) = a.as_chunks::<8>();
+    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        for i in 0..8 {
+            let d = ac[i] - bc[i];
+            acc[i] += d * d;
+        }
+    }
+    let mut sum = sum8_f32(acc);
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
         let d = x - y;
         sum += d * d;
     }
     sum
 }
 
-pub(crate) fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
-    let mut sum = 0.0f32;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+/// Safe auto-vectorized inner product using 8 independent `f32` accumulators.
+pub fn dot_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0.0f32; 8];
+    let (a_chunks, a_rem) = a.as_chunks::<8>();
+    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        for i in 0..8 {
+            acc[i] += ac[i] * bc[i];
+        }
+    }
+    let mut sum = sum8_f32(acc);
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
         sum += x * y;
     }
     sum
 }
 
-pub(crate) fn cosine_distance_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
+/// Safe auto-vectorized cosine distance using L1-tiled 8-accumulator `dot_f32_scalar` passes.
+pub fn cosine_distance_f32_scalar(a: &[f32], b: &[f32]) -> f32 {
     if a.is_empty() {
         return 1.0;
     }
+    const TILE: usize = 1024;
     let mut dot = 0.0f32;
     let mut na = 0.0f32;
     let mut nb = 0.0f32;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
+    for (at, bt) in a.chunks(TILE).zip(b.chunks(TILE)) {
+        dot += dot_f32_scalar(at, bt);
+        na += dot_f32_scalar(at, at);
+        nb += dot_f32_scalar(bt, bt);
     }
     finish_cosine_distance(dot, na, nb)
 }
 
 pub(crate) fn dot_i8_scalar(a: &[i8], b: &[i8]) -> i32 {
-    let mut sum = 0i32;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        sum += (x as i32) * (y as i32);
+    let mut acc = [0i32; 16];
+    let (a_chunks, a_rem) = a.as_chunks::<16>();
+    let (b_chunks, b_rem) = b.as_chunks::<16>();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        for i in 0..16 {
+            acc[i] += i32::from(ac[i]) * i32::from(bc[i]);
+        }
+    }
+    let mut sum: i32 = acc.into_iter().sum();
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
+        sum += i32::from(x) * i32::from(y);
     }
     sum
 }
 
 pub(crate) fn dot_f16_scalar(a: &[u16], b: &[u16]) -> f32 {
-    let mut sum = 0.0f32;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    let mut acc = [0.0f32; 8];
+    let (a_chunks, a_rem) = a.as_chunks::<8>();
+    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        for i in 0..8 {
+            acc[i] += f16_to_f32(ac[i]) * f16_to_f32(bc[i]);
+        }
+    }
+    let mut sum = sum8_f32(acc);
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
         sum += f16_to_f32(x) * f16_to_f32(y);
     }
     sum
 }
 
 pub(crate) fn l2_squared_f16_scalar(a: &[u16], b: &[u16]) -> f32 {
-    let mut sum = 0.0f32;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    let mut acc = [0.0f32; 8];
+    let (a_chunks, a_rem) = a.as_chunks::<8>();
+    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        for i in 0..8 {
+            let d = f16_to_f32(ac[i]) - f16_to_f32(bc[i]);
+            acc[i] += d * d;
+        }
+    }
+    let mut sum = sum8_f32(acc);
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
         let d = f16_to_f32(x) - f16_to_f32(y);
         sum += d * d;
     }
@@ -75,10 +130,24 @@ pub(crate) fn cosine_distance_f16_scalar(a: &[u16], b: &[u16]) -> f32 {
     if a.is_empty() {
         return 1.0;
     }
-    let mut dot = 0.0f32;
-    let mut na = 0.0f32;
-    let mut nb = 0.0f32;
-    for (&x, &y) in a.iter().zip(b.iter()) {
+    let mut dot_acc = [0.0f32; 8];
+    let mut na_acc = [0.0f32; 8];
+    let mut nb_acc = [0.0f32; 8];
+    let (a_chunks, a_rem) = a.as_chunks::<8>();
+    let (b_chunks, b_rem) = b.as_chunks::<8>();
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        for i in 0..8 {
+            let fx = f16_to_f32(ac[i]);
+            let fy = f16_to_f32(bc[i]);
+            dot_acc[i] += fx * fy;
+            na_acc[i] += fx * fx;
+            nb_acc[i] += fy * fy;
+        }
+    }
+    let mut dot = sum8_f32(dot_acc);
+    let mut na = sum8_f32(na_acc);
+    let mut nb = sum8_f32(nb_acc);
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
         let fx = f16_to_f32(x);
         let fy = f16_to_f32(y);
         dot += fx * fy;
@@ -89,10 +158,20 @@ pub(crate) fn cosine_distance_f16_scalar(a: &[u16], b: &[u16]) -> f32 {
 }
 
 pub(crate) fn hamming_binary_scalar(a: &[u8], b: &[u8]) -> u32 {
-    let mut count = 0u32;
-    let (a_chunks, a_rem) = a.as_chunks::<8>();
-    let (b_chunks, b_rem) = b.as_chunks::<8>();
-    for (x, y) in a_chunks.iter().zip(b_chunks.iter()) {
+    let mut acc = [0u32; 4];
+    let (a32, a_tail) = a.as_chunks::<32>();
+    let (b32, b_tail) = b.as_chunks::<32>();
+    for (ac, bc) in a32.iter().zip(b32.iter()) {
+        let (aw, _) = ac.as_chunks::<8>();
+        let (bw, _) = bc.as_chunks::<8>();
+        for i in 0..4 {
+            acc[i] += (u64::from_ne_bytes(aw[i]) ^ u64::from_ne_bytes(bw[i])).count_ones();
+        }
+    }
+    let mut count = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    let (a8, a_rem) = a_tail.as_chunks::<8>();
+    let (b8, b_rem) = b_tail.as_chunks::<8>();
+    for (x, y) in a8.iter().zip(b8.iter()) {
         count += (u64::from_ne_bytes(*x) ^ u64::from_ne_bytes(*y)).count_ones();
     }
     for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
@@ -106,12 +185,13 @@ fn fastscan32_lut_pair_into(
     chunk: &[u8; 32],
     lut_lo: &[u8; 16],
     lut_hi: &[u8; 16],
-    out_u32: &mut [u32],
+    out_u32: &mut [u32; 32],
 ) {
-    for (v, &b) in chunk.iter().enumerate() {
+    for i in 0..32 {
+        let b = chunk[i];
         let lo = (b & 0x0F) as usize;
         let hi = (b >> 4) as usize;
-        out_u32[v] += (lut_lo[lo] as u32) + (lut_hi[hi] as u32);
+        out_u32[i] += u32::from(lut_lo[lo]) + u32::from(lut_hi[hi]);
     }
 }
 
@@ -133,8 +213,9 @@ pub(crate) fn fastscan32_lut_scalar(
     );
     out_u32.fill(0);
     let (chunks, _) = packed_codes.as_chunks::<32>();
-    for (p, chunk) in chunks.iter().enumerate() {
-        fastscan32_lut_pair_into(chunk, &luts[2 * p], &luts[2 * p + 1], out_u32);
+    let (lut_pairs, _) = luts.as_chunks::<2>();
+    for (chunk, [lut_lo, lut_hi]) in chunks.iter().zip(lut_pairs.iter()) {
+        fastscan32_lut_pair_into(chunk, lut_lo, lut_hi, out_u32);
     }
 }
 
@@ -155,8 +236,9 @@ pub(crate) fn fastscan32_lut_blocks_scalar(
         "fastscan32_lut_blocks_scalar packed_blocks length mismatch"
     );
     out_u32.fill(0);
-    for (p, block) in packed_blocks.iter().enumerate() {
-        fastscan32_lut_pair_into(&block.0, &luts[2 * p], &luts[2 * p + 1], out_u32);
+    let (lut_pairs, _) = luts.as_chunks::<2>();
+    for (block, [lut_lo, lut_hi]) in packed_blocks.iter().zip(lut_pairs.iter()) {
+        fastscan32_lut_pair_into(&block.0, lut_lo, lut_hi, out_u32);
     }
 }
 
@@ -178,11 +260,15 @@ pub(crate) fn fastscan64_lut_scalar(
     );
     out_u32.fill(0);
     let (chunks, _) = packed_codes.as_chunks::<32>();
-    for p in 0..num_pairs {
-        let lut_lo = &luts[2 * p];
-        let lut_hi = &luts[2 * p + 1];
-        fastscan32_lut_pair_into(&chunks[2 * p], lut_lo, lut_hi, &mut out_u32[..32]);
-        fastscan32_lut_pair_into(&chunks[2 * p + 1], lut_lo, lut_hi, &mut out_u32[32..]);
+    let (chunk_pairs, _) = chunks.as_chunks::<2>();
+    let (lut_pairs, _) = luts.as_chunks::<2>();
+    let (out_halves, _) = out_u32.as_chunks_mut::<32>();
+    let [out_lo, out_hi] = out_halves else {
+        return;
+    };
+    for ([c_lo, c_hi], [lut_lo, lut_hi]) in chunk_pairs.iter().zip(lut_pairs.iter()) {
+        fastscan32_lut_pair_into(c_lo, lut_lo, lut_hi, out_lo);
+        fastscan32_lut_pair_into(c_hi, lut_lo, lut_hi, out_hi);
     }
 }
 
@@ -209,11 +295,15 @@ pub(crate) fn fastscan64_lut_blocks_scalar(
         "fastscan64_lut_blocks_scalar blocks_hi length mismatch"
     );
     out_u32.fill(0);
-    for p in 0..num_pairs {
-        let lut_lo = &luts[2 * p];
-        let lut_hi = &luts[2 * p + 1];
-        fastscan32_lut_pair_into(&blocks_lo[p].0, lut_lo, lut_hi, &mut out_u32[..32]);
-        fastscan32_lut_pair_into(&blocks_hi[p].0, lut_lo, lut_hi, &mut out_u32[32..]);
+    let (lut_pairs, _) = luts.as_chunks::<2>();
+    let (out_halves, _) = out_u32.as_chunks_mut::<32>();
+    let [out_lo, out_hi] = out_halves else {
+        return;
+    };
+    for ((lo, hi), [lut_lo, lut_hi]) in blocks_lo.iter().zip(blocks_hi.iter()).zip(lut_pairs.iter())
+    {
+        fastscan32_lut_pair_into(&lo.0, lut_lo, lut_hi, out_lo);
+        fastscan32_lut_pair_into(&hi.0, lut_lo, lut_hi, out_hi);
     }
 }
 
@@ -230,12 +320,8 @@ pub(crate) fn fastscan32_lut_blocks_batch_scalar(
         out.fill(0);
     }
     for (p, block) in packed_blocks.iter().enumerate() {
-        for (v, &b) in block.0.iter().enumerate() {
-            let lo = (b & 0x0F) as usize;
-            let hi = (b >> 4) as usize;
-            for (q, lut) in luts.iter().enumerate() {
-                out_u32[q][v] += (lut[2 * p][lo] as u32) + (lut[2 * p + 1][hi] as u32);
-            }
+        for (lut, out) in luts.iter().zip(out_u32.iter_mut()) {
+            fastscan32_lut_pair_into(&block.0, &lut[2 * p], &lut[2 * p + 1], out);
         }
     }
 }

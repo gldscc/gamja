@@ -4,6 +4,7 @@ mod kv;
 mod memory;
 mod metrics;
 mod settings;
+mod suite;
 mod vector;
 mod workload;
 
@@ -45,6 +46,15 @@ fn main() -> ExitCode {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 kv::human(&report);
+            }
+            Ok(report.errors == 0)
+        }
+        Some(args) if args.suite_bench => {
+            let report = suite::run(&args)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                suite::human(&report);
             }
             Ok(report.errors == 0)
         }

@@ -77,7 +77,11 @@ struct OutboxPreparingPut {
 
 impl PreparingPut for OutboxPreparingPut {
     fn feed(&mut self, bytes: &[u8]) -> Result<()> {
-        if self.shield.is_some() {
+        if self
+            .shield
+            .as_ref()
+            .is_some_and(|h| h.detector.is_enabled())
+        {
             self.probe.observe(bytes);
         }
         self.inner.feed(bytes)
@@ -156,9 +160,10 @@ impl ObjectService for OutboxObjectService {
         key: &str,
         bytes: usize,
     ) -> Result<Option<PutPreparation>> {
-        let existed_before = self.is_overwrite_before_put(dataset, key, ObjectCondition::Any);
         match self.inner.clone().prepare_put(dataset, key, bytes)? {
             Some(PutPreparation::Ingest(prep)) => {
+                let existed_before =
+                    self.is_overwrite_before_put(dataset, key, ObjectCondition::Any);
                 Ok(Some(PutPreparation::Ingest(Box::new(OutboxPreparingPut {
                     inner: prep,
                     emitter: Arc::clone(&self.emitter),
@@ -202,7 +207,11 @@ impl ObjectService for OutboxObjectService {
     ) -> Result<ObjectInfo> {
         let is_overwrite = self.is_overwrite_before_put(dataset, key, condition);
         let mut magic_probe = ShieldSampleProbe::new();
-        if self.shield.is_some() {
+        if self
+            .shield
+            .as_ref()
+            .is_some_and(|h| h.detector.is_enabled())
+        {
             magic_probe.observe(input.as_slice());
         }
         let info = self

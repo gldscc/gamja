@@ -18,36 +18,25 @@ pub(crate) async fn get(
     {
         return Err(s3s::s3_error!(NotImplemented));
     }
-    let (opened, meta) = gateway.open_with_meta(dataset, req.input.key).await?;
+    let had_range = req.input.range.is_some();
+    let prepared = gateway
+        .open_get(super::io::GetReadRequest {
+            dataset,
+            key: req.input.key,
+            range: req.input.range,
+            if_match: req.input.if_match,
+            if_none_match: req.input.if_none_match,
+        })
+        .await?;
+    let meta = prepared.meta;
     let etag = ETag::Strong(meta.etag);
-    if req
-        .input
-        .if_match
-        .as_ref()
-        .is_some_and(|condition| !condition_matches(condition, &etag))
-    {
-        return Err(s3s::s3_error!(PreconditionFailed));
-    }
-    if req
-        .input
-        .if_none_match
-        .as_ref()
-        .is_some_and(|condition| condition_matches(condition, &etag))
-    {
-        return Err(s3s::s3_error!(NotModified));
-    }
-    let full = opened.read.object.size;
-    let range = match req.input.range {
-        Some(range) => range
-            .check(full)
-            .map_err(|_| s3s::s3_error!(InvalidRange))?,
-        None => 0..full,
-    };
+    let full = prepared.full_size;
+    let range = prepared.range;
     let length = range.end - range.start;
     let content_encoding =
         super::encoding::normalize(req.input.response_content_encoding.as_deref(), false)?
             .or(meta.content_encoding);
-    let body = gateway.stream_read_body(opened, range.start, length)?;
+    let body = gateway.finish_get_body(prepared.body, range.start, length)?;
     let mut response = S3Response::new(GetObjectOutput {
         body: Some(body),
         content_length: Some(length as i64),
@@ -89,7 +78,7 @@ pub(crate) async fn get(
             .flatten(),
         ..Default::default()
     });
-    if req.input.range.is_some() {
+    if had_range {
         response.status = Some(http::StatusCode::PARTIAL_CONTENT);
         response.output.content_range =
             Some(format!("bytes {}-{}/{}", range.start, range.end - 1, full));

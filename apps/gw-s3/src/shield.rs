@@ -7,7 +7,9 @@ use contracts::shield::{COMPRESS_SAMPLE_BYTES, ShieldDetector, estimate_compress
 use model::{CachePadded, DatasetId, Result};
 use parking_lot::Mutex;
 use std::{
+    borrow::Borrow,
     collections::{HashMap, VecDeque},
+    hash::{Hash, Hasher},
     io::Read,
     sync::Arc,
     time::{Duration, Instant},
@@ -175,6 +177,51 @@ fn writer_shard_index(bucket: &str, key: &str) -> usize {
     (hash as usize) & (WRITER_SHARDS - 1)
 }
 
+trait WriterKeyRef {
+    fn parts(&self) -> (&str, &str);
+}
+
+impl PartialEq for dyn WriterKeyRef + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn WriterKeyRef + '_ {}
+
+impl Hash for dyn WriterKeyRef + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct WriterKey(String, String);
+
+impl Hash for WriterKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.parts().hash(state);
+    }
+}
+
+impl WriterKeyRef for WriterKey {
+    fn parts(&self) -> (&str, &str) {
+        (&self.0, &self.1)
+    }
+}
+
+impl<'a> WriterKeyRef for (&'a str, &'a str) {
+    fn parts(&self) -> (&str, &str) {
+        (self.0, self.1)
+    }
+}
+
+impl<'a> Borrow<dyn WriterKeyRef + 'a> for WriterKey {
+    fn borrow(&self) -> &(dyn WriterKeyRef + 'a) {
+        self
+    }
+}
+
 struct WriterEntry {
     principal: String,
     recorded_at: Instant,
@@ -183,15 +230,23 @@ struct WriterEntry {
 
 #[derive(Default)]
 struct WriterShard {
-    entries: HashMap<(String, String), WriterEntry>,
-    order: VecDeque<(u64, (String, String))>,
+    entries: HashMap<WriterKey, WriterEntry>,
+    order: VecDeque<(u64, WriterKey)>,
     next_seq: u64,
+    oldest_recorded_at: Option<Instant>,
 }
 
 impl WriterShard {
     fn prune_expired(&mut self, now: Instant) {
+        if !self
+            .oldest_recorded_at
+            .is_some_and(|oldest| now.saturating_duration_since(oldest) > WRITER_TTL)
+        {
+            return;
+        }
         self.entries
             .retain(|_, entry| now.saturating_duration_since(entry.recorded_at) <= WRITER_TTL);
+        self.oldest_recorded_at = self.entries.values().map(|e| e.recorded_at).min();
         if self.order.len() > MAX_WRITERS_PER_SHARD.saturating_mul(2) {
             self.order
                 .retain(|(seq, k)| self.entries.get(k).is_some_and(|e| e.seq == *seq));
@@ -208,8 +263,9 @@ impl WriterShard {
     fn record_at(&mut self, bucket: &str, key: &str, principal: &str, now: Instant) {
         self.prune_expired(now);
 
-        let composite_key = (bucket.to_owned(), key.to_owned());
-        if !self.entries.contains_key(&composite_key) {
+        let lookup = (bucket, key);
+        let lookup_ref: &dyn WriterKeyRef = &lookup;
+        if !self.entries.contains_key(lookup_ref) {
             while self.entries.len() >= MAX_WRITERS_PER_SHARD {
                 let Some((seq, oldest_key)) = self.order.pop_front() else {
                     break;
@@ -226,6 +282,7 @@ impl WriterShard {
 
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
+        let composite_key = WriterKey(bucket.to_owned(), key.to_owned());
         self.entries.insert(
             composite_key.clone(),
             WriterEntry {
@@ -234,6 +291,7 @@ impl WriterShard {
                 seq,
             },
         );
+        self.oldest_recorded_at = Some(self.oldest_recorded_at.map_or(now, |o| o.min(now)));
         self.order.push_back((seq, composite_key));
         if self.order.len() > MAX_WRITERS_PER_SHARD.saturating_mul(2) {
             self.order
@@ -242,7 +300,15 @@ impl WriterShard {
     }
 
     fn take_at(&mut self, bucket: &str, key: &str, now: Instant) -> Option<String> {
-        let entry = self.entries.remove(&(bucket.to_owned(), key.to_owned()))?;
+        if self.entries.is_empty() {
+            return None;
+        }
+        let lookup = (bucket, key);
+        let lookup_ref: &dyn WriterKeyRef = &lookup;
+        let entry = self.entries.remove(lookup_ref)?;
+        if self.entries.is_empty() {
+            self.oldest_recorded_at = None;
+        }
         if now.saturating_duration_since(entry.recorded_at) > WRITER_TTL {
             return None;
         }
