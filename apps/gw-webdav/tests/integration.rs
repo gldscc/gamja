@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used)]
+#![allow(clippy::disallowed_types)]
 use auth::user::storage::{PropertyStorage, Storage};
 use bytes::Bytes;
 use contracts::{

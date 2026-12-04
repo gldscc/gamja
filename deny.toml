@@ -34,6 +34,15 @@ wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
 
+[[bans.deny]]
+crate = "reqwest"
+reason = "Use transport::http_client (hyper + rustls) instead of reqwest to keep the TLS and HTTP stack unified."
+
+[[bans.deny]]
+crate = "percent-encoding"
+wrappers = ["axum", "dav-server", "form_urlencoded", "tonic", "url"]
+reason = "Use model::encoding in Gamja crates instead of adding direct percent-encoding dependencies."
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

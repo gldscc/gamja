@@ -1,4 +1,5 @@
 //! Thread-safe in-memory [`FilesPort`](crate::files::FilesPort) fake for tests.
+#![allow(clippy::disallowed_types)]
 
 mod ext_ports;
 mod io_port;

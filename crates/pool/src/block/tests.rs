@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use super::*;
 use crate::{Pool, test_support::create_image};
 use contracts::block::VolumeLayout;

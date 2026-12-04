@@ -11,6 +11,8 @@ use crate::Pool;
 use arc_swap::ArcSwap;
 use model::{CachePadded, DatasetId, Error, Result};
 use placement::MediaClass;
+#[allow(clippy::disallowed_types)]
+// Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
 use std::{
     collections::BTreeSet,
     fs,
@@ -127,7 +129,11 @@ pub struct MicroStoreRouter {
     config: MicroStoreConfig,
     image_capacity: u64,
     next_shard_id: CachePadded<AtomicU32>,
+    #[allow(clippy::disallowed_types)]
+    // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
     registered_disks: Mutex<BTreeSet<String>>,
+    #[allow(clippy::disallowed_types)]
+    // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
     add_lock: Mutex<()>,
 }
 
@@ -173,7 +179,9 @@ impl MicroStoreRouter {
             config,
             image_capacity,
             next_shard_id: CachePadded::new(AtomicU32::new(next_id)),
+            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
             registered_disks: Mutex::new(seen_disks),
+            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for MicroStoreRouter disk mutation.
             add_lock: Mutex::new(()),
         })
     }

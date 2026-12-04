@@ -1,4 +1,5 @@
 //! Unit tests for `BranchName`/`AsOfMs` parsing, validation, and Dynamo/Vector branch routing.
+#![allow(clippy::disallowed_types)]
 
 use crate::{
     branch::{TableBranchPort, parse_table_branch_context},

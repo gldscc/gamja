@@ -1,5 +1,6 @@
 //! Real multi-node TCP/mTLS end-to-end, SIGKILL catch-up, Tier 1 fault-injection,
 //! Tier 2 `RS(2,1)` / `LRC(12,2,2)` repair, auto-seal, and orphan GC durability tests.
+#![allow(clippy::disallowed_methods)]
 
 use super::{ProcessGuard, env_cfg, free_addrs, gid, http_get, make_target, rid, sid, sign_leaf};
 use contracts::{

@@ -9,6 +9,8 @@ use crate::{
     Error, Result, Store, Transaction,
     fault::{WritePhase, must_fence},
 };
+#[allow(clippy::disallowed_types)]
+// Deliberate fail-closed panic fences for checkpoint & replication gates.
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU8, AtomicU64, Ordering},
@@ -115,7 +117,9 @@ impl ApprovalJournal {
             order: AtomicU64::new(checkpoint_order.max(last_replayed)),
             term: AtomicU64::new(checkpoint_term.max(last_replayed_term)),
             visible: visible.map(AtomicU64::new),
+            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for journal checkpointing.
             checkpoint: Mutex::new(()),
+            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for replication ordering.
             replication_gate: Mutex::new(()),
         })
     }

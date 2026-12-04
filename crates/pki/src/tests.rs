@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 use super::*;
 use rustls::pki_types::{ServerName, UnixTime};
 use std::{

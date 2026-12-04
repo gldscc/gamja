@@ -13,6 +13,8 @@ use contracts::replication::{
     AuthorityTerm, MAX_REPLICAS_PER_GROUP, PeerStatus, ReplicaGroupId, ReplicaId, quorum_size,
 };
 use model::{Error, OrderedMutex, Result};
+#[allow(clippy::disallowed_types)]
+// Deliberate fail-closed panic fence + Condvar coordination.
 use std::{
     collections::BTreeSet,
     sync::{
@@ -25,6 +27,8 @@ use std::{
 /// Tier 1 Quorum coordinator attached to a Primary approval runtime (`pool::approval::Runtime`).
 pub struct QuorumCoordinator {
     pub(super) shared: Arc<SharedState>,
+    #[allow(clippy::disallowed_types)]
+    // Deliberate fail-closed panic fence for quorum worker handles.
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -96,6 +100,7 @@ impl QuorumCoordinator {
 
         Ok(Arc::new(Self {
             shared,
+            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for quorum worker handles.
             workers: Mutex::new(handles),
         }))
     }

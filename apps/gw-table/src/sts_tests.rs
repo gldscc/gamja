@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::disallowed_types)]
 use crate::{
     TableGatewayConfig,
     auth_sigv4::SigV4Verifier,
@@ -33,7 +34,7 @@ use std::{
     collections::BTreeMap,
     net::SocketAddr,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -252,10 +253,7 @@ mod rs256 {
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
+    model::time::now_secs()
 }
 fn form_enc(ps: &[(&str, &str)]) -> Vec<u8> {
     let pct = |s: &str| {

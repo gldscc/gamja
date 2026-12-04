@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 use crate::replication_support::*;
 use crate::support::{create_image, pattern_bytes};
 use contracts::files::{FileKind, FileSetAttributes};

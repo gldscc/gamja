@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 use ::model::{ChunkId, DatasetId, Error, OperationDecision, OperationId, PreparedReceipt, Result};
 use contracts::BlobPort;
 use std::{

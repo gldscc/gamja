@@ -16,7 +16,7 @@ use std::{
     collections::BTreeMap,
     io::{Read, Write},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -197,10 +197,7 @@ impl StateStore for TestStateStore {
 }
 
 fn amz_date_now() -> String {
-    let s = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let s = model::time::now_secs();
     let (days, rem) = ((s / 86_400) as i64, s % 86_400);
     let (h, m, sc) = (rem / 3600, (rem % 3600) / 60, rem % 60);
     let z = days + 719_468;

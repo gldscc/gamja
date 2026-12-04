@@ -240,6 +240,7 @@ fn scan_multi_partition(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_types)]
 mod tests {
     use super::*;
     use crate::test_support::{

@@ -53,6 +53,8 @@ pub(crate) struct BlankDevice(Physical);
 pub(crate) use io::read_syscalls;
 #[cfg(test)]
 use std::fs::File;
+#[allow(clippy::disallowed_types)]
+// Deliberate fail-closed panic fences for device header cache & snapshot reader.
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -93,6 +95,7 @@ impl HeaderEntries {
         self.entries[0] = identity;
     }
 }
+#[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for segment header cache.
 type HeaderCache = Mutex<HeaderEntries>;
 struct Device {
     physical: Physical,
@@ -183,6 +186,7 @@ impl HealthState {
 }
 
 struct ReaderState {
+    #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for snapshot reader.
     reader: Mutex<Option<SnapshotReader>>,
     pins: Arc<AtomicUsize>,
     scratch_serial: Arc<AtomicU64>,
@@ -191,6 +195,7 @@ struct ReaderState {
 impl ReaderState {
     fn new() -> Self {
         Self {
+            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for snapshot reader.
             reader: Mutex::new(None),
             pins: Arc::new(AtomicUsize::new(0)),
             scratch_serial: Arc::new(AtomicU64::new(1)),

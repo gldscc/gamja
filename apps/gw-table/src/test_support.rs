@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use crate::{
     admission::TableAdmissionController,
     auth_sigv4::{SigV4Credentials, SigV4Verifier, sign_v4},
@@ -27,7 +28,7 @@ use std::{
     collections::BTreeMap,
     net::SocketAddr,
     sync::{Arc, Condvar, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -582,12 +583,7 @@ pub async fn http_post_json(
         body.len()
     );
     if let Some(service) = svc {
-        let dt = format_amz_date(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-        );
+        let dt = format_amz_date(model::time::now_secs());
         let az = sign_v4(
             SigV4Credentials {
                 access_key: TEST_AK,

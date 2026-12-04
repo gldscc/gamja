@@ -26,16 +26,19 @@ pub fn to_unix_parts(t: SystemTime) -> (u64, u32) {
 }
 
 /// Current UNIX timestamp in milliseconds.
+#[allow(clippy::disallowed_methods)] // Canonical wall-clock SSOT implementation.
 pub fn now_ms() -> u64 {
     to_unix_ms(SystemTime::now())
 }
 
 /// Current UNIX timestamp in seconds.
+#[allow(clippy::disallowed_methods)] // Canonical wall-clock SSOT implementation.
 pub fn now_secs() -> u64 {
     to_unix_secs(SystemTime::now())
 }
 
 /// Current UNIX timestamp as `(seconds, subsec_nanos)`.
+#[allow(clippy::disallowed_methods)] // Canonical wall-clock SSOT implementation.
 pub fn now_parts() -> (u64, u32) {
     to_unix_parts(SystemTime::now())
 }

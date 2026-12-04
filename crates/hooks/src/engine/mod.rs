@@ -24,6 +24,7 @@ use contracts::events::{
 };
 use model::time::now_ms;
 use state::{EngineState, RegisteredHook};
+#[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for HookEngine state.
 use std::sync::{Arc, Mutex, atomic::AtomicU64};
 use tokio::sync::Semaphore;
 use transport::http_client::{HttpClient, HttpClientConfig, TlsMode};
@@ -33,6 +34,7 @@ use transport::http_client::{HttpClient, HttpClientConfig, TlsMode};
 pub struct HookEngine {
     pub(super) config: HookDispatcherConfig,
     pub(super) http: HttpClient,
+    #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for HookEngine state.
     state: Arc<Mutex<EngineState>>,
     pub(super) seq: Arc<AtomicU64>,
 }
@@ -52,6 +54,7 @@ impl HookEngine {
         Ok(Self {
             config,
             http,
+            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for HookEngine state.
             state: Arc::new(Mutex::new(EngineState::default())),
             seq: Arc::new(AtomicU64::new(1)),
         })

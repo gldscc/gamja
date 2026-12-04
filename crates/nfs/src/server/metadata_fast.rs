@@ -418,6 +418,7 @@ fn verify_handle(bytes: &[u8], secret: &[u8; 32], export: [u8; 16]) -> Result<Ha
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_types)]
 mod tests {
     use super::*;
     use crate::server::{

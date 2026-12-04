@@ -1,4 +1,5 @@
 //! Real-process `SIGKILL` crash recovery and shared-approval linearizability tests.
+#![allow(clippy::disallowed_methods)]
 
 use super::{ProcessGuard, base_cfg, free_addrs};
 use contracts::{

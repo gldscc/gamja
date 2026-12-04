@@ -3,6 +3,8 @@ use ::model::{CachePadded, CommittedObject, DatasetId, OperationDecision, Prepar
 use contracts::files::{FileAttributes, FileKind, FileTime};
 use contracts::{BlobPort, NamespacePort};
 use kv::Database;
+#[allow(clippy::disallowed_types)]
+// Deliberate fail-closed panic fences for filesystem inode/namespace locks.
 use std::{
     collections::HashMap,
     sync::{
@@ -13,6 +15,7 @@ use std::{
 
 pub(crate) const OPENED_SHARDS: usize = 16;
 
+#[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fences for filesystem inode/namespace locks.
 pub(crate) struct FsLocks {
     pub(crate) inodes: [CachePadded<RwLock<()>>; 64],
     pub(crate) opened: [CachePadded<Mutex<HashMap<u64, u32>>>; OPENED_SHARDS],
@@ -22,6 +25,7 @@ pub(crate) struct FsLocks {
 }
 
 impl FsLocks {
+    #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fences for filesystem inode/namespace locks.
     fn new() -> Self {
         Self {
             inodes: std::array::from_fn(|_| CachePadded::new(RwLock::new(()))),
@@ -82,6 +86,7 @@ impl<M, B> FileSystem<M, B> {
     }
 
     #[inline]
+    #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for opened-inode shards.
     pub(crate) fn opened_shard(&self, inode: u64) -> &Mutex<HashMap<u64, u32>> {
         &self.locks.opened[(inode as usize) & (OPENED_SHARDS - 1)]
     }
@@ -481,6 +486,7 @@ mod tests {
     use std::thread;
 
     #[test]
+    #[allow(clippy::disallowed_types)]
     fn concurrent_multi_inode_open_close_across_all_16_shards() {
         assert_eq!(
             std::mem::align_of::<CachePadded<RwLock<()>>>(),

@@ -2,6 +2,8 @@
 
 use arc_swap::ArcSwapOption;
 use model::{Error, Result};
+#[allow(clippy::disallowed_types)]
+// Deliberate fail-closed panic fence for SlotWindow CoW serialization.
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -79,6 +81,8 @@ pub(crate) struct SlotWindow<T> {
     store: Arc<Store>,
     occupied: AtomicUsize,
     inner: ArcSwapOption<AllocatedSlots<T>>,
+    #[allow(clippy::disallowed_types)]
+    // Deliberate fail-closed panic fence for SlotWindow CoW serialization.
     write_lock: Mutex<()>,
     label: &'static str,
 }
@@ -91,6 +95,7 @@ impl<T> SlotWindow<T> {
             store,
             occupied: AtomicUsize::new(0),
             inner: ArcSwapOption::from_pointee(allocated),
+            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for SlotWindow CoW serialization.
             write_lock: Mutex::new(()),
             label,
         })
@@ -102,6 +107,7 @@ impl<T> SlotWindow<T> {
             store,
             occupied: AtomicUsize::new(0),
             inner: ArcSwapOption::empty(),
+            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for SlotWindow CoW serialization.
             write_lock: Mutex::new(()),
             label,
         }

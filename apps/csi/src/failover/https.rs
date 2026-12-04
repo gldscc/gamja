@@ -158,6 +158,7 @@ fn client_error(failure: &'static str, err: HttpClientError) -> Error {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

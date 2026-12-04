@@ -1,13 +1,18 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+too-many-arguments-threshold = 7
 
 disallowed-types = [
   { path = "std::sync::mpsc::SyncSender", reason = "Use tokio::sync::mpsc in async paths to avoid blocking Tokio worker threads; annotate genuine sync-only bridges with #[allow(clippy::disallowed_types)]." },
+  { path = "std::sync::Mutex", reason = "Use parking_lot::Mutex; annotate deliberate fail-closed panic fences with #[allow(clippy::disallowed_types)]." },
+  { path = "std::sync::RwLock", reason = "Use parking_lot::RwLock; annotate deliberate fail-closed panic fences with #[allow(clippy::disallowed_types)]." },
 ]
 
 disallowed-methods = [
   { path = "std::fs::read", reason = "Use model::fs::read_bounded or model::fs::read_text to enforce OOM size bounds" },
   { path = "std::fs::read_to_string", reason = "Use model::fs::read_bounded or model::fs::read_text to enforce OOM size bounds" },
+  { path = "std::fs::write", reason = "Use model::fs::atomic_write for crash-safe durability" },
+  { path = "std::time::SystemTime::now", reason = "Use model::time::now_ms or model::time::now_secs" },
   { path = "std::sync::mpsc::sync_channel", reason = "Use tokio::sync::mpsc::channel in async paths; annotate genuine sync-only bridges with #[allow(clippy::disallowed_methods)]." },
   { path = "std::thread::sleep", reason = "Use tokio::time::sleep in async paths; annotate dedicated OS-thread backoff loops with #[allow(clippy::disallowed_methods)]." },
   { path = "tokio::net::TcpListener::accept", reason = "Use streaming::net::accept_resilient so transient accept/nodelay errors never crash server loops." },

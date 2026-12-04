@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 use super::common::{
     MockAgentAdmin, audit_verified, build_single_node_cluster, build_three_node_cluster, de,
     enroll_peer, free_port, group_id, http_get_plain, mk_admin, mk_agent_record, mk_group, rep_u16,

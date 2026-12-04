@@ -355,6 +355,7 @@ fn apply_set_flags(profile: &mut ContextProfile, args: &[OsString]) -> Result<bo
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

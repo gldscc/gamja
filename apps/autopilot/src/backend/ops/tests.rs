@@ -1,4 +1,5 @@
 //! Unit tests for Tier-1/Tier-2 OCP command handlers, maintenance guards, and promote resolution.
+#![allow(clippy::disallowed_types)]
 
 use super::{
     ActionCommand, CommandContext, ControllerOpsPort, MaintenanceCheck, TIER1_DEFAULT_ACTOR,

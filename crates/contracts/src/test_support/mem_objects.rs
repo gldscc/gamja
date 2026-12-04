@@ -1,4 +1,5 @@
 //! Thread-safe in-memory [`ObjectService`] and [`ObjectPublication`] fake for tests.
+#![allow(clippy::disallowed_types)]
 
 use crate::{ObjectPublication, ObjectService, branch::BRANCH_ENVELOPE_PREFIX};
 use model::{

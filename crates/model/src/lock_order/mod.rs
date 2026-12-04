@@ -1,5 +1,8 @@
 //! Compile-time lock-level wrappers with debug-only strict ascending hierarchy checks.
 
+// OrderedMutex/OrderedRwLock wrap std::sync::{Mutex, RwLock} to preserve fail-closed
+// poisoning semantics and std::sync::Condvar interoperability.
+#[allow(clippy::disallowed_types)]
 use std::{
     fmt,
     ops::{Deref, DerefMut},
@@ -144,6 +147,7 @@ impl<const LEVEL: u8> Drop for StackSlot<LEVEL> {
 pub struct OrderedMutex<const LEVEL: u8, T: ?Sized> {
     #[cfg(debug_assertions)]
     domain: u64,
+    #[allow(clippy::disallowed_types)] // Deliberate fail-closed poisoning + Condvar wrapper.
     inner: Mutex<T>,
 }
 
@@ -152,6 +156,7 @@ impl<const LEVEL: u8, T> OrderedMutex<LEVEL, T> {
         Self::new_in(LockDomain::GLOBAL, value)
     }
 
+    #[allow(clippy::disallowed_types)] // Deliberate fail-closed poisoning + Condvar wrapper.
     pub const fn new_in(domain: LockDomain, value: T) -> Self {
         #[cfg(not(debug_assertions))]
         let _ = domain;
@@ -369,6 +374,7 @@ pub fn wait_timeout<'a, const LEVEL: u8, T>(
 pub struct OrderedRwLock<const LEVEL: u8, T: ?Sized> {
     #[cfg(debug_assertions)]
     domain: u64,
+    #[allow(clippy::disallowed_types)] // Deliberate fail-closed poisoning wrapper.
     inner: RwLock<T>,
 }
 
@@ -377,6 +383,7 @@ impl<const LEVEL: u8, T> OrderedRwLock<LEVEL, T> {
         Self::new_in(LockDomain::GLOBAL, value)
     }
 
+    #[allow(clippy::disallowed_types)] // Deliberate fail-closed poisoning wrapper.
     pub const fn new_in(domain: LockDomain, value: T) -> Self {
         #[cfg(not(debug_assertions))]
         let _ = domain;

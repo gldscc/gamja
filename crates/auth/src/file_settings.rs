@@ -482,6 +482,7 @@ fn resolve_bootstrap_admin_password(
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

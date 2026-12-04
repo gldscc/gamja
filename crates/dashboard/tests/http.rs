@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 #[derive(Default)]
@@ -82,10 +82,7 @@ impl Provider for Fixture {
         self.0.fetch_add(1, Ordering::SeqCst);
         let mut s: Snapshot =
             serde_json::from_str(include_str!("../examples/fixtures/overview.json")).unwrap();
-        s.captured_at_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
+        s.captured_at_ms = model::time::now_ms();
         Ok(s)
     }
 }

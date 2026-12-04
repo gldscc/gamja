@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types, clippy::disallowed_methods)]
 use super::*;
 use crate::{
     Limits,

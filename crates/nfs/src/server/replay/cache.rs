@@ -1,6 +1,7 @@
 //! The bounded completed replay store and its separate new-execution domain.
 use crate::replay_log::ReplayLog;
 use bytes::Bytes;
+#[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for NFS replay cache.
 use std::{
     io,
     net::IpAddr,
@@ -8,7 +9,9 @@ use std::{
 };
 
 pub(in crate::server) struct Cache {
+    #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for NFS replay cache.
     completed: Mutex<ReplayLog>,
+    #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for NFS replay cache.
     execution: RwLock<()>,
 }
 
@@ -18,6 +21,7 @@ pub(in crate::server) struct Execution<'a, Guard> {
 }
 
 impl Cache {
+    #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for NFS replay cache.
     pub fn new(completed: ReplayLog) -> Self {
         Self {
             completed: Mutex::new(completed),

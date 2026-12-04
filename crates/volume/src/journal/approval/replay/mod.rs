@@ -8,6 +8,8 @@ use crate::journal::format::Identity;
 use crate::journal::{Extent, Record, Shard};
 use crate::{Error, Result};
 use merge::derive_operation_id;
+#[allow(clippy::disallowed_types)]
+// Deliberate fail-closed panic fences for checkpoint & replication gates.
 use std::sync::{
     Mutex,
     atomic::{AtomicU8, AtomicU64, Ordering},
@@ -53,7 +55,11 @@ pub struct ApprovalJournal {
     order: AtomicU64,
     term: AtomicU64,
     visible: [AtomicU64; 2],
+    #[allow(clippy::disallowed_types)]
+    // Deliberate fail-closed panic fence for journal checkpointing.
     checkpoint: Mutex<()>,
+    #[allow(clippy::disallowed_types)]
+    // Deliberate fail-closed panic fence for replication ordering.
     replication_gate: Mutex<()>,
 }
 

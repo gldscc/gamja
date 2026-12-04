@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Default)]
@@ -119,10 +118,7 @@ pub(crate) fn make_mapping(role_arn: &str, policy_json: &str) -> Mapping {
 }
 
 pub(crate) fn amz_date_now() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let now = model::time::now_secs();
     let days = (now / 86400) as i64 + 719468;
     let era = days / 146097;
     let doe = days - era * 146097;
@@ -240,10 +236,7 @@ impl MockOidcIdp {
         Self { issuer, key, task }
     }
     pub fn sign_jwt(&self, sub: &str, groups: &[&str]) -> String {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = model::time::now_secs();
         let mut h = jsonwebtoken::Header::new(JwtAlgorithm::EdDSA);
         h.kid = Some("k1".into());
         let der = self.key.to_pkcs8_der().unwrap();

@@ -20,6 +20,8 @@ use crate::{
     budget::MemoryLease,
     journal::{BarrierCounts, PublishedRecord, Record},
 };
+#[allow(clippy::disallowed_types)]
+// Paired with std::sync::Condvar + fail-closed poison fence for approval executor.
 use std::{
     sync::{Condvar, Mutex, MutexGuard},
     time::Duration,
@@ -29,6 +31,8 @@ use std::{
 /// storage remains covered by the ingress request credits carried by F and D.
 pub struct Executor<F, D, const SLOTS: usize> {
     journal: ApprovalJournal,
+    #[allow(clippy::disallowed_types)]
+    // Paired with std::sync::Condvar + fail-closed poison fence.
     schedule: Mutex<Schedule<F, D, SLOTS>>,
     changed: Condvar,
     barrier_changed: Condvar,
@@ -43,6 +47,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
             .reserve_memory(std::mem::size_of::<Self>())?;
         Ok(Self {
             journal,
+            #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar + fail-closed poison fence.
             schedule: Mutex::new(schedule),
             changed: Condvar::new(),
             barrier_changed: Condvar::new(),

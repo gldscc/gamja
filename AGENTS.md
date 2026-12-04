@@ -11,3 +11,25 @@
 - Do not directly mutate another component's internal state or duplicate its authority. Changes that cross boundaries must update both the explicit contracts and their consumers. Files and directories reflect the true owner of each capability, while higher-level modules handle composition.
 - When changing contracts for write approval, `FLUSH`, writer fencing, or crash recovery, verify both the approval ordering and post-restart recovery results. Record the deployment conditions and measurements used in verification so they can be reproduced.
 - Follow [.mise.toml](.mise.toml) and [scripts/ci](scripts/ci/README.md) for development tooling and task commands. Run build, test, and lint checks for every modified component. Validate deployment configurations with `mise run check deploy` for rendering and native config checks. Run local tests in small resource-bounded environments and clean up test containers, networks, volumes, and temporary credentials afterward.
+
+## Architecture Constitution & SSOT Catalog
+
+Gamja's Clean Architecture boundaries, dependency rules, and hygiene invariants are enforced automatically by [crates/contracts/tests/architecture.rs](crates/contracts/tests/architecture.rs), [clippy.toml](clippy.toml), [deny.toml](deny.toml), and [scripts/ci/dag.sh](scripts/ci/dag.sh). Before adding any new utility, codec, constant, HTTP client, or UI hook, read [.agents/skills/gamja-architecture/SKILL.md](.agents/skills/gamja-architecture/SKILL.md) and reuse the canonical authority below:
+
+| Domain | Canonical SSOT | Reuses / Prevents |
+| --- | --- | --- |
+| Error classification & HTTP/RPC status | `model::ErrorKind`, `model::Error` | Canonical error taxonomy; never reinvent ad-hoc error status mappings |
+| Write-failure fencing & retry policy | `volume::fault::{WritePhase, must_fence, retry_class}` | Single fail-closed fence/retry authority for store, journal, and WAL writes |
+| Binary magics, framing & codec proofs | `model::binary::{Magic, BinaryWriter, BinaryReader, frame, contract}` | Compile-time unique 84-entry magic registry; `assert_codec_contract` for binary codecs |
+| Crash-safe file I/O & bounded reads | `model::fs::{atomic_write, atomic_rename, sync_dir, read_bounded, read_text}` | Enforced by `clippy.toml`; never call raw `std::fs::{read, read_to_string, write}` |
+| Wall clock, `Clock` port & UTC dates | `model::time::{Clock, SystemClock, now_ms, now_secs, format_rfc3339_utc, parse_rfc3339_utc}` | Enforced by `clippy.toml`; never call `std::time::SystemTime::now()` directly |
+| Bounded caches | `model::cache::{ClockCache, ShardedCache, ShardedTtlClockCache, ShardedWeightedClockCache}` | O(1) bounded caches; never build unbounded `HashMap` caches |
+| `GAMJA_*` environment variable keys | `model::env` | Shared cross-service env var constants |
+| XML escaping & RFC 3986 percent-encoding | `model::encoding` | Banned `percent-encoding` crate via `deny.toml` |
+| Hex encoding & validated decoding | `model::hex` | Zero-panic lowercase hex encode/decode helpers |
+| System metadata dataset identifier | `model::DatasetId::SYSTEM` | Canonical `u64::MAX` system dataset sentinel |
+| Shared HTTP headers, secrets & config cap | `contracts::{headers, SecretString, validation::MAX_CONFIG_BYTES}` | Canonical `x-gamja-*`/`x-amz-*` headers, redacted secrets, and 256 KiB config bound |
+| COW branch keyspace, codec & `as_of` views | `crates/branch` (`branch::{codec, keys, iter, view}`) | Single authority for `GJBR01` catalog encoding and time-travel overlay reads |
+| Unified HTTP/1.1 + TLS client | `transport::http_client::HttpClient` | `hyper` + `rustls` client; `reqwest` is banned in `deny.toml` |
+| MSA gateway CLI, config & lifecycle harness | `crates/gateway-kit` (`gateway_kit::{cli, config, defaults, lifecycle, runtime, supervisor}`) | Shared daemon config, env parsing, runtime, metrics, and graceful drain |
+| Console Web async & clipboard hooks | `crates/dashboard/web/src/hooks/{useLatestRequest.ts, useCopyToClipboard.ts}` | Stale-response-safe async state updates and unified clipboard access |

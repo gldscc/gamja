@@ -27,7 +27,7 @@ use std::{
     io::{Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpStream},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use transport::{
     CatalogServices, MultiplexServices, ObjectServices, ServerConfig, ServerHandle, StateServices,
@@ -179,10 +179,7 @@ impl Directory for MemCatalog {
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
+    model::time::now_secs()
 }
 
 fn amz_date_now() -> String {

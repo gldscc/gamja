@@ -232,6 +232,7 @@ pub fn read_text(path: &Path, max_bytes: usize) -> Result<String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::Error;

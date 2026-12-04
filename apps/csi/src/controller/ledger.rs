@@ -183,6 +183,7 @@ fn open_or_create_store(path: &Path) -> Result<Arc<Store>> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

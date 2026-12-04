@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used)]
+#![allow(clippy::disallowed_types)]
 use auth::sigv4::sha256_hex;
 use bytes::Bytes;
 use contracts::{

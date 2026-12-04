@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 use crate::support::{pattern_bytes, read_object};
 use contracts::ObjectService;
 use model::{DatasetId, ObjectCondition};

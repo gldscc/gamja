@@ -24,6 +24,8 @@ use contracts::routing::ShardId;
 #[cfg(test)]
 use model::ObjectCondition;
 use model::{DatasetId, Error, OrderedMutex, OrderedRwLock, Result};
+#[allow(clippy::disallowed_types)]
+// Paired with std::sync::Condvar + fail-closed checkpoint poison fence.
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -48,6 +50,8 @@ pub struct Runtime {
     pub(crate) bound: SharedPool<Job, SLOTS>,
     checkpoint_signal: OrderedMutex<CHECKPOINT_SIGNAL_LOCK_LEVEL, bool>,
     checkpoint_wakeup: Condvar,
+    #[allow(clippy::disallowed_types)]
+    // Paired with std::sync::Condvar + fail-closed checkpoint poison fence.
     checkpoint_sync: Mutex<CheckpointSync>,
     checkpoint_done: Condvar,
     quorum: OrderedRwLock<QUORUM_LOCK_LEVEL, QuorumMode>,
@@ -73,6 +77,7 @@ impl Runtime {
             bound,
             checkpoint_signal: OrderedMutex::new(has_recovered_pending),
             checkpoint_wakeup: Condvar::new(),
+            #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar + fail-closed checkpoint poison fence.
             checkpoint_sync: Mutex::new(CheckpointSync::default()),
             checkpoint_done: Condvar::new(),
             quorum: OrderedRwLock::new(QuorumMode::Standalone),

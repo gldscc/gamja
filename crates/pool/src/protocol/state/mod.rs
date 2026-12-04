@@ -1,6 +1,8 @@
 use super::SYSTEM_DATASET;
 use contracts::{ObjectService, StateCondition, StateMutation, StatePage, StateStore, state::*};
 use model::*;
+#[allow(clippy::disallowed_types)]
+// Deliberate fail-closed panic fence for protocol state serialization.
 use std::{
     io::Cursor,
     sync::{Arc, Mutex, MutexGuard},
@@ -15,6 +17,8 @@ pub struct Records {
     store: Arc<Store>,
     backing: Arc<dyn ObjectService>,
     prefix: Vec<u8>,
+    #[allow(clippy::disallowed_types)]
+    // Deliberate fail-closed panic fence for protocol state serialization.
     serialization: Mutex<()>,
 }
 impl Records {
@@ -38,6 +42,7 @@ impl Records {
             store,
             backing,
             prefix,
+            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for protocol state serialization.
             serialization: Mutex::new(()),
         };
         records.clean_pending()?;

@@ -87,6 +87,8 @@ fn generate_dist_assets() {
 
     let out_dir = env::var_os("OUT_DIR").unwrap_or_else(|| panic!("OUT_DIR must be set by Cargo"));
     let out_path = Path::new(&out_dir).join("dist_assets.rs");
+    #[allow(clippy::disallowed_methods)]
+    // Cargo build script writing generated source into OUT_DIR without model dep.
     fs::write(&out_path, code)
         .unwrap_or_else(|err| panic!("failed to write {}: {err}", out_path.display()));
 }

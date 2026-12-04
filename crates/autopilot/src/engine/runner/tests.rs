@@ -1,4 +1,5 @@
 //! Focused unit tests for runner decision strategies, error/audit semantics, and tool dispatch.
+#![allow(clippy::disallowed_types)]
 
 use super::{
     LoopRunContext,

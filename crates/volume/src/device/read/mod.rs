@@ -45,6 +45,7 @@ impl Group {
                 header: d.header.clone(),
                 capacity: m.capacity,
                 tail: m.tail,
+                #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for segment header cache.
                 cache: Mutex::new(HeaderEntries::default()),
                 bank: m.bank,
                 free_cursor: m.free_cursor,

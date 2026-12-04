@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use super::*;
 
 const TOKEN: &str = "issued+/=session-token";
