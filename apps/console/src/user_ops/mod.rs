@@ -24,6 +24,7 @@ use crate::{
     projection_ops::ProjectionCatalogService,
     shared::error_mapper::ConsoleErrorMapper,
     user_storage::{RemoteBucketStorage, RemoteFileShareStorage},
+    user_volumes_hooks::block_client::BlockVolumeCatalog,
 };
 use auth::Authority;
 use bytes::Bytes;
@@ -59,6 +60,7 @@ pub struct UserOpsService {
     pub(crate) file_share_storage: Arc<RemoteFileShareStorage>,
     pub(crate) user_state: Arc<dyn UserStateBackend>,
     pub(crate) branches: BranchCatalogService,
+    pub(crate) block_volumes: BlockVolumeCatalog,
     pub(crate) projections: ProjectionCatalogService,
     pub(crate) autorag: AutoRagCatalogService,
     pub(crate) endpoints: UserEndpointsResponse,
@@ -91,7 +93,10 @@ impl UserOpsService {
             )),
             None => Arc::new(UnavailableUserStateBackend),
         };
-        let branch_state = pool.pooled_state(contracts::branch::BRANCH_STATE_NS).ok();
+        let branch_state: Option<Arc<dyn StateStore>> = pool
+            .pooled_state(contracts::branch::BRANCH_STATE_NS)
+            .ok()
+            .map(|s| Arc::new(s) as Arc<dyn StateStore>);
         let proj_state = pool
             .pooled_state(contracts::projection::PROJECTION_STATE_NS)
             .ok();
@@ -104,7 +109,8 @@ impl UserOpsService {
             bucket_storage,
             file_share_storage,
             user_state,
-            branches: BranchCatalogService::new(branch_state),
+            branches: BranchCatalogService::with_store(branch_state.clone()),
+            block_volumes: BlockVolumeCatalog::with_store(branch_state),
             projections: ProjectionCatalogService::new(proj_state),
             autorag: AutoRagCatalogService::new(autorag_state),
             endpoints,
@@ -118,6 +124,13 @@ impl UserOpsService {
             Some(store) => Arc::new(StateStoreUserStateBackend::new(store)),
             None => Arc::new(UnavailableUserStateBackend),
         };
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_branch_store(mut self, state: Option<Arc<dyn StateStore>>) -> Self {
+        self.branches = BranchCatalogService::with_store(state.clone());
+        self.block_volumes = BlockVolumeCatalog::with_store(state);
         self
     }
 
@@ -199,7 +212,7 @@ fn authority_command_reply(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -230,14 +243,13 @@ mod tests {
         );
     }
     use crate::{
-        provider::ClusterProvider,
-        shared::tests::TestStateStore,
-        user_volumes_hooks::{StoredVolumeRecord, VolumeSnapshot},
+        provider::ClusterProvider, shared::tests::TestStateStore,
+        user_volumes_hooks::VolumeOwnerMeta,
     };
     use std::net::SocketAddr;
     use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
 
-    async fn test_user_ops(state: Option<Arc<dyn StateStore>>) -> UserOpsService {
+    pub(crate) async fn test_user_ops(state: Option<Arc<dyn StateStore>>) -> UserOpsService {
         let mut cfg = auth::Config::new("http://127.0.0.1:8080").unwrap();
         cfg.network.allow_insecure_loopback = true;
         let authority = Authority::new(Arc::new(TestStateStore::mem()), cfg)
@@ -284,31 +296,48 @@ mod tests {
 
     #[tokio::test]
     async fn state_save_failures_propagate_and_backends_roundtrip_cleanly() -> Result<()> {
-        let failing = test_user_ops(Some(Arc::new(TestStateStore::failing()))).await;
+        let failing = test_user_ops(Some(Arc::new(TestStateStore::failing())))
+            .await
+            .with_branch_store(Some(Arc::new(TestStateStore::failing())));
         let is_503 = |e: Error| {
             ConsoleErrorMapper::to_response(&e).status() == StatusCode::SERVICE_UNAVAILABLE
         };
-        let vol: StoredVolumeRecord = serde_json::from_str(r#"{"id":"vol-fail-1","namespace":"alice","capacity_bytes":1024,"used_bytes":0,"tier":"nvme","mount_state":"Detached","owner":"alice","generation":1}"#).unwrap();
-        let snap: VolumeSnapshot = serde_json::from_str(r#"{"snap_id":"snap-fail-1","volume_id":"vol-fail-1","name":"s1","size_bytes":1024,"state":"ready","created_at_ms":2}"#).unwrap();
+        let vol_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let meta = VolumeOwnerMeta {
+            owner: Some("alice".into()),
+            namespace: Some("alice".into()),
+            tier: Some("nvme".into()),
+            ..Default::default()
+        };
         assert!(
             is_503(failing.save_table_owner("orders", "alice").unwrap_err())
                 && is_503(failing.remove_table_owner("seeded").unwrap_err())
-                && is_503(failing.save_volume(&vol).unwrap_err())
-                && is_503(failing.save_snapshot(&snap).unwrap_err())
+                && is_503(
+                    failing
+                        .user_state
+                        .save_volume_meta(vol_id, &meta)
+                        .unwrap_err()
+                )
                 && failing.load_table_owners()?.is_empty()
-                && failing.find_volume("vol-fail-1")?.is_none()
+                && failing.user_state.find_volume_meta(vol_id)?.is_none()
+                && is_503(failing.block_volumes.list_volumes().unwrap_err())
         );
 
-        let unavail = test_user_ops(None).await;
+        let unavail = test_user_ops(None).await.with_branch_store(None);
         assert!(
             is_503(unavail.load_table_owners().unwrap_err())
                 && is_503(unavail.save_table_owner("orders", "alice").unwrap_err())
                 && is_503(unavail.remove_table_owner("orders").unwrap_err())
-                && is_503(unavail.user_state.load_volumes().unwrap_err())
-                && is_503(unavail.find_volume("vol-fail-1").unwrap_err())
-                && is_503(unavail.save_volume(&vol).unwrap_err())
-                && is_503(unavail.user_state.load_snapshots("vol-fail-1").unwrap_err())
-                && is_503(unavail.save_snapshot(&snap).unwrap_err())
+                && is_503(unavail.user_state.load_volume_meta().unwrap_err())
+                && is_503(unavail.user_state.find_volume_meta(vol_id).unwrap_err())
+                && is_503(
+                    unavail
+                        .user_state
+                        .save_volume_meta(vol_id, &meta)
+                        .unwrap_err()
+                )
+                && is_503(unavail.block_volumes.list_volumes().unwrap_err())
+                && is_503(unavail.block_volumes.get_volume(vol_id).unwrap_err())
         );
 
         for svc in [
@@ -325,10 +354,13 @@ mod tests {
             svc.remove_table_owner("orders")?;
             assert!(svc.load_table_owners()?.is_empty());
 
-            svc.save_volume(&vol)?;
-            assert!(svc.find_volume("vol-fail-1")?.is_some());
-            svc.save_snapshot(&snap)?;
-            assert_eq!(svc.user_state.load_snapshots("vol-fail-1")?.len(), 1);
+            svc.user_state.save_volume_meta(vol_id, &meta)?;
+            assert_eq!(
+                svc.user_state
+                    .find_volume_meta(vol_id)?
+                    .and_then(|m| m.owner),
+                Some("alice".into())
+            );
         }
         Ok(())
     }

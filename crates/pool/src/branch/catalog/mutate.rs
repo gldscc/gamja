@@ -237,7 +237,11 @@ pub(in crate::branch) fn record_main_preimage_if_pinned(
     record_main_preimage(tx, user_key, write_gen)
 }
 
-fn record_main_preimage(tx: &mut Transaction<'_>, user_key: &[u8], write_gen: u64) -> Result<()> {
+pub(crate) fn record_main_preimage(
+    tx: &mut Transaction<'_>,
+    user_key: &[u8],
+    write_gen: u64,
+) -> Result<()> {
     let old = tx.get(user_key)?;
     let encoded = match old {
         Some(bytes) => keys::encode_live_value(&bytes)?,

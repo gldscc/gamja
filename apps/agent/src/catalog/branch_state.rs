@@ -3,11 +3,14 @@
 
 use contracts::{
     StateMutation, StatePage, StateStore, StateValue,
+    block::{BlockBranchCloneReq, BlockBranchCloneResp, BlockVolumeRestoreReq, VolumeId},
     branch::{
-        AsOfPoint, BRANCH_KEY_CREATE_PREFIX, BRANCH_KEY_DELETE_ID_PREFIX, BRANCH_KEY_DELETE_PREFIX,
-        BRANCH_KEY_DIFF_PREFIX, BRANCH_KEY_GET_PREFIX, BRANCH_KEY_LIST, BRANCH_KEY_LIST_PREFIX,
-        BRANCH_KEY_MERGE_PREFIX, BRANCH_KEY_RESOLVE_AS_OF_PREFIX, BranchId, BranchScope,
-        CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq,
+        AsOfPoint, BRANCH_KEY_BLOCK_SNAPSHOT_CREATE_PREFIX,
+        BRANCH_KEY_BLOCK_SNAPSHOT_RESTORE_PREFIX, BRANCH_KEY_BLOCK_VOLUME_GET_PREFIX,
+        BRANCH_KEY_BLOCK_VOLUMES_LIST, BRANCH_KEY_CREATE_PREFIX, BRANCH_KEY_DELETE_ID_PREFIX,
+        BRANCH_KEY_DELETE_PREFIX, BRANCH_KEY_DIFF_PREFIX, BRANCH_KEY_GET_PREFIX, BRANCH_KEY_LIST,
+        BRANCH_KEY_LIST_PREFIX, BRANCH_KEY_MERGE_PREFIX, BRANCH_KEY_RESOLVE_AS_OF_PREFIX, BranchId,
+        BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq,
     },
     state::RecordVisit,
 };
@@ -88,6 +91,54 @@ impl StateStore for BranchStateHandler {
             let req: DeleteBranchReq = Self::decode_json(req_json, "delete")?;
             self.branches.delete_branch(&req)?;
             return Self::encode_json(&serde_json::json!({ "deleted": true }));
+        }
+        if key == BRANCH_KEY_BLOCK_VOLUMES_LIST {
+            let list = pool::block::list_block_volumes(self.branches.store(), None, 1024)?;
+            return Self::encode_json(&list);
+        }
+        if let Some(raw_vol) = key.strip_prefix(BRANCH_KEY_BLOCK_VOLUME_GET_PREFIX) {
+            let vol_id = VolumeId::from_hex(raw_vol)?;
+            return match pool::block::get_block_volume(self.branches.store(), None, vol_id)? {
+                Some(info) => Self::encode_json(&info),
+                None => Ok(None),
+            };
+        }
+        if let Some(req_json) = key.strip_prefix(BRANCH_KEY_BLOCK_SNAPSHOT_CREATE_PREFIX) {
+            let req: BlockBranchCloneReq = Self::decode_json(req_json, "block_snapshot_create")?;
+            req.source_volume.validate()?;
+            let branch_name = req
+                .branch_name
+                .as_deref()
+                .ok_or_else(|| Error::InvalidArgument("missing snapshot branch_name".into()))?;
+            let branch_id = BranchId::parse(branch_name)?;
+            let as_of = req.as_of_ms.map(AsOfPoint::TimestampMs);
+            let cloned = pool::block::clone_volume_cow_branch(
+                Arc::clone(self.branches.store()),
+                req.shard,
+                req.source_volume,
+                branch_id,
+                as_of,
+            )?;
+            let resp = BlockBranchCloneResp {
+                branch_id: cloned.branch_id().as_str().to_owned(),
+                base_generation: cloned.base_generation(),
+                bytes: cloned.bytes(),
+                branch_name: req.branch_name,
+                as_of_ms: req.as_of_ms,
+            };
+            return Self::encode_json(&resp);
+        }
+        if let Some(req_json) = key.strip_prefix(BRANCH_KEY_BLOCK_SNAPSHOT_RESTORE_PREFIX) {
+            let req: BlockVolumeRestoreReq = Self::decode_json(req_json, "block_snapshot_restore")?;
+            let volume = VolumeId::from_hex(&req.volume_id)?;
+            let branch_id = BranchId::parse(&req.branch_id)?;
+            let resp = pool::block::restore_volume_cow_branch(
+                Arc::clone(self.branches.store()),
+                req.shard,
+                volume,
+                &branch_id,
+            )?;
+            return Self::encode_json(&resp);
         }
         Err(Error::InvalidArgument(
             "unsupported __gamja_branch load key".into(),
@@ -390,6 +441,98 @@ mod tests {
             s3_client.load(BRANCH_KEY_LIST),
             Err(Error::Unauthorized)
         ));
+        assert!(matches!(
+            s3_client.load(BRANCH_KEY_BLOCK_VOLUMES_LIST),
+            Err(Error::Unauthorized)
+        ));
+
+        // Real block volume listing, COW snapshot create, attached-conflict guard, and restore over mTLS.
+        use contracts::{
+            block::{
+                Access, Attachment, BlockOwner, BlockVolumeInfo, BlockVolumeRestoreResp,
+                BlockVolumeStatus, SECTOR_BYTES,
+            },
+            routing::{OwnerEpoch, ShardId},
+        };
+        let shard = pool::block::NativeBlockShard::new(Arc::clone(&store), ShardId(2));
+        let vol = VolumeId([0x55; 16]);
+        let epoch = OwnerEpoch(1);
+        let att = Attachment {
+            generation: 1,
+            writer: [0x33; 16],
+        };
+        let access = Access {
+            volume: vol,
+            shard: ShardId(2),
+            owner_epoch: epoch,
+            attachment: att,
+        };
+        shard.create_volume(vol, epoch, (SECTOR_BYTES * 8) as u64)?;
+        shard.attach(vol, epoch, att)?;
+        shard.write(access, 0, &vec![0x42u8; SECTOR_BYTES])?;
+
+        // Console peer lists and fetches real block volume metadata.
+        let list_raw = console_client.load(BRANCH_KEY_BLOCK_VOLUMES_LIST)?.unwrap();
+        let vols: Vec<BlockVolumeInfo> = serde_json::from_slice(&list_raw).unwrap();
+        assert_eq!(vols.len(), 1);
+        assert_eq!(vols[0].volume_id, vol.to_hex());
+        assert_eq!(vols[0].status, BlockVolumeStatus::Attached);
+
+        // Console peer creates a real COW branch snapshot via pool::block::clone_volume_cow_branch.
+        let clone_req = BlockBranchCloneReq {
+            source_volume: vol,
+            shard: ShardId(2),
+            branch_name: Some("snap-deadbeef-pre".into()),
+            as_of_ms: None,
+        };
+        let clone_raw = console_client
+            .load(&format!(
+                "{BRANCH_KEY_BLOCK_SNAPSHOT_CREATE_PREFIX}{}",
+                serde_json::to_string(&clone_req).unwrap()
+            ))?
+            .unwrap();
+        let cloned: BlockBranchCloneResp = serde_json::from_slice(&clone_raw).unwrap();
+        assert_eq!(cloned.branch_id, "snap-deadbeef-pre");
+        assert_eq!(cloned.bytes, (SECTOR_BYTES * 8) as u64);
+
+        // Overwrite sector 0 after snapshot, verify live attached restore fails closed with Conflict.
+        shard.write(access, 0, &vec![0xEEu8; SECTOR_BYTES])?;
+        let restore_req = BlockVolumeRestoreReq {
+            volume_id: vol.to_hex(),
+            branch_id: "snap-deadbeef-pre".into(),
+            shard: Some(ShardId(2)),
+        };
+        let restore_key = format!(
+            "{BRANCH_KEY_BLOCK_SNAPSHOT_RESTORE_PREFIX}{}",
+            serde_json::to_string(&restore_req).unwrap()
+        );
+        assert!(matches!(
+            console_client.load(&restore_key),
+            Err(Error::Conflict(_))
+        ));
+
+        // Detach volume and restore via mTLS -> real sector bytes revert to 0x42!
+        shard.detach(vol, epoch, att)?;
+        let restore_raw = console_client.load(&restore_key)?.unwrap();
+        let restored: BlockVolumeRestoreResp = serde_json::from_slice(&restore_raw).unwrap();
+        assert_eq!(restored.restored_sectors, 1);
+        assert_eq!(restored.deleted_sectors, 0);
+
+        let att2 = Attachment {
+            generation: 2,
+            writer: [0x33; 16],
+        };
+        shard.attach(vol, epoch, att2)?;
+        let mut buf = vec![0u8; SECTOR_BYTES];
+        shard.read(
+            Access {
+                attachment: att2,
+                ..access
+            },
+            0,
+            &mut buf,
+        )?;
+        assert_eq!(buf, vec![0x42u8; SECTOR_BYTES]);
 
         srv.shutdown()?;
         Ok(())

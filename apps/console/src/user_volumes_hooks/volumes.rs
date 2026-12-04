@@ -1,22 +1,33 @@
-//! Tenant-isolated User Block Volume and COW snapshot operations.
+//! Tenant-isolated User Block Volume and COW snapshot operations backed by `gamja-agent`.
 
-use super::{CreateVolumeSnapshotRequest, StoredVolumeRecord, UserVolumesResponse, VolumeSnapshot};
+use super::{CreateVolumeSnapshotRequest, ResolvedVolume, UserVolumesResponse, VolumeSnapshot};
 use crate::{
     encode_hex,
     router::user::UserHttpAuth,
     user_ops::{ApiResult, UserApiError, UserOpsService, now_ms},
     user_tables_ops::eval_effective_rules,
 };
-use contracts::validation::{MAX_IDENTIFIER_BYTES, validate_identifier};
+use contracts::{
+    block::{BlockBranchCloneReq, BlockVolumeRestoreReq, BlockVolumeStatus, VolumeId},
+    branch::{BranchId, BranchScope, BranchStatus, MAX_BRANCH_ID_BYTES},
+    validation::{MAX_IDENTIFIER_BYTES, validate_identifier},
+};
 use model::{Error, Result};
 use serde_json::Value;
+use std::cmp::Reverse;
 
 impl UserOpsService {
     pub async fn list_volumes(&self, auth: &UserHttpAuth) -> ApiResult<UserVolumesResponse> {
         let rbac = self.is_rbac_configured().await?;
-        let records = self.user_state.load_volumes()?;
-        let volumes = records
+        let storage_volumes = self.block_volumes.list_volumes()?;
+        let meta_map = self.user_state.load_volume_meta()?;
+        let volumes = storage_volumes
             .into_iter()
+            .filter(|info| info.status != BlockVolumeStatus::Retired)
+            .map(|info| {
+                let meta = meta_map.get(&info.volume_id).cloned();
+                ResolvedVolume::from_storage(info, meta)
+            })
             .filter(|rec| can_access_volume(auth, rbac, rec, "get"))
             .map(|rec| rec.volume)
             .collect();
@@ -33,11 +44,28 @@ impl UserOpsService {
     ) -> ApiResult<Vec<VolumeSnapshot>> {
         validate_identifier(volume_id, MAX_IDENTIFIER_BYTES, "invalid volume id")?;
         let rbac = self.is_rbac_configured().await?;
-        let vol = self.find_volume(volume_id)?.ok_or(Error::NotFound)?;
+        let vol = self
+            .resolve_real_volume(volume_id)?
+            .ok_or(Error::NotFound)?;
         if !can_access_volume(auth, rbac, &vol, "get") {
             return Err(UserApiError::Forbidden("volume snapshot access denied"));
         }
-        Ok(self.user_state.load_snapshots(volume_id)?)
+        let scope = BranchScope::Volume(vol.info.volume_id.clone());
+        let branches = self.branches.list_branches(Some(&scope))?;
+        let mut snapshots: Vec<VolumeSnapshot> = branches
+            .into_iter()
+            .filter(|b| b.status != BranchStatus::Deleted)
+            .map(|b| VolumeSnapshot {
+                name: Some(snapshot_display_name(b.branch_id.as_str())),
+                snap_id: b.branch_id.as_str().to_owned(),
+                volume_id: vol.info.volume_id.clone(),
+                size_bytes: Some(vol.info.capacity_bytes),
+                state: Some(snapshot_state(b.status).to_owned()),
+                created_at_ms: Some(b.created_at_ms),
+            })
+            .collect();
+        snapshots.sort_by_key(|a| Reverse(a.created_at_ms));
+        Ok(snapshots)
     }
 
     pub async fn create_volume_snapshot(
@@ -50,23 +78,32 @@ impl UserOpsService {
         let snap_name = req.name.trim();
         validate_identifier(snap_name, MAX_IDENTIFIER_BYTES, "invalid snapshot name")?;
         let rbac = self.is_rbac_configured().await?;
-        let vol = self.find_volume(volume_id)?.ok_or(Error::NotFound)?;
+        let vol = self
+            .resolve_real_volume(volume_id)?
+            .ok_or(Error::NotFound)?;
         if !can_access_volume(auth, rbac, &vol, "snapshot") {
             return Err(UserApiError::Forbidden("volume snapshot creation denied"));
         }
-        let seq = self.user_state.next_snapshot_seq();
+        let source_volume = VolumeId::from_hex(&vol.info.volume_id)?;
         let mut rnd = [0u8; 4];
         getrandom::fill(&mut rnd).map_err(Error::backend)?;
-        let snap = VolumeSnapshot {
-            snap_id: format!("snap-{seq:04}-{}", encode_hex(&rnd)),
-            volume_id: volume_id.to_owned(),
+        let branch_name = build_snapshot_branch_id(&rnd, snap_name)?;
+        let cloned = self.block_volumes.create_snapshot(&BlockBranchCloneReq {
+            source_volume,
+            shard: vol.info.shard,
+            branch_name: Some(branch_name),
+            as_of_ms: None,
+        })?;
+        self.user_state
+            .save_branch_owner(&cloned.branch_id, &auth.principal)?;
+        Ok(VolumeSnapshot {
+            snap_id: cloned.branch_id,
+            volume_id: vol.info.volume_id,
             name: Some(snap_name.to_owned()),
-            size_bytes: vol.volume.used_bytes.or(Some(vol.volume.capacity_bytes)),
+            size_bytes: Some(cloned.bytes),
             state: Some("ready".to_owned()),
             created_at_ms: Some(now_ms()),
-        };
-        self.save_snapshot(&snap)?;
-        Ok(snap)
+        })
     }
 
     pub async fn restore_volume_snapshot(
@@ -77,76 +114,482 @@ impl UserOpsService {
     ) -> ApiResult<Value> {
         validate_identifier(volume_id, MAX_IDENTIFIER_BYTES, "invalid volume id")?;
         validate_identifier(snap_id, MAX_IDENTIFIER_BYTES, "invalid snapshot id")?;
+        let _ = BranchId::parse(snap_id)?;
         let rbac = self.is_rbac_configured().await?;
-        let mut vol = self.find_volume(volume_id)?.ok_or(Error::NotFound)?;
+        let vol = self
+            .resolve_real_volume(volume_id)?
+            .ok_or(Error::NotFound)?;
         if !can_access_volume(auth, rbac, &vol, "restore") {
             return Err(UserApiError::Forbidden("volume restore denied"));
         }
-        let snaps = self.user_state.load_snapshots(volume_id)?;
-        let snap = snaps
-            .into_iter()
-            .find(|s| s.snap_id == snap_id && s.volume_id == volume_id)
-            .ok_or(Error::NotFound)?;
-        vol.generation = vol.generation.saturating_add(1);
-        vol.restored_from_snap_id = Some(snap.snap_id);
-        if let Some(sz) = snap.size_bytes {
-            vol.volume.used_bytes = Some(sz);
-        }
-        self.save_volume(&vol)?;
+        let restored = self
+            .block_volumes
+            .restore_snapshot(&BlockVolumeRestoreReq {
+                volume_id: vol.info.volume_id,
+                branch_id: snap_id.to_owned(),
+                shard: Some(vol.info.shard),
+            })?;
         Ok(serde_json::json!({
             "ok": true,
-            "volume_id": volume_id,
-            "snap_id": snap_id,
-            "generation": vol.generation,
-            "restored_at_ms": now_ms(),
+            "volume_id": restored.volume_id,
+            "snap_id": restored.branch_id,
+            "generation": restored.committed_generation,
+            "restored_sectors": restored.restored_sectors,
+            "deleted_sectors": restored.deleted_sectors,
+            "restored_at_ms": restored.restored_at_ms,
         }))
     }
 
-    pub(crate) fn find_volume(&self, volume_id: &str) -> Result<Option<StoredVolumeRecord>> {
-        self.user_state.find_volume(volume_id)
-    }
-
-    pub(crate) fn save_volume(&self, rec: &StoredVolumeRecord) -> Result<()> {
-        self.user_state.save_volume(rec)
-    }
-
-    pub(crate) fn save_snapshot(&self, snap: &VolumeSnapshot) -> Result<()> {
-        self.user_state.save_snapshot(snap)
+    pub(crate) fn resolve_real_volume(&self, volume_id: &str) -> Result<Option<ResolvedVolume>> {
+        let Some(info) = self.block_volumes.get_volume(volume_id)? else {
+            return Ok(None);
+        };
+        if info.status == BlockVolumeStatus::Retired {
+            return Ok(None);
+        }
+        let meta = self.user_state.find_volume_meta(&info.volume_id)?;
+        Ok(Some(ResolvedVolume::from_storage(info, meta)))
     }
 }
 
-fn can_access_volume(
+fn build_snapshot_branch_id(rnd: &[u8; 4], snap_name: &str) -> Result<String> {
+    let prefix = format!("snap-{}-", encode_hex(rnd));
+    let sanitized: String = snap_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let max_suffix = MAX_BRANCH_ID_BYTES.saturating_sub(prefix.len());
+    let suffix = if sanitized.len() > max_suffix {
+        &sanitized[..max_suffix]
+    } else {
+        &sanitized
+    };
+    let candidate = format!("{prefix}{suffix}");
+    let parsed = BranchId::parse(&candidate)?;
+    Ok(parsed.as_str().to_owned())
+}
+
+fn snapshot_display_name(branch_id: &str) -> String {
+    if let Some(rest) = branch_id.strip_prefix("snap-")
+        && let Some((hex_part, name)) = rest.split_once('-')
+        && hex_part.len() == 8
+        && hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+        && !name.is_empty()
+    {
+        return name.to_owned();
+    }
+    branch_id.to_owned()
+}
+
+const fn snapshot_state(status: BranchStatus) -> &'static str {
+    match status {
+        BranchStatus::Active | BranchStatus::Merged => "ready",
+        BranchStatus::Deleted => "deleted",
+    }
+}
+
+pub(crate) fn can_access_volume(
     auth: &UserHttpAuth,
     rbac: bool,
-    rec: &StoredVolumeRecord,
+    rec: &ResolvedVolume,
     action: &str,
 ) -> bool {
-    if auth.is_admin {
-        if rbac
-            && !auth.effective_rules().is_empty()
-            && !eval_effective_rules(auth.effective_rules(), "volumes", action, &rec.volume.id)
-        {
+    can_access_volume_with_rules(
+        &auth.principal,
+        auth.is_admin,
+        auth.effective_rules(),
+        rbac,
+        rec,
+        action,
+    )
+}
+
+fn can_access_volume_with_rules(
+    principal: &str,
+    is_admin: bool,
+    rules: &[auth::rbac::range::EffectiveRule],
+    rbac: bool,
+    rec: &ResolvedVolume,
+    action: &str,
+) -> bool {
+    let rule_allows = |rules| {
+        eval_effective_rules(rules, "volumes", action, &rec.volume.id)
+            || rec.volume.namespace.as_deref().is_some_and(|ns| {
+                eval_effective_rules(rules, "volumes", action, &format!("{ns}/{}", rec.volume.id))
+            })
+    };
+    if is_admin {
+        if rbac && !rules.is_empty() && !rule_allows(rules) {
             return false;
         }
         return true;
     }
-    let owner_matches = rec.owner.as_deref() == Some(auth.principal.as_str());
-    let ns_matches = rec.volume.namespace.as_deref() == Some(auth.principal.as_str());
     if let Some(owner) = rec.owner.as_deref()
-        && owner != auth.principal
+        && owner != principal
     {
         return false;
     }
     if rbac {
-        let rules = auth.effective_rules();
-        if eval_effective_rules(rules, "volumes", action, &rec.volume.id) {
-            return true;
-        }
-        if let Some(ns) = rec.volume.namespace.as_deref()
-            && eval_effective_rules(rules, "volumes", action, &format!("{ns}/{}", rec.volume.id))
-        {
-            return true;
+        return rule_allows(rules);
+    }
+    let owner_matches = rec.owner.as_deref() == Some(principal);
+    let ns_matches = rec.volume.namespace.as_deref() == Some(principal);
+    owner_matches || ns_matches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{shared::tests::TestStateStore, user_volumes_hooks::VolumeOwnerMeta};
+    use auth::rbac::range::EffectiveRule;
+    use contracts::{
+        StateMutation, StatePage, StateStore, StateValue,
+        block::{BlockBranchCloneResp, BlockVolumeInfo, BlockVolumeRestoreResp, BlockVolumeStatus},
+        branch::{
+            BRANCH_KEY_BLOCK_SNAPSHOT_CREATE_PREFIX, BRANCH_KEY_BLOCK_SNAPSHOT_RESTORE_PREFIX,
+            BRANCH_KEY_BLOCK_VOLUME_GET_PREFIX, BRANCH_KEY_BLOCK_VOLUMES_LIST,
+            BRANCH_KEY_LIST_PREFIX, BranchRef,
+        },
+        routing::{OwnerEpoch, ShardId},
+        state::RecordVisit,
+    };
+    use parking_lot::Mutex;
+    use std::{collections::BTreeMap, sync::Arc};
+
+    fn make_auth(principal: &str, is_admin: bool) -> UserHttpAuth {
+        UserHttpAuth {
+            principal: principal.to_owned(),
+            is_admin,
+            cookie: "sess".into(),
+            csrf_token: "csrf".into(),
+            viewer_range: None,
         }
     }
-    owner_matches || ns_matches
+
+    fn sample_resolved(vol_id: &str, owner: Option<&str>, ns: Option<&str>) -> ResolvedVolume {
+        ResolvedVolume::from_storage(
+            BlockVolumeInfo {
+                volume_id: vol_id.to_owned(),
+                shard: ShardId(1),
+                owner_epoch: OwnerEpoch(1),
+                capacity_bytes: 65_536,
+                status: BlockVolumeStatus::Detached,
+                attachment_generation: 0,
+            },
+            Some(VolumeOwnerMeta {
+                owner: owner.map(str::to_owned),
+                namespace: ns.map(str::to_owned),
+                ..Default::default()
+            }),
+        )
+    }
+
+    #[test]
+    fn can_access_volume_enforces_rbac_strictly_without_owner_fallback_bypass() {
+        let vol_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let rec = sample_resolved(vol_id, Some("alice"), Some("alice"));
+
+        // Read-only owner/namespace user under RBAC MUST be denied snapshot and restore!
+        let ro_rules = vec![EffectiveRule {
+            source: "role:ro".into(),
+            resource: "volumes".into(),
+            action: "get".into(),
+            object: "*".into(),
+            effect: "allow".into(),
+        }];
+        assert!(can_access_volume_with_rules(
+            "alice", false, &ro_rules, true, &rec, "get"
+        ));
+        assert!(!can_access_volume_with_rules(
+            "alice", false, &ro_rules, true, &rec, "snapshot"
+        ));
+        assert!(!can_access_volume_with_rules(
+            "alice", false, &ro_rules, true, &rec, "restore"
+        ));
+
+        // Owner/namespace user with empty rules under RBAC is denied everything.
+        let alice = make_auth("alice", false);
+        assert!(!can_access_volume(&alice, true, &rec, "get"));
+        assert!(!can_access_volume(&alice, true, &rec, "snapshot"));
+        assert!(!can_access_volume(&alice, true, &rec, "restore"));
+
+        // Explicit snapshot+restore permission succeeds for owner, but still denies other tenant!
+        let full_rules = vec![EffectiveRule {
+            source: "role:rw".into(),
+            resource: "volumes".into(),
+            action: "*".into(),
+            object: format!("alice/{vol_id}"),
+            effect: "allow".into(),
+        }];
+        assert!(can_access_volume_with_rules(
+            "alice",
+            false,
+            &full_rules,
+            true,
+            &rec,
+            "snapshot"
+        ));
+        assert!(can_access_volume_with_rules(
+            "alice",
+            false,
+            &full_rules,
+            true,
+            &rec,
+            "restore"
+        ));
+        assert!(!can_access_volume_with_rules(
+            "bob",
+            false,
+            &full_rules,
+            true,
+            &rec,
+            "get"
+        ));
+        assert!(!can_access_volume_with_rules(
+            "bob",
+            false,
+            &full_rules,
+            true,
+            &rec,
+            "snapshot"
+        ));
+
+        // Without RBAC configured, owner/namespace matches allow access and cross-tenant is denied.
+        assert!(can_access_volume(&alice, false, &rec, "snapshot"));
+        assert!(!can_access_volume(
+            &make_auth("bob", false),
+            false,
+            &rec,
+            "get"
+        ));
+    }
+
+    struct MockBlockBranchStore {
+        volumes: Mutex<BTreeMap<String, BlockVolumeInfo>>,
+        branches: Mutex<Vec<BranchRef>>,
+        fail_next: Mutex<bool>,
+    }
+
+    impl StateStore for MockBlockBranchStore {
+        fn load(&self, key: &str) -> Result<Option<StateValue>> {
+            if *self.fail_next.lock() {
+                return Err(Error::backend_message("agent block backend down"));
+            }
+            if key == BRANCH_KEY_BLOCK_VOLUMES_LIST {
+                let list: Vec<BlockVolumeInfo> = self.volumes.lock().values().cloned().collect();
+                return Ok(Some(StateValue::from(
+                    serde_json::to_vec(&list).map_err(Error::backend)?,
+                )));
+            }
+            if let Some(vid) = key.strip_prefix(BRANCH_KEY_BLOCK_VOLUME_GET_PREFIX) {
+                return match self.volumes.lock().get(vid).cloned() {
+                    Some(v) => Ok(Some(StateValue::from(
+                        serde_json::to_vec(&v).map_err(Error::backend)?,
+                    ))),
+                    None => Ok(None),
+                };
+            }
+            if let Some(rest) = key.strip_prefix(BRANCH_KEY_LIST_PREFIX) {
+                let scope: BranchScope = serde_json::from_str(rest).map_err(Error::backend)?;
+                let list: Vec<BranchRef> = self
+                    .branches
+                    .lock()
+                    .iter()
+                    .filter(|b| b.scope == scope)
+                    .cloned()
+                    .collect();
+                return Ok(Some(StateValue::from(
+                    serde_json::to_vec(&list).map_err(Error::backend)?,
+                )));
+            }
+            if let Some(rest) = key.strip_prefix(BRANCH_KEY_BLOCK_SNAPSHOT_CREATE_PREFIX) {
+                let req: BlockBranchCloneReq =
+                    serde_json::from_str(rest).map_err(Error::backend)?;
+                let vid = req.source_volume.to_hex();
+                let vol = self
+                    .volumes
+                    .lock()
+                    .get(&vid)
+                    .cloned()
+                    .ok_or(Error::NotFound)?;
+                let bid = req.branch_name.clone().unwrap_or_else(|| "snap-1".into());
+                self.branches.lock().push(BranchRef {
+                    branch_id: BranchId::parse(&bid)?,
+                    parent_branch: None,
+                    scope: BranchScope::Volume(vid),
+                    base_generation: 7,
+                    base_timestamp_ms: 1_700_000_000_000,
+                    created_at_ms: 1_700_000_000_000,
+                    overlay_key_count: 0,
+                    status: BranchStatus::Active,
+                });
+                let resp = BlockBranchCloneResp {
+                    branch_id: bid,
+                    base_generation: 7,
+                    bytes: vol.capacity_bytes,
+                    branch_name: req.branch_name,
+                    as_of_ms: req.as_of_ms,
+                };
+                return Ok(Some(StateValue::from(
+                    serde_json::to_vec(&resp).map_err(Error::backend)?,
+                )));
+            }
+            if let Some(rest) = key.strip_prefix(BRANCH_KEY_BLOCK_SNAPSHOT_RESTORE_PREFIX) {
+                let req: BlockVolumeRestoreReq =
+                    serde_json::from_str(rest).map_err(Error::backend)?;
+                let vol = self
+                    .volumes
+                    .lock()
+                    .get(&req.volume_id)
+                    .cloned()
+                    .ok_or(Error::NotFound)?;
+                if vol.status != BlockVolumeStatus::Detached {
+                    return Err(Error::Conflict(
+                        "cannot restore snapshot onto an attached block volume".into(),
+                    ));
+                }
+                let resp = BlockVolumeRestoreResp {
+                    volume_id: req.volume_id,
+                    branch_id: req.branch_id,
+                    shard: vol.shard,
+                    restored_sectors: 2,
+                    deleted_sectors: 1,
+                    committed_generation: 11,
+                    restored_at_ms: 1_700_000_001_000,
+                };
+                return Ok(Some(StateValue::from(
+                    serde_json::to_vec(&resp).map_err(Error::backend)?,
+                )));
+            }
+            Err(Error::InvalidArgument("unsupported key".into()))
+        }
+
+        fn read_inline(&self, _visit: &mut RecordVisit<'_>) -> Result<()> {
+            Ok(())
+        }
+        fn save(&self, _key: &str, _bytes: &[u8]) -> Result<()> {
+            Ok(())
+        }
+        fn remove(&self, _key: &str) -> Result<()> {
+            Ok(())
+        }
+        fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
+            Ok(StatePage {
+                keys: Vec::new(),
+                next_cursor: None,
+            })
+        }
+        fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn volume_ops_never_fabricate_from_owner_meta_and_fail_closed_on_attached_or_error()
+    -> Result<()> {
+        let vol_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let backend = Arc::new(MockBlockBranchStore {
+            volumes: Mutex::new(BTreeMap::new()),
+            branches: Mutex::new(Vec::new()),
+            fail_next: Mutex::new(false),
+        });
+        let svc = crate::user_ops::tests::test_user_ops(Some(Arc::new(TestStateStore::mem())))
+            .await
+            .with_branch_store(Some(backend.clone()));
+
+        // Seeding ownership metadata alone MUST NOT fabricate a fake volume when storage has none.
+        svc.user_state.save_volume_meta(
+            vol_id,
+            &VolumeOwnerMeta {
+                owner: Some("alice".into()),
+                namespace: Some("alice".into()),
+                ..Default::default()
+            },
+        )?;
+        let alice = make_auth("alice", false);
+        assert!(svc.list_volumes(&alice).await.unwrap().volumes.is_empty());
+        assert!(matches!(
+            svc.list_volume_snapshots(&alice, vol_id).await,
+            Err(UserApiError::Core(Error::NotFound))
+        ));
+
+        // Seed real Attached volume on agent backend -> appears in list and snapshot succeeds.
+        backend.volumes.lock().insert(
+            vol_id.to_owned(),
+            BlockVolumeInfo {
+                volume_id: vol_id.to_owned(),
+                shard: ShardId(1),
+                owner_epoch: OwnerEpoch(1),
+                capacity_bytes: 131_072,
+                status: BlockVolumeStatus::Attached,
+                attachment_generation: 1,
+            },
+        );
+        let listed = svc.list_volumes(&alice).await.unwrap();
+        assert_eq!(listed.volumes.len(), 1);
+        assert_eq!(listed.volumes[0].capacity_bytes, 131_072);
+        assert_eq!(listed.volumes[0].mount_state, "attached");
+
+        let snap = svc
+            .create_volume_snapshot(
+                &alice,
+                vol_id,
+                CreateVolumeSnapshotRequest {
+                    name: "before-upgrade".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(snap.name.as_deref(), Some("before-upgrade"));
+        assert_eq!(
+            svc.list_volume_snapshots(&alice, vol_id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Restore while Attached MUST fail closed with Conflict!
+        assert!(matches!(
+            svc.restore_volume_snapshot(&alice, vol_id, &snap.snap_id)
+                .await,
+            Err(UserApiError::Core(Error::Conflict(_)))
+        ));
+
+        // Detach volume -> restore hits real storage engine and returns real generation + counts.
+        backend.volumes.lock().get_mut(vol_id).unwrap().status = BlockVolumeStatus::Detached;
+        let restored = svc
+            .restore_volume_snapshot(&alice, vol_id, &snap.snap_id)
+            .await
+            .unwrap();
+        assert_eq!(restored["ok"], true);
+        assert_eq!(restored["generation"], 11);
+        assert_eq!(restored["restored_sectors"], 2);
+        assert_eq!(restored["deleted_sectors"], 1);
+
+        // Backend error fails closed on list, snapshot, and restore!
+        *backend.fail_next.lock() = true;
+        assert!(matches!(
+            svc.list_volumes(&alice).await,
+            Err(UserApiError::Core(Error::Backend(_)))
+        ));
+        assert!(matches!(
+            svc.create_volume_snapshot(
+                &alice,
+                vol_id,
+                CreateVolumeSnapshotRequest {
+                    name: "fail-snap".into(),
+                }
+            )
+            .await,
+            Err(UserApiError::Core(Error::Backend(_)))
+        ));
+        Ok(())
+    }
 }

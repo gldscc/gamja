@@ -22,6 +22,10 @@ pub const BRANCH_KEY_DIFF_PREFIX: &str = "diff:";
 pub const BRANCH_KEY_MERGE_PREFIX: &str = "merge:";
 pub const BRANCH_KEY_DELETE_PREFIX: &str = "delete:";
 pub const BRANCH_KEY_DELETE_ID_PREFIX: &str = "delete/";
+pub const BRANCH_KEY_BLOCK_VOLUMES_LIST: &str = "block/volumes/list";
+pub const BRANCH_KEY_BLOCK_VOLUME_GET_PREFIX: &str = "block/volumes/get/";
+pub const BRANCH_KEY_BLOCK_SNAPSHOT_CREATE_PREFIX: &str = "block/snapshot/create:";
+pub const BRANCH_KEY_BLOCK_SNAPSHOT_RESTORE_PREFIX: &str = "block/snapshot/restore:";
 
 /// Envelope sentinel prefix used to carry `(branch_name, as_of_ms)` across `ObjectService`.
 pub const BRANCH_ENVELOPE_PREFIX: &str = "\x1ebr\x1e";

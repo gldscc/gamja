@@ -12,6 +12,7 @@ mod overlay;
 mod tests;
 
 pub use catalog::BranchStore;
+pub(crate) use catalog::{has_any_branch_pins_tx, record_main_preimage};
 pub(crate) use gc_roots::visit_pinned_base_stages;
 pub use gc_roots::{
     active_pin_count, max_active_pin_generation, overlay_entry_count,

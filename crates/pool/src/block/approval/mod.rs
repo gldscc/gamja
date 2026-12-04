@@ -390,11 +390,19 @@ pub fn checkpoint<'store>(
     decision: Decision<'_>,
 ) -> Result<(Transaction<'store>, bool)> {
     let entry = Entry::decode(&payload, record, decision)?;
-    if !(tx.write_cost() + range_checkpoint_cost(entry.span.count)).fits(tx.limits().write_limit())
-    {
+    let pinned = crate::branch::has_any_branch_pins_tx(&mut tx)?;
+    let cost = if pinned {
+        WriteCost {
+            operations: entry.span.count * 2 + 3,
+            bytes: entry.span.count * (SECTOR_KEY_BYTES * 2 + REFERENCE_BYTES * 2 + 32) + 256,
+        }
+    } else {
+        range_checkpoint_cost(entry.span.count)
+    };
+    if tx.write_cost().operations > 0 && !(tx.write_cost() + cost).fits(tx.limits().write_limit()) {
         return Ok((tx, false));
     }
-    entry.checkpoint(&mut tx)?;
+    entry.checkpoint(&mut tx, pinned)?;
     Ok((tx, true))
 }
 

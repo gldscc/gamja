@@ -106,24 +106,10 @@ impl UserOpsService {
             }
             BranchScope::Volume(vol_id) => {
                 let action = if write { "snapshot" } else { "get" };
-                if auth.is_admin {
-                    if rbac
-                        && !auth.effective_rules().is_empty()
-                        && !eval_effective_rules(auth.effective_rules(), "volumes", action, vol_id)
-                    {
-                        return Err(UserApiError::Forbidden(
-                            "volume branch access denied by RBAC",
-                        ));
-                    }
-                    return Ok(());
-                }
-                if rbac && eval_effective_rules(auth.effective_rules(), "volumes", action, vol_id) {
-                    return Ok(());
-                }
-                if let Some(rec) = self.find_volume(vol_id)?
-                    && (rec.owner.as_deref() == Some(auth.principal.as_str())
-                        || rec.volume.namespace.as_deref() == Some(auth.principal.as_str()))
-                {
+                let Some(rec) = self.resolve_real_volume(vol_id)? else {
+                    return Err(UserApiError::Forbidden("volume branch access denied"));
+                };
+                if crate::user_volumes_hooks::volumes::can_access_volume(auth, rbac, &rec, action) {
                     return Ok(());
                 }
                 Err(UserApiError::Forbidden("volume branch access denied"))

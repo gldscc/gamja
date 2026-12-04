@@ -9,7 +9,10 @@ mod migration;
 mod pair;
 mod scope;
 
-pub use branch::{BlockBranchVolume, clone_volume_cow_branch, open_volume_cow_branch};
+pub use branch::{
+    BlockBranchVolume, clone_volume_cow_branch, get_block_volume, list_block_volumes,
+    open_volume_cow_branch, restore_volume_cow_branch,
+};
 pub use cold::{ColdConfig, ColdStats};
 pub use migration::{CowRelocation, RelocationAdmin};
 
@@ -409,8 +412,13 @@ impl BlockOwner for NativeBlockShard {
 
     fn write(&self, access: Access, offset: u64, input: &[u8]) -> Result<()> {
         self.mutate(access, offset, input.len(), |scope, tx| {
+            let pinned = crate::branch::has_any_branch_pins_tx(tx)?;
+            let write_gen = tx.generation().saturating_add(1);
             for (index, sector) in input.as_chunks::<SECTOR_BYTES>().0.iter().enumerate() {
                 let key = scope.sector(offset / SECTOR_BYTES as u64 + index as u64);
+                if pinned {
+                    crate::branch::record_main_preimage(tx, &key, write_gen)?;
+                }
                 write_sector(tx, &key, sector)?;
             }
             Ok(())
@@ -419,9 +427,15 @@ impl BlockOwner for NativeBlockShard {
 
     fn discard(&self, access: Access, offset: u64, bytes: usize) -> Result<()> {
         self.mutate(access, offset, bytes, |scope, tx| {
+            let pinned = crate::branch::has_any_branch_pins_tx(tx)?;
+            let write_gen = tx.generation().saturating_add(1);
             let first = offset / SECTOR_BYTES as u64;
             for sector in first..first + (bytes / SECTOR_BYTES) as u64 {
-                tx.delete(&scope.sector(sector))?;
+                let key = scope.sector(sector);
+                if pinned {
+                    crate::branch::record_main_preimage(tx, &key, write_gen)?;
+                }
+                tx.delete(&key)?;
             }
             Ok(())
         })

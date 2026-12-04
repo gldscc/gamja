@@ -30,6 +30,22 @@ impl VolumeId {
         }
         Ok(())
     }
+
+    /// Encode this 16-byte volume identifier as canonical 32-char lowercase hex.
+    pub fn to_hex(self) -> String {
+        model::hex::encode(&self.0)
+    }
+
+    /// Parse a canonical 32-char hex volume identifier and reject the all-zero sentinel.
+    pub fn from_hex(input: &str) -> Result<Self> {
+        let bytes = model::hex::decode_array_exact::<16>(
+            input,
+            "block volume id must be 32 hex characters",
+        )?;
+        let id = Self(bytes);
+        id.validate()?;
+        Ok(id)
+    }
 }
 
 /// The frontend identity and strictly increasing writer generation for a volume.
@@ -203,6 +219,39 @@ pub fn shared_approval_error(error: &Error) -> Error {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockVolumeStatus {
+    Detached,
+    Attached,
+    Retired,
+    MovingOut,
+    Staging,
+}
+
+impl BlockVolumeStatus {
+    pub const fn as_mount_state(self) -> &'static str {
+        match self {
+            Self::Detached => "detached",
+            Self::Attached => "attached",
+            Self::Retired => "retired",
+            Self::MovingOut => "relocating",
+            Self::Staging => "provisioning",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockVolumeInfo {
+    pub volume_id: String,
+    pub shard: ShardId,
+    pub owner_epoch: OwnerEpoch,
+    pub capacity_bytes: u64,
+    pub status: BlockVolumeStatus,
+    pub attachment_generation: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockBranchCloneReq {
     pub source_volume: VolumeId,
@@ -222,6 +271,27 @@ pub struct BlockBranchCloneResp {
     pub branch_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockVolumeRestoreReq {
+    pub volume_id: String,
+    pub branch_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shard: Option<ShardId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BlockVolumeRestoreResp {
+    pub volume_id: String,
+    pub branch_id: String,
+    pub shard: ShardId,
+    pub restored_sectors: u64,
+    pub deleted_sectors: u64,
+    pub committed_generation: u64,
+    pub restored_at_ms: u64,
 }
 
 /// Validates alignment and bounds before allocating buffers or touching an owner.
