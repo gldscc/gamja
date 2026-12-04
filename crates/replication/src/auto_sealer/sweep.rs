@@ -5,8 +5,12 @@ use super::{
 use crate::{ClusterSnapshot, LocalShardStore, ManifestStore, SealRequest, sealer::TempDirGuard};
 use contracts::replication::{ErasureScheme, SegmentId};
 use model::{BandwidthBucket, Error, Result};
-use placement::ClusterMap;
-use std::{collections::BTreeSet, ops::ControlFlow, sync::atomic::Ordering};
+use placement::{ClusterMap, PlacementPolicy};
+use std::{
+    collections::BTreeSet,
+    ops::ControlFlow,
+    sync::{Arc, atomic::Ordering},
+};
 use volume::SegmentRef;
 
 struct SweepContext<'a> {
@@ -14,6 +18,7 @@ struct SweepContext<'a> {
     cluster: &'a ClusterSnapshot,
     local_shards: Option<&'a LocalShardStore>,
     scheme: ErasureScheme,
+    policy: Arc<PlacementPolicy>,
     exclude: BTreeSet<contracts::replication::ReplicaId>,
 }
 
@@ -49,6 +54,7 @@ impl AutoSealer {
         // Phase 3: check failure-domain disjointness BEFORE reading any segment bytes.
         // Cleanly skip with ZERO errors on single-node clusters or when healthy disjoint domains
         // are insufficient for the configured EC scheme!
+        let policy = self.placement_policy.load_full();
         let mut cluster_map: Option<ClusterMap> = None;
         let (_, probe_seg_id, probe_len) = unsealed[0];
         let probe_shard_bytes = scheme.shard_bytes_for(probe_len)?;
@@ -58,6 +64,7 @@ impl AutoSealer {
             scheme,
             probe_shard_bytes,
             cluster,
+            policy.as_ref(),
         ) {
             report.skipped_insufficient_domains = unsealed.len() as u64;
             if !dry_run {
@@ -78,6 +85,7 @@ impl AutoSealer {
             cluster,
             local_shards,
             scheme,
+            policy,
             exclude: BTreeSet::new(),
         };
         for candidate in unsealed
@@ -144,6 +152,7 @@ impl AutoSealer {
             ctx.scheme,
             shard_bytes,
             ctx.cluster,
+            ctx.policy.as_ref(),
         ) {
             report.skipped_insufficient_domains += 1;
             self.skipped_insufficient_domains_total
@@ -179,7 +188,7 @@ impl AutoSealer {
             }
         }
 
-        let seal_res = self.sealer.seal_file(
+        let seal_res = self.sealer.seal_file_with_policy(
             &spool_path,
             SealRequest {
                 group: self.config.group,
@@ -190,6 +199,7 @@ impl AutoSealer {
                 stores: &ctx.cluster.stores,
                 manifests: ctx.manifests,
             },
+            ctx.policy.as_ref(),
         );
         // Always drop spool temp file immediately once sealing completes or fails.
         drop(work);
@@ -221,6 +231,7 @@ impl AutoSealer {
                     ctx.scheme,
                     shard_bytes,
                     ctx.cluster,
+                    ctx.policy.as_ref(),
                 ) =>
             {
                 report.skipped_insufficient_domains += 1;

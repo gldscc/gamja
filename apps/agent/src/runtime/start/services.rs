@@ -25,7 +25,10 @@ use contracts::{
 use model::{Result, ShardedCache};
 use parking_lot::Mutex;
 use pool::IntoPoolStorageAccess;
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, atomic::AtomicU32},
+    time::Instant,
+};
 use transport::{
     BlockAdminPeer, BlockServices, CatalogServices, FilesServices, MultiplexServices,
     ObjectServices, StateServices, TableServices,
@@ -47,6 +50,7 @@ pub(super) struct DataServices {
     pub(super) replica_id: ReplicaId,
     pub(super) online_gc: Arc<pool::gc::OnlineGcEngine>,
     pub(super) scrubber: Arc<pool::BitRotScrubber>,
+    pub(super) scrub_iops_limit: Arc<AtomicU32>,
     pub(super) telemetry_engine: Arc<AgentTelemetryEngine>,
 }
 
@@ -106,8 +110,7 @@ pub(super) fn init_data_services(
         .or(config.identity.replica_id)
         .unwrap_or_else(|| derive_replica_id(storage.pool_id, &config.identity.node_id));
 
-    let (online_gc, scrubber, telemetry_engine) =
-        open_housekeeping_engines(config, owner.as_ref(), storage)?;
+    let housekeeping = open_housekeeping_engines(config, owner.as_ref(), storage)?;
 
     let services = MultiplexServices::default()
         .with_files(files_services)
@@ -130,9 +133,10 @@ pub(super) fn init_data_services(
             snapshot_scheduler,
             block_handle,
             replica_id,
-            online_gc,
-            scrubber,
-            telemetry_engine,
+            online_gc: housekeeping.online_gc,
+            scrubber: housekeeping.scrubber,
+            scrub_iops_limit: housekeeping.scrub_iops_limit,
+            telemetry_engine: housekeeping.telemetry_engine,
         },
         services,
     ))
@@ -221,31 +225,40 @@ fn build_files_services(
     files_services
 }
 
+struct HousekeepingEngines {
+    online_gc: Arc<pool::gc::OnlineGcEngine>,
+    scrubber: Arc<pool::BitRotScrubber>,
+    scrub_iops_limit: Arc<AtomicU32>,
+    telemetry_engine: Arc<AgentTelemetryEngine>,
+}
+
 fn open_housekeeping_engines(
     config: &AgentConfig,
     owner: &pool::approval::Owner,
     storage: &StoragePlane,
-) -> Result<(
-    Arc<pool::gc::OnlineGcEngine>,
-    Arc<pool::BitRotScrubber>,
-    Arc<AgentTelemetryEngine>,
-)> {
+) -> Result<HousekeepingEngines> {
     let online_gc = Arc::new(pool::gc::OnlineGcEngine::for_runtime(
         owner.runtime().clone(),
         config.gc.to_online_gc_config(),
     )?);
+    let scrub_iops_limit = Arc::new(AtomicU32::new(0));
     let scrub_cfg = pool::ScrubConfig {
         source: format!("gamja-agent/{}", config.identity.node_id),
         max_extents_per_tick: (storage.zero_knob.scrub_iops_cap as usize).clamp(64, 4096),
         ..pool::ScrubConfig::default()
     };
-    let scrubber = Arc::new(pool::BitRotScrubber::with_config(
-        owner.raw_store(),
-        scrub_cfg,
-    )?);
+    let scrubber = Arc::new(
+        pool::BitRotScrubber::with_config(owner.raw_store(), scrub_cfg)?
+            .with_dynamic_iops_limit(Arc::clone(&scrub_iops_limit)),
+    );
     let telemetry_engine = Arc::new(AgentTelemetryEngine::open(config, owner.raw_store())?);
     let _ = telemetry_engine.sample_once();
-    Ok((online_gc, scrubber, telemetry_engine))
+    Ok(HousekeepingEngines {
+        online_gc,
+        scrubber,
+        scrub_iops_limit,
+        telemetry_engine,
+    })
 }
 
 fn attach_block_services(
@@ -295,6 +308,8 @@ pub(super) fn init_replication_and_shield(
     mut services: MultiplexServices,
 ) -> Result<(ReplicationAndShield, MultiplexServices)> {
     let tls_tuple = storage.tls_tuple();
+    let rebalance_throttle_mbps = Arc::new(AtomicU32::new(0));
+    let placement_policy = Arc::new(ArcSwap::from_pointee(placement::PlacementPolicy::default()));
     let replication = config
         .replication
         .as_ref()
@@ -308,6 +323,8 @@ pub(super) fn init_replication_and_shield(
                 tls: tls_tuple,
                 bearer: storage.bearer_token.as_deref().map(String::as_str),
                 heartbeat_wake: storage.heartbeat_wake.clone(),
+                rebalance_throttle_mbps: Arc::clone(&rebalance_throttle_mbps),
+                placement_policy: Arc::clone(&placement_policy),
             })
         })
         .transpose()?;
@@ -359,7 +376,9 @@ pub(super) fn init_replication_and_shield(
             config.network.metrics_bind.map(|a| Arc::new(a.to_string())),
         ),
         heartbeat_wake: storage.heartbeat_wake.clone(),
-        scrub_iops_limit: std::sync::atomic::AtomicU32::new(0),
+        scrub_iops_limit: Arc::clone(&data.scrub_iops_limit),
+        rebalance_throttle_mbps,
+        placement_policy,
     });
 
     services = services

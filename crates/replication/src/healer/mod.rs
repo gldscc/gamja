@@ -10,8 +10,10 @@
 mod orphan;
 mod probe;
 mod repair;
+mod throttle;
 
 use super::{ErasureReader, ManifestStore, reader::is_recoverable};
+use arc_swap::ArcSwap;
 use contracts::replication::{
     BrakeReason, ReconcilePolicy, ReconcileReport, ReplicaId, SegmentId, ShardKey, ShardStore,
     StripeHealth, StripeManifest, StripeState,
@@ -22,7 +24,10 @@ use parking_lot::Mutex;
 use placement::{PlacementPolicy, replication::ReplicaTarget};
 use probe::{StripeProbe, count_cluster_nodes, probe_stripe};
 use repair::{HealAssignment, PushedStripe, SweepContext, plan_assignments, reconstruct_and_push};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, atomic::AtomicU32},
+};
 use volume::Store;
 
 const MAX_TRACKED_UNHEALTHY: usize = 4096;
@@ -30,6 +35,7 @@ const MAX_IN_MEMORY_HEAL_BYTES: u64 = 2 * 1024 * 1024;
 
 pub use model::time::{Clock, SystemClock};
 pub use orphan::DEFAULT_ORPHAN_DELETE_GRACE_MS;
+pub use throttle::{REBALANCE_BYTES_PER_MBPS, RebalanceThrottle};
 
 /// Current cluster placement inventory and reachable [`ShardStore`] endpoints for a sweep.
 #[derive(Clone)]
@@ -51,6 +57,8 @@ pub struct SelfHealer {
     policy: ReconcilePolicy,
     clock: Arc<dyn Clock>,
     orphan_delete_grace_ms: u64,
+    placement_policy: Arc<ArcSwap<PlacementPolicy>>,
+    rebalance_throttle: RebalanceThrottle,
     state: Mutex<HealerState>,
 }
 
@@ -62,11 +70,14 @@ impl SelfHealer {
             policy.max_repair_bytes_per_sec,
             Arc::clone(&clock),
         );
+        let rebalance_throttle = RebalanceThrottle::uncapped(Arc::clone(&clock));
         Ok(Self {
             store,
             policy,
             clock,
             orphan_delete_grace_ms: DEFAULT_ORPHAN_DELETE_GRACE_MS,
+            placement_policy: Arc::new(ArcSwap::from_pointee(PlacementPolicy::default())),
+            rebalance_throttle,
             state: Mutex::new(HealerState {
                 first_unhealthy_seen: BTreeMap::new(),
                 bucket,
@@ -85,6 +96,23 @@ impl SelfHealer {
     pub fn with_orphan_delete_grace_ms(mut self, grace_ms: u64) -> Result<Self> {
         self.orphan_delete_grace_ms = validate_orphan_delete_grace_ms(grace_ms)?;
         Ok(self)
+    }
+
+    /// Attach a live shared [`PlacementPolicy`] slot refreshed from Controller policy updates.
+    pub fn with_placement_policy(mut self, policy: Arc<ArcSwap<PlacementPolicy>>) -> Self {
+        self.placement_policy = policy;
+        self
+    }
+
+    /// Load the current live [`PlacementPolicy`] snapshot.
+    pub fn placement_policy(&self) -> Arc<PlacementPolicy> {
+        self.placement_policy.load_full()
+    }
+
+    /// Attach a live dynamic rebalance throttle cap in MB/s (`0` = uncapped).
+    pub fn with_rebalance_throttle(mut self, limit_mbps: Arc<AtomicU32>) -> Self {
+        self.rebalance_throttle = RebalanceThrottle::new(limit_mbps, Arc::clone(&self.clock));
+        self
     }
 
     pub fn orphan_delete_grace_ms(&self) -> u64 {
@@ -155,7 +183,7 @@ impl SelfHealer {
             target_by_replica: cluster.targets.iter().map(|t| (t.replica, t)).collect(),
             reader: ErasureReader::borrowed(self.store.clone(), &cluster.stores),
             cluster_map: None,
-            placement_policy: PlacementPolicy::default(),
+            placement_policy: self.placement_policy.load_full(),
             now_ms,
         };
 
@@ -179,6 +207,7 @@ impl SelfHealer {
         let scan_after = {
             let mut state = self.state.lock();
             state.bucket.refill();
+            self.rebalance_throttle.refill();
             state.scan_cursor
         };
 
@@ -317,7 +346,8 @@ impl SelfHealer {
     }
 
     fn has_bandwidth_budget(&self, needed_bytes: u64) -> Result<bool> {
-        Ok(self.state.lock().bucket.can_spend(needed_bytes))
+        Ok(self.state.lock().bucket.can_spend(needed_bytes)
+            && self.rebalance_throttle.can_spend(needed_bytes))
     }
 
     fn commit_repaired_stripe(
@@ -340,6 +370,7 @@ impl SelfHealer {
 
         let mut state = self.state.lock();
         state.bucket.spend(pushed.repaired_bytes);
+        self.rebalance_throttle.spend(pushed.repaired_bytes);
         for assignment in assignments {
             state.first_unhealthy_seen.remove(&ShardKey {
                 segment: old_manifest.segment,

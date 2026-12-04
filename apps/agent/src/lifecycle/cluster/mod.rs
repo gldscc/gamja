@@ -17,7 +17,10 @@ use replication::{
     AutoSealer, CatchupLog, Clock, LocalShardStore, OrphanShardGc, QuorumCoordinator, ReplState,
     ReplicaApplier, SegmentSealer, SelfHealer,
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, atomic::AtomicU32},
+    time::Duration,
+};
 use transport::ReplicationClient;
 use zeroize::Zeroizing;
 
@@ -109,6 +112,8 @@ pub struct ReplicationOpenParams<'a> {
     pub tls: Option<(&'a [u8], &'a [u8], &'a [u8])>,
     pub bearer: Option<&'a str>,
     pub heartbeat_wake: ShutdownSignal,
+    pub rebalance_throttle_mbps: Arc<AtomicU32>,
+    pub placement_policy: Arc<ArcSwap<placement::PlacementPolicy>>,
 }
 
 impl ReplicationCluster {

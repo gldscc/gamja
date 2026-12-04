@@ -11,6 +11,7 @@ contracts = { path = "../contracts", features = ["control"] }
 erasure = { path = "../erasure" }
 placement = { path = "../placement" }
 volume = { path = "../volume" }
+arc-swap.workspace = true
 blake3.workspace = true
 bytes.workspace = true
 getrandom.workspace = true

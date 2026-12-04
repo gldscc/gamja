@@ -23,6 +23,7 @@ mod auto_sealer;
 mod catchup;
 mod healer;
 mod orphan_gc;
+mod placement_policy;
 mod quorum;
 mod reader;
 mod sealer;
@@ -46,11 +47,15 @@ pub use auto_sealer::{
 };
 pub use catchup::{CatchupLog, DEFAULT_MAX_CATCHUP_BYTES, FetchSlice};
 pub use contracts::replication::{AutoSealStats, OrphanShardGcStats};
-pub use healer::{Clock, ClusterSnapshot, DEFAULT_ORPHAN_DELETE_GRACE_MS, SelfHealer, SystemClock};
+pub use healer::{
+    Clock, ClusterSnapshot, DEFAULT_ORPHAN_DELETE_GRACE_MS, REBALANCE_BYTES_PER_MBPS,
+    RebalanceThrottle, SelfHealer, SystemClock,
+};
 pub use orphan_gc::{
     DEFAULT_ORPHAN_GRACE_WINDOW_MS, OrphanShardGc, OrphanShardGcConfig, RetireStripeReport,
     ReverseScrubReport, SweepPendingDeletesReport,
 };
+pub use placement_policy::placement_policy_from_record;
 pub use quorum::{BatchGuard, QuorumConfig, QuorumCoordinator, QuorumPeer};
 pub use reader::{ErasureReader, ReadReport};
 pub use sealer::{AutoSealDecision, SealRequest, SegmentSealer};

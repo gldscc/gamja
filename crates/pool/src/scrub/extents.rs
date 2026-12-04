@@ -27,13 +27,14 @@ impl BitRotScrubber {
             Ok(())
         })?;
 
+        let max_extents_per_tick = self.effective_max_extents_per_tick();
         let effective_start = if start_offset >= all_extents.len() {
             0
         } else {
             start_offset
         };
         let end_offset = effective_start
-            .saturating_add(self.config.max_extents_per_tick)
+            .saturating_add(max_extents_per_tick)
             .min(all_extents.len());
         let extents_pass_done = end_offset >= all_extents.len();
 
@@ -64,8 +65,12 @@ impl BitRotScrubber {
         }
 
         // 2. Bounded BLAKE3 verification of committed native Blob locators.
-        let (next_locator_after, locators_pass_done) =
-            self.verify_bounded_locators(&snap, locator_after.as_deref(), &mut report)?;
+        let (next_locator_after, locators_pass_done) = self.verify_bounded_locators(
+            &snap,
+            locator_after.as_deref(),
+            max_extents_per_tick,
+            &mut report,
+        )?;
 
         drop(snap);
 
@@ -94,6 +99,7 @@ impl BitRotScrubber {
         &self,
         snap: &Snapshot,
         after_key: Option<&[u8]>,
+        max_extents_per_tick: usize,
         report: &mut ScrubReport,
     ) -> Result<(Option<Vec<u8>>, bool)> {
         let locator_prefix = blob_gc::kind_prefix(blob_gc::LOCATOR);
@@ -110,7 +116,7 @@ impl BitRotScrubber {
             if after_key.is_some_and(|prev| row.key() <= prev) {
                 continue;
             }
-            if checked >= self.config.max_extents_per_tick {
+            if checked >= max_extents_per_tick {
                 finished = false;
                 break;
             }

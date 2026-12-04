@@ -1,6 +1,8 @@
 //! Drain-only evacuation: preserve every logical row and copy only locators on the removed member.
 use crate::{Pool, blob::gc as native};
 use model::{Error, Result};
+use replication::RebalanceThrottle;
+use std::sync::{Arc, atomic::AtomicU32};
 use volume::{
     PAGE_BYTES, SEGMENT_BYTES,
     tree::{BulkBuilder, BulkEstimate},
@@ -15,6 +17,27 @@ pub struct Stats {
 pub fn remove(
     pool: &Pool,
     device: u32,
+    progress: impl FnMut(u64, u64) -> Result<()>,
+) -> Result<Stats> {
+    remove_with_throttle(pool, device, None, progress)
+}
+
+/// Evacuate `device` while pacing copied payload chunks against a live MB/s limit (`0` = uncapped).
+pub fn remove_with_limit_mbps(
+    pool: &Pool,
+    device: u32,
+    limit_mbps: Arc<AtomicU32>,
+    progress: impl FnMut(u64, u64) -> Result<()>,
+) -> Result<Stats> {
+    let throttle = RebalanceThrottle::with_monotonic_clock(limit_mbps);
+    remove_with_throttle(pool, device, Some(&throttle), progress)
+}
+
+/// Evacuate `device` while pacing copied payload chunks through `throttle` (`None` = uncapped).
+pub fn remove_with_throttle(
+    pool: &Pool,
+    device: u32,
+    throttle: Option<&RebalanceThrottle>,
     mut progress: impl FnMut(u64, u64) -> Result<()>,
 ) -> Result<Stats> {
     let store = pool.raw_store();
@@ -67,6 +90,11 @@ pub fn remove(
                 let mut locator = native::Locator::decode(dataset, handle, row.value())?;
                 if locator.address.device == device {
                     let encoded = native::encoded_chunk(&source, locator)?;
+                    if let Some(throttle) = throttle {
+                        throttle.pace_checked(encoded.len() as u64, || {
+                            progress(stats.copied_bytes, total)
+                        })?;
+                    }
                     locator.address = session.group().append_bytes(&encoded)?;
                     stats.copied_chunks += 1;
                     stats.copied_bytes += encoded.len() as u64;

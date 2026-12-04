@@ -14,6 +14,7 @@ pub(crate) use codec::{Codec, TempDirGuard, random_nonce_u64};
 pub use policy::AutoSealDecision;
 
 use super::ManifestStore;
+use arc_swap::ArcSwap;
 use codec::{ensure_dir, hash_file_blake3};
 use contracts::replication::{
     ErasurePolicy, ErasureScheme, MAX_SEGMENT_BYTES, ReplicaGroupId, ReplicaId, SegmentId,
@@ -24,7 +25,7 @@ use pipeline::{
     StripeGeometry, build_and_commit_manifest, encode_parity_stripes, plan_and_resolve_targets,
     push_shards_parallel,
 };
-use placement::replication::ReplicaTarget;
+use placement::{PlacementPolicy, replication::ReplicaTarget};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
@@ -49,6 +50,7 @@ pub struct SealRequest<'a> {
 pub struct SegmentSealer {
     store: Arc<Store>,
     scratch_root: PathBuf,
+    placement_policy: Arc<ArcSwap<PlacementPolicy>>,
 }
 
 impl SegmentSealer {
@@ -59,7 +61,14 @@ impl SegmentSealer {
         Ok(Self {
             store,
             scratch_root: tmp_root,
+            placement_policy: Arc::new(ArcSwap::from_pointee(PlacementPolicy::default())),
         })
+    }
+
+    /// Attach a live shared [`PlacementPolicy`] slot refreshed from Controller policy updates.
+    pub fn with_placement_policy(mut self, policy: Arc<ArcSwap<PlacementPolicy>>) -> Self {
+        self.placement_policy = policy;
+        self
     }
 
     /// Resolve Tier 1 replication factor and Tier 2 erasure scheme under [`ErasurePolicy`]
@@ -80,6 +89,17 @@ impl SegmentSealer {
         source_path: &Path,
         request: SealRequest<'_>,
     ) -> Result<StripeManifest> {
+        let policy = self.placement_policy.load_full();
+        self.seal_file_with_policy(source_path, request, policy.as_ref())
+    }
+
+    /// Seal an immutable segment file on disk under an explicit [`PlacementPolicy`].
+    pub fn seal_file_with_policy(
+        &self,
+        source_path: &Path,
+        request: SealRequest<'_>,
+        policy: &PlacementPolicy,
+    ) -> Result<StripeManifest> {
         let meta = fs::metadata(source_path)?;
         if !meta.is_file() {
             return Err(Error::InvalidArgument(
@@ -87,7 +107,7 @@ impl SegmentSealer {
             ));
         }
         let segment_bytes = meta.len();
-        self.seal_file_with_len(source_path, segment_bytes, request)
+        self.seal_file_with_len(source_path, segment_bytes, request, policy)
     }
 
     /// Seal an immutable byte slice (`1..=MAX_SEGMENT_BYTES`).
@@ -109,7 +129,8 @@ impl SegmentSealer {
         let work = TempDirGuard::create(&self.scratch_root, request.segment)?;
         let spool_path = work.path().join("source.seg");
         let segment_bytes = self.spool_reader_to_file(reader, &spool_path)?;
-        self.seal_file_with_len(&spool_path, segment_bytes, request)
+        let policy = self.placement_policy.load_full();
+        self.seal_file_with_len(&spool_path, segment_bytes, request, policy.as_ref())
     }
 
     fn spool_reader_to_file(&self, reader: &mut dyn Read, spool_path: &Path) -> Result<u64> {
@@ -147,6 +168,7 @@ impl SegmentSealer {
         source_path: &Path,
         segment_bytes: u64,
         request: SealRequest<'_>,
+        policy: &PlacementPolicy,
     ) -> Result<StripeManifest> {
         request.group.validate()?;
         request.segment.validate()?;
@@ -159,7 +181,7 @@ impl SegmentSealer {
         };
 
         // Plan failure-domain-disjoint placements BEFORE encoding so missing targets fail fast.
-        let (plan, target_stores) = plan_and_resolve_targets(&request, shard_bytes)?;
+        let (plan, target_stores) = plan_and_resolve_targets(&request, shard_bytes, policy)?;
 
         let work = TempDirGuard::create(&self.scratch_root, request.segment)?;
         let codec = Codec::from_scheme(request.scheme)?;

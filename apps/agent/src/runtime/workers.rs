@@ -130,6 +130,7 @@ pub(super) fn epoch_watch_loop(
 
 struct HeartbeatSyncState {
     last_limits_revision: u64,
+    last_policy_revision: u64,
     last_quota_revision: u64,
     quota_synced_once: bool,
     last_shield_revision: u64,
@@ -151,6 +152,7 @@ fn heartbeat_loop(ctx: HeartbeatLoopContext, signal: ShutdownSignal) {
     let mut last_revision = 0u64;
     let mut sync_state = HeartbeatSyncState {
         last_limits_revision: 0,
+        last_policy_revision: 0,
         last_quota_revision: 0,
         quota_synced_once: ctx.initial_quota_synced,
         last_shield_revision: 0,
@@ -209,16 +211,25 @@ fn sync_heartbeat_reply(
     if let Some(desired) = reply.desired_state {
         ctx.admin.sync_desired_state(desired);
     }
-    if reply.revision > state.last_limits_revision {
+    if reply.revision > state.last_limits_revision
+        && let Ok(limits) = ctx.controller.get_runtime_limits()
+    {
         state.last_limits_revision = reply.revision;
-        if let Ok(limits) = ctx.controller.get_runtime_limits() {
-            let found = limits
-                .scrub_iops_limits
-                .into_iter()
-                .find(|r| r.target_node_id == ctx.admin.node_id())
-                .map(|r| r.iops_limit);
-            ctx.admin.set_scrub_iops_limit(found);
-        }
+        let scrub_limit = limits
+            .scrub_iops_limits
+            .iter()
+            .find(|r| r.target_node_id == ctx.admin.node_id())
+            .map(|r| r.iops_limit);
+        ctx.admin.set_scrub_iops_limit(scrub_limit);
+
+        let throttle_mbps =
+            resolve_rebalance_throttle_mbps(&limits.rebalance_throttles, ctx.admin.node_id());
+        ctx.admin.set_rebalance_throttle_mbps(throttle_mbps);
+    }
+    if reply.revision > state.last_policy_revision
+        && sync_placement_policy(&ctx.controller, &ctx.admin)
+    {
+        state.last_policy_revision = reply.revision;
     }
     if (reply.revision > state.last_quota_revision || !state.quota_synced_once)
         && ctx.quota.sync_from_controller(&ctx.controller)
@@ -231,6 +242,40 @@ fn sync_heartbeat_reply(
     {
         state.last_shield_revision = reply.revision;
         state.shield_synced_once = true;
+    }
+}
+
+fn resolve_rebalance_throttle_mbps(
+    throttles: &[transport::control::RebalanceThrottleRecord],
+    node_id: &str,
+) -> Option<u32> {
+    throttles
+        .iter()
+        .find(|r| r.target == node_id)
+        .or_else(|| throttles.iter().find(|r| r.target == "cluster"))
+        .map(|r| r.mbps)
+}
+
+fn sync_placement_policy(controller: &ControllerClient, admin: &AgentAdminService) -> bool {
+    let Ok(record) = controller.get_placement_policy(Some("default")) else {
+        return false;
+    };
+    match replication::placement_policy_from_record(&record) {
+        Ok(policy) => {
+            admin.set_placement_policy(policy);
+            true
+        }
+        Err(err) => {
+            model::log::warn(
+                "gamja-agent",
+                "ignoring invalid controller placement policy record; preserving last-known-good",
+                &[
+                    model::log::Field::str("policy_id", &record.policy_id),
+                    model::log::Field::display("error", &err),
+                ],
+            );
+            false
+        }
     }
 }
 
@@ -380,6 +425,7 @@ pub(super) fn spawn_controller_loops(ctx: ControllerLoopContext<'_>) -> Result<(
     }
     let initial_quota_synced = hb_quota.sync_from_controller(&ctx.controller);
     let initial_shield_synced = hb_shield.sync_from_controller(&ctx.controller);
+    let _ = sync_placement_policy(&ctx.controller, &hb_admin);
     let _ = ctx.ilm.sync_from_controller(&ctx.controller);
     let _ = ctx.snapshot_scheduler.sync_from_controller(&ctx.controller);
     let epoch_ctrl = ctx.controller.clone();
@@ -424,4 +470,35 @@ pub(super) fn spawn_controller_loops(ctx: ControllerLoopContext<'_>) -> Result<(
             Ok(())
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_rebalance_throttle_mbps;
+    use transport::control::RebalanceThrottleRecord;
+
+    #[test]
+    fn resolve_rebalance_throttle_prefers_node_over_cluster_fallback() {
+        let records = vec![
+            RebalanceThrottleRecord {
+                target: "cluster".to_owned(),
+                mbps: 50,
+                updated_at_ms: 1,
+            },
+            RebalanceThrottleRecord {
+                target: "node-a".to_owned(),
+                mbps: 12,
+                updated_at_ms: 2,
+            },
+        ];
+        assert_eq!(
+            resolve_rebalance_throttle_mbps(&records, "node-a"),
+            Some(12)
+        );
+        assert_eq!(
+            resolve_rebalance_throttle_mbps(&records, "node-b"),
+            Some(50)
+        );
+        assert_eq!(resolve_rebalance_throttle_mbps(&[], "node-a"), None);
+    }
 }

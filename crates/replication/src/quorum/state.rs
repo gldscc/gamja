@@ -337,7 +337,9 @@ impl SharedState {
         self.progress
             .current_term
             .fetch_max(higher_term.get(), Ordering::AcqRel);
-        let _ = self.storage.state.advance_term(higher_term);
+        if self.storage.state.advance_term(higher_term).is_err() {
+            self.fence_poisoned();
+        }
     }
 
     pub(super) fn is_deposed(&self) -> bool {
@@ -414,6 +416,50 @@ mod tests {
                     .fenced
                     .load(Ordering::Acquire)
         );
+        assert!(matches!(coord.begin_batch(), Err(Error::Conflict(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn handle_stale_term_fences_fail_closed_when_advance_term_fails() -> model::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = create_store(
+            dir.path(),
+            "quorum-stale-term-err.img",
+            64 << 20,
+            Limits::default(),
+        )?;
+        let state = Arc::new(ReplState::new(store.clone()));
+        let catchup = Arc::new(CatchupLog::open(
+            dir.path().join("catchup"),
+            store.clone(),
+            DEFAULT_MAX_CATCHUP_BYTES,
+        )?);
+        let coord = QuorumCoordinator::new(
+            QuorumConfig::new(grp_id(1), rep_id(2), AuthorityTerm(1)),
+            vec![],
+            state,
+            catchup,
+            0,
+            AuthorityTerm::ZERO,
+        )?;
+        let shared = coord.shared_for_test();
+        assert!(!shared.progress.fenced.load(Ordering::Acquire));
+
+        // Remove persisted replication metadata so `ReplState::advance_term` returns `Err`.
+        store.transaction(|tx| {
+            tx.delete(crate::META_KEY)?;
+            Ok(())
+        })?;
+
+        shared.handle_stale_term(AuthorityTerm(5));
+
+        assert!(
+            shared.progress.fenced.load(Ordering::Acquire),
+            "failed advance_term must fence coordinator fail-closed immediately"
+        );
+        assert!(shared.progress.stepped_down.load(Ordering::Acquire));
+        assert_eq!(shared.progress.current_term.load(Ordering::Acquire), 5);
         assert!(matches!(coord.begin_batch(), Err(Error::Conflict(_))));
         Ok(())
     }

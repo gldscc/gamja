@@ -20,12 +20,13 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
 };
 
 const DEFAULT_MAX_EXTENTS_PER_TICK: usize = 1024;
 const DEFAULT_MAX_STRIPES_PER_TICK: usize = 64;
+const MAX_DYNAMIC_EXTENTS_PER_TICK: usize = 4096;
 const MAX_IN_MEMORY_REPAIR_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Configuration bounds for [`BitRotScrubber`].
@@ -187,6 +188,7 @@ struct ScrubCursors {
 pub struct BitRotScrubber {
     storage: Arc<dyn PoolStorageAccess>,
     config: ScrubConfig,
+    dynamic_iops_limit: Arc<AtomicU32>,
     cursors: Mutex<ScrubCursors>,
     event_seq: AtomicU64,
 }
@@ -203,9 +205,26 @@ impl BitRotScrubber {
         Ok(Self {
             storage: storage.into_storage_access(),
             config,
+            dynamic_iops_limit: Arc::new(AtomicU32::new(0)),
             cursors: Mutex::new(ScrubCursors::default()),
             event_seq: AtomicU64::new(1),
         })
+    }
+
+    /// Attach a live dynamic scrub IOPS cap (`0` = use static `config.max_extents_per_tick`).
+    pub fn with_dynamic_iops_limit(mut self, limit: Arc<AtomicU32>) -> Self {
+        self.dynamic_iops_limit = limit;
+        self
+    }
+
+    /// Effective per-tick extent cap, honoring live dynamic overrides when non-zero.
+    pub fn effective_max_extents_per_tick(&self) -> usize {
+        let override_limit = self.dynamic_iops_limit.load(Ordering::Acquire);
+        if override_limit > 0 {
+            (override_limit as usize).clamp(1, MAX_DYNAMIC_EXTENTS_PER_TICK)
+        } else {
+            self.config.max_extents_per_tick
+        }
     }
 
     /// Borrow the underlying [`PoolStorageAccess`] port.
