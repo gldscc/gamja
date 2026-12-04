@@ -1,8 +1,7 @@
 //! Zero-copy unified projection exports (`/proj/<projection_id>`) over `ProjectionPort` + `FilesPort`.
 
 mod fs;
-mod quarantine;
-mod state;
+pub(crate) mod state;
 
 pub use fs::UnifiedExports;
 pub use state::ProjectionMountContext;

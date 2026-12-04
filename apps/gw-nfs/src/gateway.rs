@@ -4,8 +4,14 @@
 use crate::{
     config::NfsGatewayConfig,
     projection::{ProjectionMountContext, UnifiedExports},
+    quarantine::{QuarantineFilesDecorator, share_principals},
 };
-use contracts::{QuarantineSet, files::FilesPort, security_shield::QuarantinedPrincipal};
+use contracts::{
+    QuarantineSet,
+    containers::{Directory, Kind as ContainerKind},
+    files::FilesPort,
+    security_shield::QuarantinedPrincipal,
+};
 use gateway_kit::{bootstrap_gateway_sync, capture_error, shutdown_all, start_gateway_metrics};
 use model::{DatasetId, Error, Result};
 use nfs::remote::RemoteMountRouter;
@@ -55,9 +61,25 @@ impl NfsGatewayNode {
 
         let pool = bootstrap_handle.agent_pool().clone();
         let catalog = Arc::new(pool.pooled_catalog());
-        let root_files: Option<Arc<dyn FilesPort>> = config
-            .root_dataset
-            .map(|ds| Arc::new(pool.pooled_files(Some(DatasetId(ds)))) as Arc<dyn FilesPort>);
+        let quarantine = Arc::new(QuarantineSet::default());
+        let gateway_principal = config.principal.clone();
+        let projection_principal = projections.as_ref().map(|p| p.principal.clone());
+        let root_files: Option<Arc<dyn FilesPort>> = config.root_dataset.map(|ds| {
+            let dataset = DatasetId(ds);
+            let share_name = lookup_share_name(catalog.as_ref(), dataset);
+            let principals = share_principals(
+                gateway_principal.as_deref(),
+                projection_principal.as_deref(),
+                dataset,
+                share_name.as_deref(),
+                true,
+            );
+            Arc::new(QuarantineFilesDecorator::for_principals(
+                pool.pooled_files(Some(dataset)),
+                principals,
+                Arc::clone(&quarantine),
+            )) as Arc<dyn FilesPort>
+        });
 
         let export_id = if root_files.is_some() {
             [0u8; 16]
@@ -66,15 +88,28 @@ impl NfsGatewayNode {
         };
 
         let pool_for_shares = pool.clone();
+        let catalog_for_shares = Arc::clone(&catalog);
+        let quarantine_for_shares = Arc::clone(&quarantine);
         let base_exports = RemoteMountRouter::into_routed(
             export_id,
             catalog,
             root_files,
             Arc::new(move |dataset: DatasetId| {
-                Ok(Arc::new(pool_for_shares.pooled_files(Some(dataset))) as Arc<dyn FilesPort>)
+                let share_name = lookup_share_name(catalog_for_shares.as_ref(), dataset);
+                let principals = share_principals(
+                    gateway_principal.as_deref(),
+                    projection_principal.as_deref(),
+                    dataset,
+                    share_name.as_deref(),
+                    false,
+                );
+                Ok(Arc::new(QuarantineFilesDecorator::for_principals(
+                    pool_for_shares.pooled_files(Some(dataset)),
+                    principals,
+                    Arc::clone(&quarantine_for_shares),
+                )) as Arc<dyn FilesPort>)
             }),
         )?;
-        let quarantine = Arc::new(QuarantineSet::default());
         let exports = Arc::new(UnifiedExports::new_with_quarantine(
             base_exports,
             projections,
@@ -161,6 +196,10 @@ impl NfsGatewayNode {
         self.quarantine.is_quarantined(principal_id)
     }
 
+    pub fn set_quarantine_block_reads(&self, block: bool) {
+        self.quarantine.set_block_reads(block);
+    }
+
     pub fn sync_quarantine_now(&self) -> Result<()> {
         let Some(boot) = &self.bootstrap else {
             return Ok(());
@@ -218,6 +257,15 @@ impl Drop for NfsGatewayNode {
             let _ = self.shutdown_inner(false);
         }
     }
+}
+
+fn lookup_share_name(catalog: &dyn Directory, dataset: DatasetId) -> Option<String> {
+    catalog
+        .containers(ContainerKind::Share)
+        .ok()?
+        .into_iter()
+        .find(|c| c.dataset == dataset.0)
+        .map(|c| c.name)
 }
 
 fn derive_export_id(dataset: u64) -> [u8; 16] {

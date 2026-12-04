@@ -26,7 +26,7 @@ use std::{
 };
 use transport::{
     ControllerClient, ControllerHandler, ControllerHttpRequest, ControllerHttpResponse,
-    MultiplexServices, ServerConfig, ServerHandle, start_multiplex_tls,
+    MultiplexServices, ServerConfig, ServerHandle, StateServices, start_multiplex_tls,
 };
 
 pub fn de<T: serde::de::DeserializeOwned>(s: &str) -> T {
@@ -435,10 +435,26 @@ impl EnrolledMockAgent {
         seeds: &[String],
         mock: Arc<MockAgentAdmin>,
     ) -> Result<Self> {
+        Self::start_with_state(admin, seeds, mock, None)
+    }
+
+    pub fn start_with_state(
+        admin: &ControllerClient,
+        seeds: &[String],
+        mock: Arc<MockAgentAdmin>,
+        shield_state: Option<Arc<dyn contracts::StateStore>>,
+    ) -> Result<Self> {
         let (cert, kp, ctrl) = enroll_peer(admin, seeds, PeerRole::Agent, &mock.node_id)?;
+        let mut services = MultiplexServices::default().with_agent_admin(mock.clone());
+        if let Some(store) = shield_state {
+            services = services.with_state(
+                StateServices::new()
+                    .with_namespace(contracts::security_shield::SHIELD_STATE_NS, store),
+            );
+        }
         let srv = start_multiplex_tls(
             ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()))),
-            MultiplexServices::default().with_agent_admin(mock.clone()),
+            services,
             cert.cert_pem.as_bytes(),
             kp.key_pem.as_bytes(),
             cert.ca_cert_pem.as_bytes(),

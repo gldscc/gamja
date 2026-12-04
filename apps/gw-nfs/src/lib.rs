@@ -9,10 +9,12 @@
 pub mod config;
 mod gateway;
 mod projection;
+mod quarantine;
 
 pub use config::NfsGatewayConfig;
 pub use gateway::NfsGatewayNode;
 pub use projection::ProjectionMountContext;
+pub use quarantine::{DEFAULT_NFS_PRINCIPAL, ROOT_NFS_PRINCIPAL};
 
 use gateway_kit::{CliSpec, GatewayConfig};
 use model::Result;

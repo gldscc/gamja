@@ -1,26 +1,88 @@
 //! Control-plane Ransomware Shield & WORM Retention Lock service backed by [`ConsensusEngine`].
 
 use crate::{
+    admin_proxy::{build_agent_state_client_with_timeout, parse_agent_addr},
     consensus::ConsensusEngine,
     service_ctx::ControllerServiceCtx,
     store::{ControllerCommand, RestoreWormSnapshotCmd},
 };
 use contracts::{
-    controller::PeerRole,
+    StateStore,
+    agent::NodeState,
+    controller::{AgentRecord, PeerRole},
     security_shield::{
-        MAX_SHIELD_ID_BYTES, MAX_WORM_RETAIN_SECS, QuarantinedPrincipal, ShieldPolicy,
-        ShieldStatusReply, WormLockRecord,
+        MAX_SHIELD_ID_BYTES, MAX_WORM_RETAIN_SECS, QuarantinedPrincipal, SHIELD_STATE_NS,
+        ShieldPolicy, ShieldStatusReply, WORM_DELETE_PREFIX, WORM_RESTORE_KEY, WORM_SEAL_KEY,
+        WormLockRecord, validate_path_safe_id,
     },
 };
-use model::{Error, Result};
-use pki::now_ms;
+use model::{Error, Result, time::now_ms};
+use std::{sync::Arc, time::Duration};
 use transport::{
     QuarantineRequest, RestoreWormReply, RestoreWormRequest, SealWormRequest, UnquarantineReply,
 };
 
+const WORM_AGENT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Storage-plane WORM execution port invoked by [`ShieldService`] against online storage agents.
+pub trait WormStorageExecutor: Send + Sync {
+    fn seal_worm(&self, agents: &[AgentRecord], req: &SealWormRequest) -> Result<()>;
+    fn restore_worm(&self, agents: &[AgentRecord], req: &RestoreWormRequest) -> Result<()>;
+    fn delete_worm(&self, agents: &[AgentRecord], lock_id: &str) -> Result<()>;
+}
+
+struct MtlsWormExecutor<'a> {
+    consensus: &'a ConsensusEngine,
+}
+
+impl<'a> MtlsWormExecutor<'a> {
+    fn new(consensus: &'a ConsensusEngine) -> Self {
+        Self { consensus }
+    }
+
+    fn shield_client(&self, agent: &AgentRecord) -> Result<transport::StateClient> {
+        let addr = parse_agent_addr(&agent.rpc_addr)?;
+        build_agent_state_client_with_timeout(
+            self.consensus,
+            addr,
+            SHIELD_STATE_NS,
+            WORM_AGENT_TIMEOUT,
+        )
+    }
+}
+
+impl WormStorageExecutor for MtlsWormExecutor<'_> {
+    fn seal_worm(&self, agents: &[AgentRecord], req: &SealWormRequest) -> Result<()> {
+        let payload = serde_json::to_vec(req).map_err(Error::backend)?;
+        for agent in agents {
+            self.shield_client(agent)?.save(WORM_SEAL_KEY, &payload)?;
+        }
+        Ok(())
+    }
+
+    fn restore_worm(&self, agents: &[AgentRecord], req: &RestoreWormRequest) -> Result<()> {
+        let payload = serde_json::to_vec(req).map_err(Error::backend)?;
+        for agent in agents {
+            self.shield_client(agent)?
+                .save(WORM_RESTORE_KEY, &payload)?;
+        }
+        Ok(())
+    }
+
+    fn delete_worm(&self, agents: &[AgentRecord], lock_id: &str) -> Result<()> {
+        let key = format!("{WORM_DELETE_PREFIX}{lock_id}");
+        for agent in agents {
+            self.shield_client(agent)?.remove(&key)?;
+        }
+        Ok(())
+    }
+}
+
 /// Synchronous control-plane Ransomware Shield & WORM lock service backed by controller Raft state.
 pub struct ShieldService<'a> {
     ctx: ControllerServiceCtx<'a>,
+    consensus: &'a ConsensusEngine,
+    worm_executor: Option<Arc<dyn WormStorageExecutor>>,
 }
 
 impl<'a> ShieldService<'a> {
@@ -31,6 +93,59 @@ impl<'a> ShieldService<'a> {
     ) -> Self {
         Self {
             ctx: ControllerServiceCtx::new(consensus, actor, actor_role),
+            consensus,
+            worm_executor: None,
+        }
+    }
+
+    /// Construct a [`ShieldService`] with an explicit [`WormStorageExecutor`] port.
+    pub fn with_worm_executor(
+        consensus: &'a ConsensusEngine,
+        actor: impl Into<String>,
+        actor_role: PeerRole,
+        worm_executor: Arc<dyn WormStorageExecutor>,
+    ) -> Self {
+        Self {
+            ctx: ControllerServiceCtx::new(consensus, actor, actor_role),
+            consensus,
+            worm_executor: Some(worm_executor),
+        }
+    }
+
+    fn online_storage_agents(&self, op: &str) -> Result<Vec<AgentRecord>> {
+        let agents: Vec<AgentRecord> = self
+            .consensus
+            .ephemeral()
+            .merge_agents(self.ctx.store().list_agents()?)
+            .into_iter()
+            .filter(|a| matches!(a.node_state, NodeState::Active | NodeState::Cordoned))
+            .collect();
+        if agents.is_empty() {
+            return Err(Error::resource_exhausted(format!(
+                "no online storage agents available for WORM {op}"
+            )));
+        }
+        Ok(agents)
+    }
+
+    fn execute_worm_seal(&self, agents: &[AgentRecord], req: &SealWormRequest) -> Result<()> {
+        match &self.worm_executor {
+            Some(exec) => exec.seal_worm(agents, req),
+            None => MtlsWormExecutor::new(self.consensus).seal_worm(agents, req),
+        }
+    }
+
+    fn execute_worm_restore(&self, agents: &[AgentRecord], req: &RestoreWormRequest) -> Result<()> {
+        match &self.worm_executor {
+            Some(exec) => exec.restore_worm(agents, req),
+            None => MtlsWormExecutor::new(self.consensus).restore_worm(agents, req),
+        }
+    }
+
+    fn execute_worm_delete(&self, agents: &[AgentRecord], lock_id: &str) -> Result<()> {
+        match &self.worm_executor {
+            Some(exec) => exec.delete_worm(agents, lock_id),
+            None => MtlsWormExecutor::new(self.consensus).delete_worm(agents, lock_id),
         }
     }
 
@@ -99,6 +214,21 @@ impl<'a> ShieldService<'a> {
             sealed_by,
         };
         lock.validate()?;
+        if self.ctx.store().get_worm_lock(&lock_id).is_ok() {
+            return Err(Error::Conflict(
+                format!("WORM lock '{lock_id}' already exists and is immutable").into(),
+            ));
+        }
+        let agents = self.online_storage_agents("seal")?;
+        let agent_req = SealWormRequest {
+            lock_id: Some(lock.lock_id.clone()),
+            target: lock.target.clone(),
+            retain_secs: req.retain_secs,
+            sealed_at_ms: Some(lock.sealed_at_ms),
+            retain_until_ms: Some(lock.retain_until_ms),
+            sealed_by: Some(lock.sealed_by.clone()),
+        };
+        self.execute_worm_seal(&agents, &agent_req)?;
         let audit = self.ctx.audit(
             now_ms,
             "shield_worm_seal",
@@ -122,7 +252,7 @@ impl<'a> ShieldService<'a> {
             .map(|l| (*l).clone())
     }
 
-    /// Record an audited human-approved restoration from a verified WORM snapshot lock.
+    /// Execute verified WORM restoration on online storage agents before auditing in controller quorum.
     pub fn restore_worm_snapshot(&self, req: &RestoreWormRequest) -> Result<RestoreWormReply> {
         req.validate()?;
         self.ctx.require_leader()?;
@@ -136,6 +266,8 @@ impl<'a> ShieldService<'a> {
             .reason
             .clone()
             .unwrap_or_else(|| "operator-approved WORM snapshot restore".to_owned());
+        let agents = self.online_storage_agents("restore")?;
+        self.execute_worm_restore(&agents, req)?;
         let now_ms = now_ms();
         let audit = self.ctx.audit(
             now_ms,
@@ -165,11 +297,18 @@ impl<'a> ShieldService<'a> {
         })
     }
 
-    /// Delete/expire an immutable WORM snapshot lock ONLY when server `now_ms >= retain_until_ms`.
+    /// Delete/expire an immutable WORM snapshot lock ONLY when server `now_ms >= retain_until_ms`
+    /// and after online storage agents delete/expire the lock cleanly.
     pub fn delete_worm_lock(&self, lock_id: &str) -> Result<WormLockRecord> {
+        validate_path_safe_id(lock_id, "invalid worm lock_id")?;
         self.ctx.require_leader()?;
         let prior = (*self.ctx.store().get_worm_lock(lock_id)?).clone();
         let now_ms = now_ms();
+        if !prior.can_expire_at(now_ms) {
+            return Err(Error::Unauthorized);
+        }
+        let agents = self.online_storage_agents("delete")?;
+        self.execute_worm_delete(&agents, lock_id)?;
         let audit = self.ctx.audit(
             now_ms,
             "shield_worm_delete",
@@ -262,5 +401,233 @@ fn derive_worm_lock_id(base_generation: u64, snapshot_id: &str) -> String {
         raw
     } else {
         raw[..MAX_SHIELD_ID_BYTES].to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ControllerNode,
+        config::{ControllerConfig, init_cluster},
+    };
+    use contracts::{
+        replication::{ReplicaGroupId, ReplicaId, ReplicaRole},
+        security_shield::WormLockTarget,
+    };
+    use parking_lot::Mutex;
+    use std::net::{Ipv4Addr, TcpListener};
+
+    fn free_port() -> u16 {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn start_test_controller(root: &std::path::Path) -> ControllerNode {
+        let port = free_port();
+        let cfg: ControllerConfig = serde_json::from_str(&format!(
+            r#"{{"cluster_id":"shield-unit","group_id":"{}","replica_id":"{}","node_id":"ctrl-1","bind":"127.0.0.1:{port}","advertise_addr":"https://127.0.0.1:{port}","metrics_bind":"127.0.0.1:{}","state_dir":{},"peers":[],"cert_dns_names":["localhost"],"cert_ip_addrs":["127.0.0.1"]}}"#,
+            ReplicaGroupId([1; 16]).to_hex(),
+            ReplicaId([1; 16]).to_hex(),
+            free_port(),
+            serde_json::to_string(&root.join("ctrl-1")).unwrap(),
+        ))
+        .unwrap();
+        init_cluster(std::slice::from_ref(&cfg)).unwrap();
+        ControllerNode::start(cfg).unwrap()
+    }
+
+    fn register_agent(node: &ControllerNode, id: u8, node_id: &str, state: NodeState) {
+        let mut rep = [0u8; 16];
+        rep[15] = id;
+        let rec = AgentRecord {
+            replica_id: ReplicaId(rep),
+            pool_id: ReplicaId(rep).to_hex(),
+            node_id: node_id.into(),
+            rack: "rack-a".into(),
+            rpc_addr: format!("127.0.0.1:{}", 17000 + u16::from(id)),
+            metrics_addr: None,
+            role: ReplicaRole::Primary,
+            node_state: state,
+            last_heartbeat_ms: now_ms(),
+            last_status: None,
+            zone: None,
+            media_class: None,
+            tier_role: None,
+            labels: Default::default(),
+            primary_affinity: None,
+        };
+        node.consensus()
+            .propose(ControllerCommand::UpsertAgent {
+                record: Box::new(rec),
+            })
+            .unwrap()
+            .into_result()
+            .unwrap();
+    }
+
+    #[derive(Default)]
+    struct MockWormExecutor {
+        calls: Mutex<Vec<String>>,
+        fail_seal: Mutex<Option<String>>,
+        fail_restore: Mutex<Option<String>>,
+        fail_delete: Mutex<Option<String>>,
+    }
+
+    impl WormStorageExecutor for MockWormExecutor {
+        fn seal_worm(&self, agents: &[AgentRecord], req: &SealWormRequest) -> Result<()> {
+            self.calls.lock().push(format!(
+                "seal:{}:{}",
+                req.lock_id.as_deref().unwrap_or(""),
+                agents.len()
+            ));
+            if let Some(msg) = self.fail_seal.lock().clone() {
+                return Err(Error::resource_exhausted(msg));
+            }
+            Ok(())
+        }
+
+        fn restore_worm(&self, agents: &[AgentRecord], req: &RestoreWormRequest) -> Result<()> {
+            self.calls
+                .lock()
+                .push(format!("restore:{}:{}", req.lock_id, agents.len()));
+            if let Some(msg) = self.fail_restore.lock().clone() {
+                return Err(Error::Corruption(msg.into()));
+            }
+            Ok(())
+        }
+
+        fn delete_worm(&self, agents: &[AgentRecord], lock_id: &str) -> Result<()> {
+            self.calls
+                .lock()
+                .push(format!("delete:{lock_id}:{}", agents.len()));
+            if let Some(msg) = self.fail_delete.lock().clone() {
+                return Err(Error::resource_exhausted(msg));
+            }
+            Ok(())
+        }
+    }
+
+    fn seal_req(
+        lock_id: &str,
+        sealed_at_ms: Option<u64>,
+        retain_until_ms: Option<u64>,
+    ) -> SealWormRequest {
+        SealWormRequest {
+            lock_id: Some(lock_id.into()),
+            target: WormLockTarget {
+                scope: "bucket:finance".into(),
+                snapshot_id: "snap-1".into(),
+                branch_id: None,
+                base_generation: 42,
+                principal_id: "user:mallory".into(),
+                reason: "ransomware".into(),
+            },
+            retain_secs: 3600,
+            sealed_at_ms,
+            retain_until_ms,
+            sealed_by: Some("admin".into()),
+        }
+    }
+
+    #[test]
+    fn worm_operations_fail_closed_without_online_agents_or_on_agent_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let node = start_test_controller(dir.path());
+        let exec = Arc::new(MockWormExecutor::default());
+        let svc = ShieldService::with_worm_executor(
+            node.consensus(),
+            "cli-admin",
+            PeerRole::CliAdmin,
+            exec.clone(),
+        );
+
+        // 1. No registered agents -> seal fails closed and commits nothing.
+        assert!(matches!(
+            svc.seal_worm_snapshot(&seal_req("worm-1", None, None)),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(svc.status().unwrap().active_worm_locks.is_empty());
+        assert!(exec.calls.lock().is_empty());
+
+        // 2. Only fenced/maintenance agents -> still fails closed.
+        register_agent(&node, 1, "agent-fenced", NodeState::Fenced);
+        assert!(matches!(
+            svc.seal_worm_snapshot(&seal_req("worm-1", None, None)),
+            Err(Error::ResourceExhausted(_))
+        ));
+
+        // 3. Active agent + failing seal -> fails closed, nothing committed in Raft.
+        register_agent(&node, 2, "agent-active", NodeState::Active);
+        *exec.fail_seal.lock() = Some("storage disk full".into());
+        assert!(matches!(
+            svc.seal_worm_snapshot(&seal_req("worm-1", None, None)),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(svc.status().unwrap().active_worm_locks.is_empty());
+
+        // 4. Succeeding seal commits lock after storage execution.
+        *exec.fail_seal.lock() = None;
+        let sealed = svc
+            .seal_worm_snapshot(&seal_req("worm-1", None, None))
+            .unwrap();
+        assert_eq!(sealed.lock_id, "worm-1");
+        assert_eq!(svc.status().unwrap().active_worm_locks.len(), 1);
+
+        // 5. Failing storage restore MUST fail closed (never lie restored: true).
+        *exec.fail_restore.lock() = Some("blake3 mismatch".into());
+        assert!(matches!(
+            svc.restore_worm_snapshot(&RestoreWormRequest {
+                lock_id: "worm-1".into(),
+                target_scope: None,
+                target_generation: None,
+                reason: None,
+            }),
+            Err(Error::Corruption(_))
+        ));
+
+        // 6. Succeeding storage restore commits audit and returns restored: true.
+        *exec.fail_restore.lock() = None;
+        let reply = svc
+            .restore_worm_snapshot(&RestoreWormRequest {
+                lock_id: "worm-1".into(),
+                target_scope: None,
+                target_generation: None,
+                reason: Some("approved".into()),
+            })
+            .unwrap();
+        assert!(reply.restored && reply.lock.lock_id == "worm-1");
+
+        // 7. Early delete fails closed with Unauthorized BEFORE calling agent.
+        let calls_before = exec.calls.lock().len();
+        assert!(matches!(
+            svc.delete_worm_lock("worm-1"),
+            Err(Error::Unauthorized)
+        ));
+        assert_eq!(exec.calls.lock().len(), calls_before);
+
+        // 8. Expired lock delete fails closed when storage rejects, then succeeds when storage succeeds.
+        svc.seal_worm_snapshot(&seal_req("worm-exp", Some(1_000), Some(2_000)))
+            .unwrap();
+        *exec.fail_delete.lock() = Some("agent unreachable".into());
+        assert!(matches!(
+            svc.delete_worm_lock("worm-exp"),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(node.store().get_worm_lock("worm-exp").is_ok());
+
+        *exec.fail_delete.lock() = None;
+        let deleted = svc.delete_worm_lock("worm-exp").unwrap();
+        assert_eq!(deleted.lock_id, "worm-exp");
+        assert!(matches!(
+            node.store().get_worm_lock("worm-exp"),
+            Err(Error::NotFound)
+        ));
+
+        drop(svc);
+        node.shutdown().unwrap();
     }
 }

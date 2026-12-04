@@ -80,6 +80,7 @@ pub struct AgentShieldRuntime {
     quarantine: Arc<QuarantineSet>,
     blob: Arc<NativeBlob>,
     catalog: Arc<Catalog>,
+    objects: ArcSwapOption<Arc<dyn ObjectService>>,
     bucket_cache: ArcSwap<BTreeMap<DatasetId, String>>,
     bucket_cache_write: Mutex<()>,
     events: Mutex<VecDeque<CloudEvent>>,
@@ -103,6 +104,7 @@ impl AgentShieldRuntime {
             quarantine: Arc::new(QuarantineSet::new()),
             blob,
             catalog,
+            objects: ArcSwapOption::empty(),
             bucket_cache: ArcSwap::from_pointee(initial_buckets),
             bucket_cache_write: Mutex::new(()),
             events: Mutex::new(VecDeque::with_capacity(64)),
@@ -118,6 +120,18 @@ impl AgentShieldRuntime {
 
     pub fn quarantine(&self) -> &Arc<QuarantineSet> {
         &self.quarantine
+    }
+
+    pub(super) fn blob(&self) -> &Arc<NativeBlob> {
+        &self.blob
+    }
+
+    pub(super) fn catalog(&self) -> &Arc<Catalog> {
+        &self.catalog
+    }
+
+    pub(super) fn objects(&self) -> Option<Arc<dyn ObjectService>> {
+        self.objects.load().as_deref().map(Arc::clone)
     }
 
     pub fn check_write_allowed(&self, principal_id: &str) -> Result<()> {
@@ -208,6 +222,7 @@ impl AgentShieldRuntime {
     }
 
     pub fn wrap_objects(self: &Arc<Self>, inner: Arc<dyn ObjectService>) -> Arc<dyn ObjectService> {
+        self.objects.store(Some(Arc::new(Arc::clone(&inner))));
         Arc::new(ShieldObjectService::new(inner, Arc::clone(self)))
     }
 

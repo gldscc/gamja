@@ -1,6 +1,7 @@
 //! Projection mount RBAC context and wait-free `ArcSwap`-backed shard/export slot table.
 
-use super::{PROJ_FIRST_SHARD, PROJ_MAX_SHARD, quarantine::QuarantineFilesDecorator};
+use super::{PROJ_FIRST_SHARD, PROJ_MAX_SHARD};
+use crate::quarantine::QuarantineFilesDecorator;
 use arc_swap::ArcSwap;
 use contracts::files::ROOT_INODE;
 use contracts::{
@@ -156,7 +157,7 @@ impl ProjectionExportsState {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use contracts::{
         BranchId,
@@ -175,7 +176,7 @@ pub(super) mod tests {
         };
     }
 
-    pub(in crate::projection) struct StubProjectionPort {
+    pub(crate) struct StubProjectionPort {
         pub owner: &'static str,
         pub file: Option<ProjectedInode>,
     }

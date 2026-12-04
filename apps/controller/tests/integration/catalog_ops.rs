@@ -1,5 +1,9 @@
-use super::common::{ApiCaller, build_single_node_cluster, peer};
+use super::common::{
+    ApiCaller, EnrolledMockAgent, MockAgentAdmin, build_single_node_cluster, mk_admin, peer,
+    replica_id,
+};
 use contracts::{
+    StateMutation, StatePage, StateStore, StateValue,
     auto_rag::{AutoRagDlqEntry, AutoRagStats, CreateAutoRagPolicyReq},
     branch::{
         AsOfPoint, BranchId, BranchPort, BranchScope, BranchStatus, CreateBranchReq,
@@ -7,7 +11,11 @@ use contracts::{
     },
     controller::PeerRole,
     events::EventSeverity,
-    security_shield::{RANSOMWARE_EVENT, RansomwareAlertPayload, ShieldPolicy, ShieldStatusReply},
+    security_shield::{
+        RANSOMWARE_EVENT, RansomwareAlertPayload, ShieldPolicy, ShieldStatusReply,
+        WORM_DELETE_PREFIX, WORM_RESTORE_KEY, WORM_SEAL_KEY,
+    },
+    state::RecordVisit,
     unified_view::{CreateProjectionReq, ProjectionId},
 };
 use gamja_controller::{
@@ -19,7 +27,81 @@ use gamja_controller::{
     },
 };
 use model::{Error, Result};
+use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
+use std::{collections::BTreeMap, sync::Arc};
+use transport::{RestoreWormRequest, SealWormRequest};
+
+#[derive(Default)]
+struct MockWormShieldState {
+    locks: Mutex<BTreeMap<String, u64>>,
+    restores: Mutex<Vec<String>>,
+}
+
+impl StateStore for MockWormShieldState {
+    fn load(&self, _key: &str) -> Result<Option<StateValue>> {
+        Ok(None)
+    }
+    fn read_inline(&self, _visit: &mut RecordVisit<'_>) -> Result<()> {
+        Ok(())
+    }
+    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        match key {
+            WORM_SEAL_KEY => {
+                let req: SealWormRequest = serde_json::from_slice(bytes)
+                    .map_err(|_| Error::InvalidArgument("invalid SealWormRequest".into()))?;
+                req.validate()?;
+                let lock_id = req.lock_id.unwrap_or_else(|| {
+                    format!(
+                        "worm-{}-{}",
+                        req.target.base_generation, req.target.snapshot_id
+                    )
+                });
+                let retain_until_ms = req.retain_until_ms.unwrap_or(u64::MAX);
+                let mut guard = self.locks.lock();
+                if guard.contains_key(&lock_id) {
+                    return Err(Error::Conflict("worm lock exists".into()));
+                }
+                guard.insert(lock_id, retain_until_ms);
+                Ok(())
+            }
+            WORM_RESTORE_KEY => {
+                let req: RestoreWormRequest = serde_json::from_slice(bytes)
+                    .map_err(|_| Error::InvalidArgument("invalid RestoreWormRequest".into()))?;
+                req.validate()?;
+                if !self.locks.lock().contains_key(&req.lock_id) {
+                    return Err(Error::NotFound);
+                }
+                self.restores.lock().push(req.lock_id);
+                Ok(())
+            }
+            _ => Err(Error::InvalidArgument("unsupported shield key".into())),
+        }
+    }
+    fn remove(&self, key: &str) -> Result<()> {
+        let Some(lock_id) = key.strip_prefix(WORM_DELETE_PREFIX) else {
+            return Err(Error::InvalidArgument("unsupported remove key".into()));
+        };
+        let mut guard = self.locks.lock();
+        let Some(&retain_until_ms) = guard.get(lock_id) else {
+            return Err(Error::NotFound);
+        };
+        if model::time::now_ms() < retain_until_ms {
+            return Err(Error::Unauthorized);
+        }
+        guard.remove(lock_id);
+        Ok(())
+    }
+    fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
+        Ok(StatePage {
+            keys: vec![],
+            next_cursor: None,
+        })
+    }
+    fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
+        Ok(())
+    }
+}
 
 fn de<T: DeserializeOwned>(raw: &str) -> T {
     serde_json::from_str(raw).unwrap()
@@ -28,7 +110,8 @@ fn de<T: DeserializeOwned>(raw: &str) -> T {
 #[test]
 fn branches_projections_autorag_and_shield_lifecycle_reopen_and_rbac() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (cfg, _) = build_single_node_cluster(dir.path(), "catalog-ops-cluster")?;
+    let (cfg, init) = build_single_node_cluster(dir.path(), "catalog-ops-cluster")?;
+    let seeds = vec![cfg.advertise_addr.clone()];
     let mut node = ControllerNode::start(cfg.clone())?;
     let (agent, admin, secret) = (
         peer(PeerRole::Agent, "agent-1"),
@@ -107,6 +190,23 @@ fn branches_projections_autorag_and_shield_lifecycle_reopen_and_rbac() -> Result
         })
         .unwrap()
         .into_result()?;
+    // Fail-closed: WORM seal with zero online storage agents MUST fail with 503.
+    api1.run_cases(
+        &admin,
+        r#"
+/v1/ctrl/ops/shield/worm/seal | 503 | {"lock_id":"worm-no-agent","scope":"bucket:finance","snapshot_id":"pre-42","base_generation":42,"retain_secs":86400,"principal_id":"user:mallory","reason":"rw","sealed_by":"native"}
+"#,
+    );
+    // Enroll a live mTLS storage agent exposing `__gamja_shield` so WORM ops execute end-to-end.
+    let admin_client = mk_admin(seeds.clone(), &init)?;
+    let shield_state = Arc::new(MockWormShieldState::default());
+    let mut mock_agent = EnrolledMockAgent::start_with_state(
+        &admin_client,
+        &seeds,
+        MockAgentAdmin::new(replica_id(2), "agent-worm-1", "127.0.0.1:0"),
+        Some(shield_state.clone()),
+    )?;
+    mock_agent.heartbeat()?;
     api1.run_cases(&admin, &format!(r#"
 /v1/ctrl/ops/shield/policy | 200 | {pol_raw}
 /v1/ctrl/ops/shield/worm/seal | 200 | {{"lock_id":"worm-active-42","scope":"bucket:finance","snapshot_id":"pre-42","base_generation":42,"retain_secs":86400,"principal_id":"user:mallory","reason":"rw","sealed_by":"native"}} | {{"lock_id":"worm-active-42"}}
@@ -116,6 +216,7 @@ fn branches_projections_autorag_and_shield_lifecycle_reopen_and_rbac() -> Result
 /v1/ctrl/ops/shield/quarantine | 200 | {{"principal_id":"user:mallory","reason":"burst","incident_id":"inc-1","worm_lock_id":"worm-active-42"}} | {{"principal_id":"user:mallory"}}
 /v1/ctrl/ops/shield/worm/restore | 200 | {{"lock_id":"worm-active-42","target_scope":"bucket:finance","target_generation":42}} | {{"restored":true}}
 "#));
+    assert_eq!(shield_state.restores.lock().as_slice(), ["worm-active-42"]);
 
     // 5. Restart once -> verify ALL 4 catalogs survive snapshot/reopen.
     drop((api1, br, pr, rag));
@@ -194,6 +295,14 @@ fn branches_projections_autorag_and_shield_lifecycle_reopen_and_rbac() -> Result
             && fin.quarantined_principals.is_empty()
             && fin.suspected_alerts_total == 1
     );
+    // Fail-closed: stopping the storage agent must make restore fail instead of returning 200.
+    mock_agent.stop_server();
+    let failed_restore = api.post(
+        &admin,
+        "/v1/ctrl/ops/shield/worm/restore",
+        r#"{"lock_id":"worm-active-42","target_scope":"bucket:finance","target_generation":42}"#,
+    );
+    assert_ne!(failed_restore.status, 200);
     drop((api, br2, pr2, rag2, sh2));
     node.shutdown()
 }
