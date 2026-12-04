@@ -97,7 +97,7 @@ fn bootstrap_config_pinned_verifier_and_group_endpoints() -> Result<()> {
         ServerName::try_from("127.0.0.1").unwrap(),
     );
     ver.verify_server_cert(&ctrl, std::slice::from_ref(&ca_der), &sn, &[], t)
-        .map_err(|e| Error::Corruption(e.to_string()))?;
+        .map_err(|e| Error::Corruption(e.to_string().into()))?;
     assert!(
         bad_ver
             .verify_server_cert(&ctrl, std::slice::from_ref(&ca_der), &sn, &[], t)

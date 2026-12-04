@@ -63,7 +63,7 @@ impl ObjectInfo {
             || object.generation == 0
         {
             return Err(Error::Corruption(
-                "invalid committed object identity".to_owned(),
+                "invalid committed object identity".into(),
             ));
         }
         let mut hash = blake3::Hasher::new();
@@ -98,7 +98,7 @@ impl ObjectInfo {
         validate_meta(&application_metadata)?;
         if key.is_empty() || key.len() > 4096 {
             return Err(Error::InvalidArgument(
-                "object key must contain 1..=4096 UTF-8 bytes",
+                "object key must contain 1..=4096 UTF-8 bytes".into(),
             ));
         }
         let mut hash = blake3::Hasher::new();
@@ -132,7 +132,7 @@ pub struct ObjectPage {
 pub fn validate_meta(bytes: &[u8]) -> Result<()> {
     if bytes.len() > MAX_META_BYTES {
         return Err(Error::InvalidArgument(
-            "object application metadata exceeds 16 KiB",
+            "object application metadata exceeds 16 KiB".into(),
         ));
     }
     Ok(())

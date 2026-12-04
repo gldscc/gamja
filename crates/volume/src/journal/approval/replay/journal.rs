@@ -5,13 +5,75 @@ use super::{
     merge::{Replay, checkpoint_key, decode_checkpoint_cursor, merge},
 };
 use crate::journal::{BUFFER_CHARGE, BarrierCounts, Record, SLOTS, Shard, format::Cursor};
-use crate::{Error, Result, Transaction};
+use crate::{
+    Error, Result, Store, Transaction,
+    fault::{WritePhase, must_fence},
+};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU8, AtomicU64, Ordering},
 };
 
 impl ApprovalJournal {
+    /// Another checkpoint already holds the checkpoint lock (transient contention).
+    pub const CHECKPOINT_BUSY: &'static str = "approval checkpoint is busy";
+    /// The visible lane frontier moved while the checkpoint cut was read (transient contention).
+    pub const CHECKPOINT_CUT_CHANGED: &'static str = "approval checkpoint cut changed";
+    /// Lane 0 has no free slot for a replicated batch until a checkpoint runs (capacity).
+    pub const LANE_NEEDS_CHECKPOINT_SPACE: &'static str =
+        "Store approval lane needs checkpoint space";
+    /// No lane has a free slot until a checkpoint runs (capacity).
+    pub const LANES_NEED_CHECKPOINT_SPACE: &'static str =
+        "Store approval lanes need checkpoint space";
+    /// Not even the oldest pending approval fits one checkpoint transaction (permanent:
+    /// retrying the same checkpoint cannot make progress).
+    pub const CHECKPOINT_UNFIT: &'static str = "first approval does not fit a checkpoint";
+    const NEEDS_CHECKPOINT: [&'static str; 3] = [
+        Self::LANE_NEEDS_CHECKPOINT_SPACE,
+        Self::LANES_NEED_CHECKPOINT_SPACE,
+        Shard::NEEDS_CHECKPOINT,
+    ];
+
+    pub(super) fn checkpoint_space_exhausted(sentinel: &'static str) -> Error {
+        debug_assert!(Self::NEEDS_CHECKPOINT.contains(&sentinel));
+        Error::ResourceExhausted(sentinel.into())
+    }
+
+    /// Returns `true` when `error` is the checkpoint-lock busy sentinel.
+    pub fn is_checkpoint_busy(error: &Error) -> bool {
+        matches!(error, Error::ResourceExhausted(m) if m == Self::CHECKPOINT_BUSY)
+    }
+
+    /// Returns `true` when a checkpoint (or the raw writer it needs) failed on transient
+    /// contention and the SAME checkpoint call should be retried after backoff.
+    pub fn is_checkpoint_contention(error: &Error) -> bool {
+        Self::is_checkpoint_busy(error)
+            || matches!(error, Error::ResourceExhausted(m) if m == Self::CHECKPOINT_CUT_CHANGED)
+            || Store::is_raw_writer_contention(error)
+    }
+
+    /// Reject a request whose approval can never fit one checkpoint transaction
+    /// under the configured write limit. The limit is static, so the identical
+    /// request can never succeed: this is a request rejection (`InvalidArgument`,
+    /// [`RetryClass::Permanent`](crate::fault::RetryClass::Permanent)), not
+    /// backpressure. `what` names the approval kind, e.g. `"S3"`.
+    pub fn request_unfit(what: &str) -> Error {
+        Error::InvalidArgument(format!("{what} approval does not fit a checkpoint").into())
+    }
+
+    /// Returns `true` when a checkpoint cannot make progress because its first approval
+    /// does not fit one checkpoint transaction.
+    pub fn is_checkpoint_unfit(error: &Error) -> bool {
+        matches!(error, Error::ResourceExhausted(m) if m == Self::CHECKPOINT_UNFIT)
+    }
+
+    /// Returns `true` when an append/apply failed only because journal slots are exhausted:
+    /// running a checkpoint frees space and the rejected operation may be retried.
+    pub fn needs_checkpoint(error: &Error) -> bool {
+        matches!(error, Error::ResourceExhausted(m)
+            if Self::NEEDS_CHECKPOINT.contains(&m.as_ref()))
+    }
+
     /// Opens the exact pair of lanes and derives the next order from durable state.
     /// The caller publishes the replayed view only after recovery succeeds.
     pub fn recover(
@@ -22,7 +84,7 @@ impl ApprovalJournal {
             || lanes[0].identity.shard == lanes[1].identity.shard
         {
             return Err(Error::InvalidArgument(
-                "approval lanes must be distinct in one Store",
+                "approval lanes must be distinct in one Store".into(),
             ));
         }
         let snapshot = lanes[0].store.snapshot()?;
@@ -98,13 +160,13 @@ impl ApprovalJournal {
         let store = &self.lanes[0].store;
         if maximum == 0 || maximum.saturating_add(3) > store.limits().max_write_operations {
             return Err(Error::InvalidArgument(
-                "approval checkpoint batch outside Store limits",
+                "approval checkpoint batch outside Store limits".into(),
             ));
         }
         let _checkpoint = self
             .checkpoint
             .try_lock()
-            .map_err(|_| Error::ResourceExhausted("approval checkpoint is busy".into()))?;
+            .map_err(|_| Error::ResourceExhausted(Self::CHECKPOINT_BUSY.into()))?;
         // Each frontier is monotone. Two equal observations describe one common
         // instant, so the cut cannot contain a dependent without its predecessor.
         let read_cut = || {
@@ -115,7 +177,7 @@ impl ApprovalJournal {
         let visible = read_cut();
         if visible != read_cut() {
             return Err(Error::ResourceExhausted(
-                "approval checkpoint cut changed".into(),
+                Self::CHECKPOINT_CUT_CHANGED.into(),
             ));
         }
         let mut streams = [
@@ -139,9 +201,7 @@ impl ApprovalJournal {
                 Ok(applied)
             })?;
         if count == 0 {
-            return Err(Error::ResourceExhausted(
-                "first approval does not fit a checkpoint".into(),
-            ));
+            return Err(Error::ResourceExhausted(Self::CHECKPOINT_UNFIT.into()));
         }
         let mut tx = writer.ok_or_else(|| Error::Corruption("missing checkpoint writer".into()))?;
         for (index, shard) in self.lanes.iter().enumerate() {
@@ -160,7 +220,7 @@ impl ApprovalJournal {
             tx.put(&key, &value)?;
         }
         if let Err(error) = tx.commit() {
-            if store.is_fenced() || matches!(error, Error::OutcomeUnknown(_)) {
+            if store.is_fenced() || must_fence(&error, WritePhase::Staged) {
                 self.fence();
             }
             return Err(error);
@@ -170,18 +230,19 @@ impl ApprovalJournal {
         // slots until the caller has retired both sides of the read view.
         if let Err(error) = retire(&cut) {
             self.fence();
-            return Err(Error::OutcomeUnknown(format!(
-                "approval checkpoint committed but projection retirement failed: {error}"
-            )));
+            return Err(Error::OutcomeUnknown(
+                format!("approval checkpoint committed but projection retirement failed: {error}")
+                    .into(),
+            ));
         }
         for (shard, end) in self.lanes.iter().zip(ends) {
             match shard.state() {
                 Ok(mut state) => state.checkpointed = end,
                 Err(error) => {
                     self.fence();
-                    return Err(Error::OutcomeUnknown(format!(
-                        "approval checkpoint committed but needs recovery: {error}"
-                    )));
+                    return Err(Error::OutcomeUnknown(
+                        format!("approval checkpoint committed but needs recovery: {error}").into(),
+                    ));
                 }
             }
         }
@@ -288,5 +349,83 @@ impl ApprovalJournal {
 
     pub(in crate::journal::approval) fn store(&self) -> &crate::Store {
         &self.lanes[0].store
+    }
+}
+
+#[cfg(test)]
+mod sentinel_tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_sentinels_classify_exactly() {
+        let exhausted = |text: &'static str| Error::ResourceExhausted(text.into());
+        for text in [
+            ApprovalJournal::CHECKPOINT_BUSY,
+            ApprovalJournal::CHECKPOINT_CUT_CHANGED,
+            Store::RAW_WRITER_BUSY,
+            Store::RAW_WRITER_WAIT_TIMED_OUT,
+            Store::RAW_WRITER_WAITER_LIMIT,
+            Store::WRITER_ADMISSION_EXHAUSTED,
+        ] {
+            assert!(
+                ApprovalJournal::is_checkpoint_contention(&exhausted(text)),
+                "{text}"
+            );
+            assert!(
+                !ApprovalJournal::needs_checkpoint(&exhausted(text)),
+                "{text}"
+            );
+        }
+        assert!(ApprovalJournal::is_checkpoint_busy(&exhausted(
+            "approval checkpoint is busy"
+        )));
+        assert!(!ApprovalJournal::is_checkpoint_busy(&exhausted(
+            ApprovalJournal::CHECKPOINT_CUT_CHANGED
+        )));
+        for text in [
+            ApprovalJournal::LANE_NEEDS_CHECKPOINT_SPACE,
+            ApprovalJournal::LANES_NEED_CHECKPOINT_SPACE,
+            Shard::NEEDS_CHECKPOINT,
+        ] {
+            assert!(
+                ApprovalJournal::needs_checkpoint(&exhausted(text)),
+                "{text}"
+            );
+            assert!(
+                !ApprovalJournal::is_checkpoint_contention(&exhausted(text)),
+                "{text}"
+            );
+            assert_eq!(
+                ApprovalJournal::checkpoint_space_exhausted(text).message(),
+                Some(text)
+            );
+        }
+        assert!(ApprovalJournal::is_checkpoint_unfit(&exhausted(
+            ApprovalJournal::CHECKPOINT_UNFIT
+        )));
+        assert!(!ApprovalJournal::is_checkpoint_unfit(&Error::Conflict(
+            ApprovalJournal::CHECKPOINT_UNFIT.into()
+        )));
+        assert!(!ApprovalJournal::is_checkpoint_unfit(&exhausted(
+            ApprovalJournal::CHECKPOINT_BUSY
+        )));
+        for unrelated in [
+            ApprovalJournal::CHECKPOINT_UNFIT,
+            "overlay WAL checkpoint overflow",
+            "Store approval lane 0 is busy",
+            "disk full",
+        ] {
+            assert!(!ApprovalJournal::is_checkpoint_contention(&exhausted(
+                unrelated
+            )));
+            assert!(!ApprovalJournal::needs_checkpoint(&exhausted(unrelated)));
+        }
+        // Kind is part of the contract: the same text under another kind is not contention.
+        assert!(!ApprovalJournal::is_checkpoint_contention(
+            &Error::Conflict(ApprovalJournal::CHECKPOINT_BUSY.into())
+        ));
+        assert!(Store::is_raw_writer_contention(
+            &Store::raw_writer_contention(Store::RAW_WRITER_BUSY)
+        ));
     }
 }

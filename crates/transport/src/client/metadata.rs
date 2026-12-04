@@ -88,7 +88,7 @@ impl MetadataPort for MetadataClient {
     ) -> Result<Vec<OperationDecision>> {
         if limit == 0 || limit > MAX_DECISION_BATCH {
             return Err(Error::InvalidArgument(
-                "RPC decision batch must contain 1..=128 entries",
+                "RPC decision batch must contain 1..=128 entries".into(),
             ));
         }
         let mut e = Encoder::request(wire::SCAN);
@@ -163,7 +163,7 @@ impl NamespacePort for MetadataClient {
     ) -> Result<NamespacePage> {
         if limit == 0 || limit > MAX_OBJECT_BATCH {
             return Err(Error::InvalidArgument(
-                "RPC object batch must contain 1..=128 entries",
+                "RPC object batch must contain 1..=128 entries".into(),
             ));
         }
         let mut e = Encoder::request(wire::LIST);

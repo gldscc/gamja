@@ -2,6 +2,7 @@ use super::{Transaction, writer::Writer};
 use crate::{
     Error, Result,
     budget::Class,
+    fault::{WritePhase, must_fence},
     telemetry::Stage,
     tree::{self, Mutation, Tree},
 };
@@ -48,13 +49,13 @@ impl Transaction<'_> {
             || self.appended_bytes != 0
         {
             return Err(Error::InvalidArgument(
-                "writer revocation requires bounded metadata edits",
+                "writer revocation requires bounded metadata edits".into(),
             ));
         }
         for mutation in self.overlay.mutations() {
             let Some(value) = mutation.value else {
                 return Err(Error::InvalidArgument(
-                    "writer revocation must replace existing metadata",
+                    "writer revocation must replace existing metadata".into(),
                 ));
             };
             if self
@@ -62,7 +63,7 @@ impl Transaction<'_> {
                 .is_none_or(|old| old.len() != value.len())
             {
                 return Err(Error::InvalidArgument(
-                    "writer revocation must replace existing metadata at the same size",
+                    "writer revocation must replace existing metadata at the same size".into(),
                 ));
             }
         }
@@ -156,10 +157,9 @@ impl Transaction<'_> {
             .commit
             .measure(Stage::OverlayApply, || self.apply_mutations(borrowed))
         {
-            let fence = matches!(
-                error,
-                Error::Io(_) | Error::Corruption(_) | Error::OutcomeUnknown(_)
-            );
+            // Applying mutations writes uncommitted tree pages; nothing is published
+            // until `commit_app_data`, and the rollback below discards them.
+            let fence = must_fence(&error, WritePhase::Staged);
             let rollback = self.rollback();
             if fence {
                 self.inner.fenced.store(true, Ordering::Release);

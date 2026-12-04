@@ -7,4 +7,4 @@ use super::*;
 pub(crate) use handler::handle;
 #[cfg(test)]
 pub(crate) use scope::test_scope;
-pub(crate) use scope::{Destination, Scope, ScopeParams, WebdavOperation};
+pub(crate) use scope::{ConflictKind, Destination, Scope, ScopeParams, WebdavOperation};

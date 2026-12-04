@@ -24,7 +24,7 @@ impl Drop for Body {
 impl ReadBody for Body {
     fn copy(self: Box<Self>, off: u64, len: u64, out: &mut dyn Write) -> model::Result<()> {
         let end = off.checked_add(len).filter(|e| *e <= DATA.len() as u64);
-        let end = end.ok_or(Error::InvalidArgument("range"))?;
+        let end = end.ok_or(Error::InvalidArgument("range".into()))?;
         out.write_all(&DATA[off as usize..end as usize])?;
         if self.1 {
             Err(Error::Corruption("terminal".into()))

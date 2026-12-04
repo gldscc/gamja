@@ -9,9 +9,9 @@ use crate::{
     backend::ControllerBackend,
 };
 use autopilot::{
-    AlertEvent, ApprovalCardStatus, AuditLog, AutopilotConfig, AutopilotEngine, AutopilotError,
-    CoalescedIncident, DecisionPrescription, HumanApprovalCard, TicketOutcome, Tier2ApprovalMode,
-    now_ms, scrub_outbound,
+    AlertEvent, ApprovalCardStatus, AuditLog, AutopilotConfig, AutopilotEngine, CoalescedIncident,
+    DecisionPrescription, HumanApprovalCard, TicketOutcome, Tier2ApprovalMode, now_ms,
+    scrub_outbound,
 };
 use contracts::events::EventSeverity;
 use model::{Error, Result};
@@ -39,8 +39,7 @@ pub struct AutopilotService {
 impl AutopilotService {
     pub fn new(config: AutopilotConfig, backend: Arc<ControllerBackend>) -> Result<Self> {
         let llm_enabled = config.is_llm_enabled();
-        let engine = AutopilotEngine::new(config, backend.clone())
-            .map_err(|e| Error::Backend(Box::new(e)))?;
+        let engine = AutopilotEngine::new(config, backend.clone()).map_err(Error::backend)?;
         Ok(Self {
             backend,
             engine: Mutex::new(engine),
@@ -105,7 +104,7 @@ impl AutopilotService {
 
     pub async fn set_mode(&self, req: SetModeRequest) -> Result<SetModeReply> {
         let mode = Tier2ApprovalMode::parse(&req.mode).ok_or(Error::InvalidArgument(
-            "invalid tier2_approval_mode; expected auto_approve, advisory, or manual_only",
+            "invalid tier2_approval_mode; expected auto_approve, advisory, or manual_only".into(),
         ))?;
         let mut engine = self.engine.lock().await;
         engine.set_tier2_approval_mode(mode);
@@ -139,7 +138,7 @@ impl AutopilotService {
     pub async fn ingest_alert(&self, alert: AlertEvent) -> Result<serde_json::Value> {
         if alert.subject.trim().is_empty() || alert.event_type.trim().is_empty() {
             return Err(Error::InvalidArgument(
-                "autopilot ticket requires non-empty subject and event_type",
+                "autopilot ticket requires non-empty subject and event_type".into(),
             ));
         }
 
@@ -156,10 +155,7 @@ impl AutopilotService {
                 .register_marker(marker.clone());
         }
 
-        let outcome = engine
-            .handle_ticket(alert)
-            .await
-            .map_err(map_autopilot_err)?;
+        let outcome = engine.handle_ticket(alert).await?;
 
         self.metrics.tickets_total.fetch_add(1, Ordering::Relaxed);
         if matches!(outcome, TicketOutcome::CoalescedDuplicate { .. }) {
@@ -200,20 +196,18 @@ impl AutopilotService {
                 .register_marker(marker.clone());
         }
 
-        let eval = engine.decide_now(alert).await.map_err(map_autopilot_err)?;
+        let eval = engine.decide_now(alert).await?;
         self.record_card_windows(&engine);
         self.sync_after_card_decision(&engine);
-        let mut out = serde_json::to_value(eval).map_err(|e| Error::Backend(Box::new(e)))?;
+        let mut out = serde_json::to_value(eval).map_err(Error::backend)?;
         if let Some(obj) = out.as_object_mut() {
             obj.insert(
                 "tier2_approval_mode".to_owned(),
-                serde_json::to_value(engine.tier2_approval_mode())
-                    .map_err(|e| Error::Backend(Box::new(e)))?,
+                serde_json::to_value(engine.tier2_approval_mode()).map_err(Error::backend)?,
             );
             obj.insert(
                 "circuit_breaker".to_owned(),
-                serde_json::to_value(engine.circuit_breaker_status())
-                    .map_err(|e| Error::Backend(Box::new(e)))?,
+                serde_json::to_value(engine.circuit_breaker_status()).map_err(Error::backend)?,
             );
         }
         Ok(out)
@@ -224,7 +218,7 @@ impl AutopilotService {
             let alert = payload.into_alert();
             if alert.subject.trim().is_empty() || alert.event_type.trim().is_empty() {
                 return Err(Error::InvalidArgument(
-                    "autopilot decide alert requires non-empty subject and event_type",
+                    "autopilot decide alert requires non-empty subject and event_type".into(),
                 ));
             }
             return Ok(alert);
@@ -310,7 +304,7 @@ impl AutopilotService {
         let question = req.question.trim();
         if question.is_empty() || question.len() > 8192 {
             return Err(Error::InvalidArgument(
-                "autopilot question must be 1..=8192 bytes",
+                "autopilot question must be 1..=8192 bytes".into(),
             ));
         }
 
@@ -338,10 +332,7 @@ impl AutopilotService {
         self.metrics.ask_total.fetch_add(1, Ordering::Relaxed);
         let llm_enabled = engine.is_llm_enabled();
 
-        let ans = engine
-            .ask_operator(question, &context, now_ms())
-            .await
-            .map_err(map_autopilot_err)?;
+        let ans = engine.ask_operator(question, &context, now_ms()).await?;
         self.record_card_windows(&engine);
         self.sync_after_card_decision(&engine);
 
@@ -377,7 +368,7 @@ impl AutopilotService {
             card: None,
             execution_result: None,
         };
-        serde_json::to_value(resp).map_err(|e| Error::Backend(Box::new(e)))
+        serde_json::to_value(resp).map_err(Error::backend)
     }
 
     pub(crate) fn sync_after_card_decision(&self, engine: &AutopilotEngine) -> bool {
@@ -449,10 +440,7 @@ impl AutopilotService {
             restore_actor: decision_ai_actor(&engine),
         };
         self.set_backend_human_actor(actor);
-        let exec = engine
-            .approve_card(card_id, actor, now_ms())
-            .await
-            .map_err(map_autopilot_err)?;
+        let exec = engine.approve_card(card_id, actor, now_ms()).await?;
         self.remove_card_window(card_id);
         let chain_valid = self.sync_after_card_decision(&engine);
         Ok(serde_json::json!({
@@ -469,9 +457,7 @@ impl AutopilotService {
         reason: &str,
     ) -> Result<serde_json::Value> {
         let mut engine = self.engine.lock().await;
-        let card = engine
-            .reject_card(card_id, actor, reason, now_ms())
-            .map_err(map_autopilot_err)?;
+        let card = engine.reject_card(card_id, actor, reason, now_ms())?;
         self.remove_card_window(card_id);
         let chain_valid = self.sync_after_card_decision(&engine);
         Ok(serde_json::json!({
@@ -511,22 +497,6 @@ fn merge_details(live: serde_json::Value, extra: Option<serde_json::Value>) -> s
         }
         (base, None) => base,
         (_, Some(ovr)) => ovr,
-    }
-}
-
-pub(crate) fn map_autopilot_err(err: AutopilotError) -> Error {
-    match err {
-        AutopilotError::InvalidConfig(_) => Error::InvalidArgument("invalid autopilot config"),
-        AutopilotError::LlmDisabled => {
-            Error::InvalidArgument("autopilot LLM execution is disabled")
-        }
-        AutopilotError::CardNotFound(_) => Error::NotFound,
-        AutopilotError::CardAlreadyDecided(_) => {
-            Error::Conflict("approval card already decided".into())
-        }
-        AutopilotError::Provider(msg) | AutopilotError::Backend(msg) => {
-            Error::Backend(Box::new(std::io::Error::other(msg)))
-        }
     }
 }
 

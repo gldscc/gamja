@@ -305,7 +305,7 @@ impl Authority {
     ) -> Result<bool> {
         let _permit = self.enter()?;
         if action.len() > 128 || resource.len() > 8192 {
-            return Err(Error::InvalidArgument("policy input exceeds bounds"));
+            return Err(Error::InvalidArgument("policy input exceeds bounds".into()));
         }
         Ok(self
             .session_access(cookie, None)

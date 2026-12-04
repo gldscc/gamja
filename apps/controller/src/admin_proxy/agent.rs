@@ -7,7 +7,7 @@ use crate::{
 };
 use contracts::{
     agent::{AgentAdmin, NodeState, PromotePeer, PromoteTermRequest},
-    controller::{AdminOpKind, AdminOpReply, ReplicaGroupRecord},
+    controller::{AdminOpKind, AdminOpReply, AuditEntry, ReplicaGroupRecord},
     replication::{ReplicaId, ReplicaRole},
 };
 use model::{Error, Result};
@@ -132,7 +132,7 @@ pub(super) fn handle_agent_rpc_op(
             )
         }),
         _ => Err(ProposeError::Other(Error::InvalidArgument(
-            "unexpected non-RPC admin operation",
+            "unexpected non-RPC admin operation".into(),
         ))),
     }
 }
@@ -221,14 +221,15 @@ pub(super) fn handle_promote_term(
             ),
         };
     let audit = meta.audit(outcome_label.clone(), detail.clone());
-    let committed = consensus.propose(ControllerCommand::CommitFailoverUpdate {
-        group_update: group_update.map(Box::new),
-        agent_updates,
-        audit: Some(Box::new(audit)),
-    })?;
-    let (_, entry) = committed.into_result()?;
-    let entry = entry
-        .ok_or_else(|| Error::Corruption("missing audit entry after PromoteTerm commit".into()))?;
+    let entry = record_after_effect(
+        consensus,
+        ControllerCommand::CommitFailoverUpdate {
+            group_update: group_update.map(Box::new),
+            agent_updates,
+            audit: Some(Box::new(audit)),
+        },
+        "PromoteTerm",
+    )?;
     Ok(AdminOpReply {
         ok,
         audit_seq: entry.seq,
@@ -282,15 +283,15 @@ fn dispatch_agent_admin_rpc(
     let client = build_agent_client(consensus, rpc_addr)?;
     let outcome = call(replica_id, &client);
     let audit = meta.audit(outcome.outcome_label.clone(), outcome.detail.clone());
-    let committed = consensus.propose(ControllerCommand::AdminAuditAndState {
-        audit: Box::new(audit),
-        agent_state_update: outcome.agent_state_update,
-        group_update: None,
-    })?;
-    let (_, entry) = committed.into_result()?;
-    let entry = entry.ok_or_else(|| {
-        Error::Corruption("missing audit entry after AdminAuditAndState commit".into())
-    })?;
+    let entry = record_after_effect(
+        consensus,
+        ControllerCommand::AdminAuditAndState {
+            audit: Box::new(audit),
+            agent_state_update: outcome.agent_state_update,
+            group_update: None,
+        },
+        "AdminAuditAndState",
+    )?;
     Ok(AdminOpReply {
         ok: outcome.ok,
         audit_seq: entry.seq,
@@ -301,12 +302,40 @@ fn dispatch_agent_admin_rpc(
     })
 }
 
+/// Commit the audit record of an agent RPC that already ran.
+///
+/// The agent RPC (promote, step-down, device op, ...) is not idempotent and
+/// stays applied whatever happens here, so every failure to record it is an
+/// unknown outcome that delivery never replays to another leader.
+fn record_after_effect(
+    consensus: &ConsensusEngine,
+    command: ControllerCommand,
+    what: &str,
+) -> std::result::Result<AuditEntry, ProposeError> {
+    settle_after_effect(|| {
+        let (_, entry) = consensus.propose(command)?.into_result()?;
+        entry.ok_or_else(|| {
+            Error::Corruption(format!("missing audit entry after {what} commit").into()).into()
+        })
+    })
+}
+
+/// Run the bookkeeping that follows an external side effect, reclassifying
+/// any failure through [`ProposeError::after_external_effect`].
+fn settle_after_effect<T>(
+    record: impl FnOnce() -> std::result::Result<T, ProposeError>,
+) -> std::result::Result<T, ProposeError> {
+    record().map_err(ProposeError::after_external_effect)
+}
+
 pub(crate) fn parse_agent_addr(rpc_addr: &str) -> Result<SocketAddr> {
     rpc_addr
         .parse::<SocketAddr>()
         .ok()
         .or_else(|| rpc_addr.to_socket_addrs().ok().and_then(|mut it| it.next()))
-        .ok_or(Error::InvalidArgument("invalid target agent rpc_addr"))
+        .ok_or(Error::InvalidArgument(
+            "invalid target agent rpc_addr".into(),
+        ))
 }
 
 fn resolve_agent(consensus: &ConsensusEngine, node_id: &str) -> Result<(ReplicaId, SocketAddr)> {
@@ -331,4 +360,51 @@ pub(crate) fn build_agent_client_with_timeout(
     let mut cfg = ClientConfig::mtls(rpc_addr);
     cfg.timeout = timeout;
     AgentClient::with_tls(cfg, &tls.ca_pem, &tls.cert_pem, &tls.key_pem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::propose_error_response;
+    use contracts::{controller::LeaderRedirect, replication::AuthorityTerm};
+    use transport::http_json;
+
+    fn redirect(addr: Option<&str>) -> LeaderRedirect {
+        LeaderRedirect {
+            term: AuthorityTerm(3),
+            leader_id: None,
+            leader_addr: addr.map(str::to_owned),
+            message: "stepped down to follower".into(),
+        }
+    }
+
+    /// The agent RPC already ran; losing leadership before its audit record
+    /// commits must not produce a 421 or a pre-append 503 that delivery would
+    /// replay against the next leader (a second promote_term refences the group).
+    #[test]
+    fn losing_leadership_after_an_agent_rpc_is_never_replayable() {
+        for refusal in [
+            ProposeError::NotLeader(redirect(Some("https://10.0.0.2:7443"))),
+            ProposeError::NotLeader(redirect(None)),
+            ProposeError::NoQuorum("controller quorum unavailable".into()),
+            ProposeError::Other(Error::conflict("audit rejected")),
+        ] {
+            let mut agent_calls = 0;
+            let result: std::result::Result<AuditEntry, ProposeError> = settle_after_effect(|| {
+                agent_calls += 1;
+                Err(refusal)
+            });
+            assert_eq!(agent_calls, 1);
+            let resp = propose_error_response(result.unwrap_err());
+            assert_eq!(resp.status, 503, "never a 421 redirect");
+            assert!(resp.leader_hint.is_none());
+            let reply = http_json::decode_domain_reply(resp.status, &resp.body);
+            assert!(reply.typed);
+            assert!(
+                matches!(reply.error, Error::OutcomeUnknown(_)),
+                "{:?}",
+                reply.error
+            );
+        }
+    }
 }

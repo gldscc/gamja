@@ -35,7 +35,7 @@ impl Survey {
             .and_then(|c| c.checked_add(self.branch_pins))
             .and_then(|c| c.checked_add(self.branch_extents.saturating_mul(2)))
             .and_then(|c| c.checked_add(slack))
-            .ok_or(Error::InvalidArgument("GC mark bound overflow"))
+            .ok_or(Error::InvalidArgument("GC mark bound overflow".into()))
     }
 }
 
@@ -133,22 +133,24 @@ pub(super) fn survey_snapshot(
                 b'v' if strict => {
                     if row.key().len() != native::PREFIX.len() + 1 || row.value() != native::SCHEMA
                     {
-                        return Err(corrupt("invalid native Blob schema"));
+                        return Err(Error::corruption("invalid native Blob schema"));
                     }
                 }
                 b'o' if strict => {
                     if row.key().len() != native::PREFIX.len() + 1 || row.value().len() != 16 {
-                        return Err(corrupt("invalid native operation counter"));
+                        return Err(Error::corruption("invalid native operation counter"));
                     }
                 }
                 b'h' if strict => {
                     if row.key().len() != native::PREFIX.len() + 9 {
-                        return Err(corrupt("invalid native handle counter key"));
+                        return Err(Error::corruption("invalid native handle counter key"));
                     }
                     native::handle(row.value())?;
                 }
                 _ if strict => {
-                    return Err(corrupt("unknown native Blob physical-reference record"));
+                    return Err(Error::corruption(
+                        "unknown native Blob physical-reference record",
+                    ));
                 }
                 _ => {}
             }
@@ -157,12 +159,12 @@ pub(super) fn survey_snapshot(
             let receipt = native::decode_retired(dataset, operation, row.value())?;
             let stage = source
                 .get(&native::stage(dataset, operation))?
-                .ok_or_else(|| corrupt("retired body has no immutable stage identity"))?;
+                .ok_or_else(|| Error::corruption("retired body has no immutable stage identity"))?;
             let stage = native::Stage::decode(&stage)?;
             if stage.kind != native::StageKind::Committed
                 || stage.receipt(dataset, operation)? != receipt
             {
-                return Err(corrupt(
+                return Err(Error::corruption(
                     "retired body identity differs from committed stage",
                 ));
             }
@@ -211,7 +213,9 @@ pub(super) fn live_set(
                 marks.add_mark(&key, u64::from(location.stored_bytes))?
             };
             if total > SEGMENT_BYTES - PAGE_BYTES as u64 {
-                return Err(corrupt("indexed payload bytes exceed segment capacity"));
+                return Err(Error::corruption(
+                    "indexed payload bytes exceed segment capacity",
+                ));
             }
             Ok(())
         },
@@ -238,7 +242,7 @@ pub(super) fn live_set(
             native::StageKind::Pending | native::StageKind::Prepared
         ) {
             if native::retired(source, dataset, id)?.is_some() {
-                return Err(corrupt("pending/prepared operation is retired"));
+                return Err(Error::corruption("pending/prepared operation is retired"));
             }
             mark_operation(source, marks, dataset, id, &stage, &policy, stats)?;
         }
@@ -314,7 +318,9 @@ fn mark_block_pin(
     if offset < PAGE_BYTES as u64
         || offset + contracts::block::SECTOR_BYTES as u64 > bytes + PAGE_BYTES as u64
     {
-        return Err(corrupt("Block reference exceeds its journal segment"));
+        return Err(Error::corruption(
+            "Block reference exceeds its journal segment",
+        ));
     }
     Ok(())
 }
@@ -334,7 +340,9 @@ fn mark_extent(
             marks.add_mark(&total_key, size)?
         };
         if total > SEGMENT_BYTES - PAGE_BYTES as u64 {
-            return Err(corrupt("extent payload bytes exceed segment capacity"));
+            return Err(Error::corruption(
+                "extent payload bytes exceed segment capacity",
+            ));
         }
         let live = if let Some(live) = marks.get_mark(&live_key)? {
             live
@@ -343,16 +351,22 @@ fn mark_extent(
             marks.add_mark(&live_key, size)?
         };
         if live > SEGMENT_BYTES - PAGE_BYTES as u64 {
-            return Err(corrupt("live extent bytes exceed segment capacity"));
+            return Err(Error::corruption(
+                "live extent bytes exceed segment capacity",
+            ));
         }
     } else {
         let total = marks.add_mark(&total_key, u64::from(ext.byte_len))?;
         if total > SEGMENT_BYTES - PAGE_BYTES as u64 {
-            return Err(corrupt("extent payload bytes exceed segment capacity"));
+            return Err(Error::corruption(
+                "extent payload bytes exceed segment capacity",
+            ));
         }
         let live = marks.add_mark(&live_key, u64::from(ext.byte_len))?;
         if live > SEGMENT_BYTES - PAGE_BYTES as u64 {
-            return Err(corrupt("live extent bytes exceed segment capacity"));
+            return Err(Error::corruption(
+                "live extent bytes exceed segment capacity",
+            ));
         }
     }
     Ok(())
@@ -398,7 +412,9 @@ fn mark_operation(
         }
         stats.record_marked_shared_manifest()?;
     } else if stage.shared.is_some() {
-        return Err(corrupt("live shared Manifest has no independent header"));
+        return Err(Error::corruption(
+            "live shared Manifest has no independent header",
+        ));
     }
     let prefix = native::manifest_prefix(dataset, body);
     let mut rows = source.try_clone()?.export(Some(&prefix))?;
@@ -410,20 +426,20 @@ fn mark_operation(
             break;
         }
         if native::offset(row.key(), &prefix)? != offset {
-            return Err(corrupt("native Manifest continuity mismatch"));
+            return Err(Error::corruption("native Manifest continuity mismatch"));
         }
         let block = native::Block::decode(row.value())?;
         for item in &block.entries[..block.count] {
             let location = native::read_locator(source, dataset, item.handle)?;
             if location.logical_bytes != item.length {
-                return Err(corrupt("Manifest item and locator length differ"));
+                return Err(Error::corruption("Manifest item and locator length differ"));
             }
             if policy.verify_payloads {
                 let indexed = source
                     .get(&native::index(dataset, location.hash))?
-                    .ok_or_else(|| corrupt("live chunk missing hash index"))?;
+                    .ok_or_else(|| Error::corruption("live chunk missing hash index"))?;
                 if native::handle(&indexed)? != item.handle {
-                    return Err(corrupt("live hash index points to another chunk"));
+                    return Err(Error::corruption("live hash index points to another chunk"));
                 }
             }
             if marks.insert_mark(&mark::chunk(dataset, item.handle), 1)? {
@@ -436,7 +452,9 @@ fn mark_operation(
                     u64::from(location.stored_bytes),
                 )?;
                 if live > SEGMENT_BYTES - PAGE_BYTES as u64 {
-                    return Err(corrupt("live chunk bytes exceed segment capacity"));
+                    return Err(Error::corruption(
+                        "live chunk bytes exceed segment capacity",
+                    ));
                 }
                 stats.record_marked_chunk()?;
             }
@@ -445,7 +463,9 @@ fn mark_operation(
         }
     }
     if offset != stage.logical || chunks != stage.chunks {
-        return Err(corrupt("native Manifest extent differs from stage"));
+        return Err(Error::corruption(
+            "native Manifest extent differs from stage",
+        ));
     }
     Ok(())
 }
@@ -475,13 +495,13 @@ pub(super) fn segment_relocation_stats(
     let live = match marks.get_mark(&mark::segment(address))? {
         Some(live) => live,
         None if !require_live_mark => 0,
-        None => return Err(corrupt("marked chunk has no live segment count")),
+        None => return Err(Error::corruption("marked chunk has no live segment count")),
     };
     let total = match marks.get_mark(&mark::segment_total(address))? {
         Some(total) if total > 0 => total,
         Some(_) => return Ok(None),
         None if !require_live_mark => return Ok(None),
-        None => return Err(corrupt("segment has no total payload count")),
+        None => return Err(Error::corruption("segment has no total payload count")),
     };
     if live >= total || live * 100 >= total * u64::from(threshold_pct) {
         return Ok(None);

@@ -79,11 +79,11 @@ impl ControllerConfig {
             return Ok(Some(addr));
         }
         match std::env::var(env::METRICS_BIND) {
-            Ok(raw) if !raw.trim().is_empty() => raw
-                .trim()
-                .parse::<SocketAddr>()
-                .map(Some)
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_METRICS_BIND address")),
+            Ok(raw) if !raw.trim().is_empty() => {
+                raw.trim().parse::<SocketAddr>().map(Some).map_err(|_| {
+                    Error::InvalidArgument("invalid GAMJA_METRICS_BIND address".into())
+                })
+            }
             _ => Ok(None),
         }
     }
@@ -92,7 +92,7 @@ impl ControllerConfig {
         identity(&config.cluster)?;
         if !config.socket.is_absolute() || !config.state.is_absolute() {
             return Err(Error::InvalidArgument(
-                "CSI socket and state paths must be absolute",
+                "CSI socket and state paths must be absolute".into(),
             ));
         }
         if config
@@ -101,12 +101,12 @@ impl ControllerConfig {
             .is_some_and(|path| !path.is_absolute())
         {
             return Err(Error::InvalidArgument(
-                "CSI failover config path must be absolute",
+                "CSI failover config path must be absolute".into(),
             ));
         }
         if !(2..=MAX_OWNERS).contains(&config.owners.len()) {
             return Err(Error::InvalidArgument(
-                "CSI requires 2..=64 configured Block owners",
+                "CSI requires 2..=64 configured Block owners".into(),
             ));
         }
         for target in &config.owners {
@@ -121,7 +121,7 @@ impl ControllerConfig {
                     .is_some_and(|node| node.is_empty() || node.len() > 128)
             {
                 return Err(Error::InvalidArgument(
-                    "invalid CSI owner capacity, weight or node",
+                    "invalid CSI owner capacity, weight or node".into(),
                 ));
             }
         }
@@ -142,7 +142,7 @@ impl Route {
             || self.address.ip().is_unspecified()
             || self.address.ip().is_multicast()
         {
-            return Err(Error::InvalidArgument("invalid CSI owner route"));
+            return Err(Error::InvalidArgument("invalid CSI owner route".into()));
         }
         Ok(())
     }
@@ -152,21 +152,25 @@ pub fn read_config<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let bytes = read_file(path, 64 * 1024)?;
     toml::from_str(
         std::str::from_utf8(&bytes)
-            .map_err(|_| Error::InvalidArgument("CSI config must be UTF-8"))?,
+            .map_err(|_| Error::InvalidArgument("CSI config must be UTF-8".into()))?,
     )
-    .map_err(|_| Error::InvalidArgument("invalid CSI config"))
+    .map_err(|_| Error::InvalidArgument("invalid CSI config".into()))
 }
 
 pub fn read_file(path: &Path, maximum: usize) -> Result<Vec<u8>> {
     if !std::fs::metadata(path)?.is_file() {
-        return Err(Error::InvalidArgument("CSI input must be a regular file"));
+        return Err(Error::InvalidArgument(
+            "CSI input must be a regular file".into(),
+        ));
     }
     let mut bytes = Vec::new();
     File::open(path)?
         .take(maximum as u64 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > maximum {
-        return Err(Error::InvalidArgument("CSI input exceeds its size bound"));
+        return Err(Error::InvalidArgument(
+            "CSI input exceeds its size bound".into(),
+        ));
     }
     Ok(bytes)
 }
@@ -175,7 +179,7 @@ pub fn identity(value: &str) -> Result<[u8; 16]> {
     model::hex::parse_nonzero_u128(value)
         .map(u128::to_be_bytes)
         .ok_or(Error::InvalidArgument(
-            "CSI identity must be 32 non-zero hexadecimal digits",
+            "CSI identity must be 32 non-zero hexadecimal digits".into(),
         ))
 }
 

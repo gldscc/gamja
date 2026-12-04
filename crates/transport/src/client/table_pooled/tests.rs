@@ -72,10 +72,10 @@ struct MockPort {
 impl TablePort for MockPort {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
         if self.epoch.load(Ordering::Acquire) == 1 {
-            return Err(Error::Conflict(format!(
-                "PartitionEpochMismatch for table {}",
-                req.table_id
-            )));
+            return Err(contracts::table::partition_out_of_split_range(
+                req.table_id,
+                1,
+            ));
         }
         Ok(PutItemResp { attributes: None })
     }

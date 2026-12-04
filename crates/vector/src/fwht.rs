@@ -47,11 +47,13 @@ impl FwhtRotator {
     /// Rotates `input` (`len == dim`) into `out_padded` (`len == padded_dim`).
     pub fn rotate_into(&self, input: &[f32], out_padded: &mut [f32]) -> Result<()> {
         if input.len() != self.dim {
-            return Err(Error::InvalidArgument("input vector dimension mismatch"));
+            return Err(Error::InvalidArgument(
+                "input vector dimension mismatch".into(),
+            ));
         }
         if out_padded.len() != self.padded_dim {
             return Err(Error::InvalidArgument(
-                "output padded buffer length mismatch",
+                "output padded buffer length mismatch".into(),
             ));
         }
         for (dst, (&src, &sign)) in out_padded[..self.dim]
@@ -68,7 +70,9 @@ impl FwhtRotator {
     /// Allocates and returns the rotated vector of length `padded_dim`.
     pub fn rotate(&self, input: &[f32]) -> Result<Vec<f32>> {
         if input.len() != self.dim {
-            return Err(Error::InvalidArgument("input vector dimension mismatch"));
+            return Err(Error::InvalidArgument(
+                "input vector dimension mismatch".into(),
+            ));
         }
         let mut out = vec![0.0f32; self.padded_dim];
         self.rotate_into(input, &mut out)?;
@@ -79,11 +83,13 @@ impl FwhtRotator {
     pub fn inverse_rotate_into(&self, rotated_padded: &[f32], out: &mut [f32]) -> Result<()> {
         if rotated_padded.len() != self.padded_dim {
             return Err(Error::InvalidArgument(
-                "rotated padded vector length mismatch",
+                "rotated padded vector length mismatch".into(),
             ));
         }
         if out.len() != self.dim {
-            return Err(Error::InvalidArgument("output vector dimension mismatch"));
+            return Err(Error::InvalidArgument(
+                "output vector dimension mismatch".into(),
+            ));
         }
         let mut scratch = rotated_padded.to_vec();
         fwht_in_place(&mut scratch);

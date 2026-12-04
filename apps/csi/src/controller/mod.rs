@@ -102,7 +102,7 @@ impl Controller {
             let pool = config::identity(&route.pool)?;
             if !pools.insert(pool) || !addresses.insert(route.address) {
                 return Err(Error::InvalidArgument(
-                    "CSI owner routes need distinct Pools and endpoints",
+                    "CSI owner routes need distinct Pools and endpoints".into(),
                 ));
             }
             let admin = Arc::new(BlockAdminClient::with_tls(

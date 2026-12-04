@@ -18,7 +18,7 @@ pub fn generate(shell: &str) -> Result<String> {
         "zsh" => Ok(generate_zsh()),
         "fish" => Ok(generate_fish()),
         _ => Err(Error::InvalidArgument(
-            "usage: gamja completions <bash|zsh|fish>",
+            "usage: gamja completions <bash|zsh|fish>".into(),
         )),
     }
 }

@@ -6,7 +6,9 @@ const MAGIC: &[u8; 8] = b"GAMJAB01";
 
 pub fn offset(bank: u8, page: usize) -> Result<u64> {
     if bank > 2 || page >= format::BANK_PAGES {
-        return Err(Error::InvalidArgument("invalid allocation bank page"));
+        return Err(Error::InvalidArgument(
+            "invalid allocation bank page".into(),
+        ));
     }
     Ok(format::BANK_START + bank as u64 * format::BANK_BYTES + page as u64 * PAGE_BYTES as u64)
 }

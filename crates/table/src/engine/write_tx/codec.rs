@@ -18,20 +18,21 @@ impl TableWriteTx {
     /// Encodes all staged puts, 1-hop extent puts, and deletes into a `TKV1` batch payload.
     pub fn encode_tkv1(&self) -> Result<Vec<u8>> {
         let count = u32::try_from(self.staged.len())
-            .map_err(|_| Error::InvalidArgument("TKV1 batch operation count exceeds u32"))?;
+            .map_err(|_| Error::InvalidArgument("TKV1 batch operation count exceeds u32".into()))?;
         let mut out = Vec::with_capacity(self.estimated_bytes);
         out.extend_from_slice(TKV1_MAGIC);
         out.extend_from_slice(&count.to_be_bytes());
         for (key, val) in &self.staged {
             let klen = u32::try_from(key.len())
-                .map_err(|_| Error::InvalidArgument("TKV1 key length exceeds u32"))?;
+                .map_err(|_| Error::InvalidArgument("TKV1 key length exceeds u32".into()))?;
             match val {
                 StagedValue::Put(bytes) => {
                     out.push(TKV1_OP_PUT);
                     out.extend_from_slice(&klen.to_be_bytes());
                     out.extend_from_slice(key);
-                    let vlen = u32::try_from(bytes.len())
-                        .map_err(|_| Error::InvalidArgument("TKV1 value length exceeds u32"))?;
+                    let vlen = u32::try_from(bytes.len()).map_err(|_| {
+                        Error::InvalidArgument("TKV1 value length exceeds u32".into())
+                    })?;
                     out.extend_from_slice(&vlen.to_be_bytes());
                     out.extend_from_slice(bytes);
                 }
@@ -39,8 +40,9 @@ impl TableWriteTx {
                     out.push(TKV1_OP_EXTENT_PUT);
                     out.extend_from_slice(&klen.to_be_bytes());
                     out.extend_from_slice(key);
-                    let plen = u32::try_from(payload.len())
-                        .map_err(|_| Error::InvalidArgument("TKV1 extent length exceeds u32"))?;
+                    let plen = u32::try_from(payload.len()).map_err(|_| {
+                        Error::InvalidArgument("TKV1 extent length exceeds u32".into())
+                    })?;
                     out.extend_from_slice(&flags.to_be_bytes());
                     out.extend_from_slice(&plen.to_be_bytes());
                     out.extend_from_slice(payload);
@@ -84,12 +86,12 @@ impl TableWriteTx {
 pub(super) fn validate_table_key(key: &[u8]) -> Result<()> {
     if !key.starts_with(TABLE_KEY_PREFIX) {
         return Err(Error::InvalidArgument(
-            "table write key must start with \\x82tbl/ prefix",
+            "table write key must start with \\x82tbl/ prefix".into(),
         ));
     }
     if key.len() > MAX_KEY_BYTES {
         return Err(Error::InvalidArgument(
-            "table write key exceeds volume max key bytes",
+            "table write key exceeds volume max key bytes".into(),
         ));
     }
     Ok(())
@@ -98,12 +100,12 @@ pub(super) fn validate_table_key(key: &[u8]) -> Result<()> {
 pub(super) fn validate_extent_key(key: &[u8]) -> Result<()> {
     if !key.starts_with(EXTENT_REF_PREFIX) {
         return Err(Error::InvalidArgument(
-            "table extent key must start with \\x82ext/ prefix",
+            "table extent key must start with \\x82ext/ prefix".into(),
         ));
     }
     if key.len() > MAX_KEY_BYTES {
         return Err(Error::InvalidArgument(
-            "table extent key exceeds volume max key bytes",
+            "table extent key exceeds volume max key bytes".into(),
         ));
     }
     Ok(())
@@ -112,12 +114,12 @@ pub(super) fn validate_extent_key(key: &[u8]) -> Result<()> {
 pub(super) fn validate_table_or_extent_key(key: &[u8]) -> Result<()> {
     if !key.starts_with(TABLE_KEY_PREFIX) && !key.starts_with(EXTENT_REF_PREFIX) {
         return Err(Error::InvalidArgument(
-            "table delete key must start with \\x82tbl/ or \\x82ext/ prefix",
+            "table delete key must start with \\x82tbl/ or \\x82ext/ prefix".into(),
         ));
     }
     if key.len() > MAX_KEY_BYTES {
         return Err(Error::InvalidArgument(
-            "table write key exceeds volume max key bytes",
+            "table write key exceeds volume max key bytes".into(),
         ));
     }
     Ok(())
@@ -126,14 +128,14 @@ pub(super) fn validate_table_or_extent_key(key: &[u8]) -> Result<()> {
 pub(super) fn validate_extent_payload(payload: &[u8]) -> Result<()> {
     if payload.is_empty() {
         return Err(Error::InvalidArgument(
-            "table extent payload must be non-empty",
+            "table extent payload must be non-empty".into(),
         ));
     }
     if (payload.len() as u64) > SEGMENT_BYTES - PAGE_BYTES as u64
         || u32::try_from(payload.len()).is_err()
     {
         return Err(Error::InvalidArgument(
-            "table extent payload exceeds segment capacity",
+            "table extent payload exceeds segment capacity".into(),
         ));
     }
     Ok(())

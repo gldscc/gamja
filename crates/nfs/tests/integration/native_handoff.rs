@@ -37,7 +37,7 @@ impl StateStore for MemoryStore {
     }
     fn list(&self, p: &str, after: Option<&str>, lim: usize) -> Result<StatePage> {
         if lim == 0 || lim > 128 {
-            return Err(Error::InvalidArgument("limit"));
+            return Err(Error::InvalidArgument("limit".into()));
         }
         let mut keys: Vec<_> = self
             .values
@@ -63,7 +63,7 @@ impl StateStore for MemoryStore {
                     .is_some_and(|v| v.len() > MAX_ATOMIC_STATE_BYTES)
             })
         {
-            return Err(Error::InvalidArgument("bad batch"));
+            return Err(Error::InvalidArgument("bad batch".into()));
         }
         let mut vals = self.values.lock().unwrap();
         for c in changes {

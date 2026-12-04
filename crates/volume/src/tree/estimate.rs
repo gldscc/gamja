@@ -11,7 +11,7 @@ impl BulkEstimate {
     pub fn add(&mut self, key_len: usize, value_len: usize) -> Result<()> {
         if key_len > MAX_KEY_BYTES || value_len > MAX_VALUE_BYTES {
             return Err(Error::InvalidArgument(
-                "bulk estimate input exceeds tree limits",
+                "bulk estimate input exceeds tree limits".into(),
             ));
         }
         let key = if key_len <= INLINE {

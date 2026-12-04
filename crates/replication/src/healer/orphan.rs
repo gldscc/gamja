@@ -17,7 +17,7 @@ pub const DEFAULT_ORPHAN_DELETE_GRACE_MS: u64 = 300_000;
 pub(super) fn validate_orphan_delete_grace_ms(grace_ms: u64) -> Result<u64> {
     if grace_ms > MAX_ORPHAN_DELETE_GRACE_MS {
         return Err(Error::InvalidArgument(
-            "orphan shard delete grace window exceeds 24 hours",
+            "orphan shard delete grace window exceeds 24 hours".into(),
         ));
     }
     Ok(grace_ms)

@@ -55,7 +55,7 @@ impl PagedSpyProjectionPort {
 
 impl ProjectionPort for PagedSpyProjectionPort {
     fn create_projection(&self, _: &CreateProjectionReq) -> model::Result<ProjectionRef> {
-        Err(Error::InvalidArgument("unused"))
+        Err(Error::InvalidArgument("unused".into()))
     }
     fn get_projection(&self, id: &ProjectionId) -> model::Result<ProjectionRef> {
         Ok(ProjectionRef {
@@ -123,6 +123,9 @@ impl ProjectionPort for PagedSpyProjectionPort {
         if parent != ROOT_INODE {
             return Err(Error::NotFound);
         }
+        if let Some(error) = scripted_lookup_error(name) {
+            return Err(error);
+        }
         self.entries.get(name).cloned().ok_or(Error::NotFound)
     }
     fn readdir(
@@ -145,7 +148,7 @@ impl ProjectionPort for PagedSpyProjectionPort {
         _: &[String],
     ) -> model::Result<ProjectedDirPage> {
         if limit == 0 {
-            return Err(Error::InvalidArgument("limit must be positive"));
+            return Err(Error::InvalidArgument("limit must be positive".into()));
         }
         if dir != ROOT_INODE {
             return Err(Error::NotFound);
@@ -228,6 +231,51 @@ impl ProjectionPort for PagedSpyProjectionPort {
         _: ProjectionActor<'_>,
     ) -> model::Result<()> {
         Err(Error::Unauthorized)
+    }
+}
+
+/// Errors a projection port reports for scripted lookup names: typed POSIX
+/// outcomes through `Error::from(FilesError)`, plus legacy free-text producers.
+fn scripted_lookup_error(name: &str) -> Option<Error> {
+    Some(match name {
+        "exists" => FilesError::Exists.into(),
+        "not-empty" => FilesError::NotEmpty.into(),
+        "not-dir" => FilesError::NotDirectory.into(),
+        "is-dir" => FilesError::IsDirectory.into(),
+        "stale" => FilesError::Stale.into(),
+        "denied" => Error::Unauthorized,
+        "legacy-exists" => Error::conflict("projected entry 'x' already exists"),
+        "legacy-is-dir" => Error::InvalidArgument("cannot read directory inode".into()),
+        _ => return None,
+    })
+}
+
+#[test]
+fn projection_errors_use_the_single_exact_files_error_authority() {
+    let files = ProjectedFilesAdapter::new(
+        Arc::new(PagedSpyProjectionPort::with_names(&["a"])),
+        ProjectionId::parse("err-proj").unwrap(),
+        "alice",
+        Vec::new(),
+    );
+    for (name, expected) in [
+        ("exists", FilesError::Exists),
+        ("not-empty", FilesError::NotEmpty),
+        ("not-dir", FilesError::NotDirectory),
+        ("is-dir", FilesError::IsDirectory),
+        ("stale", FilesError::Stale),
+        ("denied", FilesError::Access),
+        (
+            "legacy-exists",
+            FilesError::conflict("projected entry 'x' already exists"),
+        ),
+        (
+            "legacy-is-dir",
+            FilesError::invalid("cannot read directory inode"),
+        ),
+        ("missing", FilesError::NotFound),
+    ] {
+        assert_eq!(files.lookup(ROOT_INODE, name), Err(expected), "{name}");
     }
 }
 

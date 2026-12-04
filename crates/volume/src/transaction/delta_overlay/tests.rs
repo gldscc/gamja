@@ -327,3 +327,49 @@ fn soft_watermark_proactive_chunk_flush_drains_without_early_wal_checkpoint() ->
     }
     Ok(())
 }
+
+#[test]
+fn refused_post_publication_flush_keeps_the_durable_epoch_successful() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let name = "delta-overlay-refused-flush.img";
+    let limits = Limits::for_memory_budget(4 << 20)?;
+    {
+        let store = create_store(dir.path(), name, 32 << 20, limits.clone());
+        store.set_overlay_flush_threshold_bytes(1)?;
+        super::flush::inject::REFUSE_NEXT_FLUSH.set(true);
+        // The WAL frame is synced and published before the flush is refused, so
+        // the write is reported as applied and the Store keeps serving.
+        store.put_overlay(b"refused/k", b"v1")?;
+        assert!(!super::flush::inject::REFUSE_NEXT_FLUSH.get());
+        assert!(!store.is_fenced());
+        assert_eq!(store.overlay_pending_ops(), 1);
+        assert_eq!(store.get(b"refused/k")?.unwrap().as_slice(), b"v1");
+    }
+    let store = open_store(dir.path(), name, limits);
+    assert_eq!(store.get(b"refused/k")?.unwrap().as_slice(), b"v1");
+    Ok(())
+}
+
+#[test]
+fn divergent_post_flush_settlement_fences_but_keeps_the_epoch_durable() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let name = "delta-overlay-settle-fault.img";
+    let limits = Limits::for_memory_budget(4 << 20)?;
+    {
+        let store = create_store(dir.path(), name, 32 << 20, limits.clone());
+        store.set_overlay_flush_threshold_bytes(1)?;
+        super::flush::inject::FAIL_NEXT_SETTLE.set(true);
+        store.put_overlay(b"settle/k", b"v1")?;
+        assert!(!super::flush::inject::FAIL_NEXT_SETTLE.get());
+        assert!(
+            store.is_fenced(),
+            "a settlement failure after the tree commit must fence"
+        );
+        assert!(store.put_overlay(b"settle/other", b"v2").is_err());
+    }
+    let store = open_store(dir.path(), name, limits);
+    assert!(!store.is_fenced());
+    assert_eq!(store.get(b"settle/k")?.unwrap().as_slice(), b"v1");
+    assert!(store.get(b"settle/other")?.is_none());
+    Ok(())
+}

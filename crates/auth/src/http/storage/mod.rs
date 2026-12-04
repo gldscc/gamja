@@ -56,7 +56,7 @@ impl Authority {
             q.path = format!("{}/", q.path.trim_end_matches('/'));
         }
         if !(1..=64).contains(&q.limit) || q.after.as_ref().is_some_and(|c| c.len() > 5600) {
-            return Err(Error::InvalidArgument("file page exceeds bounds"));
+            return Err(Error::InvalidArgument("file page exceeds bounds".into()));
         }
         let action = match path {
             "/console/api/user/files/list" => "list",
@@ -127,7 +127,7 @@ impl Authority {
     ) -> Result<Response<Full<Bytes>>> {
         if !files.supports_mkdir(&share) {
             return Err(Error::InvalidArgument(
-                "folder markers unsupported on this binding",
+                "folder markers unsupported on this binding".into(),
             ));
         }
         if read_only {
@@ -151,7 +151,7 @@ impl Authority {
             .storage_work(space, false, move |files| files.stat(&share, &path))
             .await?;
         if directory.kind != "directory" {
-            return Err(Error::InvalidArgument("path is not a directory"));
+            return Err(Error::InvalidArgument("path is not a directory".into()));
         }
         let revision = format!(
             "{}:files:{}",
@@ -168,7 +168,7 @@ impl Authority {
             .as_ref()
             .is_some_and(|s| s.is_empty() || s.len() > 255 || s.contains('/'))
         {
-            return Err(Error::InvalidArgument("invalid file cursor"));
+            return Err(Error::InvalidArgument("invalid file cursor".into()));
         }
         let (share, path) = (q.share.clone(), q.path.clone());
         let mut page = self
@@ -246,7 +246,7 @@ fn encode_file_entries(
         .iter()
         .map(|entry| {
             let path = entry_rel_path(&q.path, &entry.name);
-            let mut value = serde_json::to_value(entry).map_err(|e| Error::Backend(Box::new(e)))?;
+            let mut value = serde_json::to_value(entry).map_err(Error::backend)?;
             let delete =
                 !read_only && access.resource("files", "delete", &format!("{}/{path}", q.share));
             value["can_replace"] = (!read_only

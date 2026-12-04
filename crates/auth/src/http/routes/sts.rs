@@ -24,16 +24,16 @@ impl Authority {
         let (parts, incoming) = request.into_parts();
         let raw_body = streaming::http::collect_limited_body(incoming, 64 * 1024)
             .await
-            .map_err(|_| Error::InvalidArgument("body exceeds64KiB or incomplete"))?;
+            .map_err(Error::from)?;
         let fields = form(&raw_body)?;
         if field(&fields, "Version")? != "2011-06-15" {
-            return Err(Error::InvalidArgument("unsupported STS action"));
+            return Err(Error::InvalidArgument("unsupported STS action".into()));
         }
         let xml = match field(&fields, "Action")? {
             "AssumeRoleWithWebIdentity" => self.assume_web_identity_xml(&fields).await?,
             "AssumeRole" => self.assume_role_xml(&parts, &raw_body, &fields).await?,
             "GetCallerIdentity" => self.caller_identity_xml(&parts, &raw_body, &fields).await?,
-            _ => return Err(Error::InvalidArgument("unsupported STS action")),
+            _ => return Err(Error::InvalidArgument("unsupported STS action".into())),
         };
         let mut response = text(200, &xml);
         response.headers_mut().insert(
@@ -156,7 +156,7 @@ impl Authority {
 
 fn check_sts_params(fields: &BTreeMap<String, String>, allowed: &[&str]) -> Result<()> {
     if fields.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(Error::InvalidArgument("unsupported STS parameter"));
+        return Err(Error::InvalidArgument("unsupported STS parameter".into()));
     }
     Ok(())
 }
@@ -166,5 +166,5 @@ fn parse_sts_duration(fields: &BTreeMap<String, String>) -> Result<Option<u64>> 
         .get("DurationSeconds")
         .map(|v| v.parse::<u64>())
         .transpose()
-        .map_err(|_| Error::InvalidArgument("invalid duration"))
+        .map_err(|_| Error::InvalidArgument("invalid duration".into()))
 }

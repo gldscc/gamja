@@ -69,7 +69,7 @@ impl ObjectClient {
         let scope = scope.as_ref();
         rbac::validate_object_scope(scope)?;
         let header = HeaderValue::from_str(scope)
-            .map_err(|_| Error::InvalidArgument("invalid object scope header"))?;
+            .map_err(|_| Error::InvalidArgument("invalid object scope header".into()))?;
         self.connection.object_scope = Some(header);
         self.clone_caps = Arc::new(ArcSwapOption::empty());
         Ok(self)
@@ -146,7 +146,7 @@ impl ObjectClient {
     ) -> Result<ObjectInfo> {
         let header = request.finish()?;
         if header.len() > wire::MAX_OBJECT_WRITE_HEADER {
-            return Err(Error::InvalidArgument("oversized object RPC header"));
+            return Err(Error::InvalidArgument("oversized object RPC header".into()));
         }
         let header_len = model::binary::checked_u32_len(header.len(), "object RPC header")?;
         let mut prefix = Vec::with_capacity(4 + header.len());
@@ -265,7 +265,7 @@ impl ObjectService for ObjectClient {
                 .checked_add(length)
                 .is_none_or(|end| end > object.size)
         {
-            return Err(Error::InvalidArgument("invalid RPC object range"));
+            return Err(Error::InvalidArgument("invalid RPC object range".into()));
         }
         let mut e = request(wire::RANGE, object.dataset_id, &object.key)?;
         e.fixed(&object.version.0);
@@ -301,7 +301,7 @@ impl ObjectService for ObjectClient {
         limit: usize,
     ) -> Result<ObjectPage> {
         if !(1..=contracts::MAX_OBJECT_BATCH).contains(&limit) {
-            return Err(Error::InvalidArgument("invalid object list limit"));
+            return Err(Error::InvalidArgument("invalid object list limit".into()));
         }
         let mut e = request(wire::LIST, dataset, prefix)?;
         e.optional_string(after)?;

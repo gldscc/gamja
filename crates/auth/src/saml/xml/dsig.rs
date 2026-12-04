@@ -20,23 +20,27 @@ pub(crate) struct CertPublicKey {
 pub(crate) fn parse_x509_pem(pem: &str) -> Result<CertPublicKey> {
     let start_marker = "-----BEGIN CERTIFICATE-----";
     let end_marker = "-----END CERTIFICATE-----";
-    let start = pem
-        .find(start_marker)
-        .ok_or(Error::InvalidArgument("missing PEM certificate header"))?;
+    let start = pem.find(start_marker).ok_or(Error::InvalidArgument(
+        "missing PEM certificate header".into(),
+    ))?;
     let body_start = start + start_marker.len();
     let end = pem[body_start..]
         .find(end_marker)
-        .ok_or(Error::InvalidArgument("missing PEM certificate footer"))?;
+        .ok_or(Error::InvalidArgument(
+            "missing PEM certificate footer".into(),
+        ))?;
     let b64: String = pem[body_start..body_start + end]
         .chars()
         .filter(|c| !c.is_ascii_whitespace())
         .collect();
     if b64.is_empty() || b64.len() > 32 * 1024 {
-        return Err(Error::InvalidArgument("invalid PEM certificate size"));
+        return Err(Error::InvalidArgument(
+            "invalid PEM certificate size".into(),
+        ));
     }
     let der = STANDARD
         .decode(b64)
-        .map_err(|_| Error::InvalidArgument("invalid base64 certificate"))?;
+        .map_err(|_| Error::InvalidArgument("invalid base64 certificate".into()))?;
     let (_, cert_body) = der_tlv(&der, 0x30)?;
     let (_, tbs_body) = der_tlv(cert_body, 0x30)?;
     let mut rest = tbs_body;
@@ -53,7 +57,7 @@ pub(crate) fn parse_x509_pem(pem: &str) -> Result<CertPublicKey> {
     let (_, oid_bytes) = der_tlv(alg_body, 0x06)?;
     let (_, bit_string) = der_tlv(spki_rest, 0x03)?;
     if bit_string.is_empty() || bit_string[0] != 0 {
-        return Err(Error::InvalidArgument("invalid SPKI bit string"));
+        return Err(Error::InvalidArgument("invalid SPKI bit string".into()));
     }
     let key_bytes = bit_string[1..].to_vec();
     // OID 1.2.840.113549.1.1.1 (rsaEncryption)
@@ -66,7 +70,7 @@ pub(crate) fn parse_x509_pem(pem: &str) -> Result<CertPublicKey> {
         PublicKeyAlgorithm::EcdsaP256Sha256
     } else {
         return Err(Error::InvalidArgument(
-            "unsupported SAML certificate key algorithm (use RSA or P-256)",
+            "unsupported SAML certificate key algorithm (use RSA or P-256)".into(),
         ));
     };
     Ok(CertPublicKey { alg, key_bytes })
@@ -74,14 +78,14 @@ pub(crate) fn parse_x509_pem(pem: &str) -> Result<CertPublicKey> {
 
 fn der_any(input: &[u8]) -> Result<(&[u8], &[u8])> {
     if input.len() < 2 {
-        return Err(Error::InvalidArgument("truncated DER element"));
+        return Err(Error::InvalidArgument("truncated DER element".into()));
     }
     der_tlv(input, input[0])
 }
 
 fn der_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8])> {
     if input.len() < 2 || input[0] != expected_tag {
-        return Err(Error::InvalidArgument("unexpected DER tag"));
+        return Err(Error::InvalidArgument("unexpected DER tag".into()));
     }
     let first_len = input[1];
     let (len, offset) = if first_len & 0x80 == 0 {
@@ -89,7 +93,7 @@ fn der_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8])> {
     } else {
         let count = (first_len & 0x7F) as usize;
         if count == 0 || count > 4 || input.len() < 2 + count {
-            return Err(Error::InvalidArgument("invalid DER length"));
+            return Err(Error::InvalidArgument("invalid DER length".into()));
         }
         let mut len = 0usize;
         for &b in &input[2..2 + count] {
@@ -100,7 +104,7 @@ fn der_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8])> {
     let end = offset
         .checked_add(len)
         .filter(|e| *e <= input.len())
-        .ok_or(Error::InvalidArgument("truncated DER payload"))?;
+        .ok_or(Error::InvalidArgument("truncated DER payload".into()))?;
     Ok((&input[end..], &input[offset..end]))
 }
 

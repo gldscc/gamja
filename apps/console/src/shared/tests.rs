@@ -146,7 +146,7 @@ fn error_mapper_query_and_auth_gate_helpers_enforce_boundaries() {
     for (err, code) in [
         (Error::Unauthorized, S::UNAUTHORIZED),
         (Error::NotFound, S::NOT_FOUND),
-        (Error::InvalidArgument("bad"), S::BAD_REQUEST),
+        (Error::InvalidArgument("bad".into()), S::BAD_REQUEST),
         (Error::Conflict("dup".into()), S::CONFLICT),
         (
             Error::ResourceExhausted("busy".into()),
@@ -157,8 +157,19 @@ fn error_mapper_query_and_auth_gate_helpers_enforce_boundaries() {
             S::SERVICE_UNAVAILABLE,
         ),
     ] {
-        assert_eq!(M::status_code(&err), code);
+        assert_eq!(M::to_response(&err).status(), code);
     }
+    let quarantined =
+        M::user_to_response(&UserApiError::Core(contracts::QuarantineSet::denied_error()));
+    assert_eq!(quarantined.status(), S::FORBIDDEN);
+    assert!(
+        quarantined
+            .headers()
+            .get("content-security-policy")
+            .is_some()
+            && quarantined.headers().get("x-frame-options")
+                == Some(&HeaderValue::from_static("DENY"))
+    );
     let forb = M::user_to_response(&UserApiError::Forbidden("nope"));
     assert!(
         forb.status() == S::FORBIDDEN
@@ -301,7 +312,9 @@ async fn proxy_transport_pools_reuses_and_retries_stale_connections() {
     );
     srv.abort();
 
-    // Retry once on stale pooled connection.
+    // Retry once on a stale pooled connection. The server reads the request
+    // before closing, so only an idempotent method may be replayed
+    // (RFC 9110 section 9.2.2); PUT exercises the replay path.
     let (l2, ac2) = (
         TcpListener::bind("127.0.0.1:0").await.unwrap(),
         Arc::new(AtomicUsize::new(0)),
@@ -334,7 +347,7 @@ async fn proxy_transport_pools_reuses_and_retries_stale_connections() {
             .2
             .as_ref()
             == b"first"
-            && send_buf(&client, a2, Method::POST, "/two", b"p2")
+            && send_buf(&client, a2, Method::PUT, "/two", b"p2")
                 .await
                 .2
                 .as_ref()

@@ -44,7 +44,7 @@ impl ReplicatedEntry {
             || self.payload.len() > MAX_BATCH_BYTES
         {
             return Err(Error::InvalidArgument(
-                "invalid replicated approval entry bounds or identity",
+                "invalid replicated approval entry bounds or identity".into(),
             ));
         }
         if ChunkId::from_bytes(&self.payload) != self.payload_hash {
@@ -82,23 +82,25 @@ impl ReplicatedBatch {
             || self.prev_term > self.term
         {
             return Err(Error::InvalidArgument(
-                "invalid replicated batch predecessor cursor or term",
+                "invalid replicated batch predecessor cursor or term".into(),
             ));
         }
         if self.entries.is_empty() || self.entries.len() > MAX_BATCH_ENTRIES {
             return Err(Error::InvalidArgument(
-                "replicated batch entry count outside bound",
+                "replicated batch entry count outside bound".into(),
             ));
         }
         let mut total_payload = 0usize;
         for (idx, entry) in self.entries.iter().enumerate() {
-            let expected_order = self
-                .prev_order
-                .checked_add(idx as u64 + 1)
-                .ok_or(Error::InvalidArgument("replicated batch order overflow"))?;
+            let expected_order =
+                self.prev_order
+                    .checked_add(idx as u64 + 1)
+                    .ok_or(Error::InvalidArgument(
+                        "replicated batch order overflow".into(),
+                    ))?;
             if entry.order != expected_order {
                 return Err(Error::InvalidArgument(
-                    "replicated batch entries are not strictly contiguous",
+                    "replicated batch entries are not strictly contiguous".into(),
                 ));
             }
             entry.validate()?;
@@ -106,7 +108,7 @@ impl ReplicatedBatch {
                 .checked_add(entry.payload.len())
                 .filter(|&sum| sum <= MAX_BATCH_BYTES)
                 .ok_or(Error::InvalidArgument(
-                    "replicated batch payload bytes exceed bound",
+                    "replicated batch payload bytes exceed bound".into(),
                 ))?;
         }
         Ok(())
@@ -221,7 +223,7 @@ impl FetchLogRequest {
             || self.max_bytes as usize > MAX_FETCH_LOG_BYTES
         {
             return Err(Error::InvalidArgument(
-                "invalid FetchLog entry or byte bound",
+                "invalid FetchLog entry or byte bound".into(),
             ));
         }
         Ok(())

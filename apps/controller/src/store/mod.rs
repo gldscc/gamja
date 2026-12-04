@@ -183,12 +183,12 @@ impl ControllerStore {
     ) -> Result<Self> {
         if !state_dir.is_absolute() {
             return Err(Error::InvalidArgument(
-                "controller state_dir must be absolute",
+                "controller state_dir must be absolute".into(),
             ));
         }
         if state_capacity_bytes < MIN_STATE_CAPACITY_BYTES {
             return Err(Error::InvalidArgument(
-                "controller state_capacity_bytes must be >= 4 MiB",
+                "controller state_capacity_bytes must be >= 4 MiB".into(),
             ));
         }
         fs::create_dir_all(state_dir)?;
@@ -413,8 +413,4 @@ pub(super) fn placement_key_parts(gateway_pool: [u8; 16], dataset: u64, shard: u
     key[16..24].copy_from_slice(&dataset.to_be_bytes());
     key[24..].copy_from_slice(&shard.to_be_bytes());
     key
-}
-
-pub(super) fn backend(error: impl std::error::Error + Send + Sync + 'static) -> Error {
-    Error::Backend(Box::new(error))
 }

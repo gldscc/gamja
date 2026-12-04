@@ -47,7 +47,7 @@ pub fn query_table_items(
         ),
         "scan" => run_scan_items(pool, dir.as_ref(), &schema, limit, exclusive_start_key),
         _ => Err(Error::InvalidArgument(
-            "query mode must be 'get', 'query', or 'scan'",
+            "query mode must be 'get', 'query', or 'scan'".into(),
         )),
     }
 }
@@ -60,7 +60,7 @@ fn parse_required_pk(
     let pk_raw = raw
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or(Error::InvalidArgument(msg))?;
+        .ok_or(Error::InvalidArgument(msg.into()))?;
     parse_key_scalar_str(pk_raw, kind)
 }
 
@@ -93,7 +93,7 @@ fn run_get_item(
         (Some(sk_attr), Some(raw)) if !raw.trim().is_empty() => {
             Some(parse_key_scalar_str(raw.trim(), sk_attr.kind)?)
         }
-        (Some(_), _) => return Err(Error::InvalidArgument("get mode requires sort key")),
+        (Some(_), _) => return Err(Error::InvalidArgument("get mode requires sort key".into())),
         (None, _) => None,
     };
     let key = TableKey { pk, sk };

@@ -36,7 +36,7 @@ pub fn extract_peer_principal(cert_der: &[u8]) -> Result<PeerPrincipal> {
 /// Extract a required [`PeerPrincipal`] from a PEM-encoded X.509v3 leaf certificate.
 pub fn peer_principal(cert_pem: &[u8]) -> Result<PeerPrincipal> {
     let cert = CertificateDer::from_pem_slice(cert_pem)
-        .map_err(|_| Error::InvalidArgument("invalid peer certificate PEM"))?;
+        .map_err(|_| Error::InvalidArgument("invalid peer certificate PEM".into()))?;
     extract_peer_principal(cert.as_ref())
 }
 
@@ -62,7 +62,7 @@ pub fn cert_not_after_unix_secs(cert_der: &[u8]) -> Result<u64> {
 /// Extract `notAfter` UNIX timestamp (in seconds) from a PEM-encoded X.509 certificate.
 pub fn cert_expiry_secs(cert_pem: &[u8]) -> Result<u64> {
     let cert = CertificateDer::from_pem_slice(cert_pem)
-        .map_err(|_| Error::InvalidArgument("invalid certificate PEM"))?;
+        .map_err(|_| Error::InvalidArgument("invalid certificate PEM".into()))?;
     cert_not_after_unix_secs(cert.as_ref())
 }
 

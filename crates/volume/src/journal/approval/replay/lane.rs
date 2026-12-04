@@ -7,7 +7,10 @@ use super::{
 use crate::journal::{
     BatchPayload, MAX_MUTATION_BYTES, PublishedRecord, Record, approval::MAX_BATCH,
 };
-use crate::{Error, Result};
+use crate::{
+    Error, Result,
+    fault::{WritePhase, must_fence},
+};
 use std::sync::atomic::Ordering;
 
 impl ApprovalJournal {
@@ -21,7 +24,7 @@ impl ApprovalJournal {
         let count = records.len();
         if count == 0 || count > MAX_BATCH {
             return Err(Error::InvalidArgument(
-                "replicated approval batch size outside lane bound",
+                "replicated approval batch size outside lane bound".into(),
             ));
         }
         let _gate = self.replication_gate.lock().map_err(|_| {
@@ -31,8 +34,8 @@ impl ApprovalJournal {
         self.healthy()?;
         let (_lane, free) = self.claim_lane_zero()?;
         if count > free {
-            return Err(Error::ResourceExhausted(
-                "Store approval lane needs checkpoint space".into(),
+            return Err(ApprovalJournal::checkpoint_space_exhausted(
+                ApprovalJournal::LANE_NEEDS_CHECKPOINT_SPACE,
             ));
         }
 
@@ -57,18 +60,21 @@ impl ApprovalJournal {
             prev_term = record.term;
             if record.origin_incarnation == [0; 16] || record.origin_sequence == 0 {
                 return Err(Error::InvalidArgument(
-                    "replicated approval origin identity must be nonzero",
+                    "replicated approval origin identity must be nonzero".into(),
                 ));
             }
             let encoded_len = REPLICATED_HEADER
                 .checked_add(record.mutation.len())
                 .filter(|&len| len > REPLICATED_HEADER && len <= MAX_MUTATION_BYTES)
                 .ok_or(Error::InvalidArgument(
-                    "replicated approval mutation outside proof size bound",
+                    "replicated approval mutation outside proof size bound".into(),
                 ))?;
-            total_encoded = total_encoded
-                .checked_add(encoded_len)
-                .ok_or(Error::InvalidArgument("replicated batch size overflow"))?;
+            total_encoded =
+                total_encoded
+                    .checked_add(encoded_len)
+                    .ok_or(Error::InvalidArgument(
+                        "replicated batch size overflow".into(),
+                    ))?;
         }
 
         let _scratch = self.store().reserve_memory(total_encoded)?;
@@ -112,7 +118,7 @@ impl ApprovalJournal {
         }
 
         let last_record = records.last().ok_or(Error::InvalidArgument(
-            "replicated approval batch size outside lane bound",
+            "replicated approval batch size outside lane bound".into(),
         ))?;
         let final_order = last_record.order;
         let final_term = last_record.term;
@@ -120,7 +126,7 @@ impl ApprovalJournal {
         let published = shard
             .publish_batch(&mut payloads, |_| self.healthy())
             .inspect_err(|error| {
-                if matches!(error, Error::OutcomeUnknown(_)) {
+                if must_fence(error, WritePhase::Staged) {
                     self.fence();
                 }
             })?;
@@ -128,9 +134,9 @@ impl ApprovalJournal {
         for (idx, record) in published.iter().enumerate() {
             let decision = Decision::decode(record).map_err(|error| {
                 self.fence();
-                Error::OutcomeUnknown(format!(
-                    "replicated approval durable but decode failed: {error}"
-                ))
+                Error::OutcomeUnknown(
+                    format!("replicated approval durable but decode failed: {error}").into(),
+                )
             })?;
             project(
                 idx,
@@ -145,9 +151,10 @@ impl ApprovalJournal {
             )
             .map_err(|error| {
                 self.fence();
-                Error::OutcomeUnknown(format!(
-                    "replicated approval is durable but needs projection replay: {error}"
-                ))
+                Error::OutcomeUnknown(
+                    format!("replicated approval is durable but needs projection replay: {error}")
+                        .into(),
+                )
             })?;
         }
         let last_seq = published
@@ -183,8 +190,8 @@ impl ApprovalJournal {
     ) -> Result<(usize, Vec<PublishedRecord>)> {
         let (lane, free) = self.claim_lane()?;
         if records.len() > free {
-            return Err(Error::ResourceExhausted(
-                "Store approval lane needs checkpoint space".into(),
+            return Err(ApprovalJournal::checkpoint_space_exhausted(
+                ApprovalJournal::LANE_NEEDS_CHECKPOINT_SPACE,
             ));
         }
         lane.approve_batch(records, project)
@@ -212,8 +219,8 @@ impl ApprovalJournal {
             }
             candidates &= !(1 << index);
         }
-        Err(Error::ResourceExhausted(
-            "Store approval lanes need checkpoint space".into(),
+        Err(ApprovalJournal::checkpoint_space_exhausted(
+            ApprovalJournal::LANES_NEED_CHECKPOINT_SPACE,
         ))
     }
 }
@@ -235,14 +242,14 @@ impl Lane<'_> {
         let count = records.len();
         if count == 0 || count > MAX_BATCH {
             return Err(Error::InvalidArgument(
-                "approval batch size outside lane bound",
+                "approval batch size outside lane bound".into(),
             ));
         }
         let mut epochs = [0u64; MAX_BATCH];
         for (idx, record) in records.iter().enumerate() {
             if !(HEADER + 1..=MAX_MUTATION_BYTES).contains(&record.encoded.len()) {
                 return Err(Error::InvalidArgument(
-                    "approval decision outside proof size bound",
+                    "approval decision outside proof size bound".into(),
                 ));
             }
             epochs[idx] = record.epoch;
@@ -277,7 +284,7 @@ impl Lane<'_> {
                 self.journal.healthy()
             })
             .inspect_err(|error| {
-                if matches!(error, Error::OutcomeUnknown(_)) {
+                if must_fence(error, WritePhase::Staged) {
                     self.journal.fence();
                 }
             })?;
@@ -294,9 +301,9 @@ impl Lane<'_> {
             )
             .map_err(|error| {
                 self.journal.fence();
-                Error::OutcomeUnknown(format!(
-                    "approval is durable but needs projection replay: {error}"
-                ))
+                Error::OutcomeUnknown(
+                    format!("approval is durable but needs projection replay: {error}").into(),
+                )
             })?;
         }
         // Publish the lane's contiguous visibility frontier once all batch items are projected.
@@ -318,12 +325,12 @@ impl Lane<'_> {
         let count = records.len();
         if term == 0 {
             return Err(Error::InvalidArgument(
-                "replicated approval term must be nonzero",
+                "replicated approval term must be nonzero".into(),
             ));
         }
         if count == 0 || count > MAX_BATCH {
             return Err(Error::InvalidArgument(
-                "approval batch size outside lane bound",
+                "approval batch size outside lane bound".into(),
             ));
         }
         let mut epochs = [0u64; MAX_BATCH];
@@ -331,7 +338,7 @@ impl Lane<'_> {
         for (idx, record) in records.iter().enumerate() {
             if record.encoded.len() <= HEADER {
                 return Err(Error::InvalidArgument(
-                    "approval decision outside proof size bound",
+                    "approval decision outside proof size bound".into(),
                 ));
             }
             let logical_len = record.encoded.len() - HEADER;
@@ -339,13 +346,13 @@ impl Lane<'_> {
                 .checked_add(logical_len)
                 .filter(|&len| len <= MAX_MUTATION_BYTES)
                 .ok_or(Error::InvalidArgument(
-                    "replicated approval decision exceeds proof size bound",
+                    "replicated approval decision exceeds proof size bound".into(),
                 ))?;
             total_encoded =
                 total_encoded
                     .checked_add(replicated_len)
                     .ok_or(Error::InvalidArgument(
-                        "replicated approval batch size overflow",
+                        "replicated approval batch size overflow".into(),
                     ))?;
             epochs[idx] = record.epoch;
         }
@@ -411,7 +418,7 @@ impl Lane<'_> {
                 self.journal.healthy()
             })
             .inspect_err(|error| {
-                if matches!(error, Error::OutcomeUnknown(_)) {
+                if must_fence(error, WritePhase::Staged) {
                     self.journal.fence();
                 }
             })?;
@@ -421,9 +428,10 @@ impl Lane<'_> {
             self.journal.fence();
             return Err(match error {
                 Error::OutcomeUnknown(message) => Error::OutcomeUnknown(message),
-                other => Error::OutcomeUnknown(format!(
-                    "approval is locally durable but quorum replication failed: {other}"
-                )),
+                other => Error::OutcomeUnknown(
+                    format!("approval is locally durable but quorum replication failed: {other}")
+                        .into(),
+                ),
             });
         }
 
@@ -440,9 +448,9 @@ impl Lane<'_> {
             )
             .map_err(|error| {
                 self.journal.fence();
-                Error::OutcomeUnknown(format!(
-                    "approval is durable but needs projection replay: {error}"
-                ))
+                Error::OutcomeUnknown(
+                    format!("approval is durable but needs projection replay: {error}").into(),
+                )
             })?;
         }
         let last_seq = published

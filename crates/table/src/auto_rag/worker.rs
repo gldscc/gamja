@@ -234,7 +234,9 @@ impl AutoRagWorker {
     /// Replay pending `\x82rag_dlq/` entries (bounded by `limit`) and clear recovered items.
     pub fn replay_dlq(&self, policy_id: Option<&str>, limit: usize) -> Result<ReplayDlqReport> {
         if limit == 0 {
-            return Err(Error::InvalidArgument("replay_dlq limit must be >= 1"));
+            return Err(Error::InvalidArgument(
+                "replay_dlq limit must be >= 1".into(),
+            ));
         }
         io::with_class(io::Class::Background, || {
             let _guard = self.worker_lock.lock();
@@ -367,7 +369,7 @@ impl AutoRagWorker {
             AutoRagEventKind::Put => {
                 if event.payload.is_none() && event.source_chunks.is_none() {
                     return Err(Error::InvalidArgument(
-                        "Auto-RAG Put event requires payload or source_chunks",
+                        "Auto-RAG Put event requires payload or source_chunks".into(),
                     ));
                 }
                 let res = indexer.index_object(IndexObjectRequest {

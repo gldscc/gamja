@@ -25,7 +25,7 @@ impl OrderedNumeric {
     pub(super) fn new(v: f64) -> Result<Self> {
         if !v.is_finite() {
             return Err(Error::InvalidArgument(
-                "numeric payload value must be finite",
+                "numeric payload value must be finite".into(),
             ));
         }
         let normalized = if v == 0.0 { 0.0 } else { v };

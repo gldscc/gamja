@@ -19,7 +19,7 @@ use contracts::{
     agent::NodeState,
     controller::{AgentRecord, ReplicaGroupRecord},
     replication::{AuthorityTerm, MAX_REPLICAS_PER_GROUP, ReplicaId, ReplicaRole},
-    table::{PartitionDirectorySnapshot, PartitionRange},
+    table::{PartitionDirectorySnapshot, PartitionRange, directory_epoch_mismatch_message},
 };
 use model::{Error, Result};
 use pki::{PeerPrincipal, now_ms};
@@ -158,10 +158,9 @@ pub(crate) fn execute_split_partition(
     if let Some(expected) = req.expected_epoch
         && current_dir.epoch != expected
     {
-        return Err(Error::Conflict(format!(
-            "partition directory epoch mismatch: expected {expected}, current {}",
-            current_dir.epoch
-        ))
+        return Err(Error::Conflict(
+            directory_epoch_mismatch_message(expected, current_dir.epoch).into(),
+        )
         .into());
     }
 
@@ -392,19 +391,19 @@ pub(crate) fn build_table_client(
 fn validate_split_key(range: &PartitionRange, split_key: &[u8]) -> Result<()> {
     if split_key.is_empty() || split_key.len() > contracts::table::MAX_BOUNDARY_BYTES {
         return Err(Error::InvalidArgument(
-            "split_key must be within 1..=2048 bytes",
+            "split_key must be within 1..=2048 bytes".into(),
         ));
     }
     if split_key <= range.start_key.as_slice() {
         return Err(Error::InvalidArgument(
-            "split_key must be strictly greater than partition start_key",
+            "split_key must be strictly greater than partition start_key".into(),
         ));
     }
     if let Some(end) = &range.end_key
         && split_key >= end.as_slice()
     {
         return Err(Error::InvalidArgument(
-            "split_key must be strictly less than partition end_key",
+            "split_key must be strictly less than partition end_key".into(),
         ));
     }
     Ok(())

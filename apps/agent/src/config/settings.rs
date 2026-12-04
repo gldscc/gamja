@@ -91,7 +91,7 @@ impl EcSettings {
             || self.orphan_scrub_interval_secs > 86_400
         {
             return Err(Error::InvalidArgument(
-                "invalid gamja-agent Tier 2 EC auto-seal or orphan GC settings",
+                "invalid gamja-agent Tier 2 EC auto-seal or orphan GC settings".into(),
             ));
         }
         Ok(())
@@ -149,7 +149,7 @@ impl GcSettings {
             || self.scrub_interval_secs > 86_400
         {
             return Err(Error::InvalidArgument(
-                "invalid gamja-agent online GC or scrub settings",
+                "invalid gamja-agent online GC or scrub settings".into(),
             ));
         }
         Ok(())
@@ -298,7 +298,7 @@ impl StorageSettings {
             || self.ssd_shards_per_disk > 64
         {
             return Err(Error::InvalidArgument(
-                "micro-store shards per disk must be within 1..=64",
+                "micro-store shards per disk must be within 1..=64".into(),
             ));
         }
         validate_storage_placement(self.zone.as_deref(), self.primary_affinity)?;
@@ -453,12 +453,12 @@ impl ClusterConfig {
     pub fn validate(&self) -> Result<()> {
         if self.controller_seeds.is_empty() {
             return Err(Error::InvalidArgument(
-                "cluster.controller_seeds must not be empty",
+                "cluster.controller_seeds must not be empty".into(),
             ));
         }
         if !self.pki_dir.is_absolute() {
             return Err(Error::InvalidArgument(
-                "cluster.pki_dir must be an absolute path",
+                "cluster.pki_dir must be an absolute path".into(),
             ));
         }
         for ip in &self.ip_addrs {
@@ -486,7 +486,7 @@ pub struct NfsRootConfig {
 impl NfsRootConfig {
     pub fn validate(&self) -> Result<()> {
         if self.dataset == u64::MAX || self.root_mode.is_some_and(|m| m > 0o7777) {
-            return Err(Error::InvalidArgument("invalid nfs_root settings"));
+            return Err(Error::InvalidArgument("invalid nfs_root settings".into()));
         }
         Ok(())
     }

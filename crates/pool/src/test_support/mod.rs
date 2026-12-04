@@ -197,5 +197,5 @@ pub(crate) fn create_file_inode(pool: &Pool, dataset: DatasetId, name: &str) -> 
         &FileSetAttributes::default(),
         None,
     )
-    .map_err(|e| Error::Backend(Box::new(e)))
+    .map_err(Error::backend)
 }

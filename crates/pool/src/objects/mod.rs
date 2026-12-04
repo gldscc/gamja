@@ -73,7 +73,7 @@ impl SmallObjects {
         validate_meta(metadata)?;
         if key.is_empty() || key.len() > 4096 {
             return Err(Error::InvalidArgument(
-                "key must contain 1..=4096 UTF-8 bytes",
+                "key must contain 1..=4096 UTF-8 bytes".into(),
             ));
         }
         self.conditional(dataset, key, condition)

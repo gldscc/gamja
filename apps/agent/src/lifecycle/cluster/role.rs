@@ -96,11 +96,9 @@ impl ReplicationCluster {
                         );
                     }
                 }
-                Err(Error::Conflict(message))
-                    if message.contains("lags behind leader earliest retained order") =>
-                {
+                Err(error) if replication::CatchupLog::is_log_gap_pruned(&error) => {
                     if pruned_conflict.is_none() {
-                        pruned_conflict = Some(Error::Conflict(message));
+                        pruned_conflict = Some(error);
                     }
                 }
                 Err(_) => {}

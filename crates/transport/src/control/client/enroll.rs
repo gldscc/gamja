@@ -2,7 +2,8 @@
 
 use super::{
     ControllerClient, ControllerClientInner, DEFAULT_CTRL_TIMEOUT,
-    rpc::{build_mtls_http_client, decode_http_error, extract_redirect_target, normalize_seeds},
+    delivery::{Replay, deliver},
+    rpc::{build_mtls_http_client, normalize_seeds},
 };
 use crate::{bootstrap::pinned_https_post_json, control::types::read_file};
 use contracts::controller::{EnrollReply, EnrollRequest, RenewReply, RenewRequest};
@@ -41,57 +42,27 @@ impl ControllerClient {
             pop_signature: keypair.pop_signature.clone(),
         };
         req.validate()?;
-        let body = serde_json::to_vec(&req).map_err(|e| Error::Backend(Box::new(e)))?;
+        let body = serde_json::to_vec(&req).map_err(Error::backend)?;
 
-        let max_attempts = seeds.len().saturating_add(3);
-        let mut queue: Vec<String> = seeds;
-        let mut last_err: Option<Error> = None;
-        let mut idx = 0usize;
-
-        while idx < queue.len() && idx < max_attempts {
-            let origin = queue[idx].clone();
-            idx += 1;
-            match pinned_https_post_json(
-                &origin,
-                "/v1/ctrl/enroll",
-                token.ca_sha256_pin,
-                &body,
-                DEFAULT_CTRL_TIMEOUT,
-            ) {
-                Ok((200, _, resp_body)) => {
-                    let reply: EnrollReply = serde_json::from_slice(&resp_body)
-                        .map_err(|_| Error::Corruption("invalid EnrollReply JSON".into()))?;
-                    return Ok((reply, keypair));
-                }
-                Ok((421, header_leader, resp_body)) => {
-                    let redirect_target = extract_redirect_target(header_leader, &resp_body);
-                    if let Some(target) = redirect_target
-                        && !queue[idx..].contains(&target)
-                    {
-                        queue.insert(idx, target);
-                    }
-                    last_err = Some(Error::ResourceExhausted(
-                        "controller follower redirected enrollment".into(),
-                    ));
-                }
-                Ok((503, _, resp_body)) => {
-                    last_err = Some(decode_http_error(503, &resp_body));
-                }
-                Ok((status, _, resp_body)) => {
-                    return Err(decode_http_error(status, &resp_body));
-                }
-                Err(Error::Unauthorized) => {
-                    // Cryptographic pin/TLS mismatch MUST fail closed immediately without masking.
-                    return Err(Error::Unauthorized);
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                }
-            }
-        }
-        Err(last_err.unwrap_or_else(|| {
-            Error::ResourceExhausted("no gamja-controller leader reachable for enrollment".into())
-        }))
+        // Enrollment consumes a join-token use, so it is never replayed after
+        // an attempt that may have reached the controller.
+        let reply = deliver(
+            seeds,
+            Replay::AtMostOnce,
+            |origin| {
+                pinned_https_post_json(
+                    origin,
+                    "/v1/ctrl/enroll",
+                    token.ca_sha256_pin,
+                    &body,
+                    DEFAULT_CTRL_TIMEOUT,
+                )
+            },
+            |_| {},
+        )?;
+        let reply: EnrollReply = serde_json::from_slice(&reply)
+            .map_err(|_| Error::Corruption("invalid EnrollReply JSON".into()))?;
+        Ok((reply, keypair))
     }
 
     /// Connect to one or more `gamja-controller:7443` seeds using mTLS credentials.
@@ -131,7 +102,7 @@ impl ControllerClient {
     pub fn with_timeout(&self, timeout: Duration) -> Result<()> {
         if timeout.is_zero() {
             return Err(Error::InvalidArgument(
-                "controller client timeout must be > 0",
+                "controller client timeout must be > 0".into(),
             ));
         }
         self.inner.write().timeout = timeout;
@@ -162,7 +133,7 @@ impl ControllerClient {
             .spiffe_uri
             .clone()
             .ok_or(Error::InvalidArgument(
-                "client certificate lacks SPIFFE URI SAN required for renewal",
+                "client certificate lacks SPIFFE URI SAN required for renewal".into(),
             ))?;
         let keypair = generate_keypair_and_pop(|pk| renew_pop_message(&spiffe_uri, pk))?;
         let req = RenewRequest {

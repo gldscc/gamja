@@ -29,7 +29,7 @@ impl MockEmbedder {
 impl ChunkEmbedder for MockEmbedder {
     fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         if self.1.load(Ordering::Relaxed) {
-            return Err(Error::Backend("503".into()));
+            return Err(Error::backend_message("503"));
         }
         self.2.fetch_add(texts.len(), Ordering::Relaxed);
         Ok(texts

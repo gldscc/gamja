@@ -42,7 +42,7 @@ pub(crate) fn select_candidate_centroids(
                     continue;
                 }
                 let entry = dir.entry(list_id).ok_or(Error::InvalidArgument(
-                    "candidate posting list id not found in directory",
+                    "candidate posting list id not found in directory".into(),
                 ))?;
                 let d = dir.config.metric.distance(query, &entry.centroid);
                 centroid_dists.push((d, list_id));

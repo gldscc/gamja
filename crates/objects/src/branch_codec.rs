@@ -36,7 +36,7 @@ pub fn encode_branch_object_key(selector: &BranchSelector, key: &str) -> Result<
     }
     if key.contains('\x1e') {
         return Err(Error::InvalidArgument(
-            "object key must not contain control separator",
+            "object key must not contain control separator".into(),
         ));
     }
     let branch = selector.branch_name.as_deref().unwrap_or(MAIN_BRANCH);
@@ -47,7 +47,7 @@ pub fn encode_branch_object_key(selector: &BranchSelector, key: &str) -> Result<
     let encoded = format!("{BRANCH_ENVELOPE_PREFIX}{branch}\x1e{as_of}\x1e{key}");
     if encoded.len() > 4096 {
         return Err(Error::InvalidArgument(
-            "branch-qualified object key exceeds 4096 bytes",
+            "branch-qualified object key exceeds 4096 bytes".into(),
         ));
     }
     Ok(encoded)
@@ -59,22 +59,28 @@ pub fn decode_branch_object_key(raw_key: &str) -> Result<Option<(BranchSelector,
         return Ok(None);
     };
     let Some((branch_raw, rest)) = rest.split_once('\x1e') else {
-        return Err(Error::InvalidArgument("malformed branch key envelope"));
+        return Err(Error::InvalidArgument(
+            "malformed branch key envelope".into(),
+        ));
     };
     let Some((as_of_raw, inner_key)) = rest.split_once('\x1e') else {
-        return Err(Error::InvalidArgument("malformed branch key envelope"));
+        return Err(Error::InvalidArgument(
+            "malformed branch key envelope".into(),
+        ));
     };
     let branch_id = BranchId::parse(branch_raw)?;
     let as_of_ms = if as_of_raw.is_empty() {
         None
     } else {
         if !as_of_raw.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(Error::InvalidArgument("invalid branch envelope as_of_ms"));
+            return Err(Error::InvalidArgument(
+                "invalid branch envelope as_of_ms".into(),
+            ));
         }
         Some(
             as_of_raw
                 .parse::<u64>()
-                .map_err(|_| Error::InvalidArgument("invalid branch envelope as_of_ms"))?,
+                .map_err(|_| Error::InvalidArgument("invalid branch envelope as_of_ms".into()))?,
         )
     };
     let branch_name = (!branch_id.is_main()).then(|| branch_id.as_str().to_owned());
@@ -115,7 +121,7 @@ pub(crate) fn dataset_obj_prefix(dataset: DatasetId) -> Vec<u8> {
 pub(crate) fn dataset_obj_key(dataset: DatasetId, key: &str) -> Result<Vec<u8>> {
     if key.is_empty() || key.len() > 4096 {
         return Err(Error::InvalidArgument(
-            "object key must contain 1..=4096 UTF-8 bytes",
+            "object key must contain 1..=4096 UTF-8 bytes".into(),
         ));
     }
     let mut out = Vec::with_capacity(BRANCH_OBJ_PREFIX.len() + 9 + key.len());
@@ -143,7 +149,7 @@ pub(crate) fn encode_inline_entry(
     model::validate_meta(application_metadata)?;
     if payload.len() > MAX_INLINE_BRANCH_OBJECT_BYTES {
         return Err(Error::InvalidArgument(
-            "inline branch object payload exceeds limit",
+            "inline branch object payload exceeds limit".into(),
         ));
     }
     let total = BRANCH_OBJ_RECORD_MAGIC.len()
@@ -373,7 +379,7 @@ impl ReadBody for InlineReadBody {
         let end = offset
             .checked_add(length)
             .filter(|&e| e <= self.object.size)
-            .ok_or(Error::InvalidArgument("read exceeds object size"))?;
+            .ok_or(Error::InvalidArgument("read exceeds object size".into()))?;
         output.write_all(&self.payload[offset as usize..end as usize])?;
         Ok(())
     }

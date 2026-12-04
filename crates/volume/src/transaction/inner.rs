@@ -292,11 +292,11 @@ impl Drop for AdmissionLease {
 }
 
 pub(crate) fn fenced() -> Error {
-    Error::OutcomeUnknown("raw store is fenced; reopen the Group before writing".to_owned())
+    Error::outcome_unknown("raw store is fenced; reopen the Group before writing")
 }
 
 pub(crate) fn lock_error() -> Error {
-    Error::ResourceExhausted("raw store lock is poisoned".to_owned())
+    Error::ResourceExhausted("raw store lock is poisoned".into())
 }
 
 pub(crate) fn reserve_working(inner: &Inner) -> Result<crate::budget::Lease> {

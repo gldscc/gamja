@@ -143,10 +143,12 @@ impl TreeBuilderState {
             spans,
         });
         self.file_count += 1;
-        self.total_bytes = self
-            .total_bytes
-            .checked_add(size_bytes)
-            .ok_or(Error::InvalidArgument("projection total_bytes overflow"))?;
+        self.total_bytes =
+            self.total_bytes
+                .checked_add(size_bytes)
+                .ok_or(Error::InvalidArgument(
+                    "projection total_bytes overflow".into(),
+                ))?;
         Ok(())
     }
 

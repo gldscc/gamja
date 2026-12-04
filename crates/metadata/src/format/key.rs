@@ -11,7 +11,7 @@ pub(crate) fn decode_operation_key(key: &[u8]) -> Result<OperationCursor> {
     let dataset = DatasetId(u64::from_be_bytes(decoder.take()?));
     let operation = OperationId(u128::from_be_bytes(decoder.take()?));
     if !decoder.0.is_empty() {
-        return Err(corrupt("invalid operation key length"));
+        return Err(Error::corruption("invalid operation key length"));
     }
     Ok((dataset, operation))
 }
@@ -19,7 +19,7 @@ pub(crate) fn decode_operation_key(key: &[u8]) -> Result<OperationCursor> {
 pub(crate) fn object_key(dataset: DatasetId, key: &str) -> Result<Vec<u8>> {
     if key.is_empty() || key.len() > MAX_KEY_BYTES {
         return Err(Error::InvalidArgument(
-            "key must contain 1..=4096 UTF-8 bytes",
+            "key must contain 1..=4096 UTF-8 bytes".into(),
         ));
     }
     let mut bytes = Vec::with_capacity(8 + key.len());
@@ -35,7 +35,9 @@ pub(crate) fn decode_operation(
 ) -> Result<OperationRecord> {
     let record = OperationRecord::decode(bytes)?;
     if record.request.dataset_id != dataset || record.request.operation_id != operation {
-        return Err(corrupt("operation key and record identity differ"));
+        return Err(Error::corruption(
+            "operation key and record identity differ",
+        ));
     }
     Ok(record)
 }
@@ -47,7 +49,9 @@ pub(crate) fn decode_object(
 ) -> Result<CommittedObject> {
     let record = OperationRecord::decode(bytes)?;
     if record.request.dataset_id != dataset || record.request.key != key {
-        return Err(corrupt("namespace key and record identity differ"));
+        return Err(Error::corruption(
+            "namespace key and record identity differ",
+        ));
     }
     record.committed_object()
 }
@@ -59,14 +63,18 @@ pub(crate) fn decode_description(
 ) -> Result<(CommittedObject, Vec<u8>)> {
     let record = OperationRecord::decode(bytes)?;
     if record.request.dataset_id != dataset || record.request.key != key {
-        return Err(corrupt("namespace key and record identity differ"));
+        return Err(Error::corruption(
+            "namespace key and record identity differ",
+        ));
     }
     let Outcome::Committed {
         generation,
         receipt,
     } = record.outcome
     else {
-        return Err(corrupt("namespace refers to an uncommitted operation"));
+        return Err(Error::corruption(
+            "namespace refers to an uncommitted operation",
+        ));
     };
     Ok((
         CommittedObject {

@@ -64,7 +64,7 @@ fn execute_copy_collection(
         .files
         .as_collection()
         .ok_or(model::Error::InvalidArgument(
-            "collection transactions unsupported",
+            "collection transactions unsupported".into(),
         ))?;
     collections.copy_collection(
         auth::user::storage::Collection {

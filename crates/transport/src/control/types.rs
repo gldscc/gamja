@@ -41,7 +41,7 @@ impl Owner {
                 .is_some_and(|end| end <= &self.start || end.len() > 1024)
         {
             return Err(Error::InvalidArgument(
-                "invalid storage owner identity or scope",
+                "invalid storage owner identity or scope".into(),
             ));
         }
         Ok(())
@@ -78,7 +78,9 @@ impl Placement {
             || self.gateway_pool == self.owner.pool
             || self.shard >= 65536
         {
-            return Err(Error::InvalidArgument("invalid gateway Pool or shard"));
+            return Err(Error::InvalidArgument(
+                "invalid gateway Pool or shard".into(),
+            ));
         }
         self.owner.validate()
     }
@@ -123,7 +125,7 @@ impl TlsFiles {
 pub fn read_token(path: &Path) -> Result<String> {
     let bytes = read_file(path, 258)?;
     let token = std::str::from_utf8(&bytes)
-        .map_err(|_| Error::InvalidArgument("invalid control token"))?
+        .map_err(|_| Error::InvalidArgument("invalid control token".into()))?
         .trim_end_matches(['\r', '\n']);
     crate::server::auth::validate_token(token)?;
     Ok(token.to_owned())
@@ -133,18 +135,20 @@ pub fn read_file(path: &Path, bound: usize) -> Result<Zeroizing<Vec<u8>>> {
     let mut bytes = Zeroizing::new(Vec::new());
     if !path.is_absolute() {
         return Err(Error::InvalidArgument(
-            "control configuration paths must be absolute",
+            "control configuration paths must be absolute".into(),
         ));
     }
     let file = File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(Error::InvalidArgument(
-            "control input must be a regular file",
+            "control input must be a regular file".into(),
         ));
     }
     file.take((bound + 1) as u64).read_to_end(&mut bytes)?;
     if bytes.len() > bound {
-        return Err(Error::InvalidArgument("control file exceeds size limit"));
+        return Err(Error::InvalidArgument(
+            "control file exceeds size limit".into(),
+        ));
     }
     Ok(bytes)
 }
@@ -199,13 +203,13 @@ impl PromotionAuditRequest {
     pub fn validate(&self) -> Result<()> {
         if self.epoch == 0 {
             return Err(Error::InvalidArgument(
-                "promotion audit epoch must be nonzero",
+                "promotion audit epoch must be nonzero".into(),
             ));
         }
         validate_node_id(&self.reporter_node_id)?;
         if self.promotions.len() > 4096 {
             return Err(Error::InvalidArgument(
-                "promotion audit batch exceeds 4096 groups",
+                "promotion audit batch exceeds 4096 groups".into(),
             ));
         }
         for promotion in &self.promotions {

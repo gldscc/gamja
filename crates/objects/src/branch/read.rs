@@ -53,7 +53,9 @@ impl BranchedObjectService {
                     }),
                     BranchObjectEntry::LiveReceipt { receipt, .. } => {
                         let blob = self.blob.as_ref().ok_or_else(|| {
-                            Error::InvalidArgument("blob port required for receipt branch read")
+                            Error::InvalidArgument(
+                                "blob port required for receipt branch read".into(),
+                            )
                         })?;
                         Box::new(ReceiptReadBody {
                             blob: Arc::clone(blob),
@@ -88,7 +90,7 @@ impl BranchedObjectService {
         let end = offset
             .checked_add(length)
             .filter(|&e| e <= object.size)
-            .ok_or(Error::InvalidArgument("read exceeds object size"))?;
+            .ok_or(Error::InvalidArgument("read exceeds object size".into()))?;
         let view = self.open_branch_view(sel)?;
         let okey = validate_branch_key(object.dataset_id, &object.key)?;
         if let Some(raw) = view.get(&okey)? {
@@ -103,7 +105,7 @@ impl BranchedObjectService {
                 }
                 BranchObjectEntry::LiveReceipt { receipt, .. } => {
                     let blob = self.blob.as_ref().ok_or_else(|| {
-                        Error::InvalidArgument("blob port required for receipt branch read")
+                        Error::InvalidArgument("blob port required for receipt branch read".into())
                     })?;
                     return blob.read_range(&receipt, offset, length, output);
                 }

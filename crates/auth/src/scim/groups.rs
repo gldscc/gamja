@@ -56,10 +56,10 @@ impl Authority {
         body_bytes: &[u8],
     ) -> Result<Response<Full<Bytes>>> {
         let input: ScimGroupInput = serde_json::from_slice(body_bytes)
-            .map_err(|_| Error::InvalidArgument("invalid SCIM Group JSON"))?;
+            .map_err(|_| Error::InvalidArgument("invalid SCIM Group JSON".into()))?;
         validate_scim_text(&input.display_name, 128)?;
         if input.members.len() > 256 {
-            return Err(Error::InvalidArgument("too many group members"));
+            return Err(Error::InvalidArgument("too many group members".into()));
         }
         let existing = self.load_all_scim_groups().await?;
         if existing
@@ -99,10 +99,10 @@ impl Authority {
             .await?
             .ok_or(Error::NotFound)?;
         let input: ScimGroupInput = serde_json::from_slice(body_bytes)
-            .map_err(|_| Error::InvalidArgument("invalid SCIM Group JSON"))?;
+            .map_err(|_| Error::InvalidArgument("invalid SCIM Group JSON".into()))?;
         validate_scim_text(&input.display_name, 128)?;
         if input.members.len() > 256 {
-            return Err(Error::InvalidArgument("too many group members"));
+            return Err(Error::InvalidArgument("too many group members".into()));
         }
         let record = ScimGroupRecord {
             id: id.to_owned(),
@@ -132,9 +132,9 @@ impl Authority {
             .await?
             .ok_or(Error::NotFound)?;
         let patch: ScimPatchRequest = serde_json::from_slice(body_bytes)
-            .map_err(|_| Error::InvalidArgument("invalid SCIM PatchOp JSON"))?;
+            .map_err(|_| Error::InvalidArgument("invalid SCIM PatchOp JSON".into()))?;
         if !patch.schemas.is_empty() && !patch.schemas.iter().any(|s| s == SCIM_SCHEMA_PATCH) {
-            return Err(Error::InvalidArgument("invalid SCIM PatchOp schema"));
+            return Err(Error::InvalidArgument("invalid SCIM PatchOp schema".into()));
         }
         for op in patch.operations {
             let kind = op.op.to_ascii_lowercase();
@@ -143,7 +143,7 @@ impl Authority {
                 let s = op
                     .value
                     .as_str()
-                    .ok_or(Error::InvalidArgument("invalid displayName"))?;
+                    .ok_or(Error::InvalidArgument("invalid displayName".into()))?;
                 validate_scim_text(s, 128)?;
                 record.display_name = s.to_owned();
                 continue;
@@ -156,22 +156,26 @@ impl Authority {
                 } else if kind == "remove" && path.starts_with("members[value eq ") {
                     &op.value
                 } else {
-                    return Err(Error::InvalidArgument("unsupported SCIM group patch"));
+                    return Err(Error::InvalidArgument(
+                        "unsupported SCIM group patch".into(),
+                    ));
                 };
                 match kind.as_str() {
                     "replace" => {
                         let parsed: Vec<ScimGroupMember> =
-                            serde_json::from_value(members_val.clone())
-                                .map_err(|_| Error::InvalidArgument("invalid SCIM members"))?;
+                            serde_json::from_value(members_val.clone()).map_err(|_| {
+                                Error::InvalidArgument("invalid SCIM members".into())
+                            })?;
                         if parsed.len() > 256 {
-                            return Err(Error::InvalidArgument("too many group members"));
+                            return Err(Error::InvalidArgument("too many group members".into()));
                         }
                         record.members = parsed;
                     }
                     "add" => {
                         let parsed: Vec<ScimGroupMember> =
-                            serde_json::from_value(members_val.clone())
-                                .map_err(|_| Error::InvalidArgument("invalid SCIM members"))?;
+                            serde_json::from_value(members_val.clone()).map_err(|_| {
+                                Error::InvalidArgument("invalid SCIM members".into())
+                            })?;
                         for m in parsed {
                             if !record.members.iter().any(|e| e.value == m.value)
                                 && record.members.len() < 256
@@ -191,7 +195,7 @@ impl Authority {
                             record.members.clear();
                         }
                     }
-                    _ => return Err(Error::InvalidArgument("unsupported SCIM group op")),
+                    _ => return Err(Error::InvalidArgument("unsupported SCIM group op".into())),
                 }
                 continue;
             }
@@ -203,7 +207,9 @@ impl Authority {
                 record.members.retain(|m| m.value != inner);
                 continue;
             }
-            return Err(Error::InvalidArgument("unsupported SCIM group patch path"));
+            return Err(Error::InvalidArgument(
+                "unsupported SCIM group patch path".into(),
+            ));
         }
         record.updated_at = crate::now()?;
         self.apply(vec![StateMutation {

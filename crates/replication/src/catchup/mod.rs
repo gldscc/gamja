@@ -42,6 +42,53 @@ pub struct CatchupLog {
 }
 
 impl CatchupLog {
+    /// Leader-side `FetchLog` rejection: the requested cursor was already pruned from the
+    /// retained catch-up log. Byte-identical wire marker.
+    pub const CURSOR_PRUNED: &'static str = "predates earliest retained order";
+    /// Follower-side catch-up rejection: the follower's durable order lags behind the leader's
+    /// earliest retained order, so log catch-up cannot close the gap. Byte-identical marker.
+    pub const FOLLOWER_LAGS_RETAINED: &'static str = "lags behind leader earliest retained order";
+
+    pub(crate) fn cursor_pruned_error(after_order: u64, earliest_retained_order: u64) -> Error {
+        Error::Conflict(
+            format!(
+                "FetchLog cursor {after_order} {} {earliest_retained_order}",
+                Self::CURSOR_PRUNED
+            )
+            .into(),
+        )
+    }
+
+    pub(crate) fn follower_lags_retained_error(
+        durable_order: u64,
+        earliest_retained_order: u64,
+    ) -> Error {
+        Error::Conflict(
+            format!(
+                "follower durable order {durable_order} {} {earliest_retained_order}",
+                Self::FOLLOWER_LAGS_RETAINED
+            )
+            .into(),
+        )
+    }
+
+    /// Returns `true` when `error` is the leader's pruned-cursor `FetchLog` rejection.
+    pub fn is_cursor_pruned(error: &Error) -> bool {
+        matches!(error, Error::Conflict(m) if m.contains(Self::CURSOR_PRUNED))
+    }
+
+    /// Returns `true` when `error` is the follower's lags-behind-retained-log rejection.
+    pub fn is_follower_lags_retained(error: &Error) -> bool {
+        matches!(error, Error::Conflict(m) if m.contains(Self::FOLLOWER_LAGS_RETAINED))
+    }
+
+    /// Returns `true` when log catch-up cannot close the gap because the leader's
+    /// retained catch-up log has pruned past the follower's durable order (either
+    /// rejected by the leader on `FetchLog` or detected by the follower).
+    pub fn is_log_gap_pruned(error: &Error) -> bool {
+        Self::is_cursor_pruned(error) || Self::is_follower_lags_retained(error)
+    }
+
     /// Open or create a durable catch-up log in `dir` capped at `max_bytes`.
     pub fn open(dir: PathBuf, store: Arc<Store>, max_bytes: u64) -> Result<Self> {
         validate_max_bytes(max_bytes)?;
@@ -109,7 +156,7 @@ impl CatchupLog {
         let body = encode_batch(batch)?;
         if body.len() > MAX_FRAME_BODY_BYTES {
             return Err(Error::InvalidArgument(
-                "encoded replicated batch exceeds catchup frame bound",
+                "encoded replicated batch exceeds catchup frame bound".into(),
             ));
         }
         let frame_len = FRAME_HEADER_BYTES + body.len();
@@ -142,10 +189,13 @@ impl CatchupLog {
         }
 
         if inner.last_order != 0 && first_order != inner.last_order + 1 {
-            return Err(Error::Conflict(format!(
-                "catchup log gap: expected order {}, got {first_order}",
-                inner.last_order + 1
-            )));
+            return Err(Error::Conflict(
+                format!(
+                    "catchup log gap: expected order {}, got {first_order}",
+                    inner.last_order + 1
+                )
+                .into(),
+            ));
         }
 
         append_frame_to_active_segment(
@@ -187,6 +237,36 @@ impl CatchupLog {
 mod tests {
     use super::retention::MIN_CATCHUP_BYTES;
     use super::*;
+
+    #[test]
+    fn pruned_sentinels_keep_their_wire_text_and_classify_apart() {
+        let cursor = CatchupLog::cursor_pruned_error(3, 10);
+        assert_eq!(
+            cursor.message(),
+            Some("FetchLog cursor 3 predates earliest retained order 10")
+        );
+        let lag = CatchupLog::follower_lags_retained_error(4, 11);
+        assert_eq!(
+            lag.message(),
+            Some("follower durable order 4 lags behind leader earliest retained order 11")
+        );
+        assert!(
+            CatchupLog::is_cursor_pruned(&cursor)
+                && !CatchupLog::is_follower_lags_retained(&cursor)
+                && CatchupLog::is_log_gap_pruned(&cursor)
+        );
+        assert!(
+            CatchupLog::is_follower_lags_retained(&lag)
+                && !CatchupLog::is_cursor_pruned(&lag)
+                && CatchupLog::is_log_gap_pruned(&lag)
+        );
+        assert!(!CatchupLog::is_follower_lags_retained(
+            &Error::InvalidArgument(CatchupLog::FOLLOWER_LAGS_RETAINED.into())
+        ));
+        assert!(!CatchupLog::is_log_gap_pruned(&Error::InvalidArgument(
+            CatchupLog::CURSOR_PRUNED.into()
+        )));
+    }
     use crate::test_support::{create_store, dummy_batch, grp_id};
     use bytes::Bytes;
     use std::{fs, path::Path, thread};

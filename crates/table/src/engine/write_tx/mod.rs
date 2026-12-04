@@ -13,7 +13,7 @@ use self::codec::{
 #[cfg(test)]
 use crate::engine::TableEngine;
 use crate::engine::{StagedMutation, vector_tiering::ColdVectorTierPort};
-use contracts::table::TableId;
+use contracts::table::{TableConflict, TableId};
 use model::{Error, Result};
 #[cfg(test)]
 use std::time::Duration;
@@ -138,7 +138,7 @@ impl TableWriteTx {
         let snap = self
             .snapshot
             .as_ref()
-            .ok_or_else(|| Error::Conflict("write overlay snapshot already released".into()))?;
+            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
         let Some(raw) = snap.get(key)? else {
             return Ok(None);
         };
@@ -166,7 +166,7 @@ impl TableWriteTx {
         let snap = self
             .snapshot
             .as_ref()
-            .ok_or_else(|| Error::Conflict("write overlay snapshot already released".into()))?;
+            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
         let Some(raw) = snap.get(key)? else {
             return Ok(None);
         };
@@ -187,7 +187,7 @@ impl TableWriteTx {
         let snap = self
             .snapshot
             .as_ref()
-            .ok_or_else(|| Error::Conflict("write overlay snapshot already released".into()))?;
+            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
         Ok(snap.get(key)?.is_some())
     }
 
@@ -211,7 +211,7 @@ impl TableWriteTx {
         let snap = self
             .snapshot
             .as_ref()
-            .ok_or_else(|| Error::Conflict("write overlay snapshot already released".into()))?;
+            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
         let Some(raw) = snap.get(key)? else {
             return Ok(None);
         };
@@ -223,7 +223,7 @@ impl TableWriteTx {
         validate_table_key(key)?;
         if value.len() > MAX_VALUE_BYTES {
             return Err(Error::InvalidArgument(
-                "table value exceeds volume max value bytes",
+                "table value exceeds volume max value bytes".into(),
             ));
         }
         self.stage_entry(key, StagedValue::Put(value.to_vec()));
@@ -235,7 +235,7 @@ impl TableWriteTx {
         validate_table_key(&key)?;
         if value.len() > MAX_VALUE_BYTES {
             return Err(Error::InvalidArgument(
-                "table value exceeds volume max value bytes",
+                "table value exceeds volume max value bytes".into(),
             ));
         }
         self.stage_entry_owned(key, StagedValue::Put(value));
@@ -247,7 +247,7 @@ impl TableWriteTx {
         validate_table_key(key)?;
         if value.len() > MAX_VALUE_BYTES {
             return Err(Error::InvalidArgument(
-                "table value exceeds volume max value bytes",
+                "table value exceeds volume max value bytes".into(),
             ));
         }
         self.stage_entry(key, StagedValue::Put(value));
@@ -330,7 +330,7 @@ impl TableWriteTx {
         let snap = self
             .snapshot
             .as_ref()
-            .ok_or_else(|| Error::Conflict("write overlay snapshot already released".into()))?;
+            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
         snap.read_bytes(address, output)
     }
 

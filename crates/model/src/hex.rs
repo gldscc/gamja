@@ -40,15 +40,15 @@ fn decode_slice_with(
     err: &'static str,
 ) -> Result<()> {
     if raw.len() != out.len() * 2 {
-        return Err(Error::InvalidArgument(err));
+        return Err(Error::InvalidArgument(err.into()));
     }
     let (pairs, remainder) = raw.as_chunks::<2>();
     if !remainder.is_empty() {
-        return Err(Error::InvalidArgument(err));
+        return Err(Error::InvalidArgument(err.into()));
     }
     for (slot, &[hi_byte, lo_byte]) in out.iter_mut().zip(pairs) {
-        let hi = parse_nibble(hi_byte).ok_or(Error::InvalidArgument(err))?;
-        let lo = parse_nibble(lo_byte).ok_or(Error::InvalidArgument(err))?;
+        let hi = parse_nibble(hi_byte).ok_or(Error::InvalidArgument(err.into()))?;
+        let lo = parse_nibble(lo_byte).ok_or(Error::InvalidArgument(err.into()))?;
         *slot = (hi << 4) | lo;
     }
     Ok(())
@@ -77,7 +77,9 @@ pub fn decode_array_lower<const N: usize>(input: &str, err: &'static str) -> Res
 pub fn decode_vec(input: &str) -> Result<Vec<u8>> {
     let raw = input.as_bytes();
     if !raw.len().is_multiple_of(2) {
-        return Err(Error::InvalidArgument("hex string must have even length"));
+        return Err(Error::InvalidArgument(
+            "hex string must have even length".into(),
+        ));
     }
     let mut out = vec![0u8; raw.len() / 2];
     decode_slice_with(raw, &mut out, nibble, "invalid hex digit")?;

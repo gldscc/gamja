@@ -2,12 +2,13 @@
 
 use super::{
     super::{Outcome, QuorumMode, Runtime},
-    BatchQuorum, PreparedContext, PreparedMutations, PreparedStage, replicate_batch_error,
+    BatchQuorum, PreparedContext, PreparedMutations, PreparedStage,
 };
 use bytes::Bytes;
 use contracts::replication::{AuthorityTerm, ReplicatedEntry};
 use model::{ChunkId, Error, Result, io};
 use replication::QuorumCoordinator;
+use volume::fault::{WritePhase, must_fence};
 use volume::journal::{
     PublishedRecord, Record,
     approval::{BatchOutcomes, BatchPublication, BatchRecord, Decision, MAX_BATCH, Payload},
@@ -105,7 +106,9 @@ impl Runtime {
             )),
             Ok(QuorumMode::Standalone) => Ok(BatchQuorum::Standalone),
             Err(error) => {
-                publication.fence();
+                if must_fence(&error, WritePhase::Admission) {
+                    publication.fence();
+                }
                 Err(error)
             }
         }
@@ -326,7 +329,7 @@ fn finalize_committed_survivors(prepared: &mut PreparedMutations) {
 
 fn fail_survivors(prepared: &mut PreparedMutations, error: &Error) {
     for &batch_index in &prepared.survivor_indices[..prepared.survivor_count] {
-        prepared.outcomes[batch_index] = Some(Err(replicate_batch_error(error)));
+        prepared.outcomes[batch_index] = Some(Err(error.duplicate()));
     }
 }
 

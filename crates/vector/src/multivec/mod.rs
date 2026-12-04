@@ -107,7 +107,7 @@ impl MultiVectorIndex {
     ) -> Result<Self> {
         if dim == 0 {
             return Err(Error::InvalidArgument(
-                "multi-vector dimension must be >= 1",
+                "multi-vector dimension must be >= 1".into(),
             ));
         }
         let rabitq4 = match compression {
@@ -282,11 +282,13 @@ impl MultiVectorIndex {
     ) -> Result<usize> {
         for q in query_tokens {
             if q.len() != self.dim {
-                return Err(Error::InvalidArgument("query token dimension mismatch"));
+                return Err(Error::InvalidArgument(
+                    "query token dimension mismatch".into(),
+                ));
             }
             if q.iter().any(|v| !v.is_finite()) {
                 return Err(Error::InvalidArgument(
-                    "query token contains non-finite value",
+                    "query token contains non-finite value".into(),
                 ));
             }
         }

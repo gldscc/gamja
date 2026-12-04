@@ -6,7 +6,7 @@ impl Transaction<'_> {
         self.run(bytes.len(), |transaction| {
             if bytes.len() > transaction.inner.budget.limits().max_transfer_bytes {
                 return Err(Error::InvalidArgument(
-                    "raw append transfer exceeds configured bound",
+                    "raw append transfer exceeds configured bound".into(),
                 ));
             }
             count_append(
@@ -23,7 +23,7 @@ impl Transaction<'_> {
         self.run(output.len(), |transaction| {
             if output.len() > transaction.inner.budget.limits().max_transfer_bytes {
                 return Err(Error::InvalidArgument(
-                    "raw read transfer exceeds configured bound",
+                    "raw read transfer exceeds configured bound".into(),
                 ));
             }
             if crate::journal::is_segment_address(address) {

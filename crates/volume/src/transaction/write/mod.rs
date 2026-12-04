@@ -51,9 +51,7 @@ impl Transaction<'_> {
         operation: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
         if self.failed {
-            return Err(Error::Conflict(
-                "raw transaction is already failed".to_owned(),
-            ));
+            return Err(Error::Conflict("raw transaction is already failed".into()));
         }
         let limit = self.limits().write_limit();
         let used = self.write_cost();

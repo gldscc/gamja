@@ -293,9 +293,9 @@ impl Inner {
                 Ok::<_, Error>(value)
             };
             publish().map_err(|error| {
-                Error::OutcomeUnknown(format!(
-                    "durable root could not be published to readers: {error}"
-                ))
+                Error::OutcomeUnknown(
+                    format!("durable root could not be published to readers: {error}").into(),
+                )
             })
         });
         if result.is_err() {

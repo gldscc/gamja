@@ -2,7 +2,7 @@ use super::{
     Catalog,
     state::{
         ContainerRecord, ControlRecord, MAX_ACTIVE, RetiredRecord, container_key, decode, encode,
-        map_fs, map_port, put_state, validate_create,
+        put_state, validate_create,
     },
 };
 use contracts::{
@@ -100,7 +100,7 @@ impl Catalog {
                         "share name conflicts with a root NFS export entry".into(),
                     ));
                 }
-                Err(e) => return Err(map_port(e)),
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(())
@@ -174,7 +174,9 @@ impl Directory for Catalog {
         if (r.kind == Kind::Bucket && !self.buckets_enabled)
             || (r.kind == Kind::Share && !self.shares_enabled)
         {
-            return Err(Error::InvalidArgument("container kind is not enabled"));
+            return Err(Error::InvalidArgument(
+                "container kind is not enabled".into(),
+            ));
         }
         let _mutation = self.mutation.lock();
         self.ensure_active_capacity_and_unique(&r)?;
@@ -261,13 +263,7 @@ impl Directory for Catalog {
                 ));
             }
             let f = self.filesystem(&c)?;
-            if f.has_active_references().map_err(map_fs)?
-                || !f
-                    .readdir(f.root(), 0, 1)
-                    .map_err(map_port)?
-                    .entries
-                    .is_empty()
-            {
+            if f.has_active_references()? || !f.readdir(f.root(), 0, 1)?.entries.is_empty() {
                 return Err(Error::Conflict(
                     "share is not empty or has open files".into(),
                 ));
@@ -284,12 +280,7 @@ impl Directory for Catalog {
             }
             if self.root_nfs_dataset == Some(c.dataset) {
                 let f = self.cached_files(c.dataset).ok_or(Error::NotFound)?;
-                if !f
-                    .readdir(f.root(), 0, 1)
-                    .map_err(map_port)?
-                    .entries
-                    .is_empty()
-                {
+                if !f.readdir(f.root(), 0, 1)?.entries.is_empty() {
                     return Err(Error::Conflict("bucket is not empty".into()));
                 }
             }

@@ -268,7 +268,7 @@ impl OpsHooksBackend for InMemoryOpsBackend {
     fn upsert_hook(&self, req: &HookUpsertRequest) -> Result<HookConfig> {
         self.hook_engine
             .get_hook(&req.id)
-            .ok_or_else(|| Error::Backend(Box::new(std::io::Error::other("hook store error"))))
+            .ok_or_else(|| Error::backend_message("hook store error"))
     }
 
     fn delete_hook(&self, _hook_id: &str) -> Result<()> {

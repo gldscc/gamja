@@ -22,7 +22,7 @@ impl VoteRequest {
             || self.last_term > self.term
         {
             return Err(Error::InvalidArgument(
-                "invalid consensus vote log cursor or term",
+                "invalid consensus vote log cursor or term".into(),
             ));
         }
         Ok(())
@@ -55,7 +55,7 @@ impl ConsensusHeartbeat {
         self.leader.validate()?;
         if self.leader_addr.is_empty() || self.leader_addr.len() > 256 {
             return Err(Error::InvalidArgument(
-                "invalid consensus heartbeat leader_addr",
+                "invalid consensus heartbeat leader_addr".into(),
             ));
         }
         Ok(())

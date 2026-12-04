@@ -70,7 +70,7 @@ impl UserOpsService {
             .await
             .map_err(|_| Error::ResourceExhausted("create table failed".into()))??;
         self.save_table_owner(&table_name, &auth.principal)?;
-        Ok(serde_json::to_value(view).map_err(|e| Error::Backend(Box::new(e)))?)
+        Ok(serde_json::to_value(view).map_err(Error::backend)?)
     }
 
     pub async fn authorize_table(

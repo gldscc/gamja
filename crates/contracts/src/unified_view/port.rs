@@ -111,6 +111,17 @@ impl<'a> ProjectionActor<'a> {
 }
 
 /// Synchronous port for mounting, inspecting, reading, and COW-mutating unified projections.
+///
+/// # Errors
+///
+/// Inode operations report POSIX outcomes as typed file errors converted with
+/// `Error::from(FilesError::...)`: an existing entry is `FilesError::Exists`, a
+/// non-empty directory `FilesError::NotEmpty`, a non-directory parent
+/// `FilesError::NotDirectory` and a data operation on a directory
+/// `FilesError::IsDirectory`. [`ProjectedFilesAdapter`](super::ProjectedFilesAdapter)
+/// decodes them with the single `From<Error> for FilesError` authority, which
+/// matches the sentinels exactly; any other conflict or invalid argument
+/// reaches file clients as a generic conflict or invalid operation.
 pub trait ProjectionPort: Send + Sync {
     fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef>;
     fn get_projection(&self, projection_id: &ProjectionId) -> Result<ProjectionRef>;
@@ -150,7 +161,7 @@ pub trait ProjectionPort: Send + Sync {
     ) -> Result<ProjectedDirPage> {
         if limit == 0 {
             return Err(Error::InvalidArgument(
-                "readdir_page limit must be positive",
+                "readdir_page limit must be positive".into(),
             ));
         }
         let mut entries = self.readdir(projection_id, dir_inode, principal, roles)?;
@@ -223,7 +234,9 @@ pub trait ProjectionPort: Send + Sync {
 /// Validate a projection export path (`/mount` or `/`, no `..`, no control bytes).
 pub fn validate_export_path(path: &str) -> Result<()> {
     if !path.starts_with('/') {
-        return Err(Error::InvalidArgument("invalid projection export_path"));
+        return Err(Error::InvalidArgument(
+            "invalid projection export_path".into(),
+        ));
     }
     if path == "/" {
         return Ok(());
@@ -245,12 +258,12 @@ fn split_valid_segments(trimmed: &str, msg: &'static str) -> Result<Vec<String>>
         || trimmed.contains("//")
         || trimmed.chars().any(char::is_control)
     {
-        return Err(Error::InvalidArgument(msg));
+        return Err(Error::InvalidArgument(msg.into()));
     }
     let mut segments = Vec::new();
     for seg in trimmed.split('/') {
         if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(Error::InvalidArgument(msg));
+            return Err(Error::InvalidArgument(msg.into()));
         }
         segments.push(seg.to_owned());
     }
@@ -266,7 +279,9 @@ pub fn validate_entry_name(name: &str) -> Result<()> {
         || name.contains('/')
         || name.chars().any(char::is_control)
     {
-        return Err(Error::InvalidArgument("invalid projected POSIX entry name"));
+        return Err(Error::InvalidArgument(
+            "invalid projected POSIX entry name".into(),
+        ));
     }
     Ok(())
 }

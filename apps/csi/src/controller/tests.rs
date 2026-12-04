@@ -111,9 +111,9 @@ impl BlockFrontend {
                 return if accepted == 0 {
                     Err(error)
                 } else {
-                    Err(Error::OutcomeUnknown(format!(
-                        "{accepted} block spans committed before failure: {error}"
-                    )))
+                    Err(Error::OutcomeUnknown(
+                        format!("{accepted} block spans committed before failure: {error}").into(),
+                    ))
                 };
             }
         }

@@ -150,13 +150,19 @@ impl UserOpsService {
         validate_bucket_name(&req.bucket)?;
         validate_object_key(&req.key)?;
         if !(60..=604_800).contains(&req.expires_secs) {
-            return Err(Error::InvalidArgument("expires_secs must be within 60..=604800").into());
+            return Err(
+                Error::InvalidArgument("expires_secs must be within 60..=604800".into()).into(),
+            );
         }
         let method = req.method.trim().to_ascii_uppercase();
         let s3_action = match method.as_str() {
             "GET" => "s3:GetObject",
             "PUT" => "s3:PutObject",
-            _ => return Err(Error::InvalidArgument("presign method must be GET or PUT").into()),
+            _ => {
+                return Err(
+                    Error::InvalidArgument("presign method must be GET or PUT".into()).into(),
+                );
+            }
         };
         let allowed = self
             .authority
@@ -336,7 +342,7 @@ impl UserOpsService {
         validate_path(&req.target)?;
         if req.path.is_empty() || req.target.is_empty() || req.path == req.target {
             return Err(Error::InvalidArgument(
-                "source and target paths must be non-empty and distinct",
+                "source and target paths must be non-empty and distinct".into(),
             )
             .into());
         }
@@ -586,7 +592,7 @@ mod tests {
             ])
         }
         fn create(&self, _: Create) -> Result<Container> {
-            Err(Error::InvalidArgument("unused"))
+            Err(Error::InvalidArgument("unused".into()))
         }
         fn delete(&self, _: Kind, _: &str, _: u64) -> Result<()> {
             Ok(())

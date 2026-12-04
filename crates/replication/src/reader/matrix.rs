@@ -89,10 +89,13 @@ impl<'a> ErasureReader<'a> {
             }
         }
 
-        Err(Error::Corruption(format!(
-            "Tier 2 segment {} shard {target_idx} is unrecoverable",
-            manifest.segment
-        )))
+        Err(Error::Corruption(
+            format!(
+                "Tier 2 segment {} shard {target_idx} is unrecoverable",
+                manifest.segment
+            )
+            .into(),
+        ))
     }
 
     fn run_global_plan_streaming(

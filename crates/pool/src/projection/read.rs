@@ -52,7 +52,9 @@ pub(super) fn read_spans_range(
     let take_total = length.min(file_size - offset);
     let req_end = offset
         .checked_add(take_total)
-        .ok_or(Error::InvalidArgument("projected read range overflow"))?;
+        .ok_or(Error::InvalidArgument(
+            "projected read range overflow".into(),
+        ))?;
 
     // O(log chunks) binary search for the first span ending strictly after `offset`.
     let mut idx =
@@ -119,7 +121,9 @@ pub(super) fn read_spans_frames(
     let take_total = length.min(file_size - offset);
     let req_end = offset
         .checked_add(take_total)
-        .ok_or(Error::InvalidArgument("projected read range overflow"))?;
+        .ok_or(Error::InvalidArgument(
+            "projected read range overflow".into(),
+        ))?;
 
     let mut idx =
         spans.partition_point(|span| span.logical_offset.saturating_add(span.length) <= offset);

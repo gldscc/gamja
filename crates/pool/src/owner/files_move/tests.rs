@@ -15,33 +15,28 @@ fn cold_files_move_preserves_inode_slots_and_receipts_across_interruption() -> R
     let identity = filesystem::read_export_identity(
         &kv::Database::raw(source.raw_store(), &namespace(dataset))?,
         dataset,
-    )
-    .map_err(files_error)?;
-    let inode = files
-        .create_node(
-            1,
-            "original",
-            FileKind::File,
-            &FileSetAttributes {
-                uid: Some(101),
-                mode: Some(0o640),
-                ..Default::default()
-            },
-            None,
-        )
-        .map_err(files_error)?;
-    files.link(inode, 1, "alias").map_err(files_error)?;
+    )?;
+    let inode = files.create_node(
+        1,
+        "original",
+        FileKind::File,
+        &FileSetAttributes {
+            uid: Some(101),
+            mode: Some(0o640),
+            ..Default::default()
+        },
+        None,
+    )?;
+    files.link(inode, 1, "alias")?;
     let offset = 2 * filesystem::BLOCK_BYTES as u64;
-    files
-        .write(inode, offset, b"durable sparse payload")
-        .map_err(files_error)?;
+    files.write(inode, offset, b"durable sparse payload")?;
     drop(files);
 
     let mut calls = 0;
     let stopped = source.move_files(&target, dataset, || {
         calls += 1;
         if calls == 2 {
-            return Err(conflict("stop before publication"));
+            return Err(Error::conflict("stop before publication"));
         }
         Ok(())
     });
@@ -58,23 +53,17 @@ fn cold_files_move_preserves_inode_slots_and_receipts_across_interruption() -> R
     let actual = filesystem::read_export_identity(
         &kv::Database::raw(target.raw_store(), &namespace(dataset))?,
         dataset,
-    )
-    .map_err(files_error)?;
+    )?;
     assert_eq!(actual, identity);
     let files = target.filesystem(dataset, false)?;
-    assert_eq!(files.lookup(1, "alias").map_err(files_error)?, inode);
-    assert_eq!(files.lookup(1, "original").map_err(files_error)?, inode);
+    assert_eq!(files.lookup(1, "alias")?, inode);
+    assert_eq!(files.lookup(1, "original")?, inode);
     let mut bytes = [0; 22];
-    assert_eq!(
-        files.read(inode, offset, &mut bytes).map_err(files_error)?,
-        bytes.len()
-    );
+    assert_eq!(files.read(inode, offset, &mut bytes)?, bytes.len());
     assert_eq!(&bytes, b"durable sparse payload");
-    files.read(inode, 0, &mut bytes).map_err(files_error)?;
+    files.read(inode, 0, &mut bytes)?;
     assert_eq!(bytes, [0; 22]);
-    files
-        .write(inode, offset, b"updated after cutover")
-        .map_err(files_error)?;
+    files.write(inode, offset, b"updated after cutover")?;
     source.move_cow_files_to(&target, dataset)?;
     assert!(source.filesystem(dataset, false).is_err());
     Ok(())

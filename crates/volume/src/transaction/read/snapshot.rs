@@ -159,7 +159,7 @@ impl Snapshot {
         previous.check_pin()?;
         if !Arc::ptr_eq(&self.inner, &previous.inner) || previous.generation() > self.generation() {
             return Err(Error::InvalidArgument(
-                "delta needs ordered snapshots of the same Store",
+                "delta needs ordered snapshots of the same Store".into(),
             ));
         }
         let _old_cursor = reserve_cursor(&self.inner)?;
@@ -212,7 +212,7 @@ impl Snapshot {
     fn get_measured(&self, key: &[u8]) -> Result<Option<Value>> {
         self.check_pin()?;
         if key.len() > tree::MAX_KEY_BYTES {
-            return Err(Error::InvalidArgument("raw key exceeds tree limit"));
+            return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
         }
         if let Some(entry) = self.overlay.get(key) {
             return match entry {

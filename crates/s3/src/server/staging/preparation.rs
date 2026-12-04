@@ -160,7 +160,7 @@ mod tests {
             _: VerifiedPut,
             _: &'a dyn PutWorker,
         ) -> PutFuture<'a, ObjectInfo> {
-            Box::pin(async { Err(Error::InvalidArgument("never published")) })
+            Box::pin(async { Err(Error::InvalidArgument("never published".into())) })
         }
     }
 

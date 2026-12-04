@@ -7,7 +7,10 @@ use crate::store::{
 };
 use contracts::{
     controller::ReplicaGroupRecord,
-    table::{PartitionDirectorySnapshot, TableId, TableSchema},
+    table::{
+        PartitionDirectorySnapshot, TableId, TableSchema, directory_epoch_mismatch_message,
+        table_id_exists_message, table_name_exists_message,
+    },
 };
 
 pub(super) fn apply_create_table(
@@ -32,9 +35,7 @@ pub(super) fn apply_create_table(
 
     let mut tbl = tx.open_table(TABLE_CATALOG_TABLE.def())?;
     if tbl.get(schema.name.as_bytes())?.is_some() {
-        return Err(
-            ApplyRejection::conflict(format!("table '{}' already exists", schema.name)).into(),
-        );
+        return Err(ApplyRejection::conflict(table_name_exists_message(&schema.name)).into());
     }
     if tbl.len()? >= MAX_RECORDS {
         return Err(ApplyRejection::resource_exhausted("table_catalog limit reached").into());
@@ -43,9 +44,7 @@ pub(super) fn apply_create_table(
     let mut dir_tbl = tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
     let dir_key = schema.id.get().to_be_bytes();
     if dir_tbl.get(dir_key.as_slice())?.is_some() {
-        return Err(
-            ApplyRejection::conflict(format!("table ID {} already exists", schema.id)).into(),
-        );
+        return Err(ApplyRejection::conflict(table_id_exists_message(schema.id)).into());
     }
 
     let mut grp_tbl = tx.open_table(REPLICA_GROUPS_TABLE.def())?;
@@ -185,9 +184,9 @@ pub(super) fn apply_flip_partition_directory(
         })?;
 
     if current.epoch != expected_epoch {
-        return Err(ApplyRejection::conflict(format!(
-            "partition directory epoch mismatch: expected {expected_epoch}, current {}",
-            current.epoch
+        return Err(ApplyRejection::conflict(directory_epoch_mismatch_message(
+            expected_epoch,
+            current.epoch,
         ))
         .into());
     }

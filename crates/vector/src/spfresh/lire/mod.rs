@@ -104,7 +104,9 @@ pub fn apply_mutations<S: PostingStorage>(
     dir.config.validate()?;
     for u in upserts {
         if u.vector.len() != dir.config.dim {
-            return Err(Error::InvalidArgument("upsert vector dimension mismatch"));
+            return Err(Error::InvalidArgument(
+                "upsert vector dimension mismatch".into(),
+            ));
         }
     }
 
@@ -157,7 +159,9 @@ pub fn apply_mutations<S: PostingStorage>(
         let target_id = state
             .dir
             .assign_nearest(u.vector)
-            .ok_or(Error::InvalidArgument("no posting lists in directory"))?;
+            .ok_or(Error::InvalidArgument(
+                "no posting lists in directory".into(),
+            ))?;
         state.append_to_list(storage, target_id, u.id, u.version, u.pk_hash, u.vector)?;
     }
 

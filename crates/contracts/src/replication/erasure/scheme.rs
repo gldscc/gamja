@@ -54,13 +54,13 @@ impl ErasureScheme {
             } => {
                 if data_shards == 0 || parity_shards == 0 {
                     return Err(Error::InvalidArgument(
-                        "RS data_shards and parity_shards must be >= 1",
+                        "RS data_shards and parity_shards must be >= 1".into(),
                     ));
                 }
                 let total = usize::from(data_shards) + usize::from(parity_shards);
                 if total > MAX_SHARDS_PER_STRIPE {
                     return Err(Error::InvalidArgument(
-                        "RS total shards exceed MAX_SHARDS_PER_STRIPE",
+                        "RS total shards exceed MAX_SHARDS_PER_STRIPE".into(),
                     ));
                 }
                 Ok(())
@@ -72,12 +72,12 @@ impl ErasureScheme {
             } => {
                 if data_shards == 0 || local_parities == 0 || global_parities == 0 {
                     return Err(Error::InvalidArgument(
-                        "LRC data_shards, local_parities, and global_parities must be >= 1",
+                        "LRC data_shards, local_parities, and global_parities must be >= 1".into(),
                     ));
                 }
                 if !data_shards.is_multiple_of(local_parities) {
                     return Err(Error::InvalidArgument(
-                        "LRC data_shards must be evenly divisible by local_parities",
+                        "LRC data_shards must be evenly divisible by local_parities".into(),
                     ));
                 }
                 let total = usize::from(data_shards)
@@ -85,7 +85,7 @@ impl ErasureScheme {
                     + usize::from(global_parities);
                 if total > MAX_SHARDS_PER_STRIPE {
                     return Err(Error::InvalidArgument(
-                        "LRC total shards exceed MAX_SHARDS_PER_STRIPE",
+                        "LRC total shards exceed MAX_SHARDS_PER_STRIPE".into(),
                     ));
                 }
                 Ok(())
@@ -133,7 +133,7 @@ impl ErasureScheme {
         self.validate()?;
         if segment_bytes == 0 || segment_bytes > MAX_SEGMENT_BYTES {
             return Err(Error::InvalidArgument(
-                "segment_bytes must be within 1..=MAX_SEGMENT_BYTES",
+                "segment_bytes must be within 1..=MAX_SEGMENT_BYTES".into(),
             ));
         }
         Ok(segment_bytes.div_ceil(self.data_shards() as u64))

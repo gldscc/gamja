@@ -63,37 +63,6 @@ pub(crate) enum TableSplitResponse {
     Ack,
 }
 
-/// Returns `true` when `error` indicates a split/moved/stale-epoch partition rejection
-/// eligible for a transparent 1-hop directory refresh and retry.
-pub fn is_partition_moved_error(error: &Error) -> bool {
-    let Error::Conflict(msg) = error else {
-        return false;
-    };
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("partition moved")
-        || lower.contains("partition_moved")
-        || lower.contains("out of active split range")
-        || lower.contains("stale partition")
-        || lower.contains("wrong partition")
-}
-
-/// Returns `true` when `error` indicates a moved partition or partition-epoch/split-range
-/// mismatch that should trigger a directory refresh and retry.
-pub fn is_partition_retryable_error(error: &Error) -> bool {
-    if is_partition_moved_error(error) {
-        return true;
-    }
-    let Error::Conflict(msg) = error else {
-        return false;
-    };
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("partitionepochmismatch")
-        || lower.contains("partition_epoch_mismatch")
-        || lower.contains("partition epoch")
-        || lower.contains("epoch mismatch")
-        || lower.contains("split range")
-}
-
 pub(crate) fn encode_split_request(req: &TableSplitRequest) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(SPLIT_WIRE_MAGIC);
@@ -118,7 +87,7 @@ pub(crate) fn encode_split_request(req: &TableSplitRequest) -> Result<Vec<u8>> {
         TableSplitRequest::ImportRangeSnapshot { bytes } => {
             if bytes.is_empty() || bytes.len() > MAX_SPLIT_FRAME_BYTES - 16 {
                 return Err(Error::InvalidArgument(
-                    "split snapshot payload exceeds size limit",
+                    "split snapshot payload exceeds size limit".into(),
                 ));
             }
             out.push(CMD_IMPORT_SNAPSHOT);
@@ -169,7 +138,9 @@ pub(crate) fn decode_split_request(bytes: &[u8]) -> Result<TableSplitRequest> {
         CMD_IMPORT_SNAPSHOT => {
             let snap = read_bytes_u32(&mut cur, MAX_SPLIT_FRAME_BYTES)?;
             if snap.is_empty() {
-                return Err(Error::InvalidArgument("split snapshot payload is empty"));
+                return Err(Error::InvalidArgument(
+                    "split snapshot payload is empty".into(),
+                ));
             }
             TableSplitRequest::ImportRangeSnapshot { bytes: snap }
         }
@@ -222,7 +193,7 @@ pub(crate) fn encode_split_response(resp: &TableSplitResponse) -> Result<Vec<u8>
         TableSplitResponse::RangeSnapshot(bytes) => {
             if bytes.len() > MAX_SPLIT_FRAME_BYTES - 16 {
                 return Err(Error::InvalidArgument(
-                    "exported split snapshot exceeds frame limit",
+                    "exported split snapshot exceeds frame limit".into(),
                 ));
             }
             out.push(CMD_EXPORT_SNAPSHOT);
@@ -279,7 +250,7 @@ pub(crate) fn decode_split_response(bytes: &[u8]) -> Result<TableSplitResponse> 
 fn validate_boundary(key: &[u8]) -> Result<()> {
     if key.len() > MAX_BOUNDARY_BYTES {
         return Err(Error::InvalidArgument(
-            "partition boundary exceeds 2048 bytes",
+            "partition boundary exceeds 2048 bytes".into(),
         ));
     }
     Ok(())
@@ -297,7 +268,7 @@ fn write_range(
         validate_boundary(end)?;
         if start_pk >= end {
             return Err(Error::InvalidArgument(
-                "split range start_pk must be strictly less than end_pk",
+                "split range start_pk must be strictly less than end_pk".into(),
             ));
         }
     }
@@ -326,7 +297,7 @@ fn read_range(cur: &mut &[u8]) -> Result<(TableId, Vec<u8>, Option<Vec<u8>>)> {
         && start_pk.as_slice() >= end.as_slice()
     {
         return Err(Error::InvalidArgument(
-            "split range start_pk must be strictly less than end_pk",
+            "split range start_pk must be strictly less than end_pk".into(),
         ));
     }
     Ok((table_id, start_pk, end_pk))
@@ -351,7 +322,7 @@ fn parse_header(bytes: &[u8], expected_kind: u8, max_len: usize) -> Result<&[u8]
 
 fn write_bytes_u32(out: &mut Vec<u8>, data: &[u8]) -> Result<()> {
     let len = u32::try_from(data.len())
-        .map_err(|_| Error::InvalidArgument("split frame field exceeds u32"))?;
+        .map_err(|_| Error::InvalidArgument("split frame field exceeds u32".into()))?;
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(data);
     Ok(())
@@ -394,26 +365,4 @@ fn take_u64(cur: &mut &[u8]) -> Result<u64> {
     let (head, rest) = cur.split_at(8);
     *cur = rest;
     model::binary::read_u64_be(head)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn is_partition_retryable_error_matches_moved_and_epoch_conflicts() {
-        assert!(is_partition_retryable_error(&Error::Conflict(
-            "Partition Moved to shard 2".into()
-        )));
-        assert!(is_partition_retryable_error(&Error::Conflict(
-            "PartitionEpochMismatch: expected 4".into()
-        )));
-        assert!(is_partition_retryable_error(&Error::Conflict(
-            "key outside split range".into()
-        )));
-        assert!(!is_partition_retryable_error(&Error::Conflict(
-            "conditional check failed".into()
-        )));
-        assert!(!is_partition_retryable_error(&Error::NotFound));
-    }
 }

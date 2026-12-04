@@ -92,7 +92,7 @@ fn commits_isolation_aborts_payload_scans_and_prefix_delta() {
     assert!(matches!(
         store.transaction::<()>(|tx| {
             tx.put(b"no", b"publish")?;
-            Err(Error::InvalidArgument("injected abort"))
+            Err(Error::InvalidArgument("injected abort".into()))
         }),
         Err(Error::InvalidArgument(_))
     ));
@@ -517,9 +517,9 @@ fn ambiguous_commit_fences_and_transaction_wait_errors_or_panics_roll_back() {
             store.transaction_wait::<()>(Duration::from_secs(1), |tx| {
                 abandoned = Some(tx.append_bytes(b"discard")?);
                 tx.put(b"stable", b"unacked")?;
-                Err(Error::InvalidArgument("injected"))
+                Err(Error::InvalidArgument("injected".into()))
             }),
-            Err(Error::InvalidArgument("injected"))
+            Err(Error::InvalidArgument(ref m)) if m == "injected"
         ));
         assert!(store.read_bytes(abandoned.unwrap(), &mut [0; 7]).is_err());
 

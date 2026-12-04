@@ -188,10 +188,6 @@ pub fn decode_rpc_response(bytes: &[u8]) -> Result<TableRpcResponse> {
     decode_framed(bytes, FrameKind::RpcResponse, |r| r.read_rpc_resp())
 }
 
-pub(crate) fn corrupt(msg: &str) -> Error {
-    Error::Corruption(msg.to_owned())
-}
-
 fn encode_framed(
     kind: FrameKind,
     f: impl FnOnce(&mut Writer<'_>) -> Result<()>,
@@ -214,7 +210,9 @@ fn encode_framed_into(
     }
     if out.len() - start > MAX_WIRE_FRAME_BYTES {
         out.truncate(start);
-        return Err(Error::InvalidArgument("wire frame exceeds 8 MiB limit"));
+        return Err(Error::InvalidArgument(
+            "wire frame exceeds 8 MiB limit".into(),
+        ));
     }
     Ok(())
 }
@@ -225,18 +223,18 @@ fn decode_framed<T>(
     f: impl FnOnce(&mut Reader<'_>) -> Result<T>,
 ) -> Result<T> {
     if bytes.len() > MAX_WIRE_FRAME_BYTES || bytes.len() < TABLE_WIRE_MAGIC.len() + 1 {
-        return Err(corrupt("invalid table wire frame size"));
+        return Err(Error::corruption("invalid table wire frame size"));
     }
     if &bytes[..6] != TABLE_WIRE_MAGIC {
-        return Err(corrupt("invalid table wire magic"));
+        return Err(Error::corruption("invalid table wire magic"));
     }
     if bytes[6] != expected_kind as u8 {
-        return Err(corrupt("unexpected table wire frame kind"));
+        return Err(Error::corruption("unexpected table wire frame kind"));
     }
     let mut r = Reader { buf: &bytes[7..] };
     let val = f(&mut r)?;
     if !r.buf.is_empty() {
-        return Err(corrupt("trailing bytes in table wire frame"));
+        return Err(Error::corruption("trailing bytes in table wire frame"));
     }
     Ok(val)
 }
@@ -279,7 +277,9 @@ impl<'a> Writer<'a> {
 
     pub(crate) fn f32(&mut self, v: f32) -> Result<()> {
         if !v.is_finite() {
-            return Err(Error::InvalidArgument("non-finite f32 in wire frame"));
+            return Err(Error::InvalidArgument(
+                "non-finite f32 in wire frame".into(),
+            ));
         }
         self.buf.extend_from_slice(&v.to_be_bytes());
         Ok(())
@@ -287,15 +287,17 @@ impl<'a> Writer<'a> {
 
     pub(crate) fn f64(&mut self, v: f64) -> Result<()> {
         if !v.is_finite() {
-            return Err(Error::InvalidArgument("non-finite f64 in wire frame"));
+            return Err(Error::InvalidArgument(
+                "non-finite f64 in wire frame".into(),
+            ));
         }
         self.buf.extend_from_slice(&v.to_be_bytes());
         Ok(())
     }
 
     pub(crate) fn bytes(&mut self, b: &[u8]) -> Result<()> {
-        let len =
-            u32::try_from(b.len()).map_err(|_| Error::InvalidArgument("slice exceeds u32"))?;
+        let len = u32::try_from(b.len())
+            .map_err(|_| Error::InvalidArgument("slice exceeds u32".into()))?;
         self.u32(len);
         self.buf.extend_from_slice(b);
         Ok(())
@@ -325,8 +327,8 @@ impl<'a> Writer<'a> {
         slice: &[T],
         mut f: impl FnMut(&mut Self, &T) -> Result<()>,
     ) -> Result<()> {
-        let len =
-            u32::try_from(slice.len()).map_err(|_| Error::InvalidArgument("vec exceeds u32"))?;
+        let len = u32::try_from(slice.len())
+            .map_err(|_| Error::InvalidArgument("vec exceeds u32".into()))?;
         self.u32(len);
         for item in slice {
             f(self, item)?;
@@ -342,10 +344,10 @@ pub(crate) struct Reader<'a> {
 impl<'a> Reader<'a> {
     pub(crate) fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
         let Some((head, rest)) = self.buf.split_at_checked(N) else {
-            return Err(corrupt("truncated table wire frame"));
+            return Err(Error::corruption("truncated table wire frame"));
         };
-        let bytes =
-            model::binary::read_bytes(head).map_err(|_| corrupt("truncated table wire frame"))?;
+        let bytes = model::binary::read_bytes(head)
+            .map_err(|_| Error::corruption("truncated table wire frame"))?;
         self.buf = rest;
         Ok(bytes)
     }
@@ -358,7 +360,7 @@ impl<'a> Reader<'a> {
         match self.u8()? {
             0 => Ok(false),
             1 => Ok(true),
-            _ => Err(corrupt("invalid bool byte in table wire frame")),
+            _ => Err(Error::corruption("invalid bool byte in table wire frame")),
         }
     }
 
@@ -381,7 +383,7 @@ impl<'a> Reader<'a> {
     pub(crate) fn f32(&mut self) -> Result<f32> {
         let val = f32::from_be_bytes(self.take()?);
         if !val.is_finite() {
-            return Err(corrupt("non-finite f32 in table wire frame"));
+            return Err(Error::corruption("non-finite f32 in table wire frame"));
         }
         Ok(val)
     }
@@ -389,7 +391,7 @@ impl<'a> Reader<'a> {
     pub(crate) fn f64(&mut self) -> Result<f64> {
         let val = f64::from_be_bytes(self.take()?);
         if !val.is_finite() {
-            return Err(corrupt("non-finite f64 in table wire frame"));
+            return Err(Error::corruption("non-finite f64 in table wire frame"));
         }
         Ok(val)
     }
@@ -397,7 +399,9 @@ impl<'a> Reader<'a> {
     pub(crate) fn bytes(&mut self, max_len: usize) -> Result<Vec<u8>> {
         let len = self.u32()? as usize;
         if len > max_len || self.buf.len() < len {
-            return Err(corrupt("bounded byte slice exceeded or truncated"));
+            return Err(Error::corruption(
+                "bounded byte slice exceeded or truncated",
+            ));
         }
         let (head, rest) = self.buf.split_at(len);
         self.buf = rest;
@@ -406,14 +410,14 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn str(&mut self, max_len: usize) -> Result<String> {
         let raw = self.bytes(max_len)?;
-        String::from_utf8(raw).map_err(|_| corrupt("invalid UTF-8 in table wire frame"))
+        String::from_utf8(raw).map_err(|_| Error::corruption("invalid UTF-8 in table wire frame"))
     }
 
     pub(crate) fn opt<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<Option<T>> {
         match self.u8()? {
             0 => Ok(None),
             1 => Ok(Some(f(self)?)),
-            _ => Err(corrupt("invalid option tag in table wire frame")),
+            _ => Err(Error::corruption("invalid option tag in table wire frame")),
         }
     }
 
@@ -424,7 +428,7 @@ impl<'a> Reader<'a> {
     ) -> Result<Vec<T>> {
         let len = self.u32()? as usize;
         if len > max_len || len > self.buf.len() {
-            return Err(corrupt(
+            return Err(Error::corruption(
                 "vector count exceeds bound or remaining frame bytes",
             ));
         }

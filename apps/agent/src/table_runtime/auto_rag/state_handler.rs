@@ -60,7 +60,7 @@ impl AutoRagStateHandler {
 }
 
 fn encode_json_value<T: Serialize>(value: &T) -> Result<Option<StateValue>> {
-    let raw = serde_json::to_vec(value).map_err(|e| Error::Backend(Box::new(e)))?;
+    let raw = serde_json::to_vec(value).map_err(Error::backend)?;
     Ok(Some(StateValue::from(raw)))
 }
 
@@ -95,18 +95,19 @@ impl StateStore for AutoRagStateHandler {
         match key {
             "upsert_policy" => {
                 let policy: AutoRagPolicy = serde_json::from_slice(bytes)
-                    .map_err(|_| Error::InvalidArgument("invalid AutoRagPolicy JSON"))?;
+                    .map_err(|_| Error::InvalidArgument("invalid AutoRagPolicy JSON".into()))?;
                 self.runtime.upsert_policy(&policy)
             }
             "upsert_policy_with_table" => {
-                let req: EnsureTablePolicyReq = serde_json::from_slice(bytes)
-                    .map_err(|_| Error::InvalidArgument("invalid EnsureTablePolicyReq JSON"))?;
+                let req: EnsureTablePolicyReq = serde_json::from_slice(bytes).map_err(|_| {
+                    Error::InvalidArgument("invalid EnsureTablePolicyReq JSON".into())
+                })?;
                 self.runtime.ensure_table(req.table_id, &req.policy)?;
                 self.runtime.upsert_policy(&req.policy)
             }
             "replay_dlq" => {
                 let req: ReplayDlqReq = serde_json::from_slice(bytes)
-                    .map_err(|_| Error::InvalidArgument("invalid ReplayDlqReq JSON"))?;
+                    .map_err(|_| Error::InvalidArgument("invalid ReplayDlqReq JSON".into()))?;
                 let _ = self
                     .runtime
                     .replay_dlq(req.policy_id.as_deref(), req.limit)?;
@@ -116,7 +117,9 @@ impl StateStore for AutoRagStateHandler {
                 let _ = self.runtime.drain_pending()?;
                 Ok(())
             }
-            _ => Err(Error::InvalidArgument("unsupported __gamja_auto_rag key")),
+            _ => Err(Error::InvalidArgument(
+                "unsupported __gamja_auto_rag key".into(),
+            )),
         }
     }
 
@@ -125,7 +128,7 @@ impl StateStore for AutoRagStateHandler {
             return self.runtime.delete_policy(pid);
         }
         Err(Error::InvalidArgument(
-            "unsupported __gamja_auto_rag remove key",
+            "unsupported __gamja_auto_rag remove key".into(),
         ))
     }
 
@@ -139,7 +142,7 @@ impl StateStore for AutoRagStateHandler {
 
     fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
         Err(Error::InvalidArgument(
-            "apply is not supported on __gamja_auto_rag",
+            "apply is not supported on __gamja_auto_rag".into(),
         ))
     }
 }

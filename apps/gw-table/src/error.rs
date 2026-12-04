@@ -1,6 +1,7 @@
 //! Centralized DynamoDB JSON 1.0 (`application/x-amz-json-1.0`) error mapper.
 
 use bytes::Bytes;
+use contracts::table::TableConflictReason;
 use http::{Response, StatusCode, header};
 use http_body_util::Full;
 use model::Error;
@@ -46,6 +47,20 @@ impl DynamoErrorCode {
         }
     }
 
+    /// DynamoDB exception code for a classified table `Conflict` outside `TransactWriteItems`.
+    ///
+    /// `Unavailable` (transient replica/routing state, or an unrecognized text) is a retryable
+    /// `InternalServerError`, never a definite client-side failure.
+    pub const fn for_conflict(reason: TableConflictReason) -> Self {
+        match reason {
+            TableConflictReason::ResourceInUse => Self::ResourceInUseException,
+            TableConflictReason::IdempotencyMismatch => Self::IdempotentParameterMismatchException,
+            TableConflictReason::ConditionFailed => Self::ConditionalCheckFailedException,
+            TableConflictReason::TransactionConflict => Self::TransactionConflictException,
+            TableConflictReason::Unavailable => Self::InternalServerError,
+        }
+    }
+
     pub fn wire_type(self) -> String {
         format!("{DYNAMO_TYPE_PREFIX}{}", self.as_str())
     }
@@ -54,6 +69,51 @@ impl DynamoErrorCode {
         match self {
             Self::InternalServerError => StatusCode::INTERNAL_SERVER_ERROR,
             _ => StatusCode::BAD_REQUEST,
+        }
+    }
+}
+
+/// `CancellationReasons[].Code` of a `TransactionCanceledException` (DynamoDB
+/// `TransactWriteItems` API reference).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CancellationCode {
+    /// The item did not cause the cancellation.
+    None,
+    /// The item's condition expression evaluated false.
+    ConditionalCheckFailed,
+    /// Another transaction or a transient state change conflicted with the item.
+    TransactionConflict,
+    /// The item exceeded the provisioned throughput.
+    ProvisionedThroughputExceeded,
+    /// The item failed validation.
+    ValidationError,
+}
+
+impl CancellationCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::ConditionalCheckFailed => "ConditionalCheckFailed",
+            Self::TransactionConflict => "TransactionConflict",
+            Self::ProvisionedThroughputExceeded => "ProvisionedThroughputExceeded",
+            Self::ValidationError => "ValidationError",
+        }
+    }
+
+    /// Cancellation code of a table `Conflict` inside `TransactWriteItems`, or `None` when the
+    /// spec reports that conflict as a request-level exception ([`DynamoErrorCode::for_conflict`]):
+    /// `ResourceInUse` and `IdempotentParameterMismatch` are not per-item reasons.
+    ///
+    /// `ConditionalCheckFailed` is reserved for a condition that evaluated false; concurrent
+    /// transactions and transient state conflicts are `TransactionConflict`. A `Conflict` is a
+    /// definite rejection, so reporting the transaction as canceled is never optimistic.
+    pub const fn for_conflict(reason: TableConflictReason) -> Option<Self> {
+        match reason {
+            TableConflictReason::ConditionFailed => Some(Self::ConditionalCheckFailed),
+            TableConflictReason::TransactionConflict | TableConflictReason::Unavailable => {
+                Some(Self::TransactionConflict)
+            }
+            TableConflictReason::ResourceInUse | TableConflictReason::IdempotencyMismatch => None,
         }
     }
 }
@@ -90,10 +150,6 @@ impl DynamoError {
 
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(DynamoErrorCode::ResourceNotFoundException, message)
-    }
-
-    pub fn conditional_failed(message: impl Into<String>) -> Self {
-        Self::new(DynamoErrorCode::ConditionalCheckFailedException, message)
     }
 
     pub fn throughput_exceeded(message: impl Into<String>) -> Self {
@@ -138,26 +194,12 @@ impl DynamoErrorMapper {
     pub fn from_model_error(err: Error) -> DynamoError {
         match err {
             Error::InvalidArgument(msg) => DynamoError::validation(msg),
-            Error::InvalidInput(msg) => DynamoError::validation(msg.as_ref()),
             Error::NotFound => DynamoError::not_found("Requested resource not found"),
             Error::Unauthorized => DynamoError::access_denied("Access denied"),
-            Error::Conflict(msg) => {
-                let lower = msg.to_ascii_lowercase();
-                if lower.contains("already exists") {
-                    DynamoError::new(DynamoErrorCode::ResourceInUseException, msg)
-                } else if lower.contains("client_request_token") {
-                    DynamoError::new(DynamoErrorCode::IdempotentParameterMismatchException, msg)
-                } else if lower.contains("conditional") || lower.contains("check failed") {
-                    DynamoError::conditional_failed(msg)
-                } else if lower.contains("locked")
-                    || lower.contains("tx_id")
-                    || lower.contains("prepared")
-                {
-                    DynamoError::new(DynamoErrorCode::TransactionConflictException, msg)
-                } else {
-                    DynamoError::conditional_failed(msg)
-                }
-            }
+            Error::Conflict(msg) => DynamoError::new(
+                DynamoErrorCode::for_conflict(TableConflictReason::classify(&msg)),
+                msg,
+            ),
             Error::ResourceExhausted(msg) => DynamoError::throughput_exceeded(msg),
             Error::Corruption(msg) | Error::OutcomeUnknown(msg) => {
                 DynamoError::new(DynamoErrorCode::InternalServerError, msg)
@@ -208,5 +250,134 @@ mod tests {
         assert_eq!(mapped.code, DynamoErrorCode::ValidationException);
         assert_eq!(mapped.code.http_status(), StatusCode::BAD_REQUEST);
         assert_eq!(mapped.message, "invalid filter: line 1 column 5");
+    }
+
+    #[test]
+    fn conflicts_map_through_the_single_table_conflict_classifier() {
+        use contracts::table::{ConditionCheck, TableConflict, TableId};
+        for (error, code) in [
+            (
+                Error::Conflict(contracts::table::table_name_exists_message("orders").into()),
+                DynamoErrorCode::ResourceInUseException,
+            ),
+            (
+                Error::Conflict(contracts::table::table_id_exists_message(TableId(3)).into()),
+                DynamoErrorCode::ResourceInUseException,
+            ),
+            (
+                contracts::table::branch_not_active("b1"),
+                DynamoErrorCode::ResourceInUseException,
+            ),
+            (
+                TableConflict::ClientRequestTokenReused.into(),
+                DynamoErrorCode::IdempotentParameterMismatchException,
+            ),
+            (
+                TableConflict::Condition(ConditionCheck::Put).into(),
+                DynamoErrorCode::ConditionalCheckFailedException,
+            ),
+            (
+                TableConflict::ItemLocked.into(),
+                DynamoErrorCode::TransactionConflictException,
+            ),
+            (
+                TableConflict::TransactionAborted.into(),
+                DynamoErrorCode::TransactionConflictException,
+            ),
+            (
+                TableConflict::ReplicaIsFollower.into(),
+                DynamoErrorCode::InternalServerError,
+            ),
+            (
+                TableConflict::SnapshotReleased.into(),
+                DynamoErrorCode::InternalServerError,
+            ),
+            (
+                contracts::table::partition_out_of_split_range(TableId(3), 2),
+                DynamoErrorCode::InternalServerError,
+            ),
+            (
+                Error::Conflict("some unrecognized conflict".into()),
+                DynamoErrorCode::InternalServerError,
+            ),
+        ] {
+            let message = error.message().unwrap_or_default().to_owned();
+            let mapped = DynamoErrorMapper::from_model_error(error);
+            assert_eq!(mapped.code, code, "{message}");
+            assert_eq!(mapped.message, message);
+        }
+    }
+
+    /// Every fixed-text table conflict has exactly one exception and, when the spec allows it,
+    /// one cancellation code; condition failures are the only `ConditionalCheckFailed`.
+    #[test]
+    fn every_table_conflict_has_one_exception_and_cancellation_mapping() {
+        use contracts::table::{TableConflict, TableConflictReason};
+        for conflict in contracts::table::TableConflict::ALL {
+            let reason = conflict.reason();
+            let exception = DynamoErrorCode::for_conflict(reason);
+            let cancel = CancellationCode::for_conflict(reason);
+            let is_condition = matches!(conflict, TableConflict::Condition(_));
+            assert_eq!(
+                exception == DynamoErrorCode::ConditionalCheckFailedException,
+                is_condition,
+                "{conflict:?}"
+            );
+            assert_eq!(
+                cancel == Some(CancellationCode::ConditionalCheckFailed),
+                is_condition,
+                "{conflict:?}"
+            );
+            match reason {
+                TableConflictReason::ResourceInUse | TableConflictReason::IdempotencyMismatch => {
+                    assert_eq!(cancel, None, "{conflict:?}")
+                }
+                _ => assert!(cancel.is_some(), "{conflict:?}"),
+            }
+        }
+        assert_eq!(
+            CancellationCode::for_conflict(TableConflictReason::IdempotencyMismatch),
+            None
+        );
+        assert_eq!(
+            DynamoErrorCode::for_conflict(TableConflictReason::IdempotencyMismatch),
+            DynamoErrorCode::IdempotentParameterMismatchException
+        );
+    }
+
+    /// Branch-scoped errors map exactly like the direct path, for current and legacy senders.
+    #[test]
+    fn branch_rpc_errors_map_like_direct_errors() {
+        use contracts::table::{BranchRpcError, ConditionCheck, TableConflict};
+        let direct = [
+            Error::from(TableConflict::Condition(ConditionCheck::Put)),
+            Error::InvalidArgument("bad key".into()),
+            Error::NotFound,
+            Error::Unauthorized,
+            Error::ResourceExhausted("busy".into()),
+            Error::OutcomeUnknown("lost".into()),
+            Error::Io(std::io::Error::other("io")),
+        ];
+        for err in direct {
+            let wire = BranchRpcError::from_model(&err);
+            let legacy = BranchRpcError {
+                kind: wire.kind.clone(),
+                message: err.to_string(),
+                message_is_detail: false,
+            };
+            let expected = DynamoErrorMapper::from_model_error(err.duplicate());
+            assert_eq!(
+                DynamoErrorMapper::from_model_error(wire.into_model()),
+                expected,
+                "{err:?}"
+            );
+            if err.message().is_some() {
+                assert_eq!(
+                    DynamoErrorMapper::from_model_error(legacy.into_model()),
+                    expected,
+                    "{err:?}"
+                );
+            }
+        }
     }
 }

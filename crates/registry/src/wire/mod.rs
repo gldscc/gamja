@@ -6,15 +6,21 @@ use std::sync::OnceLock;
 pub type Body = UnsyncBoxBody<Bytes, std::io::Error>;
 pub type Reply = Response<Body>;
 pub(crate) type Result<T> = std::result::Result<T, Error>;
+/// OCI distribution error response.
+///
+/// An error lifted from a [`model::Error`] keeps that error as its `origin`, so
+/// lowering it back with [`From<Error> for model::Error`] is lossless; this
+/// module is the single authority for both directions.
 #[derive(Debug)]
 pub(crate) struct Error {
     pub status: u16,
     pub code: &'static str,
-    pub message: &'static str,
+    pub message: model::Message,
     pub range: Option<String>,
+    origin: Option<model::Error>,
 }
 impl Error {
-    pub fn new(status: u16, code: &'static str, message: &'static str) -> Self {
+    pub fn new(status: u16, code: &'static str, message: impl Into<model::Message>) -> Self {
         let code = if (400..500).contains(&status)
             && !matches!(
                 code,
@@ -40,8 +46,9 @@ impl Error {
         Self {
             status,
             code,
-            message,
+            message: message.into(),
             range: None,
+            origin: None,
         }
     }
     pub fn unknown() -> Self {
@@ -80,27 +87,78 @@ impl Error {
     }
 }
 impl From<model::Error> for Error {
+    /// OCI status and code for a domain error.
+    ///
+    /// Status follows [`model::ErrorKind::gateway_status`] except where the
+    /// distribution spec differs: a domain `Unauthorized` is raised after the
+    /// router has already authenticated the request, so it is the spec's
+    /// `DENIED` (403) rather than `UNAUTHORIZED` (401), which RFC 7235 §3.1
+    /// requires to carry a `WWW-Authenticate` challenge the router owns.
+    /// Internal faults stay `500 UNKNOWN`; `OutcomeUnknown` and backpressure
+    /// keep their retryable `503`/`429`. Only client-input detail is echoed.
     fn from(error: model::Error) -> Self {
-        use model::Error as E;
-        match error {
-            E::ResourceExhausted(_) => Self::busy(),
-            E::NotFound => Self::new(404, "NAME_UNKNOWN", "repository or content unknown"),
-            E::Conflict(_) => Self::new(409, "UNKNOWN", "concurrent registry state changed"),
-            E::InvalidArgument(_) | E::InvalidInput(_) => {
-                Self::new(400, "UNKNOWN", "invalid registry argument")
-            }
-            E::OutcomeUnknown(_) => Self::new(
-                503,
-                "UNKNOWN",
-                "registry outcome unavailable; query before retry",
+        use model::ErrorKind as K;
+        let kind = error.kind();
+        let (status, code, message): (u16, &'static str, model::Message) = match kind {
+            K::Unauthorized => (403, "DENIED", "registry access denied".into()),
+            K::InvalidArgument => (
+                kind.gateway_status(),
+                "UNSUPPORTED",
+                error
+                    .message()
+                    .map_or("invalid registry argument".into(), |detail| {
+                        format!("invalid registry argument: {detail}").into()
+                    }),
             ),
-            _ => Self::new(500, "UNKNOWN", "registry storage unavailable"),
+            K::NotFound => (
+                kind.gateway_status(),
+                "NAME_UNKNOWN",
+                "repository or content unknown".into(),
+            ),
+            K::Conflict => (
+                kind.gateway_status(),
+                "UNSUPPORTED",
+                "concurrent registry state changed".into(),
+            ),
+            K::ResourceExhausted => (
+                kind.gateway_status(),
+                "TOOMANYREQUESTS",
+                "registry resource budget exhausted".into(),
+            ),
+            K::OutcomeUnknown => (
+                kind.gateway_status(),
+                "UNKNOWN",
+                "registry outcome unavailable; query before retry".into(),
+            ),
+            K::Io => (500, "UNKNOWN", "registry I/O unavailable".into()),
+            K::Corruption | K::Backend => (500, "UNKNOWN", "registry storage unavailable".into()),
+        };
+        Self {
+            origin: Some(error),
+            ..Self::new(status, code, message)
         }
     }
 }
 impl From<std::io::Error> for Error {
-    fn from(_: std::io::Error) -> Self {
-        Self::new(500, "UNKNOWN", "registry I/O unavailable")
+    fn from(error: std::io::Error) -> Self {
+        model::Error::Io(error).into()
+    }
+}
+impl From<Error> for model::Error {
+    /// Lower an OCI error to the domain error. An error lifted from a domain
+    /// error returns that error unchanged; registry-native errors map by status.
+    fn from(error: Error) -> Self {
+        if let Some(origin) = error.origin {
+            return origin;
+        }
+        match error.status {
+            401 | 403 => Self::Unauthorized,
+            404 => Self::NotFound,
+            409 | 412 => Self::Conflict(error.message),
+            413 | 429 => Self::ResourceExhausted(error.message),
+            400..=499 => Self::InvalidArgument(error.message),
+            _ => Self::backend_message(error.message),
+        }
     }
 }
 pub(crate) fn reply(status: u16, bytes: Vec<u8>, media: &str) -> Reply {
@@ -170,7 +228,7 @@ pub(crate) fn sha(bytes: &[u8]) -> String {
 }
 pub(crate) fn id() -> model::Result<String> {
     let mut bytes = [0; 16];
-    getrandom::fill(&mut bytes).map_err(|e| model::Error::Backend(Box::new(e)))?;
+    getrandom::fill(&mut bytes).map_err(model::Error::backend)?;
     bytes[6] = (bytes[6] & 15) | 64;
     bytes[8] = (bytes[8] & 63) | 128;
     let h = hex::encode(bytes);
@@ -280,4 +338,118 @@ pub(crate) fn hold(mut response: Reply, guard: impl Send + 'static) -> Reply {
     }
     .boxed_unsync();
     response
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::Error;
+    use model::ErrorKind;
+
+    fn lift(error: model::Error) -> Error {
+        Error::from(error)
+    }
+
+    #[test]
+    fn domain_errors_map_to_oci_status_and_code() {
+        let cases = [
+            (model::Error::Unauthorized, 403, "DENIED"),
+            (
+                model::Error::InvalidArgument("x".into()),
+                400,
+                "UNSUPPORTED",
+            ),
+            (model::Error::NotFound, 404, "NAME_UNKNOWN"),
+            (model::Error::Conflict("x".into()), 409, "UNSUPPORTED"),
+            (
+                model::Error::ResourceExhausted("x".into()),
+                429,
+                "TOOMANYREQUESTS",
+            ),
+            (model::Error::OutcomeUnknown("x".into()), 503, "UNKNOWN"),
+            (model::Error::Corruption("x".into()), 500, "UNKNOWN"),
+            (model::Error::Io(std::io::Error::other("x")), 500, "UNKNOWN"),
+            (model::Error::backend_message("x"), 500, "UNKNOWN"),
+        ];
+        for (error, status, code) in cases {
+            let kind = error.kind();
+            let wire = lift(error);
+            assert_eq!((wire.status, wire.code), (status, code), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn only_client_input_detail_reaches_the_response_body() {
+        let invalid = lift(model::Error::InvalidArgument("bad tag".into()));
+        assert!(invalid.message.contains("bad tag"));
+        let internal = lift(model::Error::Corruption("segment 7 torn".into()));
+        assert!(!internal.message.contains("segment 7"));
+    }
+
+    #[test]
+    fn lifted_domain_errors_lower_back_unchanged() {
+        for error in [
+            model::Error::Unauthorized,
+            model::Error::InvalidArgument("bad".into()),
+            model::Error::NotFound,
+            model::Error::Conflict("raced".into()),
+            model::Error::ResourceExhausted("busy".into()),
+            model::Error::OutcomeUnknown("lost".into()),
+            model::Error::Corruption("torn".into()),
+            model::Error::backend_message("down"),
+        ] {
+            let kind = error.kind();
+            let message = error.message().map(str::to_owned);
+            let lowered = model::Error::from(lift(error));
+            assert_eq!(lowered.kind(), kind);
+            assert_eq!(lowered.message().map(str::to_owned), message);
+        }
+        let io = model::Error::from(lift(model::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "slow",
+        ))));
+        assert!(matches!(io, model::Error::Io(e) if e.kind() == std::io::ErrorKind::TimedOut));
+    }
+
+    #[test]
+    fn registry_native_errors_lower_by_status() {
+        let cases = [
+            (
+                Error::new(401, "UNAUTHORIZED", "auth"),
+                ErrorKind::Unauthorized,
+            ),
+            (Error::new(403, "DENIED", "denied"), ErrorKind::Unauthorized),
+            (Error::missing_blob(), ErrorKind::NotFound),
+            (Error::invalid_manifest(), ErrorKind::InvalidArgument),
+            (
+                Error::new(416, "BLOB_UPLOAD_INVALID", "range"),
+                ErrorKind::InvalidArgument,
+            ),
+            (
+                Error::new(409, "UNSUPPORTED", "exists"),
+                ErrorKind::Conflict,
+            ),
+            (
+                Error::new(412, "UNSUPPORTED", "precondition"),
+                ErrorKind::Conflict,
+            ),
+            (
+                Error::new(413, "SIZE_INVALID", "large"),
+                ErrorKind::ResourceExhausted,
+            ),
+            (Error::busy(), ErrorKind::ResourceExhausted),
+            (
+                Error::new(500, "UNKNOWN", "worker failed"),
+                ErrorKind::Backend,
+            ),
+        ];
+        for (error, kind) in cases {
+            let status = error.status;
+            let message = error.message.clone();
+            let lowered = model::Error::from(error);
+            assert_eq!(lowered.kind(), kind, "{status}");
+            if let Some(detail) = lowered.message() {
+                assert_eq!(detail, message, "{status}");
+            }
+        }
+    }
 }

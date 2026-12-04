@@ -39,7 +39,7 @@ async fn dispatch_request(request: RpcRequest, state: &Arc<ServerState>) -> Resp
     if let Some(ct) = request.headers().get(hyper::header::CONTENT_TYPE)
         && ct.as_bytes() != b"application/x-gamja-rpc"
     {
-        return reply_error(Error::InvalidArgument("invalid RPC content type"));
+        return reply_error(Error::InvalidArgument("invalid RPC content type".into()));
     }
 
     let principal = request.peer().map(|p| &p.principal);
@@ -68,7 +68,7 @@ async fn dispatch_request(request: RpcRequest, state: &Arc<ServerState>) -> Resp
         return dispatch_extension_route(extension_route, request, state).await;
     }
 
-    reply_error(Error::InvalidArgument("unknown RPC service path"))
+    reply_error(Error::InvalidArgument("unknown RPC service path".into()))
 }
 
 async fn dispatch_extension_route(
@@ -137,7 +137,7 @@ async fn dispatch_authorized_route(
 
 async fn dispatch_control(request: RpcRequest, state: &ServerState) -> Response<ResponseBody> {
     let Some(handler) = state.services.control.control.clone() else {
-        return reply_error(Error::InvalidArgument("unknown RPC service path"));
+        return reply_error(Error::InvalidArgument("unknown RPC service path".into()));
     };
     work::message_class(request.into_body(), state, Class::Other, move |bytes| {
         crate::control::dispatch(bytes, handler.as_ref())
@@ -147,7 +147,7 @@ async fn dispatch_control(request: RpcRequest, state: &ServerState) -> Response<
 
 async fn dispatch_metadata(request: RpcRequest, state: &ServerState) -> Response<ResponseBody> {
     let Some(service) = state.services.data.metadata.clone() else {
-        return reply_error(Error::InvalidArgument("unknown RPC service path"));
+        return reply_error(Error::InvalidArgument("unknown RPC service path".into()));
     };
     work::message_class(request.into_body(), state, Class::Other, move |bytes| {
         metadata::dispatch(service.as_ref(), bytes)
@@ -161,7 +161,7 @@ async fn dispatch_blob(
     state: &ServerState,
 ) -> Response<ResponseBody> {
     let Some(service) = state.services.data.blob.clone() else {
-        return reply_error(Error::InvalidArgument("unknown RPC service path"));
+        return reply_error(Error::InvalidArgument("unknown RPC service path".into()));
     };
     match route {
         BlobRoute::Prepare => blob::prepare(request, service, state).await,
@@ -176,7 +176,7 @@ async fn dispatch_state(
     state: &ServerState,
 ) -> Response<ResponseBody> {
     let Some(state_cfg) = &state.services.data.state else {
-        return reply_error(Error::InvalidArgument("unknown RPC service path"));
+        return reply_error(Error::InvalidArgument("unknown RPC service path".into()));
     };
     let rbac::AuthorizedScope::State {
         namespace,
@@ -198,7 +198,7 @@ async fn dispatch_catalog(
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
     if state.services.data.catalog.is_none() {
-        return reply_error(Error::InvalidArgument("unknown RPC service path"));
+        return reply_error(Error::InvalidArgument("unknown RPC service path".into()));
     }
     let rbac::AuthorizedScope::Catalog { role } = authorized else {
         return reply_error(Error::Unauthorized);
@@ -214,7 +214,7 @@ async fn dispatch_block(
 ) -> Response<ResponseBody> {
     if matches!(route, BlockRoute::Admin) {
         if state.block_admin().is_none() {
-            return reply_error(Error::InvalidArgument("unknown RPC service path"));
+            return reply_error(Error::InvalidArgument("unknown RPC service path".into()));
         }
         let rbac::AuthorizedScope::BlockAdmin { role } = authorized else {
             return reply_error(Error::Unauthorized);
@@ -222,7 +222,7 @@ async fn dispatch_block(
         return block::admin(request, role, state).await;
     }
     let Some(block_cfg) = &state.services.data.block else {
-        return reply_error(Error::InvalidArgument("unknown RPC service path"));
+        return reply_error(Error::InvalidArgument("unknown RPC service path".into()));
     };
     let owner = block_cfg.owner.clone();
     match route {
@@ -237,7 +237,7 @@ async fn dispatch_replication(
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
     if state.services.replication.is_empty() {
-        return reply_error(Error::InvalidArgument("unknown RPC service path"));
+        return reply_error(Error::InvalidArgument("unknown RPC service path".into()));
     }
     let principal = request.peer().map(|p| &p.principal);
     if state.services.control.controller_api.is_some()
@@ -255,7 +255,7 @@ async fn dispatch_agent(
     state: &ServerState,
 ) -> Response<ResponseBody> {
     let Some(agent) = state.services.control.agent_admin.clone() else {
-        return reply_error(Error::InvalidArgument("unknown RPC service path"));
+        return reply_error(Error::InvalidArgument("unknown RPC service path".into()));
     };
     match route {
         AgentRoute::Admin => agent::admin(request, agent, state).await,
@@ -270,7 +270,7 @@ async fn dispatch_table(
     state: &Arc<ServerState>,
 ) -> Response<ResponseBody> {
     if state.services.data.table.is_none() {
-        return reply_error(Error::InvalidArgument("unknown RPC service path"));
+        return reply_error(Error::InvalidArgument("unknown RPC service path".into()));
     }
     match route {
         TableRoute::Op => {
@@ -291,7 +291,7 @@ async fn dispatch_objects(
     state: &ServerState,
 ) -> Response<ResponseBody> {
     let Some(objects_cfg) = &state.services.data.objects else {
-        return reply_error(Error::InvalidArgument("unknown RPC service path"));
+        return reply_error(Error::InvalidArgument("unknown RPC service path".into()));
     };
     if let Some(expected_epoch) = objects_cfg.epoch
         && let Err(error) = objects::check_epoch(request.headers(), expected_epoch)
@@ -324,7 +324,7 @@ async fn dispatch_files(
     state: &ServerState,
 ) -> Response<ResponseBody> {
     let Some(files_cfg) = &state.services.data.files else {
-        return reply_error(Error::InvalidArgument("unknown RPC service path"));
+        return reply_error(Error::InvalidArgument("unknown RPC service path".into()));
     };
     let rbac::AuthorizedScope::Files { dataset } = authorized else {
         return reply_error(Error::Unauthorized);

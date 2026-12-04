@@ -83,7 +83,7 @@ impl SegmentSealer {
         let meta = fs::metadata(source_path)?;
         if !meta.is_file() {
             return Err(Error::InvalidArgument(
-                "Tier 2 seal source must be a regular file",
+                "Tier 2 seal source must be a regular file".into(),
             ));
         }
         let segment_bytes = meta.len();
@@ -129,13 +129,13 @@ impl SegmentSealer {
                 .checked_add(n as u64)
                 .filter(|&len| len <= MAX_SEGMENT_BYTES)
                 .ok_or(Error::InvalidArgument(
-                    "Tier 2 segment exceeds MAX_SEGMENT_BYTES",
+                    "Tier 2 segment exceeds MAX_SEGMENT_BYTES".into(),
                 ))?;
             out.write_all(&buf[..n])?;
         }
         if total == 0 {
             return Err(Error::InvalidArgument(
-                "Tier 2 segment must contain at least 1 byte",
+                "Tier 2 segment must contain at least 1 byte".into(),
             ));
         }
         out.flush()?;

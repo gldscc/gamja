@@ -17,7 +17,7 @@ pub fn extract_key_condition(
     collect_and_clauses(node, &mut clauses)?;
     if clauses.len() > 2 {
         return Err(Error::InvalidArgument(
-            "key condition supports at most one partition key and one sort key predicate",
+            "key condition supports at most one partition key and one sort key predicate".into(),
         ));
     }
     let mut pk: Option<KeyScalar> = None;
@@ -27,25 +27,25 @@ pub fn extract_key_condition(
         if let Some(pk_val) = try_extract_pk(clause, values, &schema.partition_key)? {
             if pk.is_some() {
                 return Err(Error::InvalidArgument(
-                    "duplicate partition key condition in key condition expression",
+                    "duplicate partition key condition in key condition expression".into(),
                 ));
             }
             pk = Some(pk_val);
             continue;
         }
         let sk_attr = schema.sort_key.as_ref().ok_or(Error::InvalidArgument(
-            "key condition references sort key on a table without a sort key",
+            "key condition references sort key on a table without a sort key".into(),
         ))?;
         if sk.is_some() {
             return Err(Error::InvalidArgument(
-                "duplicate sort key condition in key condition expression",
+                "duplicate sort key condition in key condition expression".into(),
             ));
         }
         sk = Some(extract_sk(clause, values, sk_attr)?);
     }
 
     let pk = pk.ok_or(Error::InvalidArgument(
-        "key condition must include partition key equality predicate",
+        "key condition must include partition key equality predicate".into(),
     ))?;
     Ok(ParsedKeyCondition { pk, sk })
 }
@@ -60,7 +60,7 @@ fn collect_and_clauses<'a>(
             collect_and_clauses(rhs, out)
         }
         ConditionNode::Or(_, _) | ConditionNode::Not(_) => Err(Error::InvalidArgument(
-            "OR and NOT are not allowed in key condition expression",
+            "OR and NOT are not allowed in key condition expression".into(),
         )),
         other => {
             out.push(other);
@@ -83,7 +83,9 @@ fn resolve_key_scalar(
 ) -> Result<KeyScalar> {
     values
         .get(val_name)
-        .ok_or(Error::InvalidArgument("missing expression attribute value"))?
+        .ok_or(Error::InvalidArgument(
+            "missing expression attribute value".into(),
+        ))?
         .as_key_scalar(kind)
 }
 
@@ -102,11 +104,11 @@ fn try_extract_pk(
     };
     if *op != Comparator::Eq {
         return Err(Error::InvalidArgument(
-            "partition key in key condition only supports '='",
+            "partition key in key condition only supports '='".into(),
         ));
     }
     let attr_val = values.get(val_name).ok_or(Error::InvalidArgument(
-        "expression attribute value not found",
+        "expression attribute value not found".into(),
     ))?;
     Ok(Some(attr_val.as_key_scalar(pk_attr.kind)?))
 }
@@ -127,7 +129,7 @@ fn extract_sk(
             extract_sk_begins_with(path, prefix, values, sk_attr)
         }
         _ => Err(Error::InvalidArgument(
-            "unsupported operator in key condition expression",
+            "unsupported operator in key condition expression".into(),
         )),
     }
 }
@@ -148,7 +150,7 @@ fn extract_sk_compare(
         }
         _ => {
             return Err(Error::InvalidArgument(
-                "key condition references non-key attribute",
+                "key condition references non-key attribute".into(),
             ));
         }
     };
@@ -160,7 +162,7 @@ fn extract_sk_compare(
         Comparator::Gt => Ok(SortKeyCondition::Gt(scalar)),
         Comparator::Ge => Ok(SortKeyCondition::Ge(scalar)),
         Comparator::Ne => Err(Error::InvalidArgument(
-            "'<>' is not supported in key condition expression",
+            "'<>' is not supported in key condition expression".into(),
         )),
     }
 }
@@ -174,24 +176,24 @@ fn extract_sk_between(
 ) -> Result<SortKeyCondition> {
     let Operand::Path(p) = operand else {
         return Err(Error::InvalidArgument(
-            "BETWEEN in key condition requires sort key",
+            "BETWEEN in key condition requires sort key".into(),
         ));
     };
     if single_top_attr(p) != Some(&sk_attr.name) {
         return Err(Error::InvalidArgument(
-            "BETWEEN in key condition must target sort key",
+            "BETWEEN in key condition must target sort key".into(),
         ));
     }
     let (Operand::Value(lo_name), Operand::Value(hi_name)) = (low, high) else {
         return Err(Error::InvalidArgument(
-            "BETWEEN bounds in key condition must be attribute values",
+            "BETWEEN bounds in key condition must be attribute values".into(),
         ));
     };
     let low = resolve_key_scalar(values, lo_name, sk_attr.kind)?;
     let high = resolve_key_scalar(values, hi_name, sk_attr.kind)?;
     if low.cmp_canonical(&high)? == Ordering::Greater {
         return Err(Error::InvalidArgument(
-            "BETWEEN lower bound exceeds upper bound",
+            "BETWEEN lower bound exceeds upper bound".into(),
         ));
     }
     Ok(SortKeyCondition::Between { low, high })
@@ -205,17 +207,17 @@ fn extract_sk_begins_with(
 ) -> Result<SortKeyCondition> {
     if single_top_attr(path) != Some(&sk_attr.name) {
         return Err(Error::InvalidArgument(
-            "begins_with in key condition must target sort key",
+            "begins_with in key condition must target sort key".into(),
         ));
     }
     if !matches!(sk_attr.kind, AttributeType::String | AttributeType::Binary) {
         return Err(Error::InvalidArgument(
-            "begins_with is only valid for String or Binary sort keys",
+            "begins_with is only valid for String or Binary sort keys".into(),
         ));
     }
     let Operand::Value(v_name) = prefix else {
         return Err(Error::InvalidArgument(
-            "begins_with prefix must be an attribute value",
+            "begins_with prefix must be an attribute value".into(),
         ));
     };
     let scalar = resolve_key_scalar(values, v_name, sk_attr.kind)?;

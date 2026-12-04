@@ -1,7 +1,4 @@
-use crate::{
-    Result, Value,
-    encoding::{Kind, corrupt},
-};
+use crate::{Error, Result, Value, encoding::Kind};
 use std::{marker::PhantomData, sync::Arc};
 
 pub struct AccessGuard<V: Value + 'static> {
@@ -34,7 +31,7 @@ impl<V: Value + 'static> AccessGuard<V> {
 
     pub(crate) fn raw_row(scan: Arc<volume::Scan>, kind: Kind) -> Result<Self> {
         if scan.entries.len() != 1 {
-            return Err(corrupt("native range returned invalid row count"));
+            return Err(Error::corruption("native range returned invalid row count"));
         }
         kind.validate(&scan.entries[0].1)?;
         Ok(Self {
@@ -47,7 +44,7 @@ impl<V: Value + 'static> AccessGuard<V> {
         let raw = key
             .as_slice()
             .get(prefix..)
-            .ok_or_else(|| corrupt("native key prefix exceeds row length"))?;
+            .ok_or_else(|| Error::corruption("native key prefix exceeds row length"))?;
         kind.validate(raw)?;
         if kind.numeric() {
             let length = raw.len();

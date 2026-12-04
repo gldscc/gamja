@@ -1,7 +1,8 @@
 use super::{
     MAX_VALUE_BYTES,
-    codec::{self, Decoder, Header, corrupt},
+    codec::{self, Decoder, Header},
 };
+use crate::Error;
 use crate::{
     Address, Result,
     page::{PageRead, PageWrite},
@@ -17,7 +18,7 @@ pub(super) fn write<W: PageWrite + ?Sized>(
     bytes: &[u8],
 ) -> Result<Address> {
     if bytes.is_empty() || bytes.len() > MAX_VALUE_BYTES {
-        return Err(corrupt("empty overflow payload"));
+        return Err(Error::corruption("empty overflow payload"));
     }
     let mut next = None;
     let mut remaining = 0usize;
@@ -48,7 +49,7 @@ pub(super) fn write<W: PageWrite + ?Sized>(
         codec::address(address)?;
         next = Some(address);
     }
-    next.ok_or_else(|| corrupt("missing overflow root"))
+    next.ok_or_else(|| Error::corruption("missing overflow root"))
 }
 pub(super) fn read<R: PageRead + ?Sized>(
     reader: &R,
@@ -57,7 +58,7 @@ pub(super) fn read<R: PageRead + ?Sized>(
     kind: u8,
 ) -> Result<Vec<u8>> {
     if length == 0 || length > MAX_VALUE_BYTES {
-        return Err(corrupt("invalid overflow allocation length"));
+        return Err(Error::corruption("invalid overflow allocation length"));
     }
     let mut bytes = Vec::with_capacity(length);
     walk(reader, first, length, kind, |_, data| {
@@ -75,7 +76,7 @@ pub(super) fn read_prefix<R: PageRead + ?Sized>(
     max_bytes: usize,
 ) -> Result<Vec<u8>> {
     if length == 0 || length > MAX_VALUE_BYTES {
-        return Err(corrupt("invalid overflow allocation length"));
+        return Err(Error::corruption("invalid overflow allocation length"));
     }
     let want = length.min(max_bytes);
     let mut bytes = Vec::with_capacity(want);
@@ -107,7 +108,7 @@ pub(super) fn visit<R: PageRead + ?Sized>(
         Ok(())
     })?;
     if hash.finalize().as_bytes() != digest {
-        return Err(corrupt("external key digest mismatch"));
+        return Err(Error::corruption("external key digest mismatch"));
     }
     // Preserve validation-before-callback semantics without reading the payload again.
     for address in &addresses[..count] {
@@ -137,7 +138,7 @@ fn walk_until<R: PageRead + ?Sized>(
     mut consume: impl FnMut(Address, &[u8]) -> Result<bool>,
 ) -> Result<()> {
     if length == 0 || length > MAX_VALUE_BYTES {
-        return Err(corrupt("invalid overflow length"));
+        return Err(Error::corruption("invalid overflow length"));
     }
     let mut current = first;
     let mut remaining = length;
@@ -146,14 +147,14 @@ fn walk_until<R: PageRead + ?Sized>(
     while remaining != 0 {
         codec::address(current)?;
         if seen == MAX_PAGES || visited[..seen].contains(&current) {
-            return Err(corrupt("overflow depth limit or cycle"));
+            return Err(Error::corruption("overflow depth limit or cycle"));
         }
         visited[seen] = current;
         seen += 1;
         let page = reader.read_verified_page(current)?;
         let header = page.header();
         if header.kind != kind || header.level != 0 || header.count != 0 {
-            return Err(corrupt("unexpected overflow page type"));
+            return Err(Error::corruption("unexpected overflow page type"));
         }
         let mut d =
             Decoder::new(&page.bytes()[codec::HEADER_BYTES..codec::HEADER_BYTES + header.used]);
@@ -167,12 +168,14 @@ fn walk_until<R: PageRead + ?Sized>(
             remaining % DATA
         };
         if stored != remaining || length != expected || length == 0 {
-            return Err(corrupt("overflow remaining length or chunk size mismatch"));
+            return Err(Error::corruption(
+                "overflow remaining length or chunk size mismatch",
+            ));
         }
         let next = match has_next {
             0 => {
                 if pointer.iter().any(|b| *b != 0) {
-                    return Err(corrupt("nonzero absent overflow pointer"));
+                    return Err(Error::corruption("nonzero absent overflow pointer"));
                 }
                 None
             }
@@ -181,7 +184,7 @@ fn walk_until<R: PageRead + ?Sized>(
                 codec::address(address)?;
                 Some(address)
             }
-            _ => return Err(corrupt("invalid overflow next tag")),
+            _ => return Err(Error::corruption("invalid overflow next tag")),
         };
         let bytes = d.take(length)?;
         d.finish()?;
@@ -195,7 +198,7 @@ fn walk_until<R: PageRead + ?Sized>(
                 }
                 current = address;
             }
-            _ => return Err(corrupt("overflow chain termination mismatch")),
+            _ => return Err(Error::corruption("overflow chain termination mismatch")),
         }
     }
     Ok(())

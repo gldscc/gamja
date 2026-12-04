@@ -63,7 +63,7 @@ pub fn encode_live_value(value: &[u8]) -> Result<Vec<u8>> {
         .checked_add(value.len())
         .filter(|&len| len <= volume::tree::MAX_VALUE_BYTES)
         .ok_or(Error::InvalidArgument(
-            "branch overlay value exceeds tree value limit",
+            "branch overlay value exceeds tree value limit".into(),
         ))?;
     let mut out = Vec::with_capacity(total);
     out.push(OVERLAY_LIVE);
@@ -189,7 +189,7 @@ pub fn branch_overlay_key(branch_id: &BranchId, user_key: &[u8]) -> Result<Vec<u
         .checked_add(user_key.len())
         .filter(|&len| len <= volume::tree::MAX_KEY_BYTES)
         .ok_or(Error::InvalidArgument(
-            "branch overlay key exceeds tree key limit",
+            "branch overlay key exceeds tree key limit".into(),
         ))?;
     let mut key = Vec::with_capacity(total);
     key.extend_from_slice(OVERLAY);
@@ -223,7 +223,7 @@ pub fn branch_hist_prefix(user_key: &[u8]) -> Result<Vec<u8>> {
         .and_then(|n| n.checked_add(9))
         .filter(|&len| len <= volume::tree::MAX_KEY_BYTES)
         .ok_or(Error::InvalidArgument(
-            "branch history key exceeds tree key limit",
+            "branch history key exceeds tree key limit".into(),
         ))?;
     let mut key = Vec::with_capacity(total - 8);
     key.extend_from_slice(HIST);

@@ -1,5 +1,5 @@
 //! Canonical shard payload. Segment ordinals and offsets are never recycled.
-use super::{Identity, corrupt, format::HEADER, open_file, page_at};
+use super::{Identity, format::HEADER, open_file, page_at};
 use crate::device::{DeviceIoStats, IoFile, IoLimits};
 use crate::format::FIRST_JOURNAL_DEVICE;
 pub(crate) use crate::format::JOURNAL_DEVICE_SLOTS as DEVICES;
@@ -41,7 +41,9 @@ impl Segments {
 
     pub(super) fn open(directory: &Path, identity: Identity, sync: IoFile) -> Result<Self> {
         if !Self::supports_shard(identity.shard) {
-            return Err(corrupt("journal shard has no segment address space"));
+            return Err(Error::corruption(
+                "journal shard has no segment address space",
+            ));
         }
         Ok(Self {
             identity,
@@ -82,23 +84,27 @@ impl Segments {
         let padded = bytes
             .checked_next_multiple_of(HEADER)
             .ok_or(Error::InvalidArgument(
-                "journal record exceeds segment capacity",
+                "journal record exceeds segment capacity".into(),
             ))?;
         if padded > SEGMENT_BYTES - HEADER {
             return Err(Error::InvalidArgument(
-                "journal record exceeds segment capacity",
+                "journal record exceeds segment capacity".into(),
             ));
         }
         let aligned = tail
             .checked_next_multiple_of(HEADER)
-            .ok_or(Error::InvalidArgument("journal segment address exhausted"))?;
+            .ok_or(Error::InvalidArgument(
+                "journal segment address exhausted".into(),
+            ))?;
         let offset = aligned % SEGMENT_BYTES;
         if offset < HEADER {
             Ok(aligned - offset + HEADER)
         } else if offset + padded > SEGMENT_BYTES {
             aligned
                 .checked_add(SEGMENT_BYTES - offset + HEADER)
-                .ok_or(Error::InvalidArgument("journal segment address exhausted"))
+                .ok_or(Error::InvalidArgument(
+                    "journal segment address exhausted".into(),
+                ))
         } else {
             Ok(aligned)
         }
@@ -115,7 +121,7 @@ impl Segments {
         let file = match open_file(&path, false, &self.sync) {
             Ok(file) => {
                 if page_at(&file, 0)? != self.header(segment) {
-                    return Err(corrupt("journal segment identity differs"));
+                    return Err(Error::corruption("journal segment identity differs"));
                 }
                 file
             }
@@ -186,7 +192,9 @@ impl Segments {
                 .checked_add(bytes as u64)
                 .is_none_or(|end| !self.published(end))
         {
-            return Err(corrupt("journal locator exceeds published payload bounds"));
+            return Err(Error::corruption(
+                "journal locator exceeds published payload bounds",
+            ));
         }
         Ok(self.address(offset / SEGMENT_BYTES, start as u32))
     }
@@ -196,16 +204,20 @@ impl Segments {
             .segment
             .checked_mul(SEGMENT_BYTES)
             .and_then(|start| start.checked_add(u64::from(address.offset)))
-            .ok_or_else(|| corrupt("journal locator address overflow"))?;
+            .ok_or_else(|| Error::corruption("journal locator address overflow"))?;
         if self.payload_address(absolute, output.len())? != address {
-            return Err(corrupt("journal locator belongs to another segment"));
+            return Err(Error::corruption(
+                "journal locator belongs to another segment",
+            ));
         }
         self.read(absolute, output)
     }
 
     fn segment_bytes(&self, address: Address) -> Result<u64> {
         if self.address(address.segment, address.offset) != address {
-            return Err(corrupt("journal locator belongs to another segment"));
+            return Err(Error::corruption(
+                "journal locator belongs to another segment",
+            ));
         }
         let length = self
             .file(address.segment, false)
@@ -213,7 +225,7 @@ impl Segments {
             .metadata()?
             .len();
         if !(HEADER..=SEGMENT_BYTES).contains(&length) || u64::from(address.offset) >= length {
-            return Err(corrupt("journal segment bounds differ"));
+            return Err(Error::corruption("journal segment bounds differ"));
         }
         Ok(length - HEADER)
     }
@@ -228,9 +240,9 @@ impl Segments {
                 continue;
             };
             let segment = u64::from_str_radix(ordinal, 16)
-                .map_err(|_| corrupt("invalid journal segment name"))?;
+                .map_err(|_| Error::corruption("invalid journal segment name"))?;
             if row.path() != self.path(segment) || !row.file_type()?.is_file() {
-                return Err(corrupt("noncanonical journal segment file"));
+                return Err(Error::corruption("noncanonical journal segment file"));
             }
             if !keep(self.address(segment, HEADER as u32))? {
                 fs::remove_file(row.path())?;
@@ -273,7 +285,7 @@ impl Store {
     pub(super) fn bind_journal_segments(&self, segments: Arc<Segments>) -> Result<()> {
         self.inner.journal.segments[usize::from(segments.identity.shard)]
             .set(segments)
-            .map_err(|_| corrupt("journal segment address space is already bound"))
+            .map_err(|_| Error::corruption("journal segment address space is already bound"))
     }
 }
 
@@ -309,14 +321,14 @@ impl crate::transaction::Inner {
             .segments
             .get(index(address.device))
             .and_then(|slot| slot.get())
-            .ok_or_else(|| corrupt("journal segment address space is unbound"))?
+            .ok_or_else(|| Error::corruption("journal segment address space is unbound"))?
             .segment_bytes(address)
     }
 
     pub(crate) fn read_journal_segment(&self, address: Address, output: &mut [u8]) -> Result<()> {
         self.journal.segments[index(address.device)]
             .get()
-            .ok_or_else(|| corrupt("journal segment address space is unbound"))?
+            .ok_or_else(|| Error::corruption("journal segment address space is unbound"))?
             .read_address(address, output)
     }
 }
@@ -324,7 +336,7 @@ impl crate::transaction::Inner {
 pub(super) fn missing_segment(error: Error) -> Error {
     match &error {
         Error::Io(cause) if cause.kind() == ErrorKind::NotFound => {
-            corrupt("published journal segment is missing")
+            Error::corruption("published journal segment is missing")
         }
         _ => error,
     }

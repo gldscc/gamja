@@ -81,7 +81,7 @@ impl ObjectBranchView for BranchView {
     }
     fn put(&self, key: &[u8], val: &[u8]) -> Result<()> {
         if self.id.is_main() {
-            return Err(Error::InvalidArgument("main write"));
+            return Err(Error::InvalidArgument("main write".into()));
         }
         let (ok, enc) = (self.okey(key), [&[1u8], val].concat());
         self.store
@@ -101,7 +101,7 @@ impl ObjectBranchView for BranchView {
     }
     fn delete(&self, key: &[u8]) -> Result<()> {
         if self.id.is_main() {
-            return Err(Error::InvalidArgument("main delete"));
+            return Err(Error::InvalidArgument("main delete".into()));
         }
         let ok = self.okey(key);
         self.store

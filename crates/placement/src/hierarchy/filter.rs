@@ -130,7 +130,7 @@ pub(super) fn validate_override_member<'a>(
     {
         return Err(Error::ResourceExhausted(format!(
             "ClusterMap override replica {replica} violates health, capacity, policy, or disjointness"
-        )));
+        ).into()));
     }
     Ok(())
 }

@@ -1,6 +1,6 @@
 //! Runtime identity [`Authority`], sharded login rate-limiter, quarantine checks, and crypto helpers.
 
-use crate::{Config, ExternalAuthState, cache, oidc, quarantine, rbac, records, sts};
+use crate::{Config, ExternalAuthState, cache, oidc, rbac, records, sts};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::StateStore;
@@ -50,7 +50,7 @@ pub struct Authority {
     pub(crate) config: Config,
     pub(crate) rbac_runtime: ArcSwapOption<rbac::Policy>,
     pub(crate) external_auth: ArcSwap<ExternalAuthState>,
-    pub(crate) quarantine: Arc<quarantine::QuarantineSet>,
+    pub(crate) quarantine: Arc<contracts::QuarantineSet>,
     pub(crate) master: Zeroizing<[u8; 32]>,
     pub(crate) requests: Arc<Semaphore>,
     pub(crate) argon: Arc<Semaphore>,
@@ -80,7 +80,7 @@ impl Authority {
             config,
             rbac_runtime: ArcSwapOption::new(initial_rbac),
             external_auth: ArcSwap::new(initial_external_auth),
-            quarantine: Arc::new(quarantine::QuarantineSet::new()),
+            quarantine: Arc::new(contracts::QuarantineSet::new()),
             master: Zeroizing::new(master),
             requests: Arc::new(Semaphore::new(8)),
             argon: Arc::new(Semaphore::new(1)),
@@ -256,7 +256,7 @@ impl Authority {
         if self.quarantine.is_quarantined(principal_id)
             || subject.is_some_and(|s| self.quarantine.is_quarantined(s))
         {
-            return Err(quarantine::QuarantineSet::denied_error());
+            return Err(contracts::QuarantineSet::denied_error());
         }
         Ok(())
     }
@@ -267,14 +267,14 @@ impl Authority {
             && (self.quarantine.is_quarantined(principal_id)
                 || subject.is_some_and(|s| self.quarantine.is_quarantined(s)))
         {
-            return Err(quarantine::QuarantineSet::denied_error());
+            return Err(contracts::QuarantineSet::denied_error());
         }
         Ok(())
     }
 
     /// Enforce wait-free quarantine on a SigV4-authenticated S3/service action.
     pub fn check_sigv4_allowed(&self, principal_id: &str, action: &str) -> Result<()> {
-        if quarantine::is_read_only_s3_action(action) {
+        if contracts::iam_actions::is_read_only_s3_action(action) {
             self.check_read_allowed(principal_id, None)
         } else {
             self.check_write_allowed(principal_id, None)
@@ -325,7 +325,7 @@ pub(crate) fn now() -> Result<u64> {
 
 pub(crate) fn random(bytes: usize) -> Result<String> {
     let mut value = vec![0; bytes];
-    getrandom::fill(&mut value).map_err(|e| Error::Backend(Box::new(e)))?;
+    getrandom::fill(&mut value).map_err(Error::backend)?;
     Ok(URL_SAFE_NO_PAD.encode(value))
 }
 

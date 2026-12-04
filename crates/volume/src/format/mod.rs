@@ -77,9 +77,6 @@ pub fn capacity_valid(capacity: u64) -> bool {
         && capacity <= DATA_START + MAX_SEGMENTS * SEGMENT_BYTES
         && capacity.is_multiple_of(PAGE_BYTES as u64)
 }
-fn invalid(message: &str) -> Error {
-    Error::Corruption(message.into())
-}
 fn put32(page: &mut [u8; PAGE_BYTES], at: usize, n: u32) {
     page[at..at + 4].copy_from_slice(&n.to_be_bytes());
 }
@@ -105,16 +102,16 @@ fn base(magic: &[u8; 8]) -> [u8; PAGE_BYTES] {
 }
 fn verify(page: &[u8; PAGE_BYTES], magic: &[u8; 8]) -> Result<()> {
     if &page[..8] != magic || get32(page, 8)? != FORMAT_VERSION {
-        return Err(invalid("unknown device record format"));
+        return Err(Error::corruption("unknown device record format"));
     }
     if blake3::hash(&page[..CHECKSUM_OFFSET]).as_bytes() != &page[CHECKSUM_OFFSET..] {
-        return Err(invalid("device record checksum mismatch"));
+        return Err(Error::corruption("device record checksum mismatch"));
     }
     Ok(())
 }
 fn zero(bytes: &[u8]) -> Result<()> {
     if bytes.iter().any(|b| *b != 0) {
-        Err(invalid("nonzero reserved device record field"))
+        Err(Error::corruption("nonzero reserved device record field"))
     } else {
         Ok(())
     }
@@ -142,10 +139,10 @@ impl DeviceHeader {
             || p[60] > 1
             || !capacity_valid(get64(p, 72)?)
         {
-            return Err(invalid("unsupported device geometry"));
+            return Err(Error::corruption("unsupported device geometry"));
         }
         if p[61] > 1 {
-            return Err(invalid("unsupported device feature"));
+            return Err(Error::corruption("unsupported device feature"));
         }
         zero(&p[62..64])?;
         zero(&p[80..CHECKSUM_OFFSET])?;
@@ -162,7 +159,7 @@ impl DeviceHeader {
             || h.id >= FIRST_JOURNAL_DEVICE
             || (h.control && h.id != 0)
         {
-            return Err(invalid("invalid device identity"));
+            return Err(Error::corruption("invalid device identity"));
         }
         Ok(h)
     }
@@ -206,11 +203,11 @@ impl Root {
             || get64(p, 96)? != SEGMENT_BYTES
             || get64(p, 104)? != DATA_START
         {
-            return Err(invalid("unsupported root geometry"));
+            return Err(Error::corruption("unsupported root geometry"));
         }
         let count = get32(p, 56)? as usize;
         if count == 0 || count > MAX_DEVICES {
-            return Err(invalid("invalid device membership count"));
+            return Err(Error::corruption("invalid device membership count"));
         }
         zero(&p[68 + Address::ENCODED_BYTES..96])?;
         let app_root = match get32(p, 64)? {
@@ -219,7 +216,7 @@ impl Root {
                 None
             }
             1 => Some(Address::decode(&p[68..68 + Address::ENCODED_BYTES])?),
-            _ => return Err(invalid("invalid app-root tag")),
+            _ => return Err(Error::corruption("invalid app-root tag")),
         };
         zero(&p[112..224])?;
         let mut members = Vec::with_capacity(count);
@@ -258,7 +255,7 @@ impl Root {
             || self.members.len() > MAX_DEVICES
             || self.next_device > FIRST_JOURNAL_DEVICE
         {
-            return Err(invalid("invalid volume root"));
+            return Err(Error::corruption("invalid volume root"));
         }
         let mut previous = None;
         for (i, m) in self.members.iter().enumerate() {
@@ -275,7 +272,7 @@ impl Root {
                 || previous.is_some_and(|id| m.id <= id)
                 || self.members[..i].iter().any(|other| other.uuid == m.uuid)
             {
-                return Err(invalid("invalid member descriptor"));
+                return Err(Error::corruption("invalid member descriptor"));
             }
             for cursor in [m.data.as_ref(), m.metadata.as_ref()].into_iter().flatten() {
                 let base = DATA_START
@@ -283,9 +280,9 @@ impl Root {
                         cursor
                             .segment
                             .checked_mul(SEGMENT_BYTES)
-                            .ok_or_else(|| invalid("cursor overflow"))?,
+                            .ok_or_else(|| Error::corruption("cursor overflow"))?,
                     )
-                    .ok_or_else(|| invalid("cursor overflow"))?;
+                    .ok_or_else(|| Error::corruption("cursor overflow"))?;
                 if cursor.generation == 0
                     || cursor.generation > self.generation
                     || cursor.used < PAGE_BYTES as u32
@@ -295,7 +292,7 @@ impl Root {
                         .checked_add(cursor.used as u64)
                         .is_none_or(|end| end > m.tail || end > m.capacity)
                 {
-                    return Err(invalid("invalid append cursor"));
+                    return Err(Error::corruption("invalid append cursor"));
                 }
             }
             if m.data
@@ -303,12 +300,12 @@ impl Root {
                 .zip(m.metadata.as_ref())
                 .is_some_and(|(a, b)| a.segment == b.segment)
             {
-                return Err(invalid("overlapping append cursors"));
+                return Err(Error::corruption("overlapping append cursors"));
             }
             previous = Some(m.id);
         }
         if self.members[0].id != 0 || self.members[0].uuid != self.control {
-            return Err(invalid("control device is not member zero"));
+            return Err(Error::corruption("control device is not member zero"));
         }
         if let Some(root) = self.app_root {
             if root.generation == 0
@@ -317,16 +314,16 @@ impl Root {
                 || !(root.offset as usize).is_multiple_of(PAGE_BYTES)
                 || root.offset < PAGE_BYTES as u32
             {
-                return Err(invalid("invalid application root address"));
+                return Err(Error::corruption("invalid application root address"));
             }
             let member = self
                 .members
                 .iter()
                 .find(|m| m.id == root.device)
-                .ok_or_else(|| invalid("application root device missing"))?;
+                .ok_or_else(|| Error::corruption("application root device missing"))?;
             let end = physical(root)?
                 .checked_add(PAGE_BYTES as u64)
-                .ok_or_else(|| invalid("application root range overflow"))?;
+                .ok_or_else(|| Error::corruption("application root range overflow"))?;
             for cursor in [member.data.as_ref(), member.metadata.as_ref()]
                 .into_iter()
                 .flatten()
@@ -335,11 +332,13 @@ impl Root {
                     && (cursor.generation != root.generation
                         || root.offset as u64 + PAGE_BYTES as u64 > cursor.used as u64)
                 {
-                    return Err(invalid("application root exceeds append cursor"));
+                    return Err(Error::corruption("application root exceeds append cursor"));
                 }
             }
             if end > member.tail || end > member.capacity {
-                return Err(invalid("application root outside committed allocation"));
+                return Err(Error::corruption(
+                    "application root outside committed allocation",
+                ));
             }
         }
         Ok(())
@@ -371,7 +370,7 @@ impl Witness {
             digest: model::binary::read_bytes(&p[40..72])?,
         };
         if result.generation == 0 || result.group == [0; 16] {
-            return Err(invalid("invalid commit witness"));
+            return Err(Error::corruption("invalid commit witness"));
         }
         Ok(result)
     }
@@ -410,7 +409,7 @@ pub fn check_segment(
 ) -> Result<()> {
     let found = decode_segment_generation(p, header, id)?;
     if found != generation {
-        return Err(invalid("stale or foreign segment identity"));
+        return Err(Error::corruption("stale or foreign segment identity"));
     }
     Ok(())
 }
@@ -429,7 +428,7 @@ pub fn decode_segment_generation(
         || get64(p, 56)? != id
         || generation == 0
     {
-        return Err(invalid("stale or foreign segment identity"));
+        return Err(Error::corruption("stale or foreign segment identity"));
     }
     zero(&p[12..16])?;
     zero(&p[52..56])?;
@@ -442,14 +441,14 @@ pub fn physical(address: Address) -> Result<u64> {
         || address.offset < PAGE_BYTES as u32
         || address.offset as u64 >= SEGMENT_BYTES
     {
-        return Err(invalid("invalid local physical address"));
+        return Err(Error::corruption("invalid local physical address"));
     }
     address
         .segment
         .checked_mul(SEGMENT_BYTES)
         .and_then(|n| n.checked_add(DATA_START))
         .and_then(|n| n.checked_add(address.offset as u64))
-        .ok_or_else(|| invalid("physical address overflow"))
+        .ok_or_else(|| Error::corruption("physical address overflow"))
 }
 
 fn encode_cursor(p: &mut [u8; PAGE_BYTES], at: usize, cursor: Option<&Cursor>) {

@@ -1,6 +1,6 @@
 //! Conversational Tier-2 confirmation/rejection parsing, 60s window, and `AskResponse` DTOs.
 
-use crate::service::{AutopilotService, map_autopilot_err};
+use crate::service::AutopilotService;
 use autopilot::{
     ApprovalCardStatus, AutopilotEngine, DecisionPrescription, HumanApprovalCard, PolicyDecision,
     PolicyGate, ScrubReport, Tier2Action, now_ms,
@@ -271,14 +271,12 @@ async fn execute_confirm_directive(
     now_ms: u64,
 ) -> Result<serde_json::Value> {
     if !service.is_card_window_valid(card, now_ms) {
-        let expired_card = engine
-            .reject_card(
-                &card.card_id,
-                actor_name,
-                "60s confirmation window expired",
-                now_ms,
-            )
-            .map_err(map_autopilot_err)?;
+        let expired_card = engine.reject_card(
+            &card.card_id,
+            actor_name,
+            "60s confirmation window expired",
+            now_ms,
+        )?;
         service.sync_after_card_decision(engine);
         let audit_seq = engine.audit_log().entries().last().map(|e| e.seq);
         return build_directive_response(
@@ -296,13 +294,12 @@ async fn execute_confirm_directive(
         );
     }
     if let Err(reason) = verify_tier2_policy_gate(&card.action) {
-        return Err(Error::Conflict(reason));
+        return Err(Error::Conflict(reason.into()));
     }
     service.set_backend_human_actor(actor_name);
     let exec = engine
         .approve_card(&card.card_id, actor_name, now_ms)
-        .await
-        .map_err(map_autopilot_err)?;
+        .await?;
     service.sync_backend_decision_ai_actor(engine);
     service.sync_after_card_decision(engine);
     let local_seq = engine.audit_log().entries().last().map(|e| e.seq);
@@ -334,9 +331,7 @@ fn execute_reject_directive(
     reason: &str,
     now_ms: u64,
 ) -> Result<serde_json::Value> {
-    let rejected = engine
-        .reject_card(&card.card_id, actor_name, reason, now_ms)
-        .map_err(map_autopilot_err)?;
+    let rejected = engine.reject_card(&card.card_id, actor_name, reason, now_ms)?;
     service.sync_after_card_decision(engine);
     let audit_seq = engine.audit_log().entries().last().map(|e| e.seq);
     build_directive_response(
@@ -381,7 +376,7 @@ fn directive_not_found_response(
         card: None,
         execution_result: None,
     };
-    serde_json::to_value(resp).map_err(|e| Error::Backend(Box::new(e)))
+    serde_json::to_value(resp).map_err(Error::backend)
 }
 
 fn build_directive_response(
@@ -419,7 +414,7 @@ fn build_directive_response(
         card,
         execution_result,
     };
-    serde_json::to_value(resp).map_err(|e| Error::Backend(Box::new(e)))
+    serde_json::to_value(resp).map_err(Error::backend)
 }
 
 const fn directive_mode(llm_enabled: bool) -> &'static str {

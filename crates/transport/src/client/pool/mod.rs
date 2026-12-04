@@ -353,11 +353,11 @@ fn select_primary(endpoints: &[AgentEndpoint]) -> Result<&AgentEndpoint> {
 fn validate_endpoints(endpoints: &[AgentEndpoint], has_tls: bool) -> Result<()> {
     for ep in endpoints {
         if ep.node_id.is_empty() || ep.address.port() == 0 {
-            return Err(Error::InvalidArgument("invalid agent pool endpoint"));
+            return Err(Error::InvalidArgument("invalid agent pool endpoint".into()));
         }
         if !has_tls && !ep.address.ip().is_loopback() {
             return Err(Error::InvalidArgument(
-                "non-loopback agent pool endpoint requires mTLS",
+                "non-loopback agent pool endpoint requires mTLS".into(),
             ));
         }
     }

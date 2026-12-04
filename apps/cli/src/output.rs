@@ -21,7 +21,7 @@ impl OutputFormat {
             "json" => Ok(Self::Json),
             "yaml" | "yml" => Ok(Self::Yaml),
             _ => Err(Error::InvalidArgument(
-                "invalid --output format (expected table, json, or yaml)",
+                "invalid --output format (expected table, json, or yaml)".into(),
             )),
         }
     }
@@ -67,7 +67,7 @@ pub fn extract_global_flags(args: &[OsString]) -> Result<(GlobalFlags, Vec<OsStr
         }
         if arg == "--output" || arg == "-o" {
             let val = args.get(i + 1).ok_or(Error::InvalidArgument(
-                "--output requires table, json, or yaml",
+                "--output requires table, json, or yaml".into(),
             ))?;
             flags.output = Some(OutputFormat::parse(text(val)?)?);
             i += 2;
@@ -75,14 +75,16 @@ pub fn extract_global_flags(args: &[OsString]) -> Result<(GlobalFlags, Vec<OsStr
             flags.output = Some(OutputFormat::parse(val)?);
             i += 1;
         } else if arg == "--context" {
-            let val = args
-                .get(i + 1)
-                .ok_or(Error::InvalidArgument("--context requires a context name"))?;
+            let val = args.get(i + 1).ok_or(Error::InvalidArgument(
+                "--context requires a context name".into(),
+            ))?;
             flags.context = Some(text(val)?.to_owned());
             i += 2;
         } else if let Some(val) = arg.strip_prefix("--context=") {
             if val.is_empty() {
-                return Err(Error::InvalidArgument("--context requires a context name"));
+                return Err(Error::InvalidArgument(
+                    "--context requires a context name".into(),
+                ));
             }
             flags.context = Some(val.to_owned());
             i += 1;
@@ -109,18 +111,18 @@ pub fn env_non_empty(key: &str) -> Option<String> {
 
 /// Serialize `value` as pretty-printed JSON, mapping serialization errors to [`Error::Backend`].
 pub fn to_pretty_json<T: Serialize>(value: &T) -> Result<String> {
-    serde_json::to_string_pretty(value).map_err(|e| Error::Backend(Box::new(e)))
+    serde_json::to_string_pretty(value).map_err(Error::backend)
 }
 
 pub fn print_output<T: Serialize>(format: OutputFormat, value: &T) -> Result<()> {
-    let val = serde_json::to_value(value).map_err(|e| Error::Backend(Box::new(e)))?;
+    let val = serde_json::to_value(value).map_err(Error::backend)?;
     println!("{}", render_value(format, &val)?);
     Ok(())
 }
 
 /// Parse a JSON string and present it using `format` (`table`, `json`, or `yaml`).
 pub fn print_json_str(format: OutputFormat, raw: &str) -> Result<()> {
-    let val: Value = serde_json::from_str(raw).map_err(|e| Error::Backend(Box::new(e)))?;
+    let val: Value = serde_json::from_str(raw).map_err(Error::backend)?;
     print_output(format, &val)
 }
 

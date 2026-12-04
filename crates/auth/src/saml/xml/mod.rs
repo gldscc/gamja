@@ -83,7 +83,7 @@ impl Element {
 
 pub(crate) fn parse_xml(input: &str) -> Result<Element> {
     if input.len() > MAX_XML_BYTES {
-        return Err(Error::InvalidArgument("XML document exceeds 64 KiB"));
+        return Err(Error::InvalidArgument("XML document exceeds 64 KiB".into()));
     }
     let trimmed = input.trim_start_matches('\u{feff}');
     if trimmed.contains("<!DOCTYPE")

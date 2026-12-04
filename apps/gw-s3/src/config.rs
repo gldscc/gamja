@@ -83,7 +83,8 @@ impl S3AuthAccessConfig {
         }
         if !self.use_identity_authority && self.static_credentials.is_empty() {
             return Err(Error::InvalidArgument(
-                "gamja-gw-s3 requires use_identity_authority or at least one static_credential",
+                "gamja-gw-s3 requires use_identity_authority or at least one static_credential"
+                    .into(),
             ));
         }
         Ok(())
@@ -150,7 +151,7 @@ impl S3TransferLimits {
             || !(1..=8192).contains(&self.max_multipart_uploads)
             || self.multipart_ttl_seconds == 0
         {
-            return Err(Error::InvalidArgument(err_msg));
+            return Err(Error::InvalidArgument(err_msg.into()));
         }
         Ok(())
     }
@@ -220,7 +221,8 @@ impl S3GatewayConfig {
             path,
             &BASE_SPEC,
             |text| {
-                toml::from_str(text).map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err))
+                toml::from_str(text)
+                    .map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err.into()))
             },
             |base, cfg| resolve_relative_path(base, &mut cfg.work_directory),
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),

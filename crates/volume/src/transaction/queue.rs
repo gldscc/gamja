@@ -87,7 +87,7 @@ impl CommitQueue {
         self.next_ticket = self
             .next_ticket
             .checked_add(1)
-            .ok_or_else(|| Error::ResourceExhausted("writer admission ticket exhausted".into()))?;
+            .ok_or_else(|| Store::raw_writer_contention(Store::WRITER_ADMISSION_EXHAUSTED))?;
         let queue = &mut self.lanes[selected];
         queue.tickets.push_back(self.next_ticket);
         queue.stats.queued = queue.stats.queued.saturating_add(1);

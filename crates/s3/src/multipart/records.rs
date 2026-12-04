@@ -8,11 +8,10 @@ pub(crate) fn initialize(persistent: &crate::PersistentState) -> model::Result<u
     if persistent.records.load("control")?.is_none() {
         if !persistent.records.list("", None, 1)?.keys.is_empty() {
             return Err(model::Error::Corruption(
-                "native multipart control is missing".to_owned(),
+                "native multipart control is missing".into(),
             ));
         }
-        let bytes = serde_json::to_vec(&Control::default())
-            .map_err(|error| model::Error::Backend(Box::new(error)))?;
+        let bytes = serde_json::to_vec(&Control::default()).map_err(model::Error::backend)?;
         match persistent.records.apply(&[StateMutation {
             key: "control".to_owned(),
             condition: StateCondition::Missing,
@@ -25,17 +24,17 @@ pub(crate) fn initialize(persistent: &crate::PersistentState) -> model::Result<u
     let bytes = persistent
         .records
         .load("control")?
-        .ok_or_else(|| model::Error::Corruption("missing multipart control".to_owned()))?;
+        .ok_or_else(|| model::Error::Corruption("missing multipart control".into()))?;
     if bytes.len() > 1024 {
         return Err(model::Error::Corruption(
-            "oversized multipart control".to_owned(),
+            "oversized multipart control".into(),
         ));
     }
     let mut control: Control = serde_json::from_slice(&bytes)
-        .map_err(|_| model::Error::Corruption("invalid multipart control".to_owned()))?;
+        .map_err(|_| model::Error::Corruption("invalid multipart control".into()))?;
     if control.version != 1 {
         return Err(model::Error::Corruption(
-            "unsupported multipart control".to_owned(),
+            "unsupported multipart control".into(),
         ));
     }
     if !control.dataset_indexed {
@@ -76,7 +75,7 @@ pub(crate) fn initialize(persistent: &crate::PersistentState) -> model::Result<u
             }
         }
         control.dataset_indexed = true;
-        let value = serde_json::to_vec(&control).map_err(|e| model::Error::Backend(Box::new(e)))?;
+        let value = serde_json::to_vec(&control).map_err(model::Error::backend)?;
         persistent
             .records
             .apply(&[replacement("control".into(), &bytes, Some(value))])?;
@@ -151,7 +150,7 @@ pub(super) fn apply(state: &crate::server::State, changes: &[StateMutation]) -> 
         })
     {
         return Err(model::Error::InvalidArgument(
-            "invalid native multipart batch",
+            "invalid native multipart batch".into(),
         ));
     }
     state

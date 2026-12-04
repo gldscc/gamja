@@ -28,7 +28,7 @@ fn parse_decimal(raw: &str) -> Result<ParsedDecimal> {
     let exp: i32 = match exp_str {
         Some(s) => s
             .parse::<i32>()
-            .map_err(|_| Error::InvalidArgument("invalid decimal exponent"))?,
+            .map_err(|_| Error::InvalidArgument("invalid decimal exponent".into()))?,
         None => 0,
     };
     let (int_part, frac_part) = match mantissa.find('.') {
@@ -62,7 +62,7 @@ pub fn decimal_add(a_raw: &str, b_raw: &str, subtract: bool) -> Result<String> {
     let shift_b = (b.scale - min_scale) as usize;
     if shift_a > 256 || shift_b > 256 {
         return Err(Error::InvalidArgument(
-            "decimal arithmetic exponent spread exceeds 256 digits",
+            "decimal arithmetic exponent spread exceeds 256 digits".into(),
         ));
     }
     let da = scale_digits(&a.digits, shift_a);
@@ -167,7 +167,7 @@ fn format_scaled_decimal(negative: bool, digits: &[u8], mut scale: i32) -> Resul
 
     if out.len() > MAX_NUMBER_STR_BYTES {
         return Err(Error::InvalidArgument(
-            "arithmetic result exceeds max number string length",
+            "arithmetic result exceeds max number string length".into(),
         ));
     }
     let mut check = Vec::new();

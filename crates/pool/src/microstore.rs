@@ -63,14 +63,14 @@ impl MicroStoreConfig {
     pub fn validate(&self) -> Result<()> {
         if self.nvme_shards_per_disk == 0 || self.ssd_shards_per_disk == 0 {
             return Err(Error::InvalidArgument(
-                "micro-store shards per disk must be >= 1",
+                "micro-store shards per disk must be >= 1".into(),
             ));
         }
         if let Some(root) = &self.approval_root
             && (!root.is_absolute() || root.as_os_str().is_empty())
         {
             return Err(Error::InvalidArgument(
-                "micro-store approval_root must be an absolute path",
+                "micro-store approval_root must be an absolute path".into(),
             ));
         }
         Ok(())
@@ -82,7 +82,7 @@ impl MicroStoreConfig {
     pub fn shard_count_for(&self, disk: &DiskSpec) -> Result<usize> {
         if disk.shards_override == Some(0) {
             return Err(Error::InvalidArgument(
-                "micro-store shards_override must be >= 1",
+                "micro-store shards_override must be >= 1".into(),
             ));
         }
         let count = match disk.media_class {
@@ -92,7 +92,7 @@ impl MicroStoreConfig {
         };
         if count == 0 {
             return Err(Error::InvalidArgument(
-                "micro-store shard count must be >= 1",
+                "micro-store shard count must be >= 1".into(),
             ));
         }
         Ok(count)
@@ -146,7 +146,7 @@ impl MicroStoreRouter {
         config.validate()?;
         if disks.is_empty() {
             return Err(Error::InvalidArgument(
-                "micro-store router requires at least one DiskSpec",
+                "micro-store router requires at least one DiskSpec".into(),
             ));
         }
         let mut initial_shards = Vec::new();
@@ -157,7 +157,7 @@ impl MicroStoreRouter {
             validate_disk_spec(&disk)?;
             if !seen_disks.insert(disk.disk_id.clone()) {
                 return Err(Error::InvalidArgument(
-                    "duplicate disk_id in MicroStoreRouter::open",
+                    "duplicate disk_id in MicroStoreRouter::open".into(),
                 ));
             }
             initial_shards.extend(open_disk_shards(
@@ -212,10 +212,13 @@ impl MicroStoreRouter {
             .map_err(|_| Error::OutcomeUnknown("micro-store add_disk lock poisoned".into()))?;
 
         if self.lock_disks()?.contains(&disk.disk_id) {
-            return Err(Error::Conflict(format!(
-                "disk '{}' is already registered in MicroStoreRouter",
-                disk.disk_id
-            )));
+            return Err(Error::Conflict(
+                format!(
+                    "disk '{}' is already registered in MicroStoreRouter",
+                    disk.disk_id
+                )
+                .into(),
+            ));
         }
 
         let mut candidate_next_id = self.next_shard_id.load(Ordering::Acquire);
@@ -278,12 +281,12 @@ fn validate_disk_spec(disk: &DiskSpec) -> Result<()> {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
         return Err(Error::InvalidArgument(
-            "invalid MicroStore DiskSpec disk_id",
+            "invalid MicroStore DiskSpec disk_id".into(),
         ));
     }
     if disk.control_path.as_os_str().is_empty() {
         return Err(Error::InvalidArgument(
-            "MicroStore DiskSpec control_path must not be empty",
+            "MicroStore DiskSpec control_path must not be empty".into(),
         ));
     }
     Ok(())
@@ -386,7 +389,7 @@ fn resolve_shard_targets(
         }
         Ok(_) => {
             return Err(Error::InvalidArgument(
-                "multi-shard raw block disk requires K distinct device paths or a mounted directory",
+                "multi-shard raw block disk requires K distinct device paths or a mounted directory".into(),
             ));
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => control_path,
@@ -411,7 +414,7 @@ fn open_or_create_pool(
 ) -> Result<Pool> {
     let Some(primary) = paths.first() else {
         return Err(Error::InvalidArgument(
-            "micro-store shard requires at least one device path",
+            "micro-store shard requires at least one device path".into(),
         ));
     };
     match fs::metadata(primary) {
@@ -421,7 +424,7 @@ fn open_or_create_pool(
             Ok(pool) => Ok(pool),
             Err(_) if paths.len() == 1 => {
                 let dir = approval_dir.ok_or(Error::InvalidArgument(
-                    "raw block device requires approval_root in MicroStoreConfig",
+                    "raw block device requires approval_root in MicroStoreConfig".into(),
                 ))?;
                 Pool::format_device_if_blank(primary, dir, limits)
             }
@@ -430,7 +433,7 @@ fn open_or_create_pool(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if paths.len() != 1 {
                 return Err(Error::InvalidArgument(
-                    "multi-device micro-store shard paths must already exist",
+                    "multi-device micro-store shard paths must already exist".into(),
                 ));
             }
             if let Some(parent) = primary.parent().filter(|p| !p.as_os_str().is_empty()) {

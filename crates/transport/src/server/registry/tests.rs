@@ -345,10 +345,10 @@ fn mtls_dynamic_extension_dispatch_rbac_framing_and_error_mapping() -> Result<()
         RpcRequestBody::Bytes(&oversized),
         Some(oversized.len() as u64),
     )?;
-    assert_eq!(resp_big.status, 503);
+    assert_eq!(resp_big.status, 400);
     assert!(matches!(
         wire::Decoder::response(&read_response_body(resp_big)),
-        Err(Error::ResourceExhausted(_))
+        Err(Error::InvalidArgument(_))
     ));
     assert_eq!(echo_calls.load(Ordering::SeqCst), 1);
 

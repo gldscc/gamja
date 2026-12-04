@@ -63,42 +63,42 @@ pub fn run_diag(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat)
     while i < args.len() {
         match text(&args[i])? {
             "--out" | "-o" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--out requires <bundle.tar.zst>"))?;
+                let v = args.get(i + 1).ok_or(Error::InvalidArgument(
+                    "--out requires <bundle.tar.zst>".into(),
+                ))?;
                 out_path = Some(PathBuf::from(v));
                 i += 2;
             }
             "--state-dir" => {
                 let v = args
                     .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--state-dir requires a path"))?;
+                    .ok_or(Error::InvalidArgument("--state-dir requires a path".into()))?;
                 state_dir = Some(PathBuf::from(v));
                 i += 2;
             }
             "--config" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--config requires a file path"))?;
+                let v = args.get(i + 1).ok_or(Error::InvalidArgument(
+                    "--config requires a file path".into(),
+                ))?;
                 config_path = Some(PathBuf::from(v));
                 i += 2;
             }
             "--telemetry-ring" => {
-                let v = args
-                    .get(i + 1)
-                    .ok_or(Error::InvalidArgument("--telemetry-ring requires a path"))?;
+                let v = args.get(i + 1).ok_or(Error::InvalidArgument(
+                    "--telemetry-ring requires a path".into(),
+                ))?;
                 ring_path = Some(PathBuf::from(v));
                 i += 2;
             }
             _ => {
                 return Err(Error::InvalidArgument(
-                    "usage: gamja diag --out <bundle.tar.zst> [--state-dir <dir>] [--config <file>] [--telemetry-ring <dir-or-file>]",
+                    "usage: gamja diag --out <bundle.tar.zst> [--state-dir <dir>] [--config <file>] [--telemetry-ring <dir-or-file>]".into(),
                 ));
             }
         }
     }
     let out_path = out_path.ok_or(Error::InvalidArgument(
-        "usage: gamja diag --out <bundle.tar.zst> [--state-dir <dir>] [--config <file>]",
+        "usage: gamja diag --out <bundle.tar.zst> [--state-dir <dir>] [--config <file>]".into(),
     ))?;
 
     let summary = build_diag_bundle(
@@ -116,7 +116,7 @@ fn parse_state_dir_flag(args: &[OsString]) -> Result<Option<PathBuf>> {
         [] => Ok(None),
         [flag, dir] if flag == "--state-dir" => Ok(Some(PathBuf::from(dir))),
         _ => Err(Error::InvalidArgument(
-            "expected optional [--state-dir <dir>]",
+            "expected optional [--state-dir <dir>]".into(),
         )),
     }
 }

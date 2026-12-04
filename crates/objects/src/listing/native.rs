@@ -1,9 +1,9 @@
-use crate::{FileObjects, map_error};
+use crate::{FileObjects, object_error};
 use contracts::{
     BlobPort, MAX_OBJECT_BATCH, NamespacePort,
     files::{DirEntry, FileKind},
 };
-use filesystem::{NativeListing, NativeListingNode, model::Error as FilesError};
+use filesystem::{NativeListing, NativeListingNode, model::Error as FsError};
 use model::{Error, MAX_META_BYTES, ObjectInfo, ObjectPage, Result};
 
 const KEY_BYTES: usize = 4096;
@@ -47,7 +47,7 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
     ) -> Result<Option<ObjectPage>> {
         let after = after.unwrap_or_default();
         let lower = prefix.max(after);
-        let Some(view) = self.filesystem.native_listing().map_err(map_error)? else {
+        let Some(view) = self.filesystem.native_listing().map_err(object_error)? else {
             return Ok(None);
         };
         if !lower.starts_with(prefix) {
@@ -67,8 +67,8 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
             .reserve_read_plan(frontier + results + 2 * KEY_BYTES)
         {
             Ok(memory) => memory,
-            Err(FilesError::Storage(Error::ResourceExhausted(_))) => return Ok(None),
-            Err(error) => return Err(map_error(error)),
+            Err(FsError::Storage(Error::ResourceExhausted(_))) => return Ok(None),
+            Err(error) => return Err(object_error(error)),
         };
         let mut path = String::with_capacity(KEY_BYTES);
         let Some(root) = open_frame(&view, self.filesystem.root(), &path, lower, &mut work)? else {
@@ -85,7 +85,7 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
                 }
                 frame.next = view
                     .next_entry(frame.inode, &frame.position.name, frame.position.exclusive)
-                    .map_err(map_error)?;
+                    .map_err(object_error)?;
                 if frame
                     .next
                     .as_ref()
@@ -146,7 +146,7 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
                     if !work.step() {
                         return Ok(None);
                     }
-                    let (attrs, hash, metadata) = node.metadata().map_err(map_error)?;
+                    let (attrs, hash, metadata) = node.metadata().map_err(object_error)?;
                     objects.push(self.describe(&path, &attrs, hash, metadata)?);
                 }
                 _ => {}
@@ -201,7 +201,7 @@ fn open_frame<M: NamespacePort, B: BlobPort>(
         if !work.step() {
             return Ok(None);
         }
-        let Some(entry) = view.probe_entry(inode, name).map_err(map_error)? else {
+        let Some(entry) = view.probe_entry(inode, name).map_err(object_error)? else {
             continue;
         };
         if !work.step() {
@@ -224,8 +224,8 @@ fn entry_node<'a, M: NamespacePort, B: BlobPort>(
 ) -> Result<Option<NativeListingNode<'a>>> {
     match view.node(inode) {
         Ok(node) => Ok(Some(node)),
-        Err(FilesError::Stale | FilesError::NotFound) => Ok(None),
-        Err(error) => Err(map_error(error)),
+        Err(FsError::Stale | FsError::NotFound) => Ok(None),
+        Err(error) => Err(object_error(error)),
     }
 }
 

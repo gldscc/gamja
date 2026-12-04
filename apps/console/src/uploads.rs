@@ -72,9 +72,9 @@ fn map_err(e: s3::multipart::web::UploadError) -> Error {
             Error::ResourceExhausted("upload capacity unavailable".into())
         }
         "BadDigest" | "InvalidArgument" | "InvalidPart" | "IncompleteBody" | "EntityTooLarge" => {
-            Error::InvalidArgument("invalid upload data or checksum")
+            Error::InvalidArgument("invalid upload data or checksum".into())
         }
-        _ => Error::Backend(Box::new(e)),
+        _ => Error::backend(e),
     }
 }
 
@@ -92,15 +92,15 @@ impl Uploads for RemoteUploads {
             let target = target?;
             let id = || {
                 q.id.as_deref()
-                    .ok_or(Error::InvalidArgument("upload ID required"))
+                    .ok_or(Error::InvalidArgument("upload ID required".into()))
             };
             match q.operation.as_str() {
                 "begin" => {
                     let source = q
                         .source
-                        .ok_or(Error::InvalidArgument("source metadata required"))?;
+                        .ok_or(Error::InvalidArgument("source metadata required".into()))?;
                     if source.size > max {
-                        return Err(Error::InvalidArgument("file exceeds upload limit"));
+                        return Err(Error::InvalidArgument("file exceeds upload limit".into()));
                     }
                     s3::object::console_upload_metadata(&source.content_type)?;
                     let ds = DatasetId(target.dataset);
@@ -143,14 +143,14 @@ impl Uploads for RemoteUploads {
                 }
                 "list" => {
                     let page = engine.sessions(target, q.after).await.map_err(map_err)?;
-                    serde_json::to_value(page).map_err(|e| Error::Backend(Box::new(e)))
+                    serde_json::to_value(page).map_err(Error::backend)
                 }
                 "status" => {
                     let page = engine
                         .status(target, id()?, q.after_part.unwrap_or(0))
                         .await
                         .map_err(map_err)?;
-                    serde_json::to_value(page).map_err(|e| Error::Backend(Box::new(e)))
+                    serde_json::to_value(page).map_err(Error::backend)
                 }
                 "complete" => {
                     engine
@@ -159,7 +159,7 @@ impl Uploads for RemoteUploads {
                             id()?,
                             q.sha256
                                 .clone()
-                                .ok_or(Error::InvalidArgument("file SHA-256 required"))?,
+                                .ok_or(Error::InvalidArgument("file SHA-256 required".into()))?,
                         )
                         .await
                         .map_err(map_err)?;
@@ -169,7 +169,7 @@ impl Uploads for RemoteUploads {
                     engine.abort(target, id()?).await.map_err(map_err)?;
                     Ok(serde_json::json!({ "ok": true }))
                 }
-                _ => Err(Error::InvalidArgument("invalid upload operation")),
+                _ => Err(Error::InvalidArgument("invalid upload operation".into())),
             }
         })
     }
@@ -191,7 +191,7 @@ impl Uploads for RemoteUploads {
                 .part(
                     target,
                     q.id.as_deref()
-                        .ok_or(Error::InvalidArgument("upload ID required"))?,
+                        .ok_or(Error::InvalidArgument("upload ID required".into()))?,
                     number,
                     length,
                     checksum,

@@ -2,6 +2,7 @@
 //! monotonic authority term fencing, `ReadFence`, and `FetchLog` catch-up sync.
 
 use super::{CatchupLog, QuorumCoordinator, ReplState};
+use contracts::agent::PromoteTermRequest;
 use contracts::replication::{
     AuthorityTerm, FetchLogReply, FetchLogRequest, MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES,
     QuorumReplica, ReadFenceReply, ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicateReply,
@@ -13,7 +14,7 @@ use std::sync::{
     Arc, Weak,
     atomic::{AtomicU64, Ordering},
 };
-use volume::journal::approval::ReplicatedRecord;
+use volume::journal::approval::{ApprovalJournal, ReplicatedRecord};
 
 const MAX_CHECKPOINT_RETRIES: usize = 8;
 
@@ -150,17 +151,17 @@ impl ReplicaApplier {
             .load_meta()?
             .ok_or_else(|| Error::Conflict("replica metadata not initialized".into()))?;
         if new_term <= meta.current_term {
-            return Err(Error::Conflict(format!(
-                "cannot promote replica to term {new_term}; current durable term is {}",
-                meta.current_term
-            )));
+            return Err(PromoteTermRequest::stale_term_error(
+                new_term,
+                meta.current_term,
+            ));
         }
 
         let durable_order = self.runtime.last_order();
         if durable_order < min_required_order {
             return Err(Error::Conflict(format!(
                 "replica durable order {durable_order} lags behind required order {min_required_order}"
-            )));
+            ).into()));
         }
 
         let durable_term = AuthorityTerm(self.runtime.last_term());
@@ -196,10 +197,13 @@ impl ReplicaApplier {
             })?;
 
             if reply.term < min_term {
-                return Err(Error::Conflict(format!(
-                    "FetchLog leader term {} precedes local term {min_term}",
-                    reply.term
-                )));
+                return Err(Error::Conflict(
+                    format!(
+                        "FetchLog leader term {} precedes local term {min_term}",
+                        reply.term
+                    )
+                    .into(),
+                ));
             }
             if reply.term > min_term {
                 self.state.advance_term(reply.term)?;
@@ -209,10 +213,10 @@ impl ReplicaApplier {
             if reply.earliest_retained_order > 1
                 && after_order.saturating_add(1) < reply.earliest_retained_order
             {
-                return Err(Error::Conflict(format!(
-                    "follower durable order {after_order} lags behind leader earliest retained order {}",
-                    reply.earliest_retained_order
-                )));
+                return Err(CatchupLog::follower_lags_retained_error(
+                    after_order,
+                    reply.earliest_retained_order,
+                ));
             }
             if reply.batches.is_empty() {
                 break;
@@ -235,16 +239,17 @@ impl ReplicaApplier {
                         }
                     }
                     ReplicateReply::StaleTerm { current_term } => {
-                        return Err(Error::Conflict(format!(
-                            "catch-up batch rejected by higher local term {current_term}"
-                        )));
+                        return Err(Error::Conflict(
+                            format!("catch-up batch rejected by higher local term {current_term}")
+                                .into(),
+                        ));
                     }
                     ReplicateReply::LogGap {
                         last_durable_order, ..
                     } => {
                         return Err(Error::Conflict(format!(
                             "unexpected LogGap during catch-up at local order {last_durable_order}"
-                        )));
+                        ).into()));
                     }
                 }
             }
@@ -283,14 +288,15 @@ impl ReplicaApplier {
         loop {
             match self.runtime.apply_replicated_batch(records) {
                 Ok(_) => return Ok(()),
-                Err(Error::ResourceExhausted(message))
-                    if message.contains("checkpoint") && attempts < MAX_CHECKPOINT_RETRIES =>
+                Err(error)
+                    if ApprovalJournal::needs_checkpoint(&error)
+                        && attempts < MAX_CHECKPOINT_RETRIES =>
                 {
                     attempts += 1;
                     let batch_limit = self.runtime.checkpoint_batch_limit();
                     let checkpointed = self.runtime.checkpoint(batch_limit)?;
                     if checkpointed == 0 {
-                        return Err(Error::ResourceExhausted(message));
+                        return Err(error);
                     }
                 }
                 Err(error) => return Err(error),
@@ -304,12 +310,14 @@ impl ReplicaApplier {
     ) -> Result<ReplicateReply> {
         batch.validate()?;
         if batch.group != self.group {
-            return Err(Error::InvalidArgument("replicated batch group mismatch"));
+            return Err(Error::InvalidArgument(
+                "replicated batch group mismatch".into(),
+            ));
         }
         let rpc_term = authority_term.unwrap_or(batch.term);
         if rpc_term < batch.term {
             return Err(Error::InvalidArgument(
-                "authority term precedes replicated batch term",
+                "authority term precedes replicated batch term".into(),
             ));
         }
 
@@ -362,10 +370,13 @@ impl ReplicaApplier {
             });
         }
         if batch.prev_order > 0 && batch.prev_term != local_term {
-            return Err(Error::Conflict(format!(
-                "replicated batch prev_term {} disagrees with local durable term {local_term}",
-                batch.prev_term
-            )));
+            return Err(Error::Conflict(
+                format!(
+                    "replicated batch prev_term {} disagrees with local durable term {local_term}",
+                    batch.prev_term
+                )
+                .into(),
+            ));
         }
 
         let records: Vec<ReplicatedRecord<'_>> = batch
@@ -410,7 +421,7 @@ impl QuorumReplica for ReplicaApplier {
     fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
         request.validate()?;
         if request.group != self.group {
-            return Err(Error::InvalidArgument("ReadFence group mismatch"));
+            return Err(Error::InvalidArgument("ReadFence group mismatch".into()));
         }
         let _guard = self.apply_lock.lock();
         let mut meta = self
@@ -436,17 +447,20 @@ impl QuorumReplica for ReplicaApplier {
     fn fetch_log(&self, request: FetchLogRequest) -> Result<FetchLogReply> {
         request.validate()?;
         if request.group != self.group {
-            return Err(Error::InvalidArgument("FetchLog group mismatch"));
+            return Err(Error::InvalidArgument("FetchLog group mismatch".into()));
         }
         let meta = self
             .state
             .load_meta()?
             .ok_or_else(|| Error::Conflict("replica metadata not initialized".into()))?;
         if request.min_term > meta.current_term {
-            return Err(Error::Conflict(format!(
-                "FetchLog min_term {} exceeds local current_term {}",
-                request.min_term, meta.current_term
-            )));
+            return Err(Error::Conflict(
+                format!(
+                    "FetchLog min_term {} exceeds local current_term {}",
+                    request.min_term, meta.current_term
+                )
+                .into(),
+            ));
         }
         let slice = self.catchup.fetch(
             request.after_order,

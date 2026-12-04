@@ -150,10 +150,12 @@ impl ConsensusEngine {
         if become_flusher {
             self.run_group_commit_flusher();
         }
+        // The flusher may have staged or committed this command before the
+        // waiter channel was dropped, so the outcome is open.
         rx.recv().unwrap_or_else(|_| {
-            Err(ProposeError::NoQuorum(
-                "controller group-commit waiter channel dropped".into(),
-            ))
+            Err(ProposeError::Other(Error::outcome_unknown(
+                "controller group-commit waiter channel dropped",
+            )))
         })
     }
 
@@ -237,7 +239,7 @@ impl ConsensusEngine {
                             let _ = tx.send(Err(err));
                             break;
                         }
-                        let _ = tx.send(Err(clone_propose_error(&err)));
+                        let _ = tx.send(Err(err.duplicate()));
                     }
                 }
             }
@@ -273,7 +275,8 @@ impl ConsensusEngine {
                 Ok(()) => {}
                 Err(err) => {
                     let _ = self.store.rollback_uncommitted_from(target_order);
-                    return Err(err);
+                    // Peers may already hold the batch: the outcome is open.
+                    return Err(err.after_local_append());
                 }
             }
         }
@@ -313,11 +316,14 @@ impl ConsensusEngine {
         }
         let raw = std::fs::read(&seed_path)?;
         let root: CaRootRecord = serde_json::from_slice(&raw)
-            .map_err(|_| Error::InvalidArgument("invalid ca-seed.json"))?;
+            .map_err(|_| Error::InvalidArgument("invalid ca-seed.json".into()))?;
         match self.propose(ControllerCommand::InitCa {
             root: Box::new(root),
         }) {
             Ok(_) => Ok(()),
+            // An unresolved seed proposal is retried: the next call re-reads
+            // the committed CA root before proposing again.
+            Err(ProposeError::Other(Error::OutcomeUnknown(_))) => Ok(()),
             Err(ProposeError::Other(e)) => Err(e),
             Err(_) => Ok(()),
         }
@@ -388,23 +394,5 @@ impl ConsensusEngine {
                 "controller quorum unavailable ({acks}/{quorum} replicas acknowledged)"
             )))
         }
-    }
-}
-
-fn clone_propose_error(err: &ProposeError) -> ProposeError {
-    match err {
-        ProposeError::NotLeader(r) => ProposeError::NotLeader(r.clone()),
-        ProposeError::NoQuorum(m) => ProposeError::NoQuorum(m.clone()),
-        ProposeError::Other(e) => ProposeError::Other(match e {
-            Error::NotFound => Error::NotFound,
-            Error::Unauthorized => Error::Unauthorized,
-            Error::Conflict(m) => Error::Conflict(m.clone()),
-            Error::ResourceExhausted(m) => Error::ResourceExhausted(m.clone()),
-            Error::OutcomeUnknown(m) => Error::OutcomeUnknown(m.clone()),
-            Error::Corruption(m) => Error::Corruption(m.clone()),
-            Error::InvalidArgument(m) => Error::InvalidArgument(m),
-            Error::InvalidInput(m) => Error::InvalidInput(m.clone()),
-            other => Error::Backend(Box::new(std::io::Error::other(other.to_string()))),
-        }),
     }
 }

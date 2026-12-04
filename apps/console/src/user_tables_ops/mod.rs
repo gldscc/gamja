@@ -10,23 +10,13 @@ pub use catalog::{
 };
 pub use items::{delete_table_item, put_table_item, query_table_items, update_table_item};
 
-use crate::shared::auth_gate;
+use crate::shared::{
+    auth_gate,
+    error_mapper::{ApiResult, UserApiError},
+};
 use auth::rbac::range::EffectiveRule;
-use model::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-
-#[derive(Debug)]
-pub enum TableOpError {
-    Forbidden(&'static str),
-    Core(Error),
-}
-
-impl From<Error> for TableOpError {
-    fn from(err: Error) -> Self {
-        Self::Core(err)
-    }
-}
 
 #[derive(Clone, Debug, Serialize)]
 pub struct UserTablesResponse {
@@ -111,20 +101,20 @@ pub fn authorize_table_access(
     table_name: &str,
     action: &str,
     owner: Option<&str>,
-) -> std::result::Result<(), TableOpError> {
+) -> ApiResult<()> {
     if is_admin {
         if rbac_configured
             && !rules.is_empty()
             && !eval_effective_rules(rules, "tables", action, table_name)
         {
-            return Err(TableOpError::Forbidden("table access denied by RBAC"));
+            return Err(UserApiError::Forbidden("table access denied by RBAC"));
         }
         return Ok(());
     }
     if let Some(table_owner) = owner
         && table_owner != principal
     {
-        return Err(TableOpError::Forbidden("cross-tenant table access denied"));
+        return Err(UserApiError::Forbidden("cross-tenant table access denied"));
     }
     if rbac_configured {
         if eval_effective_rules(rules, "tables", action, table_name) {
@@ -133,12 +123,12 @@ pub fn authorize_table_access(
         if owner == Some(principal) && eval_effective_rules(rules, "tables", "create", table_name) {
             return Ok(());
         }
-        return Err(TableOpError::Forbidden("table access denied by RBAC"));
+        return Err(UserApiError::Forbidden("table access denied by RBAC"));
     }
     if owner == Some(principal) || is_principal_prefixed(principal, table_name) {
         return Ok(());
     }
-    Err(TableOpError::Forbidden("table access denied"))
+    Err(UserApiError::Forbidden("table access denied"))
 }
 
 fn is_principal_prefixed(principal: &str, resource_name: &str) -> bool {

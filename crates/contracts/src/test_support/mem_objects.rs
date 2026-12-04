@@ -361,13 +361,13 @@ impl ObjectService for MemObjects {
             .ok_or(Error::NotFound)?;
         let end = offset
             .checked_add(length)
-            .ok_or(Error::InvalidArgument("read range overflow"))?;
+            .ok_or(Error::InvalidArgument("read range overflow".into()))?;
         let start = usize::try_from(offset)
-            .map_err(|_| Error::InvalidArgument("read offset out of bounds"))?;
+            .map_err(|_| Error::InvalidArgument("read offset out of bounds".into()))?;
         let end = usize::try_from(end)
-            .map_err(|_| Error::InvalidArgument("read length out of bounds"))?;
+            .map_err(|_| Error::InvalidArgument("read length out of bounds".into()))?;
         if end > stored.data.len() {
-            return Err(Error::InvalidArgument("read exceeds object size"));
+            return Err(Error::InvalidArgument("read exceeds object size".into()));
         }
         output.write_all(&stored.data[start..end])?;
         Ok(())

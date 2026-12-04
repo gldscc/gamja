@@ -20,7 +20,7 @@ impl Phase {
             1 => Ok(Self::PendingTarget),
             2 => Ok(Self::RetiredSource),
             3 => Ok(Self::ActivatedTarget),
-            _ => Err(invalid("invalid replacement record")),
+            _ => Err(Error::corruption("invalid replacement record")),
         }
     }
 }
@@ -42,7 +42,7 @@ impl Record {
         let name = self.source.as_bytes();
         if name.is_empty() || name.len() > MAX_SOURCE_BYTES {
             return Err(Error::InvalidArgument(
-                "replacement source path exceeds transition record bound",
+                "replacement source path exceeds transition record bound".into(),
             ));
         }
         let name_len = model::binary::checked_u16_len(name.len(), "transition_source")?;
@@ -71,7 +71,7 @@ impl Record {
         verify(p, MAGIC)?;
         let length = model::binary::read_u16_be(&p[136..138])? as usize;
         if length == 0 || length > MAX_SOURCE_BYTES {
-            return Err(invalid("invalid replacement source path"));
+            return Err(Error::corruption("invalid replacement source path"));
         }
         let extension = SOURCE_AT + length;
         let anchor: [u8; 32] = model::binary::read_bytes(&p[extension..extension + 32])?;
@@ -79,7 +79,7 @@ impl Record {
         zero(&p[extension + anchor.len()..CHECKSUM_OFFSET])?;
         let r = Self {
             source: std::str::from_utf8(&p[SOURCE_AT..extension])
-                .map_err(|_| invalid("non UTF8 replacement path"))?
+                .map_err(|_| Error::corruption("non UTF8 replacement path"))?
                 .into(),
             original_path_hash: (anchor != [0; 32]).then_some(anchor),
             phase: Phase::decode(get32(p, 12)?)?,
@@ -107,7 +107,7 @@ impl Record {
             || r.tail > r.capacity
             || !r.tail.is_multiple_of(PAGE_BYTES as u64)
         {
-            return Err(invalid("invalid replacement record"));
+            return Err(Error::corruption("invalid replacement record"));
         }
         DeviceHeader::decode(&r.header.encode())?;
         Ok(r)

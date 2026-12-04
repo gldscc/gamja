@@ -40,10 +40,12 @@ impl Bm25Params {
     /// Validates parameter bounds fail-closed (`k1 >= 0`, `0 <= b <= 1`).
     pub fn validate(&self) -> Result<()> {
         if !self.k1.is_finite() || self.k1 < 0.0 {
-            return Err(Error::InvalidArgument("BM25 k1 must be finite and >= 0"));
+            return Err(Error::InvalidArgument(
+                "BM25 k1 must be finite and >= 0".into(),
+            ));
         }
         if !self.b.is_finite() || !(0.0..=1.0).contains(&self.b) {
-            return Err(Error::InvalidArgument("BM25 b must be in 0.0..=1.0"));
+            return Err(Error::InvalidArgument("BM25 b must be in 0.0..=1.0".into()));
         }
         Ok(())
     }

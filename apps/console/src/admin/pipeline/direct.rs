@@ -13,7 +13,7 @@ pub(super) fn execute_direct_agent(pool: &AgentPool, op: AdminOpKind) -> Result<
     let (ok, outcome, detail, payload_json) = match op {
         AdminOpKind::IssueJoinToken(_) | AdminOpKind::RevokeJoinToken { .. } => {
             return Err(Error::InvalidArgument(
-                "join token management requires gamja-controller",
+                "join token management requires gamja-controller".into(),
             ));
         }
         AdminOpKind::SetNodeState {
@@ -100,7 +100,7 @@ pub(super) fn execute_direct_agent(pool: &AgentPool, op: AdminOpKind) -> Result<
         | AdminOpKind::SetRebalanceThrottle { .. }
         | AdminOpKind::DrainRack { .. } => {
             return Err(Error::InvalidArgument(
-                "cluster-wide scrub/rebalance/rack control requires gamja-controller",
+                "cluster-wide scrub/rebalance/rack control requires gamja-controller".into(),
             ));
         }
     };

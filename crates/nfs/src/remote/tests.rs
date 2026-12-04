@@ -1,11 +1,15 @@
 use super::*;
 use crate::filesystem::{FileSystem, routing::EXPORT_ROOT};
+use crate::wire::{
+    ACCESS, DELAY, EXIST, INVAL, IO, ISDIR, NOENT, NOSPC, NOTDIR, NOTEMPTY, NfsError, PERM,
+    RESOURCE, ROFS, STALE,
+};
 use contracts::files::{FileKind, FileSetAttributes};
 use contracts::{
     containers::{Container, Directory, Kind as ContainerKind},
     files::{
         FilesError, FilesIoPort, FilesMetaPort, FilesPort, FilesPropertyPort, FilesTreePort,
-        WriteGroupError as PortWriteGroupError, WriteOp, WriteSlice,
+        WriteGroupError, WriteOp, WriteSlice,
     },
     test_support::MemFiles,
 };
@@ -53,16 +57,16 @@ impl FilesIoPort for MemFilesPort {
         self => self.inner;
         commit, read, read_version, read_stream, write, write_checked, replace_file
     );
-    fn write_group(&self, _: &[WriteOp]) -> std::result::Result<Vec<usize>, PortWriteGroupError> {
+    fn write_group(&self, _: &[WriteOp]) -> std::result::Result<Vec<usize>, WriteGroupError> {
         self.wg_calls.fetch_add(1, Ordering::Relaxed);
-        Err(PortWriteGroupError::Failed {
+        Err(WriteGroupError::Failed {
             error: FilesError::invalid("unused"),
         })
     }
     fn write_group_slices(
         &self,
         ops: &[WriteSlice<'_>],
-    ) -> std::result::Result<Vec<usize>, PortWriteGroupError> {
+    ) -> std::result::Result<Vec<usize>, WriteGroupError> {
         let recs = ops
             .iter()
             .map(|o| RecSlice {
@@ -217,4 +221,36 @@ fn remote_export_and_mount_router_roundtrip_and_zero_copy_slices() {
             (inode, off, buf.as_ptr() as usize, buf.len(), eg)
         );
     }
+}
+
+#[test]
+fn files_error_maps_to_exact_nfs_status() {
+    let table = [
+        (FilesError::NotFound, NOENT),
+        (FilesError::Exists, EXIST),
+        (FilesError::NotDirectory, NOTDIR),
+        (FilesError::IsDirectory, ISDIR),
+        (FilesError::NotEmpty, NOTEMPTY),
+        (FilesError::invalid("x"), INVAL),
+        (FilesError::Stale, STALE),
+        (FilesError::Permission, PERM),
+        (FilesError::Access, ACCESS),
+        (FilesError::ReadOnly, ROFS),
+        (FilesError::NoSpace, NOSPC),
+        (FilesError::resource("x"), RESOURCE),
+        (FilesError::conflict("x"), DELAY),
+        (FilesError::io("x"), IO),
+    ];
+    for (error, status) in table {
+        assert_eq!(NfsError::from(error).0, status);
+    }
+}
+
+#[test]
+fn port_write_group_error_keeps_rejected_and_failed_split() {
+    let rejected = WriteGroupError::rejected(7, FilesError::Stale).map_error(NfsError::from);
+    assert_eq!(rejected, WriteGroupError::rejected(7, NfsError(STALE)));
+    let failed = WriteGroupError::failed(FilesError::NoSpace).map_error(NfsError::from);
+    assert_eq!(failed, WriteGroupError::failed(NfsError(NOSPC)));
+    assert_eq!(failed.into_error().0, NOSPC);
 }

@@ -34,7 +34,7 @@ pub fn remove(
             {
                 total = total
                     .checked_add(n as u64)
-                    .ok_or(Error::InvalidArgument("evacuation size overflow"))?;
+                    .ok_or(Error::InvalidArgument("evacuation size overflow".into()))?;
                 chunks += 1;
             }
             if estimate.entries().is_multiple_of(256) {

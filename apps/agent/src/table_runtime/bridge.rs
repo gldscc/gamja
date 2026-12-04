@@ -1,7 +1,7 @@
 //! Tier 1 `pool::approval::Runtime` durability bridge for `table::TableEngine`.
 
-use contracts::table::TableId;
-use model::{Error, Result};
+use contracts::table::{TableConflict, TableId};
+use model::Result;
 use pool::approval::{Bytes, Runtime};
 use std::sync::{
     Arc,
@@ -54,10 +54,7 @@ impl PoolDurabilityBridge {
 impl DurabilityBridge for PoolDurabilityBridge {
     fn read_fence(&self, _table_id: TableId, _pk_bytes: Option<&[u8]>) -> Result<()> {
         if self.runtime.is_follower() {
-            return Err(Error::Conflict(
-                "Tier 1 replica is a Follower; consistent reads must route to the active Primary"
-                    .into(),
-            ));
+            return Err(TableConflict::ReplicaIsFollower.into());
         }
         self.runtime.read_fence()?;
         self.read_fences_total.fetch_add(1, Ordering::Relaxed);

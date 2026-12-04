@@ -1,4 +1,3 @@
-use crate::error::*;
 use kv::TableDefinition;
 use model::*;
 mod decode;

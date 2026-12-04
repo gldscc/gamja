@@ -43,7 +43,9 @@ pub struct TransactId(pub [u8; 16]);
 impl TransactId {
     pub fn validate(self) -> Result<()> {
         if self.0 == [0; 16] {
-            return Err(Error::InvalidArgument("transaction ID must be nonzero"));
+            return Err(Error::InvalidArgument(
+                "transaction ID must be nonzero".into(),
+            ));
         }
         Ok(())
     }
@@ -77,12 +79,12 @@ impl BatchGetReq {
                 .checked_add(entry.keys.len())
                 .filter(|&n| n <= MAX_BATCH_GET_ITEMS)
                 .ok_or(Error::InvalidArgument(
-                    "batch get exceeds 100 total requested keys",
+                    "batch get exceeds 100 total requested keys".into(),
                 ))?;
         }
         if total == 0 {
             return Err(Error::InvalidArgument(
-                "batch get must request at least 1 key",
+                "batch get must request at least 1 key".into(),
             ));
         }
         Ok(())
@@ -133,12 +135,12 @@ impl BatchWriteReq {
                 .checked_add(entry.ops.len())
                 .filter(|&n| n <= MAX_BATCH_WRITE_ITEMS)
                 .ok_or(Error::InvalidArgument(
-                    "batch write exceeds 25 total operations",
+                    "batch write exceeds 25 total operations".into(),
                 ))?;
         }
         if total == 0 {
             return Err(Error::InvalidArgument(
-                "batch write must contain at least 1 operation",
+                "batch write must contain at least 1 operation".into(),
             ));
         }
         Ok(())
@@ -252,12 +254,12 @@ impl TransactWriteReq {
             && (token.is_empty() || token.len() > MAX_REQ_TOKEN_BYTES)
         {
             return Err(Error::InvalidArgument(
-                "client request token must be 1..=64 bytes",
+                "client request token must be 1..=64 bytes".into(),
             ));
         }
         if self.items.is_empty() || self.items.len() > MAX_TRANSACT_WRITE_ITEMS {
             return Err(Error::InvalidArgument(
-                "transact write must contain 1..=100 items",
+                "transact write must contain 1..=100 items".into(),
             ));
         }
         for action in &self.items {
@@ -332,27 +334,31 @@ impl VectorQueryReq {
         }
         if self.vector.is_empty() || self.vector.len() > MAX_VECTOR_DIMENSION as usize {
             return Err(Error::InvalidArgument(
-                "query vector dimension must be within 1..=16384",
+                "query vector dimension must be within 1..=16384".into(),
             ));
         }
         if self.vector.iter().any(|x| !x.is_finite()) {
             return Err(Error::InvalidArgument(
-                "query vector must contain only finite f32 values",
+                "query vector must contain only finite f32 values".into(),
             ));
         }
         if self.top_k == 0 || self.top_k > MAX_VECTOR_TOP_K {
-            return Err(Error::InvalidArgument("top_k must be within 1..=1024"));
+            return Err(Error::InvalidArgument(
+                "top_k must be within 1..=1024".into(),
+            ));
         }
         if let Some(nprobe) = self.nprobe
             && (nprobe == 0 || nprobe > MAX_VECTOR_NPROBE)
         {
-            return Err(Error::InvalidArgument("nprobe must be within 1..=1024"));
+            return Err(Error::InvalidArgument(
+                "nprobe must be within 1..=1024".into(),
+            ));
         }
         if let Some(oversample) = self.oversample
             && (oversample == 0 || oversample > MAX_VECTOR_OVERSAMPLE)
         {
             return Err(Error::InvalidArgument(
-                "oversample factor must be within 1..=64",
+                "oversample factor must be within 1..=64".into(),
             ));
         }
         if let Some(filter) = &self.filter {
@@ -440,7 +446,7 @@ impl PollCdcReq {
         self.partition_id.validate()?;
         if self.limit == 0 || self.limit > MAX_CDC_POLL_LIMIT {
             return Err(Error::InvalidArgument(
-                "poll_cdc limit must be within 1..=1024",
+                "poll_cdc limit must be within 1..=1024".into(),
             ));
         }
         Ok(())

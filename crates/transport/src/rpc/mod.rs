@@ -298,10 +298,12 @@ impl RpcClient {
                 }
             }
         });
-        if let Err(Error::OutcomeUnknown(_)) = &res {
-            self.clear_if_closed(lane_idx, &session);
-        }
-        res
+        evict_after(
+            &self.inner.lanes[lane_idx].session,
+            &session,
+            ActiveSession::is_closed,
+            res,
+        )
     }
 
     fn send_reader(
@@ -383,20 +385,36 @@ impl RpcClient {
                 done_rx.recv()
             }
         }
-        .map_err(|_| Error::OutcomeUnknown("GJRPC01 upload task terminated unexpectedly".into()))?;
-        if let Err(Error::OutcomeUnknown(_)) = &res {
-            self.clear_if_closed(lane_idx, &session);
-        }
-        res
+        .unwrap_or_else(|_| {
+            Err(Error::OutcomeUnknown(
+                "GJRPC01 upload task terminated unexpectedly".into(),
+            ))
+        });
+        evict_after(
+            &self.inner.lanes[lane_idx].session,
+            &session,
+            ActiveSession::is_closed,
+            res,
+        )
     }
+}
 
-    fn clear_if_closed(&self, lane_idx: usize, failed: &Arc<ActiveSession>) {
-        if failed.is_closed() {
-            let lane = &self.inner.lanes[lane_idx];
-            lane.session
-                .compare_and_swap(failed, None::<Arc<ActiveSession>>);
-        }
+/// Single session-eviction rule for every RPC call path: after any failure,
+/// drop the lane's cached session if the transport reports it closed.
+///
+/// Reusability depends only on the connection state, never on the domain
+/// error kind the call returned (a closed session can surface as
+/// `Unauthorized`, `Io` or a remote typed error as well as `OutcomeUnknown`).
+fn evict_after<S, R>(
+    slot: &ArcSwapOption<S>,
+    failed: &Arc<S>,
+    is_closed: impl Fn(&S) -> bool,
+    res: Result<R>,
+) -> Result<R> {
+    if res.is_err() && is_closed(failed) {
+        slot.compare_and_swap(failed, None::<Arc<S>>);
     }
+    res
 }
 
 #[cfg(test)]
@@ -422,6 +440,38 @@ mod tests {
         assert_eq!(rpc_runtime()?.metrics().num_workers(), exp);
         assert_eq!(block_on_rpc(async { Ok(42usize) })?, 42);
         Ok(())
+    }
+
+    #[test]
+    fn any_failure_on_a_closed_session_evicts_it_from_the_lane() {
+        let closed = |s: &AtomicBool| s.load(std::sync::atomic::Ordering::SeqCst);
+        for err in [
+            Error::OutcomeUnknown("reset".into()),
+            Error::Unauthorized,
+            Error::Io(io::Error::from(io::ErrorKind::BrokenPipe)),
+            Error::ResourceExhausted("overloaded".into()),
+            Error::conflict("remote typed"),
+        ] {
+            let session = Arc::new(AtomicBool::new(true));
+            let slot = ArcSwapOption::from(Some(Arc::clone(&session)));
+            assert!(evict_after::<_, ()>(&slot, &session, closed, Err(err)).is_err());
+            assert!(slot.load().is_none());
+        }
+
+        // A failure on an open session keeps it; success never evicts.
+        let session = Arc::new(AtomicBool::new(false));
+        let slot = ArcSwapOption::from(Some(Arc::clone(&session)));
+        let _ = evict_after::<_, ()>(&slot, &session, closed, Err(Error::NotFound));
+        assert!(slot.load().is_some());
+        session.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(evict_after(&slot, &session, closed, Ok(())).is_ok());
+        assert!(slot.load().is_some());
+
+        // A newer session installed by another caller is never evicted.
+        let newer = Arc::new(AtomicBool::new(false));
+        slot.store(Some(Arc::clone(&newer)));
+        let _ = evict_after::<_, ()>(&slot, &session, closed, Err(Error::NotFound));
+        assert!(Arc::ptr_eq(&slot.load_full().unwrap(), &newer));
     }
 
     struct ChunkedReader {

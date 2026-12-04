@@ -3,7 +3,7 @@ use super::{
     BASE_WORK_BYTES, MAX_SMALL_BYTES, NativeBlob, WRITER_WAIT,
     batch::{self, Check},
     encoded::Chunk,
-    format::{self, Block, ManifestId, SharedManifest, Stage, StageKind},
+    format::{Block, ManifestId, SharedManifest, Stage, StageKind},
     keys, read,
 };
 use contracts::BlobPort;
@@ -71,7 +71,7 @@ impl NativeBlob {
         for _ in 0..8 {
             let mut tx = self.inner.store.begin_write_wait(WRITER_WAIT)?;
             let current = transaction_stage(&mut tx, dataset, operation)?
-                .ok_or_else(|| format::corrupt("native pending stage disappeared"))?;
+                .ok_or_else(|| Error::corruption("native pending stage disappeared"))?;
             if current.kind != StageKind::Pending
                 || current.epoch != expected.epoch
                 || current.logical != expected.logical
@@ -104,11 +104,13 @@ impl NativeBlob {
                     expected.logical = expected
                         .logical
                         .checked_add(chunks.iter().map(|c| u64::from(c.logical)).sum::<u64>())
-                        .ok_or(Error::InvalidArgument("native stream length overflow"))?;
+                        .ok_or(Error::InvalidArgument(
+                            "native stream length overflow".into(),
+                        ))?;
                     expected.chunks = expected
                         .chunks
                         .checked_add(chunks.len() as u64)
-                        .ok_or(Error::InvalidArgument("native chunk count overflow"))?;
+                        .ok_or(Error::InvalidArgument("native chunk count overflow".into()))?;
                     if let Some(hash) = final_hash {
                         expected.kind = StageKind::Prepared;
                         expected.hash = hash;
@@ -133,7 +135,7 @@ impl NativeBlob {
     ) -> Result<PreparedReceipt> {
         let mut tx = self.inner.store.begin_write_wait(WRITER_WAIT)?;
         let mut stage = transaction_stage(&mut tx, dataset, operation)?
-            .ok_or_else(|| format::corrupt("native stage disappeared before preparation"))?;
+            .ok_or_else(|| Error::corruption("native stage disappeared before preparation"))?;
         if stage.kind != StageKind::Pending
             || stage.epoch != expected.epoch
             || stage.logical != expected.logical
@@ -163,7 +165,7 @@ impl NativeBlob {
     fn cleanup(&self, dataset: DatasetId, operation: OperationId, limit: usize) -> Result<Cleanup> {
         if limit == 0 || limit > 16 {
             return Err(Error::InvalidArgument(
-                "native cleanup limit must contain 1..=16 blocks",
+                "native cleanup limit must contain 1..=16 blocks".into(),
             ));
         }
         let mut tx = self.inner.store.begin_write_wait(WRITER_WAIT)?;
@@ -183,7 +185,7 @@ impl NativeBlob {
             });
         }
         if stage.shared.is_some() {
-            return Err(format::corrupt("shared Manifest header missing"));
+            return Err(Error::corruption("shared Manifest header missing"));
         }
         let prefix = keys::manifest_prefix(dataset, operation);
         let page = tx.scan(Some(&prefix), limit + 1)?;
@@ -276,7 +278,9 @@ impl BlobPort for NativeBlob {
             }
             position = position
                 .checked_add(raw.len() as u64)
-                .ok_or(Error::InvalidArgument("native input length overflow"))?;
+                .ok_or(Error::InvalidArgument(
+                    "native input length overflow".into(),
+                ))?;
             Ok(())
         })?;
         if position < resume_bytes || verified != resume_chunks {
@@ -306,7 +310,7 @@ impl BlobPort for NativeBlob {
             .map(|chunk| u64::from(chunk.logical))
             .sum::<u64>();
         if state.logical.checked_add(tail_bytes) != Some(position) {
-            return Err(format::corrupt(
+            return Err(Error::corruption(
                 "native stream progress does not match input",
             ));
         }
@@ -345,7 +349,9 @@ impl BlobPort for NativeBlob {
         match decision {
             OperationDecision::Committed(object) => {
                 if object.dataset_id != dataset || object.generation == 0 {
-                    return Err(Error::InvalidArgument("invalid native commit identity"));
+                    return Err(Error::InvalidArgument(
+                        "invalid native commit identity".into(),
+                    ));
                 }
                 Self::commit_receipt_in(&mut tx, &object.receipt)?;
                 tx.commit()?;
@@ -410,7 +416,7 @@ fn compare_prefix(
         .entries
         .first()
         .filter(|row| row.0.starts_with(&prefix))
-        .ok_or_else(|| format::corrupt("native retry Manifest prefix is missing"))?;
+        .ok_or_else(|| Error::corruption("native retry Manifest prefix is missing"))?;
     let mut at = keys::offset(&row.0, &prefix)?;
     let block = Block::decode(&row.1)?;
     for item in &block.entries[..block.count] {
@@ -420,7 +426,7 @@ fn compare_prefix(
             }
             let location = read::locator(snapshot, dataset, item.handle)?;
             if location.logical_bytes != item.length {
-                return Err(format::corrupt("retry Manifest/locator lengths differ"));
+                return Err(Error::corruption("retry Manifest/locator lengths differ"));
             }
             if read::chunk(snapshot, location)? != raw {
                 return Err(Error::Conflict(
@@ -431,7 +437,7 @@ fn compare_prefix(
         }
         at = at
             .checked_add(u64::from(item.length))
-            .ok_or_else(|| format::corrupt("retry Manifest offset overflow"))?;
+            .ok_or_else(|| Error::corruption("retry Manifest offset overflow"))?;
     }
     Err(Error::Conflict(
         "retry chunk does not match durable prefix".into(),

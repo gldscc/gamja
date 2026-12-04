@@ -173,9 +173,9 @@ impl Group {
         self.write_witness_pair(&Witness::for_root(root, &bytes), slot, app_data)
             .map_err(|error| {
                 self.health.poisoned = true;
-                Error::OutcomeUnknown(format!(
-                    "root publication may have reached stable storage: {error}"
-                ))
+                Error::OutcomeUnknown(
+                    format!("root publication may have reached stable storage: {error}").into(),
+                )
             })
     }
 

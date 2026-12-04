@@ -32,7 +32,7 @@ impl CreateTableRequest {
         self.schema.validate()?;
         if self.initial_partitions == 0 || self.initial_partitions > MAX_PARTITIONS_PER_TABLE {
             return Err(Error::InvalidArgument(
-                "initial_partitions must be within 1..=4096",
+                "initial_partitions must be within 1..=4096".into(),
             ));
         }
         Ok(())
@@ -107,7 +107,7 @@ impl ListTablesRequest {
         }
         if self.limit == 0 || self.limit > MAX_LIST_TABLES_LIMIT {
             return Err(Error::InvalidArgument(
-                "list_tables limit must be within 1..=256",
+                "list_tables limit must be within 1..=256".into(),
             ));
         }
         Ok(())
@@ -208,11 +208,13 @@ impl SplitPartitionRequest {
             && (key.is_empty() || key.len() > contracts::table::MAX_BOUNDARY_BYTES)
         {
             return Err(Error::InvalidArgument(
-                "split_key must be within 1..=2048 bytes",
+                "split_key must be within 1..=2048 bytes".into(),
             ));
         }
         if matches!(self.expected_epoch, Some(0)) {
-            return Err(Error::InvalidArgument("expected_epoch must be nonzero"));
+            return Err(Error::InvalidArgument(
+                "expected_epoch must be nonzero".into(),
+            ));
         }
         Ok(())
     }
@@ -232,7 +234,7 @@ pub struct SplitPartitionReply {
 fn validate_table_selector(table_id: Option<TableId>, table_name: Option<&str>) -> Result<()> {
     if table_id.is_none() && table_name.is_none() {
         return Err(Error::InvalidArgument(
-            "table request requires table_id or table_name",
+            "table request requires table_id or table_name".into(),
         ));
     }
     if let Some(id) = table_id {
@@ -252,12 +254,12 @@ impl ControllerClient {
 
     pub fn describe_table(&self, request: &DescribeTableRequest) -> Result<DescribeTableReply> {
         request.validate()?;
-        self.post_json("/v1/ctrl/tables/describe", request, None)
+        self.query_json("/v1/ctrl/tables/describe", request, None)
     }
 
     pub fn list_tables(&self, request: &ListTablesRequest) -> Result<ListTablesReply> {
         request.validate()?;
-        self.post_json("/v1/ctrl/tables/list", request, None)
+        self.query_json("/v1/ctrl/tables/list", request, None)
     }
 
     pub fn delete_table(&self, request: &DeleteTableRequest) -> Result<DeleteTableReply> {
@@ -270,7 +272,7 @@ impl ControllerClient {
         request: &TableDirectoryRequest,
     ) -> Result<PartitionDirectorySnapshot> {
         request.validate()?;
-        self.post_json("/v1/ctrl/tables/directory", request, None)
+        self.query_json("/v1/ctrl/tables/directory", request, None)
     }
 
     pub fn split_partition(&self, request: &SplitPartitionRequest) -> Result<SplitPartitionReply> {

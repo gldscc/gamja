@@ -58,7 +58,7 @@ pub(crate) fn decode(d: &mut Decoder<'_>) -> Result<Access> {
     access.volume.validate()?;
     access.attachment.validate()?;
     if access.owner_epoch.0 == 0 {
-        return Err(Error::InvalidArgument("invalid block owner epoch"));
+        return Err(Error::InvalidArgument("invalid block owner epoch".into()));
     }
     Ok(access)
 }
@@ -91,7 +91,7 @@ pub(crate) fn flag(d: &mut Decoder<'_>) -> Result<bool> {
     match d.u8()? {
         0 => Ok(false),
         1 => Ok(true),
-        _ => Err(Error::InvalidArgument("invalid Block import flag")),
+        _ => Err(Error::InvalidArgument("invalid Block import flag".into())),
     }
 }
 
@@ -112,7 +112,9 @@ pub(crate) fn decode_action(d: &mut Decoder<'_>) -> Result<RelocationAction> {
         3 => Ok(RelocationAction::Finish),
         4 => Ok(RelocationAction::Status),
         5 => Ok(RelocationAction::Abort),
-        _ => Err(Error::InvalidArgument("unknown Block relocation action")),
+        _ => Err(Error::InvalidArgument(
+            "unknown Block relocation action".into(),
+        )),
     }
 }
 
@@ -139,7 +141,7 @@ pub(crate) fn decode_state(d: &mut Decoder<'_>) -> Result<RelocationState> {
 pub(crate) fn bounds(offset: u64, length: usize, limit: usize) -> Result<()> {
     if length > limit {
         return Err(Error::InvalidArgument(
-            "block RPC exceeds owner transfer limit",
+            "block RPC exceeds owner transfer limit".into(),
         ));
     }
     contracts::block::checked_end(u64::MAX, offset, length)?;

@@ -20,7 +20,7 @@ use model::{
         trace::{self, Stage, Trace},
     },
 };
-use std::{io, sync::Arc};
+use std::sync::Arc;
 
 pub(crate) async fn message_class(
     body: InboundBody,
@@ -85,8 +85,6 @@ pub(super) fn finish(
     match result {
         Ok(Ok(bytes)) => response(200, bytes),
         Ok(Err(e)) => reply_error(e),
-        Err(_) => reply_error(Error::Backend(Box::new(io::Error::other(
-            "RPC worker failed",
-        )))),
+        Err(_) => reply_error(Error::backend_message("RPC worker failed")),
     }
 }

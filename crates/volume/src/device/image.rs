@@ -53,12 +53,12 @@ impl Store {
         group.healthy()?;
         let [device] = group.devices.as_slice() else {
             return Err(Error::InvalidArgument(
-                "image copy requires a single member",
+                "image copy requires a single member".into(),
             ));
         };
         if !device.physical.image {
             return Err(Error::InvalidArgument(
-                "image copy requires a regular member",
+                "image copy requires a regular member".into(),
             ));
         }
         let file = &device.physical.file;

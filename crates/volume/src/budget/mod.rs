@@ -92,7 +92,7 @@ impl Limits {
     pub fn for_memory_budget(memory_bytes: usize) -> Result<Self> {
         if memory_bytes < Self::min_memory_bytes() {
             return Err(Error::InvalidArgument(
-                "memory budget below minimum raw transaction requirement",
+                "memory budget below minimum raw transaction requirement".into(),
             ));
         }
         let limits = Self::scaled_limits(memory_bytes);
@@ -136,7 +136,7 @@ impl Limits {
             || self.max_transfer_bytes == 0
         {
             return Err(Error::InvalidArgument(
-                "invalid raw transaction memory or batch limits",
+                "invalid raw transaction memory or batch limits".into(),
             ));
         }
         Ok(())
@@ -484,7 +484,7 @@ impl Drop for MemoryLease {
 
 #[forbid(unsafe_code)]
 pub(crate) fn exhausted() -> Error {
-    Error::ResourceExhausted("raw store memory budget exhausted".to_owned())
+    Error::ResourceExhausted("raw store memory budget exhausted".into())
 }
 
 #[cfg(test)]

@@ -23,7 +23,9 @@ pub fn parse_hex16(raw: &str) -> Result<[u8; 16]> {
         "16-byte identity must be 32 hexadecimal characters",
     )?;
     if out == [0u8; 16] {
-        return Err(Error::InvalidArgument("16-byte identity must be nonzero"));
+        return Err(Error::InvalidArgument(
+            "16-byte identity must be nonzero".into(),
+        ));
     }
     Ok(out)
 }
@@ -61,10 +63,12 @@ pub(super) fn read_token_file(path: &Path) -> Result<Zeroizing<String>> {
         .take((MAX_TOKEN_BYTES + 1) as u64)
         .read_to_end(&mut raw)?;
     if raw.len() > MAX_TOKEN_BYTES {
-        return Err(Error::InvalidArgument("RPC token file exceeds bound"));
+        return Err(Error::InvalidArgument(
+            "RPC token file exceeds bound".into(),
+        ));
     }
     let text = std::str::from_utf8(&raw)
-        .map_err(|_| Error::InvalidArgument("RPC token file must be UTF-8"))?;
+        .map_err(|_| Error::InvalidArgument("RPC token file must be UTF-8".into()))?;
     let trimmed = text
         .strip_suffix("\r\n")
         .or_else(|| text.strip_suffix('\n'))
@@ -78,7 +82,9 @@ pub(super) fn read_pem_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
         .take((MAX_PEM_BYTES + 1) as u64)
         .read_to_end(&mut raw)?;
     if raw.is_empty() || raw.len() > MAX_PEM_BYTES {
-        return Err(Error::InvalidArgument("invalid TLS PEM credential size"));
+        return Err(Error::InvalidArgument(
+            "invalid TLS PEM credential size".into(),
+        ));
     }
     Ok(raw)
 }
@@ -114,14 +120,14 @@ pub(super) fn valid_domain_id(value: &str) -> bool {
 pub(super) fn validate_backing_devices(devices: &[String]) -> Result<()> {
     if devices.len() > MAX_BACKING_DEVICES {
         return Err(Error::InvalidArgument(
-            "replication backing_devices exceeds bound",
+            "replication backing_devices exceeds bound".into(),
         ));
     }
     let mut seen = BTreeSet::new();
     for dev in devices {
         if !valid_domain_id(dev) || !seen.insert(dev.as_str()) {
             return Err(Error::InvalidArgument(
-                "invalid or duplicate backing device identifier",
+                "invalid or duplicate backing device identifier".into(),
             ));
         }
     }

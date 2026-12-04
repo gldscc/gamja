@@ -92,12 +92,13 @@ impl Config {
             || self.cdc_dedup_min_bytes < 16 * 1024
         {
             return Err(model::Error::InvalidArgument(
-                "invalid registry resource limits",
+                "invalid registry resource limits".into(),
             ));
         }
         if let Some(origin) = &self.public_origin {
-            let url = url::Url::parse(origin)
-                .map_err(|_| model::Error::InvalidArgument("invalid registry public origin"))?;
+            let url = url::Url::parse(origin).map_err(|_| {
+                model::Error::InvalidArgument("invalid registry public origin".into())
+            })?;
             if !matches!(url.scheme(), "https" | "http")
                 || url.host_str().is_none()
                 || url.username() != ""
@@ -107,7 +108,7 @@ impl Config {
                 || url.fragment().is_some()
             {
                 return Err(model::Error::InvalidArgument(
-                    "registry origin must be a clean HTTP(S) origin",
+                    "registry origin must be a clean HTTP(S) origin".into(),
                 ));
             }
         }

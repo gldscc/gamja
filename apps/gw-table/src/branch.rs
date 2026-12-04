@@ -5,8 +5,7 @@ use crate::{
     gateway::gateway_backend::LiveTableBackend,
 };
 pub use contracts::table::{
-    BRANCH_STAGING_PREFIX, BRANCH_TABLE_STATE_NS, BranchRpcError, BranchTableRpcReq,
-    BranchTableRpcResp,
+    BRANCH_STAGING_PREFIX, BRANCH_TABLE_STATE_NS, BranchTableRpcReq, BranchTableRpcResp,
 };
 use contracts::{
     StateStore,
@@ -18,7 +17,6 @@ use contracts::{
         VectorQueryResp,
     },
 };
-use model::Error;
 use serde_json::Value;
 use std::sync::atomic::{AtomicU64, Ordering};
 use transport::AgentPool;
@@ -169,23 +167,6 @@ pub trait TableBranchPort: Send + Sync {
     ) -> Result<MultiVectorQueryResp, DynamoError>;
 }
 
-fn branch_rpc_error_to_dynamo(err: BranchRpcError) -> DynamoError {
-    match err.kind.as_str() {
-        "invalid_argument" => DynamoError::validation(err.message),
-        "not_found" => DynamoError::not_found(err.message),
-        "conflict" => DynamoErrorMapper::from_model_error(Error::Conflict(err.message)),
-        "unauthorized" => DynamoErrorMapper::from_model_error(Error::Unauthorized),
-        "resource_exhausted" => {
-            DynamoErrorMapper::from_model_error(Error::ResourceExhausted(err.message))
-        }
-        "corruption" => DynamoErrorMapper::from_model_error(Error::Corruption(err.message)),
-        "outcome_unknown" => {
-            DynamoErrorMapper::from_model_error(Error::OutcomeUnknown(err.message))
-        }
-        _ => internal_err(err.message),
-    }
-}
-
 fn internal_err(msg: impl Into<String>) -> DynamoError {
     DynamoError::new(DynamoErrorCode::InternalServerError, msg)
 }
@@ -222,7 +203,7 @@ pub(crate) fn send_branch_rpc(
     let resp: BranchTableRpcResp =
         serde_json::from_slice(&bytes).map_err(|e| internal_err(e.to_string()))?;
     if let BranchTableRpcResp::Err(err) = resp {
-        return Err(branch_rpc_error_to_dynamo(err));
+        return Err(DynamoErrorMapper::from_model_error(err.into_model()));
     }
     Ok(resp)
 }

@@ -63,7 +63,9 @@ pub(super) fn build_diag_bundle(
             .take((MAX_CONFIG_BYTES + 1) as u64)
             .read_to_end(&mut raw)?;
         if raw.len() > MAX_CONFIG_BYTES {
-            return Err(Error::InvalidArgument("diag --config exceeds 256 KiB"));
+            return Err(Error::InvalidArgument(
+                "diag --config exceeds 256 KiB".into(),
+            ));
         }
         let text_cfg = String::from_utf8_lossy(&raw);
         entries_to_pack.push((
@@ -99,7 +101,7 @@ fn push_redacted_json<T: Serialize>(
     name: &str,
     val: &T,
 ) -> Result<()> {
-    let raw = serde_json::to_string_pretty(val).map_err(|e| Error::Backend(Box::new(e)))?;
+    let raw = serde_json::to_string_pretty(val).map_err(Error::backend)?;
     let scrubbed = redact_secrets_text(&raw);
     entries.push((format!("gamja-diag/{name}"), scrubbed.into_bytes()));
     Ok(())
@@ -212,7 +214,7 @@ pub fn write_ustar_entry<W: Write>(
     let name_bytes = path.as_bytes();
     if name_bytes.is_empty() || name_bytes.len() > 99 {
         return Err(Error::InvalidArgument(
-            "USTAR archive entry name must be 1..=99 bytes",
+            "USTAR archive entry name must be 1..=99 bytes".into(),
         ));
     }
     header[..name_bytes.len()].copy_from_slice(name_bytes);

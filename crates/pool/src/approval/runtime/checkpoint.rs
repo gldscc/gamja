@@ -8,6 +8,7 @@ use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
+use volume::journal::approval::ApprovalJournal;
 
 #[derive(Default)]
 pub(super) struct CheckpointSync {
@@ -150,10 +151,10 @@ impl Runtime {
         let result = io::with_class(Class::Background, || {
             Ok(self.bound.checkpoint(maximum)?.count())
         });
-        if matches!(
-            &result,
-            Err(Error::ResourceExhausted(message)) if message == "approval checkpoint is busy"
-        ) {
+        if result
+            .as_ref()
+            .is_err_and(ApprovalJournal::is_checkpoint_busy)
+        {
             in_flight.mark_contended_busy();
         }
         result
@@ -241,13 +242,11 @@ impl Runtime {
                     empty_deadline = None;
                     backoff.reset();
                 }
-                Err(Error::ResourceExhausted(message))
-                    if is_retryable_checkpoint_contention(&message) =>
-                {
+                Err(error) if ApprovalJournal::is_checkpoint_contention(&error) => {
                     let deadline =
                         *busy_deadline.get_or_insert_with(|| Instant::now() + MAX_BUSY_WAIT);
                     if Instant::now() >= deadline {
-                        return Err(Error::ResourceExhausted(message));
+                        return Err(error);
                     }
                     self.wait_checkpoint_progress(observed_epoch, backoff.next_delay(), deadline)?;
                 }
@@ -255,40 +254,5 @@ impl Runtime {
             }
         }
         Ok(())
-    }
-}
-
-/// Returns `true` when an [`Error::ResourceExhausted`] message represents transient
-/// checkpoint or raw-writer admission contention that should be retried with backoff.
-pub fn is_retryable_checkpoint_contention(message: &str) -> bool {
-    matches!(
-        message,
-        "approval checkpoint is busy"
-            | "approval checkpoint cut changed"
-            | "raw writer is busy"
-            | "raw writer wait timed out"
-            | "raw writer waiter limit reached"
-            | "writer admission ticket exhausted"
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_retryable_checkpoint_contention;
-
-    #[test]
-    fn retryable_checkpoint_contention_matches_known_messages() {
-        for msg in [
-            "approval checkpoint is busy",
-            "approval checkpoint cut changed",
-            "raw writer is busy",
-            "raw writer wait timed out",
-            "raw writer waiter limit reached",
-            "writer admission ticket exhausted",
-        ] {
-            assert!(is_retryable_checkpoint_contention(msg));
-        }
-        assert!(!is_retryable_checkpoint_contention("disk full"));
-        assert!(!is_retryable_checkpoint_contention(""));
     }
 }

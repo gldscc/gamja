@@ -133,16 +133,16 @@ impl Authority {
             .get("after_seq")
             .map(|v| v.parse::<u64>())
             .transpose()
-            .map_err(|_| Error::InvalidArgument("invalid audit after_seq"))?
+            .map_err(|_| Error::InvalidArgument("invalid audit after_seq".into()))?
             .unwrap_or(0);
         let limit = params
             .get("limit")
             .map(|v| v.parse::<usize>())
             .transpose()
-            .map_err(|_| Error::InvalidArgument("invalid audit limit"))?
+            .map_err(|_| Error::InvalidArgument("invalid audit limit".into()))?
             .unwrap_or(64);
         if limit == 0 || limit > 256 {
-            return Err(Error::InvalidArgument("audit limit outside 1..=256"));
+            return Err(Error::InvalidArgument("audit limit outside 1..=256".into()));
         }
         let bytes = console.audit_log(after_seq, limit).await?;
         json_no_store_response(bytes, 256 * 1024, "audit log page exceeds 256 KiB")
@@ -212,7 +212,7 @@ fn filter_snapshot_rbac(access: &crate::user::Access, bytes: Vec<u8>) -> Result<
             value["unapproved_devices"] = serde_json::json!([]);
         }
     }
-    serde_json::to_vec(&value).map_err(|e| Error::Backend(Box::new(e)))
+    serde_json::to_vec(&value).map_err(Error::backend)
 }
 
 fn console_asset_response(
@@ -248,7 +248,7 @@ fn console_asset_response(
         asset
             .content_type
             .parse()
-            .map_err(|_| Error::InvalidArgument("invalid console asset type"))?,
+            .map_err(|_| Error::InvalidArgument("invalid console asset type".into()))?,
     );
     response.headers_mut().insert(
         http::header::CACHE_CONTROL,

@@ -215,7 +215,7 @@ impl ShardStore for ReplicationClient {
         }
         if offset.checked_add(length).is_none() {
             return Err(Error::InvalidArgument(
-                "GetShardRange offset+length overflow",
+                "GetShardRange offset+length overflow".into(),
             ));
         }
         let mut encoder = Encoder::request(repl_wire::CMD_GET_SHARD_RANGE);

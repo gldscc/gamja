@@ -42,7 +42,7 @@ pub(in crate::device) fn validate_range(
     let offset = format::physical(address)?;
     let end = offset
         .checked_add(length as u64)
-        .ok_or(Error::InvalidArgument("read length overflow"))?;
+        .ok_or(Error::InvalidArgument("read length overflow".into()))?;
     if address.device != access.header.id
         || address.offset as u64 + length as u64 > SEGMENT_BYTES
         || end > access.tail
@@ -97,7 +97,7 @@ pub(in crate::device) fn check_header(access: &Access<'_>, address: Address) -> 
         .segment
         .checked_mul(SEGMENT_BYTES)
         .and_then(|n| n.checked_add(format::DATA_START))
-        .ok_or(Error::InvalidArgument("segment offset overflow"))?;
+        .ok_or(Error::InvalidArgument("segment offset overflow".into()))?;
     let mut page = AlignedPage::zeroed();
     io::read(access.file, base, page.as_mut_slice())?;
     format::check_segment(&page, access.header, address.segment, address.generation)?;

@@ -67,7 +67,9 @@ impl WorkloadOidcConfig {
             || self.name.len() > 128
             || self.name.chars().any(char::is_control)
         {
-            return Err(Error::InvalidArgument("invalid workload OIDC issuer name"));
+            return Err(Error::InvalidArgument(
+                "invalid workload OIDC issuer name".into(),
+            ));
         }
         validate_issuer_url(&self.issuer, allow_http, "invalid workload OIDC issuer")?;
         if self.audiences.len() > MAX_WORKLOAD_OIDC_AUDIENCES
@@ -81,7 +83,7 @@ impl WorkloadOidcConfig {
             })
         {
             return Err(Error::InvalidArgument(
-                "invalid workload OIDC issuer audiences",
+                "invalid workload OIDC issuer audiences".into(),
             ));
         }
         if self.allowed_algorithms.is_empty()
@@ -92,12 +94,13 @@ impl WorkloadOidcConfig {
                 .any(|alg| !is_supported_workload_algorithm(*alg))
         {
             return Err(Error::InvalidArgument(
-                "invalid workload OIDC allowed_algorithms",
+                "invalid workload OIDC allowed_algorithms".into(),
             ));
         }
         if let Some(uri) = &self.jwks_uri_override {
-            let parsed = url::Url::parse(uri)
-                .map_err(|_| Error::InvalidArgument("invalid workload OIDC jwks_uri_override"))?;
+            let parsed = url::Url::parse(uri).map_err(|_| {
+                Error::InvalidArgument("invalid workload OIDC jwks_uri_override".into())
+            })?;
             if uri.is_empty()
                 || uri.len() > 2048
                 || uri.chars().any(|c| c.is_whitespace() || c.is_control())
@@ -107,7 +110,7 @@ impl WorkloadOidcConfig {
                 || parsed.fragment().is_some()
             {
                 return Err(Error::InvalidArgument(
-                    "invalid workload OIDC jwks_uri_override",
+                    "invalid workload OIDC jwks_uri_override".into(),
                 ));
             }
         }
@@ -122,7 +125,7 @@ impl WorkloadOidcConfig {
     pub(crate) fn validate_workload_list(configs: &[Self], allow_http: bool) -> Result<()> {
         if configs.len() > MAX_WORKLOAD_OIDC_ISSUERS {
             return Err(Error::InvalidArgument(
-                "workload OIDC issuers exceed maximum count",
+                "workload OIDC issuers exceed maximum count".into(),
             ));
         }
         let mut seen_names = HashSet::with_capacity(configs.len());
@@ -131,11 +134,13 @@ impl WorkloadOidcConfig {
             config.validate(allow_http)?;
             if !seen_names.insert(config.name.trim().to_lowercase()) {
                 return Err(Error::InvalidArgument(
-                    "duplicate workload OIDC issuer name",
+                    "duplicate workload OIDC issuer name".into(),
                 ));
             }
             if !seen_issuers.insert(config.issuer.trim().to_owned()) {
-                return Err(Error::InvalidArgument("duplicate workload OIDC issuer URL"));
+                return Err(Error::InvalidArgument(
+                    "duplicate workload OIDC issuer URL".into(),
+                ));
             }
         }
         Ok(())
@@ -182,7 +187,7 @@ fn parse_workload_algorithm(raw: &str) -> Result<Algorithm> {
         "ES384" => Ok(Algorithm::ES384),
         "EdDSA" => Ok(Algorithm::EdDSA),
         _ => Err(Error::InvalidArgument(
-            "unsupported workload OIDC algorithm",
+            "unsupported workload OIDC algorithm".into(),
         )),
     }
 }

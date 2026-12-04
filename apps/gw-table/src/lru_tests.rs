@@ -55,9 +55,7 @@ impl SplitAgent {
             && self.group == 1
             && pk >= self.split_key.as_slice()
         {
-            return Err(Error::Conflict(format!(
-                "PartitionEpochMismatch for table {tid} at epoch 2"
-            )));
+            return Err(contracts::table::partition_out_of_split_range(tid, 2));
         }
         Ok(())
     }

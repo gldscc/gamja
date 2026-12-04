@@ -64,7 +64,7 @@ impl SparseIndexSpec {
             && b_millis > 1000
         {
             return Err(Error::InvalidArgument(
-                "BM25 b_millis must be within 0..=1000",
+                "BM25 b_millis must be within 0..=1000".into(),
             ));
         }
         Ok(())
@@ -123,7 +123,7 @@ impl MultiVectorIndexSpec {
         )?;
         if self.dimensions == 0 || self.dimensions > MAX_MULTI_VECTOR_DIMENSION {
             return Err(Error::InvalidArgument(
-                "multi-vector dimensions must be within 1..=4096",
+                "multi-vector dimensions must be within 1..=4096".into(),
             ));
         }
         Ok(())
@@ -153,12 +153,12 @@ impl VectorIndexSpec {
         )?;
         if self.dimension == 0 || self.dimension > MAX_VECTOR_DIMENSION {
             return Err(Error::InvalidArgument(
-                "vector dimension must be within 1..=16384",
+                "vector dimension must be within 1..=16384".into(),
             ));
         }
         if self.nlist == 0 || self.nlist > MAX_VECTOR_NLIST {
             return Err(Error::InvalidArgument(
-                "vector index nlist must be within 1..=16384",
+                "vector index nlist must be within 1..=16384".into(),
             ));
         }
         Ok(())

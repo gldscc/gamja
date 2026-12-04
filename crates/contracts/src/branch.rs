@@ -126,7 +126,7 @@ impl BranchScope {
             || target.chars().any(char::is_control)
         {
             return Err(Error::InvalidArgument(
-                "branch scope target must be 1..=256 non-control UTF-8 bytes",
+                "branch scope target must be 1..=256 non-control UTF-8 bytes".into(),
             ));
         }
         Ok(())
@@ -331,14 +331,14 @@ impl CreateBranchReq {
     pub fn validate(&self) -> Result<()> {
         if self.branch_id.is_main() {
             return Err(Error::InvalidArgument(
-                "cannot create reserved 'main' branch",
+                "cannot create reserved 'main' branch".into(),
             ));
         }
         if let Some(parent) = &self.parent_branch
             && parent == &self.branch_id
         {
             return Err(Error::InvalidArgument(
-                "branch parent_branch cannot equal branch_id",
+                "branch parent_branch cannot equal branch_id".into(),
             ));
         }
         self.scope.validate()?;
@@ -369,13 +369,15 @@ impl DiffBranchReq {
                 || !prefix_hex.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             return Err(Error::InvalidArgument(
-                "diff prefix_hex must be even-length hex <= 4096 chars",
+                "diff prefix_hex must be even-length hex <= 4096 chars".into(),
             ));
         }
         if let Some(limit) = self.limit
             && (limit == 0 || limit > MAX_BRANCH_DIFF_LIMIT)
         {
-            return Err(Error::InvalidArgument("diff limit must be within 1..=4096"));
+            return Err(Error::InvalidArgument(
+                "diff limit must be within 1..=4096".into(),
+            ));
         }
         Ok(())
     }
@@ -394,12 +396,12 @@ impl MergeBranchReq {
     pub fn validate(&self) -> Result<()> {
         if self.source_branch.is_main() {
             return Err(Error::InvalidArgument(
-                "source_branch cannot be reserved 'main'",
+                "source_branch cannot be reserved 'main'".into(),
             ));
         }
         if self.source_branch == self.target_branch {
             return Err(Error::InvalidArgument(
-                "source_branch and target_branch must differ",
+                "source_branch and target_branch must differ".into(),
             ));
         }
         Ok(())
@@ -417,7 +419,7 @@ impl DeleteBranchReq {
     pub fn validate(&self) -> Result<()> {
         if self.branch_id.is_main() {
             return Err(Error::InvalidArgument(
-                "cannot delete reserved 'main' branch",
+                "cannot delete reserved 'main' branch".into(),
             ));
         }
         Ok(())

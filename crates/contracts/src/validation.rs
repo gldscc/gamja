@@ -40,7 +40,7 @@ pub fn trim_non_empty_max_len(raw: &str, max_bytes: usize) -> Option<&str> {
 /// Validate that `value` is non-empty and has byte length `<= max_bytes`.
 pub fn validate_non_empty_len(value: &str, max_bytes: usize, err: &'static str) -> Result<()> {
     if value.is_empty() || value.len() > max_bytes {
-        return Err(Error::InvalidArgument(err));
+        return Err(Error::InvalidArgument(err.into()));
     }
     Ok(())
 }
@@ -48,7 +48,7 @@ pub fn validate_non_empty_len(value: &str, max_bytes: usize, err: &'static str) 
 /// Validate that `value` has byte length `<= max_bytes` (empty values allowed).
 pub fn validate_max_len(value: &str, max_bytes: usize, err: &'static str) -> Result<()> {
     if value.len() > max_bytes {
-        return Err(Error::InvalidArgument(err));
+        return Err(Error::InvalidArgument(err.into()));
     }
     Ok(())
 }
@@ -56,7 +56,7 @@ pub fn validate_max_len(value: &str, max_bytes: usize, err: &'static str) -> Res
 /// Validate that `value` has byte length `<= max_bytes` and contains no Unicode control characters.
 pub fn validate_no_control_chars(value: &str, max_bytes: usize, err: &'static str) -> Result<()> {
     if value.len() > max_bytes || value.chars().any(char::is_control) {
-        return Err(Error::InvalidArgument(err));
+        return Err(Error::InvalidArgument(err.into()));
     }
     Ok(())
 }
@@ -64,7 +64,7 @@ pub fn validate_no_control_chars(value: &str, max_bytes: usize, err: &'static st
 /// Validate that `value` is non-empty, `<= max_bytes`, and contains no Unicode control characters.
 pub fn non_empty_text(value: &str, max_bytes: usize, err: &'static str) -> Result<()> {
     if value.is_empty() {
-        return Err(Error::InvalidArgument(err));
+        return Err(Error::InvalidArgument(err.into()));
     }
     validate_no_control_chars(value, max_bytes, err)
 }
@@ -79,7 +79,7 @@ pub fn validate_identifier(id: &str, max_bytes: usize, err: &'static str) -> Res
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
-        return Err(Error::InvalidArgument(err));
+        return Err(Error::InvalidArgument(err.into()));
     }
     Ok(())
 }
@@ -105,7 +105,7 @@ pub fn object_key(key: &str, err: &'static str) -> Result<()> {
         || key.contains('\0')
         || key.split('/').any(|seg| seg == "..")
     {
-        return Err(Error::InvalidArgument(err));
+        return Err(Error::InvalidArgument(err.into()));
     }
     Ok(())
 }
@@ -123,7 +123,7 @@ pub fn validate_posix_object_key(key: &str) -> Result<()> {
         })
     {
         return Err(Error::InvalidArgument(
-            "shared keys require nonempty POSIX components, each <=255 bytes, total <=4096",
+            "shared keys require nonempty POSIX components, each <=255 bytes, total <=4096".into(),
         ));
     }
     Ok(())
@@ -137,7 +137,7 @@ pub fn validate_bucket_label(bucket: &str, err: &'static str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
     {
-        return Err(Error::InvalidArgument(err));
+        return Err(Error::InvalidArgument(err.into()));
     }
     Ok(())
 }
@@ -149,7 +149,7 @@ pub fn validate_source_bucket(bucket: &str, max_bytes: usize, err: &'static str)
         || bucket.contains('/')
         || bucket.chars().any(char::is_control)
     {
-        return Err(Error::InvalidArgument(err));
+        return Err(Error::InvalidArgument(err.into()));
     }
     Ok(())
 }
@@ -169,7 +169,7 @@ pub fn oci_repo(repo: &str) -> Result<()> {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'/')
         })
     {
-        return Err(Error::InvalidArgument("invalid OCI repository name"));
+        return Err(Error::InvalidArgument("invalid OCI repository name".into()));
     }
     Ok(())
 }
@@ -179,12 +179,12 @@ pub fn oci_repo(repo: &str) -> Result<()> {
 pub fn validate_branch_id(s: &str) -> Result<()> {
     if s.is_empty() || s.len() > MAX_BRANCH_ID_BYTES {
         return Err(Error::InvalidArgument(
-            "branch_id must be 1..=128 ASCII bytes",
+            "branch_id must be 1..=128 ASCII bytes".into(),
         ));
     }
     if s.starts_with('/') || s.ends_with('/') || s.contains("//") {
         return Err(Error::InvalidArgument(
-            "branch_id must not have leading, trailing, or consecutive '/'",
+            "branch_id must not have leading, trailing, or consecutive '/'".into(),
         ));
     }
     if !s
@@ -192,13 +192,13 @@ pub fn validate_branch_id(s: &str) -> Result<()> {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
     {
         return Err(Error::InvalidArgument(
-            "branch_id must contain only ASCII [a-zA-Z0-9._/-]",
+            "branch_id must contain only ASCII [a-zA-Z0-9._/-]".into(),
         ));
     }
     for segment in s.split('/') {
         if segment.is_empty() || segment == "." || segment == ".." {
             return Err(Error::InvalidArgument(
-                "branch_id must not contain empty, '.', or '..' segments",
+                "branch_id must not contain empty, '.', or '..' segments".into(),
             ));
         }
     }

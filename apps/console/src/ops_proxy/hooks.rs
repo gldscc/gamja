@@ -33,9 +33,7 @@ impl OpsProxyService {
         let target_id = if let Some(hook) = req.hook {
             hook.validate()?;
             let id = hook.id.clone();
-            self.hook_engine
-                .upsert_hook(&hook)
-                .map_err(|e| Error::InvalidArgument(leak_static_msg(&e.to_string())))?;
+            self.hook_engine.upsert_hook(&hook)?;
             id
         } else if let Some(id) = req.hook_id {
             if self.hook_engine.get_hook(&id).is_none()
@@ -45,7 +43,9 @@ impl OpsProxyService {
             }
             id
         } else {
-            return Err(Error::InvalidArgument("test_hook requires hook_id or hook"));
+            return Err(Error::InvalidArgument(
+                "test_hook requires hook_id or hook".into(),
+            ));
         };
 
         if self.hook_engine.get_hook(&target_id).is_none() {
@@ -65,11 +65,7 @@ impl OpsProxyService {
             }),
         );
         self.backend.record_synthetic_event(evt.clone());
-        let report = self
-            .hook_engine
-            .send_test_event(&target_id, &evt)
-            .await
-            .map_err(|e| Error::Backend(Box::new(std::io::Error::other(e.to_string()))))?;
+        let report = self.hook_engine.send_test_event(&target_id, &evt).await?;
         let ok = report
             .record
             .as_ref()
@@ -91,15 +87,5 @@ impl OpsProxyService {
 
     pub async fn replay_hook_dlq(&self, entry_id: &str) -> Result<HookDeliveryRecord> {
         self.backend.replay_hook_dlq(entry_id).await
-    }
-}
-
-fn leak_static_msg(msg: &str) -> &'static str {
-    if msg.contains("url") {
-        "invalid hook url"
-    } else if msg.contains("secret") {
-        "invalid hook secret"
-    } else {
-        "invalid hook request"
     }
 }

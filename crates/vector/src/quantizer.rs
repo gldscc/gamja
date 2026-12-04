@@ -99,7 +99,7 @@ pub(crate) fn validate_encode_args(
 ) -> Result<()> {
     if vec.len() != dim || code_out.len() != code_bytes || meta_out.len() != meta_bytes {
         return Err(Error::InvalidArgument(
-            "quantizer encode buffer dimension mismatch",
+            "quantizer encode buffer dimension mismatch".into(),
         ));
     }
     Ok(())
@@ -115,7 +115,7 @@ pub(crate) fn validate_decode_args(
 ) -> Result<()> {
     if out.len() != dim || code.len() != code_bytes || meta.len() != meta_bytes {
         return Err(Error::InvalidArgument(
-            "quantizer decode buffer dimension mismatch",
+            "quantizer decode buffer dimension mismatch".into(),
         ));
     }
     Ok(())
@@ -181,7 +181,7 @@ impl Quantizer for Float32Quantizer {
 
     fn prepare_query_into(&self, query: &[f32], out: &mut PreparedQuery) -> Result<()> {
         if query.len() != self.dim {
-            return Err(Error::InvalidArgument("query dimension mismatch"));
+            return Err(Error::InvalidArgument("query dimension mismatch".into()));
         }
         out.kind = Some(QuantizerKind::Float32);
         out.dim = self.dim;
@@ -245,7 +245,7 @@ impl Quantizer for Float16Quantizer {
 
     fn prepare_query_into(&self, query: &[f32], out: &mut PreparedQuery) -> Result<()> {
         if query.len() != self.dim {
-            return Err(Error::InvalidArgument("query dimension mismatch"));
+            return Err(Error::InvalidArgument("query dimension mismatch".into()));
         }
         out.kind = Some(QuantizerKind::Float16);
         out.dim = self.dim;
@@ -356,7 +356,7 @@ impl Quantizer for Int8ScalarQuantizer {
 
     fn prepare_query_into(&self, query: &[f32], out: &mut PreparedQuery) -> Result<()> {
         if query.len() != self.dim {
-            return Err(Error::InvalidArgument("query dimension mismatch"));
+            return Err(Error::InvalidArgument("query dimension mismatch".into()));
         }
         out.kind = Some(QuantizerKind::Int8Scalar);
         out.dim = self.dim;

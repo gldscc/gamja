@@ -1,10 +1,11 @@
 use super::{INLINE, InlineBytes};
+use crate::Error;
 use crate::{
     Address, Result,
     page::{PageRead, PageWrite},
     tree::{
         MAX_KEY_BYTES,
-        codec::{self, Decoder, corrupt},
+        codec::{self, Decoder},
         overflow,
     },
 };
@@ -44,7 +45,7 @@ impl<'a> KeyRef<'a> {
         let tag = d.u8()?;
         let length = d.u16()? as usize;
         if length > MAX_KEY_BYTES {
-            return Err(corrupt("tree key exceeds limit"));
+            return Err(Error::corruption("tree key exceeds limit"));
         }
         match tag {
             0 if length <= INLINE => Ok(Self::Inline(d.take(length)?)),
@@ -53,7 +54,7 @@ impl<'a> KeyRef<'a> {
                 digest: model::binary::read_bytes(d.take(32)?)?,
                 first: d.address()?,
             }),
-            _ => Err(corrupt("invalid key storage tag or length")),
+            _ => Err(Error::corruption("invalid key storage tag or length")),
         }
     }
     pub fn owned(self) -> Key {
@@ -100,7 +101,7 @@ impl<T: AsRef<[u8]>> KeyData<T> {
             } => {
                 let bytes = overflow::read(reader, *first, *length, codec::KEY_BLOB)?;
                 if blake3::hash(&bytes).as_bytes() != digest {
-                    return Err(corrupt("external key digest mismatch"));
+                    return Err(Error::corruption("external key digest mismatch"));
                 }
                 Ok(bytes)
             }
@@ -206,14 +207,14 @@ mod tests {
         let mut out = Vec::new();
         assert!(matches!(
             ext.encode(&mut out),
-            Err(crate::Error::InvalidInput(_))
+            Err(crate::Error::InvalidArgument(_))
         ));
 
         let big = vec![b'k'; over_u16];
         let inline_ref = KeyRef::Inline(&big);
         assert!(matches!(
             inline_ref.encode(&mut out),
-            Err(crate::Error::InvalidInput(_))
+            Err(crate::Error::InvalidArgument(_))
         ));
     }
 }

@@ -45,21 +45,26 @@ impl CompiledIamPolicy {
     /// Parse, validate against `limits` and `scope`, and pre-compile an IAM JSON policy.
     pub fn from_json(json: &str, limits: PolicyLimits, scope: PolicyScope) -> Result<Self> {
         if json.len() > limits.max_json_bytes {
-            return Err(Error::InvalidArgument("IAM policy exceeds maximum size"));
+            return Err(Error::InvalidArgument(
+                "IAM policy exceeds maximum size".into(),
+            ));
         }
-        let document: Document = serde_json::from_str(json)
-            .map_err(|_| Error::InvalidArgument("invalid or unsupported IAM policy fields"))?;
+        let document: Document = serde_json::from_str(json).map_err(|_| {
+            Error::InvalidArgument("invalid or unsupported IAM policy fields".into())
+        })?;
         if document
             .version
             .as_deref()
             .is_some_and(|version| version != "2012-10-17")
         {
-            return Err(Error::InvalidArgument("unsupported IAM policy version"));
+            return Err(Error::InvalidArgument(
+                "unsupported IAM policy version".into(),
+            ));
         }
         let statements = document.statement.into_vec();
         if statements.is_empty() || statements.len() > limits.max_statements {
             return Err(Error::InvalidArgument(
-                "IAM policy statement count out of bounds",
+                "IAM policy statement count out of bounds".into(),
             ));
         }
         let mut compiled = Vec::with_capacity(statements.len());
@@ -70,7 +75,7 @@ impl CompiledIamPolicy {
                 .is_some_and(|sid| sid.len() > limits.max_sid_bytes)
             {
                 return Err(Error::InvalidArgument(
-                    "IAM policy Sid exceeds maximum length",
+                    "IAM policy Sid exceeds maximum length".into(),
                 ));
             }
             let actions = compile_actions(statement.action.into_vec(), limits, scope)?;
@@ -93,7 +98,9 @@ fn compile_actions(
     scope: PolicyScope,
 ) -> Result<Vec<GlobMatcher>> {
     if raw_actions.is_empty() || raw_actions.len() > limits.max_actions {
-        return Err(Error::InvalidArgument("invalid IAM policy action count"));
+        return Err(Error::InvalidArgument(
+            "invalid IAM policy action count".into(),
+        ));
     }
     let mut actions = Vec::with_capacity(raw_actions.len());
     for mut action in raw_actions {
@@ -104,7 +111,9 @@ fn compile_actions(
             PolicyScope::Any => true,
         };
         if action.is_empty() || action.len() > limits.max_action_bytes || !valid_scope {
-            return Err(Error::InvalidArgument("unsupported IAM policy action"));
+            return Err(Error::InvalidArgument(
+                "unsupported IAM policy action".into(),
+            ));
         }
         actions.push(GlobMatcher::compile(&action));
     }
@@ -117,7 +126,9 @@ fn compile_resources(
     scope: PolicyScope,
 ) -> Result<Vec<GlobMatcher>> {
     if raw_resources.is_empty() || raw_resources.len() > limits.max_resources {
-        return Err(Error::InvalidArgument("invalid IAM policy resource count"));
+        return Err(Error::InvalidArgument(
+            "invalid IAM policy resource count".into(),
+        ));
     }
     let mut resources = Vec::with_capacity(raw_resources.len());
     for resource in raw_resources {
@@ -127,7 +138,7 @@ fn compile_resources(
             PolicyScope::Any => true,
         };
         if resource.is_empty() || resource.len() > limits.max_resource_bytes || !valid_scope {
-            return Err(Error::InvalidArgument("invalid IAM policy resource"));
+            return Err(Error::InvalidArgument("invalid IAM policy resource".into()));
         }
         resources.push(GlobMatcher::compile(&resource));
     }

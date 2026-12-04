@@ -20,7 +20,7 @@ impl Group {
     pub(crate) fn verify_blank_device(path: &Path) -> Result<BlankDevice> {
         let physical = Physical::open(path)?;
         if physical.image {
-            return Err(Error::InvalidArgument("expected a raw block device"));
+            return Err(Error::InvalidArgument("expected a raw block device".into()));
         }
         physical.require_blank()?;
         Ok(BlankDevice(physical))
@@ -42,7 +42,7 @@ impl Group {
             if d.physical.same(path)? {
                 if d.capacity != capacity {
                     return Err(Error::InvalidArgument(
-                        "join does not resize a member; use grow_image",
+                        "join does not resize a member; use grow_image".into(),
                     ));
                 }
                 return Ok(d.header.id);
@@ -52,7 +52,7 @@ impl Group {
         let physical = if path.exists() {
             let image = Physical::open(path)?;
             if !image.image || image.capacity != capacity {
-                return Err(Error::InvalidArgument("image capacity mismatch"));
+                return Err(Error::InvalidArgument("image capacity mismatch".into()));
             }
             let mut page = [0; PAGE_BYTES];
             io::read(&image.file, 0, &mut page)?;
@@ -64,7 +64,7 @@ impl Group {
             Physical::create_image(path, capacity)?
         };
         if !physical.image || physical.capacity != capacity {
-            return Err(Error::InvalidArgument("image capacity mismatch"));
+            return Err(Error::InvalidArgument("image capacity mismatch".into()));
         }
         self.join(physical, id, false)
     }
@@ -77,7 +77,7 @@ impl Group {
         let physical = Physical::open(path.as_ref())?;
         if physical.image {
             return Err(Error::InvalidArgument(
-                "join_device requires a raw Linux block device",
+                "join_device requires a raw Linux block device".into(),
             ));
         }
         self.join(physical, self.next_member_id()?, true)
@@ -160,16 +160,19 @@ impl Group {
         })();
         if let Err(error) = prepare {
             self.health.poisoned = true;
-            return Err(Error::OutcomeUnknown(format!(
-                "membership may have committed; reopen authoritative device set: {error}"
-            )));
+            return Err(Error::OutcomeUnknown(
+                format!("membership may have committed; reopen authoritative device set: {error}")
+                    .into(),
+            ));
         }
         Ok(id)
     }
     pub fn grow_image(&mut self, id: u32, capacity: u64) -> Result<u64> {
         self.healthy()?;
         if !format::capacity_valid(capacity) {
-            return Err(Error::InvalidArgument("grow capacity must be page aligned"));
+            return Err(Error::InvalidArgument(
+                "grow capacity must be page aligned".into(),
+            ));
         }
         let index = self
             .devices
@@ -177,12 +180,14 @@ impl Group {
             .position(|d| d.header.id == id)
             .ok_or(Error::NotFound)?;
         if !self.devices[index].physical.image {
-            return Err(Error::InvalidArgument("grow_image requires an image"));
+            return Err(Error::InvalidArgument(
+                "grow_image requires an image".into(),
+            ));
         }
         if capacity < self.devices[index].capacity
             || capacity < self.devices[index].physical.capacity
         {
-            return Err(Error::InvalidArgument("device shrink is forbidden"));
+            return Err(Error::InvalidArgument("device shrink is forbidden".into()));
         }
         if capacity == self.devices[index].capacity {
             return Ok(self.generation());
@@ -243,7 +248,7 @@ impl Group {
         self.healthy()?;
         if !self.mode.maintenance || id == 0 || !self.devices.iter().any(|d| d.header.id == id) {
             return Err(Error::InvalidArgument(
-                "evacuation requires a non-control member and drained maintenance",
+                "evacuation requires a non-control member and drained maintenance".into(),
             ));
         }
         self.mode.excluded = Some(id);
@@ -258,7 +263,7 @@ impl Group {
         self.healthy()?;
         if !self.mode.maintenance || id == 0 {
             return Err(Error::InvalidArgument(
-                "control member requires replacement, not removal",
+                "control member requires replacement, not removal".into(),
             ));
         }
         let index = self
@@ -272,7 +277,7 @@ impl Group {
             .to_str()
             .filter(|s| !s.is_empty() && s.len() <= 2048)
             .ok_or(Error::InvalidArgument(
-                "removal source path must be bounded UTF8",
+                "removal source path must be bounded UTF8".into(),
             ))?
             .to_owned();
         self.clear_reader()?;

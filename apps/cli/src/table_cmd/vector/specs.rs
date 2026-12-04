@@ -18,7 +18,7 @@ pub(in crate::table_cmd) fn parse_key_attr(raw: &str) -> Result<KeyAttribute> {
         "binary" | "b" => AttributeType::Binary,
         _ => {
             return Err(Error::InvalidArgument(
-                "invalid key attribute type (expected string, number, or binary)",
+                "invalid key attribute type (expected string, number, or binary)".into(),
             ));
         }
     };
@@ -32,7 +32,7 @@ pub(in crate::table_cmd) fn parse_dense_spec(raw: &str) -> Result<VectorIndexSpe
     let parts: Vec<&str> = raw.split(':').collect();
     if parts.len() < 3 || parts.len() > 6 {
         return Err(Error::InvalidArgument(
-            "dense spec must be <name:attr:dim[:cosine|dot|l2][:float32|float16|int8|rabitq4][:nlist]>",
+            "dense spec must be <name:attr:dim[:cosine|dot|l2][:float32|float16|int8|rabitq4][:nlist]>".into(),
         ));
     }
     let dimension = parts[2]
@@ -73,7 +73,7 @@ pub(in crate::table_cmd) fn parse_sparse_spec(raw: &str) -> Result<SparseIndexSp
     let parts: Vec<&str> = raw.split(':').collect();
     if parts.len() < 2 || parts.len() > 6 {
         return Err(Error::InvalidArgument(
-            "sparse spec must be <name:attr[:bm25|dot][:unicode|pretokenized][:k1_millis:b_millis]>",
+            "sparse spec must be <name:attr[:bm25|dot][:unicode|pretokenized][:k1_millis:b_millis]>".into(),
         ));
     }
     let metric_tag = parts.get(2).copied().unwrap_or("bm25").to_ascii_lowercase();
@@ -91,7 +91,7 @@ pub(in crate::table_cmd) fn parse_sparse_spec(raw: &str) -> Result<SparseIndexSp
         }
         _ => {
             return Err(Error::InvalidArgument(
-                "invalid sparse tokenizer (expected unicode or pretokenized)",
+                "invalid sparse tokenizer (expected unicode or pretokenized)".into(),
             ));
         }
     };
@@ -123,7 +123,7 @@ pub(in crate::table_cmd) fn parse_sparse_spec(raw: &str) -> Result<SparseIndexSp
         "dot" | "dot_product" | "dotproduct" => SparseMetric::DotProduct,
         _ => {
             return Err(Error::InvalidArgument(
-                "invalid sparse metric (expected bm25 or dot)",
+                "invalid sparse metric (expected bm25 or dot)".into(),
             ));
         }
     };
@@ -139,7 +139,7 @@ pub(in crate::table_cmd) fn parse_payload_spec(raw: &str) -> Result<PayloadIndex
     let parts: Vec<&str> = raw.split(':').collect();
     if parts.len() != 3 {
         return Err(Error::InvalidArgument(
-            "payload spec must be <name:attr:keyword|numeric|bool|tagset>",
+            "payload spec must be <name:attr:keyword|numeric|bool|tagset>".into(),
         ));
     }
     let field_type = match parts[2].trim().to_ascii_lowercase().as_str() {
@@ -149,7 +149,7 @@ pub(in crate::table_cmd) fn parse_payload_spec(raw: &str) -> Result<PayloadIndex
         "tagset" | "tag_set" => PayloadFieldType::TagSet,
         _ => {
             return Err(Error::InvalidArgument(
-                "invalid payload field type (expected keyword, numeric, bool, or tagset)",
+                "invalid payload field type (expected keyword, numeric, bool, or tagset)".into(),
             ));
         }
     };
@@ -164,7 +164,8 @@ pub(in crate::table_cmd) fn parse_multivec_spec(raw: &str) -> Result<MultiVector
     let parts: Vec<&str> = raw.split(':').collect();
     if parts.len() < 3 || parts.len() > 5 {
         return Err(Error::InvalidArgument(
-            "multivec spec must be <name:attr:dim[:cosine|dot|l2][:float32|float16|int8|rabitq4]>",
+            "multivec spec must be <name:attr:dim[:cosine|dot|l2][:float32|float16|int8|rabitq4]>"
+                .into(),
         ));
     }
     let dimensions = parts[2]
@@ -197,7 +198,7 @@ fn parse_metric(raw: &str) -> Result<DistanceMetric> {
         "dot" => Ok(DistanceMetric::Dot),
         "l2" => Ok(DistanceMetric::L2),
         _ => Err(Error::InvalidArgument(
-            "invalid metric (expected cosine, dot, or l2)",
+            "invalid metric (expected cosine, dot, or l2)".into(),
         )),
     }
 }
@@ -209,7 +210,7 @@ fn parse_quant(raw: &str) -> Result<QuantizationKind> {
         "int8" | "int8scalar" => Ok(QuantizationKind::Int8Scalar),
         "rabitq4" => Ok(QuantizationKind::RaBitQ4),
         _ => Err(Error::InvalidArgument(
-            "invalid quantization/compression (expected float32, float16, int8, or rabitq4)",
+            "invalid quantization/compression (expected float32, float16, int8, or rabitq4)".into(),
         )),
     }
 }

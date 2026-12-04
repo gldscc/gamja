@@ -59,10 +59,10 @@ fn is_obfuscated_numeric_host(host: &str) -> bool {
 fn validate_port_str(port_str: &str) -> Result<()> {
     let port: u16 = port_str
         .parse()
-        .map_err(|_| Error::InvalidArgument("invalid port in embed endpoint_url"))?;
+        .map_err(|_| Error::InvalidArgument("invalid port in embed endpoint_url".into()))?;
     if port == 0 {
         return Err(Error::InvalidArgument(
-            "embed endpoint_url port must be nonzero",
+            "embed endpoint_url port must be nonzero".into(),
         ));
     }
     Ok(())
@@ -71,13 +71,13 @@ fn validate_port_str(port_str: &str) -> Result<()> {
 fn parse_authority_host(authority: &str) -> Result<&str> {
     if authority.is_empty() || authority.contains('@') {
         return Err(Error::InvalidArgument(
-            "embed endpoint_url must not be empty or contain embedded credentials",
+            "embed endpoint_url must not be empty or contain embedded credentials".into(),
         ));
     }
     if let Some(rest) = authority.strip_prefix('[') {
         let Some(end) = rest.find(']') else {
             return Err(Error::InvalidArgument(
-                "malformed IPv6 host in embed endpoint_url",
+                "malformed IPv6 host in embed endpoint_url".into(),
             ));
         };
         let host = &rest[..end];
@@ -85,7 +85,7 @@ fn parse_authority_host(authority: &str) -> Result<&str> {
         if !after.is_empty() {
             let Some(port_str) = after.strip_prefix(':') else {
                 return Err(Error::InvalidArgument(
-                    "invalid port separator in embed endpoint_url",
+                    "invalid port separator in embed endpoint_url".into(),
                 ));
             };
             validate_port_str(port_str)?;
@@ -95,7 +95,7 @@ fn parse_authority_host(authority: &str) -> Result<&str> {
     if let Some((host, port_str)) = authority.rsplit_once(':') {
         if host.contains(':') {
             return Err(Error::InvalidArgument(
-                "unbracketed IPv6 host in embed endpoint_url",
+                "unbracketed IPv6 host in embed endpoint_url".into(),
             ));
         }
         validate_port_str(port_str)?;
@@ -112,7 +112,7 @@ pub fn validate_embed_url(url: &str, allow_local_loopback: bool) -> Result<()> {
         || url.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(Error::InvalidArgument(
-            "embed endpoint_url must be 1..=2048 non-whitespace bytes",
+            "embed endpoint_url must be 1..=2048 non-whitespace bytes".into(),
         ));
     }
     let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
@@ -121,7 +121,7 @@ pub fn validate_embed_url(url: &str, allow_local_loopback: bool) -> Result<()> {
         (false, r)
     } else {
         return Err(Error::InvalidArgument(
-            "embed endpoint_url must use https:// or http:// scheme",
+            "embed endpoint_url must use https:// or http:// scheme".into(),
         ));
     };
 
@@ -129,12 +129,14 @@ pub fn validate_embed_url(url: &str, allow_local_loopback: bool) -> Result<()> {
     let host = parse_authority_host(&rest[..authority_end])?;
     if host.is_empty() {
         return Err(Error::InvalidArgument(
-            "embed endpoint_url host must be non-empty",
+            "embed endpoint_url host must be non-empty".into(),
         ));
     }
     let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
     if host_lower.is_empty() {
-        return Err(Error::InvalidArgument("embed endpoint_url host is invalid"));
+        return Err(Error::InvalidArgument(
+            "embed endpoint_url host is invalid".into(),
+        ));
     }
 
     if let Ok(ip) = host_lower.parse::<IpAddr>() {
@@ -147,7 +149,7 @@ pub fn validate_embed_url(url: &str, allow_local_loopback: bool) -> Result<()> {
         if is_loopback {
             if !allow_local_loopback {
                 return Err(Error::InvalidArgument(
-                    "loopback embed endpoint requires allow_local_loopback=true",
+                    "loopback embed endpoint requires allow_local_loopback=true".into(),
                 ));
             }
             return Ok(());
@@ -158,12 +160,12 @@ pub fn validate_embed_url(url: &str, allow_local_loopback: bool) -> Result<()> {
         };
         if forbidden {
             return Err(Error::InvalidArgument(
-                "embed endpoint_url targets a forbidden private/link-local/unspecified IP",
+                "embed endpoint_url targets a forbidden private/link-local/unspecified IP".into(),
             ));
         }
         if !is_https {
             return Err(Error::InvalidArgument(
-                "public embed endpoint_url requires https://",
+                "public embed endpoint_url requires https://".into(),
             ));
         }
         return Ok(());
@@ -172,7 +174,7 @@ pub fn validate_embed_url(url: &str, allow_local_loopback: bool) -> Result<()> {
     if host_lower == "localhost" {
         if !allow_local_loopback {
             return Err(Error::InvalidArgument(
-                "localhost embed endpoint requires allow_local_loopback=true",
+                "localhost embed endpoint requires allow_local_loopback=true".into(),
             ));
         }
         return Ok(());
@@ -184,12 +186,12 @@ pub fn validate_embed_url(url: &str, allow_local_loopback: bool) -> Result<()> {
         || is_obfuscated_numeric_host(&host_lower)
     {
         return Err(Error::InvalidArgument(
-            "embed endpoint_url rejects internal, single-label, or obfuscated hosts",
+            "embed endpoint_url rejects internal, single-label, or obfuscated hosts".into(),
         ));
     }
     if !is_https {
         return Err(Error::InvalidArgument(
-            "public embed endpoint_url requires https://",
+            "public embed endpoint_url requires https://".into(),
         ));
     }
     Ok(())

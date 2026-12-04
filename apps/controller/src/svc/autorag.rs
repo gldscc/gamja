@@ -143,7 +143,7 @@ impl<'a> AutoRagService<'a> {
         limit: usize,
     ) -> Result<AutoRagDlqReplayReport> {
         if limit == 0 {
-            return Err(Error::InvalidArgument("replay limit must be >= 1"));
+            return Err(Error::InvalidArgument("replay limit must be >= 1".into()));
         }
         self.ctx.require_leader()?;
         let before = self.list_dlq(policy_id)?;

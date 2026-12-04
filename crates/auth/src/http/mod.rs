@@ -1,6 +1,7 @@
 //! Bounded HTTP/1 management and STS endpoint. TLS terminates at an explicit trusted proxy.
 pub mod console;
 mod containers;
+mod denial;
 #[cfg(test)]
 mod proxy_tests;
 mod registry;
@@ -11,6 +12,7 @@ mod user;
 mod webdav;
 mod wire;
 
+pub use denial::{QUARANTINE_STATUS, gateway_denial, quarantine_denial};
 pub(crate) use wire::{form, iso8601};
 
 /// Boxed streaming HTTP response body returned by [`Authority::handle_http_request`].
@@ -71,15 +73,12 @@ impl Authority {
                     && self.config.network.trusted_proxy_cidrs.is_empty()))
         {
             return Err(Error::InvalidArgument(
-                "nonloopback authority listener requires HTTPS origin and trusted proxy networks",
+                "nonloopback authority listener requires HTTPS origin and trusted proxy networks"
+                    .into(),
             ));
         }
-        let listener = TcpListener::bind(address)
-            .await
-            .map_err(|e| Error::Backend(Box::new(e)))?;
-        let address = listener
-            .local_addr()
-            .map_err(|e| Error::Backend(Box::new(e)))?;
+        let listener = TcpListener::bind(address).await.map_err(Error::backend)?;
+        let address = listener.local_addr().map_err(Error::backend)?;
         let (stop, mut stopping) = watch::channel(false);
         let slots = Arc::new(Semaphore::new(32));
         let task = tokio::spawn(async move {
@@ -196,18 +195,8 @@ impl Authority {
                 if sts {
                     return sts_error(&error);
                 }
-                if crate::quarantine::QuarantineSet::is_quarantine_error(&error) {
-                    return text(403, contracts::QUARANTINED_MSG);
-                }
-                let status = error.http_status();
-                text(
-                    status,
-                    if status == 503 {
-                        "authority unavailable"
-                    } else {
-                        "request denied"
-                    },
-                )
+                let (status, message) = gateway_denial(&error);
+                text(status, message)
             }
         }
     }
@@ -359,19 +348,21 @@ impl Authority {
         let console = self.config.ports.console.as_ref().ok_or(Error::NotFound)?;
         let bytes = body(request).await?;
         if bytes.len() > 4096 {
-            return Err(Error::InvalidArgument("management request exceeds4KiB"));
+            return Err(Error::InvalidArgument(
+                "management request exceeds4KiB".into(),
+            ));
         }
         if self.has_rbac() {
             let access = self.session_access(cookie, Some(csrf)).await?;
             let request: serde_json::Value = serde_json::from_slice(&bytes)
-                .map_err(|_| Error::InvalidArgument("invalid operation request"))?;
+                .map_err(|_| Error::InvalidArgument("invalid operation request".into()))?;
             let group =
                 self.config
                     .providers
                     .console_group
                     .as_deref()
                     .ok_or(Error::InvalidArgument(
-                        "console group binding required for RBAC",
+                        "console group binding required for RBAC".into(),
                     ))?;
             let command = &request["command"];
             let (resource, action, object) = crate::rbac::operation(
@@ -379,7 +370,9 @@ impl Authority {
                 group,
                 command["device"].as_u64(),
             )
-            .ok_or(Error::InvalidArgument("unknown operation permission"))?;
+            .ok_or(Error::InvalidArgument(
+                "unknown operation permission".into(),
+            ))?;
             if !access.resource(resource, action, &object) {
                 return Err(Error::Unauthorized);
             }
@@ -405,11 +398,13 @@ impl Authority {
         let console = self.config.ports.console.as_ref().ok_or(Error::NotFound)?;
         let bytes = body(request).await?;
         if bytes.len() > 16 * 1024 {
-            return Err(Error::InvalidArgument("admin op request exceeds 16 KiB"));
+            return Err(Error::InvalidArgument(
+                "admin op request exceeds 16 KiB".into(),
+            ));
         }
         if self.has_rbac() {
             let parsed: serde_json::Value = serde_json::from_slice(&bytes)
-                .map_err(|_| Error::InvalidArgument("invalid admin op request JSON"))?;
+                .map_err(|_| Error::InvalidArgument("invalid admin op request JSON".into()))?;
             let op = &parsed["op"];
             let action_name = op["action"].as_str().unwrap_or("");
             let target = op["target_node_id"]
@@ -418,7 +413,7 @@ impl Authority {
                 .or(self.config.providers.console_group.as_deref())
                 .unwrap_or("*");
             let (resource, action, object) = crate::rbac::operation(action_name, target, None)
-                .ok_or(Error::InvalidArgument("unknown admin operation"))?;
+                .ok_or(Error::InvalidArgument("unknown admin operation".into()))?;
             if !access.resource(resource, action, &object) {
                 return Err(Error::Unauthorized);
             }
@@ -456,7 +451,7 @@ fn validate_http_route_request<B>(
         8192
     };
     if query.len() > max_query {
-        return Err(Error::InvalidArgument("query too long"));
+        return Err(Error::InvalidArgument("query too long".into()));
     }
     let service_account_mutation = matches!(*method, http::Method::PATCH | http::Method::DELETE)
         && (path == "/auth/service-accounts" || path.starts_with("/auth/service-accounts/"));

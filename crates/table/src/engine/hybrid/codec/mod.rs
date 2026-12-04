@@ -112,7 +112,7 @@ fn require_type(
     msg: &'static str,
 ) -> Result<()> {
     if lookup_field_type(schema, attr)? != expected {
-        return Err(Error::InvalidArgument(msg));
+        return Err(Error::InvalidArgument(msg.into()));
     }
     Ok(())
 }
@@ -124,7 +124,7 @@ fn lookup_field_type(schema: &TableSchema, attribute: &str) -> Result<CType> {
         .find(|p| p.attribute == attribute)
         .map(|p| p.field_type)
         .ok_or(Error::InvalidArgument(
-            "payload filter references unindexed attribute",
+            "payload filter references unindexed attribute".into(),
         ))
 }
 
@@ -134,13 +134,15 @@ fn convert_query_value(ftype: CType, value: &CVal) -> Result<VQVal> {
         (CType::Numeric, CVal::Int(i)) => Ok(VQVal::Numeric(*i as f64)),
         (CType::Numeric, CVal::Float(f)) => {
             if !f.is_finite() {
-                return Err(Error::InvalidArgument("payload float value must be finite"));
+                return Err(Error::InvalidArgument(
+                    "payload float value must be finite".into(),
+                ));
             }
             Ok(VQVal::Numeric(*f))
         }
         (CType::Bool, CVal::Bool(b)) => Ok(VQVal::Bool(*b)),
         _ => Err(Error::InvalidArgument(
-            "payload predicate value type does not match PayloadIndexSpec",
+            "payload predicate value type does not match PayloadIndexSpec".into(),
         )),
     }
 }

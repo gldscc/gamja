@@ -9,7 +9,9 @@ use crate::{
     },
     keys,
 };
-use contracts::table::{TableId, TableSchema, decode_table_schema, encode_table_schema};
+use contracts::table::{
+    TableConflict, TableId, TableSchema, decode_table_schema, encode_table_schema,
+};
 use model::{Error, Result};
 
 struct DeleteTablePlan {
@@ -50,7 +52,7 @@ impl TableEngine {
             let _ddl_guard = self.schema_catalog.lock_ddl();
             self.execute_write_tx(schema.id, &ctx, |tx| {
                 if tx.get(&global_id_key)?.is_some() || tx.get(&global_name_key)?.is_some() {
-                    return Err(Error::Conflict("table id or name already exists".into()));
+                    return Err(TableConflict::TableAlreadyExists.into());
                 }
                 tx.put(&global_id_key, &encoded)?;
                 tx.put(&global_name_key, &id_bytes)?;

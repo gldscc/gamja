@@ -116,7 +116,7 @@ impl Kubernetes {
     pub fn new(origin: &str, ca: &Path, token: PathBuf) -> Result<Self> {
         let api: Uri = origin
             .parse()
-            .map_err(|_| Error::InvalidArgument("invalid Kubernetes API origin"))?;
+            .map_err(|_| Error::InvalidArgument("invalid Kubernetes API origin".into()))?;
         if api.scheme_str() != Some("https")
             || api.path() != "/"
             || api.query().is_some()
@@ -126,7 +126,7 @@ impl Kubernetes {
             || !token.is_absolute()
         {
             return Err(Error::InvalidArgument(
-                "Kubernetes API must have an HTTPS origin and absolute token path",
+                "Kubernetes API must have an HTTPS origin and absolute token path".into(),
             ));
         }
         Ok(Self {
@@ -146,7 +146,9 @@ impl Kubernetes {
 
     pub fn node(&self, name: &str) -> Result<Node> {
         if !super::worker_name(name) {
-            return Err(Error::InvalidArgument("invalid Kubernetes worker name"));
+            return Err(Error::InvalidArgument(
+                "invalid Kubernetes worker name".into(),
+            ));
         }
         self.session()?.get(
             &format!("/api/v1/nodes/{name}"),
@@ -199,11 +201,11 @@ impl Kubernetes {
             {"op":"test", "path":"/metadata/uid", "value": node.metadata.uid},
             {"op":"test", "path":"/metadata/resourceVersion", "value": node.metadata.resource_version},
             {"op":"add", "path":"/spec/taints", "value":node.spec.taints}
-        ])).map_err(|_| Error::InvalidArgument("invalid out-of-service patch"))?;
+        ])).map_err(|_| Error::InvalidArgument("invalid out-of-service patch".into()))?;
         let session = self.session()?;
         let uri: Uri = format!("{}/api/v1/nodes/{name}", self.origin)
             .parse()
-            .map_err(|_| Error::InvalidArgument("invalid Kubernetes worker URI"))?;
+            .map_err(|_| Error::InvalidArgument("invalid Kubernetes worker URI".into()))?;
         let response = self.agent.send(
             Method::PATCH,
             &uri,
@@ -232,7 +234,7 @@ impl Session<'_> {
     ) -> Result<T> {
         let uri: Uri = format!("{}{path}", self.api.origin)
             .parse()
-            .map_err(|_| Error::InvalidArgument("invalid Kubernetes request URI"))?;
+            .map_err(|_| Error::InvalidArgument("invalid Kubernetes request URI".into()))?;
         let response =
             self.api
                 .agent
@@ -259,7 +261,7 @@ impl Session<'_> {
         }
         let uri: Uri = url
             .parse()
-            .map_err(|_| Error::InvalidArgument("invalid Kubernetes list URI"))?;
+            .map_err(|_| Error::InvalidArgument("invalid Kubernetes list URI".into()))?;
         let response =
             self.api
                 .agent

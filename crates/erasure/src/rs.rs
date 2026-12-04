@@ -60,17 +60,19 @@ impl ReedSolomon {
     /// `data_shards + parity_shards <= 255`.
     pub fn new(data_shards: usize, parity_shards: usize) -> Result<Self> {
         if data_shards == 0 {
-            return Err(Error::InvalidArgument("RS data_shards must be >= 1"));
+            return Err(Error::InvalidArgument("RS data_shards must be >= 1".into()));
         }
         if parity_shards == 0 {
-            return Err(Error::InvalidArgument("RS parity_shards must be >= 1"));
+            return Err(Error::InvalidArgument(
+                "RS parity_shards must be >= 1".into(),
+            ));
         }
         let total = data_shards
             .checked_add(parity_shards)
-            .ok_or(Error::InvalidArgument("RS shard count overflow"))?;
+            .ok_or(Error::InvalidArgument("RS shard count overflow".into()))?;
         if total > 255 {
             return Err(Error::InvalidArgument(
-                "RS data_shards + parity_shards must be <= 255",
+                "RS data_shards + parity_shards must be <= 255".into(),
             ));
         }
 
@@ -144,10 +146,14 @@ impl ReedSolomon {
         allow_parallel: bool,
     ) -> Result<()> {
         if data.len() != self.data_shards {
-            return Err(Error::InvalidArgument("RS data shard count mismatch"));
+            return Err(Error::InvalidArgument(
+                "RS data shard count mismatch".into(),
+            ));
         }
         if parity.len() != self.parity_shards {
-            return Err(Error::InvalidArgument("RS parity shard count mismatch"));
+            return Err(Error::InvalidArgument(
+                "RS parity shard count mismatch".into(),
+            ));
         }
 
         let shard_len = data[0].as_ref().len();
@@ -155,7 +161,7 @@ impl ReedSolomon {
             || parity.iter_mut().any(|p| p.as_mut().len() != shard_len)
         {
             return Err(Error::InvalidArgument(
-                "all RS shards must have equal length",
+                "all RS shards must have equal length".into(),
             ));
         }
         if shard_len == 0 {
@@ -210,7 +216,9 @@ impl ReedSolomon {
     pub fn plan_reconstruct(&self, present: &[bool]) -> Result<RsDecodePlan> {
         let total = self.total_shards();
         if present.len() != total {
-            return Err(Error::InvalidArgument("RS presence bitmap length mismatch"));
+            return Err(Error::InvalidArgument(
+                "RS presence bitmap length mismatch".into(),
+            ));
         }
 
         let mut missing_data = Vec::new();
@@ -247,13 +255,16 @@ impl ReedSolomon {
 
         let t = missing_data.len();
         if t > present_parity.len() {
-            return Err(Error::Corruption(format!(
-                "insufficient surviving shards for RS({}, {}): need {}, have {}",
-                self.data_shards,
-                self.parity_shards,
-                self.data_shards,
-                present_data.len() + present_parity.len(),
-            )));
+            return Err(Error::Corruption(
+                format!(
+                    "insufficient surviving shards for RS({}, {}): need {}, have {}",
+                    self.data_shards,
+                    self.parity_shards,
+                    self.data_shards,
+                    present_data.len() + present_parity.len(),
+                )
+                .into(),
+            ));
         }
 
         if t == 0 {
@@ -280,10 +291,13 @@ impl ReedSolomon {
         }
 
         let inv = invert_square(&sub, t).ok_or_else(|| {
-            Error::Corruption(format!(
-                "singular RS({}, {}) decode submatrix",
-                self.data_shards, self.parity_shards
-            ))
+            Error::Corruption(
+                format!(
+                    "singular RS({}, {}) decode submatrix",
+                    self.data_shards, self.parity_shards
+                )
+                .into(),
+            )
         })?;
 
         let mut source_shards = Vec::with_capacity(self.data_shards);
@@ -361,17 +375,19 @@ impl ReedSolomon {
     ) -> Result<()> {
         if plan.data_shards != self.data_shards || plan.parity_shards != self.parity_shards {
             return Err(Error::InvalidArgument(
-                "RS decode plan does not match codec parameters",
+                "RS decode plan does not match codec parameters".into(),
             ));
         }
         if shards.len() != self.total_shards() {
-            return Err(Error::InvalidArgument("RS shard buffer count mismatch"));
+            return Err(Error::InvalidArgument(
+                "RS shard buffer count mismatch".into(),
+            ));
         }
 
         let shard_len = shards[0].as_mut().len();
         if shards.iter_mut().any(|s| s.as_mut().len() != shard_len) {
             return Err(Error::InvalidArgument(
-                "all RS shards must have equal length",
+                "all RS shards must have equal length".into(),
             ));
         }
         if shard_len == 0 || (plan.missing_data.is_empty() && plan.missing_parity.is_empty()) {

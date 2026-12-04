@@ -28,10 +28,12 @@ impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
     ) -> Result<CommittedObject> {
         let end = offset
             .checked_add(length)
-            .ok_or(Error::InvalidArgument("read range overflow"))?;
+            .ok_or(Error::InvalidArgument("read range overflow".into()))?;
         let object = self.head(dataset, key)?;
         if end > object.receipt.logical_bytes {
-            return Err(Error::InvalidArgument("read range exceeds object size"));
+            return Err(Error::InvalidArgument(
+                "read range exceeds object size".into(),
+            ));
         }
         self.blob
             .read_range(&object.receipt, offset, length, output)?;

@@ -22,7 +22,7 @@ impl Authority {
                 kind: match field(&fields, "kind")? {
                     "bucket" => contracts::containers::Kind::Bucket,
                     "share" => contracts::containers::Kind::Share,
-                    _ => return Err(Error::InvalidArgument("invalid upload namespace")),
+                    _ => return Err(Error::InvalidArgument("invalid upload namespace".into())),
                 },
                 share: field(&fields, "share")?.into(),
                 path: field(&fields, "path")?.into(),
@@ -42,13 +42,13 @@ impl Authority {
         let fields = form(request.uri().query().unwrap_or("").as_bytes())?;
         let number = field(&fields, "number")?
             .parse()
-            .map_err(|_| Error::InvalidArgument("invalid upload part number"))?;
+            .map_err(|_| Error::InvalidArgument("invalid upload part number".into()))?;
         let length = request
             .headers()
             .get("content-length")
             .and_then(|h| h.to_str().ok())
             .and_then(|n| n.parse::<u64>().ok())
-            .ok_or(Error::InvalidArgument("Content-Length required"))?;
+            .ok_or(Error::InvalidArgument("Content-Length required".into()))?;
         if length > 5 * 1024 * 1024 * 1024 {
             return Ok(text(413, "part exceeds limit"));
         }
@@ -57,7 +57,7 @@ impl Authority {
             .get("x-content-sha256")
             .and_then(|v| v.to_str().ok())
             .filter(|s| s.len() <= 64)
-            .ok_or(Error::InvalidArgument("SHA-256 required"))?
+            .ok_or(Error::InvalidArgument("SHA-256 required".into()))?
             .to_owned();
         let _transfer = self
             .file_slots
@@ -75,13 +75,15 @@ impl Authority {
     async fn upload_access(&self, q: &Command, cookie: &str, csrf: &str) -> Result<String> {
         if q.path.len() > 4096 || q.path.contains('\0') || q.share.is_empty() || q.share.len() > 128
         {
-            return Err(Error::InvalidArgument("invalid upload target"));
+            return Err(Error::InvalidArgument("invalid upload target".into()));
         }
         if q.id.as_ref().is_some_and(|s| s.len() > 128)
             || q.after.as_ref().is_some_and(|s| s.len() > 5600)
             || q.expected_version.as_ref().is_some_and(|s| s.len() > 128)
         {
-            return Err(Error::InvalidArgument("upload metadata exceeds bounds"));
+            return Err(Error::InvalidArgument(
+                "upload metadata exceeds bounds".into(),
+            ));
         }
         let space = if q.kind == contracts::containers::Kind::Bucket {
             Space::Objects

@@ -1,10 +1,7 @@
 #![forbid(unsafe_code)]
 //! [`FilesMetaPort`] implementation for [`ProjectedFilesAdapter`].
 
-use super::{
-    ProjectedFilesAdapter, STREAM_CHUNK_BYTES,
-    helpers::{map_proj_error, to_file_attributes},
-};
+use super::{ProjectedFilesAdapter, STREAM_CHUNK_BYTES, helpers::to_file_attributes};
 use crate::{
     files::{
         DirPage, EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError,
@@ -34,7 +31,7 @@ impl ProjectedFilesAdapter {
                     &zeros[..take],
                     ProjectionActor::new(&self.principal, &self.roles),
                 )
-                .map_err(map_proj_error)?;
+                .map_err(FilesError::from)?;
             pos = pos
                 .checked_add(wrote)
                 .ok_or_else(|| FilesError::invalid("projected size overflow"))?;
@@ -58,7 +55,7 @@ impl FilesMetaPort for ProjectedFilesAdapter {
         let node = self
             .port
             .getattr(&self.projection_id, inode, &self.principal, &self.roles)
-            .map_err(map_proj_error)?;
+            .map_err(FilesError::from)?;
         Ok(to_file_attributes(&node))
     }
 
@@ -76,7 +73,7 @@ impl FilesMetaPort for ProjectedFilesAdapter {
         let node = self
             .port
             .getattr(&self.projection_id, inode, &self.principal, &self.roles)
-            .map_err(map_proj_error)?;
+            .map_err(FilesError::from)?;
         Ok(node.parent_inode)
     }
 
@@ -122,7 +119,7 @@ impl FilesMetaPort for ProjectedFilesAdapter {
                     &self.principal,
                     &self.roles,
                 )
-                .map_err(map_proj_error)?,
+                .map_err(FilesError::from)?,
             FileKind::Directory => self
                 .port
                 .mkdir_overlay(
@@ -133,7 +130,7 @@ impl FilesMetaPort for ProjectedFilesAdapter {
                     &self.principal,
                     &self.roles,
                 )
-                .map_err(map_proj_error)?,
+                .map_err(FilesError::from)?,
             FileKind::Symlink => {
                 return Err(FilesError::invalid(
                     "symlinks are not supported in projected overlays",
@@ -153,7 +150,7 @@ impl FilesMetaPort for ProjectedFilesAdapter {
                 &self.principal,
                 &self.roles,
             )
-            .map_err(map_proj_error)
+            .map_err(FilesError::from)
     }
 
     fn remove_checked(
@@ -175,7 +172,7 @@ impl FilesMetaPort for ProjectedFilesAdapter {
                 &self.principal,
                 &self.roles,
             )
-            .map_err(map_proj_error)
+            .map_err(FilesError::from)
     }
 
     fn rename(
@@ -195,7 +192,7 @@ impl FilesMetaPort for ProjectedFilesAdapter {
                 target,
                 ProjectionActor::new(&self.principal, &self.roles),
             )
-            .map_err(map_proj_error)
+            .map_err(FilesError::from)
     }
 
     fn rename_checked(
@@ -222,7 +219,7 @@ impl FilesMetaPort for ProjectedFilesAdapter {
                 target,
                 ProjectionActor::new(&self.principal, &self.roles),
             )
-            .map_err(map_proj_error)
+            .map_err(FilesError::from)
     }
 
     fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> FilesResult<()> {

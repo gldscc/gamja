@@ -38,18 +38,18 @@ pub fn apply_update(
 
     let mut evaluated_adds = Vec::with_capacity(plan.adds.len());
     for action in &plan.adds {
-        let delta = values
-            .get(&action.value)
-            .ok_or(Error::InvalidArgument("missing :value in ADD action"))?;
+        let delta = values.get(&action.value).ok_or(Error::InvalidArgument(
+            "missing :value in ADD action".into(),
+        ))?;
         let next_val = compute_add_value(resolve_path(&working, &action.path), delta)?;
         evaluated_adds.push((&action.path, next_val));
     }
 
     let mut evaluated_deletes = Vec::with_capacity(plan.deletes.len());
     for action in &plan.deletes {
-        let subset = values
-            .get(&action.value)
-            .ok_or(Error::InvalidArgument("missing :value in DELETE action"))?;
+        let subset = values.get(&action.value).ok_or(Error::InvalidArgument(
+            "missing :value in DELETE action".into(),
+        ))?;
         let next_val = compute_delete_value(resolve_path(&working, &action.path), subset)?;
         evaluated_deletes.push((&action.path, next_val));
     }
@@ -104,7 +104,7 @@ pub fn compute_put_delete_return(
         ReturnValues::AllOld => Ok(old_item.cloned()),
         ReturnValues::AllNew => Ok(new_item.cloned()),
         ReturnValues::UpdatedOld | ReturnValues::UpdatedNew => Err(Error::InvalidArgument(
-            "UpdatedOld and UpdatedNew are only supported for UpdateItem",
+            "UpdatedOld and UpdatedNew are only supported for UpdateItem".into(),
         )),
     }
 }
@@ -173,7 +173,7 @@ fn reject_key_mutation(plan: &UpdatePlan, schema: &KeySchema) -> Result<()> {
             && (top == schema.partition_key.name || sk_name == Some(top))
         {
             return Err(Error::InvalidArgument(
-                "update expression cannot modify primary key attributes",
+                "update expression cannot modify primary key attributes".into(),
             ));
         }
         Ok(())
@@ -203,13 +203,12 @@ fn eval_update_value(
             resolve_path(item, path)
                 .cloned()
                 .ok_or(Error::InvalidArgument(
-                    "referenced path in update expression does not exist",
+                    "referenced path in update expression does not exist".into(),
                 ))
         }
-        UpdateValueExpr::Value(name) => values
-            .get(name)
-            .cloned()
-            .ok_or(Error::InvalidArgument("missing expression attribute value")),
+        UpdateValueExpr::Value(name) => values.get(name).cloned().ok_or(Error::InvalidArgument(
+            "missing expression attribute value".into(),
+        )),
         UpdateValueExpr::IfNotExists { path, fallback } => {
             if let Some(existing) = resolve_path(item, path) {
                 Ok(existing.clone())
@@ -226,7 +225,7 @@ fn eval_update_value(
                     Ok(AttributeValue::L(la))
                 }
                 _ => Err(Error::InvalidArgument(
-                    "list_append operands must both be lists",
+                    "list_append operands must both be lists".into(),
                 )),
             }
         }
@@ -271,11 +270,11 @@ fn eval_number_cow<'a>(
 ) -> Result<Cow<'a, str>> {
     let borrowed = match expr {
         UpdateValueExpr::Path(path) => resolve_path(item, path).ok_or(Error::InvalidArgument(
-            "referenced path in update expression does not exist",
+            "referenced path in update expression does not exist".into(),
         ))?,
-        UpdateValueExpr::Value(name) => values
-            .get(name)
-            .ok_or(Error::InvalidArgument("missing expression attribute value"))?,
+        UpdateValueExpr::Value(name) => values.get(name).ok_or(Error::InvalidArgument(
+            "missing expression attribute value".into(),
+        ))?,
         UpdateValueExpr::IfNotExists { path, fallback } => match resolve_path(item, path) {
             Some(existing) => existing,
             None => return eval_number_cow(fallback, item, values, type_err),
@@ -283,13 +282,13 @@ fn eval_number_cow<'a>(
         _ => {
             return match eval_update_value(expr, item, values)? {
                 AttributeValue::N(n) => Ok(Cow::Owned(n)),
-                _ => Err(Error::InvalidArgument(type_err)),
+                _ => Err(Error::InvalidArgument(type_err.into())),
             };
         }
     };
     match borrowed {
         AttributeValue::N(n) => Ok(Cow::Borrowed(n.as_str())),
-        _ => Err(Error::InvalidArgument(type_err)),
+        _ => Err(Error::InvalidArgument(type_err.into())),
     }
 }
 
@@ -343,7 +342,7 @@ fn compute_add_value(
             Ok(AttributeValue::Ns(merged))
         }
         _ => Err(Error::InvalidArgument(
-            "ADD is only supported for matching Number or Set attribute types",
+            "ADD is only supported for matching Number or Set attribute types".into(),
         )),
     }
 }
@@ -379,18 +378,18 @@ fn compute_delete_value(
             Ok(Some((!next.is_empty()).then_some(AttributeValue::Ns(next))))
         }
         _ => Err(Error::InvalidArgument(
-            "DELETE is only supported for matching Set attribute types",
+            "DELETE is only supported for matching Set attribute types".into(),
         )),
     }
 }
 
 fn set_at_path(item: &mut Item, path: &AttrPath, val: AttributeValue) -> Result<()> {
     let Some((first, rest)) = path.0.split_first() else {
-        return Err(Error::InvalidArgument("empty update path"));
+        return Err(Error::InvalidArgument("empty update path".into()));
     };
     let PathSegment::Attr(name) = first else {
         return Err(Error::InvalidArgument(
-            "update path must start with attribute",
+            "update path must start with attribute".into(),
         ));
     };
     if rest.is_empty() {
@@ -402,7 +401,7 @@ fn set_at_path(item: &mut Item, path: &AttrPath, val: AttributeValue) -> Result<
         return Ok(());
     }
     let child = item.get_mut(name).ok_or(Error::InvalidArgument(
-        "document path provided in update expression is invalid for update",
+        "document path provided in update expression is invalid for update".into(),
     ))?;
     set_nested(child, rest, val)
 }
@@ -426,7 +425,7 @@ fn set_nested(
                 Ok(())
             } else {
                 let next = map.get_mut(name).ok_or(Error::InvalidArgument(
-                    "document path provided in update expression is invalid for update",
+                    "document path provided in update expression is invalid for update".into(),
                 ))?;
                 set_nested(next, rest, val)
             }
@@ -441,13 +440,13 @@ fn set_nested(
                 Ok(())
             } else {
                 let next = list.get_mut(*idx).ok_or(Error::InvalidArgument(
-                    "list index out of bounds in update path",
+                    "list index out of bounds in update path".into(),
                 ))?;
                 set_nested(next, rest, val)
             }
         }
         _ => Err(Error::InvalidArgument(
-            "document path provided in update expression is invalid for update",
+            "document path provided in update expression is invalid for update".into(),
         )),
     }
 }
@@ -458,7 +457,7 @@ fn remove_at_path(item: &mut Item, path: &AttrPath) -> Result<()> {
     };
     let PathSegment::Attr(name) = first else {
         return Err(Error::InvalidArgument(
-            "remove path must start with attribute",
+            "remove path must start with attribute".into(),
         ));
     };
     if rest.is_empty() {

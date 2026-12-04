@@ -52,7 +52,7 @@ pub(super) fn cmd_repl(
     format: OutputFormat,
 ) -> Result<()> {
     let [sub_os, rest @ ..] = args else {
-        return Err(Error::InvalidArgument(REPL_USAGE));
+        return Err(Error::InvalidArgument(REPL_USAGE.into()));
     };
     match text(sub_os)? {
         "status" => cmd_repl_status(conn, rest, format),
@@ -60,7 +60,7 @@ pub(super) fn cmd_repl(
         "step-down" => cmd_repl_step_down(conn, rest, format),
         "promote" => cmd_repl_promote(conn, rest, format),
         "force-recover" => cmd_repl_force_recover(conn, rest, format),
-        _ => Err(Error::InvalidArgument(REPL_USAGE)),
+        _ => Err(Error::InvalidArgument(REPL_USAGE.into())),
     }
 }
 
@@ -84,7 +84,7 @@ pub(super) fn cmd_gc(
 
 fn cmd_repl_status(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     if args.len() > 1 {
-        return Err(Error::InvalidArgument(REPL_USAGE));
+        return Err(Error::InvalidArgument(REPL_USAGE.into()));
     }
     match conn.connect_target()? {
         RemoteTarget::Controller(ctrl) => {
@@ -118,7 +118,7 @@ fn cmd_repl_reconcile(
     format: OutputFormat,
 ) -> Result<()> {
     let [node_os] = args else {
-        return Err(Error::InvalidArgument(REPL_USAGE));
+        return Err(Error::InvalidArgument(REPL_USAGE.into()));
     };
     let target_node_id = parse_node_target(node_os)?;
     execute_admin_or_agent(
@@ -212,14 +212,14 @@ fn parse_node_action(action: &str) -> Result<NodeState> {
         "drain" => Ok(NodeState::Draining),
         "maintenance" => Ok(NodeState::Maintenance),
         _ => Err(Error::InvalidArgument(
-            "node action must be cordon, uncordon, drain, or maintenance",
+            "node action must be cordon, uncordon, drain, or maintenance".into(),
         )),
     }
 }
 
 fn parse_node_args(args: &[OsString]) -> Result<(String, NodeStateRequest)> {
     let [action_os, node_os, rest @ ..] = args else {
-        return Err(Error::InvalidArgument(NODE_USAGE));
+        return Err(Error::InvalidArgument(NODE_USAGE.into()));
     };
     let state = parse_node_action(text(action_os)?)?;
     let target_node_id = parse_node_target(node_os)?;
@@ -243,7 +243,7 @@ fn parse_replica_id(raw: &str) -> Result<ReplicaId> {
 
 fn parse_step_down_args(args: &[OsString]) -> Result<(String, StepDownRequest)> {
     let [node_os, group_os, term_os, rest @ ..] = args else {
-        return Err(Error::InvalidArgument(REPL_USAGE));
+        return Err(Error::InvalidArgument(REPL_USAGE.into()));
     };
     let target_node_id = parse_node_target(node_os)?;
     let group = parse_group_id(text(group_os)?)?;
@@ -252,11 +252,11 @@ fn parse_step_down_args(args: &[OsString]) -> Result<(String, StepDownRequest)> 
         [] => DEFAULT_STEP_DOWN_TIMEOUT_MS,
         [flag, ms] => {
             if text(flag)? != "--timeout-ms" {
-                return Err(Error::InvalidArgument("expected --timeout-ms <ms>"));
+                return Err(Error::InvalidArgument("expected --timeout-ms <ms>".into()));
             }
             number(ms)?
         }
-        _ => return Err(Error::InvalidArgument(REPL_STEP_DOWN_USAGE)),
+        _ => return Err(Error::InvalidArgument(REPL_STEP_DOWN_USAGE.into())),
     };
     Ok((
         target_node_id,
@@ -270,7 +270,7 @@ fn parse_step_down_args(args: &[OsString]) -> Result<(String, StepDownRequest)> 
 
 fn parse_promote_args(args: &[OsString]) -> Result<(String, PromoteTermRequest)> {
     let [node_os, group_os, term_os, min_order_os] = args else {
-        return Err(Error::InvalidArgument(REPL_USAGE));
+        return Err(Error::InvalidArgument(REPL_USAGE.into()));
     };
     let target_node_id = parse_node_target(node_os)?;
     let group = parse_group_id(text(group_os)?)?;
@@ -306,18 +306,18 @@ fn parse_force_recover_args(args: &[OsString], actor: String) -> Result<ForceRec
             }
             "--confirm-subquorum-recovery" => confirm_subquorum_recovery = true,
             "--reason" => reason = cursor.next_string("--reason requires a value")?,
-            _ => return Err(Error::InvalidArgument(REPL_FORCE_RECOVER_USAGE)),
+            _ => return Err(Error::InvalidArgument(REPL_FORCE_RECOVER_USAGE.into())),
         }
     }
     let group_id = group.ok_or(Error::InvalidArgument(
-        "force-recover requires --group <32-hex-group-id>",
+        "force-recover requires --group <32-hex-group-id>".into(),
     ))?;
     let target_replica = target.ok_or(Error::InvalidArgument(
-        "force-recover requires --target <32-hex-replica-id>",
+        "force-recover requires --target <32-hex-replica-id>".into(),
     ))?;
     if !confirm_subquorum_recovery {
         return Err(Error::InvalidArgument(
-            "force-recover requires explicit --confirm-subquorum-recovery flag",
+            "force-recover requires explicit --confirm-subquorum-recovery flag".into(),
         ));
     }
     Ok(ForceRecoverRequest {
@@ -331,7 +331,7 @@ fn parse_force_recover_args(args: &[OsString], actor: String) -> Result<ForceRec
 
 fn parse_gc_args(args: &[OsString]) -> Result<(String, OnlineGcRequest)> {
     let [node_os, rest @ ..] = args else {
-        return Err(Error::InvalidArgument(GC_USAGE));
+        return Err(Error::InvalidArgument(GC_USAGE.into()));
     };
     let target_node_id = parse_node_target(node_os)?;
     let mut request = OnlineGcRequest::default();
@@ -342,7 +342,7 @@ fn parse_gc_args(args: &[OsString]) -> Result<(String, OnlineGcRequest)> {
             "--timeout-ms" => {
                 request.mark_timeout_ms = cursor.next_num("--timeout-ms requires milliseconds")?;
             }
-            _ => return Err(Error::InvalidArgument("unknown gc flag")),
+            _ => return Err(Error::InvalidArgument("unknown gc flag".into())),
         }
     }
     Ok((target_node_id, request))

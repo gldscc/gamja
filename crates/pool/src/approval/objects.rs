@@ -29,7 +29,7 @@ impl Runtime {
     ) -> Result<Arc<dyn ObjectService>> {
         if threshold > crate::blob::MAX_SMALL_BYTES {
             return Err(Error::InvalidArgument(
-                "small-object threshold exceeds native 1 MiB encoding bound",
+                "small-object threshold exceeds native 1 MiB encoding bound".into(),
             ));
         }
         Ok(self.user_service(threshold))
@@ -92,17 +92,13 @@ impl SharedObjects {
                 .submit(&body, || Ok(1))?;
             match completion.blocking_wait_object() {
                 Ok(object) => return Ok(object),
-                Err(Error::Conflict(ref message))
-                    if attempt < 2 && message.contains("verified native chunk was retired") =>
-                {
+                Err(ref error) if attempt < 2 && crate::blob::gc::is_chunk_retired(error) => {
                     continue;
                 }
                 Err(error) => return Err(error),
             }
         }
-        Err(Error::Conflict(
-            "verified native chunk was retired; retry exhausted".into(),
-        ))
+        Err(crate::blob::gc::ChunkRetired::RetryExhausted.into())
     }
 
     fn put_streaming(
@@ -473,7 +469,7 @@ impl VerifiedFrameSource for SharedObjects {
             .is_pending_reference(object)?
         {
             return Err(Error::InvalidArgument(
-                "verified frames unavailable for uncheckpointed object",
+                "verified frames unavailable for uncheckpointed object".into(),
             ));
         }
         self.runtime

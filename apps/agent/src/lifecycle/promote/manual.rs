@@ -17,7 +17,7 @@ impl ReplicationCluster {
     pub fn planned_step_down(&self, req: StepDownRequest) -> Result<StepDownReply> {
         req.validate()?;
         if req.group != self.meta.config.group_id {
-            return Err(Error::InvalidArgument("step-down group_id mismatch"));
+            return Err(Error::InvalidArgument("step-down group_id mismatch".into()));
         }
         let coord = self.require_active_primary()?;
         let (fenced_term, final_order) = coord.planned_step_down(
@@ -41,7 +41,9 @@ impl ReplicationCluster {
     pub fn promote_term(&self, req: PromoteTermRequest) -> Result<PromoteTermReply> {
         req.validate()?;
         if req.group != self.meta.config.group_id {
-            return Err(Error::InvalidArgument("promote_term group_id mismatch"));
+            return Err(Error::InvalidArgument(
+                "promote_term group_id mismatch".into(),
+            ));
         }
         let _promote_guard = self.locks.promote_lock.lock();
 
@@ -256,5 +258,7 @@ fn parse_promote_peer_addr(peer: &PromotePeer) -> Result<SocketAddr> {
                 .ok()
                 .and_then(|mut it| it.next())
         })
-        .ok_or(Error::InvalidArgument("invalid promote peer rpc_addr"))
+        .ok_or(Error::InvalidArgument(
+            "invalid promote peer rpc_addr".into(),
+        ))
 }

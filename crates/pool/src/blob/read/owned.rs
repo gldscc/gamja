@@ -169,7 +169,7 @@ fn resize(bytes: &mut Vec<u8>, length: usize) -> Result<()> {
             .map_err(|_| Error::ResourceExhausted("owned chunk buffer allocation failed".into()))?;
     }
     if bytes.capacity() > MAX {
-        return Err(format::corrupt("owned chunk allocation exceeds bound"));
+        return Err(Error::corruption("owned chunk allocation exceeds bound"));
     }
     bytes.resize(length, 0);
     Ok(())
@@ -184,7 +184,7 @@ impl Reader {
         let stored = location.stored_bytes as usize;
         let logical = location.logical_bytes as usize;
         if stored == 0 || stored > MAX || logical == 0 || logical > MAX {
-            return Err(format::corrupt("native chunk exceeds bounded length"));
+            return Err(Error::corruption("native chunk exceeds bounded length"));
         }
         if location.codec == compression::RAW {
             let bytes = &mut loan.bytes;
@@ -192,7 +192,7 @@ impl Reader {
             snapshot.read_bytes(location.address, bytes)?;
             let raw = self.decoder.decode(location.codec, bytes, logical)?;
             if ChunkId::from_bytes(raw) != location.hash {
-                return Err(format::corrupt("native chunk digest mismatch"));
+                return Err(Error::corruption("native chunk digest mismatch"));
             }
         } else {
             resize(&mut self.encoded, stored)?;
@@ -206,13 +206,15 @@ impl Reader {
                     if ChunkId::from_bytes(raw) == location.hash {
                         Ok(())
                     } else {
-                        Err(format::corrupt("native chunk digest mismatch"))
+                        Err(Error::corruption("native chunk digest mismatch"))
                     }
                 });
             loan.bytes = self.decoder.take_output();
             checked?;
             if loan.bytes.capacity() > MAX {
-                return Err(format::corrupt("decoded allocation exceeds bounded chunk"));
+                return Err(Error::corruption(
+                    "decoded allocation exceeds bounded chunk",
+                ));
             }
         }
         Ok(Bytes::from_owner(loan))

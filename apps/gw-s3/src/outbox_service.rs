@@ -232,7 +232,7 @@ impl ObjectService for OutboxObjectService {
 
 impl ObjectPublication for OutboxObjectService {
     contracts::delegate_object_publication!(
-        self => self.inner, "publication service unavailable";
+        self => self.inner, "publication service unavailable".into();
         lookup_publication,
     );
 
@@ -245,7 +245,7 @@ impl ObjectPublication for OutboxObjectService {
             .inner
             .publication()
             .ok_or(model::Error::InvalidArgument(
-                "publication service unavailable",
+                "publication service unavailable".into(),
             ))?;
         let info = if let Some(hook) = &self.shield {
             let is_overwrite =

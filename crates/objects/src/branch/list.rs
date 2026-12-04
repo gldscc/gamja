@@ -21,10 +21,14 @@ impl BranchedObjectService {
             return self.inner.list_objects(dataset, prefix, after, limit);
         };
         if limit == 0 || limit > contracts::MAX_OBJECT_BATCH {
-            return Err(Error::InvalidArgument("object list limit must be 1..=128"));
+            return Err(Error::InvalidArgument(
+                "object list limit must be 1..=128".into(),
+            ));
         }
         if prefix.len() > 4096 || prefix.contains('\0') {
-            return Err(Error::InvalidArgument("invalid shared object list bounds"));
+            return Err(Error::InvalidArgument(
+                "invalid shared object list bounds".into(),
+            ));
         }
         let view = self.open_branch_view(sel)?;
         let ds_prefix = dataset_obj_prefix(dataset);

@@ -86,7 +86,7 @@ pub(crate) fn ext_dlq_key(policy_id: &str, entry_id: &str) -> Vec<u8> {
 fn check_inline_bound(bytes: Vec<u8>) -> Result<Vec<u8>> {
     if bytes.len() > MAX_VALUE_BYTES {
         return Err(Error::InvalidArgument(
-            "serialized Auto-RAG metadata exceeds Store max value bytes",
+            "serialized Auto-RAG metadata exceeds Store max value bytes".into(),
         ));
     }
     Ok(bytes)
@@ -117,8 +117,9 @@ pub(crate) fn write_tagged_bytes_tx(
     let addr = tx.append_bytes(payload)?;
     let ext = ExtentRef {
         address: addr,
-        byte_len: u32::try_from(payload.len())
-            .map_err(|_| Error::InvalidArgument("Auto-RAG record exceeds u32 extent size"))?,
+        byte_len: u32::try_from(payload.len()).map_err(|_| {
+            Error::InvalidArgument("Auto-RAG record exceeds u32 extent size".into())
+        })?,
         flags: EXTENT_FLAG_AUTO_RAG,
     };
     tx.put(ext_key, &ext.encode())?;

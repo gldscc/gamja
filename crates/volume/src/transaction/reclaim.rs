@@ -21,7 +21,9 @@ impl Store {
             return Err(fenced());
         }
         if retired_at_gen == 0 {
-            return Err(Error::InvalidArgument("retired_at_gen must be nonzero"));
+            return Err(Error::InvalidArgument(
+                "retired_at_gen must be nonzero".into(),
+            ));
         }
         if segments.is_empty() {
             return Ok(0);

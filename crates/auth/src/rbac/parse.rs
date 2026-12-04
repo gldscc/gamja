@@ -13,7 +13,9 @@ pub(super) fn parse(settings: Settings) -> Result<Policy> {
         || settings.policy_csv.len() > 65536
         || settings.default_role.as_ref().is_some_and(|s| !role(s))
     {
-        return Err(Error::InvalidArgument("invalid RBAC settings bounds"));
+        return Err(Error::InvalidArgument(
+            "invalid RBAC settings bounds".into(),
+        ));
     }
     let mut rules = Vec::new();
     let mut grants = Vec::new();
@@ -26,7 +28,7 @@ pub(super) fn parse(settings: Settings) -> Result<Policy> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let invalid = || Error::Conflict(format!("invalid RBAC rule on line {}", index + 1));
+        let invalid = || Error::Conflict(format!("invalid RBAC rule on line {}", index + 1).into());
         let owned = fields(line).ok_or_else(invalid)?;
         let fields: Vec<_> = owned.iter().map(String::as_str).collect();
         if fields
@@ -81,10 +83,12 @@ pub(super) fn parse(settings: Settings) -> Result<Policy> {
             _ => return Err(invalid()),
         }
         if roles.len() > 64 {
-            return Err(Error::InvalidArgument("RBAC supports at most64 roles"));
+            return Err(Error::InvalidArgument(
+                "RBAC supports at most64 roles".into(),
+            ));
         }
     }
-    let canonical = serde_json::to_vec(&settings).map_err(|e| Error::Backend(Box::new(e)))?;
+    let canonical = serde_json::to_vec(&settings).map_err(Error::backend)?;
     Ok(Policy {
         revision: URL_SAFE_NO_PAD.encode(Sha256::digest(canonical)),
         settings,

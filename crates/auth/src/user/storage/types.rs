@@ -62,7 +62,7 @@ pub fn validate_path(path: &str) -> Result<()> {
                 s.is_empty() || s == "." || s == ".." || s.len() > 255 || s.contains('\0')
             }))
     {
-        return Err(Error::InvalidArgument("invalid share-relative path"));
+        return Err(Error::InvalidArgument("invalid share-relative path".into()));
     }
     Ok(())
 }

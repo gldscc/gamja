@@ -21,11 +21,13 @@ impl PostingList {
     /// Decodes the raw rerank vector at `slot` into `out` (`len == self.spec.dim`).
     pub fn extract_raw_f32(&self, slot: usize, out: &mut [f32]) -> Result<()> {
         if slot >= self.len() {
-            return Err(Error::InvalidArgument("posting list slot out of bounds"));
+            return Err(Error::InvalidArgument(
+                "posting list slot out of bounds".into(),
+            ));
         }
         if out.len() != self.spec.dim {
             return Err(Error::InvalidArgument(
-                "extract_raw_f32 output dimension mismatch",
+                "extract_raw_f32 output dimension mismatch".into(),
             ));
         }
         let raw_stride = self.spec.raw_encoding.bytes_per_vec(self.spec.dim);

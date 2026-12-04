@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Directory paging (`select_nth_unstable_by` O(N + K log K) and bounded `CookieCursorCache`).
 
-use super::{ProjectedFilesAdapter, helpers::map_proj_error};
+use super::ProjectedFilesAdapter;
 use crate::{
     files::{DirEntry, DirPage, FilesError, FilesResult, MAX_DIR_PAGE_LIMIT},
     unified_view::{ProjectedDirPage, ProjectedInode},
@@ -61,7 +61,7 @@ impl ProjectedFilesAdapter {
         let mut children = self
             .port
             .readdir(&self.projection_id, directory, &self.principal, &self.roles)
-            .map_err(map_proj_error)?;
+            .map_err(FilesError::from)?;
         children.retain(keep);
         if children.len() > capped + 1 {
             children.select_nth_unstable_by(capped, &mut cmp);
@@ -108,7 +108,7 @@ impl ProjectedFilesAdapter {
                     &self.principal,
                     &self.roles,
                 )
-                .map_err(map_proj_error)?
+                .map_err(FilesError::from)?
         } else if let Some(after_name) = cache.lock_or_recover().get(directory, after_cookie) {
             self.port
                 .readdir_page(
@@ -119,7 +119,7 @@ impl ProjectedFilesAdapter {
                     &self.principal,
                     &self.roles,
                 )
-                .map_err(map_proj_error)?
+                .map_err(FilesError::from)?
         } else {
             self.readdir_page_by_ordinal(directory, after_cookie, capped)?
         };
@@ -166,7 +166,7 @@ impl ProjectedFilesAdapter {
                     &self.principal,
                     &self.roles,
                 )
-                .map_err(map_proj_error)?;
+                .map_err(FilesError::from)?;
             if page.entries.is_empty() || page.eof {
                 return Ok(ProjectedDirPage {
                     entries: Vec::new(),
@@ -185,7 +185,7 @@ impl ProjectedFilesAdapter {
                 &self.principal,
                 &self.roles,
             )
-            .map_err(map_proj_error)
+            .map_err(FilesError::from)
     }
 
     pub(super) fn readdir_by_names(
@@ -208,7 +208,7 @@ impl ProjectedFilesAdapter {
                 &self.principal,
                 &self.roles,
             )
-            .map_err(map_proj_error)?;
+            .map_err(FilesError::from)?;
         let entries = page
             .entries
             .into_iter()

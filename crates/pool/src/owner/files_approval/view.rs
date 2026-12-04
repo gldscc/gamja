@@ -1,5 +1,5 @@
 //! Bounded Files read projection and snapshot-relative checkpoint visibility.
-use super::{Files, corrupt, dataset, file_error, range};
+use super::{Files, corrupt, dataset, range};
 use crate::approval::slot_window::{
     LANES, SlotEntry, SlotWindow, WINDOW, lane_of, record_lane_reader, resolve_lane_cuts,
 };
@@ -71,7 +71,7 @@ impl View {
         let (edit, hashes) = range::decode(record, decision.mutation, decision.epoch)?;
         let body = range::RangeBody::new(edit, &payload, hashes, memory)?;
         let inode = edit.inode;
-        let edit = ApprovedEdit::write(edit, Arc::new(body)).map_err(file_error)?;
+        let edit = ApprovedEdit::write(edit, Arc::new(body))?;
         let installed = Installed {
             dataset,
             inode,
@@ -218,7 +218,7 @@ impl View {
         let (snapshot, pending) = self.capture(files.dataset_id(), inode)?;
         files
             .read_approved_at(snapshot, pending, inode, offset, output, check)
-            .map_err(file_error)
+            .map_err(Error::from)
     }
 }
 

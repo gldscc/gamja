@@ -220,13 +220,15 @@ fn validate_batch_queries(dir: &CentroidDirectory, queries: &[BatchQuery<'_>]) -
     let dim = dir.config.dim;
     for q in queries {
         if q.query.len() != dim {
-            return Err(Error::InvalidArgument("query dimension mismatch"));
+            return Err(Error::InvalidArgument("query dimension mismatch".into()));
         }
         if q.params.k > 0
             && !dir.entries.is_empty()
             && (q.params.nprobe == 0 || q.params.oversample == 0)
         {
-            return Err(Error::InvalidArgument("nprobe and oversample must be >= 1"));
+            return Err(Error::InvalidArgument(
+                "nprobe and oversample must be >= 1".into(),
+            ));
         }
     }
     Ok(())

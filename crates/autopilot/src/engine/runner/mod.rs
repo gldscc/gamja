@@ -96,11 +96,7 @@ impl AutopilotEngine {
             steps_taken += 1;
             let actor = AuditLog::autopilot_actor(tier.model_name(self.client.config()));
 
-            let (resp, req_scrub) = self
-                .client
-                .chat_completion(tier, &messages, tools)
-                .await
-                .map_err(|e| AutopilotError::Provider(e.to_string()))?;
+            let (resp, req_scrub) = self.client.chat_completion(tier, &messages, tools).await?;
             ctx.total_scrub.merge(&req_scrub);
 
             let Some(choice) = resp.choices.into_iter().next() else {

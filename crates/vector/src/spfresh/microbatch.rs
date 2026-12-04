@@ -46,11 +46,13 @@ impl MicroBatchConfig {
     /// Validates micro-batch configuration invariants fail-closed.
     pub fn validate(&self) -> Result<()> {
         if self.max_batch_size == 0 || self.max_batch_size > 32 {
-            return Err(Error::InvalidArgument("max_batch_size must be in 1..=32"));
+            return Err(Error::InvalidArgument(
+                "max_batch_size must be in 1..=32".into(),
+            ));
         }
         if self.min_batch_size == 0 || self.min_batch_size > self.max_batch_size {
             return Err(Error::InvalidArgument(
-                "min_batch_size must be in 1..=max_batch_size",
+                "min_batch_size must be in 1..=max_batch_size".into(),
             ));
         }
         Ok(())
@@ -329,15 +331,9 @@ where
 
 fn clone_error_lossy(err: &Error) -> Error {
     match err {
-        Error::Unauthorized => Error::Unauthorized,
-        Error::InvalidArgument(msg) => Error::InvalidArgument(msg),
-        Error::InvalidInput(msg) => Error::InvalidInput(msg.clone()),
-        Error::NotFound => Error::NotFound,
-        Error::Conflict(msg) => Error::Conflict(msg.clone()),
-        Error::Corruption(msg) => Error::Corruption(msg.clone()),
-        Error::ResourceExhausted(msg) => Error::ResourceExhausted(msg.clone()),
-        Error::OutcomeUnknown(msg) => Error::OutcomeUnknown(msg.clone()),
-        Error::Io(io_err) => Error::Io(std::io::Error::new(io_err.kind(), io_err.to_string())),
-        Error::Backend(inner) => Error::Corruption(format!("micro-batch backend error: {inner}")),
+        Error::Backend(inner) => {
+            Error::Corruption(format!("micro-batch backend error: {inner}").into())
+        }
+        _ => err.duplicate(),
     }
 }

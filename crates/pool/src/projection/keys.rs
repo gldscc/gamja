@@ -80,7 +80,7 @@ pub fn proj_dentry_key(id: &ProjectionId, parent_inode: u64, name: &str) -> Resu
         .checked_add(name.len())
         .filter(|&len| len <= volume::tree::MAX_KEY_BYTES)
         .ok_or(Error::InvalidArgument(
-            "projected dentry key exceeds tree key limit",
+            "projected dentry key exceeds tree key limit".into(),
         ))?;
     let mut key = Vec::with_capacity(total);
     key.extend_from_slice(&prefix);
@@ -228,7 +228,7 @@ pub fn encode_projection_ref(record: &ProjectionRef) -> Result<Vec<u8>> {
     })?;
     if encoded.len() > volume::tree::MAX_VALUE_BYTES {
         return Err(Error::InvalidArgument(
-            "projection catalog record exceeds value limit",
+            "projection catalog record exceeds value limit".into(),
         ));
     }
     Ok(encoded)
@@ -274,9 +274,9 @@ pub fn decode_projection_ref(bytes: &[u8]) -> Result<ProjectionRef> {
                 .to_owned(),
         },
         other => {
-            return Err(Error::Corruption(format!(
-                "corrupt projection catalog record: unknown source tag {other}"
-            )));
+            return Err(Error::Corruption(
+                format!("corrupt projection catalog record: unknown source tag {other}").into(),
+            ));
         }
     };
     source.validate().map_err(|_| {
@@ -296,9 +296,9 @@ pub fn decode_projection_ref(bytes: &[u8]) -> Result<ProjectionRef> {
             ProjectionMode::CowBranchOverlay { branch_id }
         }
         other => {
-            return Err(Error::Corruption(format!(
-                "corrupt projection catalog record: unknown mode tag {other}"
-            )));
+            return Err(Error::Corruption(
+                format!("corrupt projection catalog record: unknown mode tag {other}").into(),
+            ));
         }
     };
     mode.validate()
@@ -338,11 +338,11 @@ pub fn encode_inode(inode: &ProjectedInode) -> Result<Vec<u8>> {
     let name_bytes = inode.name.as_bytes();
     let path_bytes = inode.full_path.as_bytes();
     let name_len = u16::try_from(name_bytes.len())
-        .map_err(|_| Error::InvalidArgument("projected inode name exceeds u16"))?;
+        .map_err(|_| Error::InvalidArgument("projected inode name exceeds u16".into()))?;
     let path_len = u32::try_from(path_bytes.len())
-        .map_err(|_| Error::InvalidArgument("projected inode full_path exceeds u32"))?;
+        .map_err(|_| Error::InvalidArgument("projected inode full_path exceeds u32".into()))?;
     let span_count = u32::try_from(inode.spans.len())
-        .map_err(|_| Error::InvalidArgument("projected inode span count exceeds u32"))?;
+        .map_err(|_| Error::InvalidArgument("projected inode span count exceeds u32".into()))?;
 
     let mut out =
         Vec::with_capacity(64 + name_bytes.len() + path_bytes.len() + inode.spans.len() * 114);
@@ -362,8 +362,9 @@ pub fn encode_inode(inode: &ProjectedInode) -> Result<Vec<u8>> {
     out.extend_from_slice(path_bytes);
     out.extend_from_slice(&span_count.to_be_bytes());
     for span in &inode.spans {
-        let rcpt_len = u16::try_from(span.receipt_bytes.len())
-            .map_err(|_| Error::InvalidArgument("projected span receipt_bytes exceeds u16"))?;
+        let rcpt_len = u16::try_from(span.receipt_bytes.len()).map_err(|_| {
+            Error::InvalidArgument("projected span receipt_bytes exceeds u16".into())
+        })?;
         out.extend_from_slice(&span.logical_offset.to_be_bytes());
         out.extend_from_slice(&span.length.to_be_bytes());
         out.extend_from_slice(&span.chunk_id);
@@ -372,7 +373,7 @@ pub fn encode_inode(inode: &ProjectedInode) -> Result<Vec<u8>> {
     }
     if out.len() > volume::tree::MAX_VALUE_BYTES {
         return Err(Error::InvalidArgument(
-            "encoded projected inode exceeds volume value limit",
+            "encoded projected inode exceeds volume value limit".into(),
         ));
     }
     Ok(out)

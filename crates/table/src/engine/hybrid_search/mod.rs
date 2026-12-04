@@ -96,7 +96,7 @@ impl TableEngine {
             && vec.len() != vidx.dimension as usize
         {
             return Err(Error::InvalidArgument(
-                "dense query vector dimension mismatches vector index",
+                "dense query vector dimension mismatches vector index".into(),
             ));
         }
         let sparse_spec = req
@@ -216,12 +216,12 @@ impl TableEngine {
             .iter()
             .find(|m| m.name == req.index_name)
             .ok_or(Error::InvalidArgument(
-                "multi-vector index not found in table",
+                "multi-vector index not found in table".into(),
             ))?;
         for tok in &req.query_vectors {
             if tok.len() != mv_spec.dimensions as usize {
                 return Err(Error::InvalidArgument(
-                    "multi-vector query token dimension mismatches index",
+                    "multi-vector query token dimension mismatches index".into(),
                 ));
             }
         }
@@ -299,7 +299,9 @@ fn find_vector_spec<'a>(schema: &'a TableSchema, name: &str) -> Result<&'a Vecto
         .vector_indexes
         .iter()
         .find(|v| v.name == name)
-        .ok_or(Error::InvalidArgument("vector index not found in table"))
+        .ok_or(Error::InvalidArgument(
+            "vector index not found in table".into(),
+        ))
 }
 
 fn find_sparse_spec<'a>(schema: &'a TableSchema, name: &str) -> Result<&'a SparseIndexSpec> {
@@ -307,7 +309,9 @@ fn find_sparse_spec<'a>(schema: &'a TableSchema, name: &str) -> Result<&'a Spars
         .sparse_indexes
         .iter()
         .find(|s| s.name == name)
-        .ok_or(Error::InvalidArgument("sparse index not found in table"))
+        .ok_or(Error::InvalidArgument(
+            "sparse index not found in table".into(),
+        ))
 }
 
 struct HybridLegsInput<'a> {

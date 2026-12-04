@@ -1,5 +1,5 @@
 use crate::support::create_image;
-use contracts::files::{EntryCondition, FileKind, FileSetAttributes};
+use contracts::files::{EntryCondition, FileKind, FileSetAttributes, WriteGroupError};
 
 use model::*;
 use pool::Pool;
@@ -271,7 +271,7 @@ fn overwrite_overlay_and_prepared_write_groups_preserve_atomicity_checks_and_pin
             }
         });
         assert!(
-            matches!(refused, Err(filesystem::PreparedGroupError::Rejected { inode, error: filesystem::model::Error::Permission }) if inode == inodes[0])
+            matches!(refused, Err(WriteGroupError::Rejected { inode, error: filesystem::model::Error::Permission }) if inode == inodes[0])
         );
         assert_eq!(store.generation().unwrap(), gen_deny);
 

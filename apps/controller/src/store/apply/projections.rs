@@ -43,7 +43,9 @@ fn compute_tree_stats(req: &CreateProjectionReq) -> Result<(u64, u64, u64)> {
         }
         total_bytes = total_bytes
             .checked_add(entry.size_bytes)
-            .ok_or(Error::InvalidArgument("projection total_bytes overflow"))?;
+            .ok_or(Error::InvalidArgument(
+                "projection total_bytes overflow".into(),
+            ))?;
     }
     let dir_count = 1u64.saturating_add(dirs.len() as u64);
     let file_count = req.spec.entries.len() as u64;

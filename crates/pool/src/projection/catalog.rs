@@ -9,6 +9,7 @@ use crate::{SCAN_PAGE, WRITE_WAIT, blob::NativeBlob, branch::BranchStore};
 use contracts::{
     BlobPort, OperationAllocator,
     branch::{BranchScope, BranchStatus, CreateBranchReq},
+    files::FilesError,
     frames::FrameSink,
     unified_view::{
         CreateProjectionReq, DeleteProjectionReq, ProjectedDirPage, ProjectedInode,
@@ -106,10 +107,9 @@ impl ProjectionStore {
 
         let meta_key = keys::proj_meta_key(&spec.projection_id);
         if self.store.snapshot()?.get(&meta_key)?.is_some() {
-            return Err(Error::Conflict(format!(
-                "projection '{}' already exists",
-                spec.projection_id
-            )));
+            return Err(Error::Conflict(
+                format!("projection '{}' already exists", spec.projection_id).into(),
+            ));
         }
 
         let kv_entries = encode_tree_kv_entries(&spec.projection_id, &built)?;
@@ -124,10 +124,9 @@ impl ProjectionStore {
         if kv_entries.len() < max_ops {
             self.store.transaction_wait(WRITE_WAIT, |tx| {
                 if tx.get(&meta_key)?.is_some() {
-                    return Err(Error::Conflict(format!(
-                        "projection '{}' already exists",
-                        spec.projection_id
-                    )));
+                    return Err(Error::Conflict(
+                        format!("projection '{}' already exists", spec.projection_id).into(),
+                    ));
                 }
                 for (k, v) in &kv_entries {
                     tx.put(k, v.as_slice())?;
@@ -146,10 +145,9 @@ impl ProjectionStore {
             }
             if let Err(err) = self.store.transaction_wait(WRITE_WAIT, |tx| {
                 if tx.get(&meta_key)?.is_some() {
-                    return Err(Error::Conflict(format!(
-                        "projection '{}' already exists",
-                        spec.projection_id
-                    )));
+                    return Err(Error::Conflict(
+                        format!("projection '{}' already exists", spec.projection_id).into(),
+                    ));
                 }
                 tx.put(&meta_key, &encoded_ref)
             }) {
@@ -167,9 +165,9 @@ impl ProjectionStore {
                         let _ = self.delete_projection(&DeleteProjectionReq {
                             projection_id: spec.projection_id.clone(),
                         });
-                        return Err(Error::Conflict(format!(
-                            "branch '{branch_id}' is not active"
-                        )));
+                        return Err(Error::Conflict(
+                            format!("branch '{branch_id}' is not active").into(),
+                        ));
                     }
                 }
                 Err(Error::NotFound) => {
@@ -301,7 +299,7 @@ impl ProjectionStore {
         record.rbac.authorize(actor.principal, actor.roles, false)?;
         let node = overlay::load_inode(&self.store, &record, inode)?;
         if node.kind != ProjectedInodeKind::File {
-            return Err(Error::InvalidArgument("cannot read directory inode"));
+            return Err(FilesError::IsDirectory.into());
         }
         read::read_spans_frames(
             self.blob.as_ref(),
@@ -401,7 +399,7 @@ impl ProjectionPort for ProjectionStore {
         record.rbac.authorize(actor.principal, actor.roles, false)?;
         let node = overlay::load_inode(&self.store, &record, inode)?;
         if node.kind != ProjectedInodeKind::File {
-            return Err(Error::InvalidArgument("cannot read directory inode"));
+            return Err(FilesError::IsDirectory.into());
         }
         read::read_spans_range(
             self.blob.as_ref(),

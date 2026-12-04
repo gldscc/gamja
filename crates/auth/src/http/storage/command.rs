@@ -30,14 +30,14 @@ impl Authority {
     {
         let q: Command = body_json(request).await?;
         if q.version.is_empty() || q.version.len() > 128 {
-            return Err(Error::InvalidArgument("source version required"));
+            return Err(Error::InvalidArgument("source version required".into()));
         }
         let source_action = match q.operation.as_str() {
             "delete" => "delete",
             "copy" => "get",
             "move" if space == Space::Files => "delete",
             "move" => "get",
-            _ => return Err(Error::InvalidArgument("unknown storage command")),
+            _ => return Err(Error::InvalidArgument("unknown storage command".into())),
         };
         self.storage_access(cookie, Some(csrf), space, &q.share, &q.path, source_action)
             .await?;
@@ -63,12 +63,14 @@ impl Authority {
         }
         let target = q
             .target
-            .ok_or(Error::InvalidArgument("destination required"))?;
+            .ok_or(Error::InvalidArgument("destination required".into()))?;
         let destination = q.target_share.unwrap_or_else(|| q.share.clone());
         self.storage_access(cookie, Some(csrf), space, &destination, &target, "put")
             .await?;
         if q.share == destination && q.path == target {
-            return Err(Error::InvalidArgument("choose a different destination"));
+            return Err(Error::InvalidArgument(
+                "choose a different destination".into(),
+            ));
         }
         if files
             .shares()

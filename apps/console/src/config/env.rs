@@ -60,7 +60,7 @@ impl ConsoleConfig {
         if let Some(v) = env.get("GAMJA_ADMIN_BOOTSTRAP_PASSWORD") {
             if env.has("GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE") {
                 return Err(Error::InvalidArgument(
-                    "GAMJA_ADMIN_BOOTSTRAP_PASSWORD and GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE are mutually exclusive",
+                    "GAMJA_ADMIN_BOOTSTRAP_PASSWORD and GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE are mutually exclusive".into(),
                 ));
             }
             self.auth.bootstrap_admin_password = Some(v);
@@ -68,7 +68,7 @@ impl ConsoleConfig {
             let path = PathBuf::from(v);
             if !path.is_absolute() {
                 return Err(Error::InvalidArgument(
-                    "GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE must be an absolute path",
+                    "GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE must be an absolute path".into(),
                 ));
             }
             self.auth.bootstrap_admin_password_file = Some(path);

@@ -35,8 +35,9 @@ const MAX_PREALLOC: usize = 4096;
 
 fn read_usize_u32(reader: &mut BinaryReader<'_>, field: &'static str) -> Result<usize> {
     let raw = reader.read_u32(ENDIAN)?;
-    usize::try_from(raw)
-        .map_err(|_| Error::Corruption(format!("corrupt auto_rag {field}: u32 exceeds usize")))
+    usize::try_from(raw).map_err(|_| {
+        Error::Corruption(format!("corrupt auto_rag {field}: u32 exceeds usize").into())
+    })
 }
 
 fn write_opt_str_u32(
@@ -67,9 +68,9 @@ fn read_opt_str_u32(
         1 => reader
             .read_str_u32(max_len, field, ENDIAN)
             .map(|s| Some(s.to_owned())),
-        other => Err(Error::Corruption(format!(
-            "corrupt auto_rag {field}: invalid optional tag {other}"
-        ))),
+        other => Err(Error::Corruption(
+            format!("corrupt auto_rag {field}: invalid optional tag {other}").into(),
+        )),
     }
 }
 

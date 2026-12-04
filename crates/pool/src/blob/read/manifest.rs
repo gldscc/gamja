@@ -51,7 +51,7 @@ pub(super) fn manifest_id_from(
     let id = stage.manifest_id(operation);
     if stage.shared.is_some() {
         let header = get(&keys::shared_manifest(dataset, id))?
-            .ok_or_else(|| format::corrupt("shared Manifest header missing"))?;
+            .ok_or_else(|| Error::corruption("shared Manifest header missing"))?;
         SharedManifest::decode(&header)?.check_stage(stage)?;
     }
     Ok(id)
@@ -70,7 +70,7 @@ pub(super) fn locator_from(
         dataset,
         handle,
         get(&keys::locator(dataset, handle))?
-            .ok_or_else(|| format::corrupt("Manifest references missing native locator"))?
+            .ok_or_else(|| Error::corruption("Manifest references missing native locator"))?
             .as_ref(),
     )
 }
@@ -87,7 +87,7 @@ pub(crate) fn lookup(
     drop(value);
     let location = locator(snapshot, dataset, handle)?;
     if location.hash != hash {
-        return Err(format::corrupt("native hash index and locator disagree"));
+        return Err(Error::corruption("native hash index and locator disagree"));
     }
     Ok(Some(location))
 }
@@ -128,10 +128,10 @@ pub(crate) fn lookup_batch(
     snapshot.visit_inline_sorted(&sorted, |i, value| {
         let (handle, index) = hits[i];
         let bytes =
-            value.ok_or_else(|| format::corrupt("hash index references a missing locator"))?;
+            value.ok_or_else(|| Error::corruption("hash index references a missing locator"))?;
         let location = Locator::decode(dataset, handle, bytes)?;
         if location.hash != chunks[index].hash {
-            return Err(format::corrupt("native hash index and locator disagree"));
+            return Err(Error::corruption("native hash index and locator disagree"));
         }
         locations[index] = Some(location);
         Ok(())
@@ -154,13 +154,13 @@ pub(in crate::blob) fn chunk_with(
         || location.logical_bytes == 0
         || location.logical_bytes as usize > model::cdc::MAX_BYTES
     {
-        return Err(format::corrupt("native chunk exceeds bounded length"));
+        return Err(Error::corruption("native chunk exceeds bounded length"));
     }
     let mut encoded = vec![0; location.stored_bytes as usize];
     read(location.address, &mut encoded)?;
     let raw = compression::decode_owned(location.codec, encoded, location.logical_bytes as usize)?;
     if ChunkId::from_bytes(&raw) != location.hash {
-        return Err(format::corrupt("native chunk digest mismatch"));
+        return Err(Error::corruption("native chunk digest mismatch"));
     }
     Ok(raw)
 }
@@ -212,7 +212,7 @@ impl WholeDigest {
     pub(super) fn finish(self, cursor: &mut ManifestCursor<impl Borrow<Snapshot>>) -> Result<()> {
         // Exhaust the manifest first. A full cursor rejects an incorrect chunk count.
         if cursor.next_chunk()?.is_some() || !self.matches(cursor.receipt.content_hash) {
-            return Err(format::corrupt(
+            return Err(Error::corruption(
                 "native object digest or Manifest terminal mismatch",
             ));
         }
@@ -239,9 +239,9 @@ impl<S: Borrow<Snapshot>> ManifestCursor<S> {
                 let end = self
                     .position
                     .checked_add(u64::from(item.length))
-                    .ok_or_else(|| format::corrupt("Manifest range overflow"))?;
+                    .ok_or_else(|| Error::corruption("Manifest range overflow"))?;
                 if end > self.receipt.logical_bytes {
-                    return Err(format::corrupt("Manifest exceeds receipt length"));
+                    return Err(Error::corruption("Manifest exceeds receipt length"));
                 }
                 let entry = ManifestChunk {
                     logical_offset: self.position,
@@ -253,7 +253,7 @@ impl<S: Borrow<Snapshot>> ManifestCursor<S> {
                 self.seen = self
                     .seen
                     .checked_add(1)
-                    .ok_or_else(|| format::corrupt("Manifest chunk count overflow"))?;
+                    .ok_or_else(|| Error::corruption("Manifest chunk count overflow"))?;
                 return Ok(Some(entry));
             }
             let next = self.export.next_row()?;
@@ -262,7 +262,7 @@ impl<S: Borrow<Snapshot>> ManifestCursor<S> {
                 if self.position != self.receipt.logical_bytes
                     || (self.full && self.seen != self.expected_chunks)
                 {
-                    return Err(format::corrupt(
+                    return Err(Error::corruption(
                         "Manifest is incomplete or has incorrect chunk count",
                     ));
                 }
@@ -270,14 +270,14 @@ impl<S: Borrow<Snapshot>> ManifestCursor<S> {
             };
             let offset = keys::offset(row.key(), &self.prefix)?;
             if offset != self.position {
-                return Err(format::corrupt("native Manifest has a gap or overlap"));
+                return Err(Error::corruption("native Manifest has a gap or overlap"));
             }
             let block = Block::decode(row.value())?;
             if offset
                 .checked_add(block.bytes())
                 .is_none_or(|end| end > self.receipt.logical_bytes)
             {
-                return Err(format::corrupt("Manifest block exceeds object length"));
+                return Err(Error::corruption("Manifest block exceeds object length"));
             }
             self.block = Some(block);
             self.index = 0;
@@ -362,7 +362,7 @@ impl NativeBlob {
         self.check_snapshot(view)?;
         let stage = stage(view, receipt.dataset_id, receipt.operation_id)?;
         if stage.receipt(receipt.dataset_id, receipt.operation_id)? != *receipt {
-            return Err(format::corrupt("receipt differs from native stage"));
+            return Err(Error::corruption("receipt differs from native stage"));
         }
         let body = manifest_id(view, receipt.dataset_id, receipt.operation_id, &stage)?;
         let prefix = keys::manifest_prefix(receipt.dataset_id, body);
@@ -377,18 +377,18 @@ impl NativeBlob {
                 .entries
                 .first()
                 .filter(|row| row.0.starts_with(&prefix))
-                .ok_or_else(|| format::corrupt("Manifest does not cover requested offset"))?;
+                .ok_or_else(|| Error::corruption("Manifest does not cover requested offset"))?;
             start = keys::offset(&row.0, &prefix)?;
             let block = Block::decode(&row.1)?;
             if start
                 .checked_add(block.bytes())
                 .is_none_or(|end| end <= offset || end > receipt.logical_bytes)
             {
-                return Err(format::corrupt("Manifest seek block is invalid"));
+                return Err(Error::corruption("Manifest seek block is invalid"));
             }
             first = Some(block);
             if row.0.len() != keys::MANIFEST_KEY_BYTES {
-                return Err(format::corrupt("invalid native Manifest offset key"));
+                return Err(Error::corruption("invalid native Manifest offset key"));
             }
             after_buf.copy_from_slice(&row.0);
             after_len = row.0.len();

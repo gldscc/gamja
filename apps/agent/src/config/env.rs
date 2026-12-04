@@ -169,7 +169,7 @@ impl AgentConfig {
                 "nvme" => placement::MediaClass::Nvme,
                 "ssd" => placement::MediaClass::Ssd,
                 "hdd" => placement::MediaClass::Hdd,
-                _ => return Err(Error::InvalidArgument("invalid GAMJA_MEDIA_CLASS")),
+                _ => return Err(Error::InvalidArgument("invalid GAMJA_MEDIA_CLASS".into())),
             };
         }
         env.set_parsed(
@@ -192,7 +192,7 @@ impl AgentConfig {
                 "hot" => placement::TierRole::Hot,
                 "cold" => placement::TierRole::Cold,
                 "hybrid" => placement::TierRole::Hybrid,
-                _ => return Err(Error::InvalidArgument("invalid GAMJA_TIER_ROLE")),
+                _ => return Err(Error::InvalidArgument("invalid GAMJA_TIER_ROLE".into())),
             });
         }
         env.set_opt_parsed(

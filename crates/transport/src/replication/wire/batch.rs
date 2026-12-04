@@ -62,7 +62,7 @@ pub(crate) fn batch_body_wire_len(batch: &ReplicatedBatch) -> Result<u64> {
             .and_then(|n| n.checked_add(entry.mutation.len() as u64))
             .and_then(|n| n.checked_add(entry.payload.len() as u64))
             .ok_or(Error::InvalidArgument(
-                "replicated batch wire length overflow",
+                "replicated batch wire length overflow".into(),
             ))?;
     }
     Ok(len)
@@ -104,7 +104,7 @@ impl<'a> BatchRequestReader<'a> {
         batch.validate()?;
         let body_len = batch_body_wire_len(batch)?;
         let total = usize::try_from(REQUEST_HEADER_BYTES as u64 + body_len)
-            .map_err(|_| Error::InvalidArgument("replicated batch exceeds address space"))?;
+            .map_err(|_| Error::InvalidArgument("replicated batch exceeds address space".into()))?;
         let mut prefix = [0u8; REPLICATE_PREFIX_BYTES];
         prefix[..REQUEST_HEADER_BYTES].copy_from_slice(&encode_request_header(CMD_REPLICATE_BATCH));
         prefix[REQUEST_HEADER_BYTES..].copy_from_slice(&encode_batch_body_header(batch)?);
@@ -218,7 +218,7 @@ pub(crate) fn read_batch_body(
     leader.validate()?;
     if entry_count == 0 || entry_count > MAX_BATCH_ENTRIES {
         return Err(Error::InvalidArgument(
-            "replicated batch entry count outside bound",
+            "replicated batch entry count outside bound".into(),
         ));
     }
 
@@ -235,7 +235,7 @@ pub(crate) fn read_batch_body(
         let mut_len = mcur.read_u32_le()? as usize;
         if mut_len == 0 || mut_len > MAX_ENTRY_BYTES {
             return Err(Error::InvalidArgument(
-                "replicated entry mutation length outside bound",
+                "replicated entry mutation length outside bound".into(),
             ));
         }
         if let Some(reserve) = memory_reserve {
@@ -257,7 +257,9 @@ pub(crate) fn read_batch_body(
         }
         let next_total = total_payload
             .checked_add(payload_len)
-            .ok_or(Error::InvalidArgument("replicated batch payload overflow"))?;
+            .ok_or(Error::InvalidArgument(
+                "replicated batch payload overflow".into(),
+            ))?;
         if next_total > MAX_BATCH_BYTES as u64 {
             return Err(Error::ResourceExhausted(
                 "replicated batch payload exceeds 8 MiB limit".into(),
@@ -330,6 +332,6 @@ mod tests {
             entries: vec![entry; usize::from(u16::MAX) + 1],
         };
         let err = encode_batch_body_header(&batch).unwrap_err();
-        assert!(matches!(err, Error::InvalidInput(_)));
+        assert!(matches!(err, Error::InvalidArgument(_)));
     }
 }

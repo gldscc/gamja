@@ -1,15 +1,14 @@
 #![forbid(unsafe_code)]
-//! Shared Raft quorum-guard, proposal error-mapping, and audit-record context for
+//! Shared Raft quorum-guard and audit-record context for
 //! synchronous control-plane services (`svc::autorag`, `svc::branch`, `svc::projection`, `svc::shield`).
 
 use crate::{
     audit::AuditInput,
-    consensus::ProposeError,
     planes::DurableControlPlane,
     store::{ApplyOutcome, ControllerCommand, ControllerStore},
 };
 use contracts::controller::PeerRole;
-use model::{Error, Result};
+use model::Result;
 use std::sync::Arc;
 
 /// Shared Raft consensus and audit actor context for control-plane catalog services,
@@ -42,21 +41,17 @@ impl<'a> ControllerServiceCtx<'a> {
     }
 
     pub(crate) fn require_leader(&self) -> Result<()> {
-        self.durable
-            .require_leader()
-            .map(|_| ())
-            .map_err(map_propose_err)
+        self.durable.require_leader()?;
+        Ok(())
     }
 
     pub(crate) fn require_readable_quorum(&self) -> Result<()> {
-        self.durable
-            .require_readable_quorum()
-            .map(|_| ())
-            .map_err(map_propose_err)
+        self.durable.require_readable_quorum()?;
+        Ok(())
     }
 
     pub(crate) fn propose(&self, command: ControllerCommand) -> Result<ApplyOutcome> {
-        self.durable.propose(command).map_err(map_propose_err)
+        Ok(self.durable.propose(command)?)
     }
 
     pub(crate) fn audit(
@@ -67,15 +62,6 @@ impl<'a> ControllerServiceCtx<'a> {
         detail: String,
     ) -> AuditInput {
         build_ok_audit(&self.actor, self.actor_role, now_ms, action, target, detail)
-    }
-}
-
-pub(crate) fn map_propose_err(err: ProposeError) -> Error {
-    match err {
-        ProposeError::NotLeader(_) | ProposeError::NoQuorum(_) => {
-            Error::ResourceExhausted("controller leader or quorum unavailable".into())
-        }
-        ProposeError::Other(e) => e,
     }
 }
 
@@ -102,29 +88,6 @@ pub(crate) fn build_ok_audit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use contracts::controller::LeaderRedirect;
-
-    #[test]
-    fn map_propose_err_normalizes_leader_and_quorum_failures() {
-        let not_leader = ProposeError::NotLeader(LeaderRedirect {
-            term: contracts::replication::AuthorityTerm(2),
-            leader_id: Some(contracts::replication::ReplicaId([1u8; 16])),
-            leader_addr: Some("127.0.0.1:7443".into()),
-            message: "redirect".into(),
-        });
-        assert!(matches!(
-            map_propose_err(not_leader),
-            Error::ResourceExhausted(_)
-        ));
-        assert!(matches!(
-            map_propose_err(ProposeError::NoQuorum("split".into())),
-            Error::ResourceExhausted(_)
-        ));
-        assert!(matches!(
-            map_propose_err(ProposeError::Other(Error::NotFound)),
-            Error::NotFound
-        ));
-    }
 
     #[test]
     fn build_ok_audit_populates_canonical_fields() {

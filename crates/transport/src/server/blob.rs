@@ -15,7 +15,9 @@ pub(super) async fn prepare(
         input.read_exact(&mut prefix)?;
         let (command, mut d) = Decoder::request(&prefix)?;
         if command != wire::PREPARE {
-            return Err(Error::InvalidArgument("invalid Blob prepare command"));
+            return Err(Error::InvalidArgument(
+                "invalid Blob prepare command".into(),
+            ));
         }
         let dataset = d.dataset()?;
         let operation = d.operation()?;
@@ -36,7 +38,9 @@ pub(super) async fn apply(
     work::message_class(request.into_body(), state, Class::Other, move |bytes| {
         let (command, mut d) = Decoder::request(bytes)?;
         if command != wire::APPLY {
-            return Err(Error::InvalidArgument("invalid Blob decision command"));
+            return Err(Error::InvalidArgument(
+                "invalid Blob decision command".into(),
+            ));
         }
         let decision = d.decision()?;
         d.finish()?;
@@ -68,7 +72,7 @@ pub(super) async fn read(
     let parsed = (|| {
         let (command, mut d) = Decoder::request(&bytes)?;
         if command != wire::RANGE {
-            return Err(Error::InvalidArgument("invalid Blob range command"));
+            return Err(Error::InvalidArgument("invalid Blob range command".into()));
         }
         let receipt = d.receipt()?;
         let offset = d.u64()?;
@@ -79,7 +83,7 @@ pub(super) async fn read(
                 .checked_add(length)
                 .is_none_or(|end| end > receipt.logical_bytes)
         {
-            return Err(Error::InvalidArgument("invalid Blob range"));
+            return Err(Error::InvalidArgument("invalid Blob range".into()));
         }
         Ok((receipt, offset, length))
     })();

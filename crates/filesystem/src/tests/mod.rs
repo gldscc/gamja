@@ -387,6 +387,26 @@ fn directory_symlinks_export_identity_and_recovery_backlog_validation() {
     assert_eq!(store.generation().unwrap(), g);
 }
 
+#[test]
+fn unclassified_filesystem_error_defaults_to_failed_write_group() {
+    use contracts::files::{FilesError, WriteGroupError};
+    let failed = WriteGroupError::from(Error::Permission);
+    assert!(matches!(
+        failed,
+        WriteGroupError::Failed {
+            error: Error::Permission
+        }
+    ));
+    assert_eq!(
+        failed.map_error(FilesError::from),
+        WriteGroupError::Failed {
+            error: FilesError::Permission
+        }
+    );
+    let rejected = WriteGroupError::rejected(4, Error::Stale).map_error(FilesError::from);
+    assert_eq!(rejected, WriteGroupError::rejected(4, FilesError::Stale));
+}
+
 mod approval;
 mod projection;
 mod properties_trees;

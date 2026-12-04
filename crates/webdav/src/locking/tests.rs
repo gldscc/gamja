@@ -9,7 +9,7 @@ use std::{
 
 macro_rules! stubs {
     ($(fn $n:ident($($a:ty),*) -> $r:ty;)*) => {
-        $(fn $n(&self, $(_: $a),*) -> $r { Err(Error::InvalidArgument("unused")) })*
+        $(fn $n(&self, $(_: $a),*) -> $r { Err(Error::InvalidArgument("unused".into())) })*
     };
 }
 struct Unused;
@@ -83,7 +83,7 @@ impl StateStore for Records {
     }
     fn apply(&self, changes: &[StateMutation]) -> Result<()> {
         if self.fail_apply.load(Ordering::Acquire) {
-            return Err(Error::Backend("injected".into()));
+            return Err(Error::backend_message("injected"));
         }
         if changes
             .iter()

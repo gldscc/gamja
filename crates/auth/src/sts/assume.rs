@@ -66,7 +66,7 @@ impl Authority {
             .await?;
 
         if !valid_role(params.role_arn) {
-            return Err(Error::InvalidArgument("invalid STS RoleArn"));
+            return Err(Error::InvalidArgument("invalid STS RoleArn".into()));
         }
         validate_session_name(params.role_session_name)?;
 
@@ -74,7 +74,7 @@ impl Authority {
         let duration_seconds = params.duration_seconds.unwrap_or(max_ttl);
         if !(900..=3600).contains(&duration_seconds) || duration_seconds > max_ttl {
             return Err(Error::InvalidArgument(
-                "invalid STS duration or role session name",
+                "invalid STS duration or role session name".into(),
             ));
         }
         if let Some(policy_json) = params.policy_json {
@@ -83,7 +83,7 @@ impl Authority {
         if let Some(ext) = params.external_id
             && (ext.is_empty() || ext.len() > 1224 || ext.chars().any(char::is_control))
         {
-            return Err(Error::InvalidArgument("invalid STS ExternalId"));
+            return Err(Error::InvalidArgument("invalid STS ExternalId".into()));
         }
 
         if caller.chain_depth >= MAX_ROLE_CHAIN_DEPTH {
@@ -135,7 +135,7 @@ impl Authority {
 
         let expires = now_secs
             .checked_add(duration_seconds)
-            .ok_or(Error::InvalidArgument("STS expiration overflow"))?;
+            .ok_or(Error::InvalidArgument("STS expiration overflow".into()))?;
         let credentials = self
             .persist_issued_credentials(Issued {
                 identity,
@@ -267,12 +267,12 @@ fn single_optional_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Opti
         return Ok(None);
     };
     if values.next().is_some() {
-        return Err(Error::InvalidArgument("duplicate request header"));
+        return Err(Error::InvalidArgument("duplicate request header".into()));
     }
     first
         .to_str()
         .map(Some)
-        .map_err(|_| Error::InvalidArgument("non-ASCII request header"))
+        .map_err(|_| Error::InvalidArgument("non-ASCII request header".into()))
 }
 
 #[cfg(test)]

@@ -40,7 +40,7 @@ impl OptimizerConfig {
             || !(0.0..=1.0).contains(&self.prefilter_selectivity_threshold)
         {
             return Err(Error::InvalidArgument(
-                "prefilter_selectivity_threshold must be in 0.0..=1.0",
+                "prefilter_selectivity_threshold must be in 0.0..=1.0".into(),
             ));
         }
         Ok(())

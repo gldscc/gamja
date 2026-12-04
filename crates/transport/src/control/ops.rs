@@ -46,7 +46,7 @@ impl OutboxListRequest {
     pub fn validate(&self) -> Result<()> {
         if self.limit == 0 || self.limit > MAX_OUTBOX_LIST_LIMIT {
             return Err(Error::InvalidArgument(
-                "outbox list limit must be within 1..=4096",
+                "outbox list limit must be within 1..=4096".into(),
             ));
         }
         Ok(())
@@ -63,7 +63,7 @@ pub struct HookIdRequest {
 impl HookIdRequest {
     pub fn validate(&self) -> Result<()> {
         if self.hook_id.is_empty() || self.hook_id.len() > 128 {
-            return Err(Error::InvalidArgument("invalid hook_id"));
+            return Err(Error::InvalidArgument("invalid hook_id".into()));
         }
         Ok(())
     }
@@ -79,7 +79,7 @@ pub struct HookDlqReplayRequest {
 impl HookDlqReplayRequest {
     pub fn validate(&self) -> Result<()> {
         if self.entry_id.is_empty() || self.entry_id.len() > 128 {
-            return Err(Error::InvalidArgument("invalid hook DLQ entry_id"));
+            return Err(Error::InvalidArgument("invalid hook DLQ entry_id".into()));
         }
         Ok(())
     }
@@ -131,7 +131,7 @@ pub struct RuntimeLimitsReply {
 impl UpgradeTargetRequest {
     pub fn validate(&self) -> Result<()> {
         if self.target_version.is_empty() || self.target_version.len() > 64 {
-            return Err(Error::InvalidArgument("invalid target_version"));
+            return Err(Error::InvalidArgument("invalid target_version".into()));
         }
         Ok(())
     }
@@ -145,7 +145,7 @@ impl ControllerClient {
     ) -> Result<Vec<OutboxEventRecord>> {
         let req = OutboxListRequest { since_seq, limit };
         req.validate()?;
-        self.post_json("/v1/ctrl/events/outbox", &req, None)
+        self.query_json("/v1/ctrl/events/outbox", &req, None)
     }
 
     pub fn replay_outbox(&self, request: &OutboxReplayRequest) -> Result<Vec<OutboxEventRecord>> {
@@ -154,7 +154,7 @@ impl ControllerClient {
     }
 
     pub fn list_hooks(&self) -> Result<Vec<HookConfig>> {
-        self.post_json("/v1/ctrl/hooks/list", &serde_json::json!({}), None)
+        self.query_json("/v1/ctrl/hooks/list", &serde_json::json!({}), None)
     }
 
     pub fn upsert_hook(&self, request: &HookUpsertRequest) -> Result<HookConfig> {
@@ -172,7 +172,7 @@ impl ControllerClient {
     }
 
     pub fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>> {
-        self.post_json("/v1/ctrl/hooks/dlq/list", &serde_json::json!({}), None)
+        self.query_json("/v1/ctrl/hooks/dlq/list", &serde_json::json!({}), None)
     }
 
     pub fn replay_hook_dlq(&self, entry_id: &str) -> Result<HookDeliveryRecord> {
@@ -185,15 +185,15 @@ impl ControllerClient {
 
     pub fn cluster_telemetry(&self, window: RollupWindow) -> Result<ClusterTelemetrySummary> {
         let req = TelemetryQueryRequest { window };
-        self.post_json("/v1/ctrl/ops/telemetry", &req, None)
+        self.query_json("/v1/ctrl/ops/telemetry", &req, None)
     }
 
     pub fn doctor_report(&self) -> Result<DoctorReport> {
-        self.post_json("/v1/ctrl/ops/doctor", &serde_json::json!({}), None)
+        self.query_json("/v1/ctrl/ops/doctor", &serde_json::json!({}), None)
     }
 
     pub fn preflight_report(&self) -> Result<PreflightReport> {
-        self.post_json("/v1/ctrl/ops/preflight", &serde_json::json!({}), None)
+        self.query_json("/v1/ctrl/ops/preflight", &serde_json::json!({}), None)
     }
 
     pub fn upsert_tenant_quota(&self, quota: &TenantQuota) -> Result<TenantQuota> {
@@ -202,7 +202,7 @@ impl ControllerClient {
     }
 
     pub fn list_tenant_quotas(&self) -> Result<Vec<TenantQuota>> {
-        self.post_json("/v1/ctrl/ops/quotas/list", &serde_json::json!({}), None)
+        self.query_json("/v1/ctrl/ops/quotas/list", &serde_json::json!({}), None)
     }
 
     pub fn upsert_ilm_policy(&self, policy: &IlmPolicy) -> Result<IlmPolicy> {
@@ -211,7 +211,7 @@ impl ControllerClient {
     }
 
     pub fn list_ilm_policies(&self) -> Result<Vec<IlmPolicy>> {
-        self.post_json("/v1/ctrl/ops/ilm/list", &serde_json::json!({}), None)
+        self.query_json("/v1/ctrl/ops/ilm/list", &serde_json::json!({}), None)
     }
 
     pub fn upsert_snapshot_schedule(
@@ -223,7 +223,7 @@ impl ControllerClient {
     }
 
     pub fn list_snapshot_schedules(&self) -> Result<Vec<SnapshotSchedule>> {
-        self.post_json(
+        self.query_json(
             "/v1/ctrl/ops/backups/schedule/list",
             &serde_json::json!({}),
             None,
@@ -235,7 +235,7 @@ impl ControllerClient {
             target_version: target_version.to_owned(),
         };
         req.validate()?;
-        self.post_json("/v1/ctrl/ops/upgrade/plan", &req, None)
+        self.query_json("/v1/ctrl/ops/upgrade/plan", &req, None)
     }
 
     pub fn upgrade_verify(&self, target_version: &str) -> Result<UpgradeVerifyReport> {
@@ -247,11 +247,11 @@ impl ControllerClient {
     }
 
     pub fn topology_plan(&self) -> Result<TopologyPlanReport> {
-        self.post_json("/v1/ctrl/ops/topology/plan", &serde_json::json!({}), None)
+        self.query_json("/v1/ctrl/ops/topology/plan", &serde_json::json!({}), None)
     }
 
     pub fn get_external_auth(&self) -> Result<ExternalAuthConfig> {
-        self.post_json("/v1/ctrl/ops/auth/get", &serde_json::json!({}), None)
+        self.query_json("/v1/ctrl/ops/auth/get", &serde_json::json!({}), None)
     }
 
     pub fn upsert_external_auth(
@@ -271,7 +271,7 @@ impl ControllerClient {
     }
 
     pub fn get_runtime_limits(&self) -> Result<RuntimeLimitsReply> {
-        self.post_json("/v1/ctrl/ops/runtime-limits", &serde_json::json!({}), None)
+        self.query_json("/v1/ctrl/ops/runtime-limits", &serde_json::json!({}), None)
     }
 }
 

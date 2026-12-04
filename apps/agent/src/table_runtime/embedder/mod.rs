@@ -72,8 +72,8 @@ impl SsrfSafeDnsResolver {
         allow_local_loopback: bool,
     ) -> Result<Vec<SocketAddr>> {
         if addrs.is_empty() {
-            return Err(Error::Backend(
-                "embed DNS resolution returned no addresses".into(),
+            return Err(Error::backend_message(
+                "embed DNS resolution returned no addresses",
             ));
         }
         for addr in &addrs {
@@ -204,10 +204,13 @@ impl HttpChunkEmbedder {
             .client
             .send_on(&self.runtime, req)
             .map_err(|err| match err {
-                HttpClientError::BodyTooLarge(_) => {
-                    Error::ResourceExhausted("embedding response exceeded 16 MiB cap".into())
-                }
-                HttpClientError::Timeout => Error::Backend("embed request timed out".into()),
+                // Embedding is a side-effect-free read, so a timeout is a plain
+                // retryable backend failure rather than transport's ambiguous
+                // `OutcomeUnknown` write outcome.
+                HttpClientError::Timeout => Error::backend_message("embed request timed out"),
+                // The size limit carries no caller text, so transport's mapping is exact.
+                HttpClientError::BodyTooLarge(_) => Error::from(err),
+                // Everything else may echo request details; scrub the bearer secret.
                 other => Error::Backend(
                     self.scrub_secret(format!("embed request failed: {other}"))
                         .into(),
@@ -260,15 +263,15 @@ impl ChunkEmbedder for HttpChunkEmbedder {
             input: texts,
             dimensions: self.dimensions,
         })
-        .map_err(|e| Error::Backend(Box::new(e)))?;
+        .map_err(Error::backend)?;
 
         let resp_bytes = self.post_json(req_bytes)?;
         let decoded: OpenAiEmbedResponse = serde_json::from_slice(&resp_bytes).map_err(|e| {
             Error::Backend(self.scrub_secret(format!("invalid embed JSON: {e}")).into())
         })?;
         if decoded.data.len() != texts.len() {
-            return Err(Error::Backend(
-                "embedding server returned mismatched vector count".into(),
+            return Err(Error::backend_message(
+                "embedding server returned mismatched vector count",
             ));
         }
 
@@ -277,14 +280,14 @@ impl ChunkEmbedder for HttpChunkEmbedder {
             let slot = item.index.unwrap_or(pos);
             if slot >= texts.len() || ordered[slot].is_some() {
                 return Err(Error::InvalidArgument(
-                    "embedding response returned invalid or duplicate index",
+                    "embedding response returned invalid or duplicate index".into(),
                 ));
             }
             if item.embedding.len() != self.dimensions
                 || item.embedding.iter().any(|v| !v.is_finite())
             {
                 return Err(Error::InvalidArgument(
-                    "embedding vector dimension or finiteness mismatch",
+                    "embedding vector dimension or finiteness mismatch".into(),
                 ));
             }
             ordered[slot] = Some(item.embedding);
@@ -294,7 +297,7 @@ impl ChunkEmbedder for HttpChunkEmbedder {
             .into_iter()
             .map(|opt| {
                 opt.ok_or(Error::InvalidArgument(
-                    "embedding response missing expected index",
+                    "embedding response missing expected index".into(),
                 ))
             })
             .collect()
@@ -311,14 +314,14 @@ fn verify_resolved_ip(ip: IpAddr, is_https: bool, allow_local_loopback: bool) ->
     if is_loopback {
         if !allow_local_loopback {
             return Err(Error::InvalidArgument(
-                "resolved loopback address requires allow_local_loopback=true",
+                "resolved loopback address requires allow_local_loopback=true".into(),
             ));
         }
         return Ok(());
     }
     if !is_https {
         return Err(Error::InvalidArgument(
-            "non-loopback embed endpoint requires https://",
+            "non-loopback embed endpoint requires https://".into(),
         ));
     }
     let forbidden = match ip {
@@ -327,7 +330,7 @@ fn verify_resolved_ip(ip: IpAddr, is_https: bool, allow_local_loopback: bool) ->
     };
     if forbidden {
         return Err(Error::InvalidArgument(
-            "resolved IP targets a forbidden private/link-local/unspecified range",
+            "resolved IP targets a forbidden private/link-local/unspecified range".into(),
         ));
     }
     Ok(())

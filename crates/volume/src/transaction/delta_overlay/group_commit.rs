@@ -36,48 +36,8 @@ impl OwnedOverlayOp {
     }
 }
 
-#[derive(Clone)]
-enum EpochError {
-    ResourceExhausted(String),
-    InvalidArgument(&'static str),
-    InvalidInput(Box<str>),
-    Io(std::io::ErrorKind, String),
-    Corruption(String),
-    Conflict(String),
-    OutcomeUnknown(String),
-}
-
-impl EpochError {
-    fn from_error(error: &Error) -> Self {
-        match error {
-            Error::Unauthorized => Self::Conflict("unauthorized".into()),
-            Error::InvalidArgument(msg) => Self::InvalidArgument(msg),
-            Error::InvalidInput(msg) => Self::InvalidInput(msg.clone()),
-            Error::NotFound => Self::Conflict("not found".into()),
-            Error::Conflict(msg) => Self::Conflict(msg.clone()),
-            Error::Corruption(msg) => Self::Corruption(msg.clone()),
-            Error::ResourceExhausted(msg) => Self::ResourceExhausted(msg.clone()),
-            Error::OutcomeUnknown(msg) => Self::OutcomeUnknown(msg.clone()),
-            Error::Io(err) => Self::Io(err.kind(), err.to_string()),
-            Error::Backend(err) => Self::OutcomeUnknown(err.to_string()),
-        }
-    }
-
-    fn to_error(&self) -> Error {
-        match self {
-            Self::ResourceExhausted(msg) => Error::ResourceExhausted(msg.clone()),
-            Self::InvalidArgument(msg) => Error::InvalidArgument(msg),
-            Self::InvalidInput(msg) => Error::InvalidInput(msg.clone()),
-            Self::Io(kind, msg) => Error::Io(std::io::Error::new(*kind, msg.clone())),
-            Self::Corruption(msg) => Error::Corruption(msg.clone()),
-            Self::Conflict(msg) => Error::Conflict(msg.clone()),
-            Self::OutcomeUnknown(msg) => Error::OutcomeUnknown(msg.clone()),
-        }
-    }
-}
-
 struct EpochSignal {
-    outcome: Mutex<Option<std::result::Result<(), EpochError>>>,
+    outcome: Mutex<Option<Result<()>>>,
 }
 
 impl EpochSignal {
@@ -90,7 +50,10 @@ impl EpochSignal {
     fn set_result(&self, res: &Result<()>) {
         let encoded = match res {
             Ok(()) => Ok(()),
-            Err(err) => Err(EpochError::from_error(err)),
+            // Waiters observe exactly what the leader observed: the leader's commit
+            // already applied the fence policy to this failure, so no rewrite is
+            // needed for fencing and any rewrite would only diverge their decisions.
+            Err(err) => Err(err.duplicate()),
         };
         let mut guard = self.outcome.lock_or_recover();
         *guard = Some(encoded);
@@ -100,7 +63,7 @@ impl EpochSignal {
         let guard = self.outcome.lock_or_recover();
         guard.as_ref().map(|r| match r {
             Ok(()) => Ok(()),
-            Err(err) => Err(err.to_error()),
+            Err(err) => Err(err.duplicate()),
         })
     }
 }
@@ -159,7 +122,7 @@ impl GroupCommitter {
     ) -> Result<()> {
         if wal_bytes > MAX_WAL_FRAME_BODY {
             return Err(Error::InvalidArgument(
-                "delta overlay WAL batch exceeds frame limit",
+                "delta overlay WAL batch exceeds frame limit".into(),
             ));
         }
         let mut queue = self.lock_queue(&store.inner)?;
@@ -281,6 +244,38 @@ impl Drop for LeaderGuard<'_> {
             queue.leader_active = false;
             self.committer.leader_cv.notify_all();
             self.committer.space_cv.notify_all();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::ErrorKind;
+
+    #[test]
+    fn waiters_observe_exactly_the_leaders_failure() {
+        let failures = [
+            Error::InvalidArgument("invalid".into()),
+            Error::NotFound,
+            Error::Conflict("conflict".into()),
+            Error::Corruption("corrupt".into()),
+            Error::ResourceExhausted("exhausted".into()),
+            Error::OutcomeUnknown("unknown".into()),
+            Error::Io(std::io::Error::other("io")),
+            Error::backend_message("backend"),
+            Error::Unauthorized,
+        ];
+        let kinds: Vec<_> = failures.iter().map(Error::kind).collect();
+        assert_eq!(kinds, ErrorKind::ALL.to_vec());
+        for leader in failures {
+            let signal = EpochSignal::new();
+            signal.set_result(&Err(leader.duplicate()));
+            for _ in 0..2 {
+                let waiter = signal.try_get().expect("settled").expect_err("failed");
+                assert_eq!(waiter.kind(), leader.kind());
+                assert_eq!(waiter.to_string(), leader.to_string());
+            }
         }
     }
 }

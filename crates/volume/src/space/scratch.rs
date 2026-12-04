@@ -27,7 +27,7 @@ impl Run {
                 .first
                 .segment
                 .checked_add(1 + remaining / per)
-                .ok_or(Error::InvalidArgument("scratch segment overflow"))?,
+                .ok_or(Error::InvalidArgument("scratch segment overflow".into()))?,
             offset: PAGE_BYTES as u32 + (remaining % per) as u32 * PAGE_BYTES as u32,
             ..self.first
         })
@@ -66,7 +66,9 @@ impl ScratchPages {
     }
     pub(crate) fn address(&self, mut page: u64) -> Result<Address> {
         if page >= self.inner.pages {
-            return Err(Error::InvalidArgument("scratch page outside reserved span"));
+            return Err(Error::InvalidArgument(
+                "scratch page outside reserved span".into(),
+            ));
         }
         for run in &self.inner.runs {
             if page < run.pages {

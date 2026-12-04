@@ -41,15 +41,19 @@ impl VolumeLayout {
             || !size.is_multiple_of(SECTOR_BYTES as u64)
             || size / stripe_bytes < 2
         {
-            return Err(Error::InvalidArgument("invalid striped block geometry"));
+            return Err(Error::InvalidArgument(
+                "invalid striped block geometry".into(),
+            ));
         }
         if !(2..=MAX_STRIPE_LANES).contains(&shards.len()) || !shards.len().is_power_of_two() {
-            return Err(Error::InvalidArgument("invalid block stripe lane count"));
+            return Err(Error::InvalidArgument(
+                "invalid block stripe lane count".into(),
+            ));
         }
         for (lane, shard) in shards.iter().enumerate() {
             if shards[..lane].contains(shard) {
                 return Err(Error::InvalidArgument(
-                    "block stripe lanes must use distinct shards",
+                    "block stripe lanes must use distinct shards".into(),
                 ));
             }
         }
@@ -112,7 +116,9 @@ impl VolumeLayout {
             || max_io_bytes > MAX_BLOCK_IO_BYTES
             || !max_io_bytes.is_multiple_of(SECTOR_BYTES)
         {
-            return Err(Error::InvalidArgument("invalid block transfer limit"));
+            return Err(Error::InvalidArgument(
+                "invalid block transfer limit".into(),
+            ));
         }
         Ok(Segments {
             layout: self,

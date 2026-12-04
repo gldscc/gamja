@@ -124,7 +124,7 @@ impl FrameHeader {
         credit_window: u16,
     ) -> Result<Self> {
         if (flags & (QOS_MASK | RESERVED_FLAGS_MASK)) != 0 {
-            return Err(Error::InvalidArgument("invalid GJRPC01 frame flags"));
+            return Err(Error::InvalidArgument("invalid GJRPC01 frame flags".into()));
         }
         if payload_len as usize > MAX_FRAME_BODY {
             return Err(Error::ResourceExhausted(
@@ -134,12 +134,12 @@ impl FrameHeader {
         if (flags & FLAG_CREDIT) != 0 {
             if payload_len != 0 {
                 return Err(Error::InvalidArgument(
-                    "GJRPC01 credit frame must have empty payload",
+                    "GJRPC01 credit frame must have empty payload".into(),
                 ));
             }
         } else if stream_id == 0 {
             return Err(Error::InvalidArgument(
-                "GJRPC01 data frame requires non-zero stream_id",
+                "GJRPC01 data frame requires non-zero stream_id".into(),
             ));
         }
         Ok(Self {

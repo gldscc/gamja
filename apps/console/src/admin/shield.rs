@@ -195,9 +195,9 @@ impl ShieldBackend for InMemoryShieldBackend {
             record.validate()?;
             let mut guard = self.state.lock();
             if guard.worm_locks.contains_key(&lock_id) {
-                return Err(Error::Conflict(format!(
-                    "WORM lock '{lock_id}' already exists and is immutable"
-                )));
+                return Err(Error::Conflict(
+                    format!("WORM lock '{lock_id}' already exists and is immutable").into(),
+                ));
             }
             guard.worm_locks.insert(lock_id, record.clone());
             Ok(record)

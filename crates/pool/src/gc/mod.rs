@@ -97,12 +97,8 @@ impl Stats {
 pub(super) fn add(target: &mut u64, value: u64) -> Result<()> {
     *target = target
         .checked_add(value)
-        .ok_or(Error::InvalidArgument("GC counter overflow"))?;
+        .ok_or(Error::InvalidArgument("GC counter overflow".into()))?;
     Ok(())
-}
-
-pub(super) fn corrupt(message: &str) -> Error {
-    Error::Corruption(message.into())
 }
 
 /// Prefix-scan all native blob `LOCATOR` rows in `source`, invoking `check` every `check_every`
@@ -143,19 +139,21 @@ pub(super) fn resolve_live_root_stage(
     let id = receipt.operation_id;
     if let Some(retired) = native::retired(source, dataset, id)? {
         if retired != receipt {
-            return Err(corrupt("retired replay receipt differs"));
+            return Err(Error::corruption("retired replay receipt differs"));
         }
         return if root.reason == crate::roots::RootReason::DecisionReplay {
             Ok(None)
         } else {
-            Err(corrupt("live root references collected body"))
+            Err(Error::corruption("live root references collected body"))
         };
     }
     let Some(stage_bytes) = source.get(&native::stage(dataset, id))? else {
         return if root.reason == crate::roots::RootReason::DecisionReplay {
             Ok(None)
         } else {
-            Err(corrupt("live root references missing native operation"))
+            Err(Error::corruption(
+                "live root references missing native operation",
+            ))
         };
     };
     let stage = native::Stage::decode(&stage_bytes)?;
@@ -163,11 +161,11 @@ pub(super) fn resolve_live_root_stage(
         return if root.reason == crate::roots::RootReason::DecisionReplay {
             Ok(None)
         } else {
-            Err(corrupt("live root references aborted operation"))
+            Err(Error::corruption("live root references aborted operation"))
         };
     }
     if stage.kind == native::StageKind::Pending || stage.receipt(dataset, id)? != receipt {
-        return Err(corrupt(
+        return Err(Error::corruption(
             "root receipt differs from native prepared identity",
         ));
     }
@@ -217,7 +215,7 @@ pub(crate) fn validate_options(options: Options) -> Result<()> {
         || options.max_probes == 0
         || options.relocate_below_percent > 100
     {
-        return Err(Error::InvalidArgument("invalid GC limits"));
+        return Err(Error::InvalidArgument("invalid GC limits".into()));
     }
     Ok(())
 }
@@ -254,7 +252,7 @@ fn collect_marked(
         if available
             < metadata_segments
                 .checked_add(scratch_segments)
-                .ok_or(Error::InvalidArgument("GC space bound overflow"))?
+                .ok_or(Error::InvalidArgument("GC space bound overflow".into()))?
         {
             return Err(Error::ResourceExhausted(
                 "insufficient empty extents for GC scratch and root rewrite; grow or reclaim first"
@@ -311,7 +309,7 @@ fn collect_marked(
         if available
             < metadata_segments
                 .checked_add(data_segments)
-                .ok_or(Error::InvalidArgument("GC space bound overflow"))?
+                .ok_or(Error::InvalidArgument("GC space bound overflow".into()))?
         {
             return Err(Error::ResourceExhausted(
                 "insufficient empty extents for GC relocation and root rewrite".into(),

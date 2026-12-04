@@ -29,10 +29,12 @@ fn error(scope: &Scope, e: Error) -> FsError {
         Error::NotFound => FsError::NotFound,
         Error::Unauthorized => FsError::Forbidden,
         Error::Conflict(_) => {
-            scope.mark_conflict();
+            if let Some(kind) = request::ConflictKind::of(&e) {
+                scope.mark_conflict(kind);
+            }
             FsError::Exists
         }
-        Error::InvalidArgument(_) | Error::InvalidInput(_) => FsError::Forbidden,
+        Error::InvalidArgument(_) => FsError::Forbidden,
         Error::ResourceExhausted(_) => FsError::InsufficientStorage,
         _ => FsError::GeneralFailure,
     }
@@ -147,7 +149,7 @@ fn execute_relocate(job: RelocateJob) -> Result<()> {
 
     if let Some(epoch) = job.collection_epoch {
         let collections = files.as_collection().ok_or(model::Error::InvalidArgument(
-            "collection transactions unsupported",
+            "collection transactions unsupported".into(),
         ))?;
         return collections
             .move_collection(

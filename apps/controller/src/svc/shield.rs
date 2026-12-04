@@ -72,13 +72,15 @@ impl<'a> ShieldService<'a> {
             Some(ts) => ts,
             None => sealed_at_ms
                 .checked_add(req.retain_secs.saturating_mul(1_000))
-                .ok_or(Error::InvalidArgument("worm retain_until_ms overflow"))?,
+                .ok_or(Error::InvalidArgument(
+                    "worm retain_until_ms overflow".into(),
+                ))?,
         };
         if retain_until_ms < sealed_at_ms
             || retain_until_ms.saturating_sub(sealed_at_ms) > MAX_WORM_RETAIN_SECS * 1_000
         {
             return Err(Error::InvalidArgument(
-                "worm retain_until_ms exceeds retention bounds",
+                "worm retain_until_ms exceeds retention bounds".into(),
             ));
         }
         let lock_id = match &req.lock_id {
@@ -223,7 +225,9 @@ impl<'a> ShieldService<'a> {
     /// Release a quarantined principal across controller quorum.
     pub fn unquarantine_principal(&self, principal_id: &str) -> Result<UnquarantineReply> {
         if principal_id.trim().is_empty() {
-            return Err(Error::InvalidArgument("principal_id must be non-empty"));
+            return Err(Error::InvalidArgument(
+                "principal_id must be non-empty".into(),
+            ));
         }
         self.ctx.require_leader()?;
         let existing = (*self

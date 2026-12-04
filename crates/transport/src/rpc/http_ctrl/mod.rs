@@ -7,12 +7,12 @@ use crate::{
 use bytes::Bytes;
 use http::header::CONTENT_TYPE;
 use hyper::Method;
-use model::{Error, Result};
 use std::{sync::Arc, time::Duration};
 
 const CTRL_MAX_IDLE_PER_ORIGIN: usize = 4;
 
 /// Bounded HTTP/1.1 response from `:7443` `gamja-controller`.
+#[derive(Debug)]
 pub(crate) struct HttpCtrlResponse {
     pub status: u16,
     pub leader_hint: Option<String>,
@@ -47,7 +47,7 @@ impl HttpCtrlClient {
         body: Vec<u8>,
         max_reply_bytes: usize,
         timeout: Duration,
-    ) -> Result<HttpCtrlResponse> {
+    ) -> std::result::Result<HttpCtrlResponse, HttpClientError> {
         self.request(Method::POST, origin, path, body, max_reply_bytes, timeout)
     }
 
@@ -58,7 +58,7 @@ impl HttpCtrlClient {
         path: &str,
         max_reply_bytes: usize,
         timeout: Duration,
-    ) -> Result<HttpCtrlResponse> {
+    ) -> std::result::Result<HttpCtrlResponse, HttpClientError> {
         self.request(
             Method::GET,
             origin,
@@ -69,6 +69,12 @@ impl HttpCtrlClient {
         )
     }
 
+    /// Send one request to `origin`.
+    ///
+    /// Failures stay typed so callers can tell a request that was never sent
+    /// from one that may have reached the controller
+    /// ([`HttpClientError::maybe_delivered`]); `?` converts them through the
+    /// single `From<HttpClientError>` authority.
     pub(crate) fn request(
         &self,
         method: Method,
@@ -77,8 +83,9 @@ impl HttpCtrlClient {
         body: Vec<u8>,
         max_reply_bytes: usize,
         timeout: Duration,
-    ) -> Result<HttpCtrlResponse> {
-        let _ = parse_https_origin(origin)?;
+    ) -> std::result::Result<HttpCtrlResponse, HttpClientError> {
+        parse_https_origin(origin)
+            .map_err(|_| HttpClientError::InvalidUrl("invalid controller HTTPS origin"))?;
         let url = format!("{}{}", origin.trim_end_matches('/'), path);
         let req = HttpRequest::new(method, url)
             .header_value(
@@ -89,22 +96,7 @@ impl HttpCtrlClient {
             .timeout(timeout)
             .max_response_bytes(max_reply_bytes);
 
-        let resp = self.http.send_blocking(req).map_err(|err| match err {
-            HttpClientError::InvalidUrl(_) | HttpClientError::InvalidRequest(_) => {
-                Error::InvalidArgument("invalid controller HTTP request")
-            }
-            HttpClientError::BodyTooLarge(_) => {
-                Error::Corruption("controller reply exceeds limit".into())
-            }
-            HttpClientError::Timeout => {
-                Error::OutcomeUnknown(format!("controller request timed out reaching {origin}"))
-            }
-            HttpClientError::Tls(_)
-            | HttpClientError::Connect(_)
-            | HttpClientError::Transport(_) => {
-                Error::OutcomeUnknown(format!("controller transport error reaching {origin}"))
-            }
-        })?;
+        let resp = self.http.send_blocking(req)?;
 
         let leader_hint = resp
             .headers
@@ -127,6 +119,7 @@ mod tests {
     use http_body_util::{BodyExt, Full};
     use hyper::{Request, Response, header::CONTENT_LENGTH, service::service_fn};
     use hyper_util::rt::TokioIo;
+    use model::{Error, Result};
     use parking_lot::Mutex;
     use pki::PeerRole;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -205,7 +198,10 @@ mod tests {
         let cli = HttpCtrlClient::new(cli_tls);
         let t = Duration::from_secs(5);
 
-        // 1. Stale keep-alive retries once on fresh connection.
+        // 1. A reused keep-alive connection that fails after the request was
+        //    written is resent on a fresh connection only for an idempotent
+        //    method (RFC 9110 section 9.2.2); a POST surfaces an indeterminate
+        //    failure instead of being replayed.
         let cap = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
         let cap_c = cap.clone();
         let (p1, ac1) = spawn_tls_http(&rt, acc.clone(), move |cid, tls| {
@@ -215,7 +211,7 @@ mod tests {
                 let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
                     let (cap, idx) = (cap.clone(), n.fetch_add(1, Ordering::SeqCst) + 1);
                     async move {
-                        if cid == 1 && idx == 2 {
+                        if idx == 2 {
                             return Err(std::io::Error::other("stale"));
                         }
                         let b = req
@@ -245,13 +241,15 @@ mod tests {
                 .body,
             b"pong"
         );
-        assert_eq!(
-            cli.post_json(&o1, "/v1/ctrl/ping", b"req-2".to_vec(), 4096, t)?
-                .body,
-            b"pong-fresh"
-        );
+        assert_eq!(cli.get(&o1, "/v1/ctrl/ping", 4096, t)?.body, b"pong-fresh");
         assert_eq!(ac1.load(Ordering::SeqCst), 2);
-        assert_eq!(*cap.lock(), vec![b"req-1".to_vec(), b"req-2".to_vec()]);
+        let replay = cli
+            .post_json(&o1, "/v1/ctrl/ping", b"req-3".to_vec(), 4096, t)
+            .expect_err("non-idempotent request on a failed reused connection");
+        assert!(replay.maybe_delivered());
+        assert!(matches!(Error::from(replay), Error::OutcomeUnknown(_)));
+        assert_eq!(ac1.load(Ordering::SeqCst), 2);
+        assert_eq!(*cap.lock(), vec![b"req-1".to_vec(), Vec::new()]);
 
         // 2. Fresh connection failure is not retried.
         let (p2, ac2) = spawn_tls_http(&rt, acc.clone(), |_, tls| async move {
@@ -263,16 +261,17 @@ mod tests {
                 .serve_connection(TokioIo::new(tls), svc)
                 .await;
         });
-        assert!(matches!(
-            cli.post_json(
+        let aborted = cli
+            .post_json(
                 &format!("https://127.0.0.1:{p2}"),
                 "/v1/ctrl/ping",
                 b"x".to_vec(),
                 4096,
-                t
-            ),
-            Err(Error::OutcomeUnknown(_))
-        ));
+                t,
+            )
+            .expect_err("aborted exchange");
+        assert!(aborted.maybe_delivered());
+        assert!(matches!(Error::from(aborted), Error::OutcomeUnknown(_)));
         assert_eq!(ac2.load(Ordering::SeqCst), 1);
 
         // 3. Truncated streaming response after headers is not retried.
@@ -297,7 +296,7 @@ mod tests {
         let o3 = format!("https://127.0.0.1:{p3}");
         assert_eq!(cli.get(&o3, "/v1/ctrl/ping", 4096, t)?.body, b"ok");
         assert!(matches!(
-            cli.get(&o3, "/v1/ctrl/ping", 4096, t),
+            cli.get(&o3, "/v1/ctrl/ping", 4096, t).map_err(Error::from),
             Err(Error::OutcomeUnknown(_))
         ));
         assert_eq!(ac3.load(Ordering::SeqCst), 1);
@@ -320,9 +319,19 @@ mod tests {
         assert_eq!(cli.get(&o4, "/v1/ctrl/snapshot", 4096, t)?.body.len(), 1024);
         assert!(matches!(
             cli.get(&o4, "/v1/ctrl/snapshot", 512, t),
-            Err(Error::Corruption(_))
+            Err(HttpClientError::BodyTooLarge(512))
         ));
-        // 5. Invoking HttpCtrlClient from MultiThread and CurrentThread Tokio runtimes does not stall or panic.
+
+        // 5. A refused connection is a definite non-delivery.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let refused_origin = format!("https://127.0.0.1:{}", closed.local_addr().unwrap().port());
+        drop(closed);
+        let refused = cli
+            .post_json(&refused_origin, "/v1/ctrl/ping", b"x".to_vec(), 4096, t)
+            .expect_err("refused connect");
+        assert!(matches!(refused, HttpClientError::Connect(_)));
+        assert!(!refused.maybe_delivered());
+        // 6. Invoking HttpCtrlClient from MultiThread and CurrentThread Tokio runtimes does not stall or panic.
         let cli_mt = cli.clone();
         let o4_mt = o4.clone();
         rt.block_on(async move {

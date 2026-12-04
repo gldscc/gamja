@@ -110,7 +110,7 @@ impl<'table, 'db, K: Key + 'static, V: Value + 'static> Table<'table, 'db, K, V>
         state.registry.value.validate(bytes)?;
         if bytes.len() > volume::tree::MAX_VALUE_BYTES {
             return Err(Error::InvalidArgument(
-                "native table value exceeds page tree bound",
+                "native table value exceeds page tree bound".into(),
             ));
         }
         let mut transaction = self.writer.transaction_ref()?;
@@ -156,7 +156,7 @@ impl<'table, 'db, K: Key + 'static, V: Value + 'static> Table<'table, 'db, K, V>
                 .registry
                 .rows
                 .checked_sub(1)
-                .ok_or_else(|| encoding::corrupt("native row count underflow"))?;
+                .ok_or_else(|| Error::corruption("native row count underflow"))?;
             transaction.delete(&encoded)?;
             state.registry.rows = rows;
             state.dirty = true;

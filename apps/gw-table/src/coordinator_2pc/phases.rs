@@ -1,14 +1,14 @@
 //! Parallel 2PC Prepare, Commit, Abort phases and transaction cancellation error classification.
 
 use super::executor::ResolvedAction;
-use crate::{
-    error::{CancellationReason, DynamoError, DynamoErrorCode, DynamoErrorMapper},
-    gateway::gateway_backend::is_partition_retryable_error,
+use crate::error::{
+    CancellationCode, CancellationReason, DynamoError, DynamoErrorCode, DynamoErrorMapper,
 };
 use contracts::table::{
     AbortTransactReq, CommitTransactReq, PartitionId, PrepareTransactReq, TableId, TablePort,
     TransactId, TransactWriteReq,
 };
+use contracts::table::{TableConflictReason, is_partition_moved_error};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -20,10 +20,12 @@ pub(super) struct PreparedEntry {
 
 enum PrepareSlot {
     Prepared(PreparedEntry),
-    Canceled {
+    /// The prepare failed. `entry` names the participant so an
+    /// [`PrepareFailure::Indeterminate`] prepare (which it may hold) is aborted.
+    Failed {
         index: usize,
-        code: &'static str,
-        message: String,
+        failure: PrepareFailure,
+        entry: PreparedEntry,
     },
     PartitionMoved(TableId),
     Panicked,
@@ -40,7 +42,7 @@ impl ExecOutcome {
             Self::PartitionMoved(_) => build_canceled_error(
                 len,
                 0,
-                "TransactionConflict",
+                CancellationCode::TransactionConflict,
                 "partition moved during 2PC retry",
             ),
             Self::Error(e) => e,
@@ -66,28 +68,29 @@ pub(super) fn prepare_parallel(
                         partition_id: meta.partition_id,
                         action: item.clone(),
                     };
+                    let entry = PreparedEntry {
+                        tx_id: sub_tx,
+                        partition_id: meta.partition_id,
+                        port: meta.port.clone(),
+                    };
                     match meta.port.prepare_transact_item(&prep_req) {
-                        Ok(resp) if resp.prepared => PrepareSlot::Prepared(PreparedEntry {
-                            tx_id: sub_tx,
-                            partition_id: meta.partition_id,
-                            port: meta.port.clone(),
-                        }),
-                        Ok(_) => PrepareSlot::Canceled {
+                        Ok(resp) if resp.prepared => PrepareSlot::Prepared(entry),
+                        Ok(_) => PrepareSlot::Failed {
                             index: meta.index,
-                            code: "ConditionalCheckFailed",
-                            message: "Transaction item prepare returned false".to_owned(),
+                            failure: PrepareFailure::Cancel(
+                                CancellationCode::ConditionalCheckFailed,
+                                "Transaction item prepare returned false".to_owned(),
+                            ),
+                            entry,
                         },
-                        Err(err) if is_partition_retryable_error(&err) => {
+                        Err(err) if is_partition_moved_error(&err) => {
                             PrepareSlot::PartitionMoved(meta.table_id)
                         }
-                        Err(err) => {
-                            let (code, message) = classify_cancel_reason(err);
-                            PrepareSlot::Canceled {
-                                index: meta.index,
-                                code,
-                                message,
-                            }
-                        }
+                        Err(err) => PrepareSlot::Failed {
+                            index: meta.index,
+                            failure: PrepareFailure::from_error(err),
+                            entry,
+                        },
                     }
                 })
             })
@@ -100,18 +103,33 @@ pub(super) fn prepare_parallel(
     });
 
     let mut prepared = Vec::with_capacity(resolved.len());
+    let mut indeterminate = Vec::new();
     let mut moved_tables = BTreeSet::new();
-    let mut cancel_failures: Vec<(usize, &'static str, String)> = Vec::new();
+    let mut cancel_failures: Vec<(usize, CancellationCode, String)> = Vec::new();
+    let mut request_failure: Option<DynamoError> = None;
     let mut panicked = false;
 
     for slot in slots {
         match slot {
             PrepareSlot::Prepared(entry) => prepared.push(entry),
-            PrepareSlot::Canceled {
+            PrepareSlot::Failed {
                 index,
-                code,
-                message,
-            } => cancel_failures.push((index, code, message)),
+                failure,
+                entry,
+            } => match failure {
+                PrepareFailure::Cancel(code, message) => {
+                    cancel_failures.push((index, code, message))
+                }
+                PrepareFailure::Request(err) => {
+                    request_failure.get_or_insert(err);
+                }
+                // The participant may hold the prepare (and its item lock): it
+                // must be aborted like a prepared entry.
+                PrepareFailure::Indeterminate(message) => {
+                    cancel_failures.push((index, CancellationCode::TransactionConflict, message));
+                    indeterminate.push(entry);
+                }
+            },
             PrepareSlot::PartitionMoved(tid) => {
                 moved_tables.insert(tid);
             }
@@ -119,12 +137,30 @@ pub(super) fn prepare_parallel(
         }
     }
 
-    if !moved_tables.is_empty() || !cancel_failures.is_empty() || panicked {
+    if !moved_tables.is_empty()
+        || !cancel_failures.is_empty()
+        || request_failure.is_some()
+        || panicked
+    {
         abort_prepared(&prepared);
+        // An indeterminate prepare may have applied: abort it so its record and
+        // item lock are released (abort without a record writes the done marker,
+        // which also fences a late-arriving prepare). Only a confirmed abort lets
+        // the cancellation be reported as definite.
+        if !abort_all(&indeterminate) {
+            return Err(ExecOutcome::Error(DynamoErrorMapper::from_model_error(
+                model::Error::outcome_unknown(
+                    "2PC prepare outcome unknown and its abort failed; item locks may persist",
+                ),
+            )));
+        }
         if !moved_tables.is_empty() {
             return Err(ExecOutcome::PartitionMoved(
                 moved_tables.into_iter().collect(),
             ));
+        }
+        if let Some(err) = request_failure {
+            return Err(ExecOutcome::Error(err));
         }
         if !cancel_failures.is_empty() {
             return Err(ExecOutcome::Error(build_multi_canceled_error(
@@ -153,7 +189,7 @@ pub(super) fn commit_prepared(prepared: &[PreparedEntry]) -> std::result::Result
                 tx_id: entry.tx_id,
                 partition_id: entry.partition_id,
             })
-            .map_err(|err| ExecOutcome::Error(DynamoErrorMapper::from_model_error(err)));
+            .map_err(|err| ExecOutcome::Error(commit_failure(err)));
     }
 
     std::thread::scope(|scope| {
@@ -175,8 +211,7 @@ pub(super) fn commit_prepared(prepared: &[PreparedEntry]) -> std::result::Result
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
                     if first_err.is_none() {
-                        first_err =
-                            Some(ExecOutcome::Error(DynamoErrorMapper::from_model_error(err)));
+                        first_err = Some(ExecOutcome::Error(commit_failure(err)));
                     }
                 }
                 Err(_) => {
@@ -196,34 +231,37 @@ pub(super) fn commit_prepared(prepared: &[PreparedEntry]) -> std::result::Result
     })
 }
 
+/// Best-effort abort of prepares that definitely applied.
 pub(super) fn abort_prepared(prepared: &[PreparedEntry]) {
-    if prepared.is_empty() {
-        return;
-    }
-    if prepared.len() == 1 {
-        let entry = &prepared[0];
-        let _ = entry.port.abort_transact(&AbortTransactReq {
-            tx_id: entry.tx_id,
-            partition_id: entry.partition_id,
-        });
-        return;
-    }
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = prepared
-            .iter()
-            .map(|entry| {
-                scope.spawn(move || {
-                    let _ = entry.port.abort_transact(&AbortTransactReq {
-                        tx_id: entry.tx_id,
-                        partition_id: entry.partition_id,
-                    });
-                })
+    let _ = abort_all(prepared);
+}
+
+/// Abort every entry in parallel; `true` only when every abort was confirmed.
+fn abort_all(entries: &[PreparedEntry]) -> bool {
+    let abort = |entry: &PreparedEntry| {
+        entry
+            .port
+            .abort_transact(&AbortTransactReq {
+                tx_id: entry.tx_id,
+                partition_id: entry.partition_id,
             })
-            .collect();
-        for handle in handles {
-            let _ = handle.join();
-        }
-    });
+            .is_ok()
+    };
+    match entries {
+        [] => true,
+        [entry] => abort(entry),
+        _ => std::thread::scope(|scope| {
+            let handles: Vec<_> = entries
+                .iter()
+                .map(|entry| scope.spawn(move || abort(entry)))
+                .collect();
+            // Every abort is already spawned; the scope joins any handle the
+            // short-circuit skips, so each participant is still aborted.
+            handles
+                .into_iter()
+                .all(|handle| handle.join().unwrap_or(false))
+        }),
+    }
 }
 
 fn derive_sub_tx_id(base: TransactId, index: usize) -> TransactId {
@@ -239,52 +277,143 @@ fn derive_sub_tx_id(base: TransactId, index: usize) -> TransactId {
     TransactId(raw)
 }
 
-fn classify_cancel_reason(err: model::Error) -> (&'static str, String) {
-    match &err {
-        model::Error::Conflict(msg) => {
-            let lower = msg.to_ascii_lowercase();
-            if lower.contains("locked") || lower.contains("tx_id") || lower.contains("prepared") {
-                ("TransactionConflict", msg.clone())
-            } else {
-                ("ConditionalCheckFailed", msg.clone())
+/// Failure of one item's parallel 2PC prepare.
+///
+/// The coordinator never sends a commit after any prepare failed, so the transaction is
+/// definitely canceled; the failure is reported per item unless the `TransactWriteItems` spec
+/// makes it a request-level exception.
+pub(super) enum PrepareFailure {
+    /// Per-item `CancellationReasons[].Code` and detail.
+    Cancel(CancellationCode, String),
+    /// Request-level exception.
+    Request(DynamoError),
+    /// The participant could not say whether the prepare applied; the
+    /// coordinator must abort it before the cancellation is definite.
+    Indeterminate(String),
+}
+
+impl PrepareFailure {
+    pub(super) fn from_error(err: model::Error) -> Self {
+        match err {
+            model::Error::Conflict(msg) => {
+                match CancellationCode::for_conflict(TableConflictReason::classify(&msg)) {
+                    Some(code) => Self::Cancel(code, msg.into_owned()),
+                    None => Self::Request(DynamoErrorMapper::from_model_error(
+                        model::Error::Conflict(msg),
+                    )),
+                }
+            }
+            model::Error::InvalidArgument(msg) => {
+                Self::Cancel(CancellationCode::ValidationError, msg.into_owned())
+            }
+            model::Error::ResourceExhausted(msg) => Self::Cancel(
+                CancellationCode::ProvisionedThroughputExceeded,
+                msg.into_owned(),
+            ),
+            // The prepare's own outcome is unknown; no commit follows it, but a stray
+            // prepare would hold its item lock forever, so the coordinator aborts it.
+            err @ (model::Error::OutcomeUnknown(_)
+            | model::Error::Io(_)
+            | model::Error::Backend(_)) => {
+                Self::Indeterminate(err.message().map_or_else(|| err.to_string(), str::to_owned))
+            }
+            err @ (model::Error::NotFound
+            | model::Error::Unauthorized
+            | model::Error::Corruption(_)) => {
+                Self::Request(DynamoErrorMapper::from_model_error(err))
             }
         }
-        model::Error::InvalidArgument(msg) => ("ValidationError", (*msg).to_owned()),
-        model::Error::InvalidInput(msg) => ("ValidationError", msg.to_string()),
-        _ => ("TransactionConflict", err.to_string()),
     }
 }
 
-pub(super) fn map_single_tx_error(err: model::Error, item_count: usize) -> DynamoError {
-    match err {
+/// Maps a failed commit of a prepared multi-partition transaction. Other participants may already
+/// have committed, so the outcome is never reported as a definite cancellation or client error.
+fn commit_failure(err: model::Error) -> DynamoError {
+    DynamoErrorMapper::from_model_error(model::Error::outcome_unknown(format!(
+        "2PC commit failed after prepare; transaction outcome unknown: {err}"
+    )))
+}
+
+/// Maps a single-partition `TransactWriteItems` failure. The participant applies the whole
+/// transaction atomically, so a `Conflict` is a definite cancellation.
+///
+/// `CancellationReasons` is index-aligned with `TransactItems`: only the item that caused the
+/// cancellation carries a code, every other item carries `None`. The participant applies the
+/// items in order and stops at the first failure without naming its index (the conflict text is
+/// a byte-identical cross-version sentinel), so the failing item is derived from the request:
+/// see [`failing_items`].
+pub(super) fn map_single_tx_error(
+    err: model::Error,
+    items: &[contracts::table::TransactWriteAction],
+) -> DynamoError {
+    let cancel = match &err {
         model::Error::Conflict(msg) => {
-            let lower = msg.to_ascii_lowercase();
-            if lower.contains("client_request_token") {
-                return DynamoError::new(
-                    DynamoErrorCode::IdempotentParameterMismatchException,
-                    msg,
-                );
-            }
-            let reasons = vec![
-                CancellationReason {
-                    code: "ConditionalCheckFailed".to_owned(),
-                    message: Some(msg.clone()),
-                };
-                item_count
-            ];
-            DynamoError::transaction_canceled(format!("Transaction cancelled: {msg}"), reasons)
+            CancellationCode::for_conflict(TableConflictReason::classify(msg))
+                .map(|code| (code, msg.to_string()))
         }
-        other => DynamoErrorMapper::from_model_error(other),
+        _ => None,
+    };
+    match cancel {
+        Some((code, msg)) => {
+            let failures: Vec<_> = failing_items(&err, items)
+                .into_iter()
+                .map(|index| (index, code, msg.clone()))
+                .collect();
+            let mut error = build_multi_canceled_error(items.len(), &failures);
+            error.message = format!("Transaction cancelled: {msg}");
+            error
+        }
+        None => DynamoErrorMapper::from_model_error(err),
     }
+}
+
+/// Indices of the items that can have caused a single-partition cancellation.
+///
+/// A failed condition names the action kind it came from (`Put`, `Update`, `Delete` or
+/// `ConditionCheck`), so it is attributed to the items of that kind that carry a condition:
+/// exactly the failing item when only one such item exists. When several items share that kind
+/// the participant does not say which one failed first, and all of them are reported (a
+/// documented limitation). Any other conflict (item lock, store state) is attributed to the only
+/// item, or to every item when the request has several.
+pub(super) fn failing_items(
+    err: &model::Error,
+    items: &[contracts::table::TransactWriteAction],
+) -> Vec<usize> {
+    use contracts::table::{ConditionCheck, TableConflict, TransactWriteAction};
+    let condition_kind = |action: &TransactWriteAction| match action {
+        TransactWriteAction::ConditionCheck { .. } => Some(ConditionCheck::TxConditionCheck),
+        TransactWriteAction::Put {
+            condition: Some(_), ..
+        } => Some(ConditionCheck::TxPut),
+        TransactWriteAction::Update {
+            condition: Some(_), ..
+        } => Some(ConditionCheck::TxUpdate),
+        TransactWriteAction::Delete {
+            condition: Some(_), ..
+        } => Some(ConditionCheck::TxDelete),
+        _ => None,
+    };
+    if let Some(TableConflict::Condition(kind)) = TableConflict::of(err) {
+        let candidates: Vec<usize> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, action)| condition_kind(action) == Some(kind))
+            .map(|(index, _)| index)
+            .collect();
+        if !candidates.is_empty() {
+            return candidates;
+        }
+    }
+    (0..items.len()).collect()
 }
 
 fn build_multi_canceled_error(
     total_items: usize,
-    failures: &[(usize, &'static str, String)],
+    failures: &[(usize, CancellationCode, String)],
 ) -> DynamoError {
     let mut reasons = vec![
         CancellationReason {
-            code: "None".to_owned(),
+            code: CancellationCode::None.as_str().to_owned(),
             message: None,
         };
         total_items
@@ -292,18 +421,22 @@ fn build_multi_canceled_error(
     for (idx, code, msg) in failures {
         if let Some(slot) = reasons.get_mut(*idx) {
             *slot = CancellationReason {
-                code: (*code).to_owned(),
-                message: Some(msg.clone()),
+                code: code.as_str().to_owned(),
+                message: Some(msg.to_string()),
             };
         }
     }
     let (first_code, first_msg) = failures.first().map_or(
-        ("TransactionConflict", "unknown cancellation"),
+        (
+            CancellationCode::TransactionConflict,
+            "unknown cancellation",
+        ),
         |(_, c, m)| (*c, m.as_str()),
     );
     DynamoError::transaction_canceled(
         format!(
-            "Transaction cancelled, please refer cancellation reasons for specific reasons [{first_code}: {first_msg}]"
+            "Transaction cancelled, please refer cancellation reasons for specific reasons [{}: {first_msg}]",
+            first_code.as_str()
         ),
         reasons,
     )
@@ -312,7 +445,7 @@ fn build_multi_canceled_error(
 fn build_canceled_error(
     total_items: usize,
     failed_idx: usize,
-    code: &'static str,
+    code: CancellationCode,
     msg: &str,
 ) -> DynamoError {
     build_multi_canceled_error(total_items, &[(failed_idx, code, msg.to_owned())])

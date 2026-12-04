@@ -258,7 +258,7 @@ pub(super) fn select_target_list_ids(
                     continue;
                 }
                 let entry = dir.entry(list_id).ok_or(VecError::InvalidArgument(
-                    "candidate posting list id not found in directory",
+                    "candidate posting list id not found in directory".into(),
                 ))?;
                 let d = dir.config.metric.distance(query, &entry.centroid);
                 dists.push((d, list_id));

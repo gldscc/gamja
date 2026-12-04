@@ -1,6 +1,6 @@
 //! Binary codecs for vector deltas, SPFresh manifests/maps, split fences, and table counters.
 
-use crate::{engine::codec::corrupt, keys};
+use crate::keys;
 use contracts::table::{KeyScalar, TableId, TableKey};
 use model::{Error, Result, binary::ByteCursor};
 
@@ -14,13 +14,15 @@ const COUNTERS_MAGIC: &[u8; 6] = b"GJCT01";
 /// Encodes a live `vec_delta` vector entry (`0x01 || dim_u32_be || f32_le...`).
 pub fn encode_vec_delta_live(vec: &[f32]) -> Result<Vec<u8>> {
     let dim = u32::try_from(vec.len())
-        .map_err(|_| Error::InvalidArgument("vector dimension exceeds u32"))?;
+        .map_err(|_| Error::InvalidArgument("vector dimension exceeds u32".into()))?;
     let mut out = Vec::with_capacity(5 + vec.len() * 4);
     out.push(VEC_DELTA_LIVE);
     out.extend_from_slice(&dim.to_be_bytes());
     for &x in vec {
         if !x.is_finite() {
-            return Err(Error::InvalidArgument("non-finite f32 in vector delta"));
+            return Err(Error::InvalidArgument(
+                "non-finite f32 in vector delta".into(),
+            ));
         }
         out.extend_from_slice(&x.to_le_bytes());
     }
@@ -36,16 +38,18 @@ pub fn encode_vec_delta_tombstone() -> Vec<u8> {
 pub fn decode_vec_delta_into(raw: &[u8], expected_dim: usize, out: &mut Vec<f32>) -> Result<bool> {
     let (&tag, rest) = raw
         .split_first()
-        .ok_or_else(|| corrupt("empty vec_delta entry"))?;
+        .ok_or_else(|| Error::corruption("empty vec_delta entry"))?;
     match tag {
         VEC_DELTA_TOMBSTONE if rest.is_empty() => Ok(false),
         VEC_DELTA_LIVE => {
             if rest.len() < 4 {
-                return Err(corrupt("truncated vec_delta dimension"));
+                return Err(Error::corruption("truncated vec_delta dimension"));
             }
             let dim = model::binary::read_u32_be(&rest[..4])? as usize;
             if dim != expected_dim || rest.len() != 4 + dim * 4 {
-                return Err(corrupt("vec_delta dimension or payload length mismatch"));
+                return Err(Error::corruption(
+                    "vec_delta dimension or payload length mismatch",
+                ));
             }
             out.clear();
             out.reserve(dim.saturating_sub(out.capacity()));
@@ -53,13 +57,13 @@ pub fn decode_vec_delta_into(raw: &[u8], expected_dim: usize, out: &mut Vec<f32>
             for c in chunks {
                 let v = f32::from_le_bytes(*c);
                 if !v.is_finite() {
-                    return Err(corrupt("non-finite f32 in vec_delta"));
+                    return Err(Error::corruption("non-finite f32 in vec_delta"));
                 }
                 out.push(v);
             }
             Ok(true)
         }
-        _ => Err(corrupt("unknown vec_delta tag")),
+        _ => Err(Error::corruption("unknown vec_delta tag")),
     }
 }
 
@@ -114,7 +118,9 @@ impl VecIndexManifest {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         const PAYLOAD_LEN: usize = 6 + 8 + 4 + 8 + 8 + 8;
         if bytes.len() != PAYLOAD_LEN || &bytes[..6] != MANIFEST_MAGIC {
-            return Err(corrupt("invalid vec_manifest header or payload length"));
+            return Err(Error::corruption(
+                "invalid vec_manifest header or payload length",
+            ));
         }
         let mut cur = ByteCursor::new(&bytes[6..]);
         Ok(Self {
@@ -150,7 +156,7 @@ impl SpfreshMapEntry {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != Self::ENCODED_LEN {
-            return Err(corrupt("invalid SpfreshMapEntry length"));
+            return Err(Error::corruption("invalid SpfreshMapEntry length"));
         }
         let mut cur = ByteCursor::new(bytes);
         Ok(Self {
@@ -210,7 +216,7 @@ impl SplitFenceState {
 
     pub fn encode(&self) -> Result<Vec<u8>> {
         let start_len = u16::try_from(self.start_pk.len())
-            .map_err(|_| Error::InvalidArgument("split start_pk exceeds u16"))?;
+            .map_err(|_| Error::InvalidArgument("split start_pk exceeds u16".into()))?;
         let mut out = Vec::with_capacity(6 + 8 + 1 + 2 + self.start_pk.len() + 3);
         out.extend_from_slice(SPLIT_MAGIC);
         out.extend_from_slice(&self.epoch.to_be_bytes());
@@ -222,7 +228,7 @@ impl SplitFenceState {
             Some(end) => {
                 out.push(1);
                 let end_len = u16::try_from(end.len())
-                    .map_err(|_| Error::InvalidArgument("split end_pk exceeds u16"))?;
+                    .map_err(|_| Error::InvalidArgument("split end_pk exceeds u16".into()))?;
                 out.extend_from_slice(&end_len.to_be_bytes());
                 out.extend_from_slice(end);
             }
@@ -232,14 +238,14 @@ impl SplitFenceState {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 18 || &bytes[..6] != SPLIT_MAGIC {
-            return Err(corrupt("invalid SplitFenceState header"));
+            return Err(Error::corruption("invalid SplitFenceState header"));
         }
         let mut cur = ByteCursor::new(&bytes[6..]);
         let epoch = cur.read_u64_be()?;
         let sealed = match cur.read_u8()? {
             0 => false,
             1 => true,
-            _ => return Err(corrupt("invalid SplitFenceState sealed flag")),
+            _ => return Err(Error::corruption("invalid SplitFenceState sealed flag")),
         };
         let start_len = cur.read_u16_be()? as usize;
         let start_pk = cur.read_slice(start_len)?.to_vec();
@@ -249,7 +255,7 @@ impl SplitFenceState {
                 let end_len = cur.read_u16_be()? as usize;
                 Some(cur.read_slice(end_len)?.to_vec())
             }
-            _ => return Err(corrupt("invalid SplitFenceState end flag")),
+            _ => return Err(Error::corruption("invalid SplitFenceState end flag")),
         };
         cur.finish()?;
         Ok(Self {
@@ -281,7 +287,7 @@ impl TableCounters {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != 30 || &bytes[..6] != COUNTERS_MAGIC {
-            return Err(corrupt("invalid TableCounters record"));
+            return Err(Error::corruption("invalid TableCounters record"));
         }
         let mut cur = ByteCursor::new(&bytes[6..]);
         Ok(Self {

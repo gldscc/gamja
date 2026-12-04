@@ -84,7 +84,7 @@ impl PostingList {
     ) -> Result<()> {
         if vec.len() != self.spec.dim || self.centroid.len() != self.spec.dim {
             return Err(Error::InvalidArgument(
-                "posting list append vector dimension mismatch",
+                "posting list append vector dimension mismatch".into(),
             ));
         }
 

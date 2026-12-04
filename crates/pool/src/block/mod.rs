@@ -127,7 +127,7 @@ impl NativeBlockShard {
     ) -> Result<()> {
         if owner_epoch.0 == 0 || bytes == 0 || !bytes.is_multiple_of(SECTOR_BYTES as u64) {
             return Err(Error::InvalidArgument(
-                "invalid block shard size or owner epoch",
+                "invalid block shard size or owner epoch".into(),
             ));
         }
         let scope = Scope::new(self.shard, volume)?;
@@ -265,7 +265,9 @@ impl NativeBlockShard {
 
     fn check_transfer(&self, bytes: usize) -> Result<()> {
         if bytes > self.max_io_bytes() {
-            return Err(Error::InvalidArgument("block transfer exceeds owner limit"));
+            return Err(Error::InvalidArgument(
+                "block transfer exceeds owner limit".into(),
+            ));
         }
         Ok(())
     }
@@ -342,7 +344,7 @@ impl BlockOwner for NativeBlockShard {
             self.access_scope(first.access)
         } else {
             Err(Error::InvalidArgument(
-                "Block owner does not pair sectors at writer acquisition",
+                "Block owner does not pair sectors at writer acquisition".into(),
             ))
         };
         pair::write_cow_offered(self, scope, first, take)

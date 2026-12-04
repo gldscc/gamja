@@ -13,11 +13,14 @@ impl QuorumCoordinator {
     /// Cleanly returns `Error::Conflict` if this Primary has stepped down or is draining.
     pub fn begin_batch(&self) -> Result<AuthorityTerm> {
         if self.shared.is_deposed() || self.shared.is_draining() {
-            return Err(Error::Conflict(format!(
-                "Tier 1 primary (term {}) stepped down; current term is {}",
-                self.shared.identity.term,
-                self.current_term()
-            )));
+            return Err(Error::Conflict(
+                format!(
+                    "Tier 1 primary (term {}) stepped down; current term is {}",
+                    self.shared.identity.term,
+                    self.current_term()
+                )
+                .into(),
+            ));
         }
         Ok(self.shared.identity.term)
     }
@@ -30,11 +33,14 @@ impl QuorumCoordinator {
             Error::OutcomeUnknown("quorum lifecycle lock poisoned".into())
         })?;
         if self.shared.is_deposed() || lifecycle.draining {
-            return Err(Error::Conflict(format!(
-                "Tier 1 primary (term {}) stepped down; current term is {}",
-                self.shared.identity.term,
-                self.current_term()
-            )));
+            return Err(Error::Conflict(
+                format!(
+                    "Tier 1 primary (term {}) stepped down; current term is {}",
+                    self.shared.identity.term,
+                    self.current_term()
+                )
+                .into(),
+            ));
         }
         lifecycle.in_flight += 1;
         Ok((
@@ -119,7 +125,7 @@ impl QuorumCoordinator {
             || batch.leader != self.shared.identity.replica
         {
             return Err(Error::InvalidArgument(
-                "ReplicatedBatch identity does not match QuorumCoordinator",
+                "ReplicatedBatch identity does not match QuorumCoordinator".into(),
             ));
         }
         if self.shared.is_deposed() {
@@ -167,63 +173,35 @@ impl QuorumCoordinator {
         last_order: u64,
         batch_term: AuthorityTerm,
     ) -> Result<()> {
-        match votes.wait(
-            self.shared.identity.quorum,
-            self.shared.identity.rpc_timeout,
-        ) {
-            VoteOutcome::QuorumReached => {
-                self.advance_committed(last_order, batch_term);
-                Ok(())
-            }
-            VoteOutcome::StaleTerm(higher) => {
-                self.shared.handle_stale_term(higher);
-                Err(Error::OutcomeUnknown(format!(
-                    "Tier 1 primary (term {}) deposed by higher term {higher}",
-                    self.shared.identity.term
-                )))
-            }
-            VoteOutcome::QuorumLost => Err(Error::OutcomeUnknown(format!(
-                "Tier 1 quorum unreachable (need {} of {})",
-                self.shared.identity.quorum,
-                1 + self.shared.peers.len()
-            ))),
-            VoteOutcome::TimedOut => Err(Error::OutcomeUnknown(
-                "Tier 1 quorum replication timed out".into(),
-            )),
-            VoteOutcome::Poisoned => {
-                self.shared.fence_poisoned();
-                Err(Error::OutcomeUnknown(
-                    "Tier 1 quorum vote lock poisoned".into(),
-                ))
-            }
-        }
+        self.settle_votes(votes, QuorumRound::Replicate)?;
+        self.advance_committed(last_order, batch_term);
+        Ok(())
     }
 
     fn settle_read_fence_votes(&self, votes: &VoteState) -> Result<()> {
-        match votes.wait(
+        self.settle_votes(votes, QuorumRound::ReadFence)
+    }
+
+    /// Wait for `votes` and apply the single vote-outcome policy: step down on a
+    /// higher term, fence on a poisoned vote, and report [`QuorumRound::failure`].
+    fn settle_votes(&self, votes: &VoteState, round: QuorumRound) -> Result<()> {
+        let outcome = votes.wait(
             self.shared.identity.quorum,
             self.shared.identity.rpc_timeout,
+        );
+        match outcome {
+            VoteOutcome::StaleTerm(higher) => self.shared.handle_stale_term(higher),
+            VoteOutcome::Poisoned => self.shared.fence_poisoned(),
+            VoteOutcome::QuorumReached | VoteOutcome::QuorumLost | VoteOutcome::TimedOut => {}
+        }
+        match round.failure(
+            &outcome,
+            self.shared.identity.term,
+            self.shared.identity.quorum,
+            1 + self.shared.peers.len(),
         ) {
-            VoteOutcome::QuorumReached => Ok(()),
-            VoteOutcome::StaleTerm(higher) => {
-                self.shared.handle_stale_term(higher);
-                Err(Error::Conflict(format!(
-                    "Tier 1 primary (term {}) deposed during read fence by term {higher}",
-                    self.shared.identity.term
-                )))
-            }
-            VoteOutcome::QuorumLost => Err(Error::Conflict(format!(
-                "Tier 1 read fence lost quorum (need {} of {})",
-                self.shared.identity.quorum,
-                1 + self.shared.peers.len()
-            ))),
-            VoteOutcome::TimedOut => Err(Error::Conflict("Tier 1 read fence timed out".into())),
-            VoteOutcome::Poisoned => {
-                self.shared.fence_poisoned();
-                Err(Error::OutcomeUnknown(
-                    "Tier 1 read fence vote lock poisoned".into(),
-                ))
-            }
+            Some(error) => Err(error),
+            None => Ok(()),
         }
     }
 
@@ -243,5 +221,176 @@ impl QuorumCoordinator {
             .progress
             .committed_order
             .fetch_max(last_order, Ordering::AcqRel);
+    }
+}
+
+/// What a quorum round asked the followers to establish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuorumRound {
+    /// Replicate locally durable entries.
+    Replicate,
+    /// Confirm leadership for a linearizable read.
+    ReadFence,
+}
+
+impl QuorumRound {
+    /// The single vote-outcome -> [`Error`] mapping; `None` when quorum was reached.
+    ///
+    /// The vote outcome names what went wrong; the round decides the kind:
+    /// * `Replicate`: the entries are already durable on this primary and may
+    ///   have reached some followers, so a failed round leaves the write's
+    ///   outcome unknown ([`Error::OutcomeUnknown`]).
+    /// * `ReadFence`: the round has no side effect. Leadership was not confirmed,
+    ///   so the read is refused (fail closed) with a definite [`Error::Conflict`]
+    ///   the caller may retry against the current primary.
+    ///
+    /// A poisoned vote fences the coordinator, so both rounds report it as
+    /// [`Error::OutcomeUnknown`]. Message texts are unchanged from the per-round
+    /// mappings this replaces.
+    fn failure(
+        self,
+        outcome: &VoteOutcome,
+        term: AuthorityTerm,
+        quorum: usize,
+        members: usize,
+    ) -> Option<Error> {
+        let read = self == Self::ReadFence;
+        let message = match outcome {
+            VoteOutcome::QuorumReached => return None,
+            VoteOutcome::Poisoned => {
+                return Some(Error::OutcomeUnknown(if read {
+                    "Tier 1 read fence vote lock poisoned".into()
+                } else {
+                    "Tier 1 quorum vote lock poisoned".into()
+                }));
+            }
+            VoteOutcome::StaleTerm(higher) if read => {
+                format!("Tier 1 primary (term {term}) deposed during read fence by term {higher}")
+                    .into()
+            }
+            VoteOutcome::StaleTerm(higher) => {
+                format!("Tier 1 primary (term {term}) deposed by higher term {higher}").into()
+            }
+            VoteOutcome::QuorumLost if read => {
+                format!("Tier 1 read fence lost quorum (need {quorum} of {members})").into()
+            }
+            VoteOutcome::QuorumLost => {
+                format!("Tier 1 quorum unreachable (need {quorum} of {members})").into()
+            }
+            VoteOutcome::TimedOut if read => "Tier 1 read fence timed out".into(),
+            VoteOutcome::TimedOut => "Tier 1 quorum replication timed out".into(),
+        };
+        Some(match self {
+            Self::Replicate => Error::OutcomeUnknown(message),
+            Self::ReadFence => Error::Conflict(message),
+        })
+    }
+}
+
+#[cfg(test)]
+mod round_tests {
+    use super::*;
+    use model::ErrorKind;
+
+    fn outcomes() -> [VoteOutcome; 5] {
+        [
+            VoteOutcome::QuorumReached,
+            VoteOutcome::StaleTerm(AuthorityTerm(9)),
+            VoteOutcome::QuorumLost,
+            VoteOutcome::TimedOut,
+            VoteOutcome::Poisoned,
+        ]
+    }
+
+    fn failure(round: QuorumRound, outcome: &VoteOutcome) -> Option<Error> {
+        round.failure(outcome, AuthorityTerm(4), 2, 3)
+    }
+
+    #[test]
+    fn quorum_reached_is_the_only_success_for_either_round() {
+        for round in [QuorumRound::Replicate, QuorumRound::ReadFence] {
+            for outcome in outcomes() {
+                let reached = matches!(outcome, VoteOutcome::QuorumReached);
+                assert_eq!(failure(round, &outcome).is_none(), reached);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_replicate_round_is_always_indeterminate() {
+        for outcome in outcomes() {
+            if let Some(error) = failure(QuorumRound::Replicate, &outcome) {
+                assert_eq!(error.kind(), ErrorKind::OutcomeUnknown, "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_read_fence_refuses_the_read() {
+        for outcome in outcomes() {
+            let Some(error) = failure(QuorumRound::ReadFence, &outcome) else {
+                continue;
+            };
+            let expected = if matches!(outcome, VoteOutcome::Poisoned) {
+                ErrorKind::OutcomeUnknown
+            } else {
+                ErrorKind::Conflict
+            };
+            assert_eq!(error.kind(), expected, "{error}");
+        }
+    }
+
+    #[test]
+    fn round_failure_texts_are_unchanged() {
+        let text = |round, outcome: VoteOutcome| {
+            failure(round, &outcome)
+                .and_then(|error| error.message().map(str::to_owned))
+                .unwrap_or_default()
+        };
+        let cases = [
+            (
+                QuorumRound::Replicate,
+                VoteOutcome::StaleTerm(AuthorityTerm(9)),
+                "Tier 1 primary (term 4) deposed by higher term 9",
+            ),
+            (
+                QuorumRound::ReadFence,
+                VoteOutcome::StaleTerm(AuthorityTerm(9)),
+                "Tier 1 primary (term 4) deposed during read fence by term 9",
+            ),
+            (
+                QuorumRound::Replicate,
+                VoteOutcome::QuorumLost,
+                "Tier 1 quorum unreachable (need 2 of 3)",
+            ),
+            (
+                QuorumRound::ReadFence,
+                VoteOutcome::QuorumLost,
+                "Tier 1 read fence lost quorum (need 2 of 3)",
+            ),
+            (
+                QuorumRound::Replicate,
+                VoteOutcome::TimedOut,
+                "Tier 1 quorum replication timed out",
+            ),
+            (
+                QuorumRound::ReadFence,
+                VoteOutcome::TimedOut,
+                "Tier 1 read fence timed out",
+            ),
+            (
+                QuorumRound::Replicate,
+                VoteOutcome::Poisoned,
+                "Tier 1 quorum vote lock poisoned",
+            ),
+            (
+                QuorumRound::ReadFence,
+                VoteOutcome::Poisoned,
+                "Tier 1 read fence vote lock poisoned",
+            ),
+        ];
+        for (round, outcome, expected) in cases {
+            assert_eq!(text(round, outcome), expected);
+        }
     }
 }

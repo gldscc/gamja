@@ -93,8 +93,7 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
         let pool = Pool::create_image(&image, 128 << 20, Limits::default())?;
         let inode = create_file_inode(&pool, DATASET, "file")?;
         pool.filesystem(DATASET, false)?
-            .write(inode, 0, &[1; BLOCK_BYTES])
-            .map_err(file_error)?;
+            .write(inode, 0, &[1; BLOCK_BYTES])?;
         setup_block_vol(&pool, SHARD, 9, 12, 1, 8, SECTOR_BYTES as u64)?;
         pool.user_objects().put_object_bytes(
             BUCKET,
@@ -213,7 +212,7 @@ fn approve_mixed(dir: &Path, acknowledged: impl FnOnce(u64) -> Result<()>) -> Re
                         out.push((r1, sc.take_object().map(Some)));
                     }
                     Err(e) => {
-                        out.push((r0, Err(Error::OutcomeUnknown(e.to_string()))));
+                        out.push((r0, Err(Error::OutcomeUnknown(e.to_string().into()))));
                         out.push((r1, Err(e)));
                     }
                 }
@@ -307,7 +306,7 @@ fn check_files(view: &View, files: &Files, inode: u64) -> Result<()> {
 #[ignore = "executed by the mixed approval SIGKILL test"]
 fn mixed_approval_crash_child() -> Result<()> {
     let dir = std::env::var_os("GAMJA_MIXED_APPROVAL_CRASH")
-        .ok_or(Error::InvalidArgument("missing fixture"))?;
+        .ok_or(Error::InvalidArgument("missing fixture".into()))?;
     let dir = Path::new(&dir);
     approve_mixed(dir, |inode| {
         fs::write(dir.join("ready"), inode.to_be_bytes())?;
@@ -376,10 +375,7 @@ fn one_store_checkpoints_block_files_and_s3_and_replays_pending_decisions_after_
     );
 
     assert_eq!(bound.checkpoint(2)?.count(), 2);
-    assert_eq!(
-        files.getattr(inode).map_err(file_error)?.size,
-        2 * BLOCK_BYTES as u64
-    );
+    assert_eq!(files.getattr(inode)?.size, 2 * BLOCK_BYTES as u64);
     check_files(&shared.files, &files, inode)?;
     let mut actual = Vec::new();
     assert_eq!(shared.objects.copy(pool, BUCKET, KEY, &mut actual)?, object);

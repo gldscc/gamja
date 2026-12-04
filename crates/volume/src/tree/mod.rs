@@ -73,7 +73,9 @@ pub(crate) enum SortedValue<'a> {
 impl Tree {
     pub(crate) fn inline_batch_working_bytes(queries: usize) -> Result<usize> {
         if queries > MAX_INLINE_LOOKUPS {
-            return Err(Error::InvalidArgument("too many inline point lookups"));
+            return Err(Error::InvalidArgument(
+                "too many inline point lookups".into(),
+            ));
         }
         Ok(point::batch_working_bytes(queries))
     }
@@ -88,9 +90,9 @@ impl Tree {
         self.visit_sorted(reader, keys, |index, value| match value {
             SortedValue::Missing => visit(index, None),
             SortedValue::Inline(bytes) => visit(index, Some(bytes)),
-            SortedValue::Overflow => {
-                Err(codec::corrupt("inline point query found an overflow value"))
-            }
+            SortedValue::Overflow => Err(Error::corruption(
+                "inline point query found an overflow value",
+            )),
         })
     }
 
@@ -105,7 +107,9 @@ impl Tree {
             validate_key(key)?;
         }
         if keys.windows(2).any(|pair| pair[0] > pair[1]) {
-            return Err(Error::InvalidArgument("inline lookup keys must be sorted"));
+            return Err(Error::InvalidArgument(
+                "inline lookup keys must be sorted".into(),
+            ));
         }
         if keys.is_empty() {
             return Ok(());
@@ -139,7 +143,7 @@ pub struct ScanPage {
 }
 fn validate_key(key: &[u8]) -> Result<()> {
     if key.len() > MAX_KEY_BYTES {
-        Err(Error::InvalidArgument("tree key exceeds 8192 bytes"))
+        Err(Error::InvalidArgument("tree key exceeds 8192 bytes".into()))
     } else {
         Ok(())
     }

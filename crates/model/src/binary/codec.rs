@@ -72,15 +72,16 @@ pub fn open_sealed_frame<'a>(
     label: &'static str,
 ) -> Result<BinaryReader<'a>> {
     let body_with_version = verify_blake3_frame(bytes, magic, 2).map_err(|err| match err {
-        Error::Corruption(detail) => Error::Corruption(format!("corrupt {label}: {detail}")),
+        Error::Corruption(detail) => Error::Corruption(format!("corrupt {label}: {detail}").into()),
         other => other,
     })?;
     let mut reader = BinaryReader::new(body_with_version, label);
     let version = reader.read_u16(endian)?;
     if version != expected_version {
-        return Err(Error::Corruption(format!(
-            "corrupt {label}: unsupported version {version} (expected {expected_version})"
-        )));
+        return Err(Error::Corruption(
+            format!("corrupt {label}: unsupported version {version} (expected {expected_version})")
+                .into(),
+        ));
     }
     Ok(reader)
 }

@@ -7,10 +7,9 @@ pub(crate) fn boxed(response: Response<Full<Bytes>>) -> Reply {
     response.map(|b| b.map_err(|never| match never {}).boxed_unsync())
 }
 fn denied(error: Error) -> Reply {
-    if crate::quarantine::QuarantineSet::is_quarantine_error(&error) {
-        return boxed(text(403, contracts::QUARANTINED_MSG));
-    }
-    boxed(text(error.http_status(), "file request denied"))
+    let (status, message) = crate::http::quarantine_denial(&error)
+        .unwrap_or_else(|| (error.http_status(), "file request denied"));
+    boxed(text(status, message))
 }
 pub(super) fn spawn_sync<T: Send + 'static>(
     job: impl FnOnce() -> Result<T> + Send + 'static,
@@ -81,14 +80,14 @@ impl Authority {
         let _request = self.enter()?;
         let query = request.uri().query().unwrap_or("");
         if query.len() > 14 * 1024 {
-            return Err(Error::InvalidArgument("query too long"));
+            return Err(Error::InvalidArgument("query too long".into()));
         }
         let fields = form(query.as_bytes())?;
         let share = field(&fields, "share")?.to_owned();
         let path = field(&fields, "path")?.to_owned();
         let version = field(&fields, "version")?.to_owned();
         if version.len() > 128 {
-            return Err(Error::InvalidArgument("invalid file version"));
+            return Err(Error::InvalidArgument("invalid file version".into()));
         }
         let cookie = request_cookie(&request, "gamja_session").unwrap_or_default();
         let space = Space::from_path(request.uri().path());
@@ -121,7 +120,7 @@ impl Authority {
             "content-disposition",
             format!("attachment; filename=\"download\"; filename*=UTF-8''{name}")
                 .parse()
-                .map_err(|_| Error::InvalidArgument("invalid file name"))?,
+                .map_err(|_| Error::InvalidArgument("invalid file name".into()))?,
         );
         response.headers_mut().insert(
             http::header::CACHE_CONTROL,
@@ -187,12 +186,12 @@ impl Authority {
             .get("if-match")
             .map(|v| v.to_str().map(|s| s.trim_matches('"').to_owned()))
             .transpose()
-            .map_err(|_| Error::InvalidArgument("invalid expected version"))?;
+            .map_err(|_| Error::InvalidArgument("invalid expected version".into()))?;
         if expected
             .as_ref()
             .is_some_and(|v| v.is_empty() || v.len() > 128)
         {
-            return Err(Error::InvalidArgument("invalid expected version"));
+            return Err(Error::InvalidArgument("invalid expected version".into()));
         }
         let content_type = request
             .headers()
@@ -201,14 +200,14 @@ impl Authority {
             .unwrap_or("application/octet-stream")
             .to_owned();
         if content_type.len() > 1024 {
-            return Err(Error::InvalidArgument("content type too long"));
+            return Err(Error::InvalidArgument("content type too long".into()));
         }
         let length = request
             .headers()
             .get("content-length")
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok())
-            .ok_or(Error::InvalidArgument("Content-Length required"))?;
+            .ok_or(Error::InvalidArgument("Content-Length required".into()))?;
         if length > MAX_UPLOAD {
             return Ok(text(413, "file exceeds upload limit"));
         }
@@ -242,13 +241,15 @@ impl Authority {
         })?;
         let mut sent = 0u64;
         'incoming: while let Some(frame) = incoming.frame().await {
-            let frame = frame.map_err(|_| Error::InvalidArgument("incomplete upload"))?;
+            let frame = frame.map_err(|_| Error::InvalidArgument("incomplete upload".into()))?;
             if let Ok(data) = frame.into_data() {
                 sent = sent
                     .checked_add(data.len() as u64)
-                    .ok_or(Error::InvalidArgument("upload overflow"))?;
+                    .ok_or(Error::InvalidArgument("upload overflow".into()))?;
                 if sent > length {
-                    return Err(Error::InvalidArgument("upload exceeds Content-Length"));
+                    return Err(Error::InvalidArgument(
+                        "upload exceeds Content-Length".into(),
+                    ));
                 }
                 for chunk in data.chunks(64 * 1024) {
                     if tx.send(Bytes::copy_from_slice(chunk)).await.is_err() {
@@ -262,7 +263,7 @@ impl Authority {
             .await
             .map_err(|_| Error::ResourceExhausted("upload worker failed".into()))??;
         if sent != length {
-            return Err(Error::InvalidArgument("incomplete upload"));
+            return Err(Error::InvalidArgument("incomplete upload".into()));
         }
         let mut response = json(&node)?;
         *response.status_mut() = http::StatusCode::CREATED;

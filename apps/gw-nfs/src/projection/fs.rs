@@ -31,7 +31,7 @@ impl UnifiedExports {
         quarantine: Arc<QuarantineSet>,
     ) -> ModelResult<Self> {
         let proj_dir_inode = InodeAddress::encode(ShardId(PROJ_ROOT_SHARD), EXPORT_ROOT)
-            .map_err(|_| Error::InvalidArgument("invalid projection root inode"))?;
+            .map_err(|_| Error::InvalidArgument("invalid projection root inode".into()))?;
         Ok(Self {
             base,
             projections: projections

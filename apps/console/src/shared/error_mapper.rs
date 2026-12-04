@@ -17,33 +17,19 @@ impl From<Error> for UserApiError {
     }
 }
 
-impl From<crate::user_tables_ops::TableOpError> for UserApiError {
-    fn from(err: crate::user_tables_ops::TableOpError) -> Self {
-        match err {
-            crate::user_tables_ops::TableOpError::Forbidden(msg) => Self::Forbidden(msg),
-            crate::user_tables_ops::TableOpError::Core(e) => Self::Core(e),
-        }
-    }
-}
-
 pub type ApiResult<T> = std::result::Result<T, UserApiError>;
 
 /// Unified error mapper between `model::Error`, `UserApiError`, and HTTP status/responses.
 pub(crate) struct ConsoleErrorMapper;
 
 impl ConsoleErrorMapper {
-    pub(crate) fn status_code(err: &Error) -> StatusCode {
-        StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::SERVICE_UNAVAILABLE)
-    }
-
+    /// The console's single plain-text error response builder (ops and user
+    /// APIs). Status and text come from [`auth::http::gateway_denial`], which
+    /// applies the quarantine override and the shared gateway table; the
+    /// dashboard reads only the status.
     pub(crate) fn to_response(err: &Error) -> Response<BoxBody> {
-        let status = Self::status_code(err);
-        let msg = if status == StatusCode::SERVICE_UNAVAILABLE {
-            "service unavailable"
-        } else {
-            "request denied"
-        };
-        boxed_text(status.as_u16(), msg)
+        let (status, message) = auth::http::gateway_denial(err);
+        boxed_text(status, message)
     }
 
     pub(crate) fn user_to_response(err: &UserApiError) -> Response<BoxBody> {
@@ -60,17 +46,17 @@ impl ConsoleErrorMapper {
                 Err(UserApiError::Forbidden("operation denied by authority"))
             }
             StatusCode::BAD_REQUEST => {
-                Err(Error::InvalidArgument("authority rejected invalid request").into())
+                Err(Error::InvalidArgument("authority rejected invalid request".into()).into())
             }
             StatusCode::NOT_FOUND => Err(Error::NotFound.into()),
             StatusCode::CONFLICT => Err(Error::Conflict("storage conflict".into()).into()),
             StatusCode::TOO_MANY_REQUESTS => {
                 Err(Error::ResourceExhausted("authority rate limited".into()).into())
             }
-            _ => Err(Error::Backend(Box::new(std::io::Error::other(format!(
+            _ => Err(Error::backend_message(format!(
                 "authority returned HTTP {}",
                 status.as_u16()
-            ))))
+            ))
             .into()),
         }
     }

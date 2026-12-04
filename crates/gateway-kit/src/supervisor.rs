@@ -363,10 +363,9 @@ impl SupervisedWorker {
             }
             Err(_) => {
                 self.failed.store(true, Ordering::Release);
-                Err(Error::ResourceExhausted(format!(
-                    "background worker '{}' panicked",
-                    self.name
-                )))
+                Err(Error::ResourceExhausted(
+                    format!("background worker '{}' panicked", self.name).into(),
+                ))
             }
         }
     }
@@ -571,7 +570,8 @@ mod tests {
                 && pan.has_failed()
                 && pan.is_finished()
         );
-        let fail = SupervisedWorker::spawn("err", |_| Err(Error::InvalidArgument("bad"))).unwrap();
+        let fail =
+            SupervisedWorker::spawn("err", |_| Err(Error::InvalidArgument("bad".into()))).unwrap();
         assert!(matches!(fail.shutdown(), Err(Error::InvalidArgument(_))) && fail.has_failed());
     }
 }

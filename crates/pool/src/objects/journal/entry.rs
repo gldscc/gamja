@@ -16,10 +16,6 @@ pub(super) fn key_hash(dataset: DatasetId, key: &str) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-pub(super) fn corrupt(message: &str) -> Error {
-    Error::Corruption(message.into())
-}
-
 pub(super) fn encode_descriptor(object: &ObjectInfo, encoded: &EncodedBlob) -> Result<Vec<u8>> {
     let object = encode_publication_result(object)?;
     let object_len = model::binary::checked_u32_len(object.len(), "journal_object_descriptor")?;
@@ -46,15 +42,17 @@ pub(super) struct Entry {
 pub(super) fn descriptor_parts(bytes: &[u8]) -> Result<(&[u8], &[[u8; FRAME_BYTES]])> {
     let (size, contents) = bytes
         .split_first_chunk::<4>()
-        .ok_or_else(|| corrupt("Native S3 journal object descriptor length differs"))?;
+        .ok_or_else(|| Error::corruption("Native S3 journal object descriptor length differs"))?;
     let size = u32::from_be_bytes(*size) as usize;
     let (object, frame_bytes) = contents
         .split_at_checked(size)
         .filter(|_| size <= MAX_RESULT_BYTES)
-        .ok_or_else(|| corrupt("Native S3 journal object descriptor length differs"))?;
+        .ok_or_else(|| Error::corruption("Native S3 journal object descriptor length differs"))?;
     let (specs, remainder) = frame_bytes.as_chunks::<FRAME_BYTES>();
     if !remainder.is_empty() || specs.len() > MAX_FRAMES {
-        return Err(corrupt("Native S3 journal frame table length differs"));
+        return Err(Error::corruption(
+            "Native S3 journal frame table length differs",
+        ));
     }
     Ok((object, specs))
 }
@@ -74,14 +72,16 @@ impl Entry {
     pub(super) fn decode_shared(record: &Record, mutation: &[u8]) -> Result<Self> {
         let bytes = record.payload_bytes();
         if mutation.len() != MUTATION_BYTES || &mutation[..4] != super::OBJ2_MAGIC {
-            return Err(corrupt("unknown Native S3 publication record"));
+            return Err(Error::corruption("unknown Native S3 publication record"));
         }
         let description_bytes = model::binary::read_u32_be(&mutation[36..40])? as usize;
         if !(4..=MAX_DESCRIPTOR_BYTES).contains(&description_bytes)
             || bytes < description_bytes as u64
             || bytes - description_bytes as u64 > contracts::MAX_BUFFERED_PUT_BYTES as u64
         {
-            return Err(corrupt("Native S3 journal descriptor exceeds its bound"));
+            return Err(Error::corruption(
+                "Native S3 journal descriptor exceeds its bound",
+            ));
         }
         Ok(Self {
             key_hash: model::binary::read_bytes::<32>(&mutation[4..36])?,
@@ -104,7 +104,9 @@ impl Entry {
         let mut bytes = vec![0; self.description_bytes];
         read(&mut bytes)?;
         if *blake3::hash(&bytes).as_bytes() != self.description_hash {
-            return Err(corrupt("Native S3 journal descriptor digest differs"));
+            return Err(Error::corruption(
+                "Native S3 journal descriptor digest differs",
+            ));
         }
         let (object, frames) = self.parse_descriptor(&bytes)?;
         drop(bytes);
@@ -119,7 +121,9 @@ impl Entry {
             .map(Frame::decode)
             .collect::<Result<Vec<_>>>()?;
         let ObjectReference::Blob(receipt) = &object.reference else {
-            return Err(corrupt("Native S3 journal descriptor is not a Blob"));
+            return Err(Error::corruption(
+                "Native S3 journal descriptor is not a Blob",
+            ));
         };
         let stored = self.bytes - self.description_bytes as u64;
         if key_hash(object.dataset_id, &object.key) != self.key_hash
@@ -128,7 +132,9 @@ impl Entry {
             || object.size > contracts::MAX_BUFFERED_PUT_BYTES as u64
             || object.content_hash != Some(receipt.content_hash)
         {
-            return Err(corrupt("Native S3 journal descriptor identity differs"));
+            return Err(Error::corruption(
+                "Native S3 journal descriptor identity differs",
+            ));
         }
         Ok((object, frames))
     }

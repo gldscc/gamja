@@ -135,7 +135,9 @@ impl AgentAdminService {
                 let path = self
                     .join_candidates
                     .get(candidate)
-                    .ok_or(Error::InvalidArgument("candidate index is not configured"))?;
+                    .ok_or(Error::InvalidArgument(
+                        "candidate index is not configured".into(),
+                    ))?;
                 let id = if let Some(cap) = capacity_bytes {
                     if path.exists() {
                         return Err(Error::Conflict("image creation requires a new path".into()));
@@ -165,7 +167,7 @@ impl AgentAdminService {
                     .join_candidates
                     .get(candidate)
                     .ok_or(Error::InvalidArgument(
-                        "replacement candidate is not approved",
+                        "replacement candidate is not approved".into(),
                     ))?;
                 self.pool.validate_device_replacement(device)?;
                 Ok(DeviceOpOutcome {
@@ -180,7 +182,7 @@ impl AgentAdminService {
             DeviceOpRequest::Remove { device } => {
                 if device == 0 {
                     return Err(Error::InvalidArgument(
-                        "control member 0 requires replacement rather than removal",
+                        "control member 0 requires replacement rather than removal".into(),
                     ));
                 }
                 if !self.store.stats()?.devices.iter().any(|d| d.id == device) {

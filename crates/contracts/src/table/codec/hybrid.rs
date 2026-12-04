@@ -1,6 +1,6 @@
 //! Binary wire encoders and decoders for Hybrid, PayloadPredicate, and Multi-Vector RPCs.
 
-use super::{Reader, Writer, corrupt};
+use super::{Reader, Writer};
 use crate::table::{
     dto::MAX_VECTOR_TOP_K,
     dto_hybrid::{
@@ -12,6 +12,7 @@ use crate::table::{
     item::{MAX_MULTI_VECTOR_DIM, MAX_MULTI_VECTOR_TOKENS, MAX_SPARSE_TERMS},
     schema::{MAX_VECTOR_DIMENSION, TableId},
 };
+use model::Error;
 use model::Result;
 
 impl Writer<'_> {
@@ -192,7 +193,7 @@ impl<'a> Reader<'a> {
             1 => PayloadValue::Int(self.i64()?),
             2 => PayloadValue::Float(self.f64()?),
             3 => PayloadValue::Bool(self.bool()?),
-            _ => return Err(corrupt("unknown payload value tag")),
+            _ => return Err(Error::corruption("unknown payload value tag")),
         };
         v.validate()?;
         Ok(v)
@@ -200,7 +201,7 @@ impl<'a> Reader<'a> {
 
     pub(crate) fn read_payload_predicate(&mut self, depth: usize) -> Result<PayloadPredicate> {
         if depth >= MAX_PAYLOAD_PREDICATE_DEPTH {
-            return Err(corrupt("payload predicate depth exceeds 16"));
+            return Err(Error::corruption("payload predicate depth exceeds 16"));
         }
         let pred = match self.u8()? {
             0 => PayloadPredicate::Eq {
@@ -230,7 +231,7 @@ impl<'a> Reader<'a> {
             6 => PayloadPredicate::Or(self.vec(MAX_PAYLOAD_LIST_LEN, |r| {
                 r.read_payload_predicate(depth + 1)
             })?),
-            _ => return Err(corrupt("unknown payload predicate tag")),
+            _ => return Err(Error::corruption("unknown payload predicate tag")),
         };
         pred.validate()?;
         Ok(pred)
@@ -243,7 +244,7 @@ impl<'a> Reader<'a> {
                 dense_weight: self.f32()?,
                 sparse_weight: self.f32()?,
             },
-            _ => return Err(corrupt("unknown fusion strategy tag")),
+            _ => return Err(Error::corruption("unknown fusion strategy tag")),
         };
         fusion.validate()?;
         Ok(fusion)
@@ -296,7 +297,7 @@ impl<'a> Reader<'a> {
             4 => ExecutionPath::PayloadPreFilterExact,
             5 => ExecutionPath::PostFilterIvfBitmap,
             6 => ExecutionPath::MultiVectorMaxSim,
-            _ => return Err(corrupt("unknown query execution path tag")),
+            _ => return Err(Error::corruption("unknown query execution path tag")),
         };
         let plan = QueryPlanInfo {
             execution_path,

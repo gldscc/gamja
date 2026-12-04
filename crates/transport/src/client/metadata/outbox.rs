@@ -7,12 +7,12 @@ impl DecisionOutbox for MetadataClient {
     ) -> Result<Vec<OperationDecision>> {
         if self.capabilities & wire::CAP_OUTBOX == 0 {
             return Err(Error::InvalidArgument(
-                "remote Metadata backend has no decision outbox",
+                "remote Metadata backend has no decision outbox".into(),
             ));
         }
         if limit == 0 || limit > MAX_DECISION_BATCH {
             return Err(Error::InvalidArgument(
-                "RPC outbox batch must contain1..=128 entries",
+                "RPC outbox batch must contain1..=128 entries".into(),
             ));
         }
         let mut e = Encoder::request(wire::SCAN_OUTBOX);
@@ -50,7 +50,7 @@ impl DecisionOutbox for MetadataClient {
     fn acknowledge(&self, decision: &OperationDecision) -> Result<()> {
         if self.capabilities & wire::CAP_OUTBOX == 0 {
             return Err(Error::InvalidArgument(
-                "remote Metadata backend has no decision outbox",
+                "remote Metadata backend has no decision outbox".into(),
             ));
         }
         wire::terminal_cursor(decision)?;

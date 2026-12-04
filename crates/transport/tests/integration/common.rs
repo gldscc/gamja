@@ -215,10 +215,9 @@ pub fn openssl(dir: &Path, args: &[&str]) -> Result<()> {
         .args(args)
         .output()?;
     if !out.status.success() {
-        return Err(Error::Conflict(format!(
-            "openssl failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        )));
+        return Err(Error::Conflict(
+            format!("openssl failed: {}", String::from_utf8_lossy(&out.stderr)).into(),
+        ));
     }
     Ok(())
 }

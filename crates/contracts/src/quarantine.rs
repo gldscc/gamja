@@ -96,7 +96,7 @@ impl QuarantineSet {
 
     /// Construct the canonical quarantine denial [`Error`].
     pub fn denied_error() -> Error {
-        Error::Conflict(QUARANTINED_MSG.to_owned())
+        Error::Conflict(QUARANTINED_MSG.into())
     }
 
     /// Returns `true` when `error` represents a ransomware-shield principal quarantine denial.
@@ -170,7 +170,7 @@ mod tests {
             &QuarantineSet::denied_error()
         ));
         assert!(!QuarantineSet::is_quarantine_error(
-            &Error::InvalidArgument("other")
+            &Error::InvalidArgument("other".into())
         ));
     }
 }

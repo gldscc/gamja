@@ -1,4 +1,4 @@
-use crate::{MetadataStore, error::*, format::*};
+use crate::{MetadataStore, format::*};
 use contracts::*;
 use kv::{Database, TableDefinition};
 use model::*;
@@ -143,12 +143,9 @@ fn decoders_schema_and_corrupt_records_fail_closed() -> Result<()> {
     key[8..].copy_from_slice(&pub_req.request_id.0);
     let tbl = TableDefinition::<&[u8], &[u8]>::new("object_publications");
     for val in [vec![0; 48], vec![2; 49], vec![0; 65_536]] {
-        let tx = s.database.begin_write().map_err(backend)?;
-        tx.open_table(tbl)
-            .map_err(backend)?
-            .insert(key.as_slice(), val.as_slice())
-            .map_err(backend)?;
-        tx.commit().map_err(backend)?;
+        let tx = s.database.begin_write()?;
+        tx.open_table(tbl)?.insert(key.as_slice(), val.as_slice())?;
+        tx.commit()?;
         assert!(matches!(
             s.lookup_publication(&pub_req),
             Err(Error::Corruption(_))
@@ -158,34 +155,31 @@ fn decoders_schema_and_corrupt_records_fail_closed() -> Result<()> {
 
     for m in 0..3 {
         let db = raw_db(&path, false)?;
-        let tx = db.begin_write().map_err(backend)?;
-        let mut sys = tx.open_table(SYSTEM).map_err(backend)?;
+        let tx = db.begin_write()?;
+        let mut sys = tx.open_table(SYSTEM)?;
         match m {
             0 => {
-                sys.remove("object_publication_version").map_err(backend)?;
+                sys.remove("object_publication_version")?;
             }
             1 => {
-                sys.insert("object_publication_version", 99)
-                    .map_err(backend)?;
+                sys.insert("object_publication_version", 99)?;
             }
             _ => {
-                sys.insert("schema_version", 1).map_err(backend)?;
+                sys.insert("schema_version", 1)?;
             }
         }
         drop(sys);
-        tx.commit().map_err(unknown_commit)?;
+        tx.commit()?;
         drop(db);
         assert!(matches!(open_store(&path), Err(Error::Corruption(_))));
     }
 
     let missing = dir.path().join("missing.img");
     let db = raw_db(&missing, true)?;
-    let tx = db.begin_write().map_err(backend)?;
-    tx.open_table(SYSTEM)
-        .map_err(backend)?
-        .insert("schema_version", SCHEMA_VERSION)
-        .map_err(backend)?;
-    tx.commit().map_err(unknown_commit)?;
+    let tx = db.begin_write()?;
+    tx.open_table(SYSTEM)?
+        .insert("schema_version", SCHEMA_VERSION)?;
+    tx.commit()?;
     drop(db);
     assert!(matches!(open_store(&missing), Err(Error::Corruption(_))));
     Ok(())
@@ -252,21 +246,17 @@ fn publication_replay_and_terminal_outbox_bounds() -> Result<()> {
     s.begin_upload(&target)?;
     let ids: Vec<usize> = (1..=MAX_DECISION_OUTBOX).collect();
     for chunk in ids.chunks(64) {
-        let tx = s.database.begin_write().map_err(backend)?;
-        let (mut ops, mut q) = (
-            tx.open_table(OPERATIONS).map_err(backend)?,
-            tx.open_table(OUTBOX).map_err(backend)?,
-        );
+        let tx = s.database.begin_write()?;
+        let (mut ops, mut q) = (tx.open_table(OPERATIONS)?, tx.open_table(OUTBOX)?);
         for &id in chunk {
             let mut r = OperationRecord::pending(req(7, id as u128, &format!("old/{id}"), 0));
             r.outcome = Outcome::Aborted;
             let k = operation_key(DatasetId(7), OperationId(id as u128));
-            ops.insert(k.as_slice(), r.encode().as_slice())
-                .map_err(backend)?;
-            q.insert(k.as_slice(), &[1][..]).map_err(backend)?;
+            ops.insert(k.as_slice(), r.encode().as_slice())?;
+            q.insert(k.as_slice(), &[1][..])?;
         }
         drop((q, ops));
-        tx.commit().map_err(backend)?;
+        tx.commit()?;
     }
     let fresh = req(7, 20_000, "fresh", 0);
     assert!(matches!(
@@ -332,27 +322,21 @@ fn publication_replay_and_terminal_outbox_bounds() -> Result<()> {
         s.scan_outbox(Some((DatasetId(7), OperationId(9999))), 128)?,
         vec![dec]
     );
-    let tx = s.database.begin_write().map_err(backend)?;
-    tx.open_table(OUTBOX)
-        .map_err(backend)?
-        .insert(
-            operation_key(target.dataset_id, target.operation_id).as_slice(),
-            &[2][..],
-        )
-        .map_err(backend)?;
-    tx.commit().map_err(backend)?;
+    let tx = s.database.begin_write()?;
+    tx.open_table(OUTBOX)?.insert(
+        operation_key(target.dataset_id, target.operation_id).as_slice(),
+        &[2][..],
+    )?;
+    tx.commit()?;
     assert!(matches!(
         s.scan_outbox(Some((DatasetId(7), OperationId(9999))), 128),
         Err(Error::Corruption(_))
     ));
     drop(s);
     let db = raw_db(&opath, false)?;
-    let tx = db.begin_write().map_err(backend)?;
-    tx.open_table(SYSTEM)
-        .map_err(backend)?
-        .remove("decision_outbox_version")
-        .map_err(backend)?;
-    tx.commit().map_err(backend)?;
+    let tx = db.begin_write()?;
+    tx.open_table(SYSTEM)?.remove("decision_outbox_version")?;
+    tx.commit()?;
     drop(db);
     assert!(matches!(open_store(&opath), Err(Error::Corruption(_))));
     Ok(())

@@ -1,4 +1,4 @@
-use super::{ManifestCursor, NativeBlob, READ_BYTES, WholeDigest, format, owned, range_end};
+use super::{ManifestCursor, NativeBlob, READ_BYTES, WholeDigest, owned, range_end};
 use model::{AtomicPeak, CachePadded, Error, PreparedReceipt, Result};
 use std::{
     borrow::Borrow,
@@ -66,7 +66,7 @@ impl NativeBlob {
     ) -> Result<()> {
         if self.store().limits().max_read_views < 2 {
             return Err(Error::InvalidArgument(
-                "owned frames require two native read views",
+                "owned frames require two native read views".into(),
             ));
         }
         self.check_snapshot(snapshot)?;
@@ -138,17 +138,17 @@ impl NativeBlob {
             let mut credit = Some(sink.reserve_credit()?);
             let entry = cursor
                 .next_chunk()?
-                .ok_or_else(|| format::corrupt("native Manifest ended before requested range"))?;
+                .ok_or_else(|| Error::corruption("native Manifest ended before requested range"))?;
             let chunk_end = entry.logical_offset + u64::from(entry.logical_bytes);
             if chunk_end <= offset {
                 continue;
             }
             if entry.logical_offset > position {
-                return Err(format::corrupt("native Manifest has a range gap"));
+                return Err(Error::corruption("native Manifest has a range gap"));
             }
             let location = cursor.locator(entry.handle)?;
             if location.logical_bytes != entry.logical_bytes {
-                return Err(format::corrupt("Manifest and locator lengths differ"));
+                return Err(Error::corruption("Manifest and locator lengths differ"));
             }
             let raw = reader.read(cursor.export.snapshot(), location, scope.acquire())?;
             self.inner
@@ -187,7 +187,7 @@ impl NativeBlob {
 
 pub(super) fn check_frame_capacity(sink: &dyn contracts::frames::FrameSink) -> Result<()> {
     if sink.frame_bytes() == 0 {
-        return Err(Error::InvalidArgument("zero frame capacity"));
+        return Err(Error::InvalidArgument("zero frame capacity".into()));
     }
     Ok(())
 }

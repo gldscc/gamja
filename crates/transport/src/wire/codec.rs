@@ -71,7 +71,7 @@ impl Encoder {
     }
     pub fn string(&mut self, s: &str) -> Result<()> {
         if s.len() > MAX_STRING {
-            return Err(Error::InvalidArgument("RPC string exceeds limit"));
+            return Err(Error::InvalidArgument("RPC string exceeds limit".into()));
         }
         self.u32(model::binary::checked_u32_len(s.len(), "RPC string")?);
         self.bytes.extend_from_slice(s.as_bytes());
@@ -79,7 +79,9 @@ impl Encoder {
     }
     pub fn metadata(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes.len() > super::MAX_METADATA {
-            return Err(Error::InvalidArgument("RPC object metadata exceeds 16 KiB"));
+            return Err(Error::InvalidArgument(
+                "RPC object metadata exceeds 16 KiB".into(),
+            ));
         }
         self.u32(model::binary::checked_u32_len(
             bytes.len(),
@@ -194,7 +196,9 @@ impl<'a> Decoder<'a> {
     pub fn request(bytes: &'a [u8]) -> Result<(u8, Self)> {
         let mut d = Self::raw(bytes)?;
         if d.take(8)? != REQUEST_MAGIC || d.u16()? != VERSION {
-            return Err(Error::InvalidArgument("unsupported RPC request version"));
+            return Err(Error::InvalidArgument(
+                "unsupported RPC request version".into(),
+            ));
         }
         let command = d.u8()?;
         Ok((command, d))
@@ -216,7 +220,7 @@ impl<'a> Decoder<'a> {
     }
     pub fn raw(bytes: &'a [u8]) -> Result<Self> {
         if bytes.len() > MAX_MESSAGE {
-            return Err(Error::InvalidArgument("RPC message exceeds limit"));
+            return Err(Error::InvalidArgument("RPC message exceeds limit".into()));
         }
         Ok(Self { bytes, position: 0 })
     }
@@ -224,11 +228,11 @@ impl<'a> Decoder<'a> {
         let end = self
             .position
             .checked_add(n)
-            .ok_or(Error::InvalidArgument("RPC field overflow"))?;
+            .ok_or(Error::InvalidArgument("RPC field overflow".into()))?;
         let bytes = self
             .bytes
             .get(self.position..end)
-            .ok_or(Error::InvalidArgument("truncated RPC field"))?;
+            .ok_or(Error::InvalidArgument("truncated RPC field".into()))?;
         self.position = end;
         Ok(bytes)
     }
@@ -253,17 +257,19 @@ impl<'a> Decoder<'a> {
     pub fn string(&mut self) -> Result<String> {
         let length = self.u32()? as usize;
         if length > MAX_STRING {
-            return Err(Error::InvalidArgument("RPC string exceeds limit"));
+            return Err(Error::InvalidArgument("RPC string exceeds limit".into()));
         }
         let slice = self.take(length)?;
         let s = std::str::from_utf8(slice)
-            .map_err(|_| Error::InvalidArgument("RPC string is not UTF-8"))?;
+            .map_err(|_| Error::InvalidArgument("RPC string is not UTF-8".into()))?;
         Ok(s.to_owned())
     }
     pub fn metadata(&mut self) -> Result<Vec<u8>> {
         let length = self.u32()? as usize;
         if length > super::MAX_METADATA {
-            return Err(Error::InvalidArgument("RPC object metadata exceeds 16 KiB"));
+            return Err(Error::InvalidArgument(
+                "RPC object metadata exceeds 16 KiB".into(),
+            ));
         }
         Ok(self.take(length)?.to_vec())
     }
@@ -271,7 +277,7 @@ impl<'a> Decoder<'a> {
         match self.u8()? {
             0 => Ok(None),
             1 => Ok(Some(self.string()?)),
-            _ => Err(Error::InvalidArgument("invalid optional string tag")),
+            _ => Err(Error::InvalidArgument("invalid optional string tag".into())),
         }
     }
 
@@ -313,7 +319,9 @@ impl<'a> Decoder<'a> {
             2 => Ok(ObjectCondition::Version(ObjectVersion(
                 model::binary::read_bytes(self.take(32)?)?,
             ))),
-            _ => Err(Error::InvalidArgument("invalid RPC object condition")),
+            _ => Err(Error::InvalidArgument(
+                "invalid RPC object condition".into(),
+            )),
         }
     }
     pub fn receipt(&mut self) -> Result<PreparedReceipt> {
@@ -341,7 +349,7 @@ impl<'a> Decoder<'a> {
             0 => Ok(OperationDecision::Pending(self.request_value()?)),
             1 => Ok(OperationDecision::Committed(self.object()?)),
             2 => Ok(OperationDecision::Aborted(self.request_value()?)),
-            _ => Err(Error::InvalidArgument("invalid decision tag")),
+            _ => Err(Error::InvalidArgument("invalid decision tag".into())),
         }
     }
     pub fn page(&mut self) -> Result<NamespacePage> {
@@ -362,7 +370,7 @@ impl<'a> Decoder<'a> {
     }
     pub fn finish(self) -> Result<()> {
         if self.position != self.bytes.len() {
-            Err(Error::InvalidArgument("trailing RPC bytes"))
+            Err(Error::InvalidArgument("trailing RPC bytes".into()))
         } else {
             Ok(())
         }
@@ -400,7 +408,7 @@ mod tests {
             let err = dec.string().unwrap_err();
             assert!(matches!(
                 err,
-                Error::InvalidArgument("RPC string is not UTF-8")
+                Error::InvalidArgument(std::borrow::Cow::Borrowed("RPC string is not UTF-8"))
             ));
         }
     }

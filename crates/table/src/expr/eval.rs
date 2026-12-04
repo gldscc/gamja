@@ -82,7 +82,7 @@ fn eval_attr_type(
     };
     let AttributeValue::S(type_code) = expected.as_ref() else {
         return Err(Error::InvalidArgument(
-            "attribute_type second argument must be a string type code",
+            "attribute_type second argument must be a string type code".into(),
         ));
     };
     Ok(matches_attr_type(val, type_code))

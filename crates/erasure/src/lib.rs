@@ -157,7 +157,7 @@ impl ShardHasher {
     pub fn new(total_shards: usize) -> Result<Self> {
         if total_shards == 0 {
             return Err(Error::InvalidArgument(
-                "ShardHasher total_shards must be >= 1",
+                "ShardHasher total_shards must be >= 1".into(),
             ));
         }
         Ok(Self {
@@ -173,7 +173,7 @@ impl ShardHasher {
     /// Feeds a chunk into a single shard's hasher.
     pub fn update_shard(&mut self, shard_idx: usize, chunk: &[u8]) -> Result<()> {
         let Some(hasher) = self.hashers.get_mut(shard_idx) else {
-            return Err(Error::InvalidArgument("shard index out of bounds"));
+            return Err(Error::InvalidArgument("shard index out of bounds".into()));
         };
         hasher.update(chunk);
         Ok(())
@@ -182,7 +182,9 @@ impl ShardHasher {
     /// Feeds one stripe chunk across all shards (`0..total_shards`).
     pub fn update_stripe<S: AsRef<[u8]>>(&mut self, shards: &[S]) -> Result<()> {
         if shards.len() != self.hashers.len() {
-            return Err(Error::InvalidArgument("ShardHasher shard count mismatch"));
+            return Err(Error::InvalidArgument(
+                "ShardHasher shard count mismatch".into(),
+            ));
         }
         for (hasher, shard) in self.hashers.iter_mut().zip(shards.iter()) {
             hasher.update(shard.as_ref());
@@ -198,7 +200,7 @@ impl ShardHasher {
     ) -> Result<()> {
         if data.len() + parity.len() != self.hashers.len() {
             return Err(Error::InvalidArgument(
-                "ShardHasher data + parity count mismatch",
+                "ShardHasher data + parity count mismatch".into(),
             ));
         }
         for (hasher, shard) in self.hashers.iter_mut().zip(
@@ -215,7 +217,7 @@ impl ShardHasher {
     pub fn update_present<S: AsRef<[u8]>>(&mut self, shards: &[S], present: &[bool]) -> Result<()> {
         if shards.len() != self.hashers.len() || present.len() != self.hashers.len() {
             return Err(Error::InvalidArgument(
-                "ShardHasher present slice length mismatch",
+                "ShardHasher present slice length mismatch".into(),
             ));
         }
         for ((hasher, shard), &is_present) in self
@@ -234,7 +236,7 @@ impl ShardHasher {
     /// Returns the current BLAKE3 digest for a single shard without resetting state.
     pub fn shard_hash(&self, shard_idx: usize) -> Result<ChunkId> {
         let Some(hasher) = self.hashers.get(shard_idx) else {
-            return Err(Error::InvalidArgument("shard index out of bounds"));
+            return Err(Error::InvalidArgument("shard index out of bounds".into()));
         };
         Ok(ChunkId(*hasher.finalize().as_bytes()))
     }
@@ -250,14 +252,16 @@ impl ShardHasher {
     /// Verifies all shards match `expected`, failing closed with [`Error::Corruption`].
     pub fn verify(&self, expected: &[ChunkId]) -> Result<()> {
         if expected.len() != self.hashers.len() {
-            return Err(Error::InvalidArgument("expected hash count mismatch"));
+            return Err(Error::InvalidArgument(
+                "expected hash count mismatch".into(),
+            ));
         }
         for (idx, (hasher, &want)) in self.hashers.iter().zip(expected.iter()).enumerate() {
             let actual = ChunkId(*hasher.finalize().as_bytes());
             if actual != want {
-                return Err(Error::Corruption(format!(
-                    "shard {idx} failed BLAKE3 verification"
-                )));
+                return Err(Error::Corruption(
+                    format!("shard {idx} failed BLAKE3 verification").into(),
+                ));
             }
         }
         Ok(())
@@ -268,7 +272,7 @@ impl ShardHasher {
     pub fn detect_corrupted(&self, expected: &[ChunkId], present: &[bool]) -> Result<Vec<usize>> {
         if expected.len() != self.hashers.len() || present.len() != self.hashers.len() {
             return Err(Error::InvalidArgument(
-                "expected hashes or present bitmap length mismatch",
+                "expected hashes or present bitmap length mismatch".into(),
             ));
         }
         let mut corrupted = Vec::new();
@@ -290,14 +294,16 @@ impl ShardHasher {
     /// with [`Error::Corruption`] on the first mismatch.
     pub fn verify_subset(&self, expected: &[ChunkId], indices: &[usize]) -> Result<()> {
         if expected.len() != self.hashers.len() {
-            return Err(Error::InvalidArgument("expected hash count mismatch"));
+            return Err(Error::InvalidArgument(
+                "expected hash count mismatch".into(),
+            ));
         }
         for &idx in indices {
             let actual = self.shard_hash(idx)?;
             if actual != expected[idx] {
-                return Err(Error::Corruption(format!(
-                    "reconstructed shard {idx} failed BLAKE3 verification"
-                )));
+                return Err(Error::Corruption(
+                    format!("reconstructed shard {idx} failed BLAKE3 verification").into(),
+                ));
             }
         }
         Ok(())
@@ -345,18 +351,24 @@ pub fn reconstruct_verified<C: ErasureCodec, S: AsMut<[u8]>>(
 ) -> Result<RecoveryReport> {
     let total = codec.total_shards();
     if shards.len() != total {
-        return Err(Error::InvalidArgument("shard buffer count mismatch"));
+        return Err(Error::InvalidArgument("shard buffer count mismatch".into()));
     }
     if present.len() != total {
-        return Err(Error::InvalidArgument("presence bitmap length mismatch"));
+        return Err(Error::InvalidArgument(
+            "presence bitmap length mismatch".into(),
+        ));
     }
     if expected_hashes.len() != total {
-        return Err(Error::InvalidArgument("expected hash count mismatch"));
+        return Err(Error::InvalidArgument(
+            "expected hash count mismatch".into(),
+        ));
     }
 
     let shard_len = shards[0].as_mut().len();
     if shards.iter_mut().any(|s| s.as_mut().len() != shard_len) {
-        return Err(Error::InvalidArgument("all shards must have equal length"));
+        return Err(Error::InvalidArgument(
+            "all shards must have equal length".into(),
+        ));
     }
 
     // Step 1: Verify all present shards BEFORE trusting them.
@@ -386,9 +398,9 @@ pub fn reconstruct_verified<C: ErasureCodec, S: AsMut<[u8]>>(
     for &idx in &reconstructed_shards {
         let actual = ChunkId::from_bytes(shards[idx].as_mut());
         if actual != expected_hashes[idx] {
-            return Err(Error::Corruption(format!(
-                "reconstructed shard {idx} failed BLAKE3 verification"
-            )));
+            return Err(Error::Corruption(
+                format!("reconstructed shard {idx} failed BLAKE3 verification").into(),
+            ));
         }
     }
 

@@ -32,14 +32,16 @@ pub(super) async fn connect_tls(
         ServerName::IpAddress(ip.into())
     } else {
         ServerName::try_from(server_name.to_owned())
-            .map_err(|_| Error::InvalidArgument("invalid RPC TLS server name"))?
+            .map_err(|_| Error::InvalidArgument("invalid RPC TLS server name".into()))?
     };
     let connector = TlsConnector::from(tls_cfg);
     tokio::time::timeout(timeout, connector.connect(server_name, tcp))
         .await
         .map_err(|_| Error::OutcomeUnknown("RPC TCP mTLS handshake timed out".into()))?
         .map_err(|err| {
-            if err.get_ref().is_some_and(|e| e.is::<rustls::Error>()) {
+            // Only a peer-authentication rejection is `Unauthorized`; TLS
+            // protocol, decode or negotiation faults are transport failures.
+            if crate::http_client::is_tls_peer_rejection(&err) {
                 Error::Unauthorized
             } else {
                 Error::OutcomeUnknown("RPC TCP mTLS handshake failed".into())
@@ -61,7 +63,7 @@ pub(super) fn fail_all_in_flight(inner: &TcpMuxInner, reason: &str) {
             .store(ISOLATED_WRITER_CLOSED, Ordering::Release);
         let _ = entry
             .tx
-            .try_send(Err(Error::OutcomeUnknown(reason.to_owned())));
+            .try_send(Err(Error::OutcomeUnknown(reason.to_owned().into())));
     }
 }
 

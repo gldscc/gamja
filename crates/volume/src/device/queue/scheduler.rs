@@ -125,14 +125,14 @@ pub(crate) struct IoLimits {
 impl IoLimits {
     pub(super) fn new(depth: usize, transfer: usize) -> Result<Self> {
         if depth == 0 || transfer == 0 {
-            return Err(Error::InvalidArgument("invalid device queue limits"));
+            return Err(Error::InvalidArgument("invalid device queue limits".into()));
         }
         // Preserve complete positional metadata-page transfers even when the
         // application-level body limit is smaller than a metadata page.
         let transfer = transfer.max(crate::PAGE_BYTES) / crate::PAGE_BYTES * crate::PAGE_BYTES;
-        let bytes = depth
-            .checked_mul(transfer)
-            .ok_or(Error::InvalidArgument("device queue byte budget overflow"))?;
+        let bytes = depth.checked_mul(transfer).ok_or(Error::InvalidArgument(
+            "device queue byte budget overflow".into(),
+        ))?;
         Ok(Self {
             depth,
             transfer,

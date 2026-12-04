@@ -216,9 +216,11 @@ pub(crate) enum WireWriteGroupResult {
 
 pub(crate) fn encode_json_request<T: Serialize>(cmd: u8, payload: &T) -> Result<Encoder> {
     let json = serde_json::to_vec(payload)
-        .map_err(|_| Error::InvalidArgument("failed to encode files RPC request"))?;
+        .map_err(|_| Error::InvalidArgument("failed to encode files RPC request".into()))?;
     if json.len() > MAX_MESSAGE - 32 {
-        return Err(Error::InvalidArgument("files RPC request exceeds limit"));
+        return Err(Error::InvalidArgument(
+            "files RPC request exceeds limit".into(),
+        ));
     }
     let mut enc = Encoder::request(cmd);
     enc.u32(model::binary::checked_u32_len(
@@ -233,11 +235,13 @@ pub(crate) fn encode_json_request<T: Serialize>(cmd: u8, payload: &T) -> Result<
 pub(crate) fn decode_json_payload<T: DeserializeOwned>(d: &mut Decoder<'_>) -> Result<T> {
     let len = d.u32()? as usize;
     if len > MAX_MESSAGE - 32 {
-        return Err(Error::InvalidArgument("files RPC payload exceeds limit"));
+        return Err(Error::InvalidArgument(
+            "files RPC payload exceeds limit".into(),
+        ));
     }
     let raw = d.take(len)?;
     serde_json::from_slice(raw)
-        .map_err(|_| Error::InvalidArgument("malformed files RPC JSON payload"))
+        .map_err(|_| Error::InvalidArgument("malformed files RPC JSON payload".into()))
 }
 
 pub(crate) fn encode_files_result<T: Serialize>(res: FilesResult<T>) -> Result<Vec<u8>> {
@@ -246,7 +250,7 @@ pub(crate) fn encode_files_result<T: Serialize>(res: FilesResult<T>) -> Result<V
 }
 
 pub(crate) fn encode_json_response<T: Serialize>(payload: &T) -> Result<Vec<u8>> {
-    let json = serde_json::to_vec(payload).map_err(|e| Error::Backend(Box::new(e)))?;
+    let json = serde_json::to_vec(payload).map_err(Error::backend)?;
     if json.len() > MAX_MESSAGE - 32 {
         return Err(Error::ResourceExhausted(
             "files RPC response exceeds limit".into(),
@@ -286,14 +290,14 @@ pub(crate) fn validate_replace_header(
 ) -> Result<()> {
     if application_metadata.len() > MAX_METADATA {
         return Err(Error::InvalidArgument(
-            "replace_file application metadata exceeds 16 KiB",
+            "replace_file application metadata exceeds 16 KiB".into(),
         ));
     }
     if let Some(props) = properties
         && props.len() > contracts::files::MAX_PROPERTY_CHANGES
     {
         return Err(Error::InvalidArgument(
-            "replace_file properties exceed limit",
+            "replace_file properties exceed limit".into(),
         ));
     }
     Ok(())
@@ -302,7 +306,9 @@ pub(crate) fn validate_replace_header(
 pub(crate) fn write_upload_prefix<T: Serialize>(cmd: u8, header_dto: &T) -> Result<Vec<u8>> {
     let header_bytes = encode_json_request(cmd, header_dto)?.finish()?;
     if header_bytes.len() > MAX_WRITE_HEADER_BYTES {
-        return Err(Error::InvalidArgument("files write header exceeds limit"));
+        return Err(Error::InvalidArgument(
+            "files write header exceeds limit".into(),
+        ));
     }
     let header_len = model::binary::checked_u32_len(header_bytes.len(), "files write header")?;
     let mut prefix = Vec::with_capacity(4 + header_bytes.len());

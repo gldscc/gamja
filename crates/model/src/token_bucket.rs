@@ -124,11 +124,13 @@ impl AtomicTokenBucket {
     ) -> Result<Self> {
         if rate_per_sec == 0 {
             return Err(Error::InvalidArgument(
-                "token bucket rate_per_sec must be >= 1",
+                "token bucket rate_per_sec must be >= 1".into(),
             ));
         }
         if burst == 0 {
-            return Err(Error::InvalidArgument("token bucket burst must be >= 1"));
+            return Err(Error::InvalidArgument(
+                "token bucket burst must be >= 1".into(),
+            ));
         }
         let max_milli_tokens =
             i64::try_from(u128::from(burst).saturating_mul(u128::from(MILLI_PER_TOKEN)))

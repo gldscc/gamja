@@ -46,7 +46,7 @@ pub fn run_top(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
             }
             _ => {
                 return Err(Error::InvalidArgument(
-                    "usage: gamja top [--window 1m|5m|1h] [--once] [--interval-ms <ms>] [--iterations <n>]",
+                    "usage: gamja top [--window 1m|5m|1h] [--once] [--interval-ms <ms>] [--iterations <n>]".into(),
                 ));
             }
         }
@@ -74,12 +74,12 @@ pub fn run_top(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
 pub fn run_events(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let [sub, rest @ ..] = args else {
         return Err(Error::InvalidArgument(
-            "usage: gamja events watch [--since-seq <n>] [--limit <n>] [--severity info|warning|critical] [--type <prefix>] [--once] [--sse <url>]",
+            "usage: gamja events watch [--since-seq <n>] [--limit <n>] [--severity info|warning|critical] [--type <prefix>] [--once] [--sse <url>]".into(),
         ));
     };
     if sub != "watch" {
         return Err(Error::InvalidArgument(
-            "usage: gamja events watch [--since-seq <n>] [--limit <n>] [--severity info|warning|critical] [--type <prefix>] [--once] [--sse <url>]",
+            "usage: gamja events watch [--since-seq <n>] [--limit <n>] [--severity info|warning|critical] [--type <prefix>] [--once] [--sse <url>]".into(),
         ));
     }
 
@@ -109,7 +109,7 @@ pub fn run_events(conn: &ConnectionFlags, args: &[OsString], format: OutputForma
             "--interval-ms" => interval_ms = cursor.next_num("--interval-ms requires ms")?,
             "--max-polls" => max_polls = cursor.next_num("--max-polls requires count")?,
             "--sse" => sse_url = Some(cursor.next_string("--sse requires an http:// URL")?),
-            _ => return Err(Error::InvalidArgument("unknown events watch flag")),
+            _ => return Err(Error::InvalidArgument("unknown events watch flag".into())),
         }
     }
 
@@ -241,12 +241,12 @@ pub fn run_hook(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat)
                         req.hook_id = Some(cursor.next_string("--hook-id requires id")?);
                     }
                     "--limit" => req.limit = cursor.next_num("--limit requires count")?,
-                    _ => return Err(Error::InvalidArgument(HOOK_USAGE)),
+                    _ => return Err(Error::InvalidArgument(HOOK_USAGE.into())),
                 }
             }
             format.present(&ctrl.replay_outbox(&req)?)
         }
-        _ => Err(Error::InvalidArgument(HOOK_USAGE)),
+        _ => Err(Error::InvalidArgument(HOOK_USAGE.into())),
     }
 }
 
@@ -267,7 +267,7 @@ pub fn run_placement(
             }))
         }
         _ => Err(Error::InvalidArgument(
-            "usage: gamja placement policy [policy-id]",
+            "usage: gamja placement policy [policy-id]".into(),
         )),
     }
 }
@@ -314,7 +314,7 @@ pub fn run_ask(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
     let question = question_parts.join(" ").trim().to_owned();
     if question.is_empty() {
         return Err(Error::InvalidArgument(
-            "usage: gamja ask \"<question>\" [--autopilot-url <http://host:8082> | --console <http://host:8080>] [--username <u> --password <p>]",
+            "usage: gamja ask \"<question>\" [--autopilot-url <http://host:8082> | --console <http://host:8080>] [--username <u> --password <p>]".into(),
         ));
     }
     let timeout = Duration::from_secs(30);
@@ -352,7 +352,7 @@ pub fn run_ask(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
         ("console autopilot", resp)
     } else {
         return Err(Error::InvalidArgument(
-            "gamja ask requires --autopilot-url <http://host:8082>, GAMJA_AUTOPILOT_URL, --console <http://host:8080>, GAMJA_CONSOLE, or context autopilot_url/console",
+            "gamja ask requires --autopilot-url <http://host:8082>, GAMJA_AUTOPILOT_URL, --console <http://host:8080>, GAMJA_CONSOLE, or context autopilot_url/console".into(),
         ));
     };
 
@@ -361,10 +361,10 @@ pub fn run_ask(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
     }
     if resp.status >= 400 {
         let msg = String::from_utf8_lossy(&resp.body).into_owned();
-        return Err(Error::Backend(Box::new(std::io::Error::other(format!(
+        return Err(Error::backend_message(format!(
             "{ask_url} returned HTTP {}: {}",
             resp.status, msg
-        )))));
+        )));
     }
 
     print_json_bytes(format, &resp.body, "invalid autopilot JSON response")
@@ -393,7 +393,7 @@ fn parse_window(raw: &str) -> Result<RollupWindow> {
         "5m" | "five_min" => Ok(RollupWindow::FiveMin),
         "1h" | "one_hour" => Ok(RollupWindow::OneHour),
         _ => Err(Error::InvalidArgument(
-            "invalid rollup window (expected 1m, 5m, or 1h)",
+            "invalid rollup window (expected 1m, 5m, or 1h)".into(),
         )),
     }
 }
@@ -404,7 +404,7 @@ fn parse_severity(raw: &str) -> Result<EventSeverity> {
         "warn" | "warning" => Ok(EventSeverity::Warning),
         "crit" | "critical" => Ok(EventSeverity::Critical),
         _ => Err(Error::InvalidArgument(
-            "invalid severity (expected info, warning, or critical)",
+            "invalid severity (expected info, warning, or critical)".into(),
         )),
     }
 }
@@ -418,7 +418,8 @@ fn parse_preset(raw: &str) -> Result<HookTargetPreset> {
         "pagerduty" | "pager_duty" => Ok(HookTargetPreset::PagerDuty),
         "opsgenie" => Ok(HookTargetPreset::Opsgenie),
         _ => Err(Error::InvalidArgument(
-            "invalid hook preset (expected webhook, slack, discord, teams, pagerduty, or opsgenie)",
+            "invalid hook preset (expected webhook, slack, discord, teams, pagerduty, or opsgenie)"
+                .into(),
         )),
     }
 }
@@ -445,7 +446,9 @@ fn parse_optional_console_flag(args: &[OsString]) -> Result<Option<String>> {
     match args {
         [] => Ok(None),
         [flag, url] if flag == "--console" => Ok(Some(text(url)?.to_owned())),
-        _ => Err(Error::InvalidArgument("expected optional --console <url>")),
+        _ => Err(Error::InvalidArgument(
+            "expected optional --console <url>".into(),
+        )),
     }
 }
 
@@ -485,15 +488,15 @@ fn parse_hook_add_flags(args: &[OsString]) -> Result<HookUpsertRequest> {
                     .push(cursor.next_string("--subject requires pattern")?);
             }
             "--disabled" => enabled = false,
-            _ => return Err(Error::InvalidArgument(HOOK_USAGE)),
+            _ => return Err(Error::InvalidArgument(HOOK_USAGE.into())),
         }
     }
 
     let req = HookUpsertRequest {
-        id: id.ok_or(Error::InvalidArgument("hook add requires --id"))?,
-        name: name.ok_or(Error::InvalidArgument("hook add requires --name"))?,
+        id: id.ok_or(Error::InvalidArgument("hook add requires --id".into()))?,
+        name: name.ok_or(Error::InvalidArgument("hook add requires --name".into()))?,
         preset,
-        url: url.ok_or(Error::InvalidArgument("hook add requires --url"))?,
+        url: url.ok_or(Error::InvalidArgument("hook add requires --url".into()))?,
         secret,
         enabled,
         dedup_window_secs,

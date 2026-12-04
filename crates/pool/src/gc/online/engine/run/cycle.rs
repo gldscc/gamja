@@ -39,7 +39,7 @@ impl OnlineGcEngine {
     ) -> Result<OnlineGcReport> {
         let deadline = Instant::now()
             .checked_add(Duration::from_millis(request.mark_timeout_ms))
-            .ok_or(Error::InvalidArgument("online GC deadline overflow"))?;
+            .ok_or(Error::InvalidArgument("online GC deadline overflow".into()))?;
         let check = || -> Result<()> {
             if self.stop.load(Ordering::Acquire) {
                 return Err(Error::ResourceExhausted("online GC stopped".into()));

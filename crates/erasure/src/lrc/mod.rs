@@ -50,25 +50,33 @@ impl LocalReconstructionCode {
     /// `data_shards % local_parities == 0`, and `data_shards + local_parities + global_parities <= 255`.
     pub fn new(data_shards: usize, local_parities: usize, global_parities: usize) -> Result<Self> {
         if data_shards == 0 {
-            return Err(Error::InvalidArgument("LRC data_shards must be >= 1"));
+            return Err(Error::InvalidArgument(
+                "LRC data_shards must be >= 1".into(),
+            ));
         }
         if local_parities == 0 {
-            return Err(Error::InvalidArgument("LRC local_parities must be >= 1"));
+            return Err(Error::InvalidArgument(
+                "LRC local_parities must be >= 1".into(),
+            ));
         }
         if global_parities == 0 {
-            return Err(Error::InvalidArgument("LRC global_parities must be >= 1"));
+            return Err(Error::InvalidArgument(
+                "LRC global_parities must be >= 1".into(),
+            ));
         }
         if !data_shards.is_multiple_of(local_parities) {
             return Err(Error::InvalidArgument(
-                "LRC data_shards must be evenly divisible by local_parities",
+                "LRC data_shards must be evenly divisible by local_parities".into(),
             ));
         }
         let total = data_shards
             .checked_add(local_parities)
             .and_then(|v| v.checked_add(global_parities))
-            .ok_or(Error::InvalidArgument("LRC shard count overflow"))?;
+            .ok_or(Error::InvalidArgument("LRC shard count overflow".into()))?;
         if total > 255 {
-            return Err(Error::InvalidArgument("LRC total shards must be <= 255"));
+            return Err(Error::InvalidArgument(
+                "LRC total shards must be <= 255".into(),
+            ));
         }
 
         let group_size = data_shards / local_parities;
@@ -143,7 +151,7 @@ impl LocalReconstructionCode {
     pub fn local_repair_inputs(&self, missing_shard: usize) -> Result<Vec<usize>> {
         let Some(grp) = self.local_group(missing_shard) else {
             return Err(Error::InvalidArgument(
-                "shard does not belong to a local reconstruction group",
+                "shard does not belong to a local reconstruction group".into(),
             ));
         };
         let start = grp * self.group_size;
@@ -188,10 +196,14 @@ impl LocalReconstructionCode {
         allow_parallel: bool,
     ) -> Result<()> {
         if data.len() != self.data_shards {
-            return Err(Error::InvalidArgument("LRC data shard count mismatch"));
+            return Err(Error::InvalidArgument(
+                "LRC data shard count mismatch".into(),
+            ));
         }
         if parity.len() != self.parity_shards() {
-            return Err(Error::InvalidArgument("LRC parity shard count mismatch"));
+            return Err(Error::InvalidArgument(
+                "LRC parity shard count mismatch".into(),
+            ));
         }
 
         let shard_len = data[0].as_ref().len();
@@ -199,7 +211,7 @@ impl LocalReconstructionCode {
             || parity.iter_mut().any(|p| p.as_mut().len() != shard_len)
         {
             return Err(Error::InvalidArgument(
-                "all LRC shards must have equal length",
+                "all LRC shards must have equal length".into(),
             ));
         }
         if shard_len == 0 {
@@ -300,18 +312,18 @@ impl LocalReconstructionCode {
     ) -> Result<()> {
         if self.local_group(missing_shard).is_none() {
             return Err(Error::InvalidArgument(
-                "shard does not belong to a local reconstruction group",
+                "shard does not belong to a local reconstruction group".into(),
             ));
         }
         if peer_shards.len() != self.group_size {
             return Err(Error::InvalidArgument(
-                "LRC local recovery requires exactly k / l peer shards",
+                "LRC local recovery requires exactly k / l peer shards".into(),
             ));
         }
         let shard_len = dst.len();
         if peer_shards.iter().any(|s| s.as_ref().len() != shard_len) {
             return Err(Error::InvalidArgument(
-                "all LRC local peer shards must match destination length",
+                "all LRC local peer shards must match destination length".into(),
             ));
         }
         if shard_len == 0 {
@@ -366,26 +378,28 @@ impl LocalReconstructionCode {
         expected_hashes: &[ChunkId],
     ) -> Result<RecoveryReport> {
         if expected_hashes.len() != self.total_shards() {
-            return Err(Error::InvalidArgument("expected hash count mismatch"));
+            return Err(Error::InvalidArgument(
+                "expected hash count mismatch".into(),
+            ));
         }
         let peer_indices = self.local_repair_inputs(missing_shard)?;
         if peer_shards.len() != peer_indices.len() {
             return Err(Error::InvalidArgument(
-                "LRC local recovery requires exactly k / l peer shards",
+                "LRC local recovery requires exactly k / l peer shards".into(),
             ));
         }
         let shard_len = dst.len();
         if peer_shards.iter().any(|s| s.as_ref().len() != shard_len) {
             return Err(Error::InvalidArgument(
-                "all LRC local peer shards must match destination length",
+                "all LRC local peer shards must match destination length".into(),
             ));
         }
         for (&idx, peer) in peer_indices.iter().zip(peer_shards.iter()) {
             let actual = ChunkId::from_bytes(peer.as_ref());
             if actual != expected_hashes[idx] {
-                return Err(Error::Corruption(format!(
-                    "LRC local peer shard {idx} failed BLAKE3 verification"
-                )));
+                return Err(Error::Corruption(
+                    format!("LRC local peer shard {idx} failed BLAKE3 verification").into(),
+                ));
             }
         }
 
@@ -393,9 +407,10 @@ impl LocalReconstructionCode {
 
         let reconstructed_hash = ChunkId::from_bytes(dst);
         if reconstructed_hash != expected_hashes[missing_shard] {
-            return Err(Error::Corruption(format!(
-                "reconstructed LRC shard {missing_shard} failed BLAKE3 verification"
-            )));
+            return Err(Error::Corruption(
+                format!("reconstructed LRC shard {missing_shard} failed BLAKE3 verification")
+                    .into(),
+            ));
         }
 
         Ok(RecoveryReport {
@@ -431,17 +446,19 @@ impl LocalReconstructionCode {
     ) -> Result<()> {
         if !plan.matches_codec(self.data_shards, self.local_parities, self.global_parities) {
             return Err(Error::InvalidArgument(
-                "LRC decode plan does not match codec parameters",
+                "LRC decode plan does not match codec parameters".into(),
             ));
         }
         if shards.len() != self.total_shards() {
-            return Err(Error::InvalidArgument("LRC shard buffer count mismatch"));
+            return Err(Error::InvalidArgument(
+                "LRC shard buffer count mismatch".into(),
+            ));
         }
 
         let shard_len = shards[0].as_mut().len();
         if shards.iter_mut().any(|s| s.as_mut().len() != shard_len) {
             return Err(Error::InvalidArgument(
-                "all LRC shards must have equal length",
+                "all LRC shards must have equal length".into(),
             ));
         }
         if shard_len == 0 || plan.is_noop() {

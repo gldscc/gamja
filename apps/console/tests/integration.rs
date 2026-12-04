@@ -700,6 +700,10 @@ POST /console/api/user/objects/presign | 400 | {"bucket":"bucket-a","key":"hello
 #[tokio::test]
 async fn console_user_space_objects_files_registry_tables_and_volumes_isolation() -> Result<()> {
     let fx = TenantClusterFixture::start().await?;
+    // The console peer role is read-only on the `registry` state namespace
+    // (transport::server::rbac), so a permitted user's repository create is
+    // denied by the storage backend. That denial is reported as 403, never
+    // masked as an unavailable (503) registry.
     fx.a.run_cases(
         r#"
 GET /console/api/user/endpoints | 200 | - | {"s3":"https://s3.wave25.test"}
@@ -708,7 +712,7 @@ GET /console/api/user/objects/summary?bucket=bucket-b | 403
 POST /console/api/user/objects/copy | 200 | {"source_bucket":"bucket-a","source_key":"hello.txt","dest_bucket":"bucket-a","dest_key":"hello-copy.txt"}
 POST /console/api/user/files/rename | 400 | {"share":"share-a","path":"notes/v1.txt","target":"../escape.txt"}
 POST /console/api/user/files/rename | 200 | {"share":"share-a","path":"notes/v1.txt","target":"notes/v2.txt"}
-POST /console/api/user/registry/repositories | 200|503 | {"repository":"team-a/app"}
+POST /console/api/user/registry/repositories | 403 | {"repository":"team-a/app"}
 POST /console/api/user/registry/repositories | 403 | {"repository":"team-b/app"}
 POST /console/api/user/tables | 200 | {"name":"team_a_docs","partition_key":{"name":"pk","kind":"S"},"sort_key":{"name":"sk","kind":"S"},"vector_indexes":[{"name":"emb_idx","vector_attr":"emb","dimension":4,"metric":"cosine","quantization":"f32"}],"multi_vector_indexes":[{"name":"mv_idx","attribute":"mv","dimensions":4,"metric":"cosine"}]}
 POST /console/api/user/tables/team_a_docs/items/put | 200 | {"item":{"pk":"doc-1","sk":"v1","title":"hello","emb":[0.1,0.2,0.3,0.4]}}

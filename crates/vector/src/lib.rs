@@ -72,9 +72,9 @@ impl DistanceMetric {
             0 => Ok(Self::L2),
             1 => Ok(Self::Cosine),
             2 => Ok(Self::Dot),
-            _ => Err(Error::Corruption(format!(
-                "unknown distance metric tag {tag}"
-            ))),
+            _ => Err(Error::Corruption(
+                format!("unknown distance metric tag {tag}").into(),
+            )),
         }
     }
 
@@ -106,9 +106,9 @@ impl QuantizerKind {
             1 => Ok(Self::Float16),
             2 => Ok(Self::Int8Scalar),
             3 => Ok(Self::RaBitQ4),
-            _ => Err(Error::Corruption(format!(
-                "unknown quantizer kind tag {tag}"
-            ))),
+            _ => Err(Error::Corruption(
+                format!("unknown quantizer kind tag {tag}").into(),
+            )),
         }
     }
 }
@@ -127,7 +127,9 @@ impl RawEncoding {
         match tag {
             0 => Ok(Self::Float32),
             1 => Ok(Self::Float16),
-            _ => Err(Error::Corruption(format!("unknown raw encoding tag {tag}"))),
+            _ => Err(Error::Corruption(
+                format!("unknown raw encoding tag {tag}").into(),
+            )),
         }
     }
 

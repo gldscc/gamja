@@ -18,26 +18,10 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-fn map_error(error: fs::Error) -> FilesError {
-    match error {
-        fs::Error::NotFound => FilesError::NotFound,
-        fs::Error::Exists => FilesError::Exists,
-        fs::Error::NotDirectory => FilesError::NotDirectory,
-        fs::Error::IsDirectory => FilesError::IsDirectory,
-        fs::Error::NotEmpty => FilesError::NotEmpty,
-        fs::Error::Invalid => FilesError::invalid("invalid filesystem argument"),
-        fs::Error::Stale => FilesError::Stale,
-        fs::Error::Permission => FilesError::Permission,
-        fs::Error::Resource => FilesError::resource("filesystem resource exhausted"),
-        fs::Error::Conflict => FilesError::conflict("filesystem version conflict"),
-        fs::Error::Storage(storage) => FilesError::from(storage),
-    }
-}
-
 impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort for FileSystem<M, B> {
     fn export_info(&self) -> FilesResult<FilesExportInfo> {
         Ok(FilesExportInfo {
-            export_id: self.export_id().map_err(map_error)?,
+            export_id: self.export_id()?,
             root: self.root(),
             dataset: self.dataset_id().0,
             write_batch_limit: self.max_write_group_blocks(),
@@ -45,20 +29,20 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort fo
     }
 
     fn getattr(&self, inode: u64) -> FilesResult<FileAttributes> {
-        self.getattr(inode).map_err(map_error)
+        self.getattr(inode).map_err(FilesError::from)
     }
 
     fn lookup(&self, directory: u64, name: &str) -> FilesResult<u64> {
-        self.lookup(directory, name).map_err(map_error)
+        self.lookup(directory, name).map_err(FilesError::from)
     }
 
     fn parent(&self, inode: u64) -> FilesResult<u64> {
-        self.parent(inode).map_err(map_error)
+        self.parent(inode).map_err(FilesError::from)
     }
 
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage> {
         self.readdir(directory, after_cookie, limit.min(MAX_DIR_PAGE_LIMIT))
-            .map_err(map_error)
+            .map_err(FilesError::from)
     }
 
     fn readdir_names(
@@ -68,7 +52,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort fo
         limit: usize,
     ) -> FilesResult<DirPage> {
         self.readdir_names(directory, after_name, limit.min(MAX_DIR_PAGE_LIMIT))
-            .map_err(map_error)
+            .map_err(FilesError::from)
     }
 
     fn create(
@@ -80,11 +64,11 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort fo
         exclusive_verifier: Option<[u8; 8]>,
     ) -> FilesResult<u64> {
         self.create_node(directory, name, kind, attributes, exclusive_verifier)
-            .map_err(map_error)
+            .map_err(FilesError::from)
     }
 
     fn remove(&self, directory: u64, name: &str) -> FilesResult<()> {
-        self.remove(directory, name).map_err(map_error)
+        self.remove(directory, name).map_err(FilesError::from)
     }
 
     fn remove_checked(
@@ -94,7 +78,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort fo
         condition: EntryCondition,
     ) -> FilesResult<()> {
         self.remove_object(directory, name, condition)
-            .map_err(map_error)
+            .map_err(FilesError::from)
     }
 
     fn rename(
@@ -105,7 +89,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort fo
         target: &str,
     ) -> FilesResult<()> {
         self.rename(source_directory, source, target_directory, target)
-            .map_err(map_error)
+            .map_err(FilesError::from)
     }
 
     fn rename_checked(
@@ -125,37 +109,37 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesMetaPort fo
             source_condition,
             target_condition,
         )
-        .map_err(map_error)
+        .map_err(FilesError::from)
     }
 
     fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> FilesResult<()> {
-        self.setattr(inode, attributes).map_err(map_error)
+        self.setattr(inode, attributes).map_err(FilesError::from)
     }
 
     fn readlink(&self, inode: u64) -> FilesResult<String> {
-        self.readlink(inode).map_err(map_error)
+        self.readlink(inode).map_err(FilesError::from)
     }
 
     fn link(&self, inode: u64, directory: u64, name: &str) -> FilesResult<()> {
-        self.link(inode, directory, name).map_err(map_error)
+        self.link(inode, directory, name).map_err(FilesError::from)
     }
 
     fn open(&self, inode: u64) -> FilesResult<()> {
-        self.open_inode(inode).map_err(map_error)
+        self.open_inode(inode).map_err(FilesError::from)
     }
 
     fn close(&self, inode: u64) -> FilesResult<()> {
-        self.close_inode(inode).map_err(map_error)
+        self.close_inode(inode).map_err(FilesError::from)
     }
 }
 
 impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesIoPort for FileSystem<M, B> {
     fn commit(&self, inode: u64, offset: u64, count: u32) -> FilesResult<()> {
-        self.commit(inode, offset, count).map_err(map_error)
+        self.commit(inode, offset, count).map_err(FilesError::from)
     }
 
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> FilesResult<usize> {
-        self.read(inode, offset, output).map_err(map_error)
+        self.read(inode, offset, output).map_err(FilesError::from)
     }
 
     fn read_version(
@@ -167,11 +151,11 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesIoPort for 
         output: &mut [u8],
     ) -> FilesResult<usize> {
         self.read_version(inode, generation, change, offset, output)
-            .map_err(map_error)
+            .map_err(FilesError::from)
     }
 
     fn write(&self, inode: u64, offset: u64, input: &[u8]) -> FilesResult<usize> {
-        self.write(inode, offset, input).map_err(map_error)
+        self.write(inode, offset, input).map_err(FilesError::from)
     }
 
     fn write_checked(
@@ -183,7 +167,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesIoPort for 
         input: &[u8],
     ) -> FilesResult<usize> {
         self.write_checked(inode, generation, offset, input)
-            .map_err(map_error)
+            .map_err(FilesError::from)
     }
 
     fn replace_file(
@@ -205,8 +189,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesIoPort for 
                 props,
             ),
             None => self.replace_object(parent, name, input, condition, application_metadata),
-        }
-        .map_err(map_error)?;
+        }?;
         Ok(attrs)
     }
 
@@ -271,15 +254,11 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesIoPort for 
                         Ok(())
                     })
                     .map_err(|failure| match failure {
-                        crate::PreparedGroupError::Rejected { inode, error } => {
-                            WriteGroupError::Rejected {
-                                inode,
-                                error: denied.unwrap_or_else(|| map_error(error)),
-                            }
-                        }
-                        crate::PreparedGroupError::Failed(error) => WriteGroupError::Failed {
-                            error: map_error(error),
+                        WriteGroupError::Rejected { inode, error } => WriteGroupError::Rejected {
+                            inode,
+                            error: denied.unwrap_or_else(|| FilesError::from(error)),
                         },
+                        failure => failure.map_error(FilesError::from),
                     });
             }
             Ok(None) => {}
@@ -291,7 +270,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesIoPort for 
                         .getattr(op.inode)
                         .map_err(|e| WriteGroupError::Rejected {
                             inode: op.inode,
-                            error: map_error(e),
+                            error: FilesError::from(e),
                         })?;
                     if let Some(pre) = op.precondition {
                         pre.check(&attrs).map_err(|e| WriteGroupError::Rejected {
@@ -301,7 +280,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesIoPort for 
                     }
                 }
                 return Err(WriteGroupError::Failed {
-                    error: map_error(error),
+                    error: FilesError::from(error),
                 });
             }
         }
@@ -313,7 +292,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesIoPort for 
                 .getattr(op.inode)
                 .map_err(|e| WriteGroupError::Rejected {
                     inode: op.inode,
-                    error: map_error(e),
+                    error: FilesError::from(e),
                 })?;
             if let Some(pre) = op.precondition {
                 pre.check(&attrs).map_err(|e| WriteGroupError::Rejected {
@@ -332,7 +311,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesIoPort for 
                 self.write(op.inode, op.offset, op.data)
             };
             let count = res.map_err(|e| WriteGroupError::Failed {
-                error: map_error(e),
+                error: FilesError::from(e),
             })?;
             written.push(count);
         }
@@ -344,7 +323,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesPropertyPor
     for FileSystem<M, B>
 {
     fn properties_get(&self, inode: u64) -> FilesResult<Vec<FileProperty>> {
-        self.file_properties(inode).map_err(map_error)
+        self.file_properties(inode).map_err(FilesError::from)
     }
 
     fn properties_patch(
@@ -362,7 +341,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesPropertyPor
             .map(|c| (c.set, c.property.clone()))
             .collect();
         self.patch_file_properties(parent, name, condition, &pairs)
-            .map_err(map_error)
+            .map_err(FilesError::from)
     }
 
     fn metadata_for_version(
@@ -371,16 +350,14 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesPropertyPor
         generation: u64,
         change: u64,
     ) -> FilesResult<(Option<[u8; 32]>, Vec<u8>)> {
-        let (digest, meta) = self
-            .metadata_for_version(inode, generation, change)
-            .map_err(map_error)?;
+        let (digest, meta) = self.metadata_for_version(inode, generation, change)?;
         Ok((digest.map(|id| id.0), meta))
     }
 }
 
 impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesTreePort for FileSystem<M, B> {
     fn tree_epoch(&self) -> FilesResult<u64> {
-        self.live_epoch().map_err(map_error)
+        self.live_epoch().map_err(FilesError::from)
     }
 
     fn tree_edit(
@@ -406,16 +383,14 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FilesTreePort fo
             recursive: request.recursive,
         };
         match request.kind {
-            TreeEditKind::CopyTree => self.copy_tree(edit, cancel).map_err(map_error),
-            TreeEditKind::CopyDirectoryProperties => {
-                self.copy_directory_properties(edit).map_err(map_error)
-            }
+            TreeEditKind::CopyTree => self.copy_tree(edit, cancel).map_err(FilesError::from),
+            TreeEditKind::CopyDirectoryProperties => self
+                .copy_directory_properties(edit)
+                .map_err(FilesError::from),
             TreeEditKind::MoveTree => {
-                self.rename_tree_condition(edit).map_err(map_error)?;
-                let target_inode = self
-                    .lookup(request.target.parent, &request.target.name)
-                    .map_err(map_error)?;
-                self.getattr(target_inode).map_err(map_error)
+                self.rename_tree_condition(edit)?;
+                let target_inode = self.lookup(request.target.parent, &request.target.name)?;
+                self.getattr(target_inode).map_err(FilesError::from)
             }
         }
     }

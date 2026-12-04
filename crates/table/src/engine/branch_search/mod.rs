@@ -44,7 +44,7 @@ impl TableEngine {
         if is_main_latest_selector(selector) {
             return self.vector_query_impl(req);
         }
-        let sel = selector.ok_or(Error::InvalidArgument("missing selector"))?;
+        let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
         dense::execute_vector_query_selector(self, req, sel)
     }
 
@@ -68,7 +68,7 @@ impl TableEngine {
         if is_main_latest_selector(selector) {
             return self.hybrid_query_impl(req);
         }
-        let sel = selector.ok_or(Error::InvalidArgument("missing selector"))?;
+        let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
         hybrid::execute_hybrid_query_selector(self, req, sel)
     }
 
@@ -92,7 +92,7 @@ impl TableEngine {
         if is_main_latest_selector(selector) {
             return self.multi_vector_query_impl(req);
         }
-        let sel = selector.ok_or(Error::InvalidArgument("missing selector"))?;
+        let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
         multivec::exec_multivec_query(self, req, sel)
     }
 }

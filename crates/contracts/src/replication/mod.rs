@@ -93,7 +93,9 @@ impl AuthorityTerm {
 
     pub fn validate(self) -> Result<()> {
         if self.0 == 0 {
-            return Err(Error::InvalidArgument("authority term must be nonzero"));
+            return Err(Error::InvalidArgument(
+                "authority term must be nonzero".into(),
+            ));
         }
         Ok(())
     }
@@ -102,7 +104,7 @@ impl AuthorityTerm {
         self.0
             .checked_add(1)
             .map(Self)
-            .ok_or(Error::InvalidArgument("authority term exhausted"))
+            .ok_or(Error::InvalidArgument("authority term exhausted".into()))
     }
 }
 

@@ -25,7 +25,7 @@ impl Records {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
-            return Err(Error::InvalidArgument("invalid protocol scope"));
+            return Err(Error::InvalidArgument("invalid protocol scope".into()));
         }
         let mut prefix = b"\x81pool/protocol/v1/".to_vec();
         prefix.push(model::binary::checked_u8_len(
@@ -53,7 +53,7 @@ impl Records {
             || key.len() > MAX_STATE_KEY_BYTES
             || self.prefix.len() + key.len() > volume::tree::MAX_KEY_BYTES
         {
-            return Err(Error::InvalidArgument("invalid protocol record key"));
+            return Err(Error::InvalidArgument("invalid protocol record key".into()));
         }
         let mut encoded = self.prefix.clone();
         encoded.extend(key.as_bytes());
@@ -206,7 +206,7 @@ impl StateStore for Records {
     fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
         if bytes.len() > MAX_STATE_BYTES {
             return Err(Error::InvalidArgument(
-                "protocol record exceeds configured bound",
+                "protocol record exceeds configured bound".into(),
             ));
         }
         let encoded = self.key(key, false)?;
@@ -265,7 +265,7 @@ impl StateStore for Records {
     }
     fn list(&self, prefix: &str, after: Option<&str>, limit: usize) -> Result<StatePage> {
         if limit == 0 || limit > MAX_STATE_BATCH {
-            return Err(Error::InvalidArgument("invalid state listing batch"));
+            return Err(Error::InvalidArgument("invalid state listing batch".into()));
         }
         let start = self.key(prefix, true)?;
         let cursor = after
@@ -317,7 +317,9 @@ impl StateStore for Records {
         let _serial = self.lock()?;
         self.clean_pending()?;
         if changes.is_empty() || changes.len() > MAX_STATE_MUTATIONS {
-            return Err(Error::InvalidArgument("invalid state mutation batch"));
+            return Err(Error::InvalidArgument(
+                "invalid state mutation batch".into(),
+            ));
         }
         let mut prepared = Vec::with_capacity(changes.len());
         let mut size = 0usize;
@@ -327,25 +329,31 @@ impl StateStore for Records {
                 .iter()
                 .any(|(old, _, _): &(Vec<u8>, StateCondition, Option<Vec<u8>>)| old == &key)
             {
-                return Err(Error::InvalidArgument("duplicate state mutation key"));
+                return Err(Error::InvalidArgument(
+                    "duplicate state mutation key".into(),
+                ));
             }
             let value = change
                 .value
                 .as_ref()
                 .map(|v| {
                     if v.len() > MAX_ATOMIC_STATE_BYTES {
-                        return Err(Error::InvalidArgument("atomic state value exceeds 60 KiB"));
+                        return Err(Error::InvalidArgument(
+                            "atomic state value exceeds 60 KiB".into(),
+                        ));
                     }
                     size = size
                         .checked_add(v.len())
-                        .ok_or(Error::InvalidArgument("state batch overflow"))?;
+                        .ok_or(Error::InvalidArgument("state batch overflow".into()))?;
                     Ok(Self::inline(v))
                 })
                 .transpose()?;
             prepared.push((key, change.condition, value));
         }
         if size > 2 * 1024 * 1024 {
-            return Err(Error::InvalidArgument("atomic state batch exceeds 2 MiB"));
+            return Err(Error::InvalidArgument(
+                "atomic state batch exceeds 2 MiB".into(),
+            ));
         }
         self.store
             .transaction_wait(crate::blob::WRITER_WAIT, |tx| {

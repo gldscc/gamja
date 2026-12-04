@@ -1,11 +1,6 @@
 //! Startup proof-ring verification, torn-tail cleanup, and payload digest recovery for journal shards.
 
-use super::{
-    Record, SLOTS, Shard,
-    format::{Cursor, corrupt},
-    fs_ops::offsets,
-    proof, segments,
-};
+use super::{Record, SLOTS, Shard, format::Cursor, fs_ops::offsets, proof, segments};
 use crate::{Error, PAGE_BYTES, Result};
 
 enum BatchStep {
@@ -29,7 +24,7 @@ fn inspect_batch_members(
             continue;
         };
         if !matches_batch(member, expected_seq, batch_len) {
-            return Err(corrupt("conflicting shard publication batch"));
+            return Err(Error::corruption("conflicting shard publication batch"));
         }
     }
     Ok(complete)
@@ -68,7 +63,9 @@ impl Shard {
             .as_ref()
             .is_some_and(|record| record.sequence() != sequence)
         {
-            return Err(corrupt("publication sequence is outside its slot"));
+            return Err(Error::corruption(
+                "publication sequence is outside its slot",
+            ));
         }
         Ok(result)
     }
@@ -159,19 +156,23 @@ impl Shard {
         window: &mut [Option<Record>],
     ) -> Result<BatchStep> {
         let Some(first) = window[0].as_ref() else {
-            return Err(corrupt("shard publication batch member missing"));
+            return Err(Error::corruption("shard publication batch member missing"));
         };
         if first.batch_start != expected_seq {
-            return Err(corrupt("shard publication batch boundary mismatch"));
+            return Err(Error::corruption(
+                "shard publication batch boundary mismatch",
+            ));
         }
         let batch_len = usize::from(first.batch_len);
         if batch_len > window.len() {
-            return Err(corrupt("shard publication batch exceeds slot window"));
+            return Err(Error::corruption(
+                "shard publication batch exceeds slot window",
+            ));
         }
         if !inspect_batch_members(&window[..batch_len], expected_seq, batch_len)? {
             // Incomplete batch: valid ONLY if no later batch exists beyond it.
             if window[batch_len..].iter().any(Option::is_some) {
-                return Err(corrupt("shard publication has a gap"));
+                return Err(Error::corruption("shard publication has a gap"));
             }
             self.clear_torn_tail(expected_seq, &window[..batch_len])?;
             return Ok(BatchStep::Stop(tail));
@@ -179,7 +180,7 @@ impl Shard {
 
         for slot in &mut window[..batch_len] {
             let Some(mut record) = slot.take() else {
-                return Err(corrupt("shard publication batch member missing"));
+                return Err(Error::corruption("shard publication batch member missing"));
             };
             tail = self.advance(tail, record.extent())?;
             record.cut = tail;
@@ -197,7 +198,7 @@ impl Shard {
         };
         let batch_len = usize::from(first_present.batch_len);
         if !is_valid_torn_tail(window, expected_seq, first_present, batch_len) {
-            return Err(corrupt("shard publication has a gap"));
+            return Err(Error::corruption("shard publication has a gap"));
         }
         self.clear_torn_tail(expected_seq, &window[..batch_len])
     }
@@ -214,7 +215,7 @@ impl Shard {
                 .map_err(segments::missing_segment)
                 .map_err(|e| match e {
                     Error::Io(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                        corrupt("published payload is truncated")
+                        Error::corruption("published payload is truncated")
                     }
                     e => e,
                 })?;
@@ -222,7 +223,7 @@ impl Shard {
             read += n as u64;
         }
         if *hash.finalize().as_bytes() != record.payload_hash {
-            return Err(corrupt("published payload digest differs"));
+            return Err(Error::corruption("published payload digest differs"));
         }
         Ok(())
     }

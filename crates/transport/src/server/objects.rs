@@ -12,15 +12,15 @@ pub(super) fn check_epoch(headers: &HeaderMap, expected: NonZeroU64) -> Result<(
     let mut epochs = headers.get_all(contracts::headers::OWNER_EPOCH).iter();
     let value = epochs
         .next()
-        .ok_or(Error::InvalidArgument("missing object owner epoch"))?;
+        .ok_or(Error::InvalidArgument("missing object owner epoch".into()))?;
     if epochs.next().is_some() || !value.as_bytes().iter().all(u8::is_ascii_digit) {
-        return Err(Error::InvalidArgument("invalid object owner epoch"));
+        return Err(Error::InvalidArgument("invalid object owner epoch".into()));
     }
     let epoch = value
         .to_str()
         .ok()
         .and_then(|text| text.parse::<NonZeroU64>().ok())
-        .ok_or(Error::InvalidArgument("invalid object owner epoch"))?;
+        .ok_or(Error::InvalidArgument("invalid object owner epoch".into()))?;
     if epoch != expected {
         return Err(Error::Conflict("object owner epoch differs".into()));
     }
@@ -30,7 +30,7 @@ pub(super) fn check_epoch(headers: &HeaderMap, expected: NonZeroU64) -> Result<(
 pub(super) fn activation(body: &InboundBody, digest: Option<[u8; 32]>) -> Response<ResponseBody> {
     if !body.is_end_stream() {
         return reply_error(Error::InvalidArgument(
-            "object activation probe requires an empty body",
+            "object activation probe requires an empty body".into(),
         ));
     }
     let mut reply = Encoder::response();
@@ -63,7 +63,9 @@ pub(super) async fn clone_op(
     work::message_class(request.into_body(), state, Class::S3, move |bytes| {
         let (command, mut d) = Decoder::request(bytes)?;
         if command != wire::CLONE_OBJECT {
-            return Err(Error::InvalidArgument("invalid object clone command"));
+            return Err(Error::InvalidArgument(
+                "invalid object clone command".into(),
+            ));
         }
         let mut result = Encoder::response();
         match d.u8()? {
@@ -87,12 +89,16 @@ pub(super) async fn clone_op(
                 let cloned = service
                     .cloning()
                     .ok_or(Error::InvalidArgument(
-                        "owner has no object cloning capability",
+                        "owner has no object cloning capability".into(),
                     ))?
                     .clone_object(domain, &source, &target, condition, &metadata)?;
                 result.publication_result(&cloned)?;
             }
-            _ => return Err(Error::InvalidArgument("unknown object clone sub-operation")),
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "unknown object clone sub-operation".into(),
+                ));
+            }
         }
         result.finish()
     })
@@ -127,7 +133,7 @@ fn dispatch(service: &dyn ObjectService, bytes: &[u8]) -> Result<Vec<u8>> {
             );
             d.finish()?;
             if !(1..=contracts::MAX_OBJECT_BATCH).contains(&limit) {
-                return Err(Error::InvalidArgument("invalid object list limit"));
+                return Err(Error::InvalidArgument("invalid object list limit".into()));
             }
             let maximum = limit.min(wire::MAX_WIRE_OBJECT_BATCH);
             let page = service.list_objects(dataset, &prefix, after.as_deref(), maximum)?;
@@ -151,7 +157,7 @@ fn dispatch(service: &dyn ObjectService, bytes: &[u8]) -> Result<Vec<u8>> {
             let object = service
                 .publication()
                 .ok_or(Error::InvalidArgument(
-                    "owner has no durable publication capability",
+                    "owner has no durable publication capability".into(),
                 ))?
                 .lookup_publication(&request)?;
             result.u8(u8::from(object.is_some()));
@@ -159,7 +165,7 @@ fn dispatch(service: &dyn ObjectService, bytes: &[u8]) -> Result<Vec<u8>> {
                 result.publication_result(&object)?;
             }
         }
-        _ => return Err(Error::InvalidArgument("unknown object command")),
+        _ => return Err(Error::InvalidArgument("unknown object command".into())),
     }
     result.finish()
 }
@@ -180,7 +186,7 @@ pub(super) async fn write(
             input.read_exact(&mut header)?;
             let length = u32::from_le_bytes(header) as usize;
             if length > wire::MAX_OBJECT_WRITE_HEADER {
-                return Err(Error::InvalidArgument("oversized object RPC header"));
+                return Err(Error::InvalidArgument("oversized object RPC header".into()));
             }
             let mut header = vec![0; length];
             input.read_exact(&mut header)?;
@@ -199,11 +205,15 @@ pub(super) async fn write(
                     service
                         .publication()
                         .ok_or(Error::InvalidArgument(
-                            "owner has no durable publication capability",
+                            "owner has no durable publication capability".into(),
                         ))?
                         .put_object_once(&request, &mut input)?
                 }
-                _ => return Err(Error::InvalidArgument("unknown object write command")),
+                _ => {
+                    return Err(Error::InvalidArgument(
+                        "unknown object write command".into(),
+                    ));
+                }
             };
             let mut result = Encoder::response();
             result.publication_result(&object)?;
@@ -235,13 +245,15 @@ pub(super) async fn read(
     let parsed = (|| {
         let (command, mut d) = Decoder::request(&bytes)?;
         if command != wire::RANGE {
-            return Err(Error::InvalidArgument("invalid object range command"));
+            return Err(Error::InvalidArgument(
+                "invalid object range command".into(),
+            ));
         }
         let (dataset, key) = (d.dataset()?, d.string()?);
         let version = ObjectVersion(model::binary::read_bytes(d.take(32)?)?);
         let (offset, length) = (d.u64()?, d.u64()?);
         if length > state.config.max_stream_bytes || offset.checked_add(length).is_none() {
-            return Err(Error::InvalidArgument("invalid object range"));
+            return Err(Error::InvalidArgument("invalid object range".into()));
         }
         d.finish()?;
         Ok((dataset, key, version, offset, length))
@@ -260,7 +272,9 @@ pub(super) async fn read(
             },
         )?;
         if offset + length > reply.object.size {
-            return Err(Error::InvalidArgument("object range exceeds its version"));
+            return Err(Error::InvalidArgument(
+                "object range exceeds its version".into(),
+            ));
         }
         reply.body.copy(offset, length, output)
     })

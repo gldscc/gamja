@@ -49,7 +49,7 @@ impl ColdTierRuntime {
     #[inline]
     pub(super) fn require_cold_tier(&self) -> Result<&dyn ColdVectorTierPort> {
         self.cold_tier.as_deref().ok_or(Error::InvalidArgument(
-            "cold vector tier port not configured on TableEngine",
+            "cold vector tier port not configured on TableEngine".into(),
         ))
     }
 

@@ -72,18 +72,22 @@ fn replay_log_file_bounded(path: &Path, max_bytes: usize) -> Result<(BatchMap, u
     let file = File::open(path)?;
     let meta_len = file.metadata()?.len();
     if meta_len > max_bytes as u64 {
-        return Err(Error::ResourceExhausted(format!(
-            "catchup.log size ({meta_len} bytes) exceeds {max_bytes}-byte replay bound"
-        )));
+        return Err(Error::ResourceExhausted(
+            format!("catchup.log size ({meta_len} bytes) exceeds {max_bytes}-byte replay bound")
+                .into(),
+        ));
     }
     let mut raw = Vec::with_capacity(meta_len as usize);
     file.take(max_bytes.saturating_add(1) as u64)
         .read_to_end(&mut raw)?;
     if raw.len() > max_bytes {
-        return Err(Error::ResourceExhausted(format!(
-            "catchup.log read ({} bytes) exceeds {max_bytes}-byte replay bound",
-            raw.len()
-        )));
+        return Err(Error::ResourceExhausted(
+            format!(
+                "catchup.log read ({} bytes) exceeds {max_bytes}-byte replay bound",
+                raw.len()
+            )
+            .into(),
+        ));
     }
 
     let mut pos = 0usize;

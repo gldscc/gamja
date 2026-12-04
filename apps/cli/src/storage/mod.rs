@@ -88,7 +88,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             run_replace_device(device, candidate, rest)
         }
         [cmd, _config, device] if cmd == "remove-device" => run_remove_device(device),
-        _ => Err(Error::InvalidArgument(USAGE)),
+        _ => Err(Error::InvalidArgument(USAGE.into())),
     }
 }
 
@@ -125,8 +125,8 @@ fn run_info(config: &Path) -> Result<()> {
     let cfg = OfflineConfig::read(config)?;
     let pool = cfg.open_offline()?;
     println!("{:?}", pool.stats()?);
-    let backing = serde_json::to_string(&pool.raw_store().stable_backing_ids()?)
-        .map_err(|e| Error::Backend(Box::new(e)))?;
+    let backing =
+        serde_json::to_string(&pool.raw_store().stable_backing_ids()?).map_err(Error::backend)?;
     println!("kernel_backing_devices={backing}");
     Ok(())
 }

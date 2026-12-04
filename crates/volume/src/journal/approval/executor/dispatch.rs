@@ -7,7 +7,10 @@ use std::{
 
 use super::super::{BatchItems, MAX_BATCH, Receipt, replay::Lane};
 use super::{BatchOutcomes, BatchPublication, Executor, Work};
-use crate::{Error, Result};
+use crate::{
+    Error, Result,
+    fault::{WritePhase, must_fence},
+};
 
 enum DispatchPlan<D> {
     Barrier(Receipt, D),
@@ -173,29 +176,26 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         published: u8,
         attempted: u8,
     ) {
-        if is_mutation {
-            for idx in 0..count {
-                let bit = 1u8 << idx;
-                let was_published = published & bit != 0;
-                match (&outcomes[idx].1, was_published) {
-                    (Ok(_), false) => {
-                        outcomes[idx].1 = Err(Error::Conflict(
-                            "approval worker returned without publishing".into(),
-                        ));
+        for idx in 0..count {
+            let bit = 1u8 << idx;
+            let phase = item_phase(is_mutation, published & bit != 0, attempted & bit != 0);
+            match &outcomes[idx].1 {
+                Ok(_) if is_mutation && phase != WritePhase::Published => {
+                    outcomes[idx].1 = Err(Error::Conflict(
+                        "approval worker returned without publishing".into(),
+                    ));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    if must_fence(error, phase) {
+                        self.journal.fence();
                     }
-                    (Err(error), true) => {
+                    if phase == WritePhase::Published {
                         let message = format!("worker failed after approval: {error}");
-                        outcomes[idx].1 = Err(Error::OutcomeUnknown(message));
-                        self.journal.fence();
+                        outcomes[idx].1 = Err(Error::OutcomeUnknown(message.into()));
                     }
-                    (Err(Error::OutcomeUnknown(_)), false) => {
-                        self.journal.fence();
-                    }
-                    _ => {}
                 }
             }
-        } else if matches!(outcomes[0].1, Err(Error::OutcomeUnknown(_))) {
-            self.journal.fence();
         }
 
         if let Err(fence_error) = self.journal.healthy() {
@@ -204,7 +204,7 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
                 let uncertain_item =
                     !is_mutation || (attempted & bit != 0) || outcomes[idx].1.is_ok();
                 if uncertain_item && !matches!(outcomes[idx].1, Err(Error::OutcomeUnknown(_))) {
-                    outcomes[idx].1 = Err(Error::OutcomeUnknown(fence_error.to_string()));
+                    outcomes[idx].1 = Err(Error::OutcomeUnknown(fence_error.to_string().into()));
                 }
             }
         }
@@ -230,6 +230,23 @@ impl<F, D, const SLOTS: usize> Executor<F, D, SLOTS> {
         drop(schedule);
         drop(footprints);
         Ok(())
+    }
+}
+
+/// Write phase a worker outcome reached, as observed through its publication handle.
+///
+/// A mutation is `Published` once its lane publication succeeded and `Staged` once a
+/// publication was attempted (payload bytes may be on disk). Barriers never hold a
+/// publication handle: their durable effects commit through Store transactions,
+/// which fence the Store themselves (and `healthy()` then reports that), so the
+/// executor judges a barrier outcome as an `Admission`-phase result.
+pub(super) fn item_phase(is_mutation: bool, published: bool, attempted: bool) -> WritePhase {
+    if is_mutation && published {
+        WritePhase::Published
+    } else if is_mutation && attempted {
+        WritePhase::Staged
+    } else {
+        WritePhase::Admission
     }
 }
 

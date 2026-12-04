@@ -113,8 +113,9 @@ impl OverlayWal {
             .unwrap_or_else(|| Path::new("."));
         let dir_io = IoFile::new(File::open(parent)?);
         let mut file = direct_io::open_journal_file(path, create, &dir_io)?;
-        file.try_lock()
-            .map_err(|e| Error::Conflict(format!("delta overlay WAL already locked: {e}")))?;
+        file.try_lock().map_err(|e| {
+            Error::Conflict(format!("delta overlay WAL already locked: {e}").into())
+        })?;
         file.mark_locked();
         Ok((file, dir_io))
     }
@@ -200,7 +201,7 @@ impl OverlayWal {
         }
         if !self.is_image {
             return Err(Error::InvalidArgument(
-                "delta overlay WAL requires a file-backed image Store",
+                "delta overlay WAL requires a file-backed image Store".into(),
             ));
         }
         let create = !self.path.exists();
@@ -245,18 +246,18 @@ impl OverlayWal {
             body_len = body_len
                 .checked_add(op_bytes)
                 .ok_or(Error::InvalidArgument(
-                    "delta overlay WAL batch exceeds frame limit",
+                    "delta overlay WAL batch exceeds frame limit".into(),
                 ))?;
         }
         if body_len > MAX_WAL_FRAME_BODY {
             return Err(Error::InvalidArgument(
-                "delta overlay WAL batch exceeds frame limit",
+                "delta overlay WAL batch exceeds frame limit".into(),
             ));
         }
         let op_count = u32::try_from(ops.len())
-            .map_err(|_| Error::InvalidArgument("overlay batch op count overflow"))?;
+            .map_err(|_| Error::InvalidArgument("overlay batch op count overflow".into()))?;
         let body_len_u32 = u32::try_from(body_len)
-            .map_err(|_| Error::InvalidArgument("overlay batch byte length overflow"))?;
+            .map_err(|_| Error::InvalidArgument("overlay batch byte length overflow".into()))?;
         let padded_len = (FRAME_HEADER_BYTES + body_len).next_multiple_of(PAGE_BYTES);
 
         self.ensure_open()?;

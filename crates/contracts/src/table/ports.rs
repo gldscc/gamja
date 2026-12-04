@@ -40,12 +40,14 @@ pub trait VectorSearchPort: Send + Sync {
     fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp>;
 
     fn hybrid_query(&self, _req: &HybridQueryReq) -> Result<HybridQueryResp> {
-        Err(Error::InvalidArgument("hybrid_query is not supported"))
+        Err(Error::InvalidArgument(
+            "hybrid_query is not supported".into(),
+        ))
     }
 
     fn multi_vector_query(&self, _req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
         Err(Error::InvalidArgument(
-            "multi_vector_query is not supported",
+            "multi_vector_query is not supported".into(),
         ))
     }
 }

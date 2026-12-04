@@ -67,7 +67,7 @@ pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> R
         "create" => cmd_create(conn, &rest, effective_fmt),
         "list" => cmd_list(conn, &rest, effective_fmt),
         "delete" => cmd_delete(conn, &rest, effective_fmt),
-        _ => Err(Error::InvalidArgument(MOUNT_USAGE)),
+        _ => Err(Error::InvalidArgument(MOUNT_USAGE.into())),
     }
 }
 
@@ -101,18 +101,18 @@ fn cmd_create(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
             other if !other.starts_with('-') && id_raw.is_none() => {
                 id_raw = Some(other.to_owned());
             }
-            _ => return Err(Error::InvalidArgument(MOUNT_USAGE)),
+            _ => return Err(Error::InvalidArgument(MOUNT_USAGE.into())),
         }
     }
 
-    let projection_id = ProjectionId::parse(
-        id_raw.ok_or(Error::InvalidArgument("mount create requires --id <id>"))?,
-    )?;
+    let projection_id = ProjectionId::parse(id_raw.ok_or(Error::InvalidArgument(
+        "mount create requires --id <id>".into(),
+    ))?)?;
     let source = parse_projection_source(source_raw.as_deref().ok_or(Error::InvalidArgument(
-        "mount create requires --source <s3://...|oci://...>",
+        "mount create requires --source <s3://...|oci://...>".into(),
     ))?)?;
     let export_path = export_raw.ok_or(Error::InvalidArgument(
-        "mount create requires --export <path>",
+        "mount create requires --export <path>".into(),
     ))?;
     validate_export_path(&export_path)?;
 
@@ -176,7 +176,7 @@ fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
                     cursor.next_string("--source-kind requires s3_bucket|oci_repository_tag")?;
                 source_kind = Some(normalize_source_kind(&raw)?);
             }
-            _ => return Err(Error::InvalidArgument(MOUNT_USAGE)),
+            _ => return Err(Error::InvalidArgument(MOUNT_USAGE.into())),
         }
     }
 
@@ -223,12 +223,13 @@ fn cmd_delete(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
             other if !other.starts_with('-') && id_raw.is_none() => {
                 id_raw = Some(other.to_owned());
             }
-            _ => return Err(Error::InvalidArgument(MOUNT_USAGE)),
+            _ => return Err(Error::InvalidArgument(MOUNT_USAGE.into())),
         }
     }
 
-    let projection_id =
-        ProjectionId::parse(id_raw.ok_or(Error::InvalidArgument("mount delete requires <id>"))?)?;
+    let projection_id = ProjectionId::parse(
+        id_raw.ok_or(Error::InvalidArgument("mount delete requires <id>".into()))?,
+    )?;
     let req = DeleteProjectionReq {
         projection_id: projection_id.clone(),
     };
@@ -283,7 +284,7 @@ fn parse_projection_source(raw: &str) -> Result<ProjectionSource> {
             (r, tag)
         } else {
             return Err(Error::InvalidArgument(
-                "oci:// source must include tag or digest (oci://<repo>:<tag>)",
+                "oci:// source must include tag or digest (oci://<repo>:<tag>)".into(),
             ));
         };
         ProjectionSource::OciRepositoryTag {
@@ -292,7 +293,7 @@ fn parse_projection_source(raw: &str) -> Result<ProjectionSource> {
         }
     } else {
         return Err(Error::InvalidArgument(
-            "--source must start with s3:// or oci://",
+            "--source must start with s3:// or oci://".into(),
         ));
     };
     src.validate()?;
@@ -308,7 +309,7 @@ fn resolve_mode(
     match (parsed_mode.as_deref(), branch_raw) {
         (None | Some("ro" | "read_only" | "read-only"), None) => Ok(ProjectionMode::ReadOnly),
         (Some("ro" | "read_only" | "read-only"), Some(_)) => Err(Error::InvalidArgument(
-            "--branch cannot be specified when --mode ro",
+            "--branch cannot be specified when --mode ro".into(),
         )),
         (None | Some("cow" | "cow_branch_overlay" | "cow-branch-overlay"), Some(branch)) => {
             let branch_id = BranchId::parse(branch)?;
@@ -322,7 +323,7 @@ fn resolve_mode(
             mode.validate()?;
             Ok(mode)
         }
-        (Some(_), _) => Err(Error::InvalidArgument("--mode must be ro or cow")),
+        (Some(_), _) => Err(Error::InvalidArgument("--mode must be ro or cow".into())),
     }
 }
 
@@ -331,7 +332,7 @@ fn normalize_source_kind(raw: &str) -> Result<String> {
         "s3" | "s3_bucket" => Ok("s3_bucket".to_owned()),
         "oci" | "oci_repository_tag" => Ok("oci_repository_tag".to_owned()),
         _ => Err(Error::InvalidArgument(
-            "--source-kind must be s3_bucket or oci_repository_tag",
+            "--source-kind must be s3_bucket or oci_repository_tag".into(),
         )),
     }
 }

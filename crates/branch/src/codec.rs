@@ -70,9 +70,9 @@ pub fn decode_ref(bytes: &[u8]) -> Result<BranchRef> {
     let mut r = BinaryReader::new(body, "BranchRef");
     let version = r.read_u16_be()?;
     if version != REF_VERSION {
-        return Err(Error::Corruption(format!(
-            "corrupt BranchRef: unsupported version {version}"
-        )));
+        return Err(Error::Corruption(
+            format!("corrupt BranchRef: unsupported version {version}").into(),
+        ));
     }
     let branch_id_str = r.read_str_u16(MAX_BRANCH_ID_BYTES, "branch_id", Endian::Big)?;
     let branch_id = BranchId::parse(branch_id_str)
@@ -94,9 +94,9 @@ pub fn decode_ref(bytes: &[u8]) -> Result<BranchRef> {
         2 => BranchScope::Volume(target),
         3 => BranchScope::Namespace(target),
         other => {
-            return Err(Error::Corruption(format!(
-                "corrupt BranchRef: unknown scope tag {other}"
-            )));
+            return Err(Error::Corruption(
+                format!("corrupt BranchRef: unknown scope tag {other}").into(),
+            ));
         }
     };
     scope
@@ -111,9 +111,9 @@ pub fn decode_ref(bytes: &[u8]) -> Result<BranchRef> {
         1 => BranchStatus::Merged,
         2 => BranchStatus::Deleted,
         other => {
-            return Err(Error::Corruption(format!(
-                "corrupt BranchRef: unknown status tag {other}"
-            )));
+            return Err(Error::Corruption(
+                format!("corrupt BranchRef: unknown status tag {other}").into(),
+            ));
         }
     };
     r.finish()?;

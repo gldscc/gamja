@@ -76,7 +76,7 @@ impl TelemetryRingBuffer {
             .contains(&capacity_bytes)
         {
             return Err(Error::InvalidArgument(
-                "telemetry.ring capacity must be between 4 KiB and 32 MiB",
+                "telemetry.ring capacity must be between 4 KiB and 32 MiB".into(),
             ));
         }
         let dir = state_dir.as_ref();
@@ -245,13 +245,13 @@ impl TelemetryRingBuffer {
 fn validate_ring_payload(payload: &[u8], data_capacity: u64) -> Result<()> {
     if payload.len() > MAX_RING_RECORD_BYTES {
         return Err(Error::InvalidArgument(
-            "telemetry.ring record exceeds 64 KiB cap",
+            "telemetry.ring record exceeds 64 KiB cap".into(),
         ));
     }
     let rec_len = RECORD_HEADER_BYTES + payload.len();
     if rec_len as u64 > data_capacity {
         return Err(Error::InvalidArgument(
-            "telemetry.ring record exceeds ring data capacity",
+            "telemetry.ring record exceeds ring data capacity".into(),
         ));
     }
     Ok(())

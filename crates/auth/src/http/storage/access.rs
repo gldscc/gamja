@@ -66,7 +66,7 @@ impl Authority {
         if space == Space::Files {
             validate_path(path)?;
         } else if path.is_empty() || path.len() > 4096 || path.contains('\0') {
-            return Err(Error::InvalidArgument("invalid object key"));
+            return Err(Error::InvalidArgument("invalid object key".into()));
         }
         if share.is_empty()
             || share.len() > 128
@@ -74,7 +74,7 @@ impl Authority {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
         {
-            return Err(Error::InvalidArgument("invalid storage id"));
+            return Err(Error::InvalidArgument("invalid storage id".into()));
         }
         let access = self.session_access(cookie, csrf).await?;
         if matches!(action, "put" | "mkdir" | "delete") {
@@ -103,7 +103,7 @@ impl Authority {
                     "get" => contracts::iam_actions::s3::GET_OBJECT,
                     "put" | "mkdir" => contracts::iam_actions::s3::PUT_OBJECT,
                     "delete" => contracts::iam_actions::s3::DELETE_OBJECT,
-                    _ => return Err(Error::InvalidArgument("unknown object action")),
+                    _ => return Err(Error::InvalidArgument("unknown object action".into())),
                 };
                 access.allows(action, &format!("arn:aws:s3:::{share}/{path}"))
             }

@@ -74,3 +74,19 @@ fn agent_dto_validation_enforces_bounds() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn promote_stale_term_sentinel_keeps_wire_text() {
+    let error = PromoteTermRequest::stale_term_error(AuthorityTerm(3), AuthorityTerm(5));
+    assert_eq!(
+        error.message(),
+        Some("cannot promote replica to term 3; current durable term is 5")
+    );
+    assert!(PromoteTermRequest::is_stale_term_error(&error));
+    assert!(!PromoteTermRequest::is_stale_term_error(
+        &model::Error::Conflict("replica metadata not initialized".into())
+    ));
+    assert!(!PromoteTermRequest::is_stale_term_error(
+        &model::Error::InvalidArgument(PromoteTermRequest::STALE_TERM_MARKER.into())
+    ));
+}

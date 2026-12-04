@@ -165,20 +165,20 @@ pub(crate) fn pool_id(id: &str) -> Result<[u8; 16]> {
     model::hex::parse_nonzero_u128_lower(id)
         .map(u128::to_be_bytes)
         .ok_or(Error::InvalidArgument(
-            "Pool ID must be 32 lowercase hexadecimal digits and nonzero",
+            "Pool ID must be 32 lowercase hexadecimal digits and nonzero".into(),
         ))
 }
 
 pub fn plan_file(path: &Path) -> Result<Plan> {
     if !std::fs::metadata(path)?.is_file() {
         return Err(Error::InvalidArgument(
-            "placement inventory must be a regular file",
+            "placement inventory must be a regular file".into(),
         ));
     }
     let file = File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(Error::InvalidArgument(
-            "placement inventory must be a regular file",
+            "placement inventory must be a regular file".into(),
         ));
     }
     let mut bytes = Vec::new();
@@ -189,15 +189,17 @@ pub fn plan_file(path: &Path) -> Result<Plan> {
 
 pub fn plan_bytes(bytes: &[u8]) -> Result<Plan> {
     if bytes.len() > MAX_INPUT_BYTES {
-        return Err(Error::InvalidArgument("placement inventory exceeds 1 MiB"));
+        return Err(Error::InvalidArgument(
+            "placement inventory exceeds 1 MiB".into(),
+        ));
     }
     let request: Request = serde_json::from_slice(bytes)
-        .map_err(|_| Error::InvalidArgument("invalid placement inventory JSON"))?;
+        .map_err(|_| Error::InvalidArgument("invalid placement inventory JSON".into()))?;
     request.plan()
 }
 
 pub fn plan_json(path: &Path) -> Result<String> {
-    serde_json::to_string_pretty(&plan_file(path)?).map_err(|error| Error::Backend(Box::new(error)))
+    serde_json::to_string_pretty(&plan_file(path)?).map_err(Error::backend)
 }
 
 #[cfg(test)]

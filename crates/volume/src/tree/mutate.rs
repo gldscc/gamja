@@ -1,6 +1,6 @@
 use super::{
     MAX_DEPTH, MAX_VALUE_BYTES, Tree,
-    codec::{self, corrupt},
+    codec::{self},
     node::{Child, Entry, Key, Node, Value},
     path::{self, Bounds, Frame, Seek},
     validate_key,
@@ -17,7 +17,9 @@ impl Tree {
     ) -> Result<Self> {
         validate_key(key)?;
         if value.len() > MAX_VALUE_BYTES {
-            return Err(Error::InvalidArgument("tree value exceeds 65536 bytes"));
+            return Err(Error::InvalidArgument(
+                "tree value exceeds 65536 bytes".into(),
+            ));
         }
         let (mut frames, mut entries) = match self.root {
             Some(root) => {
@@ -46,10 +48,10 @@ impl Tree {
                 mut children,
             } = frame.decode(writer)?
             else {
-                return Err(corrupt("mutation ancestor is not a branch"));
+                return Err(Error::corruption("mutation ancestor is not a branch"));
             };
             if frame.index >= children.len() {
-                return Err(corrupt("mutation child index out of bounds"));
+                return Err(Error::corruption("mutation child index out of bounds"));
             }
             children.splice(frame.index..=frame.index, replacement);
             replacement = emit(writer, Node::Branch { level, children })?;
@@ -95,10 +97,10 @@ impl Tree {
                 mut children,
             } = frame.decode(writer)?
             else {
-                return Err(corrupt("deletion ancestor is not a branch"));
+                return Err(Error::corruption("deletion ancestor is not a branch"));
             };
             if frame.index >= children.len() {
-                return Err(corrupt("deletion child index out of bounds"));
+                return Err(Error::corruption("deletion child index out of bounds"));
             }
             match replacement {
                 Some(child) => children[frame.index] = child,
@@ -172,10 +174,12 @@ fn emit<W: PageWrite + ?Sized>(writer: &mut W, node: Node) -> Result<Vec<Child>>
     }
 }
 fn split(sizes: impl Iterator<Item = usize> + Clone) -> Result<usize> {
-    balanced_split(sizes).ok_or_else(|| corrupt("tree node cannot split within page bounds"))
+    balanced_split(sizes)
+        .ok_or_else(|| Error::corruption("tree node cannot split within page bounds"))
 }
 fn leaf_split(sizes: impl Iterator<Item = usize> + Clone) -> Result<usize> {
-    balanced_leaf_split(sizes).ok_or_else(|| corrupt("tree leaf cannot split within page bounds"))
+    balanced_leaf_split(sizes)
+        .ok_or_else(|| Error::corruption("tree leaf cannot split within page bounds"))
 }
 fn balanced_split(sizes: impl Iterator<Item = usize> + Clone) -> Option<usize> {
     let total: usize = sizes.clone().sum();

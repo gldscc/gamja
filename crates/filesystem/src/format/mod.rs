@@ -29,14 +29,14 @@ pub(crate) fn backend(e: impl std::error::Error + Send + Sync + 'static) -> Erro
         Err(e) => ::model::Error::Backend(e),
     })
 }
-pub(crate) fn corrupt(message: &str) -> Error {
-    Error::Storage(::model::Error::Corruption(message.into()))
+pub(crate) fn corrupt(message: &'static str) -> Error {
+    Error::Storage(::model::Error::corruption(message))
 }
 pub(crate) fn uncertain(e: impl std::error::Error + Send + Sync + 'static) -> Error {
     let e: Box<dyn std::error::Error + Send + Sync> = Box::new(e);
     Error::Storage(match e.downcast::<::model::Error>() {
         Ok(e) => *e,
-        Err(e) => ::model::Error::OutcomeUnknown(e.to_string()),
+        Err(e) => ::model::Error::OutcomeUnknown(e.to_string().into()),
     })
 }
 

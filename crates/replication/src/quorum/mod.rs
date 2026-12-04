@@ -46,7 +46,7 @@ impl QuorumConfig {
         self.term.validate()?;
         if self.rpc_timeout.is_zero() {
             return Err(Error::InvalidArgument(
-                "quorum rpc_timeout must be greater than zero",
+                "quorum rpc_timeout must be greater than zero".into(),
             ));
         }
         Ok(())

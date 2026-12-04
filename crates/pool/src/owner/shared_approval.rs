@@ -36,14 +36,15 @@ pub(crate) fn validate_explicit_approval_dir(dir: &Path, must_exist: bool) -> Re
         || is_dev_path(dir)
     {
         return Err(Error::InvalidArgument(
-            "approval directory must be an explicit absolute persistent directory outside /dev",
+            "approval directory must be an explicit absolute persistent directory outside /dev"
+                .into(),
         ));
     }
     let resolved = match fs::symlink_metadata(dir) {
         Ok(meta) => {
             if !meta.is_dir() {
                 return Err(Error::InvalidArgument(
-                    "approval directory path must be a real directory",
+                    "approval directory path must be a real directory".into(),
                 ));
             }
             dir.canonicalize()?
@@ -53,28 +54,31 @@ pub(crate) fn validate_explicit_approval_dir(dir: &Path, must_exist: bool) -> Re
                 .parent()
                 .filter(|path| !path.as_os_str().is_empty())
                 .ok_or(Error::InvalidArgument(
-                    "approval directory must have a parent directory",
+                    "approval directory must have a parent directory".into(),
                 ))?;
-            let parent_meta = fs::metadata(parent)
-                .map_err(|_| Error::InvalidArgument("approval directory parent does not exist"))?;
+            let parent_meta = fs::metadata(parent).map_err(|_| {
+                Error::InvalidArgument("approval directory parent does not exist".into())
+            })?;
             if !parent_meta.is_dir() {
                 return Err(Error::InvalidArgument(
-                    "approval directory parent is not a directory",
+                    "approval directory parent is not a directory".into(),
                 ));
             }
             let name = dir.file_name().ok_or(Error::InvalidArgument(
-                "approval directory must have a valid directory name",
+                "approval directory must have a valid directory name".into(),
             ))?;
             parent.canonicalize()?.join(name)
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(Error::InvalidArgument("approval directory does not exist"));
+            return Err(Error::InvalidArgument(
+                "approval directory does not exist".into(),
+            ));
         }
         Err(error) => return Err(error.into()),
     };
     if is_dev_path(&resolved) {
         return Err(Error::InvalidArgument(
-            "approval directory must reside outside /dev",
+            "approval directory must reside outside /dev".into(),
         ));
     }
     Ok(resolved)

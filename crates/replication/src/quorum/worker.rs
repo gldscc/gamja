@@ -8,6 +8,7 @@ use contracts::replication::{
     AuthorityTerm, MAX_FETCH_LOG_BYTES, MAX_FETCH_LOG_ENTRIES, QuorumReplica, ReadFenceReply,
     ReadFenceRequest, ReplicateReply, ReplicatedBatch,
 };
+use model::{Error, ErrorKind};
 use std::sync::{Arc, atomic::Ordering};
 
 pub(super) fn peer_worker_loop(
@@ -113,8 +114,8 @@ fn handle_peer_replicate(
                 }
             }
         }
-        Err(_) => {
-            track.reachable.store(false, Ordering::Release);
+        Err(error) => {
+            track.record_rpc_failure(&error);
             votes.record_failure();
         }
     }
@@ -215,8 +216,8 @@ fn backfill_peer(
                     }
                     break;
                 }
-                Err(_) => {
-                    track.reachable.store(false, Ordering::Release);
+                Err(error) => {
+                    track.record_rpc_failure(&error);
                     return BackfillResult::Failed;
                 }
             }
@@ -256,9 +257,66 @@ fn handle_peer_read_fence(
             shared.handle_stale_term(current_term);
             votes.record_stale_term(current_term);
         }
-        Err(_) => {
-            track.reachable.store(false, Ordering::Release);
+        Err(error) => {
+            track.record_rpc_failure(&error);
             votes.record_failure();
+        }
+    }
+}
+
+/// Whether a failed peer RPC means the peer did not answer at all.
+///
+/// Transport failures carry no answer: a connect or socket error (`Io`), a
+/// closed or timed-out exchange (`OutcomeUnknown`) and an opaque transport or
+/// runtime failure (`Backend`). Every other kind is a reply from a peer that
+/// rejected the request (it may be lagging, misconfigured or unauthorized), so
+/// the peer stays reachable: its vote still fails, but step-down keeps it as a
+/// catch-up flush target.
+fn peer_unreachable(error: &Error) -> bool {
+    match error.kind() {
+        ErrorKind::Io | ErrorKind::OutcomeUnknown | ErrorKind::Backend => true,
+        ErrorKind::Unauthorized
+        | ErrorKind::InvalidArgument
+        | ErrorKind::NotFound
+        | ErrorKind::Conflict
+        | ErrorKind::Corruption
+        | ErrorKind::ResourceExhausted => false,
+    }
+}
+
+impl PeerTrack {
+    /// Record the reachability a failed RPC to this peer proves.
+    fn record_rpc_failure(&self, error: &Error) {
+        self.reachable
+            .store(!peer_unreachable(error), Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+mod reachability_tests {
+    use super::*;
+
+    #[test]
+    fn only_transport_failures_mark_a_peer_unreachable() {
+        let errors = [
+            Error::InvalidArgument("bad batch".into()),
+            Error::NotFound,
+            Error::Conflict("stale".into()),
+            Error::Corruption("bad reply".into()),
+            Error::ResourceExhausted("busy".into()),
+            Error::OutcomeUnknown("RPC mux connection closed".into()),
+            Error::Io(std::io::Error::other("connection refused")),
+            Error::backend_message("runtime gone"),
+            Error::Unauthorized,
+        ];
+        let kinds: Vec<_> = errors.iter().map(Error::kind).collect();
+        assert_eq!(kinds, ErrorKind::ALL.to_vec());
+        for error in &errors {
+            let transport = matches!(
+                error.kind(),
+                ErrorKind::Io | ErrorKind::OutcomeUnknown | ErrorKind::Backend
+            );
+            assert_eq!(peer_unreachable(error), transport, "{error}");
         }
     }
 }

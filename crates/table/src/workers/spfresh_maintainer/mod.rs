@@ -102,7 +102,7 @@ impl<'a> SpfreshMaintainer<'a> {
             .map(|e| e.count as u64)
             .sum();
         let list_count = u32::try_from(outcome.directory.entries.len())
-            .map_err(|_| Error::InvalidArgument("SPFresh list count exceeds u32"))?;
+            .map_err(|_| Error::InvalidArgument("SPFresh list count exceeds u32".into()))?;
 
         let (max_ops, max_bytes) = tx_batch_limits(self.engine);
         let plan = PersistPlan {
@@ -141,7 +141,7 @@ impl<'a> SpfreshMaintainer<'a> {
             .vector_indexes
             .iter()
             .find(|v| v.name == index_name)
-            .ok_or(Error::InvalidArgument("vector index not found"))?;
+            .ok_or(Error::InvalidArgument("vector index not found".into()))?;
         let vidx_id = keys::deterministic_index_id(&vidx.name);
         let dim = vidx.dimension as usize;
         let config = SpfreshConfig::new(

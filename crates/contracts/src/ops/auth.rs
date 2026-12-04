@@ -231,13 +231,13 @@ impl ExternalAuthUpsertReq {
         if self.oidc.client_id.len() > 256
             || (self.oidc.enabled && self.oidc.client_id.trim().is_empty())
         {
-            return Err(Error::InvalidArgument("invalid OIDC client_id"));
+            return Err(Error::InvalidArgument("invalid OIDC client_id".into()));
         }
         if let Some(secret) = &self.oidc.client_secret
             && secret.len() > 1024
         {
             return Err(Error::InvalidArgument(
-                "OIDC client_secret exceeds 1024 bytes",
+                "OIDC client_secret exceeds 1024 bytes".into(),
             ));
         }
         if self.oidc.admin_claim.len() > 128
@@ -245,7 +245,9 @@ impl ExternalAuthUpsertReq {
             || self.oidc.admin_value.len() > 256
             || self.oidc.admin_value.chars().any(char::is_control)
         {
-            return Err(Error::InvalidArgument("invalid OIDC admin claim mapping"));
+            return Err(Error::InvalidArgument(
+                "invalid OIDC admin claim mapping".into(),
+            ));
         }
         if let Some(url) = &self.saml.idp_metadata_url {
             validate_http_url_opt(url, false, "SAML idp_metadata_url")?;
@@ -254,13 +256,13 @@ impl ExternalAuthUpsertReq {
             && xml.len() > 64 * 1024
         {
             return Err(Error::InvalidArgument(
-                "SAML idp_metadata_xml exceeds 64 KiB",
+                "SAML idp_metadata_xml exceeds 64 KiB".into(),
             ));
         }
         if let Some(sp) = &self.saml.sp_entity_id
             && (sp.len() > 2048 || sp.chars().any(char::is_control))
         {
-            return Err(Error::InvalidArgument("invalid SAML sp_entity_id"));
+            return Err(Error::InvalidArgument("invalid SAML sp_entity_id".into()));
         }
         if self.saml.enabled {
             let has_url = self
@@ -275,7 +277,7 @@ impl ExternalAuthUpsertReq {
                 .is_some_and(|x| !x.trim().is_empty());
             if !has_url && !has_xml {
                 return Err(Error::InvalidArgument(
-                    "enabled SAML requires idp_metadata_url or idp_metadata_xml",
+                    "enabled SAML requires idp_metadata_url or idp_metadata_xml".into(),
                 ));
             }
         }
@@ -287,7 +289,7 @@ impl ExternalAuthUpsertReq {
 fn validate_workload_oidc_issuers(issuers: &[WorkloadOidcIssuerConfig]) -> Result<()> {
     if issuers.len() > MAX_WORKLOAD_OIDC_ISSUERS {
         return Err(Error::InvalidArgument(
-            "workload_oidc_issuers exceeds maximum count",
+            "workload_oidc_issuers exceeds maximum count".into(),
         ));
     }
     let mut seen_names = HashSet::with_capacity(issuers.len());
@@ -299,24 +301,28 @@ fn validate_workload_oidc_issuers(issuers: &[WorkloadOidcIssuerConfig]) -> Resul
             || issuer.name.len() > 128
             || issuer.name.chars().any(char::is_control)
         {
-            return Err(Error::InvalidArgument("invalid workload OIDC issuer name"));
+            return Err(Error::InvalidArgument(
+                "invalid workload OIDC issuer name".into(),
+            ));
         }
         if !seen_names.insert(trimmed_name.to_lowercase()) {
             return Err(Error::InvalidArgument(
-                "duplicate workload OIDC issuer name",
+                "duplicate workload OIDC issuer name".into(),
             ));
         }
 
         validate_workload_http_url(&issuer.issuer_url, true, "invalid workload OIDC issuer_url")?;
         if !seen_urls.insert(issuer.issuer_url.trim()) {
-            return Err(Error::InvalidArgument("duplicate workload OIDC issuer_url"));
+            return Err(Error::InvalidArgument(
+                "duplicate workload OIDC issuer_url".into(),
+            ));
         }
 
         if issuer.audiences.len() > MAX_WORKLOAD_OIDC_AUDIENCES
             || (issuer.enabled && issuer.audiences.is_empty())
         {
             return Err(Error::InvalidArgument(
-                "invalid workload OIDC issuer audiences",
+                "invalid workload OIDC issuer audiences".into(),
             ));
         }
         for aud in &issuer.audiences {
@@ -326,13 +332,15 @@ fn validate_workload_oidc_issuers(issuers: &[WorkloadOidcIssuerConfig]) -> Resul
                 || aud.len() > 512
                 || aud.chars().any(char::is_control)
             {
-                return Err(Error::InvalidArgument("invalid workload OIDC audience"));
+                return Err(Error::InvalidArgument(
+                    "invalid workload OIDC audience".into(),
+                ));
             }
         }
 
         if issuer.allowed_algorithms.len() > MAX_WORKLOAD_OIDC_ALGORITHMS {
             return Err(Error::InvalidArgument(
-                "workload OIDC allowed_algorithms exceeds maximum count",
+                "workload OIDC allowed_algorithms exceeds maximum count".into(),
             ));
         }
         for alg in &issuer.allowed_algorithms {
@@ -341,7 +349,7 @@ fn validate_workload_oidc_issuers(issuers: &[WorkloadOidcIssuerConfig]) -> Resul
                 "RS256" | "RS384" | "RS512" | "ES256" | "ES384" | "EdDSA"
             ) {
                 return Err(Error::InvalidArgument(
-                    "unsupported workload OIDC allowed algorithm",
+                    "unsupported workload OIDC allowed algorithm".into(),
                 ));
             }
         }
@@ -355,27 +363,27 @@ fn validate_workload_oidc_issuers(issuers: &[WorkloadOidcIssuerConfig]) -> Resul
 
 fn validate_workload_http_url(raw: &str, required: bool, label: &'static str) -> Result<()> {
     if raw.chars().any(char::is_control) {
-        return Err(Error::InvalidArgument(label));
+        return Err(Error::InvalidArgument(label.into()));
     }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return if required {
-            Err(Error::InvalidArgument(label))
+            Err(Error::InvalidArgument(label.into()))
         } else {
             Ok(())
         };
     }
     if trimmed.len() > 2048 || trimmed.chars().any(char::is_whitespace) {
-        return Err(Error::InvalidArgument(label));
+        return Err(Error::InvalidArgument(label.into()));
     }
     let rest = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
-        .ok_or(Error::InvalidArgument(label))?;
+        .ok_or(Error::InvalidArgument(label.into()))?;
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     if authority.is_empty() || authority.starts_with(':') || authority.ends_with('@') {
-        return Err(Error::InvalidArgument(label));
+        return Err(Error::InvalidArgument(label.into()));
     }
     Ok(())
 }
@@ -384,7 +392,7 @@ fn validate_http_url_opt(raw: &str, required: bool, label: &'static str) -> Resu
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return if required {
-            Err(Error::InvalidArgument(label))
+            Err(Error::InvalidArgument(label.into()))
         } else {
             Ok(())
         };
@@ -393,7 +401,7 @@ fn validate_http_url_opt(raw: &str, required: bool, label: &'static str) -> Resu
         || trimmed.chars().any(char::is_control)
         || (!trimmed.starts_with("https://") && !trimmed.starts_with("http://"))
     {
-        return Err(Error::InvalidArgument(label));
+        return Err(Error::InvalidArgument(label.into()));
     }
     Ok(())
 }

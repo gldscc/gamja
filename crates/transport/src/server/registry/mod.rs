@@ -170,7 +170,7 @@ impl ExtensionRoute {
         validate_extension_path(&self.path)?;
         if self.max_body_bytes == 0 || self.max_body_bytes > wire::MAX_MESSAGE {
             return Err(Error::InvalidArgument(
-                "extension route max_body_bytes must be within 1..=MAX_MESSAGE",
+                "extension route max_body_bytes must be within 1..=MAX_MESSAGE".into(),
             ));
         }
         Ok(())
@@ -245,10 +245,9 @@ impl MultiplexRouter {
     pub fn register(&mut self, route: ExtensionRoute) -> Result<&mut Self> {
         route.validate()?;
         if self.routes.contains_key(&route.path) {
-            return Err(Error::Conflict(format!(
-                "duplicate RPC extension route: {}",
-                route.path
-            )));
+            return Err(Error::Conflict(
+                format!("duplicate RPC extension route: {}", route.path).into(),
+            ));
         }
         self.routes.insert(route.path.clone(), route);
         Ok(self)
@@ -263,19 +262,19 @@ impl MultiplexRouter {
         let name = extension.name().trim();
         if name.is_empty() || name.len() > 64 {
             return Err(Error::InvalidArgument(
-                "RPC extension name must be 1..=64 bytes",
+                "RPC extension name must be 1..=64 bytes".into(),
             ));
         }
         if self.extensions.iter().any(|existing| existing == name) {
-            return Err(Error::Conflict(format!(
-                "duplicate RPC service extension: {name}"
-            )));
+            return Err(Error::Conflict(
+                format!("duplicate RPC service extension: {name}").into(),
+            ));
         }
         let mut staged = self.clone();
         extension.register(&mut staged)?;
         if staged.routes.len() == self.routes.len() {
             return Err(Error::InvalidArgument(
-                "RPC service extension must register at least one route",
+                "RPC service extension must register at least one route".into(),
             ));
         }
         staged.extensions.push(name.to_owned());
@@ -288,9 +287,9 @@ impl MultiplexRouter {
         let mut staged = self.clone();
         for name in other.extensions {
             if staged.extensions.iter().any(|existing| existing == &name) {
-                return Err(Error::Conflict(format!(
-                    "duplicate RPC service extension: {name}"
-                )));
+                return Err(Error::Conflict(
+                    format!("duplicate RPC service extension: {name}").into(),
+                ));
             }
             staged.extensions.push(name);
         }
@@ -305,7 +304,9 @@ impl MultiplexRouter {
     pub(super) fn validate_all(&self) -> Result<()> {
         for (path, route) in &self.routes {
             if path != &route.path {
-                return Err(Error::InvalidArgument("extension route map key mismatch"));
+                return Err(Error::InvalidArgument(
+                    "extension route map key mismatch".into(),
+                ));
             }
             route.validate()?;
         }
@@ -326,13 +327,13 @@ pub(crate) fn validate_extension_path(path: &str) -> Result<()> {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
     {
         return Err(Error::InvalidArgument(
-            "invalid RPC extension path (expected canonical /v1/<segment>, max 64 bytes)",
+            "invalid RPC extension path (expected canonical /v1/<segment>, max 64 bytes)".into(),
         ));
     }
     if routes::lookup_by_path(path).is_some() || dispatch::is_controller_json_path(path) {
-        return Err(Error::Conflict(format!(
-            "RPC extension path collides with reserved route: {path}"
-        )));
+        return Err(Error::Conflict(
+            format!("RPC extension path collides with reserved route: {path}").into(),
+        ));
     }
     Ok(())
 }

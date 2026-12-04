@@ -57,7 +57,7 @@ impl Authority {
         }
         if stored.is_none() && password.len() < 12 {
             return Err(Error::InvalidArgument(
-                "admin bootstrap password must contain12..=1024 bytes",
+                "admin bootstrap password must contain12..=1024 bytes".into(),
             ));
         }
         if let Some(hash) = &stored {

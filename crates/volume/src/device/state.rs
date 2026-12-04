@@ -44,7 +44,7 @@ impl Group {
         if fault.is_some_and(|f| {
             f.event == 0 || matches!(f.action,FaultAction::Tear{bytes}if bytes>=PAGE_BYTES)
         }) {
-            return Err(Error::InvalidArgument("invalid fault injection"));
+            return Err(Error::InvalidArgument("invalid fault injection".into()));
         }
         self.health.fault = fault;
         self.health.events = 0;

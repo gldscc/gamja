@@ -84,7 +84,7 @@ impl ReconcilePolicy {
             || self.sweep_interval_ms > 3_600_000
         {
             return Err(Error::InvalidArgument(
-                "invalid replication self-healer reconcile policy bounds",
+                "invalid replication self-healer reconcile policy bounds".into(),
             ));
         }
         Ok(())

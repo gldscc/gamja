@@ -2,7 +2,6 @@
 //! and wait-free `ArcSwap` client cache.
 
 use super::TableClient;
-pub(super) use crate::wire::table::is_partition_retryable_error;
 use arc_swap::ArcSwap;
 use contracts::table::{PartitionDirectorySnapshot, TableId};
 use model::{CachePadded, Result, cache::ClockCache};
@@ -15,7 +14,7 @@ pub const DEFAULT_LRU_CAP: usize = 4096;
 const TABLE_CACHE_SHARDS: usize = 16;
 
 /// Custom callback for refreshing a table's [`PartitionDirectorySnapshot`] on cache miss or
-/// `PartitionMoved` / `PartitionEpochMismatch`.
+/// split-fence rejection ([`contracts::table::is_partition_moved_error`]).
 pub type DirectoryFetcher = dyn Fn(TableId) -> Result<PartitionDirectorySnapshot> + Send + Sync;
 
 type CachedClientsByAddr = BTreeMap<SocketAddr, (u64, Arc<TableClient>)>;

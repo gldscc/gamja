@@ -11,7 +11,9 @@ impl Files {
                     .state()
                     .files
                     .as_properties()
-                    .ok_or(model::Error::InvalidArgument("file properties unsupported"))?
+                    .ok_or(model::Error::InvalidArgument(
+                        "file properties unsupported".into(),
+                    ))?
                     .properties(scope.share(), &path)
             })
             .await
@@ -68,7 +70,9 @@ impl Files {
                     .state()
                     .files
                     .as_properties()
-                    .ok_or(model::Error::InvalidArgument("file properties unsupported"))?
+                    .ok_or(model::Error::InvalidArgument(
+                        "file properties unsupported".into(),
+                    ))?
                     .patch_properties(scope.share(), &path, &node.version, &changes)
             })
             .await

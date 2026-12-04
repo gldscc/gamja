@@ -55,7 +55,7 @@ impl UserOpsService {
         }
         let seq = self.user_state.next_snapshot_seq();
         let mut rnd = [0u8; 4];
-        getrandom::fill(&mut rnd).map_err(|e| Error::Backend(Box::new(e)))?;
+        getrandom::fill(&mut rnd).map_err(Error::backend)?;
         let snap = VolumeSnapshot {
             snap_id: format!("snap-{seq:04}-{}", encode_hex(&rnd)),
             volume_id: volume_id.to_owned(),

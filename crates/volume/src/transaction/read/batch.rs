@@ -17,7 +17,7 @@ impl Snapshot {
             let len = len as usize;
             if len > limits.max_transfer_bytes {
                 return Err(Error::InvalidArgument(
-                    "raw read transfer exceeds configured bound",
+                    "raw read transfer exceeds configured bound".into(),
                 ));
             }
             total_bytes = total_bytes
@@ -70,7 +70,7 @@ impl Snapshot {
             for (address, output) in requests.iter_mut() {
                 if output.len() > max_transfer {
                     return Err(Error::InvalidArgument(
-                        "raw read transfer exceeds configured bound",
+                        "raw read transfer exceeds configured bound".into(),
                     ));
                 }
                 if crate::journal::is_segment_address(*address) {
@@ -88,7 +88,9 @@ impl Snapshot {
                     in_page_offset
                         .checked_add(output.len())
                         .and_then(|n| n.checked_next_multiple_of(PAGE_BYTES))
-                        .ok_or(Error::InvalidArgument("batched read alignment overflow"))?
+                        .ok_or(Error::InvalidArgument(
+                            "batched read alignment overflow".into(),
+                        ))?
                 };
                 if !batch.is_empty()
                     && batch_aligned_bytes.saturating_add(aligned_len) > max_chunk_bytes

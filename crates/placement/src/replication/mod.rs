@@ -94,7 +94,7 @@ impl ReplicaTarget {
             || !(1..=rank::MAX_WEIGHT).contains(&self.weight)
         {
             return Err(Error::InvalidArgument(
-                "invalid replication placement target",
+                "invalid replication placement target".into(),
             ));
         }
         Ok(())
@@ -168,7 +168,7 @@ impl ClusterMap {
         policy.validate()?;
         if replica_count == 0 || replica_count > MAX_REPLICAS_PER_GROUP || required_bytes == 0 {
             return Err(Error::InvalidArgument(
-                "invalid Tier 1 quorum replica count or capacity requirement",
+                "invalid Tier 1 quorum replica count or capacity requirement".into(),
             ));
         }
 
@@ -212,7 +212,7 @@ impl ClusterMap {
         policy.validate()?;
         if shard_bytes == 0 || shard_bytes > MAX_SEGMENT_BYTES {
             return Err(Error::InvalidArgument(
-                "erasure stripe shard_bytes must be within 1..=MAX_SEGMENT_BYTES",
+                "erasure stripe shard_bytes must be within 1..=MAX_SEGMENT_BYTES".into(),
             ));
         }
 
@@ -253,7 +253,7 @@ impl ClusterMap {
         policy.validate()?;
         if missing_indices.is_empty() {
             return Err(Error::InvalidArgument(
-                "shard replacement requires at least one missing shard index",
+                "shard replacement requires at least one missing shard index".into(),
             ));
         }
         let total = manifest.scheme.total_shards();
@@ -261,7 +261,7 @@ impl ClusterMap {
         for &idx in missing_indices {
             if usize::from(idx) >= total || !missing.insert(idx) {
                 return Err(Error::InvalidArgument(
-                    "invalid or duplicate missing shard index for replacement",
+                    "invalid or duplicate missing shard index for replacement".into(),
                 ));
             }
         }
@@ -388,11 +388,11 @@ pub fn plan_shard_replacement_with_policy(
 pub fn plan_quorum_bytes(bytes: &[u8]) -> Result<QuorumPlan> {
     if bytes.len() > MAX_REPLICATION_INPUT_BYTES {
         return Err(Error::InvalidArgument(
-            "quorum placement inventory exceeds 2 MiB",
+            "quorum placement inventory exceeds 2 MiB".into(),
         ));
     }
     let request: QuorumPlanRequest = serde_json::from_slice(bytes)
-        .map_err(|_| Error::InvalidArgument("invalid quorum placement inventory JSON"))?;
+        .map_err(|_| Error::InvalidArgument("invalid quorum placement inventory JSON".into()))?;
     plan_quorum_group_with_policy(
         request.group,
         request.replica_count,
@@ -407,18 +407,17 @@ pub fn plan_quorum_file(path: &Path) -> Result<QuorumPlan> {
 }
 
 pub fn plan_quorum_json(path: &Path) -> Result<String> {
-    serde_json::to_string_pretty(&plan_quorum_file(path)?)
-        .map_err(|error| Error::Backend(Box::new(error)))
+    serde_json::to_string_pretty(&plan_quorum_file(path)?).map_err(Error::backend)
 }
 
 pub fn plan_stripe_bytes(bytes: &[u8]) -> Result<StripePlan> {
     if bytes.len() > MAX_REPLICATION_INPUT_BYTES {
         return Err(Error::InvalidArgument(
-            "stripe placement inventory exceeds 2 MiB",
+            "stripe placement inventory exceeds 2 MiB".into(),
         ));
     }
     let request: StripePlanRequest = serde_json::from_slice(bytes)
-        .map_err(|_| Error::InvalidArgument("invalid stripe placement inventory JSON"))?;
+        .map_err(|_| Error::InvalidArgument("invalid stripe placement inventory JSON".into()))?;
     let shard_bytes = request.scheme.shard_bytes_for(request.segment_bytes)?;
     plan_stripe_with_policy(
         request.segment,
@@ -435,20 +434,19 @@ pub fn plan_stripe_file(path: &Path) -> Result<StripePlan> {
 }
 
 pub fn plan_stripe_json(path: &Path) -> Result<String> {
-    serde_json::to_string_pretty(&plan_stripe_file(path)?)
-        .map_err(|error| Error::Backend(Box::new(error)))
+    serde_json::to_string_pretty(&plan_stripe_file(path)?).map_err(Error::backend)
 }
 
 fn read_bounded_file(path: &Path) -> Result<Vec<u8>> {
     if !std::fs::metadata(path)?.is_file() {
         return Err(Error::InvalidArgument(
-            "placement inventory must be a regular file",
+            "placement inventory must be a regular file".into(),
         ));
     }
     let file = File::open(path)?;
     if !file.metadata()?.is_file() {
         return Err(Error::InvalidArgument(
-            "placement inventory must be a regular file",
+            "placement inventory must be a regular file".into(),
         ));
     }
     let mut bytes = Vec::new();
@@ -460,7 +458,7 @@ fn read_bounded_file(path: &Path) -> Result<Vec<u8>> {
 pub(crate) fn validate_targets(targets: &[ReplicaTarget]) -> Result<()> {
     if targets.is_empty() || targets.len() > MAX_REPLICATION_TARGETS {
         return Err(Error::InvalidArgument(
-            "invalid replication target inventory bounds",
+            "invalid replication target inventory bounds".into(),
         ));
     }
     let mut seen_replicas = BTreeSet::new();
@@ -469,7 +467,7 @@ pub(crate) fn validate_targets(targets: &[ReplicaTarget]) -> Result<()> {
         target.validate()?;
         if !seen_replicas.insert(target.replica) || !seen_pools.insert(target.pool.as_str()) {
             return Err(Error::InvalidArgument(
-                "duplicate replica or Pool in replication target inventory",
+                "duplicate replica or Pool in replication target inventory".into(),
             ));
         }
     }
@@ -490,7 +488,7 @@ fn select_primary(members: &[ReplicaTarget], policy: &PlacementPolicy) -> Result
         })
         .map(|(_, member)| member.replica)
         .ok_or(Error::InvalidArgument(
-            "quorum group must contain at least one member",
+            "quorum group must contain at least one member".into(),
         ))
 }
 

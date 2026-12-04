@@ -78,11 +78,11 @@ impl BatchPublication<'_> {
     ) -> Result<(usize, Vec<PublishedRecord>)> {
         let mask = self.validate_records(records)?;
         self.attempted_mask.set(mask);
+        // The lane applies the fence policy for every phase it passes through, so a
+        // failed approval has already fenced the journal whenever that is required.
         let result = approve(self.lane, records);
         if result.is_ok() {
             self.published_mask.set(mask);
-        } else if matches!(result, Err(Error::OutcomeUnknown(_))) {
-            self.journal.fence();
         }
         result
     }
@@ -90,20 +90,20 @@ impl BatchPublication<'_> {
     fn validate_records(&self, records: &[BatchRecord<'_>]) -> Result<u8> {
         if records.is_empty() || records.len() > self.batch_len {
             return Err(Error::InvalidArgument(
-                "approval batch publication exceeds reserved work",
+                "approval batch publication exceeds reserved work".into(),
             ));
         }
         let mut mask = 0u8;
         for record in records.iter() {
             if record.batch_index >= self.batch_len {
                 return Err(Error::InvalidArgument(
-                    "approval batch item index out of bounds",
+                    "approval batch item index out of bounds".into(),
                 ));
             }
             let bit = 1u8 << record.batch_index;
             if mask & bit != 0 {
                 return Err(Error::InvalidArgument(
-                    "duplicate approval batch item index",
+                    "duplicate approval batch item index".into(),
                 ));
             }
             mask |= bit;

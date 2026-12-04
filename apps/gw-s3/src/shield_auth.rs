@@ -9,7 +9,7 @@ use std::sync::Arc;
 pub(crate) struct GatewayCredentialProvider {
     pub authority: Option<Arc<auth::Authority>>,
     pub static_credentials: Vec<s3::Credential>,
-    pub quarantine: Arc<auth::QuarantineSet>,
+    pub quarantine: Arc<contracts::QuarantineSet>,
     pub writers: Arc<RecentWriterTracker>,
     pub shield: Arc<GatewayShieldDetector>,
 }

@@ -1,5 +1,5 @@
 //! Trusted embedded-owner publication. No cross-service transaction or durability shortcut.
-use crate::{MetadataStore, error::*, format::*};
+use crate::{MetadataStore, format::*};
 use model::*;
 
 pub enum NativeCommit {
@@ -21,7 +21,9 @@ impl MetadataStore {
         object: &ObjectInfo,
     ) -> Result<(volume::budget::WriteCost, volume::budget::WriteCost)> {
         let ObjectReference::Blob(receipt) = &object.reference else {
-            return Err(corrupt("checkpoint object must refer to a native Blob"));
+            return Err(Error::corruption(
+                "checkpoint object must refer to a native Blob",
+            ));
         };
         let value =
             OperationRecord::committed_len(object.key.len(), object.application_metadata.len());
@@ -75,7 +77,9 @@ impl MetadataStore {
         prepare: impl FnOnce(&kv::WriteTransaction<'_>) -> Result<PreparedReceipt>,
     ) -> Result<NativeCommit> {
         if source.key == key {
-            return Err(Error::InvalidArgument("clone source and target are equal"));
+            return Err(Error::InvalidArgument(
+                "clone source and target are equal".into(),
+            ));
         }
         self.commit_native_checked(
             owner,
@@ -98,28 +102,27 @@ impl MetadataStore {
     ) -> Result<NativeCommit> {
         let encoded = target.encoded_key()?;
         self.check_native_owner(owner)?;
-        let tx = self.database.begin_write().map_err(backend)?;
+        let tx = self.database.begin_write()?;
         if let Some(source) = source {
             let dataset = target.dataset;
             let source_key = object_key(dataset, &source.key)?;
-            let objects = tx.open_table(OBJECTS).map_err(backend)?;
+            let objects = tx.open_table(OBJECTS)?;
             let value = objects
-                .get(source_key.as_slice())
-                .map_err(backend)?
-                .ok_or_else(|| conflict("clone source disappeared"))?;
+                .get(source_key.as_slice())?
+                .ok_or_else(|| Error::conflict("clone source disappeared"))?;
             decode_object(value.value(), dataset, &source.key)?;
             let record = OperationRecord::decode(value.value())?;
             let actual =
                 ObjectInfo::from_blob(record.committed_object()?, record.application_metadata)?;
             if &actual != source {
-                return Err(conflict("clone source version or receipt changed"));
+                return Err(Error::conflict("clone source version or receipt changed"));
             }
         }
         let previous = target.previous_generation(&tx, &encoded)?;
         let receipt = prepare(&tx)?;
         let result = target.publish_in(&tx, &encoded, previous, receipt)?;
         if matches!(result, NativeCommit::Published(_)) {
-            tx.commit().map_err(unknown_commit)?;
+            tx.commit()?;
         }
         Ok(result)
     }
@@ -136,29 +139,29 @@ impl MetadataStore {
             || (first.dataset == second.dataset && first.key == second.key)
         {
             return Err(Error::InvalidArgument(
-                "native pair needs independent unconditional objects",
+                "native pair needs independent unconditional objects".into(),
             ));
         }
         let first_key = first.encoded_key()?;
         let second_key = second.encoded_key()?;
         self.check_native_owner(owner)?;
-        let tx = self.database.begin_write().map_err(backend)?;
+        let tx = self.database.begin_write()?;
         let first_previous = first.previous_generation(&tx, &first_key)?;
         let second_previous = second.previous_generation(&tx, &second_key)?;
         let [first_receipt, second_receipt] = prepare(&tx)?;
         let NativeCommit::Published(first) =
             first.publish_in(&tx, &first_key, first_previous, first_receipt)?
         else {
-            return Err(conflict("native pair operation identity collided"));
+            return Err(Error::conflict("native pair operation identity collided"));
         };
         let NativeCommit::Published(second) =
             second.publish_in(&tx, &second_key, second_previous, second_receipt)?
         else {
-            return Err(conflict("native pair operation identity collided"));
+            return Err(Error::conflict("native pair operation identity collided"));
         };
         // The caller may retry known pre-commit failures. Never replay a failed commit here.
         tx.commit()
-            .map_err(|error| Error::OutcomeUnknown(error.to_string()))?;
+            .map_err(|error| Error::OutcomeUnknown(error.to_string().into()))?;
         Ok([first, second])
     }
 
@@ -219,7 +222,7 @@ impl MetadataStore {
         let store = self.database.raw_store();
         if store.id() != owner {
             return Err(Error::InvalidArgument(
-                "atomic participants belong to different native pools",
+                "atomic participants belong to different native pools".into(),
             ));
         }
         Ok(())
@@ -230,36 +233,37 @@ impl NativeObjectTarget<'_> {
     fn encoded_key(&self) -> Result<Vec<u8>> {
         validate_meta(self.metadata)?;
         if self.key.is_empty() {
-            return Err(Error::InvalidArgument("object key is empty"));
+            return Err(Error::InvalidArgument("object key is empty".into()));
         }
         object_key(self.dataset, self.key)
     }
 
     fn previous_generation(&self, tx: &kv::WriteTransaction<'_>, encoded: &[u8]) -> Result<u64> {
         let current = {
-            let objects = tx.open_table(OBJECTS).map_err(backend)?;
+            let objects = tx.open_table(OBJECTS)?;
             objects
-                .get(encoded)
-                .map_err(backend)?
+                .get(encoded)?
                 .map(|v| decode_object(v.value(), self.dataset, self.key))
                 .transpose()?
         };
         match self.condition {
             ObjectCondition::Any => {}
-            ObjectCondition::Missing if current.is_some() => return Err(conflict("object exists")),
+            ObjectCondition::Missing if current.is_some() => {
+                return Err(Error::conflict("object exists"));
+            }
             ObjectCondition::Missing => {}
             ObjectCondition::Version(expected) => {
                 let current = current
                     .as_ref()
-                    .ok_or_else(|| conflict("object no longer exists"))?;
+                    .ok_or_else(|| Error::conflict("object no longer exists"))?;
                 if ObjectInfo::from_blob(current.clone(), Vec::new())?.version != expected {
-                    return Err(conflict("object version changed"));
+                    return Err(Error::conflict("object version changed"));
                 }
             }
         }
         let previous = current.map_or(0, |object| object.generation);
         if previous == u64::MAX {
-            return Err(conflict("namespace generation exhausted"));
+            return Err(Error::conflict("namespace generation exhausted"));
         }
         Ok(previous)
     }
@@ -279,7 +283,7 @@ impl NativeObjectTarget<'_> {
         } = self;
         let generation = previous
             .checked_add(1)
-            .ok_or_else(|| conflict("namespace generation exhausted"))?;
+            .ok_or_else(|| Error::conflict("namespace generation exhausted"))?;
         if receipt.dataset_id != dataset {
             return Err(Error::Corruption(
                 "atomic Blob returned another dataset".into(),
@@ -287,8 +291,8 @@ impl NativeObjectTarget<'_> {
         }
         let operation = operation_key(dataset, receipt.operation_id);
         {
-            let operations = tx.open_table(OPERATIONS).map_err(backend)?;
-            if let Some(value) = operations.get(operation.as_slice()).map_err(backend)? {
+            let operations = tx.open_table(OPERATIONS)?;
+            if let Some(value) = operations.get(operation.as_slice())? {
                 decode_operation(value.value(), dataset, receipt.operation_id)?;
                 return Ok(NativeCommit::OperationCollision(receipt.operation_id));
             }
@@ -310,14 +314,9 @@ impl NativeObjectTarget<'_> {
         };
         let object = record.committed_object()?;
         let bytes = record.encode();
-        tx.open_table(OPERATIONS)
-            .map_err(backend)?
-            .insert(operation.as_slice(), bytes.as_slice())
-            .map_err(backend)?;
-        tx.open_table(OBJECTS)
-            .map_err(backend)?
-            .insert(encoded, bytes.as_slice())
-            .map_err(backend)?;
+        tx.open_table(OPERATIONS)?
+            .insert(operation.as_slice(), bytes.as_slice())?;
+        tx.open_table(OBJECTS)?.insert(encoded, bytes.as_slice())?;
         // No outbox message: Blob's terminal decision is already in the very same atomic root.
         Ok(NativeCommit::Published(object))
     }

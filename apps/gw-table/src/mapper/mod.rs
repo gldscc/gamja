@@ -13,13 +13,12 @@ use crate::{
         encode_table_description,
     },
     error::{DynamoError, DynamoErrorMapper},
-    gateway::gateway_backend::is_partition_retryable_error,
     vector::{
         VectorGatewayBackend, handle_target_compact_vectors, handle_target_hybrid_search,
         handle_target_multivec_search, handle_target_query_vectors,
     },
 };
-use contracts::table::{ConditionExpr, TableId, TablePort};
+use contracts::table::{ConditionExpr, TableId, TablePort, is_partition_moved_error};
 use serde_json::{Map, Value};
 use transport::{
     CreateTableReply, CreateTableRequest, DeleteTableReply, DescribeTableReply, ListTablesReply,
@@ -235,7 +234,7 @@ pub(crate) fn exec_for_key<T>(
     let port = executor.port_for_partition(table_id, range.id)?;
     match op(port.as_ref()) {
         Ok(v) => Ok(v),
-        Err(err) if is_partition_retryable_error(&err) => {
+        Err(err) if is_partition_moved_error(&err) => {
             let _ = executor.refresh_directory(table_id)?;
             let fresh = executor.route_key(table_id, pk_bytes)?;
             let fresh_port = executor.port_for_partition(table_id, fresh.id)?;

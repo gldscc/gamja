@@ -102,7 +102,7 @@ impl VerifiedBufferedPut {
             || input.data.capacity() > reserved
         {
             return Err(Error::InvalidArgument(
-                "verified PUT buffer exceeds its reservation",
+                "verified PUT buffer exceeds its reservation".into(),
             ));
         }
         Ok(input)

@@ -111,14 +111,16 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             copy_err,
-            Error::InvalidArgument("cross-share WebDAV copy is unsupported")
+            Error::InvalidArgument(std::borrow::Cow::Borrowed(
+                "cross-share WebDAV copy is unsupported"
+            ))
         ));
         let move_err = storage.move_item("docs", "a.txt", "1:1:1", "media", "b.txt", &cancel);
         assert!(matches!(
             move_err,
-            Err(Error::InvalidArgument(
+            Err(Error::InvalidArgument(std::borrow::Cow::Borrowed(
                 "cross-share WebDAV move is unsupported"
-            ))
+            )))
         ));
     }
 }

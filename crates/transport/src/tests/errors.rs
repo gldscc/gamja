@@ -19,14 +19,14 @@ impl BlobPort for Failing {
             });
         }
         Err(match op.0 {
-            1 => Error::InvalidArgument("invalid"),
+            1 => Error::InvalidArgument("invalid".into()),
             2 => Error::NotFound,
             3 => Error::Conflict("conflict".into()),
             4 => Error::Corruption("bad data".into()),
             5 => Error::ResourceExhausted("busy".into()),
             6 => Error::OutcomeUnknown("unknown".into()),
             7 => Error::Io(std::io::Error::other("/secret/internal/path")),
-            8 => Error::Backend(Box::new(std::io::Error::other("private backend details"))),
+            8 => Error::backend_message("private backend details"),
             _ => Error::Unauthorized,
         })
     }
@@ -48,7 +48,7 @@ fn domain_errors_late_read_failures_and_bad_receipts_fail_closed() -> Result<()>
             .prepare(DatasetId(7), OperationId(kind), &mut std::io::empty())
             .unwrap_err();
         let got = match &err {
-            Error::InvalidArgument(_) | Error::InvalidInput(_) => 1,
+            Error::InvalidArgument(_) => 1,
             Error::NotFound => 2,
             Error::Conflict(_) => 3,
             Error::Corruption(_) => 4,

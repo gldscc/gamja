@@ -258,7 +258,7 @@ struct GatedWrapper {
 impl GatedWrapper {
     fn check(&self, dataset: DatasetId) -> Result<()> {
         if !self.allow_ops || dataset == DatasetId(99) {
-            return Err(Error::InvalidArgument("blocked"));
+            return Err(Error::InvalidArgument("blocked".into()));
         }
         Ok(())
     }
@@ -277,21 +277,21 @@ impl ObjectService for GatedWrapper {
 impl ObjectCloning for GatedWrapper {
     delegate_object_cloning!(self => self.inner; domain_id, max_bytes);
     delegate_object_cloning!(
-        self, dataset => guard self.check(dataset) => self.inner, "cloning unavailable";
+        self, dataset => guard self.check(dataset) => self.inner, "cloning unavailable".into();
         clone_object,
     );
 }
 
 impl ObjectPublication for GatedWrapper {
     delegate_object_publication!(
-        self, dataset => guard self.check(dataset) => self.inner, "pub unavailable";
+        self, dataset => guard self.check(dataset) => self.inner, "pub unavailable".into();
         all,
     );
 }
 
 impl VerifiedFrameSource for GatedWrapper {
     delegate_verified_frame_source!(
-        self, dataset => guard self.check(dataset) => self.inner, "frames unavailable"
+        self, dataset => guard self.check(dataset) => self.inner, "frames unavailable".into()
     );
 }
 
@@ -357,18 +357,18 @@ impl ObjectService for LeasedWrapper {
 impl ObjectCloning for LeasedWrapper {
     delegate_object_cloning!(self => self.inner; domain_id, max_bytes);
     delegate_object_cloning!(
-        self, dataset => enter self.enter(dataset), "cloning unavailable";
+        self, dataset => enter self.enter(dataset), "cloning unavailable".into();
         clone_object,
     );
 }
 
 impl ObjectPublication for LeasedWrapper {
     delegate_object_publication!(
-        self, dataset => enter self.enter(dataset), "pub unavailable";
+        self, dataset => enter self.enter(dataset), "pub unavailable".into();
         lookup_publication,
     );
     delegate_object_publication!(
-        self, dataset, key => enter self.enter(dataset), check self.check_key(dataset, key), "pub unavailable";
+        self, dataset, key => enter self.enter(dataset), check self.check_key(dataset, key), "pub unavailable".into();
         put_object_once,
     );
 }
@@ -403,7 +403,7 @@ impl ObjectService for RoutedWrapper {
 
 impl ObjectPublication for RoutedWrapper {
     delegate_object_publication!(
-        self, dataset => self.route(dataset), "pub unavailable";
+        self, dataset => self.route(dataset), "pub unavailable".into();
         all,
     );
 }

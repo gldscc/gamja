@@ -136,17 +136,17 @@ impl MockTable {
         if let Some(th) = self.moved.lock().unwrap().as_ref()
             && pk.encode_order_key()?.as_slice() >= th.as_slice()
         {
-            return Err(Error::Conflict(format!(
-                "partition key out of active split range for table {} at epoch 2",
-                self.schema.id
-            )));
+            return Err(contracts::table::partition_out_of_split_range(
+                self.schema.id,
+                2,
+            ));
         }
         Ok(())
     }
     fn ks(k: &TableKey) -> Result<(String, String)> {
         match (&k.pk, &k.sk) {
             (KeyScalar::String(p), Some(KeyScalar::String(s))) => Ok((p.clone(), s.clone())),
-            _ => Err(Error::InvalidArgument("ks")),
+            _ => Err(Error::InvalidArgument("ks".into())),
         }
     }
 }

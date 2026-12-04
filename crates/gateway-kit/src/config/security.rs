@@ -92,7 +92,7 @@ impl OriginSecurityView<'_> {
     /// Parse and validate `public_origin`, restricting HTTP to explicit loopback fixtures.
     pub fn parse_origin(&self, bind: SocketAddr) -> Result<url::Url> {
         let origin = url::Url::parse(self.public_origin)
-            .map_err(|_| Error::InvalidArgument("invalid public_origin URL"))?;
+            .map_err(|_| Error::InvalidArgument("invalid public_origin URL".into()))?;
         if origin.host_str().is_none()
             || !origin.username().is_empty()
             || origin.password().is_some()
@@ -102,7 +102,7 @@ impl OriginSecurityView<'_> {
             || !matches!(origin.scheme(), "https" | "http")
         {
             return Err(Error::InvalidArgument(
-                "public_origin must be an HTTP(S) origin without path or credentials",
+                "public_origin must be an HTTP(S) origin without path or credentials".into(),
             ));
         }
         let insecure = self.allow_insecure_loopback
@@ -112,7 +112,8 @@ impl OriginSecurityView<'_> {
             });
         if origin.scheme() != "https" && !insecure {
             return Err(Error::InvalidArgument(
-                "public_origin requires HTTPS; HTTP is restricted to explicit loopback fixtures",
+                "public_origin requires HTTPS; HTTP is restricted to explicit loopback fixtures"
+                    .into(),
             ));
         }
         Ok(origin)
@@ -124,7 +125,7 @@ impl OriginSecurityView<'_> {
             && self.trusted_proxy_ips.is_empty()
             && self.trusted_proxy_cidrs.is_empty()
         {
-            return Err(Error::InvalidArgument(err_msg));
+            return Err(Error::InvalidArgument(err_msg.into()));
         }
         Ok(())
     }
@@ -133,9 +134,9 @@ impl OriginSecurityView<'_> {
     pub fn check_https_proxy(&self, bind: SocketAddr, err_msg: &'static str) -> Result<()> {
         if !bind.ip().is_loopback() {
             let origin = url::Url::parse(self.public_origin)
-                .map_err(|_| Error::InvalidArgument("invalid public_origin URL"))?;
+                .map_err(|_| Error::InvalidArgument("invalid public_origin URL".into()))?;
             if origin.scheme() != "https" {
-                return Err(Error::InvalidArgument(err_msg));
+                return Err(Error::InvalidArgument(err_msg.into()));
             }
             self.validate_proxy_exposure(bind, err_msg)?;
         }

@@ -59,7 +59,7 @@ impl UserStsScope {
             "s3" => Ok(Self::S3),
             "dynamodb" => Ok(Self::DynamoDb),
             _ => Err(Error::InvalidArgument(
-                "STS scope must be all, s3, or dynamodb",
+                "STS scope must be all, s3, or dynamodb".into(),
             )),
         }
     }
@@ -127,7 +127,7 @@ impl Authority {
             || req.duration_seconds > max_ttl
         {
             return Err(Error::InvalidArgument(
-                "invalid STS duration or role session name",
+                "invalid STS duration or role session name".into(),
             ));
         }
 
@@ -176,7 +176,7 @@ impl Authority {
         let now = crate::now()?;
         let expires = now
             .checked_add(req.duration_seconds)
-            .ok_or(Error::InvalidArgument("STS expiration overflow"))?
+            .ok_or(Error::InvalidArgument("STS expiration overflow".into()))?
             .min(session_expires);
         if expires <= now {
             return Err(Error::Unauthorized);

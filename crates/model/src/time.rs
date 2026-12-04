@@ -169,16 +169,18 @@ pub fn format_amz_date(unix_secs: u64) -> String {
 
 fn parse_ascii_digits_u64(raw: &str, err: &'static str) -> Result<u64> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Error::InvalidArgument(err));
+        return Err(Error::InvalidArgument(err.into()));
     }
-    raw.parse::<u64>().map_err(|_| Error::InvalidArgument(err))
+    raw.parse::<u64>()
+        .map_err(|_| Error::InvalidArgument(err.into()))
 }
 
 fn parse_ascii_digits_u8(raw: &str, err: &'static str) -> Result<u8> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Error::InvalidArgument(err));
+        return Err(Error::InvalidArgument(err.into()));
     }
-    raw.parse::<u8>().map_err(|_| Error::InvalidArgument(err))
+    raw.parse::<u8>()
+        .map_err(|_| Error::InvalidArgument(err.into()))
 }
 
 /// Parse an AWS SigV4 UTC timestamp (`YYYYMMDDTHHMMSSZ`) into Unix epoch seconds.
@@ -186,7 +188,7 @@ pub fn parse_amz_date_utc(raw: &str) -> Result<u64> {
     const ERR: &str = "invalid SigV4 UTC timestamp";
     let b = raw.as_bytes();
     if b.len() != 16 || b[8] != b'T' || b[15] != b'Z' {
-        return Err(Error::InvalidArgument(ERR));
+        return Err(Error::InvalidArgument(ERR.into()));
     }
     let dt = UtcDateTime {
         year: parse_ascii_digits_u64(&raw[0..4], ERR)? as i64,
@@ -196,19 +198,19 @@ pub fn parse_amz_date_utc(raw: &str) -> Result<u64> {
         minute: parse_ascii_digits_u8(&raw[11..13], ERR)?,
         second: parse_ascii_digits_u8(&raw[13..15], ERR)?,
     };
-    dt.to_unix_secs().ok_or(Error::InvalidArgument(ERR))
+    dt.to_unix_secs().ok_or(Error::InvalidArgument(ERR.into()))
 }
 
 /// Parse an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fff...]Z`) into Unix epoch seconds.
 pub fn parse_rfc3339_utc(raw: &str) -> Result<u64> {
     const ERR: &str = "invalid RFC 3339 UTC timestamp";
     let Some(stem) = raw.strip_suffix('Z') else {
-        return Err(Error::InvalidArgument(ERR));
+        return Err(Error::InvalidArgument(ERR.into()));
     };
     let core = match stem.split_once('.') {
         Some((head, frac)) => {
             if frac.is_empty() || frac.len() > 9 || !frac.bytes().all(|b| b.is_ascii_digit()) {
-                return Err(Error::InvalidArgument(ERR));
+                return Err(Error::InvalidArgument(ERR.into()));
             }
             head
         }
@@ -222,7 +224,7 @@ pub fn parse_rfc3339_utc(raw: &str) -> Result<u64> {
         || b[13] != b':'
         || b[16] != b':'
     {
-        return Err(Error::InvalidArgument(ERR));
+        return Err(Error::InvalidArgument(ERR.into()));
     }
     let dt = UtcDateTime {
         year: parse_ascii_digits_u64(&core[0..4], ERR)? as i64,
@@ -232,7 +234,7 @@ pub fn parse_rfc3339_utc(raw: &str) -> Result<u64> {
         minute: parse_ascii_digits_u8(&core[14..16], ERR)?,
         second: parse_ascii_digits_u8(&core[17..19], ERR)?,
     };
-    dt.to_unix_secs().ok_or(Error::InvalidArgument(ERR))
+    dt.to_unix_secs().ok_or(Error::InvalidArgument(ERR.into()))
 }
 
 /// Hexagonal time port enabling deterministic unit tests without wall-clock sleeps.

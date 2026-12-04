@@ -44,7 +44,7 @@ impl TableEngine {
         if is_main_latest_selector(selector) {
             return self.get_item_impl(req);
         }
-        let sel = selector.ok_or(Error::InvalidArgument("missing selector"))?;
+        let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
         let proj = self.prepare_get_item(req)?;
 
         let snap = self.store.snapshot()?;
@@ -85,7 +85,7 @@ impl TableEngine {
         if is_main_latest_selector(selector) {
             return self.query_impl(req);
         }
-        let sel = selector.ok_or(Error::InvalidArgument("missing selector"))?;
+        let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
         let prepared = self.prepare_query(req)?;
 
         let snap = self.store.snapshot()?;
@@ -189,7 +189,7 @@ impl TableEngine {
         if is_main_latest_selector(selector) {
             return self.scan_impl(req);
         }
-        let sel = selector.ok_or(Error::InvalidArgument("missing selector"))?;
+        let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
         let prepared = self.prepare_scan(req)?;
 
         let snap = self.store.snapshot()?;

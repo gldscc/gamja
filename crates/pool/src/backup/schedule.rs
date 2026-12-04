@@ -28,16 +28,16 @@ pub struct SnapshotSchedulePolicy {
 impl SnapshotSchedulePolicy {
     pub fn validate(&self) -> Result<()> {
         if self.policy_id.is_empty() || self.policy_id.len() > MAX_ID_BYTES {
-            return Err(Error::InvalidArgument("invalid snapshot policy_id"));
+            return Err(Error::InvalidArgument("invalid snapshot policy_id".into()));
         }
         if self.interval_secs == 0 {
             return Err(Error::InvalidArgument(
-                "snapshot interval_secs must be >= 1",
+                "snapshot interval_secs must be >= 1".into(),
             ));
         }
         if self.keep_last == 0 && self.max_age_secs.is_none() {
             return Err(Error::InvalidArgument(
-                "snapshot retention requires keep_last >= 1 or max_age_secs",
+                "snapshot retention requires keep_last >= 1 or max_age_secs".into(),
             ));
         }
         Ok(())

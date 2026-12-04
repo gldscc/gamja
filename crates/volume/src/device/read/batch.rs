@@ -31,7 +31,7 @@ pub(super) fn read_batch(
     for (orig_idx, (address, output)) in requests.iter_mut().enumerate() {
         if crate::journal::is_segment_address(*address) {
             return Err(Error::InvalidArgument(
-                "journal segment address is not valid for physical device batch read",
+                "journal segment address is not valid for physical device batch read".into(),
             ));
         }
         let (device_idx, device) = reader
@@ -68,7 +68,9 @@ pub(super) fn read_batch(
         let aligned_len = in_page_offset
             .checked_add(output.len())
             .and_then(|n| n.checked_next_multiple_of(PAGE_BYTES))
-            .ok_or(Error::InvalidArgument("batched read alignment overflow"))?;
+            .ok_or(Error::InvalidArgument(
+                "batched read alignment overflow".into(),
+            ))?;
         let max_file_transfer = (device.file.max_transfer() / PAGE_BYTES).max(1) * PAGE_BYTES;
         if aligned_len > max_file_transfer {
             io::read(access.file, phys, output)?;

@@ -3,7 +3,6 @@
 use crate::{
     engine::{
         CowMap, TableEngine,
-        codec::corrupt,
         hybrid::codec::{
             ColdSparseManifest, SparseDocRecord, SparseIndexMeta, decode_mv_doc_tokens,
             decode_payload_doc, decode_sparse_bucket, to_bm25_params, to_mv_compression,
@@ -17,6 +16,7 @@ use crate::{
 use contracts::table::{
     MultiVectorIndexSpec, SparseIndexSpec, SparseMetric, TableId, TableKey, TableSchema,
 };
+use model::Error;
 use model::{CachePadded, ClockCache, Result};
 use parking_lot::RwLock;
 use std::{
@@ -205,7 +205,7 @@ impl TableEngine {
         let ver_key = keys::payload_ver_key(schema.id)?;
         let disk_ver = match snap.get(&ver_key)? {
             Some(raw) if raw.len() == 8 => model::binary::read_u64_be(&raw)?,
-            Some(_) => return Err(corrupt("invalid payload_ver length")),
+            Some(_) => return Err(Error::corruption("invalid payload_ver length")),
             None => 0,
         };
         if let Some(cached) = self
@@ -324,7 +324,7 @@ impl TableEngine {
         let ver_key = keys::mv_ver_key(table_id, mv_id)?;
         let disk_ver = match snap.get(&ver_key)? {
             Some(raw) if raw.len() == 8 => model::binary::read_u64_be(&raw)?,
-            Some(_) => return Err(corrupt("invalid mv_ver length")),
+            Some(_) => return Err(Error::corruption("invalid mv_ver length")),
             None => 0,
         };
         if let Some(cached) = self
@@ -385,7 +385,7 @@ pub(crate) fn resolve_doc_id_from_snap(
         return Ok(None);
     };
     if raw.len() != 4 {
-        return Err(corrupt("invalid doc_map length"));
+        return Err(Error::corruption("invalid doc_map length"));
     }
     Ok(Some(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])))
 }

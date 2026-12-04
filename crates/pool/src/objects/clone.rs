@@ -16,12 +16,12 @@ impl contracts::ObjectCloning for SmallObjects {
     ) -> Result<ObjectInfo> {
         let ObjectReference::Blob(receipt) = &source.reference else {
             return Err(Error::InvalidArgument(
-                "native clone requires a Blob source",
+                "native clone requires a Blob source".into(),
             ));
         };
         if source.size > crate::blob::MAX_SMALL_BYTES as u64 || domain != self.blob.store().id() {
             return Err(Error::InvalidArgument(
-                "native clone domain or size differs",
+                "native clone domain or size differs".into(),
             ));
         }
         for _ in 0..RETRIES {

@@ -36,7 +36,7 @@ impl Pool {
                 Ok(Arc::clone(&self.default_user_objects))
             }
             _ if threshold > crate::blob::MAX_SMALL_BYTES => Err(Error::InvalidArgument(
-                "small-object threshold exceeds native 1 MiB encoding bound",
+                "small-object threshold exceeds native 1 MiB encoding bound".into(),
             )),
             _ => Ok(Self::build_user_service(
                 &self.objects,
@@ -117,7 +117,7 @@ impl Pool {
     pub fn contains_filesystem(&self, dataset: DatasetId) -> Result<bool> {
         if dataset == crate::SYSTEM_DATASET {
             return Err(Error::InvalidArgument(
-                "dataset is reserved for protocol state",
+                "dataset is reserved for protocol state".into(),
             ));
         }
         let key = crate::filesystem::catalogue_key(dataset);
@@ -135,7 +135,7 @@ impl Pool {
     pub fn filesystem(&self, dataset: DatasetId, create: bool) -> Result<Arc<Files>> {
         if dataset == crate::SYSTEM_DATASET {
             return Err(Error::InvalidArgument(
-                "dataset is reserved for protocol state",
+                "dataset is reserved for protocol state".into(),
             ));
         }
         self.check_files_move(dataset)?;
@@ -175,11 +175,11 @@ impl Pool {
                                 .map_err(filesystem::model::Error::from)
                         },
                     )
-                }
-                .map_err(|e| Error::Backend(Box::new(e)))?;
+                }?;
                 let filesystem = filesystem
-                    .with_atomic_writer(Arc::new(crate::filesystem::Blocks(Arc::clone(&self.blob))))
-                    .map_err(|e| Error::Backend(Box::new(e)))?
+                    .with_atomic_writer(Arc::new(crate::filesystem::Blocks(Arc::clone(
+                        &self.blob,
+                    ))))?
                     .with_native_reads(
                         NativeBlob::read_range_at,
                         |blob, snapshot, receipt| {

@@ -71,7 +71,7 @@ pub fn validate_identifier(value: &str, err: &'static str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
     {
-        return Err(Error::InvalidArgument(err));
+        return Err(Error::InvalidArgument(err.into()));
     }
     Ok(())
 }
@@ -86,7 +86,7 @@ pub fn validate_path_safe_id(value: &str, err: &'static str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
-        return Err(Error::InvalidArgument(err));
+        return Err(Error::InvalidArgument(err.into()));
     }
     Ok(())
 }
@@ -95,7 +95,7 @@ pub fn validate_path_safe_id(value: &str, err: &'static str) -> Result<()> {
 pub fn validate_non_empty_text(value: &str, max_bytes: usize, err: &'static str) -> Result<()> {
     let trimmed = value.trim();
     if trimmed.is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) {
-        return Err(Error::InvalidArgument(err));
+        return Err(Error::InvalidArgument(err.into()));
     }
     Ok(())
 }
@@ -157,30 +157,32 @@ impl ShieldPolicy {
             || self.compression_ratio_floor > 1.0
         {
             return Err(Error::InvalidArgument(
-                "compression_ratio_floor must be finite within (0.0, 1.0]",
+                "compression_ratio_floor must be finite within (0.0, 1.0]".into(),
             ));
         }
         if self.min_burst_ops == 0 || self.min_burst_ops > 1_000_000 {
             return Err(Error::InvalidArgument(
-                "min_burst_ops must be within 1..=1_000_000",
+                "min_burst_ops must be within 1..=1_000_000".into(),
             ));
         }
         if self.min_burst_bytes == 0 {
-            return Err(Error::InvalidArgument("min_burst_bytes must be >= 1"));
+            return Err(Error::InvalidArgument(
+                "min_burst_bytes must be >= 1".into(),
+            ));
         }
         if self.window_secs == 0 || self.window_secs > MAX_SHIELD_WINDOW_SECS {
             return Err(Error::InvalidArgument(
-                "window_secs must be within 1..=86400",
+                "window_secs must be within 1..=86400".into(),
             ));
         }
         if self.worm_retain_secs == 0 || self.worm_retain_secs > MAX_WORM_RETAIN_SECS {
             return Err(Error::InvalidArgument(
-                "worm_retain_secs must be within 1..=315360000",
+                "worm_retain_secs must be within 1..=315360000".into(),
             ));
         }
         if self.exempt_principals.len() > MAX_SHIELD_EXEMPT_ENTRIES {
             return Err(Error::InvalidArgument(
-                "exempt_principals exceeds max count (256)",
+                "exempt_principals exceeds max count (256)".into(),
             ));
         }
         for principal in &self.exempt_principals {
@@ -192,7 +194,7 @@ impl ShieldPolicy {
         }
         if self.exempt_buckets.len() > MAX_SHIELD_EXEMPT_ENTRIES {
             return Err(Error::InvalidArgument(
-                "exempt_buckets exceeds max count (256)",
+                "exempt_buckets exceeds max count (256)".into(),
             ));
         }
         for bucket in &self.exempt_buckets {
@@ -282,7 +284,7 @@ impl WormLockRecord {
         self.target.validate()?;
         if self.retain_until_ms < self.sealed_at_ms {
             return Err(Error::InvalidArgument(
-                "worm retain_until_ms must be >= sealed_at_ms",
+                "worm retain_until_ms must be >= sealed_at_ms".into(),
             ));
         }
         validate_non_empty_text(
@@ -417,27 +419,31 @@ impl RansomwareAlertPayload {
         )?;
         validate_non_empty_text(&self.bucket, 256, "invalid alert bucket")?;
         if self.burst_ops == 0 {
-            return Err(Error::InvalidArgument("alert burst_ops must be >= 1"));
+            return Err(Error::InvalidArgument(
+                "alert burst_ops must be >= 1".into(),
+            ));
         }
         if self.burst_bytes == 0 {
-            return Err(Error::InvalidArgument("alert burst_bytes must be >= 1"));
+            return Err(Error::InvalidArgument(
+                "alert burst_bytes must be >= 1".into(),
+            ));
         }
         if self.observed_ratio_pct > 100 {
             return Err(Error::InvalidArgument(
-                "alert observed_ratio_pct must be <= 100",
+                "alert observed_ratio_pct must be <= 100".into(),
             ));
         }
         if self.window_secs == 0 || self.window_secs > MAX_SHIELD_WINDOW_SECS {
-            return Err(Error::InvalidArgument("invalid alert window_secs"));
+            return Err(Error::InvalidArgument("invalid alert window_secs".into()));
         }
         if self.sample_keys.len() > MAX_SHIELD_SAMPLE_KEYS {
             return Err(Error::InvalidArgument(
-                "alert sample_keys exceeds max count",
+                "alert sample_keys exceeds max count".into(),
             ));
         }
         for key in &self.sample_keys {
             if key.is_empty() || key.len() > 4096 || key.chars().any(char::is_control) {
-                return Err(Error::InvalidArgument("invalid sample_key in alert"));
+                return Err(Error::InvalidArgument("invalid sample_key in alert".into()));
             }
         }
         Ok(())
@@ -450,8 +456,9 @@ impl RansomwareAlertPayload {
         source: impl Into<String>,
     ) -> Result<CloudEvent> {
         self.validate()?;
-        let data = serde_json::to_value(self)
-            .map_err(|_| Error::InvalidArgument("failed to encode RansomwareAlertPayload"))?;
+        let data = serde_json::to_value(self).map_err(|_| {
+            Error::InvalidArgument("failed to encode RansomwareAlertPayload".into())
+        })?;
         let evt = CloudEvent::new(
             event_id,
             source,
@@ -470,11 +477,12 @@ impl RansomwareAlertPayload {
         event.validate()?;
         if event.event_type != RANSOMWARE_EVENT {
             return Err(Error::InvalidArgument(
-                "CloudEvent type is not io.gamja.security.ransomware_suspected",
+                "CloudEvent type is not io.gamja.security.ransomware_suspected".into(),
             ));
         }
-        let payload: Self = serde_json::from_value(event.data.clone())
-            .map_err(|_| Error::InvalidArgument("invalid RansomwareAlertPayload in CloudEvent"))?;
+        let payload: Self = serde_json::from_value(event.data.clone()).map_err(|_| {
+            Error::InvalidArgument("invalid RansomwareAlertPayload in CloudEvent".into())
+        })?;
         payload.validate()?;
         Ok(payload)
     }
@@ -603,7 +611,7 @@ mod tests {
             "min_burst_bytes": 1048576, "window_secs": 30, "auto_worm_freeze": true,
             "auto_quarantine_principal": true, "worm_retain_secs": 86400
         }))
-        .map_err(|_| Error::InvalidArgument("policy json decode"))?;
+        .map_err(|_| Error::InvalidArgument("policy json decode".into()))?;
         minimal_policy.validate()?;
         assert!(
             minimal_policy.exempt_principals.is_empty() && minimal_policy.exempt_buckets.is_empty()
@@ -615,7 +623,7 @@ mod tests {
             "pre_infection_generation": 10, "sample_keys": ["report.json"],
             "detected_at_ms": 1700000000000u64
         }))
-        .map_err(|_| Error::InvalidArgument("alert json decode"))?;
+        .map_err(|_| Error::InvalidArgument("alert json decode".into()))?;
         minimal_alert.validate()?;
         assert_eq!(
             (

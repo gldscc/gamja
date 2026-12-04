@@ -49,7 +49,7 @@ impl RouteChange {
         self.destination.validate()?;
         if !is_route_successor(&self.source, &self.destination) {
             return Err(Error::InvalidArgument(
-                "Block relocation requires the same shard and its exact successor epoch",
+                "Block relocation requires the same shard and its exact successor epoch".into(),
             ));
         }
         Ok(())
@@ -62,7 +62,7 @@ impl RouteChange {
             .iter()
             .position(|route| route.shard == self.source.shard)
             .ok_or(Error::InvalidArgument(
-                "relocated shard is absent from the CSI volume",
+                "relocated shard is absent from the CSI volume".into(),
             ))
     }
 }
@@ -74,7 +74,7 @@ impl LaneRelocation {
         WriterIdentity::parse(&self.intent.node)?;
         if self.intent.generation == 0 {
             return Err(Error::InvalidArgument(
-                "Block lane relocation needs a writer generation",
+                "Block lane relocation needs a writer generation".into(),
             ));
         }
         self.intent.change.validate()
@@ -119,7 +119,7 @@ impl Control {
             .get(&change.source.pool)
             .filter(|target| target.route == change.source)
             .ok_or(Error::InvalidArgument(
-                "configure the exact source owner on the CSI controller",
+                "configure the exact source owner on the CSI controller".into(),
             ))
     }
 
@@ -178,7 +178,7 @@ impl Control {
         let change = &request.intent.change;
         if held.lane != index {
             return Err(Error::InvalidArgument(
-                "held Block lane differs from the relocation",
+                "held Block lane differs from the relocation".into(),
             ));
         }
         match &record.attachment {
@@ -286,7 +286,9 @@ impl Control {
     pub(in crate::controller) fn fence_live(&self, intent: LiveRelocation) -> Result<()> {
         let writer = WriterIdentity::parse(&intent.node)?.writer;
         if intent.generation == u64::MAX {
-            return Err(Error::InvalidArgument("writer generations exhausted"));
+            return Err(Error::InvalidArgument(
+                "writer generations exhausted".into(),
+            ));
         }
         let mut record = self
             .ledger
@@ -347,7 +349,9 @@ impl Control {
         let generation = intent
             .generation
             .checked_add(1)
-            .ok_or(Error::InvalidArgument("writer generations exhausted"))?;
+            .ok_or(Error::InvalidArgument(
+                "writer generations exhausted".into(),
+            ))?;
         if record.phase != Phase::Ready {
             return Err(Error::Conflict("Block volume is not ready".into()));
         }
@@ -396,7 +400,7 @@ impl Control {
             .get(&change.destination.pool)
             .filter(|target| target.route == change.destination)
             .ok_or(Error::InvalidArgument(
-                "configure the exact successor owner on the CSI controller",
+                "configure the exact successor owner on the CSI controller".into(),
             ))?;
         for (lane, route) in record.routes.iter().enumerate() {
             if lane == index {
@@ -410,13 +414,15 @@ impl Control {
                 || (target.node.is_some() && target.node == other.node)
             {
                 return Err(Error::InvalidArgument(
-                    "relocation would share a surviving stripe's Pool or node",
+                    "relocation would share a surviving stripe's Pool or node".into(),
                 ));
             }
         }
         let bytes = Self::layout(record)?
             .shard_bytes(ShardId(change.source.shard))
-            .ok_or(Error::InvalidArgument("relocated stripe has no data range"))?;
+            .ok_or(Error::InvalidArgument(
+                "relocated stripe has no data range".into(),
+            ))?;
         let (_, reserved) = self.reserved()?;
         let mut destination_used = reserved.get(&target.route.pool).copied().unwrap_or(0);
         if matches!(&record.attachment, Attachment::MovingLane { request, phase }
@@ -454,7 +460,7 @@ impl Control {
             config::identity(&change.destination.pool)?,
         )?;
         let slot = record.routes.get_mut(index).ok_or(Error::InvalidArgument(
-            "relocated shard is absent from the CSI volume",
+            "relocated shard is absent from the CSI volume".into(),
         ))?;
         *slot = change.destination.clone();
         self.ledger.publish_relocation(record, index, publication)

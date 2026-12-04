@@ -43,7 +43,7 @@ impl Client {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = read_file(path, 16 * 1024)?;
         let config: ClientSettings = serde_json::from_slice(&bytes)
-            .map_err(|_| Error::InvalidArgument("invalid control client configuration"))?;
+            .map_err(|_| Error::InvalidArgument("invalid control client configuration".into()))?;
         Self::connect(&config)
     }
 
@@ -58,7 +58,7 @@ impl Client {
     }
 
     pub fn call(&self, request: &Request) -> Result<()> {
-        let bytes = serde_json::to_vec(request).map_err(|e| Error::Backend(Box::new(e)))?;
+        let bytes = serde_json::to_vec(request).map_err(Error::backend)?;
         let mut encoder = Encoder::request(1);
         encoder.metadata(&bytes)?;
         self.0.message(PATH, encoder, |_| Ok(()))
@@ -79,7 +79,7 @@ pub fn start(
         .transpose()?;
     if tls.is_none() && !config.bind.ip().is_loopback() {
         return Err(Error::InvalidArgument(
-            "non-loopback control RPC requires mTLS",
+            "non-loopback control RPC requires mTLS".into(),
         ));
     }
     crate::server::start_control(config, tls, handler)
@@ -88,10 +88,10 @@ pub fn start(
 pub(crate) fn dispatch(bytes: &[u8], handler: &Handler) -> Result<Vec<u8>> {
     let (command, mut decoder) = Decoder::request(bytes)?;
     if command != 1 {
-        return Err(Error::InvalidArgument("unsupported control RPC"));
+        return Err(Error::InvalidArgument("unsupported control RPC".into()));
     }
     let request = serde_json::from_slice(&decoder.metadata()?)
-        .map_err(|_| Error::InvalidArgument("invalid control RPC"))?;
+        .map_err(|_| Error::InvalidArgument("invalid control RPC".into()))?;
     decoder.finish()?;
     handler(request)?;
     Encoder::response().finish()

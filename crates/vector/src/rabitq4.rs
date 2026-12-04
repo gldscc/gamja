@@ -228,7 +228,7 @@ impl Quantizer for RaBitQ4Quantizer {
 
     fn prepare_query_into(&self, query: &[f32], out: &mut PreparedQuery) -> Result<()> {
         if query.len() != self.dim {
-            return Err(Error::InvalidArgument("query dimension mismatch"));
+            return Err(Error::InvalidArgument("query dimension mismatch".into()));
         }
         let padded_dim = self.rotator.padded_dim();
         out.kind = Some(QuantizerKind::RaBitQ4);

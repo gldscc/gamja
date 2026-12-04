@@ -57,7 +57,7 @@ pub fn cli_main() -> ExitCode {
 pub(crate) fn text(value: &OsString) -> Result<&str> {
     value
         .to_str()
-        .ok_or(Error::InvalidArgument("argument must be UTF-8"))
+        .ok_or(Error::InvalidArgument("argument must be UTF-8".into()))
 }
 
 pub(crate) fn number<T: FromStr>(value: &OsString) -> Result<T>
@@ -89,7 +89,10 @@ impl<'a> ArgCursor<'a> {
     }
 
     pub(crate) fn next_os(&mut self, err: &'static str) -> Result<&'a OsString> {
-        let val = self.args.get(self.pos).ok_or(Error::InvalidArgument(err))?;
+        let val = self
+            .args
+            .get(self.pos)
+            .ok_or(Error::InvalidArgument(err.into()))?;
         self.pos += 1;
         Ok(val)
     }
@@ -155,20 +158,20 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
     }
 
     let Some(spec) = command_spec::find_command(cmd) else {
-        return Err(Error::InvalidArgument(command_spec::usage_text()));
+        return Err(Error::InvalidArgument(command_spec::usage_text().into()));
     };
     let format = global.output.or(ctx_output).unwrap_or(spec.default_output);
 
     match spec.dispatch {
         CommandDispatch::Local(LocalCommand::Completions) => match rest {
             [shell] => completions::run(text(shell)?),
-            _ => Err(Error::InvalidArgument(command_spec::usage_text())),
+            _ => Err(Error::InvalidArgument(command_spec::usage_text().into())),
         },
         CommandDispatch::Local(LocalCommand::Context) => context::run(rest, format),
         CommandDispatch::Local(LocalCommand::Storage) => storage::run(rest),
         CommandDispatch::Local(LocalCommand::Probe) => match rest {
             [url] => probe::run(text(url)?),
-            _ => Err(Error::InvalidArgument(command_spec::usage_text())),
+            _ => Err(Error::InvalidArgument(command_spec::usage_text().into())),
         },
         CommandDispatch::Remote(remote_cmd) => {
             remote::run_command(remote_cmd, rest, global.context.as_deref(), format)

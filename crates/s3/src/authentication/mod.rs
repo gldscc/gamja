@@ -408,11 +408,18 @@ pub(crate) async fn allowed<T>(
     }
     Ok(check_policy(state, credentials, action, bucket, key).is_ok())
 }
+/// Credential-provider failure: an unknown key is `InvalidAccessKeyId`, and a
+/// provider fault or a concurrent provider update is `ServiceUnavailable` (the
+/// request did not supply a failed precondition and may succeed on retry);
+/// every other kind follows [`crate::object::storage_error`].
 pub(crate) fn provider_error(error: model::Error) -> s3s::S3Error {
-    match error {
-        model::Error::NotFound => s3s::s3_error!(InvalidAccessKeyId),
-        model::Error::ResourceExhausted(_) => s3s::s3_error!(SlowDown),
-        _ => s3s::s3_error!(ServiceUnavailable),
+    use model::ErrorKind as K;
+    match error.kind() {
+        K::NotFound => s3s::s3_error!(InvalidAccessKeyId),
+        K::Conflict | K::Corruption | K::Io | K::Backend => {
+            s3s::s3_error!(error, ServiceUnavailable)
+        }
+        _ => crate::object::storage_error(error),
     }
 }
 
@@ -496,7 +503,7 @@ mod tests {
             Ok(Vec::new())
         }
         fn create(&self, _: Create) -> model::Result<Container> {
-            Err(model::Error::InvalidArgument("unused"))
+            Err(model::Error::InvalidArgument("unused".into()))
         }
         fn delete(&self, _: Kind, _: &str, _: u64) -> model::Result<()> {
             Ok(())

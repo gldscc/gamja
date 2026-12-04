@@ -6,7 +6,8 @@ mod token_cache;
 
 pub use executor::PartitionExecutor;
 
-use crate::{error::DynamoError, gateway::gateway_backend::is_partition_retryable_error};
+use crate::error::DynamoError;
+use contracts::table::is_partition_moved_error;
 use contracts::table::{PartitionId, TableId, TransactId, TransactWriteReq, TransactWriteResp};
 use executor::resolve_actions;
 use model::time::now_ms;
@@ -83,14 +84,11 @@ impl TransactCoordinator {
             let first = &resolved[0];
             match first.port.transact_write(req) {
                 Ok(resp) => return Ok(resp),
-                Err(err) if is_partition_retryable_error(&err) => {
+                Err(err) if is_partition_moved_error(&err) => {
                     return Err(ExecOutcome::PartitionMoved(vec![first.table_id]));
                 }
                 Err(err) => {
-                    return Err(ExecOutcome::Error(map_single_tx_error(
-                        err,
-                        req.items.len(),
-                    )));
+                    return Err(ExecOutcome::Error(map_single_tx_error(err, &req.items)));
                 }
             }
         }

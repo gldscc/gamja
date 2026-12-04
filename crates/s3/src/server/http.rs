@@ -53,7 +53,7 @@ impl Gateway {
     ) -> Result<()> {
         if self.state.internal {
             return Err(Error::InvalidArgument(
-                "internal upload engine has no HTTP listener",
+                "internal upload engine has no HTTP listener".into(),
             ));
         }
         if self.state.is_closing() {

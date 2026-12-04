@@ -162,21 +162,21 @@ impl AutopilotAppConfig {
     pub fn validate(&self) -> Result<()> {
         self.validate_timers_and_network()?;
         self.validate_pki_and_tokens()?;
-        self.ai
-            .validate()
-            .map_err(|_| Error::InvalidArgument("invalid GAMJA_AI_* autopilot configuration"))?;
+        self.ai.validate().map_err(|_| {
+            Error::InvalidArgument("invalid GAMJA_AI_* autopilot configuration".into())
+        })?;
         Ok(())
     }
 
     fn validate_timers_and_network(&self) -> Result<()> {
         if self.event_poll_interval_ms == 0 || self.event_poll_interval_ms > 3_600_000 {
             return Err(Error::InvalidArgument(
-                "autopilot event_poll_interval_ms must be in 1..=3600000",
+                "autopilot event_poll_interval_ms must be in 1..=3600000".into(),
             ));
         }
         if !(1..=600).contains(&self.drain_timeout_seconds) {
             return Err(Error::InvalidArgument(
-                "autopilot drain_timeout_seconds must be in 1..=600",
+                "autopilot drain_timeout_seconds must be in 1..=600".into(),
             ));
         }
         validate_node_id(&self.node_id)?;
@@ -194,20 +194,20 @@ impl AutopilotAppConfig {
     fn validate_pki_and_tokens(&self) -> Result<()> {
         if self.api_token.as_ref().is_some_and(SecretString::is_empty) {
             return Err(Error::InvalidArgument(
-                "autopilot api_token must not be empty when set",
+                "autopilot api_token must not be empty when set".into(),
             ));
         }
         if let Some(dir) = &self.tls_dir
             && dir.as_os_str().is_empty()
         {
             return Err(Error::InvalidArgument(
-                "autopilot tls_dir must not be empty",
+                "autopilot tls_dir must not be empty".into(),
             ));
         }
         if let Some(token) = &self.join_token {
             if self.controller_endpoints.is_empty() {
                 return Err(Error::InvalidArgument(
-                    "join_token requires at least one controller_endpoints entry",
+                    "join_token requires at least one controller_endpoints entry".into(),
                 ));
             }
             JoinToken::parse(token.expose_secret())?;
@@ -255,7 +255,7 @@ fn apply_ai_env<F: Fn(&str) -> Option<String>>(
     apply_ai_provider_and_models(cfg, env)?;
     apply_ai_auth_and_limits(cfg, env)?;
     cfg.apply_decision_ai_env(env.getter())
-        .map_err(|_| Error::InvalidArgument("invalid GAMJA_DECISION_AI_* configuration"))?;
+        .map_err(|_| Error::InvalidArgument("invalid GAMJA_DECISION_AI_* configuration".into()))?;
     Ok(())
 }
 
@@ -270,7 +270,11 @@ fn apply_ai_provider_and_models<F: Fn(&str) -> Option<String>>(
             "openai_compat" | "openai-compat" | "openai" | "ollama" | "vllm" => {
                 LlmProvider::OpenAiCompat
             }
-            _ => return Err(Error::InvalidArgument("unsupported GAMJA_AI_PROVIDER")),
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "unsupported GAMJA_AI_PROVIDER".into(),
+                ));
+            }
         };
         provider_changed = cfg.provider != parsed;
         cfg.provider = parsed;
@@ -309,7 +313,7 @@ fn apply_ai_auth_and_limits<F: Fn(&str) -> Option<String>>(
 
     if let Some(local) = env.get("GAMJA_AI_ALLOW_KEYLESS_LOCAL") {
         cfg.allow_keyless_local = parse_bool_env(&local)
-            .map_err(|_| Error::InvalidArgument("invalid GAMJA_AI_ALLOW_KEYLESS_LOCAL"))?;
+            .map_err(|_| Error::InvalidArgument("invalid GAMJA_AI_ALLOW_KEYLESS_LOCAL".into()))?;
     } else if cfg.provider == LlmProvider::OpenAiCompat
         && cfg.api_key.is_none()
         && is_explicit_local_url(&cfg.base_url)
@@ -338,10 +342,10 @@ fn apply_ai_auth_and_limits<F: Fn(&str) -> Option<String>>(
 fn validate_https_endpoint(raw: &str) -> Result<()> {
     let trimmed = raw.trim();
     let parsed = Url::parse(trimmed)
-        .map_err(|_| Error::InvalidArgument("invalid controller_endpoints URL"))?;
+        .map_err(|_| Error::InvalidArgument("invalid controller_endpoints URL".into()))?;
     if parsed.scheme() != "https" || parsed.host_str().is_none() || !parsed.username().is_empty() {
         return Err(Error::InvalidArgument(
-            "controller_endpoints must be https:// origins with a host",
+            "controller_endpoints must be https:// origins with a host".into(),
         ));
     }
     Ok(())

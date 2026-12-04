@@ -1,6 +1,6 @@
 use super::capture;
 use model::{Error, ExponentialBackoff, MutexExt, Result, io};
-use pool::approval::{Owner, Runtime, is_retryable_checkpoint_contention};
+use pool::approval::{Owner, Runtime};
 use std::{
     sync::{
         Arc, Condvar, Mutex,
@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 use volume::budget::MemoryLease;
+use volume::fault::{RetryClass, retry_class};
+use volume::journal::approval::ApprovalJournal;
 
 const DISPATCH_WAIT: Duration = Duration::from_millis(50);
 const CHECKPOINT_WAIT: Duration = Duration::from_millis(250);
@@ -282,6 +284,23 @@ fn dispatch_loop(
     guard.disarm();
 }
 
+/// Whether a failed checkpoint is retried after the resource backoff.
+///
+/// Only transient storage backpressure is retried. This site's policy, on top
+/// of the Store's retry authority: an indeterminate or device failure means the
+/// journal may have fenced itself, so the worker fails closed instead of
+/// retrying, and permanent exhaustions (an approval that never fits one
+/// checkpoint, or a permanent filesystem resource/counter exhaustion) would
+/// otherwise spin forever.
+fn is_checkpoint_backpressure(error: &Error) -> bool {
+    retry_class(error) == RetryClass::Backpressure
+        && !matches!(
+            error,
+            Error::ResourceExhausted(m)
+                if m.as_ref() == filesystem::model::Error::RESOURCE_MESSAGE
+        )
+}
+
 fn checkpoint_loop(
     runtime: Arc<Runtime>,
     checkpoint_signal: Arc<CheckpointSignal>,
@@ -316,8 +335,8 @@ fn checkpoint_loop(
                     resource_backoff.reset();
                     continue;
                 }
-                Err(Error::ResourceExhausted(message))
-                    if is_retryable_checkpoint_contention(&message)
+                Err(error)
+                    if ApprovalJournal::is_checkpoint_contention(&error)
                         && runtime.require_healthy().is_ok() =>
                 {
                     if stopping {
@@ -331,8 +350,10 @@ fn checkpoint_loop(
                     }
                     continue;
                 }
-                Err(Error::ResourceExhausted(_))
-                    if !stopping && runtime.require_healthy().is_ok() =>
+                Err(error)
+                    if is_checkpoint_backpressure(&error)
+                        && !stopping
+                        && runtime.require_healthy().is_ok() =>
                 {
                     checkpoint_signal.wait_backoff(resource_backoff.next_delay(), false);
                     continue;
@@ -364,6 +385,26 @@ fn checkpoint_loop(
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    #[test]
+    fn checkpoint_retries_only_backpressure() {
+        assert!(is_checkpoint_backpressure(&Error::ResourceExhausted(
+            "memory budget".into()
+        )));
+        assert!(is_checkpoint_backpressure(
+            &Error::segment_reserve_exhausted()
+        ));
+        for error in [
+            Error::ResourceExhausted(ApprovalJournal::CHECKPOINT_UNFIT.into()),
+            Error::from(filesystem::model::Error::Resource),
+            Error::OutcomeUnknown("journal fenced".into()),
+            Error::Io(std::io::Error::other("disk")),
+            Error::Conflict("conflict".into()),
+            Error::Corruption("corrupt".into()),
+        ] {
+            assert!(!is_checkpoint_backpressure(&error), "{error}");
+        }
+    }
 
     #[test]
     fn checkpoint_signal_wait_backoff_wakes_immediately_on_stop() {

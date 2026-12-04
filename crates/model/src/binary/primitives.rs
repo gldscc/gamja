@@ -6,11 +6,7 @@ use crate::{Error, Result};
 /// Byte length of the trailing BLAKE3 checksum in a sealed frame.
 pub const BLAKE3_TRAILER_LEN: usize = 32;
 
-fn corruption(message: &'static str) -> Error {
-    Error::Corruption(message.into())
-}
-
-/// Convert a `usize` wire length to `u8`, failing closed with [`Error::InvalidInput`] on overflow.
+/// Convert a `usize` wire length to `u8`, failing closed with [`Error::InvalidArgument`] on overflow.
 #[inline]
 pub fn checked_u8_len(len: usize, field: &'static str) -> Result<u8> {
     u8::try_from(len).map_err(|_| {
@@ -18,7 +14,7 @@ pub fn checked_u8_len(len: usize, field: &'static str) -> Result<u8> {
     })
 }
 
-/// Convert a `usize` wire length to `u16`, failing closed with [`Error::InvalidInput`] on overflow.
+/// Convert a `usize` wire length to `u16`, failing closed with [`Error::InvalidArgument`] on overflow.
 #[inline]
 pub fn checked_u16_len(len: usize, field: &'static str) -> Result<u16> {
     u16::try_from(len).map_err(|_| {
@@ -29,7 +25,7 @@ pub fn checked_u16_len(len: usize, field: &'static str) -> Result<u16> {
     })
 }
 
-/// Convert a `usize` wire length to `u32`, failing closed with [`Error::InvalidInput`] on overflow.
+/// Convert a `usize` wire length to `u32`, failing closed with [`Error::InvalidArgument`] on overflow.
 #[inline]
 pub fn checked_u32_len(len: usize, field: &'static str) -> Result<u32> {
     u32::try_from(len).map_err(|_| {
@@ -78,17 +74,17 @@ pub fn verify_blake3_frame<'a>(
         .len()
         .checked_add(min_body_len)
         .and_then(|n| n.checked_add(BLAKE3_TRAILER_LEN))
-        .ok_or_else(|| corruption("sealed frame minimum length overflow"))?;
+        .ok_or_else(|| Error::corruption("sealed frame minimum length overflow"))?;
     if bytes.len() < min_len {
-        return Err(corruption("truncated sealed frame payload"));
+        return Err(Error::corruption("truncated sealed frame payload"));
     }
     if &bytes[..magic.len()] != magic {
-        return Err(corruption("invalid sealed frame magic header"));
+        return Err(Error::corruption("invalid sealed frame magic header"));
     }
     let split = bytes.len() - BLAKE3_TRAILER_LEN;
     let (payload, trailer) = bytes.split_at(split);
     if blake3::hash(payload).as_bytes() != trailer {
-        return Err(corruption("sealed frame BLAKE3 checksum mismatch"));
+        return Err(Error::corruption("sealed frame BLAKE3 checksum mismatch"));
     }
     Ok(&payload[magic.len()..])
 }
@@ -97,7 +93,7 @@ pub fn verify_blake3_frame<'a>(
 pub fn read_bytes<const N: usize>(bytes: &[u8]) -> Result<[u8; N]> {
     bytes
         .try_into()
-        .map_err(|_| corruption("unexpected byte slice length"))
+        .map_err(|_| Error::corruption("unexpected byte slice length"))
 }
 
 /// Read a big-endian `u16` from an exact 2-byte slice.
@@ -166,7 +162,7 @@ impl<'a> ByteCursor<'a> {
     /// Consume `len` bytes from the front of the cursor.
     pub fn read_slice(&mut self, len: usize) -> Result<&'a [u8]> {
         let Some((head, rest)) = self.bytes.split_at_checked(len) else {
-            return Err(corruption("truncated encoded payload"));
+            return Err(Error::corruption("truncated encoded payload"));
         };
         self.bytes = rest;
         Ok(head)
@@ -214,13 +210,14 @@ impl<'a> ByteCursor<'a> {
     }
 
     pub fn read_str(&mut self, len: usize) -> Result<&'a str> {
-        std::str::from_utf8(self.read_slice(len)?).map_err(|_| corruption("invalid UTF-8 payload"))
+        std::str::from_utf8(self.read_slice(len)?)
+            .map_err(|_| Error::corruption("invalid UTF-8 payload"))
     }
 
     /// Verify that no trailing bytes remain in the cursor.
     pub fn finish(self) -> Result<()> {
         if !self.bytes.is_empty() {
-            return Err(corruption("trailing bytes in encoded payload"));
+            return Err(Error::corruption("trailing bytes in encoded payload"));
         }
         Ok(())
     }

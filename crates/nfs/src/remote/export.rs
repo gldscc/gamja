@@ -1,14 +1,12 @@
 //! Single-export [`FileSystem`] implementation over `Arc<dyn FilesPort>`.
 
-use super::map_files_error;
 use crate::{
-    filesystem::{FileSystem, PreparedWriteBatch, WriteGroupError, WriteGroupResult},
+    filesystem::{FileSystem, PreparedWriteBatch, WriteGroupResult},
     wire::{NfsError, Result},
 };
 use contracts::files::{
     DirPage, FileAttributes, FileKind, FileSetAttributes, FilesExportInfo, FilesPort,
-    MAX_DIR_PAGE_LIMIT, MAX_WRITE_GROUP_OPS, WriteGroupError as PortWriteGroupError,
-    WritePrecondition, WriteSlice,
+    MAX_DIR_PAGE_LIMIT, MAX_WRITE_GROUP_OPS, WriteGroupError, WritePrecondition, WriteSlice,
 };
 use model::DatasetId;
 use std::{collections::BTreeMap, sync::Arc};
@@ -22,7 +20,7 @@ pub struct RemoteExport {
 impl RemoteExport {
     /// Query `export_info()` once and wrap `port` as an [`FileSystem`].
     pub fn new(port: Arc<dyn FilesPort>) -> Result<Self> {
-        let info = port.export_info().map_err(map_files_error)?;
+        let info = port.export_info()?;
         Ok(Self { port, info })
     }
 
@@ -50,9 +48,8 @@ impl PreparedWriteBatch for RemotePreparedWriteGroup<'_> {
         self: Box<Self>,
         check: &dyn Fn(&FileAttributes) -> Result<()>,
     ) -> Result<Vec<usize>> {
-        self.publish_group(check).map_err(|failure| match failure {
-            WriteGroupError::Rejected { error, .. } | WriteGroupError::Failed(error) => error,
-        })
+        self.publish_group(check)
+            .map_err(WriteGroupError::into_error)
     }
 
     fn publish_group(
@@ -73,7 +70,7 @@ impl PreparedWriteBatch for RemotePreparedWriteGroup<'_> {
                 .getattr(inode)
                 .map_err(|e| WriteGroupError::Rejected {
                     inode,
-                    error: map_files_error(e),
+                    error: e.into(),
                 })?;
             check(&attrs).map_err(|error| WriteGroupError::Rejected { inode, error })?;
             preconditions.insert(
@@ -102,15 +99,7 @@ impl PreparedWriteBatch for RemotePreparedWriteGroup<'_> {
         }
         self.port
             .write_group_slices(&wire_ops[..self.len])
-            .map_err(|failure| match failure {
-                PortWriteGroupError::Rejected { inode, error } => WriteGroupError::Rejected {
-                    inode,
-                    error: map_files_error(error),
-                },
-                PortWriteGroupError::Failed { error } => {
-                    WriteGroupError::Failed(map_files_error(error))
-                }
-            })
+            .map_err(|failure| failure.map_error(NfsError::from))
     }
 }
 
@@ -124,21 +113,21 @@ impl FileSystem for RemoteExport {
     }
 
     fn getattr(&self, inode: u64) -> Result<FileAttributes> {
-        self.port.getattr(inode).map_err(map_files_error)
+        self.port.getattr(inode).map_err(NfsError::from)
     }
 
     fn lookup(&self, directory: u64, name: &str) -> Result<u64> {
-        self.port.lookup(directory, name).map_err(map_files_error)
+        self.port.lookup(directory, name).map_err(NfsError::from)
     }
 
     fn parent(&self, inode: u64) -> Result<u64> {
-        self.port.parent(inode).map_err(map_files_error)
+        self.port.parent(inode).map_err(NfsError::from)
     }
 
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> Result<DirPage> {
         self.port
             .readdir(directory, after_cookie, limit.min(MAX_DIR_PAGE_LIMIT))
-            .map_err(map_files_error)
+            .map_err(NfsError::from)
     }
 
     fn create(
@@ -151,11 +140,11 @@ impl FileSystem for RemoteExport {
     ) -> Result<u64> {
         self.port
             .create(directory, name, kind, attributes, exclusive_verifier)
-            .map_err(map_files_error)
+            .map_err(NfsError::from)
     }
 
     fn remove(&self, directory: u64, name: &str) -> Result<()> {
-        self.port.remove(directory, name).map_err(map_files_error)
+        self.port.remove(directory, name).map_err(NfsError::from)
     }
 
     fn rename(
@@ -167,19 +156,19 @@ impl FileSystem for RemoteExport {
     ) -> Result<()> {
         self.port
             .rename(source_directory, source, target_directory, target)
-            .map_err(map_files_error)
+            .map_err(NfsError::from)
     }
 
     fn read(&self, inode: u64, offset: u64, output: &mut [u8]) -> Result<usize> {
         self.port
             .read(inode, offset, output)
-            .map_err(map_files_error)
+            .map_err(NfsError::from)
     }
 
     fn write(&self, inode: u64, offset: u64, input: &[u8]) -> Result<usize> {
         self.port
             .write(inode, offset, input)
-            .map_err(map_files_error)
+            .map_err(NfsError::from)
     }
 
     fn write_checked(
@@ -192,7 +181,7 @@ impl FileSystem for RemoteExport {
     ) -> Result<usize> {
         self.port
             .write_checked(inode, generation, change, offset, input)
-            .map_err(map_files_error)
+            .map_err(NfsError::from)
     }
 
     fn write_pair(
@@ -220,7 +209,7 @@ impl FileSystem for RemoteExport {
         Some(
             self.port
                 .write_group_slices(&ops)
-                .map_err(|err| map_files_error(err.into_error()))
+                .map_err(|err| NfsError::from(err.into_error()))
                 .and_then(|counts| {
                     counts
                         .try_into()
@@ -256,7 +245,7 @@ impl FileSystem for RemoteExport {
         Some(
             self.port
                 .write_group_slices(&ops[..writes.len()])
-                .map_err(|err| map_files_error(err.into_error())),
+                .map_err(|err| NfsError::from(err.into_error())),
         )
     }
 
@@ -300,32 +289,30 @@ impl FileSystem for RemoteExport {
     }
 
     fn setattr(&self, inode: u64, attributes: &FileSetAttributes) -> Result<()> {
-        self.port
-            .setattr(inode, attributes)
-            .map_err(map_files_error)
+        self.port.setattr(inode, attributes).map_err(NfsError::from)
     }
 
     fn commit(&self, inode: u64, offset: u64, count: u32) -> Result<()> {
         self.port
             .commit(inode, offset, count)
-            .map_err(map_files_error)
+            .map_err(NfsError::from)
     }
 
     fn readlink(&self, inode: u64) -> Result<String> {
-        self.port.readlink(inode).map_err(map_files_error)
+        self.port.readlink(inode).map_err(NfsError::from)
     }
 
     fn link(&self, inode: u64, directory: u64, name: &str) -> Result<()> {
         self.port
             .link(inode, directory, name)
-            .map_err(map_files_error)
+            .map_err(NfsError::from)
     }
 
     fn open(&self, inode: u64) -> Result<()> {
-        self.port.open(inode).map_err(map_files_error)
+        self.port.open(inode).map_err(NfsError::from)
     }
 
     fn close(&self, inode: u64) -> Result<()> {
-        self.port.close(inode).map_err(map_files_error)
+        self.port.close(inode).map_err(NfsError::from)
     }
 }

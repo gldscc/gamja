@@ -1,5 +1,5 @@
 use super::{batch::MAX_BATCH_BLOCKS, *};
-use contracts::files::{FileAttributes, FileKind};
+use contracts::files::{FileAttributes, FileKind, WriteGroupError};
 
 #[derive(Clone, Copy, Default)]
 struct Target {
@@ -20,16 +20,12 @@ pub struct PreparedBatch {
     plan: Box<dyn AtomicBlockPlan>,
 }
 
-/// An inode-specific rejection is issued before the block plan can publish.
-#[derive(Debug)]
-pub enum PreparedGroupError {
-    Rejected { inode: u64, error: Error },
-    Failed(Error),
-}
-
-impl From<Error> for PreparedGroupError {
+/// The single filesystem-error -> write-group classification authority: an unclassified
+/// filesystem error is conservatively [`WriteGroupError::Failed`] (publication may have reached
+/// stable storage). Inode-specific rejections are built explicitly before the block plan publishes.
+impl From<Error> for WriteGroupError<Error> {
     fn from(error: Error) -> Self {
-        Self::Failed(error)
+        Self::Failed { error }
     }
 }
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
@@ -132,11 +128,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         mut check: impl FnMut(&FileAttributes) -> Result<()>,
     ) -> Result<Vec<usize>> {
         self.publish_prepared_group_checked(prepared, |_, attrs| check(attrs))
-            .map_err(|failure| match failure {
-                PreparedGroupError::Rejected { error, .. } | PreparedGroupError::Failed(error) => {
-                    error
-                }
-            })
+            .map_err(WriteGroupError::into_error)
     }
 
     /// The callback runs for each distinct inode before publishing any payload. It must be
@@ -145,7 +137,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         &self,
         mut prepared: PreparedBatch,
         mut check: impl FnMut(u64, &FileAttributes) -> Result<()>,
-    ) -> std::result::Result<Vec<usize>, PreparedGroupError> {
+    ) -> std::result::Result<Vec<usize>, WriteGroupError<Error>> {
         if prepared.dataset != self.dataset
             || prepared.export != self.export_id()?
             || self.database.raw_store().id() != prepared.store
@@ -167,7 +159,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         };
         self.with_cow_barrier(scope, || {
             Ok(
-                (|| -> std::result::Result<Vec<usize>, PreparedGroupError> {
+                (|| -> std::result::Result<Vec<usize>, WriteGroupError<Error>> {
                     prepared.plan.refresh()?;
                     let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
                     let targets = &prepared.targets[..count];
@@ -198,10 +190,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                     {
                         let stages = transaction.open_table(STAGES).map_err(backend)?;
                         for t in first_targets() {
-                            let reject = |error| PreparedGroupError::Rejected {
-                                inode: t.inode,
-                                error,
-                            };
+                            let reject = |error| WriteGroupError::rejected(t.inode, error);
                             let node =
                                 node_in(&transaction, t.inode).map_err(|error| match error {
                                     Error::NotFound | Error::Stale => reject(Error::Stale),

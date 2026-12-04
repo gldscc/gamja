@@ -51,14 +51,17 @@ impl QuorumCoordinator {
             return Err(Error::Conflict(format!(
                 "planned step-down expected_term {expected_term} does not match active primary term {}",
                 self.shared.identity.term
-            )));
+            ).into()));
         }
         let observed = self.current_term();
         if observed > self.shared.identity.term {
-            return Err(Error::Conflict(format!(
-                "Tier 1 primary (term {}) was already deposed by higher term {observed}",
-                self.shared.identity.term
-            )));
+            return Err(Error::Conflict(
+                format!(
+                    "Tier 1 primary (term {}) was already deposed by higher term {observed}",
+                    self.shared.identity.term
+                )
+                .into(),
+            ));
         }
         Ok(())
     }
@@ -71,10 +74,13 @@ impl QuorumCoordinator {
         if self.shared.is_deposed() && lifecycle.in_flight == 0 {
             let current = self.current_term();
             if current > self.shared.identity.term {
-                return Err(Error::Conflict(format!(
-                    "Tier 1 primary (term {}) was already deposed by higher term {current}",
-                    self.shared.identity.term
-                )));
+                return Err(Error::Conflict(
+                    format!(
+                        "Tier 1 primary (term {}) was already deposed by higher term {current}",
+                        self.shared.identity.term
+                    )
+                    .into(),
+                ));
             }
             return Ok(Some((self.shared.identity.term, self.committed_order())));
         }
@@ -135,7 +141,7 @@ impl QuorumCoordinator {
             return Err(Error::Conflict(format!(
                 "Tier 1 primary (term {}) was deposed by higher term {current} during step-down",
                 self.shared.identity.term
-            )));
+            ).into()));
         }
 
         let (last_order, last_term) = {

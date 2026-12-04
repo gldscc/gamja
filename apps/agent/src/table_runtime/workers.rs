@@ -3,15 +3,16 @@
 use super::TableRuntime;
 use contracts::{
     agent::MaintenanceKind,
-    table::{TableSchema, TableStreamRecord},
+    table::{TableConflict, TableSchema, TableStreamRecord},
 };
 use gateway_kit::{ShutdownSignal, SupervisedWorker, TaskSupervisor};
-use model::{Error, Result};
+use model::{Error, ErrorKind, Result};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 use table::workers::{GsiApplier, SpfreshMaintainer, TtlReaper};
+use volume::fault::{RetryClass, retry_class};
 
 const TABLE_WORKER_STATE_BYTES: usize = 4096;
 
@@ -195,13 +196,11 @@ impl TableRuntime {
 
     fn can_mutate(&self) -> Result<()> {
         if self.runtime.is_follower() {
-            return Err(Error::Conflict(
-                "follower replica skips table maintenance".into(),
-            ));
+            return Err(TableConflict::FollowerSkipsMaintenance.into());
         }
         self.runtime.require_healthy()?;
         if self.engine.store().is_fenced() || self.engine.store().is_draining() {
-            return Err(Error::Conflict("store is fenced or draining".into()));
+            return Err(TableConflict::StoreFencedOrDraining.into());
         }
         Ok(())
     }
@@ -230,12 +229,47 @@ where
     Ok(())
 }
 
+/// Whether a background tick failure is skipped without a warning.
+///
+/// Transience comes from the Store's single retry authority
+/// ([`volume::fault::retry_class`]); this site's own policy is that device faults
+/// stay visible in the log even though they are transient, and that the worker's
+/// expected idle states (a follower, fenced or draining Store, a dropped table)
+/// are skipped although retrying them is not what clears them.
 fn is_skippable_worker_err(err: &Error) -> bool {
-    matches!(
-        err,
-        Error::Conflict(_)
-            | Error::ResourceExhausted(_)
-            | Error::OutcomeUnknown(_)
-            | Error::NotFound
-    )
+    match retry_class(err) {
+        RetryClass::Backpressure | RetryClass::Indeterminate => true,
+        RetryClass::DeviceFault => false,
+        RetryClass::Permanent => matches!(err.kind(), ErrorKind::Conflict | ErrorKind::NotFound),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use volume::journal::approval::ApprovalJournal;
+
+    #[test]
+    fn skippable_worker_errors_follow_the_store_retry_authority() {
+        let skipped = [
+            Error::ResourceExhausted("busy".into()),
+            Error::OutcomeUnknown("store fenced".into()),
+            Error::Conflict("follower replica skips table maintenance".into()),
+            Error::NotFound,
+        ];
+        for error in &skipped {
+            assert!(is_skippable_worker_err(error), "{error}");
+        }
+        let logged = [
+            Error::Io(std::io::Error::other("disk")),
+            Error::Corruption("bad page".into()),
+            Error::InvalidArgument("bad".into()),
+            Error::Unauthorized,
+            Error::backend_message("opaque"),
+            Error::ResourceExhausted(ApprovalJournal::CHECKPOINT_UNFIT.into()),
+        ];
+        for error in &logged {
+            assert!(!is_skippable_worker_err(error), "{error}");
+        }
+    }
 }

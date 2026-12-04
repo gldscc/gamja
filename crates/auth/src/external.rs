@@ -39,7 +39,7 @@ impl ExternalAuthState {
                 || value.len() > 256
                 || value.chars().any(char::is_control))
         {
-            return Err(Error::InvalidArgument("invalid admin claim mapping"));
+            return Err(Error::InvalidArgument("invalid admin claim mapping".into()));
         }
         Ok(())
     }
@@ -129,17 +129,19 @@ pub fn parse_saml_idp_metadata_xml(
         &root
     } else {
         find_descendant_local(&root, "EntityDescriptor").ok_or(Error::InvalidArgument(
-            "SAML metadata missing EntityDescriptor",
+            "SAML metadata missing EntityDescriptor".into(),
         ))?
     };
     let entity_id = entity_desc
         .attr("entityID")
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or(Error::InvalidArgument("SAML metadata missing entityID"))?
+        .ok_or(Error::InvalidArgument(
+            "SAML metadata missing entityID".into(),
+        ))?
         .to_owned();
     let idp_sso = find_descendant_local(entity_desc, "IDPSSODescriptor").ok_or(
-        Error::InvalidArgument("SAML metadata missing IDPSSODescriptor"),
+        Error::InvalidArgument("SAML metadata missing IDPSSODescriptor".into()),
     )?;
 
     let mut sso_url: Option<String> = None;
@@ -157,7 +159,7 @@ pub fn parse_saml_idp_metadata_xml(
         }
     }
     let sso_url = sso_url.ok_or(Error::InvalidArgument(
-        "SAML metadata missing SingleSignOnService Location",
+        "SAML metadata missing SingleSignOnService Location".into(),
     ))?;
 
     let cert_b64 = find_descendant_local(idp_sso, "X509Certificate")
@@ -169,7 +171,7 @@ pub fn parse_saml_idp_metadata_xml(
         })
         .filter(|s| !s.is_empty())
         .ok_or(Error::InvalidArgument(
-            "SAML metadata missing X509Certificate",
+            "SAML metadata missing X509Certificate".into(),
         ))?;
 
     let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");

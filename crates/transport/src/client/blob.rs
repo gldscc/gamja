@@ -59,7 +59,7 @@ impl BlobPort for BlobClient {
                 .checked_add(length)
                 .is_none_or(|end| end > receipt.logical_bytes)
         {
-            return Err(Error::InvalidArgument("invalid RPC read range"));
+            return Err(Error::InvalidArgument("invalid RPC read range".into()));
         }
         let mut e = Encoder::request(wire::RANGE);
         e.receipt(receipt);

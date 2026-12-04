@@ -54,7 +54,9 @@ impl Gateway {
                     let mut writer = writer;
                     let result = objects
                         .verified_frames(&object)
-                        .ok_or(model::Error::InvalidArgument("verified source unavailable"))
+                        .ok_or(model::Error::InvalidArgument(
+                            "verified source unavailable".into(),
+                        ))
                         .and_then(|source| {
                             source.get_range_frames(&object, offset, length, &mut writer)
                         });

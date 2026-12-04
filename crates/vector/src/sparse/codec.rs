@@ -34,9 +34,9 @@ fn verify_magic_and_trailer<'a>(
     let mut cur = ByteCursor::new(body);
     let version = cur.read_u32_le()?;
     if version != FORMAT_VERSION {
-        return Err(Error::Corruption(format!(
-            "unsupported sparse codec version {version}"
-        )));
+        return Err(Error::Corruption(
+            format!("unsupported sparse codec version {version}").into(),
+        ));
     }
     Ok(cur)
 }
@@ -44,16 +44,16 @@ fn verify_magic_and_trailer<'a>(
 fn write_block_body(block: &PostingBlock, out: &mut Vec<u8>) -> Result<()> {
     if block.doc_ids.len() != block.weights.len() {
         return Err(Error::InvalidArgument(
-            "posting block doc_ids and weights length mismatch",
+            "posting block doc_ids and weights length mismatch".into(),
         ));
     }
     if block.doc_ids.is_empty() || block.doc_ids.len() > BLOCK_SIZE {
         return Err(Error::InvalidArgument(
-            "posting block length must be in 1..=BLOCK_SIZE",
+            "posting block length must be in 1..=BLOCK_SIZE".into(),
         ));
     }
     let count = u16::try_from(block.doc_ids.len())
-        .map_err(|_| Error::InvalidArgument("posting block count exceeds u16::MAX"))?;
+        .map_err(|_| Error::InvalidArgument("posting block count exceeds u16::MAX".into()))?;
 
     out.extend_from_slice(&block.max_doc_id.to_le_bytes());
     out.extend_from_slice(&block.block_max_score.to_le_bytes());
@@ -66,12 +66,12 @@ fn write_block_body(block: &PostingBlock, out: &mut Vec<u8>) -> Result<()> {
     for (idx, (&doc_id, &w)) in block.doc_ids.iter().zip(block.weights.iter()).enumerate() {
         if idx > 0 && doc_id <= prev {
             return Err(Error::InvalidArgument(
-                "posting block doc_ids must be strictly ascending",
+                "posting block doc_ids must be strictly ascending".into(),
             ));
         }
         if !w.is_finite() || w <= 0.0 {
             return Err(Error::InvalidArgument(
-                "posting block weight must be finite and positive",
+                "posting block weight must be finite and positive".into(),
             ));
         }
         prev = doc_id;
@@ -90,9 +90,9 @@ fn read_block_body(cur: &mut ByteCursor<'_>) -> Result<PostingBlock> {
     let count = cur.read_u16_le()? as usize;
 
     if count == 0 || count > BLOCK_SIZE {
-        return Err(Error::Corruption(format!(
-            "invalid sparse posting block count {count}"
-        )));
+        return Err(Error::Corruption(
+            format!("invalid sparse posting block count {count}").into(),
+        ));
     }
     if !block_max_score.is_finite() || !built_avg_dl.is_finite() || !max_tf.is_finite() {
         return Err(Error::Corruption(
@@ -160,7 +160,7 @@ pub fn decode_posting_block(bytes: &[u8]) -> Result<PostingBlock> {
 /// Encodes a term's [`PostingList`] into deterministic `GJSLST01` bytes suitable for 1-hop extent storage.
 pub fn encode_posting_list(term_id: u32, list: &PostingList) -> Result<Vec<u8>> {
     let block_count = u32::try_from(list.blocks.len())
-        .map_err(|_| Error::InvalidArgument("posting list block count exceeds u32::MAX"))?;
+        .map_err(|_| Error::InvalidArgument("posting list block count exceeds u32::MAX".into()))?;
     seal_blake3_frame_with(&SPARSE_LIST_MAGIC, 4 + 16 + list.blocks.len() * 64, |out| {
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&term_id.to_le_bytes());
@@ -210,9 +210,9 @@ pub fn decode_posting_list(bytes: &[u8]) -> Result<(u32, PostingList)> {
 pub fn encode_wand_index(index: &BlockMaxWandIndex) -> Result<Vec<u8>> {
     index.params.validate()?;
     let doc_count = u32::try_from(index.doc_lens.len())
-        .map_err(|_| Error::InvalidArgument("index doc count exceeds u32::MAX"))?;
+        .map_err(|_| Error::InvalidArgument("index doc count exceeds u32::MAX".into()))?;
     let term_count = u32::try_from(index.lists.len())
-        .map_err(|_| Error::InvalidArgument("index term count exceeds u32::MAX"))?;
+        .map_err(|_| Error::InvalidArgument("index term count exceeds u32::MAX".into()))?;
 
     seal_blake3_frame_with(&SPARSE_INDEX_MAGIC, 56 + index.doc_lens.len() * 12, |out| {
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -231,8 +231,9 @@ pub fn encode_wand_index(index: &BlockMaxWandIndex) -> Result<Vec<u8>> {
         }
 
         for (&term_id, list) in &index.lists {
-            let block_count = u32::try_from(list.blocks.len())
-                .map_err(|_| Error::InvalidArgument("posting list block count exceeds u32::MAX"))?;
+            let block_count = u32::try_from(list.blocks.len()).map_err(|_| {
+                Error::InvalidArgument("posting list block count exceeds u32::MAX".into())
+            })?;
             out.extend_from_slice(&term_id.to_le_bytes());
             out.extend_from_slice(&list.doc_freq.to_le_bytes());
             out.extend_from_slice(&block_count.to_le_bytes());
@@ -252,7 +253,7 @@ pub fn decode_wand_index(bytes: &[u8]) -> Result<BlockMaxWandIndex> {
     let params = Bm25Params { k1, b };
     params
         .validate()
-        .map_err(|e| Error::Corruption(format!("invalid BM25 params in index: {e}")))?;
+        .map_err(|e| Error::Corruption(format!("invalid BM25 params in index: {e}").into()))?;
 
     let total_doc_len = cur.read_u64_le()?;
     let doc_count = cur.read_u32_le()? as usize;
@@ -264,9 +265,9 @@ pub fn decode_wand_index(bytes: &[u8]) -> Result<BlockMaxWandIndex> {
         let doc_id = cur.read_u64_le()?;
         let dl = cur.read_u32_le()?;
         if doc_lens.insert(doc_id, dl).is_some() {
-            return Err(Error::Corruption(format!(
-                "duplicate doc_id {doc_id} in sparse index header"
-            )));
+            return Err(Error::Corruption(
+                format!("duplicate doc_id {doc_id} in sparse index header").into(),
+            ));
         }
         sum_dl = sum_dl.saturating_add(dl as u64);
     }
@@ -310,9 +311,9 @@ pub fn decode_wand_index(bytes: &[u8]) -> Result<BlockMaxWandIndex> {
             .insert(term_id, PostingList { blocks, doc_freq })
             .is_some()
         {
-            return Err(Error::Corruption(format!(
-                "duplicate term_id {term_id} in sparse index"
-            )));
+            return Err(Error::Corruption(
+                format!("duplicate term_id {term_id} in sparse index").into(),
+            ));
         }
     }
     cur.finish()?;

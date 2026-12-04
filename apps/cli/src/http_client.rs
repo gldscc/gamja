@@ -9,8 +9,7 @@ use std::{
     time::Duration,
 };
 use transport::http_client::{
-    Bytes, HttpClient, HttpClientConfig, HttpClientError, HttpRequest, Method, TlsMode,
-    parse_http_url,
+    Bytes, HttpClient, HttpClientConfig, HttpRequest, Method, TlsMode, parse_http_url,
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -50,7 +49,7 @@ pub fn http_request(
 ) -> Result<HttpResponse> {
     let client = cli_http_client()?;
     let method = Method::from_bytes(method.as_bytes())
-        .map_err(|_| Error::InvalidArgument("invalid HTTP method"))?;
+        .map_err(|_| Error::InvalidArgument("invalid HTTP method".into()))?;
     let mut req = HttpRequest::new(method, url)
         .body(Bytes::copy_from_slice(body))
         .timeout(timeout)
@@ -58,12 +57,7 @@ pub fn http_request(
     for &(k, v) in extra_headers {
         req = req.header(k, v)?;
     }
-    let resp = client.send_blocking(req).map_err(|err| match err {
-        HttpClientError::BodyTooLarge(_) => {
-            Error::ResourceExhausted("HTTP response exceeds 4 MiB limit".into())
-        }
-        other => Error::from(other),
-    })?;
+    let resp = client.send_blocking(req)?;
     let headers = resp
         .headers
         .iter()
@@ -82,7 +76,7 @@ pub fn http_post_json<T: Serialize>(
     payload: &T,
     timeout: Duration,
 ) -> Result<HttpResponse> {
-    let bytes = serde_json::to_vec(payload).map_err(|e| Error::Backend(Box::new(e)))?;
+    let bytes = serde_json::to_vec(payload).map_err(Error::backend)?;
     let mut headers = Vec::with_capacity(extra_headers.len() + 1);
     headers.push(("Content-Type", "application/json"));
     headers.extend_from_slice(extra_headers);
@@ -159,9 +153,9 @@ where
     let stream = client.open_blocking_stream(req, read_timeout)?;
     let status = stream.status.as_u16();
     if status != 200 {
-        return Err(Error::Backend(Box::new(std::io::Error::other(format!(
+        return Err(Error::backend_message(format!(
             "SSE endpoint returned HTTP {status}"
-        )))));
+        )));
     }
 
     let mut reader = BufReader::new(stream);
@@ -224,4 +218,43 @@ where
         count += 1;
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn oversized_response_maps_through_transport_error_authority() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0_u8; 1024];
+                let _ = stream.read(&mut buf);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_HTTP_BODY_BYTES + 1
+                );
+                let _ = stream.write_all(head.as_bytes());
+            }
+        });
+        let err = http_request(
+            "GET",
+            &format!("http://{addr}/"),
+            &[],
+            &[],
+            Duration::from_secs(5),
+        )
+        .expect_err("oversized body must be rejected");
+        server.join().expect("server thread");
+        assert!(matches!(err, Error::ResourceExhausted(_)), "{err:?}");
+        assert_eq!(
+            err.message(),
+            Some(format!("HTTP response exceeds {MAX_HTTP_BODY_BYTES} byte limit").as_str())
+        );
+        Ok(())
+    }
 }

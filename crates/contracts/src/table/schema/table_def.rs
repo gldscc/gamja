@@ -71,34 +71,38 @@ impl TableSchema {
 
     fn validate_index_limits(&self) -> Result<()> {
         if self.lsis.len() > MAX_LSIS_PER_TABLE {
-            return Err(Error::InvalidArgument("table exceeds maximum of 5 LSIs"));
+            return Err(Error::InvalidArgument(
+                "table exceeds maximum of 5 LSIs".into(),
+            ));
         }
         if !self.lsis.is_empty() && self.key_schema.sort_key.is_none() {
             return Err(Error::InvalidArgument(
-                "local secondary indexes require a base table sort key",
+                "local secondary indexes require a base table sort key".into(),
             ));
         }
         if self.gsis.len() > MAX_GSIS_PER_TABLE {
-            return Err(Error::InvalidArgument("table exceeds maximum of 20 GSIs"));
+            return Err(Error::InvalidArgument(
+                "table exceeds maximum of 20 GSIs".into(),
+            ));
         }
         if self.vector_indexes.len() > MAX_VECTOR_IDX {
             return Err(Error::InvalidArgument(
-                "table exceeds maximum of 8 vector indexes",
+                "table exceeds maximum of 8 vector indexes".into(),
             ));
         }
         if self.sparse_indexes.len() > MAX_SPARSE_IDX {
             return Err(Error::InvalidArgument(
-                "table exceeds maximum of 8 sparse indexes",
+                "table exceeds maximum of 8 sparse indexes".into(),
             ));
         }
         if self.payload_indexes.len() > MAX_PAYLOAD_IDX {
             return Err(Error::InvalidArgument(
-                "table exceeds maximum of 32 payload indexes",
+                "table exceeds maximum of 32 payload indexes".into(),
             ));
         }
         if self.multi_vector_indexes.len() > MAX_MULTIVEC_IDX {
             return Err(Error::InvalidArgument(
-                "table exceeds maximum of 8 multi-vector indexes",
+                "table exceeds maximum of 8 multi-vector indexes".into(),
             ));
         }
         Ok(())
@@ -121,7 +125,7 @@ impl TableSchema {
             lsi.validate()?;
             if lsi.sort_key.name == self.key_schema.partition_key.name {
                 return Err(Error::InvalidArgument(
-                    "LSI sort key cannot reuse base table partition key",
+                    "LSI sort key cannot reuse base table partition key".into(),
                 ));
             }
             register_unique_index(&mut index_names, lsi.name.as_str())?;
@@ -134,7 +138,7 @@ impl TableSchema {
             vec_idx.validate()?;
             if self.collides_with_primary_key(&vec_idx.vector_attr) {
                 return Err(Error::InvalidArgument(
-                    "vector attribute cannot collide with primary key attributes",
+                    "vector attribute cannot collide with primary key attributes".into(),
                 ));
             }
             register_unique_index(&mut index_names, vec_idx.name.as_str())?;
@@ -143,7 +147,7 @@ impl TableSchema {
             sparse_idx.validate()?;
             if self.collides_with_primary_key(&sparse_idx.attribute) {
                 return Err(Error::InvalidArgument(
-                    "sparse index attribute cannot collide with primary key attributes",
+                    "sparse index attribute cannot collide with primary key attributes".into(),
                 ));
             }
             register_unique_index(&mut index_names, sparse_idx.name.as_str())?;
@@ -156,7 +160,7 @@ impl TableSchema {
             mv_idx.validate()?;
             if self.collides_with_primary_key(&mv_idx.attribute) {
                 return Err(Error::InvalidArgument(
-                    "multi-vector attribute cannot collide with primary key attributes",
+                    "multi-vector attribute cannot collide with primary key attributes".into(),
                 ));
             }
             register_unique_index(&mut index_names, mv_idx.name.as_str())?;
@@ -170,7 +174,9 @@ impl TableSchema {
 
 fn register_unique_index<'a>(index_names: &mut HashSet<&'a str>, name: &'a str) -> Result<()> {
     if !index_names.insert(name) {
-        return Err(Error::InvalidArgument("duplicate index name in table"));
+        return Err(Error::InvalidArgument(
+            "duplicate index name in table".into(),
+        ));
     }
     Ok(())
 }

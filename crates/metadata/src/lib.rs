@@ -1,7 +1,6 @@
 #![forbid(unsafe_code)]
 //! Durable namespace and operation decisions over the native COW store.
 mod database;
-mod error;
 mod format;
 mod namespace;
 mod native;

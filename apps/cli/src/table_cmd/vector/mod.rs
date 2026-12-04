@@ -52,7 +52,7 @@ pub(super) fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputForma
         [sub, table_os, rest @ ..] if sub == "multivec" => {
             cmd_multivec(conn, text(table_os)?, rest, format)
         }
-        _ => Err(Error::InvalidArgument(VECTOR_USAGE)),
+        _ => Err(Error::InvalidArgument(VECTOR_USAGE.into())),
     }
 }
 

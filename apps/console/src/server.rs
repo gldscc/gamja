@@ -53,7 +53,7 @@ where
     Box::pin(async move {
         tokio::task::spawn_blocking(move || {
             let reply = task()?;
-            serde_json::to_vec(&reply).map_err(|e| Error::Backend(Box::new(e)))
+            serde_json::to_vec(&reply).map_err(Error::backend)
         })
         .await
         .map_err(|_| Error::ResourceExhausted(worker_label.into()))?
@@ -110,7 +110,7 @@ impl ConsoleUi for ConsoleApp {
         let admin = Arc::clone(&self.admin);
         spawn_json_blocking("admin op preview worker failed", move || {
             let req: AdminOpPreviewRequest = serde_json::from_slice(&bytes)
-                .map_err(|_| Error::InvalidArgument("invalid admin op preview JSON"))?;
+                .map_err(|_| Error::InvalidArgument("invalid admin op preview JSON".into()))?;
             admin.preview(&actor, &session_id, req)
         })
     }
@@ -124,7 +124,7 @@ impl ConsoleUi for ConsoleApp {
         let admin = Arc::clone(&self.admin);
         spawn_json_blocking("admin op execute worker failed", move || {
             let req: AdminOpExecuteRequest = serde_json::from_slice(&bytes)
-                .map_err(|_| Error::InvalidArgument("invalid admin op execute JSON"))?;
+                .map_err(|_| Error::InvalidArgument("invalid admin op execute JSON".into()))?;
             admin.execute(&actor, &session_id, req)
         })
     }

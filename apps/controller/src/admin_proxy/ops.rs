@@ -38,7 +38,7 @@ fn commit_audited_command(
 fn encode_payload<T: serde::Serialize>(value: &T) -> Result<Option<String>> {
     serde_json::to_string(value)
         .map(Some)
-        .map_err(|e| Error::Backend(Box::new(e)))
+        .map_err(Error::backend)
 }
 
 pub(super) fn handle_issue_join_token(

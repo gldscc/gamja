@@ -158,7 +158,7 @@ impl RegistryStorageLimits {
 fn validate_registry_roles(roles: &[RegistryRole]) -> Result<()> {
     let mut names = BTreeSet::new();
     if roles.len() > 64 {
-        return Err(Error::InvalidArgument("too many registry roles"));
+        return Err(Error::InvalidArgument("too many registry roles".into()));
     }
     for role in roles {
         if role.name.is_empty()
@@ -171,7 +171,7 @@ fn validate_registry_roles(roles: &[RegistryRole]) -> Result<()> {
             || role.repositories.len() > 64
         {
             return Err(Error::InvalidArgument(
-                "invalid or duplicate registry role alias",
+                "invalid or duplicate registry role alias".into(),
             ));
         }
         for grant in &role.repositories {
@@ -183,7 +183,7 @@ fn validate_registry_roles(roles: &[RegistryRole]) -> Result<()> {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"/_.-*?".contains(&b))
             {
                 return Err(Error::InvalidArgument(
-                    "invalid registry repository pattern",
+                    "invalid registry repository pattern".into(),
                 ));
             }
         }
@@ -270,7 +270,8 @@ impl RegistryGatewayConfig {
             path,
             &BASE_SPEC,
             |text| {
-                toml::from_str(text).map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err))
+                toml::from_str(text)
+                    .map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err.into()))
             },
             |_base, _cfg| {},
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
@@ -298,7 +299,7 @@ impl RegistryGatewayConfig {
         }
         if let Some(v) = env.get("GAMJA_REGISTRY_ROLES_JSON") {
             self.roles = serde_json::from_str(&v)
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_REGISTRY_ROLES_JSON"))?;
+                .map_err(|_| Error::InvalidArgument("invalid GAMJA_REGISTRY_ROLES_JSON".into()))?;
         }
         env.set_parsed(
             "GAMJA_REGISTRY_CDC_DEDUP_MIN_BYTES",

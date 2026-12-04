@@ -244,18 +244,10 @@ pub fn isolate_gray_failure_candidates(
             outcome: "ok".into(),
             detail: reason.to_owned(),
         };
-        let committed = consensus
-            .propose(ControllerCommand::SetAgentsState {
-                updates,
-                audit: Some(Box::new(audit)),
-            })
-            .map_err(|e| match e {
-                crate::consensus::ProposeError::Other(err) => err,
-                crate::consensus::ProposeError::NoQuorum(m)
-                | crate::consensus::ProposeError::NotLeader(
-                    contracts::controller::LeaderRedirect { message: m, .. },
-                ) => Error::ResourceExhausted(m),
-            })?;
+        let committed = consensus.propose(ControllerCommand::SetAgentsState {
+            updates,
+            audit: Some(Box::new(audit)),
+        })?;
         let _ = committed.into_result()?;
     }
     if decision.brake_triggered {

@@ -61,7 +61,9 @@ pub(super) fn run(
                 std::cmp::Ordering::Less => left.take(),
                 std::cmp::Ordering::Greater => right.take(),
                 std::cmp::Ordering::Equal => {
-                    return Err(corrupt("new retired marker duplicates existing record"));
+                    return Err(Error::corruption(
+                        "new retired marker duplicates existing record",
+                    ));
                 }
             },
         };
@@ -174,7 +176,7 @@ fn next_kept(
                     .get_mark(&mark::operation(dataset, operation))?
                     .is_none()
                 {
-                    return Err(corrupt("pending/prepared stage not marked"));
+                    return Err(Error::corruption("pending/prepared stage not marked"));
                 }
             }
             _ => {}

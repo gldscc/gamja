@@ -2,13 +2,16 @@
 
 use super::{
     super::{Action, Job, Outcome, Reply, Runtime},
-    PreparedContext, PreparedMutations, PreparedStage, replicate_batch_error,
+    PreparedContext, PreparedMutations, PreparedStage,
 };
 use model::{
     Error, Result,
     io::{self, Class, trace},
 };
-use volume::journal::approval::{BatchItems, BatchOutcomes, BatchPublication, MAX_BATCH, Receipt};
+use volume::{
+    fault::{WritePhase, must_fence},
+    journal::approval::{BatchItems, BatchOutcomes, BatchPublication, MAX_BATCH, Receipt},
+};
 
 impl Runtime {
     pub(super) fn prepare_mutations(
@@ -50,7 +53,9 @@ impl Runtime {
                     prepared.survivor_count += 1;
                 }
                 Err(error) => {
-                    if matches!(error, Error::OutcomeUnknown(_)) {
+                    // Prepare runs before the lane publication is attempted: fence now,
+                    // before any survivor publishes, only when the fence policy says so.
+                    if must_fence(&error, WritePhase::Admission) {
                         publication.fence();
                     }
                     prepared.outcomes[idx] = Some(Err(error));
@@ -145,7 +150,7 @@ pub(super) fn fail_all_mutations(
     for (idx, (receipt, job)) in items.into_iter().enumerate() {
         replies[idx] = Some(job.reply);
         drop(job.queued);
-        batch_outcomes.push((receipt, Err(replicate_batch_error(error))));
+        batch_outcomes.push((receipt, Err(error.duplicate())));
     }
     batch_outcomes
 }

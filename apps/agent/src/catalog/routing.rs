@@ -44,7 +44,7 @@ impl ObjectService for UserObjectRouter {
 
 impl ObjectPublication for UserObjectRouter {
     contracts::delegate_object_publication!(
-        self, dataset => self.route(dataset), "publication unavailable";
+        self, dataset => self.route(dataset), "publication unavailable".into();
         all,
     );
 }
@@ -196,11 +196,11 @@ impl ObjectService for AdmittedObjects {
 
 impl ObjectPublication for AdmittedObjects {
     contracts::delegate_object_publication!(
-        self, dataset => enter self.enter_route(dataset), "publication unavailable";
+        self, dataset => enter self.enter_route(dataset), "publication unavailable".into();
         lookup_publication,
     );
     contracts::delegate_object_publication!(
-        self, dataset, key => enter self.enter_route(dataset), check self.check_key(dataset, key), "publication unavailable";
+        self, dataset, key => enter self.enter_route(dataset), check self.check_key(dataset, key), "publication unavailable".into();
         put_object_once,
     );
 }

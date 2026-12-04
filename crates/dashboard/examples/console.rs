@@ -75,8 +75,8 @@ struct PreviewProvider {
 
 impl Provider for PreviewProvider {
     fn snapshot(&self) -> Result<Snapshot> {
-        let mut snapshot: Snapshot = serde_json::from_str(include_str!("fixtures/overview.json"))
-            .map_err(|e| Error::Backend(Box::new(e)))?;
+        let mut snapshot: Snapshot =
+            serde_json::from_str(include_str!("fixtures/overview.json")).map_err(Error::backend)?;
         snapshot.captured_at_ms = now_ms();
         snapshot.services = vec![Service {
             name: "Console / IAM".into(),
@@ -94,31 +94,31 @@ async fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mut bind: SocketAddr = "127.0.0.1:9797"
         .parse()
-        .map_err(|_| Error::InvalidArgument("invalid default bind address"))?;
+        .map_err(|_| Error::InvalidArgument("invalid default bind address".into()))?;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--bind") => {
                 bind = args
                     .next()
                     .and_then(|s| s.into_string().ok())
-                    .ok_or(Error::InvalidArgument("--bind requires an address"))?
+                    .ok_or(Error::InvalidArgument("--bind requires an address".into()))?
                     .parse()
-                    .map_err(|_| Error::InvalidArgument("invalid bind address"))?
+                    .map_err(|_| Error::InvalidArgument("invalid bind address".into()))?
             }
             _ => {
                 return Err(Error::InvalidArgument(
-                    "usage: console [--bind 127.0.0.1:9797]",
+                    "usage: console [--bind 127.0.0.1:9797]".into(),
                 ));
             }
         }
     }
     if !bind.ip().is_loopback() || bind.port() == 0 {
         return Err(Error::InvalidArgument(
-            "example requires a fixed loopback port",
+            "example requires a fixed loopback port".into(),
         ));
     }
     let password = std::env::var(model::env::CONSOLE_PASSWORD).map_err(|_| {
-        Error::InvalidArgument("set GAMJA_CONSOLE_PASSWORD for this isolated example")
+        Error::InvalidArgument("set GAMJA_CONSOLE_PASSWORD for this isolated example".into())
     })?;
     let provider: Arc<dyn Provider> = Arc::new(PreviewProvider { bind });
     let ui = Dashboard::new(provider, Settings::default()).await?;

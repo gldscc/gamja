@@ -252,14 +252,45 @@ fn sync_parent(path: &Path) -> Result<()> {
         .unwrap_or(Path::new("."));
     model::fs::sync_dir(parent).map_err(error)
 }
-pub(super) fn error(error: model::Error) -> NfsError {
-    NfsError(match error {
-        model::Error::NotFound => NOENT,
-        model::Error::Unauthorized => ACCESS,
-        model::Error::ResourceExhausted(_) => RESOURCE,
-        model::Error::Conflict(_) => STALE_CLIENTID,
-        model::Error::Corruption(_) => SERVERFAULT,
-        model::Error::Io(e) if e.kind() == std::io::ErrorKind::StorageFull => NOSPC,
-        _ => IO,
-    })
+/// Status of a protocol-state store failure.
+///
+/// The store is NFS server state, not a file namespace, so two cases have a
+/// state-specific meaning and are pre-matched: a lost compare-and-swap (any
+/// [`model::Error::Conflict`]) means another server instance advanced the
+/// client records (`NFS4ERR_STALE_CLIENTID`), and corrupt persisted state is a
+/// server fault. Every other error takes the single
+/// [`From<model::Error> for NfsError`] status.
+fn error(error: model::Error) -> NfsError {
+    match error {
+        model::Error::Conflict(_) => NfsError(STALE_CLIENTID),
+        model::Error::Corruption(_) => NfsError(SERVERFAULT),
+        other => other.into(),
+    }
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+    use contracts::files::FilesError;
+
+    #[test]
+    fn state_store_errors_pre_match_cas_and_corruption_then_use_the_authority() {
+        for (store_error, status) in [
+            (model::Error::conflict("revision moved"), STALE_CLIENTID),
+            (model::Error::from(FilesError::Exists), STALE_CLIENTID),
+            (model::Error::corruption("crc"), SERVERFAULT),
+            (model::Error::NotFound, NOENT),
+            (model::Error::Unauthorized, ACCESS),
+            (model::Error::resource_exhausted("quota"), RESOURCE),
+            (model::Error::from(FilesError::NoSpace), NOSPC),
+            (
+                model::Error::Io(std::io::Error::new(std::io::ErrorKind::StorageFull, "full")),
+                NOSPC,
+            ),
+            (model::Error::outcome_unknown("lost"), IO),
+        ] {
+            let label = store_error.to_string();
+            assert_eq!(error(store_error), NfsError(status), "{label}");
+        }
+    }
 }

@@ -27,8 +27,9 @@ pub(crate) const MAX_OBJECT_ACTIVATION_REPLY: usize = RESPONSE_PREFIX_BYTES + 1 
 pub(crate) const MAX_ERROR_REPLY: usize = RESPONSE_PREFIX_BYTES + 1 + 4 + MAX_ERROR;
 
 pub(crate) fn object_owner_epoch(epoch: u64) -> model::Result<std::num::NonZeroU64> {
-    std::num::NonZeroU64::new(epoch)
-        .ok_or(model::Error::InvalidArgument("invalid object owner epoch"))
+    std::num::NonZeroU64::new(epoch).ok_or(model::Error::InvalidArgument(
+        "invalid object owner epoch".into(),
+    ))
 }
 
 pub(crate) const BEGIN: u8 = 1;
@@ -68,7 +69,7 @@ pub(crate) fn terminal_cursor(
     use model::{Error, OperationDecision};
     match decision {
         OperationDecision::Pending(_) => Err(Error::InvalidArgument(
-            "pending decision cannot be acknowledged",
+            "pending decision cannot be acknowledged".into(),
         )),
         OperationDecision::Aborted(request) => {
             request.validate()?;
@@ -81,7 +82,7 @@ pub(crate) fn terminal_cursor(
                 || object.dataset_id != object.receipt.dataset_id
             {
                 return Err(Error::InvalidArgument(
-                    "invalid terminal committed identity",
+                    "invalid terminal committed identity".into(),
                 ));
             }
             Ok((object.dataset_id, object.receipt.operation_id))

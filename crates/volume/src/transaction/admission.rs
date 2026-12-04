@@ -193,7 +193,7 @@ impl Store {
     ) -> Result<Arc<NodeJournalAdmission>> {
         if max_waiters > 1024 || timeout > Duration::from_secs(2) {
             return Err(Error::InvalidArgument(
-                "invalid node journal admission limits",
+                "invalid node journal admission limits".into(),
             ));
         }
         let tracing = model::io::trace::enabled();
@@ -247,7 +247,7 @@ impl Store {
     /// Limit journal actors in a partitioned node without growing the two-slot envelope.
     pub fn limit_journal_slots(&self, appends: usize) -> Result<()> {
         if !(1..=SLOTS).contains(&appends) {
-            return Err(Error::InvalidArgument("invalid journal slot limits"));
+            return Err(Error::InvalidArgument("invalid journal slot limits".into()));
         }
         let mut state = self.journal_state()?;
         if state.journal_appends != 0 || state.journal_waiters != 0 || state.journal_slots.is_some()

@@ -32,7 +32,7 @@ pub(crate) const MAX_READ_INLINE_STREAM_BYTES: u64 =
 
 pub(crate) fn encode_state_key(out: &mut Vec<u8>, key: &str, allow_empty: bool) -> Result<()> {
     if (!allow_empty && key.is_empty()) || key.len() > MAX_STATE_KEY_BYTES {
-        return Err(Error::InvalidArgument("invalid state record key"));
+        return Err(Error::InvalidArgument("invalid state record key".into()));
     }
     let key_len = model::binary::checked_u32_len(key.len(), "state record key")?;
     out.extend_from_slice(&key_len.to_le_bytes());
@@ -43,11 +43,11 @@ pub(crate) fn encode_state_key(out: &mut Vec<u8>, key: &str, allow_empty: bool) 
 pub(crate) fn decode_state_key(bytes: &[u8], pos: &mut usize, allow_empty: bool) -> Result<String> {
     let len = read_u32(bytes, pos)? as usize;
     if (!allow_empty && len == 0) || len > MAX_STATE_KEY_BYTES {
-        return Err(Error::InvalidArgument("invalid state record key"));
+        return Err(Error::InvalidArgument("invalid state record key".into()));
     }
     let slice = take_slice(bytes, pos, len)?;
-    let key =
-        std::str::from_utf8(slice).map_err(|_| Error::InvalidArgument("state key is not UTF-8"))?;
+    let key = std::str::from_utf8(slice)
+        .map_err(|_| Error::InvalidArgument("state key is not UTF-8".into()))?;
     Ok(key.to_owned())
 }
 
@@ -61,7 +61,9 @@ pub(crate) fn encode_request_header(cmd: u8) -> [u8; REQUEST_HEADER_BYTES] {
 
 pub(crate) fn parse_request_header(header: &[u8; REQUEST_HEADER_BYTES]) -> Result<u8> {
     if &header[..8] != REQUEST_MAGIC || model::binary::read_u16_le(&header[8..10])? != VERSION {
-        return Err(Error::InvalidArgument("unsupported RPC request version"));
+        return Err(Error::InvalidArgument(
+            "unsupported RPC request version".into(),
+        ));
     }
     Ok(header[10])
 }
@@ -76,7 +78,7 @@ pub(crate) fn encode_load_request(key: &str) -> Result<Vec<u8>> {
 pub(crate) fn encode_save_prefix(key: &str, value_len: u64) -> Result<Vec<u8>> {
     if value_len > MAX_STATE_BYTES as u64 {
         return Err(Error::InvalidArgument(
-            "protocol record exceeds configured bound",
+            "protocol record exceeds configured bound".into(),
         ));
     }
     let mut out = Vec::with_capacity(REQUEST_HEADER_BYTES + 4 + key.len() + 8);
@@ -99,7 +101,7 @@ pub(crate) fn encode_list_request(
     limit: usize,
 ) -> Result<Vec<u8>> {
     if limit == 0 || limit > MAX_STATE_BATCH {
-        return Err(Error::InvalidArgument("invalid state listing batch"));
+        return Err(Error::InvalidArgument("invalid state listing batch".into()));
     }
     let mut out = Vec::with_capacity(REQUEST_HEADER_BYTES + 32 + prefix.len());
     out.extend_from_slice(&encode_request_header(CMD_LIST));
@@ -121,11 +123,15 @@ pub(crate) fn decode_list_request(bytes: &[u8]) -> Result<(String, Option<String
     let after = match read_u8(bytes, &mut pos)? {
         0 => None,
         1 => Some(decode_state_key(bytes, &mut pos, false)?),
-        _ => return Err(Error::InvalidArgument("invalid state list cursor tag")),
+        _ => {
+            return Err(Error::InvalidArgument(
+                "invalid state list cursor tag".into(),
+            ));
+        }
     };
     let limit = read_u32(bytes, &mut pos)? as usize;
     if limit == 0 || limit > MAX_STATE_BATCH {
-        return Err(Error::InvalidArgument("invalid state listing batch"));
+        return Err(Error::InvalidArgument("invalid state listing batch".into()));
     }
     ensure_eof(bytes, pos)?;
     Ok((prefix, after, limit))
@@ -195,7 +201,9 @@ pub(crate) fn decode_list_response(d: &mut Decoder<'_>) -> Result<StatePage> {
 
 pub(crate) fn encode_apply_request(changes: &[StateMutation]) -> Result<Vec<u8>> {
     if changes.is_empty() || changes.len() > MAX_STATE_MUTATIONS {
-        return Err(Error::InvalidArgument("invalid state mutation batch"));
+        return Err(Error::InvalidArgument(
+            "invalid state mutation batch".into(),
+        ));
     }
     let mut out = Vec::with_capacity(REQUEST_HEADER_BYTES + 64);
     out.extend_from_slice(&encode_request_header(CMD_APPLY));
@@ -216,13 +224,17 @@ pub(crate) fn encode_apply_request(changes: &[StateMutation]) -> Result<Vec<u8>>
             None => out.push(0),
             Some(val) => {
                 if val.len() > MAX_ATOMIC_STATE_BYTES {
-                    return Err(Error::InvalidArgument("atomic state value exceeds 60 KiB"));
+                    return Err(Error::InvalidArgument(
+                        "atomic state value exceeds 60 KiB".into(),
+                    ));
                 }
                 value_bytes = value_bytes
                     .checked_add(val.len())
-                    .ok_or(Error::InvalidArgument("state batch overflow"))?;
+                    .ok_or(Error::InvalidArgument("state batch overflow".into()))?;
                 if value_bytes > 2 * 1024 * 1024 {
-                    return Err(Error::InvalidArgument("atomic state batch exceeds 2 MiB"));
+                    return Err(Error::InvalidArgument(
+                        "atomic state batch exceeds 2 MiB".into(),
+                    ));
                 }
                 let val_len = model::binary::checked_u32_len(val.len(), "atomic state value")?;
                 out.push(1);
@@ -232,7 +244,9 @@ pub(crate) fn encode_apply_request(changes: &[StateMutation]) -> Result<Vec<u8>>
         }
     }
     if out.len() > MAX_APPLY_BODY_BYTES {
-        return Err(Error::InvalidArgument("state apply request exceeds limit"));
+        return Err(Error::InvalidArgument(
+            "state apply request exceeds limit".into(),
+        ));
     }
     Ok(out)
 }
@@ -241,7 +255,9 @@ pub(crate) fn decode_apply_request(bytes: &[u8]) -> Result<Vec<StateMutation>> {
     let mut pos = REQUEST_HEADER_BYTES;
     let count = read_u32(bytes, &mut pos)? as usize;
     if count == 0 || count > MAX_STATE_MUTATIONS {
-        return Err(Error::InvalidArgument("invalid state mutation batch"));
+        return Err(Error::InvalidArgument(
+            "invalid state mutation batch".into(),
+        ));
     }
     let mut changes = Vec::with_capacity(count);
     let mut total_values = 0usize;
@@ -253,24 +269,28 @@ pub(crate) fn decode_apply_request(bytes: &[u8]) -> Result<Vec<StateMutation>> {
             2 => StateCondition::Revision(ChunkId(model::binary::read_bytes(take_slice(
                 bytes, &mut pos, 32,
             )?)?)),
-            _ => return Err(Error::InvalidArgument("invalid state condition tag")),
+            _ => return Err(Error::InvalidArgument("invalid state condition tag".into())),
         };
         let value = match read_u8(bytes, &mut pos)? {
             0 => None,
             1 => {
                 let len = read_u32(bytes, &mut pos)? as usize;
                 if len > MAX_ATOMIC_STATE_BYTES {
-                    return Err(Error::InvalidArgument("atomic state value exceeds 60 KiB"));
+                    return Err(Error::InvalidArgument(
+                        "atomic state value exceeds 60 KiB".into(),
+                    ));
                 }
                 total_values = total_values
                     .checked_add(len)
-                    .ok_or(Error::InvalidArgument("state batch overflow"))?;
+                    .ok_or(Error::InvalidArgument("state batch overflow".into()))?;
                 if total_values > 2 * 1024 * 1024 {
-                    return Err(Error::InvalidArgument("atomic state batch exceeds 2 MiB"));
+                    return Err(Error::InvalidArgument(
+                        "atomic state batch exceeds 2 MiB".into(),
+                    ));
                 }
                 Some(take_slice(bytes, &mut pos, len)?.to_vec())
             }
-            _ => return Err(Error::InvalidArgument("invalid state value tag")),
+            _ => return Err(Error::InvalidArgument("invalid state value tag".into())),
         };
         changes.push(StateMutation {
             key,
@@ -284,7 +304,9 @@ pub(crate) fn decode_apply_request(bytes: &[u8]) -> Result<Vec<StateMutation>> {
 
 pub(crate) fn encode_read_inline_request(keys: &[&str]) -> Result<Vec<u8>> {
     if keys.is_empty() || keys.len() > MAX_STATE_BATCH {
-        return Err(Error::InvalidArgument("invalid state read_inline batch"));
+        return Err(Error::InvalidArgument(
+            "invalid state read_inline batch".into(),
+        ));
     }
     let mut out = Vec::with_capacity(REQUEST_HEADER_BYTES + 4 + keys.len() * 32);
     out.extend_from_slice(&encode_request_header(CMD_READ_INLINE));
@@ -295,7 +317,7 @@ pub(crate) fn encode_read_inline_request(keys: &[&str]) -> Result<Vec<u8>> {
     }
     if out.len() > MAX_MESSAGE {
         return Err(Error::InvalidArgument(
-            "state read_inline request exceeds limit",
+            "state read_inline request exceeds limit".into(),
         ));
     }
     Ok(out)
@@ -305,7 +327,9 @@ pub(crate) fn decode_read_inline_request(bytes: &[u8]) -> Result<Vec<String>> {
     let mut pos = REQUEST_HEADER_BYTES;
     let count = read_u32(bytes, &mut pos)? as usize;
     if count == 0 || count > MAX_STATE_BATCH {
-        return Err(Error::InvalidArgument("invalid state read_inline batch"));
+        return Err(Error::InvalidArgument(
+            "invalid state read_inline batch".into(),
+        ));
     }
     let mut keys = Vec::with_capacity(count);
     for _ in 0..count {
@@ -326,17 +350,17 @@ pub(crate) fn read_u32(bytes: &[u8], pos: &mut usize) -> Result<u32> {
 pub(crate) fn take_slice<'a>(bytes: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8]> {
     let end = pos
         .checked_add(n)
-        .ok_or(Error::InvalidArgument("state RPC field overflow"))?;
+        .ok_or(Error::InvalidArgument("state RPC field overflow".into()))?;
     let slice = bytes
         .get(*pos..end)
-        .ok_or(Error::InvalidArgument("truncated state RPC field"))?;
+        .ok_or(Error::InvalidArgument("truncated state RPC field".into()))?;
     *pos = end;
     Ok(slice)
 }
 
 pub(crate) fn ensure_eof(bytes: &[u8], pos: usize) -> Result<()> {
     if pos != bytes.len() {
-        Err(Error::InvalidArgument("trailing state RPC bytes"))
+        Err(Error::InvalidArgument("trailing state RPC bytes".into()))
     } else {
         Ok(())
     }
@@ -371,7 +395,9 @@ mod tests {
         let mut empty_pos_err = 0;
         assert!(matches!(
             decode_state_key(&empty, &mut empty_pos_err, false),
-            Err(Error::InvalidArgument("invalid state record key"))
+            Err(Error::InvalidArgument(std::borrow::Cow::Borrowed(
+                "invalid state record key"
+            )))
         ));
 
         for bad in [&[0xff, 0xfe][..], &[0xea, 0xb0][..], &[0x80][..]] {
@@ -380,7 +406,7 @@ mod tests {
             let err = decode_state_key(&framed, &mut bad_pos, false).unwrap_err();
             assert!(matches!(
                 err,
-                Error::InvalidArgument("state key is not UTF-8")
+                Error::InvalidArgument(std::borrow::Cow::Borrowed("state key is not UTF-8"))
             ));
         }
     }
@@ -394,7 +420,7 @@ mod tests {
         let err = decode_read_inline_request(&inline_req).unwrap_err();
         assert!(matches!(
             err,
-            Error::InvalidArgument("state key is not UTF-8")
+            Error::InvalidArgument(std::borrow::Cow::Borrowed("state key is not UTF-8"))
         ));
 
         let mut list_req = Vec::new();
@@ -405,7 +431,7 @@ mod tests {
         let err = decode_list_request(&list_req).unwrap_err();
         assert!(matches!(
             err,
-            Error::InvalidArgument("state key is not UTF-8")
+            Error::InvalidArgument(std::borrow::Cow::Borrowed("state key is not UTF-8"))
         ));
     }
 }

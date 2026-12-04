@@ -18,7 +18,9 @@ pub fn encode_batch(batch: &ReplicatedBatch) -> Result<Vec<u8>> {
     for entry in &batch.entries {
         total = total
             .checked_add(40 + 4 + entry.mutation.len() + 4 + 32 + entry.payload.len())
-            .ok_or(Error::InvalidArgument("replicated batch encoding overflow"))?;
+            .ok_or(Error::InvalidArgument(
+                "replicated batch encoding overflow".into(),
+            ))?;
     }
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(&batch.group.0);

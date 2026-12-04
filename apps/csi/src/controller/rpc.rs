@@ -57,7 +57,6 @@ fn capacity(range: Option<&csi::CapacityRange>) -> Result<u64, Status> {
 pub(super) fn backend_status(error: Error) -> Status {
     match error {
         Error::InvalidArgument(reason) => Status::invalid_argument(reason),
-        Error::InvalidInput(reason) => Status::invalid_argument(reason.as_ref()),
         Error::NotFound => Status::not_found("Block resource does not exist"),
         Error::Unauthorized => Status::permission_denied("Block owner rejected the principal"),
         Error::Conflict(_) => Status::failed_precondition(

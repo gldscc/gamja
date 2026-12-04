@@ -13,7 +13,9 @@ impl Quota {
     pub(crate) fn with_used(used: u64, limit: u64) -> model::Result<Self> {
         if used > limit {
             return Err(model::Error::ResourceExhausted(
-                "S3 staging quota already exceeds configured limit".to_owned(),
+                "S3 staging quota already exceeds configured limit"
+                    .to_owned()
+                    .into(),
             ));
         }
         Ok(Self {

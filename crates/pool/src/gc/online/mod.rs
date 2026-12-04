@@ -152,7 +152,9 @@ impl OnlineGcConfig {
             || self.max_probes == 0
             || self.tx_wait_timeout.is_zero()
         {
-            return Err(Error::InvalidArgument("invalid online GC configuration"));
+            return Err(Error::InvalidArgument(
+                "invalid online GC configuration".into(),
+            ));
         }
         self.pin_policy().validate()
     }

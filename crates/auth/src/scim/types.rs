@@ -51,7 +51,9 @@ impl ScimConfig {
                 .as_ref()
                 .is_some_and(|t| t.len() < 16 || t.len() > 256)
         {
-            return Err(Error::InvalidArgument("invalid SCIM configuration bounds"));
+            return Err(Error::InvalidArgument(
+                "invalid SCIM configuration bounds".into(),
+            ));
         }
         Ok(())
     }

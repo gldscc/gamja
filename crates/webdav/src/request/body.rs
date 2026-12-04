@@ -110,7 +110,9 @@ pub(super) async fn validated(
     let (parts, body) = request.into_parts();
     if scope.operation().is_put() {
         if parts.headers.contains_key("content-range") {
-            return Err(Error::InvalidArgument("partial DAV PUT is unsupported"));
+            return Err(Error::InvalidArgument(
+                "partial DAV PUT is unsupported".into(),
+            ));
         }
         let expected = parts
             .headers
@@ -119,7 +121,7 @@ pub(super) async fn validated(
                 v.to_str()
                     .ok()
                     .and_then(|v| v.parse().ok())
-                    .ok_or(Error::InvalidArgument("invalid DAV length"))
+                    .ok_or(Error::InvalidArgument("invalid DAV length".into()))
             })
             .transpose()?;
         let checked = Checked {
@@ -134,7 +136,7 @@ pub(super) async fn validated(
     } else {
         let bytes = streaming::http::collect_limited_body(body, 64 * 1024)
             .await
-            .map_err(|_| Error::InvalidArgument("DAV control body exceeds64KiB"))?;
+            .map_err(|_| Error::InvalidArgument("DAV control body exceeds64KiB".into()))?;
         if bytes
             .windows(9)
             .any(|v| v.eq_ignore_ascii_case(b"<!DOCTYPE"))
@@ -143,7 +145,7 @@ pub(super) async fn validated(
                 .any(|v| v.eq_ignore_ascii_case(b"<!ENTITY"))
         {
             return Err(Error::InvalidArgument(
-                "XML document declarations are forbidden",
+                "XML document declarations are forbidden".into(),
             ));
         }
         let _ = scope.complete_body();

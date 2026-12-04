@@ -1,5 +1,5 @@
 use crate::{
-    AccessGuard, Key, Result, Value,
+    AccessGuard, Error, Key, Result, Value,
     encoding::{self, Kind},
     transaction::Source,
 };
@@ -163,7 +163,7 @@ impl RawRange<'_, '_> {
         let (cursor, inclusive) = match chosen {
             Bound::Included(key) => (key.clone(), true),
             Bound::Excluded(key) => (key.clone(), false),
-            Bound::Unbounded => return Err(encoding::corrupt("unbounded native table cursor")),
+            Bound::Unbounded => return Err(Error::corruption("unbounded native table cursor")),
         };
         if inclusive {
             if self.in_range(cursor.as_slice())

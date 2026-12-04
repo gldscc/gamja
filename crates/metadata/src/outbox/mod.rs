@@ -1,5 +1,5 @@
 //! A bounded durable delivery queue. Operation history is not a startup recovery work list.
-use crate::{MetadataStore, error::*, format::*};
+use crate::{MetadataStore, format::*};
 use contracts::{DecisionOutbox, MAX_DECISION_BATCH, MAX_DECISION_OUTBOX};
 use kv::{ReadTransaction, TableDefinition, WriteTransaction};
 use model::*;
@@ -7,34 +7,30 @@ use std::ops::Bound;
 pub(crate) const OUTBOX: TableDefinition<&[u8], &[u8]> = TableDefinition::new("decision_outbox");
 
 pub(crate) fn verify_schema(tx: &ReadTransaction) -> Result<()> {
-    let system = tx.open_table(SYSTEM).map_err(backend)?;
-    match system
-        .get("decision_outbox_version")
-        .map_err(backend)?
-        .map(|v| v.value())
-    {
-        None => Err(corrupt("missing metadata decision outbox")),
+    let system = tx.open_table(SYSTEM)?;
+    match system.get("decision_outbox_version")?.map(|v| v.value()) {
+        None => Err(Error::corruption("missing metadata decision outbox")),
         Some(1) => {
-            let table = tx.open_table(OUTBOX).map_err(backend)?;
-            if table.len().map_err(backend)? > MAX_DECISION_OUTBOX as u64 {
-                return Err(corrupt("decision outbox exceeds capacity"));
+            let table = tx.open_table(OUTBOX)?;
+            if table.len()? > MAX_DECISION_OUTBOX as u64 {
+                return Err(Error::corruption("decision outbox exceeds capacity"));
             }
             Ok(())
         }
-        Some(_) => Err(corrupt("unsupported decision outbox feature")),
+        Some(_) => Err(Error::corruption("unsupported decision outbox feature")),
     }
 }
 /// Stop new preparations before consuming a client stream while notification capacity is exhausted.
 pub(crate) fn admit_upload(tx: &WriteTransaction<'_>, request: &UploadRequest) -> Result<()> {
-    let table = tx.open_table(OUTBOX).map_err(backend)?;
+    let table = tx.open_table(OUTBOX)?;
     let key = operation_key(request.dataset_id, request.operation_id);
-    if let Some(value) = table.get(key.as_slice()).map_err(backend)? {
+    if let Some(value) = table.get(key.as_slice())? {
         if value.value() != [1] {
-            return Err(corrupt("invalid decision outbox marker"));
+            return Err(Error::corruption("invalid decision outbox marker"));
         }
         return Ok(());
     }
-    if table.len().map_err(backend)? >= MAX_DECISION_OUTBOX as u64 {
+    if table.len()? >= MAX_DECISION_OUTBOX as u64 {
         return Err(Error::ResourceExhausted(
             "terminal decision outbox is full".into(),
         ));
@@ -43,22 +39,22 @@ pub(crate) fn admit_upload(tx: &WriteTransaction<'_>, request: &UploadRequest) -
 }
 pub(crate) fn enqueue(tx: &WriteTransaction<'_>, record: &OperationRecord) -> Result<()> {
     if matches!(record.outcome, Outcome::Pending) {
-        return Err(corrupt("cannot enqueue pending decision"));
+        return Err(Error::corruption("cannot enqueue pending decision"));
     }
-    let mut table = tx.open_table(OUTBOX).map_err(backend)?;
+    let mut table = tx.open_table(OUTBOX)?;
     let key = operation_key(record.request.dataset_id, record.request.operation_id);
-    if let Some(value) = table.get(key.as_slice()).map_err(backend)? {
+    if let Some(value) = table.get(key.as_slice())? {
         if value.value() != [1] {
-            return Err(corrupt("invalid decision outbox marker"));
+            return Err(Error::corruption("invalid decision outbox marker"));
         }
         return Ok(());
     }
-    if table.len().map_err(backend)? >= MAX_DECISION_OUTBOX as u64 {
+    if table.len()? >= MAX_DECISION_OUTBOX as u64 {
         return Err(Error::ResourceExhausted(
             "terminal decision outbox is full".into(),
         ));
     }
-    table.insert(key.as_slice(), &[1][..]).map_err(backend)?;
+    table.insert(key.as_slice(), &[1][..])?;
     Ok(())
 }
 impl DecisionOutbox for MetadataStore {
@@ -69,37 +65,32 @@ impl DecisionOutbox for MetadataStore {
     ) -> Result<Vec<OperationDecision>> {
         if limit == 0 || limit > MAX_DECISION_BATCH {
             return Err(Error::InvalidArgument(
-                "outbox batch must contain 1..=128 entries",
+                "outbox batch must contain 1..=128 entries".into(),
             ));
         }
-        let tx = self.database.begin_read().map_err(backend)?;
-        let queue = tx.open_table(OUTBOX).map_err(backend)?;
-        if queue.len().map_err(backend)? > MAX_DECISION_OUTBOX as u64 {
-            return Err(corrupt("decision outbox exceeds capacity"));
+        let tx = self.database.begin_read()?;
+        let queue = tx.open_table(OUTBOX)?;
+        if queue.len()? > MAX_DECISION_OUTBOX as u64 {
+            return Err(Error::corruption("decision outbox exceeds capacity"));
         }
-        let operations = tx.open_table(OPERATIONS).map_err(backend)?;
+        let operations = tx.open_table(OPERATIONS)?;
         let after = after.map(|(d, o)| operation_key(d, o));
         let lower = after
             .as_ref()
             .map_or(Bound::Unbounded, |key| Bound::Excluded(key.as_slice()));
         let mut result = Vec::with_capacity(limit);
-        for row in queue
-            .range::<&[u8]>((lower, Bound::Unbounded))
-            .map_err(backend)?
-            .take(limit)
-        {
-            let (key, value) = row.map_err(backend)?;
+        for row in queue.range::<&[u8]>((lower, Bound::Unbounded))?.take(limit) {
+            let (key, value) = row?;
             if value.value() != [1] {
-                return Err(corrupt("invalid decision outbox marker"));
+                return Err(Error::corruption("invalid decision outbox marker"));
             }
             let (dataset, operation) = decode_operation_key(key.value())?;
             let value = operations
-                .get(key.value())
-                .map_err(backend)?
-                .ok_or_else(|| corrupt("outbox decision missing operation"))?;
+                .get(key.value())?
+                .ok_or_else(|| Error::corruption("outbox decision missing operation"))?;
             let record = decode_operation(value.value(), dataset, operation)?;
             if matches!(record.outcome, Outcome::Pending) {
-                return Err(corrupt("outbox points to pending operation"));
+                return Err(Error::corruption("outbox points to pending operation"));
             }
             result.push(record.decision()?);
         }
@@ -109,7 +100,7 @@ impl DecisionOutbox for MetadataStore {
         let (dataset, operation) = match decision {
             OperationDecision::Pending(_) => {
                 return Err(Error::InvalidArgument(
-                    "pending decision cannot be acknowledged",
+                    "pending decision cannot be acknowledged".into(),
                 ));
             }
             OperationDecision::Aborted(request) => (request.dataset_id, request.operation_id),
@@ -118,30 +109,27 @@ impl DecisionOutbox for MetadataStore {
             }
         };
         let key = operation_key(dataset, operation);
-        let tx = self.database.begin_write().map_err(backend)?;
+        let tx = self.database.begin_write()?;
         {
-            let operations = tx.open_table(OPERATIONS).map_err(backend)?;
-            let value = operations
-                .get(key.as_slice())
-                .map_err(backend)?
-                .ok_or(Error::NotFound)?;
+            let operations = tx.open_table(OPERATIONS)?;
+            let value = operations.get(key.as_slice())?.ok_or(Error::NotFound)?;
             let record = decode_operation(value.value(), dataset, operation)?;
             if record.decision()? != *decision {
-                return Err(conflict("outbox acknowledgement decision mismatch"));
+                return Err(Error::conflict("outbox acknowledgement decision mismatch"));
             }
         }
         {
-            let mut queue = tx.open_table(OUTBOX).map_err(backend)?;
-            let Some(value) = queue.get(key.as_slice()).map_err(backend)? else {
+            let mut queue = tx.open_table(OUTBOX)?;
+            let Some(value) = queue.get(key.as_slice())? else {
                 return Ok(());
             };
             if value.value() != [1] {
-                return Err(corrupt("invalid decision outbox marker"));
+                return Err(Error::corruption("invalid decision outbox marker"));
             }
             drop(value);
-            queue.remove(key.as_slice()).map_err(backend)?;
+            queue.remove(key.as_slice())?;
         }
-        tx.commit().map_err(unknown_commit)
+        tx.commit()
     }
 }
 
@@ -152,42 +140,43 @@ pub fn visit_snapshot_outbox_receipts(
     emit: &mut dyn FnMut(PreparedReceipt) -> Result<()>,
 ) -> Result<()> {
     let version = tx
-        .open_table(SYSTEM)
-        .map_err(backend)?
-        .get("decision_outbox_version")
-        .map_err(backend)?
+        .open_table(SYSTEM)?
+        .get("decision_outbox_version")?
         .map(|v| v.value());
     if version != Some(1) {
-        return Err(corrupt("unsupported or missing decision outbox feature"));
+        return Err(Error::corruption(
+            "unsupported or missing decision outbox feature",
+        ));
     }
-    let queue = tx.open_table(OUTBOX).map_err(backend)?;
-    if queue.len().map_err(backend)? > MAX_DECISION_OUTBOX as u64 {
-        return Err(corrupt("decision outbox exceeds capacity"));
+    let queue = tx.open_table(OUTBOX)?;
+    if queue.len()? > MAX_DECISION_OUTBOX as u64 {
+        return Err(Error::corruption("decision outbox exceeds capacity"));
     }
-    let operations = tx.open_table(OPERATIONS).map_err(backend)?;
+    let operations = tx.open_table(OPERATIONS)?;
     let mut count = 0u64;
-    for row in queue.iter().map_err(backend)? {
-        let (key, value) = row.map_err(backend)?;
+    for row in queue.iter()? {
+        let (key, value) = row?;
         if value.value() != [1] {
-            return Err(corrupt("invalid decision outbox marker"));
+            return Err(Error::corruption("invalid decision outbox marker"));
         }
         let (dataset, operation) = decode_operation_key(key.value())?;
         let value = operations
-            .get(key.value())
-            .map_err(backend)?
-            .ok_or_else(|| corrupt("outbox points to missing operation"))?;
+            .get(key.value())?
+            .ok_or_else(|| Error::corruption("outbox points to missing operation"))?;
         let record = decode_operation(value.value(), dataset, operation)?;
         match record.outcome {
-            Outcome::Pending => return Err(corrupt("outbox points to pending operation")),
+            Outcome::Pending => {
+                return Err(Error::corruption("outbox points to pending operation"));
+            }
             Outcome::Aborted => {}
             Outcome::Committed { receipt, .. } => emit(receipt)?,
         }
         count = count
             .checked_add(1)
-            .ok_or_else(|| corrupt("outbox count overflow"))?;
+            .ok_or_else(|| Error::corruption("outbox count overflow"))?;
     }
-    if count != queue.len().map_err(backend)? {
-        return Err(corrupt("decision outbox count mismatch"));
+    if count != queue.len()? {
+        return Err(Error::corruption("decision outbox count mismatch"));
     }
     Ok(())
 }

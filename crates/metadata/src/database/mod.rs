@@ -1,5 +1,6 @@
-use crate::{error::*, format::*};
+use crate::format::*;
 use kv::Database;
+use model::Error;
 use model::Result;
 
 pub struct MetadataStore {
@@ -9,28 +10,18 @@ pub struct MetadataStore {
 
 impl MetadataStore {
     pub fn initialize(database: Database) -> Result<Self> {
-        let transaction = database.begin_write().map_err(backend)?;
+        let transaction = database.begin_write()?;
         {
-            let mut system = transaction.open_table(SYSTEM).map_err(backend)?;
-            system
-                .insert("schema_version", SCHEMA_VERSION)
-                .map_err(backend)?;
-            system
-                .insert("decision_outbox_version", 1)
-                .map_err(backend)?;
-            system
-                .insert("object_publication_version", 1)
-                .map_err(backend)?;
+            let mut system = transaction.open_table(SYSTEM)?;
+            system.insert("schema_version", SCHEMA_VERSION)?;
+            system.insert("decision_outbox_version", 1)?;
+            system.insert("object_publication_version", 1)?;
         }
-        transaction.open_table(OPERATIONS).map_err(backend)?;
-        transaction.open_table(OBJECTS).map_err(backend)?;
-        transaction
-            .open_table(crate::outbox::OUTBOX)
-            .map_err(backend)?;
-        transaction
-            .open_table(crate::namespace::publication::PUBLICATIONS)
-            .map_err(backend)?;
-        transaction.commit().map_err(unknown_commit)?;
+        transaction.open_table(OPERATIONS)?;
+        transaction.open_table(OBJECTS)?;
+        transaction.open_table(crate::outbox::OUTBOX)?;
+        transaction.open_table(crate::namespace::publication::PUBLICATIONS)?;
+        transaction.commit()?;
         Ok(Self {
             database,
             allocator: None,
@@ -43,12 +34,12 @@ impl MetadataStore {
             allocator: None,
         };
         if store.schema_version()? != SCHEMA_VERSION {
-            return Err(corrupt("unsupported metadata schema"));
+            return Err(Error::corruption("unsupported metadata schema"));
         }
         {
-            let transaction = store.database.begin_read().map_err(backend)?;
-            transaction.open_table(OPERATIONS).map_err(backend)?;
-            transaction.open_table(OBJECTS).map_err(backend)?;
+            let transaction = store.database.begin_read()?;
+            transaction.open_table(OPERATIONS)?;
+            transaction.open_table(OBJECTS)?;
             crate::outbox::verify_schema(&transaction)?;
             crate::namespace::publication::verify_schema(&transaction)?;
         }
@@ -56,12 +47,11 @@ impl MetadataStore {
     }
 
     pub fn schema_version(&self) -> Result<u64> {
-        let transaction = self.database.begin_read().map_err(backend)?;
-        let table = transaction.open_table(SYSTEM).map_err(backend)?;
+        let transaction = self.database.begin_read()?;
+        let table = transaction.open_table(SYSTEM)?;
         let version = table
-            .get("schema_version")
-            .map_err(backend)?
-            .ok_or_else(|| corrupt("missing metadata schema"))?;
+            .get("schema_version")?
+            .ok_or_else(|| Error::corruption("missing metadata schema"))?;
         Ok(version.value())
     }
 

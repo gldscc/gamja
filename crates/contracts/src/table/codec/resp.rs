@@ -1,6 +1,6 @@
 //! Binary wire encoder and decoder for `TableRpcResponse`.
 
-use super::{Reader, TableRpcResponse, Writer, corrupt};
+use super::{Reader, TableRpcResponse, Writer};
 use crate::table::{
     dto::{
         BatchGetResp, BatchGetTableItems, BatchWriteResp, CdcEventKind, CompactVectorsResp,
@@ -16,6 +16,7 @@ use crate::table::{
     partition::{PartitionDirectorySnapshot, PartitionId, PartitionRange},
     schema::{TableId, TableSchema},
 };
+use model::Error;
 use model::Result;
 
 /// Canonical wire discriminant tags for [`TableRpcResponse`], shared between encoder and decoder.
@@ -92,7 +93,7 @@ impl RespTag {
             17 => Ok(Self::Metrics),
             18 => Ok(Self::HybridQuery),
             19 => Ok(Self::MultiVectorQuery),
-            _ => Err(corrupt("unknown table RPC response tag")),
+            _ => Err(Error::corruption("unknown table RPC response tag")),
         }
     }
 }
@@ -110,7 +111,7 @@ fn cdc_event_kind_from_tag(tag: u8) -> Result<CdcEventKind> {
         0 => Ok(CdcEventKind::Insert),
         1 => Ok(CdcEventKind::Modify),
         2 => Ok(CdcEventKind::Remove),
-        _ => Err(corrupt("unknown CDC event kind tag")),
+        _ => Err(Error::corruption("unknown CDC event kind tag")),
     }
 }
 

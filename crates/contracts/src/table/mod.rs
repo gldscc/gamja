@@ -6,6 +6,7 @@
 
 pub mod branch_rpc;
 pub mod codec;
+pub mod conflict;
 mod dto;
 mod dto_hybrid;
 pub mod expr;
@@ -36,6 +37,11 @@ pub use codec::{
     decode_rpc_response, decode_table_schema, decode_transact_action, encode_attribute_value,
     encode_item_into, encode_partition_directory, encode_partition_range, encode_rpc_request,
     encode_rpc_response, encode_table_schema, encode_transact_action_into,
+};
+pub use conflict::{
+    ConditionCheck, PARTITION_OUT_OF_SPLIT_RANGE, TableConflict, TableConflictReason,
+    branch_not_active, directory_epoch_mismatch_message, is_partition_moved_error,
+    partition_out_of_split_range, table_id_exists_message, table_name_exists_message,
 };
 pub use dto::{
     AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchGetTableItems, BatchGetTableKeys,

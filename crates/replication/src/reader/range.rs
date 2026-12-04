@@ -65,7 +65,7 @@ impl<'a> ErasureReader<'a> {
             .checked_add(length)
             .filter(|&end| end <= manifest.segment_bytes)
             .ok_or(Error::InvalidArgument(
-                "Tier 2 read range exceeds segment_bytes",
+                "Tier 2 read range exceeds segment_bytes".into(),
             ))?;
         if length == 0 {
             return Ok(ReadReport::default());
@@ -202,7 +202,7 @@ impl<'a> ErasureReader<'a> {
             .checked_add(length)
             .filter(|&end| end <= manifest.segment_bytes)
             .ok_or(Error::InvalidArgument(
-                "Tier 2 read range exceeds segment_bytes",
+                "Tier 2 read range exceeds segment_bytes".into(),
             ))?;
         if length == 0 {
             if let Some(expected) = expected_digest

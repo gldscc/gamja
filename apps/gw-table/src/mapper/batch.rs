@@ -8,8 +8,8 @@ use crate::{
         decode_attr_names, decode_item, decode_key, encode_item, encode_key, estimate_item_bytes,
     },
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
-    gateway::gateway_backend::is_partition_retryable_error,
 };
+use contracts::table::is_partition_moved_error;
 use contracts::table::{
     BatchGetReq, BatchGetTableItems, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
     BatchWriteTableOps, PartitionId, TableId, TableKey, TablePort, TableSchema,
@@ -205,7 +205,7 @@ fn execute_batch_get_task(
     };
     match task.port.batch_get(&sub_req) {
         Ok(resp) => Ok(resp.tables),
-        Err(err) if is_partition_retryable_error(&err) => {
+        Err(err) if is_partition_moved_error(&err) => {
             let _ = executor.refresh_directory(task.table_id)?;
             let Some(entry) = sub_req.tables.into_iter().next() else {
                 return Ok(Vec::new());
@@ -474,7 +474,7 @@ mod tests {
     impl TestTablePort for MockBatch {
         fn get_item(&self, _: &GetItemReq) -> ModelResult<GetItemResp> {
             self.get_calls.fetch_add(1, Ordering::Relaxed);
-            Err(ModelError::InvalidArgument("no get_item fallback"))
+            Err(ModelError::InvalidArgument("no get_item fallback".into()))
         }
         fn batch_get(&self, req: &BatchGetReq) -> ModelResult<BatchGetResp> {
             self.bg_calls.fetch_add(1, Ordering::Relaxed);
@@ -482,7 +482,9 @@ mod tests {
                 p.enter_and_wait();
             }
             if self.fail_moved.swap(false, Ordering::AcqRel) {
-                return Err(ModelError::Conflict("partition moved".into()));
+                return Err(ModelError::Conflict(
+                    contracts::table::PARTITION_OUT_OF_SPLIT_RANGE.into(),
+                ));
             }
             let (rows, unp) = (self.rows.lock().unwrap(), self.unp_get.lock().unwrap());
             let tables = req

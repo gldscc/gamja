@@ -58,7 +58,6 @@ pub use server::{
     start_block, start_block_tls, start_controller_tls, start_metadata, start_multiplex,
     start_multiplex_tls, start_objects, start_objects_tls,
 };
-pub use wire::table::{is_partition_moved_error, is_partition_retryable_error};
 
 #[cfg(test)]
 mod tests;

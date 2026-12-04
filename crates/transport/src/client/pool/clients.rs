@@ -68,7 +68,7 @@ impl AgentPool {
         let cfg = self.pool_config();
         if cfg.tls.is_none() && !address.ip().is_loopback() {
             return Err(Error::InvalidArgument(
-                "non-loopback table client endpoint requires mTLS",
+                "non-loopback table client endpoint requires mTLS".into(),
             ));
         }
         TableClient::with_tls_config(cfg.client_config(address), cfg.tls)
@@ -144,8 +144,9 @@ impl AgentPool {
         let Some(bytes) = store.load(QUARANTINE_LIST_KEY)? else {
             return Ok(None);
         };
-        let records: Vec<QuarantinedPrincipal> = serde_json::from_slice(&bytes)
-            .map_err(|_| Error::InvalidArgument("invalid quarantine_list JSON from agent"))?;
+        let records: Vec<QuarantinedPrincipal> = serde_json::from_slice(&bytes).map_err(|_| {
+            Error::InvalidArgument("invalid quarantine_list JSON from agent".into())
+        })?;
         Ok(Some(records))
     }
 

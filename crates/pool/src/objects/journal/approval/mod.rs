@@ -51,7 +51,7 @@ impl Request {
         validate_meta(&metadata)?;
         if dataset == crate::SYSTEM_DATASET {
             return Err(Error::InvalidArgument(
-                "dataset is reserved for protocol state",
+                "dataset is reserved for protocol state".into(),
             ));
         }
         let memory = pool.store.reserve_memory(metadata.capacity())?;
@@ -197,8 +197,8 @@ impl Mutation {
             .collect::<Result<Vec<_>>>()?;
         let cost = checkpoint_cost(pool, &object, &receipt, &frames)?;
         if !cost.fits(pool.store.limits().write_limit()) {
-            return Err(Error::ResourceExhausted(
-                "S3 approval does not fit a checkpoint".into(),
+            return Err(volume::journal::approval::ApprovalJournal::request_unfit(
+                "S3",
             ));
         }
 
@@ -251,13 +251,13 @@ pub fn checkpoint<'store>(
     decision: Decision<'_>,
 ) -> Result<(Transaction<'store>, bool)> {
     if !payload.belongs_to(&pool.store) {
-        return Err(entry::corrupt(
+        return Err(Error::corruption(
             "S3 checkpoint received proof from another Store",
         ));
     }
     let (entry, description) = describe(&pool.store, &payload, record, &decision)?;
     let ObjectReference::Blob(receipt) = &description.object.reference else {
-        return Err(entry::corrupt("S3 approval has no Blob receipt"));
+        return Err(Error::corruption("S3 approval has no Blob receipt"));
     };
     let cost = checkpoint_cost(pool, &description.object, receipt, &description.frames)?;
     if !(tx.write_cost() + cost).fits(tx.limits().write_limit()) {
@@ -267,7 +267,7 @@ pub fn checkpoint<'store>(
     let encoded = pool.blob.restore_encoded(
         receipt,
         &description.frames,
-        |_, _| Err(entry::corrupt("S3 checkpoint requires canonical frames")),
+        |_, _| Err(Error::corruption("S3 checkpoint requires canonical frames")),
         Some(&address),
     )?;
     pool.metadata
@@ -287,10 +287,10 @@ fn describe(
     let entry = Entry::decode_shared(record, decision.mutation)?;
     let description = entry.describe_with(store, |out| payload.read_part(0, out))?;
     let ObjectReference::Blob(receipt) = &description.object.reference else {
-        return Err(entry::corrupt("S3 approval has no Blob identity"));
+        return Err(Error::corruption("S3 approval has no Blob identity"));
     };
     if receipt.operation_id != OperationId(payload.operation_id_for(decision, 0)) {
-        return Err(entry::corrupt(
+        return Err(Error::corruption(
             "S3 approval operation differs from its lane",
         ));
     }

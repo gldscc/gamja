@@ -268,7 +268,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
             let client = Client::load(Path::new(config))?;
             let admin = control::read_token(Path::new(admin))?;
             let record = control::read_file(Path::new(record), 16 * 1024)?;
-            let invalid = |_| Error::InvalidArgument("invalid control topology record");
+            let invalid = |_| Error::InvalidArgument("invalid control topology record".into());
             let request = if op == "register" {
                 Request::Register {
                     owner: serde_json::from_slice(&record).map_err(invalid)?,
@@ -284,7 +284,7 @@ pub fn run(args: &[OsString]) -> Result<()> {
         }
         [op, sub, rest @ ..] if op == "join-token" => run_join_token_cli(sub, rest),
         _ => Err(Error::InvalidArgument(
-            "gamja-controller plan|plan-quorum|plan-stripe <inventory.json> | init <config.json> | check-config <config.json> | serve <config.json> | probe <http://127.0.0.1:9090/readyz|client.json> | register|place <client.json> <record.json> <admin-token-file> | join-token issue|list|revoke ...",
+            "gamja-controller plan|plan-quorum|plan-stripe <inventory.json> | init <config.json> | check-config <config.json> | serve <config.json> | probe <http://127.0.0.1:9090/readyz|client.json> | register|place <client.json> <record.json> <admin-token-file> | join-token issue|list|revoke ...".into(),
         )),
     }
 }
@@ -295,11 +295,11 @@ fn check_config_cli(path: &Path) -> Result<()> {
         vec![single]
     } else {
         serde_json::from_slice(&raw)
-            .map_err(|_| Error::InvalidArgument("invalid controller JSON configuration"))?
+            .map_err(|_| Error::InvalidArgument("invalid controller JSON configuration".into()))?
     };
     if configs.is_empty() {
         return Err(Error::InvalidArgument(
-            "controller configuration array must not be empty",
+            "controller configuration array must not be empty".into(),
         ));
     }
     let cluster_id = &configs[0].cluster_id;
@@ -307,7 +307,7 @@ fn check_config_cli(path: &Path) -> Result<()> {
         cfg.validate()?;
         if &cfg.cluster_id != cluster_id {
             return Err(Error::InvalidArgument(
-                "all controllers in an ensemble must share cluster_id",
+                "all controllers in an ensemble must share cluster_id".into(),
             ));
         }
     }
@@ -324,7 +324,7 @@ fn init_cli(path: &Path) -> Result<()> {
         vec![single]
     } else {
         serde_json::from_slice(&raw)
-            .map_err(|_| Error::InvalidArgument("invalid controller init configuration"))?
+            .map_err(|_| Error::InvalidArgument("invalid controller init configuration".into()))?
     };
     let out = init_cluster(&configs)?;
     let mut pin_hex = String::with_capacity(64);
@@ -342,15 +342,15 @@ fn init_cli(path: &Path) -> Result<()> {
 }
 
 fn run_join_token_cli(sub: &OsString, rest: &[OsString]) -> Result<()> {
-    let sub_str = sub
-        .to_str()
-        .ok_or(Error::InvalidArgument("invalid join-token subcommand"))?;
+    let sub_str = sub.to_str().ok_or(Error::InvalidArgument(
+        "invalid join-token subcommand".into(),
+    ))?;
     match (sub_str, rest) {
         ("issue", [seeds_raw, pki_dir, role_raw, tail @ ..]) => {
             let client = connect_cli_client(seeds_raw, Path::new(pki_dir))?;
             let role: PeerRole = role_raw
                 .to_str()
-                .ok_or(Error::InvalidArgument("invalid role"))?
+                .ok_or(Error::InvalidArgument("invalid role".into()))?
                 .parse()?;
             let node_hint = tail
                 .first()
@@ -362,14 +362,14 @@ fn run_join_token_cli(sub: &OsString, rest: &[OsString]) -> Result<()> {
                 .and_then(|s| s.to_str())
                 .map(|s| s.parse::<u64>())
                 .transpose()
-                .map_err(|_| Error::InvalidArgument("invalid ttl_secs"))?
+                .map_err(|_| Error::InvalidArgument("invalid ttl_secs".into()))?
                 .unwrap_or(3_600);
             let max_uses = tail
                 .get(2)
                 .and_then(|s| s.to_str())
                 .map(|s| s.parse::<u32>())
                 .transpose()
-                .map_err(|_| Error::InvalidArgument("invalid max_uses"))?
+                .map_err(|_| Error::InvalidArgument("invalid max_uses".into()))?
                 .unwrap_or(1);
             let issued = client.issue_join_token(&JoinTokenSpec {
                 role,
@@ -379,7 +379,7 @@ fn run_join_token_cli(sub: &OsString, rest: &[OsString]) -> Result<()> {
             })?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&issued).map_err(|e| Error::Backend(Box::new(e)))?
+                serde_json::to_string_pretty(&issued).map_err(Error::backend)?
             );
             Ok(())
         }
@@ -388,7 +388,7 @@ fn run_join_token_cli(sub: &OsString, rest: &[OsString]) -> Result<()> {
             let list = client.list_join_tokens()?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&list).map_err(|e| Error::Backend(Box::new(e)))?
+                serde_json::to_string_pretty(&list).map_err(Error::backend)?
             );
             Ok(())
         }
@@ -396,7 +396,7 @@ fn run_join_token_cli(sub: &OsString, rest: &[OsString]) -> Result<()> {
             let client = connect_cli_client(seeds_raw, Path::new(pki_dir))?;
             let hex = token_id_hex
                 .to_str()
-                .ok_or(Error::InvalidArgument("invalid token_id hex"))?;
+                .ok_or(Error::InvalidArgument("invalid token_id hex".into()))?;
             let token_id = model::hex::decode_array_lower::<16>(
                 hex,
                 "token_id must be 32 lowercase hex digits",
@@ -406,7 +406,7 @@ fn run_join_token_cli(sub: &OsString, rest: &[OsString]) -> Result<()> {
             Ok(())
         }
         _ => Err(Error::InvalidArgument(
-            "join-token issue <seeds> <pki-dir> <role> [node_hint|-] [ttl_secs] [max_uses] | list <seeds> <pki-dir> | revoke <seeds> <pki-dir> <token_id_hex>",
+            "join-token issue <seeds> <pki-dir> <role> [node_hint|-] [ttl_secs] [max_uses] | list <seeds> <pki-dir> | revoke <seeds> <pki-dir> <token_id_hex>".into(),
         )),
     }
 }
@@ -414,7 +414,7 @@ fn run_join_token_cli(sub: &OsString, rest: &[OsString]) -> Result<()> {
 fn connect_cli_client(seeds_raw: &OsString, pki_dir: &Path) -> Result<ControllerClient> {
     let seeds_str = seeds_raw
         .to_str()
-        .ok_or(Error::InvalidArgument("invalid controller seeds"))?;
+        .ok_or(Error::InvalidArgument("invalid controller seeds".into()))?;
     let seeds = seeds_str
         .split(',')
         .map(|s| s.trim().to_owned())
@@ -426,7 +426,7 @@ fn connect_cli_client(seeds_raw: &OsString, pki_dir: &Path) -> Result<Controller
 fn serve(path: &Path) -> Result<()> {
     let raw = control::read_file(path, 64 * 1024)?;
     let config: ControllerConfig = serde_json::from_slice(&raw)
-        .map_err(|_| Error::InvalidArgument("invalid controller JSON configuration"))?;
+        .map_err(|_| Error::InvalidArgument("invalid controller JSON configuration".into()))?;
     serve_ha(config)
 }
 

@@ -83,7 +83,7 @@ impl Authority {
         mapping.validate()?;
         if !self.with_external_auth(|ext| ext.has_configured_oidc_issuer(&mapping.issuer)) {
             return Err(Error::InvalidArgument(
-                "mapping issuer must match configured OIDC issuer",
+                "mapping issuer must match configured OIDC issuer".into(),
             ));
         }
         let role_arn = mapping.role_arn.clone();
@@ -376,12 +376,14 @@ impl Authority {
             "davcredential" => Kind::DavCredential,
             _ => {
                 return Err(Error::InvalidArgument(
-                    "invalid authority maintenance table",
+                    "invalid authority maintenance table".into(),
                 ));
             }
         };
         if limit == 0 || limit > 128 {
-            return Err(Error::InvalidArgument("maintenance batch must be1..=128"));
+            return Err(Error::InvalidArgument(
+                "maintenance batch must be1..=128".into(),
+            ));
         }
         let page = self
             .list(&format!("auth/v1/{prefix}/"), after, limit)

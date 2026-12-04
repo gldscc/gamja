@@ -26,7 +26,7 @@ impl RemoteRegistryView {
         endpoint: String,
         roles: Vec<RegistryRole>,
     ) -> Result<Arc<Self>> {
-        let bytes = serde_json::to_vec(&roles).map_err(|e| Error::Backend(Box::new(e)))?;
+        let bytes = serde_json::to_vec(&roles).map_err(Error::backend)?;
         let revision = encode_hex(&ChunkId::from_bytes(&bytes).0);
         let cfg = registry::Config::stateless(DatasetId::SYSTEM);
         let console = registry::console::Console::new(objects, records, cfg)?;

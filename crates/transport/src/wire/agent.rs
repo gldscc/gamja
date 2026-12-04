@@ -26,9 +26,11 @@ pub(crate) fn encode_empty_request(cmd: u8) -> Encoder {
 
 pub(crate) fn encode_json_request<T: Serialize>(cmd: u8, payload: &T) -> Result<Encoder> {
     let json = serde_json::to_vec(payload)
-        .map_err(|_| Error::InvalidArgument("failed to encode agent RPC request"))?;
+        .map_err(|_| Error::InvalidArgument("failed to encode agent RPC request".into()))?;
     if json.len() > MAX_MESSAGE - 32 {
-        return Err(Error::InvalidArgument("agent RPC request exceeds limit"));
+        return Err(Error::InvalidArgument(
+            "agent RPC request exceeds limit".into(),
+        ));
     }
     let mut enc = Encoder::request(cmd);
     enc.u32(model::binary::checked_u32_len(
@@ -42,15 +44,17 @@ pub(crate) fn encode_json_request<T: Serialize>(cmd: u8, payload: &T) -> Result<
 pub(crate) fn decode_json_request<T: DeserializeOwned>(d: &mut Decoder<'_>) -> Result<T> {
     let len = d.u32()? as usize;
     if len > MAX_MESSAGE - 32 {
-        return Err(Error::InvalidArgument("agent RPC request exceeds limit"));
+        return Err(Error::InvalidArgument(
+            "agent RPC request exceeds limit".into(),
+        ));
     }
     let raw = d.take(len)?;
     serde_json::from_slice(raw)
-        .map_err(|_| Error::InvalidArgument("invalid agent RPC JSON request"))
+        .map_err(|_| Error::InvalidArgument("invalid agent RPC JSON request".into()))
 }
 
 pub(crate) fn encode_json_response<T: Serialize>(payload: &T) -> Result<Vec<u8>> {
-    let json = serde_json::to_vec(payload).map_err(|e| Error::Backend(Box::new(e)))?;
+    let json = serde_json::to_vec(payload).map_err(Error::backend)?;
     if json.len() > MAX_MESSAGE - 32 {
         return Err(Error::ResourceExhausted(
             "agent RPC response exceeds limit".into(),

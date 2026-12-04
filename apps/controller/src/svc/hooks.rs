@@ -9,7 +9,7 @@ use contracts::events::{
     OutboxEventRecord,
 };
 use gateway_kit::{ShutdownSignal, SupervisedWorker};
-use hooks::{HookDispatcherConfig, HookEngine, HookError};
+use hooks::{HookDispatcherConfig, HookEngine};
 use model::{Error, Result};
 use pki::now_ms;
 use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
@@ -28,7 +28,7 @@ impl ControllerHooks {
             request_timeout: Duration::from_secs(3),
             ..HookDispatcherConfig::default()
         };
-        let engine = HookEngine::new(cfg).map_err(map_hook_error)?;
+        let engine = HookEngine::new(cfg)?;
         Ok(Self { engine })
     }
 
@@ -37,7 +37,7 @@ impl ControllerHooks {
         let mut desired_ids = BTreeSet::new();
         for rec in &stored {
             desired_ids.insert(rec.id.clone());
-            self.engine.upsert_hook(rec).map_err(map_hook_error)?;
+            self.engine.upsert_hook(rec)?;
         }
         for existing in self.engine.list_hooks() {
             if !desired_ids.contains(&existing.id) {
@@ -76,18 +76,16 @@ impl ControllerHooks {
                 }),
             ),
         };
-        let report = self
-            .engine
-            .send_test_event(hook_id, &event)
-            .await
-            .map_err(map_hook_error)?;
+        let report = self.engine.send_test_event(hook_id, &event).await?;
         if report.skipped_circuit_open {
-            return Err(Error::ResourceExhausted(format!(
-                "hook {hook_id} circuit breaker is open"
-            )));
+            return Err(Error::ResourceExhausted(
+                format!("hook {hook_id} circuit breaker is open").into(),
+            ));
         }
         if let Some(dlq_entry) = report.dlq_entry {
-            persist_dlq_entry(consensus, dlq_entry).await?;
+            persist_dlq_entry(consensus, dlq_entry)
+                .await
+                .map_err(after_delivery)?;
         }
         report
             .record
@@ -111,21 +109,20 @@ impl ControllerHooks {
             .iter()
             .any(|e| e.entry_id == entry_id);
         let record = if in_engine {
-            self.engine
-                .replay_dlq(entry_id)
-                .await
-                .map_err(map_hook_error)?
+            self.engine.replay_dlq(entry_id).await?
         } else {
             let report = self
                 .engine
                 .send_test_event(&persisted.hook_id, &persisted.event)
-                .await
-                .map_err(map_hook_error)?;
+                .await?;
             if report.skipped_circuit_open {
-                return Err(Error::ResourceExhausted(format!(
-                    "hook {} circuit breaker is open during DLQ replay",
-                    persisted.hook_id
-                )));
+                return Err(Error::ResourceExhausted(
+                    format!(
+                        "hook {} circuit breaker is open during DLQ replay",
+                        persisted.hook_id
+                    )
+                    .into(),
+                ));
             }
             report
                 .record
@@ -133,7 +130,9 @@ impl ControllerHooks {
         };
 
         if record.status == HookDeliveryStatus::Delivered {
-            remove_dlq_entry(consensus, entry_id.to_owned()).await?;
+            remove_dlq_entry(consensus, entry_id.to_owned())
+                .await
+                .map_err(after_delivery)?;
         } else if record.status == HookDeliveryStatus::DeadLetter {
             let updated = HookDlqEntry {
                 entry_id: persisted.entry_id.clone(),
@@ -147,7 +146,9 @@ impl ControllerHooks {
                 last_http_status: record.http_status,
                 failed_at_ms: record.updated_at_ms,
             };
-            persist_dlq_entry(consensus, updated).await?;
+            persist_dlq_entry(consensus, updated)
+                .await
+                .map_err(after_delivery)?;
         }
         Ok(record)
     }
@@ -245,14 +246,22 @@ pub fn start_outbox_dispatcher(
     })
 }
 
-async fn persist_dlq_entry(consensus: &Arc<ConsensusEngine>, entry: HookDlqEntry) -> Result<()> {
+/// A webhook was already delivered (or dead-lettered) before its DLQ record
+/// was written, so a failure to record it must not read as a clean refusal a
+/// client would replay: that would deliver the event a second time.
+fn after_delivery(err: ProposeError) -> Error {
+    err.after_external_effect().into()
+}
+
+async fn persist_dlq_entry(
+    consensus: &Arc<ConsensusEngine>,
+    entry: HookDlqEntry,
+) -> std::result::Result<(), ProposeError> {
     let consensus = consensus.clone();
     tokio::task::spawn_blocking(move || {
-        let outcome = consensus
-            .propose(ControllerCommand::UpsertHookDlq {
-                entry: Box::new(entry),
-            })
-            .map_err(map_propose_err)?;
+        let outcome = consensus.propose(ControllerCommand::UpsertHookDlq {
+            entry: Box::new(entry),
+        })?;
         let _ = outcome.into_result()?;
         Ok(())
     })
@@ -260,12 +269,13 @@ async fn persist_dlq_entry(consensus: &Arc<ConsensusEngine>, entry: HookDlqEntry
     .map_err(|_| Error::OutcomeUnknown("hook DLQ persist worker failed".into()))?
 }
 
-async fn remove_dlq_entry(consensus: &Arc<ConsensusEngine>, entry_id: String) -> Result<()> {
+async fn remove_dlq_entry(
+    consensus: &Arc<ConsensusEngine>,
+    entry_id: String,
+) -> std::result::Result<(), ProposeError> {
     let consensus = consensus.clone();
     tokio::task::spawn_blocking(move || {
-        let outcome = consensus
-            .propose(ControllerCommand::RemoveHookDlq { entry_id })
-            .map_err(map_propose_err)?;
+        let outcome = consensus.propose(ControllerCommand::RemoveHookDlq { entry_id })?;
         let _ = outcome.into_result()?;
         Ok(())
     })
@@ -273,27 +283,33 @@ async fn remove_dlq_entry(consensus: &Arc<ConsensusEngine>, entry_id: String) ->
     .map_err(|_| Error::OutcomeUnknown("hook DLQ remove worker failed".into()))?
 }
 
-fn map_propose_err(err: ProposeError) -> Error {
-    match err {
-        ProposeError::NotLeader(r) => Error::ResourceExhausted(r.message),
-        ProposeError::NoQuorum(message) => Error::ResourceExhausted(message),
-        ProposeError::Other(e) => e,
-    }
-}
-
-fn map_hook_error(err: HookError) -> Error {
-    match err {
-        HookError::InvalidArgument(msg) => Error::Conflict(msg),
-        HookError::NotFound(_) => Error::NotFound,
-        HookError::CircuitOpen(msg) => Error::ResourceExhausted(msg),
-        HookError::Http(msg) => Error::Backend(Box::new(std::io::Error::other(msg))),
-        HookError::Internal(msg) => Error::OutcomeUnknown(msg),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A DLQ record that cannot be written after the webhook was delivered must
+    /// surface as an unknown outcome, never as a refusal the client replays.
+    #[test]
+    fn dlq_bookkeeping_failure_after_delivery_is_not_replayable() {
+        use contracts::{controller::LeaderRedirect, replication::AuthorityTerm};
+        for refusal in [
+            ProposeError::NotLeader(LeaderRedirect {
+                term: AuthorityTerm(2),
+                leader_id: None,
+                leader_addr: None,
+                message: "controller quorum unavailable: no active leader".into(),
+            }),
+            ProposeError::NoQuorum("controller quorum unavailable".into()),
+            ProposeError::Other(Error::ResourceExhausted("busy".into())),
+        ] {
+            let error = after_delivery(refusal);
+            assert!(matches!(error, Error::OutcomeUnknown(_)), "{error:?}");
+            let resp = crate::api::error_response(error);
+            let reply = transport::http_json::decode_domain_reply(resp.status, &resp.body);
+            assert!(reply.typed);
+            assert!(matches!(reply.error, Error::OutcomeUnknown(_)));
+        }
+    }
 
     #[tokio::test]
     async fn outbox_dispatch_loop_exits_immediately_on_shutdown_and_cancels_inflight() {

@@ -84,9 +84,9 @@ impl ReplicationCluster {
 
         if let Some(higher) = max_higher_term {
             self.fence_local_at_term(higher)?;
-            return Err(Error::Conflict(format!(
-                "parallel promotion superseded by strictly higher term {higher}"
-            )));
+            return Err(Error::Conflict(
+                format!("parallel promotion superseded by strictly higher term {higher}").into(),
+            ));
         }
 
         Ok(confirmed_peers)
@@ -106,7 +106,7 @@ impl ReplicationCluster {
             self.fence_local_at_term(target_term)?;
             return Err(Error::Conflict(format!(
                 "parallel promotion failed closed without quorum ({quorum_confirmed} < {needed_quorum})"
-            )));
+            ).into()));
         }
 
         let mut max_observed_order = local_order;

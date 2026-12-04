@@ -64,7 +64,7 @@ impl MountedOwners {
     ) -> model::Result<Self> {
         if export_id == [0; 16] {
             return Err(Error::InvalidArgument(
-                "mounted export identity must be nonzero",
+                "mounted export identity must be nonzero".into(),
             ));
         }
         let mut identities = BTreeSet::from([export_id]);
@@ -74,20 +74,21 @@ impl MountedOwners {
         for (shard, mount) in mounts {
             if shard.0 == 0 || root.len() == MAX_MOUNTS || component(&mount.name).is_err() {
                 return Err(Error::InvalidArgument(
-                    "invalid NFS mount name, shard or count",
+                    "invalid NFS mount name, shard or count".into(),
                 ));
             }
             let id = mount.owner.export_id();
             if id == [0; 16] || !identities.insert(id) {
                 return Err(Error::InvalidArgument(
-                    "NFS mount identities must be distinct",
+                    "NFS mount identities must be distinct".into(),
                 ));
             }
-            let inode = InodeAddress::encode(shard, mount.owner.root())
-                .map_err(|_| Error::InvalidArgument("NFS mount root exceeds inode layout"))?;
+            let inode = InodeAddress::encode(shard, mount.owner.root()).map_err(|_| {
+                Error::InvalidArgument("NFS mount root exceeds inode layout".into())
+            })?;
             let name: Arc<str> = mount.name.into();
             if names.insert(name.clone(), inode).is_some() {
-                return Err(Error::InvalidArgument("duplicate NFS mount name"));
+                return Err(Error::InvalidArgument("duplicate NFS mount name".into()));
             }
             root.push(RootEntry {
                 name,

@@ -58,7 +58,7 @@ impl Authority {
         body_bytes: &[u8],
     ) -> Result<Response<Full<Bytes>>> {
         let input: ScimUserInput = serde_json::from_slice(body_bytes)
-            .map_err(|_| Error::InvalidArgument("invalid SCIM User JSON"))?;
+            .map_err(|_| Error::InvalidArgument("invalid SCIM User JSON".into()))?;
         validate_scim_text(&input.user_name, 256)?;
         if let Some(ext) = &input.external_id {
             validate_scim_text(ext, 256)?;
@@ -93,7 +93,7 @@ impl Authority {
             .await?
             .ok_or(Error::NotFound)?;
         let input: ScimUserInput = serde_json::from_slice(body_bytes)
-            .map_err(|_| Error::InvalidArgument("invalid SCIM User JSON"))?;
+            .map_err(|_| Error::InvalidArgument("invalid SCIM User JSON".into()))?;
         validate_scim_text(&input.user_name, 256)?;
         let record = input_to_user_record(id.to_owned(), input, crate::now()?)?;
         self.apply(vec![StateMutation {
@@ -118,9 +118,9 @@ impl Authority {
             .await?
             .ok_or(Error::NotFound)?;
         let patch: ScimPatchRequest = serde_json::from_slice(body_bytes)
-            .map_err(|_| Error::InvalidArgument("invalid SCIM PatchOp JSON"))?;
+            .map_err(|_| Error::InvalidArgument("invalid SCIM PatchOp JSON".into()))?;
         if !patch.schemas.is_empty() && !patch.schemas.iter().any(|s| s == SCIM_SCHEMA_PATCH) {
-            return Err(Error::InvalidArgument("invalid SCIM PatchOp schema"));
+            return Err(Error::InvalidArgument("invalid SCIM PatchOp schema".into()));
         }
         for op in patch.operations {
             let kind = op.op.to_ascii_lowercase();
@@ -157,13 +157,13 @@ impl Authority {
                     record.active = op
                         .value
                         .as_bool()
-                        .ok_or(Error::InvalidArgument("active must be boolean"))?;
+                        .ok_or(Error::InvalidArgument("active must be boolean".into()))?;
                 }
                 ("replace" | "add", "displayName") => {
                     let s = op
                         .value
                         .as_str()
-                        .ok_or(Error::InvalidArgument("invalid displayName"))?;
+                        .ok_or(Error::InvalidArgument("invalid displayName".into()))?;
                     validate_scim_text(s, 256)?;
                     record.display_name = Some(s.to_owned());
                 }
@@ -193,7 +193,7 @@ impl Authority {
                 ("remove", "roles") => record.roles.clear(),
                 _ => {
                     return Err(Error::InvalidArgument(
-                        "unsupported SCIM user patch operation",
+                        "unsupported SCIM user patch operation".into(),
                     ));
                 }
             }

@@ -1,9 +1,10 @@
 //! Physical reachability of native Blob records in a frozen Volume tree.
 use super::{
     NativeBlob,
-    format::{Locator, SharedManifest, corrupt},
+    format::{Locator, SharedManifest},
     keys,
 };
+use model::Error;
 use model::Result;
 use volume::{Address, page::PageRead, tree::Tree};
 
@@ -26,7 +27,8 @@ pub(crate) fn visit_checked(
         tree.visit_prefix_value_headers(reader, &keys::kind_prefix(kind), |key, _, inline| {
             check()?;
             // Both reference-bearing record formats fit in an inline leaf value.
-            let value = inline.ok_or_else(|| corrupt("external native Blob reference record"))?;
+            let value =
+                inline.ok_or_else(|| Error::corruption("external native Blob reference record"))?;
             if let Some((address, bytes)) = NativeBlob::payload_reference(key, value)? {
                 emit(address, bytes)?;
             }

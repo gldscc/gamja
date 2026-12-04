@@ -15,14 +15,14 @@ pub struct PublishedOwner {
 impl PublishedOwner {
     pub fn new(source: [u8; 16], epoch: u64, destination: [u8; 16]) -> Result<Self> {
         if source == [0; 16] || destination == [0; 16] || epoch == 0 {
-            return Err(Error::InvalidArgument("invalid owner publication"));
+            return Err(Error::InvalidArgument("invalid owner publication".into()));
         }
         Ok(Self {
             source,
             destination,
             epoch: epoch
                 .checked_add(1)
-                .ok_or(Error::InvalidArgument("owner epoch exhausted"))?,
+                .ok_or(Error::InvalidArgument("owner epoch exhausted".into()))?,
         })
     }
 

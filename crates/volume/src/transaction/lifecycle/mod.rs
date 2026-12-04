@@ -95,7 +95,7 @@ impl Store {
         }
         let deadline = Instant::now()
             .checked_add(mark_time)
-            .ok_or(Error::InvalidArgument("mark deadline overflow"))?;
+            .ok_or(Error::InvalidArgument("mark deadline overflow".into()))?;
         let expired = std::cell::Cell::new(false);
         let check = || {
             if Instant::now() >= deadline {
@@ -167,7 +167,9 @@ impl Store {
         let mut admission = self.inner.lock_admission()?;
         if !admission.draining || !admission.is_idle() {
             return Err(Error::ResourceExhausted(
-                "device maintenance requires a fully drained Store".to_owned(),
+                "device maintenance requires a fully drained Store"
+                    .to_owned()
+                    .into(),
             ));
         }
         if self.is_fenced() {
@@ -223,7 +225,9 @@ impl Store {
         if payload_changed {
             self.inner.fenced.store(true, Ordering::Release);
             return Err(Error::OutcomeUnknown(
-                "geometry maintenance changed acknowledged payload identity/bounds".to_owned(),
+                "geometry maintenance changed acknowledged payload identity/bounds"
+                    .to_owned()
+                    .into(),
             ));
         }
         let discarded = group.stats().devices.iter().any(|device| {
@@ -237,7 +241,9 @@ impl Store {
         self.inner.cache.clear();
         if discarded && result.is_ok() {
             return Err(Error::Conflict(
-                "geometry maintenance cannot acknowledge uncommitted payloads".to_owned(),
+                "geometry maintenance cannot acknowledge uncommitted payloads"
+                    .to_owned()
+                    .into(),
             ));
         }
         result
@@ -269,7 +275,7 @@ impl Store {
     pub fn drain(&self, timeout: Duration) -> Result<u64> {
         let deadline = Instant::now()
             .checked_add(timeout)
-            .ok_or(Error::InvalidArgument("drain timeout overflow"))?;
+            .ok_or(Error::InvalidArgument("drain timeout overflow".into()))?;
         let mut admission = self.inner.lock_admission()?;
         admission.set_draining();
         self.inner.changed.notify_all();
@@ -284,7 +290,8 @@ impl Store {
             if remaining.is_zero() {
                 return Err(Error::ResourceExhausted(
                     "drain timed out waiting for Store activity; admission remains closed"
-                        .to_owned(),
+                        .to_owned()
+                        .into(),
                 ));
             }
             let waited = admission

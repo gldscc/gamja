@@ -4,7 +4,7 @@ use contracts::files::FileKind;
 use contracts::{BlobPort, MAX_OBJECT_BATCH, NamespacePort, ObjectService};
 use model::{Error, ObjectPage, Result};
 
-use crate::{FileObjects, map_error};
+use crate::{FileObjects, object_error};
 
 mod native;
 
@@ -29,7 +29,9 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
             || prefix.contains('\0')
             || after.is_some_and(|after| after.len() > 4096)
         {
-            return Err(Error::InvalidArgument("invalid shared object list bounds"));
+            return Err(Error::InvalidArgument(
+                "invalid shared object list bounds".into(),
+            ));
         }
         if let Some(page) = self.list_native(prefix, after, limit)? {
             return Ok(page);
@@ -49,14 +51,16 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
             let page = self
                 .filesystem
                 .readdir(frame.inode, frame.cookie, 1)
-                .map_err(map_error)?;
+                .map_err(object_error)?;
             let Some(entry) = page.entries.into_iter().next() else {
                 stack.pop();
                 continue;
             };
             if entry.cookie <= frame.cookie {
                 return Err(Error::Corruption(
-                    "non-progressing filesystem directory cookie".to_owned(),
+                    "non-progressing filesystem directory cookie"
+                        .to_owned()
+                        .into(),
                 ));
             }
             frame.cookie = entry.cookie;
@@ -72,7 +76,7 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
                 Err(filesystem::model::Error::NotFound | filesystem::model::Error::Stale) => {
                     continue;
                 }
-                Err(error) => return Err(map_error(error)),
+                Err(error) => return Err(object_error(error)),
             };
             if attributes.kind == FileKind::Directory {
                 if path.starts_with(prefix)
@@ -110,7 +114,7 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
                 Ok(object) => objects.push(object),
                 Err(Error::NotFound | Error::Conflict(_)) => {
                     return Err(Error::Conflict(
-                        "namespace changed while listing objects".to_owned(),
+                        "namespace changed while listing objects".into(),
                     ));
                 }
                 Err(error) => return Err(error),

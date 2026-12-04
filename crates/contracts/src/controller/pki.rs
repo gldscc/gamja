@@ -10,7 +10,7 @@ use std::{fmt, net::IpAddr};
 fn validate_sans(dns_names: &[String], ip_addrs: &[String]) -> Result<()> {
     if dns_names.len() > MAX_CERT_DNS_SANS || ip_addrs.len() > MAX_CERT_IP_SANS {
         return Err(Error::InvalidArgument(
-            "certificate SAN count exceeds allowed bound",
+            "certificate SAN count exceeds allowed bound".into(),
         ));
     }
     for dns in dns_names {
@@ -22,12 +22,12 @@ fn validate_sans(dns_names: &[String], ip_addrs: &[String]) -> Result<()> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
         {
-            return Err(Error::InvalidArgument("invalid DNS SAN entry"));
+            return Err(Error::InvalidArgument("invalid DNS SAN entry".into()));
         }
     }
     for ip in ip_addrs {
         ip.parse::<IpAddr>()
-            .map_err(|_| Error::InvalidArgument("invalid IP SAN entry"))?;
+            .map_err(|_| Error::InvalidArgument("invalid IP SAN entry".into()))?;
     }
     Ok(())
 }
@@ -35,12 +35,12 @@ fn validate_sans(dns_names: &[String], ip_addrs: &[String]) -> Result<()> {
 fn validate_pubkey_and_pop(pubkey_sec1: &[u8], pop_signature: &[u8]) -> Result<()> {
     if pubkey_sec1.len() != P256_UNCOMPRESSED_PUBKEY_LEN || pubkey_sec1[0] != 0x04 {
         return Err(Error::InvalidArgument(
-            "public key must be a 65-byte uncompressed P-256 SEC1 point",
+            "public key must be a 65-byte uncompressed P-256 SEC1 point".into(),
         ));
     }
     if pop_signature.is_empty() || pop_signature.len() > MAX_ECDSA_P256_SIG_LEN {
         return Err(Error::InvalidArgument(
-            "proof-of-possession signature length out of bounds",
+            "proof-of-possession signature length out of bounds".into(),
         ));
     }
     Ok(())
@@ -84,7 +84,7 @@ impl EnrollRequest {
     pub fn validate(&self) -> Result<()> {
         if self.token_id == [0; 16] || self.secret == [0; 16] {
             return Err(Error::InvalidArgument(
-                "join token ID and secret must be nonzero",
+                "join token ID and secret must be nonzero".into(),
             ));
         }
         validate_node_id(&self.node_id)?;
@@ -170,12 +170,12 @@ impl JoinTokenSpec {
     pub fn validate(&self) -> Result<()> {
         if self.ttl_secs == 0 || self.ttl_secs > MAX_JOIN_TOKEN_TTL_SECS {
             return Err(Error::InvalidArgument(
-                "join token ttl_secs outside 1..=604800s bound",
+                "join token ttl_secs outside 1..=604800s bound".into(),
             ));
         }
         if self.max_uses == 0 || self.max_uses > MAX_JOIN_TOKEN_USES {
             return Err(Error::InvalidArgument(
-                "join token max_uses outside 1..=64 bound",
+                "join token max_uses outside 1..=64 bound".into(),
             ));
         }
         if let Some(hint) = &self.node_hint {
@@ -230,7 +230,9 @@ pub struct RevokeJoinTokenRequest {
 impl RevokeJoinTokenRequest {
     pub fn validate(&self) -> Result<()> {
         if self.token_id == [0; 16] {
-            return Err(Error::InvalidArgument("join token ID must be nonzero"));
+            return Err(Error::InvalidArgument(
+                "join token ID must be nonzero".into(),
+            ));
         }
         Ok(())
     }

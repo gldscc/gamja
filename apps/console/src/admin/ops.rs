@@ -440,7 +440,7 @@ impl ConsoleAdminOp {
             },
             Self::TableSplitPartition { .. } | Self::TableCompactVectors { .. } => {
                 return Err(Error::InvalidArgument(
-                    "table operations dispatch directly via controller table API",
+                    "table operations dispatch directly via controller table API".into(),
                 ));
             }
         };
@@ -449,7 +449,7 @@ impl ConsoleAdminOp {
     }
 
     pub(crate) fn canonical_sha256_hex(&self) -> Result<String> {
-        let bytes = serde_json::to_vec(self).map_err(|e| Error::Backend(Box::new(e)))?;
+        let bytes = serde_json::to_vec(self).map_err(Error::backend)?;
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
         Ok(encode_hex(&digest))
     }

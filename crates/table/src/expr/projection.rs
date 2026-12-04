@@ -69,7 +69,7 @@ fn insert_projected_top(
     };
     let PathSegment::Attr(name) = first else {
         return Err(Error::InvalidArgument(
-            "projected path must begin with an attribute name",
+            "projected path must begin with an attribute name".into(),
         ));
     };
     if rest.is_empty() {
@@ -115,7 +115,7 @@ fn insert_projected_node(
             }
         }
         _ => Err(Error::InvalidArgument(
-            "conflicting path types in projection expression",
+            "conflicting path types in projection expression".into(),
         )),
     }
 }

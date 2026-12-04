@@ -512,7 +512,7 @@ fn commit_native_object_rolls_back_on_callback_error_and_rejects_foreign_owner()
                 &[],
                 |tx| {
                     tx.with_native(|raw| blob.prepare_encoded_in(raw, &encoded))?;
-                    Err(Error::InvalidArgument("stop"))
+                    Err(Error::InvalidArgument("stop".into()))
                 }
             )
             .is_err()

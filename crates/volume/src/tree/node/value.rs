@@ -1,10 +1,11 @@
 use super::{INLINE, InlineBytes};
+use crate::Error;
 use crate::{
     Address, PAGE_BYTES, Result,
     page::{PageRead, PageWrite},
     tree::{
         MAX_VALUE_BYTES,
-        codec::{self, Decoder, corrupt},
+        codec::{self, Decoder},
         overflow,
     },
 };
@@ -70,7 +71,7 @@ impl<'a> ValueRef<'a> {
         let tag = d.u8()?;
         let length = d.u32()? as usize;
         if length > MAX_VALUE_BYTES {
-            return Err(corrupt("tree value exceeds limit"));
+            return Err(Error::corruption("tree value exceeds limit"));
         }
         match tag {
             0 if length <= INLINE => Ok(Self::Inline(d.take(length)?)),
@@ -82,7 +83,7 @@ impl<'a> ValueRef<'a> {
                 page: d.address()?,
                 digest: model::binary::read_bytes(d.take(32)?)?,
             }),
-            _ => Err(corrupt("invalid value storage tag or length")),
+            _ => Err(Error::corruption("invalid value storage tag or length")),
         }
     }
     pub fn owned(self) -> Value {
@@ -184,7 +185,7 @@ fn read_packed<R: PageRead + ?Sized>(
     codec::address(page)?;
     let bytes = reader.read_page(page)?;
     if blake3::hash(&bytes).as_bytes() != digest {
-        return Err(corrupt("packed tree value checksum mismatch"));
+        return Err(Error::corruption("packed tree value checksum mismatch"));
     }
     Ok(bytes)
 }
@@ -210,7 +211,7 @@ mod tests {
         let mut out = Vec::new();
         assert!(matches!(
             ext.encode(&mut out),
-            Err(crate::Error::InvalidInput(_))
+            Err(crate::Error::InvalidArgument(_))
         ));
     }
 }

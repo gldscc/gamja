@@ -178,7 +178,9 @@ struct Schedule<F, D, const SLOTS: usize> {
 impl<F, D, const SLOTS: usize> Schedule<F, D, SLOTS> {
     fn new(last_sequence: u64) -> Result<Self> {
         if !(1..=64).contains(&SLOTS) {
-            return Err(Error::InvalidArgument("approval slots must be in 1..=64"));
+            return Err(Error::InvalidArgument(
+                "approval slots must be in 1..=64".into(),
+            ));
         }
         Ok(Self {
             identity: super::next_owner()?,
@@ -419,7 +421,7 @@ fn check_footprint<R: Ord>(accesses: &[Access<R>]) -> Result<()> {
             });
     if !canonical {
         return Err(Error::InvalidArgument(
-            "approval footprint is not canonical",
+            "approval footprint is not canonical".into(),
         ));
     }
     Ok(())

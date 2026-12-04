@@ -98,7 +98,7 @@ impl ControllerStore {
         batch.validate()?;
         if batch.group != self.group_id {
             return Err(Error::InvalidArgument(
-                "replicated batch belongs to another controller group",
+                "replicated batch belongs to another controller group".into(),
             ));
         }
 
@@ -231,7 +231,7 @@ impl ControllerStore {
     pub fn handle_fetch_log(&self, req: FetchLogRequest) -> Result<FetchLogReply> {
         req.validate()?;
         if req.group != self.group_id {
-            return Err(Error::InvalidArgument("FetchLog group mismatch"));
+            return Err(Error::InvalidArgument("FetchLog group mismatch".into()));
         }
         let guard = self.lock_inner()?;
         if req.min_term.0 > guard.meta.current_term {

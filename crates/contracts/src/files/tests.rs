@@ -529,3 +529,196 @@ fn read_only_files_port_and_composed_segregated_port_work_with_delegation_macros
     );
     assert_eq!(FilesTreePort::tree_epoch(&*bridged).unwrap(), 55);
 }
+
+#[test]
+fn files_error_model_mapping_round_trips_every_lossless_kind() {
+    let lossless = [
+        FilesError::NotFound,
+        FilesError::Exists,
+        FilesError::NotDirectory,
+        FilesError::IsDirectory,
+        FilesError::NotEmpty,
+        FilesError::Stale,
+        FilesError::invalid("bad name"),
+        FilesError::Access,
+        FilesError::NoSpace,
+        FilesError::resource("inode limit"),
+        FilesError::conflict("version changed"),
+        FilesError::io("disk"),
+    ];
+    for error in lossless {
+        let model = model::Error::from(error.clone());
+        assert_eq!(FilesError::from(model), error);
+    }
+    for (lossy, back) in [
+        (FilesError::Permission, FilesError::Access),
+        (FilesError::ReadOnly, FilesError::Access),
+    ] {
+        assert_eq!(FilesError::from(model::Error::from(lossy)), back);
+    }
+}
+
+#[test]
+fn files_error_model_mapping_preserves_kinds_and_messages() {
+    use model::{Error, ErrorKind};
+    let cases = [
+        (FilesError::NotFound, ErrorKind::NotFound, None),
+        (
+            FilesError::Exists,
+            ErrorKind::Conflict,
+            Some(FilesError::EXISTS_MESSAGE),
+        ),
+        (
+            FilesError::NotEmpty,
+            ErrorKind::Conflict,
+            Some(FilesError::NOT_EMPTY_MESSAGE),
+        ),
+        (
+            FilesError::Stale,
+            ErrorKind::Conflict,
+            Some(FilesError::STALE_MESSAGE),
+        ),
+        (
+            FilesError::conflict("raced"),
+            ErrorKind::Conflict,
+            Some("raced"),
+        ),
+        (
+            FilesError::NotDirectory,
+            ErrorKind::InvalidArgument,
+            Some(FilesError::NOT_DIRECTORY_MESSAGE),
+        ),
+        (
+            FilesError::IsDirectory,
+            ErrorKind::InvalidArgument,
+            Some(FilesError::IS_DIRECTORY_MESSAGE),
+        ),
+        (
+            FilesError::invalid("bad"),
+            ErrorKind::InvalidArgument,
+            Some("bad"),
+        ),
+        (FilesError::Permission, ErrorKind::Unauthorized, None),
+        (FilesError::Access, ErrorKind::Unauthorized, None),
+        (FilesError::ReadOnly, ErrorKind::Unauthorized, None),
+        (
+            FilesError::NoSpace,
+            ErrorKind::ResourceExhausted,
+            Some(FilesError::NO_SPACE_MESSAGE),
+        ),
+        (
+            FilesError::resource("quota"),
+            ErrorKind::ResourceExhausted,
+            Some("quota"),
+        ),
+        (FilesError::io("disk"), ErrorKind::Io, None),
+    ];
+    for (files, kind, message) in cases {
+        let error = Error::from(files);
+        assert_eq!(error.kind(), kind);
+        assert_eq!(error.message(), message);
+    }
+    assert_eq!(
+        FilesError::from(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            "full"
+        ))),
+        FilesError::NoSpace
+    );
+    assert_eq!(
+        FilesError::from(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied"
+        ))),
+        FilesError::Access
+    );
+}
+
+#[test]
+fn model_mapping_matches_sentinels_exactly_and_denials_are_access() {
+    use model::Error;
+    assert_eq!(FilesError::from(Error::Unauthorized), FilesError::Access);
+    for (message, embedded) in [
+        (FilesError::EXISTS_MESSAGE, "projection 'p' already exists"),
+        (
+            FilesError::NOT_EMPTY_MESSAGE,
+            "target directory is not empty",
+        ),
+        (FilesError::STALE_MESSAGE, "stale file handle on inode 7"),
+    ] {
+        assert_ne!(
+            FilesError::from(Error::conflict(message)),
+            FilesError::conflict(message)
+        );
+        assert_eq!(
+            FilesError::from(Error::conflict(embedded)),
+            FilesError::conflict(embedded)
+        );
+    }
+    for embedded in [
+        "parent inode is not a directory",
+        "cannot read directory inode",
+    ] {
+        assert_eq!(
+            FilesError::from(Error::InvalidArgument(embedded.into())),
+            FilesError::invalid(embedded)
+        );
+    }
+}
+
+#[test]
+fn stale_sentinel_conflict_maps_back_to_stale() {
+    assert_eq!(
+        FilesError::from(model::Error::conflict(FilesError::STALE_MESSAGE)),
+        FilesError::Stale
+    );
+}
+
+#[test]
+fn write_group_error_json_shape_is_pinned() {
+    let cases = [
+        (
+            WriteGroupError::Rejected {
+                inode: 7,
+                error: FilesError::Stale,
+            },
+            r#"{"kind":"rejected","inode":7,"error":{"code":"stale"}}"#,
+        ),
+        (
+            WriteGroupError::Failed {
+                error: FilesError::Io {
+                    message: "disk".into(),
+                },
+            },
+            r#"{"kind":"failed","error":{"code":"io","message":"disk"}}"#,
+        ),
+    ];
+    for (error, json) in cases {
+        assert_eq!(serde_json::to_string(&error).unwrap(), json);
+        assert_eq!(
+            serde_json::from_str::<WriteGroupError>(json).unwrap(),
+            error
+        );
+    }
+    assert!(
+        serde_json::from_str::<WriteGroupError>(
+            r#"{"kind":"failed","error":{"code":"stale"},"x":1}"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn write_group_error_map_error_preserves_classification() {
+    let rejected = WriteGroupError::rejected(9, FilesError::Stale).map_error(|e| e.to_string());
+    assert_eq!(
+        rejected,
+        WriteGroupError::Rejected {
+            inode: 9,
+            error: FilesError::Stale.to_string(),
+        }
+    );
+    let failed = WriteGroupError::failed(FilesError::NoSpace).map_error(|_| 28u32);
+    assert_eq!(failed, WriteGroupError::Failed { error: 28 });
+    assert_eq!(failed.into_error(), 28);
+}

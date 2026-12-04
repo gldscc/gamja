@@ -121,12 +121,8 @@ pub async fn start_router(params: ConsoleRouterParams) -> Result<ConsoleHttpServ
         cfg,
         drain_timeout,
     } = params;
-    let listener = TcpListener::bind(bind)
-        .await
-        .map_err(|e| Error::Backend(Box::new(e)))?;
-    let address = listener
-        .local_addr()
-        .map_err(|e| Error::Backend(Box::new(e)))?;
+    let listener = TcpListener::bind(bind).await.map_err(Error::backend)?;
+    let address = listener.local_addr().map_err(Error::backend)?;
     let (stop, mut stopping) = watch::channel(false);
     let slots = Arc::new(Semaphore::new(64));
     let ctx = Arc::new(RouterState {

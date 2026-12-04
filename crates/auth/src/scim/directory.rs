@@ -201,7 +201,7 @@ impl Authority {
             .await?;
         let name = name.trim();
         if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
-            return Err(Error::InvalidArgument("invalid SCIM token name"));
+            return Err(Error::InvalidArgument("invalid SCIM token name".into()));
         }
         let id = format!("tok_{}", &crate::random(12)?[..12]);
         let secret = format!("scim_{}", crate::random(32)?);

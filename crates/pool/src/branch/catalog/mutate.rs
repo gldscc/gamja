@@ -39,7 +39,7 @@ impl BranchStore {
     pub fn put_main(&self, key: &[u8], value: &[u8]) -> Result<u64> {
         if keys::is_internal_branch_key(key) {
             return Err(Error::InvalidArgument(
-                "cannot overwrite internal branch keyspace",
+                "cannot overwrite internal branch keyspace".into(),
             ));
         }
         let now_ms = self.now_ms();
@@ -60,7 +60,7 @@ impl BranchStore {
     pub fn delete_main(&self, key: &[u8]) -> Result<u64> {
         if keys::is_internal_branch_key(key) {
             return Err(Error::InvalidArgument(
-                "cannot delete internal branch keyspace",
+                "cannot delete internal branch keyspace".into(),
             ));
         }
         let now_ms = self.now_ms();
@@ -92,10 +92,9 @@ impl BranchStore {
         self.store.transaction_wait(WRITE_WAIT, |tx| {
             let meta_key = keys::branch_meta_key(&req.branch_id);
             if tx.get(&meta_key)?.is_some() {
-                return Err(Error::Conflict(format!(
-                    "branch '{}' already exists",
-                    req.branch_id
-                )));
+                return Err(Error::Conflict(
+                    format!("branch '{}' already exists", req.branch_id).into(),
+                ));
             }
             let (parent_base_gen, base_target_overlay_gen) =
                 validate_parent_chain_in_tx(tx, req.parent_branch.as_ref())?;
@@ -153,10 +152,13 @@ impl BranchStore {
                 && other.status == BranchStatus::Active
                 && other.parent_branch.as_ref() == Some(&req.branch_id)
             {
-                return Err(Error::Conflict(format!(
-                    "cannot delete branch '{}' while child branch '{}' is active",
-                    req.branch_id, other.branch_id
-                )));
+                return Err(Error::Conflict(
+                    format!(
+                        "cannot delete branch '{}' while child branch '{}' is active",
+                        req.branch_id, other.branch_id
+                    )
+                    .into(),
+                ));
             }
         }
 
@@ -261,10 +263,9 @@ fn validate_parent_chain_in_tx(
     for depth in 0..MAX_BRANCH_DEPTH {
         let meta = get_branch_in_tx(tx, &cur)?;
         if meta.status != BranchStatus::Active {
-            return Err(Error::Conflict(format!(
-                "parent branch '{}' is not active",
-                cur
-            )));
+            return Err(Error::Conflict(
+                format!("parent branch '{}' is not active", cur).into(),
+            ));
         }
         if depth == 0 {
             first_base = Some(meta.base_generation);
@@ -277,6 +278,6 @@ fn validate_parent_chain_in_tx(
         }
     }
     Err(Error::InvalidArgument(
-        "branch parent chain exceeds maximum nesting depth",
+        "branch parent chain exceeds maximum nesting depth".into(),
     ))
 }

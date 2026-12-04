@@ -7,8 +7,9 @@ use crate::{
     },
 };
 use contracts::table::{
-    AbortTransactReq, AttributeValue, CommitTransactReq, ConditionExpr, Item, KeyScalar,
-    PrepareTransactReq, PrepareTransactResp, TableKey, TransactWriteAction,
+    AbortTransactReq, AttributeValue, CommitTransactReq, ConditionCheck, ConditionExpr, Item,
+    KeyScalar, PrepareTransactReq, PrepareTransactResp, TableConflict, TableKey,
+    TransactWriteAction,
 };
 use model::{Error as ModelError, Result};
 use std::{
@@ -22,12 +23,14 @@ use std::{
 #[derive(Clone)]
 enum PrepareFault {
     ReturnFalse,
-    Conflict(String),
+    Conflict(TableConflict),
     Timeout(String),
     Io(String),
     InvalidArg(&'static str),
     PartitionEpochMismatch,
     Panic(&'static str),
+    /// The prepare applies (record + row lock) but its reply is lost.
+    AppliedThenLost(String),
 }
 
 #[derive(Clone)]
@@ -203,16 +206,20 @@ impl TestTablePort for Faultable2pcPort {
             g.prepare_calls += 1;
             g.prepare_faults.get_mut(&pk).and_then(VecDeque::pop_front)
         };
+        let mut lost_reply = None;
         if let Some(fault) = injected {
             match fault {
+                PrepareFault::AppliedThenLost(msg) => lost_reply = Some(msg),
                 PrepareFault::ReturnFalse => return Ok(PrepareTransactResp { prepared: false }),
-                PrepareFault::Conflict(msg) => return Err(ModelError::Conflict(msg)),
-                PrepareFault::Timeout(msg) => return Err(ModelError::OutcomeUnknown(msg)),
+                PrepareFault::Conflict(conflict) => return Err(conflict.into()),
+                PrepareFault::Timeout(msg) => return Err(ModelError::OutcomeUnknown(msg.into())),
                 PrepareFault::Io(msg) => return Err(ModelError::Io(std::io::Error::other(msg))),
-                PrepareFault::InvalidArg(msg) => return Err(ModelError::InvalidArgument(msg)),
+                PrepareFault::InvalidArg(msg) => {
+                    return Err(ModelError::InvalidArgument(msg.into()));
+                }
                 PrepareFault::PartitionEpochMismatch => {
                     return Err(ModelError::Conflict(
-                        "PartitionEpochMismatch: split range moved".into(),
+                        contracts::table::PARTITION_OUT_OF_SPLIT_RANGE.into(),
                     ));
                 }
                 PrepareFault::Panic(msg) => panic!("{msg}"),
@@ -221,16 +228,18 @@ impl TestTablePort for Faultable2pcPort {
 
         {
             let mut g = self.st.lock().unwrap();
-            if let Some(&holder) = g.row_locks.get(&pk)
-                && holder != req.tx_id
+            if g.row_locks
+                .get(&pk)
+                .is_some_and(|holder| *holder != req.tx_id)
             {
-                return Err(ModelError::Conflict(format!(
-                    "row locked by tx_id {holder:?}"
-                )));
+                return Err(TableConflict::ItemLocked.into());
             }
             g.row_locks.insert(pk, req.tx_id);
             g.prepared
                 .insert((req.tx_id, req.partition_id), req.action.clone());
+        }
+        if let Some(msg) = lost_reply {
+            return Err(ModelError::OutcomeUnknown(msg.into()));
         }
 
         if let Some(gate) = gate {
@@ -255,7 +264,7 @@ impl TestTablePort for Faultable2pcPort {
         };
         if let Some(fault) = injected {
             match fault {
-                PhaseFault::Timeout(msg) => return Err(ModelError::OutcomeUnknown(msg)),
+                PhaseFault::Timeout(msg) => return Err(ModelError::OutcomeUnknown(msg.into())),
                 PhaseFault::Io(msg) => return Err(ModelError::Io(std::io::Error::other(msg))),
                 PhaseFault::NotFound => return Err(ModelError::NotFound),
                 PhaseFault::Panic(msg) => panic!("{msg}"),
@@ -285,7 +294,7 @@ impl TestTablePort for Faultable2pcPort {
         };
         if let Some(fault) = injected {
             match fault {
-                PhaseFault::Timeout(msg) => return Err(ModelError::OutcomeUnknown(msg)),
+                PhaseFault::Timeout(msg) => return Err(ModelError::OutcomeUnknown(msg.into())),
                 PhaseFault::Io(msg) => return Err(ModelError::Io(std::io::Error::other(msg))),
                 PhaseFault::NotFound => return Err(ModelError::NotFound),
                 PhaseFault::Panic(msg) => panic!("{msg}"),
@@ -430,8 +439,10 @@ fn multi_partition_2pc_parallel_commit_idempotency_abort_and_ordered_reasons() {
     for pid in [PartitionId(1), PartitionId(2), PartitionId(3)] {
         cl.port(pid).set_prepare_barrier(Arc::clone(&prep_barrier));
     }
-    cl.port(PartitionId(1))
-        .queue_prepare_fault("alpha", PrepareFault::Conflict("condition failed".into()));
+    cl.port(PartitionId(1)).queue_prepare_fault(
+        "alpha",
+        PrepareFault::Conflict(TableConflict::Condition(ConditionCheck::TxPut)),
+    );
 
     let err = TransactCoordinator::new(cl.clone())
         .execute(&TransactWriteReq {
@@ -459,13 +470,11 @@ fn multi_partition_2pc_parallel_commit_idempotency_abort_and_ordered_reasons() {
     }
 
     let cl2 = cluster_3p(None, None, None);
-    cl2.port(PartitionId(1)).queue_prepare_fault(
-        "alpha",
-        PrepareFault::Conflict("row locked by tx_id".into()),
-    );
+    cl2.port(PartitionId(1))
+        .queue_prepare_fault("alpha", PrepareFault::Conflict(TableConflict::ItemLocked));
     cl2.port(PartitionId(3)).queue_prepare_fault(
         "zeta",
-        PrepareFault::Conflict("ConditionalCheckFailed".into()),
+        PrepareFault::Conflict(TableConflict::Condition(ConditionCheck::TxPut)),
     );
     let err2 = TransactCoordinator::new(cl2.clone())
         .execute(&TransactWriteReq {
@@ -501,10 +510,12 @@ fn coordinator_crash_and_transport_failure_between_prepare_and_commit_never_cach
             PhaseFault::Io("connection reset before commit ack".into()),
             DynamoErrorCode::InternalServerError,
         ),
+        // Other participants already committed: a definite-looking 4xx would hide a partial
+        // commit, so every commit-phase failure is reported as an unknown outcome.
         (
             "participant-lost-prepared",
             PhaseFault::NotFound,
-            DynamoErrorCode::ResourceNotFoundException,
+            DynamoErrorCode::InternalServerError,
         ),
         (
             "commit-worker-panic",
@@ -597,13 +608,13 @@ fn participant_prepare_failure_matrix_enforces_zero_partial_commit_and_full_roll
         ),
         (
             "condition-conflict",
-            PrepareFault::Conflict("conditional expression evaluated false".into()),
+            PrepareFault::Conflict(TableConflict::Condition(ConditionCheck::TxConditionCheck)),
             DynamoErrorCode::TransactionCanceledException,
             Some("ConditionalCheckFailed"),
         ),
         (
             "row-locked-conflict",
-            PrepareFault::Conflict("row already prepared by active tx_id".into()),
+            PrepareFault::Conflict(TableConflict::TxIdPreparedWithDifferentAction),
             DynamoErrorCode::TransactionCanceledException,
             Some("TransactionConflict"),
         ),
@@ -677,7 +688,14 @@ fn participant_prepare_failure_matrix_enforces_zero_partial_commit_and_full_roll
                 "commit must never run on prepare failure: {label}"
             );
             if pid == PartitionId(2) {
-                assert_eq!(abort, 0, "failed partition need not be aborted: {label}");
+                // An indeterminate prepare may hold its lock, so it is aborted too;
+                // a definite rejection needs no abort.
+                let indeterminate = matches!(label, "prepare-timeout" | "prepare-io-error");
+                assert_eq!(
+                    abort,
+                    usize::from(indeterminate),
+                    "failed partition abort: {label}"
+                );
             } else {
                 assert_eq!(
                     abort, 1,
@@ -923,9 +941,10 @@ fn lock_and_fence_release_guarantees_after_abort_and_concurrent_conflict() {
         .port(PartitionId(1))
         .set_prepare_gate(Some(Arc::clone(&tx_a_gate)));
     // Tx A will fail prepare on Partition 3 so it must abort Partition 1 and release "alpha"'s lock.
-    cluster
-        .port(PartitionId(3))
-        .queue_prepare_fault("zeta", PrepareFault::Conflict("condition failed".into()));
+    cluster.port(PartitionId(3)).queue_prepare_fault(
+        "zeta",
+        PrepareFault::Conflict(TableConflict::Condition(ConditionCheck::TxPut)),
+    );
 
     let tx_a_req = TransactWriteReq {
         client_request_token: Some("tx-a".into()),
@@ -1025,5 +1044,277 @@ fn lock_and_fence_release_guarantees_after_abort_and_concurrent_conflict() {
     assert_eq!(
         cluster.port(PartitionId(2)).st.lock().unwrap().committed["november"].get("v"),
         Some(&AttributeValue::S("from-c".into()))
+    );
+}
+
+/// One authority maps table conflicts inside `TransactWriteItems`: concurrent-transaction and
+/// transient conflicts are `TransactionConflict`, only failed conditions are
+/// `ConditionalCheckFailed`, and token reuse / resource state are request-level exceptions.
+#[test]
+fn single_partition_tx_errors_follow_the_transact_write_items_spec() {
+    use super::phases::map_single_tx_error;
+    let cases: [(ModelError, DynamoErrorCode, Option<&str>); 9] = [
+        (
+            TableConflict::Condition(ConditionCheck::TxPut).into(),
+            DynamoErrorCode::TransactionCanceledException,
+            Some("ConditionalCheckFailed"),
+        ),
+        (
+            TableConflict::ItemLocked.into(),
+            DynamoErrorCode::TransactionCanceledException,
+            Some("TransactionConflict"),
+        ),
+        (
+            TableConflict::TxIdPreparedWithDifferentAction.into(),
+            DynamoErrorCode::TransactionCanceledException,
+            Some("TransactionConflict"),
+        ),
+        (
+            TableConflict::StoreFencedOrDraining.into(),
+            DynamoErrorCode::TransactionCanceledException,
+            Some("TransactionConflict"),
+        ),
+        (
+            TableConflict::ClientRequestTokenReused.into(),
+            DynamoErrorCode::IdempotentParameterMismatchException,
+            None,
+        ),
+        (
+            contracts::table::branch_not_active("b1"),
+            DynamoErrorCode::ResourceInUseException,
+            None,
+        ),
+        (
+            ModelError::ResourceExhausted("busy".into()),
+            DynamoErrorCode::ProvisionedThroughputExceededException,
+            None,
+        ),
+        (
+            ModelError::InvalidArgument("bad".into()),
+            DynamoErrorCode::ValidationException,
+            None,
+        ),
+        // Single-partition apply may have happened: never a definite cancellation.
+        (
+            ModelError::OutcomeUnknown("lost".into()),
+            DynamoErrorCode::InternalServerError,
+            None,
+        ),
+    ];
+    for (err, code, reason) in cases {
+        let label = err.to_string();
+        let mapped = map_single_tx_error(err, &[put_action("a"), put_action("b")]);
+        assert_eq!(mapped.code, code, "{label}");
+        match reason {
+            Some(reason) => assert!(
+                mapped.cancellation_reasons.len() == 2
+                    && mapped.cancellation_reasons.iter().all(|r| r.code == reason),
+                "{label}: {:?}",
+                mapped.cancellation_reasons
+            ),
+            None => assert!(mapped.cancellation_reasons.is_empty(), "{label}"),
+        }
+    }
+}
+
+#[test]
+fn prepare_failures_use_the_same_conflict_authority_as_single_partition() {
+    use super::phases::{PrepareFailure, map_single_tx_error};
+    for conflict in TableConflict::ALL {
+        let single = map_single_tx_error(conflict.into(), &[put_action("a")]);
+        match PrepareFailure::from_error(conflict.into()) {
+            PrepareFailure::Cancel(code, message) => {
+                assert_eq!(message, conflict.message());
+                assert_eq!(
+                    single.cancellation_reasons[0].code,
+                    code.as_str(),
+                    "{conflict:?}"
+                );
+            }
+            PrepareFailure::Request(err) => assert_eq!(err, single, "{conflict:?}"),
+            PrepareFailure::Indeterminate(_) => panic!("a conflict is definite: {conflict:?}"),
+        }
+    }
+    for (err, expected) in [
+        (
+            ModelError::ResourceExhausted("busy".into()),
+            Some("ProvisionedThroughputExceeded"),
+        ),
+        (
+            ModelError::InvalidArgument("bad".into()),
+            Some("ValidationError"),
+        ),
+        (
+            ModelError::OutcomeUnknown("t".into()),
+            Some("TransactionConflict"),
+        ),
+        (
+            ModelError::Io(std::io::Error::other("reset")),
+            Some("TransactionConflict"),
+        ),
+        (ModelError::NotFound, None),
+        (ModelError::Unauthorized, None),
+        (ModelError::Corruption("crc".into()), None),
+    ] {
+        let label = err.to_string();
+        match (PrepareFailure::from_error(err), expected) {
+            (PrepareFailure::Cancel(code, message), Some(expected)) => {
+                assert_eq!(code.as_str(), expected, "{label}");
+                assert!(!message.starts_with("resource exhausted:"), "{label}");
+            }
+            (PrepareFailure::Indeterminate(message), Some("TransactionConflict")) => {
+                assert!(!message.is_empty(), "{label}");
+            }
+            (PrepareFailure::Request(_), None) => {}
+            _ => panic!("unexpected prepare failure mapping for {label}"),
+        }
+    }
+}
+
+#[test]
+fn request_level_prepare_failure_aborts_peers_and_wins_over_item_reasons() {
+    let cl = cluster_3p(None, None, None);
+    cl.port(PartitionId(1)).queue_prepare_fault(
+        "alpha",
+        PrepareFault::Conflict(TableConflict::Condition(ConditionCheck::TxPut)),
+    );
+    cl.port(PartitionId(3)).queue_prepare_fault(
+        "zeta",
+        PrepareFault::Conflict(TableConflict::TableSchemaMismatch),
+    );
+    let err = TransactCoordinator::new(cl.clone())
+        .execute(&TransactWriteReq {
+            client_request_token: None,
+            items: ["alpha", "mike", "zeta"]
+                .into_iter()
+                .map(put_action)
+                .collect(),
+        })
+        .unwrap_err();
+    assert_eq!(err.code, DynamoErrorCode::ResourceInUseException);
+    assert!(err.cancellation_reasons.is_empty());
+    assert_all_partitions_clean(&cl, 0);
+    assert_eq!(cl.port(PartitionId(2)).snapshot_counts().2, 1);
+}
+
+/// A prepare that applied but whose reply was lost must be aborted, or its
+/// item lock would fail every later transaction on that item forever.
+#[test]
+fn indeterminate_prepare_is_aborted_so_its_item_lock_is_released() {
+    let cluster = cluster_3p(None, None, None);
+    cluster.port(PartitionId(2)).queue_prepare_fault(
+        "mike",
+        PrepareFault::AppliedThenLost("prepare reply lost".into()),
+    );
+    let coord = TransactCoordinator::new(cluster.clone());
+    let req = TransactWriteReq {
+        client_request_token: Some("tok-lost-prepare".into()),
+        items: ["alpha", "mike", "zeta"]
+            .into_iter()
+            .map(put_action)
+            .collect(),
+    };
+    let err = coord.execute(&req).unwrap_err();
+    assert_eq!(err.code, DynamoErrorCode::TransactionCanceledException);
+    assert_eq!(
+        err.cancellation_reasons
+            .iter()
+            .map(|r| r.code.as_str())
+            .collect::<Vec<_>>(),
+        vec!["None", "TransactionConflict", "None"]
+    );
+    assert_eq!(cluster.port(PartitionId(2)).snapshot_counts(), (1, 0, 1));
+    assert_all_partitions_clean(&cluster, 0);
+
+    // A new transaction on the same item is not blocked by a leaked lock.
+    let ok = coord
+        .execute(&TransactWriteReq {
+            client_request_token: Some("tok-after-lost-prepare".into()),
+            items: ["alpha", "mike", "zeta"]
+                .into_iter()
+                .map(put_action)
+                .collect(),
+        })
+        .unwrap();
+    assert!(ok.committed_at_ms > 0);
+    assert_all_partitions_clean(&cluster, 3);
+}
+
+/// When the abort of an indeterminate prepare also fails, the coordinator
+/// cannot promise the participant released its lock, so it reports an
+/// internal (outcome-unknown) error instead of a definite cancellation.
+#[test]
+fn unconfirmed_abort_of_an_indeterminate_prepare_is_not_a_definite_cancel() {
+    let cluster = cluster_3p(None, None, None);
+    let p2 = cluster.port(PartitionId(2));
+    p2.queue_prepare_fault(
+        "mike",
+        PrepareFault::AppliedThenLost("prepare reply lost".into()),
+    );
+    p2.queue_abort_fault(PhaseFault::Timeout("abort reply lost".into()));
+    let err = TransactCoordinator::new(cluster.clone())
+        .execute(&TransactWriteReq {
+            client_request_token: Some("tok-lost-abort".into()),
+            items: ["alpha", "mike", "zeta"]
+                .into_iter()
+                .map(put_action)
+                .collect(),
+        })
+        .unwrap_err();
+    assert_eq!(err.code, DynamoErrorCode::InternalServerError);
+    assert!(err.cancellation_reasons.is_empty());
+    for pid in [PartitionId(1), PartitionId(2), PartitionId(3)] {
+        assert_eq!(cluster.port(pid).snapshot_counts().1, 0, "never committed");
+    }
+}
+
+/// `CancellationReasons` is index-aligned with `TransactItems`: only the item whose
+/// condition failed carries `ConditionalCheckFailed`, every other item carries `None`.
+#[test]
+fn single_partition_condition_failure_names_only_the_failing_item() {
+    use super::phases::map_single_tx_error;
+    let codes = |err: DynamoError| {
+        assert_eq!(err.code, DynamoErrorCode::TransactionCanceledException);
+        err.cancellation_reasons
+            .into_iter()
+            .map(|r| r.code)
+            .collect::<Vec<_>>()
+    };
+    let items = [
+        put_action("a"),
+        condition_check_action("b"),
+        put_action("c"),
+    ];
+    assert_eq!(
+        codes(map_single_tx_error(
+            TableConflict::Condition(ConditionCheck::TxConditionCheck).into(),
+            &items,
+        )),
+        ["None", "ConditionalCheckFailed", "None"]
+    );
+
+    // Two items could have produced the same condition text: both are named
+    // (the participant stops at the first failure without its index), the
+    // unconditional item is not.
+    let ambiguous = [
+        condition_check_action("a"),
+        put_action("b"),
+        condition_check_action("c"),
+    ];
+    assert_eq!(
+        codes(map_single_tx_error(
+            TableConflict::Condition(ConditionCheck::TxConditionCheck).into(),
+            &ambiguous,
+        )),
+        ["ConditionalCheckFailed", "None", "ConditionalCheckFailed"]
+    );
+
+    // A lock conflict is not attributable to one item.
+    assert_eq!(
+        codes(map_single_tx_error(
+            TableConflict::ItemLocked.into(),
+            &items
+        )),
+        ["TransactionConflict"; 3]
     );
 }

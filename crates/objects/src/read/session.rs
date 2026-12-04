@@ -16,7 +16,7 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
     pub(crate) fn read_plan(&self, dataset: DatasetId, key: &str) -> Result<ReadReply> {
         self.check_dataset(dataset)?;
         crate::path::validate_key(key)?;
-        if let Some(pinned) = self.filesystem.pin_object(key).map_err(map_error)? {
+        if let Some(pinned) = self.filesystem.pin_object(key).map_err(object_error)? {
             return Ok(ReadReply {
                 object: self.describe(key, &pinned.attributes, pinned.hash, pinned.metadata)?,
                 body: pinned.body,
@@ -25,7 +25,7 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
         let memory = self
             .filesystem
             .reserve_read_plan(std::mem::size_of::<Body<M, B>>())
-            .map_err(map_error)?;
+            .map_err(object_error)?;
         let object = self.head_object(dataset, key)?;
         let ObjectReference::File(reference) = &object.reference else {
             return Err(Error::Corruption(
@@ -50,7 +50,9 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
 impl<M: NamespacePort, B: BlobPort> Body<M, B> {
     fn range(&self, offset: u64, length: u64) -> Result<()> {
         if offset.checked_add(length).is_none_or(|end| end > self.size) {
-            return Err(Error::InvalidArgument("read exceeds selected file version"));
+            return Err(Error::InvalidArgument(
+                "read exceeds selected file version".into(),
+            ));
         }
         Ok(())
     }
@@ -64,7 +66,7 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
         self.objects
             .filesystem
             .open_inode(self.reference.inode)
-            .map_err(map_error)?;
+            .map_err(object_error)?;
         let _opened = OpenInode {
             filesystem: &self.objects.filesystem,
             inode: self.reference.inode,
@@ -88,7 +90,7 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
         self.objects
             .filesystem
             .open_inode(self.reference.inode)
-            .map_err(map_error)?;
+            .map_err(object_error)?;
         let _opened = OpenInode {
             filesystem: &self.objects.filesystem,
             inode: self.reference.inode,
@@ -107,7 +109,7 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
                 },
                 sink,
             )
-            .map_err(map_error)?
+            .map_err(object_error)?
         {
             return Ok(());
         }

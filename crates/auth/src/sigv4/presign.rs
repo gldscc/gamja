@@ -86,7 +86,7 @@ pub fn presign_v4(request: SigV4PresignRequest<'_>) -> Result<String> {
     validate_credentials(&request.credentials, request.session_token)?;
     if !(1..=MAX_PRESIGN_EXPIRES_SECS).contains(&request.expires_secs) {
         return Err(Error::InvalidArgument(
-            "SigV4 presign expires_secs must be within 1..=604800",
+            "SigV4 presign expires_secs must be within 1..=604800".into(),
         ));
     }
     let short_date = validate_amz_date(request.amz_date)?;
@@ -136,7 +136,7 @@ pub fn presign_v4(request: SigV4PresignRequest<'_>) -> Result<String> {
                 .any(|reserved| k.eq_ignore_ascii_case(reserved))
         {
             return Err(Error::InvalidArgument(
-                "invalid or reserved SigV4 presign query parameter",
+                "invalid or reserved SigV4 presign query parameter".into(),
             ));
         }
         query_pairs.push((uri_encode(k.as_bytes()), uri_encode(v.as_bytes())));
@@ -172,7 +172,7 @@ fn validate_method(raw: &str) -> Result<String> {
             .all(|b| b.is_ascii_alphabetic() || b.is_ascii_digit() || b == b'-')
     {
         return Err(Error::InvalidArgument(
-            "invalid HTTP method for SigV4 presign",
+            "invalid HTTP method for SigV4 presign".into(),
         ));
     }
     Ok(raw.to_ascii_uppercase())
@@ -187,12 +187,12 @@ fn validate_credentials(creds: &SigV4Credentials<'_>, session_token: Option<&str
         || !valid_scope_part(creds.service)
     {
         return Err(Error::InvalidArgument(
-            "invalid SigV4 presign credentials or scope",
+            "invalid SigV4 presign credentials or scope".into(),
         ));
     }
     if session_token.is_some_and(str::is_empty) {
         return Err(Error::InvalidArgument(
-            "SigV4 presign session_token must not be empty",
+            "SigV4 presign session_token must not be empty".into(),
         ));
     }
     Ok(())
@@ -200,13 +200,13 @@ fn validate_credentials(creds: &SigV4Credentials<'_>, session_token: Option<&str
 
 fn validate_amz_date(amz_date: &str) -> Result<&str> {
     model::time::parse_amz_date_utc(amz_date)
-        .map_err(|_| Error::InvalidArgument("invalid SigV4 amz_date"))?;
+        .map_err(|_| Error::InvalidArgument("invalid SigV4 amz_date".into()))?;
     Ok(&amz_date[..8])
 }
 
 fn parse_endpoint(endpoint: &str) -> Result<(String, String, String)> {
     let parsed = url::Url::parse(endpoint)
-        .map_err(|_| Error::InvalidArgument("invalid SigV4 presign endpoint URL"))?;
+        .map_err(|_| Error::InvalidArgument("invalid SigV4 presign endpoint URL".into()))?;
     if !matches!(parsed.scheme(), "http" | "https")
         || !parsed.username().is_empty()
         || parsed.password().is_some()
@@ -214,11 +214,11 @@ fn parse_endpoint(endpoint: &str) -> Result<(String, String, String)> {
         || parsed.fragment().is_some()
     {
         return Err(Error::InvalidArgument(
-            "SigV4 presign endpoint must be an http(s) origin without credentials or query",
+            "SigV4 presign endpoint must be an http(s) origin without credentials or query".into(),
         ));
     }
     let host_str = parsed.host_str().ok_or(Error::InvalidArgument(
-        "SigV4 presign endpoint missing host",
+        "SigV4 presign endpoint missing host".into(),
     ))?;
     let default_host = match parsed.port() {
         Some(port) => format!("{host_str}:{port}"),
@@ -260,7 +260,9 @@ fn build_presign_headers(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         {
-            return Err(Error::InvalidArgument("invalid SigV4 signed header name"));
+            return Err(Error::InvalidArgument(
+                "invalid SigV4 signed header name".into(),
+            ));
         }
         grouped
             .entry(lower)

@@ -15,7 +15,9 @@ impl Group {
             ));
         }
         if pages == 0 {
-            return Err(Error::InvalidArgument("scratch requires at least one page"));
+            return Err(Error::InvalidArgument(
+                "scratch requires at least one page".into(),
+            ));
         }
         let mut runs: Vec<Run> = Vec::with_capacity(MAX_SCRATCH_RUNS);
         for ordinal in 0..pages {

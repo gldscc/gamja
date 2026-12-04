@@ -48,10 +48,13 @@ pub(super) fn plan_and_resolve_targets(
             .get(&planned.target.replica)
             .cloned()
             .ok_or_else(|| {
-                Error::ResourceExhausted(format!(
-                    "missing ShardStore client for planned replica {}",
-                    planned.target.replica
-                ))
+                Error::ResourceExhausted(
+                    format!(
+                        "missing ShardStore client for planned replica {}",
+                        planned.target.replica
+                    )
+                    .into(),
+                )
             })?;
         target_stores.push(store);
     }

@@ -29,9 +29,11 @@ pub(crate) fn rpc_runtime() -> Result<&'static tokio::runtime::Runtime> {
             .build()
             .map_err(|err| format!("failed to initialize GJRPC01 client Tokio runtime: {err}"))
     });
+    // Nothing has been sent when the runtime cannot start, so this is a
+    // definite failure rather than an indeterminate outcome.
     entry
         .as_ref()
-        .map_err(|msg| Error::OutcomeUnknown(msg.clone()))
+        .map_err(|msg| Error::backend_message(msg.clone()))
 }
 
 /// Run a blocking closure inside `tokio::task::block_in_place` when invoked on a

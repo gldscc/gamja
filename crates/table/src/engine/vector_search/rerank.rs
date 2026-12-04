@@ -2,7 +2,7 @@ use super::cache::{CachedSpfreshIndex, LoadedSearchList};
 use crate::{
     engine::{
         TableEngine,
-        codec::{SpfreshMapEntry, corrupt, decode_spfresh_table_key},
+        codec::{SpfreshMapEntry, decode_spfresh_table_key},
         vector_tiering::decode_raw_slice_to_f32,
     },
     keys,
@@ -89,24 +89,24 @@ impl TableEngine {
         for (out_idx, &(list_id, slot, record_id)) in targets.iter().enumerate() {
             let info = meta.get(&list_id).ok_or(Error::NotFound)?;
             if info.list.record_ids.get(slot) != Some(&record_id) {
-                return Err(corrupt("rerank slot record_id mismatch"));
+                return Err(Error::corruption("rerank slot record_id mismatch"));
             }
             if info.is_cold {
                 cold_targets.push((out_idx, list_id, slot));
             } else {
-                let base_addr = info
-                    .raw_base_addr
-                    .ok_or_else(|| corrupt("hot posting list missing companion raw extent"))?;
+                let base_addr = info.raw_base_addr.ok_or_else(|| {
+                    Error::corruption("hot posting list missing companion raw extent")
+                })?;
                 let end_byte = (slot + 1)
                     .checked_mul(raw_stride)
-                    .ok_or_else(|| corrupt("hot raw vector offset overflow"))?;
+                    .ok_or_else(|| Error::corruption("hot raw vector offset overflow"))?;
                 if end_byte > info.raw_byte_len as usize {
-                    return Err(corrupt("hot raw vector slot out of bounds"));
+                    return Err(Error::corruption("hot raw vector slot out of bounds"));
                 }
                 let offset = base_addr
                     .offset
                     .checked_add((slot * raw_stride) as u32)
-                    .ok_or_else(|| corrupt("hot raw extent address overflow"))?;
+                    .ok_or_else(|| Error::corruption("hot raw extent address overflow"))?;
                 hot_targets.push(HotRerankTarget {
                     out_idx,
                     list_id,
@@ -227,7 +227,7 @@ pub(super) fn resolve_spfresh_key(
     let id_key = keys::spfresh_id_key(table_id, vidx_id, record_id)?;
     let raw_key = snap
         .get(&id_key)?
-        .ok_or_else(|| corrupt("spfresh_id missing vector record"))?;
+        .ok_or_else(|| Error::corruption("spfresh_id missing vector record"))?;
     decode_spfresh_table_key(&raw_key)
 }
 

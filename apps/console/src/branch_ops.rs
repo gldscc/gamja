@@ -116,7 +116,7 @@ impl BranchBackend for StateStoreBranchBackend {
     }
 
     fn persist_branch(&self, rec: &StoredConsoleBranch, next_gen: u64, ts_ms: u64) -> Result<()> {
-        let encoded = serde_json::to_vec(rec).map_err(|e| Error::Backend(Box::new(e)))?;
+        let encoded = serde_json::to_vec(rec).map_err(Error::backend)?;
         let gen_bytes = next_gen.to_be_bytes().to_vec();
         self.state.apply(&[
             StateMutation {
@@ -287,10 +287,9 @@ impl BranchCatalogService {
             ));
         }
         if branches.contains_key(req.branch_id.as_str()) {
-            return Err(Error::Conflict(format!(
-                "branch '{}' already exists",
-                req.branch_id
-            )));
+            return Err(Error::Conflict(
+                format!("branch '{}' already exists", req.branch_id).into(),
+            ));
         }
         let mut parent_base = None;
         if let Some(parent) = &req.parent_branch
@@ -298,10 +297,9 @@ impl BranchCatalogService {
         {
             let p = branches.get(parent.as_str()).ok_or(Error::NotFound)?;
             if p.branch.status != BranchStatus::Active {
-                return Err(Error::Conflict(format!(
-                    "parent branch '{}' is not active",
-                    parent
-                )));
+                return Err(Error::Conflict(
+                    format!("parent branch '{}' is not active", parent).into(),
+                ));
             }
             parent_base = Some(p.branch.base_generation);
         }
@@ -361,20 +359,18 @@ impl BranchCatalogService {
             .cloned()
             .ok_or(Error::NotFound)?;
         if src.branch.status != BranchStatus::Active {
-            return Err(Error::Conflict(format!(
-                "source branch '{}' is not active",
-                req.source_branch
-            )));
+            return Err(Error::Conflict(
+                format!("source branch '{}' is not active", req.source_branch).into(),
+            ));
         }
         if !req.target_branch.is_main() {
             let dst = branches
                 .get(req.target_branch.as_str())
                 .ok_or(Error::NotFound)?;
             if dst.branch.status != BranchStatus::Active {
-                return Err(Error::Conflict(format!(
-                    "target branch '{}' is not active",
-                    req.target_branch
-                )));
+                return Err(Error::Conflict(
+                    format!("target branch '{}' is not active", req.target_branch).into(),
+                ));
             }
         }
         let now = now_ms();
@@ -405,10 +401,13 @@ impl BranchCatalogService {
                 && other.branch.status == BranchStatus::Active
                 && other.branch.parent_branch.as_ref() == Some(&req.branch_id)
             {
-                return Err(Error::Conflict(format!(
-                    "cannot delete branch '{}' while child branch '{}' is active",
-                    req.branch_id, other.branch.branch_id
-                )));
+                return Err(Error::Conflict(
+                    format!(
+                        "cannot delete branch '{}' while child branch '{}' is active",
+                        req.branch_id, other.branch.branch_id
+                    )
+                    .into(),
+                ));
             }
         }
         self.backend.remove_branch(&req.branch_id)
@@ -441,7 +440,7 @@ pub(crate) fn parse_scope_query(params: &BTreeMap<String, String>) -> Result<Opt
             Ok(Some(s))
         }
         _ => Err(Error::InvalidArgument(
-            "branch scope requires both kind (bucket|table|volume|namespace) and target",
+            "branch scope requires both kind (bucket|table|volume|namespace) and target".into(),
         )),
     }
 }

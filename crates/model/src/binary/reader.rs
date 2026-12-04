@@ -42,7 +42,7 @@ impl<'a> BinaryReader<'a> {
     }
 
     fn corrupt(&self, detail: &str) -> Error {
-        Error::Corruption(format!("corrupt {}: {detail}", self.label))
+        Error::Corruption(format!("corrupt {}: {detail}", self.label).into())
     }
 
     /// Consume `len` raw bytes, failing closed with [`Error::Corruption`] on truncation.
@@ -86,10 +86,13 @@ impl<'a> BinaryReader<'a> {
     ) -> Result<()> {
         let version = self.read_header(magic, endian)?;
         if version != expected_version {
-            return Err(Error::Corruption(format!(
-                "corrupt {}: unsupported version {version} (expected {expected_version})",
-                self.label
-            )));
+            return Err(Error::Corruption(
+                format!(
+                    "corrupt {}: unsupported version {version} (expected {expected_version})",
+                    self.label
+                )
+                .into(),
+            ));
         }
         Ok(())
     }
@@ -106,10 +109,9 @@ impl<'a> BinaryReader<'a> {
         match self.read_u8()? {
             0 => Ok(false),
             1 => Ok(true),
-            other => Err(Error::Corruption(format!(
-                "corrupt {}: invalid bool tag {other}",
-                self.label
-            ))),
+            other => Err(Error::Corruption(
+                format!("corrupt {}: invalid bool tag {other}", self.label).into(),
+            )),
         }
     }
 
@@ -210,10 +212,13 @@ impl<'a> BinaryReader<'a> {
     ) -> Result<usize> {
         let len = usize::from(self.read_u16(endian)?);
         if len > max_len {
-            return Err(Error::Corruption(format!(
-                "corrupt {}: {field} length {len} exceeds bound {max_len}",
-                self.label
-            )));
+            return Err(Error::Corruption(
+                format!(
+                    "corrupt {}: {field} length {len} exceeds bound {max_len}",
+                    self.label
+                )
+                .into(),
+            ));
         }
         Ok(len)
     }
@@ -227,16 +232,22 @@ impl<'a> BinaryReader<'a> {
     ) -> Result<usize> {
         let raw = self.read_u32(endian)?;
         let len = usize::try_from(raw).map_err(|_| {
-            Error::Corruption(format!(
-                "corrupt {}: {field} length {raw} exceeds platform usize",
-                self.label
-            ))
+            Error::Corruption(
+                format!(
+                    "corrupt {}: {field} length {raw} exceeds platform usize",
+                    self.label
+                )
+                .into(),
+            )
         })?;
         if len > max_len {
-            return Err(Error::Corruption(format!(
-                "corrupt {}: {field} length {len} exceeds bound {max_len}",
-                self.label
-            )));
+            return Err(Error::Corruption(
+                format!(
+                    "corrupt {}: {field} length {len} exceeds bound {max_len}",
+                    self.label
+                )
+                .into(),
+            ));
         }
         Ok(len)
     }
@@ -272,7 +283,7 @@ impl<'a> BinaryReader<'a> {
     ) -> Result<&'a str> {
         let bytes = self.read_bytes_u16(max_len, field, endian)?;
         std::str::from_utf8(bytes).map_err(|_| {
-            Error::Corruption(format!("corrupt {}: invalid UTF-8 in {field}", self.label))
+            Error::Corruption(format!("corrupt {}: invalid UTF-8 in {field}", self.label).into())
         })
     }
 
@@ -285,7 +296,7 @@ impl<'a> BinaryReader<'a> {
     ) -> Result<&'a str> {
         let bytes = self.read_bytes_u32(max_len, field, endian)?;
         std::str::from_utf8(bytes).map_err(|_| {
-            Error::Corruption(format!("corrupt {}: invalid UTF-8 in {field}", self.label))
+            Error::Corruption(format!("corrupt {}: invalid UTF-8 in {field}", self.label).into())
         })
     }
 
@@ -299,10 +310,13 @@ impl<'a> BinaryReader<'a> {
         match self.read_u8()? {
             0 => Ok(None),
             1 => self.read_str_u16(max_len, field, endian).map(Some),
-            other => Err(Error::Corruption(format!(
-                "corrupt {}: invalid optional tag {other} for {field}",
-                self.label
-            ))),
+            other => Err(Error::Corruption(
+                format!(
+                    "corrupt {}: invalid optional tag {other} for {field}",
+                    self.label
+                )
+                .into(),
+            )),
         }
     }
 

@@ -6,10 +6,14 @@ mod wire;
 pub use bytes::Bytes;
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 pub use wire::{ParsedUrl, parse_http_url};
+pub(crate) use wire::{is_tls_auth_alert, is_tls_peer_rejection, tls_handshake_error};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use http::Request;
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http_body_util::BodyExt;
+use http_body_util::Full;
+use hyper::client::conn::TrySendError;
 use model::Error;
 use pool::ConnectionPool;
 use serde::{Serialize, de::DeserializeOwned};
@@ -19,7 +23,11 @@ use std::{
     io::{self, Read},
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 use wire::{
@@ -84,15 +92,50 @@ impl Default for HttpClientConfig {
 }
 
 /// Typed error produced by [`HttpClient`] operations.
+///
+/// Every variant states whether the request may have reached the peer; see
+/// [`HttpClientError::maybe_delivered`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HttpClientError {
+    /// The request was rejected locally before anything was sent.
     InvalidRequest(String),
+    /// The URL was rejected locally before anything was sent.
     InvalidUrl(&'static str),
+    /// The TLS handshake failed for a reason other than peer authentication;
+    /// no request byte was sent.
     Tls(String),
+    /// TLS peer authentication failed: the server certificate was rejected
+    /// locally, or the server rejected the client certificate. No request
+    /// byte was sent.
+    Untrusted(String),
+    /// The request was never written: name resolution, TCP connect, HTTP
+    /// handshake, the connect deadline, or the client runtime failed first.
     Connect(String),
+    /// The deadline expired after the request may have been written.
     Timeout,
+    /// The response exceeded the configured bound; the peer received and
+    /// answered the request.
     BodyTooLarge(usize),
+    /// The exchange failed after the request may have been written.
     Transport(String),
+}
+
+impl HttpClientError {
+    /// Whether the peer may have received (and acted on) the request.
+    ///
+    /// `false` is a guarantee that nothing was sent, so any request may be
+    /// retried. `true` means a non-idempotent request must not be replayed
+    /// without an idempotency key.
+    pub const fn maybe_delivered(&self) -> bool {
+        match self {
+            Self::InvalidRequest(_)
+            | Self::InvalidUrl(_)
+            | Self::Tls(_)
+            | Self::Untrusted(_)
+            | Self::Connect(_) => false,
+            Self::Timeout | Self::BodyTooLarge(_) | Self::Transport(_) => true,
+        }
+    }
 }
 
 impl fmt::Display for HttpClientError {
@@ -101,6 +144,7 @@ impl fmt::Display for HttpClientError {
             Self::InvalidRequest(msg) => write!(f, "invalid HTTP request: {msg}"),
             Self::InvalidUrl(msg) => write!(f, "invalid HTTP URL: {msg}"),
             Self::Tls(msg) => write!(f, "HTTP TLS error: {msg}"),
+            Self::Untrusted(msg) => write!(f, "HTTP TLS peer authentication failed: {msg}"),
             Self::Connect(msg) => write!(f, "HTTP connect error: {msg}"),
             Self::Timeout => f.write_str("HTTP request timed out"),
             Self::BodyTooLarge(limit) => write!(f, "HTTP response exceeds {limit} byte limit"),
@@ -111,19 +155,27 @@ impl fmt::Display for HttpClientError {
 
 impl std::error::Error for HttpClientError {}
 
+/// Single authority mapping outbound HTTP client failures onto [`Error`] kinds.
+///
+/// The mapping follows [`HttpClientError::maybe_delivered`]: failures raised
+/// before anything was sent are definite (`InvalidArgument`, `Unauthorized`,
+/// `Backend`), while a timeout or transport fault after the request may have
+/// been written is `OutcomeUnknown`. An oversized reply is a local limit
+/// (`ResourceExhausted`); callers replaying requests must consult
+/// `maybe_delivered` rather than the kind.
 impl From<HttpClientError> for Error {
     fn from(err: HttpClientError) -> Self {
         match err {
             HttpClientError::InvalidRequest(_) | HttpClientError::InvalidUrl(_) => {
-                Error::InvalidArgument("invalid HTTP request")
+                Error::InvalidArgument(err.to_string().into())
             }
-            HttpClientError::BodyTooLarge(_) => {
-                Error::ResourceExhausted("HTTP response exceeds size limit".into())
-            }
+            HttpClientError::Untrusted(_) => Error::Unauthorized,
+            HttpClientError::BodyTooLarge(_) => Error::ResourceExhausted(err.to_string().into()),
             HttpClientError::Timeout => Error::OutcomeUnknown("HTTP request timed out".into()),
-            HttpClientError::Tls(msg)
-            | HttpClientError::Connect(msg)
-            | HttpClientError::Transport(msg) => Error::Backend(Box::new(io::Error::other(msg))),
+            HttpClientError::Transport(_) => Error::OutcomeUnknown(err.to_string().into()),
+            HttpClientError::Tls(msg) | HttpClientError::Connect(msg) => {
+                Error::backend_message(msg)
+            }
         }
     }
 }
@@ -301,7 +353,10 @@ impl HttpClient {
         })
     }
 
-    /// Execute `req` asynchronously with bounded response collection and stale-connection retry.
+    /// Execute `req` asynchronously with bounded response collection.
+    ///
+    /// A reused keep-alive connection that fails is retried once on a fresh
+    /// connection only when the request may safely be resent after a reuse failure.
     pub async fn send(
         &self,
         req: HttpRequest,
@@ -309,10 +364,13 @@ impl HttpClient {
         let timeout = req.timeout.unwrap_or(self.request_timeout);
         let max_bytes = req.max_response_bytes.unwrap_or(self.max_response_bytes);
         let parsed = self.parse_and_validate_url(&req.url)?;
+        let phase = SendPhase::default();
 
-        tokio::time::timeout(timeout, self.send_inner(&parsed, &req, max_bytes))
-            .await
-            .map_err(|_| HttpClientError::Timeout)?
+        match tokio::time::timeout(timeout, self.send_inner(&parsed, &req, max_bytes, &phase)).await
+        {
+            Ok(result) => result,
+            Err(_) => Err(phase.deadline_error()),
+        }
     }
 
     /// Execute `req` synchronously on the shared transport Tokio runtime.
@@ -323,7 +381,7 @@ impl HttpClient {
         let client = self.clone();
         match crate::rpc::block_on_rpc(async move { Ok(client.send(req).await) }) {
             Ok(res) => res,
-            Err(err) => Err(HttpClientError::Transport(err.to_string())),
+            Err(err) => Err(runtime_error(err)),
         }
     }
 
@@ -346,32 +404,33 @@ impl HttpClient {
         let parsed = self.parse_and_validate_url(&req.url)?;
         let connect_timeout = req.timeout.unwrap_or(self.connect_timeout);
         let client = self.clone();
-        let rt =
-            crate::rpc::rpc_runtime().map_err(|e| HttpClientError::Transport(e.to_string()))?;
+        let rt = crate::rpc::rpc_runtime().map_err(runtime_error)?;
 
         let (status, headers, mut incoming) = match crate::rpc::block_on_rpc(async move {
-            Ok(tokio::time::timeout(connect_timeout, async move {
-                let sender = client
+            let phase = SendPhase::default();
+            let open = async {
+                let mut sender = client
                     .pool
                     .connect_fresh(&parsed, client.connect_timeout.min(connect_timeout))
                     .await?;
                 let hyper_req =
                     build_hyper_request(&req.method, &parsed, &req.headers, req.body, true)?;
-                let mut sender = sender;
+                phase.mark_written();
                 let resp = sender
-                    .send_request(hyper_req)
+                    .try_send_request(hyper_req)
                     .await
-                    .map_err(|e| HttpClientError::Transport(e.to_string()))?;
+                    .map_err(|err| phase.send_error(err))?;
                 let status = resp.status();
                 let headers = resp.headers().clone();
                 Ok((status, headers, resp.into_body()))
-            })
-            .await
-            .map_err(|_| HttpClientError::Timeout)?)
+            };
+            Ok(tokio::time::timeout(connect_timeout, open)
+                .await
+                .unwrap_or_else(|_| Err(phase.deadline_error())))
         }) {
             Ok(Ok(parts)) => parts,
             Ok(Err(err)) => return Err(err),
-            Err(err) => return Err(HttpClientError::Transport(err.to_string())),
+            Err(err) => return Err(runtime_error(err)),
         };
 
         #[allow(clippy::disallowed_methods)]
@@ -427,6 +486,7 @@ impl HttpClient {
         parsed: &ParsedUrl,
         req: &HttpRequest,
         max_bytes: usize,
+        phase: &SendPhase,
     ) -> std::result::Result<HttpResponse, HttpClientError> {
         let close_after = !self.pool.pooling_enabled();
         let (mut sender, reused) = self
@@ -434,34 +494,36 @@ impl HttpClient {
             .checkout_or_connect(parsed, self.connect_timeout)
             .await?;
 
-        let hyper_req = build_hyper_request(
-            &req.method,
-            parsed,
-            &req.headers,
-            req.body.clone(),
-            close_after,
-        )?;
-        let resp = match sender.send_request(hyper_req).await {
+        let build = || {
+            build_hyper_request(
+                &req.method,
+                parsed,
+                &req.headers,
+                req.body.clone(),
+                close_after,
+            )
+        };
+        phase.mark_written();
+        let resp = match sender.try_send_request(build()?).await {
             Ok(resp) => resp,
-            Err(err) if reused && is_stale_connection_error(&err) => {
+            Err(mut err) => {
+                let unsent = err.take_message().is_some();
+                let cause = err.into_error();
+                if !(reused && resend_after_reuse_failure(&req.method, unsent, &cause)) {
+                    return Err(phase.send_error_from(unsent, &cause));
+                }
                 drop(sender);
+                phase.mark_unsent();
                 sender = self
                     .pool
                     .connect_fresh(parsed, self.connect_timeout)
                     .await?;
-                let retry_req = build_hyper_request(
-                    &req.method,
-                    parsed,
-                    &req.headers,
-                    req.body.clone(),
-                    close_after,
-                )?;
+                phase.mark_written();
                 sender
-                    .send_request(retry_req)
+                    .try_send_request(build()?)
                     .await
-                    .map_err(|e| HttpClientError::Transport(e.to_string()))?
+                    .map_err(|err| phase.send_error(err))?
             }
-            Err(err) => return Err(HttpClientError::Transport(err.to_string())),
         };
 
         let (status, headers, body, resp_close) = read_bounded_response(resp, max_bytes).await?;
@@ -471,6 +533,75 @@ impl HttpClient {
             self.pool.maybe_checkin(&parsed.origin, sender).await;
         }
         Ok(response_from_parts(status, headers, body))
+    }
+}
+
+/// Tracks whether request bytes may have been handed to the connection, so
+/// a deadline or send failure is classified by
+/// [`HttpClientError::maybe_delivered`] correctly.
+#[derive(Default)]
+struct SendPhase {
+    written: AtomicBool,
+}
+
+impl SendPhase {
+    fn mark_written(&self) {
+        self.written.store(true, Ordering::Release);
+    }
+
+    fn mark_unsent(&self) {
+        self.written.store(false, Ordering::Release);
+    }
+
+    fn deadline_error(&self) -> HttpClientError {
+        if self.written.load(Ordering::Acquire) {
+            HttpClientError::Timeout
+        } else {
+            HttpClientError::Connect("deadline expired before the request was sent".into())
+        }
+    }
+
+    fn send_error(&self, mut err: TrySendError<Request<Full<Bytes>>>) -> HttpClientError {
+        let unsent = err.take_message().is_some();
+        self.send_error_from(unsent, &err.into_error())
+    }
+
+    fn send_error_from(&self, unsent: bool, cause: &hyper::Error) -> HttpClientError {
+        if unsent {
+            self.mark_unsent();
+            HttpClientError::Connect(format!(
+                "connection closed before the request was sent: {cause}"
+            ))
+        } else {
+            HttpClientError::Transport(cause.to_string())
+        }
+    }
+}
+
+/// Single authority for transparently resending a request after its reused
+/// keep-alive connection failed.
+///
+/// A request hyper hands back was never written and is always safe to resend.
+/// Otherwise the server may have received it, so per RFC 9110 section 9.2.2
+/// only idempotent methods are resent, and only when the failure looks like a
+/// connection the server had already closed.
+fn resend_after_reuse_failure(method: &Method, unsent: bool, cause: &hyper::Error) -> bool {
+    unsent || (method_is_idempotent(method) && is_stale_connection_error(cause))
+}
+
+/// Idempotent request methods per RFC 9110 section 9.2.2.
+fn method_is_idempotent(method: &Method) -> bool {
+    matches!(
+        *method,
+        Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE | Method::PUT | Method::DELETE
+    )
+}
+
+/// The shared runtime could not run the request at all, so nothing was sent.
+fn runtime_error(err: Error) -> HttpClientError {
+    match err {
+        Error::OutcomeUnknown(_) => HttpClientError::Transport(err.to_string()),
+        other => HttpClientError::Connect(other.to_string()),
     }
 }
 
@@ -497,7 +628,7 @@ where
             if cur.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
                 tokio::task::block_in_place(|| handle.block_on(fut))
             } else {
-                Err(HttpClientError::Transport(
+                Err(HttpClientError::Connect(
                     "cannot block synchronously on the current single-threaded Tokio runtime"
                         .into(),
                 ))
@@ -527,6 +658,95 @@ mod tests {
     use hyper_util::rt::TokioIo;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn http_client_errors_map_to_model_kinds_and_keep_messages() {
+        use model::ErrorKind;
+        let cases = [
+            (
+                HttpClientError::InvalidRequest("invalid header name".into()),
+                ErrorKind::InvalidArgument,
+                Some("invalid HTTP request: invalid header name"),
+            ),
+            (
+                HttpClientError::InvalidUrl("HTTP URL missing host"),
+                ErrorKind::InvalidArgument,
+                Some("invalid HTTP URL: HTTP URL missing host"),
+            ),
+            (
+                HttpClientError::BodyTooLarge(1024),
+                ErrorKind::ResourceExhausted,
+                Some("HTTP response exceeds 1024 byte limit"),
+            ),
+            (
+                HttpClientError::Timeout,
+                ErrorKind::OutcomeUnknown,
+                Some("HTTP request timed out"),
+            ),
+        ];
+        for (src, kind, msg) in cases {
+            let err = Error::from(src);
+            assert_eq!(err.kind(), kind);
+            assert_eq!(err.message(), msg);
+        }
+        for src in [
+            HttpClientError::Tls("handshake".into()),
+            HttpClientError::Connect("handshake".into()),
+        ] {
+            let err = Error::from(src);
+            assert_eq!(err.kind(), ErrorKind::Backend);
+            assert!(err.to_string().contains("handshake"));
+        }
+        // A transport failure after the request was written may have been applied.
+        let err = Error::from(HttpClientError::Transport("reset after write".into()));
+        assert_eq!(err.kind(), ErrorKind::OutcomeUnknown);
+        assert!(err.to_string().contains("reset after write"));
+        assert!(matches!(
+            Error::from(HttpClientError::Untrusted("unknown CA".into())),
+            Error::Unauthorized
+        ));
+    }
+
+    #[test]
+    fn delivery_semantics_are_explicit_per_variant() {
+        for definite in [
+            HttpClientError::InvalidRequest("x".into()),
+            HttpClientError::InvalidUrl("x"),
+            HttpClientError::Tls("x".into()),
+            HttpClientError::Untrusted("x".into()),
+            HttpClientError::Connect("x".into()),
+        ] {
+            assert!(!definite.maybe_delivered(), "{definite:?}");
+        }
+        for ambiguous in [
+            HttpClientError::Timeout,
+            HttpClientError::BodyTooLarge(1),
+            HttpClientError::Transport("x".into()),
+        ] {
+            assert!(ambiguous.maybe_delivered(), "{ambiguous:?}");
+            assert!(
+                !matches!(Error::from(ambiguous.clone()), Error::Backend(_)),
+                "{ambiguous:?} must not look like a definite server fault"
+            );
+        }
+    }
+
+    #[test]
+    fn reused_connection_resend_policy_follows_rfc_9110_idempotency() {
+        for method in [
+            Method::GET,
+            Method::HEAD,
+            Method::OPTIONS,
+            Method::TRACE,
+            Method::PUT,
+            Method::DELETE,
+        ] {
+            assert!(method_is_idempotent(&method), "{method}");
+        }
+        for method in [Method::POST, Method::PATCH, Method::CONNECT] {
+            assert!(!method_is_idempotent(&method), "{method}");
+        }
+    }
 
     #[test]
     fn parse_http_url_handles_ipv4_ipv6_ports_and_rejects_invalid() {

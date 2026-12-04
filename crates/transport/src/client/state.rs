@@ -42,7 +42,7 @@ impl StateClient {
         let namespace = namespace.as_ref();
         rbac::validate_state_namespace(namespace)?;
         let header = HeaderValue::from_str(namespace)
-            .map_err(|_| Error::InvalidArgument("invalid state namespace header"))?;
+            .map_err(|_| Error::InvalidArgument("invalid state namespace header".into()))?;
         let mut connection = Connection::peer(config, tls)?;
         connection.state_namespace = Some(header);
         Ok(Self { connection })

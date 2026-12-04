@@ -9,10 +9,7 @@ mod table_kv;
 pub use bytes::Bytes;
 pub use manifests::ManifestView;
 pub use owner::Owner;
-pub use runtime::{
-    Block, BlockWrite, Completion, DrainedShared, FileWrite, Outcome, Put, Runtime,
-    is_retryable_checkpoint_contention,
-};
+pub use runtime::{Block, BlockWrite, Completion, DrainedShared, FileWrite, Outcome, Put, Runtime};
 pub use volume::journal::approval::PendingStatus;
 
 use crate::{Files, Pool, block, files_approval, object_approval};

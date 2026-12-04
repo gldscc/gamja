@@ -78,14 +78,14 @@ pub(super) fn validate_scim_id(id: &str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     {
-        return Err(Error::InvalidArgument("invalid SCIM resource id"));
+        return Err(Error::InvalidArgument("invalid SCIM resource id".into()));
     }
     Ok(())
 }
 
 pub(super) fn validate_scim_text(value: &str, max: usize) -> Result<()> {
     if value.is_empty() || value.len() > max || value.chars().any(char::is_control) {
-        return Err(Error::InvalidArgument("invalid SCIM string field"));
+        return Err(Error::InvalidArgument("invalid SCIM string field".into()));
     }
     Ok(())
 }
@@ -108,7 +108,7 @@ pub(super) fn scim_empty(status: u16) -> Response<Full<Bytes>> {
 }
 
 pub(super) fn scim_json(status: u16, value: &impl Serialize) -> Result<Response<Full<Bytes>>> {
-    let encoded = serde_json::to_string(value).map_err(|e| Error::Backend(Box::new(e)))?;
+    let encoded = serde_json::to_string(value).map_err(Error::backend)?;
     let mut response = Response::new(Full::new(Bytes::copy_from_slice(encoded.as_bytes())));
     if let Ok(code) = http::StatusCode::from_u16(status) {
         *response.status_mut() = code;

@@ -10,7 +10,6 @@ pub mod identity;
 pub mod local;
 pub mod oidc;
 pub mod policy;
-pub mod quarantine;
 pub mod rbac;
 mod records;
 pub mod saml;
@@ -36,7 +35,6 @@ pub use file_settings::{
 };
 pub use oidc::{OidcConfig, WorkloadOidcConfig};
 pub use policy::Mapping;
-pub use quarantine::QuarantineSet;
 pub use saml::{SamlConfig, SamlCore};
 pub use scim::ScimConfig;
 pub use session::{ConsoleSession, LoginStart};

@@ -22,7 +22,8 @@ impl ColdConfig {
     pub fn new(frame_bytes: usize, min_idle_seconds: u64) -> Result<Self> {
         if !supported_size(frame_bytes) || min_idle_seconds > 86_400 {
             return Err(Error::InvalidArgument(
-                "Cold frames require 4096, 16384 or 65536 bytes and an idle age at most 86400s",
+                "Cold frames require 4096, 16384 or 65536 bytes and an idle age at most 86400s"
+                    .into(),
             ));
         }
         Ok(Self {

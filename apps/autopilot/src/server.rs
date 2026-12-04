@@ -53,12 +53,8 @@ pub async fn start_api_server(
     api_token: Option<SecretString>,
     drain_timeout: Duration,
 ) -> Result<AutopilotHttpServer> {
-    let listener = TcpListener::bind(bind)
-        .await
-        .map_err(|e| Error::Backend(Box::new(e)))?;
-    let address = listener
-        .local_addr()
-        .map_err(|e| Error::Backend(Box::new(e)))?;
+    let listener = TcpListener::bind(bind).await.map_err(Error::backend)?;
+    let address = listener.local_addr().map_err(Error::backend)?;
     let (stop, mut stopping) = watch::channel(false);
     let slots = Arc::new(Semaphore::new(MAX_CONNS));
     let state = Arc::new(ApiState { service, api_token });
@@ -163,7 +159,7 @@ impl ApiState {
             (false, true, "/v1/autopilot/mode") => {
                 let req: SetModeRequest = parse_json_body(&body_bytes)?;
                 let reply = self.service.set_mode(req).await?;
-                serde_json::to_value(reply).map_err(|e| Error::Backend(Box::new(e)))
+                serde_json::to_value(reply).map_err(Error::backend)
             }
             (false, true, "/v1/autopilot/ask") => {
                 let ask: AskRequest = parse_json_body(&body_bytes)?;
@@ -171,11 +167,11 @@ impl ApiState {
             }
             (true, false, "/v1/autopilot/prescriptions") => {
                 let reply = self.service.prescriptions().await?;
-                serde_json::to_value(reply).map_err(|e| Error::Backend(Box::new(e)))
+                serde_json::to_value(reply).map_err(Error::backend)
             }
             (true, false, "/v1/autopilot/status") => {
                 let st = self.service.status().await?;
-                serde_json::to_value(st).map_err(|e| Error::Backend(Box::new(e)))
+                serde_json::to_value(st).map_err(Error::backend)
             }
             (false, true, p) if p.starts_with("/v1/autopilot/approvals/") => {
                 let rest = p.strip_prefix("/v1/autopilot/approvals/").unwrap_or("");

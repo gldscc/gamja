@@ -1,10 +1,10 @@
 //! Owner dispatch over stable, qualified file handles.
-use contracts::files::{DirPage, FileAttributes, FileKind, FileSetAttributes};
+use contracts::files::{DirPage, FileAttributes, FileKind, FileSetAttributes, WriteGroupError};
 mod mounts;
 
 pub use mounts::{Mount, MountTable, MountedOwners};
 
-use super::{FileSystem, PreparedWriteBatch, ReadPreparation, WriteGroupError, WriteGroupResult};
+use super::{FileSystem, PreparedWriteBatch, ReadPreparation, WriteGroupResult};
 use crate::wire::{INVAL, NfsError, RESOURCE, Result, SERVERFAULT, STALE, XDEV};
 use contracts::{routing::ShardId, shard::ReadBody};
 use std::{io::Write, sync::Arc};
@@ -68,11 +68,11 @@ fn local_write_group<'a>(
     Ok(Some(address))
 }
 
-fn group_error(shard: ShardId, failure: WriteGroupError) -> WriteGroupError {
+fn group_error(shard: ShardId, failure: WriteGroupError<NfsError>) -> WriteGroupError<NfsError> {
     match failure {
         WriteGroupError::Rejected { inode, error } => match InodeAddress::encode(shard, inode) {
             Ok(inode) => WriteGroupError::Rejected { inode, error },
-            Err(error) => WriteGroupError::Failed(error),
+            Err(error) => WriteGroupError::Failed { error },
         },
         failure => failure,
     }
@@ -197,7 +197,7 @@ impl<R: MountRouter> PreparedWriteBatch for RoutedPrepared<'_, R> {
         } = *self;
         router
             .check_prepared_owner(address, &lease)
-            .map_err(WriteGroupError::Failed)?;
+            .map_err(WriteGroupError::failed)?;
         prepared
             .publish_group(&|attrs| {
                 let route = if multiple {

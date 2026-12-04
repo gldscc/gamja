@@ -49,7 +49,7 @@ pub(super) fn open_journal_file(path: &Path, create: bool, directory: &IoFile) -
         use rustix::fs::{Mode, OFlags, openat};
         let name = path
             .file_name()
-            .ok_or(Error::InvalidArgument("invalid journal member"))?;
+            .ok_or(Error::InvalidArgument("invalid journal member".into()))?;
         let mut flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         if create {
             flags |= OFlags::CREATE | OFlags::EXCL;

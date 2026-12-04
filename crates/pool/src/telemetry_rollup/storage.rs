@@ -3,11 +3,33 @@ use super::{
     decode_rollup_key, encode_rollup_key,
     types::{
         RingRollupEnvelope, decode_bucket, decode_ring_envelope, encode_bucket,
-        encode_ring_envelope, is_expired, is_transient_store_unavailable,
+        encode_ring_envelope, is_expired,
     },
 };
 use model::Result;
 use std::{collections::BTreeMap, sync::atomic::Ordering};
+use volume::fault::{RetryClass, is_transient, retry_class};
+
+/// What a failed 1m merge flush does with its chunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FlushFailureAction {
+    /// The Store refused the transaction before it could commit: replay later.
+    Spill,
+    /// The transaction may have committed: a replay would merge it twice.
+    Drop,
+    /// A permanent failure the caller must see.
+    Fail,
+}
+
+/// Decide the fate of a failed non-idempotent merge flush. Only a failure that
+/// is known not to have committed (`Backpressure`) may be replayed.
+pub(super) fn flush_failure_action(err: &model::Error) -> FlushFailureAction {
+    match retry_class(err) {
+        RetryClass::Backpressure => FlushFailureAction::Spill,
+        RetryClass::Indeterminate | RetryClass::DeviceFault => FlushFailureAction::Drop,
+        RetryClass::Permanent => FlushFailureAction::Fail,
+    }
+}
 
 impl TelemetryRollupStore {
     pub(super) fn flush_pending_inner(&self) -> Result<FlushReport> {
@@ -27,10 +49,19 @@ impl TelemetryRollupStore {
         for chunk in buckets.chunks(batch_limit) {
             match self.write_buckets_nonblocking(chunk, true) {
                 Ok(n) => report.flushed_to_store += n,
-                Err(err) if is_transient_store_unavailable(&err) => {
-                    report.spilled_to_ring += self.spill_buckets_to_ring(chunk)?;
-                }
-                Err(err) => return Err(err),
+                Err(err) => match flush_failure_action(&err) {
+                    FlushFailureAction::Spill => {
+                        report.spilled_to_ring += self.spill_buckets_to_ring(chunk)?;
+                    }
+                    FlushFailureAction::Drop => {
+                        // The merge write is not idempotent (read-merge-put): the
+                        // chunk may already be durable, so replaying it could
+                        // double-count. Dropping loses at most this chunk and is
+                        // counted in the report.
+                        report.dropped_indeterminate += chunk.len();
+                    }
+                    FlushFailureAction::Fail => return Err(err),
+                },
             }
         }
         Ok(report)
@@ -69,6 +100,7 @@ impl TelemetryRollupStore {
         let flush = self.flush_pending_inner()?;
         report.flushed_1m = flush.flushed_to_store;
         report.spilled_to_ring = flush.spilled_to_ring;
+        report.dropped_indeterminate = flush.dropped_indeterminate;
 
         if self.storage.is_fenced() || self.storage.is_draining() {
             return Ok(report);
@@ -115,7 +147,7 @@ impl TelemetryRollupStore {
     ) -> Result<Option<usize>> {
         let entries = match self.read_all_resolution(source) {
             Ok(v) => v,
-            Err(err) if is_transient_store_unavailable(&err) => return Ok(None),
+            Err(err) if is_transient(&err) => return Ok(None),
             Err(err) => return Err(err),
         };
         let mut aggregated: BTreeMap<(u64, String), RollupBucket> = BTreeMap::new();
@@ -143,7 +175,7 @@ impl TelemetryRollupStore {
         for chunk in to_write.chunks(batch_limit) {
             match self.write_buckets_nonblocking(chunk, false) {
                 Ok(n) => written += n,
-                Err(err) if is_transient_store_unavailable(&err) => return Ok(None),
+                Err(err) if is_transient(&err) => return Ok(None),
                 Err(err) => return Err(err),
             }
         }
@@ -264,7 +296,7 @@ impl TelemetryRollupStore {
                 Ok(())
             }) {
                 Ok(()) => deleted += chunk.len(),
-                Err(err) if is_transient_store_unavailable(&err) => break,
+                Err(err) if is_transient(&err) => break,
                 Err(err) => return Err(err),
             }
         }
@@ -287,5 +319,164 @@ impl TelemetryRollupStore {
             }
         }
         Ok(spilled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FlushFailureAction, flush_failure_action};
+    use crate::{
+        Pool, PoolStorageAccess, RollupResolution, TelemetryRingBuffer, TelemetryRollupStore,
+        TelemetrySample,
+    };
+    use model::{Error, Result};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicU8, Ordering},
+        },
+        time::Duration,
+    };
+
+    /// How the next `write_tx` misbehaves.
+    const PASS: u8 = 0;
+    /// Commit the transaction, then report an unknown outcome.
+    const COMMIT_THEN_UNKNOWN: u8 = 1;
+    /// Commit the transaction, then report a device fault.
+    const COMMIT_THEN_IO: u8 = 2;
+    /// Refuse before running the transaction (admission backpressure).
+    const REFUSE: u8 = 3;
+
+    struct FaultPort {
+        store: Arc<volume::Store>,
+        next: AtomicU8,
+    }
+
+    impl PoolStorageAccess for FaultPort {
+        fn is_fenced(&self) -> bool {
+            self.store.is_fenced()
+        }
+        fn is_draining(&self) -> bool {
+            self.store.is_draining()
+        }
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+            PoolStorageAccess::get(&self.store, key)
+        }
+        fn snapshot(&self) -> Result<volume::Snapshot> {
+            self.store.snapshot()
+        }
+        fn limits(&self) -> volume::Limits {
+            PoolStorageAccess::limits(&self.store)
+        }
+        fn storage_stats(&self) -> Result<volume::device::Stats> {
+            PoolStorageAccess::storage_stats(&self.store)
+        }
+        fn reserve_memory(&self, bytes: usize) -> Result<volume::budget::MemoryLease> {
+            self.store.reserve_memory(bytes)
+        }
+        fn write_tx(
+            &self,
+            op: &mut dyn FnMut(&mut volume::Transaction<'_>) -> Result<()>,
+        ) -> Result<()> {
+            match self.next.swap(PASS, Ordering::SeqCst) {
+                REFUSE => Err(Error::ResourceExhausted("writer busy".into())),
+                COMMIT_THEN_UNKNOWN => {
+                    PoolStorageAccess::write_tx(&self.store, op)?;
+                    Err(Error::OutcomeUnknown("root durable, publish failed".into()))
+                }
+                COMMIT_THEN_IO => {
+                    PoolStorageAccess::write_tx(&self.store, op)?;
+                    Err(Error::Io(std::io::Error::other("post-commit device fault")))
+                }
+                _ => PoolStorageAccess::write_tx(&self.store, op),
+            }
+        }
+        fn write_tx_wait(
+            &self,
+            timeout: Duration,
+            op: &mut dyn FnMut(&mut volume::Transaction<'_>) -> Result<()>,
+        ) -> Result<()> {
+            PoolStorageAccess::write_tx_wait(&self.store, timeout, op)
+        }
+        fn raw_volume_store(&self) -> Arc<volume::Store> {
+            Arc::clone(&self.store)
+        }
+    }
+
+    fn rollup_count(rollups: &TelemetryRollupStore) -> Result<u64> {
+        let rows = rollups.query(RollupResolution::OneMinute, Some("m"), 0, 120_000, 10)?;
+        Ok(rows.iter().map(|b| b.count).sum())
+    }
+
+    fn harness(fault: u8) -> Result<(tempfile::TempDir, Arc<FaultPort>, TelemetryRollupStore)> {
+        let dir = tempfile::tempdir()?;
+        let pool = Pool::create_image(
+            dir.path().join("rollup.img"),
+            64 << 20,
+            volume::Limits::default(),
+        )?;
+        let port = Arc::new(FaultPort {
+            store: pool.raw_store(),
+            next: AtomicU8::new(fault),
+        });
+        let ring = Arc::new(TelemetryRingBuffer::open(dir.path().join("ring"))?);
+        let rollups = TelemetryRollupStore::new(Arc::clone(&port), ring);
+        Ok((dir, port, rollups))
+    }
+
+    #[test]
+    fn only_backpressure_replays_a_merge_flush() {
+        assert_eq!(
+            flush_failure_action(&Error::ResourceExhausted("busy".into())),
+            FlushFailureAction::Spill
+        );
+        assert_eq!(
+            flush_failure_action(&Error::OutcomeUnknown("unknown".into())),
+            FlushFailureAction::Drop
+        );
+        assert_eq!(
+            flush_failure_action(&Error::Io(std::io::Error::other("io"))),
+            FlushFailureAction::Drop
+        );
+        assert_eq!(
+            flush_failure_action(&Error::corruption("bad row")),
+            FlushFailureAction::Fail
+        );
+    }
+
+    #[test]
+    fn ambiguous_flush_is_never_merged_twice() -> Result<()> {
+        for fault in [COMMIT_THEN_UNKNOWN, COMMIT_THEN_IO] {
+            let (_dir, _port, rollups) = harness(fault)?;
+            rollups.record_sample(TelemetrySample::point("m", 60_000, 10))?;
+            let first = rollups.flush_pending()?;
+            assert_eq!(
+                (
+                    first.flushed_to_store,
+                    first.spilled_to_ring,
+                    first.dropped_indeterminate
+                ),
+                (0, 0, 1)
+            );
+            // A later flush must not replay the chunk that already committed.
+            let second = rollups.flush_pending()?;
+            assert_eq!(second, Default::default());
+            assert_eq!(rollup_count(&rollups)?, 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refused_flush_is_spilled_and_replayed_exactly_once() -> Result<()> {
+        let (_dir, _port, rollups) = harness(REFUSE)?;
+        rollups.record_sample(TelemetrySample::point("m", 60_000, 10))?;
+        let first = rollups.flush_pending()?;
+        assert_eq!((first.flushed_to_store, first.spilled_to_ring), (0, 1));
+        assert_eq!(rollup_count(&rollups)?, 0);
+        let replay = rollups.flush_pending()?;
+        assert_eq!((replay.flushed_to_store, replay.spilled_to_ring), (1, 0));
+        assert_eq!(rollups.flush_pending()?, Default::default());
+        assert_eq!(rollup_count(&rollups)?, 1);
+        Ok(())
     }
 }

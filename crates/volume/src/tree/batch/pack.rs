@@ -3,6 +3,7 @@ use super::super::{
     mutate::balanced_leaf_split,
     node::{Child, Entry, Key, KeyRef, Node},
 };
+use crate::Error;
 use crate::{Result, page::PageWrite};
 
 pub(super) struct Tail {
@@ -38,7 +39,7 @@ impl Branches {
     }
     pub fn push<W: PageWrite + ?Sized>(&mut self, writer: &mut W, child: Child) -> Result<()> {
         if child.level + 1 != self.level {
-            return Err(codec::corrupt("batch child level mismatch"));
+            return Err(Error::corruption("batch child level mismatch"));
         }
         if self.count != 0 && self.payload.len() + child.size() > codec::BODY_BYTES {
             self.flush(writer)?;
@@ -86,7 +87,7 @@ impl Branches {
             min: self
                 .min
                 .take()
-                .ok_or_else(|| codec::corrupt("batch branch lacks minimum"))?,
+                .ok_or_else(|| Error::corruption("batch branch lacks minimum"))?,
         };
         let ready = if self.balance {
             self.tail.replace(tail)
@@ -129,8 +130,8 @@ impl Branches {
                     }
                 }
                 decoder.finish()?;
-                let (offset, count, _) =
-                    best.ok_or_else(|| codec::corrupt("branch tail cannot split within bounds"))?;
+                let (offset, count, _) = best
+                    .ok_or_else(|| Error::corruption("branch tail cannot split within bounds"))?;
                 let right = KeyRef::decode(&mut Decoder::new(&tail.payload[offset..]))?.owned();
                 self.emit(writer, tail.min, count, &tail.payload[..offset])?;
                 self.emit(writer, right, total - count, &tail.payload[offset..])?;
@@ -139,7 +140,7 @@ impl Branches {
             let min = self
                 .min
                 .take()
-                .ok_or_else(|| codec::corrupt("batch branch lacks minimum"))?;
+                .ok_or_else(|| Error::corruption("batch branch lacks minimum"))?;
             let payload = std::mem::take(&mut self.payload);
             self.emit(writer, min, self.count, &payload)?;
         }
@@ -179,7 +180,7 @@ pub(super) fn leaves<W: PageWrite + ?Sized>(
             0
         };
         let split = balanced_leaf_split(entries[start..].iter().map(Entry::size))
-            .ok_or_else(|| codec::corrupt("leaf tail cannot split within bounds"))?;
+            .ok_or_else(|| Error::corruption("leaf tail cannot split within bounds"))?;
         let index = ends.len() - 2;
         ends[index] = start + split;
     }

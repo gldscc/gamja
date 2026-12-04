@@ -47,12 +47,7 @@ impl Gateway {
             .map_err(crate::wire::Error::from)
         })
         .await
-        .map_err(|err| match err.status {
-            404 => Error::NotFound,
-            400 => Error::InvalidArgument(err.message),
-            401 | 403 => Error::Unauthorized,
-            _ => Error::Backend(Box::new(std::io::Error::other(err.message))),
-        })
+        .map_err(Error::from)
     }
 }
 
@@ -65,9 +60,12 @@ pub fn extract_oci_projection_spec(
     reference: &str,
     options: OciProjectionOptions,
 ) -> Result<MountProjectionSpec> {
-    wire::repository(repository).map_err(|_| Error::InvalidArgument("invalid OCI repository"))?;
+    wire::repository(repository)
+        .map_err(|_| Error::InvalidArgument("invalid OCI repository".into()))?;
     if !wire::tag(reference) && wire::digest(reference).is_err() {
-        return Err(Error::InvalidArgument("invalid OCI manifest reference"));
+        return Err(Error::InvalidArgument(
+            "invalid OCI manifest reference".into(),
+        ));
     }
 
     let record = resolve_manifest_record(records, repository, reference)?;
@@ -75,10 +73,10 @@ pub fn extract_oci_projection_spec(
     let mut manifest_bytes = Vec::with_capacity(manifest_obj.size as usize);
     objects.get_range(&manifest_obj, 0, manifest_obj.size, &mut manifest_bytes)?;
     let doc = manifest::json::parse(&manifest_bytes, Some(&record.media))
-        .map_err(|_| Error::InvalidArgument("invalid OCI manifest document"))?;
+        .map_err(|_| Error::InvalidArgument("invalid OCI manifest document".into()))?;
     if doc.is_index() {
         return Err(Error::InvalidArgument(
-            "cannot project OCI image index directly; select a manifest digest",
+            "cannot project OCI image index directly; select a manifest digest".into(),
         ));
     }
 
@@ -191,7 +189,7 @@ fn extract_blob_object(
             let obj = objects.head_object(dataset, &cdc::chunk_object_key(&span.chunk_sha256))?;
             let ObjectReference::Blob(receipt) = obj.reference else {
                 return Err(Error::InvalidArgument(
-                    "projected OCI CDC chunk must be blob-backed",
+                    "projected OCI CDC chunk must be blob-backed".into(),
                 ));
             };
             chunks.push(ProjectedChunkSpan::from_receipt(
@@ -213,7 +211,7 @@ fn extract_blob_object(
     }
     let ObjectReference::Blob(receipt) = obj.reference else {
         return Err(Error::InvalidArgument(
-            "projected OCI blob must be blob-backed for zero-copy projection",
+            "projected OCI blob must be blob-backed for zero-copy projection".into(),
         ));
     };
     Ok(ProjectedSourceObject {

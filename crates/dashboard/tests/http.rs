@@ -72,7 +72,9 @@ struct Fixture(Arc<AtomicUsize>);
 impl Provider for Fixture {
     fn preview_placement(&self, bytes: &[u8]) -> Result<Vec<u8>> {
         if bytes != b"{\"revision\":1}" {
-            return Err(Error::InvalidArgument("fixture requires exact JSON bytes"));
+            return Err(Error::InvalidArgument(
+                "fixture requires exact JSON bytes".into(),
+            ));
         }
         Ok(br#"{"revision":1,"changes":[]}"#.to_vec())
     }

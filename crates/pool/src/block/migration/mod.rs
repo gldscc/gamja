@@ -64,7 +64,7 @@ impl NativeBlockShard {
             || state.attachment.generation != proof.writer_generation
             || view.get(&incoming)?.as_deref() != Some(proof.source_pool.as_slice())
         {
-            return Err(conflict(
+            return Err(Error::conflict(
                 "destination has no matching completed Block relocation",
             ));
         }
@@ -92,13 +92,15 @@ impl NativeBlockShard {
                 Status::Detached | Status::MovingOut | Status::Retired
             )
         {
-            return Err(conflict("block source is attached or its epoch changed"));
+            return Err(Error::conflict(
+                "block source is attached or its epoch changed",
+            ));
         }
         let recorded_target = self.store.get(&outgoing)?;
         if (source.status == Status::Detached && recorded_target.is_some())
             || (source.status != Status::Detached && recorded_target.as_deref() != Some(&target_id))
         {
-            return Err(conflict("block source belongs to a different move"));
+            return Err(Error::conflict("block source belongs to a different move"));
         }
         let batch = (destination.max_io_bytes() / SECTOR_BYTES).min(32);
         if batch == 0 {
@@ -114,7 +116,7 @@ impl NativeBlockShard {
                     .first()
                     .is_some_and(|(key, _)| key.starts_with(scope.key())))
         {
-            return Err(conflict(
+            return Err(Error::conflict(
                 "block destination has unowned sector or move records",
             ));
         }
@@ -126,20 +128,22 @@ impl NativeBlockShard {
                     || tx.get(&incoming)?.as_deref() != Some(&source_id)
                     || tx.get(&scope.sector(LIVE_COPY))?.is_some()
                 {
-                    return Err(conflict("block destination already has a different volume"));
+                    return Err(Error::conflict(
+                        "block destination already has a different volume",
+                    ));
                 }
                 return match target.status {
                     Status::Staging => Ok(true),
                     Status::Detached | Status::Attached if source.status == Status::Retired => {
                         Ok(false)
                     }
-                    _ => Err(conflict(
+                    _ => Err(Error::conflict(
                         "block destination has a different lifecycle state",
                     )),
                 };
             }
             if source.status == Status::Retired {
-                return Err(conflict("original staging destination is missing"));
+                return Err(Error::conflict("original staging destination is missing"));
             }
             let mut pending = State::new(successor, source.bytes);
             pending.status = Status::Staging;
@@ -154,7 +158,7 @@ impl NativeBlockShard {
             self.store.transaction_wait(WRITE_WAIT, |tx| {
                 let mut state = self.load_state(tx.get(scope.key())?)?;
                 if state.encode() != source.encode() || tx.get(&outgoing)?.is_some() {
-                    return Err(conflict("block source changed before fencing"));
+                    return Err(Error::conflict("block source changed before fencing"));
                 }
                 state.status = Status::MovingOut;
                 tx.put(&outgoing, &target_id)?;
@@ -193,7 +197,7 @@ impl NativeBlockShard {
                 || !matches!(state.status, Status::MovingOut | Status::Retired)
                 || tx.get(&scope.sector(OUTGOING))?.as_deref() != Some(&target_id)
             {
-                return Err(conflict("block source move proof changed"));
+                return Err(Error::conflict("block source move proof changed"));
             }
             if state.status == Status::MovingOut {
                 state.status = Status::Retired;
@@ -219,7 +223,7 @@ impl NativeBlockShard {
                 || tx.get(&scope.sector(INCOMING))?.as_deref() != Some(&source_id)
                 || tx.get(&copy_key)?.as_deref() != live_copy
             {
-                return Err(conflict("block destination move proof changed"));
+                return Err(Error::conflict("block destination move proof changed"));
             }
             if live_copy.is_some() {
                 tx.delete(&copy_key)?;
@@ -244,7 +248,7 @@ impl NativeBlockShard {
             || proof.writer_generation != attachment.generation
         {
             return Err(Error::InvalidArgument(
-                "invalid relocated Block writer proof",
+                "invalid relocated Block writer proof".into(),
             ));
         }
         let scope = Scope::new(self.shard, volume)?;
@@ -255,7 +259,7 @@ impl NativeBlockShard {
                 || state.attachment != attachment
                 || tx.get(&scope.sector(INCOMING))?.as_deref() != Some(&proof.source_pool)
             {
-                return Err(conflict(
+                return Err(Error::conflict(
                     "relocated Block writer does not match the destination",
                 ));
             }
@@ -268,16 +272,12 @@ impl NativeBlockShard {
                     tx.put(&activation, &[1])?;
                     tx.put(scope.key(), &state.encode())
                 }
-                _ => Err(conflict(
+                _ => Err(Error::conflict(
                     "relocated Block writer is unavailable or was revoked",
                 )),
             }
         })
     }
-}
-
-fn conflict(message: &'static str) -> Error {
-    Error::Conflict(message.into())
 }
 
 #[cfg(test)]

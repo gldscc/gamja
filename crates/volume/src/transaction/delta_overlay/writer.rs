@@ -9,6 +9,7 @@ use super::{
 use crate::{
     Error, Limits, Result,
     device::Group,
+    fault::{WritePhase, must_fence},
     transaction::{Inner, Store, fenced, overlay_wal},
 };
 
@@ -24,7 +25,7 @@ impl<'a> OverlayWriterGuard<'a> {
             return Err(fenced());
         }
         if admission.is_closed() {
-            return Err(Error::ResourceExhausted("raw store is draining".to_owned()));
+            return Err(Error::ResourceExhausted("raw store is draining".into()));
         }
         admission.overlay_writers += 1;
         Ok(Self {
@@ -75,7 +76,7 @@ impl Store {
     pub fn set_overlay_flush_threshold_bytes(&self, bytes: usize) -> Result<()> {
         if bytes == 0 {
             return Err(Error::InvalidArgument(
-                "overlay flush threshold must be nonzero",
+                "overlay flush threshold must be nonzero".into(),
             ));
         }
         self.inner
@@ -123,10 +124,10 @@ impl Store {
                 .ok_or_else(crate::budget::exhausted)?;
             wal_bytes = wal_bytes
                 .checked_add(overlay_wal::wal_op_bytes(op).ok_or(Error::InvalidArgument(
-                    "delta overlay WAL batch exceeds frame limit",
+                    "delta overlay WAL batch exceeds frame limit".into(),
                 ))?)
                 .ok_or(Error::InvalidArgument(
-                    "delta overlay WAL batch exceeds frame limit",
+                    "delta overlay WAL batch exceeds frame limit".into(),
                 ))?;
         }
         let _guard = OverlayWriterGuard::enter(&self.inner)?;
@@ -198,7 +199,9 @@ impl Store {
         if let Err(error) = wal_res {
             let charged = state.charged;
             let _ = state.lease.resize(charged);
-            if matches!(error, Error::Io(_) | Error::Corruption(_)) {
+            // Definite rejections precede the first WAL byte; any other failure may
+            // have left a frame that recovery would replay.
+            if must_fence(&error, WritePhase::Staged) {
                 self.inner.fenced.store(true, Ordering::Release);
             }
             return Err(error);
@@ -208,18 +211,33 @@ impl Store {
             EpochBatch::Borrowed(ops) => state.apply_in_memory(ops),
             EpochBatch::Owned(ops) => state.apply_owned_batch(ops),
         }
-        let charged = state.charged;
-        state.lease.resize(charged)?;
         self.publish_overlay_state(&state);
 
+        // Published: the epoch is durable in the WAL and visible to readers, so
+        // its outcome is settled. Flushing it into the tree is maintenance that
+        // recovery or the next epoch repeats; a failure there must not report
+        // the durable write as rejected. A flush failure that leaves memory, WAL
+        // and tree out of step fences the Store itself.
+        let _deferred = self.maintain_published_epoch(&mut state, added_bytes);
+        Ok(())
+    }
+
+    /// Return the lease to the published charge and run the watermark flush.
+    fn maintain_published_epoch(
+        &self,
+        state: &mut DeltaOverlayState,
+        added_bytes: usize,
+    ) -> Result<()> {
+        let charged = state.charged;
+        state.lease.resize(charged)?;
         let threshold = self.overlay_flush_threshold_bytes();
         let soft_watermark = soft_flush_watermark_bytes(threshold);
         if state.charged >= threshold {
-            self.flush_overlay_state(&mut state)?;
+            self.flush_overlay_state(state)?;
         } else if state.charged >= soft_watermark || state.proactive_draining {
             state.proactive_draining = true;
             let step_bytes = proactive_step_bytes(threshold, added_bytes);
-            self.flush_overlay_chunk_proactive(&mut state, step_bytes)?;
+            self.flush_overlay_chunk_proactive(state, step_bytes)?;
         }
         Ok(())
     }

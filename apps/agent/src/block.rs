@@ -28,7 +28,7 @@ impl ColdSettings {
             (Some(bytes), false) => pool::block::ColdConfig::new(bytes, self.min_idle_seconds),
             (None, true) => pool::block::ColdConfig::adaptive(self.min_idle_seconds),
             _ => Err(Error::InvalidArgument(
-                "Cold config needs frame_bytes or adaptive = true",
+                "Cold config needs frame_bytes or adaptive = true".into(),
             )),
         }
     }

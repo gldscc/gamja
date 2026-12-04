@@ -58,7 +58,7 @@ impl NativeBlob {
     ) -> Result<Stage> {
         if tx.id() != self.store().id() || source.logical_bytes > MAX_SMALL_BYTES as u64 {
             return Err(Error::InvalidArgument(
-                "native clone domain or size differs",
+                "native clone domain or size differs".into(),
             ));
         }
         let stage = transaction_stage(tx, source.dataset_id, source.operation_id)?
@@ -73,7 +73,7 @@ impl NativeBlob {
             ));
         }
         if stage.chunks > 128 {
-            return Err(format::corrupt(
+            return Err(Error::corruption(
                 "native clone manifest exceeds atomic chunk bound",
             ));
         }
@@ -101,7 +101,7 @@ fn collect_clone_plan(
     if let Some(bytes) = &existing {
         SharedManifest::decode(bytes)?.check_stage(stage)?;
     } else if stage.shared.is_some() {
-        return Err(format::corrupt("shared Manifest header missing"));
+        return Err(Error::corruption("shared Manifest header missing"));
     }
     let has_header = existing.is_some();
     drop(existing);
@@ -125,21 +125,21 @@ fn collect_clone_plan(
             break;
         };
         if keys::offset(key, &prefix)? != position {
-            return Err(format::corrupt("native clone manifest gap"));
+            return Err(Error::corruption("native clone manifest gap"));
         }
         let block = Block::decode(value)?;
         for item in &block.entries[..block.count] {
             if count >= stage.chunks {
-                return Err(format::corrupt("native clone manifest has extra chunks"));
+                return Err(Error::corruption("native clone manifest has extra chunks"));
             }
             let location = resolve_verified_locator(tx, source, item.handle, verified.as_mut())?;
             if location.logical_bytes != item.length {
-                return Err(format::corrupt("native clone locator length differs"));
+                return Err(Error::corruption("native clone locator length differs"));
             }
             position = position
                 .checked_add(u64::from(item.length))
                 .filter(|end| *end <= source.logical_bytes)
-                .ok_or_else(|| format::corrupt("native clone manifest exceeds receipt"))?;
+                .ok_or_else(|| Error::corruption("native clone manifest exceeds receipt"))?;
             count += 1;
             if let Some(chunks) = &mut chunks {
                 chunks.push(Chunk {
@@ -155,7 +155,7 @@ fn collect_clone_plan(
         after_len = key.len();
     }
     if position != source.logical_bytes || count != stage.chunks {
-        return Err(format::corrupt("native clone manifest is truncated"));
+        return Err(Error::corruption("native clone manifest is truncated"));
     }
     Ok(match chunks {
         Some(chunks) => ClonePlan::Inline(chunks),
@@ -182,12 +182,12 @@ fn resolve_verified_locator(
     }
     let bytes = tx
         .get(&keys::locator(source.dataset_id, handle))?
-        .ok_or_else(|| format::corrupt("native clone locator missing"))?;
+        .ok_or_else(|| Error::corruption("native clone locator missing"))?;
     let location = Locator::decode(source.dataset_id, handle, &bytes)?;
     if let Some(cache) = verified {
         let indexed = tx
             .get(&keys::index(source.dataset_id, location.hash))?
-            .ok_or_else(|| Error::Conflict("verified native chunk was retired".into()))?;
+            .ok_or_else(|| Error::from(super::gc::ChunkRetired::Source))?;
         if format::handle(&indexed)? != handle {
             return Err(Error::Conflict(
                 "verified native chunk index changed".into(),

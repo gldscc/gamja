@@ -49,7 +49,7 @@ pub(super) fn start_rpc_and_metrics(
             cfg
         } else {
             let tok = storage.bearer_token.as_deref().map(String::as_str).ok_or(
-                Error::InvalidArgument("loopback gamja-agent requires bearer token"),
+                Error::InvalidArgument("loopback gamja-agent requires bearer token".into()),
             )?;
             let mut cfg = ServerConfig::loopback(config.network.rpc_bind.port(), tok);
             cfg.bind = config.network.rpc_bind;

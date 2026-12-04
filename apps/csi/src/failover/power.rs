@@ -23,7 +23,7 @@ struct System {
 pub(super) fn validate_url(value: &str) -> Result<()> {
     let url: Uri = value
         .parse()
-        .map_err(|_| Error::InvalidArgument("invalid Redfish URL"))?;
+        .map_err(|_| Error::InvalidArgument("invalid Redfish URL".into()))?;
     let system = url.path().strip_prefix("/redfish/v1/Systems/");
     if url.scheme_str() != Some("https")
         || !url
@@ -38,7 +38,7 @@ pub(super) fn validate_url(value: &str) -> Result<()> {
         })
     {
         return Err(Error::InvalidArgument(
-            "Redfish URL must name one HTTPS ComputerSystem resource",
+            "Redfish URL must name one HTTPS ComputerSystem resource".into(),
         ));
     }
     Ok(())
@@ -53,7 +53,7 @@ impl Redfish {
         let uri: Uri = worker
             .redfish_url
             .parse()
-            .map_err(|_| Error::InvalidArgument("invalid Redfish URL"))?;
+            .map_err(|_| Error::InvalidArgument("invalid Redfish URL".into()))?;
         let user = secret(&worker.username_file)?;
         let password = secret(&worker.password_file)?;
         let login = Zeroizing::new(format!("{}:{}", user.as_str(), password.as_str()));

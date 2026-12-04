@@ -85,12 +85,16 @@ impl<'a> OverlayOp<'a> {
 
     pub(super) fn validate(self) -> Result<()> {
         if self.key().len() > tree::MAX_KEY_BYTES {
-            return Err(Error::InvalidArgument("overlay key exceeds 8192 bytes"));
+            return Err(Error::InvalidArgument(
+                "overlay key exceeds 8192 bytes".into(),
+            ));
         }
         if let Some(value) = self.value()
             && value.len() > tree::MAX_VALUE_BYTES
         {
-            return Err(Error::InvalidArgument("overlay value exceeds 65536 bytes"));
+            return Err(Error::InvalidArgument(
+                "overlay value exceeds 65536 bytes".into(),
+            ));
         }
         Ok(())
     }

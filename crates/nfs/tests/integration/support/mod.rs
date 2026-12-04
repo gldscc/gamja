@@ -1,5 +1,7 @@
 //! Independent NFSWolf v4 client codecs exercise the TCP server, not its own request parser.
-use contracts::files::{DirEntry, DirPage, FileAttributes, FileKind, FileSetAttributes, FileTime};
+use contracts::files::{
+    DirEntry, DirPage, FileAttributes, FileKind, FileSetAttributes, FileTime, WriteGroupError,
+};
 use nfs::{
     Config, RunningServer, Server,
     filesystem::*,
@@ -162,9 +164,8 @@ impl nfs::PreparedWriteBatch for ReadyWrites {
         self: Box<Self>,
         check: &dyn Fn(&FileAttributes) -> Result<()>,
     ) -> Result<Vec<usize>> {
-        self.publish_group(check).map_err(|f| match f {
-            WriteGroupError::Rejected { error, .. } | WriteGroupError::Failed(error) => error,
-        })
+        self.publish_group(check)
+            .map_err(WriteGroupError::into_error)
     }
     fn publish_group(
         self: Box<Self>,
@@ -193,7 +194,7 @@ impl nfs::PreparedWriteBatch for ReadyWrites {
             })
             .collect();
         if self.lost {
-            Err(WriteGroupError::Failed(NfsError(wire::IO)))
+            Err(WriteGroupError::failed(NfsError(wire::IO)))
         } else {
             Ok(counts)
         }

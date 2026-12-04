@@ -54,7 +54,9 @@ impl BulkBuilder {
     ) -> Result<()> {
         validate_key(key)?;
         if value.len() > MAX_VALUE_BYTES {
-            return Err(Error::InvalidArgument("tree value exceeds 65536 bytes"));
+            return Err(Error::InvalidArgument(
+                "tree value exceeds 65536 bytes".into(),
+            ));
         }
         if self
             .previous
@@ -62,7 +64,7 @@ impl BulkBuilder {
             .is_some_and(|last| last.as_slice() >= key)
         {
             return Err(Error::InvalidArgument(
-                "bulk keys must be strictly increasing",
+                "bulk keys must be strictly increasing".into(),
             ));
         }
         let entry = Entry {
@@ -137,7 +139,7 @@ impl BulkBuilder {
         let min = layer
             .min
             .take()
-            .ok_or_else(|| codec::corrupt("empty bulk layer"))?;
+            .ok_or_else(|| Error::corruption("empty bulk layer"))?;
         let level = u8::try_from(level + 1)
             .ok()
             .filter(|n| usize::from(*n) < MAX_DEPTH)

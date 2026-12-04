@@ -20,7 +20,7 @@ impl ConsensusEngine {
     pub fn handle_vote(&self, req: VoteRequest) -> Result<VoteReply> {
         req.validate()?;
         if req.group != self.config.group_id {
-            return Err(Error::InvalidArgument("vote request group mismatch"));
+            return Err(Error::InvalidArgument("vote request group mismatch".into()));
         }
         let mut st = self.state.lock();
         let mut meta = self.store.raft_meta();
@@ -81,7 +81,7 @@ impl ConsensusEngine {
     pub fn handle_heartbeat(&self, req: ConsensusHeartbeat) -> Result<ConsensusHeartbeatReply> {
         req.validate()?;
         if req.group != self.config.group_id {
-            return Err(Error::InvalidArgument("heartbeat group mismatch"));
+            return Err(Error::InvalidArgument("heartbeat group mismatch".into()));
         }
 
         let current_term = {
@@ -169,7 +169,7 @@ impl QuorumReplica for ConsensusEngine {
     fn read_fence(&self, request: ReadFenceRequest) -> Result<ReadFenceReply> {
         request.validate()?;
         if request.group != self.config.group_id {
-            return Err(Error::InvalidArgument("ReadFence group mismatch"));
+            return Err(Error::InvalidArgument("ReadFence group mismatch".into()));
         }
         let meta = self.store.raft_meta();
         if request.term.0 < meta.current_term {
