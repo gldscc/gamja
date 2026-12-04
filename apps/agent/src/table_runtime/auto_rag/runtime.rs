@@ -118,13 +118,19 @@ impl AutoRagRuntime {
         Ok(AutoRagWorker::new(self.engine.clone(), embedder).with_fastcdc_params(cdc))
     }
 
-    /// Persist or update a validated [`AutoRagPolicy`].
+    /// Persist or update a validated [`AutoRagPolicy`], preserving `created_at_ms`
+    /// and any previously stored dense embedding secret when omitted or masked.
     pub fn upsert_policy(&self, policy: &AutoRagPolicy) -> Result<()> {
-        policy.validate()?;
-        if let Some(dense) = &policy.dense_embed {
+        let mut next = policy.clone();
+        if let Some(prev) = self.get_policy(&next.policy_id)? {
+            next.created_at_ms = prev.created_at_ms;
+            next.preserve_secrets_from(&prev);
+        }
+        next.validate()?;
+        if let Some(dense) = &next.dense_embed {
             dense.validate()?;
         }
-        self.zero_egress_worker().upsert_policy(policy)
+        self.zero_egress_worker().upsert_policy(&next)
     }
 
     /// Ensure `policy.target_table` exists in `TableEngine` with `table_id`.
@@ -160,6 +166,29 @@ impl AutoRagRuntime {
 
     /// Replay pending DLQ entries (using each policy's configured Mode 1 or Mode 2 embedder).
     pub fn replay_dlq(&self, policy_id: Option<&str>, limit: usize) -> Result<ReplayDlqReport> {
+        match policy_id {
+            Some(pid) => self.replay_dlq_entry(pid, None, limit),
+            None => {
+                if limit == 0 {
+                    return Err(Error::InvalidArgument(
+                        "replay_dlq limit must be >= 1".into(),
+                    ));
+                }
+                let _guard = self.process_lock.lock();
+                io::with_class(io::Class::Background, || {
+                    self.replay_all_dlq_policies(limit)
+                })
+            }
+        }
+    }
+
+    /// Replay pending DLQ entries for `policy_id`, optionally targeting a single `entry_id`.
+    pub fn replay_dlq_entry(
+        &self,
+        policy_id: &str,
+        entry_id: Option<&str>,
+        limit: usize,
+    ) -> Result<ReplayDlqReport> {
         if limit == 0 {
             return Err(Error::InvalidArgument(
                 "replay_dlq limit must be >= 1".into(),
@@ -167,12 +196,9 @@ impl AutoRagRuntime {
         }
         let _guard = self.process_lock.lock();
         io::with_class(io::Class::Background, || {
-            if let Some(pid) = policy_id {
-                let policy = self.get_policy(pid)?.ok_or(Error::NotFound)?;
-                let worker = self.worker_for_policy(&policy)?;
-                return worker.replay_dlq(Some(pid), limit);
-            }
-            self.replay_all_dlq_policies(limit)
+            let policy = self.get_policy(policy_id)?.ok_or(Error::NotFound)?;
+            let worker = self.worker_for_policy(&policy)?;
+            worker.replay_dlq_filtered(Some(policy_id), entry_id, limit)
         })
     }
 

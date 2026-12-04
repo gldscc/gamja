@@ -39,6 +39,8 @@ mod local;
 #[cfg(feature = "object")]
 pub mod object_meta;
 pub mod ops;
+#[cfg(feature = "files")]
+pub mod projection;
 #[cfg(feature = "object")]
 pub mod puts;
 #[cfg(feature = "control")]
@@ -74,8 +76,8 @@ pub mod validation;
 
 #[cfg(feature = "table")]
 pub use auto_rag::{
-    AUTO_RAG_DLQ_PREFIX, AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent, AutoRagPolicy,
-    AutoRagStats, AutoRagStatusReply, CreateAutoRagPolicyReq, DocChunkIndexRecord,
+    AUTO_RAG_DLQ_PREFIX, AUTO_RAG_STATE_NS, AutoRagDlqEntry, AutoRagEventKind, AutoRagObjectEvent,
+    AutoRagPolicy, AutoRagStats, AutoRagStatusReply, CreateAutoRagPolicyReq, DocChunkIndexRecord,
     EmbedEndpointConfig, MAX_AUTO_RAG_CHUNK_TOKENS, MAX_AUTO_RAG_OBJECT_BYTES,
     MIN_AUTO_RAG_CHUNK_TOKENS, validate_embed_url,
 };
@@ -85,6 +87,8 @@ pub use branch::{
     BranchScope, BranchSelector, BranchStatus, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
     MAIN_BRANCH, MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
 };
+#[cfg(feature = "files")]
+pub use projection::PROJECTION_STATE_NS;
 #[cfg(feature = "control")]
 pub use quarantine::QuarantineSet;
 pub use secret::{REDACTED, SecretString, ct_eq};

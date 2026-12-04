@@ -597,6 +597,248 @@ impl StateStore for MockBranchStateHandler {
     }
 }
 
+#[derive(Default)]
+pub struct MockProjectionStateHandler {
+    projections: Mutex<BTreeMap<String, contracts::projection::ProjectionRef>>,
+}
+
+impl StateStore for MockProjectionStateHandler {
+    fn load(&self, key: &str) -> Result<Option<StateValue>> {
+        use contracts::projection::*;
+        fn enc<T: serde::Serialize>(v: &T) -> Result<Option<StateValue>> {
+            Ok(Some(StateValue::from(
+                serde_json::to_vec(v).map_err(Error::backend)?,
+            )))
+        }
+        let g = self.projections.lock().unwrap();
+        if key == PROJECTION_KEY_LIST {
+            let list: Vec<ProjectionRef> = g.values().cloned().collect();
+            return enc(&list);
+        }
+        if let Some(raw_id) = key.strip_prefix(PROJECTION_KEY_GET_PREFIX) {
+            let id = ProjectionId::parse(raw_id)?;
+            return match g.get(id.as_str()) {
+                Some(p) => enc(p),
+                None => Ok(None),
+            };
+        }
+        Err(Error::InvalidArgument(
+            "unsupported __gamja_projection key".into(),
+        ))
+    }
+
+    fn read_inline(&self, _visit: &mut RecordVisit<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        use contracts::projection::*;
+        match key {
+            PROJECTION_KEY_CREATE => {
+                let req: CreateProjectionReq =
+                    serde_json::from_slice(bytes).map_err(Error::backend)?;
+                req.validate()?;
+                let mut g = self.projections.lock().unwrap();
+                if g.contains_key(req.spec.projection_id.as_str()) {
+                    return Err(Error::Conflict("projection already exists".into()));
+                }
+                let pref = ProjectionRef {
+                    projection_id: req.spec.projection_id.clone(),
+                    export_path: req.spec.export_path,
+                    source: req.spec.source,
+                    mode: req.spec.mode,
+                    rbac: req.spec.rbac,
+                    file_count: req.spec.entries.len() as u64,
+                    dir_count: 1,
+                    total_bytes: req.spec.entries.iter().map(|e| e.size_bytes).sum(),
+                    copied_bytes: 0,
+                    created_at_ms: 1_700_000_000_000,
+                };
+                g.insert(pref.projection_id.as_str().to_owned(), pref);
+                Ok(())
+            }
+            PROJECTION_KEY_DELETE => {
+                let req: DeleteProjectionReq =
+                    serde_json::from_slice(bytes).map_err(Error::backend)?;
+                self.projections
+                    .lock()
+                    .unwrap()
+                    .remove(req.projection_id.as_str())
+                    .map(|_| ())
+                    .ok_or(Error::NotFound)
+            }
+            _ => Err(Error::InvalidArgument(
+                "unsupported __gamja_projection save key".into(),
+            )),
+        }
+    }
+
+    fn remove(&self, key: &str) -> Result<()> {
+        use contracts::projection::{PROJECTION_KEY_DELETE_ID_PREFIX, ProjectionId};
+        let raw_id = key
+            .strip_prefix(PROJECTION_KEY_DELETE_ID_PREFIX)
+            .ok_or(Error::InvalidArgument("bad projection remove key".into()))?;
+        let id = ProjectionId::parse(raw_id)?;
+        self.projections
+            .lock()
+            .unwrap()
+            .remove(id.as_str())
+            .map(|_| ())
+            .ok_or(Error::NotFound)
+    }
+
+    fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
+        Ok(StatePage {
+            keys: Vec::new(),
+            next_cursor: None,
+        })
+    }
+
+    fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
+        Err(Error::InvalidArgument("apply unsupported".into()))
+    }
+}
+
+#[derive(Default)]
+pub struct MockAutoRagStateHandler {
+    records: Mutex<BTreeMap<String, contracts::auto_rag::AutoRagStatusReply>>,
+}
+
+impl StateStore for MockAutoRagStateHandler {
+    fn load(&self, key: &str) -> Result<Option<StateValue>> {
+        use contracts::auto_rag::*;
+        fn enc<T: serde::Serialize>(v: &T) -> Result<Option<StateValue>> {
+            Ok(Some(StateValue::from(
+                serde_json::to_vec(v).map_err(Error::backend)?,
+            )))
+        }
+        let g = self.records.lock().unwrap();
+        if key == AUTO_RAG_KEY_LIST_POLICIES {
+            let list: Vec<AutoRagPolicy> = g.values().map(|r| r.policy.masked()).collect();
+            return enc(&list);
+        }
+        if let Some(pid) = key.strip_prefix(AUTO_RAG_KEY_STATUS_PREFIX) {
+            validate_policy_id(pid)?;
+            return match g.get(pid) {
+                Some(r) => enc(&AutoRagStatusReply {
+                    policy: r.policy.masked(),
+                    stats: r.stats.clone(),
+                    dlq_entries: r.dlq_entries.clone(),
+                }),
+                None => Ok(None),
+            };
+        }
+        if key == AUTO_RAG_KEY_LIST_DLQ {
+            let entries: Vec<AutoRagDlqEntry> = g
+                .values()
+                .flat_map(|r| r.dlq_entries.iter().cloned())
+                .collect();
+            return enc(&entries);
+        }
+        if let Some(pid) = key.strip_prefix(AUTO_RAG_KEY_LIST_DLQ_PREFIX) {
+            validate_policy_id(pid)?;
+            let entries = g
+                .get(pid)
+                .map(|r| r.dlq_entries.clone())
+                .unwrap_or_default();
+            return enc(&entries);
+        }
+        Ok(None)
+    }
+
+    fn read_inline(&self, _visit: &mut RecordVisit<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        use contracts::auto_rag::*;
+        if let Some(pid) = key.strip_prefix(AUTO_RAG_KEY_POLICY_PREFIX) {
+            validate_policy_id(pid)?;
+            let mut next: AutoRagPolicy = serde_json::from_slice(bytes).map_err(Error::backend)?;
+            if next.policy_id != pid {
+                return Err(Error::InvalidArgument("policy_id mismatch".into()));
+            }
+            let mut g = self.records.lock().unwrap();
+            let (stats, dlq_entries) = if let Some(prev) = g.get(pid) {
+                next.created_at_ms = prev.policy.created_at_ms;
+                next.preserve_secrets_from(&prev.policy);
+                (prev.stats.clone(), prev.dlq_entries.clone())
+            } else {
+                (
+                    AutoRagStats {
+                        policy_id: pid.to_owned(),
+                        ..Default::default()
+                    },
+                    Vec::new(),
+                )
+            };
+            next.validate()?;
+            g.insert(
+                pid.to_owned(),
+                AutoRagStatusReply {
+                    policy: next,
+                    stats,
+                    dlq_entries,
+                },
+            );
+            return Ok(());
+        }
+        if let Some(pid) = key.strip_prefix(AUTO_RAG_KEY_REPLAY_DLQ_PREFIX) {
+            validate_policy_id(pid)?;
+            let mut g = self.records.lock().unwrap();
+            let rec = g.get_mut(pid).ok_or(Error::NotFound)?;
+            let entry_id: Option<String> = if bytes.is_empty() {
+                None
+            } else {
+                serde_json::from_slice::<serde_json::Value>(bytes)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("entry_id")
+                            .and_then(|e| e.as_str())
+                            .map(str::to_owned)
+                    })
+            };
+            if let Some(eid) = entry_id.as_deref()
+                && !rec.dlq_entries.iter().any(|e| e.entry_id == eid)
+            {
+                return Err(Error::NotFound);
+            }
+            rec.dlq_entries
+                .retain(|e| entry_id.as_deref().is_some_and(|eid| e.entry_id != eid));
+            rec.stats.dlq_count = rec.dlq_entries.len() as u64;
+            return Ok(());
+        }
+        Err(Error::InvalidArgument(
+            "unsupported __gamja_auto_rag save key".into(),
+        ))
+    }
+
+    fn remove(&self, key: &str) -> Result<()> {
+        use contracts::auto_rag::{AUTO_RAG_KEY_POLICY_PREFIX, validate_policy_id};
+        let pid = key
+            .strip_prefix(AUTO_RAG_KEY_POLICY_PREFIX)
+            .ok_or(Error::InvalidArgument("bad autorag remove key".into()))?;
+        validate_policy_id(pid)?;
+        self.records
+            .lock()
+            .unwrap()
+            .remove(pid)
+            .map(|_| ())
+            .ok_or(Error::NotFound)
+    }
+
+    fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
+        Ok(StatePage {
+            keys: Vec::new(),
+            next_cursor: None,
+        })
+    }
+
+    fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
+        Err(Error::InvalidArgument("apply unsupported".into()))
+    }
+}
+
 pub struct MockBranchTableHandler {
     state: Arc<Mutex<TableState>>,
     staged: Mutex<BTreeMap<String, Vec<u8>>>,
@@ -1621,9 +1863,10 @@ impl TlsClusterHarness {
                 Arc::new(MemObjects::default()),
             )
             .with_scope("protocol:registry", Arc::new(MemObjects::default()));
-        let mut sts = StateServices::new()
+        let sts = StateServices::new()
             .with_namespace("web-multipart", web_state.clone())
             .with_namespace("registry", reg_state)
+            .with_namespace("identity", Arc::new(MemState::default()))
             .with_namespace(
                 contracts::branch::BRANCH_STATE_NS,
                 Arc::new(MockBranchStateHandler::new(ts.clone())),
@@ -1631,10 +1874,15 @@ impl TlsClusterHarness {
             .with_namespace(
                 contracts::table::BRANCH_TABLE_STATE_NS,
                 Arc::new(MockBranchTableHandler::new(ts.clone())),
+            )
+            .with_namespace(
+                contracts::projection::PROJECTION_STATE_NS,
+                Arc::new(MockProjectionStateHandler::default()),
+            )
+            .with_namespace(
+                contracts::auto_rag::AUTO_RAG_STATE_NS,
+                Arc::new(MockAutoRagStateHandler::default()),
             );
-        for ns in ["identity", "projections", "autorag"] {
-            sts = sts.with_namespace(ns, Arc::new(MemState::default()));
-        }
         let tbls = TableServices::new(tsvc.clone())
             .with_vector(tsvc.clone())
             .with_directory(tsvc.clone())

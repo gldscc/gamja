@@ -31,7 +31,7 @@ mod outbox_service;
 pub use outbox_service::OutboxObjectService;
 
 /// State namespace on `gamja-agent` receiving async Auto-RAG object `CloudEvent`s.
-pub const AUTO_RAG_STATE_NS: &str = "__gamja_auto_rag";
+pub use contracts::auto_rag::AUTO_RAG_STATE_NS;
 
 /// Canonical CloudEvent `type` emitted on `PutObject`, `CopyObject`, and `CompleteMultipartUpload`.
 pub const EVENT_OBJECT_PUT: &str = "io.gamja.storage.object.put";

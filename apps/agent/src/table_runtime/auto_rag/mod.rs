@@ -13,7 +13,7 @@ pub use state_handler::AutoRagStateHandler;
 use std::time::Duration;
 
 /// State namespace exposing async Auto-RAG event ingestion & status RPCs over `:7000`.
-pub const AUTO_RAG_STATE_NS: &str = "__gamja_auto_rag";
+pub use contracts::auto_rag::AUTO_RAG_STATE_NS;
 
 /// Default bounded capacity for the P2 Auto-RAG event queue.
 pub const DEFAULT_AUTO_RAG_QUEUE_CAPACITY: usize = 1024;

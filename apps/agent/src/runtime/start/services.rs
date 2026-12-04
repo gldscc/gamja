@@ -1,5 +1,6 @@
 use super::super::{
     admin::AgentAdminService,
+    projection_state::ProjectionStateHandler,
     quota::AgentQuotaRuntime,
     shield::{AgentShieldRuntime, SHIELD_STATE_NS},
     shield_service::ShieldStateHandler,
@@ -414,6 +415,9 @@ fn build_state_services(
                 shield_for_rag.record_external_event(evt)
             })),
     );
+    let projection_state: Arc<dyn StateStore> = Arc::new(ProjectionStateHandler::new(
+        storage.owner.pool().projection_store(),
+    ));
     let shield_state: Arc<dyn StateStore> = Arc::new(ShieldStateHandler::new(shield.clone()));
 
     let state_owner = storage.owner.clone();
@@ -427,8 +431,11 @@ fn build_state_services(
         if ns == crate::table_runtime::BRANCH_TABLE_STATE_NS {
             return Ok(branch_table_state.clone());
         }
-        if ns == crate::table_runtime::AUTO_RAG_STATE_NS {
+        if ns == contracts::auto_rag::AUTO_RAG_STATE_NS {
             return Ok(auto_rag_state.clone());
+        }
+        if ns == contracts::projection::PROJECTION_STATE_NS {
+            return Ok(projection_state.clone());
         }
         if ns == SHIELD_STATE_NS {
             return Ok(shield_state.clone());

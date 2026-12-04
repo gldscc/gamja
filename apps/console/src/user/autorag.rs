@@ -19,6 +19,14 @@ impl UserOpsService {
         &self.autorag
     }
 
+    pub(crate) fn save_autorag_owner(&self, policy_id: &str, owner: &str) -> model::Result<()> {
+        self.user_state.save_autorag_owner(policy_id, owner)
+    }
+
+    pub(crate) fn remove_autorag_owner(&self, policy_id: &str) -> model::Result<()> {
+        self.user_state.remove_autorag_owner(policy_id)
+    }
+
     /// Fail-closed authorization check verifying the caller can access BOTH
     /// `source_bucket` (`s3:ListBucket` + `s3:GetObject` under `prefix_filter`)
     /// AND `target_table` (`put` on mutations, `query` on reads).
@@ -67,29 +75,28 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         bucket: Option<&str>,
     ) -> ApiResult<Vec<AutoRagStatusReply>> {
-        let records = self.autorag.list_records()?;
+        let statuses = self.autorag.list_statuses(bucket, None)?;
+        let owners = self.user_state.load_autorag_owners()?;
         let mut out = Vec::new();
-        for rec in records {
-            if let Some(b) = bucket
-                && rec.policy.source_bucket != b
+        for status in statuses {
+            if !auth.is_admin
+                && let Some(owner) = owners.get(&status.policy.policy_id)
+                && owner != &auth.principal
             {
-                continue;
-            }
-            if !auth.is_admin && rec.owner != auth.principal {
                 continue;
             }
             if self
                 .authorize_autorag_resources(
                     auth,
-                    &rec.policy.source_bucket,
-                    &rec.policy.prefix_filter,
-                    &rec.policy.target_table,
+                    &status.policy.source_bucket,
+                    &status.policy.prefix_filter,
+                    &status.policy.target_table,
                     false,
                 )
                 .await
                 .is_ok()
             {
-                out.push(rec.to_masked_reply());
+                out.push(status);
             }
         }
         Ok(out)
@@ -100,22 +107,25 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         policy_id: &str,
     ) -> ApiResult<AutoRagStatusReply> {
-        let rec = self.autorag.get_record(policy_id)?;
-        check_owner_or_admin(
-            auth.is_admin,
-            &rec.owner,
-            &auth.principal,
-            "cross-tenant Auto-RAG policy access denied",
-        )?;
+        let status = self.autorag.get_status(policy_id)?;
+        let owners = self.user_state.load_autorag_owners()?;
+        if let Some(owner) = owners.get(policy_id) {
+            check_owner_or_admin(
+                auth.is_admin,
+                owner,
+                &auth.principal,
+                "cross-tenant Auto-RAG policy access denied",
+            )?;
+        }
         self.authorize_autorag_resources(
             auth,
-            &rec.policy.source_bucket,
-            &rec.policy.prefix_filter,
-            &rec.policy.target_table,
+            &status.policy.source_bucket,
+            &status.policy.prefix_filter,
+            &status.policy.target_table,
             false,
         )
         .await?;
-        Ok(rec.to_masked_reply())
+        Ok(status)
     }
 
     pub async fn user_list_autorag_dlq(
@@ -133,9 +143,11 @@ impl UserOpsService {
         req: CreateAutoRagPolicyReq,
     ) -> ApiResult<AutoRagStatusReply> {
         req.validate()?;
-        if let Ok(existing) = self.autorag.get_record(&req.policy_id)
+        let owners = self.user_state.load_autorag_owners()?;
+        if self.autorag.get_status(&req.policy_id).is_ok()
             && !auth.is_admin
-            && existing.owner != auth.principal
+            && let Some(owner) = owners.get(&req.policy_id)
+            && owner != &auth.principal
         {
             return Err(UserApiError::Forbidden(
                 "cross-tenant Auto-RAG policy update denied",
@@ -149,27 +161,36 @@ impl UserOpsService {
             true,
         )
         .await?;
-        Ok(self.autorag.upsert_policy(&req, &auth.principal)?)
+        let status = self.autorag.upsert_policy(&req)?;
+        if !owners.contains_key(&req.policy_id) {
+            self.save_autorag_owner(&req.policy_id, &auth.principal)?;
+        }
+        Ok(status)
     }
 
     pub async fn user_delete_autorag(&self, auth: &UserHttpAuth, policy_id: &str) -> ApiResult<()> {
         validate_policy_id(policy_id)?;
-        let rec = self.autorag.get_record(policy_id)?;
-        check_owner_or_admin(
-            auth.is_admin,
-            &rec.owner,
-            &auth.principal,
-            "cross-tenant Auto-RAG policy delete denied",
-        )?;
+        let status = self.autorag.get_status(policy_id)?;
+        let owners = self.user_state.load_autorag_owners()?;
+        if let Some(owner) = owners.get(policy_id) {
+            check_owner_or_admin(
+                auth.is_admin,
+                owner,
+                &auth.principal,
+                "cross-tenant Auto-RAG policy delete denied",
+            )?;
+        }
         self.authorize_autorag_resources(
             auth,
-            &rec.policy.source_bucket,
-            &rec.policy.prefix_filter,
-            &rec.policy.target_table,
+            &status.policy.source_bucket,
+            &status.policy.prefix_filter,
+            &status.policy.target_table,
             true,
         )
         .await?;
-        Ok(self.autorag.delete_policy(policy_id)?)
+        self.autorag.delete_policy(policy_id)?;
+        self.remove_autorag_owner(policy_id)?;
+        Ok(())
     }
 
     pub async fn user_replay_autorag_dlq(
@@ -179,18 +200,21 @@ impl UserOpsService {
         entry_id: Option<&str>,
     ) -> ApiResult<AutoRagReplayReply> {
         validate_policy_id(policy_id)?;
-        let rec = self.autorag.get_record(policy_id)?;
-        check_owner_or_admin(
-            auth.is_admin,
-            &rec.owner,
-            &auth.principal,
-            "cross-tenant Auto-RAG DLQ replay denied",
-        )?;
+        let status = self.autorag.get_status(policy_id)?;
+        let owners = self.user_state.load_autorag_owners()?;
+        if let Some(owner) = owners.get(policy_id) {
+            check_owner_or_admin(
+                auth.is_admin,
+                owner,
+                &auth.principal,
+                "cross-tenant Auto-RAG DLQ replay denied",
+            )?;
+        }
         self.authorize_autorag_resources(
             auth,
-            &rec.policy.source_bucket,
-            &rec.policy.prefix_filter,
-            &rec.policy.target_table,
+            &status.policy.source_bucket,
+            &status.policy.prefix_filter,
+            &status.policy.target_table,
             true,
         )
         .await?;

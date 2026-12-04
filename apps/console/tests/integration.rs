@@ -831,9 +831,20 @@ POST /console/api/user/autorag/create | 403 | {"policy_id":"rx","source_bucket":
         .await;
     let rag_txt = rag_resp.text().unwrap();
     let rag_list = fx.a.get("/console/api/user/autorag").await;
+    // Updating without re-sending api_key preserves the masked secret on the agent SSOT.
+    let rag_updated = fx
+        .a
+        .post(
+            "/console/api/user/autorag/upsert",
+            r#"{"policy_id":"rag-a","source_bucket":"bucket-a","prefix_filter":"docs/","target_table":"team_a_rag","chunk_tokens":256,"chunk_overlap":32,"sparse_bm25":true,"dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","dimensions":1536}}"#,
+        )
+        .await;
+    let rag_updated_txt = rag_updated.text().unwrap();
     assert!(
         !rag_txt.contains(sec)
             && rag_txt.contains("****5566")
+            && !rag_updated_txt.contains(sec)
+            && rag_updated_txt.contains("****5566")
             && !rag_list.text().unwrap().contains(sec)
             && fx.b.get_j("/console/api/user/branches").await["branches"]
                 .as_array()
