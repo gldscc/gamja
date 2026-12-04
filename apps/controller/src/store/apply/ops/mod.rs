@@ -121,14 +121,9 @@ pub(super) fn apply_ops_command(
         ControllerCommand::UpsertExternalAuth { config, audit } => {
             topology::apply_upsert_external_auth(tx, meta, *config, *audit)
         }
-        ControllerCommand::RotateScimToken(cmd) => topology::apply_rotate_scim_token(
-            tx,
-            meta,
-            cmd.token_hash,
-            cmd.token_masked,
-            cmd.updated_at_ms,
-            cmd.audit,
-        ),
+        ControllerCommand::RotateScimToken(cmd) => {
+            topology::apply_rotate_scim_token(tx, meta, *cmd)
+        }
         ControllerCommand::SetScrubIops { config, audit } => {
             runtime::apply_set_scrub_iops(tx, meta, config, *audit)
         }

@@ -497,11 +497,13 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
     );
 
     let hash = "ab".repeat(32);
+    let scim_raw = "scim_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     apply(
         &store,
         &Cmd::RotateScimToken(Box::new(RotateScimTokenCmd {
             token_hash: hash.clone(),
             token_masked: "scim***cafe".into(),
+            static_bearer_token: Some(contracts::SecretString::new(scim_raw)),
             updated_at_ms: 1_700_000_002_000,
             audit: de(AUD),
         })),
@@ -524,12 +526,24 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
         v3.oidc.client_secret_masked.as_deref() == Some("****9999")
             && v3.oidc.admin_value == "platform-admins"
             && v3.scim.token_masked.as_deref() == Some("scim***cafe")
+            && !format!("{:?}", store.external_auth_internal()).contains(scim_raw)
     );
     drop(store);
     let reopened = ControllerStore::open(dir.path(), gid, rid).unwrap();
+    let runtime = reopened.external_auth_runtime_config();
     assert!(
         reopened.external_auth_config() == v3
             && reopened.external_auth_internal().scim.token_hash.as_deref() == Some(hash.as_str())
+            && runtime
+                .oidc_client_secret
+                .as_ref()
+                .map(|s| s.expose_secret())
+                == Some("super-secret-oidc-key-9999")
+            && runtime
+                .scim_static_bearer_token
+                .as_ref()
+                .map(|s| s.expose_secret())
+                == Some(scim_raw)
     );
 
     let base = ControllerReadSnapshot::default();

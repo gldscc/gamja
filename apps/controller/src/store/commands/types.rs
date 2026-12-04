@@ -1,12 +1,13 @@
 use crate::audit::AuditInput;
 use contracts::{
+    SecretString,
     agent::NodeState,
     controller::AuditEntry,
     events::mask_secret,
     ops::{
-        ExternalAuthConfig, ExternalAuthUpsertReq, OidcExternalAuthConfig,
-        OidcExternalAuthUpsertReq, SamlExternalAuthConfig, ScimExternalAuthConfig,
-        WorkloadOidcIssuerConfig,
+        ExternalAuthConfig, ExternalAuthRuntimeConfig, ExternalAuthUpsertReq,
+        OidcExternalAuthConfig, OidcExternalAuthUpsertReq, SamlExternalAuthConfig,
+        ScimExternalAuthConfig, WorkloadOidcIssuerConfig,
     },
     replication::{AuthorityTerm, ReplicaId, ReplicaRole},
 };
@@ -46,6 +47,12 @@ pub struct RecordPromotionAuditCmd {
 pub struct RotateScimTokenCmd {
     pub token_hash: String,
     pub token_masked: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "contracts::secret::serialize_option_exposed"
+    )]
+    pub static_bearer_token: Option<SecretString>,
     pub updated_at_ms: u64,
     pub audit: AuditInput,
 }
@@ -75,7 +82,8 @@ pub struct RestoreWormSnapshotCmd {
     pub audit: AuditInput,
 }
 
-/// Persisted SCIM 2.0 auth configuration holding only a BLAKE3 token hash + masked preview.
+/// Persisted SCIM 2.0 auth configuration holding the BLAKE3 token hash, masked preview,
+/// and zeroized runtime bearer token (only returned to `PeerRole::Console` over mTLS).
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StoredScimAuthConfig {
@@ -85,6 +93,12 @@ pub struct StoredScimAuthConfig {
     pub token_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_masked: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "contracts::secret::serialize_option_exposed"
+    )]
+    pub static_bearer_token: Option<SecretString>,
 }
 
 impl fmt::Debug for StoredScimAuthConfig {
@@ -93,6 +107,7 @@ impl fmt::Debug for StoredScimAuthConfig {
             .field("enabled", &self.enabled)
             .field("token_hash", &self.token_hash.as_ref().map(|_| "[HASH]"))
             .field("token_masked", &self.token_masked)
+            .field("static_bearer_token", &self.static_bearer_token)
             .finish()
     }
 }
@@ -163,6 +178,7 @@ impl StoredExternalAuthConfig {
                 enabled: req.scim.enabled,
                 token_hash: prev.scim.token_hash.clone(),
                 token_masked: prev.scim.token_masked.clone(),
+                static_bearer_token: prev.scim.static_bearer_token.clone(),
             },
             workload_oidc_issuers: req
                 .workload_oidc_issuers
@@ -196,6 +212,14 @@ impl StoredExternalAuthConfig {
             },
             workload_oidc_issuers: self.workload_oidc_issuers.clone(),
             updated_at_ms: self.updated_at_ms,
+        }
+    }
+
+    pub fn to_runtime_config(&self) -> ExternalAuthRuntimeConfig {
+        ExternalAuthRuntimeConfig {
+            config: self.to_masked_config(),
+            oidc_client_secret: self.oidc.client_secret.clone(),
+            scim_static_bearer_token: self.scim.static_bearer_token.clone(),
         }
     }
 }

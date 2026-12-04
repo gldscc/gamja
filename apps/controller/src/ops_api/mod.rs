@@ -45,6 +45,7 @@ const OPS_READ_ROLES: &[PeerRole] = &[
 ];
 
 const OPS_ADMIN_ROLES: &[PeerRole] = &[PeerRole::Controller, PeerRole::Console, PeerRole::CliAdmin];
+const OPS_CONSOLE_ONLY_ROLES: &[PeerRole] = &[PeerRole::Console];
 
 #[derive(Debug, Default, Deserialize)]
 struct HookTestRequest {
@@ -92,9 +93,10 @@ pub(crate) async fn handle_request(
         | "/v1/ctrl/ops/backups/schedule/list" => {
             handle_ops_policy_routes(consensus, path, req).await
         }
-        "/v1/ctrl/ops/auth/get" | "/v1/ctrl/ops/auth/upsert" | "/v1/ctrl/ops/auth/scim/rotate" => {
-            handle_ops_auth_routes(consensus, path, req).await
-        }
+        "/v1/ctrl/ops/auth/get"
+        | "/v1/ctrl/ops/auth/runtime"
+        | "/v1/ctrl/ops/auth/upsert"
+        | "/v1/ctrl/ops/auth/scim/rotate" => handle_ops_auth_routes(consensus, path, req).await,
         p if p.starts_with("/v1/ctrl/ops/autorag/") => {
             autorag::handle_autorag_request(consensus, p, req).await
         }
@@ -488,6 +490,12 @@ async fn handle_ops_auth_routes(
                 return resp;
             }
             ok_json(&consensus.store().external_auth_config())
+        }
+        "/v1/ctrl/ops/auth/runtime" => {
+            if let Err(resp) = require_readable(consensus, &req, OPS_CONSOLE_ONLY_ROLES) {
+                return resp;
+            }
+            ok_json(&consensus.store().external_auth_runtime_config())
         }
         "/v1/ctrl/ops/auth/upsert" => {
             let consensus = consensus.clone();

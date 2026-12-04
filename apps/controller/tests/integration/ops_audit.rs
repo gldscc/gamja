@@ -335,3 +335,127 @@ fn admin_ops_audit_hooks_quotas_ilm_upgrade_and_tamper_e2e() -> Result<()> {
     srv.abort();
     Ok(())
 }
+
+#[test]
+fn external_auth_runtime_endpoint_enforces_console_only_rbac_and_persists_secrets() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (cfg, init) = build_single_node_cluster(dir.path(), "ext-auth-rbac-cluster")?;
+    let seeds = vec![cfg.advertise_addr.clone()];
+    let node = ControllerNode::start(cfg.clone())?;
+
+    let admin = mk_admin(seeds.clone(), &init)?;
+    let (_, _, console_cli) = enroll_peer(&admin, &seeds, PeerRole::Console, "console-1")?;
+    let (_, _, agent_cli) = enroll_peer(&admin, &seeds, PeerRole::Agent, "agent-1")?;
+    let (_, _, gw_s3_cli) = enroll_peer(&admin, &seeds, PeerRole::GatewayS3, "gw-s3-1")?;
+    let api = ApiCaller::new(&node);
+
+    // Initially uninitialized runtime config for Console.
+    assert!(console_cli.get_external_auth_runtime()?.is_uninitialized());
+
+    // Persist external auth with OIDC client_secret + SAML + SCIM + workload OIDC, then rotate SCIM token.
+    let upsert: contracts::ops::ExternalAuthUpsertReq = de(
+        r#"{"oidc":{"enabled":true,"preset":"okta","issuer_url":"https://idp.example.test","client_id":"gamja-console","client_secret":"oidc-runtime-secret-4242","admin_claim":"groups","admin_value":"admins"},"saml":{"enabled":true,"idp_metadata_xml":"<EntityDescriptor entityID=\"urn:idp\"/>","sp_entity_id":"urn:gamja:sp"},"scim":{"enabled":true},"workload_oidc_issuers":[{"name":"k8s","issuer_url":"https://k8s.example.test","audiences":["gamja-sts"],"allowed_algorithms":["RS256"],"enabled":true}]}"#,
+    );
+    let masked_upsert = console_cli.upsert_external_auth(&upsert)?;
+    assert_eq!(
+        masked_upsert.oidc.client_secret_masked.as_deref(),
+        Some("****4242")
+    );
+    let rotated = console_cli.rotate_scim_token()?;
+    assert!(rotated.token.starts_with("scim_"));
+
+    // Public/admin masked endpoint must never leak raw secrets.
+    let masked_get = admin.get_external_auth()?;
+    let masked_json = serde_json::to_string(&masked_get).unwrap();
+    assert!(
+        masked_get.oidc.client_secret_masked.as_deref() == Some("****4242")
+            && masked_get.scim.token_masked.as_deref() == Some(rotated.token_masked.as_str())
+            && !masked_json.contains("oidc-runtime-secret-4242")
+            && !masked_json.contains(&rotated.token)
+    );
+
+    // PeerRole::Console receives full persisted config + unmasked runtime secrets over mTLS.
+    let rt = console_cli.get_external_auth_runtime()?;
+    assert!(
+        !rt.is_uninitialized()
+            && rt.config.oidc.enabled
+            && rt.config.saml.enabled
+            && rt.config.scim.enabled
+            && rt.config.workload_oidc_issuers.len() == 1
+            && rt.oidc_client_secret.as_ref().map(|s| s.expose_secret())
+                == Some("oidc-runtime-secret-4242")
+            && rt
+                .scim_static_bearer_token
+                .as_ref()
+                .map(|s| s.expose_secret())
+                == Some(rotated.token.as_str())
+            && !format!("{rt:?}").contains("oidc-runtime-secret-4242")
+            && !format!("{rt:?}").contains(&rotated.token)
+    );
+
+    // Every non-Console peer role MUST be rejected with 403 / Unauthorized.
+    assert!(matches!(
+        admin.get_external_auth_runtime(),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        agent_cli.get_external_auth_runtime(),
+        Err(Error::Unauthorized)
+    ));
+    assert!(matches!(
+        gw_s3_cli.get_external_auth_runtime(),
+        Err(Error::Unauthorized)
+    ));
+    for forbidden_role in [
+        PeerRole::CliAdmin,
+        PeerRole::Controller,
+        PeerRole::Agent,
+        PeerRole::GatewayS3,
+        PeerRole::CsiController,
+    ] {
+        let resp = api.call(
+            &peer(forbidden_role, "peer-x"),
+            "/v1/ctrl/ops/auth/runtime",
+            vec![],
+        );
+        assert_eq!(
+            resp.status, 403,
+            "expected 403 for non-Console role {forbidden_role:?}"
+        );
+    }
+    // Missing peer certificate must be rejected with 401.
+    let no_peer_resp = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on((gamja_controller::api::build_handler(
+            node.consensus().clone(),
+        ))(transport::ControllerHttpRequest {
+            path: "/v1/ctrl/ops/auth/runtime".into(),
+            body: vec![],
+            peer: None,
+            fingerprint: None,
+        }));
+    assert_eq!(no_peer_resp.status, 401);
+
+    // Restart controller and confirm persisted runtime secrets survive reboot.
+    drop((api, admin, agent_cli, gw_s3_cli));
+    node.shutdown()?;
+    let restarted = ControllerNode::start(cfg)?;
+    let rt_after = console_cli.get_external_auth_runtime()?;
+    assert_eq!(
+        rt_after
+            .oidc_client_secret
+            .as_ref()
+            .map(|s| s.expose_secret()),
+        Some("oidc-runtime-secret-4242")
+    );
+    assert_eq!(
+        rt_after
+            .scim_static_bearer_token
+            .as_ref()
+            .map(|s| s.expose_secret()),
+        Some(rotated.token.as_str())
+    );
+    restarted.shutdown()?;
+    Ok(())
+}

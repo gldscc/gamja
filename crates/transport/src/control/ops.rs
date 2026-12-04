@@ -9,9 +9,9 @@ use contracts::{
         OutboxReplayRequest,
     },
     ops::{
-        ClusterTelemetrySummary, DoctorReport, ExternalAuthConfig, ExternalAuthUpsertReq,
-        IlmPolicy, PreflightReport, RollupWindow, ScimRotateTokenResp, SnapshotSchedule,
-        TenantQuota, TopologyPlanReport, UpgradePlanReport, UpgradeVerifyReport,
+        ClusterTelemetrySummary, DoctorReport, ExternalAuthConfig, ExternalAuthRuntimeConfig,
+        ExternalAuthUpsertReq, IlmPolicy, PreflightReport, RollupWindow, ScimRotateTokenResp,
+        SnapshotSchedule, TenantQuota, TopologyPlanReport, UpgradePlanReport, UpgradeVerifyReport,
     },
 };
 use model::{Error, Result};
@@ -260,6 +260,10 @@ impl ControllerClient {
 
     pub fn get_external_auth(&self) -> Result<ExternalAuthConfig> {
         self.query_json("/v1/ctrl/ops/auth/get", &serde_json::json!({}), None)
+    }
+
+    pub fn get_external_auth_runtime(&self) -> Result<ExternalAuthRuntimeConfig> {
+        self.query_json("/v1/ctrl/ops/auth/runtime", &serde_json::json!({}), None)
     }
 
     pub fn upsert_external_auth(

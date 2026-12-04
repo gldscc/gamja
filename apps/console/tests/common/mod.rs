@@ -1912,7 +1912,9 @@ impl TlsClusterHarness {
             rep1.to_hex()
         ));
         let (auth_cfg, shield) = (
-            Arc::new(Mutex::new(contracts::ops::ExternalAuthConfig::default())),
+            Arc::new(Mutex::new(
+                contracts::ops::ExternalAuthRuntimeConfig::default(),
+            )),
             Arc::new(Mutex::new(contracts::security_shield::ShieldStatusReply {
                 policy: Default::default(),
                 active_worm_locks: vec![],
@@ -1965,9 +1967,74 @@ impl TlsClusterHarness {
                     "/v1/ctrl/hooks/dlq/replay" => { let id = js::<Value>(&req.body)["entry_id"].as_str().unwrap_or("").to_owned(); let mut g = dlq.lock().unwrap(); g.iter().position(|e| e.entry_id == id).map_or_else(nf, |i| { let e = g.remove(i); ok(&json!({"delivery_id":format!("deliv-{}", e.entry_id),"hook_id":e.hook_id,"event_id":e.event.id,"event_type":e.event.event_type,"status":"delivered","attempt":e.attempts+1,"http_status":200,"error":null,"updated_at_ms":1700000005000u64})) }) }
                     "/v1/ctrl/ops/quotas/list" => Chr::json(200, br#"[{"tenant_id":"bucket-a","soft_bytes":1000000,"hard_bytes":2000000,"max_iops":1000,"max_bandwidth_bps":10000000,"warn_at_pct":80}]"#.to_vec()),
                     "/v1/ctrl/ops/ilm/list" => Chr::json(200, br#"[{"policy_id":"ilm-a","dataset":"bucket-a","rules":[{"id":"expire-logs","prefix":"logs/","action":{"action":"expire","after_days":30},"enabled":true}],"updated_at_ms":1700000000000}]"#.to_vec()),
-                    "/v1/ctrl/ops/auth/get" => ok(&*auth_cfg.lock().unwrap()),
-                    "/v1/ctrl/ops/auth/upsert" => { let up: contracts::ops::ExternalAuthUpsertReq = js(&req.body); let mut g = auth_cfg.lock().unwrap(); let secret_masked = up.oidc.client_secret.as_ref().map(|s| contracts::events::mask_secret(s.expose_secret())).or_else(|| g.oidc.client_secret_masked.clone()); let oidc = contracts::ops::OidcExternalAuthConfig { enabled: up.oidc.enabled, preset: up.oidc.preset, issuer_url: up.oidc.issuer_url.clone(), client_id: up.oidc.client_id.clone(), client_secret_masked: secret_masked, admin_claim: up.oidc.admin_claim.clone(), admin_value: up.oidc.admin_value.clone() }; let saml = contracts::ops::SamlExternalAuthConfig { enabled: up.saml.enabled, idp_metadata_url: up.saml.idp_metadata_url.clone(), idp_metadata_xml: up.saml.idp_metadata_xml.clone(), sp_entity_id: up.saml.sp_entity_id.clone(), acs_url: None }; let scim = contracts::ops::ScimExternalAuthConfig { enabled: up.scim.enabled, token_masked: g.scim.token_masked.clone(), scim_endpoint: None }; let cfg = contracts::ops::ExternalAuthConfig { oidc, saml, scim, workload_oidc_issuers: up.workload_oidc_issuers.iter().map(contracts::ops::WorkloadOidcIssuerConfig::normalized).collect(), updated_at_ms: 1_700_000_000_000 }; *g = cfg.clone(); ok(&cfg) }
-                    "/v1/ctrl/ops/auth/scim/rotate" => { let tok = "scim_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; let masked = contracts::events::mask_secret(tok); auth_cfg.lock().unwrap().scim.token_masked = Some(masked.clone()); ok(&contracts::ops::ScimRotateTokenResp { token: tok.into(), token_masked: masked }) }
+                    "/v1/ctrl/ops/auth/get" => ok(&auth_cfg.lock().unwrap().masked()),
+                    "/v1/ctrl/ops/auth/runtime" => {
+                        if req.peer.as_ref().map(|p| p.role) != Some(PeerRole::Console) {
+                            Chr::json(403, br#"{"error":"console role required"}"#.to_vec())
+                        } else {
+                            ok(&*auth_cfg.lock().unwrap())
+                        }
+                    }
+                    "/v1/ctrl/ops/auth/upsert" => {
+                        let up: contracts::ops::ExternalAuthUpsertReq = js(&req.body);
+                        let mut g = auth_cfg.lock().unwrap();
+                        let next_secret = up
+                            .oidc
+                            .client_secret
+                            .clone()
+                            .filter(|s| !s.expose_secret().is_empty())
+                            .or_else(|| g.oidc_client_secret.clone());
+                        let secret_masked = next_secret
+                            .as_ref()
+                            .map(|s| contracts::events::mask_secret(s.expose_secret()));
+                        let oidc = contracts::ops::OidcExternalAuthConfig {
+                            enabled: up.oidc.enabled,
+                            preset: up.oidc.preset,
+                            issuer_url: up.oidc.issuer_url.clone(),
+                            client_id: up.oidc.client_id.clone(),
+                            client_secret_masked: secret_masked,
+                            admin_claim: up.oidc.admin_claim.clone(),
+                            admin_value: up.oidc.admin_value.clone(),
+                        };
+                        let saml = contracts::ops::SamlExternalAuthConfig {
+                            enabled: up.saml.enabled,
+                            idp_metadata_url: up.saml.idp_metadata_url.clone(),
+                            idp_metadata_xml: up.saml.idp_metadata_xml.clone(),
+                            sp_entity_id: up.saml.sp_entity_id.clone(),
+                            acs_url: None,
+                        };
+                        let scim = contracts::ops::ScimExternalAuthConfig {
+                            enabled: up.scim.enabled,
+                            token_masked: g.config.scim.token_masked.clone(),
+                            scim_endpoint: None,
+                        };
+                        let cfg = contracts::ops::ExternalAuthConfig {
+                            oidc,
+                            saml,
+                            scim,
+                            workload_oidc_issuers: up
+                                .workload_oidc_issuers
+                                .iter()
+                                .map(contracts::ops::WorkloadOidcIssuerConfig::normalized)
+                                .collect(),
+                            updated_at_ms: 1_700_000_000_000,
+                        };
+                        g.config = cfg.clone();
+                        g.oidc_client_secret = next_secret;
+                        ok(&cfg)
+                    }
+                    "/v1/ctrl/ops/auth/scim/rotate" => {
+                        let tok = "scim_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+                        let masked = contracts::events::mask_secret(tok);
+                        let mut g = auth_cfg.lock().unwrap();
+                        g.config.scim.token_masked = Some(masked.clone());
+                        g.scim_static_bearer_token = Some(contracts::SecretString::new(tok));
+                        g.config.updated_at_ms = 1_700_000_000_001;
+                        ok(&contracts::ops::ScimRotateTokenResp {
+                            token: tok.into(),
+                            token_masked: masked,
+                        })
+                    }
                     "/v1/ctrl/ops/shield/status" => ok(&*shield.lock().unwrap()),
                     "/v1/ctrl/ops/shield/policy" => { let pol: contracts::security_shield::ShieldPolicy = js(&req.body); shield.lock().unwrap().policy = pol.clone(); ok(&pol) }
                     "/v1/ctrl/ops/shield/worm/seal" => { let s: transport::SealWormRequest = js(&req.body); let now = 1_700_000_100_000u64; let lock = contracts::security_shield::WormLockRecord { lock_id: s.lock_id.unwrap_or_else(|| format!("worm-{}", s.target.base_generation)), target: s.target, retain_until_ms: s.retain_until_ms.unwrap_or(now + s.retain_secs * 1000), sealed_at_ms: s.sealed_at_ms.unwrap_or(now), sealed_by: s.sealed_by.unwrap_or_else(|| "console".into()) }; shield.lock().unwrap().active_worm_locks.push(lock.clone()); ok(&lock) }

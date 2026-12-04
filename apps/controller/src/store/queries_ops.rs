@@ -3,7 +3,10 @@ use contracts::{
     auto_rag::{AutoRagDlqEntry, AutoRagStats, AutoRagStatusReply},
     branch::{AsOfPoint, BranchId, BranchRef, BranchScope, BranchStatus},
     events::{HookConfig, HookDlqEntry, HookUpsertRequest, OutboxEventRecord},
-    ops::{ClusterFeatureGate, ExternalAuthConfig, IlmPolicy, SnapshotSchedule, TenantQuota},
+    ops::{
+        ClusterFeatureGate, ExternalAuthConfig, ExternalAuthRuntimeConfig, IlmPolicy,
+        SnapshotSchedule, TenantQuota,
+    },
     security_shield::{QuarantinedPrincipal, ShieldPolicy, ShieldStatusReply, WormLockRecord},
     unified_view::{ProjectionId, ProjectionRef},
 };
@@ -133,6 +136,14 @@ impl ControllerStore {
             .security
             .external_auth
             .to_masked_config()
+    }
+
+    pub fn external_auth_runtime_config(&self) -> ExternalAuthRuntimeConfig {
+        self.snapshot
+            .load()
+            .security
+            .external_auth
+            .to_runtime_config()
     }
 
     pub fn get_branch_arc(&self, branch_id: &BranchId) -> Result<Arc<BranchRef>> {

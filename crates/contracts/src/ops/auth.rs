@@ -141,6 +141,50 @@ pub struct ExternalAuthConfig {
     pub updated_at_ms: u64,
 }
 
+/// Internal runtime External Auth snapshot returned strictly to `PeerRole::Console`
+/// over mTLS (`GET /v1/ctrl/ops/auth/runtime`).
+///
+/// Carries the full persisted [`ExternalAuthConfig`] alongside unmasked runtime secrets
+/// (`oidc_client_secret`, `scim_static_bearer_token`) redacted in `Debug` and zeroized on `Drop`.
+/// Browser-facing Console APIs MUST NEVER expose this type; always use [`ExternalAuthConfig`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalAuthRuntimeConfig {
+    #[serde(default)]
+    pub config: ExternalAuthConfig,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::secret::serialize_option_exposed"
+    )]
+    pub oidc_client_secret: Option<SecretString>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::secret::serialize_option_exposed"
+    )]
+    pub scim_static_bearer_token: Option<SecretString>,
+}
+
+impl ExternalAuthRuntimeConfig {
+    /// Return the strictly masked browser-safe [`ExternalAuthConfig`] view.
+    pub fn masked(&self) -> ExternalAuthConfig {
+        self.config.clone()
+    }
+
+    /// Return `true` when Controller has never persisted an external-auth revision
+    /// and carries no enabled providers or runtime secrets.
+    pub fn is_uninitialized(&self) -> bool {
+        self.config.updated_at_ms == 0
+            && !self.config.oidc.enabled
+            && !self.config.saml.enabled
+            && !self.config.scim.enabled
+            && self.config.workload_oidc_issuers.is_empty()
+            && self.oidc_client_secret.is_none()
+            && self.scim_static_bearer_token.is_none()
+    }
+}
+
 /// Upsert payload for OIDC; `client_secret` is zeroized on drop and left untouched when `None`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -472,6 +516,31 @@ mod tests {
         )
         .unwrap();
         assert!(lreq.workload_oidc_issuers.is_empty() && lreq.validate().is_ok());
+
+        let empty_runtime = ExternalAuthRuntimeConfig::default();
+        assert!(empty_runtime.is_uninitialized());
+
+        let runtime = ExternalAuthRuntimeConfig {
+            config: cfg,
+            oidc_client_secret: Some(SecretString::new("oidc-runtime-secret-9876")),
+            scim_static_bearer_token: Some(SecretString::new("scim_runtime_token_5432")),
+        };
+        assert!(!runtime.is_uninitialized());
+        let dbg = format!("{runtime:?}");
+        assert!(
+            !dbg.contains("oidc-runtime-secret-9876") && !dbg.contains("scim_runtime_token_5432")
+        );
+        let wire = serde_json::to_string(&runtime).unwrap();
+        assert!(
+            wire.contains("oidc-runtime-secret-9876") && wire.contains("scim_runtime_token_5432")
+        );
+        let decoded: ExternalAuthRuntimeConfig = serde_json::from_str(&wire).unwrap();
+        assert_eq!(decoded, runtime);
+        let masked_json = serde_json::to_string(&runtime.masked()).unwrap();
+        assert!(
+            !masked_json.contains("oidc-runtime-secret-9876")
+                && !masked_json.contains("scim_runtime_token_5432")
+        );
     }
 
     #[test]
