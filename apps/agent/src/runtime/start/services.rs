@@ -1,5 +1,6 @@
 use super::super::{
     admin::AgentAdminService,
+    quota::AgentQuotaRuntime,
     shield::{AgentShieldRuntime, SHIELD_STATE_NS},
     shield_service::ShieldStateHandler,
     telemetry::AgentTelemetryEngine,
@@ -17,11 +18,13 @@ use contracts::{
     ObjectService, StateStore,
     agent::NodeState,
     containers::Directory,
+    files::FilesPort,
     replication::{ReplicaGroupId, ReplicaId},
     routing::ShardId,
 };
 use model::{Result, ShardedCache};
 use parking_lot::Mutex;
+use pool::IntoPoolStorageAccess;
 use std::{sync::Arc, time::Instant};
 use transport::{
     BlockAdminPeer, BlockServices, CatalogServices, FilesServices, MultiplexServices,
@@ -37,6 +40,7 @@ pub(super) struct DataServices {
     pub(super) web_parts: Arc<dyn ObjectService>,
     pub(super) registry_objects: Arc<dyn ObjectService>,
     pub(super) table_runtime: Arc<TableRuntime>,
+    pub(super) quota: Arc<AgentQuotaRuntime>,
     pub(super) block_handle: Option<BlockHandle>,
     pub(super) replica_id: ReplicaId,
     pub(super) online_gc: Arc<pool::gc::OnlineGcEngine>,
@@ -63,13 +67,19 @@ pub(super) fn init_data_services(
         uploads.clone(),
     )?;
 
-    let branched_user = build_user_object_router(owner.as_ref(), config, storage, &catalog)?;
+    let quota = Arc::new(AgentQuotaRuntime::new(
+        owner.raw_store().into_storage_access(),
+        catalog.clone(),
+    ));
+
+    let branched_user =
+        build_user_object_router(owner.as_ref(), config, storage, &catalog, &quota)?;
     let s3_parts = owner.tenant_protocol_objects("s3-parts")?;
     let web_parts = owner.tenant_protocol_objects("web-multipart-parts")?;
     let registry_objects = owner.protocol_objects("registry")?;
 
     let (table_runtime, table_services) = open_table_services(owner.as_ref(), config, storage)?;
-    let files_services = build_files_services(storage, &catalog);
+    let files_services = build_files_services(storage, &catalog, &quota);
     let catalog_services =
         CatalogServices::new(catalog.clone()).with_upload_activity(uploads.clone());
 
@@ -99,6 +109,7 @@ pub(super) fn init_data_services(
             web_parts,
             registry_objects,
             table_runtime,
+            quota,
             block_handle,
             replica_id,
             online_gc,
@@ -114,6 +125,7 @@ fn build_user_object_router(
     config: &AgentConfig,
     storage: &StoragePlane,
     catalog: &Arc<Catalog>,
+    quota: &Arc<AgentQuotaRuntime>,
 ) -> Result<Arc<dyn ObjectService>> {
     let local_objects =
         owner.user_objects_with_threshold(config.storage.small_object_threshold_bytes)?;
@@ -133,10 +145,11 @@ fn build_user_object_router(
         catalog: catalog.clone(),
         inner: user_router,
     });
-    Ok(Arc::new(crate::catalog::BranchObjectRouter::new(
+    let branched: Arc<dyn ObjectService> = Arc::new(crate::catalog::BranchObjectRouter::new(
         admitted_user,
         owner.raw_store(),
-    )))
+    ));
+    Ok(quota.wrap_objects(branched))
 }
 
 fn open_table_services(
@@ -168,14 +181,24 @@ fn open_table_services(
     Ok((table_runtime, table_services))
 }
 
-fn build_files_services(storage: &StoragePlane, catalog: &Arc<Catalog>) -> FilesServices {
+fn build_files_services(
+    storage: &StoragePlane,
+    catalog: &Arc<Catalog>,
+    quota: &Arc<AgentQuotaRuntime>,
+) -> FilesServices {
     let files_catalog = catalog.clone();
+    let files_quota = quota.clone();
     let admit_catalog = catalog.clone();
     let mut files_services = FilesServices::new()
-        .with_resolver(Arc::new(move |dataset| files_catalog.files_port(dataset)))
+        .with_resolver(Arc::new(move |dataset| {
+            let port = files_catalog.files_port(dataset)?;
+            Ok(files_quota.wrap_files(dataset, port))
+        }))
         .with_admission(Arc::new(move |dataset| admit_catalog.enter(dataset)));
     if let Some(root) = &storage.root_files {
-        files_services = files_services.with_default(root.clone());
+        let root_port: Arc<dyn FilesPort> = root.clone();
+        files_services =
+            files_services.with_default(quota.wrap_files(root.dataset_id(), root_port));
     }
     files_services
 }
