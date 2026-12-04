@@ -3,6 +3,32 @@ import { join, relative, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const SRC_ROOT = resolve(__dirname, '..');
+const RUST_HEADERS_SSOT_PATH = resolve(SRC_ROOT, '../../../contracts/src/headers.rs');
+
+function parseCanonicalRustGamjaHeaders(headersSource: string): Set<string> {
+  const headers = new Set<string>();
+  const re = /pub\s+const\s+[A-Z0-9_]+\s*:\s*&str\s*=\s*"(x-gamja-[a-z0-9-]+)"\s*;/g;
+  for (const match of headersSource.matchAll(re)) {
+    if (match[1]) {
+      headers.add(match[1]);
+    }
+  }
+  return headers;
+}
+
+function findGamjaHeaderLiterals(source: string): Array<{ line: number; header: string }> {
+  const cleaned = stripCommentsPreservingLines(source);
+  const hits: Array<{ line: number; header: string }> = [];
+  const re = /(['"`])(x-gamja-[^'"`\n\r]*)\1/gi;
+  for (const match of cleaned.matchAll(re)) {
+    const idx = match.index ?? 0;
+    const line = cleaned.slice(0, idx).split('\n').length;
+    if (match[2]) {
+      hits.push({ line, header: match[2] });
+    }
+  }
+  return hits;
+}
 
 function collectProductionTsFiles(dir: string): string[] {
   const results: string[] = [];
@@ -192,6 +218,31 @@ describe('Frontend Architecture Hygiene Guard', () => {
     expect(violations).toEqual([]);
   });
 
+  it('enforces Web <-> Rust x-gamja-* header parity with crates/contracts/src/headers.rs', () => {
+    const rustHeadersSrc = readFileSync(RUST_HEADERS_SSOT_PATH, 'utf8');
+    const canonicalHeaders = parseCanonicalRustGamjaHeaders(rustHeadersSrc);
+    expect(canonicalHeaders.size).toBeGreaterThanOrEqual(5);
+    expect(canonicalHeaders.has('x-gamja-branch')).toBe(true);
+    expect(canonicalHeaders.has('x-gamja-as-of')).toBe(true);
+
+    let totalFound = 0;
+    const violations: string[] = [];
+    for (const file of productionFiles) {
+      const rel = toPosixRelative(file);
+      const source = readFileSync(file, 'utf8');
+      for (const hit of findGamjaHeaderLiterals(source)) {
+        totalFound += 1;
+        if (!canonicalHeaders.has(hit.header)) {
+          violations.push(
+            `${rel}:${hit.line}: unknown frontend header '${hit.header}' (not in crates/contracts/src/headers.rs)`,
+          );
+        }
+      }
+    }
+    expect(totalFound).toBeGreaterThan(0);
+    expect(violations).toEqual([]);
+  });
+
   it('detectors catch synthetic violations and ignore comments', () => {
     expect(findLineMatches('const x: any = 1;\nconst y = x as any;', ANY_USAGE_RE)).toHaveLength(
       2,
@@ -214,5 +265,17 @@ describe('Frontend Architecture Hygiene Guard', () => {
         UNGUARDED_THEN_SET_RE,
       ),
     ).toHaveLength(0);
+
+    const parsedHeaders = parseCanonicalRustGamjaHeaders(
+      'pub const BRANCH: &str = "x-gamja-branch";\npub const AS_OF: &str = "x-gamja-as-of";\n',
+    );
+    expect([...parsedHeaders].sort()).toEqual(['x-gamja-as-of', 'x-gamja-branch']);
+    const headerHits = findGamjaHeaderLiterals(
+      "// 'x-gamja-comment-only'\n/* \"x-gamja-block\" */\nconst a = 'x-gamja-branch';\nconst b = \"x-gamja-as-of-ms\";\n",
+    );
+    expect(headerHits).toEqual([
+      { line: 3, header: 'x-gamja-branch' },
+      { line: 4, header: 'x-gamja-as-of-ms' },
+    ]);
   });
 });

@@ -425,4 +425,41 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn internal_gamja_namespaces_have_non_controller_access_and_legacy_dummies_denied() {
+        const INTERNAL_NAMESPACES: [&str; 5] = [
+            contracts::security_shield::SHIELD_STATE_NS,
+            contracts::branch::BRANCH_STATE_NS,
+            contracts::table::BRANCH_TABLE_STATE_NS,
+            contracts::auto_rag::AUTO_RAG_STATE_NS,
+            contracts::projection::PROJECTION_STATE_NS,
+        ];
+
+        for ns in INTERNAL_NAMESPACES {
+            assert!(
+                ns.starts_with("__gamja_"),
+                "internal state namespace {ns:?} must use __gamja_* prefix"
+            );
+            let non_controller_allowed = ALL_ROLES
+                .iter()
+                .copied()
+                .filter(|&role| role != PeerRole::Controller)
+                .any(|role| state_namespace_access(role, ns).is_some());
+            assert!(
+                non_controller_allowed,
+                "internal state namespace {ns:?} must grant access to at least one non-Controller PeerRole"
+            );
+        }
+
+        for legacy_dummy in ["branches", "projections", "autorag"] {
+            for role in ALL_ROLES {
+                assert_eq!(
+                    state_namespace_access(role, legacy_dummy),
+                    None,
+                    "legacy dummy namespace {legacy_dummy:?} must remain denied for {role:?}"
+                );
+            }
+        }
+    }
 }
