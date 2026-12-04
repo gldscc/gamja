@@ -8,7 +8,10 @@ pub use crate::user_table_codec::CreateUserTableRequest;
 pub use catalog::{
     ScopedTableQuery, create_user_table, delete_user_table, list_scoped_tables, resolve_table,
 };
-pub use items::{delete_table_item, put_table_item, query_table_items, update_table_item};
+pub use items::{
+    delete_table_item, put_table_item, query_table_items, resolve_table_branch_context,
+    update_table_item,
+};
 
 use crate::shared::{
     auth_gate,
@@ -38,8 +41,8 @@ pub struct TableItemsQueryRequest {
     pub cursor: Option<String>,
     #[serde(default)]
     pub branch_name: Option<String>,
-    #[serde(default, rename = "as_of_ms")]
-    pub _as_of_ms: Option<u64>,
+    #[serde(default)]
+    pub as_of_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -55,8 +58,8 @@ pub struct PutUserTableItemRequest {
     pub item: Value,
     #[serde(default)]
     pub branch_name: Option<String>,
-    #[serde(default, rename = "as_of_ms")]
-    pub _as_of_ms: Option<u64>,
+    #[serde(default)]
+    pub as_of_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -66,8 +69,8 @@ pub struct UpdateUserTableItemRequest {
     pub updates: Value,
     #[serde(default)]
     pub branch_name: Option<String>,
-    #[serde(default, rename = "as_of_ms")]
-    pub _as_of_ms: Option<u64>,
+    #[serde(default)]
+    pub as_of_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -76,8 +79,8 @@ pub struct DeleteUserTableItemRequest {
     pub key: Value,
     #[serde(default)]
     pub branch_name: Option<String>,
-    #[serde(default, rename = "as_of_ms")]
-    pub _as_of_ms: Option<u64>,
+    #[serde(default)]
+    pub as_of_ms: Option<u64>,
 }
 
 pub fn eval_effective_rules(

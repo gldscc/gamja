@@ -1057,3 +1057,102 @@ async fn console_workload_oidc_k8s_irsa_and_managed_service_accounts() -> Result
         .await;
     fx.shutdown().await
 }
+
+#[tokio::test]
+async fn console_table_branch_and_as_of_routing_isolates_from_main() -> Result<()> {
+    let fx = TenantClusterFixture::start().await?;
+    // 1. Create a tenant table and seed an item on `main`.
+    fx.a.run_cases(
+        r#"
+POST /console/api/user/tables | 200 | {"name":"team_a_orders","partition_key":{"name":"pk","kind":"String"},"sort_key":{"name":"sk","kind":"String"}}
+POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":"o1","sk":"v1","status":"main-v1"}}
+POST /console/api/user/branches | 200 | {"branch_id":"exp/1","scope":{"kind":"table","target":"team_a_orders"}} | {"status":"active"}
+"#,
+    )
+    .await;
+
+    // 2. Writes with `as_of_ms` MUST fail closed without mutating `main`.
+    for (path, body) in [
+        (
+            "/console/api/user/tables/team_a_orders/items/put",
+            r#"{"item":{"pk":"o1","sk":"v1","status":"mutated-hist"},"as_of_ms":1700000000000}"#,
+        ),
+        (
+            "/console/api/user/tables/team_a_orders/items/update",
+            r#"{"key":{"pk":"o1","sk":"v1"},"updates":{"status":"mutated-hist"},"as_of_ms":1700000000000}"#,
+        ),
+        (
+            "/console/api/user/tables/team_a_orders/items/delete",
+            r#"{"key":{"pk":"o1","sk":"v1"},"as_of_ms":1700000000000}"#,
+        ),
+    ] {
+        let resp = fx.a.post(path, body).await;
+        assert_eq!(resp.status, 400, "{path} with as_of_ms must fail closed");
+    }
+    // Verify `main` was completely untouched by the rejected historical writes.
+    fx.a.run_cases(
+        r#"
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"main-v1"}]}
+"#,
+    )
+    .await;
+
+    // 3. Writes with `branch_name: "exp/1"` route via `__gamja_table_branch` and stay isolated from `main`.
+    fx.a.run_cases(
+        r#"
+POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":"o1","sk":"v1","status":"branch-v2"},"branch_name":"exp/1"}
+POST /console/api/user/tables/team_a_orders/items/put | 200 | {"item":{"pk":"o2","sk":"v1","status":"branch-only"},"branch_name":"exp/1"}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"main-v1"}]}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o2","sk":"v1"} | {"count":0,"items":[]}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1","branch_name":"exp/1"} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"branch-v2"}]}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o2","sk":"v1","branch_name":"exp/1"} | {"count":1,"items":[{"pk":"o2","sk":"v1","status":"branch-only"}]}
+POST /console/api/user/tables/team_a_orders/items/update | 200 | {"key":{"pk":"o1","sk":"v1"},"updates":{"status":"branch-v3"},"branch_name":"exp/1"} | {"ok":true,"attributes":{"status":"branch-v3"}}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"main-v1"}]}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1","as_of_ms":1700000000000} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"main-v1"}]}
+POST /console/api/user/tables/team_a_orders/items/delete | 200 | {"key":{"pk":"o2","sk":"v1"},"branch_name":"exp/1"}
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o2","sk":"v1","branch_name":"exp/1"} | {"count":0,"items":[]}
+"#,
+    )
+    .await;
+
+    // 4. Real diff & merge through `__gamja_branch` propagates branch writes to `main`.
+    let diff =
+        fx.a.post_j(
+            "/console/api/user/branches/diff",
+            r#"{"source_branch":"exp/1","target_branch":"main"}"#,
+        )
+        .await;
+    assert!(!diff["entries"].as_array().unwrap().is_empty());
+    let merge =
+        fx.a.post_j(
+            "/console/api/user/branches/merge",
+            r#"{"source_branch":"exp/1","target_branch":"main","strategy":"fail_on_conflict"}"#,
+        )
+        .await;
+    assert_eq!(merge["merged_keys"], 1);
+    fx.a.run_cases(
+        r#"
+POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","pk":"o1","sk":"v1"} | {"count":1,"items":[{"pk":"o1","sk":"v1","status":"branch-v3"}]}
+"#,
+    )
+    .await;
+
+    // 5. `x-gamja-branch` header on an unsupported endpoint fails closed with 400 (never silently drops).
+    let unsupported =
+        fx.a.client
+            .send(
+                transport::http_client::HttpRequest::get(format!(
+                    "{}/console/api/user/tables",
+                    fx.h.origin
+                ))
+                .header("Cookie", &fx.a.cookie)
+                .unwrap()
+                .header(contracts::headers::BRANCH, "exp/1")
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    assert_eq!(unsupported.status, 400);
+
+    fx.shutdown().await
+}

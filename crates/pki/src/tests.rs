@@ -14,6 +14,7 @@ fn spiffe_uri_and_join_token_validation() -> Result<()> {
         PeerRole::Console,
         PeerRole::GatewayS3,
         PeerRole::GatewayNfs,
+        PeerRole::GatewayTable,
         PeerRole::GatewayRegistry,
         PeerRole::GatewayWebdav,
         PeerRole::CsiNode,

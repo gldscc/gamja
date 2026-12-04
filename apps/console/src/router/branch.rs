@@ -99,7 +99,10 @@ impl RouterState {
             }
             (false, true, "/console/api/admin/branches") => {
                 let req: CreateBranchReq = parse_json(body_bytes)?;
-                let created = branches.create_branch(&req, principal)?;
+                let created = branches.create_branch(&req)?;
+                let _ = self
+                    .user_ops
+                    .save_branch_owner(&created.branch_id, principal);
                 to_val(created)
             }
             (true, false, "/console/api/admin/branches/diff") => {
@@ -128,6 +131,7 @@ impl RouterState {
             (false, true, "/console/api/admin/branches/delete") => {
                 let req: DeleteBranchReq = parse_json(body_bytes)?;
                 branches.delete_branch(&req)?;
+                let _ = self.user_ops.remove_branch_owner(&req.branch_id);
                 Ok(serde_json::json!({
                     "deleted": true,
                     "branch_id": req.branch_id,

@@ -4,11 +4,13 @@
 //! with `containers`, `s3-state`, and `web-multipart` protocol namespaces.
 
 mod branch;
+mod branch_state;
 mod directory;
 mod routing;
 mod state;
 
 pub use branch::BranchObjectRouter;
+pub use branch_state::BranchStateHandler;
 pub use routing::{AdmittedObjects, UserObjectRouter};
 pub use state::{AdmissionLease, LOCAL_INODE_MAX, StateUploadActivity};
 

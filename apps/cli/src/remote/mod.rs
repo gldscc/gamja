@@ -317,11 +317,12 @@ fn parse_role(raw: &str) -> Result<PeerRole> {
     match raw {
         "gw-s3" | "s3" => Ok(PeerRole::GatewayS3),
         "gw-nfs" | "nfs" => Ok(PeerRole::GatewayNfs),
+        "gw-table" | "table" => Ok(PeerRole::GatewayTable),
         "gw-registry" | "registry" => Ok(PeerRole::GatewayRegistry),
         "gw-webdav" | "webdav" => Ok(PeerRole::GatewayWebdav),
         "cli" | "admin" => Ok(PeerRole::CliAdmin),
         _ => Err(Error::InvalidArgument(
-            "unknown role (expected agent, gateway-s3, gateway-nfs, gateway-registry, gateway-webdav, console, csi-controller, csi-node, cli-admin)".into(),
+            "unknown role (expected agent, gateway-s3, gateway-nfs, gateway-table, gateway-registry, gateway-webdav, console, csi-controller, csi-node, cli-admin)".into(),
         )),
     }
 }

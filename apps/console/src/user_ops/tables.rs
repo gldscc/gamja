@@ -5,12 +5,14 @@ use crate::{
     router::user::UserHttpAuth,
     shared::proxy_transport::ProxyTransport,
     user_tables_ops::{
-        CreateUserTableRequest, ScopedTableQuery, TableItemsQueryRequest, TableItemsResponse,
+        CreateUserTableRequest, DeleteUserTableItemRequest, PutUserTableItemRequest,
+        ScopedTableQuery, TableItemsQueryRequest, TableItemsResponse, UpdateUserTableItemRequest,
         UserTablesResponse, authorize_table_access, create_user_table, delete_table_item,
         delete_user_table, list_scoped_tables, put_table_item, query_table_items,
-        update_table_item,
+        resolve_table_branch_context, update_table_item,
     },
 };
+use contracts::branch::AsOfPoint;
 use model::{Error, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -111,6 +113,10 @@ impl UserOpsService {
         req: TableItemsQueryRequest,
     ) -> ApiResult<TableItemsResponse> {
         self.authorize_table(auth, table_name, "query").await?;
+        let _ = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, false)?;
+        if let Some(ts) = req.as_of_ms {
+            let _ = self.branches.resolve_as_of(AsOfPoint::TimestampMs(ts))?;
+        }
         let name = table_name.to_owned();
         Ok(self
             .run_table_blocking("table query failed", move |pool, ctrl| {
@@ -123,13 +129,14 @@ impl UserOpsService {
         &self,
         auth: &UserHttpAuth,
         table_name: &str,
-        item: Value,
+        req: PutUserTableItemRequest,
     ) -> ApiResult<Value> {
         self.authorize_table(auth, table_name, "put").await?;
+        let _ = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
         let name = table_name.to_owned();
         Ok(self
             .run_table_blocking("table put failed", move |pool, ctrl| {
-                put_table_item(pool, ctrl, &name, item)
+                put_table_item(pool, ctrl, &name, req)
             })
             .await?)
     }
@@ -138,14 +145,14 @@ impl UserOpsService {
         &self,
         auth: &UserHttpAuth,
         table_name: &str,
-        key: Value,
-        updates: Value,
+        req: UpdateUserTableItemRequest,
     ) -> ApiResult<Value> {
         self.authorize_table(auth, table_name, "update").await?;
+        let _ = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
         let name = table_name.to_owned();
         Ok(self
             .run_table_blocking("table update failed", move |pool, ctrl| {
-                update_table_item(pool, ctrl, &name, key, updates)
+                update_table_item(pool, ctrl, &name, req)
             })
             .await?)
     }
@@ -154,13 +161,14 @@ impl UserOpsService {
         &self,
         auth: &UserHttpAuth,
         table_name: &str,
-        key: Value,
+        req: DeleteUserTableItemRequest,
     ) -> ApiResult<Value> {
         self.authorize_table(auth, table_name, "delete").await?;
+        let _ = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
         let name = table_name.to_owned();
         Ok(self
             .run_table_blocking("table delete failed", move |pool, ctrl| {
-                delete_table_item(pool, ctrl, &name, key)
+                delete_table_item(pool, ctrl, &name, req)
             })
             .await?)
     }

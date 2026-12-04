@@ -91,7 +91,7 @@ impl UserOpsService {
             )),
             None => Arc::new(UnavailableUserStateBackend),
         };
-        let branch_state = pool.pooled_state("branches").ok();
+        let branch_state = pool.pooled_state(contracts::branch::BRANCH_STATE_NS).ok();
         let proj_state = pool.pooled_state("projections").ok();
         let autorag_state = pool.pooled_state("autorag").ok();
         Ok(Self {
