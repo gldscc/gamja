@@ -21,11 +21,16 @@ pub struct ControllerHooks {
 
 impl ControllerHooks {
     pub fn new() -> Result<Self> {
+        Self::new_with_loopback(false)
+    }
+
+    pub fn new_with_loopback(allow_loopback: bool) -> Result<Self> {
         let cfg = HookDispatcherConfig {
             max_retries: 2,
             base_backoff_ms: 25,
             max_backoff_ms: 250,
             request_timeout: Duration::from_secs(3),
+            allow_loopback,
             ..HookDispatcherConfig::default()
         };
         let engine = HookEngine::new(cfg)?;

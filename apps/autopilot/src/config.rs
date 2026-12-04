@@ -192,6 +192,11 @@ impl AutopilotAppConfig {
                 "autopilot api_token must not be empty when set".into(),
             ));
         }
+        if !self.listen_addr.ip().is_loopback() && self.api_token.is_none() {
+            return Err(Error::InvalidArgument(
+                "autopilot api_token is required when listen_addr is non-loopback".into(),
+            ));
+        }
         if let Some(dir) = &self.tls_dir
             && dir.as_os_str().is_empty()
         {
@@ -344,4 +349,57 @@ fn validate_https_endpoint(raw: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn non_loopback_listen_addr_requires_api_token() {
+        for addr in ["0.0.0.0:8082", "[::]:8082", "10.0.0.5:8082"] {
+            let cfg = AutopilotAppConfig {
+                listen_addr: addr.parse().unwrap(),
+                api_token: None,
+                ..AutopilotAppConfig::default()
+            };
+            assert!(
+                matches!(cfg.validate(), Err(Error::InvalidArgument(_))),
+                "non-loopback {addr} without api_token must fail closed"
+            );
+
+            let empty_tok = AutopilotAppConfig {
+                listen_addr: addr.parse().unwrap(),
+                api_token: Some(SecretString::new("")),
+                ..AutopilotAppConfig::default()
+            };
+            assert!(
+                matches!(empty_tok.validate(), Err(Error::InvalidArgument(_))),
+                "non-loopback {addr} with empty api_token must fail closed"
+            );
+
+            let authed = AutopilotAppConfig {
+                listen_addr: addr.parse().unwrap(),
+                api_token: Some(SecretString::new("ap-prod-token-999")),
+                ..AutopilotAppConfig::default()
+            };
+            assert!(
+                authed.validate().is_ok(),
+                "non-loopback {addr} with api_token must validate"
+            );
+        }
+
+        // Loopback binds remain usable without api_token for local dev.
+        for local in ["127.0.0.1:8082", "[::1]:8082"] {
+            let cfg = AutopilotAppConfig {
+                listen_addr: local.parse().unwrap(),
+                api_token: None,
+                ..AutopilotAppConfig::default()
+            };
+            assert!(
+                cfg.validate().is_ok(),
+                "loopback {local} without api_token should remain valid for local dev"
+            );
+        }
+    }
 }

@@ -27,12 +27,20 @@ impl ControllerCommand {
     pub(in crate::store) fn validate_payload(
         &self,
     ) -> std::result::Result<(), (RejectedKind, String)> {
+        self.validate_payload_with_loopback(false)
+    }
+
+    /// Validate stateless command invariants with explicit loopback webhook opt-in.
+    pub(in crate::store) fn validate_payload_with_loopback(
+        &self,
+        allow_loopback_hooks: bool,
+    ) -> std::result::Result<(), (RejectedKind, String)> {
         match self.domain() {
             CommandDomain::Control => self.validate_control(),
             CommandDomain::Pki => self.validate_pki(),
             CommandDomain::Topology => self.validate_topology(),
             CommandDomain::Tables => self.validate_tables(),
-            CommandDomain::Ops => self.validate_ops(),
+            CommandDomain::Ops => self.validate_ops(allow_loopback_hooks),
             CommandDomain::Branches => self.validate_branches(),
             CommandDomain::Projections => self.validate_projections(),
             CommandDomain::AutoRag => self.validate_autorag(),
@@ -114,10 +122,15 @@ impl ControllerCommand {
         }
     }
 
-    fn validate_ops(&self) -> std::result::Result<(), (RejectedKind, String)> {
+    fn validate_ops(
+        &self,
+        allow_loopback_hooks: bool,
+    ) -> std::result::Result<(), (RejectedKind, String)> {
         match self {
             Self::RecordOutboxEvent { event, .. } => event.validate().map_err(map_invalid_arg),
-            Self::UpsertHook { hook, .. } => hook.validate().map_err(map_invalid_arg),
+            Self::UpsertHook { hook, .. } => hook
+                .validate_with_loopback(allow_loopback_hooks)
+                .map_err(map_invalid_arg),
             Self::UpsertTenantQuota { quota, .. } => quota.validate().map_err(map_invalid_arg),
             Self::UpsertIlmPolicy { policy, .. } => policy.validate().map_err(map_invalid_arg),
             Self::UpsertSnapshotSchedule { schedule, .. } => {

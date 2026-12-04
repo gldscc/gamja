@@ -251,7 +251,9 @@ impl EphemeralRuntime {
         peers: &[ControllerPeerConfig],
         store: &ControllerStore,
     ) -> Result<Self> {
-        let hooks = Arc::new(ControllerHooks::new()?);
+        let hooks = Arc::new(ControllerHooks::new_with_loopback(
+            store.allow_loopback_hooks(),
+        )?);
         hooks.sync_from_store(store)?;
         Ok(Self {
             liveness: Arc::new(LivenessLeaseTable::new(leader_grace_window_ms)),

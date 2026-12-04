@@ -42,6 +42,8 @@ impl HookEngine {
 
         let payload_bytes = serialize_payload(&config, event)?;
         let signature = sign_payload(secret.as_ref(), &payload_bytes);
+        contracts::events::validate_hook_url_with_loopback(&config.url, self.config.allow_loopback)
+            .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
         let outcome = self
             .send_with_retries(&config.url, event, &payload_bytes, signature.as_deref())
             .await;

@@ -5,6 +5,7 @@ mod execution;
 mod pool;
 mod request;
 mod response;
+mod ssrf;
 mod wire;
 
 #[cfg(test)]
@@ -15,6 +16,7 @@ pub use config::{HostResolver, HttpClientConfig, HttpClientError, ResolveFuture,
 pub use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 pub use request::HttpRequest;
 pub use response::{HttpBlockingStream, HttpResponse};
+pub use ssrf::SsrfSafeResolver;
 pub use wire::{ParsedUrl, parse_http_url};
 pub(crate) use wire::{is_tls_auth_alert, is_tls_peer_rejection, tls_handshake_error};
 

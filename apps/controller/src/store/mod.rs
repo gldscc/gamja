@@ -171,6 +171,7 @@ pub struct ControllerStore {
 pub(in crate::store) struct StoreInner {
     pub(in crate::store) meta: RaftMeta,
     pub(in crate::store) log: CatchupLog,
+    pub(in crate::store) allow_loopback_hooks: bool,
 }
 
 impl ControllerStore {
@@ -240,7 +241,11 @@ impl ControllerStore {
             wal_syncs,
             db,
             #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for controller durable store.
-            inner: Mutex::new(StoreInner { meta, log }),
+            inner: Mutex::new(StoreInner {
+                meta,
+                log,
+                allow_loopback_hooks: false,
+            }),
             snapshot: ArcSwap::from_pointee(initial_snapshot),
             outbox_tx,
             #[cfg(test)]
@@ -257,6 +262,18 @@ impl ControllerStore {
 
     pub fn state_capacity_bytes(&self) -> u64 {
         self.state_capacity_bytes
+    }
+
+    pub fn set_allow_loopback_hooks(&self, allow: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.allow_loopback_hooks = allow;
+        }
+    }
+
+    pub fn allow_loopback_hooks(&self) -> bool {
+        self.inner
+            .lock()
+            .is_ok_and(|guard| guard.allow_loopback_hooks)
     }
 
     pub fn wal_sync_count(&self) -> u64 {

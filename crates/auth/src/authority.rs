@@ -71,7 +71,7 @@ impl Authority {
         let master = records::initialize(records.clone()).await?;
         let password = config.providers.bootstrap_admin_password.take();
         let initial = std::mem::take(&mut config.providers.initial_mappings);
-        let oidc_client = oidc::Client::new()?;
+        let oidc_client = oidc::Client::new(config.network.allow_insecure_loopback)?;
         let initial_rbac = config.providers.rbac.clone();
         let max_credentials = config.limits.max_credentials;
         let initial_external_auth = Arc::new(config.providers.to_external_auth_state());

@@ -90,6 +90,8 @@ pub(super) fn validate_endpoint_url(
     let origin = url.origin().ascii_serialization();
     if value.len() > 2048
         || !crate::secure_url(&url, allow_http)
+        || (!allow_explicit_override
+            && contracts::ssrf::validate_external_url(value, allow_http).is_err())
         || url.username() != ""
         || url.password().is_some()
         || url.fragment().is_some()
@@ -418,14 +420,38 @@ pub(crate) struct Client {
 }
 
 impl Client {
-    pub fn new() -> Result<Self> {
+    pub fn new(allow_loopback: bool) -> Result<Self> {
+        let resolver = Arc::new(transport::http_client::SsrfSafeResolver::new(
+            allow_loopback,
+        ));
+        Self::build(allow_loopback, resolver)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_resolver(
+        allow_loopback: bool,
+        inner: Arc<dyn transport::http_client::HostResolver>,
+    ) -> Result<Self> {
+        let resolver = Arc::new(transport::http_client::SsrfSafeResolver::with_inner(
+            allow_loopback,
+            inner,
+        ));
+        Self::build(allow_loopback, resolver)
+    }
+
+    fn build(
+        allow_loopback: bool,
+        resolver: Arc<transport::http_client::SsrfSafeResolver>,
+    ) -> Result<Self> {
         let http =
             transport::http_client::HttpClient::new(transport::http_client::HttpClientConfig {
                 tls: transport::http_client::TlsMode::WebPki,
+                https_only: !allow_loopback,
                 connect_timeout: Duration::from_secs(2),
                 request_timeout: Duration::from_secs(5),
                 pool_idle_timeout: Duration::from_secs(30),
                 pool_max_idle_per_host: 1,
+                resolver: Some(resolver),
                 ..transport::http_client::HttpClientConfig::default()
             })?;
         Ok(Self {

@@ -45,6 +45,7 @@ fn step_down_vote_and_heartbeat_fail_closed_on_persist_term_failure() {
         failover_grace_ms: DEFAULT_FAILOVER_GRACE_MS,
         failover_check_interval_ms: DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
         state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
+        allow_loopback_hooks: false,
     };
     let eng = ConsensusEngine::new(cfg, store, vec![], vec![], Zeroizing::new(vec![])).unwrap();
     let paddr: Arc<str> = Arc::from("https://127.0.0.1:7444");

@@ -27,7 +27,9 @@ use state::{EngineState, RegisteredHook};
 #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for HookEngine state.
 use std::sync::{Arc, Mutex, atomic::AtomicU64};
 use tokio::sync::Semaphore;
-use transport::http_client::{HttpClient, HttpClientConfig, TlsMode};
+use transport::http_client::{
+    HostResolver, HttpClient, HttpClientConfig, SsrfSafeResolver, TlsMode,
+};
 
 /// Thread-safe Hook & Alert Engine supporting presets, HMAC signing, dedup, circuit breaking, and DLQ.
 #[derive(Clone)]
@@ -44,10 +46,30 @@ pub type HookDispatcher = HookEngine;
 
 impl HookEngine {
     pub fn new(config: HookDispatcherConfig) -> Result<Self> {
+        let resolver = Arc::new(SsrfSafeResolver::new(config.allow_loopback));
+        Self::build(config, resolver)
+    }
+
+    /// Construct a [`HookEngine`] wrapping `inner_resolver` inside [`SsrfSafeResolver`]
+    /// so every resolved IP is still validated and pinned against SSRF ranges.
+    pub fn with_host_resolver(
+        config: HookDispatcherConfig,
+        inner_resolver: Arc<dyn HostResolver>,
+    ) -> Result<Self> {
+        let resolver = Arc::new(SsrfSafeResolver::with_inner(
+            config.allow_loopback,
+            inner_resolver,
+        ));
+        Self::build(config, resolver)
+    }
+
+    fn build(config: HookDispatcherConfig, resolver: Arc<SsrfSafeResolver>) -> Result<Self> {
         let http = HttpClient::new(HttpClientConfig {
             tls: TlsMode::WebPki,
+            https_only: !config.allow_loopback,
             request_timeout: config.request_timeout,
             max_response_bytes: 1024 * 1024,
+            resolver: Some(resolver),
             ..HttpClientConfig::default()
         })
         .map_err(|e| HookError::Http(format!("failed to build HTTP client: {e}")))?;
@@ -68,7 +90,7 @@ impl HookEngine {
 
     /// Register or replace a hook target configuration (preserving circuit breaker if unchanged).
     pub fn upsert_hook(&self, req: &HookUpsertRequest) -> Result<HookConfig> {
-        req.validate()
+        req.validate_with_loopback(self.config.allow_loopback)
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
         let masked = req.to_masked_config();
         let secret = req

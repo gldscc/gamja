@@ -18,7 +18,7 @@ impl OpsProxyService {
     }
 
     pub fn upsert_hook(&self, req: HookUpsertRequest) -> Result<HookConfig> {
-        req.validate()?;
+        req.validate_with_loopback(self.allow_loopback_hooks)?;
         let _ = self.hook_engine.upsert_hook(&req);
         self.backend.upsert_hook(&req)
     }
@@ -31,7 +31,7 @@ impl OpsProxyService {
 
     pub async fn test_hook(&self, req: HookTestRequest) -> Result<serde_json::Value> {
         let target_id = if let Some(hook) = req.hook {
-            hook.validate()?;
+            hook.validate_with_loopback(self.allow_loopback_hooks)?;
             let id = hook.id.clone();
             self.hook_engine.upsert_hook(&hook)?;
             id

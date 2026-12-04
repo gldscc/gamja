@@ -75,6 +75,7 @@ impl ControllerNode {
             config.replica_id,
             config.state_capacity_bytes,
         )?);
+        store.set_allow_loopback_hooks(config.allow_loopback_hooks);
         let leader_grace_ms = config.heartbeat_interval_ms.saturating_mul(2);
         let ephemeral = Arc::new(EphemeralRuntime::new(
             leader_grace_ms,

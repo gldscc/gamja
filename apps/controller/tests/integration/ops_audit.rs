@@ -58,7 +58,8 @@ fn exec_j(a: &transport::ControllerClient, raw: &str) -> Result<AdminOpReply> {
 #[test]
 fn admin_ops_audit_hooks_quotas_ilm_upgrade_and_tamper_e2e() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let (cfg, init) = build_single_node_cluster(dir.path(), "ops-audit-cluster")?;
+    let (mut cfg, init) = build_single_node_cluster(dir.path(), "ops-audit-cluster")?;
+    cfg.allow_loopback_hooks = true;
     let (state_dir, gid, rid, seeds) = (
         cfg.state_dir.clone(),
         cfg.group_id,
@@ -84,7 +85,11 @@ fn admin_ops_audit_hooks_quotas_ilm_upgrade_and_tamper_e2e() -> Result<()> {
         r#"{{"id":"ops-slack","name":"Ops","preset":"slack","url":"{hook_url}","secret":"super-secret-whsec-9876","enabled":true,"dedup_window_secs":0,"filter":{{"event_types":["io.gamja.*"],"min_severity":"info","subjects":[]}}}}"#
     ));
     assert!(
-        admin.upsert_hook(&hreq)?.secret_masked.as_deref() == Some("****9876")
+        admin
+            .upsert_hook_with_loopback(&hreq, true)?
+            .secret_masked
+            .as_deref()
+            == Some("****9876")
             && admin.list_hooks()?.len() == 1
     );
     let evt = CloudEvent::new(

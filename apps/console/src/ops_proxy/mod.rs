@@ -49,36 +49,50 @@ pub struct OpsProxyService {
     pub(super) provider: Arc<ClusterProvider>,
     pub(super) hook_engine: Arc<HookEngine>,
     pub(super) backend: Arc<dyn OpsBackend>,
+    pub(super) allow_loopback_hooks: bool,
 }
 
 impl OpsProxyService {
     pub fn new(
         provider: Arc<ClusterProvider>,
         controller: Option<ControllerClient>,
+        allow_loopback_hooks: bool,
     ) -> Result<Self> {
         let hook_engine = Arc::new(HookEngine::new(HookDispatcherConfig {
             max_retries: 0,
+            allow_loopback: allow_loopback_hooks,
             ..HookDispatcherConfig::default()
         })?);
         let backend: Arc<dyn OpsBackend> = match controller {
-            Some(ctrl) => Arc::new(ControllerOpsBackend::new(ctrl, Arc::clone(&provider))),
+            Some(ctrl) => Arc::new(ControllerOpsBackend::new(
+                ctrl,
+                Arc::clone(&provider),
+                allow_loopback_hooks,
+            )),
             None => Arc::new(InMemoryOpsBackend::new(
                 Arc::clone(&provider),
                 Arc::clone(&hook_engine),
             )),
         };
-        Ok(Self::with_backend(provider, hook_engine, backend))
+        Ok(Self::with_backend(
+            provider,
+            hook_engine,
+            backend,
+            allow_loopback_hooks,
+        ))
     }
 
     pub fn with_backend(
         provider: Arc<ClusterProvider>,
         hook_engine: Arc<HookEngine>,
         backend: Arc<dyn OpsBackend>,
+        allow_loopback_hooks: bool,
     ) -> Self {
         Self {
             provider,
             hook_engine,
             backend,
+            allow_loopback_hooks,
         }
     }
 

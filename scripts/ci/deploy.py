@@ -164,7 +164,12 @@ def check_docker(bin_dir: Path):
 
     for label, extra_args, nfs_enabled, expected_services in profiles:
         command = compose + ["--env-file", ".env.example", *extra_args, "config", "--format", "json"]
-        rendered = json.loads(run(command, cwd=DOCKER_DIR))
+        compose_env = (
+            dict(os.environ, GAMJA_AUTOPILOT_API_TOKEN="ci-deploy-check-token")
+            if label == "autopilot"
+            else None
+        )
+        rendered = json.loads(run(command, cwd=DOCKER_DIR, environment=compose_env))
 
         # 1. Verify strict 2-Zone network topology: gamja-internal MUST have internal: true.
         networks = rendered.get("networks") or {}
@@ -239,6 +244,8 @@ def check_helm_autopilot(bin_dir: Path):
     # 2. Enabled check: autopilot.enabled=true + NetworkPolicy LLM egress isolation.
     enabled_docs = render_helm_docs(
         "--set", "autopilot.enabled=true",
+        "--set", "autopilot.apiTokenSecret.name=gamja-autopilot-auth",
+        "--set", "autopilot.apiTokenSecret.key=api-token",
         "--set", "networkPolicy.enabled=true",
         "--set", "ingress.enabled=true",
         "--set", "ingress.className=nginx",
@@ -263,12 +270,19 @@ def check_helm_autopilot(bin_dir: Path):
     if "GAMJA_AI_API_KEY" in console_env:
         raise SystemExit("Helm console Deployment must NEVER hold GAMJA_AI_API_KEY")
 
-    # Validate autopilot.toml with real `gamja-autopilot check-config`.
+    # Validate autopilot.toml with real `gamja-autopilot check-config` (must fail closed without token).
     enabled_cm = next(d["data"] for d in enabled_docs if d["kind"] == "ConfigMap" and d["metadata"]["name"].endswith("-config"))
     with tempfile.TemporaryDirectory(prefix="gamja-helm-ap-") as d:
         cfg_path = Path(d) / "autopilot.toml"
         cfg_path.write_text(enabled_cm["autopilot.toml"])
-        run([str(bin_dir / "gamja-autopilot"), "check-config", str(cfg_path)], environment=clean_gamja_env())
+        no_tok = subprocess.run(
+            [str(bin_dir / "gamja-autopilot"), "check-config", str(cfg_path)],
+            cwd=ROOT, env=clean_gamja_env(), text=True, capture_output=True,
+        )
+        if no_tok.returncode == 0:
+            raise SystemExit("gamja-autopilot check-config must fail closed on 0.0.0.0 without GAMJA_AUTOPILOT_API_TOKEN")
+        ap_env = dict(clean_gamja_env(), GAMJA_AUTOPILOT_API_TOKEN="ci-deploy-check-token")
+        run([str(bin_dir / "gamja-autopilot"), "check-config", str(cfg_path)], environment=ap_env)
 
     # Verify NetworkPolicy: ONLY gamja-autopilot gets 443/11434 LLM egress; gamja-console has 0 external egress.
     console_np = enabled_by_id[("NetworkPolicy", "test-gamja-console-egress")]["spec"]
@@ -285,13 +299,17 @@ def check_helm_autopilot(bin_dir: Path):
     if "test-gamja-autopilot" in json.dumps(ing):
         raise SystemExit("Helm Ingress must NEVER expose gamja-autopilot")
 
-    # Verify autopilot validation rejection case.
-    bad = subprocess.run(
-        ["helm", "template", "test", str(ROOT / "deploy" / "helm"), "--set", "autopilot.port=9090", "--set", "autopilot.metricsPort=9090"],
-        cwd=ROOT, text=True, capture_output=True,
-    )
-    if bad.returncode == 0:
-        raise SystemExit("Helm must reject autopilot.port == autopilot.metricsPort")
+    # Verify autopilot validation rejection cases.
+    for bad_args, reason in [
+        (["--set", "autopilot.port=9090", "--set", "autopilot.metricsPort=9090"], "autopilot.port == autopilot.metricsPort"),
+        (["--set", "autopilot.enabled=true"], "autopilot.enabled=true without apiTokenSecret"),
+    ]:
+        bad = subprocess.run(
+            ["helm", "template", "test", str(ROOT / "deploy" / "helm"), *bad_args],
+            cwd=ROOT, text=True, capture_output=True,
+        )
+        if bad.returncode == 0:
+            raise SystemExit(f"Helm must reject {reason}")
     print("Helm autopilot opt-in (default=false, enabled=true, check-config, 443/11434 egress isolation) verified.")
 
 

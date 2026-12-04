@@ -131,14 +131,12 @@ impl Client {
         allow_http: bool,
         max_bytes: usize,
     ) -> Result<String> {
-        let parsed = url::Url::parse(raw_url.trim())
+        let trimmed = raw_url.trim();
+        contracts::ssrf::validate_external_url(trimmed, allow_http)
+            .map_err(|_| Error::InvalidArgument("disallowed metadata URL".into()))?;
+        let parsed = url::Url::parse(trimmed)
             .map_err(|_| Error::InvalidArgument("invalid metadata URL".into()))?;
-        if raw_url.len() > 2048
-            || !crate::secure_url(&parsed, allow_http)
-            || parsed.username() != ""
-            || parsed.password().is_some()
-            || parsed.fragment().is_some()
-        {
+        if parsed.fragment().is_some() {
             return Err(Error::InvalidArgument("disallowed metadata URL".into()));
         }
         let req =
@@ -155,15 +153,11 @@ impl Client {
         allow_http: bool,
     ) -> std::result::Result<Discovery, String> {
         let trimmed = issuer_url.trim().trim_end_matches('/');
+        contracts::ssrf::validate_external_url(trimmed, allow_http)
+            .map_err(|e| format!("issuer URL rejected: {e}"))?;
         let parsed = url::Url::parse(trimmed).map_err(|_| "invalid issuer URL".to_owned())?;
-        if trimmed.len() > 2048
-            || !crate::secure_url(&parsed, allow_http)
-            || parsed.username() != ""
-            || parsed.password().is_some()
-            || parsed.query().is_some()
-            || parsed.fragment().is_some()
-        {
-            return Err("issuer URL must use https:// (or loopback http:// in dev)".to_owned());
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err("issuer URL must not contain query or fragment".to_owned());
         }
         let discovery_url = format!("{trimmed}/.well-known/openid-configuration");
         let req =
@@ -191,10 +185,8 @@ impl Client {
         .into_iter()
         .flatten()
         {
-            let ep_url = url::Url::parse(ep)
-                .map_err(|_| "invalid endpoint URL in OIDC discovery".to_owned())?;
-            if !crate::secure_url(&ep_url, allow_http) {
-                return Err("OIDC discovery returned insecure endpoint URL".to_owned());
+            if contracts::ssrf::validate_external_url(ep, allow_http).is_err() {
+                return Err("OIDC discovery returned insecure or SSRF endpoint URL".to_owned());
             }
         }
         Ok(doc)
@@ -660,5 +652,91 @@ mod tests {
             idp_transport_error(&E::BodyTooLarge(1), "x").to_string(),
             "OIDC provider document unavailable or oversized"
         );
+    }
+
+    struct MockDns(Vec<std::net::SocketAddr>);
+
+    impl transport::http_client::HostResolver for MockDns {
+        fn resolve<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+            _is_https: bool,
+        ) -> transport::http_client::ResolveFuture<'a> {
+            let addrs = self.0.clone();
+            Box::pin(async move { Ok(addrs) })
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::disallowed_methods)]
+    async fn oidc_client_blocks_ssrf_urls_and_dns_rebinding() {
+        let client = Client::new(false).unwrap();
+        for bad in [
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:8080/idp",
+            "https://127.0.0.1/idp",
+            "https://10.0.0.1/idp",
+            "https://[::ffff:127.0.0.1]/idp",
+            "https://0x7f000001/idp",
+            "https://user:pass@example.com/idp",
+        ] {
+            assert!(
+                client.probe_discovery(bad, false).await.is_err(),
+                "probe_discovery must reject {bad}"
+            );
+            assert!(
+                client.fetch_bounded_text(bad, false, 4096).await.is_err(),
+                "fetch_bounded_text must reject {bad}"
+            );
+        }
+
+        // DNS rebinding to loopback or IMDS fails closed before TCP connect.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lp_addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        for target in [
+            lp_addr,
+            std::net::SocketAddr::new("169.254.169.254".parse().unwrap(), 443),
+            std::net::SocketAddr::new("10.0.0.1".parse().unwrap(), 443),
+            std::net::SocketAddr::new("::ffff:127.0.0.1".parse().unwrap(), lp_addr.port()),
+        ] {
+            let rebind_client =
+                Client::with_resolver(false, Arc::new(MockDns(vec![target]))).unwrap();
+            let url = format!(
+                "https://idp.rebind.example.com:{}/metadata.xml",
+                target.port()
+            );
+            assert!(
+                rebind_client
+                    .fetch_bounded_text(&url, false, 4096)
+                    .await
+                    .is_err(),
+                "DNS rebind to {target} must fail closed"
+            );
+            assert!(
+                rebind_client
+                    .probe_discovery(
+                        &format!("https://idp.rebind.example.com:{}", target.port()),
+                        false
+                    )
+                    .await
+                    .is_err(),
+                "OIDC discovery DNS rebind to {target} must fail closed"
+            );
+        }
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "loopback socket must never be contacted on OIDC/SAML DNS rebinding"
+        );
+        srv.abort();
     }
 }
