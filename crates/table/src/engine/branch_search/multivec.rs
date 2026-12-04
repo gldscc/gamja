@@ -1,6 +1,6 @@
 //! Branch-isolated ColBERT Multi-Vector MaxSim query strategy.
 
-use super::{TopKEntry, matches_payload_pred, push_top_k};
+use super::{TopKEntry, check_branch_scan_row_cap, matches_payload_pred, push_top_k};
 use crate::{
     engine::{
         TableEngine,
@@ -25,6 +25,7 @@ pub(super) fn exec_multivec_query(
     engine: &TableEngine,
     req: &MultiVectorQueryReq,
     sel: &BranchSelector,
+    max_scan_rows: usize,
 ) -> Result<MultiVectorQueryResp> {
     req.validate()?;
     let snap = engine.store.snapshot()?;
@@ -58,9 +59,11 @@ pub(super) fn exec_multivec_query(
     let row_end = keys::prefix_end(&row_pfx);
 
     let mut heap: BinaryHeap<TopKEntry<true>> = BinaryHeap::with_capacity(req.top_k);
+    let mut scanned_rows = 0usize;
     let mut total_rows = 0u64;
     let mut candidates = 0u64;
     view.scan_merged_range(&snap, &row_pfx, row_end.as_deref(), None, true, |k, v| {
+        check_branch_scan_row_cap(&mut scanned_rows, max_scan_rows)?;
         let key = keys::decode_row_key(req.table_id, k)?;
         let item = view.decode_row(&snap, v)?;
         total_rows += 1;

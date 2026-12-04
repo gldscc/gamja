@@ -23,6 +23,20 @@ use vector::{
     PayloadValue as VPayloadValue,
 };
 
+/// Maximum number of rows scanned by branch-isolated brute-force dense, hybrid, or
+/// multi-vector queries before failing closed with [`Error::ResourceExhausted`].
+pub const MAX_BRANCH_VECTOR_SCAN_ROWS: usize = 100_000;
+
+pub(super) fn check_branch_scan_row_cap(scanned_rows: &mut usize, max_rows: usize) -> Result<()> {
+    *scanned_rows = scanned_rows.saturating_add(1);
+    if *scanned_rows > max_rows {
+        return Err(Error::ResourceExhausted(
+            format!("branch vector query exceeded maximum scan limit of {max_rows} rows").into(),
+        ));
+    }
+    Ok(())
+}
+
 impl TableEngine {
     pub fn vector_query_branch(
         &self,
@@ -45,7 +59,7 @@ impl TableEngine {
             return self.vector_query_impl(req);
         }
         let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
-        dense::execute_vector_query_selector(self, req, sel)
+        dense::execute_vector_query_selector(self, req, sel, MAX_BRANCH_VECTOR_SCAN_ROWS)
     }
 
     pub fn hybrid_query_branch(
@@ -69,7 +83,7 @@ impl TableEngine {
             return self.hybrid_query_impl(req);
         }
         let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
-        hybrid::execute_hybrid_query_selector(self, req, sel)
+        hybrid::execute_hybrid_query_selector(self, req, sel, MAX_BRANCH_VECTOR_SCAN_ROWS)
     }
 
     pub fn multi_vector_query_branch(
@@ -93,7 +107,7 @@ impl TableEngine {
             return self.multi_vector_query_impl(req);
         }
         let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
-        multivec::exec_multivec_query(self, req, sel)
+        multivec::exec_multivec_query(self, req, sel, MAX_BRANCH_VECTOR_SCAN_ROWS)
     }
 }
 
@@ -409,5 +423,66 @@ mod tests {
             (mv_keys, mv_w.plan)
         );
         assert!(mv_wo.items.iter().all(|h| h.item.is_none()));
+    }
+
+    #[test]
+    fn branch_vector_hybrid_and_multivec_enforce_scan_row_cap() {
+        assert_eq!(MAX_BRANCH_VECTOR_SCAN_ROWS, 100_000);
+        let (_dir, store, engine) = temp_engine("branch_scan_cap.img").unwrap();
+        let tid = TableId(42);
+        engine.create_table(&search_schema(tid)).unwrap();
+        for sk in 1..=4 {
+            put(&engine, tid, vitem(sk, vec![1.0, 0.0, 0.0, 0.0])).unwrap();
+        }
+        create_branch_meta(&store, "cap-test", None, "docs", None, 1_000);
+        let sel = BranchSelector {
+            branch_name: Some("cap-test".into()),
+            as_of_ms: None,
+        };
+
+        let vq = vec_req(tid, "vec-idx", vec![1.0, 0.0, 0.0, 0.0], 2);
+        assert!(dense::execute_vector_query_selector(&engine, &vq, &sel, 4).is_ok());
+        assert!(matches!(
+            dense::execute_vector_query_selector(&engine, &vq, &sel, 3),
+            Err(Error::ResourceExhausted(_))
+        ));
+
+        let hq = HybridQueryReq {
+            table_id: tid,
+            dense_index: Some("vec-idx".into()),
+            dense_vector: Some(vec![1.0, 0.0, 0.0, 0.0]),
+            sparse_index: None,
+            text_query: None,
+            sparse_vector: None,
+            payload_filter: None,
+            fusion: contracts::table::FusionStrategy::Rrf { k: 60 },
+            top_k: 2,
+            nprobe: None,
+            ef_search: None,
+            consistent_read: false,
+            include_item: false,
+            explain: false,
+        };
+        assert!(hybrid::execute_hybrid_query_selector(&engine, &hq, &sel, 4).is_ok());
+        assert!(matches!(
+            hybrid::execute_hybrid_query_selector(&engine, &hq, &sel, 3),
+            Err(Error::ResourceExhausted(_))
+        ));
+
+        let mvq = MultiVectorQueryReq {
+            table_id: tid,
+            index_name: "mv-idx".into(),
+            query_vectors: vec![vec![1.0, 0.0, 0.0, 0.0]],
+            payload_filter: None,
+            top_k: 2,
+            consistent_read: false,
+            include_item: false,
+            explain: false,
+        };
+        assert!(multivec::exec_multivec_query(&engine, &mvq, &sel, 4).is_ok());
+        assert!(matches!(
+            multivec::exec_multivec_query(&engine, &mvq, &sel, 3),
+            Err(Error::ResourceExhausted(_))
+        ));
     }
 }

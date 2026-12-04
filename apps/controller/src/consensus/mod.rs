@@ -1,6 +1,7 @@
 //! Dual-mode controller consensus engine (`r=1/q=1` immediate leader, `r=3/5/7` Raft-lite
 //! leader election + parallel quorum log replication over mTLS `:7443`).
 
+mod dispatcher;
 mod election;
 mod peers;
 mod propose;
@@ -21,9 +22,11 @@ use contracts::{
     controller::{ControllerPeerStatus, LeaderRedirect},
     replication::{AuthorityTerm, ReplicaId},
 };
+use dispatcher::PeerRpcDispatcher;
 use gateway_kit::{ShutdownSignal, SupervisedWorker};
 use model::Result;
 use parking_lot::{Mutex, MutexGuard};
+use peers::{PeerRpcTransport, TlsPeerTransport};
 use pki::now_ms;
 use std::{
     sync::Arc,
@@ -44,6 +47,7 @@ pub struct ConsensusEngine {
     pub(in crate::consensus) peers: Arc<[Arc<ControllerPeerConfig>]>,
     pub(in crate::consensus) store: Arc<ControllerStore>,
     pub(in crate::consensus) tls: Arc<ControllerTlsMaterial>,
+    pub(in crate::consensus) dispatcher: PeerRpcDispatcher,
     pub(in crate::consensus) state: Mutex<ConsensusState>,
     pub(in crate::consensus) propose_lock: Mutex<()>,
     pub(in crate::consensus) propose_queue: Mutex<ProposeQueue>,
@@ -79,6 +83,43 @@ impl ConsensusEngine {
         cert_pem: Vec<u8>,
         key_pem: Zeroizing<Vec<u8>>,
     ) -> Result<Arc<Self>> {
+        let tls = Arc::new(ControllerTlsMaterial {
+            ca_pem,
+            cert_pem,
+            key_pem,
+        });
+        let transport: Arc<dyn PeerRpcTransport> =
+            Arc::new(TlsPeerTransport::new(Arc::clone(&tls)));
+        Self::build(config, store, ephemeral, tls, transport)
+    }
+
+    #[cfg(test)]
+    pub(in crate::consensus) fn with_test_transport(
+        config: ControllerConfig,
+        store: Arc<ControllerStore>,
+        transport: Arc<dyn PeerRpcTransport>,
+    ) -> Result<Arc<Self>> {
+        let leader_grace_ms = config.heartbeat_interval_ms.saturating_mul(2);
+        let ephemeral: Arc<dyn EphemeralControlPlane> = Arc::new(EphemeralRuntime::new(
+            leader_grace_ms,
+            &config.peers,
+            &store,
+        )?);
+        let tls = Arc::new(ControllerTlsMaterial {
+            ca_pem: Vec::new(),
+            cert_pem: Vec::new(),
+            key_pem: Zeroizing::new(Vec::new()),
+        });
+        Self::build(config, store, ephemeral, tls, transport)
+    }
+
+    fn build(
+        config: ControllerConfig,
+        store: Arc<ControllerStore>,
+        ephemeral: Arc<dyn EphemeralControlPlane>,
+        tls: Arc<ControllerTlsMaterial>,
+        transport: Arc<dyn PeerRpcTransport>,
+    ) -> Result<Arc<Self>> {
         let mut meta = store.raft_meta();
         let now = Instant::now();
         let is_single = config.peers.is_empty();
@@ -106,17 +147,15 @@ impl ConsensusEngine {
         if is_single {
             ephemeral.on_become_leader(now_ms());
         }
+        let dispatcher = PeerRpcDispatcher::new(&peers, Arc::clone(&store), transport);
 
         let engine = Arc::new(Self {
             config,
             advertise_addr,
             peers,
             store,
-            tls: Arc::new(ControllerTlsMaterial {
-                ca_pem,
-                cert_pem,
-                key_pem,
-            }),
+            tls,
+            dispatcher,
             state: Mutex::new(ConsensusState {
                 role: initial_role,
                 current_term: meta.current_term,
@@ -126,6 +165,7 @@ impl ConsensusEngine {
                 last_quorum_ack: now,
                 last_leader_contact: now,
                 ca_initialized,
+                barrier_committed_term: is_single.then_some(meta.current_term),
             }),
             propose_lock: Mutex::new(()),
             propose_queue: Mutex::new(ProposeQueue::default()),
@@ -167,9 +207,11 @@ impl ConsensusEngine {
 
     pub fn shutdown(&self) {
         self.shutdown_signal.notify_shutdown();
+        self.dispatcher.stop_accepting();
         if let Some(worker) = self.worker.lock().take() {
             let _ = worker.shutdown();
         }
+        self.dispatcher.join_workers();
     }
 
     pub fn config(&self) -> &ControllerConfig {
@@ -199,6 +241,11 @@ impl ConsensusEngine {
 
     pub fn is_leader(&self) -> bool {
         self.role() == ConsensusRole::Leader
+    }
+
+    /// Term for which this leader has committed its startup Raft Noop barrier, if any.
+    pub fn barrier_committed_term(&self) -> Option<u64> {
+        self.state.lock().barrier_committed_term
     }
 
     /// Whether this controller is currently part of an active healthy quorum (for `/readyz`).
@@ -256,6 +303,7 @@ impl ConsensusEngine {
         st.role = ConsensusRole::Follower;
         st.leader_id = leader_id;
         st.leader_addr = leader_addr;
+        st.barrier_committed_term = None;
         st.election_deadline = Instant::now() + random_election_timeout(&self.config);
         drop(st);
         self.ephemeral.on_step_down();
@@ -281,7 +329,9 @@ impl ConsensusEngine {
 
     pub(super) fn step_down_quorum_lost(&self) {
         let st = self.state.lock();
-        self.demote_locked(st, None, None);
+        if st.role == ConsensusRole::Leader {
+            self.demote_locked(st, None, None);
+        }
     }
 }
 

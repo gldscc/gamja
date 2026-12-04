@@ -1,6 +1,6 @@
 //! Branch-isolated Sparse + Dense Hybrid query strategy.
 
-use super::matches_payload_pred;
+use super::{check_branch_scan_row_cap, matches_payload_pred};
 use crate::{
     engine::{
         TableEngine,
@@ -34,6 +34,7 @@ pub(super) fn execute_hybrid_query_selector(
     engine: &TableEngine,
     req: &HybridQueryReq,
     sel: &BranchSelector,
+    max_scan_rows: usize,
 ) -> Result<HybridQueryResp> {
     req.validate()?;
     let snap = engine.store.snapshot()?;
@@ -81,7 +82,7 @@ pub(super) fn execute_hybrid_query_selector(
         .transpose()?;
 
     let view = View::open(&snap, sel)?;
-    let rows = collect_merged_rows(&snap, &view, req.table_id)?;
+    let rows = collect_merged_rows(&snap, &view, req.table_id, max_scan_rows)?;
 
     let mut filtered_rows: Vec<(usize, &TableKey, &Item)> = Vec::new();
     for (idx, (key, item)) in rows.iter().enumerate() {
@@ -171,11 +172,14 @@ fn collect_merged_rows(
     snap: &Snapshot,
     view: &View,
     table_id: TableId,
+    max_scan_rows: usize,
 ) -> Result<Vec<(TableKey, Item)>> {
     let row_pfx = keys::row_prefix(table_id)?;
     let row_end = keys::prefix_end(&row_pfx);
     let mut rows = Vec::new();
+    let mut scanned_rows = 0usize;
     view.scan_merged_range(snap, &row_pfx, row_end.as_deref(), None, true, |k, v| {
+        check_branch_scan_row_cap(&mut scanned_rows, max_scan_rows)?;
         let key = keys::decode_row_key(table_id, k)?;
         let item = view.decode_row(snap, v)?;
         rows.push((key, item));

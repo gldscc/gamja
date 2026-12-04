@@ -52,17 +52,6 @@ impl ControllerStore {
         Ok(batch)
     }
 
-    /// Roll back an uncommitted staged entry when quorum replication fails.
-    pub fn rollback_uncommitted_from(&self, from_order: u64) -> Result<()> {
-        let mut guard = self.lock_inner()?;
-        let committed = guard.meta.committed_order;
-        if from_order > committed {
-            guard.log.truncate_from(from_order, committed)?;
-            self.publish_cursor_snapshot(&guard);
-        }
-        Ok(())
-    }
-
     /// Fetch batches strictly after `after_order` from local `catchup.log`.
     pub fn fetch_batches_after(
         &self,
