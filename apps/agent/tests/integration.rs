@@ -14,6 +14,8 @@ mod quota_enforcement;
 mod runtime_features;
 #[path = "integration/shared_approval.rs"]
 mod shared_approval;
+#[path = "integration/shield_sync.rs"]
+mod shield_sync;
 #[path = "integration/table_vector_runtime.rs"]
 mod table_vector_runtime;
 

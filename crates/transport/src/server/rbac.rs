@@ -250,6 +250,17 @@ fn object_scope_allowed(role: PeerRole, scope: &str) -> bool {
 
 /// Returns `Some(read_only)` if allowed, `None` if denied.
 fn state_namespace_access(role: PeerRole, ns: &str) -> Option<bool> {
+    if ns == contracts::security_shield::SHIELD_STATE_NS {
+        return match role {
+            PeerRole::Controller => Some(false),
+            PeerRole::GatewayS3
+            | PeerRole::GatewayNfs
+            | PeerRole::GatewayRegistry
+            | PeerRole::GatewayWebdav
+            | PeerRole::Console => Some(true),
+            _ => None,
+        };
+    }
     match role {
         PeerRole::GatewayS3 => matches!(ns, "s3-state" | "identity").then_some(false),
         PeerRole::GatewayNfs => (ns.starts_with("nfs-") && ns.len() > 4).then_some(false),
@@ -304,5 +315,24 @@ mod tests {
             Some(true)
         );
         assert_eq!(state_namespace_access(PeerRole::Console, "s3-state"), None);
+    }
+
+    #[test]
+    fn shield_state_namespace_allows_gateway_and_console_readonly_only() {
+        let ns = contracts::security_shield::SHIELD_STATE_NS;
+        for role in [
+            PeerRole::GatewayS3,
+            PeerRole::GatewayNfs,
+            PeerRole::GatewayRegistry,
+            PeerRole::GatewayWebdav,
+            PeerRole::Console,
+        ] {
+            assert_eq!(state_namespace_access(role, ns), Some(true));
+        }
+        assert_eq!(
+            state_namespace_access(PeerRole::Controller, ns),
+            Some(false)
+        );
+        assert_eq!(state_namespace_access(PeerRole::CsiNode, ns), None);
     }
 }

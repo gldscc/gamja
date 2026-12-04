@@ -163,6 +163,50 @@ impl AgentShieldRuntime {
         }
     }
 
+    /// Atomically apply a controller [`ShieldStatusReply`] snapshot (policy + quarantine list).
+    ///
+    /// Validates both the policy and every quarantine record before mutating local state so
+    /// malformed snapshots never clear or corrupt the last-known-good quarantine set or policy.
+    pub fn apply_status_reply(&self, reply: ShieldStatusReply) -> Result<()> {
+        reply.policy.validate()?;
+        for record in &reply.quarantined_principals {
+            record.validate()?;
+        }
+        self.quarantine.replace_list(reply.quarantined_principals)?;
+        self.detector.update_policy(reply.policy)?;
+        Ok(())
+    }
+
+    /// Pull the latest [`ShieldStatusReply`] from `gamja-controller` and apply it locally.
+    ///
+    /// Fail-safe on transient outages or invalid payloads: logs a warning, preserves the
+    /// last-known-good quarantine set and detector policy untouched, and returns `false`
+    /// so the caller retries on the next tick.
+    pub fn sync_from_controller(&self, controller: &transport::ControllerClient) -> bool {
+        let reply = match controller.shield_status() {
+            Ok(reply) => reply,
+            Err(err) => {
+                model::log::warn(
+                    "gamja-agent",
+                    "controller shield sync failed; preserving last-known quarantine and policy",
+                    &[model::log::Field::display("error", &err)],
+                );
+                return false;
+            }
+        };
+        match self.apply_status_reply(reply) {
+            Ok(()) => true,
+            Err(err) => {
+                model::log::warn(
+                    "gamja-agent",
+                    "controller shield snapshot invalid; preserving last-known quarantine and policy",
+                    &[model::log::Field::display("error", &err)],
+                );
+                false
+            }
+        }
+    }
+
     pub fn wrap_objects(self: &Arc<Self>, inner: Arc<dyn ObjectService>) -> Arc<dyn ObjectService> {
         Arc::new(ShieldObjectService::new(inner, Arc::clone(self)))
     }

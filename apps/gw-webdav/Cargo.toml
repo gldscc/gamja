@@ -14,13 +14,13 @@ transport = { path = "../../crates/transport" }
 webdav = { path = "../../crates/webdav" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "signal", "sync", "macros"] }
 toml.workspace = true
 url.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
-tokio = { workspace = true, features = ["rt", "net", "time", "signal", "sync", "macros"] }
 
 [lints]
 workspace = true

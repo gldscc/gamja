@@ -184,3 +184,151 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
     agent.shutdown()?;
     Ok(())
 }
+
+#[tokio::test]
+async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403() -> Result<()> {
+    use contracts::{
+        QUARANTINED_MSG,
+        security_shield::{QuarantineTarget, QuarantinedPrincipal, SHIELD_STATE_NS},
+    };
+
+    let share = Container {
+        kind: ContainerKind::Share,
+        name: "docs".into(),
+        id: "docs".into(),
+        dataset: 31,
+        revision: 1,
+        slot: 1,
+        read_only: false,
+    };
+    let files = Arc::new(
+        MemFiles::new(31)
+            .with_export_id([0x44; 16])
+            .with_write_batch_limit(None),
+    );
+    let identity_state = Arc::new(MemState::default());
+    let shield_state = Arc::new(MemState::default());
+
+    // Pre-seed local admin credentials in the shared `identity` StateStore.
+    let origin = "http://127.0.0.1:8081";
+    let mut seed_cfg = auth::Config::new(origin)?;
+    seed_cfg.network.allow_insecure_loopback = true;
+    seed_cfg.providers.bootstrap_admin_password = Some("Webdav-Admin-Pass-1234!".to_owned().into());
+    let seed_auth = auth::Authority::new(identity_state.clone(), seed_cfg).await?;
+    seed_auth.quiesce(Duration::from_secs(2)).await?;
+
+    let svcs = MultiplexServices::default()
+        .with_files(FilesServices::new().with_dataset(DatasetId(31), files))
+        .with_state(
+            StateServices::new()
+                .with_namespace("webdav-locks", Arc::new(MemState::default()))
+                .with_namespace("identity", identity_state)
+                .with_namespace(SHIELD_STATE_NS, shield_state.clone()),
+        )
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
+    let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), svcs)?;
+
+    let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    let gw = WebdavGatewayNode::start(WebdavGatewayConfig {
+        bind: lo,
+        metrics_bind: None,
+        public_origin: origin.into(),
+        allow_insecure_loopback: true,
+        bootstrap: Some(BootstrapSettings {
+            controller_seeds: vec![],
+            join_token: None,
+            pki_dir: None,
+            node_id: None,
+            agent_addr: Some(agent.address().to_string()),
+            tls_dir: None,
+            agent_token: Some(AGENT_TOKEN.into()),
+            agent_token_file: None,
+        }),
+        ..WebdavGatewayConfig::default()
+    })
+    .await?;
+
+    let client = transport::http_client::HttpClient::new(Default::default()).unwrap();
+    let base = format!("http://{}", gw.webdav_addr());
+
+    // Log in as local admin to obtain a WebDAV session cookie + CSRF token.
+    let login = client
+        .send(
+            transport::http_client::HttpRequest::post(format!("{base}/auth/local/login"))
+                .header("content-type", "application/json")
+                .unwrap()
+                .header("origin", origin)
+                .unwrap()
+                .body(
+                    serde_json::json!({
+                        "username": "admin",
+                        "password": "Webdav-Admin-Pass-1234!"
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(login.status, 200);
+    let cookie = login.headers["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let login_json: serde_json::Value = serde_json::from_slice(&login.body).unwrap();
+    let csrf = login_json["csrf_token"].as_str().unwrap().to_owned();
+
+    let mkcol = |path: &str| {
+        transport::http_client::HttpRequest::new(
+            transport::http_client::Method::from_bytes(b"MKCOL").unwrap(),
+            format!("{base}{path}"),
+        )
+        .header("cookie", &cookie)
+        .unwrap()
+        .header("origin", origin)
+        .unwrap()
+        .header("x-csrf-token", &csrf)
+        .unwrap()
+    };
+
+    // 1. Before quarantine: WebDAV MKCOL succeeds with 201 Created.
+    assert_eq!(
+        client.send(mkcol("/dav/docs/before")).await.unwrap().status,
+        201
+    );
+
+    // 2. Agent publishes `admin` in `__gamja_shield/quarantine_list` -> gw-webdav syncs & rejects!
+    let q = vec![QuarantinedPrincipal {
+        target: QuarantineTarget {
+            principal_id: "admin".into(),
+            reason: "ransomware suspected".into(),
+            worm_lock_id: None,
+        },
+        incident_id: "inc-dav-1".into(),
+        quarantined_at_ms: model::time::now_ms(),
+        quarantined_by: "controller".into(),
+    }];
+    shield_state.save("quarantine_list", &serde_json::to_vec(&q).unwrap())?;
+    gw.sync_quarantine_now()?;
+    assert!(gw.authority().unwrap().is_quarantined("admin"));
+
+    let blocked = client.send(mkcol("/dav/docs/blocked")).await.unwrap();
+    assert_eq!(blocked.status, 403);
+    assert_eq!(blocked.text().unwrap(), QUARANTINED_MSG);
+
+    // 3. Clearing quarantine list restores WebDAV writes cleanly.
+    shield_state.save("quarantine_list", b"[]")?;
+    gw.sync_quarantine_now()?;
+    assert!(!gw.authority().unwrap().is_quarantined("admin"));
+    assert_eq!(
+        client.send(mkcol("/dav/docs/after")).await.unwrap().status,
+        201
+    );
+
+    gw.shutdown().await?;
+    agent.shutdown()?;
+    Ok(())
+}
