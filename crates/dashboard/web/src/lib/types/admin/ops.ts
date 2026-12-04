@@ -1,14 +1,19 @@
+export type ErasureScheme =
+  | { kind: 'rs'; data_shards: number; parity_shards: number }
+  | { kind: 'lrc'; data_shards: number; local_parities: number; global_parities: number };
+
 export interface ErasureResolution {
   tier1_replicas: number;
-  tier2_scheme: string | null;
+  tier2_scheme?: ErasureScheme | string | null;
   single_node_disk_ec: boolean;
-  upgrade_blocked_reason: string | null;
+  upgrade_blocked_reason?: string | null;
   next_upgrade_hint: string | null;
 }
 
 export interface ErasureStatus {
-  policy: 'auto' | { manual: unknown };
+  policy: 'auto' | { manual: ErasureScheme | unknown };
   healthy_nodes: number;
+  active_policy_id?: string;
   parity_layout: string;
   node_tolerance: number;
   resolution: ErasureResolution;
@@ -100,5 +105,8 @@ export interface AdminOpPreviewReply {
 export interface AdminOpExecuteReply {
   ok: boolean;
   audit_seq: number;
+  audit_hash?: string;
+  outcome?: string;
   detail: string;
+  payload_json?: string | null;
 }

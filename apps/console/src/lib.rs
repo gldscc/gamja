@@ -32,6 +32,23 @@ mod user_volumes_hooks;
 pub use config::ConsoleConfig;
 pub use server::ConsoleNode;
 
+/// Public Console HTTP wire DTOs and standalone proxies exposed for contract parity tests.
+pub mod wire {
+    pub use crate::admin::ops::{
+        AdminOpExecuteRequest, AdminOpPreviewReply, AdminOpPreviewRequest, ConsoleAdminOp,
+    };
+    pub use crate::autopilot_proxy::{AutopilotProxy, AutopilotProxyReply};
+    pub use crate::autorag_ops::AutoRagReplayReply;
+    pub use crate::ops_proxy::ErasureSummaryReply;
+    pub use crate::provider::views::{
+        AgentCardView, ClusterView, ReplicaGroupView, ReplicaMemberView,
+    };
+    pub use crate::table_view::models::{
+        TableClusterTelemetry, TableMetricsView, TableOverviewView, TablePartitionView,
+        TableSecondaryIndexView, TableSparseIndexView,
+    };
+}
+
 impl gateway_kit::GatewayConfig for ConsoleConfig {
     fn read(path: &std::path::Path) -> model::Result<Self> {
         Self::read(path)

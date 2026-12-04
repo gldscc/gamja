@@ -1,4 +1,5 @@
 export interface CloudEvent {
+  specversion?: string;
   id?: string;
   source?: string;
   type?: string;
@@ -58,5 +59,7 @@ export interface HookDlqEntry {
   hook_id: string;
   attempts: number;
   last_error?: string | null;
+  last_http_status?: number | null;
+  failed_at_ms?: number;
   event?: CloudEvent;
 }
