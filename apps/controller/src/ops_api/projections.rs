@@ -1,8 +1,6 @@
 use super::{OPS_ADMIN_ROLES, OPS_READ_ROLES};
 use crate::{
-    api::{
-        error_response, ok_json, ok_json_arcs, propose_error_response, require_roles, run_blocking,
-    },
+    api::{error_response, ok_json, propose_error_response, require_roles, run_blocking},
     consensus::ConsensusEngine,
     svc::projection::ProjectionService,
 };
@@ -47,12 +45,12 @@ pub(super) async fn handle_projection_request(
             let consensus = Arc::clone(consensus);
             run_blocking("projection list worker failed", move || {
                 let svc = ProjectionService::new(&consensus, peer.node_id, peer.role);
-                match svc.list_projections_arc() {
+                match svc.list_projections() {
                     Ok(mut projections) => {
                         if let Some(kind) = body.source_kind.as_deref() {
                             projections.retain(|p| p.source.kind_str() == kind);
                         }
-                        ok_json_arcs(&projections)
+                        ok_json(&projections)
                     }
                     Err(err) => error_response(err),
                 }
@@ -73,8 +71,8 @@ pub(super) async fn handle_projection_request(
             let consensus = Arc::clone(consensus);
             run_blocking("projection get worker failed", move || {
                 let svc = ProjectionService::new(&consensus, peer.node_id, peer.role);
-                match svc.get_projection_arc(&body.projection_id) {
-                    Ok(projection) => ok_json(&*projection),
+                match svc.get_projection(&body.projection_id) {
+                    Ok(projection) => ok_json(&projection),
                     Err(err) => error_response(err),
                 }
             })

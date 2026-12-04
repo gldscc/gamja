@@ -17,7 +17,7 @@ use contracts::{
     },
 };
 use model::{Error, Result};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{collections::BTreeSet, sync::Arc};
 use transport::PooledStateClient;
 
@@ -34,33 +34,9 @@ pub struct AutoRagReplayReply {
     pub status: AutoRagStatusReply,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum UpsertAutoRagPayload {
-    Create(CreateAutoRagPolicyReq),
-    Policy(AutoRagPolicy),
-}
-
 pub(crate) fn parse_upsert_autorag_payload(body_bytes: &[u8]) -> Result<CreateAutoRagPolicyReq> {
-    let payload: UpsertAutoRagPayload = serde_json::from_slice(body_bytes)
+    let req: CreateAutoRagPolicyReq = serde_json::from_slice(body_bytes)
         .map_err(|_| Error::InvalidArgument("invalid Auto-RAG policy JSON payload".into()))?;
-    let req = match payload {
-        UpsertAutoRagPayload::Create(r) => r,
-        UpsertAutoRagPayload::Policy(p) => CreateAutoRagPolicyReq {
-            policy_id: p.policy_id,
-            source_bucket: p.source_bucket,
-            prefix_filter: p.prefix_filter,
-            target_table: p.target_table,
-            vector_index_name: p.vector_index_name,
-            sparse_index_name: p.sparse_index_name,
-            chunk_tokens: p.chunk_tokens,
-            chunk_overlap: p.chunk_overlap,
-            sparse_bm25: p.sparse_bm25,
-            dense_embed: p.dense_embed,
-            max_object_bytes: p.max_object_bytes,
-            enabled: p.enabled,
-        },
-    };
     req.validate()?;
     Ok(req)
 }
