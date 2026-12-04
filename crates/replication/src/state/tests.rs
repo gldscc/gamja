@@ -48,30 +48,18 @@ fn binary_repl_meta_roundtrips_and_rejects_corrupt_frames_and_legacy_json() -> R
         committed_order: 42,
         committed_term: AuthorityTerm(8),
     };
+    model::binary::assert_sealed_codec_contract(
+        &meta,
+        model::binary::Magic::ReplicationMeta,
+        |m| encode_meta(m).map(|buf| buf.to_vec()),
+        decode_meta,
+    );
     let encoded = encode_meta(&meta)?;
     assert_eq!(encoded.len(), META_BINARY_BYTES);
-    assert_eq!(&encoded[..4], META_CODEC_MAGIC);
-    assert_eq!(decode_meta(&encoded)?, meta);
 
-    let mut extended = encoded.to_vec();
-    extended.push(0);
-    let mut bad_magic = encoded;
-    bad_magic[0] ^= 0xff;
-    let mut bad_trailer = encoded;
-    bad_trailer[META_BINARY_BYTES - 1] ^= 0x80;
-    let mut bad_body = encoded;
-    bad_body[10] ^= 0x01;
     let bad_ver = reseal_with_patch(&encoded, META_CODEC_MAGIC, 4, &99u16.to_le_bytes());
     let legacy_json = serde_json::to_vec(&meta).unwrap();
-    for bad in [
-        &encoded[..META_BINARY_BYTES - 1],
-        &extended,
-        &bad_magic,
-        &bad_trailer,
-        &bad_body,
-        &bad_ver,
-        &legacy_json,
-    ] {
+    for bad in [&bad_ver, &legacy_json] {
         assert!(matches!(decode_meta(bad), Err(Error::Corruption(_))));
     }
     Ok(())
@@ -85,24 +73,12 @@ fn binary_stripe_manifest_roundtrips_and_rejects_corrupt_truncated_or_json() -> 
         (ErasureScheme::LRC_12_2_2, StripeState::Retired, true),
     ] {
         let manifest = sample_manifest(scheme, state, released);
-        let encoded = encode_manifest(&manifest)?;
-        assert_eq!(&encoded[..4], MANIFEST_CODEC_MAGIC);
-        assert_eq!(decode_manifest(&encoded)?, manifest);
-        for cut in 0..encoded.len() {
-            assert!(decode_manifest(&encoded[..cut]).is_err(), "cut {cut}");
-        }
-        let mut trailing = encoded.clone();
-        trailing.push(0);
-        assert!(matches!(
-            decode_manifest(&trailing),
-            Err(Error::Corruption(_))
-        ));
-        let mut bad_trailer = encoded.clone();
-        *bad_trailer.last_mut().unwrap() ^= 0x55;
-        assert!(matches!(
-            decode_manifest(&bad_trailer),
-            Err(Error::Corruption(_))
-        ));
+        model::binary::assert_sealed_codec_contract(
+            &manifest,
+            model::binary::Magic::ReplicationManifest,
+            encode_manifest,
+            decode_manifest,
+        );
         let legacy_json = serde_json::to_vec(&manifest).unwrap();
         assert!(matches!(
             decode_manifest(&legacy_json),
@@ -115,12 +91,6 @@ fn binary_stripe_manifest_roundtrips_and_rejects_corrupt_truncated_or_json() -> 
         StripeState::Sealed,
         false,
     ))?;
-    let mut bad_magic = base.clone();
-    bad_magic[3] = b'X';
-    assert!(matches!(
-        decode_manifest(&bad_magic),
-        Err(Error::Corruption(_))
-    ));
 
     let state_off = 4 + 2 + 16 + 16 + 8 + 3 + 8 + 8 + 32;
     let node_len_off = state_off + 3 + 1 + 16;
@@ -175,15 +145,14 @@ fn binary_pending_shard_delete_roundtrips_and_rejects_corrupt_or_json() -> Resul
             },
             shard_bytes: 65_536,
         };
-        let encoded = encode_pending_delete(&record)?;
-        assert_eq!(
-            (encoded.len(), &encoded[..4]),
-            (
-                PENDING_DELETE_BINARY_BYTES,
-                PENDING_DELETE_CODEC_MAGIC.as_slice()
-            )
+        model::binary::assert_sealed_codec_contract(
+            &record,
+            model::binary::Magic::ReplicationPendingDelete,
+            |r| encode_pending_delete(r).map(|buf| buf.to_vec()),
+            decode_pending_delete,
         );
-        assert_eq!(decode_pending_delete(&encoded)?, record);
+        let encoded = encode_pending_delete(&record)?;
+        assert_eq!(encoded.len(), PENDING_DELETE_BINARY_BYTES);
     }
 
     let sample_entry = PendingShardDelete {
@@ -200,27 +169,9 @@ fn binary_pending_shard_delete_roundtrips_and_rejects_corrupt_or_json() -> Resul
         entry: sample_entry,
         shard_bytes: 1024,
     })?;
-    assert!(matches!(
-        decode_pending_delete(&sample[..PENDING_DELETE_BINARY_BYTES - 1]),
-        Err(Error::Corruption(_))
-    ));
     let legacy_json = serde_json::to_vec(&sample_entry).unwrap();
     assert!(matches!(
         decode_pending_delete(&legacy_json),
-        Err(Error::Corruption(_))
-    ));
-
-    let mut bad_trailer = sample;
-    bad_trailer[PENDING_DELETE_BINARY_BYTES - 1] ^= 0x01;
-    assert!(matches!(
-        decode_pending_delete(&bad_trailer),
-        Err(Error::Corruption(_))
-    ));
-
-    let mut bad_magic = sample;
-    bad_magic[0] = b'X';
-    assert!(matches!(
-        decode_pending_delete(&bad_magic),
         Err(Error::Corruption(_))
     ));
 

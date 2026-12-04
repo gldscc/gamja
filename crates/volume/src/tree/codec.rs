@@ -1,8 +1,9 @@
 use crate::{Address, Error, PAGE_BYTES, Result, SEGMENT_BYTES};
+use model::binary::Magic;
 
 pub(super) const HEADER_BYTES: usize = 64;
 pub(super) const BODY_BYTES: usize = PAGE_BYTES - HEADER_BYTES;
-pub(super) const MAGIC: &[u8; 8] = b"GAMJAT02";
+pub(super) const MAGIC: &[u8; 8] = &Magic::VolumeTreePage.as_8();
 pub(super) const VERSION: u16 = 2;
 pub(crate) const LEAF: u8 = 1;
 pub(crate) const BRANCH: u8 = 2;

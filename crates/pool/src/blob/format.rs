@@ -45,9 +45,9 @@ impl Stage {
     pub fn encode(&self) -> Encoded<77> {
         let mut b = [0; 77];
         b[..4].copy_from_slice(if self.shared.is_some() {
-            b"NBS2"
+            model::binary::Magic::PoolBlobStageV2.as_bytes()
         } else {
-            b"NBS1"
+            model::binary::Magic::PoolBlobStageV1.as_bytes()
         });
         b[4] = match self.kind {
             StageKind::Pending => 0,
@@ -72,7 +72,9 @@ impl Stage {
         }
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
-        if !((b.len() == 61 && &b[..4] == b"NBS1") || (b.len() == 77 && &b[..4] == b"NBS2")) {
+        if !((b.len() == 61 && &b[..4] == model::binary::Magic::PoolBlobStageV1.as_bytes())
+            || (b.len() == 77 && &b[..4] == model::binary::Magic::PoolBlobStageV2.as_bytes()))
+        {
             return Err(Error::corruption("invalid native stage format"));
         }
         let kind = match b[4] {

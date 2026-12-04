@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 
 mod codec;
+pub mod contract;
 pub mod frame;
+pub mod magic;
 mod primitives;
 mod reader;
 #[cfg(test)]
@@ -14,7 +16,12 @@ pub use codec::{
     Decode, Encode, decode_sealed_frame, encode_sealed_frame, open_sealed_frame,
     seal_versioned_frame,
 };
+pub use contract::{
+    assert_codec_contract, assert_rejects_legacy_json, assert_sealed_codec_contract,
+    assert_unchecksummed_codec_contract,
+};
 pub use frame::{FrameScanStep, TailPolicy, on_tail, truncate};
+pub use magic::Magic;
 pub use primitives::{
     BLAKE3_TRAILER_LEN, ByteCursor, Endian, checked_u8_len, checked_u16_len, checked_u32_len,
     read_bytes, read_u16_be, read_u16_le, read_u32_be, read_u32_le, read_u64_be, read_u64_le,

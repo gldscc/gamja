@@ -11,12 +11,12 @@ use crate::{
 use model::{
     Error, Result,
     binary::{
-        BinaryReader, BinaryWriter, checked_u32_len, open_sealed_frame, seal_versioned_frame,
+        BinaryReader, BinaryWriter, Magic, checked_u32_len, open_sealed_frame, seal_versioned_frame,
     },
 };
 
 /// Sealed frame magic for [`AutoRagPolicy`] records under `\x82rag_policy/`.
-pub const AUTO_RAG_POLICY_MAGIC: &[u8; 8] = b"GJRAGP01";
+pub const AUTO_RAG_POLICY_MAGIC: &[u8; 8] = &Magic::AutoRagPolicy.as_8();
 
 fn write_embed_config(writer: &mut BinaryWriter, cfg: &EmbedEndpointConfig) -> Result<()> {
     writer.write_str_u16(

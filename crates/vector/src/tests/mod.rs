@@ -18,9 +18,9 @@ use crate::{
     kmeans::train_kmeans,
     simd as simd_ops,
     spfresh::{
-        CentroidDirectory, DIRECTORY_MAGIC, InMemoryPostingStorage, POSTING_MAGIC, PostingList,
-        PostingListId, SpfreshConfig, SpfreshSearchCtx, VectorDelete, VectorRecordId, VectorUpsert,
-        apply_mutations, search_spfresh, search_spfresh_with_rerank,
+        CentroidDirectory, InMemoryPostingStorage, PostingList, PostingListId, SpfreshConfig,
+        SpfreshSearchCtx, VectorDelete, VectorRecordId, VectorUpsert, apply_mutations,
+        search_spfresh, search_spfresh_with_rerank,
     },
 };
 
@@ -283,26 +283,29 @@ fn spfresh_codec_roundtrip_and_tamper_checks() {
     assert_eq!((list.len(), list.packed_fastscan.len()), (32, 1));
     assert!(list.remove_record(999_999).is_none());
 
-    let enc = list.encode().unwrap();
-    assert_eq!(&enc[0..8], &POSTING_MAGIC);
-    let dec = PostingList::decode(&enc).unwrap();
-    assert_eq!(dec.record_ids, list.record_ids);
-    assert_eq!(dec.rabitq4_metas, list.rabitq4_metas);
-    assert_eq!(dec.raw_vecs, list.raw_vecs);
-    assert_eq!(
-        dec.packed_fastscan[0].as_blocks(),
-        list.packed_fastscan[0].as_blocks()
-    );
-
-    assert!(matches!(
-        PostingList::decode(&enc[..enc.len() - 1]),
-        Err(Error::Corruption(_))
-    ));
-    for off in [0usize, 12, enc.len() / 2, enc.len() - 5] {
-        let mut t = enc.clone();
-        t[off] ^= 0xFF;
-        assert!(matches!(PostingList::decode(&t), Err(Error::Corruption(_))));
+    #[derive(Debug)]
+    struct PostingListEq(PostingList);
+    impl PartialEq for PostingListEq {
+        fn eq(&self, other: &Self) -> bool {
+            self.0.record_ids == other.0.record_ids
+                && self.0.rabitq4_metas == other.0.rabitq4_metas
+                && self.0.raw_vecs == other.0.raw_vecs
+                && self.0.packed_fastscan.len() == other.0.packed_fastscan.len()
+                && self
+                    .0
+                    .packed_fastscan
+                    .iter()
+                    .zip(&other.0.packed_fastscan)
+                    .all(|(a, b)| a.as_blocks() == b.as_blocks())
+        }
     }
+    let list_eq = PostingListEq(list.clone());
+    model::binary::assert_sealed_codec_contract(
+        &list_eq,
+        model::binary::Magic::VectorSpfreshPosting,
+        |w| w.0.encode(),
+        |bytes| PostingList::decode(bytes).map(PostingListEq),
+    );
 
     let mut dir = CentroidDirectory::new(cfg).unwrap();
     dir.next_list_id = 8;
@@ -313,19 +316,12 @@ fn spfresh_codec_roundtrip_and_tamper_checks() {
         count: list.len() as u32,
         centroid,
     });
-    let ed = dir.encode().unwrap();
-    assert_eq!(&ed[0..8], &DIRECTORY_MAGIC);
-    assert_eq!(CentroidDirectory::decode(&ed).unwrap(), dir);
-    assert!(matches!(
-        CentroidDirectory::decode(&ed[..40]),
-        Err(Error::Corruption(_))
-    ));
-    let mut td = ed;
-    td[20] ^= 0x80;
-    assert!(matches!(
-        CentroidDirectory::decode(&td),
-        Err(Error::Corruption(_))
-    ));
+    model::binary::assert_sealed_codec_contract(
+        &dir,
+        model::binary::Magic::VectorSpfreshDirectory,
+        CentroidDirectory::encode,
+        CentroidDirectory::decode,
+    );
 }
 
 #[test]

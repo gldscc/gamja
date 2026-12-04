@@ -37,7 +37,7 @@ use std::{
     },
 };
 
-const LOG_MAGIC: &[u8; 8] = b"GJPACK03";
+const LOG_MAGIC: &[u8; 8] = &model::binary::Magic::VolumeJournalLog.as_8();
 pub const SLOTS: u64 = 64;
 const LOG_LENGTH: u64 = PAGE_BYTES as u64 * (1 + 2 * SLOTS);
 const BUFFER_CHARGE: usize = PAGE_BYTES * 6;

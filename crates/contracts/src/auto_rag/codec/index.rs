@@ -9,11 +9,11 @@ use crate::{
 };
 use model::{
     Result,
-    binary::{open_sealed_frame, seal_versioned_frame},
+    binary::{Magic, open_sealed_frame, seal_versioned_frame},
 };
 
 /// Sealed frame magic for [`DocChunkIndexRecord`] records under `\x82rag_idx/`.
-pub const AUTO_RAG_IDX_MAGIC: &[u8; 8] = b"GJRAGI01";
+pub const AUTO_RAG_IDX_MAGIC: &[u8; 8] = &Magic::AutoRagIndex.as_8();
 
 const MAX_CHUNK_HASH_COUNT: usize = 1_000_000;
 const MAX_CHUNK_ITEM_COUNT: usize = 1_000_000;

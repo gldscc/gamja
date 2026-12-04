@@ -11,7 +11,7 @@ use contracts::{
 };
 use model::{
     Error, Result,
-    binary::{BinaryReader, BinaryWriter, Endian, open_sealed_frame, seal_versioned_frame},
+    binary::{BinaryReader, BinaryWriter, Endian, Magic, open_sealed_frame, seal_versioned_frame},
 };
 
 /// Projection catalog metadata key prefix: `\x82proj/<projection_id>`.
@@ -20,7 +20,7 @@ pub const PROJ_PREFIX: &[u8] = b"\x82proj/";
 /// Projection virtual POSIX inode & dentry prefix: `\x82proj_inode/<projection_id>\0...`.
 pub const PROJ_INODE_PREFIX: &[u8] = b"\x82proj_inode/";
 
-const PROJ_REF_MAGIC: &[u8; 8] = b"GJPREF01";
+const PROJ_REF_MAGIC: &[u8; 8] = &Magic::PoolProjectionRef.as_8();
 const PROJ_REF_VERSION: u16 = 1;
 const SOURCE_S3_BUCKET: u8 = 0;
 const SOURCE_OCI_REPO_TAG: u8 = 1;
@@ -28,7 +28,7 @@ const MODE_READ_ONLY: u8 = 0;
 const MODE_COW_BRANCH: u8 = 1;
 const MAX_PROJECTION_TOKEN_BYTES: usize = 256;
 
-const INODE_MAGIC: &[u8; 5] = b"PRJI1";
+const INODE_MAGIC: &[u8; 5] = &Magic::PoolProjectionInode.as_5();
 const KIND_DIR: u8 = 0;
 const KIND_FILE: u8 = 1;
 

@@ -2,12 +2,13 @@
 #![forbid(unsafe_code)]
 
 use crate::{Address, Error, Result, SEGMENT_BYTES, page::PageRead, tree::Tree};
+use model::binary::Magic;
 
 /// Canonical key prefix for 1-hop external payload extent references.
 pub const EXTENT_REF_PREFIX: &[u8] = b"\x82ext/";
 
 /// 4-byte magic identifying an encoded [`ExtentRef`].
-pub const EXTENT_REF_MAGIC: [u8; 4] = *b"GJEX";
+pub const EXTENT_REF_MAGIC: [u8; 4] = Magic::VolumeExtentRef.as_4();
 
 /// Fixed wire size of an encoded [`ExtentRef`]:
 /// `4B magic + 24B Address + 4B byte_len (BE) + 4B flags (BE)`.
@@ -103,20 +104,13 @@ mod tests {
         };
         let encoded = ext.encode();
         assert_eq!(encoded.len(), EXTENT_REF_ENCODED_BYTES);
-        assert_eq!(ExtentRef::decode(&encoded).unwrap(), ext);
-
-        // Wrong length
-        assert!(matches!(
-            ExtentRef::decode(&encoded[..35]),
-            Err(Error::Corruption(_))
-        ));
-        // Wrong magic
-        let mut bad_magic = encoded;
-        bad_magic[0] = b'X';
-        assert!(matches!(
-            ExtentRef::decode(&bad_magic),
-            Err(Error::Corruption(_))
-        ));
+        model::binary::assert_unchecksummed_codec_contract(
+            &ext,
+            Magic::VolumeExtentRef,
+            |v| Ok(v.encode().to_vec()),
+            ExtentRef::decode,
+        );
+        model::binary::assert_rejects_legacy_json(ExtentRef::decode);
         // Zero byte_len
         let zero_len = ExtentRef { byte_len: 0, ..ext }.encode();
         assert!(matches!(

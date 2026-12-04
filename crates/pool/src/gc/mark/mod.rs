@@ -47,7 +47,7 @@ impl ProbeLayout {
 
     fn init_page(&self, ordinal: u64) -> [u8; PAGE_BYTES] {
         let mut page = [0u8; PAGE_BYTES];
-        page[..8].copy_from_slice(b"GCMARK01");
+        page[..8].copy_from_slice(model::binary::Magic::PoolGcMarkPage.as_bytes());
         page[8..16].copy_from_slice(&ordinal.to_be_bytes());
         page[16..24].copy_from_slice(&self.slots.to_be_bytes());
         seal(&mut page);
@@ -257,7 +257,7 @@ fn verify(page: &[u8; PAGE_BYTES], ordinal: u64, slots: u64) -> Result<()> {
     let mut hash = blake3::Hasher::new();
     hash.update(&page[..32]);
     hash.update(&page[HEADER..]);
-    if &page[..8] != b"GCMARK01"
+    if &page[..8] != model::binary::Magic::PoolGcMarkPage.as_bytes()
         || page[8..16] != ordinal.to_be_bytes()
         || page[16..24] != slots.to_be_bytes()
         || page[24..32] != [0; 8]

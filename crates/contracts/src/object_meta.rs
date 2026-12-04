@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Wire prefix identifying JSON-encoded S3/WebDAV object application metadata.
-pub const S3_METADATA_MAGIC: &[u8] = b"GAMJA_S3_META\0";
+pub const S3_METADATA_MAGIC: &[u8] = model::binary::Magic::S3Metadata.as_bytes();
 
 /// Supported version tag inside [`ObjectMeta`].
 pub const S3_METADATA_VERSION: u8 = 1;

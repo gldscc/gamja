@@ -12,7 +12,7 @@ use model::{Error, Result};
 pub const HEADER_BYTES: usize = 16;
 
 /// 4-byte magic prefix (`GJR1` = Gamja RPC v1 wire frame).
-pub const MAGIC: [u8; 4] = *b"GJR1";
+pub const MAGIC: [u8; 4] = model::binary::Magic::RpcFrame.as_4();
 
 /// Maximum body payload per single `GJRPC01` frame (16 MiB).
 pub const MAX_FRAME_BODY: usize = 16 * 1024 * 1024;

@@ -182,26 +182,13 @@ fn gjbr01_codec_round_trips_and_rejects_corruption_and_legacy_json() {
         },
     ];
     for meta in &samples {
-        let encoded = codec::encode_ref(meta).unwrap();
-        assert!(encoded.starts_with(codec::REF_MAGIC));
-        assert_eq!(codec::decode_ref(&encoded).unwrap(), *meta);
+        model::binary::assert_sealed_codec_contract(
+            meta,
+            model::binary::Magic::BranchRef,
+            codec::encode_ref,
+            codec::decode_ref,
+        );
     }
-
-    let valid = codec::encode_ref(&samples[0]).unwrap();
-    let mut bitflip = valid.clone();
-    let mid = bitflip.len() / 2;
-    bitflip[mid] ^= 0x55;
-    assert!(matches!(
-        codec::decode_ref(&bitflip),
-        Err(Error::Corruption(_))
-    ));
-
-    let mut bad_magic = valid.clone();
-    bad_magic[..6].copy_from_slice(b"NOPE01");
-    assert!(matches!(
-        codec::decode_ref(&bad_magic),
-        Err(Error::Corruption(_))
-    ));
 
     let legacy_json = serde_json::to_vec(&samples[0]).unwrap();
     assert!(matches!(

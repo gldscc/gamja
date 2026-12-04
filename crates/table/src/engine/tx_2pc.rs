@@ -21,11 +21,11 @@ use contracts::table::{
 };
 use model::{
     Error, Result,
-    binary::{BinaryWriter, Endian},
+    binary::{BinaryWriter, Endian, Magic},
 };
 use std::{borrow::Cow, collections::BTreeSet};
 
-const TX_REQ_HASH_MAGIC: &[u8; 6] = b"GJTXH1";
+const TX_REQ_HASH_MAGIC: &[u8; 6] = &Magic::TableTxReqHash.as_6();
 
 /// Computes a canonical, deterministic BLAKE3 digest over a [`TransactWriteReq`] using
 /// length-prefixed `GJTB01` binary action frames instead of JSON serialization.

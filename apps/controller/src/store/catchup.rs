@@ -6,7 +6,10 @@ use contracts::replication::{
 };
 use model::{
     Error, Result,
-    binary::frame::{self, FrameScanStep, TailPolicy},
+    binary::{
+        Magic,
+        frame::{self, FrameScanStep, TailPolicy},
+    },
 };
 use std::{
     collections::BTreeMap,
@@ -19,7 +22,7 @@ use std::{
     },
 };
 
-const FRAME_MAGIC: &[u8; 8] = b"GJCC0001";
+const FRAME_MAGIC: &[u8; 8] = &Magic::ControllerCatchupFrame.as_8();
 const FRAME_HEADER_BYTES: usize = frame::header_len(FRAME_MAGIC.len());
 
 /// Hard ceiling on `catchup.log` file size read into memory on replay (`4 * MAX_CATCHUP_LOG_BYTES`,

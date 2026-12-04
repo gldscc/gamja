@@ -6,7 +6,7 @@ pub(super) type Page = [u8; PAGE_BYTES];
 const PROOF: usize = PAGE_BYTES - 32;
 const MUTATION: usize = 96;
 pub const MAX_MUTATION_BYTES: usize = PROOF - MUTATION;
-const RECORD_MAGIC: &[u8; 8] = b"GJREC002";
+const RECORD_MAGIC: &[u8; 8] = &model::binary::Magic::VolumeJournalRecord.as_8();
 pub(super) const HEADER: u64 = PAGE_BYTES as u64;
 pub(super) const MAX_PAYLOAD_OFFSET: u64 = i64::MAX as u64;
 

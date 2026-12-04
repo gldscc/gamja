@@ -66,7 +66,7 @@ pub fn namespace(name: &[u8]) -> Result<Vec<u8>> {
     }
     let name_len = model::binary::checked_u16_len(name.len(), "native database namespace")?;
     let mut prefix = Vec::with_capacity(name.len() + 6);
-    prefix.extend_from_slice(b"KV01");
+    prefix.extend_from_slice(model::binary::Magic::KvNamespace.as_bytes());
     prefix.extend_from_slice(&name_len.to_be_bytes());
     prefix.extend_from_slice(name);
     Ok(prefix)
@@ -151,7 +151,7 @@ impl Registry {
     }
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut bytes = Vec::with_capacity(self.encoded_len());
-        bytes.extend_from_slice(b"KVT1");
+        bytes.extend_from_slice(model::binary::Magic::KvTableRegistry.as_bytes());
         bytes.push(self.key as u8);
         bytes.push(self.value as u8);
         bytes.extend_from_slice(&[0, 0]);
@@ -166,7 +166,7 @@ impl Registry {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 20
             || bytes.len() > 20 + 2 * MAX_NAME
-            || &bytes[..4] != b"KVT1"
+            || &bytes[..4] != model::binary::Magic::KvTableRegistry.as_bytes()
             || bytes[6..8] != [0, 0]
         {
             return Err(Error::corruption("invalid native table registry header"));

@@ -26,9 +26,9 @@ pub const MIN_TELEMETRY_RING_CAPACITY_BYTES: usize = 4096;
 pub const MAX_RING_RECORD_BYTES: usize = 64 * 1024;
 
 const RING_FILE_NAME: &str = "telemetry.ring";
-const RING_HEADER_MAGIC: &[u8; 8] = b"GJTRING1";
+const RING_HEADER_MAGIC: &[u8; 8] = &model::binary::Magic::PoolTelemetryRingHeader.as_8();
 const RING_HEADER_BYTES: usize = 64;
-const RECORD_MAGIC: &[u8; 4] = b"TR01";
+const RECORD_MAGIC: &[u8; 4] = &model::binary::Magic::PoolTelemetryRecord.as_4();
 const RECORD_HEADER_BYTES: usize = 56;
 const SCAN_CHUNK_BYTES: usize = 64 * 1024;
 

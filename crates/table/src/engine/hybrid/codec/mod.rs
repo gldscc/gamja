@@ -172,24 +172,12 @@ mod tests {
             stripe_manifest: dummy_stripe_manifest(seg, 128, 64, &payload),
             buckets,
         };
-        let encoded = manifest.encode()?;
-        assert!(encoded.starts_with(sparse::COLD_SPARSE_MAGIC));
-        assert_eq!(ColdSparseManifest::decode(&encoded)?, manifest);
-
-        let mut flipped = encoded.clone();
-        let mid = encoded.len() / 2;
-        flipped[mid] ^= 0x80;
-        assert!(matches!(
-            ColdSparseManifest::decode(&flipped),
-            Err(Error::Corruption(_))
-        ));
-
-        let mut bad_magic = encoded.clone();
-        bad_magic[..6].copy_from_slice(b"BADMAG");
-        assert!(matches!(
-            ColdSparseManifest::decode(&bad_magic),
-            Err(Error::Corruption(_))
-        ));
+        model::binary::assert_sealed_codec_contract(
+            &manifest,
+            model::binary::Magic::TableColdSparse,
+            ColdSparseManifest::encode,
+            ColdSparseManifest::decode,
+        );
 
         let legacy_json = serde_json::to_vec(&manifest).unwrap();
         assert!(matches!(

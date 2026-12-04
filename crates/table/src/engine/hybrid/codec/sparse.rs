@@ -8,17 +8,18 @@ use contracts::{
 use model::{
     Error, Result,
     binary::{
-        BinaryReader, BinaryWriter, ByteCursor, Endian, seal_blake3_frame_with, verify_blake3_frame,
+        BinaryReader, BinaryWriter, ByteCursor, Endian, Magic, seal_blake3_frame_with,
+        verify_blake3_frame,
     },
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use vector::sparse::{PostingList, decode_posting_list, encode_posting_list};
 
-const SPARSE_META_MAGIC: &[u8; 6] = b"GJSM01";
-const SPARSE_DOC_MAGIC: &[u8; 6] = b"GJSD01";
-const SPARSE_BUCKET_MAGIC: &[u8; 6] = b"GJSB01";
-pub(super) const COLD_SPARSE_MAGIC: &[u8; 6] = b"GJSCS2";
+const SPARSE_META_MAGIC: &[u8; 6] = &Magic::TableSparseMeta.as_6();
+const SPARSE_DOC_MAGIC: &[u8; 6] = &Magic::TableSparseDoc.as_6();
+const SPARSE_BUCKET_MAGIC: &[u8; 6] = &Magic::TableSparseBucket.as_6();
+pub(super) const COLD_SPARSE_MAGIC: &[u8; 6] = &Magic::TableColdSparse.as_6();
 const COLD_SPARSE_VERSION: u16 = 1;
 const MAX_COLD_BUCKETS: usize = 1_000_000;
 const COLD_SPARSE_EXTENT_BYTES: usize = 4 + 8 + 4 + 32;

@@ -31,10 +31,10 @@ pub use search::{
 use crate::{DistanceMetric, Error, FwhtRotator, QuantizerKind, RawEncoding, Result};
 
 /// Magic bytes identifying an encoded SPFresh posting list (`GJSPFR01`).
-pub const POSTING_MAGIC: [u8; 8] = *b"GJSPFR01";
+pub const POSTING_MAGIC: [u8; 8] = model::binary::Magic::VectorSpfreshPosting.as_8();
 
 /// Magic bytes identifying an encoded SPFresh centroid directory (`GJSPCD01`).
-pub const DIRECTORY_MAGIC: [u8; 8] = *b"GJSPCD01";
+pub const DIRECTORY_MAGIC: [u8; 8] = model::binary::Magic::VectorSpfreshDirectory.as_8();
 
 /// Stable identifier of a posting list within an SPFresh index.
 pub type PostingListId = u32;

@@ -26,7 +26,7 @@ use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 /// 6-byte magic header prefixing every internal Table binary wire frame.
-pub const TABLE_WIRE_MAGIC: &[u8; 6] = b"GJTB01";
+pub const TABLE_WIRE_MAGIC: &[u8; 6] = &model::binary::Magic::TableWire.as_6();
 
 /// Maximum encoded wire frame size accepted on decode (8 MiB).
 pub const MAX_WIRE_FRAME_BYTES: usize = 8 * 1024 * 1024;

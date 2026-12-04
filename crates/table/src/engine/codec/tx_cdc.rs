@@ -16,10 +16,14 @@ use contracts::table::{
     TableId, TableKey, TableStreamRecord, TransactId, TransactWriteAction, decode_transact_action,
     encode_item_into, encode_transact_action_into,
 };
-use model::{Error, Result, binary::ByteCursor};
+use model::{
+    Error, Result,
+    binary::{ByteCursor, Magic},
+};
 use volume::Snapshot;
 
-const LOCK_REC_MAGIC: &[u8; 6] = b"GJTL01";
+const LOCK_REC_MAGIC: &[u8; 6] = &Magic::TableLockRecord.as_6();
+const CDC_REC_MAGIC: &[u8; 6] = &Magic::TableCdcRecord.as_6();
 const MAX_LOCK_KEY_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -184,7 +188,7 @@ pub fn encode_cdc_record(rec: &TableStreamRecord) -> Result<Vec<u8>> {
 }
 
 fn encode_cdc_record_into(rec: &TableStreamRecord, out: &mut Vec<u8>) -> Result<()> {
-    out.extend_from_slice(b"GJCD01");
+    out.extend_from_slice(CDC_REC_MAGIC);
     out.extend_from_slice(&rec.table_id.get().to_be_bytes());
     out.extend_from_slice(&rec.partition_id.get().to_be_bytes());
     out.extend_from_slice(&rec.sequence.to_be_bytes());
@@ -217,7 +221,7 @@ fn encode_cdc_record_into(rec: &TableStreamRecord, out: &mut Vec<u8>) -> Result<
 
 /// Decodes a binary `TableStreamRecord` from `/cdc/<seq>`.
 pub fn decode_cdc_record(bytes: &[u8]) -> Result<TableStreamRecord> {
-    if bytes.len() < 41 || &bytes[..6] != b"GJCD01" {
+    if bytes.len() < 41 || &bytes[..6] != CDC_REC_MAGIC {
         return Err(Error::corruption("invalid CDC record magic"));
     }
     let mut cur = ByteCursor::new(&bytes[6..]);

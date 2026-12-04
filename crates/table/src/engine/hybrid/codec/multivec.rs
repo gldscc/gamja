@@ -1,10 +1,13 @@
 //! Binary token-matrix codec and compression adapter for multi-vector indexes.
 
 use contracts::table::QuantizationKind;
-use model::{Error, Result, binary::ByteCursor};
+use model::{
+    Error, Result,
+    binary::{ByteCursor, Magic},
+};
 use vector::MultiVectorCompression;
 
-const MV_DOC_MAGIC: &[u8; 6] = b"GJMV01";
+const MV_DOC_MAGIC: &[u8; 6] = &Magic::TableMultivecDoc.as_6();
 
 /// Encodes a document's multi-vector token matrix for 1-hop `\x82ext/mv/` storage.
 pub fn encode_mv_doc_tokens(tokens: &[Vec<f32>], expected_dim: usize) -> Result<Vec<u8>> {

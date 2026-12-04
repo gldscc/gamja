@@ -13,13 +13,13 @@ use crate::{
 };
 use model::{
     Error, Result,
-    binary::{BinaryReader, BinaryWriter, open_sealed_frame, seal_versioned_frame},
+    binary::{BinaryReader, BinaryWriter, Magic, open_sealed_frame, seal_versioned_frame},
 };
 
 /// Sealed frame magic for standalone [`AutoRagDlqEntry`] records.
-pub const AUTO_RAG_DLQ_ENTRY_MAGIC: &[u8; 8] = b"GJRAGD01";
+pub const AUTO_RAG_DLQ_ENTRY_MAGIC: &[u8; 8] = &Magic::AutoRagDlqEntry.as_8();
 /// Sealed frame magic for [`AutoRagDlqRecord`] entries persisted under `\x82rag_dlq/`.
-pub const AUTO_RAG_DLQ_RECORD_MAGIC: &[u8; 8] = b"GJRAGR01";
+pub const AUTO_RAG_DLQ_RECORD_MAGIC: &[u8; 8] = &Magic::AutoRagDlqRecord.as_8();
 
 const MAX_SOURCE_CHUNKS: usize = 1_000_000;
 

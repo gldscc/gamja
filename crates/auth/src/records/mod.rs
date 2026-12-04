@@ -61,7 +61,7 @@ pub(crate) async fn initialize(store: Arc<dyn StateStore>) -> Result<[u8; 32]> {
             }
             let mut key = [0; 32];
             getrandom::fill(&mut key).map_err(Error::backend)?;
-            let mut record = b"AUTHK001".to_vec();
+            let mut record = model::binary::Magic::AuthMasterKey.as_bytes().to_vec();
             record.extend_from_slice(&key);
             let changes = [
                 StateMutation {
@@ -84,7 +84,7 @@ pub(crate) async fn initialize(store: Arc<dyn StateStore>) -> Result<[u8; 32]> {
         let record = store
             .load(MASTER)?
             .ok_or_else(|| Error::Corruption("authority master key unavailable".into()))?;
-        if record.len() != 40 || &record[..8] != b"AUTHK001" {
+        if record.len() != 40 || &record[..8] != model::binary::Magic::AuthMasterKey.as_bytes() {
             return Err(Error::Corruption("unknown authority key format".into()));
         }
         let counts = store

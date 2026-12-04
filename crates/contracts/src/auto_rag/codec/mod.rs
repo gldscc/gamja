@@ -101,51 +101,35 @@ mod tests {
         .unwrap()
     }
 
-    fn assert_corrupt_variants<T: std::fmt::Debug>(
-        valid: &[u8],
+    fn assert_versioned_sealed_contract<T: PartialEq + std::fmt::Debug>(
+        sample: &T,
+        magic: model::binary::Magic,
         legacy_json: &[u8],
+        encode: fn(&T) -> Result<Vec<u8>>,
         decode: fn(&[u8]) -> Result<T>,
-    ) {
-        // Legacy JSON must be rejected fail-closed.
+    ) -> Result<()> {
+        model::binary::assert_sealed_codec_contract(sample, magic, encode, decode);
         assert!(matches!(decode(legacy_json), Err(Error::Corruption(_))));
 
-        // Bad magic must fail closed.
-        let mut bad_magic = valid.to_vec();
-        bad_magic[0] ^= 0xFF;
-        assert!(matches!(decode(&bad_magic), Err(Error::Corruption(_))));
-
         // Wrong version (with recomputed trailer) must fail closed.
-        let mut wrong_ver_body = valid[8..valid.len() - 32].to_vec();
+        let valid = encode(sample)?;
+        let mut wrong_ver_body = valid[magic.len()..valid.len() - 32].to_vec();
         wrong_ver_body[0..2].copy_from_slice(&2u16.to_be_bytes());
-        let wrong_ver = model::binary::seal_blake3_frame(&valid[..8], &wrong_ver_body);
+        let wrong_ver = model::binary::seal_blake3_frame(magic.as_bytes(), &wrong_ver_body);
         assert!(matches!(decode(&wrong_ver), Err(Error::Corruption(_))));
-
-        // Body corruption & trailer corruption must fail closed.
-        for flip_at in [10, valid.len() - 1] {
-            let mut corrupted = valid.to_vec();
-            corrupted[flip_at] ^= 0x40;
-            assert!(matches!(decode(&corrupted), Err(Error::Corruption(_))));
-        }
-
-        // Truncated frame must fail closed.
-        assert!(matches!(
-            decode(&valid[..valid.len() - 1]),
-            Err(Error::Corruption(_))
-        ));
-
-        // Trailing bytes (even with valid BLAKE3) must fail closed.
-        let mut trailing_body = valid[8..valid.len() - 32].to_vec();
-        trailing_body.push(0xAA);
-        let trailing = model::binary::seal_blake3_frame(&valid[..8], &trailing_body);
-        assert!(matches!(decode(&trailing), Err(Error::Corruption(_))));
+        Ok(())
     }
 
     #[test]
     fn policy_stats_index_and_dlq_binary_codecs_roundtrip_and_reject_corruption() -> Result<()> {
         let pol_bm25 = sample_policy(None);
-        let enc_bm25 = encode_policy(&pol_bm25)?;
-        assert_eq!(&enc_bm25[..8], AUTO_RAG_POLICY_MAGIC);
-        assert_eq!(decode_policy(&enc_bm25)?, pol_bm25);
+        assert_versioned_sealed_contract(
+            &pol_bm25,
+            model::binary::Magic::AutoRagPolicy,
+            &serde_json::to_vec(&pol_bm25).unwrap(),
+            encode_policy,
+            decode_policy,
+        )?;
 
         let pol_dense = sample_policy(Some(EmbedEndpointConfig {
             endpoint_url: "https://api.example.com/v1/embeddings".into(),
@@ -154,10 +138,13 @@ mod tests {
             dimensions: 1024,
             allow_local_loopback: false,
         }));
-        let enc_dense = encode_policy(&pol_dense)?;
-        assert_eq!(decode_policy(&enc_dense)?, pol_dense);
-        let legacy_pol = serde_json::to_vec(&pol_dense).unwrap();
-        assert_corrupt_variants(&enc_dense, &legacy_pol, decode_policy);
+        assert_versioned_sealed_contract(
+            &pol_dense,
+            model::binary::Magic::AutoRagPolicy,
+            &serde_json::to_vec(&pol_dense).unwrap(),
+            encode_policy,
+            decode_policy,
+        )?;
 
         let stats = AutoRagStats {
             policy_id: "docs-hybrid".into(),
@@ -170,11 +157,13 @@ mod tests {
             last_sync_ms: 1_700_000_005_000,
             last_error: Some("upstream 503".into()),
         };
-        let enc_stats = encode_stats(&stats)?;
-        assert_eq!(&enc_stats[..8], AUTO_RAG_STATS_MAGIC);
-        assert_eq!(decode_stats(&enc_stats)?, stats);
-        let legacy_stats = serde_json::to_vec(&stats).unwrap();
-        assert_corrupt_variants(&enc_stats, &legacy_stats, decode_stats);
+        assert_versioned_sealed_contract(
+            &stats,
+            model::binary::Magic::AutoRagStats,
+            &serde_json::to_vec(&stats).unwrap(),
+            encode_stats,
+            decode_stats,
+        )?;
 
         let idx = DocChunkIndexRecord {
             policy_id: "docs-hybrid".into(),
@@ -188,11 +177,13 @@ mod tests {
             ],
             updated_at_ms: 1_700_000_006_000,
         };
-        let enc_idx = encode_chunk_index(&idx)?;
-        assert_eq!(&enc_idx[..8], AUTO_RAG_IDX_MAGIC);
-        assert_eq!(decode_chunk_index(&enc_idx)?, idx);
-        let legacy_idx = serde_json::to_vec(&idx).unwrap();
-        assert_corrupt_variants(&enc_idx, &legacy_idx, decode_chunk_index);
+        assert_versioned_sealed_contract(
+            &idx,
+            model::binary::Magic::AutoRagIndex,
+            &serde_json::to_vec(&idx).unwrap(),
+            encode_chunk_index,
+            decode_chunk_index,
+        )?;
 
         let dlq_entry = AutoRagDlqEntry {
             entry_id: "dlq-1700000007000-000001".into(),
@@ -204,11 +195,13 @@ mod tests {
             retry_count: 2,
             failed_at_ms: 1_700_000_007_000,
         };
-        let enc_entry = encode_dlq_entry(&dlq_entry)?;
-        assert_eq!(&enc_entry[..8], AUTO_RAG_DLQ_ENTRY_MAGIC);
-        assert_eq!(decode_dlq_entry(&enc_entry)?, dlq_entry);
-        let legacy_entry = serde_json::to_vec(&dlq_entry).unwrap();
-        assert_corrupt_variants(&enc_entry, &legacy_entry, decode_dlq_entry);
+        assert_versioned_sealed_contract(
+            &dlq_entry,
+            model::binary::Magic::AutoRagDlqEntry,
+            &serde_json::to_vec(&dlq_entry).unwrap(),
+            encode_dlq_entry,
+            decode_dlq_entry,
+        )?;
 
         let dlq_record = AutoRagDlqRecord {
             entry: dlq_entry.clone(),
@@ -224,16 +217,19 @@ mod tests {
                 source_chunks: Some(vec![b"# Hello ".to_vec(), b"Gamja".to_vec()]),
             },
         };
-        let enc_rec = encode_dlq_record(&dlq_record)?;
-        assert_eq!(&enc_rec[..8], AUTO_RAG_DLQ_RECORD_MAGIC);
-        assert_eq!(decode_dlq_record(&enc_rec)?, dlq_record);
         let legacy_rec = serde_json::json!({
             "entry": dlq_record.entry,
             "event": dlq_record.event,
         })
         .to_string()
         .into_bytes();
-        assert_corrupt_variants(&enc_rec, &legacy_rec, decode_dlq_record);
+        assert_versioned_sealed_contract(
+            &dlq_record,
+            model::binary::Magic::AutoRagDlqRecord,
+            &legacy_rec,
+            encode_dlq_record,
+            decode_dlq_record,
+        )?;
 
         let delete_rec = AutoRagDlqRecord {
             entry: dlq_entry,

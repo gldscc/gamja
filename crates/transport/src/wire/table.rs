@@ -14,7 +14,7 @@ pub(crate) const PATH_SPLIT: &str = "/v1/table/split";
 /// Maximum split maintenance frame accepted by `/v1/table/split` (64 MiB).
 pub(crate) const MAX_SPLIT_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
-const SPLIT_WIRE_MAGIC: &[u8; 6] = b"GJTBS1";
+const SPLIT_WIRE_MAGIC: &[u8; 6] = &model::binary::Magic::TransportTableSplitWire.as_6();
 const KIND_REQ: u8 = 1;
 const KIND_RESP: u8 = 2;
 

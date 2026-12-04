@@ -1,7 +1,7 @@
 use model::{
     Error, Result,
     binary::{
-        BinaryReader, BinaryWriter, Decode, Encode, Endian, decode_sealed_frame,
+        BinaryReader, BinaryWriter, Decode, Encode, Endian, Magic, decode_sealed_frame,
         encode_sealed_frame,
     },
 };
@@ -24,9 +24,9 @@ pub const ROLLUP_1H_TTL_SECS: u64 = 2_592_000;
 
 const MAX_METRIC_NAME_BYTES: usize = 128;
 pub(super) const MAX_PENDING_BUCKETS: usize = 4096;
-const ROLLUP_BUCKET_MAGIC: &[u8; 4] = b"TRB1";
+const ROLLUP_BUCKET_MAGIC: &[u8; 4] = &Magic::PoolTelemetryRollupBucket.as_4();
 const ROLLUP_BUCKET_VERSION: u16 = 1;
-const RING_ENVELOPE_MAGIC: &[u8; 4] = b"TRE1";
+const RING_ENVELOPE_MAGIC: &[u8; 4] = &Magic::PoolTelemetryRingEnvelope.as_4();
 const RING_ENVELOPE_VERSION: u16 = 1;
 const MAX_ROLLUP_RECORD_BYTES: usize = 4096;
 
@@ -240,6 +240,7 @@ pub struct DownsampleReport {
     pub corrupt_ring_envelopes: usize,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub(super) struct RingRollupEnvelope {
     pub(super) kind: u8,
     pub(super) bucket: RollupBucket,
@@ -357,19 +358,12 @@ mod tests {
             max: 300,
             last: 250,
         };
-        let encoded = encode_bucket(&bucket)?;
-        assert_eq!(&encoded[..4], ROLLUP_BUCKET_MAGIC);
-        assert_eq!(decode_bucket(&encoded)?, bucket);
-        assert!(matches!(
-            decode_bucket(&encoded[..encoded.len() - 1]),
-            Err(Error::Corruption(_))
-        ));
-        let mut bad_trailer = encoded.clone();
-        *bad_trailer.last_mut().unwrap() ^= 0xFF;
-        assert!(matches!(
-            decode_bucket(&bad_trailer),
-            Err(Error::Corruption(_))
-        ));
+        model::binary::assert_sealed_codec_contract(
+            &bucket,
+            Magic::PoolTelemetryRollupBucket,
+            encode_bucket,
+            decode_bucket,
+        );
         let legacy_json = serde_json::to_vec(&bucket).unwrap();
         assert!(matches!(
             decode_bucket(&legacy_json),
@@ -380,16 +374,12 @@ mod tests {
             kind: 1,
             bucket: bucket.clone(),
         };
-        let env_bytes = encode_ring_envelope(&env)?;
-        assert_eq!(&env_bytes[..4], RING_ENVELOPE_MAGIC);
-        let decoded_env = decode_ring_envelope(&env_bytes)?;
-        assert_eq!((decoded_env.kind, decoded_env.bucket), (1, bucket));
-        let mut bad_env = env_bytes.clone();
-        bad_env[0] ^= 0x01;
-        assert!(matches!(
-            decode_ring_envelope(&bad_env),
-            Err(Error::Corruption(_))
-        ));
+        model::binary::assert_sealed_codec_contract(
+            &env,
+            Magic::PoolTelemetryRingEnvelope,
+            encode_ring_envelope,
+            decode_ring_envelope,
+        );
         assert!(matches!(
             decode_ring_envelope(br#"{"kind":1}"#),
             Err(Error::Corruption(_))
