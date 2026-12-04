@@ -6,8 +6,8 @@ use crate::{
     engine::{DurabilityBridge, TableEngine, WriteContext},
     keys,
     test_support::{
-        del, full_schema, get, make_item, mixed_unit_vec, open_store, put, scan_req, temp_engine,
-        tkey, unit_vec, vec_req,
+        del, full_schema, get, make_item, mixed_unit_vec, open_store, put, scan_req, simple_schema,
+        temp_engine, tkey, unit_vec, vec_req,
     },
     workers::{GsiApplier, SpfreshMaintainer, TtlReaper},
 };
@@ -17,12 +17,13 @@ use contracts::{
         StripeManifest, StripeState,
     },
     table::{
-        AbortTransactReq, AttributeValue, BatchGetReq, BatchGetTableKeys, BatchWriteOp,
-        BatchWriteReq, BatchWriteTableOps, CdcEventKind, CommitTransactReq, ConditionExpr,
-        DistanceMetric, FilterExpr, KeyCondition, KeyScalar, PartitionId, PollCdcReq,
-        PrepareTransactReq, PutItemReq, QuantizationKind, QueryReq, ReturnValues,
-        StreamConsumerPort, TableId, TablePort, TransactId, TransactWriteAction, TransactWriteReq,
-        UpdateExpr, UpdateItemReq, VectorSearchPort,
+        AbortTransactReq, AttributeType, AttributeValue, BatchGetReq, BatchGetTableKeys,
+        BatchWriteOp, BatchWriteReq, BatchWriteTableOps, CdcEventKind, CommitTransactReq,
+        ConditionExpr, DeleteItemReq, DistanceMetric, FilterExpr, KeyAttribute, KeyCondition,
+        KeyScalar, KeySchema, PartitionId, PollCdcReq, PrepareTransactReq, Projection, PutItemReq,
+        QuantizationKind, QueryReq, ReturnValues, ScanReq, StreamConsumerPort, TableId, TableKey,
+        TablePort, TransactId, TransactWriteAction, TransactWriteReq, UpdateExpr, UpdateItemReq,
+        VectorSearchPort,
     },
 };
 use model::{Error, Result};
@@ -45,6 +46,7 @@ fn lsi_q(tid: TableId, idx: Option<&str>, pk: &str, lim: usize) -> QueryReq {
         },
         filter: None,
         projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
         consistent_read: false,
         scan_index_forward: true,
         limit: lim,
@@ -668,6 +670,7 @@ fn split_fencing_2pc_atomicity_parallel_scan_cdc_and_bridge() -> Result<()> {
         },
         filter: None,
         projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
         consistent_read: true,
         scan_index_forward: false,
         limit: 2,
@@ -1025,5 +1028,394 @@ fn spfresh_lire_split_merge_spill_and_cold_lrc_range_tiering() -> Result<()> {
         (tot + 1) as u64
     );
     e.delete_table(tid2)?;
+    Ok(())
+}
+
+#[test]
+fn gsi_key_codec_materialization_projections_stale_cleanup_and_consistent_read_guard() -> Result<()>
+{
+    let (_dir, store, engine) = temp_engine("gsi-mat.img")?;
+    let tid = TableId(801);
+
+    // Verify canonical gsi_key / decode_gsi_key roundtrip across all 4 SK presence combinations.
+    let gsi_id = keys::deterministic_index_id("gsi_test");
+    for (gsk, bsk) in [
+        (
+            Some(KeyScalar::Number("42".into())),
+            Some(KeyScalar::String("b1".into())),
+        ),
+        (Some(KeyScalar::Number("42".into())), None),
+        (None, Some(KeyScalar::String("b1".into()))),
+        (None, None),
+    ] {
+        let bk = TableKey {
+            pk: KeyScalar::String("p1".into()),
+            sk: bsk,
+        };
+        let gpk = KeyScalar::String("cat-a".into());
+        let raw = keys::gsi_key(tid, gsi_id, &gpk, gsk.as_ref(), &bk)?;
+        assert_eq!(keys::decode_gsi_key(tid, gsi_id, &raw)?, (gpk, gsk, bk));
+    }
+
+    let mut schema = simple_schema(tid, "gsi-orders", "pk", true);
+    schema.gsis = vec![
+        contracts::table::GlobalSecondaryIndex {
+            name: "gsi_all".into(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "tag".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: Some(KeyAttribute {
+                    name: "score".into(),
+                    kind: AttributeType::Number,
+                }),
+            },
+            projection: Projection::All,
+        },
+        contracts::table::GlobalSecondaryIndex {
+            name: "gsi_keys".into(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "tag".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: Some(KeyAttribute {
+                    name: "score".into(),
+                    kind: AttributeType::Number,
+                }),
+            },
+            projection: Projection::KeysOnly,
+        },
+        contracts::table::GlobalSecondaryIndex {
+            name: "gsi_inc".into(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "cat".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            projection: Projection::Include(vec!["title".into()]),
+        },
+    ];
+    engine.create_table(&schema)?;
+
+    // Reject wrong GSI key attribute type on PutItem.
+    assert!(matches!(
+        put(
+            &engine,
+            tid,
+            BTreeMap::from([
+                ("pk".into(), AttributeValue::S("bad".into())),
+                ("sk".into(), AttributeValue::N("1".into())),
+                ("tag".into(), AttributeValue::N("999".into())),
+            ]),
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    for (pk, sk, tag, score, cat, title, secret) in [
+        (
+            "u1",
+            "1",
+            Some("hot"),
+            Some("10"),
+            Some("books"),
+            "Rust",
+            "s1",
+        ),
+        (
+            "u2",
+            "2",
+            Some("hot"),
+            Some("30"),
+            Some("books"),
+            "Storage",
+            "s2",
+        ),
+        (
+            "u3",
+            "3",
+            Some("hot"),
+            Some("20"),
+            Some("music"),
+            "Jazz",
+            "s3",
+        ),
+        ("u4", "4", None, None, None, "Sparse", "s4"),
+    ] {
+        let mut item = BTreeMap::from([
+            ("pk".into(), AttributeValue::S(pk.into())),
+            ("sk".into(), AttributeValue::N(sk.into())),
+            ("title".into(), AttributeValue::S(title.into())),
+            ("secret".into(), AttributeValue::S(secret.into())),
+        ]);
+        if let Some(t) = tag {
+            item.insert("tag".into(), AttributeValue::S(t.into()));
+        }
+        if let Some(sc) = score {
+            item.insert("score".into(), AttributeValue::N(sc.into()));
+        }
+        if let Some(c) = cat {
+            item.insert("cat".into(), AttributeValue::S(c.into()));
+        }
+        put(&engine, tid, item)?;
+    }
+
+    let applier = GsiApplier::new(&engine);
+    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 4);
+
+    let gsi_query =
+        |idx: &str, expr: &str, vals: BTreeMap<String, AttributeValue>, cr: bool| QueryReq {
+            table_id: tid,
+            index_name: Some(idx.into()),
+            key_condition: KeyCondition {
+                expression: expr.into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: vals,
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: cr,
+            scan_index_forward: true,
+            limit: 10,
+            exclusive_start_key: None,
+        };
+
+    // GSI rejects consistent_read: true with InvalidArgument.
+    assert!(matches!(
+        engine.query(&gsi_query(
+            "gsi_all",
+            "tag = :t",
+            BTreeMap::from([(":t".into(), AttributeValue::S("hot".into()))]),
+            true,
+        )),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    // Projection::All sorted ascending by GSI sort key (10, 20, 30), sparse item excluded.
+    let all_resp = engine.query(&gsi_query(
+        "gsi_all",
+        "tag = :t AND score BETWEEN :lo AND :hi",
+        BTreeMap::from([
+            (":t".into(), AttributeValue::S("hot".into())),
+            (":lo".into(), AttributeValue::N("5".into())),
+            (":hi".into(), AttributeValue::N("35".into())),
+        ]),
+        false,
+    ))?;
+    assert_eq!(all_resp.items.len(), 3);
+    assert_eq!(
+        all_resp
+            .items
+            .iter()
+            .map(|it| it.get("pk"))
+            .collect::<Vec<_>>(),
+        vec![
+            Some(&AttributeValue::S("u1".into())),
+            Some(&AttributeValue::S("u3".into())),
+            Some(&AttributeValue::S("u2".into())),
+        ]
+    );
+    assert_eq!(
+        all_resp.items[0].get("secret"),
+        Some(&AttributeValue::S("s1".into()))
+    );
+
+    // Pagination on GSI with sort key.
+    let mut page_req = gsi_query(
+        "gsi_all",
+        "tag = :t",
+        BTreeMap::from([(":t".into(), AttributeValue::S("hot".into()))]),
+        false,
+    );
+    page_req.limit = 2;
+    let p1 = engine.query(&page_req)?;
+    assert_eq!(p1.items.len(), 2);
+    assert!(p1.last_evaluated_key.is_some());
+    page_req.exclusive_start_key = p1.last_evaluated_key;
+    let p2 = engine.query(&page_req)?;
+    assert_eq!(p2.items.len(), 1);
+    assert_eq!(p2.items[0].get("pk"), Some(&AttributeValue::S("u2".into())));
+
+    // Projection::KeysOnly contains only base + GSI key attributes.
+    let keys_resp = engine.query(&gsi_query(
+        "gsi_keys",
+        "tag = :t",
+        BTreeMap::from([(":t".into(), AttributeValue::S("hot".into()))]),
+        false,
+    ))?;
+    assert_eq!(keys_resp.items.len(), 3);
+    let keys_only_attrs: BTreeSet<&str> = keys_resp.items[0].keys().map(String::as_str).collect();
+    assert_eq!(
+        keys_only_attrs,
+        BTreeSet::from(["pk", "sk", "tag", "score"])
+    );
+
+    // Projection::Include contains base + GSI key attributes + included attributes only.
+    let inc_resp = engine.query(&gsi_query(
+        "gsi_inc",
+        "cat = :c",
+        BTreeMap::from([(":c".into(), AttributeValue::S("books".into()))]),
+        false,
+    ))?;
+    assert_eq!(inc_resp.items.len(), 2);
+    let inc_attrs: BTreeSet<&str> = inc_resp.items[0].keys().map(String::as_str).collect();
+    assert_eq!(inc_attrs, BTreeSet::from(["pk", "sk", "cat", "title"]));
+
+    // Update u1 (move tag "hot" -> "cold", score 10 -> 50, remove cat) and Delete u2.
+    engine.update_item(&UpdateItemReq {
+        table_id: tid,
+        key: tkey("u1", Some(1)),
+        update: UpdateExpr {
+            expression: "SET tag = :nt, score = :ns REMOVE cat".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([
+                (":nt".into(), AttributeValue::S("cold".into())),
+                (":ns".into(), AttributeValue::N("50".into())),
+            ]),
+        },
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    engine.delete_item(&DeleteItemReq {
+        table_id: tid,
+        key: tkey("u2", Some(2)),
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 2);
+
+    // Verify stale GSI keys are deleted and new GSI keys are queryable.
+    let hot_after = engine.query(&gsi_query(
+        "gsi_all",
+        "tag = :t",
+        BTreeMap::from([(":t".into(), AttributeValue::S("hot".into()))]),
+        false,
+    ))?;
+    assert_eq!(hot_after.items.len(), 1);
+    assert_eq!(
+        hot_after.items[0].get("pk"),
+        Some(&AttributeValue::S("u3".into()))
+    );
+
+    let cold_after = engine.query(&gsi_query(
+        "gsi_all",
+        "tag = :t AND score = :s",
+        BTreeMap::from([
+            (":t".into(), AttributeValue::S("cold".into())),
+            (":s".into(), AttributeValue::N("50".into())),
+        ]),
+        false,
+    ))?;
+    assert_eq!(cold_after.items.len(), 1);
+    assert_eq!(
+        cold_after.items[0].get("pk"),
+        Some(&AttributeValue::S("u1".into()))
+    );
+
+    let books_after = engine.query(&gsi_query(
+        "gsi_inc",
+        "cat = :c",
+        BTreeMap::from([(":c".into(), AttributeValue::S("books".into()))]),
+        false,
+    ))?;
+    assert!(books_after.items.is_empty());
+
+    // Confirm raw /gsi/ key count in volume::Store matches live entries (no stale leftovers).
+    let snap = store.snapshot()?;
+    let gsi_all_id = keys::deterministic_index_id("gsi_all");
+    let mut raw_gsi_count = 0usize;
+    crate::engine::store_io::scan_snapshot_prefix(
+        &snap,
+        &keys::gsi_index_prefix(tid, gsi_all_id)?,
+        None,
+        true,
+        |_k, _v| {
+            raw_gsi_count += 1;
+            Ok(true)
+        },
+    )?;
+    assert_eq!(raw_gsi_count, 2);
+    Ok(())
+}
+
+#[test]
+fn query_and_scan_standalone_projection_expr_attr_names_without_filter() -> Result<()> {
+    let (_dir, _store, engine) = temp_engine("proj-names.img")?;
+    let tid = TableId(802);
+    engine.create_table(&simple_schema(tid, "proj-tbl", "pk", true))?;
+    put(
+        &engine,
+        tid,
+        BTreeMap::from([
+            ("pk".into(), AttributeValue::S("acct-1".into())),
+            ("sk".into(), AttributeValue::N("1".into())),
+            ("status".into(), AttributeValue::S("active".into())),
+            ("name".into(), AttributeValue::S("alpha".into())),
+            ("secret".into(), AttributeValue::S("do-not-return".into())),
+        ]),
+    )?;
+
+    let proj_names = BTreeMap::from([
+        ("#st".into(), "status".into()),
+        ("#n".into(), "name".into()),
+    ]);
+    let q_resp = engine.query(&QueryReq {
+        table_id: tid,
+        index_name: None,
+        key_condition: KeyCondition {
+            expression: "pk = :pk".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(":pk".into(), AttributeValue::S("acct-1".into()))]),
+        },
+        filter: None,
+        projection_expr: Some("#st, #n".into()),
+        expr_attr_names: proj_names.clone(),
+        consistent_read: true,
+        scan_index_forward: true,
+        limit: 10,
+        exclusive_start_key: None,
+    })?;
+    let expected = BTreeMap::from([
+        ("status".into(), AttributeValue::S("active".into())),
+        ("name".into(), AttributeValue::S("alpha".into())),
+    ]);
+    assert_eq!(q_resp.items, vec![expected.clone()]);
+
+    // Also works when placeholders are placed only in key_condition.expr_attr_names.
+    let q_kc_resp = engine.query(&QueryReq {
+        table_id: tid,
+        index_name: None,
+        key_condition: KeyCondition {
+            expression: "pk = :pk".into(),
+            expr_attr_names: proj_names.clone(),
+            expr_attr_values: BTreeMap::from([(":pk".into(), AttributeValue::S("acct-1".into()))]),
+        },
+        filter: None,
+        projection_expr: Some("#st, #n".into()),
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: false,
+        scan_index_forward: true,
+        limit: 10,
+        exclusive_start_key: None,
+    })?;
+    assert_eq!(q_kc_resp.items, vec![expected.clone()]);
+
+    let s_resp = engine.scan(&ScanReq {
+        table_id: tid,
+        index_name: None,
+        filter: None,
+        projection_expr: Some("#st, #n".into()),
+        expr_attr_names: proj_names,
+        consistent_read: false,
+        segment: 0,
+        total_segments: 1,
+        limit: 10,
+        exclusive_start_key: None,
+    })?;
+    assert_eq!(s_resp.items, vec![expected]);
     Ok(())
 }

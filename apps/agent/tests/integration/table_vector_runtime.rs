@@ -927,3 +927,127 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
     assert_eq!(q.items[0].key.sk, Some(KeyScalar::Number("17".into())));
     Ok(())
 }
+
+#[test]
+fn table_runtime_local_gsi_materialization_step_and_query() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("local-gsi.img");
+    drop(pool::Pool::create_image(&img, 32 << 20, Limits::default())?);
+    let owner = Arc::new(Owner::open_for_serving(&[img], None, Limits::default())?);
+    let cfg = TableRuntimeConfig {
+        partition_id: PartitionId(1),
+        group_id: gid(1),
+        gsi_batch_limit: 32,
+        auto_rag_poll_interval: Duration::ZERO,
+        ..TableRuntimeConfig::default()
+    };
+    let tr = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
+    let tid = TableId(970);
+    let schema: TableSchema = j(r#"{
+        "id": 970,
+        "name": "local-gsi-table",
+        "key_schema": {"partition_key": {"name": "pk", "kind": "String"}, "sort_key": {"name": "sk", "kind": "Number"}},
+        "lsis": [],
+        "gsis": [
+            {"name": "gsi_all", "key_schema": {"partition_key": {"name": "tag", "kind": "String"}, "sort_key": {"name": "sk", "kind": "Number"}}, "projection": "All"},
+            {"name": "gsi_keys", "key_schema": {"partition_key": {"name": "tag", "kind": "String"}, "sort_key": null}, "projection": "KeysOnly"},
+            {"name": "gsi_inc", "key_schema": {"partition_key": {"name": "tag", "kind": "String"}, "sort_key": null}, "projection": {"Include": ["title"]}}
+        ],
+        "vector_indexes": [],
+        "ttl": null,
+        "throughput": {"read_capacity_units": 0, "write_capacity_units": 0},
+        "created_at_ms": 1700000000000
+    }"#);
+    tr.create_table(&schema)?;
+
+    for (pk, sk, tag, title, secret) in [
+        ("p1", "10", "live", "one", "sec1"),
+        ("p2", "20", "live", "two", "sec2"),
+    ] {
+        tr.put_item(&put_req(
+            tid,
+            BTreeMap::from([
+                ("pk".into(), AttributeValue::S(pk.into())),
+                ("sk".into(), AttributeValue::N(sk.into())),
+                ("tag".into(), AttributeValue::S(tag.into())),
+                ("title".into(), AttributeValue::S(title.into())),
+                ("secret".into(), AttributeValue::S(secret.into())),
+            ]),
+        ))?;
+    }
+    assert_eq!(tr.gsi_apply_step()?, 2);
+
+    let mk_gsi_q = |idx: &str, tag: &str, cr: bool| contracts::table::QueryReq {
+        table_id: tid,
+        index_name: Some(idx.into()),
+        key_condition: contracts::table::KeyCondition {
+            expression: "tag = :t".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(":t".into(), AttributeValue::S(tag.into()))]),
+        },
+        filter: None,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: cr,
+        scan_index_forward: true,
+        limit: 10,
+        exclusive_start_key: None,
+    };
+
+    assert!(matches!(
+        tr.query(&mk_gsi_q("gsi_all", "live", true)),
+        Err(Error::InvalidArgument(_))
+    ));
+    let r_all = tr.query(&mk_gsi_q("gsi_all", "live", false))?;
+    assert_eq!(r_all.items.len(), 2);
+    assert!(r_all.items[0].contains_key("secret"));
+
+    let r_keys = tr.query(&mk_gsi_q("gsi_keys", "live", false))?;
+    assert_eq!(r_keys.items.len(), 2);
+    assert!(!r_keys.items[0].contains_key("title") && !r_keys.items[0].contains_key("secret"));
+
+    let r_inc = tr.query(&mk_gsi_q("gsi_inc", "live", false))?;
+    assert_eq!(r_inc.items.len(), 2);
+    assert!(r_inc.items[0].contains_key("title") && !r_inc.items[0].contains_key("secret"));
+
+    // Update p1 tag -> "archived" and delete p2; verify stale "live" entries vanish after gsi_apply_step().
+    tr.update_item(&contracts::table::UpdateItemReq {
+        table_id: tid,
+        key: TableKey {
+            pk: KeyScalar::String("p1".into()),
+            sk: Some(KeyScalar::Number("10".into())),
+        },
+        update: contracts::table::UpdateExpr {
+            expression: "SET tag = :nt".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(
+                ":nt".into(),
+                AttributeValue::S("archived".into()),
+            )]),
+        },
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    tr.delete_item(&contracts::table::DeleteItemReq {
+        table_id: tid,
+        key: TableKey {
+            pk: KeyScalar::String("p2".into()),
+            sk: Some(KeyScalar::Number("20".into())),
+        },
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    assert_eq!(tr.gsi_apply_step()?, 2);
+    assert!(
+        tr.query(&mk_gsi_q("gsi_all", "live", false))?
+            .items
+            .is_empty()
+    );
+    let archived = tr.query(&mk_gsi_q("gsi_all", "archived", false))?;
+    assert_eq!(archived.items.len(), 1);
+    assert_eq!(
+        archived.items[0].get("pk"),
+        Some(&AttributeValue::S("p1".into()))
+    );
+    Ok(())
+}

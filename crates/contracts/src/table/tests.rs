@@ -293,10 +293,10 @@ fn binary_wire_and_rpc_codecs_roundtrip_all_variants() {
             return_values: ReturnValues::None,
         }),
         TableRpcRequest::Query(j(
-            r##"{"table_id":42,"index_name":"by-created-at","key_condition":{"expression":"#pk = :pk","expr_attr_names":{"#pk":"tenant_id"},"expr_attr_values":{":pk":{"S":"acme"}}},"filter":{"expression":"#a = :t","expr_attr_names":{"#a":"active"},"expr_attr_values":{":t":{"Bool":true}}},"projection_expr":null,"consistent_read":true,"scan_index_forward":false,"limit":50,"exclusive_start_key":{"pk":{"String":"acme"},"sk":{"Number":"100.5"}}}"##,
+            r##"{"table_id":42,"index_name":"by-created-at","key_condition":{"expression":"#pk = :pk","expr_attr_names":{"#pk":"tenant_id"},"expr_attr_values":{":pk":{"S":"acme"}}},"filter":{"expression":"#a = :t","expr_attr_names":{"#a":"active"},"expr_attr_values":{":t":{"Bool":true}}},"projection_expr":"#st, #n","expr_attr_names":{"#st":"status","#n":"name"},"consistent_read":true,"scan_index_forward":false,"limit":50,"exclusive_start_key":{"pk":{"String":"acme"},"sk":{"Number":"100.5"}}}"##,
         )),
         TableRpcRequest::Scan(j(
-            r##"{"table_id":42,"index_name":null,"filter":{"expression":"#a = :t","expr_attr_names":{"#a":"active"},"expr_attr_values":{":t":{"Bool":true}}},"projection_expr":null,"consistent_read":false,"segment":1,"total_segments":4,"limit":100,"exclusive_start_key":null}"##,
+            r##"{"table_id":42,"index_name":null,"filter":null,"projection_expr":"#st, #n","expr_attr_names":{"#st":"status","#n":"name"},"consistent_read":false,"segment":1,"total_segments":4,"limit":100,"exclusive_start_key":null}"##,
         )),
         TableRpcRequest::BatchGet(BatchGetReq {
             tables: vec![BatchGetTableKeys {
@@ -758,7 +758,8 @@ fn gen_rpc_request(rng: &mut crate::test_support::PropRng) -> TableRpcRequest {
                 table_id: tid,
                 index_name: None,
                 filter: None,
-                projection_expr: None,
+                projection_expr: rng.next_bool().then(|| s("#k")),
+                expr_attr_names: BTreeMap::from([(s("#k"), rng.ascii_ident(1, 8))]),
                 consistent_read: rng.next_bool(),
                 segment: rng.gen_range(total as usize) as u32,
                 total_segments: total,

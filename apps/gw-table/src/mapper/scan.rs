@@ -38,7 +38,7 @@ pub(super) fn handle_scan(
         .and_then(Value::as_str)
         .map(|expr| FilterExpr {
             expression: expr.to_owned(),
-            expr_attr_names: names,
+            expr_attr_names: names.clone(),
             expr_attr_values: values,
         });
     let exclusive_start_key = match obj.get("ExclusiveStartKey") {
@@ -50,6 +50,7 @@ pub(super) fn handle_scan(
         index_name: opt_str(obj, "IndexName"),
         filter,
         projection_expr: opt_str(obj, "ProjectionExpression"),
+        expr_attr_names: names,
         consistent_read,
         segment: obj.get("Segment").and_then(Value::as_u64).unwrap_or(0) as u32,
         total_segments: obj
@@ -358,6 +359,7 @@ mod tests {
                 )]),
             }),
             projection_expr: Some("pk, #st".into()),
+            expr_attr_names: BTreeMap::from([("#st".into(), "status".into())]),
             consistent_read: true,
             segment: 0,
             total_segments: 1,
@@ -553,6 +555,85 @@ mod tests {
                 .unwrap_err()
                 .code,
             DynamoErrorCode::ConditionalCheckFailedException
+        );
+    }
+
+    #[test]
+    fn dynamo_query_and_scan_forward_standalone_projection_expr_attr_names() {
+        struct CapturePort {
+            last_query: Mutex<Option<contracts::table::QueryReq>>,
+            last_scan: Mutex<Option<ScanReq>>,
+        }
+        impl TestTablePort for CapturePort {
+            fn query(
+                &self,
+                req: &contracts::table::QueryReq,
+            ) -> ModelResult<contracts::table::QueryResp> {
+                *self.last_query.lock().unwrap() = Some(req.clone());
+                Ok(contracts::table::QueryResp {
+                    items: vec![],
+                    last_evaluated_key: None,
+                    scanned_count: 0,
+                })
+            }
+            fn scan(&self, req: &ScanReq) -> ModelResult<ScanResp> {
+                *self.last_scan.lock().unwrap() = Some(req.clone());
+                Ok(ScanResp {
+                    items: vec![],
+                    last_evaluated_key: None,
+                    scanned_count: 0,
+                })
+            }
+        }
+        impl_table_port!(CapturePort);
+
+        let port = Arc::new(CapturePort {
+            last_query: Mutex::new(None),
+            last_scan: Mutex::new(None),
+        });
+        let schema = crate::test_support::make_schema(1, "docs", false, 0, 0);
+        let dir = split_dir(TableId(1), 1, &[]);
+        let exec = MapCluster::with_ports(
+            Some(schema),
+            Some(dir),
+            BTreeMap::from([(PartitionId(1), Arc::clone(&port))]),
+        );
+        let adm = crate::test_support::test_adm();
+
+        let q_body = serde_json::json!({
+            "TableName": "docs",
+            "KeyConditionExpression": "pk = :pk",
+            "ProjectionExpression": "#st, #n",
+            "ExpressionAttributeNames": {"#st": "status", "#n": "name"},
+            "ExpressionAttributeValues": {":pk": {"S": "u1"}}
+        });
+        crate::mapper::item::handle_query(&q_body, exec.as_ref(), &adm).unwrap();
+        let captured_q = port.last_query.lock().unwrap().take().unwrap();
+        assert_eq!(captured_q.filter, None);
+        assert_eq!(captured_q.projection_expr.as_deref(), Some("#st, #n"));
+        assert_eq!(
+            captured_q.expr_attr_names,
+            BTreeMap::from([
+                ("#st".into(), "status".into()),
+                ("#n".into(), "name".into()),
+            ])
+        );
+
+        let s_body = serde_json::json!({
+            "TableName": "docs",
+            "ProjectionExpression": "#st, #n",
+            "ExpressionAttributeNames": {"#st": "status", "#n": "name"}
+        });
+        handle_scan(&s_body, exec.as_ref(), &adm).unwrap();
+        let captured_s = port.last_scan.lock().unwrap().take().unwrap();
+        assert_eq!(captured_s.filter, None);
+        assert_eq!(captured_s.projection_expr.as_deref(), Some("#st, #n"));
+        assert_eq!(
+            captured_s.expr_attr_names,
+            BTreeMap::from([
+                ("#st".into(), "status".into()),
+                ("#n".into(), "name".into()),
+            ])
         );
     }
 }

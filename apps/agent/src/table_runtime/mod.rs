@@ -20,7 +20,9 @@ pub use cold_tier::InMemoryManifestStore;
 pub use cold_tier::{ColdTierArgs, PoolColdVectorTier};
 pub use embedder::HttpChunkEmbedder;
 pub use metrics::{TableRuntimeMetrics, TableRuntimeMetricsSnapshot};
-pub use workers::{GsiRecordSink, NoopGsiRecordSink};
+#[cfg(test)]
+pub use workers::NoopGsiRecordSink;
+pub use workers::{GsiRecordSink, LocalGsiRecordSink};
 
 use crate::catalog::Catalog;
 use crate::runtime::ActiveMaintenanceTracker;
@@ -96,13 +98,20 @@ pub struct TableRuntime {
 }
 
 impl TableRuntime {
-    /// Opens a `TableRuntime` backed by `store` and Tier 1 `runtime`.
+    /// Opens a `TableRuntime` backed by `store` and Tier 1 `runtime`, wired with a real
+    /// storage-backed [`LocalGsiRecordSink`] for async GSI materialization.
     pub fn open(
         store: Arc<Store>,
         runtime: Arc<Runtime>,
         config: TableRuntimeConfig,
     ) -> Result<Arc<Self>> {
-        Self::open_with_gsi_sink(store, runtime, config, Arc::new(NoopGsiRecordSink))
+        Self::open_with_maintenance(
+            store,
+            runtime,
+            config,
+            |engine| Arc::new(LocalGsiRecordSink::new(engine)),
+            None,
+        )
     }
 
     /// Opens a `TableRuntime` with a custom [`GsiRecordSink`] for async GSI materialization.
@@ -112,21 +121,25 @@ impl TableRuntime {
         config: TableRuntimeConfig,
         gsi_sink: Arc<dyn GsiRecordSink>,
     ) -> Result<Arc<Self>> {
-        Self::open_with_maintenance(store, runtime, config, gsi_sink, None)
+        Self::open_with_maintenance(store, runtime, config, |_| gsi_sink, None)
     }
 
-    pub fn open_with_maintenance(
+    pub fn open_with_maintenance<F>(
         store: Arc<Store>,
         runtime: Arc<Runtime>,
         config: TableRuntimeConfig,
-        gsi_sink: Arc<dyn GsiRecordSink>,
+        make_gsi_sink: F,
         maintenance: Option<Arc<ActiveMaintenanceTracker>>,
-    ) -> Result<Arc<Self>> {
+    ) -> Result<Arc<Self>>
+    where
+        F: FnOnce(TableEngine) -> Arc<dyn GsiRecordSink>,
+    {
         config.partition_id.validate()?;
         config.group_id.validate()?;
         let bridge = Arc::new(PoolDurabilityBridge::new(runtime.clone()));
         let engine = TableEngine::with_bridge(Arc::clone(&store), bridge.clone())
             .with_partition_id(config.partition_id)?;
+        let gsi_sink = make_gsi_sink(engine.clone());
         let metrics = Arc::new(TableRuntimeMetrics::default());
         metrics.refresh_inventory(&engine);
         let auto_rag = Arc::new(AutoRagRuntime::new(

@@ -231,14 +231,14 @@ pub(super) fn handle_query(
             },
             Some(FilterExpr {
                 expression: filter_expr.to_owned(),
-                expr_attr_names: names,
+                expr_attr_names: names.clone(),
                 expr_attr_values: values,
             }),
         ),
         None => (
             KeyCondition {
                 expression: key_cond_expr.to_owned(),
-                expr_attr_names: names,
+                expr_attr_names: names.clone(),
                 expr_attr_values: values,
             },
             None,
@@ -257,6 +257,7 @@ pub(super) fn handle_query(
         key_condition,
         filter,
         projection_expr: opt_str(obj, "ProjectionExpression"),
+        expr_attr_names: names,
         consistent_read,
         scan_index_forward: obj
             .get("ScanIndexForward")

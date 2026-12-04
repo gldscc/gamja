@@ -254,6 +254,7 @@ fn branch_crud_inheritance_time_travel_search_isolation_and_reopen() {
                     },
                     filter: None,
                     projection_expr: None,
+                    expr_attr_names: BTreeMap::new(),
                     consistent_read: false,
                     scan_index_forward: true,
                     limit: 16,

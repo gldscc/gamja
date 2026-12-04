@@ -191,7 +191,7 @@ fn open_table_services(
         owner.raw_store(),
         owner.runtime().clone(),
         table_cfg,
-        Arc::new(crate::table_runtime::NoopGsiRecordSink),
+        |engine| Arc::new(crate::table_runtime::LocalGsiRecordSink::new(engine)),
         Some(storage.maintenance.clone()),
     )?;
     let table_services = TableServices::from_ports(

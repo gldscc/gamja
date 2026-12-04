@@ -17,6 +17,7 @@ pub enum WriteOpKind {
     TtlReap,
     VectorCompact,
     CdcAck,
+    GsiApply,
     SplitImport,
     SplitSeal,
 }

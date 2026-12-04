@@ -137,6 +137,7 @@ fn tkv1_overlay_overflow_delete_and_split_range_read_fencing() -> Result<()> {
             },
             filter: None,
             projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
             consistent_read: false,
             scan_index_forward: true,
             limit: 10,

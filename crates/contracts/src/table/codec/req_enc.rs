@@ -238,6 +238,7 @@ impl Writer<'_> {
         )?;
         self.write_opt_filter(r.filter.as_ref())?;
         self.opt(r.projection_expr.as_deref(), |w, s| w.str(s))?;
+        self.write_names_map(&r.expr_attr_names)?;
         self.bool(r.consistent_read);
         self.bool(r.scan_index_forward);
         self.u32(r.limit as u32);
@@ -251,6 +252,7 @@ impl Writer<'_> {
         self.opt(r.index_name.as_deref(), |w, s| w.str(s))?;
         self.write_opt_filter(r.filter.as_ref())?;
         self.opt(r.projection_expr.as_deref(), |w, s| w.str(s))?;
+        self.write_names_map(&r.expr_attr_names)?;
         self.bool(r.consistent_read);
         self.u32(r.segment);
         self.u32(r.total_segments);
