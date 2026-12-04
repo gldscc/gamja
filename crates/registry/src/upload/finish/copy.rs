@@ -38,43 +38,42 @@ pub(super) fn publish(
     let producer_state = state.clone();
     let producer_value = value.clone();
     let expected_digest = digest.to_owned();
-    let producer = std::thread::Builder::new()
-        .name("registry-parts".into())
-        .stack_size(256 * 1024)
-        .spawn(move || {
-            // Keep the sender outside the unwind scope: a panic after all bytes is not clean EOF.
-            let copied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut copy = HashWriter {
-                    output: &mut writer,
-                    hash: sha2::Sha256::new(),
-                };
-                let result = each_part(&producer_state, &producer_value, &mut copy);
-                let mismatch = result.is_ok()
-                    && format!("sha256:{}", hex::encode(copy.hash.finalize())) != expected_digest;
-                (
-                    result.map_err(|_| std::io::Error::other("registry part read failed")),
-                    mismatch,
-                )
-            }));
-            let (result, mismatch) = copied.unwrap_or_else(|_| {
-                (
-                    Err(std::io::Error::other("registry copy worker panicked")),
-                    false,
-                )
-            });
-            let result = result.and_then(|()| {
-                if mismatch {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "registry digest mismatch",
-                    ))
-                } else {
-                    Ok(())
-                }
-            });
-            writer.finish(result);
-            mismatch
-        })?;
+    let handle = tokio::runtime::Handle::try_current()
+        .map_err(|_| Error::new(500, "UNKNOWN", "registry runtime unavailable"))?;
+    let producer = handle.spawn_blocking(move || {
+        // Keep the sender outside the unwind scope: a panic after all bytes is not clean EOF.
+        let copied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut copy = HashWriter {
+                output: &mut writer,
+                hash: sha2::Sha256::new(),
+            };
+            let result = each_part(&producer_state, &producer_value, &mut copy);
+            let mismatch = result.is_ok()
+                && format!("sha256:{}", hex::encode(copy.hash.finalize())) != expected_digest;
+            (
+                result.map_err(|_| std::io::Error::other("registry part read failed")),
+                mismatch,
+            )
+        }));
+        let (result, mismatch) = copied.unwrap_or_else(|_| {
+            (
+                Err(std::io::Error::other("registry copy worker panicked")),
+                false,
+            )
+        });
+        let result = result.and_then(|()| {
+            if mismatch {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "registry digest mismatch",
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        writer.finish(result);
+        mismatch
+    });
     let mut reader = receiver.into_reader();
     let result = state.objects.put_object(
         state.config.dataset,
@@ -84,7 +83,7 @@ pub(super) fn publish(
         digest.as_bytes(),
     );
     drop(reader);
-    let joined = producer.join();
+    let joined = handle.block_on(producer);
     let mismatch = joined.map_err(|_| Error::new(500, "UNKNOWN", "upload copy worker failed"))?;
     if mismatch {
         match result {

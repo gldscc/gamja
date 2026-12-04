@@ -334,18 +334,13 @@ impl Files {
             collection_epoch,
             moving,
         };
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        std::thread::Builder::new()
-            .name("dav-copy".into())
-            .stack_size(1024 * 1024)
-            .spawn(move || {
-                let _permit = permit;
-                let _ = tx.send(execute_relocate(job));
-            })
-            .map_err(|_| FsError::GeneralFailure)?;
-        rx.await
-            .map_err(|_| FsError::GeneralFailure)?
-            .map_err(|e| error(&self.0, e))
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            execute_relocate(job)
+        })
+        .await
+        .map_err(|_| FsError::GeneralFailure)?
+        .map_err(|e| error(&self.0, e))
     }
 }
 

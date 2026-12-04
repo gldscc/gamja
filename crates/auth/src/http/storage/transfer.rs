@@ -13,15 +13,10 @@ fn denied(error: Error) -> Reply {
 }
 pub(super) fn spawn_sync<T: Send + 'static>(
     job: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<tokio::sync::oneshot::Receiver<Result<T>>> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("console-transfer".into())
-        .stack_size(1024 * 1024)
-        .spawn(move || {
-            let _ = tx.send(job());
-        })?;
-    Ok(rx)
+) -> Result<tokio::task::JoinHandle<Result<T>>> {
+    let handle = tokio::runtime::Handle::try_current()
+        .map_err(|_| Error::ResourceExhausted("storage transfer runtime unavailable".into()))?;
+    Ok(handle.spawn_blocking(job))
 }
 struct UploadReader {
     rx: tokio::sync::mpsc::Receiver<Bytes>,
@@ -268,5 +263,43 @@ impl Authority {
         let mut response = json(&node)?;
         *response.status_mut() = http::StatusCode::CREATED;
         Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::HashSet, thread::ThreadId};
+
+    #[test]
+    fn spawn_sync_uses_bounded_blocking_pool_and_fails_closed_without_runtime() {
+        assert!(matches!(
+            spawn_sync(|| Ok(1usize)),
+            Err(Error::ResourceExhausted(_))
+        ));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(2)
+            .build()
+            .unwrap();
+        let threads = rt.block_on(async {
+            let mut handles = Vec::with_capacity(32);
+            for i in 0..32usize {
+                handles.push(spawn_sync(move || Ok((i, std::thread::current().id()))).unwrap());
+            }
+            let mut seen: HashSet<ThreadId> = HashSet::new();
+            for (expected, h) in handles.into_iter().enumerate() {
+                let (got, tid) = h.await.unwrap().unwrap();
+                assert_eq!(got, expected);
+                seen.insert(tid);
+            }
+            seen
+        });
+        assert!(
+            !threads.is_empty() && threads.len() <= 2,
+            "expected <= 2 pooled blocking threads, saw {}",
+            threads.len()
+        );
     }
 }

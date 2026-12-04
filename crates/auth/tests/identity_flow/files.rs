@@ -212,7 +212,7 @@ fn files_cfg(idp: &MockIdp, tree: Arc<Tree>) -> Config {
 
 #[test]
 fn file_and_object_http_operations_streaming_isolation_and_cancel_lease() {
-    tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap().block_on(async {
+    tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(3).build().unwrap().block_on(async {
         let idp = MockIdp::start().await;
         // Phase 1: file & object streaming CRUD + RBAC isolation + read-only guard.
         let tree = Arc::new(Tree::new(&["dataset-7", "data", "private"]));
@@ -254,7 +254,7 @@ fn file_and_object_http_operations_streaming_isolation_and_cancel_lease() {
         srv.shutdown().await.unwrap();
         auth.quiesce(Duration::from_secs(2)).await.unwrap();
 
-        // Phase 2 & 3: stalled uploads stay off 1-thread auth pool, cancelled upload retains memory lease until exit.
+        // Phase 2 & 3: file_slots(2) bounds transfers on the 3-thread blocking pool so /auth/session stays responsive; cancelled upload retains memory lease until exit.
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         struct OpenGate(Arc<(Mutex<bool>, Condvar)>);
         impl Drop for OpenGate { fn drop(&mut self) { *self.0.0.lock().unwrap() = true; self.0.1.notify_all(); } }
@@ -273,6 +273,7 @@ fn file_and_object_http_operations_streaming_isolation_and_cancel_lease() {
             tokio::spawn(async move { cli.send(req).await.unwrap().status.as_u16() })
         }).collect();
         tokio::time::timeout(Duration::from_secs(2), async { while gated.starts.load(Ordering::SeqCst) < 2 { tokio::task::yield_now().await; } }).await.unwrap();
+        assert_eq!(h.send(h.post_raw("/console/api/user/files/upload?share=dataset-7&path=docs%2Fthree", sc).body("data")).await.status.as_u16(), 429);
         assert_eq!(tokio::time::timeout(Duration::from_secs(1), h.get_st("/auth/session", Some(&sess.cookie))).await.unwrap(), 200);
         *gate.0.lock().unwrap() = true;
         gate.1.notify_all();
