@@ -9,7 +9,7 @@ mod zero_knob;
 
 pub use domains::{
     AgentDatasetConfig, AgentIdentityConfig, AgentNetworkConfig, AgentSecurityConfig,
-    StoragePlacementSettings, StorageZeroKnobOverrides,
+    LifecycleSettings, StoragePlacementSettings, StorageZeroKnobOverrides,
 };
 pub use helpers::{derive_replica_id, encode_hex, parse_hex16};
 pub use replication::{ReplicationConfig, ReplicationPeer, ReplicationRole};
@@ -59,6 +59,8 @@ struct AgentConfigWire {
     #[serde(default)]
     ec: EcSettings,
     #[serde(default)]
+    lifecycle: LifecycleSettings,
+    #[serde(default)]
     cluster: Option<ClusterConfig>,
     #[serde(default)]
     nfs_root: Option<NfsRootConfig>,
@@ -81,6 +83,7 @@ impl From<AgentConfigWire> for AgentConfig {
             storage: wire.storage,
             gc: wire.gc,
             ec: wire.ec,
+            lifecycle: wire.lifecycle,
             cluster: wire.cluster,
             nfs_root: wire.nfs_root,
             block: wire.block,
@@ -109,6 +112,8 @@ pub struct AgentConfig {
     pub gc: GcSettings,
     #[serde(default)]
     pub ec: EcSettings,
+    #[serde(default)]
+    pub lifecycle: LifecycleSettings,
     /// Optional Cluster Mode (`GAMJA_CONTROLLER` + `GAMJA_JOIN_TOKEN`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cluster: Option<ClusterConfig>,
@@ -223,6 +228,7 @@ impl AgentConfig {
         self.limits.build()?;
         self.gc.validate()?;
         self.ec.validate()?;
+        self.lifecycle.validate()?;
         self.storage.validate()?;
         if self.storage.small_object_threshold_bytes > pool::blob::MAX_SMALL_BYTES
             || self.storage.journal_wait_ms > 2000

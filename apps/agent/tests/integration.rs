@@ -6,6 +6,8 @@
 )]
 #[path = "integration/asymmetric_replication.rs"]
 mod asymmetric_replication;
+#[path = "integration/lifecycle_workers.rs"]
+mod lifecycle_workers;
 #[path = "integration/quota_enforcement.rs"]
 mod quota_enforcement;
 #[path = "integration/runtime_features.rs"]

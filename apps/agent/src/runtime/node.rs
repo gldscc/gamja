@@ -7,7 +7,10 @@ use crate::{
     block::BlockHandle,
     catalog::Catalog,
     config::{ZeroKnobRuntimeTuning, encode_hex},
-    lifecycle::{ApprovalWorkers, OrphanGcTickReport, ReplicationCluster},
+    lifecycle::{
+        AgentIlmRuntime, AgentSnapshotRuntime, ApprovalWorkers, IlmTickReport, OrphanGcTickReport,
+        ReplicationCluster, SnapshotTickReport,
+    },
     table_runtime::TableRuntime,
 };
 use arc_swap::ArcSwapOption;
@@ -49,6 +52,8 @@ pub(super) struct DataPlaneHandles {
     pub(super) block_handle: Option<BlockHandle>,
     pub(super) table_runtime: Option<Arc<TableRuntime>>,
     pub(super) quota: Arc<AgentQuotaRuntime>,
+    pub(super) ilm: Arc<AgentIlmRuntime>,
+    pub(super) snapshot_scheduler: Arc<AgentSnapshotRuntime>,
     pub(super) shield: Arc<AgentShieldRuntime>,
     pub(super) replication: Option<Arc<ReplicationCluster>>,
 }
@@ -196,6 +201,22 @@ impl AgentNode {
 
     pub fn quota_runtime(&self) -> &Arc<AgentQuotaRuntime> {
         &self.data.quota
+    }
+
+    pub fn ilm_runtime(&self) -> &Arc<AgentIlmRuntime> {
+        &self.data.ilm
+    }
+
+    pub fn snapshot_runtime(&self) -> &Arc<AgentSnapshotRuntime> {
+        &self.data.snapshot_scheduler
+    }
+
+    pub fn trigger_ilm_tick(&self) -> Result<IlmTickReport> {
+        self.data.ilm.tick_once()
+    }
+
+    pub fn trigger_snapshot_tick(&self) -> Result<SnapshotTickReport> {
+        self.data.snapshot_scheduler.tick_once()
     }
 
     pub fn subscribe_shield_events(

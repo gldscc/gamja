@@ -1,0 +1,192 @@
+#![forbid(unsafe_code)]
+//! Active WORM-lock & S3 Object Lock protection predicates for background ILM sweeps.
+
+use super::dataset::{ResolvedDataset, SCHEDULED_SNAPSHOT_SEALED_BY};
+use contracts::{object_meta::ObjectMeta, security_shield::WormLockRecord};
+use model::{ObjectInfo, Result, time::parse_rfc3339_utc};
+use pool::{PoolStorageAccess, WormLockStore};
+use std::sync::Arc;
+
+const OBJECT_LOCK_RETAIN_UNTIL_DATE_KEY: &str = "x-amz-object-lock-retain-until-date";
+const OBJECT_LOCK_LEGAL_HOLD_KEY: &str = "x-amz-object-lock-legal-hold";
+const GAMJA_WORM_RETAIN_UNTIL_MS_KEY: &str = "x-gamja-worm-retain-until-ms";
+
+pub(super) fn resolve_object_created_at_ms(
+    obj: &ObjectInfo,
+    meta: Option<&ObjectMeta>,
+) -> Option<u64> {
+    if let Some(secs) = obj.modified_unix_seconds
+        && secs > 0
+    {
+        return Some(secs.saturating_mul(1000));
+    }
+    if let Some(meta) = meta
+        && meta.modified > 0
+    {
+        return Some(meta.modified.saturating_mul(1000));
+    }
+    None
+}
+
+pub(super) fn load_active_worm_locks(
+    storage: &Arc<dyn PoolStorageAccess>,
+    now_ms: u64,
+) -> Result<Vec<WormLockRecord>> {
+    let locks = WormLockStore::new(Arc::clone(storage)).list_worm_locks()?;
+    Ok(locks
+        .into_iter()
+        .filter(|lock| {
+            !lock.can_expire_at(now_ms) && lock.sealed_by != SCHEDULED_SNAPSHOT_SEALED_BY
+        })
+        .collect())
+}
+
+pub(super) fn is_worm_protected(
+    target: &ResolvedDataset,
+    key: &str,
+    meta: Option<&ObjectMeta>,
+    active_worm_locks: &[WormLockRecord],
+    now_ms: u64,
+) -> bool {
+    if active_worm_locks
+        .iter()
+        .any(|lock| worm_scope_matches(&lock.target.scope, target, key))
+    {
+        return true;
+    }
+    meta.is_some_and(|m| object_meta_has_active_worm_lock(m, now_ms))
+}
+
+fn worm_scope_matches(scope: &str, target: &ResolvedDataset, key: &str) -> bool {
+    let scope = scope.trim();
+    if scope == "*" || scope == target.name {
+        return true;
+    }
+    let ds = target.dataset_id.0;
+    let bucket_exact = format!("bucket:{}", target.name);
+    let ds_dash = format!("dataset-{ds}");
+    let ds_colon = format!("dataset:{ds}");
+    if scope == bucket_exact || scope == ds_dash || scope == ds_colon || scope == ds.to_string() {
+        return true;
+    }
+    for base in [
+        format!("{bucket_exact}/"),
+        format!("{}/", target.name),
+        format!("{ds_dash}/"),
+        format!("{ds_colon}/"),
+    ] {
+        if let Some(prefix) = scope.strip_prefix(&base)
+            && key.starts_with(prefix)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn object_meta_has_active_worm_lock(meta: &ObjectMeta, now_ms: u64) -> bool {
+    for (k, v) in &meta.metadata {
+        if k.eq_ignore_ascii_case(OBJECT_LOCK_LEGAL_HOLD_KEY) && v.eq_ignore_ascii_case("on") {
+            return true;
+        }
+        if k.eq_ignore_ascii_case(OBJECT_LOCK_RETAIN_UNTIL_DATE_KEY) {
+            // Fail closed on malformed RFC 3339 retention dates.
+            match parse_rfc3339_utc(v.trim()) {
+                Ok(secs) => {
+                    if now_ms < secs.saturating_mul(1000) {
+                        return true;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
+        if k.eq_ignore_ascii_case(GAMJA_WORM_RETAIN_UNTIL_MS_KEY) {
+            // Fail closed on malformed epoch-ms retention metadata.
+            match v.trim().parse::<u64>() {
+                Ok(retain_until_ms) => {
+                    if now_ms < retain_until_ms {
+                        return true;
+                    }
+                }
+                Err(_) => return true,
+            }
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use contracts::object_meta::S3_METADATA_VERSION;
+    use model::DatasetId;
+    use std::collections::BTreeMap;
+
+    fn meta_with(entries: &[(&str, &str)]) -> ObjectMeta {
+        ObjectMeta {
+            checksums: BTreeMap::new(),
+            content_encoding: None,
+            content_type: "application/octet-stream".into(),
+            etag: "e1".into(),
+            metadata: entries
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect(),
+            modified: 1_700_000_000,
+            version: S3_METADATA_VERSION,
+        }
+    }
+
+    #[test]
+    fn worm_scope_and_object_lock_metadata_match_and_fail_closed() {
+        let target = ResolvedDataset {
+            name: "finance".into(),
+            dataset_id: DatasetId(10),
+        };
+        assert!(worm_scope_matches("*", &target, "any/key"));
+        assert!(worm_scope_matches("finance", &target, "a.csv"));
+        assert!(worm_scope_matches("bucket:finance", &target, "a.csv"));
+        assert!(worm_scope_matches("dataset-10", &target, "a.csv"));
+        assert!(worm_scope_matches(
+            "bucket:finance/protected/",
+            &target,
+            "protected/ledger.csv"
+        ));
+        assert!(!worm_scope_matches(
+            "bucket:finance/protected/",
+            &target,
+            "logs/old.txt"
+        ));
+        assert!(!worm_scope_matches("bucket:other", &target, "a.csv"));
+
+        let now = 1_700_100_000_000u64;
+        assert!(object_meta_has_active_worm_lock(
+            &meta_with(&[(OBJECT_LOCK_LEGAL_HOLD_KEY, "ON")]),
+            now
+        ));
+        assert!(!object_meta_has_active_worm_lock(
+            &meta_with(&[(OBJECT_LOCK_LEGAL_HOLD_KEY, "OFF")]),
+            now
+        ));
+        assert!(object_meta_has_active_worm_lock(
+            &meta_with(&[(GAMJA_WORM_RETAIN_UNTIL_MS_KEY, "1700200000000")]),
+            now
+        ));
+        assert!(!object_meta_has_active_worm_lock(
+            &meta_with(&[(GAMJA_WORM_RETAIN_UNTIL_MS_KEY, "1700000000000")]),
+            now
+        ));
+        assert!(object_meta_has_active_worm_lock(
+            &meta_with(&[(GAMJA_WORM_RETAIN_UNTIL_MS_KEY, "corrupt-ts")]),
+            now
+        ));
+        assert!(object_meta_has_active_worm_lock(
+            &meta_with(&[(OBJECT_LOCK_RETAIN_UNTIL_DATE_KEY, "2099-01-01T00:00:00Z")]),
+            now
+        ));
+        assert!(!object_meta_has_active_worm_lock(
+            &meta_with(&[(OBJECT_LOCK_RETAIN_UNTIL_DATE_KEY, "2020-01-01T00:00:00Z")]),
+            now
+        ));
+    }
+}

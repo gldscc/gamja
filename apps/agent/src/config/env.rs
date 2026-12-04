@@ -1,7 +1,7 @@
 use super::{
     AgentConfig, AgentDatasetConfig, AgentIdentityConfig, AgentNetworkConfig, AgentSecurityConfig,
-    BlockConfig, ClusterConfig, EcSettings, GcSettings, MemoryLimits, NfsRootConfig,
-    StorageSettings, helpers::parse_hex16,
+    BlockConfig, ClusterConfig, EcSettings, GcSettings, LifecycleSettings, MemoryLimits,
+    NfsRootConfig, StorageSettings, helpers::parse_hex16,
 };
 use contracts::replication::ReplicaId;
 use gateway_kit::EnvReader;
@@ -26,6 +26,7 @@ impl AgentConfig {
             storage: StorageSettings::default(),
             gc: GcSettings::default(),
             ec: EcSettings::default(),
+            lifecycle: LifecycleSettings::default(),
             cluster: None,
             nfs_root: None,
             block: Some(BlockConfig::default()),
@@ -157,6 +158,21 @@ impl AgentConfig {
             "GAMJA_EC_ORPHAN_SCRUB_INTERVAL_SECS",
             &mut self.ec.orphan_scrub_interval_secs,
             "invalid GAMJA_EC_ORPHAN_SCRUB_INTERVAL_SECS",
+        )?;
+        env.set_parsed(
+            "GAMJA_ILM_INTERVAL_SECS",
+            &mut self.lifecycle.ilm_interval_secs,
+            "invalid GAMJA_ILM_INTERVAL_SECS",
+        )?;
+        env.set_parsed(
+            "GAMJA_ILM_BATCH_SIZE",
+            &mut self.lifecycle.ilm_batch_size,
+            "invalid GAMJA_ILM_BATCH_SIZE",
+        )?;
+        env.set_parsed(
+            "GAMJA_SNAPSHOT_INTERVAL_SECS",
+            &mut self.lifecycle.snapshot_interval_secs,
+            "invalid GAMJA_SNAPSHOT_INTERVAL_SECS",
         )
     }
 

@@ -46,6 +46,8 @@ impl AgentNode {
                 block_handle: data.block_handle,
                 table_runtime: Some(data.table_runtime),
                 quota: data.quota,
+                ilm: data.ilm,
+                snapshot_scheduler: data.snapshot_scheduler,
                 shield: repl_shield.shield,
                 replication: repl_shield.replication,
             },

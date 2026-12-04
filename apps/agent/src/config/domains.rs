@@ -222,6 +222,55 @@ impl StorageZeroKnobOverrides {
     }
 }
 
+/// Background ILM policy evaluation & scheduled snapshot worker settings (`[lifecycle]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleSettings {
+    /// Periodic background ILM policy sweep interval in seconds (`0` disables timer).
+    #[serde(default = "default_ilm_interval_secs")]
+    pub ilm_interval_secs: u64,
+    /// Maximum objects evaluated per policy dataset per ILM tick (`1..=4096`).
+    #[serde(default = "default_ilm_batch_size")]
+    pub ilm_batch_size: usize,
+    /// Periodic background snapshot scheduler poll interval in seconds (`0` disables timer).
+    #[serde(default = "default_snapshot_interval_secs")]
+    pub snapshot_interval_secs: u64,
+}
+
+const fn default_ilm_interval_secs() -> u64 {
+    60
+}
+const fn default_ilm_batch_size() -> usize {
+    contracts::MAX_OBJECT_BATCH
+}
+const fn default_snapshot_interval_secs() -> u64 {
+    60
+}
+
+impl Default for LifecycleSettings {
+    fn default() -> Self {
+        Self {
+            ilm_interval_secs: default_ilm_interval_secs(),
+            ilm_batch_size: default_ilm_batch_size(),
+            snapshot_interval_secs: default_snapshot_interval_secs(),
+        }
+    }
+}
+
+impl LifecycleSettings {
+    pub fn validate(&self) -> Result<()> {
+        if self.ilm_interval_secs > 86_400
+            || self.snapshot_interval_secs > 86_400
+            || !(1..=4096).contains(&self.ilm_batch_size)
+        {
+            return Err(Error::InvalidArgument(
+                "invalid gamja-agent ILM or snapshot lifecycle settings".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn validate_agent_identity(
     node_id: &str,
     rack: &str,
@@ -391,5 +440,40 @@ mod tests {
         zk.validate().unwrap();
         zk.max_connections = Some(0);
         assert!(zk.validate().is_err());
+
+        let lc = LifecycleSettings::default();
+        assert_eq!(
+            (
+                lc.ilm_interval_secs,
+                lc.ilm_batch_size,
+                lc.snapshot_interval_secs
+            ),
+            (60, contracts::MAX_OBJECT_BATCH, 60)
+        );
+        lc.validate().unwrap();
+        assert!(
+            LifecycleSettings {
+                ilm_batch_size: 0,
+                ..lc
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            LifecycleSettings {
+                ilm_interval_secs: 86_401,
+                ..lc
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            LifecycleSettings {
+                snapshot_interval_secs: 86_401,
+                ..lc
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

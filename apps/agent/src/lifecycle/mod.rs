@@ -2,15 +2,24 @@
 
 mod approval;
 mod cluster;
+mod dataset;
 mod ec;
+mod ilm_worker;
 mod promote;
+mod snapshot_worker;
 mod workers;
+mod worm_guard;
 
 pub use approval::ApprovalWorkers;
 pub use cluster::{ReplicationCluster, ReplicationOpenParams};
+pub use dataset::scheduled_snapshot_id;
+pub(crate) use ilm_worker::ilm_worker_loop;
+pub use ilm_worker::{AgentIlmRuntime, IlmStats, IlmTickReport};
 pub use promote::{
     AsyncPromotionReporter, BatchPromotionReport, GroupPromotionOutcome, promote_groups_parallel,
 };
+pub(crate) use snapshot_worker::snapshot_worker_loop;
+pub use snapshot_worker::{AgentSnapshotRuntime, SnapshotSchedulerStats, SnapshotTickReport};
 pub use workers::{AutoSealWorker, HealerWorker, OrphanGcTickReport, OrphanGcWorker};
 
 use model::{Error, Result};
