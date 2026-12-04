@@ -10,6 +10,7 @@ use tokio::{sync::watch, task::JoinHandle};
 use transport::ControllerClient;
 
 const OUTBOX_BATCH_LIMIT: usize = 128;
+const MAX_TAIL_INIT_PAGES: usize = 64;
 
 /// Returns `true` only for cluster anomaly events (`Warning`/`Critical` or explicit
 /// node/disk/quorum fault indicators). Routine `Info` heartbeats are ignored so the
@@ -62,8 +63,10 @@ pub struct EventSubscriberHandle {
 
 impl EventSubscriberHandle {
     /// Start the background outbox polling subscriber when a `ControllerClient` is present.
+    /// Before entering the anomaly-ingestion loop, advances `last_seq` to the current outbox tail
+    /// so restarts never replay historical resolved alerts.
     /// When `controller` is `None`, zero background network tasks or timers are spawned.
-    pub fn start(
+    pub async fn start(
         controller: Option<ControllerClient>,
         service: Arc<AutopilotService>,
         poll_interval: Duration,
@@ -73,9 +76,19 @@ impl EventSubscriberHandle {
             return Self { stop, task: None };
         };
 
+        let init_ctrl = ctrl.clone();
+        let initial_tail_seq = tokio::task::spawn_blocking(move || {
+            advance_to_outbox_tail(
+                |since, limit| init_ctrl.list_outbox_events(since, limit),
+                MAX_TAIL_INIT_PAGES,
+            )
+        })
+        .await
+        .unwrap_or(0);
+
         let interval = poll_interval.max(Duration::from_millis(20));
         let task = tokio::spawn(async move {
-            let mut last_seq: u64 = 0;
+            let mut last_seq: u64 = initial_tail_seq;
             loop {
                 if *stopping.borrow() {
                     break;
@@ -110,6 +123,31 @@ impl EventSubscriberHandle {
             let _ = task.await;
         }
     }
+}
+
+/// Advance `last_seq` to the current controller outbox tail without calling `ingest_alert`.
+/// Bounded by `max_pages` so startup terminates cleanly even under continuous event load.
+fn advance_to_outbox_tail<F>(mut fetch_batch: F, max_pages: usize) -> u64
+where
+    F: FnMut(u64, usize) -> model::Result<Vec<OutboxEventRecord>>,
+{
+    let mut last_seq: u64 = 0;
+    for _ in 0..max_pages {
+        let Ok(records) = fetch_batch(last_seq, OUTBOX_BATCH_LIMIT) else {
+            break;
+        };
+        let Some(page_max) = records.iter().map(|r| r.seq).max() else {
+            break;
+        };
+        if page_max <= last_seq {
+            break;
+        }
+        last_seq = page_max;
+        if records.len() < OUTBOX_BATCH_LIMIT {
+            break;
+        }
+    }
+    last_seq
 }
 
 async fn process_outbox_batch(
@@ -169,5 +207,89 @@ mod tests {
             let e = CloudEvent::new("e", "ctrl", etype, 1, subj, sev, serde_json::json!({}));
             assert_eq!(is_anomaly_event(&e), expected, "{etype}");
         }
+    }
+
+    #[tokio::test]
+    async fn tail_init_skips_historical_anomalies_and_ingests_only_new_events() {
+        let mk_anomaly = |seq: u64, node: &str| OutboxEventRecord {
+            seq,
+            created_at_ms: seq * 1000,
+            event: CloudEvent::new(
+                format!("evt-{seq}"),
+                "gamja-controller/ctrl-1",
+                "io.gamja.disk.io_slow",
+                seq * 1000,
+                node,
+                EventSeverity::Critical,
+                serde_json::json!({
+                    "cluster": "prod",
+                    "zone": "az-a",
+                    "summary": format!("historical anomaly {seq}"),
+                }),
+            ),
+        };
+
+        // Pre-existing historical anomalies committed before autopilot startup (multi-page).
+        let total_historical = (OUTBOX_BATCH_LIMIT + 5) as u64;
+        let mut outbox: Vec<OutboxEventRecord> = (1..=total_historical)
+            .map(|seq| mk_anomaly(seq, "node-hist"))
+            .collect();
+
+        let service = AutopilotService::new(
+            autopilot::AutopilotConfig::default(),
+            Arc::new(crate::backend::ControllerBackend::new(None)),
+        )
+        .unwrap();
+
+        let mut last_seq = advance_to_outbox_tail(
+            |since, limit| {
+                Ok(outbox
+                    .iter()
+                    .filter(|r| r.seq > since)
+                    .take(limit)
+                    .cloned()
+                    .collect())
+            },
+            MAX_TAIL_INIT_PAGES,
+        );
+        assert_eq!(last_seq, total_historical);
+        assert_eq!(
+            service
+                .metrics()
+                .subscriber_events_total
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 0);
+
+        // Even if a poll returns overlapping historical records, only seq > initial_tail_seq ingests.
+        let new_seq = total_historical + 1;
+        outbox.push(mk_anomaly(new_seq, "node-fresh"));
+        let overlapping_batch = vec![
+            outbox[(total_historical - 1) as usize].clone(),
+            outbox[total_historical as usize].clone(),
+        ];
+        process_outbox_batch(&overlapping_batch, &mut last_seq, &service).await;
+
+        assert_eq!(last_seq, new_seq);
+        assert_eq!(
+            service
+                .metrics()
+                .subscriber_events_total
+                .load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(service.metrics().tickets_total.load(Ordering::Relaxed), 1);
+
+        // Verify page cap bounds tail-init when a stream produces unbounded pages.
+        let capped = advance_to_outbox_tail(
+            |since, limit| {
+                Ok(((since + 1)..=(since + limit as u64))
+                    .map(|seq| mk_anomaly(seq, "node-stream"))
+                    .collect())
+            },
+            3,
+        );
+        assert_eq!(capped, (OUTBOX_BATCH_LIMIT * 3) as u64);
     }
 }

@@ -105,6 +105,15 @@ impl<'a> CommandContext<'a> {
         self.controller
     }
 
+    pub(super) fn require_controller(
+        &self,
+        action_name: &str,
+    ) -> Result<&'a dyn ControllerOpsPort, String> {
+        self.controller.ok_or_else(|| {
+            format!("controller endpoint not configured: cannot execute {action_name}")
+        })
+    }
+
     pub(super) const fn actor(&self) -> &'a str {
         self.actor
     }
@@ -187,18 +196,6 @@ pub(super) fn tier1_applied_response(
     merge_json_fields(base, fields)
 }
 
-pub(super) fn tier1_standalone_response(
-    action: &str,
-    fields: serde_json::Value,
-) -> serde_json::Value {
-    let base = serde_json::json!({
-        "applied": true,
-        "recorded_standalone": true,
-        "action": action,
-    });
-    merge_json_fields(base, fields)
-}
-
 pub(super) fn tier2_executed_response(
     action: &str,
     actor: &str,
@@ -212,18 +209,6 @@ pub(super) fn tier2_executed_response(
         "audit_seq": reply.audit_seq,
         "audit_hash": model::hex::encode(&reply.audit_hash),
         "detail": reply.detail,
-    });
-    merge_json_fields(base, fields)
-}
-
-pub(super) fn tier2_standalone_response(
-    action: &str,
-    fields: serde_json::Value,
-) -> serde_json::Value {
-    let base = serde_json::json!({
-        "executed": true,
-        "recorded_approval": true,
-        "action": action,
     });
     merge_json_fields(base, fields)
 }

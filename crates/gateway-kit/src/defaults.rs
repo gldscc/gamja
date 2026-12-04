@@ -103,11 +103,7 @@ pub fn check_distinct_port(
 
 /// Parse standard boolean env values (`1|true|yes|on` / `0|false|no|off`, case-insensitive).
 pub fn parse_bool_env(raw: &str) -> Result<bool> {
-    match raw.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Ok(true),
-        "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(Error::InvalidArgument("invalid boolean env value".into())),
-    }
+    env::parse_bool(raw).ok_or_else(|| Error::InvalidArgument("invalid boolean env value".into()))
 }
 
 /// Split a comma-separated string into trimmed, non-empty owned entries.

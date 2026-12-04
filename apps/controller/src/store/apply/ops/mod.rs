@@ -91,6 +91,9 @@ pub(super) fn apply_ops_command(
             event,
             created_at_ms,
         } => runtime::apply_record_outbox_event(tx, meta, *event, created_at_ms),
+        ControllerCommand::SetOutboxDispatchCursor { seq } => {
+            runtime::apply_set_outbox_dispatch_cursor(meta, seq)
+        }
         ControllerCommand::UpsertHook { hook, audit } => {
             catalog::apply_upsert_hook(tx, meta, *hook, *audit, allow_loopback_hooks)
         }

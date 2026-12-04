@@ -538,7 +538,17 @@ mod tests {
             .collect();
         assert_eq!((ids.len(), svc.card_windows.lock().len()), (3, 3));
 
-        svc.approve_card(&ids[0], "alice").await.unwrap();
+        // Approving without a configured controller fails closed and keeps the card window pending.
+        let approve_err = svc.approve_card(&ids[0], "alice").await.unwrap_err();
+        assert!(
+            approve_err
+                .to_string()
+                .contains("controller endpoint not configured"),
+            "unexpected approve_card error: {approve_err}"
+        );
+        assert!(svc.card_windows.lock().contains_key(&ids[0]));
+
+        svc.reject_card(&ids[0], "alice", "no-ctrl").await.unwrap();
         assert!(!svc.card_windows.lock().contains_key(&ids[0]));
         svc.reject_card(&ids[1], "bob", "fp").await.unwrap();
         assert_eq!(svc.card_windows.lock().len(), 1);

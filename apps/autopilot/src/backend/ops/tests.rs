@@ -8,7 +8,14 @@ use super::{
     tier1_commands::dispatch_tier1_action,
     tier2_commands::dispatch_tier2_action,
 };
-use autopilot::{Tier1Action, Tier2Action};
+use crate::backend::{
+    ControllerBackend,
+    shield::{
+        quarantine_principal_blocking, restore_worm_snapshot_blocking, seal_worm_snapshot_blocking,
+    },
+    tier0::execute_tier0_blocking,
+};
+use autopilot::{Tier0Tool, Tier1Action, Tier2Action};
 use contracts::{
     agent::{
         AgentStatus, DiskGcStats, ElasticMemoryStats, MaintenanceKind, NodeState, StoreActivity,
@@ -250,10 +257,39 @@ fn tier1_adjust_scrub_and_rebalance_connected_and_standalone() {
     );
 
     let standalone_ctx = CommandContext::new(None, TIER1_DEFAULT_ACTOR);
-    let sa = dispatch_tier1_action(&scrub_action, &standalone_ctx).unwrap();
-    assert_eq!(sa["applied"], true);
-    assert_eq!(sa["recorded_standalone"], true);
-    assert_eq!(sa["action"], "AdjustScrubIops");
+    for action in [
+        scrub_action,
+        throttle_action,
+        Tier1Action::PromoteHealthyStandby {
+            group_id: "g1".to_owned(),
+            standby_replica_id: "node-2".to_owned(),
+        },
+        Tier1Action::AcknowledgeResolvedAlert {
+            incident_id: "inc-1".to_owned(),
+            reason: "cleared".to_owned(),
+        },
+        Tier1Action::SealWormSnapshot {
+            scope: "bucket/prod".to_owned(),
+            snapshot_id: "snap-1".to_owned(),
+            base_generation: 5,
+            retain_secs: 3600,
+            principal_id: "user-x".to_owned(),
+            reason: "ransomware".to_owned(),
+        },
+        Tier1Action::QuarantinePrincipal {
+            principal_id: "user-x".to_owned(),
+            incident_id: "inc-99".to_owned(),
+            worm_lock_id: Some("lock-1".to_owned()),
+            reason: "ransomware".to_owned(),
+        },
+    ] {
+        let err = dispatch_tier1_action(&action, &standalone_ctx).unwrap_err();
+        assert!(
+            err.contains("controller endpoint not configured"),
+            "expected fail-closed error for {}, got: {err}",
+            action.name()
+        );
+    }
 }
 
 #[test]
@@ -474,34 +510,145 @@ fn tier2_commands_connected_failure_and_standalone_paths() {
     assert_eq!(restore["restored"], true);
     assert_eq!(ctrl.shield_calls(), vec!["RestoreWormSnapshot"]);
 
-    // Recorded-approval fallback actions (e.g., DeleteBucketOrVolume, UpgradeCommit).
-    let fallback = dispatch_tier2_action(
-        &Tier2Action::UpgradeCommit {
+    // Unsupported Tier-2 actions must fail closed even when a controller is connected.
+    for unsupported in [
+        Tier2Action::DeleteBucketOrVolume {
+            target: "bucket/prod".to_owned(),
+            reason: "cleanup".to_owned(),
+        },
+        Tier2Action::UpgradeCommit {
             target_version: "2.0.0".to_owned(),
             reason: "rollout".to_owned(),
         },
-        &ctx,
-    )
-    .unwrap();
-    assert_eq!(fallback["executed"], true);
-    assert_eq!(fallback["recorded_approval"], true);
-    assert_eq!(fallback["action"], "UpgradeCommit");
-    assert!(fallback["blast_radius"].is_string());
-    assert!(fallback["rollback_hint"].is_string());
+        Tier2Action::UnrecognizedAction {
+            raw_name: "CustomDangerousOp".to_owned(),
+            raw_args: serde_json::json!({ "force": true }),
+        },
+    ] {
+        let err = dispatch_tier2_action(&unsupported, &ctx).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "Tier2Action::{} is not supported for automated controller execution",
+                unsupported.name()
+            )
+        );
+    }
 
-    // Standalone Tier-2 DecommissionNode returns recorded_approval.
+    // Without a controller, EVERY Tier-2 action fails closed.
     let sa_ctx = CommandContext::new(None, "human:alice");
-    let sa_decomm = dispatch_tier2_action(
-        &Tier2Action::DecommissionNode {
+    for action in [
+        Tier2Action::DecommissionNode {
             node_id: "node-2".to_owned(),
             reason: "bad nvme".to_owned(),
         },
-        &sa_ctx,
+        Tier2Action::ForceFailover {
+            group_id: "cluster".to_owned(),
+            target_replica_id: "node-2".to_owned(),
+            reason: "quorum loss".to_owned(),
+        },
+        Tier2Action::DrainRack {
+            rack_id: "rack-a".to_owned(),
+            reason: "pdu maintenance".to_owned(),
+        },
+        Tier2Action::ChangeErasurePolicy {
+            target: "bucket/archive".to_owned(),
+            policy: "rs(4,2)".to_owned(),
+            reason: "cost".to_owned(),
+        },
+        Tier2Action::RestoreWormSnapshot {
+            lock_id: "lock-7".to_owned(),
+            target_scope: "bucket/prod".to_owned(),
+            target_generation: 3,
+            reason: "recovery".to_owned(),
+        },
+        Tier2Action::DeleteBucketOrVolume {
+            target: "bucket/prod".to_owned(),
+            reason: "cleanup".to_owned(),
+        },
+        Tier2Action::UpgradeCommit {
+            target_version: "2.0.0".to_owned(),
+            reason: "rollout".to_owned(),
+        },
+        Tier2Action::UnrecognizedAction {
+            raw_name: "Unknown".to_owned(),
+            raw_args: serde_json::Value::Null,
+        },
+    ] {
+        let err = dispatch_tier2_action(&action, &sa_ctx).unwrap_err();
+        assert!(
+            err.contains("controller endpoint not configured"),
+            "expected fail-closed error for {}, got: {err}",
+            action.name()
+        );
+    }
+}
+
+#[test]
+fn tier0_snapshot_and_shield_fail_closed_without_controller() {
+    let backend = ControllerBackend::new(None);
+    let snap_err = backend.snapshot_metadata().unwrap_err();
+    assert!(snap_err.contains("controller endpoint not configured"));
+
+    for tool in [
+        Tier0Tool::GetClusterHealth,
+        Tier0Tool::GetNodeMetrics {
+            node_id: Some("node-1".to_owned()),
+        },
+        Tier0Tool::GetScrubStatus { target: None },
+        Tier0Tool::ExplainPlacement {
+            key_or_group: "rg-1".to_owned(),
+        },
+        Tier0Tool::ListLogMetadata {
+            node_id: None,
+            limit: Some(8),
+        },
+    ] {
+        let err = execute_tier0_blocking(None, &tool).unwrap_err();
+        assert!(
+            err.contains("controller endpoint not configured"),
+            "expected fail-closed error for {}, got: {err}",
+            tool.name()
+        );
+    }
+
+    let seal_err = seal_worm_snapshot_blocking(
+        None,
+        &Tier1Action::SealWormSnapshot {
+            scope: "bucket/prod".to_owned(),
+            snapshot_id: "snap-1".to_owned(),
+            base_generation: 1,
+            retain_secs: 60,
+            principal_id: "u1".to_owned(),
+            reason: "r".to_owned(),
+        },
     )
-    .unwrap();
-    assert_eq!(sa_decomm["executed"], true);
-    assert_eq!(sa_decomm["recorded_approval"], true);
-    assert_eq!(sa_decomm["reason"], "bad nvme");
+    .unwrap_err();
+    assert!(seal_err.contains("controller endpoint not configured"));
+
+    let quar_err = quarantine_principal_blocking(
+        None,
+        &Tier1Action::QuarantinePrincipal {
+            principal_id: "u1".to_owned(),
+            incident_id: "inc-1".to_owned(),
+            worm_lock_id: None,
+            reason: "r".to_owned(),
+        },
+    )
+    .unwrap_err();
+    assert!(quar_err.contains("controller endpoint not configured"));
+
+    let restore_err = restore_worm_snapshot_blocking(
+        None,
+        &Tier2Action::RestoreWormSnapshot {
+            lock_id: "lock-1".to_owned(),
+            target_scope: "bucket/prod".to_owned(),
+            target_generation: 1,
+            reason: "r".to_owned(),
+        },
+    )
+    .unwrap_err();
+    assert!(restore_err.contains("controller endpoint not configured"));
 }
 
 #[test]

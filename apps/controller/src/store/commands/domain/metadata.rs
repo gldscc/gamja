@@ -233,6 +233,7 @@ register_controller_commands! {
     },
     Ops => {
         RecordOutboxEvent => ("record_outbox_event", none),
+        SetOutboxDispatchCursor => ("set_outbox_dispatch_cursor", none),
         UpsertHook => ("upsert_hook", required),
         DeleteHook => ("delete_hook", required),
         UpsertHookDlq => ("upsert_hook_dlq", none),

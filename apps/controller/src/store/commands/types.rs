@@ -221,6 +221,8 @@ pub struct RaftMeta {
     pub cluster_epoch: u64,
     #[serde(default)]
     pub outbox_head_seq: u64,
+    #[serde(default)]
+    pub outbox_dispatch_cursor: u64,
 }
 
 impl Default for RaftMeta {
@@ -238,6 +240,7 @@ impl Default for RaftMeta {
             next_partition_id: 0,
             cluster_epoch: default_cluster_epoch(),
             outbox_head_seq: 0,
+            outbox_dispatch_cursor: 0,
         }
     }
 }

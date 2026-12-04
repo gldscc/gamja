@@ -16,6 +16,16 @@ impl ControllerStore {
         self.outbox_tx.subscribe()
     }
 
+    /// Return the Raft-persisted monotonic webhook outbox dispatch cursor.
+    pub fn outbox_dispatch_cursor(&self) -> u64 {
+        self.snapshot.load().topology.meta.outbox_dispatch_cursor
+    }
+
+    /// Return `true` if at least one enabled webhook is configured in the replicated store.
+    pub fn has_enabled_hooks(&self) -> bool {
+        self.snapshot.load().ops.hooks.values().any(|h| h.enabled)
+    }
+
     pub fn list_outbox_events(
         &self,
         since_seq: u64,

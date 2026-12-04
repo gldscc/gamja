@@ -48,3 +48,31 @@ pub const TABLE_BIND: &str = "GAMJA_TABLE_BIND";
 // Structured daemon logging
 pub const LOG_FORMAT: &str = "GAMJA_LOG_FORMAT";
 pub const LOG_LEVEL: &str = "GAMJA_LOG_LEVEL";
+
+/// Parse a canonical boolean flag or environment value (`1|true|yes|on` / `0|false|no|off`,
+/// trimmed and ASCII case-insensitive).
+pub fn parse_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_bool_accepts_canonical_tokens_and_rejects_invalid() {
+        for truthy in ["1", "true", "TRUE", " yes ", "On", "  ON\t"] {
+            assert_eq!(parse_bool(truthy), Some(true), "{truthy:?}");
+        }
+        for falsy in ["0", "false", "FALSE", " no ", "Off", "  OFF\n"] {
+            assert_eq!(parse_bool(falsy), Some(false), "{falsy:?}");
+        }
+        for bad in ["", "   ", "maybe", "2", "t", "f", "enabled"] {
+            assert_eq!(parse_bool(bad), None, "{bad:?}");
+        }
+    }
+}

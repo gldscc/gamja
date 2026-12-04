@@ -355,11 +355,7 @@ pub(super) fn parse_worm_restore_args(
 }
 
 fn parse_bool_flag(raw: &str, err: &'static str) -> Result<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" => Ok(true),
-        "false" | "0" | "no" => Ok(false),
-        _ => Err(Error::InvalidArgument(err.into())),
-    }
+    model::env::parse_bool(raw).ok_or(Error::InvalidArgument(err.into()))
 }
 
 fn parse_csv_list(raw: &str) -> Vec<String> {
