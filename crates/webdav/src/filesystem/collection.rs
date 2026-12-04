@@ -24,30 +24,25 @@ impl Files {
             .clone()
             .try_acquire_owned()
             .map_err(|_| FsError::InsufficientStorage)?;
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        std::thread::Builder::new()
-            .name("dav-collection".into())
-            .stack_size(1024 * 1024)
-            .spawn(move || {
-                let _permit = permit;
-                let result = execute_copy_collection(
-                    &scope,
-                    &source,
-                    &node.version,
-                    &to,
-                    target.as_deref(),
-                    epoch,
-                );
-                if result.is_ok() {
-                    let _ = scope.complete_collection();
-                }
-                let _ = tx.send(result);
-            })
-            .map_err(|_| FsError::GeneralFailure)?;
-        rx.await
-            .map_err(|_| FsError::GeneralFailure)?
-            .map(|_| ())
-            .map_err(|e| error(&self.0, e))
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let result = execute_copy_collection(
+                &scope,
+                &source,
+                &node.version,
+                &to,
+                target.as_deref(),
+                epoch,
+            );
+            if result.is_ok() {
+                let _ = scope.complete_collection();
+            }
+            result
+        })
+        .await
+        .map_err(|_| FsError::GeneralFailure)?
+        .map(|_| ())
+        .map_err(|e| error(&self.0, e))
     }
 }
 

@@ -438,6 +438,17 @@ impl Scope {
 
 #[cfg(test)]
 pub(crate) fn test_scope(state: Arc<State>, owner: &str) -> Arc<Scope> {
+    test_scope_with_op(state, owner, String::new(), None, WebdavOperation::Lock)
+}
+
+#[cfg(test)]
+pub(crate) fn test_scope_with_op(
+    state: Arc<State>,
+    owner: &str,
+    source: String,
+    source_node: Option<Node>,
+    operation: WebdavOperation,
+) -> Arc<Scope> {
     struct All;
     impl auth::webdav::Permissions for All {
         fn allows(&self, _: &str, _: &str, _: &str) -> bool {
@@ -462,9 +473,9 @@ pub(crate) fn test_scope(state: Arc<State>, owner: &str) -> Arc<Scope> {
             id: "1".into(),
             lease: Arc::new(()),
         }),
-        source: String::new(),
-        source_node: None,
-        operation: WebdavOperation::Lock,
+        source,
+        source_node,
+        operation,
         lifecycle: RequestLifecycle::ready(),
         conflict: Mutex::new(None),
         _mutation: Arc::new(body::Mutation {

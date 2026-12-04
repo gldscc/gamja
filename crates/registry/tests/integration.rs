@@ -5,6 +5,8 @@ mod support;
 
 #[path = "integration/admission.rs"]
 mod admission;
+#[path = "integration/bounded_threads.rs"]
+mod bounded_threads;
 #[path = "integration/cloning.rs"]
 mod cloning;
 #[path = "integration/commits.rs"]
