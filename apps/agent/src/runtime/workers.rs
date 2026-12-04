@@ -5,7 +5,14 @@ use super::{
     telemetry::AgentTelemetryEngine,
     tree::{HeartbeatTarget, TreeSyncState},
 };
-use crate::{AgentConfig, catalog::Catalog, lifecycle::ReplicationCluster};
+use crate::{
+    AgentConfig,
+    catalog::Catalog,
+    lifecycle::{
+        AgentIlmRuntime, AgentSnapshotRuntime, ReplicationCluster, ilm_worker_loop,
+        snapshot_worker_loop,
+    },
+};
 use contracts::{
     agent::{AgentAdmin, MaintenanceKind, OnlineGcRequest},
     containers::{Directory, Kind as ContainerKind},
@@ -354,6 +361,8 @@ pub(super) struct ControllerLoopContext<'a> {
     pub(super) tree_state: &'a Arc<TreeSyncState>,
     pub(super) replication: &'a Option<Arc<ReplicationCluster>>,
     pub(super) quota: &'a Arc<AgentQuotaRuntime>,
+    pub(super) ilm: &'a Arc<AgentIlmRuntime>,
+    pub(super) snapshot_scheduler: &'a Arc<AgentSnapshotRuntime>,
     pub(super) workers: &'a TaskSupervisor,
     pub(super) heartbeat_wake: ShutdownSignal,
     pub(super) config: &'a AgentConfig,
@@ -375,6 +384,8 @@ pub(super) fn spawn_controller_loops(ctx: ControllerLoopContext<'_>) -> Result<(
         let _ = ctx.controller.heartbeat(&req);
     }
     let initial_quota_synced = hb_quota.sync_from_controller(&ctx.controller);
+    let _ = ctx.ilm.sync_from_controller(&ctx.controller);
+    let _ = ctx.snapshot_scheduler.sync_from_controller(&ctx.controller);
     let epoch_ctrl = ctx.controller.clone();
     let epoch_admin = ctx.admin.clone();
     let epoch_tree = ctx.tree_state.clone();
@@ -383,6 +394,24 @@ pub(super) fn spawn_controller_loops(ctx: ControllerLoopContext<'_>) -> Result<(
         epoch_watch_loop(epoch_ctrl, epoch_admin, epoch_tree, epoch_repl, signal);
         Ok(())
     })?;
+    if ctx.config.lifecycle.ilm_interval_secs > 0 {
+        let ilm_ctrl = ctx.controller.clone();
+        let ilm_rt = ctx.ilm.clone();
+        let ilm_interval = Duration::from_secs(ctx.config.lifecycle.ilm_interval_secs);
+        ctx.workers.spawn("gamja-ilm-worker", move |signal| {
+            ilm_worker_loop(ilm_ctrl, ilm_rt, ilm_interval, signal);
+            Ok(())
+        })?;
+    }
+    if ctx.config.lifecycle.snapshot_interval_secs > 0 {
+        let snap_ctrl = ctx.controller.clone();
+        let snap_rt = ctx.snapshot_scheduler.clone();
+        let snap_interval = Duration::from_secs(ctx.config.lifecycle.snapshot_interval_secs);
+        ctx.workers.spawn("gamja-snapshot-worker", move |signal| {
+            snapshot_worker_loop(snap_ctrl, snap_rt, snap_interval, signal);
+            Ok(())
+        })?;
+    }
     let hb_ctx = HeartbeatLoopContext {
         controller: ctx.controller,
         admin: hb_admin,

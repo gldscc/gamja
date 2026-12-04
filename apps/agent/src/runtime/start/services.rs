@@ -10,7 +10,7 @@ use crate::{
     block::BlockHandle,
     catalog::{AdmittedObjects, Catalog, StateUploadActivity, UserObjectRouter},
     config::{AgentConfig, derive_replica_id, encode_hex, parse_hex16},
-    lifecycle::ReplicationCluster,
+    lifecycle::{AgentIlmRuntime, AgentSnapshotRuntime, ReplicationCluster},
     table_runtime::{TableRuntime, TableRuntimeConfig},
 };
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -41,6 +41,8 @@ pub(super) struct DataServices {
     pub(super) registry_objects: Arc<dyn ObjectService>,
     pub(super) table_runtime: Arc<TableRuntime>,
     pub(super) quota: Arc<AgentQuotaRuntime>,
+    pub(super) ilm: Arc<AgentIlmRuntime>,
+    pub(super) snapshot_scheduler: Arc<AgentSnapshotRuntime>,
     pub(super) block_handle: Option<BlockHandle>,
     pub(super) replica_id: ReplicaId,
     pub(super) online_gc: Arc<pool::gc::OnlineGcEngine>,
@@ -74,6 +76,20 @@ pub(super) fn init_data_services(
 
     let branched_user =
         build_user_object_router(owner.as_ref(), config, storage, &catalog, &quota)?;
+    let storage_access = owner.raw_store().into_storage_access();
+    let ilm = Arc::new(AgentIlmRuntime::new(
+        storage_access.clone(),
+        owner.runtime().clone(),
+        catalog.clone(),
+        branched_user.clone(),
+        config.lifecycle.ilm_batch_size,
+    ));
+    let snapshot_scheduler = Arc::new(AgentSnapshotRuntime::new(
+        storage_access,
+        owner.runtime().clone(),
+        catalog.clone(),
+        branched_user.clone(),
+    ));
     let s3_parts = owner.tenant_protocol_objects("s3-parts")?;
     let web_parts = owner.tenant_protocol_objects("web-multipart-parts")?;
     let registry_objects = owner.protocol_objects("registry")?;
@@ -110,6 +126,8 @@ pub(super) fn init_data_services(
             registry_objects,
             table_runtime,
             quota,
+            ilm,
+            snapshot_scheduler,
             block_handle,
             replica_id,
             online_gc,

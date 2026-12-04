@@ -232,6 +232,8 @@ pub(super) fn spawn_background_workers(
             tree_state: &storage.tree_state,
             replication: &repl_shield.replication,
             quota: &data.quota,
+            ilm: &data.ilm,
+            snapshot_scheduler: &data.snapshot_scheduler,
             workers: &workers,
             heartbeat_wake: storage.heartbeat_wake.clone(),
             config,
