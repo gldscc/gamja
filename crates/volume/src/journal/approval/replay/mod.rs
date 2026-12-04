@@ -15,8 +15,9 @@ use std::sync::{
 
 pub(super) const HEADER: usize = 20;
 pub(super) const REPLICATED_HEADER: usize = 52;
-pub(super) const MAGIC: &[u8; 4] = b"GJA1";
-pub(super) const REPLICATED_MAGIC: &[u8; 4] = b"GJA2";
+pub(super) const MAGIC: &[u8; 4] = &model::binary::Magic::VolumeApprovalDecision.as_4();
+pub(super) const REPLICATED_MAGIC: &[u8; 4] =
+    &model::binary::Magic::VolumeApprovalReplicated.as_4();
 
 /// One pre-ordered replicated entry for deterministic follower application onto lane 0.
 pub struct ReplicatedRecord<'a> {

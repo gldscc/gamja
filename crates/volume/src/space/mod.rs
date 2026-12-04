@@ -1,8 +1,9 @@
 //! Reserved on-disk segment inventories. Only one 4 KiB page is decoded at a time.
 use crate::{Error, PAGE_BYTES, Result, format};
+use model::binary::Magic;
 
 pub const BITS_PER_PAGE: u64 = ((PAGE_BYTES - 64) * 8) as u64;
-const MAGIC: &[u8; 8] = b"GAMJAB01";
+const MAGIC: &[u8; 8] = &Magic::VolumeSpaceBitmap.as_8();
 
 pub fn offset(bank: u8, page: usize) -> Result<u64> {
     if bank > 2 || page >= format::BANK_PAGES {

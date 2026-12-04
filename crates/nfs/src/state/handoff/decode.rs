@@ -126,7 +126,9 @@ fn decode_header<'a>(
         return Err(NfsError(SERVERFAULT));
     }
     let mut input = Decoder::new(&bytes[..bytes.len() - 32]);
-    if input.fixed(8)? != b"GAMJAH02" || input.fixed(16)? != export || input.fixed(16)? != token.id
+    if input.fixed(8)? != model::binary::Magic::NfsHandoff.as_bytes()
+        || input.fixed(16)? != export
+        || input.fixed(16)? != token.id
     {
         return Err(NfsError(SERVERFAULT));
     }

@@ -1,5 +1,6 @@
 //! Offset-based on-device records. No Rust struct memory layout is persisted.
 use crate::{Address, Error, PAGE_BYTES, Result, SEGMENT_BYTES};
+use model::binary::Magic;
 
 pub mod transition;
 
@@ -20,11 +21,11 @@ pub const WITNESS_BANKS: [[u64; 2]; 2] = [
 pub const ACTIVATION_OFFSET: u64 = PAGE_BYTES as u64;
 pub const CHECKSUM_OFFSET: usize = PAGE_BYTES - 32;
 pub(crate) const FORMAT_VERSION: u32 = 1;
-const DEVICE_MAGIC: &[u8; 8] = b"GAMJAV01";
-const ROOT_MAGIC: &[u8; 8] = b"GAMJAR01";
-const WITNESS_MAGIC: &[u8; 8] = b"GAMJAW01";
-const ACTIVE_MAGIC: &[u8; 8] = b"GAMJAA01";
-const SEGMENT_MAGIC: &[u8; 8] = b"GAMJAS01";
+const DEVICE_MAGIC: &[u8; 8] = &Magic::VolumeDevice.as_8();
+const ROOT_MAGIC: &[u8; 8] = &Magic::VolumeRoot.as_8();
+const WITNESS_MAGIC: &[u8; 8] = &Magic::VolumeWitness.as_8();
+const ACTIVE_MAGIC: &[u8; 8] = &Magic::VolumeActive.as_8();
+const SEGMENT_MAGIC: &[u8; 8] = &Magic::VolumeSegment.as_8();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeviceHeader {

@@ -68,7 +68,8 @@ pub const MAX_DELTA_RING: usize = 4096;
 pub const MAX_CATCHUP_LOG_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) const MAX_RECORDS: u64 = 65_536;
-pub(super) const COMMAND_MUTATION_TAG: &[u8] = b"CTL1";
+pub(super) const COMMAND_MUTATION_TAG: &[u8] =
+    model::binary::Magic::ControllerCommandMutation.as_bytes();
 
 pub(super) const RAFT_META_TABLE: TypedStoreTable<RaftMeta> =
     TypedStoreTable::new("raft_meta", "corrupt raft_meta record");

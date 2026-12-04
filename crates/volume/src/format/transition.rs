@@ -2,7 +2,7 @@
 use super::*;
 pub const INTENT_OFFSET: u64 = 6 * PAGE_BYTES as u64;
 pub const TARGET_OFFSET: u64 = 7 * PAGE_BYTES as u64;
-const MAGIC: &[u8; 8] = b"GAMJAM01";
+const MAGIC: &[u8; 8] = &Magic::VolumeTransition.as_8();
 const SOURCE_AT: usize = 138;
 const MAX_SOURCE_BYTES: usize = 2048;
 
@@ -206,6 +206,18 @@ mod tests {
             );
             assert!(!record.matches_retired_source(&pending));
         }
+        model::binary::assert_codec_contract(
+            &pending,
+            |r| r.encode().map(|p| p.to_vec()),
+            |bytes| {
+                let page: [u8; PAGE_BYTES] = model::binary::read_bytes(bytes)?;
+                Record::decode(&page)
+            },
+        );
+        model::binary::assert_rejects_legacy_json(|bytes| {
+            let page: [u8; PAGE_BYTES] = model::binary::read_bytes(bytes)?;
+            Record::decode(&page)
+        });
         record.phase = Phase::RetiredSource;
         record.source = "/original/./pool".into();
         assert!(!pending.same_transfer(&record));

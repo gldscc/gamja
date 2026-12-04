@@ -10,13 +10,15 @@ use contracts::{
 };
 use model::{
     ChunkId, Error, Result,
-    binary::{BinaryReader, BinaryWriter, Endian, seal_blake3_frame_with, verify_blake3_frame},
+    binary::{
+        BinaryReader, BinaryWriter, Endian, Magic, seal_blake3_frame_with, verify_blake3_frame,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use vector::spfresh::PostingListId;
 
-const COLD_MANIFEST_MAGIC: &[u8; 6] = b"GJSCV2";
+const COLD_MANIFEST_MAGIC: &[u8; 6] = &Magic::TableColdVectorManifest.as_6();
 const COLD_MANIFEST_VERSION: u16 = 1;
 const MAX_DOMAIN_ID_BYTES: usize = 128;
 const MAX_COLD_LISTS: usize = 1_000_000;
@@ -296,26 +298,12 @@ mod tests {
     #[test]
     fn cold_vector_manifest_binary_roundtrip_and_hardcut_rejections() -> Result<()> {
         let manifest = sample_manifest();
-        let encoded = manifest.encode()?;
-        assert!(encoded.starts_with(COLD_MANIFEST_MAGIC));
-        assert_eq!(ColdVectorManifest::decode(&encoded)?, manifest);
-
-        // Corrupted payload bit flip fails BLAKE3 verification.
-        let mut flipped = encoded.clone();
-        let mid = encoded.len() / 2;
-        flipped[mid] ^= 0x01;
-        assert!(matches!(
-            ColdVectorManifest::decode(&flipped),
-            Err(Error::Corruption(_))
-        ));
-
-        // Bad magic fails closed.
-        let mut bad_magic = encoded.clone();
-        bad_magic[..6].copy_from_slice(b"BADMAG");
-        assert!(matches!(
-            ColdVectorManifest::decode(&bad_magic),
-            Err(Error::Corruption(_))
-        ));
+        model::binary::assert_sealed_codec_contract(
+            &manifest,
+            Magic::TableColdVectorManifest,
+            ColdVectorManifest::encode,
+            ColdVectorManifest::decode,
+        );
 
         // Legacy raw JSON and legacy GJSCV1 JSON-in-BLAKE3 frames are both rejected.
         let legacy_json = serde_json::to_vec(&manifest).unwrap();

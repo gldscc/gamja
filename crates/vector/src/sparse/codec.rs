@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use model::{IntHashMap, int_hash_map_with_capacity};
 
-use model::binary::{ByteCursor, seal_blake3_frame_with, verify_blake3_frame};
+use model::binary::{ByteCursor, Magic, seal_blake3_frame_with, verify_blake3_frame};
 
 use super::{
     bm25::{BLOCK_SIZE, Bm25Params, PostingBlock, PostingList},
@@ -16,13 +16,13 @@ use super::{
 use crate::{Error, Result};
 
 /// Magic bytes for a serialized sparse [`PostingBlock`] (`GJSBLK01`).
-pub const SPARSE_BLOCK_MAGIC: [u8; 8] = *b"GJSBLK01";
+pub const SPARSE_BLOCK_MAGIC: [u8; 8] = Magic::VectorSparseBlock.as_8();
 
 /// Magic bytes for a serialized sparse [`PostingList`] (`GJSLST01`).
-pub const SPARSE_LIST_MAGIC: [u8; 8] = *b"GJSLST01";
+pub const SPARSE_LIST_MAGIC: [u8; 8] = Magic::VectorSparseList.as_8();
 
 /// Magic bytes for a serialized [`BlockMaxWandIndex`] (`GJSIDX01`).
-pub const SPARSE_INDEX_MAGIC: [u8; 8] = *b"GJSIDX01";
+pub const SPARSE_INDEX_MAGIC: [u8; 8] = Magic::VectorSparseIndex.as_8();
 
 const FORMAT_VERSION: u32 = 1;
 

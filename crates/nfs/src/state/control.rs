@@ -67,7 +67,7 @@ impl Control {
             return Err(NfsError(RESOURCE));
         }
         let mut out = Encoder::default();
-        out.fixed(b"GAMJAN02");
+        out.fixed(model::binary::Magic::NfsControlV2.as_bytes());
         out.fixed(&self.export);
         out.fixed(&self.secret);
         out.u32(self.epoch);
@@ -95,7 +95,9 @@ impl Control {
         }
         let mut input = Decoder::new(&bytes[..bytes.len() - 32]);
         let magic = input.fixed(8)?;
-        if magic != b"GAMJAN01" && magic != b"GAMJAN02" {
+        if magic != model::binary::Magic::NfsControlV1.as_bytes()
+            && magic != model::binary::Magic::NfsControlV2.as_bytes()
+        {
             return Err(NfsError(SERVERFAULT));
         }
         if input.fixed(16)? != export {
@@ -103,7 +105,7 @@ impl Control {
         }
         let secret = input.array()?;
         let epoch = input.u32()?;
-        let (sequence, owner, frozen) = if magic == b"GAMJAN02" {
+        let (sequence, owner, frozen) = if magic == model::binary::Magic::NfsControlV2.as_bytes() {
             let sequence = input.u64()?;
             let owner = input.array()?;
             let present = input.bool()?;

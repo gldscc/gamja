@@ -9,9 +9,9 @@ use volume::{
 
 pub(super) const MAX_SECTORS: usize = MAX_BLOCK_IO_BYTES / SECTOR_BYTES;
 const DIGEST_BYTES: usize = 12;
-pub(super) const KIND: &[u8; 4] = b"BLK1";
+pub(super) const KIND: &[u8; 4] = &model::binary::Magic::PoolBlockApproval.as_4();
 const RANGE_BYTES: usize = 36;
-const REFERENCE: &[u8; 4] = b"BAR1";
+const REFERENCE: &[u8; 4] = &model::binary::Magic::PoolBlockApprovalRef.as_4();
 pub(super) const REFERENCE_BYTES: usize = 4 + Address::ENCODED_BYTES + DIGEST_BYTES;
 
 #[derive(Clone, Copy)]

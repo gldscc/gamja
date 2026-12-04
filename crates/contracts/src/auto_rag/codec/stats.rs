@@ -4,11 +4,11 @@ use super::{CODEC_VERSION, ENDIAN, MAX_ERROR_BYTES, read_opt_str_u32, write_opt_
 use crate::auto_rag::{AutoRagStats, MAX_AUTO_RAG_ID_BYTES};
 use model::{
     Result,
-    binary::{open_sealed_frame, seal_versioned_frame},
+    binary::{Magic, open_sealed_frame, seal_versioned_frame},
 };
 
 /// Sealed frame magic for [`AutoRagStats`] records under `\x82rag_stats/`.
-pub const AUTO_RAG_STATS_MAGIC: &[u8; 8] = b"GJRAGS01";
+pub const AUTO_RAG_STATS_MAGIC: &[u8; 8] = &Magic::AutoRagStats.as_8();
 
 /// Encode [`AutoRagStats`] into a compact BLAKE3-sealed binary frame.
 pub fn encode_stats(stats: &AutoRagStats) -> Result<Vec<u8>> {

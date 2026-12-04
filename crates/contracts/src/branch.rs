@@ -13,7 +13,7 @@ pub const MAIN_BRANCH: &str = "main";
 pub const BRANCH_ENVELOPE_PREFIX: &str = "\x1ebr\x1e";
 
 /// Self-describing magic tag for receipt-backed branch overlay values.
-pub const BRANCH_RECEIPT_MAGIC: &[u8] = b"\x82BR_RCPT\0";
+pub const BRANCH_RECEIPT_MAGIC: &[u8] = model::binary::Magic::BranchReceipt.as_bytes();
 
 /// Maximum byte length of a validated [`BranchId`].
 pub const MAX_BRANCH_ID_BYTES: usize = crate::validation::MAX_BRANCH_ID_BYTES;

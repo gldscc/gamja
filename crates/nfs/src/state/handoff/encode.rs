@@ -72,7 +72,7 @@ pub(super) fn serialize(
     id: [u8; 16],
     control: &[u8],
 ) -> Result<()> {
-    out.fixed(b"GAMJAH02")?;
+    out.fixed(model::binary::Magic::NfsHandoff.as_bytes())?;
     out.fixed(&state.export)?;
     out.fixed(&id)?;
     out.u64(time.wall)?;

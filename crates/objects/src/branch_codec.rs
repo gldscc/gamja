@@ -12,7 +12,7 @@ use contracts::branch::{
 };
 
 const BRANCH_OBJ_PREFIX: &[u8] = b"\x82obj/";
-const BRANCH_OBJ_RECORD_MAGIC: &[u8; 8] = b"\x82BROBJ1\0";
+const BRANCH_OBJ_RECORD_MAGIC: &[u8; 8] = &model::binary::Magic::BranchObjectRecord.as_8();
 const TAG_DELETED: u8 = 0;
 const TAG_LIVE_INLINE: u8 = 1;
 

@@ -7,7 +7,7 @@ use std::{
 };
 
 use model::binary::{
-    ByteCursor, checked_u32_len,
+    ByteCursor, Magic, checked_u32_len,
     frame::{self, FrameScanStep, TailPolicy},
     read_bytes, read_u32_le, read_u64_le,
 };
@@ -19,9 +19,9 @@ use crate::{
     tree,
 };
 
-const WAL_MAGIC: &[u8; 8] = b"GAMJAWAL";
+const WAL_MAGIC: &[u8; 8] = &Magic::VolumeOverlayWal.as_8();
 const WAL_VERSION: u32 = 1;
-const FRAME_MAGIC: &[u8; 4] = b"OWAL";
+const FRAME_MAGIC: &[u8; 4] = &Magic::VolumeOverlayWalFrame.as_4();
 const FRAME_HEADER_BYTES: usize = 60;
 pub(super) const MAX_WAL_FRAME_BODY: usize = 64 * 1024 * 1024;
 const RETAINED_BUF_LIMIT: usize = 256 * 1024;

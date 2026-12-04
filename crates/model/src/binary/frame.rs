@@ -196,7 +196,7 @@ mod tests {
     use super::*;
     use std::{fs::OpenOptions, io::Write};
 
-    const TEST_MAGIC: &[u8; 8] = b"GJFL0001";
+    const TEST_MAGIC: &[u8; 8] = b"TSTFL001";
 
     #[test]
     fn tail_policy_and_on_tail() {

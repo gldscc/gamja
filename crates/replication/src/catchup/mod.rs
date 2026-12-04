@@ -28,7 +28,7 @@ use volume::Store;
 
 /// Default maximum disk budget for the Tier 1 catch-up log (64 MiB).
 pub const DEFAULT_MAX_CATCHUP_BYTES: u64 = 64 * 1024 * 1024;
-pub(super) const FRAME_MAGIC: &[u8; 8] = b"GJCL0001";
+pub(super) const FRAME_MAGIC: &[u8; 8] = &model::binary::Magic::ReplicationCatchupFrame.as_8();
 pub(super) const FRAME_HEADER_BYTES: usize = 8 + 8 + 8 + 8 + 32 + 4 + 32; // 100 bytes
 pub(super) const MAX_FRAME_BODY_BYTES: usize = MAX_BATCH_BYTES + 256 * 1024;
 

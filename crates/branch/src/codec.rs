@@ -7,11 +7,13 @@ use contracts::branch::{
 };
 use model::{
     Error, Result,
-    binary::{BinaryReader, BinaryWriter, Endian, seal_blake3_frame_with, verify_blake3_frame},
+    binary::{
+        BinaryReader, BinaryWriter, Endian, Magic, seal_blake3_frame_with, verify_blake3_frame,
+    },
 };
 
 /// Canonical magic header for BLAKE3-sealed [`BranchRef`] catalog entries.
-pub const REF_MAGIC: &[u8; 6] = b"GJBR01";
+pub const REF_MAGIC: &[u8; 6] = &Magic::BranchRef.as_6();
 /// Current binary wire format version for `GJBR01` frames.
 pub const REF_VERSION: u16 = 1;
 const BRANCH_REF_MIN_BODY_BYTES: usize = 2 + 2 + 1 + 1 + 2 + 8 * 4 + 1;

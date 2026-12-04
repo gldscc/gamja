@@ -13,7 +13,7 @@ use contracts::security_shield::{
 use model::{
     Error, Result,
     binary::{
-        BinaryReader, BinaryWriter, Decode, Encode, Endian, decode_sealed_frame,
+        BinaryReader, BinaryWriter, Decode, Encode, Endian, Magic, decode_sealed_frame,
         encode_sealed_frame, open_sealed_frame, seal_versioned_frame,
     },
 };
@@ -21,11 +21,11 @@ use std::collections::BTreeSet;
 use volume::Snapshot;
 
 pub(super) const WORM_BLOCK_BYTES: usize = 32 * 1024;
-pub(super) const WORM_LOCK_MAGIC: &[u8; 4] = b"WML1";
+pub(super) const WORM_LOCK_MAGIC: &[u8; 4] = &Magic::PoolWormLock.as_4();
 pub(super) const WORM_LOCK_VERSION: u16 = 1;
-pub(super) const WORM_SNAP_MAGIC: &[u8; 4] = b"WMS1";
+pub(super) const WORM_SNAP_MAGIC: &[u8; 4] = &Magic::PoolWormSnapshot.as_4();
 pub(super) const WORM_SNAP_VERSION: u16 = 1;
-pub(super) const WORM_OBJ_MAGIC: &[u8; 4] = b"WMO1";
+pub(super) const WORM_OBJ_MAGIC: &[u8; 4] = &Magic::PoolWormObject.as_4();
 pub(super) const WORM_OBJ_VERSION: u16 = 1;
 
 const MAX_WORM_LOCK_BYTES: usize = 16 * 1024;
@@ -560,29 +560,20 @@ mod tests {
     fn worm_lock_binary_codec_roundtrips_and_rejects_corruption_and_legacy_json() -> Result<()> {
         for branch in [None, Some("worm/pre-attack")] {
             let record = sample_lock(branch);
+            model::binary::assert_sealed_codec_contract(
+                &record,
+                Magic::PoolWormLock,
+                encode_worm_lock,
+                decode_worm_lock,
+            );
             let encoded = encode_worm_lock(&record)?;
-            assert_eq!(&encoded[..4], WORM_LOCK_MAGIC);
-            assert_eq!(decode_worm_lock(&encoded)?, record);
-
-            for cut in 0..encoded.len() {
-                assert!(matches!(
-                    decode_worm_lock(&encoded[..cut]),
-                    Err(Error::Corruption(_))
-                ));
-            }
-            let mut bad_magic = encoded.clone();
-            bad_magic[0] ^= 0xFF;
-            let mut bad_trailer = encoded.clone();
-            *bad_trailer.last_mut().unwrap() ^= 0x01;
-            let mut bad_body = encoded.clone();
-            bad_body[8] ^= 0x01;
             let mut wrong_ver_body =
                 encoded[WORM_LOCK_MAGIC.len()..encoded.len() - BLAKE3_TRAILER_LEN].to_vec();
             wrong_ver_body[0..2].copy_from_slice(&99u16.to_le_bytes());
             let wrong_ver = seal_blake3_frame(WORM_LOCK_MAGIC, &wrong_ver_body);
             let legacy_json = serde_json::to_vec(&record).unwrap();
 
-            for bad in [bad_magic, bad_trailer, bad_body, wrong_ver, legacy_json] {
+            for bad in [wrong_ver, legacy_json] {
                 assert!(matches!(decode_worm_lock(&bad), Err(Error::Corruption(_))));
             }
         }
@@ -598,19 +589,12 @@ mod tests {
             total_bytes: 98_304,
             manifest_blake3: *blake3::hash(b"manifest-digest").as_bytes(),
         };
-        let hdr_bytes = encode_worm_snapshot_header(&header)?;
-        assert_eq!(&hdr_bytes[..4], WORM_SNAP_MAGIC);
-        assert_eq!(decode_worm_snapshot_header(&hdr_bytes)?, header);
-        assert!(matches!(
-            decode_worm_snapshot_header(&hdr_bytes[..hdr_bytes.len() - 1]),
-            Err(Error::Corruption(_))
-        ));
-        let mut hdr_bad_trailer = hdr_bytes.clone();
-        *hdr_bad_trailer.last_mut().unwrap() ^= 0x80;
-        assert!(matches!(
-            decode_worm_snapshot_header(&hdr_bad_trailer),
-            Err(Error::Corruption(_))
-        ));
+        model::binary::assert_sealed_codec_contract(
+            &header,
+            Magic::PoolWormSnapshot,
+            encode_worm_snapshot_header,
+            decode_worm_snapshot_header,
+        );
         assert!(matches!(
             decode_worm_snapshot_header(
                 br#"{"version":1,"lock_id":"worm-2","snapshot_id":"snap-2","object_count":3,"total_bytes":98304,"manifest_blake3_hex":"00"}"#
@@ -666,30 +650,12 @@ mod tests {
             obj_bytes,
             seal_blake3_frame(WORM_OBJ_MAGIC, &expected_body.into_bytes())
         );
-        assert_eq!(decode_worm_object_entry(&obj_bytes)?, entry);
-        for cut in [
-            0,
-            4,
-            obj_bytes.len() - BLAKE3_TRAILER_LEN,
-            obj_bytes.len() - 1,
-        ] {
-            assert!(matches!(
-                decode_worm_object_entry(&obj_bytes[..cut]),
-                Err(Error::Corruption(_))
-            ));
-        }
-        let mut obj_bad_magic = obj_bytes.clone();
-        obj_bad_magic[3] = b'9';
-        let mut obj_bad_trailer = obj_bytes.clone();
-        *obj_bad_trailer.last_mut().unwrap() ^= 0x40;
-        assert!(matches!(
-            decode_worm_object_entry(&obj_bad_magic),
-            Err(Error::Corruption(_))
-        ));
-        assert!(matches!(
-            decode_worm_object_entry(&obj_bad_trailer),
-            Err(Error::Corruption(_))
-        ));
+        model::binary::assert_sealed_codec_contract(
+            &entry,
+            Magic::PoolWormObject,
+            encode_worm_object_entry,
+            decode_worm_object_entry,
+        );
         assert!(matches!(
             decode_worm_object_entry(br#"{"dataset_id":7,"key":"ledger/2026.csv"}"#),
             Err(Error::Corruption(_))

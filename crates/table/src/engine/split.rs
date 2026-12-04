@@ -15,7 +15,7 @@ use contracts::table::{
 };
 use model::{Error, Result};
 
-const SPLIT_SNAP_MAGIC: &[u8; 6] = b"GJSPL1";
+const SPLIT_SNAP_MAGIC: &[u8; 6] = &model::binary::Magic::TableSplitSnapshot.as_6();
 const MAX_MEDIAN_SAMPLE_KEYS: usize = 16_384;
 const MAX_SPLIT_SNAPSHOT_BYTES: usize = MAX_WIRE_FRAME_BYTES;
 

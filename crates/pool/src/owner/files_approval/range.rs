@@ -5,7 +5,7 @@ use model::PreparedReceipt;
 use std::io::Write;
 use volume::{Address, Snapshot, budget::MemoryLease};
 
-pub(super) const KIND: &[u8; 4] = b"NFS2";
+pub(super) const KIND: &[u8; 4] = &model::binary::Magic::PoolFilesApproval.as_4();
 const HEADER: usize = 56;
 pub(super) const FRAGMENTS: usize = ApprovedWrite::MAX_BYTES.div_ceil(BLOCK_BYTES) + 1;
 pub(super) const MAX_DESCRIPTOR: usize = HEADER + FRAGMENTS * 32;

@@ -5,7 +5,7 @@ use contracts::block::{Attachment, MAX_BLOCK_IO_BYTES, SECTOR_BYTES, VolumeId};
 use model::{Error, Result};
 use std::net::SocketAddr;
 
-const MAGIC: &[u8; 8] = b"GJBLKMAP";
+const MAGIC: &[u8; 8] = &model::binary::Magic::CsiBlockMap.as_8();
 const VERSION: u16 = 1;
 const HEADER_BYTES: usize = 88;
 const ROUTE_BYTES: usize = 56;

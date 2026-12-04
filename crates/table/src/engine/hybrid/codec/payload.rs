@@ -1,10 +1,13 @@
 //! Binary document payload codec and attribute extractor.
 
 use contracts::table::{AttributeValue, Item, PayloadFieldType as CType, TableSchema};
-use model::{Error, Result, binary::ByteCursor};
+use model::{
+    Error, Result,
+    binary::{ByteCursor, Magic},
+};
 use vector::PayloadValue as VVal;
 
-const PAYLOAD_DOC_MAGIC: &[u8; 6] = b"GJPD01";
+const PAYLOAD_DOC_MAGIC: &[u8; 6] = &Magic::TablePayloadDoc.as_6();
 const TAG_KW: u8 = 1;
 const TAG_NUM: u8 = 2;
 const TAG_BOOL: u8 = 3;

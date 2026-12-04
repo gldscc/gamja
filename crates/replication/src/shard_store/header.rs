@@ -10,7 +10,7 @@ use std::{
 };
 
 pub(super) const HEADER_BYTES: usize = 4096;
-const HEADER_MAGIC: &[u8; 8] = b"GJSHD001";
+const HEADER_MAGIC: &[u8; 8] = &model::binary::Magic::ReplicationShardHeader.as_8();
 
 /// Metadata snapshot of one committed `.shard` file discovered on disk by
 /// [`super::LocalShardStore::list_local_shards`].

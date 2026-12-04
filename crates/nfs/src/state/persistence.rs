@@ -74,7 +74,9 @@ impl Persistence {
             }
         };
         let body = match (&self.backend, raw.as_ref()) {
-            (Backend::Native { store, prefix }, Some(raw)) if raw.starts_with(b"GAMJAP01") => {
+            (Backend::Native { store, prefix }, Some(raw))
+                if raw.starts_with(model::binary::Magic::NfsStatePersistence.as_bytes()) =>
+            {
                 let (digest, length) = pointer(raw)?;
                 let bytes = store
                     .load(&format!(
@@ -122,7 +124,9 @@ impl Persistence {
                         store.save(&key, bytes).map_err(error)?;
                     }
                     let bytes_len = u32::try_from(bytes.len()).map_err(|_| NfsError(RESOURCE))?;
-                    let mut raw = b"GAMJAP01".to_vec();
+                    let mut raw = model::binary::Magic::NfsStatePersistence
+                        .as_bytes()
+                        .to_vec();
                     raw.extend_from_slice(&bytes_len.to_be_bytes());
                     raw.extend_from_slice(&digest);
                     let checksum = blake3::hash(&raw);
@@ -210,7 +214,7 @@ impl Persistence {
 
 fn pointer(bytes: &[u8]) -> Result<([u8; 32], usize)> {
     if bytes.len() != 76
-        || &bytes[..8] != b"GAMJAP01"
+        || &bytes[..8] != model::binary::Magic::NfsStatePersistence.as_bytes()
         || blake3::hash(&bytes[..44]).as_bytes() != &bytes[44..]
     {
         return Err(NfsError(SERVERFAULT));

@@ -3,9 +3,8 @@
 use crate::sparse::{
     BLOCK_SIZE, BlockMaxWandIndex, Bm25Params, LinearNorm, SparseScoreMode, WandSearchScratch,
     codec::{
-        SPARSE_BLOCK_MAGIC, SPARSE_INDEX_MAGIC, SPARSE_LIST_MAGIC, decode_posting_block,
-        decode_posting_list, decode_wand_index, encode_posting_block, encode_posting_list,
-        encode_wand_index,
+        SPARSE_INDEX_MAGIC, decode_posting_block, decode_posting_list, decode_wand_index,
+        encode_posting_block, encode_posting_list, encode_wand_index,
     },
     rrf_fuse, rrf_fuse_detailed,
     tokenizer::{term_id, tokenize_for_bm25, tokenize_unicode_cjk, tokenize_unicode_cjk_tokens},
@@ -178,12 +177,19 @@ fn block_max_wand_bm25_dot_scratch_and_codec() {
     }
     let (&tid, list) = cidx.lists.iter().max_by_key(|(_, l)| l.doc_freq).unwrap();
     assert_eq!(list.blocks[0].len(), BLOCK_SIZE);
-    let bb = encode_posting_block(&list.blocks[0]).unwrap();
-    assert_eq!(&bb[..8], &SPARSE_BLOCK_MAGIC);
-    assert_eq!(decode_posting_block(&bb).unwrap(), list.blocks[0]);
-    let lb = encode_posting_list(tid, list).unwrap();
-    assert_eq!(&lb[..8], &SPARSE_LIST_MAGIC);
-    assert_eq!(decode_posting_list(&lb).unwrap(), (tid, list.clone()));
+    model::binary::assert_sealed_codec_contract(
+        &list.blocks[0],
+        model::binary::Magic::VectorSparseBlock,
+        encode_posting_block,
+        decode_posting_block,
+    );
+    let list_entry = (tid, list.clone());
+    model::binary::assert_sealed_codec_contract(
+        &list_entry,
+        model::binary::Magic::VectorSparseList,
+        |(term_id, posting_list)| encode_posting_list(*term_id, posting_list),
+        decode_posting_list,
+    );
     let ib = encode_wand_index(&cidx).unwrap();
     assert_eq!(&ib[..8], &SPARSE_INDEX_MAGIC);
     let dec = decode_wand_index(&ib).unwrap();
@@ -196,7 +202,10 @@ fn block_max_wand_bm25_dot_scratch_and_codec() {
         dec.search_bm25(&tq, 5, |_| true).unwrap(),
         cidx.search_bm25(&tq, 5, |_| true).unwrap()
     );
-    let mut bad = ib;
-    bad[15] ^= 0xFF;
-    assert!(decode_wand_index(&bad).is_err() && decode_posting_list(&lb[..lb.len() - 1]).is_err());
+    model::binary::assert_sealed_codec_contract(
+        &cidx,
+        model::binary::Magic::VectorSparseIndex,
+        encode_wand_index,
+        decode_wand_index,
+    );
 }

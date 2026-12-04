@@ -19,7 +19,7 @@ pub mod schema;
 pub mod telemetry;
 
 /// 4-byte binary framing magic for Tier 1 Approval Journal `TKV1` table KV batches.
-pub const TKV1_MAGIC: &[u8; 4] = b"TKV1";
+pub const TKV1_MAGIC: &[u8; 4] = &model::binary::Magic::TableKvMutation.as_4();
 
 /// Reserved `volume::Store` keyspace prefix for all table engine records.
 pub const TABLE_KEY_PREFIX: &[u8] = b"\x82tbl/";

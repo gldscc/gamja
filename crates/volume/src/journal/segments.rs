@@ -15,7 +15,7 @@ use std::{
     },
 };
 
-const MAGIC: &[u8; 8] = b"GJSEG001";
+const MAGIC: &[u8; 8] = &model::binary::Magic::VolumeJournalSegment.as_8();
 type CachedSegment = Option<(u64, Arc<IoFile>)>;
 
 fn index(device: u32) -> usize {

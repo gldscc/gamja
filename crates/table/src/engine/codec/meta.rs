@@ -2,14 +2,17 @@
 
 use crate::keys;
 use contracts::table::{KeyScalar, TableId, TableKey};
-use model::{Error, Result, binary::ByteCursor};
+use model::{
+    Error, Result,
+    binary::{ByteCursor, Magic},
+};
 
 const VEC_DELTA_TOMBSTONE: u8 = 0x00;
 const VEC_DELTA_LIVE: u8 = 0x01;
 
-const MANIFEST_MAGIC: &[u8; 6] = b"GJVM01";
-const SPLIT_MAGIC: &[u8; 6] = b"GJSP01";
-const COUNTERS_MAGIC: &[u8; 6] = b"GJCT01";
+const MANIFEST_MAGIC: &[u8; 6] = &Magic::TableManifest.as_6();
+const SPLIT_MAGIC: &[u8; 6] = &Magic::TableSplit.as_6();
+const COUNTERS_MAGIC: &[u8; 6] = &Magic::TableCounters.as_6();
 
 /// Encodes a live `vec_delta` vector entry (`0x01 || dim_u32_be || f32_le...`).
 pub fn encode_vec_delta_live(vec: &[f32]) -> Result<Vec<u8>> {

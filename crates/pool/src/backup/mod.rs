@@ -28,7 +28,7 @@ use std::{
 pub const DEFAULT_BACKUP_BLOCK_SIZE: usize = 64 * 1024;
 const MIN_BACKUP_BLOCK_SIZE: usize = 512;
 const MAX_BACKUP_BLOCK_SIZE: usize = 4 * 1024 * 1024;
-const BUNDLE_MAGIC: &[u8; 8] = b"GJBK0001";
+const BUNDLE_MAGIC: &[u8; 8] = &model::binary::Magic::PoolBackupBundle.as_8();
 const CHUNK_RECORD_HEADER_BYTES: usize = 32 + 4; // blake3[32] + len[u32 le]
 const MAX_ID_BYTES: usize = 128;
 
