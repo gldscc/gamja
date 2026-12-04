@@ -13,10 +13,11 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 pub use auth::{
-    ExternalAuthConfig, ExternalAuthUpsertReq, MAX_WORKLOAD_OIDC_ISSUERS, OidcDiscoveryTestReq,
-    OidcDiscoveryTestResp, OidcExternalAuthConfig, OidcExternalAuthUpsertReq, OidcPreset,
-    SamlExternalAuthConfig, SamlExternalAuthUpsertReq, ScimExternalAuthConfig,
-    ScimExternalAuthUpsertReq, ScimRotateTokenResp, WorkloadOidcIssuerConfig,
+    ExternalAuthConfig, ExternalAuthRuntimeConfig, ExternalAuthUpsertReq,
+    MAX_WORKLOAD_OIDC_ISSUERS, OidcDiscoveryTestReq, OidcDiscoveryTestResp, OidcExternalAuthConfig,
+    OidcExternalAuthUpsertReq, OidcPreset, SamlExternalAuthConfig, SamlExternalAuthUpsertReq,
+    ScimExternalAuthConfig, ScimExternalAuthUpsertReq, ScimRotateTokenResp,
+    WorkloadOidcIssuerConfig,
 };
 pub use telemetry::{
     CapacityWaterfall, ClusterTelemetrySummary, ElasticMemorySummary, LATENCY_HISTOGRAM_BUCKETS,

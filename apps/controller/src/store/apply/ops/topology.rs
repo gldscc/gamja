@@ -7,7 +7,7 @@ use crate::store::{
         ApplyResult,
         events::{FeatureGateActivatedPayload, encode_event_data},
     },
-    commands::{RaftMeta, StoredExternalAuthConfig},
+    commands::{RaftMeta, RotateScimTokenCmd, StoredExternalAuthConfig},
     snapshot::{SecuritySnapshotDelta, SnapshotDelta, TopologySnapshotDelta},
 };
 use contracts::{
@@ -75,18 +75,16 @@ pub(super) fn apply_upsert_external_auth(
 pub(super) fn apply_rotate_scim_token(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
-    token_hash: String,
-    token_masked: String,
-    updated_at_ms: u64,
-    audit: AuditInput,
+    cmd: RotateScimTokenCmd,
 ) -> ApplyResult {
     let mut tbl = tx.open_table(OPS_STATE)?;
     let mut config = EXTERNAL_AUTH_CODEC
         .get_from(&tbl, OPS_EXTERNAL_AUTH_KEY)?
         .unwrap_or_default();
-    config.scim.token_hash = Some(token_hash);
-    config.scim.token_masked = Some(token_masked);
-    config.updated_at_ms = updated_at_ms;
+    config.scim.token_hash = Some(cmd.token_hash);
+    config.scim.token_masked = Some(cmd.token_masked);
+    config.scim.static_bearer_token = cmd.static_bearer_token;
+    config.updated_at_ms = cmd.updated_at_ms;
     EXTERNAL_AUTH_CODEC.put_into(&mut tbl, OPS_EXTERNAL_AUTH_KEY, &config)?;
     drop(tbl);
 
@@ -97,5 +95,5 @@ pub(super) fn apply_rotate_scim_token(
         },
         ..SnapshotDelta::default()
     };
-    finish_audited_op(tx, meta, audit, delta)
+    finish_audited_op(tx, meta, cmd.audit, delta)
 }

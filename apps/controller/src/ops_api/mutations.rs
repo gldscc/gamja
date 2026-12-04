@@ -4,6 +4,7 @@ use crate::{
     store::{ControllerCommand, RotateScimTokenCmd, StoredExternalAuthConfig},
 };
 use contracts::{
+    SecretString,
     events::{HookUpsertRequest, OutboxEventRecord, mask_secret},
     ops::{ExternalAuthUpsertReq, IlmPolicy, ScimRotateTokenResp, SnapshotSchedule, TenantQuota},
 };
@@ -260,6 +261,7 @@ pub(super) fn handle_rotate_scim_token(
                 ControllerCommand::RotateScimToken(Box::new(RotateScimTokenCmd {
                     token_hash,
                     token_masked,
+                    static_bearer_token: Some(SecretString::new(hex_buf.as_str())),
                     updated_at_ms: ctx.now_ms,
                     audit,
                 })),

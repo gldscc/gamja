@@ -4,7 +4,7 @@ use crate::{
     admin::{
         AdminGuard, AdminOpExecuteRequest, AdminOpPreviewRequest, shield::ConsoleShieldService,
     },
-    auth_ops::ConsoleAuthService,
+    auth_ops::{ConsoleAuthService, DEFAULT_AUTH_SYNC_INTERVAL, ExternalAuthSyncHandle},
     autopilot_proxy::AutopilotProxy,
     config::ConsoleConfig,
     ops_proxy::OpsProxyService,
@@ -140,6 +140,7 @@ pub struct ConsoleNode {
     metrics_addr: Option<SocketAddr>,
     drain_timeout: Duration,
     ready: Arc<AtomicBool>,
+    auth_sync: Option<ExternalAuthSyncHandle>,
     router: Option<ConsoleHttpServer>,
     authority: Option<Arc<auth::Authority>>,
     uploads_engine: Option<s3::Gateway>,
@@ -317,13 +318,21 @@ async fn start_console_http_server(
     services: ControlServices,
     backends: &StorageBackends,
     drain_timeout: Duration,
-) -> Result<ConsoleHttpServer> {
+) -> Result<(ConsoleHttpServer, Option<ExternalAuthSyncHandle>)> {
+    let has_controller = controller.is_some();
     let auth_ops = Arc::new(ConsoleAuthService::new(
         Arc::clone(&authority),
         controller.clone(),
         router_cfg.public_origin.clone(),
         config.allow_insecure_loopback,
     ));
+    if has_controller && let Err(err) = auth_ops.sync_from_backend().await {
+        model::log::warn(
+            "gamja-console",
+            "initial external auth sync failed; will retry periodically",
+            &[model::log::Field::display("error", &err)],
+        );
+    }
     let shield = Arc::new(ConsoleShieldService::new(
         Arc::clone(&authority),
         controller,
@@ -349,7 +358,8 @@ async fn start_console_http_server(
         public_origin: router_cfg.public_origin.clone(),
         endpoints,
     })?);
-    start_router(crate::router::ConsoleRouterParams {
+    let auth_ops_sync = Arc::clone(&auth_ops);
+    let router = start_router(crate::router::ConsoleRouterParams {
         bind: config.bind,
         authority,
         auth_ops,
@@ -360,7 +370,10 @@ async fn start_console_http_server(
         cfg: router_cfg,
         drain_timeout,
     })
-    .await
+    .await?;
+    let auth_sync =
+        has_controller.then(|| auth_ops_sync.spawn_sync_loop(DEFAULT_AUTH_SYNC_INTERVAL));
+    Ok((router, auth_sync))
 }
 
 impl ConsoleNode {
@@ -399,7 +412,7 @@ impl ConsoleNode {
         let authority =
             auth::Authority::new(Arc::clone(&backends.identity_state), auth_cfg).await?;
         let drain_timeout = Duration::from_secs(config.drain_timeout_seconds);
-        let router = start_console_http_server(
+        let (router, auth_sync) = start_console_http_server(
             &config,
             router_cfg,
             Arc::clone(&authority),
@@ -420,6 +433,7 @@ impl ConsoleNode {
             metrics_addr,
             drain_timeout,
             ready,
+            auth_sync,
             router: Some(router),
             authority: Some(authority),
             uploads_engine: Some(uploads_engine),
@@ -447,6 +461,9 @@ impl ConsoleNode {
         self.ready.store(false, Ordering::Release);
         if let Some(metrics) = &self.metrics {
             metrics.set_ready(false);
+        }
+        if let Some(auth_sync) = self.auth_sync.take() {
+            auth_sync.shutdown().await;
         }
         if let Some(router) = self.router.take() {
             capture_error(&mut failure, router.shutdown().await);
