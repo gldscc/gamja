@@ -107,15 +107,49 @@ impl From<TableName> for String {
 }
 
 pub(crate) fn validate_dynamo_identifier(name: &str, err: &'static str) -> Result<()> {
-    if name.len() < MIN_TABLE_NAME_BYTES
-        || name.len() > MAX_TABLE_NAME_BYTES
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    {
-        return Err(Error::InvalidArgument(err.into()));
+    crate::validation::validate_identifier_with(
+        name,
+        MIN_TABLE_NAME_BYTES,
+        MAX_TABLE_NAME_BYTES,
+        b"",
+        err,
+    )
+}
+
+/// Validate a table selector carrying an optional [`TableId`] and/or table name.
+///
+/// At least one selector must be present; any supplied `table_id` or `table_name`
+/// is validated against its domain invariant.
+pub fn validate_table_selector(table_id: Option<TableId>, table_name: Option<&str>) -> Result<()> {
+    if table_id.is_none() && table_name.is_none() {
+        return Err(Error::InvalidArgument(
+            "table request requires table_id or table_name".into(),
+        ));
+    }
+    if let Some(id) = table_id {
+        id.validate()?;
+    }
+    if let Some(name) = table_name {
+        TableName::validate_str(name)?;
     }
     Ok(())
+}
+
+/// Validate a string table selector accepting either a nonzero numeric [`TableId`]
+/// or a valid [`TableName`].
+pub fn validate_table_selector_str(table: &str) -> Result<()> {
+    let trimmed = table.trim();
+    if trimmed.is_empty() {
+        return Err(Error::InvalidArgument(
+            "table selector must be non-empty".into(),
+        ));
+    }
+    if let Ok(id) = trimmed.parse::<u64>()
+        && id > 0
+    {
+        return validate_table_selector(Some(TableId(id)), None);
+    }
+    validate_table_selector(None, Some(trimmed))
 }
 
 pub(crate) fn validate_schema_attr_name(name: &str, err: &'static str) -> Result<()> {
@@ -123,4 +157,26 @@ pub(crate) fn validate_schema_attr_name(name: &str, err: &'static str) -> Result
         return Err(Error::InvalidArgument(err.into()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_selector_validators_enforce_id_and_name_invariants() {
+        assert!(validate_table_selector(Some(TableId(7)), None).is_ok());
+        assert!(validate_table_selector(None, Some("docs_tbl")).is_ok());
+        assert!(validate_table_selector(Some(TableId(7)), Some("docs_tbl")).is_ok());
+        assert!(validate_table_selector(None, None).is_err());
+        assert!(validate_table_selector(Some(TableId(0)), None).is_err());
+        assert!(validate_table_selector(None, Some("ab")).is_err());
+
+        assert!(validate_table_selector_str("42").is_ok());
+        assert!(validate_table_selector_str("  docs_tbl  ").is_ok());
+        assert!(validate_table_selector_str("").is_err());
+        assert!(validate_table_selector_str("   ").is_err());
+        assert!(validate_table_selector_str("0").is_err());
+        assert!(validate_table_selector_str("bad/name").is_err());
+    }
 }

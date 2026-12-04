@@ -5,8 +5,7 @@ mod rpc;
 
 use crate::{
     api::{
-        error_json, ok_json, parse_json, parse_optional_json, propose_error_response,
-        require_roles, run_blocking,
+        error_json, error_response, ok_json, propose_error_response, require_roles, run_blocking,
     },
     consensus::ConsensusEngine,
     table_split::execute_split_partition,
@@ -17,6 +16,7 @@ use serde::de::DeserializeOwned;
 use std::sync::Arc;
 use transport::{
     ControllerHttpRequest, ControllerHttpResponse, ListTablesRequest, SplitPartitionRequest,
+    http_json::{parse_json_body, parse_optional_json_body},
 };
 
 const TABLE_READ_ROLES: &[PeerRole] = &[
@@ -75,9 +75,9 @@ pub(crate) async fn handle_request(
             if let Err(resp) = require_roles(req.peer.as_ref(), TABLE_READ_ROLES) {
                 return resp;
             }
-            let body: ListTablesRequest = match parse_optional_json(&req.body) {
+            let body: ListTablesRequest = match parse_optional_json_body(&req.body) {
                 Ok(v) => v,
-                Err(resp) => return resp,
+                Err(err) => return error_response(err),
             };
             let consensus = Arc::clone(consensus);
             run_blocking("table list worker failed", move || {
@@ -147,9 +147,9 @@ where
     if let Err(resp) = require_roles(req.peer.as_ref(), roles) {
         return resp;
     }
-    let body: Req = match parse_json(&req.body) {
+    let body: Req = match parse_json_body(&req.body) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(err) => return error_response(err),
     };
     let consensus = Arc::clone(consensus);
     run_blocking(worker_label, move || handler(&consensus, body)).await
@@ -172,9 +172,9 @@ where
     let Some(peer) = req.peer.take() else {
         return error_json(401, "mTLS SPIFFE peer certificate required");
     };
-    let body: Req = match parse_json(&req.body) {
+    let body: Req = match parse_json_body(&req.body) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(err) => return error_response(err),
     };
     let consensus = Arc::clone(consensus);
     run_blocking(worker_label, move || handler(&consensus, peer, body)).await

@@ -2,7 +2,7 @@
 
 pub use super::ext::encode_table_description;
 use super::ext::{decode_multi_vector_index, decode_payload_index, decode_sparse_index};
-use crate::error::DynamoError;
+use crate::error::{DynamoError, DynamoErrorMapper};
 use contracts::table::{
     AttributeType, DistanceMetric, GlobalSecondaryIndex, KeyAttribute, KeySchema,
     LocalSecondaryIndex, Projection, ProvisionedThroughput, QuantizationKind, TableId, TableName,
@@ -340,29 +340,6 @@ pub(super) fn first_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Optio
         .find_map(|k| obj.get(*k).and_then(Value::as_str))
 }
 
-pub(super) fn parse_distance_metric(raw: Option<&str>) -> Result<DistanceMetric, DynamoError> {
-    match raw.unwrap_or("COSINE").to_ascii_uppercase().as_str() {
-        "COSINE" => Ok(DistanceMetric::Cosine),
-        "DOT" => Ok(DistanceMetric::Dot),
-        "L2" | "EUCLIDEAN" => Ok(DistanceMetric::L2),
-        other => Err(DynamoError::validation(format!(
-            "unsupported DistanceMetric '{other}'"
-        ))),
-    }
-}
-
-pub(super) fn parse_quantization(raw: Option<&str>) -> Result<QuantizationKind, DynamoError> {
-    match raw.unwrap_or("FLOAT32").to_ascii_uppercase().as_str() {
-        "FLOAT32" | "F32" => Ok(QuantizationKind::Float32),
-        "FLOAT16" | "F16" => Ok(QuantizationKind::Float16),
-        "INT8" | "INT8SCALAR" | "INT8_SCALAR" => Ok(QuantizationKind::Int8Scalar),
-        "RABITQ4" | "RABITQ" => Ok(QuantizationKind::RaBitQ4),
-        other => Err(DynamoError::validation(format!(
-            "unsupported Quantization '{other}'"
-        ))),
-    }
-}
-
 fn decode_vector_index(val: &Value) -> Result<VectorIndexSpec, DynamoError> {
     let obj = val
         .as_object()
@@ -381,8 +358,24 @@ fn decode_vector_index(val: &Value) -> Result<VectorIndexSpec, DynamoError> {
         .ok_or_else(|| DynamoError::validation("VectorIndex requires Dimension"))?;
     let dimension = u16::try_from(dim_u64)
         .map_err(|_| DynamoError::validation("VectorIndex Dimension exceeds u16"))?;
-    let metric = parse_distance_metric(obj.get("DistanceMetric").and_then(Value::as_str))?;
-    let quantization = parse_quantization(obj.get("Quantization").and_then(Value::as_str))?;
+    let metric = obj
+        .get("DistanceMetric")
+        .and_then(Value::as_str)
+        .map(|s| {
+            s.parse::<DistanceMetric>()
+                .map_err(DynamoErrorMapper::from_model_error)
+        })
+        .transpose()?
+        .unwrap_or(DistanceMetric::Cosine);
+    let quantization = obj
+        .get("Quantization")
+        .and_then(Value::as_str)
+        .map(|s| {
+            s.parse::<QuantizationKind>()
+                .map_err(DynamoErrorMapper::from_model_error)
+        })
+        .transpose()?
+        .unwrap_or(QuantizationKind::Float32);
     let nlist_u64 = obj.get("Nlist").and_then(Value::as_u64).unwrap_or(16);
     let nlist = u16::try_from(nlist_u64)
         .map_err(|_| DynamoError::validation("VectorIndex Nlist exceeds u16"))?;

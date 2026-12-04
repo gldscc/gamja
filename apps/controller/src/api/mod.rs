@@ -20,8 +20,7 @@ mod response;
 pub(crate) use guarded_op::{GuardedMutation, run_guarded_op};
 pub(crate) use response::{
     dispatch_optional_with_roles, dispatch_with_roles, error_json, error_response, ok_json,
-    ok_json_arcs, parse_json, parse_optional_json, propose_error_response, require_roles,
-    run_blocking,
+    ok_json_arcs, propose_error_response, require_roles, run_blocking,
 };
 
 use crate::{
@@ -168,7 +167,7 @@ fn parse_authenticated_json<Req: DeserializeOwned>(
     if req.peer.is_none() {
         return Err(error_json(401, "mTLS SPIFFE peer certificate required"));
     }
-    parse_json(&req.body)
+    transport::http_json::parse_json_body(&req.body).map_err(error_response)
 }
 
 async fn handle_consensus_route(
@@ -222,9 +221,9 @@ async fn handle_pki_and_audit_route(
 ) -> ControllerHttpResponse {
     match req.path.as_str() {
         "/v1/ctrl/enroll" => {
-            let body: EnrollRequest = match parse_json(&req.body) {
+            let body: EnrollRequest = match transport::http_json::parse_json_body(&req.body) {
                 Ok(v) => v,
-                Err(resp) => return resp,
+                Err(err) => return error_response(err),
             };
             run_blocking("enroll worker failed", move || handle_enroll(&state, body)).await
         }
@@ -232,9 +231,9 @@ async fn handle_pki_and_audit_route(
             let Some(peer) = req.peer else {
                 return error_json(401, "mTLS SPIFFE peer certificate required");
             };
-            let body: RenewRequest = match parse_json(&req.body) {
+            let body: RenewRequest = match transport::http_json::parse_json_body(&req.body) {
                 Ok(v) => v,
-                Err(resp) => return resp,
+                Err(err) => return error_response(err),
             };
             run_blocking("renew worker failed", move || {
                 handle_renew(&state, peer, body)

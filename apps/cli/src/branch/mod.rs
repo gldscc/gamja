@@ -2,7 +2,7 @@
 
 pub(crate) mod http;
 
-use self::http::{BackendFlags, BranchBackend, console_get, console_post, encode_query_component};
+use self::http::{BackendFlags, CliTarget, encode_query_component};
 use crate::{ArgCursor, output::OutputFormat, remote::ConnectionFlags, text};
 use contracts::branch::{
     AsOfPoint, BranchId, BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
@@ -116,16 +116,8 @@ fn cmd_create(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
         format
     };
     match bf.open_backend()? {
-        BranchBackend::Local(store) => out_fmt.present(&store.create_branch(&req)?),
-        BranchBackend::Console {
-            origin,
-            prefix,
-            cookie,
-            csrf,
-        } => {
-            let val = console_post(&origin, prefix, cookie.as_deref(), csrf.as_deref(), &req)?;
-            out_fmt.present(&val)
-        }
+        CliTarget::Local(store) => out_fmt.present(&store.create_branch(&req)?),
+        CliTarget::Console(ep) => out_fmt.present(&ep.post("", &req)?),
     }
 }
 
@@ -149,26 +141,20 @@ fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
         format
     };
     match bf.open_backend()? {
-        BranchBackend::Local(store) => {
+        CliTarget::Local(store) => {
             let list = store.list_branches(scope.as_ref())?;
             out_fmt.present(&json!({ "branches": list }))
         }
-        BranchBackend::Console {
-            origin,
-            prefix,
-            cookie,
-            csrf,
-        } => {
-            let path = match &scope {
+        CliTarget::Console(ep) => {
+            let suffix = match &scope {
                 Some(s) => format!(
-                    "{prefix}?kind={}&target={}",
+                    "?kind={}&target={}",
                     s.kind_str(),
                     encode_query_component(s.target())
                 ),
-                None => prefix.to_owned(),
+                None => String::new(),
             };
-            let val = console_get(&origin, &path, cookie.as_deref(), csrf.as_deref())?;
-            out_fmt.present(&val)
+            out_fmt.present(&ep.get(&suffix)?)
         }
     }
 }
@@ -219,7 +205,7 @@ fn cmd_diff(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
         format
     };
     match bf.open_backend()? {
-        BranchBackend::Local(store) => {
+        CliTarget::Local(store) => {
             let entries = store.diff_branches(&req)?;
             out_fmt.present(&json!({
                 "source_branch": req.source_branch,
@@ -227,21 +213,7 @@ fn cmd_diff(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
                 "entries": entries,
             }))
         }
-        BranchBackend::Console {
-            origin,
-            prefix,
-            cookie,
-            csrf,
-        } => {
-            let val = console_post(
-                &origin,
-                &format!("{prefix}/diff"),
-                cookie.as_deref(),
-                csrf.as_deref(),
-                &req,
-            )?;
-            out_fmt.present(&val)
-        }
+        CliTarget::Console(ep) => out_fmt.present(&ep.post("/diff", &req)?),
     }
 }
 
@@ -293,22 +265,8 @@ fn cmd_merge(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
         format
     };
     match bf.open_backend()? {
-        BranchBackend::Local(store) => out_fmt.present(&store.merge_branch(&req)?),
-        BranchBackend::Console {
-            origin,
-            prefix,
-            cookie,
-            csrf,
-        } => {
-            let val = console_post(
-                &origin,
-                &format!("{prefix}/merge"),
-                cookie.as_deref(),
-                csrf.as_deref(),
-                &req,
-            )?;
-            out_fmt.present(&val)
-        }
+        CliTarget::Local(store) => out_fmt.present(&store.merge_branch(&req)?),
+        CliTarget::Console(ep) => out_fmt.present(&ep.post("/merge", &req)?),
     }
 }
 
@@ -338,28 +296,14 @@ fn cmd_delete(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
         format
     };
     match bf.open_backend()? {
-        BranchBackend::Local(store) => {
+        CliTarget::Local(store) => {
             store.delete_branch(&req)?;
             out_fmt.present(&json!({
                 "deleted": true,
                 "branch_id": req.branch_id,
             }))
         }
-        BranchBackend::Console {
-            origin,
-            prefix,
-            cookie,
-            csrf,
-        } => {
-            let val = console_post(
-                &origin,
-                &format!("{prefix}/delete"),
-                cookie.as_deref(),
-                csrf.as_deref(),
-                &req,
-            )?;
-            out_fmt.present(&val)
-        }
+        CliTarget::Console(ep) => out_fmt.present(&ep.post("/delete", &req)?),
     }
 }
 

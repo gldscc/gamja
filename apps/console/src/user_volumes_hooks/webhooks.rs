@@ -5,9 +5,12 @@ use crate::{
     ops_proxy::{HookTestRequest, OpsProxyService},
     router::user::UserHttpAuth,
     shared::proxy_transport::ProxyTransport,
-    user_ops::{ApiResult, UserApiError, UserOpsService, validate_segment},
+    user_ops::{ApiResult, UserApiError, UserOpsService},
 };
-use contracts::events::{HookConfig, HookDlqEntry, HookEventFilter, HookUpsertRequest};
+use contracts::{
+    events::{HookConfig, HookDlqEntry, HookEventFilter, HookUpsertRequest},
+    validation::{MAX_IDENTIFIER_BYTES, validate_identifier},
+};
 use model::{Error, Result};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -163,7 +166,7 @@ fn user_hook_prefix(principal: &str) -> String {
 }
 
 fn scope_hook_id(principal: &str, raw_id: &str) -> Result<String> {
-    validate_segment(raw_id, "invalid hook identifier")?;
+    validate_identifier(raw_id, MAX_IDENTIFIER_BYTES, "invalid hook identifier")?;
     let scoped = format!("{}{raw_id}", user_hook_prefix(principal));
     if scoped.len() > 128 {
         return Err(Error::InvalidArgument(

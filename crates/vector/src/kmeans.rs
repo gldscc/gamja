@@ -110,14 +110,14 @@ pub fn train_kmeans(vectors: &[f32], dim: usize, config: &KmeansConfig) -> Resul
     }
     if config.metric == DistanceMetric::Cosine {
         for chunk in train_buf.chunks_exact_mut(dim) {
-            normalize_in_place(chunk);
+            crate::normalize_l2_in_place(chunk);
         }
     }
 
     let mut centroids = init_kmeans_pp(&train_buf, dim, config.nlist, &mut rng);
     if config.metric == DistanceMetric::Cosine {
         for chunk in centroids.chunks_exact_mut(dim) {
-            normalize_in_place(chunk);
+            crate::normalize_l2_in_place(chunk);
         }
     }
 
@@ -178,7 +178,7 @@ pub fn train_kmeans(vectors: &[f32], dim: usize, config: &KmeansConfig) -> Resul
                     *out = (sum * inv) as f32;
                 }
                 if config.metric == DistanceMetric::Cosine {
-                    normalize_in_place(dst);
+                    crate::normalize_l2_in_place(dst);
                 }
             }
         }
@@ -212,16 +212,6 @@ fn centroid_distance(metric: DistanceMetric, a: &[f32], b: &[f32]) -> f32 {
         DistanceMetric::L2 => simd::l2_squared_f32(a, b),
         DistanceMetric::Cosine => simd::cosine_distance_f32(a, b),
         DistanceMetric::Dot => -simd::dot_f32(a, b),
-    }
-}
-
-fn normalize_in_place(v: &mut [f32]) {
-    let norm = simd::dot_f32(v, v).sqrt();
-    if norm > 0.0 && norm.is_finite() {
-        let inv = 1.0 / norm;
-        for x in v.iter_mut() {
-            *x *= inv;
-        }
     }
 }
 

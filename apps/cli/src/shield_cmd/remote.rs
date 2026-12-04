@@ -4,7 +4,7 @@ use super::{
     parse::PolicyUpdates, present_policy, present_status, print_policy_table, print_status_table,
 };
 use crate::{
-    branch::http::{BackendFlags, ShieldBackend, console_get, console_post},
+    branch::http::{BackendFlags, CliTarget, ConsoleEndpoint},
     output::OutputFormat,
     remote::ConnectionFlags,
 };
@@ -22,11 +22,7 @@ pub(super) enum ShieldTarget<'a> {
 
 pub(super) enum RemoteTarget<'a> {
     Controller(&'a ConnectionFlags),
-    Console {
-        origin: String,
-        cookie: Option<String>,
-        csrf: Option<String>,
-    },
+    Console(ConsoleEndpoint),
 }
 
 pub(super) fn resolve_target<'a>(
@@ -41,16 +37,8 @@ pub(super) fn resolve_target<'a>(
         return Ok(ShieldTarget::Remote(RemoteTarget::Controller(conn)));
     }
     match bf.open_shield_backend()? {
-        ShieldBackend::Local(store) => Ok(ShieldTarget::Local(store)),
-        ShieldBackend::Console {
-            origin,
-            cookie,
-            csrf,
-        } => Ok(ShieldTarget::Remote(RemoteTarget::Console {
-            origin,
-            cookie,
-            csrf,
-        })),
+        CliTarget::Local(store) => Ok(ShieldTarget::Local(store)),
+        CliTarget::Console(ep) => Ok(ShieldTarget::Remote(RemoteTarget::Console(ep))),
     }
 }
 
@@ -59,17 +47,8 @@ pub(super) fn status(target: RemoteTarget<'_>, out_fmt: OutputFormat) -> Result<
         RemoteTarget::Controller(c) => {
             present_status(out_fmt, &c.connect_controller()?.shield_status()?)
         }
-        RemoteTarget::Console {
-            origin,
-            cookie,
-            csrf,
-        } => {
-            let val = console_get(
-                &origin,
-                "/console/api/admin/shield/status",
-                cookie.as_deref(),
-                csrf.as_deref(),
-            )?;
+        RemoteTarget::Console(ep) => {
+            let val = ep.get("/status")?;
             if out_fmt == OutputFormat::Table
                 && let Ok(reply) = serde_json::from_value::<ShieldStatusReply>(val.clone())
             {
@@ -97,17 +76,8 @@ pub(super) fn policy(
             }
             present_policy(out_fmt, &policy)
         }
-        RemoteTarget::Console {
-            origin,
-            cookie,
-            csrf,
-        } => {
-            let status_val = console_get(
-                &origin,
-                "/console/api/admin/shield/status",
-                cookie.as_deref(),
-                csrf.as_deref(),
-            )?;
+        RemoteTarget::Console(ep) => {
+            let status_val = ep.get("/status")?;
             let policy_val = status_val
                 .get("policy")
                 .cloned()
@@ -117,13 +87,7 @@ pub(super) fn policy(
             if updates.has_any() {
                 updates.apply_to(&mut policy);
                 policy.validate()?;
-                let saved_val = console_post(
-                    &origin,
-                    "/console/api/admin/shield/policy",
-                    cookie.as_deref(),
-                    csrf.as_deref(),
-                    &policy,
-                )?;
+                let saved_val = ep.post("/policy", &policy)?;
                 if out_fmt == OutputFormat::Table
                     && let Ok(saved) = serde_json::from_value::<ShieldPolicy>(saved_val.clone())
                 {
@@ -143,17 +107,8 @@ pub(super) fn worm_list(target: RemoteTarget<'_>, out_fmt: OutputFormat) -> Resu
             let st = c.connect_controller()?.shield_status()?;
             out_fmt.present(&json!({ "active_worm_locks": st.active_worm_locks }))
         }
-        RemoteTarget::Console {
-            origin,
-            cookie,
-            csrf,
-        } => {
-            let val = console_get(
-                &origin,
-                "/console/api/admin/shield/status",
-                cookie.as_deref(),
-                csrf.as_deref(),
-            )?;
+        RemoteTarget::Console(ep) => {
+            let val = ep.get("/status")?;
             let locks = val
                 .get("active_worm_locks")
                 .cloned()
@@ -172,20 +127,7 @@ pub(super) fn quarantine(
         RemoteTarget::Controller(c) => {
             out_fmt.present(&c.connect_controller()?.shield_quarantine(req)?)
         }
-        RemoteTarget::Console {
-            origin,
-            cookie,
-            csrf,
-        } => {
-            let val = console_post(
-                &origin,
-                "/console/api/admin/shield/quarantine",
-                cookie.as_deref(),
-                csrf.as_deref(),
-                req,
-            )?;
-            out_fmt.present(&val)
-        }
+        RemoteTarget::Console(ep) => out_fmt.present(&ep.post("/quarantine", req)?),
     }
 }
 
@@ -199,20 +141,7 @@ pub(super) fn unquarantine(
         RemoteTarget::Controller(c) => {
             out_fmt.present(&c.connect_controller()?.shield_unquarantine(principal_id)?)
         }
-        RemoteTarget::Console {
-            origin,
-            cookie,
-            csrf,
-        } => {
-            let val = console_post(
-                &origin,
-                "/console/api/admin/shield/unquarantine",
-                cookie.as_deref(),
-                csrf.as_deref(),
-                req,
-            )?;
-            out_fmt.present(&val)
-        }
+        RemoteTarget::Console(ep) => out_fmt.present(&ep.post("/unquarantine", req)?),
     }
 }
 
@@ -225,20 +154,7 @@ pub(super) fn worm_seal(
         RemoteTarget::Controller(c) => {
             out_fmt.present(&c.connect_controller()?.shield_seal_worm(req)?)
         }
-        RemoteTarget::Console {
-            origin,
-            cookie,
-            csrf,
-        } => {
-            let val = console_post(
-                &origin,
-                "/console/api/admin/shield/worm/seal",
-                cookie.as_deref(),
-                csrf.as_deref(),
-                req,
-            )?;
-            out_fmt.present(&val)
-        }
+        RemoteTarget::Console(ep) => out_fmt.present(&ep.post("/worm/seal", req)?),
     }
 }
 
@@ -251,19 +167,6 @@ pub(super) fn worm_restore(
         RemoteTarget::Controller(c) => {
             out_fmt.present(&c.connect_controller()?.shield_restore_worm(req)?)
         }
-        RemoteTarget::Console {
-            origin,
-            cookie,
-            csrf,
-        } => {
-            let val = console_post(
-                &origin,
-                "/console/api/admin/shield/worm/restore",
-                cookie.as_deref(),
-                csrf.as_deref(),
-                req,
-            )?;
-            out_fmt.present(&val)
-        }
+        RemoteTarget::Console(ep) => out_fmt.present(&ep.post("/worm/restore", req)?),
     }
 }

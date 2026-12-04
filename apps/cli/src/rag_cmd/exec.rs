@@ -1,7 +1,7 @@
 //! Execution backends (Console HTTP and local offline `volume::Store`) for `gamja rag ...`.
 
 use super::parse::{ParsedRagCommand, RagAction};
-use crate::branch::http::{RagBackend, console_get, console_post, encode_query_component};
+use crate::branch::http::{CliTarget, encode_query_component};
 use contracts::auto_rag::{
     AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX,
     AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, AutoRagStatusReply, CreateAutoRagPolicyReq,
@@ -18,95 +18,43 @@ const EXTENT_TAG: u8 = 1;
 pub(super) fn execute(cmd: ParsedRagCommand) -> Result<()> {
     let format = cmd.format;
     match (cmd.backend.open_rag_backend()?, cmd.action) {
-        (RagBackend::Local(store), RagAction::Create(req)) => {
+        (CliTarget::Local(store), RagAction::Create(req)) => {
             format.present(&local_upsert_policy(&store, *req)?)
         }
-        (
-            RagBackend::Console {
-                origin,
-                prefix,
-                cookie,
-                csrf,
-            },
-            RagAction::Create(req),
-        ) => {
-            let val = console_post(
-                &origin,
-                &format!("{prefix}/create"),
-                cookie.as_deref(),
-                csrf.as_deref(),
-                &req,
-            )?;
-            format.present(&val)
+        (CliTarget::Console(ep), RagAction::Create(req)) => {
+            format.present(&ep.post("/create", &req)?)
         }
-        (RagBackend::Local(store), RagAction::List { bucket }) => {
+        (CliTarget::Local(store), RagAction::List { bucket }) => {
             let mut policies = local_list_statuses(&store)?;
             if let Some(b) = bucket.as_deref() {
                 policies.retain(|p| p.policy.source_bucket == b);
             }
             format.present(&json!({ "policies": policies }))
         }
-        (
-            RagBackend::Console {
-                origin,
-                prefix,
-                cookie,
-                csrf,
-            },
-            RagAction::List { bucket },
-        ) => {
-            let path = match &bucket {
-                Some(b) => format!("{prefix}?bucket={}", encode_query_component(b)),
-                None => prefix.to_owned(),
+        (CliTarget::Console(ep), RagAction::List { bucket }) => {
+            let suffix = match &bucket {
+                Some(b) => format!("?bucket={}", encode_query_component(b)),
+                None => String::new(),
             };
-            let val = console_get(&origin, &path, cookie.as_deref(), csrf.as_deref())?;
-            format.present(&val)
+            format.present(&ep.get(&suffix)?)
         }
-        (RagBackend::Local(store), RagAction::Status { policy_id }) => {
+        (CliTarget::Local(store), RagAction::Status { policy_id }) => {
             format.present(&local_get_status(&store, &policy_id)?)
         }
-        (
-            RagBackend::Console {
-                origin,
-                prefix,
-                cookie,
-                csrf,
-            },
-            RagAction::Status { policy_id },
-        ) => {
-            let val = console_get(
-                &origin,
-                &format!("{prefix}/{}", encode_query_component(&policy_id)),
-                cookie.as_deref(),
-                csrf.as_deref(),
-            )?;
-            format.present(&val)
+        (CliTarget::Console(ep), RagAction::Status { policy_id }) => {
+            format.present(&ep.get(&format!("/{}", encode_query_component(&policy_id)))?)
         }
-        (RagBackend::Local(store), RagAction::Delete { policy_id }) => {
+        (CliTarget::Local(store), RagAction::Delete { policy_id }) => {
             local_delete_policy(&store, &policy_id)?;
             format.present(&json!({
                 "deleted": true,
                 "policy_id": policy_id,
             }))
         }
-        (
-            RagBackend::Console {
-                origin,
-                prefix,
-                cookie,
-                csrf,
-            },
-            RagAction::Delete { policy_id },
-        ) => {
-            let val = console_post(
-                &origin,
-                &format!("{prefix}/{}/delete", encode_query_component(&policy_id)),
-                cookie.as_deref(),
-                csrf.as_deref(),
-                &json!({}),
-            )?;
-            format.present(&val)
-        }
+        (CliTarget::Console(ep), RagAction::Delete { policy_id }) => format.present(&ep.post(
+            &format!("/{}/delete", encode_query_component(&policy_id)),
+            &json!({}),
+        )?),
     }
 }
 

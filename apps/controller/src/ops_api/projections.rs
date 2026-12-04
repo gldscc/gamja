@@ -1,8 +1,7 @@
 use super::{OPS_ADMIN_ROLES, OPS_READ_ROLES};
 use crate::{
     api::{
-        error_response, ok_json, ok_json_arcs, parse_json, parse_optional_json,
-        propose_error_response, require_roles, run_blocking,
+        error_response, ok_json, ok_json_arcs, propose_error_response, require_roles, run_blocking,
     },
     consensus::ConsensusEngine,
     svc::projection::ProjectionService,
@@ -10,7 +9,10 @@ use crate::{
 use contracts::unified_view::{CreateProjectionReq, DeleteProjectionReq, ProjectionId};
 use serde::Deserialize;
 use std::sync::Arc;
-use transport::{ControllerHttpRequest, ControllerHttpResponse};
+use transport::{
+    ControllerHttpRequest, ControllerHttpResponse,
+    http_json::{parse_json_body, parse_optional_json_body},
+};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,9 +40,9 @@ pub(super) async fn handle_projection_request(
             if let Err(resp) = require_roles(Some(&peer), OPS_READ_ROLES) {
                 return resp;
             }
-            let body: ProjectionListRequest = match parse_optional_json(&req.body) {
+            let body: ProjectionListRequest = match parse_optional_json_body(&req.body) {
                 Ok(v) => v,
-                Err(resp) => return resp,
+                Err(err) => return error_response(err),
             };
             let consensus = Arc::clone(consensus);
             run_blocking("projection list worker failed", move || {
@@ -64,9 +66,9 @@ pub(super) async fn handle_projection_request(
             if let Err(resp) = require_roles(Some(&peer), OPS_READ_ROLES) {
                 return resp;
             }
-            let body: ProjectionGetRequest = match parse_json(&req.body) {
+            let body: ProjectionGetRequest = match parse_json_body(&req.body) {
                 Ok(v) => v,
-                Err(resp) => return resp,
+                Err(err) => return error_response(err),
             };
             let consensus = Arc::clone(consensus);
             run_blocking("projection get worker failed", move || {
@@ -85,9 +87,9 @@ pub(super) async fn handle_projection_request(
             if let Err(resp) = require_roles(Some(&peer), OPS_ADMIN_ROLES) {
                 return resp;
             }
-            let body: CreateProjectionReq = match parse_json(&req.body) {
+            let body: CreateProjectionReq = match parse_json_body(&req.body) {
                 Ok(v) => v,
-                Err(resp) => return resp,
+                Err(err) => return error_response(err),
             };
             if let Err(err) = consensus.require_leader() {
                 return propose_error_response(err);
@@ -109,9 +111,9 @@ pub(super) async fn handle_projection_request(
             if let Err(resp) = require_roles(Some(&peer), OPS_ADMIN_ROLES) {
                 return resp;
             }
-            let body: DeleteProjectionReq = match parse_json(&req.body) {
+            let body: DeleteProjectionReq = match parse_json_body(&req.body) {
                 Ok(v) => v,
-                Err(resp) => return resp,
+                Err(err) => return error_response(err),
             };
             if let Err(err) = consensus.require_leader() {
                 return propose_error_response(err);

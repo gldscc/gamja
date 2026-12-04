@@ -69,19 +69,41 @@ pub fn non_empty_text(value: &str, max_bytes: usize, err: &'static str) -> Resul
     validate_no_control_chars(value, max_bytes, err)
 }
 
-/// Validate an ASCII identifier (`1..=max_bytes`, `[A-Za-z0-9._-]`, neither `"."` nor `".."`).
-pub fn validate_identifier(id: &str, max_bytes: usize, err: &'static str) -> Result<()> {
-    if id.is_empty()
+/// Validate that `value` has non-whitespace content, byte length `<= max_bytes`, and no control characters.
+pub fn non_empty_trimmed_text(value: &str, max_bytes: usize, err: &'static str) -> Result<()> {
+    if value.trim().is_empty() {
+        return Err(Error::InvalidArgument(err.into()));
+    }
+    validate_no_control_chars(value, max_bytes, err)
+}
+
+/// Validate an ASCII identifier (`min_bytes..=max_bytes`, `[A-Za-z0-9._-]` plus `extra_allowed`
+/// ASCII bytes, neither `"."` nor `".."`).
+pub fn validate_identifier_with(
+    id: &str,
+    min_bytes: usize,
+    max_bytes: usize,
+    extra_allowed: &[u8],
+    err: &'static str,
+) -> Result<()> {
+    if id.len() < min_bytes
         || id.len() > max_bytes
         || id == "."
         || id == ".."
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        || !id.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'.' | b'_' | b'-')
+                || extra_allowed.contains(&b)
+        })
     {
         return Err(Error::InvalidArgument(err.into()));
     }
     Ok(())
+}
+
+/// Validate an ASCII identifier (`1..=max_bytes`, `[A-Za-z0-9._-]`, neither `"."` nor `".."`).
+pub fn validate_identifier(id: &str, max_bytes: usize, err: &'static str) -> Result<()> {
+    validate_identifier_with(id, 1, max_bytes, b"", err)
 }
 
 /// Validate a standard `1..=128`-byte URL path segment or resource identifier.
@@ -108,6 +130,12 @@ pub fn object_key(key: &str, err: &'static str) -> Result<()> {
         return Err(Error::InvalidArgument(err.into()));
     }
     Ok(())
+}
+
+/// Validate a canonical object key (`1..=4096` bytes, no control characters, and no `".."` segment).
+pub fn validate_object_key(key: &str) -> Result<()> {
+    non_empty_text(key, MAX_OBJECT_KEY_BYTES, "invalid object key")?;
+    object_key(key, "invalid object key")
 }
 
 /// Validate a shared POSIX-backed object key (`1..=4096` bytes total, each `/`-separated
@@ -140,6 +168,11 @@ pub fn validate_bucket_label(bucket: &str, err: &'static str) -> Result<()> {
         return Err(Error::InvalidArgument(err.into()));
     }
     Ok(())
+}
+
+/// Validate a canonical S3-compatible bucket name (`1..=63` ASCII `[a-z0-9.-]`).
+pub fn validate_bucket_name(bucket: &str) -> Result<()> {
+    validate_bucket_label(bucket, "invalid bucket name")
 }
 
 /// Validate a source bucket identifier (`1..=max_bytes`, no `'/'`, no control characters).
@@ -203,6 +236,49 @@ pub fn validate_branch_id(s: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn ensure_finite_f32(value: f32) -> Result<f32> {
+    if !value.is_finite() {
+        return Err(Error::InvalidArgument(
+            "vector elements must be finite f32 numbers".into(),
+        ));
+    }
+    Ok(value)
+}
+
+/// Parse a JSON array slice into a dense `Vec<f32>`, rejecting non-numeric or non-finite values
+/// (including `f64` values that overflow `f32`, such as `1e39`).
+pub fn parse_f32_json_array(arr: &[serde_json::Value]) -> Result<Vec<f32>> {
+    arr.iter()
+        .map(|x| {
+            let f = x.as_f64().ok_or(Error::InvalidArgument(
+                "vector elements must be numbers".into(),
+            ))?;
+            ensure_finite_f32(f as f32)
+        })
+        .collect()
+}
+
+/// Parse a dense `Vec<f32>` from either a JSON array (`"[1.0, 2.0]"`) or a comma-separated list
+/// (`"1.0,2.0"`), rejecting non-finite `f32` values (`NaN`, `inf`, `1e39`, etc.).
+pub fn parse_f32_vec(raw: &str) -> Result<Vec<f32>> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('[') {
+        let arr: Vec<serde_json::Value> = serde_json::from_str(trimmed)
+            .map_err(|e| Error::invalid_input("invalid JSON dense vector", e))?;
+        return parse_f32_json_array(&arr);
+    }
+    trimmed
+        .split(',')
+        .map(|s| {
+            let v = s
+                .trim()
+                .parse::<f32>()
+                .map_err(|e| Error::invalid_input("invalid float in dense vector", e))?;
+            ensure_finite_f32(v)
+        })
+        .collect()
 }
 
 /// Zero-allocation serde marker that rejects any unconsumed keys after `#[serde(flatten)]`.
@@ -319,5 +395,36 @@ mod tests {
         assert!(oci_repo("a/../b").is_err());
         assert!(oci_repo("Team/App").is_err());
         assert!(oci_repo(&"r".repeat(256)).is_err());
+
+        assert!(validate_bucket_name("my-bucket.1").is_ok());
+        assert!(validate_bucket_name("Upper").is_err());
+        assert!(validate_object_key("dir/file.txt").is_ok());
+        assert!(validate_object_key("dir/../secret").is_err());
+        assert!(validate_object_key("bad\nkey").is_err());
+    }
+
+    #[test]
+    fn parse_f32_vec_and_json_array_reject_non_finite_values() {
+        assert_eq!(parse_f32_vec("1.0, -2.5, 3").unwrap(), vec![1.0, -2.5, 3.0]);
+        assert_eq!(parse_f32_vec("[0.5, 1.25]").unwrap(), vec![0.5, 1.25]);
+        assert_eq!(
+            parse_f32_json_array(&[serde_json::json!(1.0), serde_json::json!(-0.25)]).unwrap(),
+            vec![1.0, -0.25]
+        );
+
+        for bad in ["1e39", "[1e39]", "1.0, -1e39", "NaN", "inf", "-inf", "abc"] {
+            assert!(
+                matches!(parse_f32_vec(bad), Err(Error::InvalidArgument(_))),
+                "expected InvalidArgument for {bad}"
+            );
+        }
+        assert!(matches!(
+            parse_f32_json_array(&[serde_json::json!(1e39)]),
+            Err(Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            parse_f32_json_array(&[serde_json::json!("not-a-number")]),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 }

@@ -5,12 +5,14 @@
 //! (denying cross-tenant access with `403 Forbidden`), and ALWAYS masks `api_key`.
 
 use crate::{
-    autorag_ops::{AutoRagCatalogService, AutoRagReplayReply, validate_policy_id},
+    autorag_ops::{AutoRagCatalogService, AutoRagReplayReply},
     router::user::UserHttpAuth,
     shared::auth_gate::check_owner_or_admin,
     user_ops::{ApiResult, UserApiError, UserOpsService},
 };
-use contracts::auto_rag::{AutoRagDlqEntry, AutoRagStatusReply, CreateAutoRagPolicyReq};
+use contracts::auto_rag::{
+    AutoRagDlqEntry, AutoRagStatusReply, CreateAutoRagPolicyReq, validate_policy_id,
+};
 
 impl UserOpsService {
     pub(crate) fn autorag_catalog(&self) -> &AutoRagCatalogService {

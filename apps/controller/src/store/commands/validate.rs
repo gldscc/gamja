@@ -1,4 +1,4 @@
-use contracts::{auto_rag::MAX_AUTO_RAG_ID_BYTES, controller::AdminOpKind};
+use contracts::{auto_rag::validate_policy_id, controller::AdminOpKind};
 use model::Result;
 use std::fmt;
 
@@ -9,17 +9,7 @@ use super::{
 
 /// Validate an Auto-RAG identifier (`policy_id` or `entry_id`).
 pub(in crate::store) fn validate_autorag_id(id: &str) -> std::result::Result<(), &'static str> {
-    if id.is_empty()
-        || id.len() > MAX_AUTO_RAG_ID_BYTES
-        || id == "."
-        || id == ".."
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err("invalid Auto-RAG policy_id");
-    }
-    Ok(())
+    validate_policy_id(id).map_err(|_| "invalid Auto-RAG policy_id")
 }
 
 impl ControllerCommand {

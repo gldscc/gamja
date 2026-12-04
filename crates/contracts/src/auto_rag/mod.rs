@@ -12,8 +12,8 @@ use crate::{
     serde_defaults::default_true,
     table::{MAX_VECTOR_DIMENSION, TableName},
     validation::{
-        MAX_OBJECT_KEY_BYTES, non_empty_text, validate_identifier, validate_no_control_chars,
-        validate_source_bucket,
+        MAX_OBJECT_KEY_BYTES, non_empty_text, validate_bucket_name, validate_identifier,
+        validate_no_control_chars, validate_object_key,
     },
 };
 use model::{Error, Result};
@@ -70,16 +70,17 @@ const fn default_max_object_bytes() -> u64 {
     DEFAULT_MAX_BYTES
 }
 
+/// Validate an Auto-RAG policy identifier (`1..=128` ASCII `[A-Za-z0-9._-]`, excluding `.` and `..`).
+pub fn validate_policy_id(policy_id: &str) -> Result<()> {
+    validate_identifier(
+        policy_id,
+        MAX_AUTO_RAG_ID_BYTES,
+        "invalid Auto-RAG policy_id",
+    )
+}
+
 fn validate_rag_id(id: &str, err: &'static str) -> Result<()> {
     validate_identifier(id, MAX_AUTO_RAG_ID_BYTES, err)
-}
-
-fn validate_bucket_name(bucket: &str) -> Result<()> {
-    validate_source_bucket(bucket, 256, "invalid Auto-RAG source_bucket")
-}
-
-fn validate_object_key(key: &str) -> Result<()> {
-    non_empty_text(key, MAX_OBJECT_KEY_BYTES, "invalid Auto-RAG object_key")
 }
 
 /// Optional external HTTP embedding service configuration with SSRF validation and zeroized secret.
@@ -175,7 +176,7 @@ pub struct AutoRagPolicy {
 impl AutoRagPolicy {
     /// Validate policy bounds, target identifiers, chunk overlap, and embedder SSRF safety.
     pub fn validate(&self) -> Result<()> {
-        validate_rag_id(&self.policy_id, "invalid Auto-RAG policy_id")?;
+        validate_policy_id(&self.policy_id)?;
         validate_bucket_name(&self.source_bucket)?;
         validate_no_control_chars(
             &self.prefix_filter,

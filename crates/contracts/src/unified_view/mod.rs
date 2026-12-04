@@ -50,19 +50,11 @@ impl ProjectionId {
 
     /// Validate a candidate projection identifier without allocating.
     pub fn validate_str(s: &str) -> Result<()> {
-        if s.is_empty()
-            || s.len() > MAX_PROJECTION_ID_BYTES
-            || s == "."
-            || s == ".."
-            || !s
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        {
-            return Err(Error::InvalidArgument(
-                "projection_id must be 1..=128 ASCII [a-zA-Z0-9._-] bytes".into(),
-            ));
-        }
-        Ok(())
+        crate::validation::validate_identifier(
+            s,
+            MAX_PROJECTION_ID_BYTES,
+            "projection_id must be 1..=128 ASCII [a-zA-Z0-9._-] bytes",
+        )
     }
 
     /// Borrow the raw projection identifier string.

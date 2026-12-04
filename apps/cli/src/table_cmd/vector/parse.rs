@@ -4,9 +4,13 @@ use super::specs::{
     parse_dense_spec, parse_key_attr, parse_multivec_spec, parse_payload_spec, parse_sparse_spec,
 };
 use crate::ArgCursor;
-use contracts::table::{
-    AttributeType, FusionStrategy, HybridQueryReq, KeyAttribute, KeySchema, MultiVectorQueryReq,
-    PayloadPredicate, ProvisionedThroughput, TableId, TableName, TableSchema,
+use contracts::{
+    table::{
+        AttributeType, FusionStrategy, HybridQueryReq, KeyAttribute, KeySchema,
+        MultiVectorQueryReq, PayloadPredicate, ProvisionedThroughput, TableId, TableName,
+        TableSchema,
+    },
+    validation::{parse_f32_json_array, parse_f32_vec},
 };
 use model::{Error, Result};
 use std::ffi::OsString;
@@ -256,22 +260,6 @@ pub(in crate::table_cmd) fn build_multivec_query_req(
     Ok(req)
 }
 
-fn parse_f32_vec(raw: &str) -> Result<Vec<f32>> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('[') {
-        return serde_json::from_str(trimmed)
-            .map_err(|e| Error::invalid_input("invalid JSON dense vector", e));
-    }
-    trimmed
-        .split(',')
-        .map(|s| {
-            s.trim()
-                .parse::<f32>()
-                .map_err(|e| Error::invalid_input("invalid float in dense vector", e))
-        })
-        .collect()
-}
-
 fn parse_sparse_vec(raw: &str) -> Result<Vec<(u32, f32)>> {
     let trimmed = raw.trim();
     if trimmed.starts_with('[') {
@@ -300,8 +288,9 @@ fn parse_sparse_vec(raw: &str) -> Result<Vec<(u32, f32)>> {
 fn parse_multivec_matrix(raw: &str) -> Result<Vec<Vec<f32>>> {
     let trimmed = raw.trim();
     if trimmed.starts_with('[') {
-        return serde_json::from_str(trimmed)
-            .map_err(|e| Error::invalid_input("invalid JSON multi-vector matrix", e));
+        let rows: Vec<Vec<serde_json::Value>> = serde_json::from_str(trimmed)
+            .map_err(|e| Error::invalid_input("invalid JSON multi-vector matrix", e))?;
+        return rows.iter().map(|r| parse_f32_json_array(r)).collect();
     }
     trimmed.split(';').map(parse_f32_vec).collect()
 }

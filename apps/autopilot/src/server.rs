@@ -6,7 +6,7 @@ use crate::service::{
 };
 use autopilot::SecretString;
 use bytes::Bytes;
-use contracts::validation::{MAX_IDENTIFIER_BYTES, trim_non_empty_max_len, validate_identifier};
+use contracts::validation::{MAX_IDENTIFIER_BYTES, trim_non_empty_max_len, validate_segment_id};
 use http::{Method, Request, Response, StatusCode};
 use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
@@ -219,8 +219,4 @@ fn resolve_actor(body_actor: Option<String>, header_actor: Option<String>) -> St
         .map(str::to_owned)
         .or(header_actor)
         .unwrap_or_else(|| "autopilot-operator".to_owned())
-}
-
-fn validate_segment_id(id: &str) -> Result<()> {
-    validate_identifier(id, MAX_IDENTIFIER_BYTES, "invalid approval card identifier")
 }

@@ -13,7 +13,7 @@ use contracts::{
     StateStore,
     auto_rag::{
         AutoRagDlqEntry, AutoRagPolicy, AutoRagStats, AutoRagStatusReply, CreateAutoRagPolicyReq,
-        MAX_AUTO_RAG_ID_BYTES,
+        validate_policy_id,
     },
 };
 use model::{Error, Result};
@@ -82,20 +82,6 @@ pub(crate) fn parse_upsert_autorag_payload(body_bytes: &[u8]) -> Result<CreateAu
     };
     req.validate()?;
     Ok(req)
-}
-
-pub(crate) fn validate_policy_id(policy_id: &str) -> Result<()> {
-    if policy_id.is_empty()
-        || policy_id.len() > MAX_AUTO_RAG_ID_BYTES
-        || policy_id == "."
-        || policy_id == ".."
-        || !policy_id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(Error::InvalidArgument("invalid Auto-RAG policy_id".into()));
-    }
-    Ok(())
 }
 
 /// Persistence port for [`AutoRagCatalogService`].
