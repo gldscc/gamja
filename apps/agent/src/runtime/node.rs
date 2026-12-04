@@ -1,6 +1,7 @@
 use super::{
     admin::AgentAdminService, capture, maintenance::ActiveMaintenanceTracker,
-    shield::AgentShieldRuntime, telemetry::AgentTelemetryEngine, tree::TreeSyncState,
+    quota::AgentQuotaRuntime, shield::AgentShieldRuntime, telemetry::AgentTelemetryEngine,
+    tree::TreeSyncState,
 };
 use crate::{
     block::BlockHandle,
@@ -47,6 +48,7 @@ pub(super) struct DataPlaneHandles {
     pub(super) root_files: Option<Arc<pool::Files>>,
     pub(super) block_handle: Option<BlockHandle>,
     pub(super) table_runtime: Option<Arc<TableRuntime>>,
+    pub(super) quota: Arc<AgentQuotaRuntime>,
     pub(super) shield: Arc<AgentShieldRuntime>,
     pub(super) replication: Option<Arc<ReplicationCluster>>,
 }
@@ -186,6 +188,14 @@ impl AgentNode {
 
     pub fn shield_runtime(&self) -> &Arc<AgentShieldRuntime> {
         &self.data.shield
+    }
+
+    pub fn quota_enforcer(&self) -> &Arc<pool::QuotaEnforcer> {
+        self.data.quota.enforcer()
+    }
+
+    pub fn quota_runtime(&self) -> &Arc<AgentQuotaRuntime> {
+        &self.data.quota
     }
 
     pub fn subscribe_shield_events(

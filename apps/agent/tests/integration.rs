@@ -6,6 +6,8 @@
 )]
 #[path = "integration/asymmetric_replication.rs"]
 mod asymmetric_replication;
+#[path = "integration/quota_enforcement.rs"]
+mod quota_enforcement;
 #[path = "integration/runtime_features.rs"]
 mod runtime_features;
 #[path = "integration/shared_approval.rs"]

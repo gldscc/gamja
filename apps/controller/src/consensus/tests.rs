@@ -156,6 +156,7 @@ fn test_config(
         failover_grace_ms: DEFAULT_FAILOVER_GRACE_MS,
         failover_check_interval_ms: DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
         state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
+        allow_loopback_hooks: false,
     }
 }
 

@@ -50,6 +50,73 @@ fn quota_enforcer_tracks_usage_decisions_and_token_buckets() -> Result<()> {
 }
 
 #[test]
+fn quota_enforcer_sync_rules_headroom_and_removal_preserve_counters() -> Result<()> {
+    let enforcer = QuotaEnforcer::new();
+    assert!(!enforcer.has_rules());
+
+    let s_bucket = QuotaScope::bucket("analytics");
+    let s_tenant = QuotaScope::tenant("acme");
+    let rule_1k = QuotaRule {
+        soft_bytes: Some(600),
+        hard_bytes: Some(1_000),
+        max_iops: Some(2),
+        max_bandwidth_bps: None,
+        warn_at_pct: 80,
+    };
+    enforcer.sync_rules(
+        &[(s_bucket.clone(), rule_1k), (s_tenant.clone(), rule_1k)],
+        0,
+    )?;
+    assert!(enforcer.has_rules() && enforcer.has_scope(&s_bucket) && enforcer.has_scope(&s_tenant));
+
+    enforcer.apply_usage_delta(&s_bucket, 700, 700)?;
+    assert_eq!(enforcer.headroom_bytes(&s_bucket, 0), Some(300));
+    assert_eq!(enforcer.headroom_bytes(&s_bucket, 200), Some(500));
+
+    // Exhaust IOPS tokens on s_bucket; syncing the same max_iops must NOT reset the bucket.
+    assert!(enforcer.admit_write(&s_bucket, 0, 0, 0, 0)?.is_allowed());
+    assert!(enforcer.admit_write(&s_bucket, 0, 0, 0, 0)?.is_allowed());
+    assert!(!enforcer.admit_write(&s_bucket, 0, 0, 0, 0)?.is_allowed());
+
+    // Invalid rule snapshot must fail closed without mutating existing rules or counters.
+    let bad = QuotaRule {
+        soft_bytes: Some(2_000),
+        hard_bytes: Some(1_000),
+        max_iops: None,
+        max_bandwidth_bps: None,
+        warn_at_pct: 80,
+    };
+    assert!(enforcer.sync_rules(&[(s_bucket.clone(), bad)], 10).is_err());
+    assert_eq!(enforcer.usage(&s_bucket)?.logical_bytes, 700);
+    assert!(enforcer.has_scope(&s_tenant));
+
+    // Raise hard_bytes on s_bucket and lift s_tenant completely.
+    let raised = QuotaRule {
+        hard_bytes: Some(2_000),
+        ..rule_1k
+    };
+    enforcer.sync_rules(&[(s_bucket.clone(), raised)], 0)?;
+    assert_eq!(enforcer.usage(&s_bucket)?.logical_bytes, 700);
+    assert_eq!(enforcer.headroom_bytes(&s_bucket, 0), Some(1_300));
+    assert!(!enforcer.has_scope(&s_tenant));
+    // Unchanged max_iops token bucket stays depleted at t=0 until time advances.
+    assert!(!enforcer.admit_write(&s_bucket, 0, 0, 0, 0)?.is_allowed());
+    assert!(
+        enforcer
+            .admit_write(&s_bucket, 0, 0, 0, 1_000)?
+            .is_allowed()
+    );
+
+    // Seed explicit usage & remove rule.
+    assert!(enforcer.set_usage(&s_bucket, 400, 400));
+    assert_eq!(enforcer.usage(&s_bucket)?.logical_bytes, 400);
+    assert!(enforcer.remove_rule(&s_bucket));
+    assert!(!enforcer.has_rules());
+    assert!(enforcer.try_apply_usage_delta(&s_bucket, 10, 10).is_none());
+    Ok(())
+}
+
+#[test]
 fn ilm_evaluator_skips_internal_prefixes_and_orders_deterministically() {
     let rules = vec![
         IlmRule {

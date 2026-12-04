@@ -404,6 +404,25 @@ impl QuotaRule<u64> {
         }
         Ok(())
     }
+
+    /// Convert a concrete wire quota rule into a pool enforcement rule.
+    ///
+    /// Zero-valued byte or rate fields represent unbounded limits (`None`).
+    /// `warn_at_pct == 0` is normalized to `100` so soft-limit warnings trigger
+    /// upon reaching `soft_bytes` (or `hard_bytes` if `soft_bytes == 0`).
+    pub fn to_pool_rule(&self) -> QuotaRule<Option<u64>> {
+        QuotaRule {
+            soft_bytes: (self.soft_bytes > 0).then_some(self.soft_bytes),
+            hard_bytes: (self.hard_bytes > 0).then_some(self.hard_bytes),
+            max_iops: (self.max_iops > 0).then_some(self.max_iops),
+            max_bandwidth_bps: (self.max_bandwidth_bps > 0).then_some(self.max_bandwidth_bps),
+            warn_at_pct: if self.warn_at_pct == 0 {
+                100
+            } else {
+                self.warn_at_pct.min(100)
+            },
+        }
+    }
 }
 
 /// Per-tenant capacity, IOPS, and bandwidth enforcement quota.
@@ -620,6 +639,39 @@ mod tests {
             serde_json::from_value::<QuotaRule>(serde_json::to_value(rule).unwrap()).unwrap(),
             rule
         );
+
+        let mapped = quota.limits.to_pool_rule();
+        assert_eq!(
+            mapped,
+            QuotaRule {
+                soft_bytes: Some(100),
+                hard_bytes: Some(200),
+                max_iops: Some(500),
+                max_bandwidth_bps: Some(10_000_000),
+                warn_at_pct: 80,
+            }
+        );
+        assert!(mapped.validate().is_ok());
+
+        let unbounded = QuotaRule::<u64> {
+            soft_bytes: 0,
+            hard_bytes: 0,
+            max_iops: 0,
+            max_bandwidth_bps: 0,
+            warn_at_pct: 0,
+        }
+        .to_pool_rule();
+        assert_eq!(
+            unbounded,
+            QuotaRule {
+                soft_bytes: None,
+                hard_bytes: None,
+                max_iops: None,
+                max_bandwidth_bps: None,
+                warn_at_pct: 100,
+            }
+        );
+        assert!(unbounded.validate().is_ok());
 
         let policy = IlmPolicy {
             policy_id: "default-ilm".into(),

@@ -8,7 +8,7 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -76,6 +76,7 @@ struct ScopeEntry {
 /// Thread-safe per-tenant/bucket/volume quota tracker and atomic rate-limiter.
 pub struct QuotaEnforcer {
     scopes: RwLock<BTreeMap<QuotaScope, Arc<ScopeEntry>>>,
+    rule_count: AtomicUsize,
 }
 
 impl Default for QuotaEnforcer {
@@ -88,7 +89,29 @@ impl QuotaEnforcer {
     pub fn new() -> Self {
         Self {
             scopes: RwLock::new(BTreeMap::new()),
+            rule_count: AtomicUsize::new(0),
         }
+    }
+
+    /// Lock-free check indicating whether at least one quota rule is currently installed.
+    #[inline]
+    pub fn has_rules(&self) -> bool {
+        self.rule_count.load(Ordering::Acquire) > 0
+    }
+
+    /// Return whether a quota rule is currently installed for `scope`.
+    pub fn has_scope(&self, scope: &QuotaScope) -> bool {
+        self.scopes.read().contains_key(scope)
+    }
+
+    /// Return the currently installed [`QuotaRule`] for `scope`, if any.
+    pub fn rule(&self, scope: &QuotaScope) -> Option<QuotaRule> {
+        self.scopes.read().get(scope).map(|entry| entry.rule)
+    }
+
+    /// Return all currently active quota scopes in deterministic order.
+    pub fn active_scopes(&self) -> Vec<QuotaScope> {
+        self.scopes.read().keys().cloned().collect()
     }
 
     /// Install or update the [`QuotaRule`] for `scope`, preserving existing byte counters.
@@ -120,7 +143,103 @@ impl QuotaEnforcer {
                 bw_bucket,
             }),
         );
+        self.rule_count.store(map.len(), Ordering::Release);
         Ok(())
+    }
+
+    /// Remove the quota rule for `scope`, returning `true` if a rule was present.
+    pub fn remove_rule(&self, scope: &QuotaScope) -> bool {
+        let mut map = self.scopes.write();
+        let removed = map.remove(scope).is_some();
+        if removed {
+            self.rule_count.store(map.len(), Ordering::Release);
+        }
+        removed
+    }
+
+    /// Atomically replace the active rule set with `rules`, preserving existing byte counters
+    /// and unchanged rate-limit buckets for retained scopes. Fails closed without mutating
+    /// existing rules if any incoming rule fails validation.
+    pub fn sync_rules(&self, rules: &[(QuotaScope, QuotaRule)], now_ms: u64) -> Result<()> {
+        for (_, rule) in rules {
+            rule.validate()?;
+        }
+        let mut prepared = Vec::with_capacity(rules.len());
+        for (scope, rule) in rules {
+            let iops_bucket = rule
+                .max_iops
+                .map(|r| AtomicTokenBucket::new(r, now_ms).map(Arc::new))
+                .transpose()?;
+            let bw_bucket = rule
+                .max_bandwidth_bps
+                .map(|r| AtomicTokenBucket::new(r, now_ms).map(Arc::new))
+                .transpose()?;
+            prepared.push((scope.clone(), *rule, iops_bucket, bw_bucket));
+        }
+
+        let mut map = self.scopes.write();
+        let mut next = BTreeMap::new();
+        for (scope, rule, fresh_iops, fresh_bw) in prepared {
+            let entry = if let Some(prev) = map.get(&scope) {
+                let iops_bucket = if prev.rule.max_iops == rule.max_iops {
+                    prev.iops_bucket.clone()
+                } else {
+                    fresh_iops
+                };
+                let bw_bucket = if prev.rule.max_bandwidth_bps == rule.max_bandwidth_bps {
+                    prev.bw_bucket.clone()
+                } else {
+                    fresh_bw
+                };
+                Arc::new(ScopeEntry {
+                    rule,
+                    logical_bytes: AtomicU64::new(prev.logical_bytes.load(Ordering::Acquire)),
+                    physical_bytes: AtomicU64::new(prev.physical_bytes.load(Ordering::Acquire)),
+                    iops_bucket,
+                    bw_bucket,
+                })
+            } else {
+                Arc::new(ScopeEntry {
+                    rule,
+                    logical_bytes: AtomicU64::new(0),
+                    physical_bytes: AtomicU64::new(0),
+                    iops_bucket: fresh_iops,
+                    bw_bucket: fresh_bw,
+                })
+            };
+            next.insert(scope, entry);
+        }
+        self.rule_count.store(next.len(), Ordering::Release);
+        *map = next;
+        Ok(())
+    }
+
+    /// Initialize or overwrite usage counters for an existing `scope`.
+    /// Returns `false` if `scope` has no active rule.
+    pub fn set_usage(&self, scope: &QuotaScope, logical_bytes: u64, physical_bytes: u64) -> bool {
+        let map = self.scopes.read();
+        let Some(entry) = map.get(scope) else {
+            return false;
+        };
+        entry.logical_bytes.store(logical_bytes, Ordering::Release);
+        entry
+            .physical_bytes
+            .store(physical_bytes, Ordering::Release);
+        true
+    }
+
+    /// Return the maximum payload bytes a write replacing `reclaim_bytes` can commit without
+    /// exceeding `hard_bytes` for `scope`, or `None` if `scope` has no hard byte cap.
+    pub fn headroom_bytes(&self, scope: &QuotaScope, reclaim_bytes: u64) -> Option<u64> {
+        let map = self.scopes.read();
+        let entry = map.get(scope)?;
+        let hard = entry.rule.hard_bytes?;
+        let current = entry
+            .logical_bytes
+            .load(Ordering::Acquire)
+            .max(entry.physical_bytes.load(Ordering::Acquire));
+        let effective = current.saturating_sub(reclaim_bytes);
+        Some(hard.saturating_sub(effective))
     }
 
     pub fn usage(&self, scope: &QuotaScope) -> Result<QuotaUsage> {
@@ -145,6 +264,24 @@ impl QuotaEnforcer {
         let logical = apply_signed_delta(&entry.logical_bytes, logical_delta);
         let physical = apply_signed_delta(&entry.physical_bytes, physical_delta);
         Ok(QuotaUsage {
+            logical_bytes: logical,
+            physical_bytes: physical,
+        })
+    }
+
+    /// Best-effort variant of [`Self::apply_usage_delta`] returning `None` if `scope` was
+    /// concurrently removed by a rule sync.
+    pub fn try_apply_usage_delta(
+        &self,
+        scope: &QuotaScope,
+        logical_delta: i64,
+        physical_delta: i64,
+    ) -> Option<QuotaUsage> {
+        let map = self.scopes.read();
+        let entry = map.get(scope)?;
+        let logical = apply_signed_delta(&entry.logical_bytes, logical_delta);
+        let physical = apply_signed_delta(&entry.physical_bytes, physical_delta);
+        Some(QuotaUsage {
             logical_bytes: logical,
             physical_bytes: physical,
         })

@@ -4,6 +4,7 @@
 mod admin;
 mod maintenance;
 mod node;
+pub mod quota;
 pub mod shield;
 mod shield_service;
 mod start;
@@ -15,6 +16,7 @@ pub use admin::AgentAdminService;
 pub use contracts::QuarantineSet;
 pub use maintenance::{ActiveMaintenanceTracker, MaintenanceGuard};
 pub use node::AgentNode;
+pub use quota::{AgentQuotaRuntime, QuotaFilesPort, QuotaObjectService, parse_quota_scope};
 pub use shield::{
     AgentShieldRuntime, SHIELD_STATE_NS, ShieldEventSink, with_principal as with_shield_principal,
 };

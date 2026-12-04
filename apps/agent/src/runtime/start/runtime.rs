@@ -1,7 +1,8 @@
 use super::super::{
     admin::TableTelemetryAgentAdmin,
     workers::{
-        maintenance_loop, online_gc_loop, scrubber_loop, spawn_controller_loops, telemetry_loop,
+        ControllerLoopContext, maintenance_loop, online_gc_loop, scrubber_loop,
+        spawn_controller_loops, telemetry_loop,
     },
 };
 use super::{
@@ -219,21 +220,22 @@ pub(super) fn spawn_background_workers(
     // Supervised table background workers (`TtlReaper`, `SpfreshMaintainer`, `GsiApplier`).
     data.table_runtime.spawn_workers(&workers)?;
 
-    // Background 5s heartbeat thread + k=32 tree topology sync when enrolled with gamja-controller.
+    // Background 5s heartbeat thread + k=32 tree topology & quota sync when enrolled with gamja-controller.
     if let Some(ctrl) = storage
         .bootstrap_handle
         .as_ref()
         .and_then(|h| h.controller().cloned())
     {
-        spawn_controller_loops(
-            ctrl,
-            &repl_shield.admin,
-            &storage.tree_state,
-            &repl_shield.replication,
-            &workers,
-            storage.heartbeat_wake.clone(),
+        spawn_controller_loops(ControllerLoopContext {
+            controller: ctrl,
+            admin: &repl_shield.admin,
+            tree_state: &storage.tree_state,
+            replication: &repl_shield.replication,
+            quota: &data.quota,
+            workers: &workers,
+            heartbeat_wake: storage.heartbeat_wake.clone(),
             config,
-        )?;
+        })?;
     }
 
     Ok(workers)
