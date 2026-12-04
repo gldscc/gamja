@@ -49,11 +49,15 @@ impl Writer {
     fn bool(&mut self, b: bool) -> Result<()> {
         self.u32(u32::from(b))
     }
+    fn len_u32(&mut self, len: usize) -> Result<()> {
+        let wire = u32::try_from(len).map_err(|_| NfsError(RESOURCE))?;
+        self.u32(wire)
+    }
     fn opaque(&mut self, bytes: &[u8], max: usize) -> Result<()> {
         if bytes.len() > max {
             return Err(NfsError(RESOURCE));
         }
-        self.u32(bytes.len() as u32)?;
+        self.len_u32(bytes.len())?;
         self.fixed(bytes)?;
         self.fixed(&[0; 3][..(4 - bytes.len() % 4) % 4])
     }
@@ -85,12 +89,12 @@ pub(super) fn serialize(
     out.u32(state.next_client)?;
     out.u64(state.next_token)?;
     for identities in [&state.recovery, &state.confirmed] {
-        out.u32(identities.len() as u32)?;
+        out.len_u32(identities.len())?;
         for identity in identities {
             out.fixed(identity)?;
         }
     }
-    out.u32(state.clients.len() as u32)?;
+    out.len_u32(state.clients.len())?;
     for (id, client) in &state.clients {
         out.u64(*id)?;
         out.fixed(&client.identity)?;
@@ -100,7 +104,7 @@ pub(super) fn serialize(
         out.bool(client.confirmed)?;
         out.u64(age(time.instant, client.touched))?;
     }
-    out.u32(state.owners.len() as u32)?;
+    out.len_u32(state.owners.len())?;
     let keys: Vec<_> = state.owners.keys().collect();
     for (key, owner) in &state.owners {
         out.u32(key.kind as u32)?;
@@ -128,10 +132,10 @@ pub(super) fn serialize(
     }
     let index = |key: &OwnerKey| {
         keys.binary_search_by(|candidate| (*candidate).cmp(key))
-            .map(|i| i as u32)
             .map_err(|_| NfsError(SERVERFAULT))
+            .and_then(|i| u32::try_from(i).map_err(|_| NfsError(RESOURCE)))
     };
-    out.u32(state.opens.len() as u32)?;
+    out.len_u32(state.opens.len())?;
     for (token, open) in &state.opens {
         out.u64(*token)?;
         out.u64(open.inode)?;
@@ -142,14 +146,14 @@ pub(super) fn serialize(
         out.u32(open.sequence)?;
         out.bool(open.confirmed)?;
     }
-    out.u32(state.locks.len() as u32)?;
+    out.len_u32(state.locks.len())?;
     for (token, lock) in &state.locks {
         out.u64(*token)?;
         out.u64(lock.inode)?;
         out.u32(index(&lock.owner)?)?;
         out.u64(lock.open_token)?;
         out.u32(lock.sequence)?;
-        out.u32(lock.ranges.len() as u32)?;
+        out.len_u32(lock.ranges.len())?;
         for range in &lock.ranges {
             out.u64(range.offset)?;
             out.u64(range.end)?;
@@ -159,7 +163,7 @@ pub(super) fn serialize(
     if replays.bytes() > config.max_replay_bytes {
         return Err(NfsError(RESOURCE));
     }
-    out.u32(replays.entries().len() as u32)?;
+    out.len_u32(replays.entries().len())?;
     for replay in replays.entries() {
         match replay.peer {
             IpAddr::V4(ip) => {

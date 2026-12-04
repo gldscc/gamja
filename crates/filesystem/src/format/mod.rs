@@ -103,7 +103,8 @@ pub(crate) fn validate_base_receipt(receipt: &PreparedReceipt, dataset: DatasetI
     Ok(())
 }
 
-pub(crate) fn encode_node(n: &Node) -> Vec<u8> {
+pub(crate) fn encode_node(n: &Node) -> Result<Vec<u8>> {
+    let target_len = u32::try_from(n.target.len()).map_err(|_| Error::Invalid)?;
     let a = &n.attrs;
     let mut b = Vec::with_capacity(160 + n.target.len());
     b.push(3);
@@ -130,9 +131,9 @@ pub(crate) fn encode_node(n: &Node) -> Vec<u8> {
         b.extend(encode_receipt(base));
         b.extend(n.base_visible.to_be_bytes());
     }
-    b.extend((n.target.len() as u32).to_be_bytes());
+    b.extend(target_len.to_be_bytes());
     b.extend(n.target.as_bytes());
-    b
+    Ok(b)
 }
 
 pub(crate) fn decode_node(b: &[u8]) -> Result<Node> {

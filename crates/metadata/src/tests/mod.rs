@@ -109,7 +109,9 @@ fn publishes_atomically_and_preserves_retry_identity_after_reopen() -> Result<()
 
 #[test]
 fn decoders_schema_and_corrupt_records_fail_closed() -> Result<()> {
-    let rec = OperationRecord::pending(req(1, 1, "key", 0)).encode();
+    let rec = OperationRecord::pending(req(1, 1, "key", 0))
+        .encode()
+        .unwrap();
     for sz in 0..rec.len() {
         assert!(matches!(
             OperationRecord::decode(&rec[..sz]),
@@ -252,7 +254,7 @@ fn publication_replay_and_terminal_outbox_bounds() -> Result<()> {
             let mut r = OperationRecord::pending(req(7, id as u128, &format!("old/{id}"), 0));
             r.outcome = Outcome::Aborted;
             let k = operation_key(DatasetId(7), OperationId(id as u128));
-            ops.insert(k.as_slice(), r.encode().as_slice())?;
+            ops.insert(k.as_slice(), r.encode()?.as_slice())?;
             q.insert(k.as_slice(), &[1][..])?;
         }
         drop((q, ops));
@@ -377,7 +379,7 @@ fn describe_and_list_objects_at_snapshot_isolation() -> Result<()> {
     let mut tbl = tx.open_table(OBJECTS)?;
     let mut rec = OperationRecord::decode(tbl.get(key.as_slice())?.unwrap().value())?;
     rec.request.key = "wrong namespace identity".into();
-    tbl.insert(key.as_slice(), rec.encode().as_slice())?;
+    tbl.insert(key.as_slice(), rec.encode()?.as_slice())?;
     drop(tbl);
     tx.commit()?;
     assert!(matches!(

@@ -190,7 +190,7 @@ impl<'a> TreeBuilder<'a> {
     fn push_zone(&mut self, zone_name: &str, rack_map: RackMap<'a>) {
         let zone_id = self.zone_to_id[zone_name];
         let zone_hash = hash64_bytes(0x5a4f_4e45, zone_name.as_bytes());
-        let rack_start = self.racks.len() as u32;
+        let rack_start = Self::idx_u32(self.racks.len());
         let mut zone_meta = SubtreeMeta::empty(zone_hash);
 
         for (rack_name, bucket_map) in rack_map {
@@ -198,7 +198,7 @@ impl<'a> TreeBuilder<'a> {
             zone_meta.absorb(&rack_meta);
         }
 
-        let rack_end = self.racks.len() as u32;
+        let rack_end = Self::idx_u32(self.racks.len());
         zone_meta.ring = build_domain_ring(
             &mut self.ring_entries,
             &self.racks,
@@ -225,7 +225,7 @@ impl<'a> TreeBuilder<'a> {
     ) -> SubtreeMeta {
         let rack_id = self.rack_to_id[&(zone_name, rack_name)];
         let rack_hash = hash64_bytes(zone_hash ^ 0x5241_434b, rack_name.as_bytes());
-        let bucket_start = self.buckets.len() as u32;
+        let bucket_start = Self::idx_u32(self.buckets.len());
         let mut rack_meta = SubtreeMeta::empty(rack_hash);
 
         for ((media_class, tier_role), node_map) in bucket_map {
@@ -240,7 +240,7 @@ impl<'a> TreeBuilder<'a> {
             rack_meta.absorb(&bucket_meta);
         }
 
-        let bucket_end = self.buckets.len() as u32;
+        let bucket_end = Self::idx_u32(self.buckets.len());
         rack_meta.ring = build_domain_ring(
             &mut self.ring_entries,
             &self.buckets,
@@ -272,7 +272,7 @@ impl<'a> TreeBuilder<'a> {
                 ^ (((media_class as u64) << 8) | (tier_role as u64))
                     .wrapping_mul(0x9e37_79b9_7f4a_7c15),
         );
-        let node_start = self.nodes.len() as u32;
+        let node_start = Self::idx_u32(self.nodes.len());
         let mut bucket_meta = SubtreeMeta::empty(bucket_hash);
 
         let ctx = BucketCtx {
@@ -288,7 +288,7 @@ impl<'a> TreeBuilder<'a> {
             bucket_meta.absorb(&node_meta);
         }
 
-        let node_end = self.nodes.len() as u32;
+        let node_end = Self::idx_u32(self.nodes.len());
         let all_single_leaf =
             (node_start..node_end).all(|ni| self.nodes[ni as usize].children.len() == 1);
         bucket_meta.ring = if node_end - node_start <= 1 || bucket_meta.total_weight == 0 {
@@ -333,12 +333,12 @@ impl<'a> TreeBuilder<'a> {
         rep_list.sort_unstable_by_key(|(rep, _)| *rep);
         let node_id = self.node_to_id[node_name];
         let node_hash = hash64_bytes(ctx.bucket_hash ^ 0x4e4f_4445, node_name.as_bytes());
-        let leaf_start = self.leaves.len() as u32;
+        let leaf_start = Self::idx_u32(self.leaves.len());
         let mut node_meta = SubtreeMeta::empty(node_hash);
 
         for (replica, target_idx) in rep_list {
             let target = &self.targets[target_idx as usize];
-            let dev_start = self.leaf_devices.len() as u32;
+            let dev_start = Self::idx_u32(self.leaf_devices.len());
             for dev in &target.backing_devices {
                 self.leaf_devices.push(self.dev_to_id[dev.as_str()]);
             }
@@ -356,7 +356,7 @@ impl<'a> TreeBuilder<'a> {
                     node_meta.max_primary_affinity.max(target.primary_affinity);
             }
             self.replica_to_leaf
-                .push((replica, self.leaves.len() as u32));
+                .push((replica, Self::idx_u32(self.leaves.len())));
             self.leaves.push(LeafEntry {
                 replica,
                 label_bloom: lbl_bloom,
@@ -375,7 +375,7 @@ impl<'a> TreeBuilder<'a> {
             });
         }
 
-        let leaf_end = self.leaves.len() as u32;
+        let leaf_end = Self::idx_u32(self.leaves.len());
         node_meta.ring = if leaf_end - leaf_start > 1 && node_meta.total_weight > 0 {
             build_ring(&mut self.ring_entries, leaf_start..leaf_end, |l_idx| {
                 let leaf = &self.leaves[l_idx as usize];
@@ -399,11 +399,16 @@ impl<'a> TreeBuilder<'a> {
         node_meta
     }
 
+    #[inline]
+    fn idx_u32(len: usize) -> u32 {
+        u32::try_from(len).unwrap_or(u32::MAX)
+    }
+
     fn finish(mut self, total_zones: usize, total_racks: usize) -> HierarchicalTree {
         let zone_ring = build_domain_ring(
             &mut self.ring_entries,
             &self.zones,
-            0..self.zones.len() as u32,
+            0..Self::idx_u32(self.zones.len()),
             self.root_meta.total_weight,
             ZONE_VNODES_PER_WEIGHT,
             MAX_SUBTREE_VNODES,

@@ -73,7 +73,11 @@ impl LireState {
         let (removed, new_count, new_ver) = {
             let list = self.load_mut(storage, list_id)?;
             let removed = list.remove_records_batch(record_ids);
-            (removed, list.len() as u32, list.version)
+            (
+                removed,
+                model::binary::checked_u32_len(list.len(), "posting list count")?,
+                list.version,
+            )
         };
         if removed > 0 {
             self.sync_dir_entry(list_id, new_count, new_ver);
@@ -98,7 +102,10 @@ impl LireState {
         let (new_count, new_ver) = {
             let list = load_list_mut(&mut self.lists, storage, list_id)?;
             list.append_vector_with_scratch(id, version, pk_hash, vec, &mut self.append_scratch)?;
-            (list.len() as u32, list.version)
+            (
+                model::binary::checked_u32_len(list.len(), "posting list count")?,
+                list.version,
+            )
         };
         self.sync_dir_entry(list_id, new_count, new_ver);
         self.touched.insert(list_id);

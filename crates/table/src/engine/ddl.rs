@@ -129,10 +129,8 @@ impl TableEngine {
             &mv_ext_prefix,
         ] {
             store_io::scan_snapshot_prefix(&snap, ext_pfx, None, true, |k, v| {
-                if let Ok(ext) = volume::extent::ExtentRef::decode(v) {
-                    deleted_extent_bytes =
-                        deleted_extent_bytes.saturating_add(u64::from(ext.byte_len));
-                }
+                let ext = volume::extent::ExtentRef::decode(v)?;
+                deleted_extent_bytes = deleted_extent_bytes.saturating_add(u64::from(ext.byte_len));
                 data_keys.push(k.to_vec());
                 Ok(true)
             })?;
@@ -193,5 +191,38 @@ impl TableEngine {
         self.ops.remove(&table_id);
         self.vector_registry.purge_table(table_id);
         self.cold_runtime.invalidate_table(table_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        engine::TableEngine,
+        keys,
+        test_support::{simple_schema, temp_store},
+    };
+    use contracts::table::TableId;
+    use model::{Error, Result};
+    use std::sync::Arc;
+
+    #[test]
+    fn delete_table_fails_closed_on_corrupt_extent_ref() -> Result<()> {
+        let (_dir, store) = temp_store("ddl.img", 16 << 20)?;
+        let engine = TableEngine::new(Arc::clone(&store));
+        let tid = TableId(77);
+        let schema = simple_schema(tid, "corrupt_ext_tbl", "id", false);
+        engine.create_table(&schema)?;
+
+        let ext_key = keys::vec_list_extent_key(tid, 1, 1)?;
+        store.transaction(|tx| {
+            tx.put(&ext_key, b"corrupt-extent-ref")?;
+            Ok(())
+        })?;
+
+        assert!(matches!(
+            engine.delete_table(tid),
+            Err(Error::Corruption(_))
+        ));
+        Ok(())
     }
 }

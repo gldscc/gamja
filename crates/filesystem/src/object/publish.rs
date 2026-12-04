@@ -119,12 +119,10 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 .map_err(backend)?
                 .remove(inode)
                 .map_err(backend)?;
+            let meta_bytes = encode_metadata(node.data_change, hash, metadata)?;
             tx.open_table(OBJECT_META)
                 .map_err(backend)?
-                .insert(
-                    inode,
-                    encode_metadata(node.data_change, hash, metadata).as_slice(),
-                )
+                .insert(inode, meta_bytes.as_slice())
                 .map_err(backend)?;
             let attributes = node.attrs;
             let result = if let Some(request) = publication {

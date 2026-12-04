@@ -424,7 +424,7 @@ pub(super) fn encode_worm_objects(
             let digest = blake3::hash(block);
             let hash_bytes = *digest.as_bytes();
             let hex = digest.to_hex().to_string();
-            let len = block.len() as u32;
+            let len = model::binary::checked_u32_len(block.len(), "WORM backup block")?;
             if seen_blocks.insert(hash_bytes) {
                 kv_writes.push((worm_blk_key(lock_id, &hex), block.to_vec()));
             }

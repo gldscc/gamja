@@ -67,7 +67,12 @@ impl OperationRecord {
     }
 
     // All callers validate the bounded request before storing it.
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    pub(crate) fn encode(&self) -> Result<Vec<u8>> {
+        let key_len = model::binary::checked_u16_len(self.request.key.len(), "metadata key")?;
+        let meta_len = model::binary::checked_u32_len(
+            self.application_metadata.len(),
+            "metadata application_metadata",
+        )?;
         let key_bytes = self.request.key.len();
         let metadata_bytes = self.application_metadata.len();
         let length = if matches!(self.outcome, Outcome::Committed { .. }) {
@@ -85,7 +90,7 @@ impl OperationRecord {
         bytes.extend_from_slice(&self.request.dataset_id.0.to_be_bytes());
         bytes.extend_from_slice(&self.request.operation_id.0.to_be_bytes());
         bytes.extend_from_slice(&self.request.expected_generation.to_be_bytes());
-        bytes.extend_from_slice(&(self.request.key.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(&key_len.to_be_bytes());
         bytes.extend_from_slice(self.request.key.as_bytes());
         if let Outcome::Committed {
             generation,
@@ -96,9 +101,9 @@ impl OperationRecord {
             bytes.extend_from_slice(&receipt.content_hash.0);
             bytes.extend_from_slice(&receipt.logical_bytes.to_be_bytes());
         }
-        bytes.extend_from_slice(&(self.application_metadata.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&meta_len.to_be_bytes());
         bytes.extend_from_slice(&self.application_metadata);
-        bytes
+        Ok(bytes)
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {

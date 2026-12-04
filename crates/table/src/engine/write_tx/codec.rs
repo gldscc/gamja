@@ -67,10 +67,12 @@ impl TableWriteTx {
                 match val {
                     StagedValue::Put(bytes) => tx.put(key, bytes)?,
                     StagedValue::ExtentPut { payload, flags } => {
+                        let byte_len =
+                            model::binary::checked_u32_len(payload.len(), "table extent payload")?;
                         let addr = tx.append_bytes(payload)?;
                         let ext = ExtentRef {
                             address: addr,
-                            byte_len: payload.len() as u32,
+                            byte_len,
                             flags: *flags,
                         };
                         tx.put(key, &ext.encode())?;

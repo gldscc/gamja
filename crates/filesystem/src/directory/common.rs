@@ -40,9 +40,10 @@ pub(crate) fn advance_live_epoch(tx: &WriteTransaction, edits: u64) -> Result<()
 }
 
 pub(crate) fn put_node(tx: &WriteTransaction, node: &Node) -> Result<()> {
+    let encoded = encode_node(node)?;
     tx.open_table(NODES)
         .map_err(backend)?
-        .insert(node.attrs.inode, encode_node(node).as_slice())
+        .insert(node.attrs.inode, encoded.as_slice())
         .map_err(backend)?;
     Ok(())
 }

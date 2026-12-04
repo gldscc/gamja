@@ -46,7 +46,7 @@ impl AuditEntry {
     /// Compute the deterministic BLAKE3 chain hash for this entry.
     pub fn compute_hash(&self) -> [u8; 32] {
         fn push_str(buf: &mut Vec<u8>, s: &str) {
-            buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+            buf.extend_from_slice(&u32::try_from(s.len()).unwrap_or(u32::MAX).to_be_bytes());
             buf.extend_from_slice(s.as_bytes());
         }
         let mut buf = Vec::with_capacity(256);

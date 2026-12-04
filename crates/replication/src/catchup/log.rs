@@ -166,13 +166,14 @@ pub(super) fn append_frame_to_active_segment(
     let seg = &mut inner.segments[seg_idx];
     seg.file_len = offset + frame_len as u64;
     seg.last_order = frame.last_order;
+    let body_len = model::binary::checked_u32_len(frame.body.len(), "catchup log frame body")?;
     seg.frames.push(FrameIndex {
         first_order: frame.first_order,
         last_order: frame.last_order,
         term: frame.term,
         digest: frame.digest,
         offset,
-        body_len: frame.body.len() as u32,
+        body_len,
     });
     inner.total_bytes = inner.total_bytes.saturating_add(frame_len as u64);
     inner.last_order = frame.last_order;

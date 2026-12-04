@@ -197,7 +197,7 @@ fn summarize_nodes(
         return (Vec::new(), 0, 0);
     };
 
-    let arr_total = nodes.len() as u32;
+    let arr_total = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
     let mut arr_degraded = 0u32;
     let mut labels = Vec::with_capacity(nodes.len().min(12));
     for n in nodes.iter().take(12) {

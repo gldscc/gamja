@@ -134,13 +134,21 @@ impl ReplicatedBatch {
         buf.extend_from_slice(&self.term.0.to_be_bytes());
         buf.extend_from_slice(&self.prev_order.to_be_bytes());
         buf.extend_from_slice(&self.prev_term.0.to_be_bytes());
-        buf.extend_from_slice(&(self.entries.len() as u32).to_be_bytes());
+        buf.extend_from_slice(
+            &u32::try_from(self.entries.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
         for entry in &self.entries {
             buf.extend_from_slice(&entry.order.to_be_bytes());
             buf.extend_from_slice(&entry.epoch.to_be_bytes());
             buf.extend_from_slice(&entry.origin_incarnation);
             buf.extend_from_slice(&entry.origin_sequence.to_be_bytes());
-            buf.extend_from_slice(&(entry.mutation.len() as u32).to_be_bytes());
+            buf.extend_from_slice(
+                &u32::try_from(entry.mutation.len())
+                    .unwrap_or(u32::MAX)
+                    .to_be_bytes(),
+            );
             buf.extend_from_slice(&ChunkId::from_bytes(&entry.mutation).0);
             buf.extend_from_slice(&(entry.payload.len() as u64).to_be_bytes());
             buf.extend_from_slice(&entry.payload_hash.0);

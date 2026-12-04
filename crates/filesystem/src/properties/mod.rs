@@ -8,8 +8,9 @@ pub(crate) fn encode(properties: &[FileProperty]) -> Result<Vec<u8>> {
     if properties.len() > 64 {
         return Err(Error::Resource);
     }
+    let prop_count = u16::try_from(properties.len()).map_err(|_| Error::Resource)?;
     let mut out = vec![1];
-    out.extend((properties.len() as u16).to_be_bytes());
+    out.extend(prop_count.to_be_bytes());
     for p in properties {
         if p.name.is_empty()
             || p.name.len() > 255
@@ -25,7 +26,8 @@ pub(crate) fn encode(properties: &[FileProperty]) -> Result<Vec<u8>> {
             p.name.as_bytes(),
             p.value.as_slice(),
         ] {
-            out.extend((value.len() as u32).to_be_bytes());
+            let value_len = u32::try_from(value.len()).map_err(|_| Error::Invalid)?;
+            out.extend(value_len.to_be_bytes());
             out.extend(value);
         }
     }

@@ -173,10 +173,12 @@ impl Encoder {
         self.bytes.extend_from_slice(b);
     }
     pub fn opaque(&mut self, b: &[u8]) {
-        self.u32(b.len() as u32);
-        self.fixed(b);
+        let len = u32::try_from(b.len()).unwrap_or(u32::MAX);
+        let slice = &b[..len as usize];
+        self.u32(len);
+        self.fixed(slice);
         self.bytes
-            .resize(self.bytes.len() + (4 - b.len() % 4) % 4, 0);
+            .resize(self.bytes.len() + (4 - slice.len() % 4) % 4, 0);
     }
     pub fn string(&mut self, s: &str) {
         self.opaque(s.as_bytes());

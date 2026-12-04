@@ -187,9 +187,18 @@ pub(crate) fn encode_inline_entry(
             out.extend_from_slice(&[0u8; 32]);
         }
     }
-    out.extend_from_slice(&(application_metadata.len() as u32).to_be_bytes());
+    out.extend_from_slice(
+        &model::binary::checked_u32_len(
+            application_metadata.len(),
+            "branch object application metadata",
+        )?
+        .to_be_bytes(),
+    );
     out.extend_from_slice(application_metadata);
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(
+        &model::binary::checked_u32_len(payload.len(), "branch object inline payload")?
+            .to_be_bytes(),
+    );
     out.extend_from_slice(payload);
     Ok(out)
 }
@@ -210,7 +219,13 @@ pub(crate) fn encode_receipt_entry_meta(
             out.extend_from_slice(&0u64.to_be_bytes());
         }
     }
-    out.extend_from_slice(&(application_metadata.len() as u32).to_be_bytes());
+    out.extend_from_slice(
+        &model::binary::checked_u32_len(
+            application_metadata.len(),
+            "branch receipt application metadata",
+        )?
+        .to_be_bytes(),
+    );
     out.extend_from_slice(application_metadata);
     Ok(out)
 }

@@ -1,6 +1,6 @@
 //! Checked sequential binary writer with explicit endianness and bounded length prefixes.
 
-use super::{Encode, Endian, checked_u16_len, checked_u32_len};
+use super::{Encode, Endian, checked_u8_len, checked_u16_len, checked_u32_len};
 use crate::{Error, Result};
 
 /// Checked sequential binary writer with explicit endianness and bounded length prefixes.
@@ -140,6 +140,19 @@ impl BinaryWriter {
         self.buf.extend_from_slice(&value.to_le_bytes());
     }
 
+    /// Write a bounded `u8` length after enforcing `len <= max_len` and [`checked_u8_len`].
+    pub fn write_len_u8(&mut self, len: usize, max_len: usize, field: &'static str) -> Result<u8> {
+        if len > max_len {
+            return Err(Error::invalid_input(
+                field,
+                format!("length {len} exceeds bound {max_len}"),
+            ));
+        }
+        let wire = checked_u8_len(len, field)?;
+        self.write_u8(wire);
+        Ok(wire)
+    }
+
     /// Write a bounded `u16` length after enforcing `len <= max_len` and [`checked_u16_len`].
     pub fn write_len_u16(
         &mut self,
@@ -178,6 +191,18 @@ impl BinaryWriter {
         Ok(wire)
     }
 
+    /// Write a `u8`-length-prefixed byte slice bounded by `max_len`.
+    pub fn write_bytes_u8(
+        &mut self,
+        bytes: &[u8],
+        max_len: usize,
+        field: &'static str,
+    ) -> Result<()> {
+        self.write_len_u8(bytes.len(), max_len, field)?;
+        self.write_bytes(bytes);
+        Ok(())
+    }
+
     /// Write a `u16`-length-prefixed byte slice bounded by `max_len`.
     pub fn write_bytes_u16(
         &mut self,
@@ -202,6 +227,11 @@ impl BinaryWriter {
         self.write_len_u32(bytes.len(), max_len, field, endian)?;
         self.write_bytes(bytes);
         Ok(())
+    }
+
+    /// Write a `u8`-length-prefixed UTF-8 string bounded by `max_len` bytes.
+    pub fn write_str_u8(&mut self, value: &str, max_len: usize, field: &'static str) -> Result<()> {
+        self.write_bytes_u8(value.as_bytes(), max_len, field)
     }
 
     /// Write a `u16`-length-prefixed UTF-8 string bounded by `max_len` bytes.

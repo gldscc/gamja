@@ -47,7 +47,11 @@ pub(crate) fn terminal(result: Result<()>) -> Bytes {
     };
     let mut b = Vec::with_capacity(payload.len() + 5);
     b.push(kind);
-    b.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    b.extend_from_slice(
+        &u32::try_from(payload.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
     b.extend_from_slice(&payload);
     Bytes::from(b)
 }

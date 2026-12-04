@@ -26,8 +26,9 @@ impl Authority {
         }
         let mut nonce = [0; 12];
         getrandom::fill(&mut nonce).map_err(Error::backend)?;
+        let after_len = model::binary::checked_u16_len(after.len(), "catalog cursor")?;
         let mut bytes = vec![0; PAYLOAD];
-        bytes[..2].copy_from_slice(&(after.len() as u16).to_be_bytes());
+        bytes[..2].copy_from_slice(&after_len.to_be_bytes());
         bytes[2..2 + after.len()].copy_from_slice(after.as_bytes());
         self.cursor_key(cookie)?
             .seal_in_place_append_tag(

@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 impl Writer<'_> {
     fn write_names_map(&mut self, map: &BTreeMap<String, String>) -> Result<()> {
-        self.u32(map.len() as u32);
+        self.len_u32(map.len(), "expression attribute names")?;
         for (k, v) in map {
             self.str(k)?;
             self.str(v)?;
@@ -36,7 +36,7 @@ impl Writer<'_> {
     ) -> Result<()> {
         self.str(expr)?;
         self.write_names_map(names)?;
-        self.u32(values.len() as u32);
+        self.len_u32(values.len(), "expression attribute values")?;
         for (k, v) in values {
             self.str(k)?;
             self.write_attr(v, 0)?;

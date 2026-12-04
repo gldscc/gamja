@@ -28,6 +28,7 @@ pub struct TelemetryRollupStore {
     pub(super) ring: Arc<TelemetryRingBuffer>,
     pub(super) pending: Mutex<BTreeMap<(u64, String), RollupBucket>>,
     pub(super) replayed_ring_seq: AtomicU64,
+    pub(super) corrupt_ring_envelopes: AtomicU64,
 }
 
 impl TelemetryRollupStore {
@@ -38,7 +39,14 @@ impl TelemetryRollupStore {
             ring,
             pending: Mutex::new(BTreeMap::new()),
             replayed_ring_seq: AtomicU64::new(0),
+            corrupt_ring_envelopes: AtomicU64::new(0),
         }
+    }
+
+    /// Cumulative number of spilled ring records rejected due to corrupt or unknown envelopes.
+    pub fn corrupt_ring_envelopes(&self) -> u64 {
+        self.corrupt_ring_envelopes
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Borrow the underlying [`PoolStorageAccess`] port.

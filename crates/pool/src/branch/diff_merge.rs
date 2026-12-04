@@ -72,7 +72,7 @@ pub(super) fn diff_branches(
         };
         let (user_key, src_val, dst_val) = match side {
             TakeSide::Src => {
-                let Some((k, v)) = src_iter.head_entry() else {
+                let Some((k, v)) = src_iter.head_entry()? else {
                     break;
                 };
                 let row = (k.to_vec(), v.map(<[u8]>::to_vec));
@@ -80,7 +80,7 @@ pub(super) fn diff_branches(
                 (row.0, Some(row.1), None)
             }
             TakeSide::Dst => {
-                let Some((k, v)) = dst_iter.head_entry() else {
+                let Some((k, v)) = dst_iter.head_entry()? else {
                     break;
                 };
                 let row = (k.to_vec(), v.map(<[u8]>::to_vec));
@@ -88,10 +88,10 @@ pub(super) fn diff_branches(
                 (row.0, None, Some(row.1))
             }
             TakeSide::Both => {
-                let Some((k, sv)) = src_iter.head_entry() else {
+                let Some((k, sv)) = src_iter.head_entry()? else {
                     break;
                 };
-                let Some((_, dv)) = dst_iter.head_entry() else {
+                let Some((_, dv)) = dst_iter.head_entry()? else {
                     break;
                 };
                 let key = k.to_vec();

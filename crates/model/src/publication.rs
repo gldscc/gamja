@@ -23,7 +23,9 @@ impl PublicationRequest {
         let mut hash = blake3::Hasher::new();
         hash.update(b"gamja/object-publication/request/v1\0");
         hash.update(&self.dataset_id.0.to_be_bytes());
-        hash.update(&(self.key.len() as u32).to_be_bytes());
+        hash.update(
+            &crate::binary::checked_u32_len(self.key.len(), "publication key")?.to_be_bytes(),
+        );
         hash.update(self.key.as_bytes());
         hash.update(&self.request_id.0);
         hash.update(&self.signature.0);
@@ -39,7 +41,13 @@ impl PublicationRequest {
                 hash.update(&version.0);
             }
         }
-        hash.update(&(self.application_metadata.len() as u32).to_be_bytes());
+        hash.update(
+            &crate::binary::checked_u32_len(
+                self.application_metadata.len(),
+                "publication application metadata",
+            )?
+            .to_be_bytes(),
+        );
         hash.update(&self.application_metadata);
         Ok(ChunkId(*hash.finalize().as_bytes()))
     }
@@ -56,7 +64,9 @@ pub fn encode_publication_result(object: &ObjectInfo) -> Result<Vec<u8>> {
     let mut bytes = Vec::with_capacity(256 + object.key.len() + object.application_metadata.len());
     bytes.push(1);
     bytes.extend(object.dataset_id.0.to_be_bytes());
-    bytes.extend((object.key.len() as u16).to_be_bytes());
+    bytes.extend(
+        crate::binary::checked_u16_len(object.key.len(), "publication result key")?.to_be_bytes(),
+    );
     bytes.extend(object.key.as_bytes());
     bytes.extend(object.generation.to_be_bytes());
     bytes.extend(object.size.to_be_bytes());
@@ -91,7 +101,13 @@ pub fn encode_publication_result(object: &ObjectInfo) -> Result<Vec<u8>> {
             bytes.extend(seconds.to_be_bytes());
         }
     }
-    bytes.extend((object.application_metadata.len() as u32).to_be_bytes());
+    bytes.extend(
+        crate::binary::checked_u32_len(
+            object.application_metadata.len(),
+            "publication result metadata",
+        )?
+        .to_be_bytes(),
+    );
     bytes.extend(&object.application_metadata);
     Ok(bytes)
 }

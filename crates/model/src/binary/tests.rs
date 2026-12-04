@@ -386,3 +386,46 @@ fn checked_length_helpers_fail_closed_on_overflow() {
         Err(Error::InvalidArgument(_))
     ));
 }
+
+#[test]
+fn binary_writer_checked_length_widths_roundtrip_and_fail_closed_on_overflow() {
+    let mut w = BinaryWriter::new();
+    assert_eq!(w.write_len_u8(3, 8, "count8").unwrap(), 3);
+    w.write_bytes_u8(b"abc", 8, "bytes8").unwrap();
+    w.write_str_u8("ok", 8, "str8").unwrap();
+    assert!(matches!(
+        w.write_len_u8(9, 8, "count8"),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        w.write_len_u8(usize::from(u8::MAX) + 1, usize::MAX, "wide8"),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(matches!(
+        w.write_len_u16(usize::from(u16::MAX) + 1, usize::MAX, "wide16", Endian::Big),
+        Err(Error::InvalidArgument(_))
+    ));
+    #[cfg(target_pointer_width = "64")]
+    assert!(matches!(
+        w.write_len_u32(
+            (u32::MAX as usize) + 1,
+            usize::MAX,
+            "wide32",
+            Endian::Little
+        ),
+        Err(Error::InvalidArgument(_))
+    ));
+
+    let buf = w.into_bytes();
+    let mut r = BinaryReader::new(&buf, "len-u8-test");
+    assert_eq!(r.read_len_u8(8, "count8").unwrap(), 3);
+    assert_eq!(r.read_bytes_u8(8, "bytes8").unwrap(), b"abc");
+    assert_eq!(r.read_str_u8(8, "str8").unwrap(), "ok");
+    r.finish().unwrap();
+
+    let mut r_over = BinaryReader::new(&[10u8], "len-u8-over");
+    assert!(matches!(
+        r_over.read_len_u8(8, "count8"),
+        Err(Error::Corruption(_))
+    ));
+}

@@ -29,7 +29,7 @@ impl MetadataPort for MetadataStore {
                 return Ok(());
             }
             crate::outbox::admit_upload(&transaction, request)?;
-            let bytes = OperationRecord::pending(request.clone()).encode();
+            let bytes = OperationRecord::pending(request.clone()).encode()?;
             table.insert(key.as_slice(), bytes.as_slice())?;
         }
         transaction.commit()
@@ -66,7 +66,7 @@ impl MetadataPort for MetadataStore {
             }
             record.outcome = Outcome::Aborted;
             crate::outbox::enqueue(&transaction, &record)?;
-            let bytes = record.encode();
+            let bytes = record.encode()?;
             table.insert(key.as_slice(), bytes.as_slice())?;
             decision = record.decision()?;
         }
@@ -197,7 +197,7 @@ impl MetadataStore {
             };
             record.application_metadata = metadata.to_vec();
             crate::outbox::enqueue(&transaction, &record)?;
-            let bytes = record.encode();
+            let bytes = record.encode()?;
             objects.insert(namespace_key.as_slice(), bytes.as_slice())?;
             operations.insert(key.as_slice(), bytes.as_slice())?;
             committed = record.committed_object()?;

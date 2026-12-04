@@ -6,7 +6,7 @@ mod overlay;
 mod range;
 
 pub use history::HistoryIter;
-pub use overlay::{BaseRangeScanner, RangeScanner};
+pub use overlay::{BaseRangeScanner, HeadEntry, RangeScanner};
 pub use range::ScanRange;
 
 use crate::keys::HIST;
@@ -37,11 +37,11 @@ impl MergeLayer<'_> {
         }
     }
 
-    fn head_entry(&self) -> Option<(&[u8], Option<&[u8]>)> {
+    fn head_entry(&self) -> Result<Option<HeadEntry<'_>>> {
         match self {
             Self::Overlay(s) => s.head_entry(),
-            Self::History(s) => s.head_entry(),
-            Self::Base(s) => s.head_entry(),
+            Self::History(s) => Ok(s.head_entry()),
+            Self::Base(s) => Ok(s.head_entry()),
         }
     }
 
@@ -120,7 +120,7 @@ pub(crate) fn scan_merged_layers(
         let (left, right) = layers.split_at_mut(chosen_idx + 1);
         let chosen = &mut left[chosen_idx];
         let should_continue = {
-            let Some((chosen_key, resolved_val)) = chosen.head_entry() else {
+            let Some((chosen_key, resolved_val)) = chosen.head_entry()? else {
                 break;
             };
             for layer in right {

@@ -286,7 +286,7 @@ impl IncrementalBackupEngine {
             for block in obj.payload.chunks(self.block_size) {
                 let hash = blake3::hash(block);
                 let hex = hash.to_hex().to_string();
-                let len = block.len() as u32;
+                let len = model::binary::checked_u32_len(block.len(), "backup chunk")?;
                 extents.push(BlockExtent {
                     offset,
                     len,

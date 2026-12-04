@@ -23,7 +23,10 @@ pub(super) fn dispatch(
                 return Err(Error::Corruption("invalid Block import ticket".into()));
             }
             response.u64(ticket.revision);
-            response.u8(ticket.batch_sectors as u8);
+            response.u8(model::binary::checked_u8_len(
+                ticket.batch_sectors,
+                "block import batch sectors",
+            )?);
             response.u8(u8::from(ticket.empty));
         }
         block::IMPORT_ROWS => {
@@ -36,7 +39,10 @@ pub(super) fn dispatch(
                     "Block import backend exceeded row limit".into(),
                 ));
             }
-            response.u8(rows.len() as u8);
+            response.u8(model::binary::checked_u8_len(
+                rows.len(),
+                "block import rows",
+            )?);
             for row in rows {
                 response.u64(row.index);
                 response.fixed(&row.digest);

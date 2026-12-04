@@ -203,8 +203,10 @@ fn validate_parts_and_hash(
         let record =
             load_part(state, upload, number)?.ok_or_else(|| s3s::s3_error!(InvalidPart))?;
         let part = record.value.part;
+        let data_len = model::binary::checked_u32_len(part.data.len(), "multipart part data key")
+            .map_err(error)?;
         publication_hash.update(number.to_be_bytes());
-        publication_hash.update((part.data.len() as u32).to_be_bytes());
+        publication_hash.update(data_len.to_be_bytes());
         publication_hash.update(part.data.as_bytes());
         publication_hash.update(part.bytes.to_be_bytes());
         composite.validate_and_push(selected, &part, number, index + 1 == parts.len())?;
@@ -355,7 +357,9 @@ fn publication_request(
     let mut hash = sha2::Sha256::new();
     hash.update(b"gamja/s3/multipart/publication-id/v1\0");
     hash.update(upload.dataset.to_be_bytes());
-    hash.update((upload.id.len() as u32).to_be_bytes());
+    let upload_id_len =
+        model::binary::checked_u32_len(upload.id.len(), "multipart upload id").map_err(error)?;
+    hash.update(upload_id_len.to_be_bytes());
     hash.update(upload.id.as_bytes());
     Ok(model::PublicationRequest {
         dataset_id: model::DatasetId(upload.dataset),

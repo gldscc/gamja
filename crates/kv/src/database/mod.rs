@@ -61,7 +61,7 @@ impl Database {
     ) -> Result<(usize, usize, usize)> {
         let name = table.name();
         let registry = encoding::table_prefix(&self.namespace, name, true)?.len();
-        let registry_value = encoding::Registry::new::<K, V>()?.encode().len();
+        let registry_value = encoding::Registry::new::<K, V>()?.encode()?.len();
         let key = encoding::table_prefix(&self.namespace, name, false)?.len() + key_bytes;
         Ok((registry, registry_value, key))
     }
