@@ -38,7 +38,7 @@ pub fn run_backup(conn: &ConnectionFlags, args: &[OsString], format: OutputForma
         [sub, rest @ ..] if sub == "verify" => cmd_backup_verify(rest, format),
         [sub, rest @ ..] if sub == "restore" => cmd_backup_restore(rest, format),
         [sub, rest @ ..] if sub == "schedule" => cmd_backup_schedule(conn, rest, format),
-        _ => Err(Error::InvalidArgument(BACKUP_USAGE)),
+        _ => Err(Error::InvalidArgument(BACKUP_USAGE.into())),
     }
 }
 
@@ -61,15 +61,18 @@ fn cmd_backup_run(args: &[OsString], format: OutputFormat) -> Result<()> {
             "--input" => input_dir = Some(cursor.next_path("--input requires a directory")?),
             "--dataset-id" => dataset_id = cursor.next_num("--dataset-id requires a u64")?,
             "--block-size" => block_size = cursor.next_num("--block-size requires bytes")?,
-            _ => return Err(Error::InvalidArgument(BACKUP_USAGE)),
+            _ => return Err(Error::InvalidArgument(BACKUP_USAGE.into())),
         }
     }
 
-    let backup_dir =
-        backup_dir.ok_or(Error::InvalidArgument("backup run requires --backup-dir"))?;
-    let snapshot_id =
-        snapshot_id.ok_or(Error::InvalidArgument("backup run requires --snapshot-id"))?;
-    let input_dir = input_dir.ok_or(Error::InvalidArgument("backup run requires --input"))?;
+    let backup_dir = backup_dir.ok_or(Error::InvalidArgument(
+        "backup run requires --backup-dir".into(),
+    ))?;
+    let snapshot_id = snapshot_id.ok_or(Error::InvalidArgument(
+        "backup run requires --snapshot-id".into(),
+    ))?;
+    let input_dir =
+        input_dir.ok_or(Error::InvalidArgument("backup run requires --input".into()))?;
     let objects = collect_backup_objects(&input_dir, dataset_id)?;
     let engine = IncrementalBackupEngine::open(&backup_dir, block_size)?;
     let manifest = engine.create_backup(&snapshot_id, base_id.as_deref(), now_ms(), &objects)?;
@@ -84,14 +87,14 @@ fn cmd_backup_verify(args: &[OsString], format: OutputFormat) -> Result<()> {
         match flag {
             "--backup-dir" => backup_dir = Some(cursor.next_path("--backup-dir requires a path")?),
             other if snapshot_id.is_none() => snapshot_id = Some(other.to_owned()),
-            _ => return Err(Error::InvalidArgument(BACKUP_USAGE)),
+            _ => return Err(Error::InvalidArgument(BACKUP_USAGE.into())),
         }
     }
     let backup_dir = backup_dir.ok_or(Error::InvalidArgument(
-        "backup verify requires --backup-dir",
+        "backup verify requires --backup-dir".into(),
     ))?;
     let snapshot_id = snapshot_id.ok_or(Error::InvalidArgument(
-        "backup verify requires <snapshot-id>",
+        "backup verify requires <snapshot-id>".into(),
     ))?;
     let engine = IncrementalBackupEngine::open(&backup_dir, DEFAULT_BACKUP_BLOCK_SIZE)?;
     let report = engine.verify_backup(&snapshot_id)?;
@@ -120,19 +123,21 @@ fn cmd_backup_restore(args: &[OsString], format: OutputFormat) -> Result<()> {
                 timestamp_ms = Some(cursor.next_num("--timestamp-ms requires epoch ms")?);
             }
             "--out" => out_dir = Some(cursor.next_path("--out requires a directory")?),
-            _ => return Err(Error::InvalidArgument(BACKUP_USAGE)),
+            _ => return Err(Error::InvalidArgument(BACKUP_USAGE.into())),
         }
     }
     let backup_dir = backup_dir.ok_or(Error::InvalidArgument(
-        "backup restore requires --backup-dir",
+        "backup restore requires --backup-dir".into(),
     ))?;
-    let out_dir = out_dir.ok_or(Error::InvalidArgument("backup restore requires --out"))?;
+    let out_dir = out_dir.ok_or(Error::InvalidArgument(
+        "backup restore requires --out".into(),
+    ))?;
     let target = match (snapshot_id, timestamp_ms) {
         (Some(id), None) => PitrTarget::SnapshotId(id),
         (None, Some(ts)) => PitrTarget::TimestampMs(ts),
         _ => {
             return Err(Error::InvalidArgument(
-                "backup restore requires exactly one of --snapshot-id or --timestamp-ms",
+                "backup restore requires exactly one of --snapshot-id or --timestamp-ms".into(),
             ));
         }
     };
@@ -186,14 +191,15 @@ fn cmd_backup_schedule(
                         max_age_secs = cursor.next_num("--max-age-secs requires seconds")?;
                     }
                     "--disabled" => enabled = false,
-                    _ => return Err(Error::InvalidArgument(BACKUP_USAGE)),
+                    _ => return Err(Error::InvalidArgument(BACKUP_USAGE.into())),
                 }
             }
             let sched = SnapshotSchedule {
                 schedule_id: schedule_id
-                    .ok_or(Error::InvalidArgument("schedule set requires --id"))?,
-                dataset: dataset
-                    .ok_or(Error::InvalidArgument("schedule set requires --dataset"))?,
+                    .ok_or(Error::InvalidArgument("schedule set requires --id".into()))?,
+                dataset: dataset.ok_or(Error::InvalidArgument(
+                    "schedule set requires --dataset".into(),
+                ))?,
                 interval_secs,
                 keep_last,
                 max_age_secs,
@@ -203,7 +209,7 @@ fn cmd_backup_schedule(
             sched.validate()?;
             format.present(&ctrl.upsert_snapshot_schedule(&sched)?)
         }
-        _ => Err(Error::InvalidArgument(BACKUP_USAGE)),
+        _ => Err(Error::InvalidArgument(BACKUP_USAGE.into())),
     }
 }
 
@@ -235,11 +241,12 @@ pub fn run_quota(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat
                     "--warn-at-pct" => {
                         warn_at_pct = cursor.next_num("--warn-at-pct requires 0..=100")?;
                     }
-                    _ => return Err(Error::InvalidArgument(QUOTA_USAGE)),
+                    _ => return Err(Error::InvalidArgument(QUOTA_USAGE.into())),
                 }
             }
-            let hard =
-                hard_bytes.ok_or(Error::InvalidArgument("quota set requires --hard-bytes"))?;
+            let hard = hard_bytes.ok_or(Error::InvalidArgument(
+                "quota set requires --hard-bytes".into(),
+            ))?;
             let quota = TenantQuota {
                 tenant_id,
                 limits: QuotaRule {
@@ -253,7 +260,7 @@ pub fn run_quota(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat
             quota.validate()?;
             format.present(&ctrl.upsert_tenant_quota(&quota)?)
         }
-        _ => Err(Error::InvalidArgument(QUOTA_USAGE)),
+        _ => Err(Error::InvalidArgument(QUOTA_USAGE.into())),
     }
 }
 
@@ -275,7 +282,7 @@ pub fn run_ilm(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
                             .push(cursor.next_parsed("--rule requires spec", parse_ilm_rule_spec)?);
                     }
                     "--file" => json_file = Some(cursor.next_path("--file requires JSON path")?),
-                    _ => return Err(Error::InvalidArgument(ILM_USAGE)),
+                    _ => return Err(Error::InvalidArgument(ILM_USAGE.into())),
                 }
             }
             let policy = if let Some(path) = json_file {
@@ -290,7 +297,8 @@ pub fn run_ilm(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
             } else {
                 IlmPolicy {
                     policy_id,
-                    dataset: dataset.ok_or(Error::InvalidArgument("ilm set requires --dataset"))?,
+                    dataset: dataset
+                        .ok_or(Error::InvalidArgument("ilm set requires --dataset".into()))?,
                     rules,
                     updated_at_ms: now_ms(),
                 }
@@ -298,23 +306,23 @@ pub fn run_ilm(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
             policy.validate()?;
             format.present(&ctrl.upsert_ilm_policy(&policy)?)
         }
-        _ => Err(Error::InvalidArgument(ILM_USAGE)),
+        _ => Err(Error::InvalidArgument(ILM_USAGE.into())),
     }
 }
 
 pub fn run_upgrade(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> Result<()> {
     let [sub, flag, ver] = args else {
-        return Err(Error::InvalidArgument(UPGRADE_USAGE));
+        return Err(Error::InvalidArgument(UPGRADE_USAGE.into()));
     };
     if flag != "--target-version" {
-        return Err(Error::InvalidArgument(UPGRADE_USAGE));
+        return Err(Error::InvalidArgument(UPGRADE_USAGE.into()));
     }
     let target_version = text(ver)?;
     let ctrl = conn.connect_controller()?;
     match text(sub)? {
         "plan" => format.present(&ctrl.upgrade_plan(target_version)?),
         "verify" => format.present(&ctrl.upgrade_verify(target_version)?),
-        _ => Err(Error::InvalidArgument(UPGRADE_USAGE)),
+        _ => Err(Error::InvalidArgument(UPGRADE_USAGE.into())),
     }
 }
 
@@ -322,7 +330,7 @@ fn parse_ilm_rule_spec(spec: &str) -> Result<IlmRule> {
     let parts: Vec<&str> = spec.splitn(3, ':').collect();
     if parts.len() != 3 {
         return Err(Error::InvalidArgument(
-            "ILM --rule must be <id>:<prefix>:cold=<days>|expire=<days>",
+            "ILM --rule must be <id>:<prefix>:cold=<days>|expire=<days>".into(),
         ));
     }
     let parse_days = |raw: &str, err: &'static str| -> Result<u32> {
@@ -338,7 +346,7 @@ fn parse_ilm_rule_spec(spec: &str) -> Result<IlmRule> {
         }
     } else {
         return Err(Error::InvalidArgument(
-            "ILM rule action must be cold=<days> or expire=<days>",
+            "ILM rule action must be cold=<days> or expire=<days>".into(),
         ));
     };
     let rule = IlmRule {
@@ -354,7 +362,7 @@ fn parse_ilm_rule_spec(spec: &str) -> Result<IlmRule> {
 fn collect_backup_objects(root: &Path, dataset_id: u64) -> Result<Vec<BackupObjectInput>> {
     if !root.is_dir() {
         return Err(Error::InvalidArgument(
-            "backup --input must be an existing directory",
+            "backup --input must be an existing directory".into(),
         ));
     }
     let mut files = Vec::new();
@@ -400,13 +408,13 @@ fn sanitize_relative_path(key: &str) -> Result<PathBuf> {
             Component::CurDir => {}
             _ => {
                 return Err(Error::InvalidArgument(
-                    "restored object key contains unsafe path component",
+                    "restored object key contains unsafe path component".into(),
                 ));
             }
         }
     }
     if clean.as_os_str().is_empty() {
-        return Err(Error::InvalidArgument("empty restored object key"));
+        return Err(Error::InvalidArgument("empty restored object key".into()));
     }
     Ok(clean)
 }

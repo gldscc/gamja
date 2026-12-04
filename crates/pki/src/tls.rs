@@ -13,7 +13,7 @@ use std::{net::IpAddr, sync::Arc};
 pub const ALPN_HTTP11: &[u8] = b"http/1.1";
 
 fn invalid() -> Error {
-    Error::InvalidArgument("invalid peer TLS credentials")
+    Error::InvalidArgument("invalid peer TLS credentials".into())
 }
 
 /// Shared `ring`-backed `rustls` crypto provider.
@@ -190,7 +190,7 @@ pub fn client_tls_webpki() -> Result<Arc<ClientConfig>> {
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let mut cfg = ClientConfig::builder_with_provider(ring_crypto_provider())
         .with_safe_default_protocol_versions()
-        .map_err(|_| Error::InvalidArgument("failed to initialize HTTPS TLS client config"))?
+        .map_err(|_| Error::InvalidArgument("failed to initialize HTTPS TLS client config".into()))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     cfg.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
@@ -202,7 +202,7 @@ pub fn client_tls_ca(ca_pem: &[u8]) -> Result<Arc<ClientConfig>> {
     let roots = parse_root_cert_store(ca_pem)?;
     let mut cfg = ClientConfig::builder_with_provider(ring_crypto_provider())
         .with_safe_default_protocol_versions()
-        .map_err(|_| Error::InvalidArgument("failed to initialize HTTPS TLS client config"))?
+        .map_err(|_| Error::InvalidArgument("failed to initialize HTTPS TLS client config".into()))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     cfg.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
@@ -213,7 +213,9 @@ pub fn client_tls_ca(ca_pem: &[u8]) -> Result<Arc<ClientConfig>> {
 pub fn client_tls_with(verifier: Arc<dyn ServerCertVerifier>) -> Result<Arc<ClientConfig>> {
     let mut cfg = ClientConfig::builder_with_provider(ring_crypto_provider())
         .with_safe_default_protocol_versions()
-        .map_err(|_| Error::InvalidArgument("failed to initialize custom TLS client config"))?
+        .map_err(|_| {
+            Error::InvalidArgument("failed to initialize custom TLS client config".into())
+        })?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
@@ -259,7 +261,7 @@ pub fn parse_server_name(host: &str) -> Result<ServerName<'static>> {
         return Ok(ServerName::IpAddress(ip.into()));
     }
     ServerName::try_from(trimmed.to_owned())
-        .map_err(|_| Error::InvalidArgument("invalid TLS server name"))
+        .map_err(|_| Error::InvalidArgument("invalid TLS server name".into()))
 }
 
 /// Derive the 16-byte BLAKE3 writer identity fingerprint from a DER-encoded leaf certificate.

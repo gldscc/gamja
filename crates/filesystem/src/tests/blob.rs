@@ -86,9 +86,9 @@ impl BlobPort for TestBlob {
         }
         let end = off
             .checked_add(len)
-            .ok_or(Error::InvalidArgument("overflow"))?;
+            .ok_or(Error::InvalidArgument("overflow".into()))?;
         if end > r.logical_bytes {
-            return Err(Error::InvalidArgument("oob"));
+            return Err(Error::InvalidArgument("oob".into()));
         }
         out.write_all(&payload[off as usize..end as usize])?;
         Ok(())

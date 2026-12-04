@@ -223,10 +223,9 @@ pub(super) fn merge_branch(
     store.transaction_wait(WRITE_WAIT, |tx| {
         let mut source_ref = get_branch_in_tx(tx, &req.source_branch)?;
         if source_ref.status != BranchStatus::Active {
-            return Err(Error::Conflict(format!(
-                "source branch '{}' is not active",
-                req.source_branch
-            )));
+            return Err(Error::Conflict(
+                format!("source branch '{}' is not active", req.source_branch).into(),
+            ));
         }
         let source_state =
             read_internal_state_tx(tx, &req.source_branch, source_ref.base_generation)?;
@@ -236,10 +235,9 @@ pub(super) fn merge_branch(
         } else {
             let tref = get_branch_in_tx(tx, &req.target_branch)?;
             if tref.status != BranchStatus::Active {
-                return Err(Error::Conflict(format!(
-                    "target branch '{}' is not active",
-                    req.target_branch
-                )));
+                return Err(Error::Conflict(
+                    format!("target branch '{}' is not active", req.target_branch).into(),
+                ));
             }
             let tstate = read_internal_state_tx(tx, &req.target_branch, tref.base_generation)?;
             Some((tref, tstate))

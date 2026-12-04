@@ -96,7 +96,7 @@ impl AutoSealerConfig {
             || self.max_segments_per_sweep > MAX_SEGMENTS_PER_SWEEP
         {
             return Err(Error::InvalidArgument(
-                "invalid Tier 2 auto-sealer configuration bounds",
+                "invalid Tier 2 auto-sealer configuration bounds".into(),
             ));
         }
         Ok(())
@@ -263,7 +263,7 @@ impl AutoSealer {
             let meta = fs::metadata(source_path)?;
             if !meta.is_file() || meta.len() == 0 {
                 return Err(Error::InvalidArgument(
-                    "staged segment file must be a non-empty regular file",
+                    "staged segment file must be a non-empty regular file".into(),
                 ));
             }
             let segment_bytes = meta.len();
@@ -371,7 +371,7 @@ impl AutoSealer {
 pub fn read_closed_segment_bytes(snap: &Snapshot, seg: SegmentRef) -> Result<Vec<u8>> {
     let payload_len = snap.closed_segment_payload_len(seg)?;
     let len = usize::try_from(payload_len)
-        .map_err(|_| Error::InvalidArgument("closed segment exceeds host address space"))?;
+        .map_err(|_| Error::InvalidArgument("closed segment exceeds host address space".into()))?;
     let mut out = vec![0u8; len];
     let mut copied = 0usize;
     while copied < len {

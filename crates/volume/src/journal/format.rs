@@ -75,7 +75,7 @@ impl Extent {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != Self::ENCODED_BYTES {
-            return Err(corrupt("invalid journal extent length"));
+            return Err(Error::corruption("invalid journal extent length"));
         }
         let extent = Self {
             incarnation: model::binary::read_bytes(&bytes[..16])?,
@@ -91,7 +91,7 @@ impl Extent {
                 .checked_add(extent.bytes)
                 .is_none_or(|end| end > MAX_PAYLOAD_OFFSET)
         {
-            return Err(corrupt("invalid journal extent range"));
+            return Err(Error::corruption("invalid journal extent range"));
         }
         Ok(extent)
     }
@@ -141,10 +141,6 @@ impl<'a> RecordData<'a> {
     }
 }
 
-pub(super) fn corrupt(reason: &str) -> Error {
-    Error::Corruption(reason.into())
-}
-
 fn seal<const N: usize>(mut p: [u8; N]) -> [u8; N] {
     let proof = N - 32;
     let digest = *blake3::hash(&p[..proof]).as_bytes();
@@ -160,7 +156,7 @@ fn valid(p: &[u8], magic: &[u8; 8]) -> bool {
 fn number(p: &[u8], offset: usize) -> Result<u64> {
     let slice = p
         .get(offset..offset + 8)
-        .ok_or_else(|| corrupt("truncated journal field"))?;
+        .ok_or_else(|| Error::corruption("truncated journal field"))?;
     model::binary::read_u64_be(slice)
 }
 
@@ -176,7 +172,7 @@ impl Identity {
 
     pub(super) fn decode(p: &Page, magic: &[u8; 8]) -> Result<Self> {
         if !valid(p, magic) {
-            return Err(corrupt("invalid shard journal header"));
+            return Err(Error::corruption("invalid shard journal header"));
         }
         let identity = Self {
             pool: model::binary::read_bytes(&p[8..24])?,
@@ -187,15 +183,18 @@ impl Identity {
             || identity.incarnation == [0; 16]
             || identity.encode(magic) != *p
         {
-            return Err(corrupt("noncanonical shard journal header"));
+            return Err(Error::corruption("noncanonical shard journal header"));
         }
         Ok(identity)
     }
 
     pub(super) fn read_cursor(self, bytes: Option<&[u8]>) -> Result<Cursor> {
-        let bytes = bytes.ok_or_else(|| corrupt("shard checkpoint binding disappeared"))?;
+        let bytes =
+            bytes.ok_or_else(|| Error::corruption("shard checkpoint binding disappeared"))?;
         if bytes.len() != 32 || bytes[..16] != self.incarnation {
-            return Err(corrupt("shard checkpoint belongs to another journal"));
+            return Err(Error::corruption(
+                "shard checkpoint belongs to another journal",
+            ));
         }
         let cursor = Cursor {
             sequence: number(bytes, 16)?,
@@ -205,7 +204,7 @@ impl Identity {
             || !cursor.tail.is_multiple_of(HEADER)
             || (cursor.sequence == 0 && cursor != Cursor::EMPTY)
         {
-            return Err(corrupt("invalid shard checkpoint cursor"));
+            return Err(Error::corruption("invalid shard checkpoint cursor"));
         }
         Ok(cursor)
     }
@@ -240,7 +239,9 @@ impl Identity {
 impl<'a> RecordData<'a> {
     pub(super) fn encode(&self) -> Result<Page> {
         if self.mutation.len() > MAX_MUTATION_BYTES {
-            return Err(Error::InvalidArgument("publication mutation exceeds page"));
+            return Err(Error::InvalidArgument(
+                "publication mutation exceeds page".into(),
+            ));
         }
         let mutation_len =
             model::binary::checked_u32_len(self.mutation.len(), "journal_record_mutation")?;
@@ -266,16 +267,18 @@ impl Record {
             return Ok(None);
         }
         if p[8..24] != identity.incarnation {
-            return Err(corrupt("publication belongs to another shard"));
+            return Err(Error::corruption("publication belongs to another shard"));
         }
         let size = model::binary::read_u32_be(&p[80..84])? as usize;
         if size == 0 || size > MAX_MUTATION_BYTES {
-            return Err(corrupt("publication mutation exceeds page"));
+            return Err(Error::corruption("publication mutation exceeds page"));
         }
         let batch_start = number(p, 84)?;
         let batch_len = model::binary::read_u16_be(&p[92..94])?;
         if p[94..96] != [0, 0] {
-            return Err(corrupt("nonzero reserved publication header field"));
+            return Err(Error::corruption(
+                "nonzero reserved publication header field",
+            ));
         }
         let record = Self {
             incarnation: identity.incarnation,
@@ -304,7 +307,7 @@ impl Record {
                 .is_none_or(|end| end > MAX_PAYLOAD_OFFSET)
             || p[MUTATION + size..PROOF].iter().any(|&v| v != 0)
         {
-            return Err(corrupt("invalid publication range or sequence"));
+            return Err(Error::corruption("invalid publication range or sequence"));
         }
         Ok(Some(record))
     }

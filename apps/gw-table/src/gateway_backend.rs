@@ -15,7 +15,6 @@ use model::{Error, ShardedCache};
 use std::sync::Arc;
 #[cfg(test)]
 use transport::DirectoryFetcher;
-pub(crate) use transport::is_partition_retryable_error;
 use transport::{
     AgentPool, ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply,
     DeleteTableRequest, DescribeTableReply, DescribeTableRequest, ListTablesReply,

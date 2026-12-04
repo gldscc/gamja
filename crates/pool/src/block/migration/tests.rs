@@ -293,7 +293,7 @@ fn exercise_move(dir: &Path) -> Result<()> {
     source.detach(volume, epoch, attachment)?;
     assert!(
         source
-            .move_volume(&target, volume, epoch, || Err(conflict("copied")))
+            .move_volume(&target, volume, epoch, || Err(Error::conflict("copied")))
             .is_err()
     );
     drop((source, target));
@@ -309,7 +309,7 @@ fn exercise_move(dir: &Path) -> Result<()> {
     );
     let mut boundaries = 0;
     assert!(
-        matches!(source.move_volume(&target, volume, epoch, || { boundaries += 1; if boundaries == 2 { Err(conflict("retired")) } else { Ok(()) } }), Err(Error::Conflict(m)) if m == "retired")
+        matches!(source.move_volume(&target, volume, epoch, || { boundaries += 1; if boundaries == 2 { Err(Error::conflict("retired")) } else { Ok(()) } }), Err(Error::Conflict(m)) if m == "retired")
     );
     drop((source, target));
 

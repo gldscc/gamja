@@ -19,7 +19,7 @@ pub(super) fn encode_branch_key_envelope(selector: &BranchSelector, key: &str) -
     selector.validate()?;
     if key.contains('\x1e') {
         return Err(Error::InvalidArgument(
-            "object key must not contain control separator",
+            "object key must not contain control separator".into(),
         ));
     }
     let branch = selector.branch_name.as_deref().unwrap_or(MAIN_BRANCH);
@@ -49,7 +49,7 @@ fn active_selector() -> Option<Arc<BranchSelector>> {
 fn reject_if_as_of(selector: &BranchSelector) -> Result<()> {
     if selector.as_of_ms.is_some() {
         return Err(Error::InvalidArgument(
-            "cannot mutate historical x-gamja-as-of branch view",
+            "cannot mutate historical x-gamja-as-of branch view".into(),
         ));
     }
     Ok(())
@@ -244,10 +244,9 @@ impl ObjectService for BranchingObjectService {
 
 impl ObjectPublication for BranchingObjectService {
     fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
-        let pub_svc = self
-            .inner
-            .publication()
-            .ok_or(Error::InvalidArgument("publication service unavailable"))?;
+        let pub_svc = self.inner.publication().ok_or(Error::InvalidArgument(
+            "publication service unavailable".into(),
+        ))?;
         let Some(sel) = active_selector() else {
             return pub_svc.lookup_publication(request);
         };
@@ -265,10 +264,9 @@ impl ObjectPublication for BranchingObjectService {
         request: &PublicationRequest,
         input: &mut dyn Read,
     ) -> Result<ObjectInfo> {
-        let pub_svc = self
-            .inner
-            .publication()
-            .ok_or(Error::InvalidArgument("publication service unavailable"))?;
+        let pub_svc = self.inner.publication().ok_or(Error::InvalidArgument(
+            "publication service unavailable".into(),
+        ))?;
         let Some(sel) = active_selector() else {
             return pub_svc.put_object_once(request, input);
         };

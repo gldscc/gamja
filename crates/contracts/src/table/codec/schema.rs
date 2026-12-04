@@ -1,6 +1,6 @@
 //! Binary wire encoders/decoders for `AttributeValue`, `Item`, `TableKey`, `TableSchema`, and `PartitionDirectorySnapshot`.
 
-use super::{Reader, Writer, corrupt};
+use super::{Reader, Writer};
 use crate::shared_ids::ReplicaGroupId;
 use crate::table::{
     item::{
@@ -28,7 +28,7 @@ impl Writer<'_> {
         map: &BTreeMap<String, AttributeValue>,
         depth: usize,
     ) -> Result<()> {
-        self.u32(u32::try_from(map.len()).map_err(|_| Error::InvalidArgument("map len"))?);
+        self.u32(u32::try_from(map.len()).map_err(|_| Error::InvalidArgument("map len".into()))?);
         for (k, v) in map {
             self.str(k)?;
             self.write_attr(v, depth + 1)?;
@@ -38,7 +38,9 @@ impl Writer<'_> {
 
     pub(crate) fn write_attr(&mut self, val: &AttributeValue, depth: usize) -> Result<()> {
         if depth >= MAX_ATTRIBUTE_DEPTH {
-            return Err(Error::InvalidArgument("attribute nesting exceeds 32"));
+            return Err(Error::InvalidArgument(
+                "attribute nesting exceeds 32".into(),
+            ));
         }
         match val {
             AttributeValue::S(s) => {
@@ -267,7 +269,7 @@ impl Writer<'_> {
 impl<'a> Reader<'a> {
     pub(crate) fn read_attr(&mut self, depth: usize) -> Result<AttributeValue> {
         if depth >= MAX_ATTRIBUTE_DEPTH {
-            return Err(corrupt("attribute value depth exceeds 32"));
+            return Err(Error::corruption("attribute value depth exceeds 32"));
         }
         match self.u8()? {
             0 => Ok(AttributeValue::S(self.str(MAX_ITEM_BYTES)?)),
@@ -281,14 +283,14 @@ impl<'a> Reader<'a> {
             6 => {
                 let len = self.u32()? as usize;
                 if len > MAX_COLLECTION_LEN || len > self.buf.len() {
-                    return Err(corrupt("map count exceeds bound"));
+                    return Err(Error::corruption("map count exceeds bound"));
                 }
                 let mut map = BTreeMap::new();
                 for _ in 0..len {
                     let k = self.str(4096)?;
                     let v = self.read_attr(depth + 1)?;
                     if map.insert(k, v).is_some() {
-                        return Err(corrupt("duplicate map key"));
+                        return Err(Error::corruption("duplicate map key"));
                     }
                 }
                 Ok(AttributeValue::M(map))
@@ -317,21 +319,21 @@ impl<'a> Reader<'a> {
                 validate_multi_vector(&tokens)?;
                 Ok(AttributeValue::MultiVector(tokens))
             }
-            _ => Err(corrupt("unknown attribute value tag")),
+            _ => Err(Error::corruption("unknown attribute value tag")),
         }
     }
 
     pub(crate) fn read_item(&mut self) -> Result<Item> {
         let len = self.u32()? as usize;
         if len > MAX_COLLECTION_LEN || len > self.buf.len() {
-            return Err(corrupt("item attribute count exceeds bound"));
+            return Err(Error::corruption("item attribute count exceeds bound"));
         }
         let mut item = BTreeMap::new();
         for _ in 0..len {
             let k = self.str(4096)?;
             let v = self.read_attr(0)?;
             if item.insert(k, v).is_some() {
-                return Err(corrupt("duplicate attribute in item"));
+                return Err(Error::corruption("duplicate attribute in item"));
             }
         }
         validate_item(&item)?;
@@ -343,7 +345,7 @@ impl<'a> Reader<'a> {
             0 => KeyScalar::String(self.str(MAX_BOUNDARY_BYTES)?),
             1 => KeyScalar::Number(self.str(128)?),
             2 => KeyScalar::Binary(self.bytes(MAX_BOUNDARY_BYTES)?),
-            _ => return Err(corrupt("unknown key scalar tag")),
+            _ => return Err(Error::corruption("unknown key scalar tag")),
         };
         scalar.validate()?;
         Ok(scalar)
@@ -363,7 +365,7 @@ impl<'a> Reader<'a> {
             0 => AttributeType::String,
             1 => AttributeType::Number,
             2 => AttributeType::Binary,
-            _ => return Err(corrupt("unknown attribute type tag")),
+            _ => return Err(Error::corruption("unknown attribute type tag")),
         };
         Ok(KeyAttribute { name, kind })
     }
@@ -382,7 +384,7 @@ impl<'a> Reader<'a> {
             2 => Ok(Projection::Include(
                 self.vec(MAX_PROJECTION_ATTRS, |r| r.str(255))?,
             )),
-            _ => Err(corrupt("unknown projection tag")),
+            _ => Err(Error::corruption("unknown projection tag")),
         }
     }
 
@@ -391,7 +393,7 @@ impl<'a> Reader<'a> {
             0 => Ok(DistanceMetric::Cosine),
             1 => Ok(DistanceMetric::Dot),
             2 => Ok(DistanceMetric::L2),
-            _ => Err(corrupt("unknown distance metric tag")),
+            _ => Err(Error::corruption("unknown distance metric tag")),
         }
     }
 
@@ -401,7 +403,7 @@ impl<'a> Reader<'a> {
             1 => Ok(QuantizationKind::Float16),
             2 => Ok(QuantizationKind::Int8Scalar),
             3 => Ok(QuantizationKind::RaBitQ4),
-            _ => Err(corrupt("unknown quantization tag")),
+            _ => Err(Error::corruption("unknown quantization tag")),
         }
     }
 
@@ -445,12 +447,12 @@ impl<'a> Reader<'a> {
                         b_millis: r.u16()?,
                     },
                     1 => SparseMetric::DotProduct,
-                    _ => return Err(corrupt("unknown sparse metric tag")),
+                    _ => return Err(Error::corruption("unknown sparse metric tag")),
                 };
                 let tokenizer = match r.u8()? {
                     0 => SparseTokenizerMode::UnicodeWordCjk2Gram,
                     1 => SparseTokenizerMode::PreTokenizedSparse,
-                    _ => return Err(corrupt("unknown sparse tokenizer mode tag")),
+                    _ => return Err(Error::corruption("unknown sparse tokenizer mode tag")),
                 };
                 Ok(SparseIndexSpec {
                     name,
@@ -466,7 +468,7 @@ impl<'a> Reader<'a> {
                     1 => PayloadFieldType::Numeric,
                     2 => PayloadFieldType::Bool,
                     3 => PayloadFieldType::TagSet,
-                    _ => return Err(corrupt("unknown payload field type tag")),
+                    _ => return Err(Error::corruption("unknown payload field type tag")),
                 };
                 Ok(PayloadIndexSpec {
                     name,

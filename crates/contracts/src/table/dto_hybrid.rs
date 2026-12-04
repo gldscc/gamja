@@ -49,7 +49,7 @@ impl PayloadValue {
             Self::Keyword(s) => {
                 if s.len() > MAX_PAYLOAD_STR_BYTES {
                     return Err(Error::InvalidArgument(
-                        "payload keyword value exceeds 4096 bytes",
+                        "payload keyword value exceeds 4096 bytes".into(),
                     ));
                 }
                 Ok(())
@@ -57,7 +57,9 @@ impl PayloadValue {
             Self::Int(_) | Self::Bool(_) => Ok(()),
             Self::Float(f) => {
                 if !f.is_finite() {
-                    return Err(Error::InvalidArgument("payload float value must be finite"));
+                    return Err(Error::InvalidArgument(
+                        "payload float value must be finite".into(),
+                    ));
                 }
                 Ok(())
             }
@@ -111,7 +113,7 @@ impl PayloadPredicate {
     fn validate_inner(&self, depth: usize) -> Result<()> {
         if depth >= MAX_PAYLOAD_PREDICATE_DEPTH {
             return Err(Error::InvalidArgument(
-                "payload predicate exceeds max nesting depth of 16",
+                "payload predicate exceeds max nesting depth of 16".into(),
             ));
         }
         match self {
@@ -123,7 +125,7 @@ impl PayloadPredicate {
                 validate_payload_attr(attribute)?;
                 if values.is_empty() || values.len() > MAX_PAYLOAD_LIST_LEN {
                     return Err(Error::InvalidArgument(
-                        "payload IN predicate must contain 1..=1024 values",
+                        "payload IN predicate must contain 1..=1024 values".into(),
                     ));
                 }
                 for v in values {
@@ -139,24 +141,28 @@ impl PayloadPredicate {
                 validate_payload_attr(attribute)?;
                 if min.is_none() && max.is_none() {
                     return Err(Error::InvalidArgument(
-                        "payload range predicate requires min or max bound",
+                        "payload range predicate requires min or max bound".into(),
                     ));
                 }
                 if let Some(lo) = min
                     && !lo.is_finite()
                 {
-                    return Err(Error::InvalidArgument("payload range min must be finite"));
+                    return Err(Error::InvalidArgument(
+                        "payload range min must be finite".into(),
+                    ));
                 }
                 if let Some(hi) = max
                     && !hi.is_finite()
                 {
-                    return Err(Error::InvalidArgument("payload range max must be finite"));
+                    return Err(Error::InvalidArgument(
+                        "payload range max must be finite".into(),
+                    ));
                 }
                 if let (Some(lo), Some(hi)) = (min, max)
                     && lo > hi
                 {
                     return Err(Error::InvalidArgument(
-                        "payload range min cannot exceed max",
+                        "payload range min cannot exceed max".into(),
                     ));
                 }
                 Ok(())
@@ -166,13 +172,13 @@ impl PayloadPredicate {
                 validate_payload_attr(attribute)?;
                 if tags.is_empty() || tags.len() > MAX_PAYLOAD_LIST_LEN {
                     return Err(Error::InvalidArgument(
-                        "payload TagContainsAny must contain 1..=1024 tags",
+                        "payload TagContainsAny must contain 1..=1024 tags".into(),
                     ));
                 }
                 for tag in tags {
                     if tag.is_empty() || tag.len() > MAX_PAYLOAD_STR_BYTES {
                         return Err(Error::InvalidArgument(
-                            "payload tag must be 1..=4096 UTF-8 bytes",
+                            "payload tag must be 1..=4096 UTF-8 bytes".into(),
                         ));
                     }
                 }
@@ -181,7 +187,7 @@ impl PayloadPredicate {
             Self::And(preds) | Self::Or(preds) => {
                 if preds.is_empty() || preds.len() > MAX_PAYLOAD_LIST_LEN {
                     return Err(Error::InvalidArgument(
-                        "boolean predicate list must contain 1..=1024 predicates",
+                        "boolean predicate list must contain 1..=1024 predicates".into(),
                     ));
                 }
                 for pred in preds {
@@ -219,7 +225,9 @@ impl FusionStrategy {
         match *self {
             Self::Rrf { k } => {
                 if k == 0 || k > MAX_RRF_K {
-                    return Err(Error::InvalidArgument("RRF k must be within 1..=10000"));
+                    return Err(Error::InvalidArgument(
+                        "RRF k must be within 1..=10000".into(),
+                    ));
                 }
                 Ok(())
             }
@@ -234,7 +242,7 @@ impl FusionStrategy {
                     || dense_weight + sparse_weight <= 0.0
                 {
                     return Err(Error::InvalidArgument(
-                        "weighted linear fusion weights must be finite, non-negative, and sum > 0.0",
+                        "weighted linear fusion weights must be finite, non-negative, and sum > 0.0".into(),
                     ));
                 }
                 Ok(())
@@ -268,7 +276,7 @@ impl QueryPlanInfo {
     pub fn validate(&self) -> Result<()> {
         if self.selectivity_bps > 10_000 {
             return Err(Error::InvalidArgument(
-                "selectivity_bps must be within 0..=10000",
+                "selectivity_bps must be within 0..=10000".into(),
             ));
         }
         Ok(())
@@ -335,24 +343,24 @@ impl HybridQueryReq {
         if let Some(vec) = &self.dense_vector {
             if self.dense_index.is_none() {
                 return Err(Error::InvalidArgument(
-                    "dense_index is required when dense_vector is provided",
+                    "dense_index is required when dense_vector is provided".into(),
                 ));
             }
             if vec.is_empty() || vec.len() > MAX_VECTOR_DIMENSION as usize {
                 return Err(Error::InvalidArgument(
-                    "dense query vector dimension must be within 1..=16384",
+                    "dense query vector dimension must be within 1..=16384".into(),
                 ));
             }
             if vec.iter().any(|x| !x.is_finite()) {
                 return Err(Error::InvalidArgument(
-                    "dense query vector must contain only finite f32 values",
+                    "dense query vector must contain only finite f32 values".into(),
                 ));
             }
         }
         if let Some(sv) = &self.sparse_vector {
             if self.sparse_index.is_none() {
                 return Err(Error::InvalidArgument(
-                    "sparse_index is required when sparse_vector is provided",
+                    "sparse_index is required when sparse_vector is provided".into(),
                 ));
             }
             validate_sparse_vector(sv)?;
@@ -360,19 +368,19 @@ impl HybridQueryReq {
         if let Some(tq) = &self.text_query {
             if self.sparse_index.is_none() {
                 return Err(Error::InvalidArgument(
-                    "sparse_index is required when text_query is provided",
+                    "sparse_index is required when text_query is provided".into(),
                 ));
             }
             if tq.is_empty() || tq.len() > MAX_TEXT_QUERY_BYTES {
                 return Err(Error::InvalidArgument(
-                    "text_query must be 1..=16384 UTF-8 bytes",
+                    "text_query must be 1..=16384 UTF-8 bytes".into(),
                 ));
             }
         }
         if self.dense_vector.is_none() && self.sparse_vector.is_none() && self.text_query.is_none()
         {
             return Err(Error::InvalidArgument(
-                "hybrid query requires dense_vector, sparse_vector, or text_query",
+                "hybrid query requires dense_vector, sparse_vector, or text_query".into(),
             ));
         }
         self.fusion.validate()?;
@@ -380,17 +388,23 @@ impl HybridQueryReq {
             filter.validate()?;
         }
         if self.top_k == 0 || self.top_k > MAX_VECTOR_TOP_K {
-            return Err(Error::InvalidArgument("top_k must be within 1..=1024"));
+            return Err(Error::InvalidArgument(
+                "top_k must be within 1..=1024".into(),
+            ));
         }
         if let Some(nprobe) = self.nprobe
             && (nprobe == 0 || nprobe > MAX_VECTOR_NPROBE)
         {
-            return Err(Error::InvalidArgument("nprobe must be within 1..=1024"));
+            return Err(Error::InvalidArgument(
+                "nprobe must be within 1..=1024".into(),
+            ));
         }
         if let Some(ef) = self.ef_search
             && (ef == 0 || ef > MAX_HYBRID_EF_SEARCH)
         {
-            return Err(Error::InvalidArgument("ef_search must be within 1..=4096"));
+            return Err(Error::InvalidArgument(
+                "ef_search must be within 1..=4096".into(),
+            ));
         }
         Ok(())
     }
@@ -445,7 +459,9 @@ impl MultiVectorQueryReq {
             filter.validate()?;
         }
         if self.top_k == 0 || self.top_k > MAX_VECTOR_TOP_K {
-            return Err(Error::InvalidArgument("top_k must be within 1..=1024"));
+            return Err(Error::InvalidArgument(
+                "top_k must be within 1..=1024".into(),
+            ));
         }
         Ok(())
     }

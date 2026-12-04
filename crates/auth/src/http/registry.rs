@@ -113,7 +113,7 @@ impl Authority {
         self.check_write_allowed(&access.policy.principal, Some(&access.policy.upload_owner))?;
         let c: Command = body_json(request).await?;
         if c.repository.len() > 255 {
-            return Err(Error::InvalidArgument("repository too long"));
+            return Err(Error::InvalidArgument("repository too long".into()));
         }
         let grants = access.grants(Some(&c.repository));
         match c.operation.as_str() {
@@ -132,19 +132,19 @@ impl Authority {
                 }
                 let reference = c
                     .reference
-                    .ok_or(Error::InvalidArgument("reference required"))?;
+                    .ok_or(Error::InvalidArgument("reference required".into()))?;
                 let revision = c
                     .revision
-                    .ok_or(Error::InvalidArgument("revision required"))?;
+                    .ok_or(Error::InvalidArgument("revision required".into()))?;
                 if reference.len() > 128 || revision.len() > 128 {
-                    return Err(Error::InvalidArgument("invalid registry reference"));
+                    return Err(Error::InvalidArgument("invalid registry reference".into()));
                 }
                 self.registry_work(access.port.clone(), move |p| {
                     p.delete(&c.repository, &reference, &revision)
                 })
                 .await?;
             }
-            _ => return Err(Error::InvalidArgument("unknown registry command")),
+            _ => return Err(Error::InvalidArgument("unknown registry command".into())),
         }
         json(&serde_json::json!({"ok":true}))
     }
@@ -194,7 +194,7 @@ impl Authority {
         if let Some(reference) = q.reference {
             let repo_name = q
                 .repository
-                .ok_or(Error::InvalidArgument("repository required"))?;
+                .ok_or(Error::InvalidArgument("repository required".into()))?;
             return self
                 .registry_manifest_response(access, &grants, &caps, repo_name, reference)
                 .await;
@@ -355,7 +355,9 @@ fn validate_registry_query(q: &Query) -> Result<()> {
         || q.reference.as_ref().is_some_and(|s| s.len() > 128)
         || q.after.as_ref().is_some_and(|s| s.len() > 5600)
     {
-        return Err(Error::InvalidArgument("registry query exceeds bounds"));
+        return Err(Error::InvalidArgument(
+            "registry query exceeds bounds".into(),
+        ));
     }
     Ok(())
 }

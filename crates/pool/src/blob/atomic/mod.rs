@@ -76,7 +76,9 @@ impl NativeBlob {
     ) -> Result<EncodedBlob> {
         let logical = filesystem::BLOCK_BYTES;
         if bytes.len() != logical {
-            return Err(Error::InvalidArgument("invalid materialized Files block"));
+            return Err(Error::InvalidArgument(
+                "invalid materialized Files block".into(),
+            ));
         }
         memory.resize(bytes.capacity() + size_of::<EncodedBlob>() + size_of::<Chunk>() + 512)?;
         let hash = ChunkId::from_bytes(&bytes);
@@ -132,7 +134,9 @@ impl NativeBlob {
             ));
         }
         if blocks.iter().any(|block| block.len() > MAX_SMALL_BYTES) {
-            return Err(Error::InvalidArgument("atomic native input exceeds 1 MiB"));
+            return Err(Error::InvalidArgument(
+                "atomic native input exceeds 1 MiB".into(),
+            ));
         }
         let mut compressor = None;
         let mut encoded = Vec::with_capacity(blocks.len());
@@ -157,7 +161,9 @@ impl NativeBlob {
             SmallInput::Frozen(bytes) => bytes.len(),
         };
         if logical > MAX_SMALL_BYTES {
-            return Err(Error::InvalidArgument("atomic native input exceeds 1 MiB"));
+            return Err(Error::InvalidArgument(
+                "atomic native input exceeds 1 MiB".into(),
+            ));
         }
         let _active = self.enter()?;
         let (borrowed, mut body_backing, memory) = match input {
@@ -264,9 +270,7 @@ impl NativeBlob {
                     .get(&keys::index(blob.dataset, chunk.hash))?
                     .is_none()
             {
-                return Err(Error::Conflict(
-                    "verified native chunk was retired; encode again after GC".into(),
-                ));
+                return Err(super::gc::ChunkRetired::EncodeAgain.into());
             }
         }
         Ok(())
@@ -275,7 +279,7 @@ impl NativeBlob {
     fn refresh_blob(&self, blob: &mut EncodedBlob, snapshot: &Snapshot) -> Result<()> {
         if blob.store_id != self.inner.store.id() {
             return Err(Error::InvalidArgument(
-                "encoded data belongs to another pool",
+                "encoded data belongs to another pool".into(),
             ));
         }
         let count = blob.chunks.len();
@@ -370,7 +374,7 @@ impl NativeBlob {
         let _memory = self.inner.store.reserve_memory(256 * 1024)?;
         if tx.id() != self.inner.store.id() || encoded.iter().any(|blob| blob.store_id != tx.id()) {
             return Err(Error::InvalidArgument(
-                "encoded data and transaction belong to different native pools",
+                "encoded data and transaction belong to different native pools".into(),
             ));
         }
         let materializes_payload = encoded
@@ -398,7 +402,7 @@ impl NativeBlob {
         let mut operations = Vec::with_capacity(encoded.len());
         if let Some(names) = names {
             if names.len() != encoded.len() {
-                return Err(Error::InvalidArgument("named receipt count differs"));
+                return Err(Error::InvalidArgument("named receipt count differs".into()));
             }
             for (blob, &operation) in encoded.iter().zip(names) {
                 if operations.contains(&operation) {
@@ -452,9 +456,7 @@ fn refresh_chunk(
 ) -> Result<()> {
     match location {
         Some(location) if chunk.verified != Some(location) => chunk.verify(snapshot, location),
-        None if chunk.verified.is_some() => Err(Error::Conflict(
-            "verified native chunk was retired; prepare again".into(),
-        )),
+        None if chunk.verified.is_some() => Err(super::gc::ChunkRetired::PrepareAgain.into()),
         _ => Ok(()),
     }
 }

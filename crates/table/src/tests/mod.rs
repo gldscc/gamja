@@ -773,7 +773,7 @@ impl crate::engine::vector_tiering::ColdVectorTierPort for MockColdTier {
         let end = off
             .checked_add(len)
             .filter(|&e| e <= m.segment_bytes)
-            .ok_or(Error::InvalidArgument("range"))?;
+            .ok_or(Error::InvalidArgument("range".into()))?;
         if len == 0 {
             return Ok(0);
         }

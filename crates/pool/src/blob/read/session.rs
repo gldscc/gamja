@@ -23,7 +23,7 @@ impl NativeBlob {
     ) -> Result<Box<dyn ReadBody>> {
         if !snapshot.belongs_to(self.store()) {
             return Err(Error::InvalidArgument(
-                "Blob snapshot belongs to another native owner",
+                "Blob snapshot belongs to another native owner".into(),
             ));
         }
         let active = self.enter()?;
@@ -50,7 +50,7 @@ impl PinnedBody {
         offset
             .checked_add(length)
             .filter(|end| *end <= self.receipt.logical_bytes)
-            .ok_or(Error::InvalidArgument("invalid native Blob range"))
+            .ok_or(Error::InvalidArgument("invalid native Blob range".into()))
     }
 }
 impl ReadBody for PinnedBody {
@@ -77,7 +77,7 @@ impl ReadBody for PinnedBody {
     ) -> Result<()> {
         if !self.supports_frames() {
             return Err(Error::InvalidArgument(
-                "owned frames require two native read views",
+                "owned frames require two native read views".into(),
             ));
         }
         let end = self.end(offset, length)?;

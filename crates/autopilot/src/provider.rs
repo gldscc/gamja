@@ -7,7 +7,7 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use transport::http_client::{HttpClient, HttpClientConfig, HttpRequest, TlsMode};
+use transport::http_client::{HttpClient, HttpClientConfig, HttpClientError, HttpRequest, TlsMode};
 
 const MAX_PROVIDER_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -42,9 +42,7 @@ pub trait ProviderStrategy: Send + Sync {
         if let Some(api_key) = &cfg.api_key
             && !api_key.is_empty()
         {
-            return req
-                .bearer_auth(api_key.expose_secret())
-                .map_err(|e| ProviderError::Http(e.to_string()));
+            return Ok(req.bearer_auth(api_key.expose_secret())?);
         }
         Ok(req)
     }
@@ -68,19 +66,13 @@ impl ProviderStrategy for OpenRouterStrategy {
         if let Some(api_key) = &cfg.api_key
             && !api_key.is_empty()
         {
-            req = req
-                .bearer_auth(api_key.expose_secret())
-                .map_err(|e| ProviderError::Http(e.to_string()))?;
+            req = req.bearer_auth(api_key.expose_secret())?;
         }
         if let Some(referer) = &cfg.http_referer {
-            req = req
-                .header("HTTP-Referer", referer)
-                .map_err(|e| ProviderError::Http(e.to_string()))?;
+            req = req.header("HTTP-Referer", referer)?;
         }
         if let Some(title) = &cfg.x_title {
-            req = req
-                .header("X-Title", title)
-                .map_err(|e| ProviderError::Http(e.to_string()))?;
+            req = req.header("X-Title", title)?;
         }
         Ok(req)
     }
@@ -245,6 +237,15 @@ impl std::fmt::Display for ProviderError {
 
 impl std::error::Error for ProviderError {}
 
+/// Single authority for outbound HTTP failures: every transport-level fault
+/// is a provider `Http` error carrying the client's `Display` text. Request
+/// payload serialization stays an explicit `Decode` at its call site.
+impl From<HttpClientError> for ProviderError {
+    fn from(err: HttpClientError) -> Self {
+        Self::Http(err.to_string())
+    }
+}
+
 /// OpenRouter / OpenAI-compatible HTTP JSON client using `transport::http_client`.
 pub struct LlmClient {
     config: AutopilotConfig,
@@ -340,14 +341,9 @@ impl LlmClient {
             .map_err(|e| ProviderError::Decode(e.to_string()))?;
         let req = strategy.decorate_request(req, &self.config)?;
 
-        let resp = http
-            .send(req)
-            .await
-            .map_err(|e| ProviderError::Http(e.to_string()))?;
+        let resp = http.send(req).await?;
         let status = resp.status;
-        let body_text = resp
-            .text()
-            .map_err(|e| ProviderError::Http(e.to_string()))?;
+        let body_text = resp.text()?;
         if !status.is_success() {
             let safe_err = scrub_outbound(body_text).sanitized;
             return Err(ProviderError::Http(format!("HTTP {status}: {safe_err}")));
@@ -392,5 +388,24 @@ fn scrub_message(msg: &ChatMessage, report: &mut ScrubReport) -> ChatMessage {
         name,
         tool_call_id: msg.tool_call_id.clone(),
         tool_calls,
+    }
+}
+
+#[cfg(test)]
+mod error_mapping_tests {
+    use super::{HttpClientError, ProviderError};
+
+    #[test]
+    fn http_client_errors_become_provider_http_errors_with_detail() {
+        assert_eq!(
+            ProviderError::from(HttpClientError::Timeout),
+            ProviderError::Http("HTTP request timed out".into())
+        );
+        assert_eq!(
+            ProviderError::from(HttpClientError::InvalidRequest(
+                "invalid header value".into()
+            )),
+            ProviderError::Http("invalid HTTP request: invalid header value".into())
+        );
     }
 }

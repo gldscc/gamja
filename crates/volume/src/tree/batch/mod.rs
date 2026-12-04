@@ -45,13 +45,13 @@ impl Tree {
                 .is_some_and(|value| value.len() > MAX_VALUE_BYTES)
             {
                 return Err(Error::InvalidArgument(
-                    "tree batch value exceeds 65536 bytes",
+                    "tree batch value exceeds 65536 bytes".into(),
                 ));
             }
         }
         if mutations.windows(2).any(|pair| pair[0].key >= pair[1].key) {
             return Err(Error::InvalidArgument(
-                "tree batch keys must be strictly increasing",
+                "tree batch keys must be strictly increasing".into(),
             ));
         }
         if mutations.is_empty() {

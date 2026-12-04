@@ -338,9 +338,9 @@ impl SnapshotReader {
             .checked_add(
                 seg.segment
                     .checked_mul(SEGMENT_BYTES)
-                    .ok_or(Error::InvalidArgument("segment offset overflow"))?,
+                    .ok_or(Error::InvalidArgument("segment offset overflow".into()))?,
             )
-            .ok_or(Error::InvalidArgument("segment offset overflow"))?;
+            .ok_or(Error::InvalidArgument("segment offset overflow".into()))?;
         let seg_end = base
             .saturating_add(SEGMENT_BYTES)
             .min(device.tail)
@@ -369,7 +369,7 @@ impl SnapshotReader {
         let offset = format::physical(address)?;
         let end = offset
             .checked_add(PAGE_BYTES as u64)
-            .ok_or(Error::InvalidArgument("page range overflow"))?;
+            .ok_or(Error::InvalidArgument("page range overflow".into()))?;
         let local_end = u64::from(address.offset) + PAGE_BYTES as u64;
         if !(address.offset as usize).is_multiple_of(PAGE_BYTES)
             || local_end > SEGMENT_BYTES

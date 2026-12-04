@@ -1,6 +1,9 @@
 //! Per-origin idle HTTP/1.1 connection pool, DNS/IP resolution, and TCP/TLS dialer.
 
-use super::{HostResolver, HttpClientConfig, HttpClientError, TlsMode, wire::ParsedUrl};
+use super::{
+    HostResolver, HttpClientConfig, HttpClientError, TlsMode,
+    wire::{ParsedUrl, tls_handshake_error},
+};
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::client::conn::http1::{self, SendRequest};
@@ -96,7 +99,7 @@ impl ConnectionPool {
 
         let tcp = tokio::time::timeout(connect_timeout, connect_any(&addrs))
             .await
-            .map_err(|_| HttpClientError::Timeout)??;
+            .map_err(|_| connect_deadline("TCP connect"))??;
         let _ = streaming::net::configure_low_latency_tcp(&tcp);
 
         if let Some(connector) = tls {
@@ -105,8 +108,8 @@ impl ConnectionPool {
             let tls_stream =
                 tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp))
                     .await
-                    .map_err(|_| HttpClientError::Timeout)?
-                    .map_err(|e| HttpClientError::Tls(format!("TLS handshake failed: {e}")))?;
+                    .map_err(|_| connect_deadline("TLS handshake"))?
+                    .map_err(|e| tls_handshake_error(&e))?;
             handshake_http1(tls_stream, self.max_header_bytes, connect_timeout).await
         } else {
             handshake_http1(tcp, self.max_header_bytes, connect_timeout).await
@@ -197,7 +200,7 @@ where
             .handshake(TokioIo::new(stream)),
     )
     .await
-    .map_err(|_| HttpClientError::Timeout)?
+    .map_err(|_| connect_deadline("HTTP/1.1 handshake"))?
     .map_err(|e| HttpClientError::Connect(format!("HTTP/1.1 handshake failed: {e}")))?;
 
     tokio::spawn(async move {
@@ -220,7 +223,7 @@ async fn resolve_addrs(
     if let Some(resolver) = custom {
         let addrs = tokio::time::timeout(timeout, resolver.resolve(host, port, is_https))
             .await
-            .map_err(|_| HttpClientError::Timeout)??;
+            .map_err(|_| connect_deadline("DNS resolution"))??;
         if addrs.is_empty() {
             return Err(HttpClientError::Connect(
                 "DNS resolver returned no addresses".into(),
@@ -234,7 +237,7 @@ async fn resolve_addrs(
     let addrs: Vec<SocketAddr> =
         tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
             .await
-            .map_err(|_| HttpClientError::Timeout)?
+            .map_err(|_| connect_deadline("DNS resolution"))?
             .map_err(|e| HttpClientError::Connect(format!("DNS resolution failed: {e}")))?
             .collect();
     if addrs.is_empty() {
@@ -243,6 +246,11 @@ async fn resolve_addrs(
         ));
     }
     Ok(addrs)
+}
+
+/// A connect-phase deadline fires before any request byte is written.
+fn connect_deadline(stage: &str) -> HttpClientError {
+    HttpClientError::Connect(format!("{stage} timed out"))
 }
 
 async fn connect_any(addrs: &[SocketAddr]) -> std::result::Result<TcpStream, HttpClientError> {

@@ -122,11 +122,13 @@ fn dynamo_json_codec_errors_and_admission_bounds() {
 
     for (err, code) in [
         (
-            Error::Conflict("cond failed".into()),
+            Error::from(contracts::table::TableConflict::Condition(
+                contracts::table::ConditionCheck::Put,
+            )),
             "ConditionalCheckFailedException",
         ),
         (Error::NotFound, "ResourceNotFoundException"),
-        (Error::InvalidArgument("bad"), "ValidationException"),
+        (Error::InvalidArgument("bad".into()), "ValidationException"),
         (
             Error::ResourceExhausted("rate".into()),
             "ProvisionedThroughputExceededException",

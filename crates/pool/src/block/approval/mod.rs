@@ -88,7 +88,7 @@ impl Request {
         access.attachment.validate()?;
         if bytes > MAX_BLOCK_IO_BYTES {
             return Err(Error::InvalidArgument(
-                "Block approval exceeds transfer bound",
+                "Block approval exceeds transfer bound".into(),
             ));
         }
         checked_end(u64::MAX, offset, bytes)?;
@@ -118,13 +118,13 @@ impl Request {
         owner.access_scope(self.access)?;
         if body.as_ref().is_some_and(|data| data.len() != bytes) {
             return Err(Error::InvalidArgument(
-                "Block body length differs from admitted range",
+                "Block body length differs from admitted range".into(),
             ));
         }
         let cost = range_checkpoint_cost(self.span.count);
         if !cost.fits(owner.store.limits().write_limit()) {
-            return Err(Error::ResourceExhausted(
-                "Block approval does not fit a checkpoint".into(),
+            return Err(volume::journal::approval::ApprovalJournal::request_unfit(
+                "Block",
             ));
         }
         let size = Decision::HEADER_BYTES + self.span.encoded_len(body.is_some());

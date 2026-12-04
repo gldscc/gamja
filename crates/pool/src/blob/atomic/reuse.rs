@@ -2,7 +2,7 @@ use super::refresh_chunk;
 use crate::blob::compression;
 use crate::blob::{
     encoded::{Chunk, Payload},
-    format::{Locator, corrupt},
+    format::Locator,
 };
 use model::{ChunkId, Error, Result, cdc};
 use volume::{Snapshot, Store};
@@ -102,10 +102,12 @@ fn verify_raw_run(
         if !(equal && matches!(payload, Payload::SharedRaw(_)))
             && ChunkId::from_bytes(stored) != location.hash
         {
-            return Err(corrupt("native chunk digest mismatch"));
+            return Err(Error::corruption("native chunk digest mismatch"));
         }
         if !equal {
-            return Err(corrupt("hash collision on concurrent native insertion"));
+            return Err(Error::corruption(
+                "hash collision on concurrent native insertion",
+            ));
         }
         chunk.mark_verified(location);
         offset = end;

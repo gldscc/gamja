@@ -66,7 +66,7 @@ impl BlobPort for TestBlob {
         let end = off
             .checked_add(len)
             .filter(|e| *e <= total)
-            .ok_or(Error::InvalidArgument("range"))?;
+            .ok_or(Error::InvalidArgument("range".into()))?;
         if len == 0 {
             return Ok(());
         }

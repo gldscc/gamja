@@ -29,7 +29,7 @@ pub fn encode(
         || !(max_io_bytes as usize).is_multiple_of(SECTOR_BYTES)
     {
         return Err(Error::InvalidArgument(
-            "invalid kernel Block transfer limit",
+            "invalid kernel Block transfer limit".into(),
         ));
     }
 

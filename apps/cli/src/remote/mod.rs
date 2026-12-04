@@ -195,7 +195,7 @@ impl ConnectionFlags {
             Ok(RemoteTarget::Agent(Box::new(self.connect_agent()?)))
         } else {
             Err(Error::InvalidArgument(
-                "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)",
+                "set GAMJA_CONTROLLER (--controller) or GAMJA_AGENT (--agent)".into(),
             ))
         }
     }
@@ -203,7 +203,7 @@ impl ConnectionFlags {
     pub fn connect_controller(&self) -> Result<ControllerClient> {
         if self.controller_seeds.is_empty() {
             return Err(Error::InvalidArgument(
-                "command requires GAMJA_CONTROLLER or --controller <https://host:7443>",
+                "command requires GAMJA_CONTROLLER or --controller <https://host:7443>".into(),
             ));
         }
         let pki_dir = self
@@ -215,7 +215,7 @@ impl ConnectionFlags {
 
     pub fn connect_agent(&self) -> Result<AgentClient> {
         let addr = self.agent_addr.ok_or(Error::InvalidArgument(
-            "direct agent mode requires GAMJA_AGENT or --agent <host:port>",
+            "direct agent mode requires GAMJA_AGENT or --agent <host:port>".into(),
         ))?;
         let tls_dir = self.tls_dir.as_deref().or(self.pki_dir.as_deref());
         if let Some(dir) = tls_dir {
@@ -228,7 +228,7 @@ impl ConnectionFlags {
             AgentClient::with_tls(cfg, &ca, &cert, &key)
         } else {
             let tok = self.token.as_deref().ok_or(Error::InvalidArgument(
-                "plaintext loopback --agent requires GAMJA_AGENT_TOKEN or --token",
+                "plaintext loopback --agent requires GAMJA_AGENT_TOKEN or --token".into(),
             ))?;
             AgentClient::with_config(ClientConfig::new(addr, tok))
         }
@@ -243,7 +243,7 @@ pub fn run_with_options(
     format: OutputFormat,
 ) -> Result<()> {
     let remote_cmd = command_spec::find_remote_command(command)
-        .ok_or(Error::InvalidArgument("unknown remote command"))?;
+        .ok_or(Error::InvalidArgument("unknown remote command".into()))?;
     run_command(remote_cmd, args, context_name, format)
 }
 
@@ -321,7 +321,7 @@ fn parse_role(raw: &str) -> Result<PeerRole> {
         "gw-webdav" | "webdav" => Ok(PeerRole::GatewayWebdav),
         "cli" | "admin" => Ok(PeerRole::CliAdmin),
         _ => Err(Error::InvalidArgument(
-            "unknown role (expected agent, gateway-s3, gateway-nfs, gateway-registry, gateway-webdav, console, csi-controller, csi-node, cli-admin)",
+            "unknown role (expected agent, gateway-s3, gateway-nfs, gateway-registry, gateway-webdav, console, csi-controller, csi-node, cli-admin)".into(),
         )),
     }
 }
@@ -341,7 +341,11 @@ fn parse_join_token_issue_spec(role_arg: &OsString, rest: &[OsString]) -> Result
             }
             "--ttl" => ttl_secs = cursor.next_num("--ttl requires seconds")?,
             "--max-uses" => max_uses = cursor.next_num("--max-uses requires a count")?,
-            _ => return Err(Error::InvalidArgument("unknown join-token issue flag")),
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "unknown join-token issue flag".into(),
+                ));
+            }
         }
     }
     Ok(JoinTokenSpec {
@@ -376,7 +380,7 @@ fn cmd_join_token(conn: &ConnectionFlags, args: &[OsString], format: OutputForma
             )
         }
         _ => Err(Error::InvalidArgument(
-            "usage: gamja join-token <issue <role> [--node-id id] [--ttl s] [--max-uses n] | list | revoke <token-32hex>>",
+            "usage: gamja join-token <issue <role> [--node-id id] [--ttl s] [--max-uses n] | list | revoke <token-32hex>>".into(),
         )),
     }
 }
@@ -390,7 +394,7 @@ fn cmd_audit(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
         match flag {
             "--after-seq" => after_seq = cursor.next_num("--after-seq requires a number")?,
             "--limit" => limit = cursor.next_num("--limit requires a number")?,
-            _ => return Err(Error::InvalidArgument("unknown audit flag")),
+            _ => return Err(Error::InvalidArgument("unknown audit flag".into())),
         }
     }
     let reply = ctrl.list_audit(&AuditListRequest { after_seq, limit })?;
@@ -398,7 +402,7 @@ fn cmd_audit(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
 }
 
 pub(super) fn admin_op_request(conn: &ConnectionFlags, op: AdminOpKind) -> Result<AdminOpRequest> {
-    let canonical = serde_json::to_vec(&op).map_err(|e| Error::Backend(Box::new(e)))?;
+    let canonical = serde_json::to_vec(&op).map_err(Error::backend)?;
     let confirmation_digest = encode_hex(&model::ChunkId::from_bytes(&canonical).0);
     Ok(AdminOpRequest {
         actor: conn.operator_actor(),
@@ -425,7 +429,7 @@ fn cmd_topology(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat)
             &placement::replication::plan_stripe_json(Path::new(inventory))?,
         ),
         _ => Err(Error::InvalidArgument(
-            "usage: gamja topology <plan|plan-quorum|plan-stripe> [inventory.json]",
+            "usage: gamja topology <plan|plan-quorum|plan-stripe> [inventory.json]".into(),
         )),
     }
 }
@@ -477,7 +481,12 @@ mod tests {
             if matches!(spec.dispatch, CommandDispatch::Local(_)) {
                 let err = run_with_options(spec.name, &[], None, OutputFormat::Json);
                 assert!(
-                    matches!(err, Err(Error::InvalidArgument("unknown remote command"))),
+                    matches!(
+                        err,
+                        Err(Error::InvalidArgument(std::borrow::Cow::Borrowed(
+                            "unknown remote command"
+                        )))
+                    ),
                     "local command `{}` must not be accepted by remote::run_with_options",
                     spec.name
                 );
@@ -485,7 +494,9 @@ mod tests {
         }
         assert!(matches!(
             run_with_options("native", &[], None, OutputFormat::Json),
-            Err(Error::InvalidArgument("unknown remote command"))
+            Err(Error::InvalidArgument(std::borrow::Cow::Borrowed(
+                "unknown remote command"
+            )))
         ));
     }
 

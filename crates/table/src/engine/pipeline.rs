@@ -15,8 +15,9 @@ use crate::{
 };
 use contracts::table::{
     BatchGetReq, BatchGetResp, BatchGetTableItems, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
-    BatchWriteResp, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, Item, KeySchema,
-    PutItemReq, PutItemResp, TableId, TableKey, TableSchema, UpdateItemReq, UpdateItemResp,
+    BatchWriteResp, ConditionCheck, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, Item,
+    KeySchema, PutItemReq, PutItemResp, TableConflict, TableId, TableKey, TableSchema,
+    UpdateItemReq, UpdateItemResp,
 };
 use model::{Error, Result};
 use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
@@ -53,13 +54,13 @@ fn load_existing_row(
 pub(crate) fn check_condition(
     cond: Option<&CompiledCondition<'_>>,
     old_item: Option<&Item>,
-    failure_msg: &str,
+    check: ConditionCheck,
 ) -> Result<()> {
     let Some(c) = cond else {
         return Ok(());
     };
     if !c.eval_opt(old_item)? {
-        return Err(Error::Conflict(failure_msg.into()));
+        return Err(TableConflict::Condition(check).into());
     }
     Ok(())
 }
@@ -174,11 +175,7 @@ impl TableEngine {
             let schema = load_schema_tx(tx, req.table_id)?;
             enforce_split_range_tx(tx, req.table_id, &key.pk)?;
             let (old_item, old_bytes) = load_existing_row(tx, req.table_id, &key)?;
-            check_condition(
-                cond.as_ref(),
-                old_item.as_ref(),
-                "conditional put check failed",
-            )?;
+            check_condition(cond.as_ref(), old_item.as_ref(), ConditionCheck::Put)?;
             apply_item_transition(
                 tx,
                 ItemTransition {
@@ -229,11 +226,7 @@ impl TableEngine {
             let schema = load_schema_tx(tx, req.table_id)?;
             enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
             let (old_item, old_bytes) = load_existing_row(tx, req.table_id, &req.key)?;
-            check_condition(
-                cond.as_ref(),
-                old_item.as_ref(),
-                "conditional update check failed",
-            )?;
+            check_condition(cond.as_ref(), old_item.as_ref(), ConditionCheck::Update)?;
             let (new_item, returned) = compiled_update.apply(
                 old_item.as_ref(),
                 &req.key,
@@ -276,11 +269,7 @@ impl TableEngine {
             let schema = load_schema_tx(tx, req.table_id)?;
             enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
             let (old_item, old_bytes) = load_existing_row(tx, req.table_id, &req.key)?;
-            check_condition(
-                cond.as_ref(),
-                old_item.as_ref(),
-                "conditional delete check failed",
-            )?;
+            check_condition(cond.as_ref(), old_item.as_ref(), ConditionCheck::Delete)?;
             if old_item.is_some() {
                 apply_item_transition(
                     tx,
@@ -411,7 +400,7 @@ impl TableEngine {
         let r_key = keys::row_key(table_id, &key)?;
         if !seen_keys.insert(r_key) {
             return Err(Error::InvalidArgument(
-                "duplicate key in single BatchWrite request",
+                "duplicate key in single BatchWrite request".into(),
             ));
         }
         enforce_split_range_tx(tx, table_id, &key.pk)?;

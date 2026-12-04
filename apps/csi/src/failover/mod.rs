@@ -67,7 +67,7 @@ impl Failover {
         let config: Config = config::read_config(path)?;
         if !(1..=60).contains(&config.poll_seconds) || !(1..=64).contains(&config.nodes.len()) {
             return Err(Error::InvalidArgument(
-                "failover expects 1..64 workers and a 1..60 second interval",
+                "failover expects 1..64 workers and a 1..60 second interval".into(),
             ));
         }
         if config
@@ -75,7 +75,7 @@ impl Failover {
             .is_some_and(|millis| !(100..=60_000).contains(&millis))
         {
             return Err(Error::InvalidArgument(
-                "power confirmation interval must be 100..60000 milliseconds",
+                "power confirmation interval must be 100..60000 milliseconds".into(),
             ));
         }
         let namespaces: BTreeSet<_> = config.fast_pod_recovery_namespaces.iter().collect();
@@ -84,7 +84,7 @@ impl Failover {
             || namespaces.iter().any(|name| !pods::valid_namespace(name))
         {
             return Err(Error::InvalidArgument(
-                "fast Pod recovery expects up to 32 distinct namespace names",
+                "fast Pod recovery expects up to 32 distinct namespace names".into(),
             ));
         }
         let mut workers = BTreeMap::new();
@@ -98,12 +98,12 @@ impl Failover {
                 || !worker.password_file.is_absolute()
             {
                 return Err(Error::InvalidArgument(
-                    "invalid failover worker identity or Redfish credentials",
+                    "invalid failover worker identity or Redfish credentials".into(),
                 ));
             }
             power::validate_url(&worker.redfish_url)?;
             if workers.insert(worker.name.clone(), worker).is_some() {
-                return Err(Error::InvalidArgument("duplicate failover worker"));
+                return Err(Error::InvalidArgument("duplicate failover worker".into()));
             }
         }
         Ok(Self {

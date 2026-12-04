@@ -24,7 +24,9 @@ pub fn kind<V: Value + 'static>() -> Result<Kind> {
     } else if id == TypeId::of::<u32>() {
         Ok(Kind::U32)
     } else {
-        Err(Error::InvalidArgument("unsupported native table type"))
+        Err(Error::InvalidArgument(
+            "unsupported native table type".into(),
+        ))
     }
 }
 impl Kind {
@@ -35,7 +37,7 @@ impl Kind {
             3 => Ok(Self::Bytes),
             4 => Ok(Self::String),
             5 => Ok(Self::U32),
-            _ => Err(corrupt("unknown native table type tag")),
+            _ => Err(Error::corruption("unknown native table type tag")),
         }
     }
     pub fn numeric(self) -> bool {
@@ -52,14 +54,14 @@ impl Kind {
         if valid {
             Ok(())
         } else {
-            Err(corrupt("invalid encoded native table value"))
+            Err(Error::corruption("invalid encoded native table value"))
         }
     }
 }
 pub fn namespace(name: &[u8]) -> Result<Vec<u8>> {
     if name.is_empty() || name.len() > MAX_NAME {
         return Err(Error::InvalidArgument(
-            "native database namespace must contain 1..=128 bytes",
+            "native database namespace must contain 1..=128 bytes".into(),
         ));
     }
     let mut prefix = Vec::with_capacity(name.len() + 6);
@@ -71,7 +73,7 @@ pub fn namespace(name: &[u8]) -> Result<Vec<u8>> {
 pub fn table_prefix(namespace: &[u8], name: &str, registry: bool) -> Result<Vec<u8>> {
     if name.is_empty() || name.len() > MAX_NAME {
         return Err(Error::InvalidArgument(
-            "native table name must contain 1..=128 bytes",
+            "native table name must contain 1..=128 bytes".into(),
         ));
     }
     let mut prefix = Vec::with_capacity(namespace.len() + name.len() + 4);
@@ -88,7 +90,7 @@ pub fn row_key(prefix: &[u8], kind: Kind, bytes: &[u8]) -> Result<Vec<u8>> {
     kind.validate(bytes)?;
     if prefix.len() + bytes.len() > volume::tree::MAX_KEY_BYTES {
         return Err(Error::InvalidArgument(
-            "native table key exceeds page tree bound",
+            "native table key exceeds page tree bound".into(),
         ));
     }
     let mut key = Vec::with_capacity(prefix.len() + bytes.len());
@@ -109,7 +111,7 @@ pub fn successor(prefix: &[u8]) -> Result<Vec<u8>> {
             return Ok(result);
         }
     }
-    Err(corrupt("invalid native table prefix"))
+    Err(Error::corruption("invalid native table prefix"))
 }
 
 #[derive(Clone)]
@@ -136,7 +138,9 @@ impl Registry {
             || self.key != kind::<K>()?
             || self.value != kind::<V>()?
         {
-            return Err(corrupt("native table type does not match registry"));
+            return Err(Error::corruption(
+                "native table type does not match registry",
+            ));
         }
         Ok(())
     }
@@ -162,7 +166,7 @@ impl Registry {
             || &bytes[..4] != b"KVT1"
             || bytes[6..8] != [0, 0]
         {
-            return Err(corrupt("invalid native table registry header"));
+            return Err(Error::corruption("invalid native table registry header"));
         }
         let mut cursor = model::binary::ByteCursor::new(bytes);
         let _ = cursor.read_bytes::<4>()?;
@@ -173,22 +177,22 @@ impl Registry {
         let mut name = || -> Result<String> {
             let len = cursor
                 .read_u16_be()
-                .map_err(|_| corrupt("truncated native table registry"))?
+                .map_err(|_| Error::corruption("truncated native table registry"))?
                 as usize;
             if len == 0 || len > MAX_NAME {
-                return Err(corrupt("invalid native table typename length"));
+                return Err(Error::corruption("invalid native table typename length"));
             }
             let raw = cursor
                 .read_slice(len)
-                .map_err(|_| corrupt("truncated native table typename"))?;
+                .map_err(|_| Error::corruption("truncated native table typename"))?;
             Ok(std::str::from_utf8(raw)
-                .map_err(|_| corrupt("invalid native table typename"))?
+                .map_err(|_| Error::corruption("invalid native table typename"))?
                 .to_owned())
         };
         let key_name = name()?;
         let value_name = name()?;
         if !cursor.is_empty() {
-            return Err(corrupt("trailing native table registry bytes"));
+            return Err(Error::corruption("trailing native table registry bytes"));
         }
         Ok(Self {
             key,
@@ -198,7 +202,4 @@ impl Registry {
             rows,
         })
     }
-}
-pub fn corrupt(message: &str) -> Error {
-    Error::Corruption(message.to_owned())
 }

@@ -47,6 +47,41 @@ impl fmt::Display for AutopilotError {
 
 impl std::error::Error for AutopilotError {}
 
+/// Single authority lifting LLM provider failures into engine errors.
+///
+/// Only configuration failures keep their own kind; every other provider fault
+/// (including `Disabled`) is an opaque `Provider` error carrying its `Display`.
+impl From<ProviderError> for AutopilotError {
+    fn from(err: ProviderError) -> Self {
+        match err {
+            ProviderError::Config(m) => Self::InvalidConfig(m),
+            other => Self::Provider(other.to_string()),
+        }
+    }
+}
+
+/// Single authority mapping engine errors onto the shared [`model::Error`] kinds.
+///
+/// `InvalidConfig` keeps its detail (the `Display` text) instead of collapsing
+/// to a static string; provider and backend failures stay opaque backend faults.
+impl From<AutopilotError> for model::Error {
+    fn from(err: AutopilotError) -> Self {
+        match err {
+            AutopilotError::InvalidConfig(_) => Self::InvalidArgument(err.to_string().into()),
+            AutopilotError::LlmDisabled => {
+                Self::InvalidArgument("autopilot LLM execution is disabled".into())
+            }
+            AutopilotError::CardNotFound(_) => Self::NotFound,
+            AutopilotError::CardAlreadyDecided(_) => {
+                Self::Conflict("approval card already decided".into())
+            }
+            AutopilotError::Provider(msg) | AutopilotError::Backend(msg) => {
+                Self::backend_message(msg)
+            }
+        }
+    }
+}
+
 /// Outcome returned by [`AutopilotEngine::handle_ticket`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TicketOutcome {
@@ -131,10 +166,7 @@ impl AutopilotEngine {
         let coalesce_secs = config.coalesce_window_secs;
         let tier2_approval_mode = config.tier2_approval_mode;
         let hourly_cap = config.tier2_max_auto_approvals_per_hour;
-        let client = LlmClient::new(config).map_err(|e| match e {
-            ProviderError::Config(m) => AutopilotError::InvalidConfig(m),
-            other => AutopilotError::Provider(other.to_string()),
-        })?;
+        let client = LlmClient::new(config)?;
         Ok(Self {
             client,
             coalescer: IncidentCoalescer::new(coalesce_secs),
@@ -570,6 +602,68 @@ mod tests {
                 .map(|c| c.card_id.as_str())
                 .collect::<Vec<_>>(),
             ["card-0010", "card-0500"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod error_mapping_tests {
+    use super::AutopilotError;
+    use model::{Error, ErrorKind};
+
+    #[test]
+    fn autopilot_errors_map_to_model_kinds_and_keep_messages() {
+        let cases = [
+            (
+                AutopilotError::InvalidConfig("bad tier".into()),
+                ErrorKind::InvalidArgument,
+                Some("invalid autopilot config: bad tier"),
+            ),
+            (
+                AutopilotError::LlmDisabled,
+                ErrorKind::InvalidArgument,
+                Some("autopilot LLM execution is disabled"),
+            ),
+            (
+                AutopilotError::CardNotFound("c1".into()),
+                ErrorKind::NotFound,
+                None,
+            ),
+            (
+                AutopilotError::CardAlreadyDecided("c1".into()),
+                ErrorKind::Conflict,
+                Some("approval card already decided"),
+            ),
+        ];
+        for (src, kind, msg) in cases {
+            let err = Error::from(src);
+            assert_eq!(err.kind(), kind);
+            assert_eq!(err.message(), msg);
+        }
+        for src in [
+            AutopilotError::Provider("upstream 500".into()),
+            AutopilotError::Backend("upstream 500".into()),
+        ] {
+            let err = Error::from(src);
+            assert_eq!(err.kind(), ErrorKind::Backend);
+            assert!(err.to_string().contains("upstream 500"));
+        }
+    }
+
+    #[test]
+    fn provider_errors_lift_into_engine_errors() {
+        use crate::provider::ProviderError;
+        assert_eq!(
+            AutopilotError::from(ProviderError::Config("no model".into())),
+            AutopilotError::InvalidConfig("no model".into())
+        );
+        assert_eq!(
+            AutopilotError::from(ProviderError::Disabled),
+            AutopilotError::Provider("autopilot LLM execution is disabled".into())
+        );
+        assert_eq!(
+            AutopilotError::from(ProviderError::Http("503".into())),
+            AutopilotError::Provider("autopilot HTTP error: 503".into())
         );
     }
 }

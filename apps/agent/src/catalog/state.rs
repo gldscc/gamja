@@ -1,7 +1,6 @@
 use contracts::{
     ObjectService, StateCondition, StateMutation, StateStore,
     containers::{Container, Create, Kind, UploadActivity},
-    files::FilesError,
 };
 use model::{DatasetId, Error, Result};
 use serde::{Deserialize, Serialize};
@@ -250,7 +249,7 @@ pub(super) fn container_key(kind: Kind, name: &str) -> String {
 }
 
 pub(super) fn encode(value: &impl Serialize) -> Result<Vec<u8>> {
-    serde_json::to_vec(value).map_err(|e| Error::Backend(Box::new(e)))
+    serde_json::to_vec(value).map_err(Error::backend)
 }
 
 pub(super) fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
@@ -280,45 +279,18 @@ pub(super) fn validate_create(r: &Create) -> Result<()> {
         || (r.kind == Kind::Bucket
             && (r.read_only || r.uid.is_some() || r.gid.is_some() || r.mode.is_some()))
     {
-        return Err(Error::InvalidArgument("invalid container name or settings"));
+        return Err(Error::InvalidArgument(
+            "invalid container name or settings".into(),
+        ));
     }
     Ok(())
 }
 
-pub(super) fn map_fs(e: filesystem::model::Error) -> Error {
-    Error::Backend(Box::new(e))
-}
-
-pub(super) fn map_port(e: FilesError) -> Error {
-    match e {
-        FilesError::NotFound => Error::NotFound,
-        FilesError::NoSpace => Error::ResourceExhausted("filesystem out of space".into()),
-        FilesError::Resource { message } => Error::ResourceExhausted(message),
-        FilesError::Conflict { message } => Error::Conflict(message),
-        FilesError::Exists => Error::Conflict("entry already exists".into()),
-        FilesError::NotEmpty => Error::Conflict("directory not empty".into()),
-        FilesError::Permission | FilesError::Access => Error::Unauthorized,
-        other => Error::Backend(Box::new(std::io::Error::other(format!("{other:?}")))),
-    }
-}
-
+/// Whether `e` means the container cannot be created until capacity frees up.
 pub(super) fn capacity_error(e: &Error) -> bool {
     match e {
         Error::ResourceExhausted(_) => true,
         Error::Io(e) => e.kind() == std::io::ErrorKind::StorageFull,
-        Error::Backend(e) => {
-            if let Some(e) = e.downcast_ref::<Error>() {
-                capacity_error(e)
-            } else if let Some(e) = e.downcast_ref::<filesystem::model::Error>() {
-                match e {
-                    filesystem::model::Error::Resource => true,
-                    filesystem::model::Error::Storage(e) => capacity_error(e),
-                    _ => false,
-                }
-            } else {
-                false
-            }
-        }
         _ => false,
     }
 }

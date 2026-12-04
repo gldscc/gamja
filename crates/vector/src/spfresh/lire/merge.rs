@@ -53,7 +53,7 @@ impl LireState {
             })
             .map(|e| e.list_id)
             .ok_or(Error::InvalidArgument(
-                "cannot merge when no sibling posting list exists",
+                "cannot merge when no sibling posting list exists".into(),
             ))?;
 
         let mut vec_buf = vec![0.0f32; small.spec.dim];

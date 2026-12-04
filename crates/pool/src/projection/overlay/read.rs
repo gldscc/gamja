@@ -3,6 +3,7 @@
 
 use super::{MAX_MERGED_SCAN, decode_inode_id};
 use crate::{branch::BranchOverlayView, projection::keys};
+use contracts::files::FilesError;
 use contracts::unified_view::{
     ProjectedDirPage, ProjectedInode, ProjectedInodeKind, ProjectionId, ProjectionMode,
     ProjectionRef, validate_entry_name,
@@ -152,7 +153,7 @@ pub(in crate::projection) fn lookup_child(
     let reader = ProjectionReader::open(store, &record.mode)?;
     let parent = reader.load_inode(&record.projection_id, parent_inode)?;
     if parent.kind != ProjectedInodeKind::Directory {
-        return Err(Error::InvalidArgument("parent inode is not a directory"));
+        return Err(FilesError::NotDirectory.into());
     }
     let dkey = keys::proj_dentry_key(&record.projection_id, parent_inode, name)?;
     let child_bytes = reader.get(&dkey)?.ok_or(Error::NotFound)?;
@@ -168,7 +169,7 @@ pub(in crate::projection) fn list_dir(
     let reader = ProjectionReader::open(store, &record.mode)?;
     let dir = reader.load_inode(&record.projection_id, dir_inode)?;
     if dir.kind != ProjectedInodeKind::Directory {
-        return Err(Error::InvalidArgument("inode is not a directory"));
+        return Err(FilesError::NotDirectory.into());
     }
     let prefix = keys::proj_dentry_prefix(&record.projection_id, dir_inode);
     let child_inodes = collect_dentries(&reader, &prefix)?;
@@ -188,7 +189,7 @@ pub(in crate::projection) fn list_dir_page(
 ) -> Result<ProjectedDirPage> {
     if limit == 0 {
         return Err(Error::InvalidArgument(
-            "readdir_page limit must be positive",
+            "readdir_page limit must be positive".into(),
         ));
     }
     let prefix = keys::proj_dentry_prefix(&record.projection_id, dir_inode);
@@ -198,7 +199,7 @@ pub(in crate::projection) fn list_dir_page(
     let reader = ProjectionReader::open(store, &record.mode)?;
     let dir = reader.load_inode(&record.projection_id, dir_inode)?;
     if dir.kind != ProjectedInodeKind::Directory {
-        return Err(Error::InvalidArgument("inode is not a directory"));
+        return Err(FilesError::NotDirectory.into());
     }
     let (child_ids, eof) = collect_dentries_page(&reader, &prefix, after_key.as_deref(), limit)?;
     let mut entries = Vec::with_capacity(child_ids.len());

@@ -72,7 +72,7 @@ impl NativeBlob {
                 break;
             };
             let Some(kind) = rest.first() else {
-                return Err(format::corrupt("empty native Blob key"));
+                return Err(Error::corruption("empty native Blob key"));
             };
             if rows.is_multiple_of(256) {
                 check()?;
@@ -81,7 +81,7 @@ impl NativeBlob {
             stats.metadata_record_bytes = stats
                 .metadata_record_bytes
                 .checked_add((row.key().len() + row.value().len()) as u64)
-                .ok_or_else(|| format::corrupt("metadata size overflow"))?;
+                .ok_or_else(|| Error::corruption("metadata size overflow"))?;
             match *kind {
                 keys::LOCATOR => {
                     let (dataset, handle) = keys::decode_locator(row.key())?;
@@ -89,15 +89,15 @@ impl NativeBlob {
                     stats.unique_chunks = stats
                         .unique_chunks
                         .checked_add(1)
-                        .ok_or_else(|| format::corrupt("native chunk count overflow"))?;
+                        .ok_or_else(|| Error::corruption("native chunk count overflow"))?;
                     stats.logical_chunk_bytes = stats
                         .logical_chunk_bytes
                         .checked_add(u64::from(locator.logical_bytes))
-                        .ok_or_else(|| format::corrupt("native logical byte count overflow"))?;
+                        .ok_or_else(|| Error::corruption("native logical byte count overflow"))?;
                     stats.stored_chunk_bytes = stats
                         .stored_chunk_bytes
                         .checked_add(u64::from(locator.stored_bytes))
-                        .ok_or_else(|| format::corrupt("native stored byte count overflow"))?;
+                        .ok_or_else(|| Error::corruption("native stored byte count overflow"))?;
                 }
                 keys::STAGE => {
                     keys::decode_stage(row.key())?;
@@ -116,7 +116,7 @@ impl NativeBlob {
                         stats.referenced_logical_bytes = stats
                             .referenced_logical_bytes
                             .checked_add(entry.length as u64)
-                            .ok_or_else(|| format::corrupt("reference size overflow"))?;
+                            .ok_or_else(|| Error::corruption("reference size overflow"))?;
                     }
                 }
                 keys::SHARED_MANIFEST => {
@@ -131,15 +131,15 @@ impl NativeBlob {
                 }
                 b'o' => {
                     if row.value().len() != 16 {
-                        return Err(format::corrupt("invalid native operation counter"));
+                        return Err(Error::corruption("invalid native operation counter"));
                     }
                 }
                 b'v' => {
                     if row.key() != keys::schema() || row.value() != format::SCHEMA {
-                        return Err(format::corrupt("native Blob schema changed"));
+                        return Err(Error::corruption("native Blob schema changed"));
                     }
                 }
-                _ => return Err(format::corrupt("unknown native Blob record kind")),
+                _ => return Err(Error::corruption("unknown native Blob record kind")),
             }
         }
         stats.space = export.snapshot().space_stats()?;
@@ -148,7 +148,7 @@ impl NativeBlob {
     pub fn scan_stages(&self, after: Option<OperationCursor>, limit: usize) -> Result<StagePage> {
         if limit == 0 || limit > 128 {
             return Err(Error::InvalidArgument(
-                "native stage scan limit must contain 1..=128 entries",
+                "native stage scan limit must contain 1..=128 entries".into(),
             ));
         }
         let _active = self.enter()?;

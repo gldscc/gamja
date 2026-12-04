@@ -30,7 +30,7 @@ impl Transaction<'_> {
     /// Read a guard from the committed root under this writer's existing lease.
     pub fn get_committed(&self, key: &[u8]) -> Result<Option<Value>> {
         if key.len() > tree::MAX_KEY_BYTES {
-            return Err(Error::InvalidArgument("raw key exceeds tree limit"));
+            return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
         }
         read::get_value(&self.tree, &self.committed_reader()?, self.inner, key)
     }
@@ -38,7 +38,7 @@ impl Transaction<'_> {
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Value>> {
         self.run(key.len(), |transaction| {
             if key.len() > tree::MAX_KEY_BYTES {
-                return Err(Error::InvalidArgument("raw key exceeds tree limit"));
+                return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
             }
             match transaction.overlay.get(key) {
                 Some(Some(value)) => Ok(Some(read::retain_value(transaction.inner, value)?)),

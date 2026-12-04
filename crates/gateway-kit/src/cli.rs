@@ -85,7 +85,7 @@ where
             println!("{}", spec.usage);
             Ok(())
         } else {
-            Err(Error::InvalidArgument(spec.usage))
+            Err(Error::InvalidArgument(spec.usage.into()))
         };
     }
 
@@ -110,14 +110,14 @@ where
         }
         Some("probe") => {
             let [_, url] = args else {
-                return Err(Error::InvalidArgument(spec.probe_usage));
+                return Err(Error::InvalidArgument(spec.probe_usage.into()));
             };
             let url = url
                 .to_str()
-                .ok_or(Error::InvalidArgument("probe URL must be UTF-8"))?;
+                .ok_or(Error::InvalidArgument("probe URL must be UTF-8".into()))?;
             probe_loopback(url)
         }
-        _ => Err(Error::InvalidArgument(spec.usage)),
+        _ => Err(Error::InvalidArgument(spec.usage.into())),
     }
 }
 
@@ -125,6 +125,6 @@ fn load_config_arg<C: GatewayConfig>(args: &[OsString], usage: &'static str) -> 
     match args.get(1) {
         Some(path) if args.len() == 2 => C::read(Path::new(path)),
         None => C::from_env(),
-        _ => Err(Error::InvalidArgument(usage)),
+        _ => Err(Error::InvalidArgument(usage.into())),
     }
 }

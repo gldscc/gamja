@@ -13,13 +13,10 @@ pub struct ReceiptRoot {
     pub receipt: PreparedReceipt,
     pub reason: ReceiptReason,
 }
-fn corrupt(message: &str) -> Error {
-    Error::Corruption(message.to_owned())
-}
 fn decode_error(error: crate::model::Error) -> Error {
     match error {
         crate::model::Error::Storage(error) => error,
-        _ => corrupt("invalid filesystem snapshot record"),
+        _ => Error::corruption("invalid filesystem snapshot record"),
     }
 }
 fn emit_receipt(
@@ -29,7 +26,7 @@ fn emit_receipt(
     emit: &mut dyn FnMut(ReceiptRoot) -> Result<()>,
 ) -> Result<()> {
     if receipt.dataset_id != dataset {
-        return Err(corrupt(
+        return Err(Error::corruption(
             "filesystem root receipt belongs to another dataset",
         ));
     }
@@ -52,11 +49,11 @@ pub fn visit_snapshot_receipts(
         let (key, value) = row?;
         let node = decode_node(value.value()).map_err(decode_error)?;
         if key.value() != node.attrs.inode {
-            return Err(corrupt("inode key/identity mismatch"));
+            return Err(Error::corruption("inode key/identity mismatch"));
         }
         if node.attrs.inode == 1 {
             if node.attrs.kind != FileKind::Directory || node.parent != 1 {
-                return Err(corrupt("invalid filesystem root inode"));
+                return Err(Error::corruption("invalid filesystem root inode"));
             }
             root = true;
         }
@@ -65,10 +62,10 @@ pub fn visit_snapshot_receipts(
         }
         count = count
             .checked_add(1)
-            .ok_or_else(|| corrupt("inode row count overflow"))?;
+            .ok_or_else(|| Error::corruption("inode row count overflow"))?;
     }
     if !root || count != nodes.len()? {
-        return Err(corrupt("filesystem inode roots incomplete"));
+        return Err(Error::corruption("filesystem inode roots incomplete"));
     }
     let blocks = tx.open_table(BLOCKS)?;
     count = 0;
@@ -78,54 +75,54 @@ pub fn visit_snapshot_receipts(
         let (key, value) = row?;
         let key = key.value();
         if key.len() != 16 {
-            return Err(corrupt("invalid dirty block key"));
+            return Err(Error::corruption("invalid dirty block key"));
         }
         let inode = ::model::binary::read_u64_be(&key[..8])?;
         if validated_inode != Some(inode) {
             let owner = nodes
                 .get(inode)?
-                .ok_or_else(|| corrupt("dirty block points to missing inode"))?;
+                .ok_or_else(|| Error::corruption("dirty block points to missing inode"))?;
             let node = decode_node(owner.value()).map_err(decode_error)?;
             if node.attrs.inode != inode || node.attrs.kind != FileKind::File {
-                return Err(corrupt("invalid dirty block owner"));
+                return Err(Error::corruption("invalid dirty block owner"));
             }
             validated_inode = Some(inode);
         }
         let receipt = decode_receipt(value.value()).map_err(decode_error)?;
         if receipt.logical_bytes > BLOCK_BYTES as u64 {
-            return Err(corrupt("oversized dirty block receipt"));
+            return Err(Error::corruption("oversized dirty block receipt"));
         }
         emit_receipt(receipt, dataset, ReceiptReason::Live, emit)?;
         count = count
             .checked_add(1)
-            .ok_or_else(|| corrupt("block row count overflow"))?;
+            .ok_or_else(|| Error::corruption("block row count overflow"))?;
     }
     if count != blocks.len()? {
-        return Err(corrupt("dirty block row count mismatch"));
+        return Err(Error::corruption("dirty block row count mismatch"));
     }
     let stages = tx.open_table(STAGES)?;
     count = 0;
     for row in stages.iter()? {
         let (key, value) = row?;
         if value.value() != [1] {
-            return Err(corrupt("invalid private stage marker"));
+            return Err(Error::corruption("invalid private stage marker"));
         }
         let node = nodes
             .get(key.value())?
-            .ok_or_else(|| corrupt("private stage has no inode"))?;
+            .ok_or_else(|| Error::corruption("private stage has no inode"))?;
         let node = decode_node(node.value()).map_err(decode_error)?;
         if node.attrs.inode != key.value()
             || node.attrs.kind != FileKind::File
             || node.attrs.nlink != 0
         {
-            return Err(corrupt("invalid private stage inode"));
+            return Err(Error::corruption("invalid private stage inode"));
         }
         count = count
             .checked_add(1)
-            .ok_or_else(|| corrupt("stage row count overflow"))?;
+            .ok_or_else(|| Error::corruption("stage row count overflow"))?;
     }
     if count != stages.len()? {
-        return Err(corrupt("private stage row count mismatch"));
+        return Err(Error::corruption("private stage row count mismatch"));
     }
     let decisions = tx.open_table(DECISIONS)?;
     count = 0;
@@ -133,21 +130,23 @@ pub fn visit_snapshot_receipts(
         let (key, value) = row?;
         let key = key.value();
         if key.len() != 24 {
-            return Err(corrupt("invalid decision replay key"));
+            return Err(Error::corruption("invalid decision replay key"));
         }
         let receipt = decode_receipt(value.value()).map_err(decode_error)?;
         if key[..8] != receipt.dataset_id.0.to_be_bytes()
             || key[8..] != receipt.operation_id.0.to_be_bytes()
         {
-            return Err(corrupt("decision replay receipt identity mismatch"));
+            return Err(Error::corruption(
+                "decision replay receipt identity mismatch",
+            ));
         }
         emit_receipt(receipt, dataset, ReceiptReason::DecisionReplay, emit)?;
         count = count
             .checked_add(1)
-            .ok_or_else(|| corrupt("decision row count overflow"))?;
+            .ok_or_else(|| Error::corruption("decision row count overflow"))?;
     }
     if count != decisions.len()? {
-        return Err(corrupt("decision replay row count mismatch"));
+        return Err(Error::corruption("decision replay row count mismatch"));
     }
     Ok(())
 }

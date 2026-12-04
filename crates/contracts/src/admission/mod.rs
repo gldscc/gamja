@@ -81,7 +81,7 @@ impl Credits {
     ) -> Result<Arc<Self>> {
         if requests == 0 || bytes == 0 || start_bytes == 0 {
             return Err(Error::InvalidArgument(
-                "node credit limits must be positive",
+                "node credit limits must be positive".into(),
             ));
         }
         let enabled_count = enabled.iter().filter(|active| **active).count();

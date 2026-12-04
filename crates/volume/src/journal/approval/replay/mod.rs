@@ -130,7 +130,7 @@ impl LaneCheckpoint {
     pub fn sequence(self, store: &crate::Store, snapshot: &crate::Snapshot) -> Result<u64> {
         if self.0.pool != store.id() || !snapshot.belongs_to(store) {
             return Err(Error::InvalidArgument(
-                "approval checkpoint belongs to another Store",
+                "approval checkpoint belongs to another Store".into(),
             ));
         }
         let key = self.0.checkpoint_key();

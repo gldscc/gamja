@@ -247,7 +247,7 @@ impl Pool {
             .find(|device| device.id == 0)
             .ok_or_else(|| Error::Corruption("missing native Pool control member".into()))?;
         if !control.image {
-            return Err(Error::InvalidArgument(raw_device_error));
+            return Err(Error::InvalidArgument(raw_device_error.into()));
         }
         let mut directory = control.path.canonicalize()?.into_os_string();
         directory.push(suffix);

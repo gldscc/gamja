@@ -3,7 +3,7 @@ use contracts::{BlobPort, NamespacePort, validation::validate_posix_object_key};
 
 use model::{Error, Result};
 
-use crate::{FileObjects, map_error};
+use crate::{FileObjects, object_error};
 
 pub(crate) fn validate_key(key: &str) -> Result<()> {
     validate_posix_object_key(key)
@@ -33,15 +33,18 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
                             Err(filesystem::model::Error::Exists) => self
                                 .filesystem
                                 .lookup(parent, component)
-                                .map_err(map_error)?,
-                            Err(error) => return Err(map_error(error)),
+                                .map_err(object_error)?,
+                            Err(error) => return Err(object_error(error)),
                         }
                     }
-                    Err(error) => return Err(map_error(error)),
+                    Err(error) => return Err(object_error(error)),
                 };
-                if self.filesystem.getattr(child).map_err(map_error)?.kind != FileKind::Directory {
+                if self.filesystem.getattr(child).map_err(object_error)?.kind != FileKind::Directory
+                {
                     return Err(Error::Conflict(
-                        "an intermediate shared key component is not a directory".to_owned(),
+                        "an intermediate shared key component is not a directory"
+                            .to_owned()
+                            .into(),
                     ));
                 }
                 parent = child;

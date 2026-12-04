@@ -20,7 +20,7 @@ pub const fn sparse_bucket_id(term_id: u32) -> u32 {
 fn check_len(key: Vec<u8>) -> Result<Vec<u8>> {
     if key.len() > volume::tree::MAX_KEY_BYTES {
         return Err(Error::InvalidArgument(
-            "encoded hybrid index key exceeds volume max key bytes",
+            "encoded hybrid index key exceeds volume max key bytes".into(),
         ));
     }
     Ok(key)

@@ -36,7 +36,7 @@ pub use branch::keys::prefix_end;
 pub(super) fn check_key_len(key: Vec<u8>) -> Result<Vec<u8>> {
     if key.len() > volume::tree::MAX_KEY_BYTES {
         return Err(Error::InvalidArgument(
-            "encoded table key exceeds volume max key bytes",
+            "encoded table key exceeds volume max key bytes".into(),
         ));
     }
     Ok(key)
@@ -118,7 +118,7 @@ pub fn encode_scalar_prefix(scalar: &KeyScalar) -> Result<Vec<u8>> {
             Ok(encoded)
         }
         KeyScalar::Number(_) => Err(Error::InvalidArgument(
-            "begins_with prefix is only supported for String and Binary keys",
+            "begins_with prefix is only supported for String and Binary keys".into(),
         )),
     }
 }
@@ -143,9 +143,9 @@ pub fn decode_order_key(input: &[u8]) -> Result<(KeyScalar, &[u8])> {
             let (raw, rem) = decode_escaped_bytes(rest)?;
             Ok((KeyScalar::Binary(raw), rem))
         }
-        _ => Err(Error::Corruption(format!(
-            "unknown key scalar tag {tag:#x}"
-        ))),
+        _ => Err(Error::Corruption(
+            format!("unknown key scalar tag {tag:#x}").into(),
+        )),
     }
 }
 

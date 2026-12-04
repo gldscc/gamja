@@ -60,15 +60,13 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         )?;
         block.grant(access.volume, access.owner_epoch, access.attachment)?;
         let files = runtime.filesystem(FILES, true)?;
-        let inode = files
-            .create_node(
-                files.root(),
-                "f",
-                FileKind::File,
-                &FileSetAttributes::default(),
-                None,
-            )
-            .map_err(|e| Error::Backend(Box::new(e)))?;
+        let inode = files.create_node(
+            files.root(),
+            "f",
+            FileKind::File,
+            &FileSetAttributes::default(),
+            None,
+        )?;
         let objects = runtime.user_objects();
 
         let (block_data, s3_data, file_data) = (
@@ -79,9 +77,7 @@ fn runtime_objects_checkpoint_split_condvar_and_concurrent_settlement() -> Resul
         block.write(access, 0, &block_data)?;
         let obj =
             objects.put_object_bytes(BUCKET, "k1", &s3_data, ObjectCondition::Missing, b"m")?;
-        files
-            .write(inode, 0, &file_data)
-            .map_err(|e| Error::Backend(Box::new(e)))?;
+        files.write(inode, 0, &file_data)?;
 
         assert_eq!(runtime.pending_status()?.total, 3);
         let first_batch = runtime.checkpoint(16)?;
@@ -391,21 +387,15 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
         assert_eq!(Arc::strong_count(&runtime), count_with_files);
         drop(files2);
 
-        let inode = files
-            .create_node(
-                files.root(),
-                "alpha",
-                FileKind::File,
-                &FileSetAttributes::default(),
-                None,
-            )
-            .map_err(|e| Error::Backend(Box::new(e)))?;
-        let attrs0 = files
-            .getattr(inode)
-            .map_err(|e| Error::Backend(Box::new(e)))?;
-        let epoch0 = files
-            .live_epoch()
-            .map_err(|e| Error::Backend(Box::new(e)))?;
+        let inode = files.create_node(
+            files.root(),
+            "alpha",
+            FileKind::File,
+            &FileSetAttributes::default(),
+            None,
+        )?;
+        let attrs0 = files.getattr(inode)?;
+        let epoch0 = files.live_epoch()?;
         assert!(
             matches!(
                 files.write_checked(inode, attrs0.generation + 99, 0, b"stale"),
@@ -413,81 +403,44 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
             ) && runtime.pending_status()?.is_empty()
         );
         assert_eq!(
-            files
-                .write_checked(inode, attrs0.generation, 0, b"hello-nfs2-world")
-                .map_err(|e| Error::Backend(Box::new(e)))?,
+            files.write_checked(inode, attrs0.generation, 0, b"hello-nfs2-world")?,
             16
         );
-        assert!(
-            runtime.pending_status()?.total == 1
-                && files
-                    .live_epoch()
-                    .map_err(|e| Error::Backend(Box::new(e)))?
-                    > epoch0
-        );
+        assert!(runtime.pending_status()?.total == 1 && files.live_epoch()? > epoch0);
         let mut buf = [0u8; 16];
-        files
-            .read(inode, 0, &mut buf)
-            .map_err(|e| Error::Backend(Box::new(e)))?;
+        files.read(inode, 0, &mut buf)?;
         assert_eq!(&buf, b"hello-nfs2-world");
-        files
-            .commit(inode, 0, 16)
-            .map_err(|e| Error::Backend(Box::new(e)))?;
+        files.commit(inode, 0, 16)?;
 
-        files
-            .setattr(
-                inode,
-                &FileSetAttributes {
-                    size: Some(5),
-                    ..Default::default()
-                },
-            )
-            .map_err(|e| Error::Backend(Box::new(e)))?;
+        files.setattr(
+            inode,
+            &FileSetAttributes {
+                size: Some(5),
+                ..Default::default()
+            },
+        )?;
         assert!(runtime.pending_status()?.is_empty());
-        files
-            .write(inode, 5, b"-again")
-            .map_err(|e| Error::Backend(Box::new(e)))?;
-        files
-            .rename(files.root(), "alpha", files.root(), "beta")
-            .map_err(|e| Error::Backend(Box::new(e)))?;
+        files.write(inode, 5, b"-again")?;
+        files.rename(files.root(), "alpha", files.root(), "beta")?;
         assert!(runtime.pending_status()?.is_empty());
 
-        let unlinked = files
-            .create_node(
-                files.root(),
-                "ghost",
-                FileKind::File,
-                &FileSetAttributes::default(),
-                None,
-            )
-            .map_err(|e| Error::Backend(Box::new(e)))?;
-        files
-            .open_inode(unlinked)
-            .map_err(|e| Error::Backend(Box::new(e)))?;
-        files
-            .write(unlinked, 0, b"before-unlink")
-            .map_err(|e| Error::Backend(Box::new(e)))?;
-        files
-            .remove(files.root(), "ghost")
-            .map_err(|e| Error::Backend(Box::new(e)))?;
-        assert_eq!(
-            files
-                .write(unlinked, 7, b"unlinked!")
-                .map_err(|e| Error::Backend(Box::new(e)))?,
-            9
-        );
+        let unlinked = files.create_node(
+            files.root(),
+            "ghost",
+            FileKind::File,
+            &FileSetAttributes::default(),
+            None,
+        )?;
+        files.open_inode(unlinked)?;
+        files.write(unlinked, 0, b"before-unlink")?;
+        files.remove(files.root(), "ghost")?;
+        assert_eq!(files.write(unlinked, 7, b"unlinked!")?, 9);
         let mut ghost = [0u8; 16];
-        files
-            .read(unlinked, 0, &mut ghost)
-            .map_err(|e| Error::Backend(Box::new(e)))?;
+        files.read(unlinked, 0, &mut ghost)?;
         assert_eq!(&ghost, b"before-unlinked!");
-        files
-            .close_inode(unlinked)
-            .map_err(|e| Error::Backend(Box::new(e)))?;
+        files.close_inode(unlinked)?;
 
-        files
-            .write(inode, 0, b"CRASH")
-            .map_err(|e| Error::Backend(Box::new(e)))?;
+        files.write(inode, 0, b"CRASH")?;
         assert_eq!(runtime.pending_status()?.total, 1);
         drop(files);
         workers.shutdown()?;
@@ -496,12 +449,7 @@ fn filesystem_and_block_approval_support_projections_cold_sweep_and_shared_reloc
         let runtime = Owner::open_for_serving(&paths, None, limits.clone())?.into_runtime();
         let files = runtime.filesystem(DATASET, false)?;
         let mut replayed = [0u8; 11];
-        assert_eq!(
-            files
-                .read(inode, 0, &mut replayed)
-                .map_err(|e| Error::Backend(Box::new(e)))?,
-            11
-        );
+        assert_eq!(files.read(inode, 0, &mut replayed)?, 11);
         assert_eq!(&replayed, b"CRASH-again");
         drop(files);
         runtime.close_admission()?;
@@ -680,18 +628,14 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
     let runtime = shared.runtime().clone();
     let workers = Workers::start(&runtime, 2, false);
     let (objects, files) = (shared.user_objects(), shared.filesystem(FILES, true)?);
-    let inode = files
-        .create_node(
-            files.root(),
-            "note.txt",
-            FileKind::File,
-            &FileSetAttributes::default(),
-            None,
-        )
-        .map_err(|e| Error::Backend(Box::new(e)))?;
-    files
-        .write(inode, 0, &[0x55; BLOCK_BYTES])
-        .map_err(|e| Error::Backend(Box::new(e)))?;
+    let inode = files.create_node(
+        files.root(),
+        "note.txt",
+        FileKind::File,
+        &FileSetAttributes::default(),
+        None,
+    )?;
+    files.write(inode, 0, &[0x55; BLOCK_BYTES])?;
     let obj = objects.put_object_bytes(
         BUCKET,
         "journaled",
@@ -779,9 +723,7 @@ fn owner_open_for_serving_offline_pool_drain_guard_and_device_replacement_rules(
         src.move_files_to(&dst, FILES)?;
         let mut data = vec![0u8; BLOCK_BYTES];
         assert_eq!(
-            dst.filesystem(FILES, false)?
-                .read(inode, 0, &mut data)
-                .map_err(|e| Error::Backend(Box::new(e)))?,
+            dst.filesystem(FILES, false)?.read(inode, 0, &mut data)?,
             BLOCK_BYTES
         );
         assert_eq!(data, vec![0x55; BLOCK_BYTES]);

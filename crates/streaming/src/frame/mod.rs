@@ -84,16 +84,18 @@ impl FrameWriter {
     fn credit(&self, credit: FrameCredit) -> Result<Buffer> {
         let credit = credit
             .downcast::<Buffer>()
-            .map_err(|_| Error::InvalidArgument("foreign frame credit"))?;
+            .map_err(|_| Error::InvalidArgument("foreign frame credit".into()))?;
         if !Arc::ptr_eq(&credit.pool, &self.pool) || credit.data.is_some() {
-            return Err(Error::InvalidArgument("foreign frame credit"));
+            return Err(Error::InvalidArgument("foreign frame credit".into()));
         }
         Ok(*credit)
     }
     fn send(&mut self, credit: Buffer, bytes: Bytes) -> Result<()> {
         if bytes.is_empty() || bytes.len() > self.pool.size() || bytes.len() as u64 > self.remaining
         {
-            return Err(Error::InvalidArgument("invalid verified frame length"));
+            return Err(Error::InvalidArgument(
+                "invalid verified frame length".into(),
+            ));
         }
         self.remaining -= bytes.len() as u64;
         let frame = Bytes::from_owner(OwnedFrame {
@@ -114,7 +116,7 @@ impl FrameWriter {
     }
     fn check_payload_length(&self, length: usize) -> Result<()> {
         if length == 0 || length > self.pool.size() || length as u64 > self.remaining {
-            return Err(Error::InvalidArgument("invalid copied frame length"));
+            return Err(Error::InvalidArgument("invalid copied frame length".into()));
         }
         Ok(())
     }
@@ -144,7 +146,7 @@ impl FrameSink for FrameWriter {
     fn reserve_credit(&mut self) -> Result<FrameCredit> {
         if self.remaining == 0 {
             return Err(Error::InvalidArgument(
-                "verified producer exceeded expected content",
+                "verified producer exceeded expected content".into(),
             ));
         }
         Ok(Box::new(self.pool.acquire()?))

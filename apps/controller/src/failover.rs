@@ -340,7 +340,7 @@ pub fn execute_force_recover(
     } else {
         req.actor.clone()
     };
-    let req_bytes = serde_json::to_vec(&req).map_err(|e| Error::Backend(Box::new(e)))?;
+    let req_bytes = serde_json::to_vec(&req).map_err(Error::backend)?;
     let confirmation_digest = model::hex::encode(&ChunkId::from_bytes(&req_bytes).0);
     let detail = format!(
         "manual sub-quorum force-recover promoted replica={} node={} term={} durable_order={} surviving={}/{}{}",
@@ -402,7 +402,7 @@ fn load_force_recover_target(
         .ok_or(Error::NotFound)?;
     if !group.members.contains(&req.target_replica) {
         return Err(Error::InvalidArgument(
-            "force-recover target replica is not a member of the specified group",
+            "force-recover target replica is not a member of the specified group".into(),
         )
         .into());
     }
@@ -460,7 +460,7 @@ fn promote_target_with_term_retry(
         force_subquorum: true,
     }) {
         Ok(reply) => Ok(reply),
-        Err(Error::Conflict(msg)) if msg.contains("current durable term is") => {
+        Err(err) if PromoteTermRequest::is_stale_term_error(&err) => {
             let refreshed = target_client.status()?;
             let cluster_epoch_term =
                 AuthorityTerm(consensus.store().raft_meta().cluster_epoch.max(1));

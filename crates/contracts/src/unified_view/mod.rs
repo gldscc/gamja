@@ -59,7 +59,7 @@ impl ProjectionId {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         {
             return Err(Error::InvalidArgument(
-                "projection_id must be 1..=128 ASCII [a-zA-Z0-9._-] bytes",
+                "projection_id must be 1..=128 ASCII [a-zA-Z0-9._-] bytes".into(),
             ));
         }
         Ok(())
@@ -135,13 +135,17 @@ impl ProjectionSource {
                     || bucket.contains('/')
                     || bucket.chars().any(char::is_control)
                 {
-                    return Err(Error::InvalidArgument("invalid S3 projection bucket name"));
+                    return Err(Error::InvalidArgument(
+                        "invalid S3 projection bucket name".into(),
+                    ));
                 }
                 if prefix.len() > MAX_PROJECTION_PATH_BYTES
                     || prefix.chars().any(char::is_control)
                     || prefix.split('/').any(|seg| seg == "..")
                 {
-                    return Err(Error::InvalidArgument("invalid S3 projection prefix"));
+                    return Err(Error::InvalidArgument(
+                        "invalid S3 projection prefix".into(),
+                    ));
                 }
             }
             Self::OciRepositoryTag {
@@ -157,7 +161,7 @@ impl ProjectionSource {
                     || reference.chars().any(char::is_control)
                 {
                     return Err(Error::InvalidArgument(
-                        "invalid OCI projection repository or reference",
+                        "invalid OCI projection repository or reference".into(),
                     ));
                 }
             }
@@ -192,7 +196,7 @@ impl ProjectionMode {
             && branch_id.is_main()
         {
             return Err(Error::InvalidArgument(
-                "cow_branch_overlay cannot target reserved 'main' branch",
+                "cow_branch_overlay cannot target reserved 'main' branch".into(),
             ));
         }
         Ok(())
@@ -235,7 +239,7 @@ impl ProjectionRbacScope {
             (&self.allow_write_roles, "invalid rbac allow_write_roles"),
         ] {
             if list.len() > MAX_PROJECTION_RBAC_ENTRIES {
-                return Err(Error::InvalidArgument(msg));
+                return Err(Error::InvalidArgument(msg.into()));
             }
             for item in list {
                 validate_principal_token(item, msg)?;
@@ -283,7 +287,7 @@ fn has_matching_role<S: AsRef<str>>(caller_roles: &[S], allowed_roles: &[String]
 fn validate_principal_token(token: &str, msg: &'static str) -> Result<()> {
     if token.is_empty() || token == "*" || token.len() > 256 || token.chars().any(char::is_control)
     {
-        return Err(Error::InvalidArgument(msg));
+        return Err(Error::InvalidArgument(msg.into()));
     }
     Ok(())
 }
@@ -311,7 +315,7 @@ pub fn encode_receipt_span_bytes(receipt: &PreparedReceipt, receipt_offset: u64)
 pub fn decode_receipt_bytes(bytes: &[u8]) -> Result<(PreparedReceipt, u64)> {
     if bytes.len() != ENCODED_RECEIPT_BYTES && bytes.len() != ENCODED_RECEIPT_SPAN_BYTES {
         return Err(Error::InvalidArgument(
-            "receipt_bytes must be 64 or 72 bytes",
+            "receipt_bytes must be 64 or 72 bytes".into(),
         ));
     }
     let dataset_id = DatasetId(model::binary::read_u64_be(&bytes[..8])?);
@@ -360,10 +364,12 @@ impl ProjectedChunkSpan {
         let (receipt, receipt_offset) = decode_receipt_bytes(&self.receipt_bytes)?;
         let span_end = receipt_offset
             .checked_add(self.length)
-            .ok_or(Error::InvalidArgument("projected span offset overflow"))?;
+            .ok_or(Error::InvalidArgument(
+                "projected span offset overflow".into(),
+            ))?;
         if self.length == 0 || span_end > receipt.logical_bytes {
             return Err(Error::InvalidArgument(
-                "projected chunk span exceeds receipt logical_bytes",
+                "projected chunk span exceeds receipt logical_bytes".into(),
             ));
         }
         Ok((receipt, receipt_offset))
@@ -386,12 +392,12 @@ impl ProjectedSourceObject {
         let segments = normalize_relative_path(&self.logical_path)?;
         if self.size_bytes == 0 && !self.chunks.is_empty() {
             return Err(Error::InvalidArgument(
-                "zero-byte projected object must have no chunk spans",
+                "zero-byte projected object must have no chunk spans".into(),
             ));
         }
         if self.size_bytes > 0 && self.chunks.is_empty() {
             return Err(Error::InvalidArgument(
-                "non-empty projected object must provide chunk spans",
+                "non-empty projected object must provide chunk spans".into(),
             ));
         }
         let mut cursor = 0u64;
@@ -399,16 +405,18 @@ impl ProjectedSourceObject {
             span.decode_receipt()?;
             if span.logical_offset != cursor {
                 return Err(Error::InvalidArgument(
-                    "projected chunk spans must be contiguous from offset 0",
+                    "projected chunk spans must be contiguous from offset 0".into(),
                 ));
             }
             cursor = cursor
                 .checked_add(span.length)
-                .ok_or(Error::InvalidArgument("projected object size overflow"))?;
+                .ok_or(Error::InvalidArgument(
+                    "projected object size overflow".into(),
+                ))?;
         }
         if cursor != self.size_bytes {
             return Err(Error::InvalidArgument(
-                "projected chunk spans sum does not match size_bytes",
+                "projected chunk spans sum does not match size_bytes".into(),
             ));
         }
         Ok(segments)
@@ -437,7 +445,7 @@ impl MountProjectionSpec {
         self.rbac.validate()?;
         if self.entries.len() > MAX_MOUNTS {
             return Err(Error::InvalidArgument(
-                "projection mount entries exceed maximum bound",
+                "projection mount entries exceed maximum bound".into(),
             ));
         }
         let mut file_paths = BTreeSet::new();
@@ -445,7 +453,9 @@ impl MountProjectionSpec {
         for entry in &self.entries {
             let segments = entry.validate()?;
             if !file_paths.insert(segments.join("/")) {
-                return Err(Error::InvalidArgument("duplicate projected logical_path"));
+                return Err(Error::InvalidArgument(
+                    "duplicate projected logical_path".into(),
+                ));
             }
             for end in 1..segments.len() {
                 dir_prefixes.insert(segments[..end].join("/"));
@@ -453,7 +463,7 @@ impl MountProjectionSpec {
         }
         if file_paths.iter().any(|p| dir_prefixes.contains(p)) {
             return Err(Error::InvalidArgument(
-                "projected file path collides with synthetic directory path",
+                "projected file path collides with synthetic directory path".into(),
             ));
         }
         Ok(())

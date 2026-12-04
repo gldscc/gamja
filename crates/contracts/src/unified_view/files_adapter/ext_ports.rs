@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! [`FilesPropertyPort`] and [`FilesTreePort`] implementations for [`ProjectedFilesAdapter`].
 
-use super::{ProjectedFilesAdapter, helpers::map_proj_error};
+use super::ProjectedFilesAdapter;
 use crate::files::ROOT_INODE;
 use crate::{
     FileProperty,
@@ -53,7 +53,7 @@ impl FilesTreePort for ProjectedFilesAdapter {
                 &self.principal,
                 &self.roles,
             )
-            .map_err(map_proj_error)?;
+            .map_err(FilesError::from)?;
         Ok(1)
     }
 

@@ -101,7 +101,9 @@ impl ContextsFile {
         }
         let meta = fs::metadata(path)?;
         if meta.len() > MAX_CONFIG_BYTES as u64 {
-            return Err(Error::InvalidArgument("contexts.toml exceeds 256 KiB"));
+            return Err(Error::InvalidArgument(
+                "contexts.toml exceeds 256 KiB".into(),
+            ));
         }
         let raw = fs::read_to_string(path)?;
         toml::from_str(&raw).map_err(|e| Error::invalid_input("invalid contexts.toml", e))
@@ -111,7 +113,7 @@ impl ContextsFile {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let encoded = toml::to_string_pretty(self).map_err(|e| Error::Backend(Box::new(e)))?;
+        let encoded = toml::to_string_pretty(self).map_err(Error::backend)?;
         let tmp = path.with_extension("toml.tmp");
         let mut f = OpenOptions::new()
             .create(true)
@@ -165,7 +167,7 @@ impl ContextsFile {
             }
             masked.contexts.insert(name.clone(), copy);
         }
-        toml::to_string_pretty(&masked).map_err(|e| Error::Backend(Box::new(e)))
+        toml::to_string_pretty(&masked).map_err(Error::backend)
     }
 }
 
@@ -196,7 +198,7 @@ fn validate_context_name(name: &str) -> Result<()> {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
         return Err(Error::InvalidArgument(
-            "context name must be 1..=64 ASCII [a-zA-Z0-9._-] characters",
+            "context name must be 1..=64 ASCII [a-zA-Z0-9._-] characters".into(),
         ));
     }
     Ok(())
@@ -213,7 +215,7 @@ pub fn run_at(args: &[OsString], format: OutputFormat, path: &Path) -> Result<()
         [sub, name_os] if sub == "use" => cmd_use(path, text(name_os)?, format),
         [sub, name_os] if sub == "delete" => cmd_delete(path, text(name_os)?, format),
         [sub, name_os, rest @ ..] if sub == "set" => cmd_set(path, text(name_os)?, rest, format),
-        _ => Err(Error::InvalidArgument(CONTEXT_USAGE)),
+        _ => Err(Error::InvalidArgument(CONTEXT_USAGE.into())),
     }
 }
 
@@ -349,7 +351,7 @@ fn apply_set_flags(profile: &mut ContextProfile, args: &[OsString]) -> Result<bo
                 profile.output = Some(parsed.as_str().to_owned());
             }
             "--use" => set_current = true,
-            _ => return Err(Error::InvalidArgument(CONTEXT_USAGE)),
+            _ => return Err(Error::InvalidArgument(CONTEXT_USAGE.into())),
         }
     }
     Ok(set_current)
@@ -447,7 +449,7 @@ mod tests {
 
         fs::write(&path, "current_context = 123\n")?;
         let parse_err = ContextsFile::load(&path).unwrap_err();
-        assert!(matches!(parse_err, Error::InvalidInput(_)));
+        assert!(matches!(parse_err, Error::InvalidArgument(_)));
         let parse_msg = parse_err.to_string();
         assert!(parse_msg.contains("invalid contexts.toml:"), "{parse_msg}");
         assert!(parse_msg.contains("current_context"), "{parse_msg}");

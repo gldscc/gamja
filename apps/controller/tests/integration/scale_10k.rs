@@ -28,7 +28,7 @@ use transport::{control::GroupPromotionResult, control::PromotionAuditRequest};
 fn propose_ok(node: &ControllerNode, cmd: Cmd) -> Result<()> {
     node.consensus()
         .propose(cmd)
-        .map_err(|e| Error::OutcomeUnknown(format!("propose: {e:?}")))?
+        .map_err(|e| Error::OutcomeUnknown(format!("propose: {e:?}").into()))?
         .into_result()?;
     Ok(())
 }

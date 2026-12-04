@@ -57,7 +57,7 @@ pub fn posting_list_upsert<F: FnMut(u64) -> Result<u32>>(
 ) -> Result<()> {
     if !weight.is_finite() || weight <= 0.0 {
         return Err(Error::InvalidArgument(
-            "sparse posting weight must be finite and positive",
+            "sparse posting weight must be finite and positive".into(),
         ));
     }
     let dl = doc_len.max(1);
@@ -181,7 +181,7 @@ pub fn merge_query_weights(raw: impl IntoIterator<Item = (u32, f32)>) -> Result<
     for (tid, w) in raw {
         if !w.is_finite() || w < 0.0 {
             return Err(Error::InvalidArgument(
-                "sparse query weight must be finite and non-negative",
+                "sparse query weight must be finite and non-negative".into(),
             ));
         }
         if w > 0.0 {

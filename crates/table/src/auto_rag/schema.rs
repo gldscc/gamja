@@ -24,7 +24,7 @@ pub fn default_rag_table_schema(table_id: TableId, policy: &AutoRagPolicy) -> Re
             name: policy.effective_vector_index_name().to_owned(),
             vector_attr: "emb".to_owned(),
             dimension: u16::try_from(dense.dimensions)
-                .map_err(|_| Error::InvalidArgument("vector dimension exceeds u16"))?,
+                .map_err(|_| Error::InvalidArgument("vector dimension exceeds u16".into()))?,
             metric: DistanceMetric::Cosine,
             quantization: QuantizationKind::RaBitQ4,
             nlist: 8,
@@ -123,17 +123,17 @@ pub(crate) fn resolve_table_attrs(
 ) -> Result<ResolvedRagTableAttrs> {
     if schema.key_schema.partition_key.kind != AttributeType::String {
         return Err(Error::InvalidArgument(
-            "Auto-RAG target table partition key must be String",
+            "Auto-RAG target table partition key must be String".into(),
         ));
     }
     let Some(sk) = &schema.key_schema.sort_key else {
         return Err(Error::InvalidArgument(
-            "Auto-RAG target table must have a String sort key",
+            "Auto-RAG target table must have a String sort key".into(),
         ));
     };
     if sk.kind != AttributeType::String {
         return Err(Error::InvalidArgument(
-            "Auto-RAG target table sort key must be String",
+            "Auto-RAG target table sort key must be String".into(),
         ));
     }
     let body_attr = if policy.sparse_bm25 {
@@ -143,7 +143,7 @@ pub(crate) fn resolve_table_attrs(
             .iter()
             .find(|s| s.name == sparse_name)
             .ok_or(Error::InvalidArgument(
-                "Auto-RAG target table missing configured sparse BM25 index",
+                "Auto-RAG target table missing configured sparse BM25 index".into(),
             ))?;
         spec.attribute.clone()
     } else {
@@ -156,11 +156,11 @@ pub(crate) fn resolve_table_attrs(
             .iter()
             .find(|v| v.name == vec_name)
             .ok_or(Error::InvalidArgument(
-                "Auto-RAG target table missing configured vector index",
+                "Auto-RAG target table missing configured vector index".into(),
             ))?;
         if spec.dimension as usize != dense.dimensions {
             return Err(Error::InvalidArgument(
-                "Auto-RAG target table vector index dimension mismatches policy",
+                "Auto-RAG target table vector index dimension mismatches policy".into(),
             ));
         }
         Some((spec.vector_attr.clone(), dense.dimensions))

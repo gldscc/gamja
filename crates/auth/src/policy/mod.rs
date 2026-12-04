@@ -52,7 +52,7 @@ impl Mapping {
                 .is_some_and(|v| v.is_empty() || v.len() > 1224 || v.chars().any(char::is_control))
         {
             return Err(Error::InvalidArgument(
-                "invalid external permission mapping",
+                "invalid external permission mapping".into(),
             ));
         }
         Policy::parse(&self.policy_json)

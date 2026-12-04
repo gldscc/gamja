@@ -168,7 +168,7 @@ fn plan_sources(
                 let previous = &unique[index];
                 if let Some(location) = previous.location {
                     if location.logical_bytes != chunk.logical {
-                        return Err(format::corrupt("deduplication candidate length differs"));
+                        return Err(Error::corruption("deduplication candidate length differs"));
                     }
                     if needs_verification(
                         tx,
@@ -191,7 +191,7 @@ fn plan_sources(
                             .same_payload(other, |address, output| tx.read_bytes(address, output))?
                     };
                     if !equal {
-                        return Err(format::corrupt("hash collision inside native batch"));
+                        return Err(Error::corruption("hash collision inside native batch"));
                     }
                 }
                 row.push(index);
@@ -202,11 +202,11 @@ fn plan_sources(
                 let handle = format::handle(stored.as_ref())?;
                 drop(stored);
                 let value = tx.get(&keys::locator(*dataset, handle))?.ok_or_else(|| {
-                    format::corrupt("hash index references missing native locator")
+                    Error::corruption("hash index references missing native locator")
                 })?;
                 let location = Locator::decode(*dataset, handle, value.as_ref())?;
                 if location.hash != chunk.hash || location.logical_bytes != chunk.logical {
-                    return Err(format::corrupt(
+                    return Err(Error::corruption(
                         "native hash index and encoded chunk disagree",
                     ));
                 }
@@ -222,15 +222,13 @@ fn plan_sources(
                 (Some(location), handle)
             } else {
                 if projection.is_some() && chunk.payload.is_none() && chunk.journal.is_none() {
-                    return Err(format::corrupt(
+                    return Err(Error::corruption(
                         "approved deduplication frame lost its source",
                     ));
                 }
                 if chunk.verified.is_some() || (chunk.payload.is_none() && chunk.journal.is_none())
                 {
-                    return Err(Error::Conflict(
-                        "verified native chunk was retired; encode again after GC".into(),
-                    ));
+                    return Err(super::gc::ChunkRetired::EncodeAgain.into());
                 }
                 let index = if let Some(index) = counters.iter().position(|(id, _)| id == dataset) {
                     index
@@ -247,7 +245,9 @@ fn plan_sources(
                     Error::ResourceExhausted("native chunk handles exhausted".into())
                 })?;
                 if tx.get(&keys::locator(*dataset, handle))?.is_some() {
-                    return Err(format::corrupt("native chunk handle counter would collide"));
+                    return Err(Error::corruption(
+                        "native chunk handle counter would collide",
+                    ));
                 }
                 (None, handle)
             };
@@ -290,7 +290,7 @@ pub(crate) fn append_and_publish(
                 let payload = chunk
                     .payload
                     .as_ref()
-                    .ok_or_else(|| format::corrupt("new native chunk lacks encoded payload"))?;
+                    .ok_or_else(|| Error::corruption("new native chunk lacks encoded payload"))?;
                 let stored_len = model::binary::checked_u32_len(
                     payload.as_slice().len(),
                     "blob_chunk_stored_bytes",
@@ -318,7 +318,7 @@ pub(crate) fn append_and_publish(
         }
         let location = entry
             .location
-            .ok_or_else(|| format::corrupt("native chunk append missing locator"))?;
+            .ok_or_else(|| Error::corruption("native chunk append missing locator"))?;
         tx.put(
             &keys::index(entry.dataset, entry.hash),
             &entry.handle.to_be_bytes(),
@@ -351,7 +351,7 @@ pub(crate) fn write_manifest(
     handles: &[u64],
 ) -> Result<()> {
     if chunks.len() != handles.len() {
-        return Err(format::corrupt(
+        return Err(Error::corruption(
             "native Manifest assignment length mismatch",
         ));
     }
@@ -373,7 +373,9 @@ pub(crate) fn write_manifest(
         for chunk in chunk_group {
             offset = offset
                 .checked_add(u64::from(chunk.logical))
-                .ok_or(Error::InvalidArgument("native Manifest offset overflow"))?;
+                .ok_or(Error::InvalidArgument(
+                    "native Manifest offset overflow".into(),
+                ))?;
         }
     }
     Ok(())

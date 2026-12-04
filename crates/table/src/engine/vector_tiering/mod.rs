@@ -16,10 +16,7 @@ pub(crate) use sealer::{
     run_cold_tier_seal,
 };
 
-use crate::engine::{
-    TableEngine,
-    codec::{corrupt, decode_raw_or_chunked_snap},
-};
+use crate::engine::{TableEngine, codec::decode_raw_or_chunked_snap};
 use contracts::{
     replication::{ErasureScheme, SegmentId, StripeManifest},
     table::TableId,
@@ -213,7 +210,9 @@ pub(crate) fn load_full_cold_posting_list(
         &mut buf,
     )?;
     if buf.len() != entry.byte_len as usize {
-        return Err(corrupt("Cold Tier 2 posting list range length mismatch"));
+        return Err(Error::corruption(
+            "Cold Tier 2 posting list range length mismatch",
+        ));
     }
     PostingList::decode(&buf)
 }
@@ -247,7 +246,9 @@ impl TableEngine {
         )?;
         perf.cold_lrc_range_bytes_total.add(fetched);
         if buf.len() != entry.byte_len as usize {
-            return Err(corrupt("Cold Tier 2 posting list range length mismatch"));
+            return Err(Error::corruption(
+                "Cold Tier 2 posting list range length mismatch",
+            ));
         }
         let mut list = PostingList::decode(&buf)?;
         list.raw_vecs.clear();
@@ -288,9 +289,9 @@ impl TableEngine {
             }
             let end_byte = end_slot
                 .checked_mul(raw_stride)
-                .ok_or_else(|| corrupt("cold raw vector span overflow"))?;
+                .ok_or_else(|| Error::corruption("cold raw vector span overflow"))?;
             if end_byte > entry.raw_byte_len as usize {
-                return Err(corrupt("cold raw vector slot out of bounds"));
+                return Err(Error::corruption("cold raw vector slot out of bounds"));
             }
             let span_offset = entry.raw_offset + (first_slot * raw_stride) as u64;
             let span_len = (end_slot - first_slot) * raw_stride;
@@ -308,7 +309,9 @@ impl TableEngine {
                 .cold_lrc_range_bytes_total
                 .add(fetched);
             if span_buf.len() != span_len {
-                return Err(corrupt("Cold Tier 2 raw vector range length mismatch"));
+                return Err(Error::corruption(
+                    "Cold Tier 2 raw vector range length mismatch",
+                ));
             }
             for k in 0..(j - i) {
                 let out_idx = if k == 0 {

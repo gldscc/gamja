@@ -154,10 +154,10 @@ impl ObjectService for MemPartStore {
             .ok_or(Error::NotFound)?;
         let end = offset
             .checked_add(length)
-            .ok_or(Error::InvalidArgument("range"))?;
+            .ok_or(Error::InvalidArgument("range".into()))?;
         let slice = bytes
             .get(offset as usize..end as usize)
-            .ok_or(Error::InvalidArgument("range"))?;
+            .ok_or(Error::InvalidArgument("range".into()))?;
         output.write_all(slice)?;
         Ok(())
     }

@@ -30,10 +30,12 @@ pub(super) fn execute_vector_query_selector(
         .vector_indexes
         .iter()
         .find(|v| v.name == req.index_name)
-        .ok_or(Error::InvalidArgument("vector index not found in table"))?;
+        .ok_or(Error::InvalidArgument(
+            "vector index not found in table".into(),
+        ))?;
     if req.vector.len() != vidx.dimension as usize {
         return Err(Error::InvalidArgument(
-            "query vector dimension mismatches vector index",
+            "query vector dimension mismatches vector index".into(),
         ));
     }
     let target_pk = req

@@ -27,7 +27,7 @@ impl GatewayConfig for DummyCfg {
         if self.0 {
             Ok(())
         } else {
-            Err(Error::InvalidArgument("invalid"))
+            Err(Error::InvalidArgument("invalid".into()))
         }
     }
 }
@@ -168,13 +168,17 @@ fn base_config_and_runtime_limits_env_and_validation() {
     base.drain_timeout_seconds = 4;
     assert!(matches!(
         base.validate(&base_spec),
-        Err(Error::InvalidArgument("bad limits"))
+        Err(Error::InvalidArgument(std::borrow::Cow::Borrowed(
+            "bad limits"
+        )))
     ));
     base.drain_timeout_seconds = 30;
     base.metrics_bind = Some(crate::loopback_addr(8124));
     assert!(matches!(
         base.validate(&base_spec),
-        Err(Error::InvalidArgument("port clash"))
+        Err(Error::InvalidArgument(std::borrow::Cow::Borrowed(
+            "port clash"
+        )))
     ));
 
     let mut limits = RuntimeLimits::default();
@@ -195,9 +199,12 @@ fn drain_budget_and_first_error_capture() {
     let mut first = None;
     capture_error(&mut first, Ok(()));
     assert!(first.is_none());
-    capture_error(&mut first, Err(Error::InvalidArgument("first")));
-    capture_error(&mut first, Err(Error::InvalidArgument("second")));
-    assert!(matches!(first, Some(Error::InvalidArgument("first"))));
+    capture_error(&mut first, Err(Error::InvalidArgument("first".into())));
+    capture_error(&mut first, Err(Error::InvalidArgument("second".into())));
+    assert!(matches!(
+        first,
+        Some(Error::InvalidArgument(std::borrow::Cow::Borrowed("first")))
+    ));
 }
 
 #[test]

@@ -83,10 +83,11 @@ impl BootstrapConfig {
 
         match (controller_raw, agent_raw) {
             (Some(_), Some(_)) => Err(Error::InvalidArgument(
-                "GAMJA_CONTROLLER and GAMJA_AGENT are mutually exclusive; set only one",
+                "GAMJA_CONTROLLER and GAMJA_AGENT are mutually exclusive; set only one".into(),
             )),
             (None, None) => Err(Error::InvalidArgument(
-                "must set either GAMJA_CONTROLLER (cluster mode) or GAMJA_AGENT (direct mode)",
+                "must set either GAMJA_CONTROLLER (cluster mode) or GAMJA_AGENT (direct mode)"
+                    .into(),
             )),
             (Some(seeds_raw), None) => {
                 let controller_seeds: Vec<String> = seeds_raw
@@ -96,7 +97,7 @@ impl BootstrapConfig {
                     .collect();
                 if controller_seeds.is_empty() {
                     return Err(Error::InvalidArgument(
-                        "GAMJA_CONTROLLER contains no valid URLs",
+                        "GAMJA_CONTROLLER contains no valid URLs".into(),
                     ));
                 }
                 for seed in &controller_seeds {
@@ -112,7 +113,7 @@ impl BootstrapConfig {
                 );
                 if !pki_dir.is_absolute() {
                     return Err(Error::InvalidArgument(
-                        "GAMJA_PKI_DIR must be an absolute path",
+                        "GAMJA_PKI_DIR must be an absolute path".into(),
                     ));
                 }
                 let node_id = get(env::NODE_ID)
@@ -139,7 +140,9 @@ impl BootstrapConfig {
                             Error::invalid_input("invalid GAMJA_DISCOVER_WAIT_MS", e)
                         })?;
                         if ms > MAX_DISCOVER_WAIT_MS {
-                            return Err(Error::InvalidArgument("invalid GAMJA_DISCOVER_WAIT_MS"));
+                            return Err(Error::InvalidArgument(
+                                "invalid GAMJA_DISCOVER_WAIT_MS".into(),
+                            ));
                         }
                         ms
                     }
@@ -171,12 +174,12 @@ impl BootstrapConfig {
                     && !dir.is_absolute()
                 {
                     return Err(Error::InvalidArgument(
-                        "GAMJA_TLS_DIR must be an absolute path",
+                        "GAMJA_TLS_DIR must be an absolute path".into(),
                     ));
                 }
                 if tls_dir.is_none() && !is_loopback {
                     return Err(Error::InvalidArgument(
-                        "non-loopback GAMJA_AGENT requires GAMJA_TLS_DIR",
+                        "non-loopback GAMJA_AGENT requires GAMJA_TLS_DIR".into(),
                     ));
                 }
                 let bearer_token =

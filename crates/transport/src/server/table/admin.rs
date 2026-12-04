@@ -29,7 +29,7 @@ pub(in crate::server) async fn admin(
     let state_c = Arc::clone(state);
     work::run_message(prepared, move || {
         let Some(services) = &state_c.services.data.table else {
-            return Err(Error::InvalidArgument("unknown RPC service path"));
+            return Err(Error::InvalidArgument("unknown RPC service path".into()));
         };
         dispatch_admin(services, &bytes, &state_c.rpc_metrics)
     })
@@ -62,7 +62,7 @@ fn dispatch_admin(services: &TableServices, bytes: &[u8], metrics: &RpcMetrics) 
             run_compact_vectors(services, &r, start, table_metrics)
         }
         _ => Err(Error::InvalidArgument(
-            "unsupported command on /v1/table/admin",
+            "unsupported command on /v1/table/admin".into(),
         )),
     }
 }

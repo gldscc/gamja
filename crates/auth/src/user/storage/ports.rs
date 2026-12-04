@@ -64,7 +64,9 @@ pub trait StorageReadPort: Send + Sync {
     -> Result<Directory>;
     fn stat(&self, share: &str, path: &str) -> Result<Node>;
     fn open_read(&self, _share: &str, _path: &str, _version: &str) -> Result<Box<dyn Reader>> {
-        Err(Error::InvalidArgument("ranged reads are unsupported"))
+        Err(Error::InvalidArgument(
+            "ranged reads are unsupported".into(),
+        ))
     }
     fn download(
         &self,
@@ -120,7 +122,9 @@ pub trait StorageTransferPort: Send + Sync {
         cancel: &AtomicBool,
     ) -> Result<Node> {
         if target.is_some() {
-            return Err(Error::InvalidArgument("conditional overwrite unsupported"));
+            return Err(Error::InvalidArgument(
+                "conditional overwrite unsupported".into(),
+            ));
         }
         Self::copy(self, s, p, v, s, to, cancel)
     }
@@ -143,7 +147,9 @@ pub trait StorageTransferPort: Send + Sync {
         cancel: &AtomicBool,
     ) -> Result<MoveOutcome> {
         if target.is_some() {
-            return Err(Error::InvalidArgument("conditional overwrite unsupported"));
+            return Err(Error::InvalidArgument(
+                "conditional overwrite unsupported".into(),
+            ));
         }
         Self::move_item(self, s, p, v, s, to, cancel)
     }
@@ -185,7 +191,9 @@ pub trait Storage: Send + Sync {
         })
     }
     fn open_read(&self, _share: &str, _path: &str, _version: &str) -> Result<Box<dyn Reader>> {
-        Err(Error::InvalidArgument("ranged reads are unsupported"))
+        Err(Error::InvalidArgument(
+            "ranged reads are unsupported".into(),
+        ))
     }
     fn copy_conditional(
         &self,
@@ -197,7 +205,9 @@ pub trait Storage: Send + Sync {
         cancel: &AtomicBool,
     ) -> Result<Node> {
         if target.is_some() {
-            return Err(Error::InvalidArgument("conditional overwrite unsupported"));
+            return Err(Error::InvalidArgument(
+                "conditional overwrite unsupported".into(),
+            ));
         }
         Self::copy(self, s, p, v, s, to, cancel)
     }
@@ -211,7 +221,9 @@ pub trait Storage: Send + Sync {
         cancel: &AtomicBool,
     ) -> Result<MoveOutcome> {
         if target.is_some() {
-            return Err(Error::InvalidArgument("conditional overwrite unsupported"));
+            return Err(Error::InvalidArgument(
+                "conditional overwrite unsupported".into(),
+            ));
         }
         Self::move_item(self, s, p, v, s, to, cancel)
     }

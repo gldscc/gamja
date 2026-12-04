@@ -1,15 +1,15 @@
 //! Shared bounded JSON HTTP request parsing and response encoding helpers.
 
 use bytes::Bytes;
+use contracts::controller::LeaderRedirect;
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::{
     Response, StatusCode,
     header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderName, HeaderValue},
 };
-use model::{Error, Result};
-use serde::{Serialize, de::DeserializeOwned};
+use model::{Error, ErrorKind, Result};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::convert::Infallible;
-use streaming::http::BodyReadError;
 
 /// Boxed infallible HTTP response body used by JSON API servers.
 pub type BoxHttpBody = BoxBody<Bytes, Infallible>;
@@ -19,23 +19,6 @@ pub const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
 
 /// Canonical plain-text media type with explicit UTF-8 charset.
 pub const TEXT_PLAIN_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
-
-/// Map a domain [`Error`] to its internal RPC / controller HTTP status code.
-///
-/// External gateways use [`Error::http_status`] (`429` for backpressure and `503` for
-/// internal faults), whereas internal RPC and controller endpoints map
-/// `ResourceExhausted` / `OutcomeUnknown` to `503` and `Corruption` / `Io` / `Backend`
-/// to `500`.
-pub const fn rpc_error_status(error: &Error) -> u16 {
-    match error {
-        Error::Unauthorized => 401,
-        Error::InvalidArgument(_) | Error::InvalidInput(_) => 400,
-        Error::NotFound => 404,
-        Error::Conflict(_) => 409,
-        Error::ResourceExhausted(_) | Error::OutcomeUnknown(_) => 503,
-        Error::Corruption(_) | Error::Io(_) | Error::Backend(_) => 500,
-    }
-}
 
 /// Convert a raw HTTP status code to [`StatusCode`], falling back to `500 Internal Server Error`.
 pub fn status_from_u16(status: u16) -> StatusCode {
@@ -59,17 +42,13 @@ where
 {
     streaming::http::collect_limited_body(body, max_bytes)
         .await
-        .map_err(|err| match err {
-            BodyReadError::TooLarge => Error::InvalidArgument("JSON request body exceeds limit"),
-            BodyReadError::StreamFailed => {
-                Error::InvalidArgument("incomplete or failed HTTP request body")
-            }
-        })
+        .map_err(Error::from)
 }
 
 /// Parse a JSON request body from raw HTTP payload bytes.
 pub fn parse_json_body<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    serde_json::from_slice(bytes).map_err(|_| Error::InvalidArgument("invalid JSON request body"))
+    serde_json::from_slice(bytes)
+        .map_err(|_| Error::InvalidArgument("invalid JSON request body".into()))
 }
 
 /// Parse an optional JSON request body, returning `T::default()` when the body is empty.
@@ -94,7 +73,7 @@ where
 
 /// Serialize a value to JSON bytes, mapping encoding failures to [`Error::Backend`].
 pub fn encode_json_bytes<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    serde_json::to_vec(value).map_err(|err| Error::Backend(Box::new(err)))
+    serde_json::to_vec(value).map_err(Error::backend)
 }
 
 /// Encode a canonical `{"error": message}` JSON payload without intermediate DOM allocations.
@@ -105,6 +84,117 @@ pub fn encode_json_error_bytes(message: &str) -> Vec<u8> {
     }
     serde_json::to_vec(&ErrorPayload { error: message })
         .unwrap_or_else(|_| br#"{"error":"internal server error"}"#.to_vec())
+}
+
+/// JSON error envelope shared by every internal HTTP JSON endpoint.
+///
+/// `error` is the human-readable Display text that legacy peers parse; `code`
+/// and `message` carry the exact [`ErrorKind`] and detail so the receiving
+/// side reconstructs the same [`Error`] instead of guessing from the status.
+#[derive(Serialize, Deserialize, Default)]
+struct DomainErrorEnvelope {
+    #[serde(default)]
+    error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+}
+
+/// Encode a domain error as `(internal RPC status, JSON envelope)`.
+pub fn encode_domain_error(error: &Error) -> (u16, Vec<u8>) {
+    (error.kind().rpc_status(), encode_domain_error_body(error))
+}
+
+/// Encode the typed JSON envelope for `error` when the endpoint picks the
+/// HTTP status itself (for example to keep a status legacy peers act on).
+pub fn encode_domain_error_body(error: &Error) -> Vec<u8> {
+    encode_envelope(error.to_string(), error.kind(), error.message())
+}
+
+/// Encode a typed envelope for an endpoint that reports a bare `status` plus
+/// human-readable text: the kind is [`status_error_kind`], and `message` is
+/// kept verbatim in `error` for legacy peers.
+pub fn encode_status_error_body(status: u16, message: &str) -> Vec<u8> {
+    encode_envelope(message.to_owned(), status_error_kind(status), Some(message))
+}
+
+fn encode_envelope(error: String, kind: ErrorKind, message: Option<&str>) -> Vec<u8> {
+    let envelope = DomainErrorEnvelope {
+        error,
+        code: Some(kind.code().to_owned()),
+        message: message.map(str::to_owned),
+    };
+    serde_json::to_vec(&envelope)
+        .unwrap_or_else(|_| br#"{"error":"internal server error"}"#.to_vec())
+}
+
+/// Kind implied by a bare HTTP status.
+///
+/// Single authority for replies that carry no typed `code` (peers that
+/// predate the envelope) and for endpoints that still choose a status
+/// directly.
+pub const fn status_error_kind(status: u16) -> ErrorKind {
+    match status {
+        401 | 403 => ErrorKind::Unauthorized,
+        400 => ErrorKind::InvalidArgument,
+        404 => ErrorKind::NotFound,
+        409 => ErrorKind::Conflict,
+        421 | 503 => ErrorKind::ResourceExhausted,
+        _ => ErrorKind::Backend,
+    }
+}
+
+/// A non-success internal HTTP JSON reply decoded into a domain error.
+pub struct DomainErrorReply {
+    pub error: Error,
+    /// Whether the peer stated the kind with a typed `code`. `false` means
+    /// the kind was inferred from the status alone, so the reply cannot say
+    /// whether a request was applied.
+    pub typed: bool,
+}
+
+/// Decode a non-success internal HTTP JSON reply into a domain error.
+///
+/// Envelopes carrying a `code` round-trip exactly. Replies from peers that
+/// predate the `code` field fall back to [`status_error_kind`].
+pub fn decode_domain_error(status: u16, body: &[u8]) -> Error {
+    decode_domain_reply(status, body).error
+}
+
+/// [`decode_domain_error`] that also reports whether the kind was typed.
+pub fn decode_domain_reply(status: u16, body: &[u8]) -> DomainErrorReply {
+    let envelope = serde_json::from_slice::<DomainErrorEnvelope>(body).unwrap_or_default();
+    let display = Some(envelope.error).filter(|m| !m.is_empty());
+    if let Some(kind) = envelope.code.as_deref().and_then(ErrorKind::from_code) {
+        // Kinds without a detail field (`Io`, `Backend`) carry their text only in `error`.
+        let detail = envelope
+            .message
+            .or(display)
+            .unwrap_or_else(|| format!("controller returned HTTP {status}"));
+        return DomainErrorReply {
+            error: Error::from_kind(kind, detail),
+            typed: true,
+        };
+    }
+    let message = display
+        .or_else(|| {
+            serde_json::from_slice::<LeaderRedirect>(body)
+                .ok()
+                .map(|r| r.message)
+                .filter(|m| !m.is_empty())
+        })
+        .unwrap_or_else(|| format!("controller returned HTTP {status}"));
+    let error = match status_error_kind(status) {
+        ErrorKind::InvalidArgument => {
+            Error::InvalidArgument("controller rejected invalid request".into())
+        }
+        kind => Error::from_kind(kind, message),
+    };
+    DomainErrorReply {
+        error,
+        typed: false,
+    }
 }
 
 /// Attach standard API security headers (`nosniff`, `no-referrer`, `DENY`).
@@ -265,33 +355,47 @@ mod tests {
     }
 
     #[test]
-    fn rpc_error_status_and_status_from_u16_cover_all_variants() {
-        assert_eq!(rpc_error_status(&Error::Unauthorized), 401);
-        assert_eq!(rpc_error_status(&Error::InvalidArgument("bad")), 400);
-        assert_eq!(
-            rpc_error_status(&Error::invalid_input("invalid config", "line 2")),
-            400
-        );
-        assert_eq!(rpc_error_status(&Error::NotFound), 404);
-        assert_eq!(rpc_error_status(&Error::Conflict("dup".into())), 409);
-        assert_eq!(
-            rpc_error_status(&Error::ResourceExhausted("busy".into())),
-            503
-        );
-        assert_eq!(
-            rpc_error_status(&Error::OutcomeUnknown("unknown".into())),
-            503
-        );
-        assert_eq!(rpc_error_status(&Error::Corruption("crc".into())), 500);
-        assert_eq!(
-            rpc_error_status(&Error::Io(std::io::Error::other("io"))),
-            500
-        );
-        assert_eq!(
-            rpc_error_status(&Error::Backend(Box::new(std::io::Error::other("be")))),
-            500
-        );
+    fn domain_error_envelope_round_trips_every_kind() {
+        for kind in ErrorKind::ALL {
+            let (status, body) = encode_domain_error(&Error::from_kind(kind, "detail"));
+            assert_eq!(status, kind.rpc_status());
+            let decoded = decode_domain_error(status, &body);
+            assert_eq!(decoded.kind(), kind);
+            if decoded.message().is_some() {
+                assert_eq!(decoded.message(), Some("detail"));
+            }
+        }
+    }
 
+    #[test]
+    fn detail_free_kinds_keep_their_display_text() {
+        for error in [
+            Error::backend_message("redb commit failed"),
+            Error::Io(std::io::Error::other("redb commit failed")),
+        ] {
+            let (status, body) = encode_domain_error(&error);
+            let decoded = decode_domain_error(status, &body);
+            assert_eq!(decoded.kind(), error.kind());
+            assert_eq!(decoded.to_string(), "redb commit failed");
+        }
+    }
+
+    #[test]
+    fn legacy_envelope_without_code_falls_back_to_status() {
+        let legacy = encode_json_error_bytes("conflict: dup");
+        assert!(matches!(
+            decode_domain_error(409, &legacy),
+            Error::Conflict(_)
+        ));
+        assert!(matches!(
+            decode_domain_error(503, &legacy),
+            Error::ResourceExhausted(_)
+        ));
+        assert!(matches!(decode_domain_error(500, b"{}"), Error::Backend(_)));
+    }
+
+    #[test]
+    fn status_from_u16_falls_back_to_internal_error() {
         assert_eq!(status_from_u16(201), StatusCode::CREATED);
         assert_eq!(status_from_u16(0), StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(status_from_u16(9999), StatusCode::INTERNAL_SERVER_ERROR);

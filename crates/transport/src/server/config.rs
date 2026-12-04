@@ -110,7 +110,7 @@ impl ServerConfig {
         if has_tls {
             if self.loopback_bearer {
                 return Err(Error::InvalidArgument(
-                    "TLS listener requires ServerConfig::mtls (loopback bearer mode cannot be used with TLS)",
+                    "TLS listener requires ServerConfig::mtls (loopback bearer mode cannot be used with TLS)".into(),
                 ));
             }
             if self.auth_mode.requires_bearer() {
@@ -119,12 +119,12 @@ impl ServerConfig {
         } else {
             if !self.loopback_bearer {
                 return Err(Error::InvalidArgument(
-                    "mTLS authentication mode requires TLS credentials",
+                    "mTLS authentication mode requires TLS credentials".into(),
                 ));
             }
             if !self.bind.ip().is_loopback() {
                 return Err(Error::InvalidArgument(
-                    "plaintext bearer listener requires a loopback bind address",
+                    "plaintext bearer listener requires a loopback bind address".into(),
                 ));
             }
             auth::validate_token(&self.token)?;
@@ -137,22 +137,22 @@ impl ServerConfig {
         if let Some(admin) = block_admin {
             if self.memory_reserve.is_none() && admin.input_reserved {
                 return Err(Error::InvalidArgument(
-                    "Block import input reservation is missing",
+                    "Block import input reservation is missing".into(),
                 ));
             }
             if !has_tls {
                 return Err(Error::InvalidArgument(
-                    "Block administration requires an explicitly authorized mTLS peer",
+                    "Block administration requires an explicitly authorized mTLS peer".into(),
                 ));
             }
             if admin.identity == [0; 16] && !self.enforces_role_rbac() {
                 return Err(Error::InvalidArgument(
-                    "Block administration requires an explicitly authorized mTLS peer",
+                    "Block administration requires an explicitly authorized mTLS peer".into(),
                 ));
             }
             if services.data.block.is_none() && self.block_admin.is_some() {
                 return Err(Error::InvalidArgument(
-                    "Block administration requires a Block owner service",
+                    "Block administration requires a Block owner service".into(),
                 ));
             }
         }
@@ -166,7 +166,7 @@ impl ServerConfig {
             || self.max_stream_bytes > u64::MAX - wire::MAX_MESSAGE as u64
         {
             return Err(Error::InvalidArgument(
-                "invalid RPC connection, worker, timeout or stream limit",
+                "invalid RPC connection, worker, timeout or stream limit".into(),
             ));
         }
         services.extensions.validate_all()?;

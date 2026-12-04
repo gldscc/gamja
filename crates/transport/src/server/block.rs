@@ -132,7 +132,7 @@ fn dispatch_admin(
     let pool: [u8; 16] = model::binary::read_bytes(decoder.take(16)?)?;
     if epoch.0 == 0 || shard != admin.shard() || pool != admin.pool_id() {
         return Err(Error::InvalidArgument(
-            "Block administration scope does not match owner",
+            "Block administration scope does not match owner".into(),
         ));
     }
     match command {
@@ -170,7 +170,7 @@ fn dispatch_admin(
         | block::PUBLISH_IMPORT => {
             let import = block::decode_import(&mut decoder, volume, epoch)?;
             let target = admin.import().ok_or(Error::InvalidArgument(
-                "owner does not support Block import",
+                "owner does not support Block import".into(),
             ))?;
             return model::io::with_class(model::io::Class::Background, || {
                 staging::dispatch(target, command, import, decoder, input_reserved)
@@ -225,7 +225,7 @@ fn dispatch_admin(
         }
         _ => {
             return Err(Error::InvalidArgument(
-                "unknown Block administration command",
+                "unknown Block administration command".into(),
             ));
         }
     }
@@ -295,7 +295,7 @@ pub(super) async fn call(
                     d.finish()?;
                     owner.discard(access, offset, length)?;
                 }
-                _ => return Err(Error::InvalidArgument("unknown block RPC command")),
+                _ => return Err(Error::InvalidArgument("unknown block RPC command".into())),
             }
         }
         let wake = checkpoint.filter(|_| owner.background_checkpoint_due());
@@ -363,7 +363,7 @@ pub(super) async fn read(
     let parsed = (|| {
         let (command, mut d) = Decoder::request(&bytes)?;
         if command != block::READ {
-            return Err(Error::InvalidArgument("invalid block read command"));
+            return Err(Error::InvalidArgument("invalid block read command".into()));
         }
         let access = authorize(&mut d, writer)?;
         let offset = d.u64()?;

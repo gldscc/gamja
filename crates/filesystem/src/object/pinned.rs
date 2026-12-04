@@ -284,7 +284,7 @@ impl<B> Body<B> {
             .checked_add(length)
             .filter(|end| *end <= self.size)
             .ok_or(::model::Error::InvalidArgument(
-                "read exceeds selected file version",
+                "read exceeds selected file version".into(),
             ))
     }
 
@@ -325,7 +325,7 @@ impl<B> Body<B> {
         end: usize,
         output: &mut dyn Write,
     ) -> ::model::Result<()> {
-        let written = overlay_length(receipt, self.dataset).map_err(storage)?;
+        let written = overlay_length(receipt, self.dataset)?;
         let mut buffer = [0; BLOCK_BYTES];
         (self.copy)(
             &self.blob,
@@ -353,7 +353,7 @@ impl<B> Body<B> {
             let Some(value) = table.get(first.as_slice())? else {
                 return self.base_gap(offset, end, output);
             };
-            let receipt = decode_receipt(value.value()).map_err(storage)?;
+            let receipt = decode_receipt(value.value())?;
             drop(value);
             let within = (offset % BLOCK_BYTES as u64) as usize;
             return self.overlay(&receipt, within, within + (end - offset) as usize, output);
@@ -368,7 +368,7 @@ impl<B> Body<B> {
                 }
                 (
                     ::model::binary::read_u64_be(&key[8..])?,
-                    decode_receipt(value.value()).map_err(storage)?,
+                    decode_receipt(value.value())?,
                 )
             };
             let start = block * BLOCK_BYTES as u64;
@@ -445,16 +445,9 @@ impl<B: Send + Sync> ReadBody for Body<B> {
         self.end(offset, length)?;
         let (Some(frames), Some(base)) = (self.frames, &self.base) else {
             return Err(::model::Error::InvalidArgument(
-                "owned file frames unavailable",
+                "owned file frames unavailable".into(),
             ));
         };
         frames(&self.blob, self.snapshot(), base, offset, length, sink)
-    }
-}
-
-fn storage(error: Error) -> ::model::Error {
-    match error {
-        Error::Storage(error) => error,
-        error => ::model::Error::Backend(Box::new(error)),
     }
 }

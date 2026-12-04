@@ -82,7 +82,7 @@ pub fn cert_sha256_pin(cert_der: &[u8]) -> [u8; 32] {
 /// Compute the SHA-256 pin digest of the first certificate in a PEM bundle.
 pub fn cert_pem_sha256_pin(cert_pem: &[u8]) -> Result<[u8; 32]> {
     let cert = CertificateDer::from_pem_slice(cert_pem)
-        .map_err(|_| Error::InvalidArgument("invalid certificate PEM"))?;
+        .map_err(|_| Error::InvalidArgument("invalid certificate PEM".into()))?;
     Ok(cert_sha256_pin(cert.as_ref()))
 }
 

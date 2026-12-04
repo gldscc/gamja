@@ -52,9 +52,9 @@ impl PublishGrant {
         // A published replacement increments exactly one durable lane epoch.
         let epoch = self.routes.iter().try_fold(0u64, |epoch, route| {
             route.validate()?;
-            epoch
-                .checked_add(route.epoch)
-                .ok_or(Error::InvalidArgument("Block placement epoch exhausted"))
+            epoch.checked_add(route.epoch).ok_or(Error::InvalidArgument(
+                "Block placement epoch exhausted".into(),
+            ))
         })?;
         Ok((layout, epoch))
     }
@@ -88,7 +88,7 @@ pub(crate) struct WriterIdentity<'a> {
 impl<'a> WriterIdentity<'a> {
     pub(crate) fn parse(node: &'a str) -> model::Result<Self> {
         let (name, writer) = node.rsplit_once('@').ok_or(Error::InvalidArgument(
-            "missing writer identity in CSI node ID",
+            "missing writer identity in CSI node ID".into(),
         ))?;
         if name.is_empty()
             || name.len() > 253
@@ -96,7 +96,7 @@ impl<'a> WriterIdentity<'a> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
         {
-            return Err(Error::InvalidArgument("invalid CSI node name"));
+            return Err(Error::InvalidArgument("invalid CSI node name".into()));
         }
         let writer = config::identity(writer)?;
         Ok(Self { name, writer })
@@ -108,7 +108,6 @@ pub fn parse_node_id(node: &str) -> Result<[u8; 16], Status> {
         .map(|identity| identity.writer)
         .map_err(|error| match error {
             Error::InvalidArgument(reason) => Status::invalid_argument(reason),
-            Error::InvalidInput(reason) => Status::invalid_argument(reason.as_ref()),
             _ => Status::invalid_argument("invalid CSI writer identity"),
         })
 }

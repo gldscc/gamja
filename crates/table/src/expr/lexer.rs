@@ -37,7 +37,7 @@ pub struct Token {
 pub fn tokenize(input: &str) -> Result<Vec<Token>> {
     if input.is_empty() || input.len() > MAX_EXPR_BYTES {
         return Err(Error::InvalidArgument(
-            "expression string must be 1..=4096 UTF-8 bytes",
+            "expression string must be 1..=4096 UTF-8 bytes".into(),
         ));
     }
     let mut lexer = Lexer::new(input);
@@ -46,7 +46,9 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>> {
         tokens.push(token);
     }
     if tokens.is_empty() {
-        return Err(Error::InvalidArgument("expression contains no tokens"));
+        return Err(Error::InvalidArgument(
+            "expression contains no tokens".into(),
+        ));
     }
     Ok(tokens)
 }
@@ -89,7 +91,11 @@ impl<'a> Lexer<'a> {
             b'#' | b':' => self.scan_placeholder(b == b'#')?,
             b'0'..=b'9' => self.scan_integer()?,
             _ if is_ident_start(b) => self.scan_ident(),
-            _ => return Err(Error::InvalidArgument("unexpected character in expression")),
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "unexpected character in expression".into(),
+                ));
+            }
         };
         Ok(Some(Token { kind, pos }))
     }
@@ -130,7 +136,7 @@ impl<'a> Lexer<'a> {
         }
         if self.idx == start {
             return Err(Error::InvalidArgument(
-                "empty expression attribute placeholder",
+                "empty expression attribute placeholder".into(),
             ));
         }
         let full = self.input[pos..self.idx].to_owned();
@@ -148,12 +154,12 @@ impl<'a> Lexer<'a> {
         }
         if self.idx < self.bytes.len() && is_ident_continue(self.bytes[self.idx]) {
             return Err(Error::InvalidArgument(
-                "identifier cannot start with an ASCII digit",
+                "identifier cannot start with an ASCII digit".into(),
             ));
         }
         let val = self.input[start..self.idx]
             .parse::<usize>()
-            .map_err(|_| Error::InvalidArgument("invalid list index integer"))?;
+            .map_err(|_| Error::InvalidArgument("invalid list index integer".into()))?;
         Ok(TokenKind::Int(val))
     }
 

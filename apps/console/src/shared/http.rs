@@ -31,7 +31,7 @@ pub(crate) fn parse_optional_json<T: DeserializeOwned + Default>(bytes: &[u8]) -
 }
 
 pub(crate) fn to_val<T: Serialize>(v: T) -> Result<serde_json::Value> {
-    serde_json::to_value(v).map_err(|e| Error::Backend(Box::new(e)))
+    serde_json::to_value(v).map_err(Error::backend)
 }
 
 pub(crate) fn parse_query(query: &str) -> BTreeMap<String, String> {
@@ -75,7 +75,7 @@ pub(crate) fn parse_bounded_limit(
 ) -> Result<usize> {
     let limit = requested.unwrap_or(default_limit);
     if limit == 0 || limit > max_limit {
-        return Err(Error::InvalidArgument(err_msg));
+        return Err(Error::InvalidArgument(err_msg.into()));
     }
     Ok(limit)
 }

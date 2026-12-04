@@ -77,10 +77,13 @@ impl AuditEntry {
             ));
         }
         if self.compute_hash() != self.entry_hash {
-            return Err(Error::Corruption(format!(
-                "audit entry {} failed BLAKE3 hash integrity check",
-                self.seq
-            )));
+            return Err(Error::Corruption(
+                format!(
+                    "audit entry {} failed BLAKE3 hash integrity check",
+                    self.seq
+                )
+                .into(),
+            ));
         }
         Ok(())
     }
@@ -98,18 +101,20 @@ pub fn verify_audit_chain(
         if let Some(expected_seq) = prev_seq.and_then(|s| s.checked_add(1))
             && entry.seq != expected_seq
         {
-            return Err(Error::Corruption(format!(
-                "audit log sequence gap: expected {expected_seq}, got {}",
-                entry.seq
-            )));
+            return Err(Error::Corruption(
+                format!(
+                    "audit log sequence gap: expected {expected_seq}, got {}",
+                    entry.seq
+                )
+                .into(),
+            ));
         }
         if let Some(expected) = prev_hash
             && entry.prev_hash != expected
         {
-            return Err(Error::Corruption(format!(
-                "audit log hash-chain broken at seq {}",
-                entry.seq
-            )));
+            return Err(Error::Corruption(
+                format!("audit log hash-chain broken at seq {}", entry.seq).into(),
+            ));
         }
         prev_seq = Some(entry.seq);
         prev_hash = Some(entry.entry_hash);
@@ -144,7 +149,7 @@ impl AuditListRequest {
     pub fn validate(&self) -> Result<()> {
         if self.limit == 0 || self.limit > MAX_AUDIT_PAGE_LIMIT {
             return Err(Error::InvalidArgument(
-                "audit list limit outside 1..=256 bound",
+                "audit list limit outside 1..=256 bound".into(),
             ));
         }
         Ok(())
@@ -256,7 +261,9 @@ impl AdminOpKind {
             Self::IssueJoinToken(spec) => spec.validate(),
             Self::RevokeJoinToken { token_id } => {
                 if *token_id == [0; 16] {
-                    return Err(Error::InvalidArgument("join token ID must be nonzero"));
+                    return Err(Error::InvalidArgument(
+                        "join token ID must be nonzero".into(),
+                    ));
                 }
                 Ok(())
             }
@@ -304,7 +311,7 @@ impl AdminOpKind {
                 validate_node_id(target_node_id)?;
                 if !(MIN_SCRUB_IOPS..=MAX_SCRUB_IOPS).contains(iops_limit) {
                     return Err(Error::InvalidArgument(
-                        "scrub iops_limit outside 100..=50000 bound",
+                        "scrub iops_limit outside 100..=50000 bound".into(),
                     ));
                 }
                 Ok(())
@@ -312,12 +319,13 @@ impl AdminOpKind {
             Self::SetRebalanceThrottle { target, mbps } => {
                 if target.len() > MAX_NODE_ID_BYTES || !valid_domain_id(target) {
                     return Err(Error::InvalidArgument(
-                        "rebalance throttle target must be 1..=128 ASCII [a-zA-Z0-9._-] bytes",
+                        "rebalance throttle target must be 1..=128 ASCII [a-zA-Z0-9._-] bytes"
+                            .into(),
                     ));
                 }
                 if !(MIN_REBALANCE_MBPS..=MAX_REBALANCE_MBPS).contains(mbps) {
                     return Err(Error::InvalidArgument(
-                        "rebalance throttle mbps outside 10..=1000 bound",
+                        "rebalance throttle mbps outside 10..=1000 bound".into(),
                     ));
                 }
                 Ok(())
@@ -325,12 +333,12 @@ impl AdminOpKind {
             Self::DrainRack { rack_id, reason } => {
                 if rack_id.len() > MAX_NODE_ID_BYTES || !valid_domain_id(rack_id) {
                     return Err(Error::InvalidArgument(
-                        "drain rack_id must be 1..=128 ASCII [a-zA-Z0-9._-] bytes",
+                        "drain rack_id must be 1..=128 ASCII [a-zA-Z0-9._-] bytes".into(),
                     ));
                 }
                 if reason.len() > MAX_AGENT_REASON_BYTES {
                     return Err(Error::InvalidArgument(
-                        "drain rack reason exceeds maximum length",
+                        "drain rack reason exceeds maximum length".into(),
                     ));
                 }
                 Ok(())
@@ -351,13 +359,13 @@ pub struct AdminOpRequest {
 impl AdminOpRequest {
     pub fn validate(&self) -> Result<()> {
         if self.actor.is_empty() || self.actor.len() > MAX_AUDIT_FIELD_BYTES {
-            return Err(Error::InvalidArgument("invalid admin op actor"));
+            return Err(Error::InvalidArgument("invalid admin op actor".into()));
         }
         if self.confirmation_digest.is_empty()
             || self.confirmation_digest.len() > MAX_AUDIT_FIELD_BYTES
         {
             return Err(Error::InvalidArgument(
-                "admin op requires a non-empty confirmation_digest",
+                "admin op requires a non-empty confirmation_digest".into(),
             ));
         }
         self.op.validate()
@@ -398,12 +406,12 @@ impl ForceRecoverRequest {
         self.target_replica.validate()?;
         if !self.confirm_subquorum_recovery {
             return Err(Error::InvalidArgument(
-                "force-recover requires confirm_subquorum_recovery = true",
+                "force-recover requires confirm_subquorum_recovery = true".into(),
             ));
         }
         if self.actor.len() > MAX_AUDIT_FIELD_BYTES || self.reason.len() > MAX_AUDIT_DETAIL_BYTES {
             return Err(Error::InvalidArgument(
-                "force-recover actor or reason exceeds allowed length",
+                "force-recover actor or reason exceeds allowed length".into(),
             ));
         }
         Ok(())

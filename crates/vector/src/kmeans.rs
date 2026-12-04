@@ -83,17 +83,19 @@ impl KmeansModel {
 /// Trains `config.nlist` coarse centroids over `vectors` (flattened `num_vectors * dim`).
 pub fn train_kmeans(vectors: &[f32], dim: usize, config: &KmeansConfig) -> Result<KmeansModel> {
     if dim == 0 {
-        return Err(Error::InvalidArgument("vector dimension must be >= 1"));
+        return Err(Error::InvalidArgument(
+            "vector dimension must be >= 1".into(),
+        ));
     }
     if !vectors.len().is_multiple_of(dim) {
         return Err(Error::InvalidArgument(
-            "vectors length must be a multiple of dim",
+            "vectors length must be a multiple of dim".into(),
         ));
     }
     let total_vecs = vectors.len() / dim;
     if config.nlist == 0 || total_vecs < config.nlist {
         return Err(Error::InvalidArgument(
-            "nlist must be >= 1 and <= number of vectors",
+            "nlist must be >= 1 and <= number of vectors".into(),
         ));
     }
 

@@ -24,7 +24,9 @@ pub(crate) fn validate_split_args(
         let _ = decode_variable_hex(hex)?;
     }
     if matches!(expected_epoch, Some(0)) {
-        return Err(Error::InvalidArgument("expected_epoch must be nonzero"));
+        return Err(Error::InvalidArgument(
+            "expected_epoch must be nonzero".into(),
+        ));
     }
     Ok(())
 }
@@ -45,7 +47,9 @@ pub(crate) fn validate_compact_args(
 fn validate_table_selector(table: &str) -> Result<()> {
     let trimmed = table.trim();
     if trimmed.is_empty() {
-        return Err(Error::InvalidArgument("table selector must be non-empty"));
+        return Err(Error::InvalidArgument(
+            "table selector must be non-empty".into(),
+        ));
     }
     if let Ok(id) = trimmed.parse::<u64>()
         && id > 0
@@ -59,19 +63,19 @@ fn decode_variable_hex(input: &str) -> Result<Vec<u8>> {
     let trimmed = input.trim().strip_prefix("0x").unwrap_or(input.trim());
     if trimmed.is_empty() || !trimmed.len().is_multiple_of(2) || !trimmed.is_ascii() {
         return Err(Error::InvalidArgument(
-            "split_key_hex must be non-empty even-length ASCII hex",
+            "split_key_hex must be non-empty even-length ASCII hex".into(),
         ));
     }
     let byte_len = trimmed.len() / 2;
     if byte_len > MAX_BOUNDARY_BYTES {
         return Err(Error::InvalidArgument(
-            "split_key_hex exceeds 2048 byte boundary limit",
+            "split_key_hex exceeds 2048 byte boundary limit".into(),
         ));
     }
     let mut out = Vec::with_capacity(byte_len);
     for pair in trimmed.as_bytes().as_chunks::<2>().0 {
         let chunk_str = std::str::from_utf8(pair)
-            .map_err(|_| Error::InvalidArgument("invalid split_key_hex"))?;
+            .map_err(|_| Error::InvalidArgument("invalid split_key_hex".into()))?;
         out.push(decode_hex::<1>(chunk_str, "invalid split_key_hex")?[0]);
     }
     Ok(out)
@@ -104,7 +108,7 @@ pub(crate) fn execute_split(
     expected_epoch: Option<u64>,
 ) -> Result<AdminOpReply> {
     let ctrl = controller.ok_or(Error::InvalidArgument(
-        "partition split requires gamja-controller",
+        "partition split requires gamja-controller".into(),
     ))?;
     let table_id = resolve_controller_table_id(ctrl, table)?;
     let split_key = split_key_hex.map(decode_variable_hex).transpose()?;

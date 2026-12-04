@@ -55,11 +55,6 @@ impl ApplyOutcome {
     pub(super) fn invalid_arg(message: impl Into<String>) -> (Self, SnapshotDelta) {
         Self::rejected(RejectedKind::InvalidArgument, message)
     }
-
-    pub(super) fn from_model_error(err: Error) -> (Self, SnapshotDelta) {
-        let rejection = ApplyRejection::from_model_error(err);
-        Self::rejected(rejection.kind, rejection.message)
-    }
 }
 
 pub(super) struct ApplyRejection {
@@ -98,21 +93,32 @@ impl ApplyRejection {
     pub(super) fn resource_exhausted(message: impl Into<String>) -> Self {
         Self::new(RejectedKind::ResourceExhausted, message)
     }
-
-    pub(super) fn from_model_error(err: Error) -> Self {
-        match err {
-            Error::NotFound => Self::not_found("not found"),
-            Error::Unauthorized => Self::unauthorized("unauthorized"),
-            Error::Conflict(msg) => Self::conflict(msg),
-            Error::ResourceExhausted(msg) => Self::resource_exhausted(msg),
-            other => Self::invalid_arg(other.to_string()),
-        }
-    }
 }
 
 pub(super) enum ApplyError {
     Fatal(Error),
     Rejected(ApplyRejection),
+}
+
+impl ApplyError {
+    /// Single classifier for a domain error raised while applying a command.
+    ///
+    /// Rejectable kinds (see [`RejectedKind::from_error_kind`]) become a
+    /// deterministic `Rejected` outcome that carries the error's message
+    /// (`"not found"` / `"unauthorized"` for the fieldless kinds). Infrastructure
+    /// kinds (`Corruption`, `OutcomeUnknown`, `Io`, `Backend`) are `Fatal`: the
+    /// apply transaction is dropped and the entry is retried, exactly like a
+    /// `?` on a KV call, so a local storage fault is never committed as a
+    /// replicated user-facing rejection.
+    pub(super) fn classify(err: Error) -> Self {
+        match RejectedKind::from_error_kind(err.kind()) {
+            Some(kind) => {
+                let message = err.message().map_or_else(|| err.to_string(), str::to_owned);
+                Self::Rejected(ApplyRejection::new(kind, message))
+            }
+            None => Self::Fatal(err),
+        }
+    }
 }
 
 impl From<Error> for ApplyError {
@@ -151,9 +157,9 @@ pub(super) fn apply_locked(
     while guard.meta.applied_order < target_commit {
         let next_order = guard.meta.applied_order + 1;
         let batch = guard.log.get(next_order).cloned().ok_or_else(|| {
-            Error::Corruption(format!(
-                "missing committed batch at order {next_order} in catchup.log"
-            ))
+            Error::Corruption(
+                format!("missing committed batch at order {next_order} in catchup.log").into(),
+            )
         })?;
         let entry = batch.entries.first().ok_or_else(|| {
             Error::Corruption("empty ReplicatedBatch in controller catchup.log".into())
@@ -299,5 +305,79 @@ fn apply_topology_command(
             apply_set_agents_state(tx, meta, updates, audit.map(|a| *a))
         }
         _ => Err(ApplyRejection::invalid_arg("unexpected non-topology command").into()),
+    }
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::*;
+    use model::ErrorKind;
+
+    #[test]
+    fn rejected_kind_error_kind_table_round_trips() {
+        for kind in RejectedKind::ALL {
+            assert_eq!(RejectedKind::from_error_kind(kind.error_kind()), Some(kind));
+        }
+        let rejectable = ErrorKind::ALL
+            .iter()
+            .filter(|k| RejectedKind::from_error_kind(**k).is_some())
+            .count();
+        assert_eq!(rejectable, RejectedKind::ALL.len());
+    }
+
+    #[test]
+    fn classify_rejects_domain_kinds_with_their_message() {
+        let cases = [
+            (Error::NotFound, RejectedKind::NotFound, "not found"),
+            (
+                Error::Unauthorized,
+                RejectedKind::Unauthorized,
+                "unauthorized",
+            ),
+            (Error::conflict("dup"), RejectedKind::Conflict, "dup"),
+            (
+                Error::InvalidArgument("bad".into()),
+                RejectedKind::InvalidArgument,
+                "bad",
+            ),
+            (
+                Error::resource_exhausted("full"),
+                RejectedKind::ResourceExhausted,
+                "full",
+            ),
+        ];
+        for (err, kind, message) in cases {
+            match ApplyError::classify(err) {
+                ApplyError::Rejected(rej) => {
+                    assert_eq!(rej.kind, kind);
+                    assert_eq!(rej.message, message);
+                    let back = rej.kind.into_error(rej.message);
+                    assert_eq!(back.kind(), kind.error_kind());
+                }
+                ApplyError::Fatal(err) => panic!("unexpected fatal {err}"),
+            }
+        }
+    }
+
+    #[test]
+    fn classify_keeps_infrastructure_faults_fatal() {
+        for err in [
+            Error::corruption("torn"),
+            Error::outcome_unknown("?"),
+            Error::Io(std::io::Error::other("eio")),
+            Error::backend_message("kv"),
+        ] {
+            let kind = err.kind();
+            assert!(matches!(ApplyError::classify(err), ApplyError::Fatal(e) if e.kind() == kind));
+        }
+    }
+
+    #[test]
+    fn rejected_outcome_preserves_message_on_the_way_back() {
+        let (outcome, _) = ApplyOutcome::invalid_arg("bad scope");
+        assert!(matches!(
+            outcome.into_result(),
+            Err(Error::InvalidArgument(m)) if m == "bad scope"
+        ));
     }
 }

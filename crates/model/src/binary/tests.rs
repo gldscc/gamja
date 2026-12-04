@@ -127,7 +127,7 @@ fn checked_wire_lengths_succeed_within_bounds_and_fail_closed_on_overflow() {
         u16::MAX
     );
     let u16_err = checked_u16_len(usize::from(u16::MAX) + 1, "entries").unwrap_err();
-    assert!(matches!(u16_err, Error::InvalidInput(_)));
+    assert!(matches!(u16_err, Error::InvalidArgument(_)));
     assert!(u16_err.to_string().contains("entries"));
 
     assert_eq!(checked_u32_len(0, "mutation").unwrap(), 0);
@@ -138,7 +138,7 @@ fn checked_wire_lengths_succeed_within_bounds_and_fail_closed_on_overflow() {
             u32::MAX
         );
         let u32_err = checked_u32_len((u32::MAX as usize) + 1, "mutation").unwrap_err();
-        assert!(matches!(u32_err, Error::InvalidInput(_)));
+        assert!(matches!(u32_err, Error::InvalidArgument(_)));
         assert!(u32_err.to_string().contains("mutation"));
     }
 }
@@ -299,11 +299,11 @@ fn binary_writer_and_reader_enforce_bounds_headers_utf8_and_strict_tags() {
     w.write_header(b"HDR1", 7, Endian::Big);
     assert!(matches!(
         w.write_bytes_u16(&[0u8; 9], 8, "payload", Endian::Big),
-        Err(Error::InvalidInput(_))
+        Err(Error::InvalidArgument(_))
     ));
     assert!(matches!(
         w.write_bytes_u32(&[0u8; 9], 8, "payload", Endian::Little),
-        Err(Error::InvalidInput(_))
+        Err(Error::InvalidArgument(_))
     ));
     w.write_str_u16("ok", 8, "name", Endian::Big).unwrap();
     let bytes = w.into_bytes();
@@ -367,7 +367,7 @@ fn checked_length_helpers_fail_closed_on_overflow() {
     assert_eq!(checked_u8_len(usize::from(u8::MAX), "f8").unwrap(), u8::MAX);
     assert!(matches!(
         checked_u8_len(usize::from(u8::MAX) + 1, "f8"),
-        Err(Error::InvalidInput(_))
+        Err(Error::InvalidArgument(_))
     ));
 
     assert_eq!(
@@ -376,13 +376,13 @@ fn checked_length_helpers_fail_closed_on_overflow() {
     );
     assert!(matches!(
         checked_u16_len(usize::from(u16::MAX) + 1, "f16"),
-        Err(Error::InvalidInput(_))
+        Err(Error::InvalidArgument(_))
     ));
 
     assert_eq!(checked_u32_len(u32::MAX as usize, "f32").unwrap(), u32::MAX);
     #[cfg(target_pointer_width = "64")]
     assert!(matches!(
         checked_u32_len((u32::MAX as usize) + 1, "f32"),
-        Err(Error::InvalidInput(_))
+        Err(Error::InvalidArgument(_))
     ));
 }

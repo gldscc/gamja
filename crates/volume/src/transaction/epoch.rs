@@ -214,12 +214,12 @@ impl ReadViewRegistry {
         let mut cur = self.state.load(Ordering::Acquire);
         loop {
             if !allow_closed && (cur & CLOSED_BITS) != 0 {
-                return Err(Error::ResourceExhausted("raw store is draining".to_owned()));
+                return Err(Error::ResourceExhausted("raw store is draining".into()));
             }
             let count = cur & VIEW_COUNT_MASK;
             if count >= max_read_views {
                 return Err(Error::ResourceExhausted(
-                    "raw read-view limit reached".to_owned(),
+                    "raw read-view limit reached".into(),
                 ));
             }
             let next = (cur & CLOSED_BITS) | (count + 1);

@@ -1,5 +1,5 @@
 use contracts::{auto_rag::MAX_AUTO_RAG_ID_BYTES, controller::AdminOpKind};
-use model::{Error, Result};
+use model::Result;
 use std::fmt;
 
 use super::{
@@ -43,15 +43,7 @@ impl ControllerCommand {
     /// Public validation entrypoint returning `model::Result<()>`.
     pub fn validate(&self) -> Result<()> {
         self.validate_payload()
-            .map_err(|(kind, message)| match kind {
-                RejectedKind::NotFound => Error::NotFound,
-                RejectedKind::Unauthorized => Error::Unauthorized,
-                RejectedKind::Conflict => Error::Conflict(message),
-                RejectedKind::InvalidArgument => {
-                    Error::InvalidArgument("controller command validation failed")
-                }
-                RejectedKind::ResourceExhausted => Error::ResourceExhausted(message),
-            })
+            .map_err(|(kind, message)| kind.into_error(message))
     }
 
     fn validate_control(&self) -> std::result::Result<(), (RejectedKind, String)> {

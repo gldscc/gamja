@@ -100,7 +100,7 @@ impl Pool {
         let mut state = self.lifetime.lock();
         if state.lifetime.is_some() || state.producer_done {
             return Err(Error::InvalidArgument(
-                "stream lifetime already attached or finished",
+                "stream lifetime already attached or finished".into(),
             ));
         }
         state.lifetime = Some(lease);
@@ -207,11 +207,11 @@ impl Pool {
 impl Buffer {
     pub fn copy(mut self, input: &[u8]) -> Result<Bytes> {
         let data = self.data.as_mut().ok_or(Error::InvalidArgument(
-            "stream credit buffer has no payload",
+            "stream credit buffer has no payload".into(),
         ))?;
         if input.len() > data.len() {
             return Err(Error::InvalidArgument(
-                "stream payload exceeds buffer capacity",
+                "stream payload exceeds buffer capacity".into(),
             ));
         }
         data[..input.len()].copy_from_slice(input);
@@ -223,10 +223,10 @@ impl Buffer {
         fill: &mut dyn FnMut(&mut [u8]) -> Result<()>,
     ) -> Result<Bytes> {
         let data = self.data.as_mut().ok_or(Error::InvalidArgument(
-            "stream credit buffer has no payload",
+            "stream credit buffer has no payload".into(),
         ))?;
         let slice = data.get_mut(..length).ok_or(Error::InvalidArgument(
-            "stream payload exceeds buffer capacity",
+            "stream payload exceeds buffer capacity".into(),
         ))?;
         fill(slice)?;
         Ok(self.seal(length))

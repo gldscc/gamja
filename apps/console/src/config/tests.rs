@@ -99,7 +99,7 @@ fn console_config_preserves_toml_and_env_json_parse_context() {
     let cfg_path = dir.path().join("console.toml");
     std::fs::write(&cfg_path, "bind = \"127.0.0.1:8080\"\nbogus_key = true\n").unwrap();
     let toml_err = ConsoleConfig::read(&cfg_path).unwrap_err();
-    assert!(matches!(toml_err, Error::InvalidInput(_)));
+    assert!(matches!(toml_err, Error::InvalidArgument(_)));
     let toml_msg = toml_err.to_string();
     assert!(toml_msg.contains("bogus_key"), "{toml_msg}");
 
@@ -108,7 +108,7 @@ fn console_config_preserves_toml_and_env_json_parse_context() {
         _ => None,
     })
     .unwrap_err();
-    assert!(matches!(json_err, Error::InvalidInput(_)));
+    assert!(matches!(json_err, Error::InvalidArgument(_)));
     let json_msg = json_err.to_string();
     assert!(
         json_msg.contains("invalid GAMJA_CONSOLE_REGISTRY_ROLES_JSON:"),

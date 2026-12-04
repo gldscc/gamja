@@ -28,7 +28,9 @@ pub trait ReadBody: Send {
         _length: u64,
         _sink: &mut dyn FrameSink,
     ) -> Result<()> {
-        Err(model::Error::InvalidArgument("owned frames unavailable"))
+        Err(model::Error::InvalidArgument(
+            "owned frames unavailable".into(),
+        ))
     }
 }
 pub enum Command<'a> {
@@ -153,7 +155,7 @@ impl ReadBody for RangeFallbackBody {
         self.objects
             .verified_frames(&self.object)
             .ok_or(model::Error::InvalidArgument(
-                "verified read receiver unavailable",
+                "verified read receiver unavailable".into(),
             ))?
             .get_range_frames(&self.object, offset, length, sink)
     }
@@ -220,7 +222,7 @@ mod tests {
             _condition: ObjectCondition,
             _application_metadata: &[u8],
         ) -> Result<ObjectInfo> {
-            Err(Error::InvalidArgument("unused"))
+            Err(Error::InvalidArgument("unused".into()))
         }
         fn get_range(
             &self,
@@ -240,7 +242,7 @@ mod tests {
             _key: &str,
             _condition: ObjectCondition,
         ) -> Result<()> {
-            Err(Error::InvalidArgument("unused"))
+            Err(Error::InvalidArgument("unused".into()))
         }
         fn list_objects(
             &self,
@@ -249,10 +251,10 @@ mod tests {
             _after: Option<&str>,
             _limit: usize,
         ) -> Result<ObjectPage> {
-            Err(Error::InvalidArgument("unused"))
+            Err(Error::InvalidArgument("unused".into()))
         }
         fn rename_object(&self, _dataset: DatasetId, _src: &str, _dst: &str) -> Result<()> {
-            Err(Error::InvalidArgument("unused"))
+            Err(Error::InvalidArgument("unused".into()))
         }
     }
 

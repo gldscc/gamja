@@ -99,12 +99,12 @@ pub fn parse_fusion_value(val: &Value) -> Result<FusionStrategy> {
     if let Some(s) = val.as_str() {
         return match s.to_ascii_lowercase().as_str() {
             "rrf" => Ok(FusionStrategy::Rrf { k: 60 }),
-            _ => Err(Error::InvalidArgument("unsupported fusion strategy")),
+            _ => Err(Error::InvalidArgument("unsupported fusion strategy".into())),
         };
     }
-    let obj = val
-        .as_object()
-        .ok_or(Error::InvalidArgument("fusion must be an object or string"))?;
+    let obj = val.as_object().ok_or(Error::InvalidArgument(
+        "fusion must be an object or string".into(),
+    ))?;
     if let Some(inner) = obj
         .get("rrf")
         .or_else(|| obj.get("Rrf"))
@@ -127,15 +127,17 @@ pub fn parse_fusion_value(val: &Value) -> Result<FusionStrategy> {
         return match kind.to_ascii_lowercase().as_str() {
             "rrf" => parse_rrf_k(obj),
             "weighted_linear" | "weightedlinear" | "linear" => parse_linear_fields(obj),
-            _ => Err(Error::InvalidArgument("unsupported fusion strategy")),
+            _ => Err(Error::InvalidArgument("unsupported fusion strategy".into())),
         };
     }
-    Err(Error::InvalidArgument("invalid fusion specification"))
+    Err(Error::InvalidArgument(
+        "invalid fusion specification".into(),
+    ))
 }
 
 fn parse_rrf_k(obj: &Map<String, Value>) -> Result<FusionStrategy> {
     let k = obj.get("k").and_then(Value::as_u64).unwrap_or(60);
-    let k_u32 = u32::try_from(k).map_err(|_| Error::InvalidArgument("RRF k exceeds u32"))?;
+    let k_u32 = u32::try_from(k).map_err(|_| Error::InvalidArgument("RRF k exceeds u32".into()))?;
     Ok(FusionStrategy::Rrf { k: k_u32 })
 }
 
@@ -144,13 +146,13 @@ fn parse_linear_fields(obj: &Map<String, Value>) -> Result<FusionStrategy> {
         obj.get("dense_weight")
             .and_then(Value::as_f64)
             .ok_or(Error::InvalidArgument(
-                "weighted_linear requires dense_weight",
+                "weighted_linear requires dense_weight".into(),
             ))? as f32;
     let sparse_weight =
         obj.get("sparse_weight")
             .and_then(Value::as_f64)
             .ok_or(Error::InvalidArgument(
-                "weighted_linear requires sparse_weight",
+                "weighted_linear requires sparse_weight".into(),
             ))? as f32;
     let strategy = FusionStrategy::WeightedLinear {
         dense_weight,
@@ -163,7 +165,7 @@ fn parse_linear_fields(obj: &Map<String, Value>) -> Result<FusionStrategy> {
 pub fn parse_payload_predicate(val: &Value, depth: usize) -> Result<PayloadPredicate> {
     if depth >= MAX_PAYLOAD_PREDICATE_DEPTH {
         return Err(Error::InvalidArgument(
-            "payload predicate exceeds max nesting depth of 16",
+            "payload predicate exceeds max nesting depth of 16".into(),
         ));
     }
     if depth == 0
@@ -172,16 +174,18 @@ pub fn parse_payload_predicate(val: &Value, depth: usize) -> Result<PayloadPredi
         native.validate()?;
         return Ok(native);
     }
-    let obj = val
-        .as_object()
-        .ok_or(Error::InvalidArgument("payload_filter must be an object"))?;
+    let obj = val.as_object().ok_or(Error::InvalidArgument(
+        "payload_filter must be an object".into(),
+    ))?;
     if obj.len() != 1 {
         return Err(Error::InvalidArgument(
-            "payload_filter must contain exactly one operator tag",
+            "payload_filter must contain exactly one operator tag".into(),
         ));
     }
     let Some((tag, inner)) = obj.iter().next() else {
-        return Err(Error::InvalidArgument("payload_filter must not be empty"));
+        return Err(Error::InvalidArgument(
+            "payload_filter must not be empty".into(),
+        ));
     };
     match tag.to_ascii_lowercase().as_str() {
         "eq" => {
@@ -189,7 +193,7 @@ pub fn parse_payload_predicate(val: &Value, depth: usize) -> Result<PayloadPredi
             let attribute = req_str(m, "attribute")?.to_owned();
             let v = m
                 .get("value")
-                .ok_or(Error::InvalidArgument("payload Eq requires value"))?;
+                .ok_or(Error::InvalidArgument("payload Eq requires value".into()))?;
             Ok(PayloadPredicate::Eq {
                 attribute,
                 value: parse_payload_value(v)?,
@@ -201,7 +205,9 @@ pub fn parse_payload_predicate(val: &Value, depth: usize) -> Result<PayloadPredi
             let arr = m
                 .get("values")
                 .and_then(Value::as_array)
-                .ok_or(Error::InvalidArgument("payload In requires values array"))?;
+                .ok_or(Error::InvalidArgument(
+                    "payload In requires values array".into(),
+                ))?;
             let values = arr
                 .iter()
                 .map(parse_payload_value)
@@ -223,7 +229,9 @@ pub fn parse_payload_predicate(val: &Value, depth: usize) -> Result<PayloadPredi
             let value = m
                 .get("value")
                 .and_then(Value::as_bool)
-                .ok_or(Error::InvalidArgument("payload BoolEq requires boolean"))?;
+                .ok_or(Error::InvalidArgument(
+                    "payload BoolEq requires boolean".into(),
+                ))?;
             Ok(PayloadPredicate::BoolEq { attribute, value })
         }
         "tagcontainsany" | "tag_contains_any" => {
@@ -233,14 +241,14 @@ pub fn parse_payload_predicate(val: &Value, depth: usize) -> Result<PayloadPredi
                 .get("tags")
                 .and_then(Value::as_array)
                 .ok_or(Error::InvalidArgument(
-                    "payload TagContainsAny requires tags array",
+                    "payload TagContainsAny requires tags array".into(),
                 ))?;
             let tags = arr
                 .iter()
                 .map(|t| {
-                    t.as_str()
-                        .map(str::to_owned)
-                        .ok_or(Error::InvalidArgument("payload tags must be strings"))
+                    t.as_str().map(str::to_owned).ok_or(Error::InvalidArgument(
+                        "payload tags must be strings".into(),
+                    ))
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok(PayloadPredicate::TagContainsAny { attribute, tags })
@@ -256,7 +264,7 @@ pub fn parse_payload_predicate(val: &Value, depth: usize) -> Result<PayloadPredi
             "payload Or must be an array",
         )?)),
         _ => Err(Error::InvalidArgument(
-            "unsupported payload_filter operator",
+            "unsupported payload_filter operator".into(),
         )),
     }
 }
@@ -266,7 +274,9 @@ fn parse_predicate_list(
     depth: usize,
     err_msg: &'static str,
 ) -> Result<Vec<PayloadPredicate>> {
-    let arr = inner.as_array().ok_or(Error::InvalidArgument(err_msg))?;
+    let arr = inner
+        .as_array()
+        .ok_or(Error::InvalidArgument(err_msg.into()))?;
     arr.iter()
         .map(|p| parse_payload_predicate(p, depth + 1))
         .collect()
@@ -274,23 +284,24 @@ fn parse_predicate_list(
 
 fn as_obj(val: &Value) -> Result<&Map<String, Value>> {
     val.as_object().ok_or(Error::InvalidArgument(
-        "payload operator body must be object",
+        "payload operator body must be object".into(),
     ))
 }
 
 fn req_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Result<&'a str> {
     obj.get(key)
         .and_then(Value::as_str)
-        .ok_or(Error::InvalidArgument("payload operator missing attribute"))
+        .ok_or(Error::InvalidArgument(
+            "payload operator missing attribute".into(),
+        ))
 }
 
 fn opt_f64(obj: &Map<String, Value>, key: &str) -> Result<Option<f64>> {
     match obj.get(key) {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_f64()
-            .map(Some)
-            .ok_or(Error::InvalidArgument("payload range bound must be number")),
+        Some(v) => v.as_f64().map(Some).ok_or(Error::InvalidArgument(
+            "payload range bound must be number".into(),
+        )),
     }
 }
 
@@ -307,5 +318,6 @@ fn parse_payload_value(val: &Value) -> Result<PayloadValue> {
     if let Some(f) = val.as_f64() {
         return Ok(PayloadValue::Float(f));
     }
-    PayloadValue::deserialize(val).map_err(|_| Error::InvalidArgument("unsupported payload value"))
+    PayloadValue::deserialize(val)
+        .map_err(|_| Error::InvalidArgument("unsupported payload value".into()))
 }

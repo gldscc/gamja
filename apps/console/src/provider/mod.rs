@@ -102,7 +102,7 @@ impl Provider for ClusterProvider {
 
     fn preview_placement(&self, bytes: &[u8]) -> Result<Vec<u8>> {
         let plan = placement::plan_bytes(bytes)?;
-        serde_json::to_vec_pretty(&plan).map_err(|e| Error::Backend(Box::new(e)))
+        serde_json::to_vec_pretty(&plan).map_err(Error::backend)
     }
 
     fn execute(&self, command: Command, _cancelled: &AtomicBool) -> Result<Outcome> {
@@ -146,7 +146,7 @@ impl Provider for ClusterProvider {
                 device_op_outcome(client.device_op(DeviceOpRequest::Remove { device }))
             }
             Command::Handoff | Command::Restart => Err(Error::InvalidArgument(
-                "use guarded cluster admin ops for rolling restart or handoff",
+                "use guarded cluster admin ops for rolling restart or handoff".into(),
             )),
         }
     }

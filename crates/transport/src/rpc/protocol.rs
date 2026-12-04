@@ -136,10 +136,10 @@ pub(crate) fn alloc_stream_id(counter: &AtomicU32) -> u32 {
 /// Decode and validate the opening [`RequestHead`] and HTTP headers of a request stream.
 pub(crate) fn decode_inbound_request(payload: &Bytes) -> Result<(RequestHead, HeaderMap, Bytes)> {
     let (req_head, head_consumed) = RequestHead::decode(payload)
-        .map_err(|_| Error::InvalidArgument("invalid GJRPC01 request head"))?;
+        .map_err(|_| Error::InvalidArgument("invalid GJRPC01 request head".into()))?;
     let headers = req_head
         .to_header_map()
-        .map_err(|_| Error::InvalidArgument("invalid GJRPC01 headers"))?;
+        .map_err(|_| Error::InvalidArgument("invalid GJRPC01 headers".into()))?;
     let first_body = payload.slice(head_consumed..);
     Ok((req_head, headers, first_body))
 }

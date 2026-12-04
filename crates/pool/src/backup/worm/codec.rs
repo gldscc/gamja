@@ -95,7 +95,7 @@ impl Decode for WormSnapshotHeader {
 }
 
 fn parse_blake3_hex(hex: &str, label: &'static str) -> Result<[u8; 32]> {
-    let hash = blake3::Hash::from_hex(hex).map_err(|_| Error::InvalidArgument(label))?;
+    let hash = blake3::Hash::from_hex(hex).map_err(|_| Error::InvalidArgument(label.into()))?;
     Ok(*hash.as_bytes())
 }
 
@@ -236,7 +236,7 @@ pub(super) fn encode_worm_lock(record: &WormLockRecord) -> Result<Vec<u8>> {
     )?;
     if frame.len() > MAX_WORM_LOCK_BYTES {
         return Err(Error::InvalidArgument(
-            "serialized WORM lock record exceeds 16 KiB bound",
+            "serialized WORM lock record exceeds 16 KiB bound".into(),
         ));
     }
     Ok(frame)
@@ -311,7 +311,7 @@ pub(super) fn encode_worm_snapshot_header(header: &WormSnapshotHeader) -> Result
     )?;
     if frame.len() > MAX_WORM_SNAP_HEADER_BYTES {
         return Err(Error::InvalidArgument(
-            "serialized WORM snapshot header exceeds 4 KiB bound",
+            "serialized WORM snapshot header exceeds 4 KiB bound".into(),
         ));
     }
     Ok(frame)
@@ -343,7 +343,7 @@ pub(super) fn encode_worm_object_entry(entry: &BackupObjectEntry) -> Result<Vec<
     )?;
     if frame.len() > MAX_WORM_OBJ_ENTRY_BYTES {
         return Err(Error::InvalidArgument(
-            "serialized WORM object entry exceeds 4 MiB bound",
+            "serialized WORM object entry exceeds 4 MiB bound".into(),
         ));
     }
     Ok(frame)
@@ -366,13 +366,17 @@ pub(super) fn decode_worm_object_entry(bytes: &[u8]) -> Result<BackupObjectEntry
 
 pub(super) fn build_and_validate_lock_record(req: &SealWormSnapshotReq) -> Result<WormLockRecord> {
     if req.retain_secs == 0 {
-        return Err(Error::InvalidArgument("worm retain_secs must be >= 1"));
+        return Err(Error::InvalidArgument(
+            "worm retain_secs must be >= 1".into(),
+        ));
     }
     validate_snapshot_id(&req.target.snapshot_id)?;
     let retain_until_ms = req
         .sealed_at_ms
         .checked_add(req.retain_secs.saturating_mul(1000))
-        .ok_or(Error::InvalidArgument("worm retain_until_ms overflow"))?;
+        .ok_or(Error::InvalidArgument(
+            "worm retain_until_ms overflow".into(),
+        ))?;
     let record = WormLockRecord {
         lock_id: req.lock_id.clone(),
         target: req.target.clone(),
@@ -396,7 +400,7 @@ pub(super) fn sort_and_validate_objects(
     for pair in sorted.windows(2) {
         if pair[0].dataset_id == pair[1].dataset_id && pair[0].key == pair[1].key {
             return Err(Error::InvalidArgument(
-                "duplicate (dataset_id, key) in WORM snapshot input",
+                "duplicate (dataset_id, key) in WORM snapshot input".into(),
             ));
         }
     }
@@ -489,45 +493,43 @@ pub(super) fn verify_and_assemble_object(
     let mut expected_offset = 0u64;
     for ext in &entry.extents {
         if ext.offset != expected_offset {
-            return Err(Error::Corruption(format!(
-                "non-contiguous WORM extent offset in '{}'",
-                entry.key
-            )));
+            return Err(Error::Corruption(
+                format!("non-contiguous WORM extent offset in '{}'", entry.key).into(),
+            ));
         }
         let blk_raw = snap
             .get(&worm_blk_key(lock_id, &ext.blake3_hex))?
             .ok_or_else(|| {
-                Error::Corruption(format!(
-                    "missing WORM chunk {} for '{}'",
-                    ext.blake3_hex, entry.key
-                ))
+                Error::Corruption(
+                    format!("missing WORM chunk {} for '{}'", ext.blake3_hex, entry.key).into(),
+                )
             })?;
         if blk_raw.len() != ext.len as usize {
-            return Err(Error::Corruption(format!(
-                "WORM chunk length mismatch for '{}'",
-                entry.key
-            )));
+            return Err(Error::Corruption(
+                format!("WORM chunk length mismatch for '{}'", entry.key).into(),
+            ));
         }
         if blake3::hash(&blk_raw).to_hex().as_str() != ext.blake3_hex {
-            return Err(Error::Corruption(format!(
-                "WORM chunk BLAKE3 mismatch for '{}'",
-                entry.key
-            )));
+            return Err(Error::Corruption(
+                format!("WORM chunk BLAKE3 mismatch for '{}'", entry.key).into(),
+            ));
         }
         buf.extend_from_slice(&blk_raw);
         expected_offset += u64::from(ext.len);
     }
     if buf.len() as u64 != entry.total_bytes {
-        return Err(Error::Corruption(format!(
-            "WORM restored object '{}' byte length mismatch",
-            entry.key
-        )));
+        return Err(Error::Corruption(
+            format!("WORM restored object '{}' byte length mismatch", entry.key).into(),
+        ));
     }
     if blake3::hash(&buf).to_hex().as_str() != entry.content_blake3_hex {
-        return Err(Error::Corruption(format!(
-            "WORM restored object '{}' content BLAKE3 mismatch",
-            entry.key
-        )));
+        return Err(Error::Corruption(
+            format!(
+                "WORM restored object '{}' content BLAKE3 mismatch",
+                entry.key
+            )
+            .into(),
+        ));
     }
     Ok(buf)
 }

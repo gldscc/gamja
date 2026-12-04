@@ -67,7 +67,7 @@ impl Store {
     pub(in crate::transaction) fn wait_writer_permit(&self, timeout: Duration) -> Result<Permit> {
         let deadline = Instant::now()
             .checked_add(timeout)
-            .ok_or(Error::InvalidArgument("writer timeout overflow"))?;
+            .ok_or(Error::InvalidArgument("writer timeout overflow".into()))?;
         let waiting = self.inner.reserve(1024, crate::budget::Class::General)?;
         let mut admission = self.inner.lock_admission()?;
         if admission.queue.is_some() {
@@ -77,7 +77,7 @@ impl Store {
             return Err(fenced());
         }
         if admission.is_closed() {
-            return Err(Error::ResourceExhausted("raw store is draining".to_owned()));
+            return Err(Error::ResourceExhausted("raw store is draining".into()));
         }
         if admission.writers == 0 {
             admission.writers = 1;
@@ -86,14 +86,12 @@ impl Store {
             return Ok(Permit::new(self.inner.clone(), Kind::Writer));
         }
         if admission.waiters + admission.journal_waiters >= self.limits().max_write_waiters {
-            return Err(Error::ResourceExhausted(
-                "raw writer waiter limit reached".to_owned(),
-            ));
+            return Err(Store::raw_writer_contention(Store::RAW_WRITER_WAITER_LIMIT));
         }
         admission.waiters += 1;
         loop {
             let error = if admission.is_closed() {
-                Some(Error::ResourceExhausted("raw store is draining".to_owned()))
+                Some(Error::ResourceExhausted("raw store is draining".into()))
             } else if self.is_fenced() {
                 Some(fenced())
             } else {
@@ -116,8 +114,8 @@ impl Store {
             if remaining.is_zero() {
                 admission.waiters -= 1;
                 self.inner.changed.notify_all();
-                return Err(Error::ResourceExhausted(
-                    "raw writer wait timed out".to_owned(),
+                return Err(Store::raw_writer_contention(
+                    Store::RAW_WRITER_WAIT_TIMED_OUT,
                 ));
             }
             let waited = admission
@@ -152,26 +150,28 @@ impl Store {
             return Err(if fenced_before_admission {
                 fenced()
             } else {
-                Error::ResourceExhausted("raw store is draining".to_owned())
+                Error::ResourceExhausted("raw store is draining".into())
             });
         }
         if immediately {
             queue.start(class);
             admission.writers = 1;
         } else {
-            let ticket = queue.push(class, waiting, limit, "raw writer waiter limit reached")?;
+            let ticket = queue.push(class, waiting, limit, Store::RAW_WRITER_WAITER_LIMIT)?;
             let began = Instant::now();
             admission.waiters += 1;
             let result = loop {
                 if admission.is_closed() {
-                    break Err(Error::ResourceExhausted("raw store is draining".to_owned()));
+                    break Err(Error::ResourceExhausted("raw store is draining".into()));
                 }
                 if self.is_fenced() {
                     break Err(fenced());
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    break Err(Error::ResourceExhausted("raw writer wait timed out".into()));
+                    break Err(Store::raw_writer_contention(
+                        Store::RAW_WRITER_WAIT_TIMED_OUT,
+                    ));
                 }
                 if admission.writers == 0
                     && admission

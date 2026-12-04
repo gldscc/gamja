@@ -1,11 +1,11 @@
 use std::{
     collections::{BTreeMap, btree_map::Iter},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
 };
 
 use super::{DEFAULT_FLUSH_WAIT, DeltaOverlayState, OverlayEntry, OverlayFlushStats, OverlayMap};
 use crate::{
-    Error, Limits, Result,
+    Limits, Result,
     device::Group,
     transaction::{Store, reserve_working},
     tree::{self, Mutation, Tree},
@@ -193,7 +193,7 @@ impl Store {
         }
         if nonblocking {
             let Some(mut state) = self.inner.delta_overlay.try_lock_state(&self.inner)? else {
-                return Err(Error::ResourceExhausted("raw writer is busy".to_owned()));
+                return Err(Store::raw_writer_contention(Store::RAW_WRITER_BUSY));
             };
             if !state.is_empty() {
                 self.flush_overlay_state(&mut state)?;
@@ -223,7 +223,7 @@ impl Store {
             &state.delta,
             state.unique_entries,
         )?;
-        state.clear_after_flush()?;
+        self.settle_after_tree_commit(|| state.clear_after_flush())?;
         self.publish_overlay_state(&state);
         Ok(())
     }
@@ -242,9 +242,15 @@ impl Store {
         }
         let flushed_ops = state.unique_entries;
         let flushed_bytes = state.charged;
+        #[cfg(test)]
+        if inject::REFUSE_NEXT_FLUSH.replace(false) {
+            return Err(crate::Error::ResourceExhausted(
+                "injected overlay flush refusal".into(),
+            ));
+        }
         let generation =
             self.commit_overlay_entries(&state.base, &state.delta, state.unique_entries)?;
-        state.clear_after_flush()?;
+        self.settle_after_tree_commit(|| state.clear_after_flush())?;
         self.publish_overlay_state(state);
         Ok(OverlayFlushStats {
             flushed_ops,
@@ -318,7 +324,9 @@ impl Store {
         // Prune only the durably committed prefix `< split_key`; `OverlayWal` keeps the epoch
         // intact until `state.is_empty()` so RPO=0 crash recovery remains exact.
         let flushed_ops = chunk_entries.len();
-        state.prune_prefix_before(split_key.as_ref(), flushed_ops, chunk_charge_bytes)?;
+        self.settle_after_tree_commit(|| {
+            state.prune_prefix_before(split_key.as_ref(), flushed_ops, chunk_charge_bytes)
+        })?;
         self.publish_overlay_state(state);
 
         Ok(OverlayFlushStats {
@@ -326,6 +334,24 @@ impl Store {
             flushed_bytes: chunk_charge_bytes,
             generation,
         })
+    }
+
+    /// Settle the in-memory overlay and its WAL once flushed entries reached the
+    /// tree. A failure here leaves memory, WAL and tree out of step (recovery
+    /// could replay frames over newer tree state), so it fences the Store.
+    fn settle_after_tree_commit(&self, settle: impl FnOnce() -> Result<()>) -> Result<()> {
+        let result = settle();
+        #[cfg(test)]
+        let result = result.and_then(|()| {
+            if inject::FAIL_NEXT_SETTLE.replace(false) {
+                Err(crate::Error::Io(std::io::Error::other(
+                    "injected overlay WAL checkpoint failure",
+                )))
+            } else {
+                Ok(())
+            }
+        });
+        result.inspect_err(|_| self.inner.fenced.store(true, Ordering::Release))
     }
 
     fn commit_overlay_entries(
@@ -353,5 +379,20 @@ impl Store {
             },
         )?;
         Ok(last_generation)
+    }
+}
+
+/// Deterministic fault injection for the overlay flush decisions.
+#[cfg(test)]
+pub(super) mod inject {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Refuse the next full flush before it touches the tree.
+        pub(in crate::transaction::delta_overlay) static REFUSE_NEXT_FLUSH: Cell<bool> =
+            const { Cell::new(false) };
+        /// Fail the next post-tree-commit settlement (WAL checkpoint).
+        pub(in crate::transaction::delta_overlay) static FAIL_NEXT_SETTLE: Cell<bool> =
+            const { Cell::new(false) };
     }
 }

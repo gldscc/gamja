@@ -19,7 +19,7 @@ impl Compressor {
     pub fn encode<'a>(&'a mut self, source: &'a [u8]) -> Result<(u8, &'a [u8])> {
         if source.len() > MAX_BYTES {
             return Err(Error::InvalidArgument(
-                "compression input exceeds maximum chunk size",
+                "compression input exceeds maximum chunk size".into(),
             ));
         }
         self.output.clear();
@@ -62,7 +62,7 @@ pub fn decode_borrowed(
         return Ok(std::borrow::Cow::Borrowed(bytes));
     }
     let decoded = zstd::bulk::decompress(bytes, logical)
-        .map_err(|error| Error::Corruption(format!("invalid Zstd chunk: {error}")))?;
+        .map_err(|error| Error::Corruption(format!("invalid Zstd chunk: {error}").into()))?;
     if decoded.len() != logical {
         return Err(Error::Corruption("decoded length mismatch".into()));
     }
@@ -98,7 +98,9 @@ impl Decoder {
     }
     pub fn replace_output(&mut self, output: Vec<u8>) -> Result<()> {
         if output.capacity() > MAX_BYTES {
-            return Err(Error::InvalidArgument("decoded buffer exceeds chunk bound"));
+            return Err(Error::InvalidArgument(
+                "decoded buffer exceeds chunk bound".into(),
+            ));
         }
         self.output = output;
         Ok(())
@@ -125,7 +127,7 @@ impl Decoder {
         self.output.resize(logical, 0);
         let length = context
             .decompress_to_buffer(bytes, &mut self.output[..])
-            .map_err(|error| Error::Corruption(format!("invalid Zstd chunk: {error}")))?;
+            .map_err(|error| Error::Corruption(format!("invalid Zstd chunk: {error}").into()))?;
         if length != logical {
             return Err(Error::Corruption("decoded length mismatch".into()));
         }

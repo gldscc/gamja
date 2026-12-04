@@ -62,7 +62,7 @@ impl Overlay {
             || value.is_some_and(|value| value.len() > tree::MAX_VALUE_BYTES)
         {
             return Err(Error::InvalidArgument(
-                "raw overlay key/value exceeds tree limits",
+                "raw overlay key/value exceeds tree limits".into(),
             ));
         }
         let old = self.entries.get(key);

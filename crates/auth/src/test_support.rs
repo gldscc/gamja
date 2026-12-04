@@ -68,7 +68,7 @@ impl StateStore for MemState {
     }
     fn apply(&self, changes: &[StateMutation]) -> Result<()> {
         if self.fail_next_apply.swap(false, Ordering::SeqCst) {
-            return Err(Error::Backend("injected apply failure".into()));
+            return Err(Error::backend_message("injected apply failure"));
         }
         let mut data = self.data.lock();
         for c in changes {

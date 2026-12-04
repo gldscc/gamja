@@ -1,6 +1,5 @@
 //! Strongly typed KV table and codec abstractions for `gamja-controller` state.
 
-use super::backend;
 use kv::{AccessGuard, ReadOnlyTable, ReadTransaction, Table, TableDefinition, WriteTransaction};
 use model::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
@@ -50,7 +49,7 @@ impl<T> TypedKvCodec<T> {
     where
         T: Serialize,
     {
-        serde_json::to_vec(value).map_err(backend)
+        serde_json::to_vec(value).map_err(Error::backend)
     }
 
     /// Read and decode a single key from an already-opened read-only KV table.

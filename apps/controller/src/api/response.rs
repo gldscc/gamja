@@ -1,5 +1,5 @@
 use crate::consensus::ProposeError;
-use contracts::controller::{LeaderRedirect, PeerRole};
+use contracts::controller::PeerRole;
 use model::Error;
 use pki::PeerPrincipal;
 use serde::{Serialize, de::DeserializeOwned};
@@ -36,9 +36,10 @@ pub(crate) async fn run_blocking(
     worker_label: &'static str,
     task: impl FnOnce() -> ControllerHttpResponse + Send + 'static,
 ) -> ControllerHttpResponse {
+    // The worker may have proposed before it failed: the outcome is open.
     tokio::task::spawn_blocking(task)
         .await
-        .unwrap_or_else(|_| error_json(500, worker_label))
+        .unwrap_or_else(|_| outcome_unknown_response(worker_label))
 }
 
 pub(crate) async fn dispatch_with_roles<Req, F>(
@@ -91,7 +92,8 @@ fn json_status_response<T: Serialize>(status: u16, value: &T) -> ControllerHttpR
 pub(crate) fn ok_json<T: Serialize>(value: &T) -> ControllerHttpResponse {
     match http_json::encode_json_bytes(value) {
         Ok(bytes) => ControllerHttpResponse::json(200, bytes),
-        Err(err) => error_json(500, &format!("failed to serialize reply: {err}")),
+        // The handler already ran; only its reply was lost.
+        Err(err) => outcome_unknown_response(&format!("failed to serialize reply: {err}")),
     }
 }
 
@@ -108,34 +110,47 @@ pub(crate) fn ok_json_arcs<T: Serialize>(items: &[Arc<T>]) -> ControllerHttpResp
     ok_json(&ArcSlice(items))
 }
 
+/// Error reply for a route that chooses its status directly.
+///
+/// The body is the typed envelope: `error` keeps `msg` verbatim for legacy
+/// peers and `code` is the kind implied by `status`.
 pub(crate) fn error_json(status: u16, msg: &str) -> ControllerHttpResponse {
-    ControllerHttpResponse::json(status, http_json::encode_json_error_bytes(msg))
+    ControllerHttpResponse::json(status, http_json::encode_status_error_body(status, msg))
+}
+
+/// `500` whose typed code tells new clients the request may have been
+/// applied; legacy clients never replay a `500`.
+fn outcome_unknown_response(msg: &str) -> ControllerHttpResponse {
+    ControllerHttpResponse::json(
+        500,
+        http_json::encode_domain_error_body(&Error::outcome_unknown(msg.to_owned())),
+    )
 }
 
 pub(crate) fn error_response(error: Error) -> ControllerHttpResponse {
-    error_json(http_json::rpc_error_status(&error), &error.to_string())
+    let (status, body) = http_json::encode_domain_error(&error);
+    ControllerHttpResponse::json(status, body)
 }
 
+/// HTTP reply for a proposal failure.
+///
+/// `NotLeader` and `NoQuorum` are refusals issued before anything reached the
+/// log (post-append failures arrive as `Other(OutcomeUnknown)`, see
+/// `ProposeError::after_local_append`):
+/// - with a known leader: `421` + `LeaderRedirect` body + leader hint;
+/// - otherwise: `503` with a typed `ResourceExhausted` envelope, so clients
+///   may safely try another seed. The text stays verbatim in `error`.
+///
+/// `Other` follows the domain status table; `OutcomeUnknown` is a typed `503`
+/// that new clients never replay (legacy clients see the same `503`).
 pub(crate) fn propose_error_response(err: ProposeError) -> ControllerHttpResponse {
     match err {
-        ProposeError::NotLeader(redirect) => {
-            let status = if redirect.leader_addr.is_some() {
-                421
-            } else {
-                503
-            };
+        ProposeError::NotLeader(redirect) if redirect.leader_addr.is_some() => {
             let hint = redirect.leader_addr.clone();
-            json_status_response(status, &redirect).with_leader_hint(hint)
+            json_status_response(421, &redirect).with_leader_hint(hint)
         }
-        ProposeError::NoQuorum(message) => {
-            let redirect = LeaderRedirect {
-                leader_id: None,
-                leader_addr: None,
-                term: contracts::replication::AuthorityTerm::ZERO,
-                message,
-            };
-            json_status_response(503, &redirect)
-        }
+        ProposeError::NotLeader(redirect) => error_json(503, &redirect.message),
+        ProposeError::NoQuorum(message) => error_json(503, &message),
         ProposeError::Other(e) => error_response(e),
     }
 }
@@ -182,5 +197,90 @@ mod tests {
                 .unwrap()
                 .contains("line 2: bad field")
         );
+    }
+
+    fn decoded(resp: &ControllerHttpResponse) -> http_json::DomainErrorReply {
+        http_json::decode_domain_reply(resp.status, &resp.body)
+    }
+
+    fn redirect(addr: Option<&str>, message: &str) -> contracts::controller::LeaderRedirect {
+        contracts::controller::LeaderRedirect {
+            leader_id: None,
+            leader_addr: addr.map(str::to_owned),
+            term: contracts::replication::AuthorityTerm(4),
+            message: message.to_owned(),
+        }
+    }
+
+    #[test]
+    fn pre_append_refusals_are_typed_and_keep_legacy_text() {
+        let resp = propose_error_response(ProposeError::NoQuorum(
+            "controller quorum unavailable".into(),
+        ));
+        assert_eq!(resp.status, 503);
+        let legacy: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(legacy["error"], "controller quorum unavailable");
+        let reply = decoded(&resp);
+        assert!(reply.typed);
+        assert!(
+            matches!(reply.error, Error::ResourceExhausted(m) if m == "controller quorum unavailable")
+        );
+
+        let resp = propose_error_response(ProposeError::NotLeader(redirect(
+            None,
+            "controller quorum unavailable: no active leader",
+        )));
+        assert_eq!(resp.status, 503);
+        let reply = decoded(&resp);
+        assert!(reply.typed);
+        assert!(matches!(reply.error, Error::ResourceExhausted(_)));
+
+        let resp = propose_error_response(ProposeError::NotLeader(redirect(
+            Some("https://10.0.0.2:7443"),
+            "redirecting to active controller leader",
+        )));
+        assert_eq!(resp.status, 421);
+        assert_eq!(resp.leader_hint.as_deref(), Some("https://10.0.0.2:7443"));
+        let body: contracts::controller::LeaderRedirect =
+            serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body.leader_addr.as_deref(), Some("https://10.0.0.2:7443"));
+    }
+
+    #[test]
+    fn post_append_failures_are_typed_outcome_unknown_on_legacy_status() {
+        for err in [
+            ProposeError::NoQuorum(
+                "controller quorum unavailable (1/2 replicas acknowledged)".into(),
+            ),
+            ProposeError::NotLeader(redirect(
+                Some("https://10.0.0.2:7443"),
+                "stepped down on higher controller term",
+            )),
+        ] {
+            let resp = propose_error_response(err.after_local_append());
+            // Legacy clients keep seeing the same 503 they already handled.
+            assert_eq!(resp.status, 503);
+            let reply = decoded(&resp);
+            assert!(reply.typed);
+            assert!(
+                matches!(reply.error, Error::OutcomeUnknown(_)),
+                "{:?}",
+                reply.error
+            );
+        }
+    }
+
+    #[test]
+    fn worker_and_reply_failures_never_look_like_clean_refusals() {
+        let resp = outcome_unknown_response("doctor worker failed");
+        assert_eq!(resp.status, 500);
+        let reply = decoded(&resp);
+        assert!(reply.typed);
+        assert!(matches!(reply.error, Error::OutcomeUnknown(m) if m == "doctor worker failed"));
+
+        let resp = error_json(403, "SPIFFE peer role not permitted for route");
+        let legacy: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(legacy["error"], "SPIFFE peer role not permitted for route");
+        assert!(matches!(decoded(&resp).error, Error::Unauthorized));
     }
 }

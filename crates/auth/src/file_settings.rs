@@ -376,7 +376,9 @@ fn build_auth_config_inner(
             .take((MAX_MAPPING_BYTES + 1) as u64)
             .read_to_end(&mut bytes)?;
         if bytes.len() > MAX_MAPPING_BYTES {
-            return Err(Error::InvalidArgument("identity mapping exceeds 60 KiB"));
+            return Err(Error::InvalidArgument(
+                "identity mapping exceeds 60 KiB".into(),
+            ));
         }
         let mapping: Mapping = serde_json::from_slice(&bytes)
             .map_err(|e| Error::invalid_input("invalid identity mapping JSON", e))?;
@@ -418,13 +420,15 @@ fn build_saml_config(saml: &SamlFileSettings) -> Result<SamlConfig> {
             .take((MAX_SAML_CERT_BYTES + 1) as u64)
             .read_to_end(&mut raw)?;
         if raw.len() > MAX_SAML_CERT_BYTES {
-            return Err(Error::InvalidArgument("SAML certificate exceeds 32 KiB"));
+            return Err(Error::InvalidArgument(
+                "SAML certificate exceeds 32 KiB".into(),
+            ));
         }
         String::from_utf8(raw)
             .map_err(|e| Error::invalid_input("SAML certificate must be UTF-8", e))?
     } else {
         return Err(Error::InvalidArgument(
-            "SAML requires idp_certificate_pem or idp_certificate_file",
+            "SAML requires idp_certificate_pem or idp_certificate_file".into(),
         ));
     };
     Ok(SamlConfig {
@@ -452,11 +456,12 @@ fn resolve_bootstrap_admin_password(
                 .read_to_end(&mut raw)?;
             if raw.len() > MAX_BOOTSTRAP_PASSWORD_BYTES {
                 return Err(Error::InvalidArgument(
-                    "bootstrap admin password file exceeds 4 KiB",
+                    "bootstrap admin password file exceeds 4 KiB".into(),
                 ));
             }
-            let text = std::str::from_utf8(&raw)
-                .map_err(|_| Error::InvalidArgument("bootstrap password file must be UTF-8"))?;
+            let text = std::str::from_utf8(&raw).map_err(|_| {
+                Error::InvalidArgument("bootstrap password file must be UTF-8".into())
+            })?;
             let trimmed = text.trim_end_matches(&['\r', '\n'][..]);
             if !trimmed.is_empty() {
                 return Ok(Some(Zeroizing::new(trimmed.to_owned())));
@@ -629,7 +634,7 @@ mod tests {
             .err()
             .expect("invalid mapping JSON must fail");
         let _ = std::fs::remove_file(&bad_mapping);
-        assert!(matches!(err, Error::InvalidInput(_)));
+        assert!(matches!(err, Error::InvalidArgument(_)));
         let msg = err.to_string();
         assert!(msg.contains("invalid identity mapping JSON"), "{msg}");
         assert!(msg.contains("line 1"), "{msg}");
@@ -644,7 +649,7 @@ mod tests {
         .and_then(|net| AuthFileSettings::default().to_auth_config(net))
         .err()
         .expect("invalid CIDR must fail");
-        assert!(matches!(cidr_err, Error::InvalidInput(_)));
+        assert!(matches!(cidr_err, Error::InvalidArgument(_)));
         assert!(
             cidr_err.to_string().contains("invalid trusted proxy CIDR:"),
             "{cidr_err}"
@@ -656,7 +661,7 @@ mod tests {
             clock_skew_secs: 60,
         };
         let saml_err = saml_cfg.validate(true).unwrap_err();
-        assert!(matches!(saml_err, Error::InvalidInput(_)));
+        assert!(matches!(saml_err, Error::InvalidArgument(_)));
         assert!(
             saml_err.to_string().contains("invalid SAML sso_url:"),
             "{saml_err}"

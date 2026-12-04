@@ -109,7 +109,7 @@ impl AutoRagRuntime {
                     .map(|h| (*h).clone())
                     .or_else(|| tokio::runtime::Handle::try_current().ok())
                     .ok_or_else(|| {
-                        Error::Backend("auto-rag Tokio runtime handle not attached".into())
+                        Error::backend_message("auto-rag Tokio runtime handle not attached")
                     })?;
                 Arc::new(HttpChunkEmbedder::new(cfg, handle)?)
             }
@@ -161,7 +161,9 @@ impl AutoRagRuntime {
     /// Replay pending DLQ entries (using each policy's configured Mode 1 or Mode 2 embedder).
     pub fn replay_dlq(&self, policy_id: Option<&str>, limit: usize) -> Result<ReplayDlqReport> {
         if limit == 0 {
-            return Err(Error::InvalidArgument("replay_dlq limit must be >= 1"));
+            return Err(Error::InvalidArgument(
+                "replay_dlq limit must be >= 1".into(),
+            ));
         }
         let _guard = self.process_lock.lock();
         io::with_class(io::Class::Background, || {

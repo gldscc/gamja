@@ -25,7 +25,8 @@ impl Progress {
     }
 
     fn load(record: Option<Value>) -> Result<Self> {
-        let value = record.ok_or_else(|| conflict("destination has no live Block import"))?;
+        let value =
+            record.ok_or_else(|| Error::conflict("destination has no live Block import"))?;
         // A prior local staging revision can only be resumed by creating a new ticket.
         let (sequence, digest) = match value.len() {
             8 => (0, [0; 32]),
@@ -44,7 +45,7 @@ impl Progress {
 
     fn verify_cursor(self, revision: u64, sequence: u64) -> Result<Self> {
         if self.revision != revision || self.sequence != sequence {
-            return Err(conflict("Block import revision or sequence changed"));
+            return Err(Error::conflict("Block import revision or sequence changed"));
         }
         Ok(self)
     }
@@ -58,7 +59,7 @@ impl NativeBlockShard {
             || import.bytes == 0
             || !import.bytes.is_multiple_of(SECTOR_BYTES as u64)
         {
-            return Err(Error::InvalidArgument("invalid Block import scope"));
+            return Err(Error::InvalidArgument("invalid Block import scope".into()));
         }
         import.attachment.validate()?;
         Scope::new(self.shard, import.volume)
@@ -90,7 +91,9 @@ impl NativeBlockShard {
             || state.attachment != import.attachment
             || get(&scope.sector(INCOMING))?.as_deref() != Some(&import.source_pool)
         {
-            return Err(conflict("Block destination does not match this import"));
+            return Err(Error::conflict(
+                "Block destination does not match this import",
+            ));
         }
         Progress::load(get(&scope.sector(LIVE_COPY))?)
     }
@@ -115,7 +118,7 @@ impl NativeBlockShard {
                 .last()
                 .is_some_and(|change| change.index >= import.bytes / SECTOR_BYTES as u64)
         {
-            return Err(Error::InvalidArgument("invalid Block import batch"));
+            return Err(Error::InvalidArgument("invalid Block import batch".into()));
         }
         let mut digest = blake3::Hasher::new();
         let mut body_bytes = 0;
@@ -202,7 +205,9 @@ impl BlockImport for NativeBlockShard {
                         && state.attachment != import.attachment)
                     || tx.get(&scope.sector(INCOMING))?.as_deref() != Some(&import.source_pool)
                 {
-                    return Err(conflict("Block destination already has a different volume"));
+                    return Err(Error::conflict(
+                        "Block destination already has a different volume",
+                    ));
                 }
                 let progress = Progress::load(tx.get(&scope.sector(LIVE_COPY))?)?;
                 if state.attachment != import.attachment {
@@ -213,7 +218,7 @@ impl BlockImport for NativeBlockShard {
                     progress
                         .revision
                         .checked_add(1)
-                        .ok_or_else(|| conflict("Block import revisions exhausted"))?,
+                        .ok_or_else(|| Error::conflict("Block import revisions exhausted"))?,
                     false,
                 )
             } else {
@@ -224,7 +229,7 @@ impl BlockImport for NativeBlockShard {
                         .first()
                         .is_some_and(|(key, _)| key.starts_with(scope.key()))
                 {
-                    return Err(conflict(
+                    return Err(Error::conflict(
                         "Block destination has missing or unowned staging data",
                     ));
                 }
@@ -262,7 +267,7 @@ impl BlockImport for NativeBlockShard {
         let scope = self.import_scope(import)?;
         let sectors = import.bytes / SECTOR_BYTES as u64;
         if after.is_some_and(|index| index >= sectors) {
-            return Err(Error::InvalidArgument("invalid Block import cursor"));
+            return Err(Error::InvalidArgument("invalid Block import cursor".into()));
         }
         let view = self.store.snapshot()?;
         let progress = self.import_progress(&scope, import, |key| view.get(key))?;

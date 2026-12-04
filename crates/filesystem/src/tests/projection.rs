@@ -436,10 +436,10 @@ fn projected_files_adapter_ro_cow_rbac_and_pagination() {
 
     let bob = ProjectedFilesAdapter::new(port.clone(), ro.clone(), "bob", vec![]);
     let eve = ProjectedFilesAdapter::new(port.clone(), ro, "eve", vec!["guest".into()]);
-    assert!(bob.getattr(file).is_ok() && bob.write(file, 0, b"x") == Err(FilesError::Permission));
+    assert!(bob.getattr(file).is_ok() && bob.write(file, 0, b"x") == Err(FilesError::Access));
     assert_eq!(
         (eve.getattr(1), eve.lookup(1, "weights")),
-        (Err(FilesError::Permission), Err(FilesError::Permission))
+        (Err(FilesError::Access), Err(FilesError::Access))
     );
 
     // COW overlay: RBAC non-escalation, precondition rejection, write/create/rename/remove.
@@ -465,7 +465,7 @@ fn projected_files_adapter_ro_cow_rbac_and_pagination() {
             r.write(inode, 0, b"x"),
             r.create(1, "h", FileKind::File, &def, None)
         ),
-        (Err(FilesError::Permission), Err(FilesError::Permission))
+        (Err(FilesError::Access), Err(FilesError::Access))
     );
     let pre = WritePrecondition {
         expected_generation: Some(w.getattr(inode).unwrap().generation + 1),

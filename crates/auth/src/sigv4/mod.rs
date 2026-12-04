@@ -62,9 +62,37 @@ impl fmt::Display for SigV4Error {
 
 impl std::error::Error for SigV4Error {}
 
+impl SigV4ErrorKind {
+    /// Domain classification of a verification failure; the single authority
+    /// every SigV4 consumer derives its protocol status from.
+    ///
+    /// Following AWS semantics, a request that never presented a usable
+    /// credential proof (missing or malformed header, scope, date, signed
+    /// header set or payload digest) is a `400` client error
+    /// (`AuthorizationHeaderMalformed`, `IncompleteSignature`,
+    /// `XAmzContentSHA256Mismatch`), while a missing credential, a stale
+    /// timestamp (`RequestTimeTooSkewed`) and a signature that does not verify
+    /// (`SignatureDoesNotMatch`) are `403` denials. Both outcomes reject the
+    /// request.
+    pub const fn error_kind(self) -> model::ErrorKind {
+        match self {
+            Self::MissingAuthorization | Self::ClockSkewExceeded | Self::SignatureMismatch => {
+                model::ErrorKind::Unauthorized
+            }
+            Self::InvalidHeader
+            | Self::MalformedAuthorization
+            | Self::InvalidScope
+            | Self::MissingDate
+            | Self::InvalidDate
+            | Self::PayloadDigestMismatch
+            | Self::MissingSignedHeader => model::ErrorKind::InvalidArgument,
+        }
+    }
+}
+
 impl From<SigV4Error> for model::Error {
-    fn from(_err: SigV4Error) -> Self {
-        Self::Unauthorized
+    fn from(err: SigV4Error) -> Self {
+        Self::from_kind(err.kind.error_kind(), err.message)
     }
 }
 

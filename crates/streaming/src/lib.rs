@@ -25,7 +25,9 @@ pub struct Config {
 impl Config {
     pub fn validate(self) -> Result<()> {
         if !(4096..=262144).contains(&self.buffer_bytes) || !(1..=8).contains(&self.buffer_count) {
-            return Err(Error::InvalidArgument("invalid stream buffer limits"));
+            return Err(Error::InvalidArgument(
+                "invalid stream buffer limits".into(),
+            ));
         }
         Ok(())
     }

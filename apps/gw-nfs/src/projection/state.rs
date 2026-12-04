@@ -7,12 +7,8 @@ use contracts::{
     QuarantineSet,
     files::FilesPort,
     routing::ShardId,
-    unified_view::{
-        ProjectionId, ProjectionPort,
-        files_adapter::{ProjectedFilesAdapter, map_proj_error},
-    },
+    unified_view::{ProjectionId, ProjectionPort, files_adapter::ProjectedFilesAdapter},
 };
-use model::Error;
 use nfs::{
     FileSystem,
     remote::RemoteExport,
@@ -146,7 +142,7 @@ impl ProjectionExportsState {
     pub(super) fn list_accessible(
         &self,
     ) -> NfsResult<Vec<(ProjectionId, ShardId, Arc<RemoteExport>)>> {
-        let projections = self.ctx.port.list_projections().map_err(map_model_to_nfs)?;
+        let projections = self.ctx.port.list_projections().map_err(NfsError::from)?;
         let mut out = Vec::new();
         for pref in projections {
             let (shard, export) = self.export_for_id(&pref.projection_id)?;
@@ -157,10 +153,6 @@ impl ProjectionExportsState {
         out.sort_unstable_by_key(|(_, shard, _)| shard.0);
         Ok(out)
     }
-}
-
-fn map_model_to_nfs(error: Error) -> NfsError {
-    nfs::remote::map_files_error(map_proj_error(error))
 }
 
 #[cfg(test)]
@@ -174,6 +166,7 @@ pub(super) mod tests {
             ProjectionRef, ProjectionSource,
         },
     };
+    use model::Error;
     use std::{io::Write, sync::Barrier};
 
     macro_rules! stubs {
@@ -318,7 +311,7 @@ pub(super) mod tests {
             Ok(d.len() as u64)
         }
         stubs! {
-            fn create_projection(&CreateProjectionReq) -> model::Result<ProjectionRef> = Err(Error::InvalidArgument("unused"));
+            fn create_projection(&CreateProjectionReq) -> model::Result<ProjectionRef> = Err(Error::InvalidArgument("unused".into()));
             fn list_projections() -> model::Result<Vec<ProjectionRef>> = Ok(vec![]);
             fn delete_projection(&DeleteProjectionReq) -> model::Result<()> = Ok(());
             fn create_overlay_file(&ProjectionId, u64, &str, u32, &str, &[String]) -> model::Result<ProjectedInode> = Err(Error::Unauthorized);

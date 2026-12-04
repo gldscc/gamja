@@ -42,13 +42,13 @@ pub struct ObjectBranchTarget {
 pub fn encode(metadata: &ObjectMeta) -> Result<Vec<u8>> {
     if metadata.version != S3_METADATA_VERSION {
         return Err(Error::InvalidArgument(
-            "unsupported object metadata version",
+            "unsupported object metadata version".into(),
         ));
     }
     let mut bytes = S3_METADATA_MAGIC.to_vec();
     // Serialize through Value so key order stays canonical across process restarts.
-    let value = serde_json::to_value(metadata).map_err(|error| Error::Backend(Box::new(error)))?;
-    serde_json::to_writer(&mut bytes, &value).map_err(|error| Error::Backend(Box::new(error)))?;
+    let value = serde_json::to_value(metadata).map_err(Error::backend)?;
+    serde_json::to_writer(&mut bytes, &value).map_err(Error::backend)?;
     validate_meta(&bytes)?;
     Ok(bytes)
 }
@@ -59,11 +59,10 @@ pub fn decode(bytes: &[u8]) -> Result<Option<ObjectMeta>> {
     let Some(payload) = bytes.strip_prefix(S3_METADATA_MAGIC) else {
         return Ok(None);
     };
-    let meta: ObjectMeta =
-        serde_json::from_slice(payload).map_err(|error| Error::Backend(Box::new(error)))?;
+    let meta: ObjectMeta = serde_json::from_slice(payload).map_err(Error::backend)?;
     if meta.version != S3_METADATA_VERSION {
         return Err(Error::InvalidArgument(
-            "unsupported object metadata version",
+            "unsupported object metadata version".into(),
         ));
     }
     Ok(Some(meta))
@@ -96,10 +95,10 @@ pub fn encode_upload_metadata(content_type: &str) -> Result<Vec<u8>> {
         || !content_type.contains('/')
         || content_type.chars().any(char::is_control)
     {
-        return Err(Error::InvalidArgument("invalid content type"));
+        return Err(Error::InvalidArgument("invalid content type".into()));
     }
     let mut tag = [0u8; 16];
-    getrandom::fill(&mut tag).map_err(|error| Error::Backend(Box::new(error)))?;
+    getrandom::fill(&mut tag).map_err(Error::backend)?;
     let hex = model::hex::encode(&tag);
     let modified = now_secs();
     let meta = ObjectMeta {

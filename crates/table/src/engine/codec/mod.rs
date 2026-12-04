@@ -31,10 +31,6 @@ pub(super) const ROW_TAG_CHUNKED: u8 = 0x02;
 const LSI_TAG_INLINE: u8 = 0x00;
 const LSI_TAG_BASE_PTR: u8 = 0x02;
 
-pub fn corrupt(msg: &str) -> Error {
-    Error::Corruption(msg.to_owned())
-}
-
 /// Encodes an `Item` using `contracts::table` `GJTB01` binary codec without cloning the map.
 pub fn encode_item_bytes(item: &Item) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(128);
@@ -46,7 +42,9 @@ pub fn encode_item_bytes(item: &Item) -> Result<Vec<u8>> {
 pub fn decode_item_bytes(bytes: &[u8]) -> Result<Item> {
     match decode_attribute_value(bytes)? {
         AttributeValue::M(map) => Ok(map),
-        _ => Err(corrupt("expected map attribute for encoded table item")),
+        _ => Err(Error::corruption(
+            "expected map attribute for encoded table item",
+        )),
     }
 }
 
@@ -61,7 +59,7 @@ fn blob_chunk_key(table_id: TableId, key_hash: &[u8; 32], chunk_idx: u32) -> Res
 
 fn parse_chunked_ptr(rest: &[u8]) -> Result<(TableId, usize, u32, [u8; 32])> {
     if rest.len() != 8 + 4 + 4 + 32 {
-        return Err(corrupt("invalid chunked blob pointer length"));
+        return Err(Error::corruption("invalid chunked blob pointer length"));
     }
     let mut cur = ByteCursor::new(rest);
     let table_id = TableId(cur.read_u64_be()?);
@@ -99,9 +97,9 @@ fn spill_chunked_payload_tx(
     old_raw: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let total_len = u32::try_from(encoded.len())
-        .map_err(|_| Error::InvalidArgument("encoded payload exceeds u32 length"))?;
+        .map_err(|_| Error::InvalidArgument("encoded payload exceeds u32 length".into()))?;
     let chunk_count = u32::try_from(encoded.chunks(BLOB_CHUNK_BYTES).len())
-        .map_err(|_| Error::InvalidArgument("encoded payload chunk count exceeds u32"))?;
+        .map_err(|_| Error::InvalidArgument("encoded payload chunk count exceeds u32".into()))?;
     let key_hash = *blake3::hash(parent_key).as_bytes();
     cleanup_chunked_blob_tx(tx, old_raw, chunk_count)?;
     for (idx, chunk) in encoded.chunks(BLOB_CHUNK_BYTES).enumerate() {
@@ -142,11 +140,11 @@ pub(super) fn decode_chunked_payload(
     for idx in 0..chunk_count {
         let key = blob_chunk_key(table_id, &key_hash, idx)?;
         if !append_chunk(&key, &mut buf)? {
-            return Err(corrupt("missing table blob chunk"));
+            return Err(Error::corruption("missing table blob chunk"));
         }
     }
     if buf.len() != total_len {
-        return Err(corrupt("table chunked blob length mismatch"));
+        return Err(Error::corruption("table chunked blob length mismatch"));
     }
     Ok(buf)
 }
@@ -214,7 +212,7 @@ fn decode_row_with(
 ) -> Result<Item> {
     let (&tag, rest) = raw
         .split_first()
-        .ok_or_else(|| corrupt("empty stored row value"))?;
+        .ok_or_else(|| Error::corruption("empty stored row value"))?;
     match tag {
         ROW_TAG_INLINE => decode_item_bytes(rest),
         ROW_TAG_OVERFLOW => {
@@ -227,7 +225,7 @@ fn decode_row_with(
             let buf = decode_chunked_payload(rest, append_chunk)?;
             decode_item_bytes(&buf)
         }
-        _ => Err(corrupt("unknown stored row tag")),
+        _ => Err(Error::corruption("unknown stored row tag")),
     }
 }
 
@@ -235,7 +233,7 @@ fn decode_row_with(
 pub fn stored_row_logical_bytes(raw: &[u8]) -> Result<usize> {
     let (&tag, rest) = raw
         .split_first()
-        .ok_or_else(|| corrupt("empty stored row value"))?;
+        .ok_or_else(|| Error::corruption("empty stored row value"))?;
     match tag {
         ROW_TAG_INLINE => Ok(rest.len()),
         ROW_TAG_OVERFLOW => {
@@ -246,13 +244,13 @@ pub fn stored_row_logical_bytes(raw: &[u8]) -> Result<usize> {
             let (_, len, _, _) = parse_chunked_ptr(rest)?;
             Ok(len)
         }
-        _ => Err(corrupt("unknown stored row tag")),
+        _ => Err(Error::corruption("unknown stored row tag")),
     }
 }
 
 pub(super) fn parse_overflow_ptr(rest: &[u8]) -> Result<(Address, usize)> {
     if rest.len() != Address::ENCODED_BYTES + 4 {
-        return Err(corrupt("invalid overflow row pointer length"));
+        return Err(Error::corruption("invalid overflow row pointer length"));
     }
     let addr = Address::decode(&rest[..Address::ENCODED_BYTES])?;
     let len = model::binary::read_u32_be(&rest[Address::ENCODED_BYTES..])? as usize;
@@ -275,11 +273,11 @@ pub fn encode_lsi_value(projected: &Item) -> Result<Vec<u8>> {
 pub fn decode_lsi_value(raw: &[u8]) -> Result<Option<Item>> {
     let (&tag, rest) = raw
         .split_first()
-        .ok_or_else(|| corrupt("empty LSI entry value"))?;
+        .ok_or_else(|| Error::corruption("empty LSI entry value"))?;
     match tag {
         LSI_TAG_INLINE => Ok(Some(decode_item_bytes(rest)?)),
         LSI_TAG_BASE_PTR if rest.is_empty() => Ok(None),
-        _ => Err(corrupt("unknown LSI entry value tag")),
+        _ => Err(Error::corruption("unknown LSI entry value tag")),
     }
 }
 

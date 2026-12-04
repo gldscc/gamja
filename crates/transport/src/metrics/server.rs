@@ -1,7 +1,6 @@
 use super::{MAX_METRICS_REPLY_BYTES, MetricsSource, PROMETHEUS_CONTENT_TYPE, render_prometheus};
 use model::{Error, Result};
 use std::{
-    io,
     net::{SocketAddr, TcpListener},
     sync::{
         Arc,
@@ -58,9 +57,8 @@ impl MetricsServerHandle {
             let _ = stop.send(());
         }
         if let Some(thread) = self.thread.take() {
-            run_in_place_if_multithread(|| thread.join()).map_err(|_| {
-                Error::Backend(Box::new(io::Error::other("metrics server thread failed")))
-            })??;
+            run_in_place_if_multithread(|| thread.join())
+                .map_err(|_| Error::backend_message("metrics server thread failed"))??;
         }
         Ok(())
     }
@@ -141,9 +139,9 @@ pub fn start_metrics_server(
         }
         Err(_) => {
             let _ = run_in_place_if_multithread(|| thread.join());
-            Err(Error::Backend(Box::new(io::Error::other(
+            Err(Error::backend_message(
                 "metrics server failed during runtime initialization",
-            ))))
+            ))
         }
     }
 }
@@ -262,14 +260,14 @@ pub fn probe_loopback(url: &str) -> Result<()> {
         .strip_prefix("http://")
         .and_then(|value| value.split_once('/'))
         .ok_or(Error::InvalidArgument(
-            "probe requires an HTTP loopback URL",
+            "probe requires an HTTP loopback URL".into(),
         ))?;
-    let address: SocketAddr = host
-        .parse()
-        .map_err(|_| Error::InvalidArgument("probe requires a literal loopback IP and port"))?;
+    let address: SocketAddr = host.parse().map_err(|_| {
+        Error::InvalidArgument("probe requires a literal loopback IP and port".into())
+    })?;
     if !address.ip().is_loopback() || !matches!(route, "livez" | "readyz") {
         return Err(Error::InvalidArgument(
-            "probe supports only loopback /livez and /readyz",
+            "probe supports only loopback /livez and /readyz".into(),
         ));
     }
     run_in_place_if_multithread(|| {

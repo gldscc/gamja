@@ -169,7 +169,7 @@ impl BackendFlags {
         }
         let Some(console) = &self.console_url else {
             return Err(Error::InvalidArgument(
-                "branch command requires --console <url> (GAMJA_CONSOLE), --config <storage.toml>, or --image <pool.img>",
+                "branch command requires --console <url> (GAMJA_CONSOLE), --config <storage.toml>, or --image <pool.img>".into(),
             ));
         };
         let origin = origin_of(console)?;
@@ -213,7 +213,7 @@ impl BackendFlags {
         }
         let Some(console) = &self.console_url else {
             return Err(Error::InvalidArgument(
-                "mount command requires --console <url> (GAMJA_CONSOLE), --config <storage.toml>, or --image <pool.img>",
+                "mount command requires --console <url> (GAMJA_CONSOLE), --config <storage.toml>, or --image <pool.img>".into(),
             ));
         };
         let origin = origin_of(console)?;
@@ -255,7 +255,7 @@ impl BackendFlags {
         }
         let Some(console) = &self.console_url else {
             return Err(Error::InvalidArgument(
-                "rag command requires --console <url> (GAMJA_CONSOLE), --config <storage.toml>, or --image <pool.img>",
+                "rag command requires --console <url> (GAMJA_CONSOLE), --config <storage.toml>, or --image <pool.img>".into(),
             ));
         };
         let origin = origin_of(console)?;
@@ -297,7 +297,7 @@ impl BackendFlags {
         }
         let Some(console) = &self.console_url else {
             return Err(Error::InvalidArgument(
-                "shield command requires --controller <url> --pki-dir <dir>, --console <url>, --config <storage.toml>, or --image <pool.img>",
+                "shield command requires --controller <url> --pki-dir <dir>, --console <url>, --config <storage.toml>, or --image <pool.img>".into(),
             ));
         };
         let origin = origin_of(console)?;
@@ -363,14 +363,16 @@ fn parse_console_http_reply(status: u16, body: &[u8]) -> Result<Value> {
             .map_err(|_| Error::Corruption("invalid console branch JSON reply".into())),
         401 | 403 => Err(Error::Unauthorized),
         404 => Err(Error::NotFound),
-        409 => Err(Error::Conflict(String::from_utf8_lossy(body).into_owned())),
-        400 => Err(Error::InvalidArgument(
-            "console rejected invalid branch request",
+        409 => Err(Error::Conflict(
+            String::from_utf8_lossy(body).into_owned().into(),
         )),
-        _ => Err(Error::Backend(Box::new(std::io::Error::other(format!(
+        400 => Err(Error::InvalidArgument(
+            "console rejected invalid branch request".into(),
+        )),
+        _ => Err(Error::backend_message(format!(
             "console returned HTTP {status}: {}",
             String::from_utf8_lossy(body)
-        ))))),
+        ))),
     }
 }
 
@@ -381,7 +383,7 @@ fn read_devices_from_toml(path: &Path) -> Result<Vec<PathBuf>> {
         .read_to_end(&mut raw)?;
     if raw.len() > MAX_CONFIG_BYTES {
         return Err(Error::InvalidArgument(
-            "storage configuration exceeds 256 KiB",
+            "storage configuration exceeds 256 KiB".into(),
         ));
     }
     let txt = std::str::from_utf8(&raw)
@@ -390,7 +392,7 @@ fn read_devices_from_toml(path: &Path) -> Result<Vec<PathBuf>> {
         .map_err(|e| Error::invalid_input("invalid storage TOML configuration", e))?;
     if cfg.devices.is_empty() {
         return Err(Error::InvalidArgument(
-            "storage configuration has no devices",
+            "storage configuration has no devices".into(),
         ));
     }
     let canonical = path.canonicalize()?;

@@ -152,8 +152,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             system.insert("next_inode", 1).map_err(backend)?;
             system.insert("next_cookie", 0).map_err(backend)?;
             let mut id = [0; 16];
-            getrandom::fill(&mut id)
-                .map_err(|e| Error::Storage(::model::Error::Backend(Box::new(e))))?;
+            getrandom::fill(&mut id).map_err(|e| Error::Storage(::model::Error::backend(e)))?;
             let mut cursor = ::model::binary::ByteCursor::new(&id);
             system
                 .insert("export_hi", cursor.read_u64_be()?)

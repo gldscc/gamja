@@ -1,7 +1,7 @@
 //! Lock-free epoch-validated table schema catalog, DDL lock, and schema lookup operations.
 
 use crate::{
-    engine::{TableEngine, WriteContext, WriteOpKind, codec, registry::CowMap, store_io},
+    engine::{TableEngine, WriteContext, WriteOpKind, registry::CowMap, store_io},
     keys,
 };
 use contracts::table::{TableId, TableName, TableSchema, decode_table_schema};
@@ -246,7 +246,7 @@ impl TableEngine {
             .get(&global_table_name_key(name.as_str())?)?
             .ok_or(Error::NotFound)?;
         if raw_id.len() != 8 {
-            return Err(codec::corrupt("invalid table_name id pointer"));
+            return Err(Error::corruption("invalid table_name id pointer"));
         }
         let id = TableId(model::binary::read_u64_be(raw_id.as_ref())?);
         self.get_table_schema(id)

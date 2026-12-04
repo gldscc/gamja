@@ -46,7 +46,7 @@ pub fn project_hybrid_indexes_tx(
     let existing_doc_id = match tx.get(&map_key)? {
         Some(raw) => {
             if raw.len() != 4 {
-                return Err(crate::engine::codec::corrupt("invalid doc_map length"));
+                return Err(Error::corruption("invalid doc_map length"));
             }
             Some(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
         }
@@ -61,7 +61,7 @@ pub fn project_hybrid_indexes_tx(
             let next_id = match tx.get(&seq_key)? {
                 Some(raw) => {
                     if raw.len() != 4 {
-                        return Err(crate::engine::codec::corrupt("invalid doc_seq length"));
+                        return Err(Error::corruption("invalid doc_seq length"));
                     }
                     u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]])
                 }
@@ -117,7 +117,7 @@ fn extract_sparse_terms(
             Ok(Some(((terms.len() as u32).max(1), terms)))
         }
         _ => Err(Error::InvalidArgument(
-            "sparse attribute type does not match SparseIndexSpec tokenizer mode",
+            "sparse attribute type does not match SparseIndexSpec tokenizer mode".into(),
         )),
     }
 }
@@ -235,7 +235,7 @@ fn load_touched_sparse_buckets(
             && cm.buckets.contains_key(&bucket_id)
         {
             let tier = tx.cold_tier().ok_or(Error::InvalidArgument(
-                "cold vector tier port not configured on TableEngine",
+                "cold vector tier port not configured on TableEngine".into(),
             ))?;
             let (decoded, _) = load_cold_sparse_bucket_direct(tier, cm, bucket_id)?;
             buckets.insert(bucket_id, (decoded, 0, true));
@@ -417,7 +417,7 @@ fn project_multivec_index(
         }
         Some(_) => {
             return Err(Error::InvalidArgument(
-                "multi-vector attribute must have type AttributeValue::MultiVector",
+                "multi-vector attribute must have type AttributeValue::MultiVector".into(),
             ));
         }
         None => {
@@ -439,9 +439,7 @@ fn bump_version_key_tx(tx: &mut TableWriteTx, key: &[u8]) -> Result<()> {
     let cur = match tx.get(key)? {
         Some(raw) if raw.len() == 8 => model::binary::read_u64_be(&raw)?,
         Some(_) => {
-            return Err(crate::engine::codec::corrupt(
-                "invalid index version length",
-            ));
+            return Err(Error::corruption("invalid index version length"));
         }
         None => 0,
     };

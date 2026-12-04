@@ -4,7 +4,7 @@ use model::{Error, Result};
 pub(crate) fn validate_token(token: &str) -> Result<()> {
     if !(32..=256).contains(&token.len()) || !token.bytes().all(|b| b.is_ascii_graphic()) {
         return Err(Error::InvalidArgument(
-            "RPC bearer token must contain 32..=256 printable non-space ASCII bytes",
+            "RPC bearer token must contain 32..=256 printable non-space ASCII bytes".into(),
         ));
     }
     Ok(())

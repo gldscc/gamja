@@ -35,10 +35,10 @@ fn plan_fetch_locations(inner: &Inner, after_order: u64, max_entries: usize) -> 
     if inner.earliest_retained_order > 1
         && after_order.saturating_add(1) < inner.earliest_retained_order
     {
-        return Err(Error::Conflict(format!(
-            "FetchLog cursor {after_order} predates earliest retained order {}",
-            inner.earliest_retained_order
-        )));
+        return Err(CatchupLog::cursor_pruned_error(
+            after_order,
+            inner.earliest_retained_order,
+        ));
     }
     if after_order >= inner.last_order {
         return Ok(FetchPlan::UpToDate {
@@ -165,9 +165,7 @@ pub(super) fn fetch_slice(
             Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
                 let earliest_now = log.earliest_retained_order();
                 if frame.last_order < earliest_now {
-                    return Err(Error::Conflict(format!(
-                        "FetchLog cursor {after_order} predates earliest retained order {earliest_now}"
-                    )));
+                    return Err(CatchupLog::cursor_pruned_error(after_order, earliest_now));
                 }
                 return Err(Error::Io(err));
             }

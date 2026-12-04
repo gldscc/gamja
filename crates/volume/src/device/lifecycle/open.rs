@@ -28,7 +28,7 @@ impl Group {
         let physical = Physical::open(path.as_ref())?;
         if physical.image {
             return Err(Error::InvalidArgument(
-                "format_raw requires a Linux block device; use create_image for images",
+                "format_raw requires a Linux block device; use create_image for images".into(),
             ));
         }
         Self::initialize(physical)
@@ -38,7 +38,7 @@ impl Group {
         let physical = Physical::open(path.as_ref())?;
         if physical.image {
             return Err(Error::InvalidArgument(
-                "blank raw formatting requires a Linux block device",
+                "blank raw formatting requires a Linux block device".into(),
             ));
         }
         Self::initialize_if_blank(physical)
@@ -270,7 +270,9 @@ impl Group {
 
 fn open_member_devices(paths: &[PathBuf], repair: Repair) -> Result<Vec<Device>> {
     if paths.is_empty() || paths.len() > format::MAX_DEVICES {
-        return Err(Error::InvalidArgument("open requires 1..=32 local devices"));
+        return Err(Error::InvalidArgument(
+            "open requires 1..=32 local devices".into(),
+        ));
     }
     let mut devices = Vec::with_capacity(paths.len());
     let inventory = Arc::new(crate::space::BankCache::default());

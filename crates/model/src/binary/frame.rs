@@ -59,7 +59,9 @@ pub fn on_tail<H>(
 ) -> Result<FrameScanStep<H>> {
     match policy {
         TailPolicy::Truncate => Ok(FrameScanStep::TruncateTail { offset }),
-        TailPolicy::Strict => Err(Error::Corruption(corruption_message.into())),
+        TailPolicy::Strict => Err(Error::Corruption(std::borrow::Cow::Owned(
+            corruption_message.into(),
+        ))),
     }
 }
 
@@ -100,14 +102,16 @@ pub fn encode(
 ) -> Result<Vec<u8>> {
     if body.is_empty() || body.len() > max_body_len {
         return Err(Error::InvalidArgument(
-            "framed log payload length outside permitted bound",
+            "framed log payload length outside permitted bound".into(),
         ));
     }
     let body_len = checked_u32_len(body.len(), field)?;
     let hdr_len = header_len(magic.len());
     let total_len = hdr_len
         .checked_add(body.len())
-        .ok_or(Error::InvalidArgument("framed log frame size overflow"))?;
+        .ok_or(Error::InvalidArgument(
+            "framed log frame size overflow".into(),
+        ))?;
 
     let mut frame = Vec::with_capacity(total_len);
     frame.extend_from_slice(magic);

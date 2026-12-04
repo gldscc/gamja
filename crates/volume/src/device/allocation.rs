@@ -48,7 +48,7 @@ impl Group {
     pub(super) fn allocation(&mut self, length: usize, metadata: bool) -> Result<(usize, u64)> {
         if length == 0 || length as u64 > SEGMENT_BYTES - PAGE_BYTES as u64 {
             return Err(Error::InvalidArgument(
-                "append must fit in one segment payload",
+                "append must fit in one segment payload".into(),
             ));
         }
         let kind = AllocationKind::from_metadata_flag(metadata);
@@ -272,7 +272,7 @@ impl Group {
 
     fn count_empty_extents(&self, length: usize, cap: u64) -> Result<u64> {
         if length == 0 || length as u64 > SEGMENT_BYTES - PAGE_BYTES as u64 {
-            return Err(Error::InvalidArgument("invalid capacity query size"));
+            return Err(Error::InvalidArgument("invalid capacity query size".into()));
         }
         let mut total = 0;
         for d in &self.devices {

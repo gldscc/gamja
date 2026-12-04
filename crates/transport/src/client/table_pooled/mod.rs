@@ -1,6 +1,6 @@
 //! Partition-aware hot-swapping [`PooledTableClient`] backed by [`AgentPool`] with
 //! bounded O(1) on-demand LRU `PartitionDirectorySnapshot` + `TableSchema` caching and
-//! transparent 1-hop `PartitionEpochMismatch` / `PartitionMoved` retry.
+//! transparent 1-hop split-fence (`PARTITION_OUT_OF_SPLIT_RANGE`) retry.
 
 mod cache;
 mod ports;
@@ -9,7 +9,7 @@ mod tests;
 
 pub use self::cache::{DEFAULT_LRU_CAP, DirectoryFetcher};
 
-use self::cache::{ClientCache, ShardedBoundedLru, is_partition_retryable_error};
+use self::cache::{ClientCache, ShardedBoundedLru};
 use super::{AgentPool, TableClient};
 use crate::{
     bootstrap::agents_to_endpoints_with_groups,
@@ -18,7 +18,8 @@ use crate::{
 use contracts::{
     controller::DiscoverRequest,
     table::{
-        Item, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, TableId, TableSchema,
+        Item, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, TableId,
+        TableSchema, is_partition_moved_error,
     },
 };
 use model::{Error, Result};
@@ -177,7 +178,7 @@ impl PooledTableClient {
         let schema = self.schema_for(table_id)?;
         let val = item
             .get(&schema.key_schema.partition_key.name)
-            .ok_or(Error::InvalidArgument("item missing partition key"))?;
+            .ok_or(Error::InvalidArgument("item missing partition key".into()))?;
         let scalar = val.as_key_scalar(schema.key_schema.partition_key.kind)?;
         scalar.encode_order_key()
     }
@@ -226,7 +227,7 @@ impl PooledTableClient {
             Err(_) => self.primary_client()?,
         };
         match op(&client) {
-            Err(err) if is_partition_retryable_error(&err) => {
+            Err(err) if is_partition_moved_error(&err) => {
                 self.invalidate_directory(table_id);
                 let _ = self.refresh_directory(table_id)?;
                 let refreshed = self.resolve_key_client(table_id, pk_bytes)?;
@@ -247,7 +248,7 @@ impl PooledTableClient {
             Err(_) => self.primary_client()?,
         };
         match op(&client) {
-            Err(err) if is_partition_retryable_error(&err) => {
+            Err(err) if is_partition_moved_error(&err) => {
                 self.invalidate_directory(table_id);
                 let _ = self.refresh_directory(table_id)?;
                 let refreshed = self.resolve_partition_client(table_id, partition_id)?;
@@ -264,7 +265,7 @@ impl PooledTableClient {
     ) -> Result<T> {
         let client = self.primary_client()?;
         match op(&client) {
-            Err(err) if is_partition_retryable_error(&err) => {
+            Err(err) if is_partition_moved_error(&err) => {
                 self.invalidate_directory(table_id);
                 let _ = self.refresh_directory(table_id)?;
                 let refreshed = self.primary_client()?;

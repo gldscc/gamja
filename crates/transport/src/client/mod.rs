@@ -78,7 +78,7 @@ impl ClientConfig {
             || self.max_stream_bytes > u64::MAX - wire::MAX_MESSAGE as u64
         {
             return Err(Error::InvalidArgument(
-                "invalid RPC client timeout or stream limit",
+                "invalid RPC client timeout or stream limit".into(),
             ));
         }
         Ok(())
@@ -99,7 +99,9 @@ pub(crate) struct Connection {
 impl Connection {
     fn new(config: ClientConfig) -> Result<Self> {
         if !config.address.ip().is_loopback() {
-            return Err(Error::InvalidArgument("non-loopback RPC requires TLS"));
+            return Err(Error::InvalidArgument(
+                "non-loopback RPC requires TLS".into(),
+            ));
         }
         Self::build(config, None, None)
     }
@@ -107,7 +109,7 @@ impl Connection {
     pub(crate) fn peer(config: ClientConfig, tls: Option<ClientTlsConfig>) -> Result<Self> {
         if tls.is_none() && !config.address.ip().is_loopback() {
             return Err(Error::InvalidArgument(
-                "non-loopback owner RPC requires TLS",
+                "non-loopback owner RPC requires TLS".into(),
             ));
         }
         Self::build(config, tls, None)
@@ -119,7 +121,7 @@ impl Connection {
     ) -> Result<Self> {
         if tls.is_none() && !config.address.ip().is_loopback() {
             return Err(Error::InvalidArgument(
-                "non-loopback replication RPC requires TLS",
+                "non-loopback replication RPC requires TLS".into(),
             ));
         }
         Self::build(config, tls, None)
@@ -135,11 +137,11 @@ impl Connection {
         tls: Option<ClientTlsConfig>,
     ) -> Result<Self> {
         let (host, port) = parse_direct_agent_endpoint(authority)
-            .map_err(|_| Error::InvalidArgument("invalid control address"))?;
+            .map_err(|_| Error::InvalidArgument("invalid control address".into()))?;
         let socket = resolve_first_addr(&host, port)?;
         if tls.is_none() && !socket.ip().is_loopback() {
             return Err(Error::InvalidArgument(
-                "control RPC needs a valid authority and mTLS outside loopback",
+                "control RPC needs a valid authority and mTLS outside loopback".into(),
             ));
         }
         let mut config = ClientConfig::new(socket, token);
@@ -157,7 +159,7 @@ impl Connection {
             None
         } else {
             let mut val = HeaderValue::from_str(&format!("Bearer {}", config.token))
-                .map_err(|_| Error::InvalidArgument("invalid RPC authorization header"))?;
+                .map_err(|_| Error::InvalidArgument("invalid RPC authorization header".into()))?;
             val.set_sensitive(true);
             Some(val)
         };
@@ -284,7 +286,7 @@ impl Connection {
         let content_length = prefix
             .len()
             .checked_add(payload_bytes)
-            .ok_or(Error::InvalidArgument("RPC content length overflow"))?;
+            .ok_or(Error::InvalidArgument("RPC content length overflow".into()))?;
         let (response, sent, hash) =
             self.send_upload(path, prefix, &mut input, Some(content_length))?;
         if response.is_success() && sent != payload_bytes as u64 {

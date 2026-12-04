@@ -30,7 +30,7 @@ pub use workload::WorkloadOidcConfig;
 pub(crate) const MAX_CACHED_ISSUERS: usize = 1 + MAX_WORKLOAD_OIDC_ISSUERS;
 
 pub(super) fn validate_issuer_url(raw: &str, allow_http: bool, label: &'static str) -> Result<()> {
-    let parsed = url::Url::parse(raw).map_err(|_| Error::InvalidArgument(label))?;
+    let parsed = url::Url::parse(raw).map_err(|_| Error::InvalidArgument(label.into()))?;
     if raw.len() > 2048
         || raw.chars().any(|c| c.is_whitespace() || c.is_control())
         || !crate::secure_url(&parsed, allow_http)
@@ -39,7 +39,7 @@ pub(super) fn validate_issuer_url(raw: &str, allow_http: bool, label: &'static s
         || parsed.username() != ""
         || parsed.password().is_some()
     {
-        return Err(Error::InvalidArgument(label));
+        return Err(Error::InvalidArgument(label.into()));
     }
     Ok(())
 }
@@ -57,12 +57,12 @@ pub(super) fn validate_cache_and_origins(
         || refresh_cooldown > cache_ttl
     {
         return Err(Error::InvalidArgument(
-            "invalid OIDC limits or algorithm allowlist",
+            "invalid OIDC limits or algorithm allowlist".into(),
         ));
     }
     for origin in approved_endpoint_origins {
         let parsed = url::Url::parse(origin)
-            .map_err(|_| Error::InvalidArgument("invalid OIDC endpoint origin"))?;
+            .map_err(|_| Error::InvalidArgument("invalid OIDC endpoint origin".into()))?;
         if !crate::secure_url(&parsed, allow_http)
             || parsed.path() != "/"
             || parsed.query().is_some()
@@ -70,7 +70,9 @@ pub(super) fn validate_cache_and_origins(
             || parsed.username() != ""
             || parsed.password().is_some()
         {
-            return Err(Error::InvalidArgument("invalid approved OIDC origin"));
+            return Err(Error::InvalidArgument(
+                "invalid approved OIDC origin".into(),
+            ));
         }
     }
     Ok(())
@@ -304,9 +306,7 @@ impl KeyCache {
             if cached.failed_at.is_some_and(|time| {
                 time.elapsed() < spec.refresh_cooldown.min(Duration::from_secs(1))
             }) {
-                return Err(Error::Backend(Box::new(std::io::Error::other(
-                    "OIDC provider retry backoff",
-                ))));
+                return Err(Error::backend_message("OIDC provider retry backoff"));
             }
             if cached
                 .last_refresh

@@ -76,14 +76,14 @@ fn validate_direct_alignment(file: &File) -> Result<()> {
         Ok(st) if st.stx_mask & StatxFlags::DIOALIGN.bits() != 0 => {
             if st.stx_dio_mem_align == 0 || st.stx_dio_offset_align == 0 {
                 return Err(Error::InvalidArgument(
-                    "backing filesystem or device does not support O_DIRECT",
+                    "backing filesystem or device does not support O_DIRECT".into(),
                 ));
             }
             if st.stx_dio_mem_align > DIRECT_ALIGN as u32
                 || st.stx_dio_offset_align > DIRECT_ALIGN as u32
             {
                 return Err(Error::InvalidArgument(
-                    "O_DIRECT alignment requirement exceeds 4 KiB page size",
+                    "O_DIRECT alignment requirement exceeds 4 KiB page size".into(),
                 ));
             }
             Ok(())
@@ -117,7 +117,7 @@ pub(super) fn open_journal_file(path: &Path, create: bool, directory: &IoFile) -
     let file = if directory.restricts_members() {
         let name = path
             .file_name()
-            .ok_or(Error::InvalidArgument("invalid journal member"))?;
+            .ok_or(Error::InvalidArgument("invalid journal member".into()))?;
         let mut flags =
             OFlags::RDWR | OFlags::DIRECT | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
         if create {

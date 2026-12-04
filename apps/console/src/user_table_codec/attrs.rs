@@ -16,7 +16,7 @@ pub(crate) fn parse_key_scalar_str(raw: &str, kind: AttributeType) -> Result<Key
         AttributeType::Binary => {
             let bytes = STANDARD
                 .decode(raw)
-                .map_err(|_| Error::InvalidArgument("invalid base64 binary key"))?;
+                .map_err(|_| Error::InvalidArgument("invalid base64 binary key".into()))?;
             KeyScalar::Binary(bytes)
         }
     };
@@ -25,19 +25,19 @@ pub(crate) fn parse_key_scalar_str(raw: &str, kind: AttributeType) -> Result<Key
 }
 
 pub(crate) fn json_to_table_key(raw: &Value, key_schema: &KeySchema) -> Result<TableKey> {
-    let obj = raw
-        .as_object()
-        .ok_or(Error::InvalidArgument("table key must be a JSON object"))?;
+    let obj = raw.as_object().ok_or(Error::InvalidArgument(
+        "table key must be a JSON object".into(),
+    ))?;
     let pk_val = obj
         .get(&key_schema.partition_key.name)
-        .ok_or(Error::InvalidArgument("key missing partition key"))?;
+        .ok_or(Error::InvalidArgument("key missing partition key".into()))?;
     let pk = json_to_attr(pk_val, Some(key_schema.partition_key.kind), false, false)?
         .as_key_scalar(key_schema.partition_key.kind)?;
     let sk = match &key_schema.sort_key {
         Some(sk_attr) => {
             let sk_val = obj
                 .get(&sk_attr.name)
-                .ok_or(Error::InvalidArgument("key missing sort key"))?;
+                .ok_or(Error::InvalidArgument("key missing sort key".into()))?;
             Some(
                 json_to_attr(sk_val, Some(sk_attr.kind), false, false)?
                     .as_key_scalar(sk_attr.kind)?,
@@ -53,7 +53,7 @@ pub(crate) fn json_to_table_key(raw: &Value, key_schema: &KeySchema) -> Result<T
 pub(crate) fn json_to_item(raw: &Value, schema: &TableSchema) -> Result<Item> {
     let obj = raw
         .as_object()
-        .ok_or(Error::InvalidArgument("item must be a JSON object"))?;
+        .ok_or(Error::InvalidArgument("item must be a JSON object".into()))?;
     let mut item = BTreeMap::new();
     for (k, v) in obj {
         let key_kind = if *k == schema.key_schema.partition_key.name {
@@ -97,11 +97,11 @@ fn json_to_attr(
             (AttributeType::Number, Value::String(s)) => Ok(AttributeValue::N(s.clone())),
             (AttributeType::Binary, Value::String(s)) => {
                 Ok(AttributeValue::B(STANDARD.decode(s).map_err(|_| {
-                    Error::InvalidArgument("invalid base64 binary key")
+                    Error::InvalidArgument("invalid base64 binary key".into())
                 })?))
             }
             _ => Err(Error::InvalidArgument(
-                "key attribute does not match table key schema type",
+                "key attribute does not match table key schema type".into(),
             )),
         };
     }
@@ -140,9 +140,9 @@ fn json_array_to_attr(
     if is_mv_attr {
         let mut tokens = Vec::with_capacity(arr.len());
         for row in arr {
-            let row_arr = row
-                .as_array()
-                .ok_or(Error::InvalidArgument("MV attribute must be 2D array"))?;
+            let row_arr = row.as_array().ok_or(Error::InvalidArgument(
+                "MV attribute must be 2D array".into(),
+            ))?;
             tokens.push(parse_f32_vec(row_arr)?);
         }
         return Ok(AttributeValue::MultiVector(tokens));
@@ -160,9 +160,9 @@ fn json_array_to_attr(
 fn parse_f32_vec(arr: &[Value]) -> Result<Vec<f32>> {
     arr.iter()
         .map(|x| {
-            x.as_f64()
-                .map(|f| f as f32)
-                .ok_or(Error::InvalidArgument("vector elements must be numbers"))
+            x.as_f64().map(|f| f as f32).ok_or(Error::InvalidArgument(
+                "vector elements must be numbers".into(),
+            ))
         })
         .collect()
 }

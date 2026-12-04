@@ -190,7 +190,7 @@ fn open_root_files(
                     ..Default::default()
                 },
             )
-            .map_err(|e| Error::Backend(Box::new(e)))?;
+            .map_err(Error::backend)?;
     }
     Ok(Some(files))
 }

@@ -46,17 +46,21 @@ pub fn max_sim_metric_exact(
     let dim = query[0].len();
     if dim == 0 {
         return Err(Error::InvalidArgument(
-            "multi-vector dimension must be >= 1",
+            "multi-vector dimension must be >= 1".into(),
         ));
     }
     for q in query {
         if q.len() != dim {
-            return Err(Error::InvalidArgument("query token dimension mismatch"));
+            return Err(Error::InvalidArgument(
+                "query token dimension mismatch".into(),
+            ));
         }
     }
     for d in doc {
         if d.len() != dim {
-            return Err(Error::InvalidArgument("document token dimension mismatch"));
+            return Err(Error::InvalidArgument(
+                "document token dimension mismatch".into(),
+            ));
         }
     }
     Ok(max_sim_with_metric(query, || doc.iter().copied(), metric))
@@ -226,7 +230,9 @@ impl MultiVectorDoc {
                 }
                 for q in query {
                     if q.as_ref().len() != *dim {
-                        return Err(Error::InvalidArgument("query token dimension mismatch"));
+                        return Err(Error::InvalidArgument(
+                            "query token dimension mismatch".into(),
+                        ));
                     }
                 }
                 Ok(max_sim_with_metric(
@@ -236,7 +242,7 @@ impl MultiVectorDoc {
                 ))
             }
             Self::RaBitQ4 { .. } => Err(Error::InvalidArgument(
-                "score_exact requires ExactF32 MultiVectorDoc",
+                "score_exact requires ExactF32 MultiVectorDoc".into(),
             )),
         }
     }
@@ -255,7 +261,7 @@ impl MultiVectorDoc {
         } = self
         else {
             return Err(Error::InvalidArgument(
-                "score_rabitq4_prepared requires RaBitQ4 MultiVectorDoc",
+                "score_rabitq4_prepared requires RaBitQ4 MultiVectorDoc".into(),
             ));
         };
         if prepared_queries.is_empty() || *num_tokens == 0 {
@@ -303,24 +309,24 @@ impl MultiVectorDoc {
 pub(crate) fn validate_tokens<T: AsRef<[f32]>>(dim: usize, tokens: &[T]) -> Result<()> {
     if dim == 0 {
         return Err(Error::InvalidArgument(
-            "multi-vector dimension must be >= 1",
+            "multi-vector dimension must be >= 1".into(),
         ));
     }
     if tokens.is_empty() {
         return Err(Error::InvalidArgument(
-            "multi-vector document must contain at least 1 token",
+            "multi-vector document must contain at least 1 token".into(),
         ));
     }
     for tok in tokens {
         let slice = tok.as_ref();
         if slice.len() != dim {
             return Err(Error::InvalidArgument(
-                "multi-vector token dimension mismatch",
+                "multi-vector token dimension mismatch".into(),
             ));
         }
         if slice.iter().any(|v| !v.is_finite()) {
             return Err(Error::InvalidArgument(
-                "multi-vector token contains non-finite value",
+                "multi-vector token contains non-finite value".into(),
             ));
         }
     }

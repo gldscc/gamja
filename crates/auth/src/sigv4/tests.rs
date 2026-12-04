@@ -884,3 +884,40 @@ fn sigv4_debug_redacts_secret_key_session_token_and_auth_headers() {
     assert!(!req_dbg.contains(session_tok));
     assert!(!req_dbg.contains("sensitive-body"));
 }
+
+#[test]
+fn verification_failures_split_into_malformed_input_and_denial() {
+    use model::ErrorKind;
+    let cases = [
+        (
+            SigV4ErrorKind::MissingAuthorization,
+            ErrorKind::Unauthorized,
+        ),
+        (SigV4ErrorKind::ClockSkewExceeded, ErrorKind::Unauthorized),
+        (SigV4ErrorKind::SignatureMismatch, ErrorKind::Unauthorized),
+        (SigV4ErrorKind::InvalidHeader, ErrorKind::InvalidArgument),
+        (
+            SigV4ErrorKind::MalformedAuthorization,
+            ErrorKind::InvalidArgument,
+        ),
+        (SigV4ErrorKind::InvalidScope, ErrorKind::InvalidArgument),
+        (SigV4ErrorKind::MissingDate, ErrorKind::InvalidArgument),
+        (SigV4ErrorKind::InvalidDate, ErrorKind::InvalidArgument),
+        (
+            SigV4ErrorKind::PayloadDigestMismatch,
+            ErrorKind::InvalidArgument,
+        ),
+        (
+            SigV4ErrorKind::MissingSignedHeader,
+            ErrorKind::InvalidArgument,
+        ),
+    ];
+    for (kind, expected) in cases {
+        assert_eq!(kind.error_kind(), expected, "{kind:?}");
+        let error = model::Error::from(SigV4Error::new(kind, "detail"));
+        assert_eq!(error.kind(), expected, "{kind:?}");
+        if expected == ErrorKind::InvalidArgument {
+            assert_eq!(error.message(), Some("detail"));
+        }
+    }
+}

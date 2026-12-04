@@ -33,9 +33,9 @@ use contracts::{
         MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId,
         PartitionRange, PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp,
         PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp, StreamConsumerPort,
-        TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
-        TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp,
-        VectorSearchPort,
+        TableConflict, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
+        TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq,
+        VectorQueryResp, VectorSearchPort,
     },
 };
 use model::{Error, Result};
@@ -494,9 +494,7 @@ impl TableSplitPort for TableRuntime {
                 if *existing == *schema {
                     return Ok(());
                 }
-                return Err(Error::Conflict(
-                    "table id already exists with a different schema".into(),
-                ));
+                return Err(TableConflict::TableSchemaMismatch.into());
             }
             Err(Error::NotFound) => {}
             Err(err) => return Err(err),

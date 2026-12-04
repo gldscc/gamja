@@ -109,18 +109,16 @@ impl BranchPort for BranchService<'_> {
         let store = self.ctx.store();
         let src_ref = store.get_branch_arc(&req.source_branch)?;
         if src_ref.status != BranchStatus::Active {
-            return Err(Error::Conflict(format!(
-                "source branch '{}' is not active",
-                req.source_branch
-            )));
+            return Err(Error::Conflict(
+                format!("source branch '{}' is not active", req.source_branch).into(),
+            ));
         }
         if !req.target_branch.is_main() {
             let dst_ref = store.get_branch_arc(&req.target_branch)?;
             if dst_ref.status != BranchStatus::Active {
-                return Err(Error::Conflict(format!(
-                    "target branch '{}' is not active",
-                    req.target_branch
-                )));
+                return Err(Error::Conflict(
+                    format!("target branch '{}' is not active", req.target_branch).into(),
+                ));
             }
         }
         let now_ms = now_ms();

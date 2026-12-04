@@ -3,7 +3,6 @@ use super::compression;
 use super::{
     EncodedBlob, NativeBlob,
     encoded::{Chunk, JournalFrame, Payload},
-    format::corrupt,
     read,
 };
 use model::{ChunkId, DatasetId, Error, PreparedReceipt, Result, cdc};
@@ -135,7 +134,7 @@ impl Frame {
                 _ => false,
             }
         {
-            return Err(corrupt("invalid encoded Native S3 journal frame"));
+            return Err(Error::corruption("invalid encoded Native S3 journal frame"));
         }
         Ok(frame)
     }
@@ -159,7 +158,9 @@ impl Frame {
         let mut bytes = vec![0; self.stored as usize];
         read(offset, &mut bytes)?;
         if ChunkId::from_bytes(&bytes) != self.checksum {
-            return Err(corrupt("encoded Native S3 journal frame digest differs"));
+            return Err(Error::corruption(
+                "encoded Native S3 journal frame digest differs",
+            ));
         }
         Ok(bytes)
     }
@@ -167,7 +168,7 @@ impl Frame {
     fn existing(self, snapshot: &Snapshot, dataset: DatasetId) -> Result<super::format::Locator> {
         read::lookup(snapshot, dataset, self.hash)?
             .filter(|location| location.logical_bytes == self.logical)
-            .ok_or_else(|| corrupt("approved deduplication frame lost its source"))
+            .ok_or_else(|| Error::corruption("approved deduplication frame lost its source"))
     }
 }
 
@@ -179,7 +180,9 @@ pub(crate) fn visit_range(
 ) -> Result<()> {
     let Range { start: offset, end } = range;
     if end > receipt.logical_bytes {
-        return Err(Error::InvalidArgument("range exceeds Native S3 object"));
+        return Err(Error::InvalidArgument(
+            "range exceeds Native S3 object".into(),
+        ));
     }
     let mut position = 0;
     let mut at = 0;
@@ -318,7 +321,9 @@ impl NativeBlob {
                 encoded = frame.fetch(at, &mut fetch)?;
                 let bytes = decoder.decode(frame.codec, &encoded, frame.logical as usize)?;
                 if !frame.is_raw() && ChunkId::from_bytes(bytes) != frame.hash {
-                    return Err(corrupt("decoded Native S3 journal chunk digest differs"));
+                    return Err(Error::corruption(
+                        "decoded Native S3 journal chunk digest differs",
+                    ));
                 }
                 bytes
             };

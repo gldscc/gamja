@@ -42,7 +42,7 @@ impl KeySchema {
             sk.validate()?;
             if sk.name == self.partition_key.name {
                 return Err(Error::InvalidArgument(
-                    "partition key and sort key attribute names must differ",
+                    "partition key and sort key attribute names must differ".into(),
                 ));
             }
         }
@@ -63,7 +63,7 @@ impl Projection {
         if let Self::Include(attrs) = self {
             if attrs.is_empty() || attrs.len() > MAX_PROJECTION_ATTRS {
                 return Err(Error::InvalidArgument(
-                    "projection include list must contain 1..=100 attribute names",
+                    "projection include list must contain 1..=100 attribute names".into(),
                 ));
             }
             let mut seen = HashSet::with_capacity(attrs.len());
@@ -74,7 +74,7 @@ impl Projection {
                 )?;
                 if !seen.insert(attr.as_str()) {
                     return Err(Error::InvalidArgument(
-                        "duplicate attribute in projection include list",
+                        "duplicate attribute in projection include list".into(),
                     ));
                 }
             }

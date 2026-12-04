@@ -57,19 +57,19 @@ pub(crate) fn client_for_key(
 }
 
 pub(crate) fn encode_cursor(key: &TableKey) -> Result<String> {
-    let bytes = serde_json::to_vec(key).map_err(|e| Error::Backend(Box::new(e)))?;
+    let bytes = serde_json::to_vec(key).map_err(Error::backend)?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
 pub(crate) fn decode_cursor(raw: &str) -> Result<TableKey> {
     if raw.len() > 8192 {
-        return Err(Error::InvalidArgument("cursor exceeds max length"));
+        return Err(Error::InvalidArgument("cursor exceeds max length".into()));
     }
     let bytes = URL_SAFE_NO_PAD
         .decode(raw)
-        .map_err(|_| Error::InvalidArgument("invalid table cursor"))?;
+        .map_err(|_| Error::InvalidArgument("invalid table cursor".into()))?;
     let key: TableKey = serde_json::from_slice(&bytes)
-        .map_err(|_| Error::InvalidArgument("invalid table cursor"))?;
+        .map_err(|_| Error::InvalidArgument("invalid table cursor".into()))?;
     key.validate()?;
     Ok(key)
 }

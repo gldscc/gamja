@@ -33,7 +33,9 @@ pub(crate) fn decode_kind(dec: &mut Decoder<'_>) -> Result<Kind> {
     match dec.u8()? {
         0 => Ok(Kind::Bucket),
         1 => Ok(Kind::Share),
-        _ => Err(Error::InvalidArgument("invalid catalog container kind")),
+        _ => Err(Error::InvalidArgument(
+            "invalid catalog container kind".into(),
+        )),
     }
 }
 
@@ -87,7 +89,11 @@ pub(crate) fn decode_create(dec: &mut Decoder<'_>) -> Result<Create> {
     let read_only = match dec.u8()? {
         0 => false,
         1 => true,
-        _ => return Err(Error::InvalidArgument("invalid catalog read_only flag")),
+        _ => {
+            return Err(Error::InvalidArgument(
+                "invalid catalog read_only flag".into(),
+            ));
+        }
     };
     let uid = decode_opt_u32(dec)?;
     let gid = decode_opt_u32(dec)?;
@@ -124,6 +130,6 @@ fn decode_opt_u32(dec: &mut Decoder<'_>) -> Result<Option<u32>> {
     match dec.u8()? {
         0 => Ok(None),
         1 => Ok(Some(dec.u32()?)),
-        _ => Err(Error::InvalidArgument("invalid optional u32 tag")),
+        _ => Err(Error::InvalidArgument("invalid optional u32 tag".into())),
     }
 }

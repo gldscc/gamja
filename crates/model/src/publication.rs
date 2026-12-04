@@ -14,7 +14,7 @@ pub struct PublicationRequest {
 impl PublicationRequest {
     pub fn validate(&self) -> Result<()> {
         if self.key.is_empty() || self.key.len() > 4096 {
-            return Err(Error::InvalidArgument("invalid publication key"));
+            return Err(Error::InvalidArgument("invalid publication key".into()));
         }
         validate_meta(&self.application_metadata)
     }
@@ -49,7 +49,9 @@ impl PublicationRequest {
 pub fn encode_publication_result(object: &ObjectInfo) -> Result<Vec<u8>> {
     validate_meta(&object.application_metadata)?;
     if object.key.is_empty() || object.key.len() > 4096 {
-        return Err(Error::InvalidArgument("invalid publication result key"));
+        return Err(Error::InvalidArgument(
+            "invalid publication result key".into(),
+        ));
     }
     let mut bytes = Vec::with_capacity(256 + object.key.len() + object.application_metadata.len());
     bytes.push(1);

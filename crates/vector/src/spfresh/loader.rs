@@ -62,17 +62,21 @@ where
         let required = targets
             .len()
             .checked_mul(self.dim)
-            .ok_or(Error::InvalidArgument("rerank output buffer size overflow"))?;
+            .ok_or(Error::InvalidArgument(
+                "rerank output buffer size overflow".into(),
+            ))?;
         if out_f32.len() < required {
-            return Err(Error::InvalidArgument("rerank output buffer too small"));
+            return Err(Error::InvalidArgument(
+                "rerank output buffer too small".into(),
+            ));
         }
         let lists = self.cache.borrow();
         for (idx, &(list_id, slot, record_id)) in targets.iter().enumerate() {
             let list = lists.get(&list_id).ok_or(Error::NotFound)?;
             if list.record_ids.get(slot) != Some(&record_id) {
-                return Err(Error::Corruption(format!(
-                    "rerank slot mismatch for list {list_id} slot {slot}"
-                )));
+                return Err(Error::Corruption(
+                    format!("rerank slot mismatch for list {list_id} slot {slot}").into(),
+                ));
             }
             list.extract_raw_f32(slot, &mut out_f32[idx * self.dim..(idx + 1) * self.dim])?;
         }
@@ -90,9 +94,9 @@ pub(crate) fn validate_posting_list(
         || list.spec.metric != dir.config.metric
         || list.spec.quantizer_kind != dir.config.quantizer_kind
     {
-        return Err(Error::Corruption(format!(
-            "posting list {list_id} configuration mismatch with directory"
-        )));
+        return Err(Error::Corruption(
+            format!("posting list {list_id} configuration mismatch with directory").into(),
+        ));
     }
     Ok(())
 }

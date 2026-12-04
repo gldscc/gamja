@@ -130,7 +130,7 @@ pub fn read_failure(stage: &str, expected: u64, accounted: u64, error: &crate::E
     use crate::Error;
     let (category, io_kind) = match error {
         Error::Unauthorized => ("unauthorized", None),
-        Error::InvalidArgument(_) | Error::InvalidInput(_) => ("invalid_argument", None),
+        Error::InvalidArgument(_) => ("invalid_argument", None),
         Error::NotFound => ("not_found", None),
         Error::Conflict(_) => ("conflict", None),
         Error::Corruption(_) => ("corruption", None),

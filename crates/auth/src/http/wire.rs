@@ -29,7 +29,7 @@ where
 {
     streaming::http::collect_limited_body(request.into_body(), 64 * 1024)
         .await
-        .map_err(|_| Error::InvalidArgument("body exceeds64KiB or incomplete"))
+        .map_err(Error::from)
 }
 pub(super) async fn body_json<T: serde::de::DeserializeOwned, B>(request: Request<B>) -> Result<T>
 where
@@ -37,7 +37,7 @@ where
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     serde_json::from_slice(&body(request).await?)
-        .map_err(|_| Error::InvalidArgument("invalid JSON body"))
+        .map_err(|_| Error::InvalidArgument("invalid JSON body".into()))
 }
 pub(crate) fn form(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, String>> {
     let mut fields = std::collections::BTreeMap::new();
@@ -48,7 +48,9 @@ pub(crate) fn form(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, St
                 .insert(key.into_owned(), value.into_owned())
                 .is_some()
         {
-            return Err(Error::InvalidArgument("duplicate or excessive form fields"));
+            return Err(Error::InvalidArgument(
+                "duplicate or excessive form fields".into(),
+            ));
         }
     }
     Ok(fields)
@@ -60,7 +62,7 @@ pub(super) fn field<'a>(
     fields
         .get(key)
         .map(String::as_str)
-        .ok_or(Error::InvalidArgument("missing required form field"))
+        .ok_or(Error::InvalidArgument("missing required form field".into()))
 }
 fn bytes_response(
     status: u16,
@@ -92,7 +94,7 @@ pub(super) fn text(status: u16, value: &str) -> Response<Full<Bytes>> {
 }
 
 pub(super) fn json(value: &impl serde::Serialize) -> Result<Response<Full<Bytes>>> {
-    let encoded = serde_json::to_vec(value).map_err(|e| Error::Backend(Box::new(e)))?;
+    let encoded = serde_json::to_vec(value).map_err(Error::backend)?;
     Ok(bytes_response(
         200,
         Some("application/json"),
@@ -222,14 +224,12 @@ pub(super) fn set_cookie(
     Ok(())
 }
 pub(super) fn sts_error(error: &Error) -> Response<Full<Bytes>> {
-    let (status, code, message) = if crate::quarantine::QuarantineSet::is_quarantine_error(error) {
-        (403, "AccessDenied", contracts::QUARANTINED_MSG)
+    let (status, code, message) = if let Some((status, message)) = super::quarantine_denial(error) {
+        (status, "AccessDenied", message)
     } else {
         let (status, code) = match error {
             Error::Unauthorized => (403, "AccessDenied"),
-            Error::InvalidArgument(_) | Error::InvalidInput(_) => {
-                (error.http_status(), "ValidationError")
-            }
+            Error::InvalidArgument(_) => (error.http_status(), "ValidationError"),
             Error::ResourceExhausted(_) => (error.http_status(), "Throttling"),
             _ => (503, "InternalFailure"),
         };
@@ -254,7 +254,7 @@ mod tests {
         let cases = [
             (Error::Unauthorized, 403, "AccessDenied", "Request denied"),
             (
-                Error::InvalidArgument("bad"),
+                Error::InvalidArgument("bad".into()),
                 400,
                 "ValidationError",
                 "Request denied",

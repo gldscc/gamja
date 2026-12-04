@@ -145,7 +145,7 @@ pub(crate) fn primary_query_start_after(
     validate_key_against_schema(k, key_schema)?;
     if &k.pk != pk {
         return Err(Error::InvalidArgument(
-            "exclusive_start_key partition key mismatches KeyCondition",
+            "exclusive_start_key partition key mismatches KeyCondition".into(),
         ));
     }
     Ok(Some(keys::row_key(table_id, k)?))
@@ -163,15 +163,15 @@ pub(crate) fn lsi_query_start_after(
     };
     if &k.pk != pk {
         return Err(Error::InvalidArgument(
-            "exclusive_start_key partition key mismatches KeyCondition",
+            "exclusive_start_key partition key mismatches KeyCondition".into(),
         ));
     }
     let lsi_sk = k.sk.as_ref().ok_or(Error::InvalidArgument(
-        "exclusive_start_key on LSI query must include sort key",
+        "exclusive_start_key on LSI query must include sort key".into(),
     ))?;
     if lsi_sk.kind() != lsi.sort_key.kind {
         return Err(Error::InvalidArgument(
-            "exclusive_start_key sort key type mismatches LSI sort key",
+            "exclusive_start_key sort key type mismatches LSI sort key".into(),
         ));
     }
     let mut key_prefix = prefix.to_vec();
@@ -193,13 +193,9 @@ impl TableEngine {
         let schema = self.get_table_schema(req.table_id)?;
         let lsi_idx = match &req.index_name {
             None => None,
-            Some(name) => Some(
-                schema
-                    .lsis
-                    .iter()
-                    .position(|l| &l.name == name)
-                    .ok_or(Error::InvalidArgument("local secondary index not found"))?,
-            ),
+            Some(name) => Some(schema.lsis.iter().position(|l| &l.name == name).ok_or(
+                Error::InvalidArgument("local secondary index not found".into()),
+            )?),
         };
         let target_key_schema = match lsi_idx {
             None => Cow::Borrowed(&schema.key_schema),
@@ -228,7 +224,7 @@ impl TableEngine {
         req.validate()?;
         if req.index_name.is_some() {
             return Err(Error::InvalidArgument(
-                "secondary index scan is not supported; use Query or base Scan",
+                "secondary index scan is not supported; use Query or base Scan".into(),
             ));
         }
         let schema = self.get_table_schema(req.table_id)?;
@@ -414,7 +410,8 @@ fn sk_bounds_inner<'a>(
         SortKeyCondition::Lt(v) => Ok((Cow::Borrowed(prefix), Some(join(v)?))),
         SortKeyCondition::Le(v) => Ok((Cow::Borrowed(prefix), keys::prefix_end(&join(v)?))),
         SortKeyCondition::Gt(v) => {
-            let s = keys::prefix_end(&join(v)?).ok_or(Error::InvalidArgument(gt_overflow_msg))?;
+            let s = keys::prefix_end(&join(v)?)
+                .ok_or(Error::InvalidArgument(gt_overflow_msg.into()))?;
             Ok((Cow::Owned(s), full_end))
         }
         SortKeyCondition::Ge(v) => Ok((Cow::Owned(join(v)?), full_end)),

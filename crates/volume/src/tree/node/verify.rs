@@ -1,23 +1,24 @@
 //! Canonical `GAMJAT02` node header, leaf directory, and branch offset verification.
 
 use super::{BRANCH_MAX_CHILDREN, KeyRef, LEAF_MAX_ENTRIES, ValueRef, leaf_tags_len};
+use crate::Error;
 use crate::{
     Result,
     tree::{
         MAX_DEPTH,
-        codec::{self, Decoder, Header, corrupt},
+        codec::{self, Decoder, Header},
     },
 };
 
 pub(in crate::tree) fn header(page: &crate::page::VerifiedPage) -> Result<Header> {
     let header = page.header();
     if header.level as usize >= MAX_DEPTH || header.count == 0 {
-        return Err(corrupt("empty node or excessive tree level"));
+        return Err(Error::corruption("empty node or excessive tree level"));
     }
     match header.kind {
         codec::LEAF if header.level == 0 && header.count <= LEAF_MAX_ENTRIES => {}
         codec::BRANCH if header.level > 0 && header.count <= BRANCH_MAX_CHILDREN => {}
-        _ => return Err(corrupt("invalid tree node kind/level/count")),
+        _ => return Err(Error::corruption("invalid tree node kind/level/count")),
     }
     Ok(header)
 }
@@ -34,11 +35,13 @@ pub(super) fn split_leaf_directory(body: &[u8], count: usize) -> Result<(&[u8], 
     let tags_len = leaf_tags_len(count);
     let kv_start = tags_len + 2 * count;
     if body.len() < kv_start {
-        return Err(corrupt("leaf body shorter than tag/offset directory"));
+        return Err(Error::corruption(
+            "leaf body shorter than tag/offset directory",
+        ));
     }
     let tags = &body[..tags_len];
     if tags[count..].iter().any(|&b| b != 0) {
-        return Err(corrupt("nonzero leaf tag padding"));
+        return Err(Error::corruption("nonzero leaf tag padding"));
     }
     Ok((tags, &body[tags_len..kv_start], &body[kv_start..]))
 }
@@ -63,7 +66,7 @@ pub(crate) fn verify_branch_structure(
         || header.count == 0
         || header.count > BRANCH_MAX_CHILDREN
     {
-        return Err(corrupt("invalid branch header"));
+        return Err(Error::corruption("invalid branch header"));
     }
     let body = &page[codec::HEADER_BYTES..codec::HEADER_BYTES + header.used];
     let mut decoder = Decoder::new(body);
@@ -78,7 +81,7 @@ pub(crate) fn verify_branch_structure(
                 if let Some(prev) = prev_inline
                     && prev >= bytes
                 {
-                    return Err(corrupt("node keys are not strictly ordered"));
+                    return Err(Error::corruption("node keys are not strictly ordered"));
                 }
                 prev_inline = Some(bytes);
             }
@@ -108,7 +111,7 @@ pub(crate) fn verify_leaf_structure(
         || header.count == 0
         || header.count > LEAF_MAX_ENTRIES
     {
-        return Err(corrupt("invalid leaf header"));
+        return Err(Error::corruption("invalid leaf header"));
     }
     let body = &page[codec::HEADER_BYTES..codec::HEADER_BYTES + header.used];
     let (tags, offsets_bytes, kv_body) = split_leaf_directory(body, header.count)?;
@@ -117,18 +120,18 @@ pub(crate) fn verify_leaf_structure(
     let mut prev_inline: Option<&[u8]> = None;
     for (index, &tag) in tags.iter().enumerate().take(header.count) {
         if decoder.position() != leaf_entry_offset(offsets_bytes, index) {
-            return Err(corrupt("leaf offset directory mismatch"));
+            return Err(Error::corruption("leaf offset directory mismatch"));
         }
         let key = KeyRef::decode(&mut decoder)?;
         if tag != key.tag() {
-            return Err(corrupt("leaf key tag mismatch"));
+            return Err(Error::corruption("leaf key tag mismatch"));
         }
         match key {
             KeyRef::Inline(bytes) => {
                 if let Some(prev) = prev_inline
                     && prev >= bytes
                 {
-                    return Err(corrupt("leaf keys are not strictly ordered"));
+                    return Err(Error::corruption("leaf keys are not strictly ordered"));
                 }
                 prev_inline = Some(bytes);
             }

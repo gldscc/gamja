@@ -16,17 +16,17 @@ impl BlockRouteOwner {
     pub fn relocate_to(self, target_shard: ShardId, target_pool: [u8; 16]) -> Result<Self> {
         if self.shard != target_shard || self.pool == target_pool {
             return Err(Error::InvalidArgument(
-                "block move requires distinct Pools with the same shard ID",
+                "block move requires distinct Pools with the same shard ID".into(),
             ));
         }
         if self.pool == [0; 16] || target_pool == [0; 16] || self.epoch.0 == 0 {
-            return Err(Error::InvalidArgument("invalid Block owner identity"));
+            return Err(Error::InvalidArgument(
+                "invalid Block owner identity".into(),
+            ));
         }
-        let epoch = self
-            .epoch
-            .0
-            .checked_add(1)
-            .ok_or(Error::InvalidArgument("block owner epoch cannot advance"))?;
+        let epoch = self.epoch.0.checked_add(1).ok_or(Error::InvalidArgument(
+            "block owner epoch cannot advance".into(),
+        ))?;
         Ok(Self {
             pool: target_pool,
             epoch: OwnerEpoch(epoch),

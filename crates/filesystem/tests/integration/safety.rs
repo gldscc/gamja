@@ -39,7 +39,7 @@ impl BlobPort for FaultBlob {
     }
     fn read_range(&self, r: &PreparedReceipt, o: u64, n: u64, w: &mut dyn Write) -> Result<()> {
         if n > BLOCK as u64 {
-            return Err(model::Error::InvalidArgument("exceeds block"));
+            return Err(model::Error::InvalidArgument("exceeds block".into()));
         }
         self.inner.read_range(r, o, n, w)
     }

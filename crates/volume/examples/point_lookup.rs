@@ -17,7 +17,7 @@ impl PageRead for Pages {
         self.bytes
             .get(index as usize)
             .copied()
-            .ok_or(volume::Error::InvalidArgument("benchmark address"))
+            .ok_or(volume::Error::InvalidArgument("benchmark address".into()))
     }
 }
 impl PageWrite for Pages {
@@ -36,7 +36,7 @@ fn number(name: &str, default: usize, low: usize, high: usize) -> Result<usize> 
     let n = match std::env::var(name) {
         Ok(s) => s
             .parse()
-            .map_err(|_| volume::Error::InvalidArgument("numeric benchmark setting"))?,
+            .map_err(|_| volume::Error::InvalidArgument("numeric benchmark setting".into()))?,
         Err(_) => default,
     };
     assert!((low..=high).contains(&n), "benchmark setting outside bound");

@@ -279,12 +279,7 @@ impl Reply {
                     match body.take() {
                         Some(body) => body
                             .copy(data.offset, data.count as u64, &mut cursor)
-                            .map_err(|error| {
-                                NfsError(match error {
-                                    model::Error::ResourceExhausted(_) => DELAY,
-                                    _ => IO,
-                                })
-                            })
+                            .map_err(pinned_copy_error)
                             .and_then(|()| {
                                 if cursor.position() == data.count as u64 {
                                     Ok(data.count)
@@ -383,5 +378,36 @@ fn prepare(read: Read<'_>, state: &mut State, shared: &Shared, serving: Result<(
     Reply {
         wire: out.bytes,
         data,
+    }
+}
+
+/// Status of a failed copy out of a pinned read body.
+///
+/// The payload is bound to the client's filehandle, so errors take the
+/// handle context ([`NfsError::for_handle`]: a vanished payload is `STALE`).
+/// Exhaustion while copying is transfer backpressure, not a capacity limit,
+/// so it is pre-matched as `NFS4ERR_DELAY` and the client retries the READ.
+fn pinned_copy_error(error: model::Error) -> NfsError {
+    match error {
+        model::Error::ResourceExhausted(_) => NfsError(DELAY),
+        other => NfsError::for_handle(other),
+    }
+}
+
+#[cfg(test)]
+mod pinned_copy_error_tests {
+    use super::*;
+
+    #[test]
+    fn pinned_copy_errors_retry_on_backpressure_and_otherwise_use_the_handle_context() {
+        for (error, status) in [
+            (model::Error::resource_exhausted("transfer reserve"), DELAY),
+            (model::Error::NotFound, STALE),
+            (model::Error::conflict("version moved"), DELAY),
+            (model::Error::corruption("crc"), IO),
+            (model::Error::backend_message("down"), IO),
+        ] {
+            assert_eq!(pinned_copy_error(error), NfsError(status));
+        }
     }
 }

@@ -67,7 +67,7 @@ impl ObjectServices {
         {
             return Ok(default.clone());
         }
-        Err(Error::InvalidArgument("unknown object scope"))
+        Err(Error::InvalidArgument("unknown object scope".into()))
     }
 }
 

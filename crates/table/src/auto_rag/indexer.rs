@@ -45,7 +45,7 @@ impl ChunkEmbedder for NoopEmbedder {
             return Ok(Vec::new());
         }
         Err(Error::InvalidArgument(
-            "dense embedding requested but NoopEmbedder is configured",
+            "dense embedding requested but NoopEmbedder is configured".into(),
         ))
     }
 }
@@ -205,14 +205,14 @@ impl<'a> AutoRagIndexer<'a> {
             let texts: Vec<&str> = batch.iter().map(|&i| planned[i].text.as_str()).collect();
             let vecs = self.embedder.embed_batch(&texts)?;
             if vecs.len() != batch.len() {
-                return Err(Error::Backend(
-                    "ChunkEmbedder returned mismatched embedding count".into(),
+                return Err(Error::backend_message(
+                    "ChunkEmbedder returned mismatched embedding count",
                 ));
             }
             for (&idx, vec) in batch.iter().zip(vecs) {
                 if vec.len() != expected_dim || vec.iter().any(|x| !x.is_finite()) {
                     return Err(Error::InvalidArgument(
-                        "ChunkEmbedder returned invalid dimension or non-finite vector",
+                        "ChunkEmbedder returned invalid dimension or non-finite vector".into(),
                     ));
                 }
                 planned[idx].cached_emb = Some(vec);
@@ -300,7 +300,7 @@ fn validate_object_request(req: &IndexObjectRequest<'_>) -> Result<()> {
         .unwrap_or(req.payload.len() as u64);
     if total_bytes > req.policy.max_object_bytes {
         return Err(Error::InvalidArgument(
-            "object payload exceeds policy max_object_bytes",
+            "object payload exceeds policy max_object_bytes".into(),
         ));
     }
     Ok(())

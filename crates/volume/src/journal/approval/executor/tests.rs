@@ -53,7 +53,7 @@ fn approve_batch_bytes(
                 scount += 1;
             }
             Err(error) => {
-                if matches!(error, Error::OutcomeUnknown(_)) {
+                if crate::fault::must_fence(&error, crate::fault::WritePhase::Admission) {
                     publication.fence();
                 }
                 outcomes[idx] = Some(Err(error));
@@ -91,7 +91,7 @@ fn approve_batch_bytes(
                     outcomes[b_idx] = Some(Err(match &err {
                         Error::OutcomeUnknown(m) => Error::OutcomeUnknown(m.clone()),
                         Error::Conflict(m) => Error::Conflict(m.clone()),
-                        other => Error::OutcomeUnknown(other.to_string()),
+                        other => Error::OutcomeUnknown(other.to_string().into()),
                     }));
                 }
             }
@@ -520,4 +520,109 @@ fn executor_lanes_barriers_pending_status_and_fencing_invariants() -> Result<()>
     )?;
     assert_eq!(recovered, [(1, b'u')]);
     Ok(())
+}
+
+/// Dispatch one mutation whose worker optionally attempts a publication that the lane
+/// rejects before any byte is written, then reports `reported` as the item outcome.
+fn dispatch_failed_item(
+    executor: &TestExecutor,
+    attempt_publication: bool,
+    reported: Error,
+) -> Result<Result<u64>> {
+    let receipt = executor.register(range(Resource::Volume(1), 0, 1))?;
+    executor.prepared(receipt, b'x')?;
+    let mut reported = Some(reported);
+    let outcome = single_outcome(executor.dispatch_batch(Duration::ZERO, |work| {
+        let Work::Mutations(items, publication) = work else {
+            panic!("expected mutations")
+        };
+        let (receipt, _) = items.into_iter().next().expect("one item");
+        if attempt_publication {
+            // A record shorter than the decision header is a definite lane rejection.
+            let mut undersized = [0u8; 1];
+            let mut records = [BatchRecord {
+                batch_index: 0,
+                epoch: 1,
+                encoded: &mut undersized,
+                descriptor: &[],
+                frames: &[],
+            }];
+            let rejected = publication.commit_batch(&mut records, |_, _, _| Ok(()));
+            assert!(matches!(rejected, Err(Error::InvalidArgument(_))));
+        }
+        BatchOutcomes::single((receipt, Err(reported.take().expect("reported once"))))
+    })?)
+    .expect("one item dispatched");
+    Ok(outcome.1)
+}
+
+#[test]
+fn worker_outcomes_fence_by_the_phase_their_publication_reached() -> Result<()> {
+    // Admission: nothing was attempted, so only an indeterminate outcome fences.
+    for definite in [
+        Error::Conflict("stale epoch".into()),
+        Error::Corruption("bad request state".into()),
+        Error::Io(std::io::Error::other("read failed")),
+        Error::backend_message("opaque"),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let (_store, _, executor) = open_executor(dir.path())?;
+        let kind = definite.kind();
+        let outcome = dispatch_failed_item(&executor, false, definite)?;
+        assert_eq!(outcome.map_err(|e| e.kind()), Err(kind));
+        assert!(executor.pending_status().is_ok(), "{kind:?} fenced");
+    }
+    {
+        let dir = tempfile::tempdir()?;
+        let (_store, _, executor) = open_executor(dir.path())?;
+        let outcome = dispatch_failed_item(&executor, false, Error::OutcomeUnknown("lost".into()))?;
+        assert!(matches!(outcome, Err(Error::OutcomeUnknown(_))));
+        assert!(matches!(
+            executor.pending_status(),
+            Err(Error::OutcomeUnknown(_))
+        ));
+    }
+
+    // Staged: a publication was attempted, so I/O-class failures fence but a
+    // definite rejection does not.
+    {
+        let dir = tempfile::tempdir()?;
+        let (_store, _, executor) = open_executor(dir.path())?;
+        let outcome = dispatch_failed_item(
+            &executor,
+            true,
+            Error::InvalidArgument("approval decision outside proof size bound".into()),
+        )?;
+        assert!(matches!(outcome, Err(Error::InvalidArgument(_))));
+        assert!(executor.pending_status().is_ok());
+    }
+    for uncertain in [
+        Error::Corruption("partial payload".into()),
+        Error::Io(std::io::Error::other("payload write failed")),
+        Error::backend_message("opaque"),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let (_store, _, executor) = open_executor(dir.path())?;
+        let kind = uncertain.kind();
+        let outcome = dispatch_failed_item(&executor, true, uncertain)?;
+        // The executor fenced, so the attempted item becomes indeterminate.
+        assert!(matches!(outcome, Err(Error::OutcomeUnknown(_))), "{kind:?}");
+        assert!(
+            matches!(executor.pending_status(), Err(Error::OutcomeUnknown(_))),
+            "{kind:?} did not fence"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn item_phase_tracks_the_publication_handle() {
+    use super::dispatch::item_phase;
+    use crate::fault::WritePhase;
+
+    assert_eq!(item_phase(true, true, true), WritePhase::Published);
+    assert_eq!(item_phase(true, false, true), WritePhase::Staged);
+    assert_eq!(item_phase(true, false, false), WritePhase::Admission);
+    // Barriers never hold a publication handle.
+    assert_eq!(item_phase(false, false, false), WritePhase::Admission);
 }

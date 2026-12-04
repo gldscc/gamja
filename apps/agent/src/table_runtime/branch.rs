@@ -170,7 +170,7 @@ impl BranchTableStateHandler {
 
     fn execute(&self, raw_json: &[u8]) -> Result<Vec<u8>> {
         let req: BranchTableRpcReq = serde_json::from_slice(raw_json)
-            .map_err(|_| Error::InvalidArgument("invalid branch table RPC JSON request"))?;
+            .map_err(|_| Error::InvalidArgument("invalid branch table RPC JSON request".into()))?;
         let resp = match req {
             BranchTableRpcReq::PutItem { req, ctx } => {
                 match self.runtime.put_item_branch(&req, Some(&ctx)) {
@@ -227,7 +227,7 @@ impl BranchTableStateHandler {
                 }
             }
         };
-        serde_json::to_vec(&resp).map_err(|e| Error::Backend(Box::new(e)))
+        serde_json::to_vec(&resp).map_err(Error::backend)
     }
 }
 
@@ -242,7 +242,9 @@ impl StateStore for BranchTableStateHandler {
 
     fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
         if !key.starts_with(BRANCH_STAGING_PREFIX) {
-            return Err(Error::InvalidArgument("unsupported branch state save key"));
+            return Err(Error::InvalidArgument(
+                "unsupported branch state save key".into(),
+            ));
         }
         let mut guard = self.staged.lock();
         if guard.len() >= MAX_STAGED_REQUESTS
@@ -268,7 +270,7 @@ impl StateStore for BranchTableStateHandler {
 
     fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
         Err(Error::InvalidArgument(
-            "apply is not supported on __gamja_table_branch",
+            "apply is not supported on __gamja_table_branch".into(),
         ))
     }
 }

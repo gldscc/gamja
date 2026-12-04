@@ -123,7 +123,7 @@ impl DirectAgentStrategy {
     fn build_pool_config(&self) -> Result<AgentPoolConfig> {
         let Some(dir) = &self.tls_dir else {
             let token = self.bearer_token.as_ref().ok_or(Error::InvalidArgument(
-                "loopback GAMJA_AGENT without GAMJA_TLS_DIR requires GAMJA_AGENT_TOKEN",
+                "loopback GAMJA_AGENT without GAMJA_TLS_DIR requires GAMJA_AGENT_TOKEN".into(),
             ))?;
             return Ok(AgentPoolConfig::loopback(token.as_str()));
         };
@@ -198,7 +198,7 @@ impl ClusterStrategy {
             return Ok(existing);
         }
         let raw_token = self.join_token.as_ref().ok_or(Error::InvalidArgument(
-            "missing persisted PKI files in GAMJA_PKI_DIR and no GAMJA_JOIN_TOKEN provided",
+            "missing persisted PKI files in GAMJA_PKI_DIR and no GAMJA_JOIN_TOKEN provided".into(),
         ))?;
         let parsed = JoinToken::parse(raw_token)?;
         let (reply, keypair) = ControllerClient::enroll_with_token(

@@ -70,7 +70,7 @@ pub(in crate::table_cmd) fn build_create_table_request(
             "--dry-run" => dry_run = true,
             _ => {
                 return Err(Error::InvalidArgument(
-                    "unknown vector create flag (see `gamja table vector --help`)",
+                    "unknown vector create flag (see `gamja table vector --help`)".into(),
                 ));
             }
         }
@@ -163,7 +163,7 @@ pub(in crate::table_cmd) fn build_hybrid_query_req(
             "--explain" => explain = true,
             _ => {
                 return Err(Error::InvalidArgument(
-                    "unknown hybrid query flag (expected --dense-index, --sparse-index, --text, --filter, --top-k, --explain)",
+                    "unknown hybrid query flag (expected --dense-index, --sparse-index, --text, --filter, --top-k, --explain)".into(),
                 ));
             }
         }
@@ -177,7 +177,7 @@ pub(in crate::table_cmd) fn build_hybrid_query_req(
         },
         _ => {
             return Err(Error::InvalidArgument(
-                "invalid --fusion strategy (expected rrf or linear)",
+                "invalid --fusion strategy (expected rrf or linear)".into(),
             ));
         }
     };
@@ -232,7 +232,7 @@ pub(in crate::table_cmd) fn build_multivec_query_req(
             "--explain" => explain = true,
             _ => {
                 return Err(Error::InvalidArgument(
-                    "unknown multivec query flag (expected --index, --vectors, --filter, --top-k, --explain)",
+                    "unknown multivec query flag (expected --index, --vectors, --filter, --top-k, --explain)".into(),
                 ));
             }
         }
@@ -241,10 +241,10 @@ pub(in crate::table_cmd) fn build_multivec_query_req(
     let req = MultiVectorQueryReq {
         table_id,
         index_name: index_name.ok_or(Error::InvalidArgument(
-            "multivec query requires --index <name>",
+            "multivec query requires --index <name>".into(),
         ))?,
         query_vectors: query_vectors.ok_or(Error::InvalidArgument(
-            "multivec query requires --vectors <json|v1;v2>",
+            "multivec query requires --vectors <json|v1;v2>".into(),
         ))?,
         payload_filter,
         top_k,
@@ -282,7 +282,7 @@ fn parse_sparse_vec(raw: &str) -> Result<Vec<(u32, f32)>> {
         .split(',')
         .map(|pair| {
             let (id, w) = pair.trim().split_once(':').ok_or(Error::InvalidArgument(
-                "sparse vector pair must be id:weight",
+                "sparse vector pair must be id:weight".into(),
             ))?;
             let tid = id
                 .trim()

@@ -90,7 +90,8 @@ pub(crate) fn append_segment_blob(
     overflow_msg: &'static str,
 ) -> Result<(u64, u32, [u8; 32])> {
     let offset = segment_buf.len() as u64;
-    let byte_len = u32::try_from(bytes.len()).map_err(|_| Error::InvalidArgument(overflow_msg))?;
+    let byte_len =
+        u32::try_from(bytes.len()).map_err(|_| Error::InvalidArgument(overflow_msg.into()))?;
     let digest = *blake3::hash(bytes).as_bytes();
     segment_buf.extend_from_slice(bytes);
     Ok((offset, byte_len, digest))
@@ -195,7 +196,7 @@ impl ColdTierSealer for DenseColdTierSealer<'_> {
             .vector_indexes
             .iter()
             .find(|v| v.name == index_name)
-            .ok_or(Error::InvalidArgument("vector index not found"))?;
+            .ok_or(Error::InvalidArgument("vector index not found".into()))?;
         Ok(())
     }
 

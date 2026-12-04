@@ -115,7 +115,7 @@ impl EmbedEndpointConfig {
         non_empty_text(&self.model, 256, "invalid embed model name")?;
         if self.dimensions == 0 || self.dimensions > MAX_VECTOR_DIMENSION as usize {
             return Err(Error::InvalidArgument(
-                "embed dimensions must be within 1..=16384",
+                "embed dimensions must be within 1..=16384".into(),
             ));
         }
         if let Some(key) = &self.api_key {
@@ -197,32 +197,36 @@ impl AutoRagPolicy {
         TableName::validate_str(&self.target_table)?;
         if let Some(vidx) = &self.vector_index_name {
             TableName::validate_str(vidx).map_err(|_| {
-                Error::InvalidArgument("vector_index_name must be 3..=255 ASCII [a-zA-Z0-9_.-]")
+                Error::InvalidArgument(
+                    "vector_index_name must be 3..=255 ASCII [a-zA-Z0-9_.-]".into(),
+                )
             })?;
         }
         if let Some(sidx) = &self.sparse_index_name {
             TableName::validate_str(sidx).map_err(|_| {
-                Error::InvalidArgument("sparse_index_name must be 3..=255 ASCII [a-zA-Z0-9_.-]")
+                Error::InvalidArgument(
+                    "sparse_index_name must be 3..=255 ASCII [a-zA-Z0-9_.-]".into(),
+                )
             })?;
         }
         if !(MIN_AUTO_RAG_CHUNK_TOKENS..=MAX_AUTO_RAG_CHUNK_TOKENS).contains(&self.chunk_tokens) {
             return Err(Error::InvalidArgument(
-                "chunk_tokens must be within 16..=4096",
+                "chunk_tokens must be within 16..=4096".into(),
             ));
         }
         if self.chunk_overlap >= self.chunk_tokens {
             return Err(Error::InvalidArgument(
-                "chunk_overlap must be strictly less than chunk_tokens",
+                "chunk_overlap must be strictly less than chunk_tokens".into(),
             ));
         }
         if self.max_object_bytes == 0 || self.max_object_bytes > MAX_AUTO_RAG_OBJECT_BYTES {
             return Err(Error::InvalidArgument(
-                "max_object_bytes must be within 1..=268435456 (256 MiB)",
+                "max_object_bytes must be within 1..=268435456 (256 MiB)".into(),
             ));
         }
         if !self.sparse_bm25 && self.dense_embed.is_none() {
             return Err(Error::InvalidArgument(
-                "Auto-RAG policy must enable sparse_bm25 or dense_embed",
+                "Auto-RAG policy must enable sparse_bm25 or dense_embed".into(),
             ));
         }
         if let Some(dense) = &self.dense_embed {
@@ -416,7 +420,9 @@ impl AutoRagEventKind {
         {
             return Ok(Self::Delete);
         }
-        Err(Error::InvalidArgument("unsupported Auto-RAG event_type"))
+        Err(Error::InvalidArgument(
+            "unsupported Auto-RAG event_type".into(),
+        ))
     }
 
     pub const fn as_str(self) -> &'static str {
@@ -458,7 +464,7 @@ impl AutoRagObjectEvent {
             .and_then(|v| v.as_str())
             .map(str::to_owned)
             .or_else(|| event.subject.split_once('/').map(|(b, _)| b.to_owned()))
-            .ok_or(Error::InvalidArgument("CloudEvent missing bucket"))?;
+            .ok_or(Error::InvalidArgument("CloudEvent missing bucket".into()))?;
         let object_key = event
             .data
             .get("key")
@@ -466,7 +472,9 @@ impl AutoRagObjectEvent {
             .and_then(|v| v.as_str())
             .map(str::to_owned)
             .or_else(|| event.subject.split_once('/').map(|(_, k)| k.to_owned()))
-            .ok_or(Error::InvalidArgument("CloudEvent missing object_key"))?;
+            .ok_or(Error::InvalidArgument(
+                "CloudEvent missing object_key".into(),
+            ))?;
         let etag = event
             .data
             .get("etag")

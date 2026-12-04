@@ -68,10 +68,14 @@ pub(crate) fn verify_request_header(
     expected_cmd: u8,
 ) -> Result<()> {
     if &header[..8] != REQUEST_MAGIC || read_u16_le(&header[8..10])? != VERSION {
-        return Err(Error::InvalidArgument("unsupported RPC request version"));
+        return Err(Error::InvalidArgument(
+            "unsupported RPC request version".into(),
+        ));
     }
     if header[10] != expected_cmd {
-        return Err(Error::InvalidArgument("unexpected replication RPC command"));
+        return Err(Error::InvalidArgument(
+            "unexpected replication RPC command".into(),
+        ));
     }
     Ok(())
 }

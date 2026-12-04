@@ -67,7 +67,7 @@ impl MetadataClient {
     fn require_publication(&self) -> Result<()> {
         if self.capabilities & wire::CAP_PUBLICATION == 0 {
             Err(Error::InvalidArgument(
-                "remote Metadata backend has no publication receiver ledger",
+                "remote Metadata backend has no publication receiver ledger".into(),
             ))
         } else {
             Ok(())

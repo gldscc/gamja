@@ -203,7 +203,7 @@ impl Target {
                 return Ok(t);
             }
             if let Some(s) = t.child.try_wait()? {
-                return Err(Error::Conflict(format!("target exited: {s}")));
+                return Err(Error::Conflict(format!("target exited: {s}").into()));
             }
             if Instant::now() >= deadline {
                 return Err(Error::Conflict("target timeout".into()));

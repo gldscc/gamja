@@ -76,21 +76,23 @@ impl SpfreshConfig {
     pub fn validate(&self) -> Result<()> {
         if self.dim == 0 || self.dim > u32::MAX as usize {
             return Err(Error::InvalidArgument(
-                "vector dimension must be in 1..=u32::MAX",
+                "vector dimension must be in 1..=u32::MAX".into(),
             ));
         }
         if self.max_list_size < 2 || self.max_list_size > u32::MAX as usize {
             return Err(Error::InvalidArgument(
-                "max_list_size must be in 2..=u32::MAX",
+                "max_list_size must be in 2..=u32::MAX".into(),
             ));
         }
         if self.min_list_size > self.max_list_size {
             return Err(Error::InvalidArgument(
-                "min_list_size cannot exceed max_list_size",
+                "min_list_size cannot exceed max_list_size".into(),
             ));
         }
         if self.k_neighbors > u32::MAX as usize {
-            return Err(Error::InvalidArgument("k_neighbors exceeds u32::MAX"));
+            return Err(Error::InvalidArgument(
+                "k_neighbors exceeds u32::MAX".into(),
+            ));
         }
         Ok(())
     }

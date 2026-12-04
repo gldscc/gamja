@@ -1,8 +1,5 @@
 use super::compression;
-use super::{
-    format::{self, Locator},
-    read,
-};
+use super::{format::Locator, read};
 use model::{ChunkId, Error, Result};
 use std::ops::Range;
 use volume::{Snapshot, Store, budget::MemoryLease};
@@ -44,7 +41,7 @@ impl Context {
         }
         let Some(codec) = self.codec.as_mut() else {
             return Err(Error::InvalidArgument(
-                "compressor missing after initialization",
+                "compressor missing after initialization".into(),
             ));
         };
         codec.encode(raw)
@@ -157,7 +154,7 @@ impl Chunk {
             if location.logical_bytes as usize != bytes.len()
                 || read::chunk(snapshot, location)? != bytes
             {
-                return Err(format::corrupt(
+                return Err(Error::corruption(
                     "hash collision or incorrect native deduplication candidate",
                 ));
             }
@@ -218,7 +215,7 @@ impl Chunk {
         mut canonical: Option<&mut Option<(Locator, Vec<u8>)>>,
     ) -> Result<()> {
         if location.hash != self.hash || location.logical_bytes != self.logical {
-            return Err(format::corrupt(
+            return Err(Error::corruption(
                 "concurrent native deduplication candidate differs",
             ));
         }
@@ -240,7 +237,7 @@ impl Chunk {
             let mut stored = vec![0; frame.stored as usize];
             read(frame.address, &mut stored)?;
             if ChunkId::from_bytes(&stored) != frame.checksum {
-                return Err(format::corrupt("approved journal frame digest differs"));
+                return Err(Error::corruption("approved journal frame digest differs"));
             }
             std::borrow::Cow::Owned(compression::decode_owned(
                 frame.codec,
@@ -250,7 +247,7 @@ impl Chunk {
         } else if let Some(old) = self.verified {
             std::borrow::Cow::Owned(read::chunk_with(old, read)?)
         } else {
-            return Err(format::corrupt("encoded chunk has no content source"));
+            return Err(Error::corruption("encoded chunk has no content source"));
         };
         let equal = if let Some(cached) = canonical {
             let bytes = match cached {
@@ -265,7 +262,7 @@ impl Chunk {
             expected.as_ref() == read::chunk_with(location, read)?
         };
         if !equal {
-            return Err(format::corrupt(
+            return Err(Error::corruption(
                 "hash collision on concurrent native insertion",
             ));
         }

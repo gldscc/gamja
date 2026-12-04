@@ -16,7 +16,9 @@ fn scratch_pages_span_segments_stay_unacknowledged_on_abort_and_preserve_payload
         store.drain(Duration::from_secs(1)).unwrap();
         let aborted: volume::Result<()> = store.maintenance(|s| {
             let _scratch = s.group().scratch_pages(4, |_| Ok([3; PAGE_BYTES]))?;
-            Err(volume::Error::InvalidArgument("stop before publication"))
+            Err(volume::Error::InvalidArgument(
+                "stop before publication".into(),
+            ))
         });
         assert!(aborted.is_err() && store.root().unwrap() == root);
 

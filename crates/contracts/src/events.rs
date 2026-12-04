@@ -97,8 +97,9 @@ impl CloudEvent {
         severity: EventSeverity,
         data: &T,
     ) -> Result<Self> {
-        let value = serde_json::to_value(data)
-            .map_err(|_| Error::InvalidArgument("failed to serialize CloudEvent typed data"))?;
+        let value = serde_json::to_value(data).map_err(|_| {
+            Error::InvalidArgument("failed to serialize CloudEvent typed data".into())
+        })?;
         let event = Self::new(id, source, event_type, time_ms, subject, severity, value);
         event.validate()?;
         Ok(event)
@@ -107,25 +108,29 @@ impl CloudEvent {
     pub fn validate(&self) -> Result<()> {
         if self.specversion != CLOUD_EVENT_SPEC_VERSION {
             return Err(Error::InvalidArgument(
-                "CloudEvent specversion must be \"1.0\"",
+                "CloudEvent specversion must be \"1.0\"".into(),
             ));
         }
         if self.id.is_empty() || self.id.len() > MAX_EVENT_FIELD_BYTES {
-            return Err(Error::InvalidArgument("invalid CloudEvent id"));
+            return Err(Error::InvalidArgument("invalid CloudEvent id".into()));
         }
         if self.source.is_empty() || self.source.len() > MAX_EVENT_FIELD_BYTES {
-            return Err(Error::InvalidArgument("invalid CloudEvent source"));
+            return Err(Error::InvalidArgument("invalid CloudEvent source".into()));
         }
         if self.event_type.is_empty() || self.event_type.len() > MAX_EVENT_FIELD_BYTES {
-            return Err(Error::InvalidArgument("invalid CloudEvent type"));
+            return Err(Error::InvalidArgument("invalid CloudEvent type".into()));
         }
         if self.subject.len() > MAX_EVENT_FIELD_BYTES {
-            return Err(Error::InvalidArgument("CloudEvent subject exceeds max len"));
+            return Err(Error::InvalidArgument(
+                "CloudEvent subject exceeds max len".into(),
+            ));
         }
         let data_bytes = serde_json::to_vec(&self.data)
-            .map_err(|_| Error::InvalidArgument("failed to serialize CloudEvent data"))?;
+            .map_err(|_| Error::InvalidArgument("failed to serialize CloudEvent data".into()))?;
         if data_bytes.len() > MAX_EVENT_DATA_BYTES {
-            return Err(Error::InvalidArgument("CloudEvent data exceeds 64 KiB cap"));
+            return Err(Error::InvalidArgument(
+                "CloudEvent data exceeds 64 KiB cap".into(),
+            ));
         }
         Ok(())
     }
@@ -134,20 +139,20 @@ impl CloudEvent {
     pub fn to_json(&self) -> Result<String> {
         self.validate()?;
         serde_json::to_string(self)
-            .map_err(|_| Error::InvalidArgument("failed to encode CloudEvent JSON"))
+            .map_err(|_| Error::InvalidArgument("failed to encode CloudEvent JSON".into()))
     }
 
     /// Validate and encode this event into canonical CloudEvents 1.0 JSON bytes.
     pub fn to_json_bytes(&self) -> Result<Vec<u8>> {
         self.validate()?;
         serde_json::to_vec(self)
-            .map_err(|_| Error::InvalidArgument("failed to encode CloudEvent JSON bytes"))
+            .map_err(|_| Error::InvalidArgument("failed to encode CloudEvent JSON bytes".into()))
     }
 
     /// Decode and validate a CloudEvents 1.0 JSON string.
     pub fn from_json(input: &str) -> Result<Self> {
         let event: Self = serde_json::from_str(input)
-            .map_err(|_| Error::InvalidArgument("invalid CloudEvent JSON payload"))?;
+            .map_err(|_| Error::InvalidArgument("invalid CloudEvent JSON payload".into()))?;
         event.validate()?;
         Ok(event)
     }
@@ -155,7 +160,7 @@ impl CloudEvent {
     /// Decode and validate a CloudEvents 1.0 JSON byte slice.
     pub fn from_json_bytes(input: &[u8]) -> Result<Self> {
         let event: Self = serde_json::from_slice(input)
-            .map_err(|_| Error::InvalidArgument("invalid CloudEvent JSON bytes"))?;
+            .map_err(|_| Error::InvalidArgument("invalid CloudEvent JSON bytes".into()))?;
         event.validate()?;
         Ok(event)
     }
@@ -181,7 +186,7 @@ fn validate_hook_id(id: &str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
-        return Err(Error::InvalidArgument("invalid hook identifier"));
+        return Err(Error::InvalidArgument("invalid hook identifier".into()));
     }
     Ok(())
 }
@@ -192,7 +197,7 @@ fn validate_hook_url(url: &str) -> Result<()> {
         || (!url.starts_with("https://") && !url.starts_with("http://"))
     {
         return Err(Error::InvalidArgument(
-            "hook url must use http:// or https:// within 2048 bytes",
+            "hook url must use http:// or https:// within 2048 bytes".into(),
         ));
     }
     Ok(())
@@ -251,12 +256,12 @@ impl HookEventFilter {
             || self.subjects.len() > MAX_HOOK_FILTER_PATTERNS
         {
             return Err(Error::InvalidArgument(
-                "hook filter exceeds maximum pattern count",
+                "hook filter exceeds maximum pattern count".into(),
             ));
         }
         for pat in self.event_types.iter().chain(&self.subjects) {
             if pat.is_empty() || pat.len() > MAX_EVENT_FIELD_BYTES {
-                return Err(Error::InvalidArgument("invalid hook filter pattern"));
+                return Err(Error::InvalidArgument("invalid hook filter pattern".into()));
             }
         }
         Ok(())
@@ -286,18 +291,20 @@ impl HookConfig {
     pub fn validate(&self) -> Result<()> {
         validate_hook_id(&self.id)?;
         if self.name.is_empty() || self.name.len() > 128 {
-            return Err(Error::InvalidArgument("invalid hook name"));
+            return Err(Error::InvalidArgument("invalid hook name".into()));
         }
         validate_hook_url(&self.url)?;
         if self.dedup_window_secs > MAX_HOOK_DEDUP_WINDOW_SECS {
             return Err(Error::InvalidArgument(
-                "hook dedup_window_secs exceeds 24h cap",
+                "hook dedup_window_secs exceeds 24h cap".into(),
             ));
         }
         if let Some(masked) = &self.secret_masked
             && masked.len() > 128
         {
-            return Err(Error::InvalidArgument("invalid secret_masked length"));
+            return Err(Error::InvalidArgument(
+                "invalid secret_masked length".into(),
+            ));
         }
         self.filter.validate()
     }
@@ -340,17 +347,17 @@ impl HookUpsertRequest {
     pub fn validate(&self) -> Result<()> {
         validate_hook_id(&self.id)?;
         if self.name.is_empty() || self.name.len() > 128 {
-            return Err(Error::InvalidArgument("invalid hook name"));
+            return Err(Error::InvalidArgument("invalid hook name".into()));
         }
         validate_hook_url(&self.url)?;
         if let Some(secret) = &self.secret
             && (secret.is_empty() || secret.len() > 1024)
         {
-            return Err(Error::InvalidArgument("invalid hook secret length"));
+            return Err(Error::InvalidArgument("invalid hook secret length".into()));
         }
         if self.dedup_window_secs > MAX_HOOK_DEDUP_WINDOW_SECS {
             return Err(Error::InvalidArgument(
-                "hook dedup_window_secs exceeds 24h cap",
+                "hook dedup_window_secs exceeds 24h cap".into(),
             ));
         }
         self.filter.validate()
@@ -457,7 +464,7 @@ pub struct OutboxEventRecord {
 impl OutboxEventRecord {
     pub fn validate(&self) -> Result<()> {
         if self.seq == 0 {
-            return Err(Error::InvalidArgument("outbox seq must be >= 1"));
+            return Err(Error::InvalidArgument("outbox seq must be >= 1".into()));
         }
         self.event.validate()
     }
@@ -492,14 +499,14 @@ impl OutboxReplayRequest {
     pub fn validate(&self) -> Result<()> {
         if self.limit == 0 || self.limit > MAX_OUTBOX_REPLAY_LIMIT {
             return Err(Error::InvalidArgument(
-                "outbox replay limit must be within 1..=4096",
+                "outbox replay limit must be within 1..=4096".into(),
             ));
         }
         if let Some(to_seq) = self.to_seq
             && to_seq < self.from_seq
         {
             return Err(Error::InvalidArgument(
-                "outbox replay to_seq must be >= from_seq",
+                "outbox replay to_seq must be >= from_seq".into(),
             ));
         }
         if let Some(hook_id) = &self.hook_id {

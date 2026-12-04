@@ -49,14 +49,16 @@ pub(super) fn execute_hybrid_query_selector(
                 .vector_indexes
                 .iter()
                 .find(|v| v.name == name)
-                .ok_or(Error::InvalidArgument("vector index not found in table"))
+                .ok_or(Error::InvalidArgument(
+                    "vector index not found in table".into(),
+                ))
         })
         .transpose()?;
     if let (Some(vidx), Some(vec)) = (dense_spec, &req.dense_vector)
         && vec.len() != vidx.dimension as usize
     {
         return Err(Error::InvalidArgument(
-            "dense query vector dimension mismatches vector index",
+            "dense query vector dimension mismatches vector index".into(),
         ));
     }
     let sparse_spec = req
@@ -67,7 +69,9 @@ pub(super) fn execute_hybrid_query_selector(
                 .sparse_indexes
                 .iter()
                 .find(|s| s.name == name)
-                .ok_or(Error::InvalidArgument("sparse index not found in table"))
+                .ok_or(Error::InvalidArgument(
+                    "sparse index not found in table".into(),
+                ))
         })
         .transpose()?;
     let v_pred = req
@@ -267,7 +271,7 @@ fn extract_item_sparse(
             Ok(Some(((terms.len() as u32).max(1), terms)))
         }
         _ => Err(Error::InvalidArgument(
-            "sparse attribute type does not match SparseIndexSpec tokenizer mode",
+            "sparse attribute type does not match SparseIndexSpec tokenizer mode".into(),
         )),
     }
 }

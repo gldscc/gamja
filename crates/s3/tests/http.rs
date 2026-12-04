@@ -125,7 +125,7 @@ impl ObjectService for MemoryStore {
     }
     fn get_range(&self, o: &ObjectInfo, off: u64, len: u64, out: &mut dyn Write) -> Result<()> {
         let ObjectReference::Blob(r) = &o.reference else {
-            return Err(Error::InvalidArgument("ref"));
+            return Err(Error::InvalidArgument("ref".into()));
         };
         let hist = self.history.lock().unwrap();
         let data = hist
@@ -133,10 +133,10 @@ impl ObjectService for MemoryStore {
             .ok_or(Error::NotFound)?;
         let end = off
             .checked_add(len)
-            .ok_or(Error::InvalidArgument("range"))?;
+            .ok_or(Error::InvalidArgument("range".into()))?;
         let sl = data
             .get(off as usize..end as usize)
-            .ok_or(Error::InvalidArgument("range"))?;
+            .ok_or(Error::InvalidArgument("range".into()))?;
         out.write_all(sl)?;
         Ok(())
     }

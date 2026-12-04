@@ -54,9 +54,10 @@ pub(super) fn read_header_and_check_len(file: &mut File, expected: ShardKey) -> 
     }
     let expected_len = HEADER_BYTES as u64 + meta.len;
     if file_len != expected_len {
-        return Err(Error::Corruption(format!(
-            "shard file length {file_len} disagrees with header length {expected_len}"
-        )));
+        return Err(Error::Corruption(
+            format!("shard file length {file_len} disagrees with header length {expected_len}")
+                .into(),
+        ));
     }
     Ok(meta)
 }

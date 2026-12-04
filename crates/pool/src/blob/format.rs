@@ -4,9 +4,6 @@ use volume::Address;
 
 pub const SCHEMA: &[u8] = b"native-blob-v2;cdc=16384/65536/262144;codec=zstd;shared-manifest=2\n";
 pub const MAX_BLOCK_CHUNKS: usize = 16;
-pub(crate) fn corrupt(message: &str) -> Error {
-    Error::Corruption(message.into())
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StageKind {
     Pending,
@@ -76,14 +73,14 @@ impl Stage {
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
         if !((b.len() == 61 && &b[..4] == b"NBS1") || (b.len() == 77 && &b[..4] == b"NBS2")) {
-            return Err(corrupt("invalid native stage format"));
+            return Err(Error::corruption("invalid native stage format"));
         }
         let kind = match b[4] {
             0 => StageKind::Pending,
             1 => StageKind::Prepared,
             2 => StageKind::Committed,
             3 => StageKind::Aborted,
-            _ => return Err(corrupt("invalid native stage kind")),
+            _ => return Err(Error::corruption("invalid native stage kind")),
         };
         let stage = Self {
             kind,
@@ -98,19 +95,19 @@ impl Stage {
             },
         };
         if stage.shared.is_some() && kind == StageKind::Pending {
-            return Err(corrupt("shared native stage cannot be pending"));
+            return Err(Error::corruption("shared native stage cannot be pending"));
         }
         if stage.epoch == 0
             || (stage.logical == 0) != (stage.chunks == 0)
             || stage.chunks > stage.logical
         {
-            return Err(corrupt("invalid native stage counters"));
+            return Err(Error::corruption("invalid native stage counters"));
         }
         if matches!(kind, StageKind::Prepared | StageKind::Committed)
             && stage.logical == 0
             && stage.hash != ChunkId::from_bytes(&[])
         {
-            return Err(corrupt("invalid empty stream digest"));
+            return Err(Error::corruption("invalid empty stream digest"));
         }
         Ok(stage)
     }
@@ -156,7 +153,9 @@ impl SharedManifest {
     }
     pub(crate) fn check_stage(&self, stage: &Stage) -> Result<()> {
         if *self != Self::from_stage(stage) {
-            return Err(corrupt("shared Manifest and stage dimensions differ"));
+            return Err(Error::corruption(
+                "shared Manifest and stage dimensions differ",
+            ));
         }
         Ok(())
     }
@@ -170,7 +169,7 @@ impl SharedManifest {
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != 49 || bytes[0] != 1 {
-            return Err(corrupt("invalid shared Manifest header"));
+            return Err(Error::corruption("invalid shared Manifest header"));
         }
         let value = Self {
             logical: model::binary::read_u64_be(&bytes[1..9])?,
@@ -181,7 +180,7 @@ impl SharedManifest {
             || value.chunks > value.logical
             || (value.logical == 0 && value.hash != ChunkId::from_bytes(&[]))
         {
-            return Err(corrupt("invalid shared Manifest dimensions"));
+            return Err(Error::corruption("invalid shared Manifest dimensions"));
         }
         Ok(value)
     }
@@ -210,7 +209,7 @@ impl Locator {
     }
     pub(crate) fn decode(dataset_id: DatasetId, handle: u64, b: &[u8]) -> Result<Self> {
         if b.len() != 66 || b[0] != 1 || handle == 0 {
-            return Err(corrupt("invalid native locator format"));
+            return Err(Error::corruption("invalid native locator format"));
         }
         let location = Self {
             dataset_id,
@@ -231,7 +230,7 @@ impl Locator {
             || u64::from(location.address.offset) + u64::from(location.stored_bytes)
                 > volume::SEGMENT_BYTES
         {
-            return Err(corrupt("invalid native locator bounds"));
+            return Err(Error::corruption("invalid native locator bounds"));
         }
         Ok(location)
     }
@@ -255,7 +254,7 @@ impl Block {
 
     pub fn encode(items: &[Item]) -> Result<Encoded<{ Self::MAX_ENCODED_BYTES }>> {
         if items.is_empty() || items.len() > MAX_BLOCK_CHUNKS {
-            return Err(corrupt("invalid Manifest block count"));
+            return Err(Error::corruption("invalid Manifest block count"));
         }
         let mut bytes = [0; Self::MAX_ENCODED_BYTES];
         let length = Self::encoded_len(items.len());
@@ -268,7 +267,7 @@ impl Block {
             .zip(items)
         {
             if item.handle == 0 || item.length == 0 || item.length as usize > cdc::MAX_BYTES {
-                return Err(corrupt("invalid Manifest chunk"));
+                return Err(Error::corruption("invalid Manifest chunk"));
             }
             entry[..8].copy_from_slice(&item.handle.to_be_bytes());
             entry[8..].copy_from_slice(&item.length.to_be_bytes());
@@ -282,7 +281,7 @@ impl Block {
             || b[1] as usize > MAX_BLOCK_CHUNKS
             || b.len() != 2 + usize::from(b[1]) * 12
         {
-            return Err(corrupt("invalid native Manifest block"));
+            return Err(Error::corruption("invalid native Manifest block"));
         }
         let mut block = Self {
             entries: [Item::default(); MAX_BLOCK_CHUNKS],
@@ -294,7 +293,7 @@ impl Block {
                 length: model::binary::read_u32_be(&entry[8..])?,
             };
             if item.handle == 0 || item.length == 0 || item.length as usize > cdc::MAX_BYTES {
-                return Err(corrupt("invalid native Manifest entry"));
+                return Err(Error::corruption("invalid native Manifest entry"));
             }
             block.entries[index] = item;
         }
@@ -309,11 +308,11 @@ impl Block {
 }
 pub(crate) fn handle(b: &[u8]) -> Result<u64> {
     if b.len() != 8 {
-        return Err(corrupt("invalid native handle record"));
+        return Err(Error::corruption("invalid native handle record"));
     }
     let value = model::binary::read_u64_be(b)?;
     if value == 0 {
-        return Err(corrupt("zero native handle"));
+        return Err(Error::corruption("zero native handle"));
     }
     Ok(value)
 }

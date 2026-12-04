@@ -78,7 +78,7 @@ fn resident_slice_matches_stream_boundaries_and_hashes_across_windows_and_fragme
     // Both slice and stream stop at the exact same failing callback.
     let bytes = vec![0; 4 * MAX_BYTES + 1];
     let (mut borrowed, mut streamed) = (Vec::new(), Vec::new());
-    let fail = || Error::InvalidArgument("injected chunk consumer failure");
+    let fail = || Error::InvalidArgument("injected chunk consumer failure".into());
     assert!(
         slice(&bytes, |c| {
             borrowed.push(c.len());

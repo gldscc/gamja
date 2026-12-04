@@ -96,7 +96,7 @@ impl PayloadIndex {
         };
         let FieldIndex::Numeric(map) = fidx else {
             return Err(Error::InvalidArgument(
-                "Range predicate requires Numeric payload field",
+                "Range predicate requires Numeric payload field".into(),
             ));
         };
         if empty_bounds(&lo, &hi) {
@@ -124,7 +124,7 @@ impl PayloadIndex {
         };
         let FieldIndex::Numeric(map) = fidx else {
             return Err(Error::InvalidArgument(
-                "Range predicate requires Numeric payload field",
+                "Range predicate requires Numeric payload field".into(),
             ));
         };
         if empty_bounds(&lo, &hi) {
@@ -139,7 +139,7 @@ impl PayloadIndex {
         };
         let FieldIndex::TagSet(map) = fidx else {
             return Err(Error::InvalidArgument(
-                "TagContainsAny predicate requires TagSet payload field",
+                "TagContainsAny predicate requires TagSet payload field".into(),
             ));
         };
         let mut acc = DocIdSet::empty();
@@ -160,7 +160,7 @@ impl PayloadIndex {
         };
         let FieldIndex::TagSet(map) = fidx else {
             return Err(Error::InvalidArgument(
-                "TagContainsAll predicate requires TagSet payload field",
+                "TagContainsAll predicate requires TagSet payload field".into(),
             ));
         };
         let mut lists: Vec<&[u32]> = Vec::with_capacity(tags.len());
@@ -290,7 +290,7 @@ impl PayloadIndex {
                 };
                 let FieldIndex::TagSet(map) = fidx else {
                     return Err(Error::InvalidArgument(
-                        "TagContainsAll predicate requires TagSet payload field",
+                        "TagContainsAll predicate requires TagSet payload field".into(),
                     ));
                 };
                 let mut lists: Vec<&[u32]> = Vec::with_capacity(tags.len());
@@ -384,7 +384,7 @@ fn lookup_eq_slice<'a>(fidx: &'a FieldIndex, value: &PayloadQueryValue) -> Resul
             Ok(map.get(tag).map_or(&[], Vec::as_slice))
         }
         _ => Err(Error::InvalidArgument(
-            "payload predicate value type does not match field type",
+            "payload predicate value type does not match field type".into(),
         )),
     }
 }

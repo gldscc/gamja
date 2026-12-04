@@ -1,11 +1,12 @@
 //! Borrow inline fields from one validated page. Point reads never retain ancestor pages.
 use super::{
     MAX_DEPTH, SortedValue,
-    codec::{self, Decoder, Header, corrupt},
+    codec::{self, Decoder, Header},
     node::{self, KeyRef, ValueRef},
     path::Bounds,
     simd,
 };
+use crate::Error;
 use crate::{
     Address, Result,
     page::{PageRead, VerifiedPage},
@@ -46,11 +47,11 @@ impl<'a> BranchPage<'a> {
     ) -> Result<Self> {
         let header = node::header(bytes)?;
         if header.kind != codec::BRANCH {
-            return Err(corrupt("expected branch page"));
+            return Err(Error::corruption("expected branch page"));
         }
         let dir = bytes
             .branch_directory()
-            .ok_or_else(|| corrupt("missing branch directory proof"))?;
+            .ok_or_else(|| Error::corruption("missing branch directory proof"))?;
         let body = &bytes.bytes()[codec::HEADER_BYTES..codec::HEADER_BYTES + header.used];
         let page = Self {
             body,
@@ -73,7 +74,7 @@ impl<'a> BranchPage<'a> {
             for index in 1..header.count {
                 let key = page.key(index)?;
                 if key.compare_key(reader, &previous)? != Ordering::Greater {
-                    return Err(corrupt("node keys are not strictly ordered"));
+                    return Err(Error::corruption("node keys are not strictly ordered"));
                 }
                 previous = key;
             }
@@ -122,14 +123,16 @@ impl<'a> LeafView<'a> {
     ) -> Result<Self> {
         let header = node::header(bytes)?;
         if header.kind != codec::LEAF {
-            return Err(corrupt("expected leaf page"));
+            return Err(Error::corruption("expected leaf page"));
         }
         let count = header.count;
         let tags_len = codec::leaf_tags_len(count);
         let kv_start = tags_len + 2 * count;
         let body = &bytes.bytes()[codec::HEADER_BYTES..codec::HEADER_BYTES + header.used];
         if body.len() < kv_start {
-            return Err(corrupt("leaf body shorter than tag/offset directory"));
+            return Err(Error::corruption(
+                "leaf body shorter than tag/offset directory",
+            ));
         }
         let view = Self {
             count,
@@ -152,7 +155,7 @@ impl<'a> LeafView<'a> {
             for index in 1..count {
                 let key = view.key(index)?;
                 if key.compare_key(reader, &previous)? != Ordering::Greater {
-                    return Err(corrupt("node keys are not strictly ordered"));
+                    return Err(Error::corruption("node keys are not strictly ordered"));
                 }
                 previous = key;
             }
@@ -222,13 +225,13 @@ pub(super) fn get<R: PageRead + ?Sized>(
     for depth in 0..MAX_DEPTH {
         codec::address(address)?;
         if ancestors[..depth].contains(&Some(address)) {
-            return Err(corrupt("tree depth limit or child-pointer cycle"));
+            return Err(Error::corruption("tree depth limit or child-pointer cycle"));
         }
         ancestors[depth] = Some(address);
         let bytes = reader.read_verified_page(address)?;
         let header = node::header(&bytes)?;
         if expected.is_some_and(|level| level != header.level) {
-            return Err(corrupt("child level does not follow parent"));
+            return Err(Error::corruption("child level does not follow parent"));
         }
         if header.kind == codec::LEAF {
             let leaf = LeafView::checked(reader, &bytes, &bounds)?;
@@ -259,7 +262,7 @@ pub(super) fn get<R: PageRead + ?Sized>(
         };
         expected = Some(branch.header.level - 1);
     }
-    Err(corrupt("tree depth limit or child-pointer cycle"))
+    Err(Error::corruption("tree depth limit or child-pointer cycle"))
 }
 
 struct Lookup {
@@ -293,7 +296,7 @@ pub(super) fn visit_sorted<R: PageRead + ?Sized>(
         let header = node::header(&bytes)?;
         // Valid children decrease a bounded level, which also rules out cycles.
         if job.level.is_some_and(|level| level != header.level) {
-            return Err(corrupt("child level does not follow parent"));
+            return Err(Error::corruption("child level does not follow parent"));
         }
         if header.kind == codec::LEAF {
             let leaf = LeafView::checked(reader, &bytes, &job.bounds)?;

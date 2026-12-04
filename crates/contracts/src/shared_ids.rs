@@ -14,7 +14,7 @@ macro_rules! define_hex_id {
 
             pub fn validate(self) -> model::Result<()> {
                 if self.0 == [0; 16] {
-                    return Err(model::Error::InvalidArgument($err));
+                    return Err(model::Error::InvalidArgument(std::borrow::Cow::Borrowed($err)));
                 }
                 Ok(())
             }

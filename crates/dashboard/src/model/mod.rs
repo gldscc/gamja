@@ -186,7 +186,7 @@ impl Snapshot {
             })
         {
             return Err(Error::InvalidArgument(
-                "dashboard text exceeds field bounds",
+                "dashboard text exceeds field bounds".into(),
             ));
         }
         let p = &self.performance;
@@ -222,9 +222,11 @@ impl Snapshot {
                     .is_some_and(|v| !v.is_finite() || !(0.0..=1.0).contains(&v))
             })
         {
-            return Err(Error::InvalidArgument("invalid dashboard measurement"));
+            return Err(Error::InvalidArgument(
+                "invalid dashboard measurement".into(),
+            ));
         }
-        let bytes = serde_json::to_vec(self).map_err(|e| Error::Backend(Box::new(e)))?;
+        let bytes = serde_json::to_vec(self).map_err(Error::backend)?;
         if bytes.len() > 60 * 1024 {
             return Err(Error::ResourceExhausted(
                 "dashboard snapshot exceeds60KiB".into(),

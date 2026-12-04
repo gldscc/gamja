@@ -197,13 +197,17 @@ pub struct SnapshotSchedule {
 impl SnapshotSchedule {
     pub fn validate(&self) -> Result<()> {
         if self.schedule_id.is_empty() || self.schedule_id.len() > 128 {
-            return Err(Error::InvalidArgument("invalid snapshot schedule_id"));
+            return Err(Error::InvalidArgument(
+                "invalid snapshot schedule_id".into(),
+            ));
         }
         if self.dataset.is_empty() || self.dataset.len() > 256 {
-            return Err(Error::InvalidArgument("invalid snapshot dataset"));
+            return Err(Error::InvalidArgument("invalid snapshot dataset".into()));
         }
         if self.interval_secs == 0 {
-            return Err(Error::InvalidArgument("snapshot interval_secs must be > 0"));
+            return Err(Error::InvalidArgument(
+                "snapshot interval_secs must be > 0".into(),
+            ));
         }
         Ok(())
     }
@@ -262,10 +266,12 @@ pub struct RestoreRequest {
 impl RestoreRequest {
     pub fn validate(&self) -> Result<()> {
         if self.backup_id.is_empty() || self.backup_id.len() > 128 {
-            return Err(Error::InvalidArgument("invalid restore backup_id"));
+            return Err(Error::InvalidArgument("invalid restore backup_id".into()));
         }
         if self.target_dataset.is_empty() || self.target_dataset.len() > 256 {
-            return Err(Error::InvalidArgument("invalid restore target_dataset"));
+            return Err(Error::InvalidArgument(
+                "invalid restore target_dataset".into(),
+            ));
         }
         Ok(())
     }
@@ -293,10 +299,12 @@ pub struct IlmRule {
 impl IlmRule {
     pub fn validate(&self) -> Result<()> {
         if self.id.is_empty() || self.id.len() > 128 {
-            return Err(Error::InvalidArgument("invalid ILM rule id"));
+            return Err(Error::InvalidArgument("invalid ILM rule id".into()));
         }
         if self.prefix.len() > 1024 {
-            return Err(Error::InvalidArgument("ILM rule prefix exceeds 1024 bytes"));
+            return Err(Error::InvalidArgument(
+                "ILM rule prefix exceeds 1024 bytes".into(),
+            ));
         }
         let days = match self.action {
             IlmAction::TransitionCold { after_days } | IlmAction::Expire { after_days } => {
@@ -304,7 +312,7 @@ impl IlmRule {
             }
         };
         if days == 0 {
-            return Err(Error::InvalidArgument("ILM after_days must be >= 1"));
+            return Err(Error::InvalidArgument("ILM after_days must be >= 1".into()));
         }
         Ok(())
     }
@@ -325,13 +333,15 @@ pub struct IlmPolicy {
 impl IlmPolicy {
     pub fn validate(&self) -> Result<()> {
         if self.policy_id.is_empty() || self.policy_id.len() > 128 {
-            return Err(Error::InvalidArgument("invalid ILM policy_id"));
+            return Err(Error::InvalidArgument("invalid ILM policy_id".into()));
         }
         if self.dataset.is_empty() || self.dataset.len() > 256 {
-            return Err(Error::InvalidArgument("invalid ILM dataset"));
+            return Err(Error::InvalidArgument("invalid ILM dataset".into()));
         }
         if self.rules.len() > 256 {
-            return Err(Error::InvalidArgument("ILM policy exceeds 256 rules"));
+            return Err(Error::InvalidArgument(
+                "ILM policy exceeds 256 rules".into(),
+            ));
         }
         for rule in &self.rules {
             rule.validate()?;
@@ -357,22 +367,22 @@ impl QuotaRule<Option<u64>> {
     pub fn validate(&self) -> Result<()> {
         if self.warn_at_pct == 0 || self.warn_at_pct > 100 {
             return Err(Error::InvalidArgument(
-                "quota warn_at_pct must be in 1..=100",
+                "quota warn_at_pct must be in 1..=100".into(),
             ));
         }
         if let (Some(soft), Some(hard)) = (self.soft_bytes, self.hard_bytes)
             && soft > hard
         {
             return Err(Error::InvalidArgument(
-                "quota soft_bytes cannot exceed hard_bytes",
+                "quota soft_bytes cannot exceed hard_bytes".into(),
             ));
         }
         if self.max_iops == Some(0) {
-            return Err(Error::InvalidArgument("quota max_iops must be >= 1"));
+            return Err(Error::InvalidArgument("quota max_iops must be >= 1".into()));
         }
         if self.max_bandwidth_bps == Some(0) {
             return Err(Error::InvalidArgument(
-                "quota max_bandwidth_bps must be >= 1",
+                "quota max_bandwidth_bps must be >= 1".into(),
             ));
         }
         Ok(())
@@ -384,12 +394,12 @@ impl QuotaRule<u64> {
     pub fn validate(&self) -> Result<()> {
         if self.soft_bytes > self.hard_bytes {
             return Err(Error::InvalidArgument(
-                "tenant quota soft_bytes cannot exceed hard_bytes",
+                "tenant quota soft_bytes cannot exceed hard_bytes".into(),
             ));
         }
         if self.warn_at_pct > 100 {
             return Err(Error::InvalidArgument(
-                "tenant quota warn_at_pct must be <= 100",
+                "tenant quota warn_at_pct must be <= 100".into(),
             ));
         }
         Ok(())
@@ -426,7 +436,7 @@ impl From<TenantQuotaWire> for TenantQuota {
 impl TenantQuota {
     pub fn validate(&self) -> Result<()> {
         if self.tenant_id.is_empty() || self.tenant_id.len() > 128 {
-            return Err(Error::InvalidArgument("invalid tenant_id"));
+            return Err(Error::InvalidArgument("invalid tenant_id".into()));
         }
         self.limits.validate()
     }

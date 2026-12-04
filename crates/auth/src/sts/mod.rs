@@ -107,7 +107,7 @@ impl Authority {
             || !(900..=3600).contains(&duration_seconds)
         {
             return Err(Error::InvalidArgument(
-                "invalid STS duration or role session name",
+                "invalid STS duration or role session name".into(),
             ));
         }
         validate_session_name(session_name)?;
@@ -270,7 +270,8 @@ impl Authority {
         let principal = issued.identity.principal(&issued.role_arn);
         if (self.quarantine.is_quarantined(&principal)
             || self.quarantine.is_quarantined(&issued.identity.subject))
-            && (!crate::quarantine::is_read_only_s3_action(action) || self.quarantine.block_reads())
+            && (!contracts::iam_actions::is_read_only_s3_action(action)
+                || self.quarantine.block_reads())
         {
             return Ok(false);
         }

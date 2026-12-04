@@ -10,7 +10,7 @@ pub struct UserObjects(pub Arc<dyn ObjectService>);
 fn user(dataset: DatasetId) -> Result<()> {
     if dataset == SYSTEM_DATASET {
         Err(Error::InvalidArgument(
-            "dataset is reserved for protocol state",
+            "dataset is reserved for protocol state".into(),
         ))
     } else {
         Ok(())
@@ -39,13 +39,13 @@ impl ObjectService for UserObjects {
 impl ObjectCloning for UserObjects {
     contracts::delegate_object_cloning!(self => self.0; domain_id, max_bytes);
     contracts::delegate_object_cloning!(
-        self, dataset => guard user(dataset) => self.0, "clone receiver unavailable";
+        self, dataset => guard user(dataset) => self.0, "clone receiver unavailable".into();
         clone_object,
     );
 }
 impl ObjectPublication for UserObjects {
     contracts::delegate_object_publication!(
-        self, dataset => guard user(dataset) => self.0, "publication receiver unavailable";
+        self, dataset => guard user(dataset) => self.0, "publication receiver unavailable".into();
         all,
     );
 }
@@ -72,7 +72,7 @@ impl ScopedObjects {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         {
-            return Err(Error::InvalidArgument("invalid protocol scope"));
+            return Err(Error::InvalidArgument("invalid protocol scope".into()));
         }
         Ok(Self {
             inner,
@@ -87,7 +87,7 @@ impl ScopedObjects {
     }
     fn key(&self, key: &str) -> Result<String> {
         if key.is_empty() || key.len() + self.prefix.len() > 4096 {
-            return Err(Error::InvalidArgument("invalid protocol object key"));
+            return Err(Error::InvalidArgument("invalid protocol object key".into()));
         }
         Ok(format!("{}{key}", self.prefix))
     }
@@ -170,7 +170,7 @@ impl ObjectService for ScopedObjects {
     fn list_objects(&self, d: DatasetId, p: &str, a: Option<&str>, n: usize) -> Result<ObjectPage> {
         self.dataset(d)?;
         if p.len() + self.prefix.len() > 4096 {
-            return Err(Error::InvalidArgument("invalid protocol prefix"));
+            return Err(Error::InvalidArgument("invalid protocol prefix".into()));
         }
         let prefix = format!("{}{p}", self.prefix);
         let after = a.map(|a| self.key(a)).transpose()?;
@@ -216,7 +216,7 @@ impl ObjectCloning for ScopedObjects {
         let object = self
             .inner
             .cloning()
-            .ok_or(Error::InvalidArgument("clone receiver unavailable"))?
+            .ok_or(Error::InvalidArgument("clone receiver unavailable".into()))?
             .clone_object(domain, &source, &self.key(target)?, condition, metadata)?;
         self.descriptor(object)
     }
@@ -226,7 +226,9 @@ impl ObjectPublication for ScopedObjects {
         let request = self.publication_request(r)?;
         self.inner
             .publication()
-            .ok_or(Error::InvalidArgument("publication receiver unavailable"))?
+            .ok_or(Error::InvalidArgument(
+                "publication receiver unavailable".into(),
+            ))?
             .lookup_publication(&request)?
             .map(|o| self.descriptor(o))
             .transpose()
@@ -236,7 +238,9 @@ impl ObjectPublication for ScopedObjects {
         self.descriptor(
             self.inner
                 .publication()
-                .ok_or(Error::InvalidArgument("publication receiver unavailable"))?
+                .ok_or(Error::InvalidArgument(
+                    "publication receiver unavailable".into(),
+                ))?
                 .put_object_once(&request, input)?,
         )
     }
@@ -244,7 +248,7 @@ impl ObjectPublication for ScopedObjects {
 
 impl contracts::frames::VerifiedFrameSource for UserObjects {
     contracts::delegate_verified_frame_source!(
-        self, dataset => guard user(dataset) => self.0, "verified receiver unavailable"
+        self, dataset => guard user(dataset) => self.0, "verified receiver unavailable".into()
     );
 }
 impl contracts::frames::VerifiedFrameSource for ScopedObjects {
@@ -260,7 +264,9 @@ impl contracts::frames::VerifiedFrameSource for ScopedObjects {
         object.key = self.key(&o.key)?;
         self.inner
             .verified_frames(&object)
-            .ok_or(Error::InvalidArgument("verified receiver unavailable"))?
+            .ok_or(Error::InvalidArgument(
+                "verified receiver unavailable".into(),
+            ))?
             .get_range_frames(&object, p, n, sink)
     }
 }

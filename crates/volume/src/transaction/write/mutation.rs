@@ -12,7 +12,9 @@ impl Transaction<'_> {
         let bytes = key
             .len()
             .checked_add(value.len())
-            .ok_or(Error::InvalidArgument("raw mutation length overflow"))?;
+            .ok_or(Error::InvalidArgument(
+                "raw mutation length overflow".into(),
+            ))?;
         self.run(bytes, |transaction| {
             transaction.overlay.set(transaction.inner, key, Some(value))
         })

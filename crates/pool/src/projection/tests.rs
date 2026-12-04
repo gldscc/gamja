@@ -837,3 +837,84 @@ fn projection_ref_binary_codec_roundtrips_and_rejects_corrupt_or_legacy_json() -
     }
     Ok(())
 }
+
+/// The real pool `ProjectionStore` reports POSIX outcomes as typed
+/// `FilesError` sentinels, so the NFS status authority sees EXIST, NOTEMPTY,
+/// NOTDIR and ISDIR instead of a retryable conflict (`NFS4ERR_DELAY`) or INVAL.
+#[test]
+fn projected_posix_outcomes_reach_files_port_as_typed_errors() -> Result<()> {
+    use contracts::{
+        files::{FileKind, FileSetAttributes, FilesError, FilesIoPort, FilesMetaPort},
+        unified_view::ProjectedFilesAdapter,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(dir.path().join("posix.img"), 128 << 20, Limits::default())?;
+    let proj = pool.projection_store();
+    let src_span = prepare_span(&pool, DatasetId(11), 0x51, 0, b"payload")?;
+    let id = ProjectionId::parse("posix-view")?;
+    proj.create_projection(&mount_spec(
+        "posix-view",
+        "/posix",
+        ProjectionMode::CowBranchOverlay {
+            branch_id: BranchId::parse("exp/posix")?,
+        },
+        false,
+        vec![entry("dataset/file.bin", 7, vec![src_span])],
+    ))?;
+    let files = ProjectedFilesAdapter::new(Arc::new(proj.clone()), id.clone(), "alice", vec![]);
+    let attrs = FileSetAttributes::default();
+    let dataset = files.lookup(1, "dataset")?;
+    let file = files.lookup(dataset, "file.bin")?;
+
+    // mkdir d; mkdir d -> EEXIST (was a free-text Conflict -> NFS4ERR_DELAY).
+    let d = files.create(1, "d", FileKind::Directory, &attrs, None)?;
+    assert_eq!(
+        files.create(1, "d", FileKind::Directory, &attrs, None),
+        Err(FilesError::Exists)
+    );
+    assert_eq!(
+        files.create(1, "d", FileKind::File, &attrs, None),
+        Err(FilesError::Exists)
+    );
+
+    // rmdir and rename onto a non-empty directory -> ENOTEMPTY.
+    files.create(d, "inner", FileKind::File, &attrs, None)?;
+    assert_eq!(files.remove(1, "d"), Err(FilesError::NotEmpty));
+    files.create(1, "e", FileKind::Directory, &attrs, None)?;
+    assert_eq!(files.rename(1, "e", 1, "d"), Err(FilesError::NotEmpty));
+
+    // A regular file used as a directory -> ENOTDIR on every path.
+    assert_eq!(files.lookup(file, "x"), Err(FilesError::NotDirectory));
+    assert_eq!(
+        files.create(file, "x", FileKind::File, &attrs, None),
+        Err(FilesError::NotDirectory)
+    );
+    assert_eq!(files.remove(file, "x"), Err(FilesError::NotDirectory));
+    assert_eq!(
+        files.rename(file, "x", 1, "y"),
+        Err(FilesError::NotDirectory)
+    );
+    assert_eq!(
+        files.rename(1, "e", dataset, "file.bin"),
+        Err(FilesError::NotDirectory)
+    );
+
+    // A directory used as a file -> EISDIR (RFC 7530 §16.23 READ of a directory).
+    let mut buf = [0u8; 8];
+    assert_eq!(files.read(d, 0, &mut buf), Err(FilesError::IsDirectory));
+    assert_eq!(files.write(d, 0, b"x"), Err(FilesError::IsDirectory));
+    files.create(1, "f", FileKind::File, &attrs, None)?;
+    assert_eq!(files.rename(1, "f", 1, "e"), Err(FilesError::IsDirectory));
+
+    // The typed variants travel through the shared model::Error codec unchanged.
+    for posix in [
+        FilesError::Exists,
+        FilesError::NotEmpty,
+        FilesError::NotDirectory,
+        FilesError::IsDirectory,
+    ] {
+        assert_eq!(FilesError::from(Error::from(posix.clone())), posix);
+    }
+    Ok(())
+}

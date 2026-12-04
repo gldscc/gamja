@@ -25,24 +25,32 @@ fn validate_hierarchy_metadata(
     if let Some(zone) = zone
         && (zone.is_empty() || zone.len() > 128)
     {
-        return Err(Error::InvalidArgument("invalid node zone metadata"));
+        return Err(Error::InvalidArgument("invalid node zone metadata".into()));
     }
     if let Some(media) = media_class
         && (media.is_empty() || media.len() > 64)
     {
-        return Err(Error::InvalidArgument("invalid node media_class metadata"));
+        return Err(Error::InvalidArgument(
+            "invalid node media_class metadata".into(),
+        ));
     }
     if let Some(tier) = tier_role
         && (tier.is_empty() || tier.len() > 64)
     {
-        return Err(Error::InvalidArgument("invalid node tier_role metadata"));
+        return Err(Error::InvalidArgument(
+            "invalid node tier_role metadata".into(),
+        ));
     }
     if labels.len() > 64 {
-        return Err(Error::InvalidArgument("node labels exceed 64 entries"));
+        return Err(Error::InvalidArgument(
+            "node labels exceed 64 entries".into(),
+        ));
     }
     for (k, v) in labels {
         if k.is_empty() || k.len() > 128 || v.len() > 256 {
-            return Err(Error::InvalidArgument("invalid node label key or value"));
+            return Err(Error::InvalidArgument(
+                "invalid node label key or value".into(),
+            ));
         }
     }
     Ok(())
@@ -87,7 +95,9 @@ impl AgentRecord {
             || self.rpc_addr.len() > 256
             || self.rack.len() > 128
         {
-            return Err(Error::InvalidArgument("invalid agent topology record"));
+            return Err(Error::InvalidArgument(
+                "invalid agent topology record".into(),
+            ));
         }
         validate_hierarchy_metadata(
             self.zone.as_deref(),
@@ -121,7 +131,7 @@ impl ReplicaGroupRecord {
         self.term.validate()?;
         if self.members.is_empty() || self.members.len() > MAX_REPLICAS_PER_GROUP {
             return Err(Error::InvalidArgument(
-                "replica group member count out of bounds",
+                "replica group member count out of bounds".into(),
             ));
         }
         for member in &self.members {
@@ -129,7 +139,7 @@ impl ReplicaGroupRecord {
         }
         if !self.members.contains(&self.leader_replica) {
             return Err(Error::InvalidArgument(
-                "replica group leader must be listed in members",
+                "replica group leader must be listed in members".into(),
             ));
         }
         if let Some(erasure) = self.erasure {
@@ -152,7 +162,7 @@ impl DiscoverRequest {
     pub fn validate(&self) -> Result<()> {
         if self.wait_timeout_ms > MAX_DISCOVER_WAIT_MS {
             return Err(Error::InvalidArgument(
-                "discover wait_timeout_ms exceeds 15s bound",
+                "discover wait_timeout_ms exceeds 15s bound".into(),
             ));
         }
         Ok(())
@@ -198,7 +208,9 @@ impl HeartbeatRequest {
         self.status.replica_id.validate()?;
         validate_node_id(&self.status.node_id)?;
         if self.status.rpc_addr.is_empty() || self.status.rpc_addr.len() > 256 {
-            return Err(Error::InvalidArgument("invalid agent heartbeat rpc_addr"));
+            return Err(Error::InvalidArgument(
+                "invalid agent heartbeat rpc_addr".into(),
+            ));
         }
         validate_hierarchy_metadata(
             self.zone.as_deref(),
@@ -310,7 +322,7 @@ impl TopologyDelta {
     pub fn validate(&self) -> Result<()> {
         if self.to_revision < self.from_revision {
             return Err(Error::InvalidArgument(
-                "topology delta to_revision must be >= from_revision",
+                "topology delta to_revision must be >= from_revision".into(),
             ));
         }
         for agent in &self.upserted_agents {
@@ -347,12 +359,12 @@ impl WatchTopologyDeltaRequest {
     pub fn validate(&self) -> Result<()> {
         if self.wait_timeout_ms > MAX_DISCOVER_WAIT_MS {
             return Err(Error::InvalidArgument(
-                "topology delta wait_timeout_ms exceeds 15s bound",
+                "topology delta wait_timeout_ms exceeds 15s bound".into(),
             ));
         }
         if self.max_delta_entries == Some(0) {
             return Err(Error::InvalidArgument(
-                "topology delta max_delta_entries must be >= 1",
+                "topology delta max_delta_entries must be >= 1".into(),
             ));
         }
         Ok(())
@@ -393,7 +405,7 @@ impl AggregatedLivenessReport {
         let total = self.dead_nodes.len() + self.alive_nodes.len() + self.degraded_nodes.len();
         if total > MAX_LIVENESS_NODES {
             return Err(Error::InvalidArgument(
-                "aggregated liveness report exceeds node cap",
+                "aggregated liveness report exceeds node cap".into(),
             ));
         }
         for node in self
@@ -432,7 +444,7 @@ pub struct PlacementPolicyRecord {
 impl PlacementPolicyRecord {
     pub fn validate(&self) -> Result<()> {
         if self.policy_id.is_empty() || self.policy_id.len() > 128 {
-            return Err(Error::InvalidArgument("invalid placement policy_id"));
+            return Err(Error::InvalidArgument("invalid placement policy_id".into()));
         }
         if let ErasurePolicy::Manual(scheme) = self.erasure_policy {
             scheme.validate()?;
@@ -441,28 +453,28 @@ impl PlacementPolicyRecord {
             && (replicas == 0 || replicas > MAX_REPLICAS_PER_GROUP)
         {
             return Err(Error::InvalidArgument(
-                "placement policy tier1_replicas outside 1..=MAX_REPLICAS_PER_GROUP",
+                "placement policy tier1_replicas outside 1..=MAX_REPLICAS_PER_GROUP".into(),
             ));
         }
         if let Some(domain) = &self.failure_domain
             && (domain.is_empty() || domain.len() > 64)
         {
             return Err(Error::InvalidArgument(
-                "invalid placement policy failure_domain",
+                "invalid placement policy failure_domain".into(),
             ));
         }
         if let Some(zone) = &self.required_zone
             && (zone.is_empty() || zone.len() > 128)
         {
             return Err(Error::InvalidArgument(
-                "invalid placement policy required_zone",
+                "invalid placement policy required_zone".into(),
             ));
         }
         if let Some(media) = &self.preferred_media_class
             && (media.is_empty() || media.len() > 64)
         {
             return Err(Error::InvalidArgument(
-                "invalid placement policy preferred_media_class",
+                "invalid placement policy preferred_media_class".into(),
             ));
         }
         Ok(())
@@ -491,12 +503,12 @@ impl DrainNodeRequest {
         validate_node_id(&self.target_node_id)?;
         if self.timeout_ms == 0 || self.timeout_ms > MAX_DRAIN_NODE_TIMEOUT_MS {
             return Err(Error::InvalidArgument(
-                "drain node timeout_ms outside allowed bounds",
+                "drain node timeout_ms outside allowed bounds".into(),
             ));
         }
         if self.reason.len() > MAX_AGENT_REASON_BYTES {
             return Err(Error::InvalidArgument(
-                "drain node reason exceeds maximum length",
+                "drain node reason exceeds maximum length".into(),
             ));
         }
         Ok(())

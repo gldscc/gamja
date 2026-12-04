@@ -111,7 +111,7 @@ pub(crate) fn encode_san_extension(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
         {
-            return Err(Error::InvalidArgument("invalid DNS SAN entry"));
+            return Err(Error::InvalidArgument("invalid DNS SAN entry".into()));
         }
         if !seen_dns.contains(dns) {
             // dNSName [2] IMPLICIT IA5String

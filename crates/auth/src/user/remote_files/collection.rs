@@ -1,10 +1,6 @@
 //! `CollectionStorage` implementation for [`super::RemoteFilesStorage`].
 
-use super::{
-    RemoteFilesStorage,
-    io::{map_files_error, to_node},
-    policy::RemoteFilesPolicy,
-};
+use super::{RemoteFilesStorage, io::to_node, policy::RemoteFilesPolicy};
 use crate::user::storage::{Collection, CollectionStorage, MoveOutcome, Node};
 use contracts::files::{
     EntryCondition, FileAttributes, TreeEditKind, TreeEditRequest, TreeEntrySpec,
@@ -33,35 +29,32 @@ impl<P: RemoteFilesPolicy> RemoteFilesStorage<P> {
             let target_cond = a.target_condition(edit.target, edit.target_version)?;
             let (from, name) = a.parent(edit.source)?;
             let (to, target) = a.parent(edit.target)?;
-            let attrs = a
-                .files
-                .tree_edit(
-                    &TreeEditRequest {
-                        kind,
-                        source: TreeEntrySpec {
-                            parent: from,
-                            name,
-                            condition: EntryCondition::Version {
-                                inode: source.inode,
-                                generation: source.generation,
-                                change: source.change,
-                            },
-                        },
-                        target: TreeEntrySpec {
-                            parent: to,
-                            name: target.clone(),
-                            condition: target_cond,
-                        },
-                        epoch: edit.epoch,
-                        recursive: if matches!(kind, TreeEditKind::MoveTree) {
-                            true
-                        } else {
-                            edit.recursive
+            let attrs = a.files.tree_edit(
+                &TreeEditRequest {
+                    kind,
+                    source: TreeEntrySpec {
+                        parent: from,
+                        name,
+                        condition: EntryCondition::Version {
+                            inode: source.inode,
+                            generation: source.generation,
+                            change: source.change,
                         },
                     },
-                    cancel,
-                )
-                .map_err(map_files_error)?;
+                    target: TreeEntrySpec {
+                        parent: to,
+                        name: target.clone(),
+                        condition: target_cond,
+                    },
+                    epoch: edit.epoch,
+                    recursive: if matches!(kind, TreeEditKind::MoveTree) {
+                        true
+                    } else {
+                        edit.recursive
+                    },
+                },
+                cancel,
+            )?;
             Ok((target, attrs))
         })
     }
@@ -69,9 +62,7 @@ impl<P: RemoteFilesPolicy> RemoteFilesStorage<P> {
 
 impl<P: RemoteFilesPolicy> CollectionStorage for RemoteFilesStorage<P> {
     fn tree_epoch(&self, share: &str) -> Result<u64> {
-        self.with_share(share, |a, _, _| {
-            a.files.tree_epoch().map_err(map_files_error)
-        })
+        self.with_share(share, |a, _, _| a.files.tree_epoch().map_err(Error::from))
     }
 
     fn copy_collection(&self, edit: Collection<'_>, cancel: &AtomicBool) -> Result<Node> {

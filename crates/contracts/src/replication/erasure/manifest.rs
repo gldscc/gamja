@@ -58,27 +58,27 @@ impl StripeManifest {
     pub fn validate(&self) -> Result<()> {
         if self.version != Self::VERSION {
             return Err(Error::InvalidArgument(
-                "unsupported stripe manifest version",
+                "unsupported stripe manifest version".into(),
             ));
         }
         self.segment.validate()?;
         self.group.validate()?;
         if self.manifest_epoch == 0 {
             return Err(Error::InvalidArgument(
-                "stripe manifest epoch must be nonzero",
+                "stripe manifest epoch must be nonzero".into(),
             ));
         }
         self.scheme.validate()?;
         let expected_shard_bytes = self.scheme.shard_bytes_for(self.segment_bytes)?;
         if self.shard_bytes != expected_shard_bytes {
             return Err(Error::InvalidArgument(
-                "stripe manifest shard_bytes disagrees with segment_bytes and scheme",
+                "stripe manifest shard_bytes disagrees with segment_bytes and scheme".into(),
             ));
         }
         let total = self.scheme.total_shards();
         if self.shards.len() != total {
             return Err(Error::InvalidArgument(
-                "stripe manifest shard placement count differs from erasure scheme",
+                "stripe manifest shard placement count differs from erasure scheme".into(),
             ));
         }
         let mut seen_replicas = BTreeSet::new();
@@ -86,23 +86,23 @@ impl StripeManifest {
         for (expected_idx, placement) in self.shards.iter().enumerate() {
             if usize::from(placement.shard_index) != expected_idx {
                 return Err(Error::InvalidArgument(
-                    "stripe manifest shard indices must be contiguous 0..total_shards",
+                    "stripe manifest shard indices must be contiguous 0..total_shards".into(),
                 ));
             }
             placement.replica.validate()?;
             if !valid_domain_id(&placement.node) {
                 return Err(Error::InvalidArgument(
-                    "invalid failure-domain node identifier in stripe manifest",
+                    "invalid failure-domain node identifier in stripe manifest".into(),
                 ));
             }
             if !seen_replicas.insert(placement.replica) {
                 return Err(Error::InvalidArgument(
-                    "stripe manifest places multiple shards on the same replica",
+                    "stripe manifest places multiple shards on the same replica".into(),
                 ));
             }
             if !seen_nodes.insert(placement.node.as_str()) {
                 return Err(Error::InvalidArgument(
-                    "stripe manifest places multiple shards on the same failure-domain node",
+                    "stripe manifest places multiple shards on the same failure-domain node".into(),
                 ));
             }
         }
@@ -115,7 +115,7 @@ impl StripeManifest {
             .shards
             .get(usize::from(shard_index))
             .ok_or(Error::InvalidArgument(
-                "shard_index out of bounds for manifest",
+                "shard_index out of bounds for manifest".into(),
             ))?;
         Ok(ShardMeta {
             key: ShardKey {

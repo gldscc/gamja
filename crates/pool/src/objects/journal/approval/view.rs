@@ -1,5 +1,5 @@
 //! Snapshot-relative projection of acknowledged S3 versions.
-use super::{Pool, describe, entry};
+use super::{Pool, describe};
 use crate::{
     approval::slot_window::{
         LANES, SlotEntry, SlotWindow, lane_of, record_lane_reader, resolve_lane_cuts,
@@ -165,7 +165,7 @@ impl View {
         let (snapshot, selected) = self.capture(pool, dataset, key)?;
         if let Some(row) = selected {
             if !matches!(row.object.reference, ObjectReference::Blob(_)) {
-                return Err(entry::corrupt("S3 projection has no Blob identity"));
+                return Err(Error::corruption("S3 projection has no Blob identity"));
             }
             let retained = row.object.key.capacity()
                 + row.object.application_metadata.capacity()
@@ -213,7 +213,7 @@ impl View {
         }
         let ObjectReference::Blob(receipt) = &object.reference else {
             return Err(Error::InvalidArgument(
-                "object reference belongs to another backend",
+                "object reference belongs to another backend".into(),
             ));
         };
         if object.dataset_id != receipt.dataset_id
@@ -225,7 +225,7 @@ impl View {
         let end = offset
             .checked_add(length)
             .filter(|&end| end <= object.size)
-            .ok_or(Error::InvalidArgument("read range exceeds object"))?;
+            .ok_or(Error::InvalidArgument("read range exceeds object".into()))?;
         let (snapshot, selected) = self.slots.snapshot_and_read(
             || None,
             |slots| {
@@ -385,7 +385,7 @@ impl ReadBody for ApprovedReadBody {
         let end = offset
             .checked_add(length)
             .filter(|&end| end <= self.row.object.size)
-            .ok_or(Error::InvalidArgument("read range exceeds object"))?;
+            .ok_or(Error::InvalidArgument("read range exceeds object".into()))?;
         read_installed(&self.store, &self.row, &self.snapshot, offset..end, output)
     }
 
@@ -402,7 +402,7 @@ fn read_installed(
     output: &mut dyn Write,
 ) -> Result<()> {
     let ObjectReference::Blob(receipt) = &row.object.reference else {
-        return Err(entry::corrupt("S3 projection has no Blob identity"));
+        return Err(Error::corruption("S3 projection has no Blob identity"));
     };
     if range.start == range.end {
         return Ok(());
@@ -416,11 +416,11 @@ fn read_installed(
         |offset, bytes| {
             let base = row
                 .stored
-                .ok_or_else(|| entry::corrupt("missing S3 frame address"))?;
+                .ok_or_else(|| Error::corruption("missing S3 frame address"))?;
             let offset = u32::try_from(offset)
                 .ok()
                 .and_then(|offset| base.offset.checked_add(offset))
-                .ok_or_else(|| entry::corrupt("S3 frame offset overflow"))?;
+                .ok_or_else(|| Error::corruption("S3 frame offset overflow"))?;
             snapshot.read_bytes(Address { offset, ..base }, bytes)
         },
         output,

@@ -68,20 +68,20 @@ impl OfflinePool {
     ) -> Result<T> {
         let [path] = paths else {
             return Err(Error::InvalidArgument(
-                "owner rebase requires a single member",
+                "owner rebase requires a single member".into(),
             ));
         };
         if path.file_name() != Some(OsStr::new("pool.img"))
             || !fs::symlink_metadata(path)?.is_file()
         {
             return Err(Error::InvalidArgument(
-                "owner rebase requires the copied pool.img",
+                "owner rebase requires the copied pool.img".into(),
             ));
         }
         let image = path.canonicalize()?;
-        let parent = image
-            .parent()
-            .ok_or(Error::InvalidArgument("owner copy has no parent directory"))?;
+        let parent = image.parent().ok_or(Error::InvalidArgument(
+            "owner copy has no parent directory".into(),
+        ))?;
         let pool = Self::open_for_object_owner_transfer(
             std::slice::from_ref(&image),
             approval_dir,
@@ -116,7 +116,7 @@ impl OfflinePool {
         let dst_anchor = destination.path.join("pool.img.store-approval");
         let limits = self.store.limits().clone();
         let mut instance = [0; 16];
-        getrandom::fill(&mut instance).map_err(|error| Error::Backend(Box::new(error)))?;
+        getrandom::fill(&mut instance).map_err(Error::backend)?;
         if instance == [0; 16]
             || instance == self.id()
             || instance == self.object_store_instance()?
@@ -173,12 +173,12 @@ fn open_dedicated_store(
 ) -> Result<std::sync::Arc<volume::Store>> {
     let [path] = paths else {
         return Err(Error::InvalidArgument(
-            "owner copy requires a single member",
+            "owner copy requires a single member".into(),
         ));
     };
     if !fs::metadata(path)?.is_file() {
         return Err(Error::InvalidArgument(
-            "owner copy requires a regular image",
+            "owner copy requires a regular image".into(),
         ));
     }
     let store = Pool::open_store(open(paths)?, limits)?;
@@ -283,7 +283,7 @@ fn require_dedicated(store: &volume::Store) -> Result<()> {
         || crate::block::has_owner_records(store)?
     {
         return Err(Error::InvalidArgument(
-            "owner copy requires a dedicated COW S3 Pool",
+            "owner copy requires a dedicated COW S3 Pool".into(),
         ));
     }
     Ok(())
@@ -302,7 +302,7 @@ impl NewDestination {
             .unwrap_or(Path::new("."))
             .canonicalize()?;
         let name = path.file_name().ok_or(Error::InvalidArgument(
-            "missing object owner destination directory",
+            "missing object owner destination directory".into(),
         ))?;
         let path = parent.join(name);
         private_dir(&path)?;

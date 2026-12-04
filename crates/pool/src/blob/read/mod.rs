@@ -46,7 +46,7 @@ fn range_end(receipt: &PreparedReceipt, offset: u64, length: u64) -> Result<u64>
     offset
         .checked_add(length)
         .filter(|end| *end <= receipt.logical_bytes)
-        .ok_or(Error::InvalidArgument("invalid native Blob range"))
+        .ok_or(Error::InvalidArgument("invalid native Blob range".into()))
 }
 
 impl ChunkReader {
@@ -57,7 +57,7 @@ impl ChunkReader {
             || location.logical_bytes == 0
             || location.logical_bytes as usize > model::cdc::MAX_BYTES
         {
-            return Err(format::corrupt("native chunk exceeds bounded length"));
+            return Err(Error::corruption("native chunk exceeds bounded length"));
         }
         if stored > self.encoded.capacity() {
             let capacity = stored.next_power_of_two().min(model::cdc::MAX_BYTES);
@@ -71,7 +71,7 @@ impl ChunkReader {
             location.logical_bytes as usize,
         )?;
         if ChunkId::from_bytes(raw) != location.hash {
-            return Err(format::corrupt("native chunk digest mismatch"));
+            return Err(Error::corruption("native chunk digest mismatch"));
         }
         Ok(raw)
     }
@@ -91,7 +91,7 @@ impl NativeBlob {
     fn check_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
         if !snapshot.belongs_to(self.store()) {
             return Err(Error::InvalidArgument(
-                "Blob snapshot belongs to another native owner",
+                "Blob snapshot belongs to another native owner".into(),
             ));
         }
         Ok(())
@@ -175,20 +175,20 @@ impl NativeBlob {
         while position < end {
             let entry = cursor
                 .next_chunk()?
-                .ok_or_else(|| format::corrupt("native Manifest ended before requested range"))?;
+                .ok_or_else(|| Error::corruption("native Manifest ended before requested range"))?;
             let chunk_end = entry.logical_offset + u64::from(entry.logical_bytes);
             if chunk_end <= offset {
                 continue;
             }
             if entry.logical_offset > position {
-                return Err(format::corrupt("native Manifest has a range gap"));
+                return Err(Error::corruption("native Manifest has a range gap"));
             }
             let location = cursor.locator(entry.handle)?;
             if location.logical_bytes != entry.logical_bytes {
-                return Err(format::corrupt("Manifest and locator lengths differ"));
+                return Err(Error::corruption("Manifest and locator lengths differ"));
             }
             if u64::from(location.logical_bytes) > receipt.logical_bytes {
-                return Err(format::corrupt("native chunk exceeds object length"));
+                return Err(Error::corruption("native chunk exceeds object length"));
             }
             if location.codec == compression::ZSTD && memory.bytes() < READ_BYTES {
                 // Admit the decoder and its output before either can allocate.

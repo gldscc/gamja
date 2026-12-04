@@ -22,10 +22,10 @@ impl Authority {
         after: &str,
     ) -> Result<String> {
         if after.len() > 4096 {
-            return Err(Error::InvalidArgument("cursor exceeds4KiB"));
+            return Err(Error::InvalidArgument("cursor exceeds4KiB".into()));
         }
         let mut nonce = [0; 12];
-        getrandom::fill(&mut nonce).map_err(|e| Error::Backend(Box::new(e)))?;
+        getrandom::fill(&mut nonce).map_err(Error::backend)?;
         let mut bytes = vec![0; PAYLOAD];
         bytes[..2].copy_from_slice(&(after.len() as u16).to_be_bytes());
         bytes[2..2 + after.len()].copy_from_slice(after.as_bytes());
@@ -49,17 +49,17 @@ impl Authority {
         token: &str,
     ) -> Result<String> {
         if token.len() > 5600 {
-            return Err(Error::InvalidArgument("invalid catalog cursor"));
+            return Err(Error::InvalidArgument("invalid catalog cursor".into()));
         }
         let mut bytes = URL_SAFE_NO_PAD
             .decode(
                 token
                     .strip_prefix("c1.")
-                    .ok_or(Error::InvalidArgument("invalid catalog cursor"))?,
+                    .ok_or(Error::InvalidArgument("invalid catalog cursor".into()))?,
             )
-            .map_err(|_| Error::InvalidArgument("invalid catalog cursor"))?;
+            .map_err(|_| Error::InvalidArgument("invalid catalog cursor".into()))?;
         if bytes.len() != 12 + PAYLOAD + 16 {
-            return Err(Error::InvalidArgument("invalid catalog cursor size"));
+            return Err(Error::InvalidArgument("invalid catalog cursor size".into()));
         }
         let nonce = Nonce::assume_unique_for_key(model::binary::read_bytes(&bytes[..12])?);
         let plain = self
@@ -69,13 +69,15 @@ impl Authority {
                 Aad::from(format!("{bucket}\0{prefix}\0{revision}")),
                 &mut bytes[12..],
             )
-            .map_err(|_| Error::InvalidArgument("catalog cursor expired or scope changed"))?;
+            .map_err(|_| {
+                Error::InvalidArgument("catalog cursor expired or scope changed".into())
+            })?;
         let length = model::binary::read_u16_be(&plain[..2])? as usize;
         if length > 4096 {
-            return Err(Error::InvalidArgument("invalid cursor payload"));
+            return Err(Error::InvalidArgument("invalid cursor payload".into()));
         }
         std::str::from_utf8(&plain[2..2 + length])
             .map(str::to_owned)
-            .map_err(|_| Error::InvalidArgument("invalid cursor encoding"))
+            .map_err(|_| Error::InvalidArgument("invalid cursor encoding".into()))
     }
 }

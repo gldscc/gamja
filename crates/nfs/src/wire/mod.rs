@@ -1,5 +1,6 @@
 //! Bounded XDR and NFSv4.0 constants (RFC 7530).
 pub mod attributes;
+mod status;
 use std::fmt;
 
 pub const OK: u32 = 0;

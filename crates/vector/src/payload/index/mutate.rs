@@ -30,12 +30,14 @@ impl PayloadIndex {
     ) -> Result<()> {
         let name = name.into();
         if name.is_empty() {
-            return Err(Error::InvalidArgument("payload field name cannot be empty"));
+            return Err(Error::InvalidArgument(
+                "payload field name cannot be empty".into(),
+            ));
         }
         if let Some(existing) = self.fields.get(name.as_str()) {
             if existing.field_type() != field_type {
                 return Err(Error::InvalidArgument(
-                    "payload field already defined with different type",
+                    "payload field already defined with different type".into(),
                 ));
             }
             return Ok(());
@@ -52,19 +54,21 @@ impl PayloadIndex {
 
         for (field_name, value) in attrs {
             if field_name.is_empty() {
-                return Err(Error::InvalidArgument("payload field name cannot be empty"));
+                return Err(Error::InvalidArgument(
+                    "payload field name cannot be empty".into(),
+                ));
             }
             let ftype = value.field_type();
             if seen_fields.insert(field_name, ftype).is_some() {
                 return Err(Error::InvalidArgument(
-                    "duplicate payload field in upsert_doc",
+                    "duplicate payload field in upsert_doc".into(),
                 ));
             }
             if let Some(existing) = self.fields.get(*field_name)
                 && existing.field_type() != ftype
             {
                 return Err(Error::InvalidArgument(
-                    "payload value type mismatch against field schema",
+                    "payload value type mismatch against field schema".into(),
                 ));
             }
             let clean_val = match value {
@@ -146,7 +150,7 @@ fn insert_field_posting(fidx: &mut FieldIndex, doc_id: u32, val: &PayloadValue) 
             }
             Ok(())
         }
-        _ => Err(Error::InvalidArgument("payload field type mismatch")),
+        _ => Err(Error::InvalidArgument("payload field type mismatch".into())),
     }
 }
 

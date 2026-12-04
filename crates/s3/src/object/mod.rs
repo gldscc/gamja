@@ -21,10 +21,10 @@ pub fn console_upload_metadata(content_type: &str) -> model::Result<Vec<u8>> {
         || !content_type.contains('/')
         || content_type.chars().any(char::is_control)
     {
-        return Err(model::Error::InvalidArgument("invalid content type"));
+        return Err(model::Error::InvalidArgument("invalid content type".into()));
     }
     let mut tag = [0; 16];
-    getrandom::fill(&mut tag).map_err(|e| model::Error::Backend(Box::new(e)))?;
+    getrandom::fill(&mut tag).map_err(model::Error::backend)?;
     let attributes = ObjectMeta {
         version: contracts::object_meta::S3_METADATA_VERSION,
         etag: format!("v1-web-{}", hex::encode(tag)),
@@ -34,13 +34,13 @@ pub fn console_upload_metadata(content_type: &str) -> model::Result<Vec<u8>> {
         modified: now(),
         checksums: Default::default(),
     };
-    encode_meta(&attributes).map_err(|e| model::Error::Backend(Box::new(e)))
+    encode_meta(&attributes).map_err(model::Error::backend)
 }
 /// Preserve source attributes while assigning the copy's modification time.
 pub fn console_copy_metadata(source: &model::ObjectInfo) -> model::Result<Vec<u8>> {
-    let mut attributes = read_meta(source).map_err(|e| model::Error::Backend(Box::new(e)))?;
+    let mut attributes = read_meta(source).map_err(model::Error::backend)?;
     attributes.modified = now();
-    encode_meta(&attributes).map_err(|e| model::Error::Backend(Box::new(e)))
+    encode_meta(&attributes).map_err(model::Error::backend)
 }
 
 pub(crate) fn put_trace() -> bool {

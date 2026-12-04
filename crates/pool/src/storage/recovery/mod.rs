@@ -15,7 +15,7 @@ impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
     ) -> Result<ReconcileBatch> {
         if limit == 0 || limit > MAX_DECISION_BATCH {
             return Err(Error::InvalidArgument(
-                "decision batch must contain 1..=128 entries",
+                "decision batch must contain 1..=128 entries".into(),
             ));
         }
         let decisions = self.metadata.scan_decisions(after, limit)?;
@@ -56,14 +56,14 @@ impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
     pub fn reconcile_outbox(&self, limit: usize) -> Result<ReconcileBatch> {
         if limit == 0 || limit > MAX_DECISION_BATCH {
             return Err(Error::InvalidArgument(
-                "outbox batch must contain 1..=128 entries",
+                "outbox batch must contain 1..=128 entries".into(),
             ));
         }
         let outbox = self
             .metadata
             .decision_outbox()
             .ok_or(Error::InvalidArgument(
-                "durable decision outbox unavailable; offline migration required",
+                "durable decision outbox unavailable; offline migration required".into(),
             ))?;
         let decisions = outbox.scan_outbox(None, limit)?;
         if decisions.len() > limit {

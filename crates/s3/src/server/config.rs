@@ -172,7 +172,7 @@ fn validate_limits(config: &Config, internal: bool) -> Result<()> {
         || mp.multipart_ttl.is_zero()
     {
         return Err(Error::InvalidArgument(
-            "invalid S3 limits, bucket map, or credential configuration",
+            "invalid S3 limits, bucket map, or credential configuration".into(),
         ));
     }
     Ok(())
@@ -181,7 +181,7 @@ fn validate_limits(config: &Config, internal: bool) -> Result<()> {
 fn validate_buckets_and_credentials(config: &Config) -> Result<BTreeSet<String>> {
     for bucket in config.security.buckets.keys() {
         if !s3s::path::check_bucket_name(bucket) {
-            return Err(Error::InvalidArgument("invalid S3 bucket name"));
+            return Err(Error::InvalidArgument("invalid S3 bucket name".into()));
         }
     }
     let mut access_keys = BTreeSet::new();
@@ -199,7 +199,7 @@ fn validate_buckets_and_credentials(config: &Config) -> Result<BTreeSet<String>>
                 .iter()
                 .any(|bucket| !config.security.buckets.contains_key(bucket))
         {
-            return Err(Error::InvalidArgument("invalid S3 credential grant"));
+            return Err(Error::InvalidArgument("invalid S3 credential grant".into()));
         }
     }
     Ok(access_keys)
@@ -208,7 +208,7 @@ fn validate_buckets_and_credentials(config: &Config) -> Result<BTreeSet<String>>
 fn validate_policies(config: &Config, access_keys: &BTreeSet<String>) -> Result<()> {
     if config.security.policies.len() > 128 {
         return Err(Error::InvalidArgument(
-            "S3 policy refers to unknown credential",
+            "S3 policy refers to unknown credential".into(),
         ));
     }
     for key in config.security.policies.keys() {
@@ -219,7 +219,7 @@ fn validate_policies(config: &Config, access_keys: &BTreeSet<String>) -> Result<
         )?;
         if config.security.credential_provider.is_none() && !access_keys.contains(key) {
             return Err(Error::InvalidArgument(
-                "S3 policy refers to unknown credential",
+                "S3 policy refers to unknown credential".into(),
             ));
         }
     }
@@ -236,14 +236,16 @@ pub(super) fn prepare_workspace(config: &Config) -> Result<(std::fs::File, Arc<Q
         .truncate(false)
         .open(mp.multipart_dir.join(".gateway.lock"))?;
     lock.try_lock()
-        .map_err(|_| Error::Conflict("S3 workspace is already in use".to_owned()))?;
+        .map_err(|_| Error::Conflict("S3 workspace is already in use".into()))?;
     if mp.multipart_dir.join("uploads").exists()
         && std::fs::read_dir(mp.multipart_dir.join("uploads"))?
             .next()
             .is_some()
     {
         return Err(Error::Conflict(
-            "reference multipart uploads require explicit migration before native mode".to_owned(),
+            "reference multipart uploads require explicit migration before native mode"
+                .to_owned()
+                .into(),
         ));
     }
     // The workspace belongs to this gateway. Incomplete transient spill files are never objects.

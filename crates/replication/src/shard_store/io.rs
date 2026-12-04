@@ -41,10 +41,13 @@ impl LocalShardStore {
         }
         let actual = ShardDigest(ChunkId(*hasher.finalize().as_bytes()));
         if actual != meta.digest {
-            return Err(Error::Corruption(format!(
-                "shard {}:{} failed BLAKE3 scrub",
-                meta.key.segment, meta.key.shard_index
-            )));
+            return Err(Error::Corruption(
+                format!(
+                    "shard {}:{} failed BLAKE3 scrub",
+                    meta.key.segment, meta.key.shard_index
+                )
+                .into(),
+            ));
         }
         Ok(())
     }
@@ -59,7 +62,7 @@ impl LocalShardStore {
             let n = input.read(&mut buf[..to_read])?;
             if n == 0 {
                 return Err(Error::InvalidArgument(
-                    "PutShard input stream ended before declared shard length",
+                    "PutShard input stream ended before declared shard length".into(),
                 ));
             }
             hasher.update(&buf[..n]);
@@ -68,7 +71,7 @@ impl LocalShardStore {
         let mut extra = [0u8; 1];
         if input.read(&mut extra)? != 0 {
             return Err(Error::InvalidArgument(
-                "PutShard input stream exceeded declared shard length",
+                "PutShard input stream exceeded declared shard length".into(),
             ));
         }
         let actual = ShardDigest(ChunkId(*hasher.finalize().as_bytes()));
@@ -91,7 +94,7 @@ impl ShardStore for LocalShardStore {
         let _stripe_lock = self.lock_stripe(meta.key);
         let final_path = self.shard_path(meta.key);
         let bucket_dir = final_path.parent().ok_or(Error::InvalidArgument(
-            "shard path must have a bucket parent directory",
+            "shard path must have a bucket parent directory".into(),
         ))?;
 
         // Idempotent fast-path if an identical, scrub-verified shard already exists at >= epoch.
@@ -121,7 +124,7 @@ impl ShardStore for LocalShardStore {
                 let n = input.read(&mut buf[..to_read])?;
                 if n == 0 {
                     return Err(Error::InvalidArgument(
-                        "PutShard input stream ended before declared shard length",
+                        "PutShard input stream ended before declared shard length".into(),
                     ));
                 }
                 hasher.update(&buf[..n]);
@@ -131,7 +134,7 @@ impl ShardStore for LocalShardStore {
             let mut extra = [0u8; 1];
             if input.read(&mut extra)? != 0 {
                 return Err(Error::InvalidArgument(
-                    "PutShard input stream exceeded declared shard length",
+                    "PutShard input stream exceeded declared shard length".into(),
                 ));
             }
             let actual = ShardDigest(ChunkId(*hasher.finalize().as_bytes()));
@@ -165,10 +168,13 @@ impl ShardStore for LocalShardStore {
         }
         let actual = ShardDigest(ChunkId(*hasher.finalize().as_bytes()));
         if actual != meta.digest {
-            return Err(Error::Corruption(format!(
-                "shard {}:{} failed BLAKE3 verification on get_shard",
-                key.segment, key.shard_index
-            )));
+            return Err(Error::Corruption(
+                format!(
+                    "shard {}:{} failed BLAKE3 verification on get_shard",
+                    key.segment, key.shard_index
+                )
+                .into(),
+            ));
         }
         Ok(meta)
     }
@@ -187,7 +193,7 @@ impl ShardStore for LocalShardStore {
             .checked_add(length)
             .filter(|&end| end <= meta.len)
             .ok_or(Error::InvalidArgument(
-                "get_shard_range exceeds shard bounds",
+                "get_shard_range exceeds shard bounds".into(),
             ))?;
         if length == 0 {
             return Ok(meta);

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! [`FilesIoPort`] implementation for [`ProjectedFilesAdapter`].
 
-use super::{ProjectedFilesAdapter, STREAM_CHUNK_BYTES, helpers::map_proj_error};
+use super::{ProjectedFilesAdapter, STREAM_CHUNK_BYTES};
 use crate::{
     FileProperty,
     files::{
@@ -52,7 +52,7 @@ impl FilesIoPort for ProjectedFilesAdapter {
                 ProjectionActor::new(&self.principal, &self.roles),
                 &mut cursor,
             )
-            .map_err(map_proj_error)?;
+            .map_err(FilesError::from)?;
         Ok(read as usize)
     }
 
@@ -88,7 +88,7 @@ impl FilesIoPort for ProjectedFilesAdapter {
                 ProjectionActor::new(&self.principal, &self.roles),
                 output,
             )
-            .map_err(map_proj_error)
+            .map_err(FilesError::from)
     }
 
     fn write(&self, inode: u64, offset: u64, input: &[u8]) -> FilesResult<usize> {
@@ -102,7 +102,7 @@ impl FilesIoPort for ProjectedFilesAdapter {
                 input,
                 ProjectionActor::new(&self.principal, &self.roles),
             )
-            .map_err(map_proj_error)?;
+            .map_err(FilesError::from)?;
         Ok(written as usize)
     }
 
@@ -146,7 +146,7 @@ impl FilesIoPort for ProjectedFilesAdapter {
                         &self.principal,
                         &self.roles,
                     )
-                    .map_err(map_proj_error)?;
+                    .map_err(FilesError::from)?;
             }
             Err(FilesError::NotFound) => {}
             Err(err) => return Err(err),
@@ -161,7 +161,7 @@ impl FilesIoPort for ProjectedFilesAdapter {
                 &self.principal,
                 &self.roles,
             )
-            .map_err(map_proj_error)?;
+            .map_err(FilesError::from)?;
         let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
         let mut offset = 0u64;
         loop {
@@ -178,7 +178,7 @@ impl FilesIoPort for ProjectedFilesAdapter {
                     &buf[..n],
                     ProjectionActor::new(&self.principal, &self.roles),
                 )
-                .map_err(map_proj_error)?;
+                .map_err(FilesError::from)?;
             offset = offset
                 .checked_add(wrote)
                 .ok_or_else(|| FilesError::invalid("projected file size overflow"))?;
@@ -245,7 +245,7 @@ impl FilesIoPort for ProjectedFilesAdapter {
                     ProjectionActor::new(&self.principal, &self.roles),
                 )
                 .map_err(|err| WriteGroupError::Failed {
-                    error: map_proj_error(err),
+                    error: FilesError::from(err),
                 })?;
             written.push(count as usize);
         }

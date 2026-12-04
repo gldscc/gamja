@@ -67,7 +67,7 @@ impl HierarchicalTree {
         {
             return Err(Error::ResourceExhausted(format!(
                 "insufficient eligible failure domains to place {count} replication members (placed 0)"
-            )));
+            ).into()));
         }
 
         let base_seed = seed_from_chunk(key);
@@ -124,7 +124,7 @@ impl HierarchicalTree {
                 return Err(Error::ResourceExhausted(format!(
                     "insufficient disjoint failure domains to place {count} replication members (placed {})",
                     chosen.len()
-                )));
+                ).into()));
             };
             let leaf = &self.leaves[leaf_idx];
             if slot + 1 < count {

@@ -32,7 +32,11 @@ pub(super) fn dispatch(
         wire::HEAD | wire::DELETE | wire::LIST | wire::RENAME => {
             dispatch_namespace_objects(service, command, d, &mut e)?;
         }
-        _ => return Err(Error::InvalidArgument("unsupported Metadata RPC command")),
+        _ => {
+            return Err(Error::InvalidArgument(
+                "unsupported Metadata RPC command".into(),
+            ));
+        }
     }
     e.finish()
 }
@@ -273,7 +277,7 @@ fn require_decision_outbox(
     service: &(dyn NamespacePort + Send + Sync),
 ) -> Result<&dyn DecisionOutbox> {
     service.decision_outbox().ok_or(Error::InvalidArgument(
-        "Metadata backend has no decision outbox",
+        "Metadata backend has no decision outbox".into(),
     ))
 }
 
@@ -281,7 +285,7 @@ fn require_publication_metadata(
     service: &(dyn NamespacePort + Send + Sync),
 ) -> Result<&dyn NamespacePublication> {
     service.publication_metadata().ok_or(Error::InvalidArgument(
-        "Metadata backend has no publication receiver ledger",
+        "Metadata backend has no publication receiver ledger".into(),
     ))
 }
 
@@ -289,13 +293,13 @@ fn decode_cursor(d: &mut Decoder<'_>) -> Result<Option<(DatasetId, OperationId)>
     match d.u8()? {
         0 => Ok(None),
         1 => Ok(Some((d.dataset()?, d.operation()?))),
-        _ => Err(Error::InvalidArgument("invalid RPC cursor tag")),
+        _ => Err(Error::InvalidArgument("invalid RPC cursor tag".into())),
     }
 }
 
 fn key_valid(key: &str) -> Result<()> {
     if key.is_empty() {
-        Err(Error::InvalidArgument("empty RPC object key"))
+        Err(Error::InvalidArgument("empty RPC object key".into()))
     } else {
         Ok(())
     }
@@ -304,7 +308,7 @@ fn key_valid(key: &str) -> Result<()> {
 fn batch(limit: usize, maximum: usize) -> Result<()> {
     if limit == 0 || limit > maximum {
         Err(Error::InvalidArgument(
-            "RPC batch must contain 1..=128 entries",
+            "RPC batch must contain 1..=128 entries".into(),
         ))
     } else {
         Ok(())

@@ -62,7 +62,7 @@ pub(crate) async fn handle(
             .headers()
             .get("destination")
             .and_then(|v| v.to_str().ok())
-            .ok_or(Error::InvalidArgument("Destination required"))?;
+            .ok_or(Error::InvalidArgument("Destination required".into()))?;
         match resolve_destination(&state, &auth, share, path, directory, header).await? {
             Ok(dest) => Some(dest),
             Err(early) => return Ok(early),
@@ -124,16 +124,18 @@ fn build_operation(
         "MKCOL" | "PROPPATCH" => Ok(WebdavOperation::Mutate),
         "DELETE" => Ok(WebdavOperation::Delete),
         "COPY" => Ok(WebdavOperation::Copy {
-            destination: destination.ok_or(Error::InvalidArgument("Destination required"))?,
+            destination: destination
+                .ok_or(Error::InvalidArgument("Destination required".into()))?,
             collection_epoch,
             recursive: headers.get("depth").is_none_or(|v| v != "0"),
         }),
         "MOVE" => Ok(WebdavOperation::Move {
-            destination: destination.ok_or(Error::InvalidArgument("Destination required"))?,
+            destination: destination
+                .ok_or(Error::InvalidArgument("Destination required".into()))?,
             collection_epoch,
         }),
         "LOCK" | "UNLOCK" => Ok(WebdavOperation::Lock),
-        _ => Err(Error::InvalidArgument("unsupported DAV method")),
+        _ => Err(Error::InvalidArgument("unsupported DAV method".into())),
     }
 }
 
@@ -200,7 +202,7 @@ async fn stat_source(
                 && matches!(method_copy.as_str(), "COPY" | "MOVE")
             {
                 let collections = files.as_collection().ok_or(Error::InvalidArgument(
-                    "collection transactions unsupported",
+                    "collection transactions unsupported".into(),
                 ))?;
                 Some(collections.tree_epoch(&s)?)
             } else {
@@ -287,8 +289,8 @@ async fn resolve_destination(
     let dest = if header.starts_with('/') {
         path::decode(header)?
     } else {
-        let u =
-            url::Url::parse(header).map_err(|_| Error::InvalidArgument("invalid Destination"))?;
+        let u = url::Url::parse(header)
+            .map_err(|_| Error::InvalidArgument("invalid Destination".into()))?;
         if u.origin().ascii_serialization() != auth.origin
             || !u.username().is_empty()
             || u.password().is_some()
@@ -416,7 +418,7 @@ async fn dispatch_dav_request(
         "LOCK",
         "UNLOCK",
     ])
-    .map_err(|_| Error::InvalidArgument("invalid DAV method configuration"))?;
+    .map_err(|_| Error::InvalidArgument("invalid DAV method configuration".into()))?;
     let handler = dav_server::DavHandler::builder()
         .methods(methods)
         .strip_prefix(mount)
@@ -428,9 +430,11 @@ async fn dispatch_dav_request(
         .autoindex(false)
         .read_buf_size(64 * 1024)
         .build_handler();
+    let method = request.method().clone();
+    let conditional = is_conditional(request.headers());
     let mut r = handler.handle(request).await;
-    if scope.has_conflict() && !r.status().is_success() {
-        *r.status_mut() = http::StatusCode::PRECONDITION_FAILED;
+    if let Some(kind) = scope.conflict() {
+        *r.status_mut() = conflict_status(kind, &method, conditional, r.status());
     }
     r.headers_mut().insert(
         "content-security-policy",
@@ -459,6 +463,42 @@ async fn dispatch_dav_request(
         }
         .boxed_unsync()
     }))
+}
+
+/// Whether the client made the request conditional on the target's current state, so a
+/// conflict found at commit time is a failed precondition (`412`) rather than a state clash.
+fn is_conditional(headers: &http::HeaderMap) -> bool {
+    ["if", "if-match", "if-none-match", "if-unmodified-since"]
+        .iter()
+        .any(|name| headers.contains_key(*name))
+        || headers
+            .get("overwrite")
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"f"))
+}
+
+/// Final status for a request whose filesystem commit reported a conflict.
+///
+/// Only a request that stated a precondition gets `412`: a non-empty directory is a `409`
+/// state clash whatever the headers say, an unconditional lost race (`Stale`, other
+/// conflicts) is `409`, and an existing name without a precondition keeps the status
+/// `dav-server` chose for the method (`405` for `MKCOL`, `412` for `PUT If-None-Match: *`).
+fn conflict_status(
+    kind: super::ConflictKind,
+    method: &http::Method,
+    conditional: bool,
+    status: http::StatusCode,
+) -> http::StatusCode {
+    use super::ConflictKind;
+    if status.is_success() {
+        return status;
+    }
+    match kind {
+        ConflictKind::NotEmpty => http::StatusCode::CONFLICT,
+        ConflictKind::Exists if method.as_str() == "MKCOL" => status,
+        _ if conditional => http::StatusCode::PRECONDITION_FAILED,
+        ConflictKind::Exists => status,
+        ConflictKind::Stale | ConflictKind::Other => http::StatusCode::CONFLICT,
+    }
 }
 
 async fn root(
@@ -506,5 +546,135 @@ async fn root(
             Ok(r)
         }
         _ => Ok(response(405, "mount an individual share under /dav/SHARE/")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{conflict_status, is_conditional};
+    use crate::request::ConflictKind;
+    use http::{HeaderMap, HeaderValue, Method, StatusCode};
+    use model::Error;
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, HeaderValue::from_static(value));
+        }
+        map
+    }
+
+    #[test]
+    fn only_stated_preconditions_make_a_request_conditional() {
+        assert!(!is_conditional(&headers(&[])));
+        assert!(!is_conditional(&headers(&[("overwrite", "T")])));
+        for pair in [
+            ("if", "(<urn:x>)"),
+            ("if-match", "\"e\""),
+            ("if-none-match", "*"),
+            ("if-unmodified-since", "Mon, 01 Jan 2024 00:00:00 GMT"),
+            ("overwrite", "F"),
+            ("overwrite", "f"),
+        ] {
+            assert!(is_conditional(&headers(&[pair])), "{pair:?}");
+        }
+    }
+
+    #[test]
+    fn conflict_kind_follows_the_files_sentinel_codec() {
+        use contracts::files::FilesError;
+        assert_eq!(
+            ConflictKind::of(&Error::from(FilesError::Exists)),
+            Some(ConflictKind::Exists)
+        );
+        assert_eq!(
+            ConflictKind::of(&Error::from(FilesError::NotEmpty)),
+            Some(ConflictKind::NotEmpty)
+        );
+        assert_eq!(
+            ConflictKind::of(&Error::from(FilesError::Stale)),
+            Some(ConflictKind::Stale)
+        );
+        assert_eq!(
+            ConflictKind::of(&Error::conflict("epoch moved")),
+            Some(ConflictKind::Other)
+        );
+        assert_eq!(ConflictKind::of(&Error::NotFound), None);
+    }
+
+    #[test]
+    fn unconditional_lost_race_is_a_conflict_not_a_failed_precondition() {
+        let put = Method::PUT;
+        for kind in [ConflictKind::Stale, ConflictKind::Other] {
+            assert_eq!(
+                conflict_status(kind, &put, false, StatusCode::METHOD_NOT_ALLOWED),
+                StatusCode::CONFLICT
+            );
+            assert_eq!(
+                conflict_status(kind, &put, true, StatusCode::METHOD_NOT_ALLOWED),
+                StatusCode::PRECONDITION_FAILED
+            );
+        }
+    }
+
+    #[test]
+    fn mkcol_on_an_existing_collection_keeps_method_not_allowed() {
+        let mkcol = Method::from_bytes(b"MKCOL").unwrap();
+        for conditional in [false, true] {
+            assert_eq!(
+                conflict_status(
+                    ConflictKind::Exists,
+                    &mkcol,
+                    conditional,
+                    StatusCode::METHOD_NOT_ALLOWED
+                ),
+                StatusCode::METHOD_NOT_ALLOWED
+            );
+        }
+    }
+
+    #[test]
+    fn existing_name_is_412_only_under_a_precondition() {
+        let copy = Method::from_bytes(b"COPY").unwrap();
+        assert_eq!(
+            conflict_status(ConflictKind::Exists, &copy, true, StatusCode::CONFLICT),
+            StatusCode::PRECONDITION_FAILED
+        );
+        assert_eq!(
+            conflict_status(ConflictKind::Exists, &copy, false, StatusCode::CONFLICT),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            conflict_status(
+                ConflictKind::Exists,
+                &Method::PUT,
+                true,
+                StatusCode::PRECONDITION_FAILED
+            ),
+            StatusCode::PRECONDITION_FAILED
+        );
+    }
+
+    #[test]
+    fn non_empty_directory_is_always_a_conflict() {
+        for conditional in [false, true] {
+            assert_eq!(
+                conflict_status(
+                    ConflictKind::NotEmpty,
+                    &Method::DELETE,
+                    conditional,
+                    StatusCode::METHOD_NOT_ALLOWED
+                ),
+                StatusCode::CONFLICT
+            );
+        }
+    }
+
+    #[test]
+    fn a_successful_response_is_never_rewritten() {
+        assert_eq!(
+            conflict_status(ConflictKind::Stale, &Method::PUT, true, StatusCode::CREATED),
+            StatusCode::CREATED
+        );
     }
 }

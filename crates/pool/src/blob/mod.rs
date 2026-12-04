@@ -70,7 +70,7 @@ impl NativeBlob {
         let mut tx = store.begin_write_wait(WRITER_WAIT)?;
         if let Some(value) = tx.get(&keys::schema())? {
             if value.as_ref() != format::SCHEMA {
-                return Err(format::corrupt("unsupported native Blob schema"));
+                return Err(Error::corruption("unsupported native Blob schema"));
             }
         } else {
             let prefix = keys::PREFIX;
@@ -80,7 +80,9 @@ impl NativeBlob {
                 .first()
                 .is_some_and(|row| row.0.starts_with(prefix))
             {
-                return Err(format::corrupt("native Blob records exist without schema"));
+                return Err(Error::corruption(
+                    "native Blob records exist without schema",
+                ));
             }
             drop(scan);
             tx.put(&keys::schema(), format::SCHEMA)?;
@@ -91,7 +93,7 @@ impl NativeBlob {
     pub fn open(store: Arc<Store>) -> Result<Self> {
         let schema = store.get(&keys::schema())?.ok_or(Error::NotFound)?;
         if schema.as_ref() != format::SCHEMA {
-            return Err(format::corrupt("unsupported native Blob schema"));
+            return Err(Error::corruption("unsupported native Blob schema"));
         }
         drop(schema);
         Ok(Self {

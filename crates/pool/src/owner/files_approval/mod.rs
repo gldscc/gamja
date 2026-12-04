@@ -30,23 +30,6 @@ impl std::fmt::Display for ApprovedWriteFallback {
 
 impl std::error::Error for ApprovedWriteFallback {}
 
-pub(super) fn file_error(error: filesystem::model::Error) -> Error {
-    match error {
-        filesystem::model::Error::Storage(error) => error,
-        error => Error::Backend(Box::new(error)),
-    }
-}
-
-pub(crate) fn unbox_file_error(error: Error) -> filesystem::model::Error {
-    match error {
-        Error::Backend(inner) => match inner.downcast::<filesystem::model::Error>() {
-            Ok(fs_error) => *fs_error,
-            Err(inner) => filesystem::model::Error::Storage(Error::Backend(inner)),
-        },
-        other => filesystem::model::Error::Storage(other),
-    }
-}
-
 pub(crate) fn commit_barrier(dataset: DatasetId, inode: u64) -> Result<Footprint> {
     Ok(Footprint::Single([inode_access(dataset, inode, false)?]))
 }
@@ -75,12 +58,14 @@ pub(crate) fn dataset_cow_barrier(dataset: DatasetId) -> Footprint {
 pub(crate) fn validate_commit(files: &Files, inode: u64, offset: u64, count: u32) -> Result<()> {
     files
         .validate_commit(inode, offset, count)
-        .map_err(file_error)
+        .map_err(Error::from)
 }
 
 fn inode_access(dataset: DatasetId, inode: u64, write: bool) -> Result<Access<Resource>> {
     if dataset == crate::SYSTEM_DATASET || inode == 0 || inode == u64::MAX {
-        return Err(Error::InvalidArgument("invalid Files approval inode"));
+        return Err(Error::InvalidArgument(
+            "invalid Files approval inode".into(),
+        ));
     }
     Ok(Access {
         resource: Resource::FilesInode(dataset.0),
@@ -100,7 +85,9 @@ pub struct Request {
 impl Request {
     pub fn new(dataset: DatasetId, inode: u64, offset: u64, bytes: usize) -> Result<Self> {
         if dataset == crate::SYSTEM_DATASET || inode == 0 || inode == u64::MAX {
-            return Err(Error::InvalidArgument("invalid Files approval inode"));
+            return Err(Error::InvalidArgument(
+                "invalid Files approval inode".into(),
+            ));
         }
         range::check_range(offset, bytes)?;
         Ok(Self {
@@ -132,7 +119,7 @@ impl Request {
     pub fn prepare(self, body: Bytes) -> Result<Mutation> {
         if body.len() != self.bytes {
             return Err(Error::InvalidArgument(
-                "Files body differs from admitted range",
+                "Files body differs from admitted range".into(),
             ));
         }
         let mut hashes = [ChunkId([0; 32]); range::FRAGMENTS];
@@ -226,21 +213,25 @@ impl Mutation {
         let (snapshot, pending) = view.capture(request.dataset, request.inode)?;
         Pool::check_files_move_with(request.dataset, |key| snapshot.get(key))?;
         let range = request.offset..request.offset + request.bytes as u64;
-        let edit = match files
-            .describe_approved_write(snapshot, pending, request.inode, range, now, &check)
-            .map_err(file_error)?
-        {
+        let edit = match files.describe_approved_write(
+            snapshot,
+            pending,
+            request.inode,
+            range,
+            now,
+            &check,
+        )? {
             Some(edit) => edit,
             None if allow_fallback => {
-                return Err(Error::Backend(Box::new(ApprovedWriteFallback)));
+                return Err(Error::backend(ApprovedWriteFallback));
             }
-            None => return Err(file_error(filesystem::model::Error::Conflict)),
+            None => return Err(filesystem::model::Error::Conflict.into()),
         };
         let fragments = range::count(request.offset, request.bytes);
         let cost = range::checkpoint_cost(files, edit)?;
         if !cost.fits(pool.store.limits().write_limit()) {
-            return Err(Error::ResourceExhausted(
-                "Files approval does not fit a checkpoint".into(),
+            return Err(volume::journal::approval::ApprovalJournal::request_unfit(
+                "Files",
             ));
         }
         let memory = view::reserve_range(&pool.store)?;

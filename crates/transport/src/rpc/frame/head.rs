@@ -22,7 +22,9 @@ impl RequestHead {
     pub fn from_parts(path: &str, declared_len: Option<u64>, headers: &HeaderMap) -> Result<Self> {
         validate_path(path)?;
         if headers.len() > limits::HEADER_COUNT {
-            return Err(Error::InvalidArgument("too many RPC request headers"));
+            return Err(Error::InvalidArgument(
+                "too many RPC request headers".into(),
+            ));
         }
         let mut out = Vec::with_capacity(headers.len());
         for (name, val) in headers {
@@ -44,7 +46,9 @@ impl RequestHead {
     ) -> Result<Bytes> {
         validate_path(path)?;
         if headers.len() > limits::HEADER_COUNT {
-            return Err(Error::InvalidArgument("too many RPC request headers"));
+            return Err(Error::InvalidArgument(
+                "too many RPC request headers".into(),
+            ));
         }
         encode_request_head_iter(
             path,
@@ -60,7 +64,9 @@ impl RequestHead {
     pub fn encode(&self) -> Result<Vec<u8>> {
         validate_path(&self.path)?;
         if self.headers.len() > limits::HEADER_COUNT {
-            return Err(Error::InvalidArgument("too many RPC request headers"));
+            return Err(Error::InvalidArgument(
+                "too many RPC request headers".into(),
+            ));
         }
         let encoded = encode_request_head_iter(
             &self.path,
@@ -77,27 +83,33 @@ impl RequestHead {
     pub fn decode(bytes: &[u8]) -> Result<(Self, usize)> {
         if bytes.len() < 4 {
             return Err(Error::InvalidArgument(
-                "truncated GJRPC01 request head length",
+                "truncated GJRPC01 request head length".into(),
             ));
         }
         let head_len = model::binary::read_u32_be(&bytes[..4])? as usize;
         if head_len == 0 || head_len > limits::HEADER_BYTES {
-            return Err(Error::InvalidArgument("GJRPC01 request head exceeds limit"));
+            return Err(Error::InvalidArgument(
+                "GJRPC01 request head exceeds limit".into(),
+            ));
         }
         let total = 4usize
             .checked_add(head_len)
-            .ok_or(Error::InvalidArgument("GJRPC01 head overflow"))?;
+            .ok_or(Error::InvalidArgument("GJRPC01 head overflow".into()))?;
         if bytes.len() < total {
-            return Err(Error::InvalidArgument("truncated GJRPC01 request head"));
+            return Err(Error::InvalidArgument(
+                "truncated GJRPC01 request head".into(),
+            ));
         }
         let mut cur = ByteCursor::new(&bytes[4..total]);
         let path_len = cur.read_u16_be()? as usize;
         if path_len == 0 || path_len > 64 || cur.len() < path_len {
-            return Err(Error::InvalidArgument("invalid GJRPC01 request path"));
+            return Err(Error::InvalidArgument(
+                "invalid GJRPC01 request path".into(),
+            ));
         }
         let path = cur
             .read_str(path_len)
-            .map_err(|_| Error::InvalidArgument("non-UTF8 GJRPC01 request path"))?
+            .map_err(|_| Error::InvalidArgument("non-UTF8 GJRPC01 request path".into()))?
             .to_owned();
         validate_path(&path)?;
 
@@ -107,34 +119,36 @@ impl RequestHead {
             1 => Some(cur.read_u64_be()?),
             _ => {
                 return Err(Error::InvalidArgument(
-                    "invalid GJRPC01 declared length flag",
+                    "invalid GJRPC01 declared length flag".into(),
                 ));
             }
         };
 
         let hdr_count = usize::from(cur.read_u8()?);
         if hdr_count > limits::HEADER_COUNT {
-            return Err(Error::InvalidArgument("too many GJRPC01 headers"));
+            return Err(Error::InvalidArgument("too many GJRPC01 headers".into()));
         }
         let mut headers = Vec::with_capacity(hdr_count);
         for _ in 0..hdr_count {
             let nlen = cur.read_u16_be()? as usize;
             if nlen == 0 || nlen > 256 || cur.len() < nlen {
-                return Err(Error::InvalidArgument("invalid GJRPC01 header name"));
+                return Err(Error::InvalidArgument("invalid GJRPC01 header name".into()));
             }
             let name = cur
                 .read_str(nlen)
-                .map_err(|_| Error::InvalidArgument("non-UTF8 GJRPC01 header name"))?
+                .map_err(|_| Error::InvalidArgument("non-UTF8 GJRPC01 header name".into()))?
                 .to_owned();
             let vlen = cur.read_u16_be()? as usize;
             if cur.len() < vlen {
-                return Err(Error::InvalidArgument("invalid GJRPC01 header value"));
+                return Err(Error::InvalidArgument(
+                    "invalid GJRPC01 header value".into(),
+                ));
             }
             let val = cur.read_slice(vlen)?.to_vec();
             headers.push((name, val));
         }
         cur.finish()
-            .map_err(|_| Error::InvalidArgument("trailing bytes in GJRPC01 request head"))?;
+            .map_err(|_| Error::InvalidArgument("trailing bytes in GJRPC01 request head".into()))?;
         Ok((
             Self {
                 path,
@@ -149,9 +163,9 @@ impl RequestHead {
         let mut map = HeaderMap::with_capacity(self.headers.len());
         for (name, val) in &self.headers {
             let hname = hyper::header::HeaderName::from_bytes(name.as_bytes())
-                .map_err(|_| Error::InvalidArgument("invalid RPC header name"))?;
+                .map_err(|_| Error::InvalidArgument("invalid RPC header name".into()))?;
             let hval = hyper::header::HeaderValue::from_bytes(val)
-                .map_err(|_| Error::InvalidArgument("invalid RPC header value"))?;
+                .map_err(|_| Error::InvalidArgument("invalid RPC header value".into()))?;
             map.append(hname, hval);
         }
         Ok(map)
@@ -302,7 +316,7 @@ fn encode_request_head_iter<'a>(
     out.put_u8(header_count as u8);
     for (name, val) in headers {
         if name.is_empty() || name.len() > 256 || val.len() > limits::HEADER_BYTES {
-            return Err(Error::InvalidArgument("RPC header exceeds bounds"));
+            return Err(Error::InvalidArgument("RPC header exceeds bounds".into()));
         }
         out.put_u16(model::binary::checked_u16_len(
             name.len(),
@@ -315,7 +329,9 @@ fn encode_request_head_iter<'a>(
         )?);
         out.extend_from_slice(val);
         if out.len() - 4 > limits::HEADER_BYTES {
-            return Err(Error::InvalidArgument("RPC request head exceeds limit"));
+            return Err(Error::InvalidArgument(
+                "RPC request head exceeds limit".into(),
+            ));
         }
     }
     let body_len = model::binary::checked_u32_len(out.len() - 4, "RPC request head body")?;
@@ -359,7 +375,7 @@ fn encode_response_head_iter<'a>(
 
 fn validate_path(path: &str) -> Result<()> {
     if path.is_empty() || path.len() > 64 || !path.starts_with('/') || path.contains('?') {
-        return Err(Error::InvalidArgument("invalid RPC path"));
+        return Err(Error::InvalidArgument("invalid RPC path".into()));
     }
     Ok(())
 }

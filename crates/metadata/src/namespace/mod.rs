@@ -6,7 +6,7 @@ pub use roots::visit_snapshot_receipts;
 use contracts::{MAX_OBJECT_BATCH, NamespacePort};
 use model::*;
 
-use crate::{MetadataStore, error::*, format::*};
+use crate::{MetadataStore, format::*};
 
 fn validate_list_bounds(
     dataset: DatasetId,
@@ -20,7 +20,7 @@ fn validate_list_bounds(
         || limit > MAX_OBJECT_BATCH
     {
         return Err(Error::InvalidArgument(
-            "invalid listing prefix, cursor, or batch size",
+            "invalid listing prefix, cursor, or batch size".into(),
         ));
     }
     let mut beginning = dataset.0.to_be_bytes().to_vec();
@@ -72,7 +72,7 @@ impl MetadataStore {
                 break;
             }
             let key = std::str::from_utf8(&key.value()[8..])
-                .map_err(|_| corrupt("invalid namespace key"))?;
+                .map_err(|_| Error::corruption("invalid namespace key"))?;
             let (object, metadata) = decode_description(value.value(), dataset, key)?;
             objects.push(ObjectInfo::from_blob(object, metadata)?);
             if objects.len() > limit {
@@ -112,13 +112,10 @@ impl NamespacePort for MetadataStore {
         self.commit_object_record(request, receipt, condition, metadata)
     }
     fn object_metadata(&self, dataset: DatasetId, operation: OperationId) -> Result<Vec<u8>> {
-        let tx = self.database.begin_read().map_err(backend)?;
-        let table = tx.open_table(OPERATIONS).map_err(backend)?;
+        let tx = self.database.begin_read()?;
+        let table = tx.open_table(OPERATIONS)?;
         let key = operation_key(dataset, operation);
-        let value = table
-            .get(key.as_slice())
-            .map_err(backend)?
-            .ok_or(Error::NotFound)?;
+        let value = table.get(key.as_slice())?.ok_or(Error::NotFound)?;
         let record = decode_operation(value.value(), dataset, operation)?;
         record.committed_object()?;
         Ok(record.application_metadata)
@@ -128,30 +125,22 @@ impl NamespacePort for MetadataStore {
         if let Some(allocator) = &self.allocator {
             return allocator.allocate_operation(dataset);
         }
-        let tx = self.database.begin_write().map_err(backend)?;
+        let tx = self.database.begin_write()?;
         let next;
         {
-            let mut system = tx.open_table(SYSTEM).map_err(backend)?;
+            let mut system = tx.open_table(SYSTEM)?;
             let high_key = format!("operation/{}/high", dataset.0);
             let low_key = format!("operation/{}/low", dataset.0);
-            let high = system
-                .get(high_key.as_str())
-                .map_err(backend)?
-                .map_or(0, |v| v.value());
-            let low = system
-                .get(low_key.as_str())
-                .map_err(backend)?
-                .map_or(0, |v| v.value());
+            let high = system.get(high_key.as_str())?.map_or(0, |v| v.value());
+            let low = system.get(low_key.as_str())?.map_or(0, |v| v.value());
             let reserved = ((high as u128) << 64) | low as u128;
-            let operations = tx.open_table(OPERATIONS).map_err(backend)?;
+            let operations = tx.open_table(OPERATIONS)?;
             let first = operation_key(dataset, OperationId(0));
             let last = operation_key(dataset, OperationId(u128::MAX));
             let existing = operations
-                .range(first.as_slice()..=last.as_slice())
-                .map_err(backend)?
+                .range(first.as_slice()..=last.as_slice())?
                 .next_back()
-                .transpose()
-                .map_err(backend)?
+                .transpose()?
                 .map(|(key, _)| decode_operation_key(key.value()).map(|(_, op)| op.0))
                 .transpose()?
                 .unwrap_or(0);
@@ -159,14 +148,10 @@ impl NamespacePort for MetadataStore {
                 .max(existing)
                 .checked_add(1)
                 .ok_or_else(|| Error::ResourceExhausted("operation ID space exhausted".into()))?;
-            system
-                .insert(high_key.as_str(), (next >> 64) as u64)
-                .map_err(backend)?;
-            system
-                .insert(low_key.as_str(), next as u64)
-                .map_err(backend)?;
+            system.insert(high_key.as_str(), (next >> 64) as u64)?;
+            system.insert(low_key.as_str(), next as u64)?;
         }
-        tx.commit().map_err(unknown_commit)?;
+        tx.commit()?;
         Ok(OperationId(next))
     }
 
@@ -177,31 +162,31 @@ impl NamespacePort for MetadataStore {
         condition: ObjectCondition,
     ) -> Result<()> {
         let encoded = object_key(dataset, key)?;
-        let tx = self.database.begin_write().map_err(backend)?;
+        let tx = self.database.begin_write()?;
         {
-            let mut objects = tx.open_table(OBJECTS).map_err(backend)?;
+            let mut objects = tx.open_table(OBJECTS)?;
             let current = objects
-                .get(encoded.as_slice())
-                .map_err(backend)?
+                .get(encoded.as_slice())?
                 .map(|v| decode_object(v.value(), dataset, key))
                 .transpose()?;
             match condition {
                 ObjectCondition::Any => {}
                 ObjectCondition::Missing => {
                     if current.is_some() {
-                        return Err(conflict("object exists"));
+                        return Err(Error::conflict("object exists"));
                     }
                 }
                 ObjectCondition::Version(expected) => {
-                    let object = current.ok_or_else(|| conflict("object no longer exists"))?;
+                    let object =
+                        current.ok_or_else(|| Error::conflict("object no longer exists"))?;
                     if ObjectInfo::from_blob(object, Vec::new())?.version != expected {
-                        return Err(conflict("object version changed"));
+                        return Err(Error::conflict("object version changed"));
                     }
                 }
             }
-            objects.remove(encoded.as_slice()).map_err(backend)?;
+            objects.remove(encoded.as_slice())?;
         }
-        tx.commit().map_err(unknown_commit)
+        tx.commit()
     }
 
     fn list_objects(
@@ -218,19 +203,16 @@ impl NamespacePort for MetadataStore {
             }
             _ => Bound::Included(beginning.as_slice()),
         };
-        let tx = self.database.begin_read().map_err(backend)?;
-        let table = tx.open_table(OBJECTS).map_err(backend)?;
+        let tx = self.database.begin_read()?;
+        let table = tx.open_table(OBJECTS)?;
         let mut objects = Vec::with_capacity(limit + 1);
-        for row in table
-            .range::<&[u8]>((lower, Bound::Unbounded))
-            .map_err(backend)?
-        {
-            let (key, value) = row.map_err(backend)?;
+        for row in table.range::<&[u8]>((lower, Bound::Unbounded))? {
+            let (key, value) = row?;
             if !key.value().starts_with(&beginning) {
                 break;
             }
             let key = std::str::from_utf8(&key.value()[8..])
-                .map_err(|_| corrupt("invalid namespace key"))?;
+                .map_err(|_| Error::corruption("invalid namespace key"))?;
             objects.push(decode_object(value.value(), dataset, key)?);
             if objects.len() > limit {
                 break;
@@ -251,14 +233,11 @@ impl NamespacePort for MetadataStore {
     fn rename_object(&self, dataset: DatasetId, source: &str, destination: &str) -> Result<()> {
         let source_key = object_key(dataset, source)?;
         let destination_key = object_key(dataset, destination)?;
-        let tx = self.database.begin_write().map_err(backend)?;
+        let tx = self.database.begin_write()?;
         {
-            let mut table = tx.open_table(OBJECTS).map_err(backend)?;
+            let mut table = tx.open_table(OBJECTS)?;
             let mut record = {
-                let value = table
-                    .get(source_key.as_slice())
-                    .map_err(backend)?
-                    .ok_or(Error::NotFound)?;
+                let value = table.get(source_key.as_slice())?.ok_or(Error::NotFound)?;
                 let record = OperationRecord::decode(value.value())?;
                 decode_object(value.value(), dataset, source)?;
                 record
@@ -267,13 +246,12 @@ impl NamespacePort for MetadataStore {
                 return Ok(());
             }
             let generation = table
-                .get(destination_key.as_slice())
-                .map_err(backend)?
+                .get(destination_key.as_slice())?
                 .map(|v| decode_object(v.value(), dataset, destination))
                 .transpose()?
                 .map_or(0, |v| v.generation)
                 .checked_add(1)
-                .ok_or_else(|| conflict("namespace generation exhausted"))?;
+                .ok_or_else(|| Error::conflict("namespace generation exhausted"))?;
             record.request.key = destination.to_owned();
             record.request.expected_generation = generation - 1;
             if let Outcome::Committed {
@@ -283,11 +261,9 @@ impl NamespacePort for MetadataStore {
                 *old = generation;
             }
             let bytes = record.encode();
-            table
-                .insert(destination_key.as_slice(), bytes.as_slice())
-                .map_err(backend)?;
-            table.remove(source_key.as_slice()).map_err(backend)?;
+            table.insert(destination_key.as_slice(), bytes.as_slice())?;
+            table.remove(source_key.as_slice())?;
         }
-        tx.commit().map_err(unknown_commit)
+        tx.commit()
     }
 }

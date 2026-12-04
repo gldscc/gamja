@@ -155,7 +155,7 @@ impl BaseView<'_> {
     pub fn validate_drain_timeout(&self, err_msg: &'static str) -> Result<()> {
         if !(MIN_DRAIN_TIMEOUT_SECS..=MAX_DRAIN_TIMEOUT_SECS).contains(&self.drain_timeout_seconds)
         {
-            return Err(Error::InvalidArgument(err_msg));
+            return Err(Error::InvalidArgument(err_msg.into()));
         }
         Ok(())
     }

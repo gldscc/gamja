@@ -9,7 +9,7 @@ mod verify;
 
 use super::{
     MAX_DEPTH,
-    codec::{self, Decoder, Header, corrupt},
+    codec::{self, Decoder, Header},
 };
 use crate::{
     Address, Error, Result,
@@ -93,7 +93,7 @@ impl Node {
     pub fn write<W: PageWrite + ?Sized>(&self, writer: &mut W) -> Result<Child> {
         let encoded_size = self.size();
         if encoded_size > codec::BODY_BYTES {
-            return Err(corrupt("node does not fit page"));
+            return Err(Error::corruption("node does not fit page"));
         }
         let mut payload = Vec::with_capacity(encoded_size);
         let (kind, count) = match self {
@@ -130,7 +130,7 @@ impl Node {
                 level: header.level,
                 children: decode_branch(body, header)?,
             },
-            _ => return Err(corrupt("invalid tree node kind/level/count")),
+            _ => return Err(Error::corruption("invalid tree node kind/level/count")),
         };
         node.verify_key_order(reader, page)?;
         Ok(node)
@@ -148,7 +148,7 @@ impl Node {
                         if pair[0].key.compare_key(reader, &pair[1].key)?
                             != std::cmp::Ordering::Less
                         {
-                            return Err(corrupt("leaf keys are not strictly ordered"));
+                            return Err(Error::corruption("leaf keys are not strictly ordered"));
                         }
                     }
                 }
@@ -162,7 +162,9 @@ impl Node {
                         if pair[0].min.compare_key(reader, &pair[1].min)?
                             != std::cmp::Ordering::Less
                         {
-                            return Err(corrupt("branch minimum keys are not strictly ordered"));
+                            return Err(Error::corruption(
+                                "branch minimum keys are not strictly ordered",
+                            ));
                         }
                     }
                 }
@@ -192,7 +194,9 @@ impl Node {
 
 fn encode_leaf(entries: &[Entry], payload: &mut Vec<u8>) -> Result<(u8, usize)> {
     if entries.is_empty() {
-        return Err(corrupt("empty leaf must be represented by an empty root"));
+        return Err(Error::corruption(
+            "empty leaf must be represented by an empty root",
+        ));
     }
     let count = entries.len();
     let tags_len = leaf_tags_len(count);
@@ -202,8 +206,8 @@ fn encode_leaf(entries: &[Entry], payload: &mut Vec<u8>) -> Result<(u8, usize)> 
     payload.resize(tags_len, 0);
     let mut kv_offset = 0usize;
     for entry in entries {
-        let offset =
-            u16::try_from(kv_offset).map_err(|_| corrupt("leaf entry offset exceeds u16"))?;
+        let offset = u16::try_from(kv_offset)
+            .map_err(|_| Error::corruption("leaf entry offset exceeds u16"))?;
         payload.extend_from_slice(&offset.to_le_bytes());
         kv_offset += entry.size();
     }
@@ -216,11 +220,11 @@ fn encode_leaf(entries: &[Entry], payload: &mut Vec<u8>) -> Result<(u8, usize)> 
 
 fn encode_branch(level: u8, children: &[Child], payload: &mut Vec<u8>) -> Result<(u8, usize)> {
     if level == 0 || level as usize >= MAX_DEPTH || children.is_empty() {
-        return Err(corrupt("invalid branch level or child count"));
+        return Err(Error::corruption("invalid branch level or child count"));
     }
     for child in children {
         if child.level + 1 != level {
-            return Err(corrupt("mixed child levels"));
+            return Err(Error::corruption("mixed child levels"));
         }
         codec::address(child.address)?;
         child.min.encode(payload)?;
@@ -235,11 +239,11 @@ fn decode_leaf(body: &[u8], count: usize) -> Result<Vec<Entry>> {
     let mut entries = Vec::with_capacity(count);
     for (index, &tag) in tags.iter().enumerate().take(count) {
         if d.position() != verify::leaf_entry_offset(offsets_bytes, index) {
-            return Err(corrupt("leaf offset directory mismatch"));
+            return Err(Error::corruption("leaf offset directory mismatch"));
         }
         let key = KeyRef::decode(&mut d)?;
         if tag != key.tag() {
-            return Err(corrupt("leaf key tag mismatch"));
+            return Err(Error::corruption("leaf key tag mismatch"));
         }
         let key = key.owned();
         let value = Value::decode(&mut d)?;

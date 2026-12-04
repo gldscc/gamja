@@ -33,10 +33,10 @@ impl ProbeLayout {
     fn new(pages: u64, max_probes: u64) -> Result<Self> {
         let slots = pages
             .checked_mul(PER_PAGE as u64)
-            .ok_or(Error::InvalidArgument("GC mark capacity overflow"))?;
+            .ok_or(Error::InvalidArgument("GC mark capacity overflow".into()))?;
         if slots == 0 || max_probes == 0 {
             return Err(Error::InvalidArgument(
-                "invalid GC mark capacity/probe limit",
+                "invalid GC mark capacity/probe limit".into(),
             ));
         }
         Ok(Self {
@@ -97,7 +97,9 @@ impl ProbeLayout {
 
     fn write_slot(&self, slot: u64, key: &Key, value: u64, io: &mut impl MarkPageIo) -> Result<()> {
         if value > MAX_VALUE {
-            return Err(Error::InvalidArgument("GC mark value exceeds 48 bits"));
+            return Err(Error::InvalidArgument(
+                "GC mark value exceeds 48 bits".into(),
+            ));
         }
         let ordinal = slot / PER_PAGE as u64;
         let mut page = io.read_page(ordinal, self.slots)?;
@@ -160,7 +162,7 @@ impl Marks {
     pub(crate) fn pages_for(items: u64) -> Result<u64> {
         items
             .checked_mul(2)
-            .ok_or(Error::InvalidArgument("GC mark capacity overflow"))
+            .ok_or(Error::InvalidArgument("GC mark capacity overflow".into()))
             .map(|slots| slots.max(1).div_ceil(PER_PAGE as u64))
     }
 
@@ -420,7 +422,9 @@ impl MarkTable for OnlineMarks {
 fn read_file_page(file: &mut File, ordinal: u64, slots: u64) -> Result<[u8; PAGE_BYTES]> {
     let offset = ordinal
         .checked_mul(PAGE_BYTES as u64)
-        .ok_or(Error::InvalidArgument("GC mark page offset overflow"))?;
+        .ok_or(Error::InvalidArgument(
+            "GC mark page offset overflow".into(),
+        ))?;
     file.seek(SeekFrom::Start(offset))?;
     let mut page = [0u8; PAGE_BYTES];
     file.read_exact(&mut page)?;
@@ -431,7 +435,9 @@ fn read_file_page(file: &mut File, ordinal: u64, slots: u64) -> Result<[u8; PAGE
 fn write_file_page(file: &mut File, ordinal: u64, page: &[u8; PAGE_BYTES]) -> Result<()> {
     let offset = ordinal
         .checked_mul(PAGE_BYTES as u64)
-        .ok_or(Error::InvalidArgument("GC mark page offset overflow"))?;
+        .ok_or(Error::InvalidArgument(
+            "GC mark page offset overflow".into(),
+        ))?;
     file.seek(SeekFrom::Start(offset))?;
     file.write_all(page)?;
     Ok(())
@@ -440,7 +446,7 @@ fn write_file_page(file: &mut File, ordinal: u64, page: &[u8; PAGE_BYTES]) -> Re
 fn create_unique_scratch_file(dir: &Path) -> Result<(File, PathBuf)> {
     for _ in 0..16 {
         let mut random = [0u8; 12];
-        getrandom::fill(&mut random).map_err(|error| Error::Backend(Box::new(error)))?;
+        getrandom::fill(&mut random).map_err(Error::backend)?;
         let hex = model::hex::encode(&random);
         let path = dir.join(format!("gamja-online-gc-mark-{hex}.tmp"));
         match OpenOptions::new()

@@ -38,7 +38,7 @@ pub struct SigningSession {
     pub(super) session_policy: Option<Arc<Policy>>,
     pub(super) identity: Option<Arc<Identity>>,
     pub(super) rbac: Option<Arc<crate::rbac::Policy>>,
-    pub(super) quarantine: Arc<crate::quarantine::QuarantineSet>,
+    pub(super) quarantine: Arc<contracts::QuarantineSet>,
     pub(crate) chain_depth: u8,
     pub(crate) role_arn: String,
     pub(crate) account_id: String,
@@ -89,9 +89,10 @@ impl SigningSession {
     /// Enforce wait-free quarantine on a SigV4 action; returns canonical quarantine error on denial.
     pub fn check_quarantine(&self, action: &str) -> Result<()> {
         if self.is_quarantined()
-            && (!crate::quarantine::is_read_only_s3_action(action) || self.quarantine.block_reads())
+            && (!contracts::iam_actions::is_read_only_s3_action(action)
+                || self.quarantine.block_reads())
         {
-            return Err(crate::quarantine::QuarantineSet::denied_error());
+            return Err(contracts::QuarantineSet::denied_error());
         }
         Ok(())
     }
@@ -177,7 +178,7 @@ pub(crate) fn validate_session_name(session_name: &str) -> Result<()> {
             .all(|b| b.is_ascii_alphanumeric() || b"_+=,.@-".contains(&b))
     {
         return Err(Error::InvalidArgument(
-            "invalid STS duration or role session name",
+            "invalid STS duration or role session name".into(),
         ));
     }
     Ok(())
@@ -189,7 +190,7 @@ impl Authority {
         issued: Issued,
     ) -> Result<TemporaryCredentials> {
         let mut random = [0; 16];
-        getrandom::fill(&mut random).map_err(|e| Error::Backend(Box::new(e)))?;
+        getrandom::fill(&mut random).map_err(Error::backend)?;
         let access = format!(
             "GJAS{}",
             random

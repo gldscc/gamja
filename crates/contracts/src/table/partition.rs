@@ -20,7 +20,9 @@ impl PartitionId {
 
     pub fn validate(self) -> Result<()> {
         if self.0 == 0 {
-            return Err(Error::InvalidArgument("partition ID must be nonzero"));
+            return Err(Error::InvalidArgument(
+                "partition ID must be nonzero".into(),
+            ));
         }
         Ok(())
     }
@@ -49,22 +51,24 @@ impl PartitionRange {
         self.table_id.validate()?;
         self.group_id.validate()?;
         if self.epoch == 0 {
-            return Err(Error::InvalidArgument("partition epoch must be nonzero"));
+            return Err(Error::InvalidArgument(
+                "partition epoch must be nonzero".into(),
+            ));
         }
         if self.start_key.len() > MAX_BOUNDARY_BYTES {
             return Err(Error::InvalidArgument(
-                "partition start_key exceeds 2048 bytes",
+                "partition start_key exceeds 2048 bytes".into(),
             ));
         }
         if let Some(end) = &self.end_key {
             if end.len() > MAX_BOUNDARY_BYTES {
                 return Err(Error::InvalidArgument(
-                    "partition end_key exceeds 2048 bytes",
+                    "partition end_key exceeds 2048 bytes".into(),
                 ));
             }
             if self.start_key.as_slice() >= end.as_slice() {
                 return Err(Error::InvalidArgument(
-                    "partition start_key must be strictly less than end_key",
+                    "partition start_key must be strictly less than end_key".into(),
                 ));
             }
         }
@@ -93,12 +97,12 @@ impl PartitionDirectorySnapshot {
         self.table_id.validate()?;
         if self.epoch == 0 {
             return Err(Error::InvalidArgument(
-                "partition directory epoch must be nonzero",
+                "partition directory epoch must be nonzero".into(),
             ));
         }
         if self.partitions.is_empty() || self.partitions.len() > MAX_PARTITIONS_PER_TABLE {
             return Err(Error::InvalidArgument(
-                "partition directory count must be within 1..=4096",
+                "partition directory count must be within 1..=4096".into(),
             ));
         }
         let mut seen_ids = HashSet::with_capacity(self.partitions.len());
@@ -106,22 +110,22 @@ impl PartitionDirectorySnapshot {
             part.validate()?;
             if part.table_id != self.table_id {
                 return Err(Error::InvalidArgument(
-                    "partition range table_id mismatches directory table_id",
+                    "partition range table_id mismatches directory table_id".into(),
                 ));
             }
             if !seen_ids.insert(part.id) {
                 return Err(Error::InvalidArgument(
-                    "duplicate partition ID in directory snapshot",
+                    "duplicate partition ID in directory snapshot".into(),
                 ));
             }
             if idx == 0 && !part.start_key.is_empty() {
                 return Err(Error::InvalidArgument(
-                    "first partition range must start at empty key",
+                    "first partition range must start at empty key".into(),
                 ));
             }
             if idx > 0 && self.partitions[idx - 1].end_key.as_deref() != Some(&part.start_key) {
                 return Err(Error::InvalidArgument(
-                    "partition ranges must be contiguous and non-overlapping",
+                    "partition ranges must be contiguous and non-overlapping".into(),
                 ));
             }
         }
@@ -131,7 +135,7 @@ impl PartitionDirectorySnapshot {
             .is_some_and(|last| last.end_key.is_some())
         {
             return Err(Error::InvalidArgument(
-                "final partition range must be unbounded (end_key = None)",
+                "final partition range must be unbounded (end_key = None)".into(),
             ));
         }
         Ok(())
@@ -140,7 +144,9 @@ impl PartitionDirectorySnapshot {
     /// Deterministically route an encoded partition key in `O(log P)` via binary search.
     pub fn locate(&self, pk_bytes: &[u8]) -> Result<&PartitionRange> {
         if self.partitions.is_empty() {
-            return Err(Error::InvalidArgument("partition directory is empty"));
+            return Err(Error::InvalidArgument(
+                "partition directory is empty".into(),
+            ));
         }
         let idx = self
             .partitions

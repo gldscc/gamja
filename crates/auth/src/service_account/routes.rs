@@ -81,12 +81,12 @@ where
 {
     let body = streaming::http::collect_limited_body(request.into_body(), MAX_BODY_BYTES)
         .await
-        .map_err(|_| Error::InvalidArgument("body exceeds64KiB or incomplete"))?;
-    serde_json::from_slice(&body).map_err(|_| Error::InvalidArgument("invalid JSON body"))
+        .map_err(Error::from)?;
+    serde_json::from_slice(&body).map_err(|_| Error::InvalidArgument("invalid JSON body".into()))
 }
 
 fn json_response(status: StatusCode, value: &impl Serialize) -> Result<Response<Full<Bytes>>> {
-    let encoded = serde_json::to_vec(value).map_err(|e| Error::Backend(Box::new(e)))?;
+    let encoded = serde_json::to_vec(value).map_err(Error::backend)?;
     let mut response = Response::new(Full::new(Bytes::from(encoded)));
     *response.status_mut() = status;
     response.headers_mut().insert(

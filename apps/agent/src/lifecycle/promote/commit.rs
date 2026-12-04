@@ -48,7 +48,7 @@ impl ReplicationCluster {
                 if order < max_observed_order {
                     return Err(Error::Conflict(format!(
                         "elected winner durable order {order} lags behind required {max_observed_order}"
-                    )));
+                    ).into()));
                 }
                 let last_entry_term = AuthorityTerm(self.engines.runtime.last_term());
                 if order > 0 && last_entry_term > AuthorityTerm::ZERO {

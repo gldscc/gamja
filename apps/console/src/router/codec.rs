@@ -27,9 +27,7 @@ where
 }
 
 pub(super) fn map_error_response(err: &Error) -> http::Response<RouterBoxBody> {
-    let mut response = transport::http_json::gateway_error_response(err);
-    apply_security_headers(&mut response);
-    response
+    crate::shared::error_mapper::ConsoleErrorMapper::to_response(err)
 }
 
 #[cfg(test)]

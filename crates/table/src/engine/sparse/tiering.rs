@@ -3,7 +3,7 @@
 use crate::{
     engine::{
         TableEngine,
-        codec::{cleanup_chunked_blob_tx, corrupt, decode_raw_or_chunked_snap},
+        codec::{cleanup_chunked_blob_tx, decode_raw_or_chunked_snap},
         hybrid::codec::{
             ColdSparseExtent, ColdSparseManifest, SparseIndexMeta, decode_sparse_bucket,
             encode_sparse_bucket,
@@ -58,7 +58,9 @@ pub(crate) fn load_cold_sparse_bucket_direct(
         &mut buf,
     )?;
     if buf.len() != entry.byte_len as usize {
-        return Err(corrupt("Cold Tier 2 sparse bucket range length mismatch"));
+        return Err(Error::corruption(
+            "Cold Tier 2 sparse bucket range length mismatch",
+        ));
     }
     let decoded = decode_sparse_bucket(&buf)?;
     Ok((decoded, fetched))
@@ -77,7 +79,7 @@ impl ColdTierSealer for SparseColdTierSealer<'_> {
             .sparse_indexes
             .iter()
             .find(|s| s.name == index_name)
-            .ok_or(Error::InvalidArgument("sparse index not found"))?;
+            .ok_or(Error::InvalidArgument("sparse index not found".into()))?;
         Ok(())
     }
 

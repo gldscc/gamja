@@ -64,8 +64,8 @@ pub fn prepare_manifest_put(
     let payload = encode_manifest(manifest)?;
     let cost = manifest_checkpoint_cost(payload.len());
     if !cost.fits(store.limits().write_limit()) {
-        return Err(Error::ResourceExhausted(
-            "stripe manifest approval does not fit a checkpoint".into(),
+        return Err(volume::journal::approval::ApprovalJournal::request_unfit(
+            "stripe manifest",
         ));
     }
     let memory = store.reserve_memory(payload.len() + 256)?;
@@ -108,8 +108,8 @@ pub fn prepare_manifest_delete(
         .ok_or_else(|| Error::Conflict("stripe manifest epoch exhausted".into()))?;
     let cost = manifest_checkpoint_cost(0);
     if !cost.fits(store.limits().write_limit()) {
-        return Err(Error::ResourceExhausted(
-            "stripe manifest delete approval does not fit a checkpoint".into(),
+        return Err(volume::journal::approval::ApprovalJournal::request_unfit(
+            "stripe manifest delete",
         ));
     }
     let memory = store.reserve_memory(256)?;

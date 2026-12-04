@@ -16,7 +16,7 @@ pub(super) fn apply<W: PageWrite + ?Sized>(
     let capacity = entries
         .len()
         .checked_add(mutations.iter().filter(|m| m.value.is_some()).count())
-        .ok_or_else(|| super::super::codec::corrupt("batch leaf capacity overflow"))?;
+        .ok_or_else(|| crate::Error::corruption("batch leaf capacity overflow"))?;
     let mut out = Vec::with_capacity(capacity);
     let mut old = entries.into_iter().peekable();
     let mut changed = false;

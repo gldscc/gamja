@@ -24,7 +24,7 @@ pub(super) fn local_policy(store: &Arc<Store>) -> Result<ShieldPolicy> {
 
 pub(super) fn local_save_policy(store: &Arc<Store>, policy: &ShieldPolicy) -> Result<()> {
     policy.validate()?;
-    let encoded = serde_json::to_vec(policy).map_err(|e| Error::Backend(Box::new(e)))?;
+    let encoded = serde_json::to_vec(policy).map_err(Error::backend)?;
     store.transaction_wait(WRITE_WAIT, |tx| tx.put(LOCAL_POLICY_KEY, &encoded))?;
     Ok(())
 }
@@ -81,7 +81,7 @@ pub(super) fn local_quarantine(
     let mut key = Vec::with_capacity(QUARANTINE_PREFIX.len() + rec.target.principal_id.len());
     key.extend_from_slice(QUARANTINE_PREFIX);
     key.extend_from_slice(rec.target.principal_id.as_bytes());
-    let encoded = serde_json::to_vec(&rec).map_err(|e| Error::Backend(Box::new(e)))?;
+    let encoded = serde_json::to_vec(&rec).map_err(Error::backend)?;
     store.transaction_wait(WRITE_WAIT, |tx| tx.put(&key, &encoded))?;
     Ok(rec)
 }

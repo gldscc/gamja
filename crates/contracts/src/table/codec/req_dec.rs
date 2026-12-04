@@ -1,6 +1,6 @@
 //! Binary wire decoder for `TableRpcRequest`.
 
-use super::{Reader, TableRpcRequest, corrupt};
+use super::{Reader, TableRpcRequest};
 use crate::table::{
     dto::{
         AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
@@ -17,6 +17,7 @@ use crate::table::{
     partition::PartitionId,
     schema::{MAX_BOUNDARY_BYTES, MAX_VECTOR_DIMENSION, TableId, TableName},
 };
+use model::Error;
 use model::Result;
 use std::collections::BTreeMap;
 
@@ -30,13 +31,13 @@ impl<'a> Reader<'a> {
     fn read_names_map(&mut self) -> Result<BTreeMap<String, String>> {
         let len = self.u32()? as usize;
         if len > MAX_EXPR_ATTR_NAMES || len > self.buf.len() {
-            return Err(corrupt("expression attr names map exceeds bound"));
+            return Err(Error::corruption("expression attr names map exceeds bound"));
         }
         let mut map = BTreeMap::new();
         for _ in 0..len {
             let (k, v) = (self.str(255)?, self.str(255)?);
             if map.insert(k, v).is_some() {
-                return Err(corrupt("duplicate expression attr name key"));
+                return Err(Error::corruption("duplicate expression attr name key"));
             }
         }
         Ok(map)
@@ -47,14 +48,16 @@ impl<'a> Reader<'a> {
         let names = self.read_names_map()?;
         let vlen = self.u32()? as usize;
         if vlen > MAX_EXPR_ATTR_VALUES || vlen > self.buf.len() {
-            return Err(corrupt("expression attr values map exceeds bound"));
+            return Err(Error::corruption(
+                "expression attr values map exceeds bound",
+            ));
         }
         let mut values = BTreeMap::new();
         for _ in 0..vlen {
             let k = self.str(255)?;
             let v = self.read_attr(0)?;
             if values.insert(k, v).is_some() {
-                return Err(corrupt("duplicate expression attr value key"));
+                return Err(Error::corruption("duplicate expression attr value key"));
             }
         }
         Ok(DecodedExprParts {
@@ -104,7 +107,7 @@ impl<'a> Reader<'a> {
             2 => Ok(ReturnValues::AllNew),
             3 => Ok(ReturnValues::UpdatedOld),
             4 => Ok(ReturnValues::UpdatedNew),
-            _ => Err(corrupt("unknown return values tag")),
+            _ => Err(Error::corruption("unknown return values tag")),
         }
     }
 
@@ -131,7 +134,7 @@ impl<'a> Reader<'a> {
                 key: self.read_key()?,
                 condition: self.opt(Self::read_cond)?,
             },
-            _ => return Err(corrupt("unknown transact write action tag")),
+            _ => return Err(Error::corruption("unknown transact write action tag")),
         };
         act.validate()?;
         Ok(act)
@@ -144,7 +147,7 @@ impl<'a> Reader<'a> {
                 ops: r.vec(MAX_BATCH_WRITE_ITEMS, |r| match r.u8()? {
                     0 => Ok(BatchWriteOp::Put(r.read_item()?)),
                     1 => Ok(BatchWriteOp::Delete(r.read_key()?)),
-                    _ => Err(corrupt("unknown batch write op tag")),
+                    _ => Err(Error::corruption("unknown batch write op tag")),
                 })?,
             })
         })
@@ -158,7 +161,7 @@ impl<'a> Reader<'a> {
             tag @ (12 | 13 | 21 | 22) => self.read_vector_req(tag),
             tag @ (14..=17 | 20) => self.read_directory_metrics_req(tag),
             tag @ 18..=19 => self.read_cdc_req(tag),
-            _ => Err(corrupt("unknown table RPC request tag")),
+            _ => Err(Error::corruption("unknown table RPC request tag")),
         }
     }
 
@@ -243,7 +246,7 @@ impl<'a> Reader<'a> {
                 r.validate()?;
                 Ok(TableRpcRequest::Scan(r))
             }
-            _ => Err(corrupt("unknown table RPC request tag")),
+            _ => Err(Error::corruption("unknown table RPC request tag")),
         }
     }
 
@@ -271,7 +274,7 @@ impl<'a> Reader<'a> {
                 r.validate()?;
                 Ok(TableRpcRequest::BatchWrite(r))
             }
-            _ => Err(corrupt("unknown table RPC request tag")),
+            _ => Err(Error::corruption("unknown table RPC request tag")),
         }
     }
 
@@ -312,7 +315,7 @@ impl<'a> Reader<'a> {
                 r.partition_id.validate()?;
                 Ok(TableRpcRequest::AbortTransact(r))
             }
-            _ => Err(corrupt("unknown table RPC request tag")),
+            _ => Err(Error::corruption("unknown table RPC request tag")),
         }
     }
 
@@ -348,7 +351,7 @@ impl<'a> Reader<'a> {
             22 => Ok(TableRpcRequest::MultiVectorQuery(
                 self.read_multi_vector_query_req()?,
             )),
-            _ => Err(corrupt("unknown table RPC request tag")),
+            _ => Err(Error::corruption("unknown table RPC request tag")),
         }
     }
 
@@ -380,7 +383,7 @@ impl<'a> Reader<'a> {
                 id.validate()?;
                 Ok(TableRpcRequest::GetMetrics(id))
             }
-            _ => Err(corrupt("unknown table RPC request tag")),
+            _ => Err(Error::corruption("unknown table RPC request tag")),
         }
     }
 
@@ -405,7 +408,7 @@ impl<'a> Reader<'a> {
                 r.validate()?;
                 Ok(TableRpcRequest::AckCdc(r))
             }
-            _ => Err(corrupt("unknown table RPC request tag")),
+            _ => Err(Error::corruption("unknown table RPC request tag")),
         }
     }
 }

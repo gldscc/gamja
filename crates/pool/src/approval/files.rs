@@ -69,26 +69,14 @@ impl FilesApproval for RuntimeFilesApproval {
         body: &[u8],
         check: ApprovedWriteCheck,
     ) -> FsResult<ApprovedWriteOutcome> {
-        let runtime = self.upgrade().map_err(filesystem::model::Error::Storage)?;
-        runtime
-            .require_healthy()
-            .map_err(filesystem::model::Error::Storage)?;
-        let request = files_approval::Request::new(self.dataset, inode, offset, body.len())
-            .map_err(files_approval::unbox_file_error)?;
-        let pending = runtime
-            .admit(request.footprint(), None, body.len())
-            .map_err(files_approval::unbox_file_error)?;
-        let files = runtime
-            .bound
-            .pool
-            .filesystem(self.dataset, false)
-            .map_err(files_approval::unbox_file_error)?;
-        let mutation = request
-            .prepare(Bytes::copy_from_slice(body))
-            .map_err(files_approval::unbox_file_error)?;
-        let completion = pending
-            .submit(Action::Files(files, Box::new(mutation), check, true), 0)
-            .map_err(files_approval::unbox_file_error)?;
+        let runtime = self.upgrade()?;
+        runtime.require_healthy()?;
+        let request = files_approval::Request::new(self.dataset, inode, offset, body.len())?;
+        let pending = runtime.admit(request.footprint(), None, body.len())?;
+        let files = runtime.bound.pool.filesystem(self.dataset, false)?;
+        let mutation = request.prepare(Bytes::copy_from_slice(body))?;
+        let completion =
+            pending.submit(Action::Files(files, Box::new(mutation), check, true), 0)?;
         match completion.blocking_wait_raw() {
             Ok(Outcome::Complete) => Ok(ApprovedWriteOutcome::Written(body.len())),
             Ok(Outcome::Object(_)) => Err(filesystem::model::Error::Storage(Error::Corruption(
@@ -97,20 +85,17 @@ impl FilesApproval for RuntimeFilesApproval {
             Err(Error::Backend(inner)) if inner.is::<files_approval::ApprovedWriteFallback>() => {
                 Ok(ApprovedWriteOutcome::FallbackCow)
             }
-            Err(error) => Err(files_approval::unbox_file_error(error)),
+            Err(error) => Err(error.into()),
         }
     }
 
     fn commit_approved(&self, inode: u64, offset: u64, count: u32) -> FsResult<()> {
-        let runtime = self.upgrade().map_err(filesystem::model::Error::Storage)?;
+        let runtime = self.upgrade()?;
+        runtime.require_healthy()?;
         runtime
-            .require_healthy()
-            .map_err(filesystem::model::Error::Storage)?;
-        runtime
-            .commit_file(self.dataset, inode, offset, count)
-            .map_err(files_approval::unbox_file_error)?
+            .commit_file(self.dataset, inode, offset, count)?
             .blocking_wait()
-            .map_err(files_approval::unbox_file_error)
+            .map_err(filesystem::model::Error::from)
     }
 
     fn barrier_cow(
@@ -118,30 +103,25 @@ impl FilesApproval for RuntimeFilesApproval {
         scope: CowBarrierScope,
         run: &mut dyn FnMut() -> FsResult<()>,
     ) -> FsResult<()> {
-        let runtime = self.upgrade().map_err(filesystem::model::Error::Storage)?;
-        runtime
-            .require_healthy()
-            .map_err(filesystem::model::Error::Storage)?;
+        let runtime = self.upgrade()?;
+        runtime.require_healthy()?;
         let footprint = match scope {
-            CowBarrierScope::Inode(inode) => files_approval::inode_cow_barrier(self.dataset, inode)
-                .map_err(filesystem::model::Error::Storage)?,
+            CowBarrierScope::Inode(inode) => {
+                files_approval::inode_cow_barrier(self.dataset, inode)?
+            }
             CowBarrierScope::Dataset => files_approval::dataset_cow_barrier(self.dataset),
         };
-        let _barrier = runtime
-            .enter_barrier(footprint)
-            .map_err(filesystem::model::Error::Storage)?;
-        runtime
-            .settle_pending(|| match scope {
-                CowBarrierScope::Inode(inode) => runtime
-                    .bound
-                    .shared
-                    .files
-                    .has_pending_inode(self.dataset, inode),
-                CowBarrierScope::Dataset => {
-                    runtime.bound.shared.files.has_pending_dataset(self.dataset)
-                }
-            })
-            .map_err(filesystem::model::Error::Storage)?;
+        let _barrier = runtime.enter_barrier(footprint)?;
+        runtime.settle_pending(|| match scope {
+            CowBarrierScope::Inode(inode) => runtime
+                .bound
+                .shared
+                .files
+                .has_pending_inode(self.dataset, inode),
+            CowBarrierScope::Dataset => {
+                runtime.bound.shared.files.has_pending_dataset(self.dataset)
+            }
+        })?;
         run()
     }
 }

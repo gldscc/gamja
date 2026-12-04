@@ -142,8 +142,9 @@ pub(super) async fn read_bounded_response(
             streaming::http::BodyReadError::TooLarge => {
                 HttpClientError::BodyTooLarge(max_response_bytes)
             }
-            streaming::http::BodyReadError::StreamFailed => {
-                HttpClientError::Transport("HTTP response body stream failed".into())
+            streaming::http::BodyReadError::StreamFailed
+            | streaming::http::BodyReadError::TimedOut => {
+                HttpClientError::Transport(err.to_string())
             }
         })?;
 
@@ -160,6 +161,57 @@ pub(super) fn response_from_parts(
         headers,
         body,
     }
+}
+
+/// Single authority classifying a TLS handshake failure.
+///
+/// Peer-authentication rejections become [`HttpClientError::Untrusted`]; any
+/// other handshake fault is [`HttpClientError::Tls`]. Both happen before a
+/// request byte is written.
+pub(crate) fn tls_handshake_error(err: &std::io::Error) -> HttpClientError {
+    if is_tls_peer_rejection(err) {
+        HttpClientError::Untrusted(format!("TLS peer authentication failed: {err}"))
+    } else {
+        HttpClientError::Tls(format!("TLS handshake failed: {err}"))
+    }
+}
+
+/// Whether an I/O error carries a `rustls` peer-authentication failure: the
+/// peer certificate was rejected locally, or the peer rejected ours.
+pub(crate) fn is_tls_peer_rejection(err: &std::io::Error) -> bool {
+    err.get_ref()
+        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
+        .is_some_and(is_tls_auth_error)
+}
+
+/// Peer-authentication subset of `rustls` errors; protocol, decode and
+/// negotiation failures are not authentication decisions.
+pub(crate) fn is_tls_auth_error(err: &rustls::Error) -> bool {
+    match err {
+        rustls::Error::InvalidCertificate(_)
+        | rustls::Error::NoCertificatesPresented
+        | rustls::Error::InvalidCertRevocationList(_) => true,
+        rustls::Error::AlertReceived(alert) => is_tls_auth_alert(*alert),
+        _ => false,
+    }
+}
+
+/// TLS alerts by which a peer reports that it rejected our certificate
+/// (RFC 8446 section 6.2).
+pub(crate) fn is_tls_auth_alert(alert: rustls::AlertDescription) -> bool {
+    use rustls::AlertDescription as A;
+    matches!(
+        alert,
+        A::BadCertificate
+            | A::UnsupportedCertificate
+            | A::CertificateRevoked
+            | A::CertificateExpired
+            | A::CertificateUnknown
+            | A::UnknownCA
+            | A::AccessDenied
+            | A::CertificateRequired
+            | A::NoCertificate
+    )
 }
 
 pub(super) fn is_stale_connection_error(err: &hyper::Error) -> bool {

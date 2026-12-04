@@ -2,8 +2,8 @@
 pub mod ports;
 pub mod routing;
 
-use crate::wire::Result;
-use contracts::files::{DirPage, FileAttributes, FileKind, FileSetAttributes};
+use crate::wire::{NfsError, Result};
+use contracts::files::{DirPage, FileAttributes, FileKind, FileSetAttributes, WriteGroupError};
 
 /// All modifying operations must be persistent before returning success.
 /// Implementations must confine inode resolution to this export and preserve opened
@@ -20,22 +20,12 @@ pub trait PreparedWriteBatch: Send {
         self: Box<Self>,
         check: &dyn Fn(&FileAttributes) -> Result<()>,
     ) -> WriteGroupResult {
-        self.publish(check).map_err(WriteGroupError::Failed)
+        self.publish(check).map_err(WriteGroupError::failed)
     }
 }
 
-pub type WriteGroupResult = std::result::Result<Vec<usize>, WriteGroupError>;
-
-#[derive(Debug)]
-pub enum WriteGroupError {
-    /// The named inode failed validation. The group has published no writes.
-    Rejected {
-        inode: u64,
-        error: crate::wire::NfsError,
-    },
-    /// Publication may have reached stable storage. Never fall back to single writes.
-    Failed(crate::wire::NfsError),
-}
+/// NFS-status instantiation of the single [`WriteGroupError`] contract.
+pub type WriteGroupResult = std::result::Result<Vec<usize>, WriteGroupError<NfsError>>;
 
 /// Attributes and optional immutable data from the same lookup.
 pub struct ReadPreparation {

@@ -12,12 +12,14 @@ pub(super) const MAX_DESCRIPTOR: usize = HEADER + FRAGMENTS * 32;
 
 pub(super) fn check_range(offset: u64, bytes: usize) -> Result<u64> {
     if bytes == 0 || bytes > ApprovedWrite::MAX_BYTES {
-        return Err(Error::InvalidArgument("Files WRITE outside transfer bound"));
+        return Err(Error::InvalidArgument(
+            "Files WRITE outside transfer bound".into(),
+        ));
     }
     offset
         .checked_add(bytes as u64)
         .filter(|&end| end <= i64::MAX as u64)
-        .ok_or(Error::InvalidArgument("Files WRITE overflow"))
+        .ok_or(Error::InvalidArgument("Files WRITE overflow".into()))
 }
 
 pub(super) fn count(offset: u64, bytes: usize) -> usize {
@@ -150,7 +152,7 @@ impl filesystem::ApprovedPayload for RangeBody {
         let wanted = offset as usize..end as usize;
         let _scratch = snapshot.reserve_memory(BLOCK_BYTES)?;
         let mut block = [0; BLOCK_BYTES];
-        for (fragment, hash) in self.edit.fragments().map_err(file_error)?.zip(&self.hashes) {
+        for (fragment, hash) in self.edit.fragments()?.zip(&self.hashes) {
             let from = wanted.start.max(fragment.payload.start);
             let through = wanted.end.min(fragment.payload.end);
             if from >= through {
@@ -189,16 +191,10 @@ pub(super) fn checkpoint_cost(files: &Files, edit: ApprovedWrite) -> Result<Writ
         logical_bytes: BLOCK_BYTES as u64,
     };
     let fragments = count(edit.offset, edit.bytes as usize);
-    let (operations, bytes) = files
-        .approved_write_checkpoint_cost(edit)
-        .map_err(file_error)?;
+    let (operations, bytes) = files.approved_write_checkpoint_cost(edit)?;
     let per_block = crate::blob::journal::checkpoint_cost(&receipt, &raw_frame)
         + crate::blob::journal::checkpoint_counter_cost(files.dataset_id());
-    let edges = edit
-        .fragments()
-        .map_err(file_error)?
-        .filter(|part| !part.is_full())
-        .count();
+    let edges = edit.fragments()?.filter(|part| !part.is_full()).count();
     let block_cost = WriteCost {
         operations: (per_block.operations + 5) * fragments,
         bytes: (per_block.bytes + 256 + 2 * BLOCK_BYTES) * fragments,
@@ -223,36 +219,32 @@ pub(super) fn checkpoint<'store>(
     edit: ApprovedWrite,
     hashes: Hashes<'_>,
 ) -> Result<Transaction<'store>> {
-    let writer = files.adopt_journal_checkpoint(tx).map_err(file_error)?;
+    let writer = files.adopt_journal_checkpoint(tx)?;
     let mut hashes = hashes.iter().enumerate();
     let mut edge_scratch: Option<(Vec<u8>, MemoryLease)> = None;
-    files
-        .stage_approved_write(&writer, edit, |fragment, source| {
-            let (part, hash) = hashes
-                .next()
-                .ok_or_else(|| filesystem::model::Error::Storage(corrupt()))?;
-            writer
-                .with_native(|raw| {
-                    stage_fragment(StageFragmentInput {
-                        tx: raw,
-                        pool,
-                        payload: &payload,
-                        fragment,
-                        source,
-                        receipt: PreparedReceipt {
-                            dataset_id: files.dataset_id(),
-                            operation_id: OperationId(
-                                payload.operation_id_for(decision, part as u8),
-                            ),
-                            content_hash: hash,
-                            logical_bytes: BLOCK_BYTES as u64,
-                        },
-                        edge_scratch: &mut edge_scratch,
-                    })
+    files.stage_approved_write(&writer, edit, |fragment, source| {
+        let (part, hash) = hashes
+            .next()
+            .ok_or_else(|| filesystem::model::Error::Storage(corrupt()))?;
+        writer
+            .with_native(|raw| {
+                stage_fragment(StageFragmentInput {
+                    tx: raw,
+                    pool,
+                    payload: &payload,
+                    fragment,
+                    source,
+                    receipt: PreparedReceipt {
+                        dataset_id: files.dataset_id(),
+                        operation_id: OperationId(payload.operation_id_for(decision, part as u8)),
+                        content_hash: hash,
+                        logical_bytes: BLOCK_BYTES as u64,
+                    },
+                    edge_scratch: &mut edge_scratch,
                 })
-                .map_err(filesystem::model::Error::Storage)
-        })
-        .map_err(file_error)?;
+            })
+            .map_err(filesystem::model::Error::from)
+    })?;
     writer.into_staged_native()
 }
 

@@ -349,7 +349,9 @@ impl Writer<'_> {
     fn write_route_key(&mut self, table_id: TableId, pk_bytes: &[u8]) -> Result<()> {
         table_id.validate()?;
         if pk_bytes.len() > MAX_BOUNDARY_BYTES {
-            return Err(Error::InvalidArgument("route key exceeds 2048 bytes"));
+            return Err(Error::InvalidArgument(
+                "route key exceeds 2048 bytes".into(),
+            ));
         }
         self.u8(17);
         self.u64(table_id.0);

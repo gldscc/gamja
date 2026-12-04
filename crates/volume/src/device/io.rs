@@ -75,7 +75,7 @@ impl Physical {
         direct_io::verify_io_backend()?;
         if !format::capacity_valid(capacity) {
             return Err(Error::InvalidArgument(
-                "image capacity must be page-aligned and contain header plus payload",
+                "image capacity must be page-aligned and contain header plus payload".into(),
             ));
         }
         let mut file = IoFile::new(direct_io::open_device_file(
@@ -106,12 +106,12 @@ impl Physical {
         let metadata = fs::metadata(path)?;
         if !metadata.is_file() && !is_block(&metadata) {
             return Err(Error::InvalidArgument(
-                "only regular images and Linux block devices are supported",
+                "only regular images and Linux block devices are supported".into(),
             ));
         }
         if !writable && !metadata.is_file() {
             return Err(Error::InvalidArgument(
-                "image inspection requires a regular file",
+                "image inspection requires a regular file".into(),
             ));
         }
         let block_excl = is_block(&metadata);
@@ -181,7 +181,7 @@ fn is_block(metadata: &fs::Metadata) -> bool {
 }
 fn lock(file: &mut IoFile) -> Result<()> {
     file.try_lock().map_err(|error| {
-        Error::Conflict(format!("device already owned or cannot be locked: {error}"))
+        Error::Conflict(format!("device already owned or cannot be locked: {error}").into())
     })?;
     file.mark_locked();
     Ok(())
@@ -213,7 +213,7 @@ fn geometry(file: &File) -> Result<(bool, u64, u32, u32)> {
                 || !(PAGE_BYTES as u32).is_multiple_of(logical)
             {
                 return Err(Error::InvalidArgument(
-                    "unsupported raw block sector geometry",
+                    "unsupported raw block sector geometry".into(),
                 ));
             }
             let capacity = file.try_clone()?.seek(SeekFrom::End(0))?;
@@ -226,7 +226,7 @@ fn geometry(file: &File) -> Result<(bool, u64, u32, u32)> {
         }
     }
     Err(Error::InvalidArgument(
-        "only regular images and Linux block devices are supported",
+        "only regular images and Linux block devices are supported".into(),
     ))
 }
 pub(super) fn read(file: &IoFile, mut offset: u64, mut output: &mut [u8]) -> Result<()> {
@@ -240,7 +240,7 @@ pub(super) fn read(file: &IoFile, mut offset: u64, mut output: &mut [u8]) -> Res
                 Ok(count) => {
                     offset = offset
                         .checked_add(count as u64)
-                        .ok_or(Error::InvalidArgument("device offset overflow"))?;
+                        .ok_or(Error::InvalidArgument("device offset overflow".into()))?;
                     output = &mut output[count..];
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -253,7 +253,7 @@ pub(super) fn read(file: &IoFile, mut offset: u64, mut output: &mut [u8]) -> Res
     {
         let _ = (file, offset, output);
         Err(Error::InvalidArgument(
-            "positional raw I/O requires a supported Unix target",
+            "positional raw I/O requires a supported Unix target".into(),
         ))
     }
 }
@@ -272,7 +272,7 @@ pub(super) fn write(file: &IoFile, mut offset: u64, mut input: &[u8]) -> Result<
                 Ok(count) => {
                     offset = offset
                         .checked_add(count as u64)
-                        .ok_or(Error::InvalidArgument("device offset overflow"))?;
+                        .ok_or(Error::InvalidArgument("device offset overflow".into()))?;
                     input = &input[count..];
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -285,7 +285,7 @@ pub(super) fn write(file: &IoFile, mut offset: u64, mut input: &[u8]) -> Result<
     {
         let _ = (file, offset, input);
         Err(Error::InvalidArgument(
-            "positional raw I/O requires a supported Unix target",
+            "positional raw I/O requires a supported Unix target".into(),
         ))
     }
 }

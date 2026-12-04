@@ -54,7 +54,7 @@ impl BitRotScrubber {
                             generation: addr.generation,
                             offset: addr.offset,
                             bytes: len as u64,
-                            detail,
+                            detail: detail.into_owned(),
                         },
                     )?;
                 }
@@ -127,7 +127,7 @@ impl BitRotScrubber {
                         dataset: dataset.0,
                         handle,
                         hash: ShardDigest(loc.hash).to_hex(),
-                        detail,
+                        detail: detail.into_owned(),
                     },
                 )?;
             }

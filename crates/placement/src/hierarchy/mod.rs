@@ -47,7 +47,7 @@ impl ClusterMap {
             group.validate()?;
             if replicas.is_empty() || replicas.len() > MAX_REPLICAS_PER_GROUP {
                 return Err(Error::InvalidArgument(
-                    "invalid override replica list length in ClusterMap",
+                    "invalid override replica list length in ClusterMap".into(),
                 ));
             }
             let mut seen = BTreeSet::new();
@@ -55,7 +55,7 @@ impl ClusterMap {
                 replica.validate()?;
                 if !seen.insert(*replica) {
                     return Err(Error::InvalidArgument(
-                        "duplicate replica in ClusterMap group override",
+                        "duplicate replica in ClusterMap group override".into(),
                     ));
                 }
             }
@@ -156,7 +156,7 @@ impl ClusterMap {
         };
         if override_replicas.len() != replica_count {
             return Err(Error::InvalidArgument(
-                "ClusterMap override replica count does not match requested replica_count",
+                "ClusterMap override replica count does not match requested replica_count".into(),
             ));
         }
         let mut indices = Vec::with_capacity(replica_count);
@@ -166,9 +166,9 @@ impl ClusterMap {
 
         for &rep in override_replicas {
             let Some(idx) = self.tree.target_index(rep) else {
-                return Err(Error::ResourceExhausted(format!(
-                    "ClusterMap override replica {rep} is absent from targets"
-                )));
+                return Err(Error::ResourceExhausted(
+                    format!("ClusterMap override replica {rep} is absent from targets").into(),
+                ));
             };
             let target = &self.targets[idx];
             validate_override_member(

@@ -172,7 +172,8 @@ impl WebdavGatewayConfig {
             path,
             &BASE_SPEC,
             |text| {
-                toml::from_str(text).map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err))
+                toml::from_str(text)
+                    .map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err.into()))
             },
             |_, _| {},
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
@@ -223,7 +224,7 @@ impl WebdavGatewayConfig {
             "non-loopback gamja-gw-webdav requires HTTPS public_origin and trusted proxy networks",
         )?;
         if self.max_file_bytes == 0 || self.max_file_bytes > i64::MAX as u64 {
-            return Err(Error::InvalidArgument(BASE_SPEC.invalid_limits_err));
+            return Err(Error::InvalidArgument(BASE_SPEC.invalid_limits_err.into()));
         }
         self.runtime_limits()
             .validate(64, BASE_SPEC.invalid_limits_err)?;

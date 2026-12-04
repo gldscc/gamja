@@ -21,7 +21,7 @@ pub(in crate::transaction) fn read_payload(
     let result = (|| {
         if output.len() > inner.budget.limits().max_transfer_bytes {
             return Err(Error::InvalidArgument(
-                "raw read transfer exceeds configured bound",
+                "raw read transfer exceeds configured bound".into(),
             ));
         }
         let _working = inner.reserve(PAGE_BYTES + ALLOCATION_OVERHEAD, Class::General)?;
@@ -106,7 +106,7 @@ pub(in crate::transaction) fn get_value(
     key: &[u8],
 ) -> Result<Option<Value>> {
     if key.len() > tree::MAX_KEY_BYTES {
-        return Err(Error::InvalidArgument("raw key exceeds tree limit"));
+        return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
     }
     let budget = &inner.budget;
     let mut reserved = None;
@@ -139,7 +139,9 @@ fn value_charge(length: usize, limit: usize) -> Result<usize> {
 
 pub(in crate::transaction) fn retain_value(inner: &Inner, bytes: &[u8]) -> Result<Value> {
     if bytes.len() > tree::MAX_VALUE_BYTES {
-        return Err(Error::InvalidArgument("retained bytes exceed value limit"));
+        return Err(Error::InvalidArgument(
+            "retained bytes exceed value limit".into(),
+        ));
     }
     let reserved = bytes
         .len()
@@ -225,7 +227,7 @@ pub(in crate::transaction) fn collect_scan_prefix(
         || after.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
     {
         return Err(Error::InvalidArgument(
-            "raw scan must contain 1..=128 entries",
+            "raw scan must contain 1..=128 entries".into(),
         ));
     }
     if after.is_some_and(|a| a >= prefix && !a.starts_with(prefix))
@@ -445,7 +447,7 @@ pub(in crate::transaction) fn collect_scan(
         || after.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
     {
         return Err(Error::InvalidArgument(
-            "raw scan must contain 1..=128 entries",
+            "raw scan must contain 1..=128 entries".into(),
         ));
     }
     let max_result_bytes = inner.budget.limits().max_result_bytes;

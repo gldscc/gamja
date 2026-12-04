@@ -95,7 +95,9 @@ impl<M: NamespacePort, B: BlobPort> Storage<M, B> {
         let publication = self
             .metadata
             .publication_metadata()
-            .ok_or(Error::InvalidArgument("publication ledger unavailable"))?;
+            .ok_or(Error::InvalidArgument(
+                "publication ledger unavailable".into(),
+            ))?;
         if let Some(object) = publication.lookup_publication(request)? {
             return Ok(object);
         }
@@ -118,7 +120,7 @@ fn checked_range_receipt(
 ) -> Result<&PreparedReceipt> {
     let ObjectReference::Blob(receipt) = &object.reference else {
         return Err(Error::InvalidArgument(
-            "object reference belongs to another backend",
+            "object reference belongs to another backend".into(),
         ));
     };
     if object.dataset_id != receipt.dataset_id
@@ -131,7 +133,7 @@ fn checked_range_receipt(
         .checked_add(length)
         .is_none_or(|end| end > object.size)
     {
-        return Err(Error::InvalidArgument("read range exceeds object"));
+        return Err(Error::InvalidArgument("read range exceeds object".into()));
     }
     Ok(receipt)
 }
@@ -247,7 +249,9 @@ where
         let receipt = checked_range_receipt(object, offset, length)?;
         self.blob
             .verified_frames()
-            .ok_or(Error::InvalidArgument("verified Blob source unavailable"))?
+            .ok_or(Error::InvalidArgument(
+                "verified Blob source unavailable".into(),
+            ))?
             .read_range_frames(receipt, offset, length, sink)
     }
 }
@@ -260,7 +264,9 @@ where
     fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
         self.metadata
             .publication_metadata()
-            .ok_or(Error::InvalidArgument("publication ledger unavailable"))?
+            .ok_or(Error::InvalidArgument(
+                "publication ledger unavailable".into(),
+            ))?
             .lookup_publication(request)
     }
     fn put_object_once(

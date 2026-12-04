@@ -30,16 +30,22 @@ impl IncrementalBackupEngine {
             for obj in &manifest.objects {
                 for ext in &obj.extents {
                     let Some(&len) = chunk_set.get(ext.blake3_hex.as_str()) else {
-                        return Err(Error::Corruption(format!(
-                            "snapshot '{}' object '{}' missing chunk {}",
-                            manifest.snapshot_id, obj.key, ext.blake3_hex
-                        )));
+                        return Err(Error::Corruption(
+                            format!(
+                                "snapshot '{}' object '{}' missing chunk {}",
+                                manifest.snapshot_id, obj.key, ext.blake3_hex
+                            )
+                            .into(),
+                        ));
                     };
                     if len != ext.len {
-                        return Err(Error::Corruption(format!(
-                            "snapshot '{}' chunk {} length mismatch",
-                            manifest.snapshot_id, ext.blake3_hex
-                        )));
+                        return Err(Error::Corruption(
+                            format!(
+                                "snapshot '{}' chunk {} length mismatch",
+                                manifest.snapshot_id, ext.blake3_hex
+                            )
+                            .into(),
+                        ));
                     }
                 }
             }
@@ -161,10 +167,9 @@ fn read_and_verify_bundle(
             .map_err(|_| Error::Corruption("truncated chunk payload in bundle".into()))?;
         let actual = blake3::hash(&payload);
         if actual.as_bytes() != &hdr[0..32] || actual.to_hex().as_str() != meta.blake3_hex {
-            return Err(Error::Corruption(format!(
-                "corrupted chunk BLAKE3 mismatch for {}",
-                meta.blake3_hex
-            )));
+            return Err(Error::Corruption(
+                format!("corrupted chunk BLAKE3 mismatch for {}", meta.blake3_hex).into(),
+            ));
         }
         chunks.insert(meta.blake3_hex.clone(), payload);
     }

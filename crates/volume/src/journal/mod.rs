@@ -8,7 +8,7 @@ mod recovery;
 mod segments;
 
 use crate::device::frame_io as frames;
-use format::{Cursor, HEADER, Identity, Page, corrupt};
+use format::{Cursor, HEADER, Identity, Page};
 pub use format::{Extent, MAX_MUTATION_BYTES, Record, RecordData};
 use fs_ops::{
     create_directory, lock, next_owner, offsets, open_file, page_at, prepare_instance_path,
@@ -155,7 +155,9 @@ impl Shard {
             || shards[0] == shards[1]
             || !shards.into_iter().all(Segments::supports_shard)
         {
-            return Err(Error::InvalidArgument("invalid segmented journal pair"));
+            return Err(Error::InvalidArgument(
+                "invalid segmented journal pair".into(),
+            ));
         }
         let snapshot = store.snapshot()?;
         for shard in shards {
@@ -235,7 +237,7 @@ impl Shard {
         direct_io::verify_io_backend()?;
         if !Segments::supports_shard(shard) {
             return Err(Error::InvalidArgument(
-                "journal shard has no segment address space",
+                "journal shard has no segment address space".into(),
             ));
         }
         let mut incarnation = [0; 16];
@@ -311,11 +313,11 @@ impl Shard {
             || identity.shard != shard
             || log.metadata()?.len() != LOG_LENGTH
         {
-            return Err(corrupt("shard journal geometry or Pool mismatch"));
+            return Err(Error::corruption("shard journal geometry or Pool mismatch"));
         }
         let marker = store
             .get(&identity.checkpoint_key())?
-            .ok_or_else(|| corrupt("Pool has no durable binding for this shard"))?;
+            .ok_or_else(|| Error::corruption("Pool has no durable binding for this shard"))?;
         let checkpointed = identity.read_cursor(Some(&marker))?;
         let segments = Arc::new(Segments::open(directory, identity, io_directory)?);
         let mut this = Self {
@@ -395,11 +397,13 @@ impl Shard {
     /// Read an already-issued immutable extent into the caller's existing byte budget.
     pub fn read_payload(&self, extent: Extent, out: &mut [u8]) -> Result<()> {
         if extent.bytes != out.len() as u64 {
-            return Err(Error::InvalidArgument("shard payload length differs"));
+            return Err(Error::InvalidArgument(
+                "shard payload length differs".into(),
+            ));
         }
         self.read_part(extent, 0, out)?;
         if *blake3::hash(out).as_bytes() != extent.hash {
-            return Err(corrupt("published payload digest differs"));
+            return Err(Error::corruption("published payload digest differs"));
         }
         Ok(())
     }
@@ -412,7 +416,7 @@ impl Shard {
                 .is_none_or(|end| end > extent.bytes)
         {
             return Err(Error::InvalidArgument(
-                "shard extent identity or range differs",
+                "shard extent identity or range differs".into(),
             ));
         }
         if extent
@@ -420,7 +424,9 @@ impl Shard {
             .checked_add(extent.bytes)
             .is_none_or(|end| !self.io.segments.published(end))
         {
-            return Err(corrupt("referenced extent has no durable publication"));
+            return Err(Error::corruption(
+                "referenced extent has no durable publication",
+            ));
         }
         if !out.is_empty() {
             self.io
@@ -434,23 +440,23 @@ impl Shard {
     fn advance(&self, mut before: Cursor, extent: Extent) -> Result<Cursor> {
         let expected = Segments::position(before.tail, extent.bytes)?;
         if extent.offset != expected {
-            return Err(corrupt("shard payload sequence has a hole"));
+            return Err(Error::corruption("shard payload sequence has a hole"));
         }
         let padded = extent
             .bytes
             .checked_next_multiple_of(HEADER)
-            .ok_or_else(|| corrupt("shard payload range overflow"))?;
+            .ok_or_else(|| Error::corruption("shard payload range overflow"))?;
         before.tail = extent
             .offset
             .checked_add(padded)
-            .ok_or_else(|| corrupt("shard payload range overflow"))?;
+            .ok_or_else(|| Error::corruption("shard payload range overflow"))?;
         if !Identity::fits(before.tail) {
-            return Err(corrupt("shard payload exceeds its capacity"));
+            return Err(Error::corruption("shard payload exceeds its capacity"));
         }
         before.sequence = before
             .sequence
             .checked_add(1)
-            .ok_or_else(|| corrupt("shard sequence exhausted"))?;
+            .ok_or_else(|| Error::corruption("shard sequence exhausted"))?;
         Ok(before)
     }
 
@@ -466,7 +472,9 @@ impl Shard {
                 .checked_add(bytes as u64)
                 .is_none_or(|end| end > extent.bytes)
         {
-            return Err(corrupt("journal locator is outside its approved record"));
+            return Err(Error::corruption(
+                "journal locator is outside its approved record",
+            ));
         }
         self.io
             .segments
@@ -506,11 +514,15 @@ impl Shard {
         cursor: Cursor,
     ) -> Result<()> {
         if !tx.belongs_to(&self.store) {
-            return Err(corrupt("checkpoint transaction belongs to another store"));
+            return Err(Error::corruption(
+                "checkpoint transaction belongs to another store",
+            ));
         }
         let saved = tx.get(&self.identity.checkpoint_key())?;
         if self.identity.read_cursor(saved.as_deref())? != start {
-            return Err(corrupt("durable checkpoint and shard cut disagree"));
+            return Err(Error::corruption(
+                "durable checkpoint and shard cut disagree",
+            ));
         }
         self.identity.put_cursor(tx, cursor)
     }

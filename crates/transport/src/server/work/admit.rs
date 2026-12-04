@@ -136,91 +136,11 @@ pub(in crate::server) async fn prepare_message_bytes(
         .unwrap_or(max_bytes as u64)
         .min(max_bytes as u64) as usize;
     let permit = admit_class(state, class, charged).await?;
-    let bytes = read_body_bytes(body, max_bytes, state.config.request_timeout).await?;
+    let bytes = limits::bytes(body, max_bytes, state.config.request_timeout).await?;
     if let Some(trace) = &permit.trace {
         trace.mark(Stage::BodyReady);
     }
     Ok((PreparedMessage::new(permit), bytes))
-}
-
-/// Collect an [`InboundBody`] as [`Bytes`] without copying when it arrives in a single frame.
-async fn read_body_bytes(
-    mut body: InboundBody,
-    limit: usize,
-    timeout: std::time::Duration,
-) -> Result<Bytes> {
-    if let InboundBody::Inline(slot) = &mut body {
-        let bytes = slot.take().unwrap_or_default();
-        if bytes.len() > limit {
-            return Err(Error::ResourceExhausted(
-                "RPC request body exceeds limit".into(),
-            ));
-        }
-        return Ok(bytes);
-    }
-    let deadline = tokio::time::Instant::now() + timeout;
-    let declared = body.size_hint_upper().and_then(|n| usize::try_from(n).ok());
-    if declared.is_some_and(|bytes| bytes > limit) {
-        return Err(Error::ResourceExhausted(
-            "RPC request body exceeds limit".into(),
-        ));
-    }
-    let limit = declared.unwrap_or(limit);
-    let mut first: Option<Bytes> = None;
-    let mut acc: Option<Vec<u8>> = None;
-    while let Some(chunk) = tokio::time::timeout_at(deadline, body.next_chunk())
-        .await
-        .map_err(|_| Error::OutcomeUnknown("RPC request body timed out".into()))?
-    {
-        let data = chunk?;
-        if data.is_empty() {
-            continue;
-        }
-        if let Some(vec) = &mut acc {
-            append_bounded_chunk(vec, &data, limit)?;
-        } else if let Some(prev) = first.take() {
-            let total = prev
-                .len()
-                .checked_add(data.len())
-                .ok_or_else(|| Error::ResourceExhausted("RPC request body exceeds limit".into()))?;
-            if total > limit {
-                return Err(Error::ResourceExhausted(
-                    "RPC request body exceeds limit".into(),
-                ));
-            }
-            let mut vec = Vec::with_capacity(declared.unwrap_or(limit.min(4096)).max(total));
-            vec.extend_from_slice(&prev);
-            vec.extend_from_slice(&data);
-            acc = Some(vec);
-        } else if data.len() > limit {
-            return Err(Error::ResourceExhausted(
-                "RPC request body exceeds limit".into(),
-            ));
-        } else {
-            first = Some(data);
-        }
-    }
-    if let Some(vec) = acc {
-        Ok(Bytes::from(vec))
-    } else {
-        Ok(first.unwrap_or_default())
-    }
-}
-
-fn append_bounded_chunk(vec: &mut Vec<u8>, data: &[u8], limit: usize) -> Result<()> {
-    if data.len() > limit.saturating_sub(vec.len()) {
-        return Err(Error::ResourceExhausted(
-            "RPC request body exceeds limit".into(),
-        ));
-    }
-    let total = vec.len() + data.len();
-    if total > vec.capacity() {
-        let capacity = vec.capacity().saturating_mul(2).clamp(total, limit);
-        vec.try_reserve_exact(capacity - vec.len())
-            .map_err(|_| Error::ResourceExhausted("RPC body allocation failed".into()))?;
-    }
-    vec.extend_from_slice(data);
-    Ok(())
 }
 
 pub(in crate::server) async fn prepare_message_class(
@@ -260,7 +180,7 @@ mod tests {
         let t = Duration::from_secs(2);
         let (_, rx0) = mpsc::channel(1);
         assert!(
-            read_body_bytes(
+            limits::bytes(
                 InboundBody::Mux {
                     declared_len: Some(0),
                     rx: rx0,
@@ -279,7 +199,7 @@ mod tests {
         let (tx1, rx1) = mpsc::channel(2);
         tx1.send(Ok(orig)).await.unwrap();
         drop(tx1);
-        let single = read_body_bytes(
+        let single = limits::bytes(
             InboundBody::Mux {
                 declared_len: Some(4096),
                 rx: rx1,
@@ -298,7 +218,7 @@ mod tests {
         }
         drop(tx2);
         assert_eq!(
-            read_body_bytes(
+            limits::bytes(
                 InboundBody::Mux {
                     declared_len: None,
                     rx: rx2,
@@ -317,7 +237,7 @@ mod tests {
         tx3.send(Ok(Bytes::from(vec![2; 33]))).await.unwrap();
         drop(tx3);
         assert!(matches!(
-            read_body_bytes(
+            limits::bytes(
                 InboundBody::Mux {
                     declared_len: None,
                     rx: rx3,
@@ -327,7 +247,7 @@ mod tests {
                 t
             )
             .await,
-            Err(Error::ResourceExhausted(_))
+            Err(Error::InvalidArgument(_))
         ));
 
         for empty in [
@@ -335,17 +255,17 @@ mod tests {
             InboundBody::Inline(Some(Bytes::new())),
         ] {
             assert!(empty.is_end_stream() && empty.size_hint_upper() == Some(0));
-            assert!(read_body_bytes(empty, 64, t).await.unwrap().is_empty());
+            assert!(limits::bytes(empty, 64, t).await.unwrap().is_empty());
         }
         let orig2 = Bytes::from(vec![0x5A; 2048]);
         let ptr2 = orig2.as_ptr();
         let inl = InboundBody::Inline(Some(orig2));
         assert!(!inl.is_end_stream() && inl.size_hint_upper() == Some(2048));
-        let col = read_body_bytes(inl, 4096, t).await.unwrap();
+        let col = limits::bytes(inl, 4096, t).await.unwrap();
         assert_eq!((col.len(), col.as_ptr()), (2048, ptr2));
         assert!(matches!(
-            read_body_bytes(InboundBody::Inline(Some(Bytes::from(vec![1; 65]))), 64, t).await,
-            Err(Error::ResourceExhausted(_))
+            limits::bytes(InboundBody::Inline(Some(Bytes::from(vec![1; 65]))), 64, t).await,
+            Err(Error::InvalidArgument(_))
         ));
 
         let (tx, rx) = mpsc::channel(4);

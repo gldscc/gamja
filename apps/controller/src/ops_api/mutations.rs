@@ -226,7 +226,7 @@ pub(super) fn handle_rotate_scim_token(
 ) -> ControllerHttpResponse {
     let mut raw = Zeroizing::new([0u8; 32]);
     if let Err(err) = getrandom::fill(raw.as_mut()) {
-        return error_response(model::Error::Backend(Box::new(err)));
+        return error_response(model::Error::backend(err));
     }
     let mut hex_buf = Zeroizing::new(String::with_capacity(69));
     hex_buf.push_str("scim_");

@@ -709,7 +709,7 @@ fn mtls_files_streaming_replace_rbac_remote_mount_router_and_durable_reopen() ->
     );
     assert_eq!(
         gw_s3.files(a, Some(ds10))?.export_info(),
-        Err(FilesError::Permission)
+        Err(FilesError::Access)
     );
 
     let nfs_ap = AgentPool::direct(

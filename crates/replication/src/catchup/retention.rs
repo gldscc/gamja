@@ -12,7 +12,7 @@ pub(super) const MIN_CATCHUP_BYTES: u64 = 64 * 1024;
 pub(super) fn validate_max_bytes(max_bytes: u64) -> Result<()> {
     if max_bytes < MIN_CATCHUP_BYTES {
         return Err(Error::InvalidArgument(
-            "catchup log max_bytes must be at least 64 KiB",
+            "catchup log max_bytes must be at least 64 KiB".into(),
         ));
     }
     Ok(())

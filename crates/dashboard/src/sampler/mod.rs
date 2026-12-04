@@ -43,7 +43,9 @@ impl Dashboard {
             || settings.history_samples == 0
             || settings.history_samples > 120
         {
-            return Err(Error::InvalidArgument("invalid dashboard sampling limits"));
+            return Err(Error::InvalidArgument(
+                "invalid dashboard sampling limits".into(),
+            ));
         }
         let (stop, mut stopping) = tokio::sync::watch::channel(false);
         let this = Arc::new(Self {
@@ -121,7 +123,7 @@ impl Dashboard {
             snapshot.history_six_hours = cache.history.series(2);
         }
         snapshot.validate()?;
-        cache.bytes = serde_json::to_vec(&snapshot).map_err(|e| Error::Backend(Box::new(e)))?;
+        cache.bytes = serde_json::to_vec(&snapshot).map_err(Error::backend)?;
         cache.updated_at = Instant::now();
         Ok(())
     }
@@ -161,7 +163,7 @@ impl ConsoleUi for Dashboard {
         Box::pin(async move {
             use std::sync::atomic::Ordering;
             let request: crate::management::Request = serde_json::from_slice(&bytes)
-                .map_err(|_| Error::InvalidArgument("invalid management command"))?;
+                .map_err(|_| Error::InvalidArgument("invalid management command".into()))?;
             let mut slot = self.operation.lock().await;
             if self.closing.load(Ordering::Acquire) {
                 return Err(Error::ResourceExhausted("console is draining".into()));
@@ -186,7 +188,9 @@ impl ConsoleUi for Dashboard {
                 }
                 if request.command.name() != "analyze" && request.confirmation != snapshot.volume.id
                 {
-                    return Err(Error::InvalidArgument("volume confirmation does not match"));
+                    return Err(Error::InvalidArgument(
+                        "volume confirmation does not match".into(),
+                    ));
                 }
             }
             let job = self.jobs.lock().start(request.command.name())?;
@@ -226,9 +230,9 @@ impl ConsoleUi for Dashboard {
                     .front()
                     .cloned()
                     .ok_or(Error::NotFound)?;
-                return serde_json::to_vec(&current).map_err(|e| Error::Backend(Box::new(e)));
+                return serde_json::to_vec(&current).map_err(Error::backend);
             }
-            serde_json::to_vec(&job).map_err(|e| Error::Backend(Box::new(e)))
+            serde_json::to_vec(&job).map_err(Error::backend)
         })
     }
     fn quiesce(&self, timeout: Duration) -> Pin<Box<dyn Future<Output = Result<()>> + Send + '_>> {

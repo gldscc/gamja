@@ -3,7 +3,7 @@
 use crate::{
     engine::{
         codec::{
-            SplitFenceState, TableCounters, cleanup_chunked_blob_tx, corrupt, decode_lsi_value,
+            SplitFenceState, TableCounters, cleanup_chunked_blob_tx, decode_lsi_value,
             decode_row_from_write_tx, encode_cdc_for_write_tx, encode_lsi_value,
             encode_row_for_write_tx, encode_vec_delta_live, encode_vec_delta_tombstone,
             stored_row_logical_bytes,
@@ -37,10 +37,10 @@ pub fn load_split_state_tx(tx: &TableWriteTx, table_id: TableId) -> Result<Split
 fn check_split_range(fence: &SplitFenceState, table_id: TableId, pk: &KeyScalar) -> Result<()> {
     let pk_ord = pk.encode_order_key()?;
     if fence.sealed || !fence.contains(&pk_ord) {
-        return Err(Error::Conflict(format!(
-            "partition key out of active split range for table {} at epoch {}",
-            table_id, fence.epoch
-        )));
+        return Err(contracts::table::partition_out_of_split_range(
+            table_id,
+            fence.epoch,
+        ));
     }
     Ok(())
 }
@@ -115,7 +115,7 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
         let extracted = TableKey::from_item(item, &schema.key_schema)?;
         if &extracted != key {
             return Err(Error::InvalidArgument(
-                "item primary key attributes do not match target key",
+                "item primary key attributes do not match target key".into(),
             ));
         }
         let encoded = encode_row_for_write_tx(tx, table_id, &r_key, item, old_raw.as_deref())?;
@@ -157,7 +157,7 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
                 if b.len() == 8 {
                     model::binary::read_u64_be(b)
                 } else {
-                    Err(corrupt("invalid cdc_seq metadata length"))
+                    Err(Error::corruption("invalid cdc_seq metadata length"))
                 }
             })?
             .unwrap_or(0);
@@ -204,7 +204,7 @@ fn project_lsis(
     let base_sk = key
         .sk
         .as_ref()
-        .ok_or_else(|| Error::InvalidArgument("table with LSIs requires a base sort key"))?;
+        .ok_or_else(|| Error::InvalidArgument("table with LSIs requires a base sort key".into()))?;
     for lsi in &schema.lsis {
         let lsi_id = keys::deterministic_index_id(&lsi.name);
         let old_sk = old_item.and_then(|item| extract_lsi_sk(item, lsi).ok().flatten());
@@ -317,7 +317,7 @@ pub fn parse_ttl_secs(item: &Item, attr_name: &str) -> Result<Option<u64>> {
     };
     let AttributeValue::N(raw) = val else {
         return Err(Error::InvalidArgument(
-            "TTL attribute must be a Number epoch timestamp in seconds",
+            "TTL attribute must be a Number epoch timestamp in seconds".into(),
         ));
     };
     let trimmed = raw.trim();
@@ -326,9 +326,11 @@ pub fn parse_ttl_secs(item: &Item, attr_name: &str) -> Result<Option<u64>> {
     }
     let f_val = trimmed
         .parse::<f64>()
-        .map_err(|_| Error::InvalidArgument("invalid numeric TTL attribute"))?;
+        .map_err(|_| Error::InvalidArgument("invalid numeric TTL attribute".into()))?;
     if !f_val.is_finite() {
-        return Err(Error::InvalidArgument("TTL timestamp must be finite"));
+        return Err(Error::InvalidArgument(
+            "TTL timestamp must be finite".into(),
+        ));
     }
     if f_val <= 0.0 {
         Ok(Some(0))
@@ -352,14 +354,14 @@ fn project_vec_deltas(
             Some(AttributeValue::V(vec)) => {
                 if vec.len() != vidx.dimension as usize {
                     return Err(Error::InvalidArgument(
-                        "vector attribute dimension does not match index spec",
+                        "vector attribute dimension does not match index spec".into(),
                     ));
                 }
                 Some(vec.as_slice())
             }
             Some(_) => {
                 return Err(Error::InvalidArgument(
-                    "vector attribute must have type AttributeValue::V",
+                    "vector attribute must have type AttributeValue::V".into(),
                 ));
             }
             None => None,
@@ -407,20 +409,20 @@ pub fn validate_key_against_schema(
     key.validate()?;
     if key.pk.kind() != schema.partition_key.kind {
         return Err(Error::InvalidArgument(
-            "partition key scalar type does not match table schema",
+            "partition key scalar type does not match table schema".into(),
         ));
     }
     match (&key.sk, &schema.sort_key) {
         (Some(sk), Some(expected)) if sk.kind() == expected.kind => Ok(()),
         (None, None) => Ok(()),
         (Some(_), None) => Err(Error::InvalidArgument(
-            "sort key provided for table without sort key",
+            "sort key provided for table without sort key".into(),
         )),
         (None, Some(_)) => Err(Error::InvalidArgument(
-            "missing sort key for table with sort key schema",
+            "missing sort key for table with sort key schema".into(),
         )),
         (Some(_), Some(_)) => Err(Error::InvalidArgument(
-            "sort key scalar type does not match table schema",
+            "sort key scalar type does not match table schema".into(),
         )),
     }
 }

@@ -48,7 +48,7 @@ impl Authority {
             .try_acquire_owned()
             .map_err(|_| Error::ResourceExhausted("catalog workers busy".into()))?;
         if !["list", "create", "delete"].contains(&command.operation.as_str()) {
-            return Err(Error::InvalidArgument("invalid container operation"));
+            return Err(Error::InvalidArgument("invalid container operation".into()));
         }
         if command.operation != "list" {
             self.check_write_allowed(&a.principal, Some(&a.upload_owner))?;
@@ -67,8 +67,8 @@ impl Authority {
                         .into_iter()
                         .filter(|container| a.resource(resource, "get", &container.id))
                         .map(|container| {
-                            let mut value = serde_json::to_value(&container)
-                                .map_err(|error| Error::Backend(Box::new(error)))?;
+                            let mut value =
+                                serde_json::to_value(&container).map_err(Error::backend)?;
                             value["can_delete"] =
                                 a.resource(resource, "delete", &container.name).into();
                             Ok(value)
@@ -93,7 +93,7 @@ impl Authority {
                 "delete" => {
                     let revision = command
                         .revision
-                        .ok_or(Error::InvalidArgument("container revision required"))?;
+                        .ok_or(Error::InvalidArgument("container revision required".into()))?;
                     port.delete(command.kind, &command.name, revision)?;
                     Ok(serde_json::json!({"ok": true}))
                 }

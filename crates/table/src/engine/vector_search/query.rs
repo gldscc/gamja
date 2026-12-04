@@ -215,13 +215,15 @@ fn find_vidx<'a>(schema: &'a TableSchema, index_name: &str) -> Result<&'a Vector
         .vector_indexes
         .iter()
         .find(|v| v.name == index_name)
-        .ok_or(Error::InvalidArgument("vector index not found in table"))
+        .ok_or(Error::InvalidArgument(
+            "vector index not found in table".into(),
+        ))
 }
 
 fn validate_query_dim(query: &[f32], vidx: &VectorIndexSpec) -> Result<()> {
     if query.len() != vidx.dimension as usize {
         return Err(Error::InvalidArgument(
-            "query vector dimension mismatches vector index",
+            "query vector dimension mismatches vector index".into(),
         ));
     }
     Ok(())

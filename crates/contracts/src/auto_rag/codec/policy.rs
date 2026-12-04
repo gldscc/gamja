@@ -156,9 +156,9 @@ pub fn decode_policy(bytes: &[u8]) -> Result<AutoRagPolicy> {
         0 => None,
         1 => Some(read_embed_config(&mut r)?),
         other => {
-            return Err(Error::Corruption(format!(
-                "corrupt auto_rag policy: invalid dense_embed tag {other}"
-            )));
+            return Err(Error::Corruption(
+                format!("corrupt auto_rag policy: invalid dense_embed tag {other}").into(),
+            ));
         }
     };
     let max_object_bytes = r.read_u64(ENDIAN)?;

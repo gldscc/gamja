@@ -6,7 +6,7 @@ use crate::{
     engine::{
         TableEngine, WriteContext,
         codec::{
-            SpfreshMapEntry, VecIndexManifest, corrupt, decode_spfresh_table_key,
+            SpfreshMapEntry, VecIndexManifest, decode_spfresh_table_key,
             encode_raw_or_chunked_owned_tx, encode_spfresh_table_key, pk_hash_u64,
         },
         store_io,
@@ -16,6 +16,7 @@ use crate::{
     keys,
 };
 use contracts::table::TableId;
+use model::Error;
 use model::Result;
 use std::collections::HashMap;
 use vector::spfresh::{LireOutcome, PostingListId, VectorRecordId};
@@ -134,7 +135,7 @@ pub(super) fn build_kv_ops(
             let id_key = keys::spfresh_id_key(target.table_id, target.vidx_id, rec_id)?;
             let raw_tk = snap
                 .get(&id_key)?
-                .ok_or_else(|| corrupt("spfresh_id missing moved record key"))?;
+                .ok_or_else(|| Error::corruption("spfresh_id missing moved record key"))?;
             let key = decode_spfresh_table_key(&raw_tk)?;
             let comp_key = key.encode_composite_key()?;
             let pk_hash = pk_hash_u64(&key.pk)?;

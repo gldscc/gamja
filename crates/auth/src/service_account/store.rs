@@ -129,7 +129,7 @@ impl Authority {
             && exp <= created_at
         {
             return Err(Error::InvalidArgument(
-                "service account expires_at must be in the future",
+                "service account expires_at must be in the future".into(),
             ));
         }
         if let Some(policy) = &req.policy_json {
@@ -144,7 +144,9 @@ impl Authority {
         let owner_identity = Self::service_account_owner_identity(&access, identity_opt);
         if let Some(role_arn) = &req.role_arn {
             if !crate::policy::valid_role(role_arn) {
-                return Err(Error::InvalidArgument("invalid service account role_arn"));
+                return Err(Error::InvalidArgument(
+                    "invalid service account role_arn".into(),
+                ));
             }
             let mapping = self
                 .mapping(role_arn)
@@ -301,7 +303,7 @@ impl Authority {
                 Some(exp) => {
                     if exp <= crate::now()? {
                         return Err(Error::InvalidArgument(
-                            "service account expires_at must be in the future",
+                            "service account expires_at must be in the future".into(),
                         ));
                     }
                     record.expires_at = Some(exp);

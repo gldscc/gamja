@@ -265,9 +265,10 @@ pub(super) fn verify_no_duplicate_live_ids(
     for list in lists.values() {
         for &id in &list.record_ids {
             if !seen.insert(id) {
-                return Err(Error::Corruption(format!(
-                    "duplicate live VectorRecordId {id} across SPFresh posting lists"
-                )));
+                return Err(Error::Corruption(
+                    format!("duplicate live VectorRecordId {id} across SPFresh posting lists")
+                        .into(),
+                ));
             }
         }
     }

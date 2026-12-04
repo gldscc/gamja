@@ -12,6 +12,45 @@ use model::{ChunkId, DatasetId, Error, OperationId, PreparedReceipt, Result};
 use volume::Snapshot;
 
 pub(crate) const RETIRED: &[u8] = b"\x80pool/retired-body/v1/";
+
+/// Marker of every "verified native chunk was retired" `Conflict`: a GC retired the chunk a
+/// prepared/encoded body still referenced, so the caller must encode/prepare again.
+pub(crate) const CHUNK_RETIRED: &str = "verified native chunk was retired";
+
+/// What the caller must do after a [`CHUNK_RETIRED`] conflict (selects the exact wire text).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChunkRetired {
+    /// Clone source chunk vanished from the index.
+    Source,
+    /// Encoded body must be encoded again after GC.
+    EncodeAgain,
+    /// Prepared body must be prepared again.
+    PrepareAgain,
+    /// The bounded re-encode retry loop gave up.
+    RetryExhausted,
+}
+
+impl ChunkRetired {
+    pub(crate) const fn message(self) -> &'static str {
+        match self {
+            Self::Source => "verified native chunk was retired",
+            Self::EncodeAgain => "verified native chunk was retired; encode again after GC",
+            Self::PrepareAgain => "verified native chunk was retired; prepare again",
+            Self::RetryExhausted => "verified native chunk was retired; retry exhausted",
+        }
+    }
+}
+
+impl From<ChunkRetired> for Error {
+    fn from(retired: ChunkRetired) -> Self {
+        Error::Conflict(retired.message().into())
+    }
+}
+
+/// Returns `true` when `error` is a retired-native-chunk conflict (any [`ChunkRetired`] text).
+pub(crate) fn is_chunk_retired(error: &Error) -> bool {
+    matches!(error, Error::Conflict(m) if m.starts_with(CHUNK_RETIRED))
+}
 pub(crate) fn retired_key(dataset: DatasetId, operation: OperationId) -> [u8; RETIRED.len() + 24] {
     let mut key = [0; RETIRED.len() + 24];
     key[..RETIRED.len()].copy_from_slice(RETIRED);
@@ -99,4 +138,24 @@ pub(crate) fn encoded_chunk(source: &Snapshot, location: Locator) -> Result<Vec<
         ));
     }
     Ok(encoded)
+}
+
+#[cfg(test)]
+mod chunk_retired_tests {
+    use super::*;
+
+    #[test]
+    fn every_chunk_retired_text_is_classified() {
+        for retired in [
+            ChunkRetired::Source,
+            ChunkRetired::EncodeAgain,
+            ChunkRetired::PrepareAgain,
+            ChunkRetired::RetryExhausted,
+        ] {
+            assert!(retired.message().starts_with(CHUNK_RETIRED));
+            assert!(is_chunk_retired(&retired.into()));
+        }
+        assert!(!is_chunk_retired(&Error::Corruption(CHUNK_RETIRED.into())));
+        assert!(!is_chunk_retired(&Error::Conflict("other".into())));
+    }
 }

@@ -181,13 +181,15 @@ where
     dir.config.validate()?;
     let dim = dir.config.dim;
     if query.len() != dim {
-        return Err(Error::InvalidArgument("query dimension mismatch"));
+        return Err(Error::InvalidArgument("query dimension mismatch".into()));
     }
     if params.k == 0 || dir.entries.is_empty() {
         return Ok((Vec::new(), 0, CascadeStats::default()));
     }
     if params.nprobe == 0 || params.oversample == 0 {
-        return Err(Error::InvalidArgument("nprobe and oversample must be >= 1"));
+        return Err(Error::InvalidArgument(
+            "nprobe and oversample must be >= 1".into(),
+        ));
     }
 
     select_candidate_centroids(

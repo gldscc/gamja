@@ -15,7 +15,7 @@ pub(in crate::admin) struct ConfirmationSigner {
 impl ConfirmationSigner {
     pub(in crate::admin) fn generate() -> Result<Self> {
         let mut key = [0u8; 32];
-        getrandom::fill(&mut key).map_err(|e| Error::Backend(Box::new(e)))?;
+        getrandom::fill(&mut key).map_err(Error::backend)?;
         Ok(Self {
             hmac_key: Zeroizing::new(key),
         })
@@ -29,7 +29,7 @@ impl ConfirmationSigner {
         expires_at: u64,
     ) -> Result<Hmac<Sha256>> {
         let mut mac = Hmac::<Sha256>::new_from_slice(self.hmac_key.as_ref())
-            .map_err(|_| Error::InvalidArgument("invalid admin confirmation HMAC key"))?;
+            .map_err(|_| Error::InvalidArgument("invalid admin confirmation HMAC key".into()))?;
         mac.update(b"gamja-admin-confirm-v1\0");
         mac.update(session_id.as_bytes());
         mac.update(b"\0");

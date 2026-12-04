@@ -76,9 +76,9 @@ pub(crate) fn stream_range(
     if offset >= total_bytes || length == 0 {
         return Ok(());
     }
-    let req_end = offset
-        .checked_add(length.min(total_bytes - offset))
-        .ok_or(model::Error::InvalidArgument("CDC read range overflow"))?;
+    let req_end = offset.checked_add(length.min(total_bytes - offset)).ok_or(
+        model::Error::InvalidArgument("CDC read range overflow".into()),
+    )?;
     let mut idx = chunks.partition_point(|c| c.offset.saturating_add(c.length) <= offset);
     let mut cursor = offset;
 

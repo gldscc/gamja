@@ -19,7 +19,7 @@ pub(super) fn stores<'a>(
             .any(|store| !inventory.contains_key(store.as_str()))
     {
         return Err(Error::InvalidArgument(
-            "placement selector names a node or Store outside the inventory",
+            "placement selector names a node or Store outside the inventory".into(),
         ));
     }
     Ok(inventory

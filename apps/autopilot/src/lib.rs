@@ -92,10 +92,9 @@ pub struct AutopilotNode {
 impl AutopilotNode {
     /// Start `gamja-autopilot` from `config`, bootstrapping controller mTLS if configured.
     pub async fn start(mut config: AutopilotAppConfig) -> Result<Self> {
-        config
-            .ai
-            .apply_process_decision_ai_env()
-            .map_err(|_| Error::InvalidArgument("invalid GAMJA_DECISION_AI_* configuration"))?;
+        config.ai.apply_process_decision_ai_env().map_err(|_| {
+            Error::InvalidArgument("invalid GAMJA_DECISION_AI_* configuration".into())
+        })?;
         config.validate()?;
         let (bootstrap, controller) = match config.build_bootstrap_config()? {
             Some(boot_cfg) => {
@@ -131,10 +130,9 @@ impl AutopilotNode {
         mut config: AutopilotAppConfig,
         controller: Option<ControllerClient>,
     ) -> Result<Self> {
-        config
-            .ai
-            .apply_process_decision_ai_env()
-            .map_err(|_| Error::InvalidArgument("invalid GAMJA_DECISION_AI_* configuration"))?;
+        config.ai.apply_process_decision_ai_env().map_err(|_| {
+            Error::InvalidArgument("invalid GAMJA_DECISION_AI_* configuration".into())
+        })?;
         config.validate()?;
         Self::start_internal(config, controller, None).await
     }

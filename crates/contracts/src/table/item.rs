@@ -74,7 +74,7 @@ impl AttributeValue {
     pub(crate) fn validate_inner(&self, depth: usize, total_bytes: &mut usize) -> Result<()> {
         if depth >= MAX_ATTRIBUTE_DEPTH {
             return Err(Error::InvalidArgument(
-                "attribute value exceeds max nesting depth of 32",
+                "attribute value exceeds max nesting depth of 32".into(),
             ));
         }
         match self {
@@ -97,7 +97,7 @@ impl AttributeValue {
             Self::Ns(set) => {
                 if set.is_empty() || set.len() > MAX_COLLECTION_LEN {
                     return Err(Error::InvalidArgument(
-                        "number set must contain 1..=16384 elements",
+                        "number set must contain 1..=16384 elements".into(),
                     ));
                 }
                 let mut seen = HashSet::with_capacity(set.len());
@@ -105,7 +105,9 @@ impl AttributeValue {
                     let parsed = CanonicalNumber::parse(raw)?;
                     add_bytes(total_bytes, raw.len())?;
                     if !seen.insert(parsed.canonical_key()) {
-                        return Err(Error::InvalidArgument("duplicate value in number set"));
+                        return Err(Error::InvalidArgument(
+                            "duplicate value in number set".into(),
+                        ));
                     }
                 }
             }
@@ -113,12 +115,12 @@ impl AttributeValue {
             Self::V(vec) => {
                 if vec.is_empty() || vec.len() > MAX_VECTOR_DIMENSION as usize {
                     return Err(Error::InvalidArgument(
-                        "vector attribute dimension must be within 1..=16384",
+                        "vector attribute dimension must be within 1..=16384".into(),
                     ));
                 }
                 if vec.iter().any(|x| !x.is_finite()) {
                     return Err(Error::InvalidArgument(
-                        "vector attribute must contain only finite f32 values",
+                        "vector attribute must contain only finite f32 values".into(),
                     ));
                 }
                 add_bytes(total_bytes, vec.len().saturating_mul(4))?;
@@ -148,7 +150,7 @@ impl AttributeValue {
     ) -> Result<()> {
         if depth >= MAX_ATTRIBUTE_DEPTH {
             return Err(Error::InvalidArgument(
-                "attribute value exceeds max nesting depth of 32",
+                "attribute value exceeds max nesting depth of 32".into(),
             ));
         }
         check_collection_len(map.len())?;
@@ -179,7 +181,7 @@ impl AttributeValue {
                 Ok(scalar)
             }
             _ => Err(Error::InvalidArgument(
-                "attribute value does not match expected key attribute type",
+                "attribute value does not match expected key attribute type".into(),
             )),
         }
     }
@@ -188,7 +190,7 @@ impl AttributeValue {
 pub(crate) fn validate_sparse_vector(terms: &[(u32, f32)]) -> Result<()> {
     if terms.len() > MAX_SPARSE_TERMS {
         return Err(Error::InvalidArgument(
-            "sparse vector exceeds maximum of 16384 terms",
+            "sparse vector exceeds maximum of 16384 terms".into(),
         ));
     }
     let mut prev_id: Option<u32> = None;
@@ -197,12 +199,12 @@ pub(crate) fn validate_sparse_vector(terms: &[(u32, f32)]) -> Result<()> {
             && id <= prev
         {
             return Err(Error::InvalidArgument(
-                "sparse vector term IDs must be strictly ascending and unique",
+                "sparse vector term IDs must be strictly ascending and unique".into(),
             ));
         }
         if !weight.is_finite() || weight <= 0.0 {
             return Err(Error::InvalidArgument(
-                "sparse vector weights must be finite and > 0.0",
+                "sparse vector weights must be finite and > 0.0".into(),
             ));
         }
         prev_id = Some(id);
@@ -213,27 +215,29 @@ pub(crate) fn validate_sparse_vector(terms: &[(u32, f32)]) -> Result<()> {
 pub(crate) fn validate_multi_vector(tokens: &[Vec<f32>]) -> Result<()> {
     if tokens.is_empty() || tokens.len() > MAX_MULTI_VECTOR_TOKENS {
         return Err(Error::InvalidArgument(
-            "multi-vector token count must be within 1..=2048",
+            "multi-vector token count must be within 1..=2048".into(),
         ));
     }
     let Some(first) = tokens.first() else {
-        return Err(Error::InvalidArgument("multi-vector must be non-empty"));
+        return Err(Error::InvalidArgument(
+            "multi-vector must be non-empty".into(),
+        ));
     };
     let dim = first.len();
     if dim == 0 || dim > MAX_MULTI_VECTOR_DIM {
         return Err(Error::InvalidArgument(
-            "multi-vector token dimension must be within 1..=4096",
+            "multi-vector token dimension must be within 1..=4096".into(),
         ));
     }
     for tok in tokens {
         if tok.len() != dim {
             return Err(Error::InvalidArgument(
-                "multi-vector token embeddings must have equal dimensions",
+                "multi-vector token embeddings must have equal dimensions".into(),
             ));
         }
         if tok.iter().any(|x| !x.is_finite()) {
             return Err(Error::InvalidArgument(
-                "multi-vector must contain only finite f32 values",
+                "multi-vector must contain only finite f32 values".into(),
             ));
         }
     }
@@ -243,7 +247,7 @@ pub(crate) fn validate_multi_vector(tokens: &[Vec<f32>]) -> Result<()> {
 pub(crate) fn validate_item_attr_name(name: &str) -> Result<()> {
     if name.is_empty() || name.len() > MAX_ITEM_ATTR_NAME_BYTES {
         return Err(Error::InvalidArgument(
-            "item attribute name must be 1..=4096 UTF-8 bytes",
+            "item attribute name must be 1..=4096 UTF-8 bytes".into(),
         ));
     }
     Ok(())
@@ -252,7 +256,9 @@ pub(crate) fn validate_item_attr_name(name: &str) -> Result<()> {
 /// Validate all attribute names, nesting depths, values, and 400 KiB total item size.
 pub fn validate_item(item: &Item) -> Result<()> {
     if item.len() > MAX_COLLECTION_LEN {
-        return Err(Error::InvalidArgument("item attribute count exceeds 16384"));
+        return Err(Error::InvalidArgument(
+            "item attribute count exceeds 16384".into(),
+        ));
     }
     let mut total_bytes = 0usize;
     for (name, val) in item {
@@ -267,14 +273,16 @@ fn add_bytes(total: &mut usize, delta: usize) -> Result<()> {
     *total = total
         .checked_add(delta)
         .filter(|&sum| sum <= MAX_ITEM_BYTES)
-        .ok_or(Error::InvalidArgument("item exceeds 400 KiB size bound"))?;
+        .ok_or(Error::InvalidArgument(
+            "item exceeds 400 KiB size bound".into(),
+        ))?;
     Ok(())
 }
 
 fn check_collection_len(len: usize) -> Result<()> {
     if len > MAX_COLLECTION_LEN {
         return Err(Error::InvalidArgument(
-            "attribute collection exceeds 16384 elements",
+            "attribute collection exceeds 16384 elements".into(),
         ));
     }
     Ok(())
@@ -286,14 +294,16 @@ fn validate_unique_set<T: Eq + std::hash::Hash>(
 ) -> Result<()> {
     if set.is_empty() || set.len() > MAX_COLLECTION_LEN {
         return Err(Error::InvalidArgument(
-            "set attribute must contain 1..=16384 elements",
+            "set attribute must contain 1..=16384 elements".into(),
         ));
     }
     let mut seen = HashSet::with_capacity(set.len());
     for elem in set {
         charge(elem)?;
         if !seen.insert(elem) {
-            return Err(Error::InvalidArgument("duplicate element in set attribute"));
+            return Err(Error::InvalidArgument(
+                "duplicate element in set attribute".into(),
+            ));
         }
     }
     Ok(())
@@ -320,14 +330,18 @@ impl KeyScalar {
         match self {
             Self::String(s) => {
                 if s.len() > MAX_PARTITION_KEY_BYTES {
-                    return Err(Error::InvalidArgument("string key exceeds 2048 bytes"));
+                    return Err(Error::InvalidArgument(
+                        "string key exceeds 2048 bytes".into(),
+                    ));
                 }
                 Ok(())
             }
             Self::Number(n) => CanonicalNumber::parse(n).map(|_| ()),
             Self::Binary(b) => {
                 if b.len() > MAX_PARTITION_KEY_BYTES {
-                    return Err(Error::InvalidArgument("binary key exceeds 2048 bytes"));
+                    return Err(Error::InvalidArgument(
+                        "binary key exceeds 2048 bytes".into(),
+                    ));
                 }
                 Ok(())
             }
@@ -370,7 +384,7 @@ impl KeyScalar {
             (Self::Number(a), Self::Number(b)) => cmp_number_str(a, b),
             (Self::Binary(a), Self::Binary(b)) => Ok(a.cmp(b)),
             _ => Err(Error::InvalidArgument(
-                "cannot compare key scalars of different types",
+                "cannot compare key scalars of different types".into(),
             )),
         }
     }
@@ -394,7 +408,7 @@ impl TableKey {
                 KeyScalar::Binary(b) => b.len(),
             };
             if sk_len > MAX_SORT_KEY_BYTES {
-                return Err(Error::InvalidArgument("sort key exceeds 1024 bytes"));
+                return Err(Error::InvalidArgument("sort key exceeds 1024 bytes".into()));
             }
         }
         Ok(())
@@ -403,13 +417,13 @@ impl TableKey {
     pub fn from_item(item: &Item, schema: &KeySchema) -> Result<Self> {
         let pk_val = item
             .get(&schema.partition_key.name)
-            .ok_or(Error::InvalidArgument("item missing partition key"))?;
+            .ok_or(Error::InvalidArgument("item missing partition key".into()))?;
         let pk = pk_val.as_key_scalar(schema.partition_key.kind)?;
         let sk = match &schema.sort_key {
             Some(sk_attr) => {
                 let sk_val = item
                     .get(&sk_attr.name)
-                    .ok_or(Error::InvalidArgument("item missing sort key"))?;
+                    .ok_or(Error::InvalidArgument("item missing sort key".into()))?;
                 Some(sk_val.as_key_scalar(sk_attr.kind)?)
             }
             None => None,

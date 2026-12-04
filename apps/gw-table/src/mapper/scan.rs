@@ -304,7 +304,9 @@ mod tests {
                 b.wait();
             }
             let res = if self.fail {
-                Err(Error::Conflict("scan fail".into()))
+                Err(Error::from(contracts::table::TableConflict::Condition(
+                    contracts::table::ConditionCheck::Put,
+                )))
             } else {
                 self.calls.lock().unwrap().push((
                     self.pid,

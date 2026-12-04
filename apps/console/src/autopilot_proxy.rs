@@ -93,7 +93,7 @@ impl AutopilotProxy {
 
 fn parse_autopilot_target(raw: &str, api_token: Option<&str>) -> Result<AutopilotTarget> {
     let parsed = Url::parse(raw.trim())
-        .map_err(|_| Error::InvalidArgument("invalid GAMJA_AUTOPILOT_URL"))?;
+        .map_err(|_| Error::InvalidArgument("invalid GAMJA_AUTOPILOT_URL".into()))?;
     if parsed.scheme() != "http"
         || !parsed.username().is_empty()
         || parsed.password().is_some()
@@ -101,16 +101,20 @@ fn parse_autopilot_target(raw: &str, api_token: Option<&str>) -> Result<Autopilo
         || parsed.fragment().is_some()
     {
         return Err(Error::InvalidArgument(
-            "GAMJA_AUTOPILOT_URL must be an http:// base URL without credentials, query, or fragment",
+            "GAMJA_AUTOPILOT_URL must be an http:// base URL without credentials, query, or fragment".into(),
         ));
     }
     let host = parsed
         .host_str()
         .filter(|h| !h.is_empty())
-        .ok_or(Error::InvalidArgument("GAMJA_AUTOPILOT_URL missing host"))?;
+        .ok_or(Error::InvalidArgument(
+            "GAMJA_AUTOPILOT_URL missing host".into(),
+        ))?;
     let port = parsed
         .port_or_known_default()
-        .ok_or(Error::InvalidArgument("GAMJA_AUTOPILOT_URL missing port"))?;
+        .ok_or(Error::InvalidArgument(
+            "GAMJA_AUTOPILOT_URL missing port".into(),
+        ))?;
     let origin = format!("http://{host}:{port}");
     let base_path = parsed.path().trim_end_matches('/').to_owned();
     let token = api_token

@@ -53,7 +53,7 @@ impl Gateway {
         config: Config,
     ) -> Result<Self> {
         if config.max_file_bytes == 0 || config.max_file_bytes > i64::MAX as u64 {
-            return Err(Error::InvalidArgument("invalid DAV file limit"));
+            return Err(Error::InvalidArgument("invalid DAV file limit".into()));
         }
         Ok(Self(Arc::new(State {
             files,

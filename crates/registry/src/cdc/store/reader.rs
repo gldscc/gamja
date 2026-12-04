@@ -138,7 +138,7 @@ impl Read for PartReader<'_> {
             match self.load_next_part() {
                 Ok(true) => continue,
                 Ok(false) => return Ok(0),
-                Err(err) => return Err(std::io::Error::other(err.message)),
+                Err(err) => return Err(std::io::Error::other(model::Error::from(err))),
             }
         }
     }

@@ -64,7 +64,7 @@ impl OfflineConfig {
             .map_err(|e| Error::invalid_input("invalid storage TOML configuration", e))?;
         if cfg.devices.is_empty() || cfg.devices.len() > 32 {
             return Err(Error::InvalidArgument(
-                "storage configuration requires 1..=32 devices",
+                "storage configuration requires 1..=32 devices".into(),
             ));
         }
         let canonical = path.canonicalize()?;
@@ -175,7 +175,7 @@ pub(super) fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
         .take(max_bytes as u64 + 1)
         .read_to_end(&mut raw)?;
     if raw.len() > max_bytes {
-        return Err(Error::InvalidArgument("file exceeds maximum size"));
+        return Err(Error::InvalidArgument("file exceeds maximum size".into()));
     }
     Ok(raw)
 }

@@ -15,14 +15,14 @@ impl NativeBlob {
             || receipt.logical_bytes > BLOCK_BYTES as u64
         {
             return Err(Error::InvalidArgument(
-                "invalid native Files checkpoint block",
+                "invalid native Files checkpoint block".into(),
             ));
         }
         let dataset = receipt.dataset_id;
         let operation = receipt.operation_id;
         let stage = stage_from(|key| tx.get(key), dataset, operation)?;
         if stage.receipt(dataset, operation)? != *receipt {
-            return Err(format::corrupt("receipt differs from native stage"));
+            return Err(Error::corruption("receipt differs from native stage"));
         }
         let manifest = manifest_id_from(|key| tx.get(key), dataset, operation, &stage)?;
         let (body, tail) = output.split_at_mut(receipt.logical_bytes as usize);
@@ -34,21 +34,23 @@ impl NativeBlob {
             let key = keys::manifest_key(dataset, manifest, position as u64);
             let block =
                 Block::decode(&tx.get(&key)?.ok_or_else(|| {
-                    format::corrupt("Files checkpoint Manifest block is missing")
+                    Error::corruption("Files checkpoint Manifest block is missing")
                 })?)?;
             for item in &block.entries[..block.count] {
                 let location = locator_from(|key| tx.get(key), dataset, item.handle)?;
                 if item.length != location.logical_bytes {
-                    return Err(format::corrupt("Files checkpoint Manifest length differs"));
+                    return Err(Error::corruption(
+                        "Files checkpoint Manifest length differs",
+                    ));
                 }
                 let end = position + item.length as usize;
                 let target = body.get_mut(position..end).ok_or_else(|| {
-                    format::corrupt("Files checkpoint Manifest exceeds receipt length")
+                    Error::corruption("Files checkpoint Manifest exceeds receipt length")
                 })?;
                 if location.codec == compression::RAW && location.stored_bytes == item.length {
                     tx.read_bytes(location.address, target)?;
                     if ChunkId::from_bytes(target) != location.hash {
-                        return Err(format::corrupt("native chunk digest mismatch"));
+                        return Err(Error::corruption("native chunk digest mismatch"));
                     }
                 } else {
                     if scratch.is_none() {
@@ -65,7 +67,7 @@ impl NativeBlob {
             }
         }
         if count != stage.chunks || !digest.matches(receipt.content_hash) {
-            return Err(format::corrupt("Files checkpoint receipt digest differs"));
+            return Err(Error::corruption("Files checkpoint receipt digest differs"));
         }
         tail.fill(0);
         Ok(())

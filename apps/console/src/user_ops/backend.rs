@@ -91,7 +91,7 @@ impl UserStateBackend for StateStoreUserStateBackend {
     }
 
     fn save_volume(&self, rec: &StoredVolumeRecord) -> Result<()> {
-        let bytes = serde_json::to_vec(rec).map_err(|e| Error::Backend(Box::new(e)))?;
+        let bytes = serde_json::to_vec(rec).map_err(Error::backend)?;
         self.state
             .save(&format!("{VOLUMES_PREFIX}{}", rec.volume.id), &bytes)
     }
@@ -110,7 +110,7 @@ impl UserStateBackend for StateStoreUserStateBackend {
     }
 
     fn save_snapshot(&self, snap: &VolumeSnapshot) -> Result<()> {
-        let bytes = serde_json::to_vec(snap).map_err(|e| Error::Backend(Box::new(e)))?;
+        let bytes = serde_json::to_vec(snap).map_err(Error::backend)?;
         self.state.save(
             &format!("cu/snapshots/{}/{}", snap.volume_id, snap.snap_id),
             &bytes,

@@ -50,7 +50,7 @@ pub fn run_with_format(
             cmd_compact_vectors(conn, text(table_os)?, text(index_os)?, rest, format)
         }
         [sub, rest @ ..] if sub == "vector" => vector::run(conn, rest, format),
-        _ => Err(Error::InvalidArgument(TABLE_USAGE)),
+        _ => Err(Error::InvalidArgument(TABLE_USAGE.into())),
     }
 }
 
@@ -69,7 +69,7 @@ fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
             }
             _ => {
                 return Err(Error::InvalidArgument(
-                    "unknown table list flag (expected --limit or --start-after)",
+                    "unknown table list flag (expected --limit or --start-after)".into(),
                 ));
             }
         }
@@ -120,7 +120,7 @@ fn cmd_split_partition(
     let split_key = match (split_key_raw, split_key_hex) {
         (Some(_), Some(_)) => {
             return Err(Error::InvalidArgument(
-                "specify at most one of --split-key or --split-key-hex",
+                "specify at most one of --split-key or --split-key-hex".into(),
             ));
         }
         (Some(raw), None) => Some(encode_split_key_for_schema(&desc.schema, &raw)?),
@@ -186,7 +186,7 @@ pub(super) fn parse_split_flags(
             }
             _ => {
                 return Err(Error::InvalidArgument(
-                    "unknown split-partition flag (expected --split-key, --split-key-hex, or --expected-epoch)",
+                    "unknown split-partition flag (expected --split-key, --split-key-hex, or --expected-epoch)".into(),
                 ));
             }
         }
@@ -203,7 +203,7 @@ pub(super) fn parse_compact_flags(args: &[OsString]) -> Result<Option<PartitionI
             Ok(Some(parsed))
         }
         _ => Err(Error::InvalidArgument(
-            "unknown compact-vectors flag (expected --partition-id <id>)",
+            "unknown compact-vectors flag (expected --partition-id <id>)".into(),
         )),
     }
 }
@@ -267,7 +267,7 @@ pub(super) fn decode_variable_hex(input: &str) -> Result<Vec<u8>> {
     let trimmed = input.trim().strip_prefix("0x").unwrap_or(input.trim());
     if trimmed.is_empty() || !trimmed.len().is_multiple_of(2) || !trimmed.is_ascii() {
         return Err(Error::InvalidArgument(
-            "split key hex must be non-empty even-length ASCII hex",
+            "split key hex must be non-empty even-length ASCII hex".into(),
         ));
     }
     let mut out = Vec::with_capacity(trimmed.len() / 2);
@@ -318,7 +318,7 @@ fn endpoints_from_records(agents: &[AgentRecord]) -> Vec<AgentEndpoint> {
 
 pub(super) fn build_direct_pool(conn: &ConnectionFlags) -> Result<AgentPool> {
     let addr = conn.agent_addr.ok_or(Error::InvalidArgument(
-        "direct agent mode requires GAMJA_AGENT or --agent <host:port>",
+        "direct agent mode requires GAMJA_AGENT or --agent <host:port>".into(),
     ))?;
     let tls_dir = conn.tls_dir.as_deref().or(conn.pki_dir.as_deref());
     let cfg = if let Some(dir) = tls_dir {
@@ -330,7 +330,7 @@ pub(super) fn build_direct_pool(conn: &ConnectionFlags) -> Result<AgentPool> {
         mtls
     } else {
         let tok = conn.token.as_deref().ok_or(Error::InvalidArgument(
-            "plaintext loopback --agent requires GAMJA_AGENT_TOKEN or --token",
+            "plaintext loopback --agent requires GAMJA_AGENT_TOKEN or --token".into(),
         ))?;
         AgentPoolConfig::loopback(tok)
     };

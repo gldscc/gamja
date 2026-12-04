@@ -5,8 +5,8 @@ use super::http::VectorGatewayBackend;
 use crate::{
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
-    gateway::gateway_backend::is_partition_retryable_error,
 };
+use contracts::table::is_partition_moved_error;
 use contracts::table::{
     BatchGetReq, BatchGetTableKeys, GetItemReq, Item, MAX_BATCH_GET_ITEMS, PartitionId,
     PartitionRange, TableId, TableKey, TablePort, TableSchema, VectorSearchPort,
@@ -184,7 +184,7 @@ fn fetch_partition_items(
                     }
                 }
             }
-            Err(err) if is_partition_retryable_error(&err) => {
+            Err(err) if is_partition_moved_error(&err) => {
                 let _ = executor.refresh_directory(schema.id)?;
                 for key in chunk {
                     let pk_bytes = key

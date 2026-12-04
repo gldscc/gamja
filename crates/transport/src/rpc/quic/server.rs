@@ -25,7 +25,7 @@ pub(crate) fn build_server_config(
     idle_timeout: Duration,
 ) -> Result<quinn::ServerConfig> {
     let quic_tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
-        .map_err(|_| Error::InvalidArgument("invalid QUIC server TLS config"))?;
+        .map_err(|_| Error::InvalidArgument("invalid QUIC server TLS config".into()))?;
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
     server.transport_config(Arc::new(transport_config(idle_timeout)));
     Ok(server)

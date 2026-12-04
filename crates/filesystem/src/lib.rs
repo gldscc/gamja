@@ -16,7 +16,7 @@ mod trees;
 pub use approval::{ApprovedWriteCheck, ApprovedWriteOutcome, CowBarrierScope, FilesApproval};
 pub use data::atomic::{
     ApprovedBatch, ApprovedEdit, ApprovedPayload, ApprovedView, ApprovedWrite, AtomicBlockPlan,
-    AtomicBlockWriter, PreparedBatch, PreparedGroupError, WriteFragment, WriteSource,
+    AtomicBlockWriter, PreparedBatch, WriteFragment, WriteSource,
 };
 pub use format::BLOCK_BYTES;
 pub use object::{

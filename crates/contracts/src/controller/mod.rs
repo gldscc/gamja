@@ -155,7 +155,7 @@ impl FromStr for PeerRole {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<Self> {
-        Self::parse(s).ok_or(Error::InvalidArgument("unknown SPIFFE peer role"))
+        Self::parse(s).ok_or(Error::InvalidArgument("unknown SPIFFE peer role".into()))
     }
 }
 
@@ -168,7 +168,7 @@ pub fn validate_node_id(node_id: &str) -> Result<()> {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
         return Err(Error::InvalidArgument(
-            "SPIFFE node_id must be 1..=128 ASCII [a-zA-Z0-9._-] bytes",
+            "SPIFFE node_id must be 1..=128 ASCII [a-zA-Z0-9._-] bytes".into(),
         ));
     }
     Ok(())
@@ -178,7 +178,7 @@ pub fn validate_node_id(node_id: &str) -> Result<()> {
 pub fn validate_cluster_id(cluster_id: &str) -> Result<()> {
     if !valid_domain_id(cluster_id) {
         return Err(Error::InvalidArgument(
-            "cluster_id must be 1..=128 ASCII [a-zA-Z0-9._-] bytes",
+            "cluster_id must be 1..=128 ASCII [a-zA-Z0-9._-] bytes".into(),
         ));
     }
     Ok(())

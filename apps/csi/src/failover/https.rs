@@ -69,7 +69,7 @@ impl Agent {
         failure: &'static str,
     ) -> Result<Response> {
         if uri.scheme_str() != Some("https") {
-            return Err(Error::InvalidArgument("failover URL must use HTTPS"));
+            return Err(Error::InvalidArgument("failover URL must use HTTPS".into()));
         }
         let mut req = HttpRequest::new(method, uri.to_string())
             .timeout(REQUEST_TIMEOUT)
@@ -77,21 +77,16 @@ impl Agent {
         for &(name, value) in headers {
             req = req
                 .header(name, value)
-                .map_err(|_| Error::InvalidArgument("invalid failover HTTP request"))?;
+                .map_err(|_| Error::InvalidArgument("invalid failover HTTP request".into()))?;
         }
         if let Some(payload) = body {
             req = req.body(Bytes::copy_from_slice(payload));
         }
 
-        let resp = self.http.send_blocking(req).map_err(|err| match err {
-            HttpClientError::BodyTooLarge(_) => {
-                unavailable("failover authority reply exceeds bound")
-            }
-            HttpClientError::InvalidUrl(_) | HttpClientError::InvalidRequest(_) => {
-                unavailable(failure)
-            }
-            _ => unavailable(failure),
-        })?;
+        let resp = self
+            .http
+            .send_blocking(req)
+            .map_err(|err| client_error(failure, err))?;
         let out = if resp.status.is_success() && max_body.is_some() {
             resp.body.to_vec()
         } else {
@@ -130,12 +125,12 @@ pub(super) fn secret(path: &Path) -> Result<Zeroizing<String>> {
     let bytes = crate::config::read_file(path, 16 * 1024)?;
     let mut text = Zeroizing::new(
         String::from_utf8(bytes)
-            .map_err(|_| Error::InvalidArgument("failover credential is not UTF-8"))?,
+            .map_err(|_| Error::InvalidArgument("failover credential is not UTF-8".into()))?,
     );
     let len = text.trim_end_matches(['\r', '\n']).len();
     text.truncate(len);
     if text.is_empty() {
-        return Err(Error::InvalidArgument("empty failover credential"));
+        return Err(Error::InvalidArgument("empty failover credential".into()));
     }
     Ok(text)
 }
@@ -148,8 +143,22 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(response: &Response) -> Res
         .map_err(|_| unavailable("invalid failover authority reply"))
 }
 
-pub(super) fn unavailable(reason: &str) -> Error {
-    Error::ResourceExhausted(reason.into())
+pub(super) fn unavailable(reason: impl Into<model::Message>) -> Error {
+    Error::resource_exhausted(reason)
+}
+
+/// Failover HTTP failure: the kind comes from the single
+/// `From<HttpClientError>` authority, the text keeps the call-site label.
+fn client_error(failure: &'static str, err: HttpClientError) -> Error {
+    let err = Error::from(err);
+    match err.kind() {
+        // Kinds without detail text keep their canonical form.
+        model::ErrorKind::Unauthorized | model::ErrorKind::NotFound => err,
+        kind => {
+            let detail = err.message().map_or_else(|| err.to_string(), str::to_owned);
+            Error::from_kind(kind, format!("{failure}: {detail}"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -181,5 +190,40 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(agent(&garbage), Err(Error::InvalidArgument(_))));
+    }
+
+    #[test]
+    fn client_failures_keep_delivery_kind_and_call_site_label() {
+        let cases = [
+            (
+                HttpClientError::Connect("refused".into()),
+                model::ErrorKind::Backend,
+            ),
+            (HttpClientError::Timeout, model::ErrorKind::OutcomeUnknown),
+            (
+                HttpClientError::BodyTooLarge(64),
+                model::ErrorKind::ResourceExhausted,
+            ),
+            (
+                HttpClientError::InvalidUrl("bad"),
+                model::ErrorKind::InvalidArgument,
+            ),
+        ];
+        for (src, kind) in cases {
+            let err = client_error("Kubernetes lease update failed", src);
+            assert_eq!(err.kind(), kind);
+            assert!(
+                err.to_string().contains("Kubernetes lease update failed"),
+                "{err}"
+            );
+        }
+        assert!(matches!(
+            client_error("x", HttpClientError::Untrusted("unknown CA".into())),
+            Error::Unauthorized
+        ));
+        assert!(matches!(
+            unavailable("Pod listing exceeds failover bound"),
+            Error::ResourceExhausted(m) if m == "Pod listing exceeds failover bound"
+        ));
     }
 }

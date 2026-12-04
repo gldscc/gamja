@@ -81,7 +81,7 @@ impl Group {
             .to_str()
             .filter(|s| !s.is_empty() && s.len() <= 2048)
             .ok_or(Error::InvalidArgument(
-                "replacement source path must be bounded UTF8",
+                "replacement source path must be bounded UTF8".into(),
             ))?
             .to_owned();
         let record = Record {
@@ -115,7 +115,7 @@ impl Group {
         };
         if target.capacity < record.capacity || target.image != image_capacity.is_some() {
             return Err(Error::InvalidArgument(
-                "replacement target type/capacity mismatch",
+                "replacement target type/capacity mismatch".into(),
             ));
         }
         self.configure_new_io_file(&target.file)?;

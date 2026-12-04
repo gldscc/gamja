@@ -83,7 +83,7 @@ impl PendingShardDelete {
         self.target_replica.validate()?;
         if self.grace_until_ms < self.enqueued_at_ms {
             return Err(Error::InvalidArgument(
-                "pending shard delete grace_until_ms precedes enqueued_at_ms",
+                "pending shard delete grace_until_ms precedes enqueued_at_ms".into(),
             ));
         }
         Ok(())

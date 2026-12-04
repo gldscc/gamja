@@ -121,16 +121,16 @@ impl AlignedBuf {
     pub(crate) fn new_zeroed(len: usize, lease: Option<MemoryLease>) -> Result<Self> {
         if len == 0 || !len.is_multiple_of(DIRECT_ALIGN) {
             return Err(Error::InvalidArgument(
-                "direct I/O buffer length must be a non-zero 4 KiB multiple",
+                "direct I/O buffer length must be a non-zero 4 KiB multiple".into(),
             ));
         }
         if lease.as_ref().is_some_and(|l| l.bytes() < len) {
             return Err(Error::InvalidArgument(
-                "memory lease is smaller than direct I/O buffer",
+                "memory lease is smaller than direct I/O buffer".into(),
             ));
         }
         let layout = Layout::from_size_align(len, DIRECT_ALIGN)
-            .map_err(|_| Error::InvalidArgument("direct I/O buffer layout overflow"))?;
+            .map_err(|_| Error::InvalidArgument("direct I/O buffer layout overflow".into()))?;
         // SAFETY: `layout.size() == len > 0` and `DIRECT_ALIGN == 4096` is a power of two.
         let raw = unsafe { alloc::alloc_zeroed(layout) };
         let ptr = NonNull::new(raw).ok_or_else(|| {
@@ -148,7 +148,7 @@ impl AlignedBuf {
     pub(crate) fn new_leased(store: &Store, len: usize) -> Result<Self> {
         if len == 0 || !len.is_multiple_of(DIRECT_ALIGN) {
             return Err(Error::InvalidArgument(
-                "direct I/O buffer length must be a non-zero 4 KiB multiple",
+                "direct I/O buffer length must be a non-zero 4 KiB multiple".into(),
             ));
         }
         let lease = store.reserve_memory(len)?;
@@ -166,7 +166,7 @@ impl AlignedBuf {
     pub(crate) fn set_len(&mut self, len: usize) -> Result<()> {
         if len == 0 || len > self.capacity || !len.is_multiple_of(DIRECT_ALIGN) {
             return Err(Error::InvalidArgument(
-                "direct I/O buffer active length must be a 4 KiB multiple within capacity",
+                "direct I/O buffer active length must be a 4 KiB multiple within capacity".into(),
             ));
         }
         self.len = len;
@@ -246,7 +246,9 @@ impl AlignedPool {
         let needed = min_len
             .max(DIRECT_ALIGN)
             .checked_next_multiple_of(DIRECT_ALIGN)
-            .ok_or(Error::InvalidArgument("direct I/O buffer size overflow"))?;
+            .ok_or(Error::InvalidArgument(
+                "direct I/O buffer size overflow".into(),
+            ))?;
         let mask = self.non_empty_mask.load(Ordering::Acquire);
         if mask != 0 {
             let start = current_pool_shard();

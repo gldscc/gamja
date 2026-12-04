@@ -107,7 +107,7 @@ impl<R: Read> BoundedStreamReader<R> {
     fn verify_header(&mut self) -> Result<()> {
         let mut header = [0u8; 10];
         self.inner.read_exact(&mut header).map_err(|err| {
-            Error::OutcomeUnknown(format!("RPC stream incomplete: {}", err.kind()))
+            Error::OutcomeUnknown(format!("RPC stream incomplete: {}", err.kind()).into())
         })?;
         if &header[..8] != crate::wire::STREAM_MAGIC || read_u16_le(&header[8..10])? != VERSION {
             return Err(Error::Corruption("unsupported RPC stream version".into()));
@@ -118,14 +118,14 @@ impl<R: Read> BoundedStreamReader<R> {
     fn next_frame(&mut self) -> Result<bool> {
         let mut frame = [0u8; 5];
         self.inner.read_exact(&mut frame).map_err(|err| {
-            Error::OutcomeUnknown(format!("RPC stream incomplete: {}", err.kind()))
+            Error::OutcomeUnknown(format!("RPC stream incomplete: {}", err.kind()).into())
         })?;
         let length = read_u32_le(&frame[1..])? as usize;
         match frame[0] {
             0 if length == 0 => {
                 let mut extra = [0u8; 1];
                 let extra_bytes = self.inner.read(&mut extra).map_err(|err| {
-                    Error::OutcomeUnknown(format!("RPC stream incomplete: {}", err.kind()))
+                    Error::OutcomeUnknown(format!("RPC stream incomplete: {}", err.kind()).into())
                 })?;
                 if extra_bytes != 0 {
                     return Err(Error::Corruption("trailing RPC stream bytes".into()));
@@ -152,7 +152,9 @@ impl<R: Read> BoundedStreamReader<R> {
                 self.inner
                     .read_exact(&mut err_buf[..length])
                     .map_err(|err| {
-                        Error::OutcomeUnknown(format!("RPC stream incomplete: {}", err.kind()))
+                        Error::OutcomeUnknown(
+                            format!("RPC stream incomplete: {}", err.kind()).into(),
+                        )
                     })?;
                 let mut d = Decoder::raw(&err_buf[..length])?;
                 let remote_err = d.remote_error()?;
@@ -222,10 +224,9 @@ impl<R: Read> Read for BoundedStreamReader<R> {
                 Ok(n)
             }
             Err(err) => {
-                self.error = Some(Error::OutcomeUnknown(format!(
-                    "RPC stream incomplete: {}",
-                    err.kind()
-                )));
+                self.error = Some(Error::OutcomeUnknown(
+                    format!("RPC stream incomplete: {}", err.kind()).into(),
+                ));
                 Err(err)
             }
         }

@@ -1,7 +1,7 @@
-//! Per-share path resolution, versioned readers, and `FilesError` / `FileAttributes` conversions.
+//! Per-share path resolution, versioned readers, and `FileAttributes` conversions.
 
 use crate::user::storage::{Node, Reader, validate_path};
-use contracts::files::{EntryCondition, FileAttributes, FileKind, FilesError, FilesPort};
+use contracts::files::{EntryCondition, FileAttributes, FileKind, FilesPort};
 use model::{Error, Result};
 use std::{
     io::Read,
@@ -30,10 +30,10 @@ impl SingleShareAdapter {
         let mut inode = self.root;
         if !path.is_empty() {
             for name in path.split('/') {
-                if self.files.getattr(inode).map_err(map_files_error)?.kind != FileKind::Directory {
-                    return Err(Error::InvalidArgument("symlinks are not traversed"));
+                if self.files.getattr(inode)?.kind != FileKind::Directory {
+                    return Err(Error::InvalidArgument("symlinks are not traversed".into()));
                 }
-                inode = self.files.lookup(inode, name).map_err(map_files_error)?;
+                inode = self.files.lookup(inode, name)?;
             }
         }
         Ok(inode)
@@ -42,7 +42,7 @@ impl SingleShareAdapter {
     pub(super) fn parent(&self, path: &str) -> Result<(u64, String)> {
         validate_path(path)?;
         if path.is_empty() {
-            return Err(Error::InvalidArgument("root cannot be replaced"));
+            return Err(Error::InvalidArgument("root cannot be replaced".into()));
         }
         let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
         Ok((self.resolve(parent)?, name.to_owned()))
@@ -50,7 +50,7 @@ impl SingleShareAdapter {
 
     pub(super) fn version(&self, path: &str, expected: &str) -> Result<FileAttributes> {
         let inode = self.resolve(path)?;
-        let attrs = self.files.getattr(inode).map_err(map_files_error)?;
+        let attrs = self.files.getattr(inode)?;
         if format_version(&attrs) != expected {
             return Err(Error::Conflict("file changed".into()));
         }
@@ -115,7 +115,7 @@ impl Reader for RemotePinnedReader {
     fn read_at(&self, offset: u64, output: &mut [u8]) -> Result<usize> {
         let a = &self.attributes;
         if offset > a.size {
-            return Err(Error::InvalidArgument("range outside file"));
+            return Err(Error::InvalidArgument("range outside file".into()));
         }
         let count = output.len().min((a.size - offset) as usize);
         self.files
@@ -126,7 +126,7 @@ impl Reader for RemotePinnedReader {
                 offset,
                 &mut output[..count],
             )
-            .map_err(map_files_error)
+            .map_err(Error::from)
     }
 }
 
@@ -158,24 +158,5 @@ pub fn to_node(name: String, a: FileAttributes) -> Node {
         uid: a.uid,
         gid: a.gid,
         version,
-    }
-}
-
-/// Maps a [`FilesError`] into the canonical [`model::Error`] domain.
-pub fn map_files_error(error: FilesError) -> Error {
-    match error {
-        FilesError::NotFound | FilesError::Stale => Error::NotFound,
-        FilesError::Exists | FilesError::Conflict { .. } => {
-            Error::Conflict("file or directory changed or already exists".into())
-        }
-        FilesError::Invalid { .. } | FilesError::NotDirectory | FilesError::IsDirectory => {
-            Error::InvalidArgument("invalid file operation")
-        }
-        FilesError::Permission | FilesError::Access | FilesError::ReadOnly => Error::Unauthorized,
-        FilesError::NotEmpty => Error::Conflict("directory is not empty".into()),
-        FilesError::NoSpace | FilesError::Resource { .. } => {
-            Error::ResourceExhausted(error.to_string())
-        }
-        FilesError::Io { message } => Error::Io(std::io::Error::other(message)),
     }
 }

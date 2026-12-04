@@ -24,7 +24,7 @@ pub struct AuthNetworkConfig {
 impl AuthNetworkConfig {
     pub fn new(public_origin: &str) -> Result<Self> {
         let origin = url::Url::parse(public_origin)
-            .map_err(|_| Error::InvalidArgument("invalid public origin"))?;
+            .map_err(|_| Error::InvalidArgument("invalid public origin".into()))?;
         Ok(Self {
             public_origin: origin,
             s3_endpoint: None,
@@ -118,7 +118,7 @@ impl AuthSessionLimits {
             || self.max_service_accounts > 65536
         {
             return Err(Error::InvalidArgument(
-                "invalid authority configuration or TLS origin",
+                "invalid authority configuration or TLS origin".into(),
             ));
         }
         Ok(())
@@ -207,7 +207,7 @@ pub(super) fn validate_auth_network(
         || trusted_proxy_cidrs.len() > 16
     {
         return Err(Error::InvalidArgument(
-            "invalid authority configuration or TLS origin",
+            "invalid authority configuration or TLS origin".into(),
         ));
     }
     Ok(())
@@ -223,7 +223,7 @@ pub(super) fn validate_auth_identity_providers(
 ) -> Result<()> {
     if initial_mappings_len > 64 {
         return Err(Error::InvalidArgument(
-            "invalid authority configuration or TLS origin",
+            "invalid authority configuration or TLS origin".into(),
         ));
     }
     if let Some(oidc) = oidc {

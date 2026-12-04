@@ -87,7 +87,7 @@ pub(super) fn resolve_table_schema(
             && by_id.name != name
         {
             return Err(Error::InvalidArgument(
-                "table_id and table_name refer to different tables",
+                "table_id and table_name refer to different tables".into(),
             ));
         }
         return Ok(by_id);
@@ -96,6 +96,6 @@ pub(super) fn resolve_table_schema(
         return store.get_table_by_name(name)?.ok_or(Error::NotFound);
     }
     Err(Error::InvalidArgument(
-        "table request requires table_id or table_name",
+        "table request requires table_id or table_name".into(),
     ))
 }

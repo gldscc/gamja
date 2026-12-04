@@ -24,7 +24,9 @@ pub struct VolumeId(pub [u8; 16]);
 impl VolumeId {
     pub fn validate(self) -> Result<()> {
         if self.0 == [0; 16] {
-            return Err(Error::InvalidArgument("missing block volume identity"));
+            return Err(Error::InvalidArgument(
+                "missing block volume identity".into(),
+            ));
         }
         Ok(())
     }
@@ -40,7 +42,9 @@ pub struct Attachment {
 impl Attachment {
     pub fn validate(self) -> Result<()> {
         if self.generation == 0 || self.writer == [0; 16] {
-            return Err(Error::InvalidArgument("invalid block attachment identity"));
+            return Err(Error::InvalidArgument(
+                "invalid block attachment identity".into(),
+            ));
         }
         Ok(())
     }
@@ -163,12 +167,12 @@ pub trait BlockAdmin: Send + Sync {
     }
     fn relocate(&self, _: RelocationRequest, _: RelocationAction) -> Result<RelocationState> {
         Err(Error::InvalidArgument(
-            "owner does not support outbound Block relocation",
+            "owner does not support outbound Block relocation".into(),
         ))
     }
     fn verify_relocation(&self, _: VolumeId, _: OwnerEpoch, _: Relocation) -> Result<()> {
         Err(Error::InvalidArgument(
-            "owner does not expose durable relocation proof",
+            "owner does not expose durable relocation proof".into(),
         ))
     }
     /// Carry the exact live writer to the new owner epoch once after durable relocation.
@@ -180,25 +184,22 @@ pub trait BlockAdmin: Send + Sync {
         _: Attachment,
     ) -> Result<()> {
         Err(Error::InvalidArgument(
-            "owner does not support live Block activation",
+            "owner does not support live Block activation".into(),
         ))
     }
 }
 
 pub fn flush_after_write_error(error: Error) -> Error {
-    Error::OutcomeUnknown(format!(
-        "block write committed before its flush failed: {error}"
-    ))
+    Error::OutcomeUnknown(format!("block write committed before its flush failed: {error}").into())
 }
 
 pub fn shared_approval_error(error: &Error) -> Error {
     match error {
-        Error::Unauthorized => Error::Unauthorized,
-        Error::NotFound => Error::NotFound,
-        Error::InvalidArgument(message) => Error::InvalidArgument(message),
-        Error::InvalidInput(message) => Error::InvalidInput(message.clone()),
-        Error::ResourceExhausted(message) => Error::ResourceExhausted(message.clone()),
-        _ => Error::OutcomeUnknown(error.to_string()),
+        Error::Unauthorized
+        | Error::NotFound
+        | Error::InvalidArgument(_)
+        | Error::ResourceExhausted(_) => error.duplicate(),
+        _ => Error::OutcomeUnknown(error.to_string().into()),
     }
 }
 
@@ -229,10 +230,14 @@ pub fn checked_end(capacity: u64, offset: u64, bytes: usize) -> Result<u64> {
         || !bytes.is_multiple_of(SECTOR_BYTES)
         || !offset.is_multiple_of(SECTOR_BYTES as u64)
     {
-        return Err(Error::InvalidArgument("unaligned or empty block access"));
+        return Err(Error::InvalidArgument(
+            "unaligned or empty block access".into(),
+        ));
     }
     offset
         .checked_add(bytes as u64)
         .filter(|end| *end <= capacity)
-        .ok_or(Error::InvalidArgument("block access exceeds capacity"))
+        .ok_or(Error::InvalidArgument(
+            "block access exceeds capacity".into(),
+        ))
 }

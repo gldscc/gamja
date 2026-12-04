@@ -143,7 +143,9 @@ impl AgentShieldRuntime {
     pub fn record_external_event(&self, event: CloudEvent) -> Result<()> {
         event.validate()?;
         if event.event_type != RANSOMWARE_EVENT {
-            return Err(Error::InvalidArgument("unexpected shield event type"));
+            return Err(Error::InvalidArgument(
+                "unexpected shield event type".into(),
+            ));
         }
         self.publish_event(event);
         Ok(())

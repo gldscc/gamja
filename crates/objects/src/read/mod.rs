@@ -4,7 +4,7 @@ use contracts::{BlobPort, NamespacePort};
 use filesystem::FileSystem;
 use model::{Error, FileReference, ObjectInfo, ObjectReference, Result};
 
-use crate::{FileObjects, map_error};
+use crate::{FileObjects, object_error};
 mod session;
 
 struct OpenInode<'a, M: NamespacePort, B: BlobPort> {
@@ -27,11 +27,11 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
         self.check_dataset(object.dataset_id)?;
         let ObjectReference::File(reference) = &object.reference else {
             return Err(Error::InvalidArgument(
-                "object is not a filesystem reference",
+                "object is not a filesystem reference".into(),
             ));
         };
         if reference.export_id != self.export_id {
-            return Err(Error::Conflict("filesystem export changed".to_owned()));
+            return Err(Error::Conflict("filesystem export changed".into()));
         }
         let expected = ObjectInfo::from_file(
             self.dataset,
@@ -44,14 +44,14 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
         )?;
         if expected.version != object.version {
             return Err(Error::InvalidArgument(
-                "object version and reference disagree",
+                "object version and reference disagree".into(),
             ));
         }
         if offset
             .checked_add(length)
             .is_none_or(|end| end > object.size)
         {
-            return Err(Error::InvalidArgument("read exceeds object size"));
+            return Err(Error::InvalidArgument("read exceeds object size".into()));
         }
         Ok(reference)
     }
@@ -65,7 +65,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
         let reference = self.checked_reference(object, offset, length)?;
         self.filesystem
             .open_inode(reference.inode)
-            .map_err(map_error)?;
+            .map_err(object_error)?;
         let _opened = OpenInode {
             filesystem: &self.filesystem,
             inode: reference.inode,
@@ -91,7 +91,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
                     offset,
                     &mut [],
                 )
-                .map_err(map_error)?;
+                .map_err(object_error)?;
         }
         while position < end {
             let size = (end - position).min(buffer.len() as u64) as usize;
@@ -104,7 +104,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
                     position,
                     &mut buffer[..size],
                 )
-                .map_err(map_error)?;
+                .map_err(object_error)?;
             if count != size {
                 return Err(Error::Corruption(
                     "filesystem returned a truncated object version".into(),
@@ -130,7 +130,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync>
         let reference = self.checked_reference(object, offset, length)?;
         self.filesystem
             .open_inode(reference.inode)
-            .map_err(map_error)?;
+            .map_err(object_error)?;
         let _opened = OpenInode {
             filesystem: &self.filesystem,
             inode: reference.inode,
@@ -148,7 +148,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync>
                 },
                 sink,
             )
-            .map_err(map_error)?
+            .map_err(object_error)?
         {
             return Ok(());
         }

@@ -25,7 +25,9 @@ impl<M: MetadataPort, B: BlobPort> Storage<M, B> {
     ) -> Result<UploadOutcome> {
         request.validate()?;
         if request.expected_generation == u64::MAX {
-            return Err(Error::InvalidArgument("generation cannot be incremented"));
+            return Err(Error::InvalidArgument(
+                "generation cannot be incremented".into(),
+            ));
         }
         self.metadata.begin_upload(request)?;
         let receipt = self

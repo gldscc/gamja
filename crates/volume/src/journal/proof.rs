@@ -1,8 +1,9 @@
 //! Unified 4 KiB dual-copy proof ring with contiguous batch publication and one durable barrier.
 use super::{
-    Identity, IoFile, JournalPhase, PAGE_BYTES, Page, Record, RecordData, Result, SLOTS, corrupt,
-    frames, offsets, proof_slot,
+    Identity, IoFile, JournalPhase, PAGE_BYTES, Page, Record, RecordData, Result, SLOTS, frames,
+    offsets, proof_slot,
 };
+use crate::Error;
 use crate::device::{AlignedBuf, AlignedPair, DirectOp, IoOp, direct_io};
 use std::io;
 
@@ -126,7 +127,9 @@ fn decode(a: &Page, b: &Page, identity: Identity, minimum: u64) -> Result<Option
         && a.iter().any(|&byte| byte != 0)
         && b.iter().any(|&byte| byte != 0)
     {
-        return Err(corrupt("both journal approval copies are invalid"));
+        return Err(Error::corruption(
+            "both journal approval copies are invalid",
+        ));
     }
     let first = first.filter(|record| record.sequence() > minimum);
     let second = second.filter(|record| record.sequence() > minimum);
@@ -135,7 +138,7 @@ fn decode(a: &Page, b: &Page, identity: Identity, minimum: u64) -> Result<Option
         .zip(second.as_ref())
         .is_some_and(|(a, b)| a != b)
     {
-        return Err(corrupt("conflicting journal approval copies"));
+        return Err(Error::corruption("conflicting journal approval copies"));
     }
     Ok(first.or(second))
 }

@@ -129,7 +129,7 @@ pub fn atomic_write_with(
 ) -> Result<()> {
     let Some(file_name) = path.file_name().filter(|name| !name.is_empty()) else {
         return Err(Error::InvalidArgument(
-            "atomic write path must have a file name",
+            "atomic write path must have a file name".into(),
         ));
     };
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
@@ -195,7 +195,7 @@ pub fn ensure_dir(dir: &Path, not_dir_err: &'static str) -> Result<()> {
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             if !fs::symlink_metadata(dir)?.is_dir() {
-                return Err(Error::InvalidArgument(not_dir_err));
+                return Err(Error::InvalidArgument(not_dir_err.into()));
             }
             Ok(())
         }
@@ -367,12 +367,12 @@ mod tests {
 
         let err = atomic_write_with(&missing_target, Some(0o600), |file| {
             file.write_all(b"partial")?;
-            Err(Error::InvalidArgument("injected write failure"))
+            Err(Error::InvalidArgument("injected write failure".into()))
         })
         .unwrap_err();
         assert!(matches!(
             err,
-            Error::InvalidArgument("injected write failure")
+            Error::InvalidArgument(ref m) if m == "injected write failure"
         ));
         assert!(!missing_target.exists());
         assert_eq!(fs::read_dir(dir.path())?.count(), 0);
@@ -381,12 +381,12 @@ mod tests {
         atomic_write(&existing_target, b"intact", Some(0o600))?;
         let err = atomic_write_with(&existing_target, Some(0o600), |file| {
             file.write_all(b"corrupt")?;
-            Err(Error::InvalidArgument("injected overwrite failure"))
+            Err(Error::InvalidArgument("injected overwrite failure".into()))
         })
         .unwrap_err();
         assert!(matches!(
             err,
-            Error::InvalidArgument("injected overwrite failure")
+            Error::InvalidArgument(ref m) if m == "injected overwrite failure"
         ));
         assert_eq!(fs::read(&existing_target)?, b"intact");
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);

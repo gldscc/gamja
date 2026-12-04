@@ -20,7 +20,7 @@ impl TableId {
 
     pub fn validate(self) -> Result<()> {
         if self.0 == 0 {
-            return Err(Error::InvalidArgument("table ID must be nonzero"));
+            return Err(Error::InvalidArgument("table ID must be nonzero".into()));
         }
         Ok(())
     }

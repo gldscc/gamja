@@ -20,7 +20,7 @@ pub(crate) fn validate_segment(val: &str, msg: &'static str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
-        return Err(Error::InvalidArgument(msg));
+        return Err(Error::InvalidArgument(msg.into()));
     }
     Ok(())
 }

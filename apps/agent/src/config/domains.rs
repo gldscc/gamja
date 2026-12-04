@@ -215,7 +215,7 @@ impl StorageZeroKnobOverrides {
                 .is_some_and(|v| v == 0 || v > 128)
         {
             return Err(Error::InvalidArgument(
-                "invalid explicit zero-knob storage tuning override",
+                "invalid explicit zero-knob storage tuning override".into(),
             ));
         }
         Ok(())
@@ -230,7 +230,7 @@ pub(super) fn validate_agent_identity(
 ) -> Result<()> {
     pki::validate_node_id(node_id)?;
     if !rack.is_empty() && !valid_domain_id(rack) {
-        return Err(Error::InvalidArgument("invalid rack identifier"));
+        return Err(Error::InvalidArgument("invalid rack identifier".into()));
     }
     if let Some(id) = replica_id {
         id.validate()?;
@@ -252,11 +252,13 @@ pub(super) fn validate_agent_network(
         || !(100..=60_000).contains(&heartbeat_interval_ms)
     {
         return Err(Error::InvalidArgument(
-            "invalid gamja-agent worker, drain, heartbeat, or storage settings",
+            "invalid gamja-agent worker, drain, heartbeat, or storage settings".into(),
         ));
     }
     if rpc_bind.ip().is_multicast() {
-        return Err(Error::InvalidArgument("rpc_bind cannot be multicast"));
+        return Err(Error::InvalidArgument(
+            "rpc_bind cannot be multicast".into(),
+        ));
     }
     check_distinct_port(
         rpc_bind,
@@ -274,26 +276,29 @@ pub(super) fn validate_agent_security(
 ) -> Result<()> {
     if has_cluster && tls_dir.is_some() {
         return Err(Error::InvalidArgument(
-            "cluster mode (GAMJA_CONTROLLER) and static tls_dir are mutually exclusive",
+            "cluster mode (GAMJA_CONTROLLER) and static tls_dir are mutually exclusive".into(),
         ));
     }
     let has_tls = has_cluster || tls_dir.is_some();
     if !has_tls {
         if !rpc_bind.ip().is_loopback() {
             return Err(Error::InvalidArgument(
-                "non-loopback gamja-agent rpc_bind requires mTLS (GAMJA_CONTROLLER or GAMJA_TLS_DIR)",
+                "non-loopback gamja-agent rpc_bind requires mTLS (GAMJA_CONTROLLER or GAMJA_TLS_DIR)".into(),
             ));
         }
         if !has_token && !has_token_file {
             return Err(Error::InvalidArgument(
-                "loopback plaintext gamja-agent requires token or token_file (GAMJA_AGENT_TOKEN)",
+                "loopback plaintext gamja-agent requires token or token_file (GAMJA_AGENT_TOKEN)"
+                    .into(),
             ));
         }
     }
     if let Some(dir) = tls_dir
         && !dir.is_absolute()
     {
-        return Err(Error::InvalidArgument("tls_dir must be an absolute path"));
+        return Err(Error::InvalidArgument(
+            "tls_dir must be an absolute path".into(),
+        ));
     }
     Ok(())
 }
@@ -308,16 +313,18 @@ pub(super) fn validate_agent_datasets(
         || devices.iter().collect::<BTreeSet<_>>().len() != devices.len()
     {
         return Err(Error::InvalidArgument(
-            "gamja-agent requires 1..=32 distinct device/image paths",
+            "gamja-agent requires 1..=32 distinct device/image paths".into(),
         ));
     }
     if buckets.len() > 128 || buckets.values().any(|&d| d == u64::MAX) {
-        return Err(Error::InvalidArgument("invalid seeded bucket table"));
+        return Err(Error::InvalidArgument("invalid seeded bucket table".into()));
     }
     if join_candidates.len() > 32
         || join_candidates.iter().collect::<BTreeSet<_>>().len() != join_candidates.len()
     {
-        return Err(Error::InvalidArgument("invalid join_candidates list"));
+        return Err(Error::InvalidArgument(
+            "invalid join_candidates list".into(),
+        ));
     }
     Ok(())
 }
@@ -330,13 +337,13 @@ pub(super) fn validate_storage_placement(
         && affinity > 100
     {
         return Err(Error::InvalidArgument(
-            "primary_affinity must be within 0..=100",
+            "primary_affinity must be within 0..=100".into(),
         ));
     }
     if let Some(zone) = zone
         && (zone.is_empty() || zone.len() > 128)
     {
-        return Err(Error::InvalidArgument("invalid node zone metadata"));
+        return Err(Error::InvalidArgument("invalid node zone metadata".into()));
     }
     Ok(())
 }

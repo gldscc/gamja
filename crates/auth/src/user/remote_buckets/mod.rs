@@ -235,7 +235,7 @@ impl Storage for RemoteBucketStorage {
     }
 
     fn list(&self, _: &str, _: &str, _: Option<&str>, _: usize) -> Result<ListingDir> {
-        Err(Error::InvalidArgument("use the object catalog"))
+        Err(Error::InvalidArgument("use the object catalog".into()))
     }
 
     fn stat(&self, bucket: &str, key: &str) -> Result<Node> {
@@ -283,7 +283,7 @@ impl Storage for RemoteBucketStorage {
     fn mkdir(&self, bucket: &str, path: &str) -> Result<()> {
         if !self.supports_mkdir(bucket) {
             return Err(Error::InvalidArgument(
-                "empty POSIX directories use the file-share interface",
+                "empty POSIX directories use the file-share interface".into(),
             ));
         }
         let key = format!("{}/", path.trim_end_matches('/'));

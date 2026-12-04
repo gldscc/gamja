@@ -3,17 +3,33 @@ use model::{DatasetId, ObjectCondition, ObjectInfo};
 use s3s::{S3Result, dto::Timestamp};
 use std::{io::Read, time::UNIX_EPOCH};
 
+/// The single `model::Error -> S3Error` authority in this crate.
+///
+/// Callers whose operation gives a kind a narrower S3 meaning (`NoSuchBucket`,
+/// `BucketNotEmpty`, `OperationAborted`, `MetadataTooLarge`) override that kind
+/// and delegate every other kind here. Codes follow the S3 error-code table:
+/// a domain denial is `AccessDenied` (403), backpressure is `SlowDown` (503,
+/// retryable), an indeterminate outcome is `ServiceUnavailable` (503) and
+/// internal faults are `InternalError` (500). Only client-input detail is
+/// echoed; the domain error is kept as the S3 error's source for logging.
 pub(crate) fn storage_error(error: model::Error) -> s3s::S3Error {
-    match error {
-        model::Error::NotFound => s3s::s3_error!(NoSuchKey),
-        model::Error::InvalidArgument(_) | model::Error::InvalidInput(_) => {
-            s3s::s3_error!(InvalidArgument)
-        }
-        model::Error::Conflict(_) => s3s::s3_error!(PreconditionFailed),
-        model::Error::ResourceExhausted(_) => s3s::s3_error!(SlowDown),
-        model::Error::OutcomeUnknown(_) => s3s::s3_error!(ServiceUnavailable),
-        _ => s3s::s3_error!(InternalError),
-    }
+    use model::ErrorKind as K;
+    use s3s::S3ErrorCode as C;
+    let code = match error.kind() {
+        K::Unauthorized => C::AccessDenied,
+        K::InvalidArgument => C::InvalidArgument,
+        K::NotFound => C::NoSuchKey,
+        K::Conflict => C::PreconditionFailed,
+        K::ResourceExhausted => C::SlowDown,
+        K::OutcomeUnknown => C::ServiceUnavailable,
+        K::Corruption | K::Io | K::Backend => C::InternalError,
+    };
+    let mut s3 = match (error.kind(), error.message()) {
+        (K::InvalidArgument, Some(detail)) => s3s::S3Error::with_message(code, detail.to_owned()),
+        _ => s3s::S3Error::new(code),
+    };
+    s3.set_source(Box::new(error));
+    s3
 }
 
 pub(crate) fn encode_meta(metadata: &ObjectMeta) -> S3Result<Vec<u8>> {
@@ -31,10 +47,10 @@ pub(crate) fn encode_meta(metadata: &ObjectMeta) -> S3Result<Vec<u8>> {
         ));
     }
     object_meta::encode(metadata).map_err(|error| match error {
-        model::Error::InvalidArgument(_) | model::Error::InvalidInput(_) => {
+        model::Error::InvalidArgument(_) => {
             s3s::s3_error!(MetadataTooLarge)
         }
-        _ => s3s::s3_error!(InternalError),
+        other => storage_error(other),
     })
 }
 
@@ -71,4 +87,49 @@ pub(crate) fn read_meta(object: &ObjectInfo) -> S3Result<ObjectMeta> {
         return Err(s3s::s3_error!(InternalError));
     }
     Ok(meta)
+}
+
+#[cfg(test)]
+mod storage_error_tests {
+    use super::storage_error;
+    use s3s::S3ErrorCode as C;
+
+    #[test]
+    fn every_kind_maps_to_its_s3_code() {
+        let cases = [
+            (model::Error::Unauthorized, C::AccessDenied),
+            (
+                model::Error::InvalidArgument("bad".into()),
+                C::InvalidArgument,
+            ),
+            (model::Error::NotFound, C::NoSuchKey),
+            (
+                model::Error::Conflict("raced".into()),
+                C::PreconditionFailed,
+            ),
+            (model::Error::ResourceExhausted("full".into()), C::SlowDown),
+            (
+                model::Error::OutcomeUnknown("lost".into()),
+                C::ServiceUnavailable,
+            ),
+            (model::Error::Corruption("torn".into()), C::InternalError),
+            (
+                model::Error::Io(std::io::Error::other("disk")),
+                C::InternalError,
+            ),
+            (model::Error::backend_message("down"), C::InternalError),
+        ];
+        for (error, code) in cases {
+            assert_eq!(*storage_error(error).code(), code);
+        }
+    }
+
+    #[test]
+    fn only_client_input_detail_is_echoed() {
+        let invalid = storage_error(model::Error::InvalidArgument("bad tag".into()));
+        assert_eq!(invalid.message(), Some("bad tag"));
+        let internal = storage_error(model::Error::Corruption("segment 7 torn".into()));
+        assert!(!internal.message().unwrap_or_default().contains("segment 7"));
+        assert!(internal.source().is_some());
+    }
 }

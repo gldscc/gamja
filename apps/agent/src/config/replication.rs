@@ -153,7 +153,7 @@ impl ReplicationConfig {
         self.group_id.validate()?;
         if !valid_domain_id(node_id) || (!rack.is_empty() && !valid_domain_id(rack)) {
             return Err(Error::InvalidArgument(
-                "invalid replication node_id or rack identifier",
+                "invalid replication node_id or rack identifier".into(),
             ));
         }
         validate_backing_devices(&self.backing_devices)?;
@@ -162,14 +162,14 @@ impl ReplicationConfig {
         }
         if !valid_path(&self.shard_directory) || !valid_path(&self.catchup_directory) {
             return Err(Error::InvalidArgument(
-                "invalid replication shard or catchup directory path",
+                "invalid replication shard or catchup directory path".into(),
             ));
         }
         if !(MIN_CATCHUP_BYTES..=MAX_CATCHUP_BYTES).contains(&self.max_catchup_bytes)
             || !(MIN_RPC_TIMEOUT_MS..=MAX_RPC_TIMEOUT_MS).contains(&self.rpc_timeout_ms)
         {
             return Err(Error::InvalidArgument(
-                "replication catchup budget or RPC timeout out of bounds",
+                "replication catchup budget or RPC timeout out of bounds".into(),
             ));
         }
         self.erasure.validate()?;
@@ -179,26 +179,26 @@ impl ReplicationConfig {
         let catchup_dir = normalize_path(&self.catchup_directory);
         if paths_overlap(&shard_dir, &catchup_dir) {
             return Err(Error::InvalidArgument(
-                "replication shard_directory and catchup_directory must not overlap",
+                "replication shard_directory and catchup_directory must not overlap".into(),
             ));
         }
         for dev in devices {
             let other = normalize_path(dev);
             if paths_overlap(&shard_dir, &other) || paths_overlap(&catchup_dir, &other) {
                 return Err(Error::InvalidArgument(
-                    "replication directories must not overlap storage device paths",
+                    "replication directories must not overlap storage device paths".into(),
                 ));
             }
         }
         if self.peers.len() >= MAX_REPLICATION_TARGETS {
             return Err(Error::InvalidArgument(
-                "replication peer count exceeds MAX_REPLICATION_TARGETS",
+                "replication peer count exceeds MAX_REPLICATION_TARGETS".into(),
             ));
         }
         let quorum_peers = self.peers.iter().filter(|p| p.quorum).count();
         if 1 + quorum_peers > MAX_REPLICAS_PER_GROUP {
             return Err(Error::InvalidArgument(
-                "Tier 1 quorum group exceeds MAX_REPLICAS_PER_GROUP",
+                "Tier 1 quorum group exceeds MAX_REPLICAS_PER_GROUP".into(),
             ));
         }
         let mut seen_replicas = BTreeSet::from([self.replica_id]);
@@ -206,16 +206,18 @@ impl ReplicationConfig {
         for peer in &self.peers {
             peer.replica_id.validate()?;
             if !seen_replicas.insert(peer.replica_id) {
-                return Err(Error::InvalidArgument("duplicate replica_id in peers"));
+                return Err(Error::InvalidArgument(
+                    "duplicate replica_id in peers".into(),
+                ));
             }
             if !valid_domain_id(&peer.node)
                 || peer.rack.as_deref().is_some_and(|r| !valid_domain_id(r))
             {
-                return Err(Error::InvalidArgument("invalid peer node or rack"));
+                return Err(Error::InvalidArgument("invalid peer node or rack".into()));
             }
             if peer.quorum && !seen_quorum_nodes.insert(peer.node.as_str()) {
                 return Err(Error::InvalidArgument(
-                    "Tier 1 quorum peers must occupy distinct failure-domain nodes",
+                    "Tier 1 quorum peers must occupy distinct failure-domain nodes".into(),
                 ));
             }
             validate_backing_devices(&peer.backing_devices)?;
@@ -225,7 +227,7 @@ impl ReplicationConfig {
                 || (!peer.address.ip().is_loopback() && !has_tls)
             {
                 return Err(Error::InvalidArgument(
-                    "invalid peer address or missing mTLS for non-loopback peer",
+                    "invalid peer address or missing mTLS for non-loopback peer".into(),
                 ));
             }
             if peer.capacity_bytes == 0
@@ -233,7 +235,7 @@ impl ReplicationConfig {
                 || !(1..=100).contains(&peer.weight)
             {
                 return Err(Error::InvalidArgument(
-                    "invalid peer capacity or weight bounds",
+                    "invalid peer capacity or weight bounds".into(),
                 ));
             }
         }

@@ -44,7 +44,7 @@ impl OnlineGcRequest {
     pub fn validate(&self) -> Result<()> {
         if self.mark_timeout_ms == 0 || self.mark_timeout_ms > MAX_ONLINE_GC_TIMEOUT_MS {
             return Err(Error::InvalidArgument(
-                "online GC mark_timeout_ms outside allowed bounds",
+                "online GC mark_timeout_ms outside allowed bounds".into(),
             ));
         }
         Ok(())
@@ -77,7 +77,7 @@ impl NodeStateRequest {
     pub fn validate(&self) -> Result<()> {
         if self.reason.len() > MAX_AGENT_REASON_BYTES {
             return Err(Error::InvalidArgument(
-                "node state change reason exceeds maximum length",
+                "node state change reason exceeds maximum length".into(),
             ));
         }
         Ok(())
@@ -104,7 +104,7 @@ impl StepDownRequest {
         self.expected_term.validate()?;
         if self.drain_timeout_ms == 0 || self.drain_timeout_ms > MAX_STEP_DOWN_TIMEOUT_MS {
             return Err(Error::InvalidArgument(
-                "step-down drain_timeout_ms outside allowed bounds",
+                "step-down drain_timeout_ms outside allowed bounds".into(),
             ));
         }
         Ok(())
@@ -132,7 +132,9 @@ impl PromotePeer {
     pub fn validate(&self) -> Result<()> {
         self.replica.validate()?;
         if !valid_domain_id(&self.node) || self.rpc_addr.is_empty() || self.rpc_addr.len() > 256 {
-            return Err(Error::InvalidArgument("invalid promote peer descriptor"));
+            return Err(Error::InvalidArgument(
+                "invalid promote peer descriptor".into(),
+            ));
         }
         Ok(())
     }
@@ -152,12 +154,34 @@ pub struct PromoteTermRequest {
 }
 
 impl PromoteTermRequest {
+    /// Marker of the replica's stale-term rejection: the requested term does not exceed the
+    /// replica's durable term. Byte-identical cross-process sentinel produced by
+    /// `replication::ReplicaApplier::promote_to_term` and matched by controller failover to retry
+    /// with a refreshed term.
+    pub const STALE_TERM_MARKER: &'static str = "current durable term is";
+
+    /// Stale-term rejection for a promotion to `new_term` over a replica at `durable_term`.
+    pub fn stale_term_error(new_term: AuthorityTerm, durable_term: AuthorityTerm) -> Error {
+        Error::Conflict(
+            format!(
+                "cannot promote replica to term {new_term}; {} {durable_term}",
+                Self::STALE_TERM_MARKER
+            )
+            .into(),
+        )
+    }
+
+    /// Returns `true` when `error` is the replica's stale-term rejection.
+    pub fn is_stale_term_error(error: &Error) -> bool {
+        matches!(error, Error::Conflict(m) if m.contains(Self::STALE_TERM_MARKER))
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.group.validate()?;
         self.new_term.validate()?;
         if 1 + self.peers.len() > MAX_REPLICAS_PER_GROUP {
             return Err(Error::InvalidArgument(
-                "promote peer list exceeds MAX_REPLICAS_PER_GROUP",
+                "promote peer list exceeds MAX_REPLICAS_PER_GROUP".into(),
             ));
         }
         for peer in &self.peers {

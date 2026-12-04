@@ -42,7 +42,11 @@ pub(super) fn count_append(current: &mut usize, bytes: usize, limit: usize) -> R
         .checked_add(bytes)
         .filter(|bytes| *bytes <= limit)
         .ok_or_else(|| {
-            Error::ResourceExhausted("raw write batch exceeds appended-page budget".to_owned())
+            Error::ResourceExhausted(
+                "raw write batch exceeds appended-page budget"
+                    .to_owned()
+                    .into(),
+            )
         })?;
     *current = next;
     Ok(())

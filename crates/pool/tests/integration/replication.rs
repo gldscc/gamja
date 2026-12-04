@@ -56,16 +56,13 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
         )?;
         blk.grant(access.volume, access.owner_epoch, access.attachment)?;
         let fs = rt.filesystem(FILES_DS, true)?;
-        inodes.push(
-            fs.create_node(
-                fs.root(),
-                "shared.bin",
-                FileKind::File,
-                &FileSetAttributes::default(),
-                None,
-            )
-            .map_err(|e| Error::Backend(Box::new(e)))?,
-        );
+        inodes.push(fs.create_node(
+            fs.root(),
+            "shared.bin",
+            FileKind::File,
+            &FileSetAttributes::default(),
+            None,
+        )?);
         drop((blk, fs));
         w.shutdown()?;
     }
@@ -92,8 +89,7 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
     let file_data = vec![0xF2; BLOCK_BYTES];
     assert_eq!(
         p.rt.filesystem(FILES_DS, false)?
-            .write(file_inode, 0, &file_data)
-            .map_err(|e| Error::Backend(Box::new(e)))?,
+            .write(file_inode, 0, &file_data)?,
         BLOCK_BYTES
     );
 
@@ -146,8 +142,7 @@ fn tier1_quorum_3node_deterministic_apply_1_of_3_down_backfill_and_reopen_parity
         let mut fs_out = vec![0u8; file_data.len()];
         assert_eq!(
             rt.filesystem(FILES_DS, false)?
-                .read(file_inode, 0, &mut fs_out)
-                .map_err(|e| Error::Backend(Box::new(e)))?,
+                .read(file_inode, 0, &mut fs_out)?,
             file_data.len()
         );
         assert_eq!(fs_out, file_data);

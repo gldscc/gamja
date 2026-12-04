@@ -18,7 +18,7 @@ pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response
         repl_wire::PATH_QUORUM_REPLICATE => {
             let Some(quorum) = state.services.replication.quorum.clone() else {
                 return reply_error(Error::InvalidArgument(
-                    "replication listener does not serve Tier 1 quorum",
+                    "replication listener does not serve Tier 1 quorum".into(),
                 ));
             };
             replicate_batch(request, quorum, state).await
@@ -26,7 +26,7 @@ pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response
         repl_wire::PATH_QUORUM_FENCE => {
             let Some(quorum) = state.services.replication.quorum.clone() else {
                 return reply_error(Error::InvalidArgument(
-                    "replication listener does not serve Tier 1 quorum",
+                    "replication listener does not serve Tier 1 quorum".into(),
                 ));
             };
             read_fence(request, quorum, state).await
@@ -34,7 +34,7 @@ pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response
         repl_wire::PATH_QUORUM_FETCH => {
             let Some(quorum) = state.services.replication.quorum.clone() else {
                 return reply_error(Error::InvalidArgument(
-                    "replication listener does not serve Tier 1 quorum",
+                    "replication listener does not serve Tier 1 quorum".into(),
                 ));
             };
             fetch_log(request, quorum, state).await
@@ -42,7 +42,7 @@ pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response
         repl_wire::PATH_SHARD_PUT => {
             let Some(shards) = state.services.replication.shards.clone() else {
                 return reply_error(Error::InvalidArgument(
-                    "replication listener does not serve Tier 2 shards",
+                    "replication listener does not serve Tier 2 shards".into(),
                 ));
             };
             put_shard(request, shards, state).await
@@ -50,7 +50,7 @@ pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response
         repl_wire::PATH_SHARD_GET => {
             let Some(shards) = state.services.replication.shards.clone() else {
                 return reply_error(Error::InvalidArgument(
-                    "replication listener does not serve Tier 2 shards",
+                    "replication listener does not serve Tier 2 shards".into(),
                 ));
             };
             get_shard(request, shards, state, false).await
@@ -58,7 +58,7 @@ pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response
         repl_wire::PATH_SHARD_GET_RANGE => {
             let Some(shards) = state.services.replication.shards.clone() else {
                 return reply_error(Error::InvalidArgument(
-                    "replication listener does not serve Tier 2 shards",
+                    "replication listener does not serve Tier 2 shards".into(),
                 ));
             };
             get_shard(request, shards, state, true).await
@@ -66,7 +66,7 @@ pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response
         repl_wire::PATH_SHARD_HEAD => {
             let Some(shards) = state.services.replication.shards.clone() else {
                 return reply_error(Error::InvalidArgument(
-                    "replication listener does not serve Tier 2 shards",
+                    "replication listener does not serve Tier 2 shards".into(),
                 ));
             };
             head_shard(request, shards, state).await
@@ -74,12 +74,14 @@ pub(crate) async fn handle(request: RpcRequest, state: &ServerState) -> Response
         repl_wire::PATH_SHARD_DELETE => {
             let Some(shards) = state.services.replication.shards.clone() else {
                 return reply_error(Error::InvalidArgument(
-                    "replication listener does not serve Tier 2 shards",
+                    "replication listener does not serve Tier 2 shards".into(),
                 ));
             };
             delete_shard(request, shards, state).await
         }
-        _ => reply_error(Error::InvalidArgument("unknown replication RPC path")),
+        _ => reply_error(Error::InvalidArgument(
+            "unknown replication RPC path".into(),
+        )),
     }
 }
 
@@ -108,7 +110,9 @@ async fn replicate_batch(
             )?;
             let mut trailing = [0u8; 1];
             if input.read(&mut trailing)? != 0 {
-                return Err(Error::InvalidArgument("trailing bytes in ReplicateBatch"));
+                return Err(Error::InvalidArgument(
+                    "trailing bytes in ReplicateBatch".into(),
+                ));
             }
             let reply = quorum.replicate_batch(&batch)?;
             drop(batch);
@@ -127,7 +131,7 @@ async fn read_fence(
     work::message_class(request.into_body(), state, Class::Control, move |bytes| {
         let (cmd, mut d) = Decoder::request(bytes)?;
         if cmd != repl_wire::CMD_READ_FENCE {
-            return Err(Error::InvalidArgument("invalid ReadFence command"));
+            return Err(Error::InvalidArgument("invalid ReadFence command".into()));
         }
         let req = repl_wire::decode_read_fence_request(&mut d)?;
         d.finish()?;
@@ -159,7 +163,7 @@ async fn fetch_log(
     let req = match (|| {
         let (cmd, mut d) = Decoder::request(&bytes)?;
         if cmd != repl_wire::CMD_FETCH_LOG {
-            return Err(Error::InvalidArgument("invalid FetchLog command"));
+            return Err(Error::InvalidArgument("invalid FetchLog command".into()));
         }
         let req = repl_wire::decode_fetch_log_request(&mut d)?;
         d.finish()?;
@@ -173,9 +177,7 @@ async fn fetch_log(
         Ok(Ok(reply)) => reply,
         Ok(Err(error)) => return reply_error(error),
         Err(_) => {
-            return reply_error(Error::Backend(Box::new(io::Error::other(
-                "FetchLog RPC worker failed",
-            ))));
+            return reply_error(Error::backend_message("FetchLog RPC worker failed"));
         }
     };
     let (wire_len, payload_bytes) = match repl_wire::fetch_log_reply_wire_len(&reply) {
@@ -222,19 +224,19 @@ impl<'a> VerifyingShardReader<'a> {
             let n = self.read(&mut scratch)?;
             if n == 0 {
                 return Err(Error::InvalidArgument(
-                    "PutShard upload ended before declared length",
+                    "PutShard upload ended before declared length".into(),
                 ));
             }
         }
         if self.read_total != expected_len {
             return Err(Error::InvalidArgument(
-                "PutShard upload length disagrees with ShardMeta",
+                "PutShard upload length disagrees with ShardMeta".into(),
             ));
         }
         let mut trailing = [0u8; 1];
         if self.inner.read(&mut trailing)? != 0 {
             return Err(Error::InvalidArgument(
-                "PutShard upload exceeded declared length",
+                "PutShard upload exceeded declared length".into(),
             ));
         }
         let actual = ChunkId(*self.hasher.finalize().as_bytes());
@@ -320,7 +322,7 @@ async fn get_shard(
             repl_wire::CMD_GET_SHARD
         };
         if cmd != expected_cmd {
-            return Err(Error::InvalidArgument("invalid GetShard command"));
+            return Err(Error::InvalidArgument("invalid GetShard command".into()));
         }
         let key = repl_wire::decode_shard_key(&mut d)?;
         let range = if is_range {
@@ -344,9 +346,7 @@ async fn get_shard(
         Ok(Ok(meta)) => meta,
         Ok(Err(error)) => return reply_error(error),
         Err(_) => {
-            return reply_error(Error::Backend(Box::new(io::Error::other(
-                "GetShard probe worker failed",
-            ))));
+            return reply_error(Error::backend_message("GetShard probe worker failed"));
         }
     };
     if let Err(error) = meta.validate() {
@@ -356,7 +356,9 @@ async fn get_shard(
         None => meta.len,
         Some((offset, length)) => {
             if offset.checked_add(length).is_none_or(|end| end > meta.len) {
-                return reply_error(Error::InvalidArgument("shard range exceeds shard length"));
+                return reply_error(Error::InvalidArgument(
+                    "shard range exceeds shard length".into(),
+                ));
             }
             length
         }
@@ -399,13 +401,17 @@ async fn head_shard(
         move |bytes| {
             let (cmd, mut d) = Decoder::request(bytes)?;
             if cmd != repl_wire::CMD_HEAD_SHARD {
-                return Err(Error::InvalidArgument("invalid HeadShard command"));
+                return Err(Error::InvalidArgument("invalid HeadShard command".into()));
             }
             let key = repl_wire::decode_shard_key(&mut d)?;
             let verify_checksum = match d.u8()? {
                 0 => false,
                 1 => true,
-                _ => return Err(Error::InvalidArgument("invalid HeadShard verify flag")),
+                _ => {
+                    return Err(Error::InvalidArgument(
+                        "invalid HeadShard verify flag".into(),
+                    ));
+                }
             };
             d.finish()?;
             let meta = shards.head_shard(key, verify_checksum)?;
@@ -429,7 +435,7 @@ async fn delete_shard(
         move |bytes| {
             let (cmd, mut d) = Decoder::request(bytes)?;
             if cmd != repl_wire::CMD_DELETE_SHARD {
-                return Err(Error::InvalidArgument("invalid DeleteShard command"));
+                return Err(Error::InvalidArgument("invalid DeleteShard command".into()));
             }
             let key = repl_wire::decode_shard_key(&mut d)?;
             d.finish()?;

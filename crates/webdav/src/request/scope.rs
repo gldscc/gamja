@@ -1,5 +1,6 @@
 use super::{State, body};
 use auth::user::storage::{Binding, Node};
+use contracts::files::FilesError;
 use model::{Error, Result};
 use parking_lot::Mutex;
 use std::sync::{
@@ -248,6 +249,7 @@ impl RequestLifecycle {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn has_conflict(&self) -> bool {
         matches!(&*self.phase.lock(), LifecyclePhase::Conflicted)
     }
@@ -266,6 +268,34 @@ impl RequestLifecycle {
     #[cfg(test)]
     pub(crate) fn phase(&self) -> LifecyclePhase {
         self.phase.lock().clone()
+    }
+}
+
+/// Which [`model::Error::Conflict`] the filesystem port reported, decoded through the shared
+/// [`FilesError`] sentinel codec so the HTTP status reflects the real cause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConflictKind {
+    /// The name already exists.
+    Exists,
+    /// A directory still has children.
+    NotEmpty,
+    /// The node changed between lookup and commit (lost race with another writer).
+    Stale,
+    /// Any other conflict.
+    Other,
+}
+
+impl ConflictKind {
+    pub(crate) fn of(error: &Error) -> Option<Self> {
+        let Error::Conflict(_) = error else {
+            return None;
+        };
+        Some(match FilesError::from(error.duplicate()) {
+            FilesError::Exists => Self::Exists,
+            FilesError::NotEmpty => Self::NotEmpty,
+            FilesError::Stale => Self::Stale,
+            _ => Self::Other,
+        })
     }
 }
 
@@ -289,6 +319,7 @@ pub(crate) struct Scope {
     source_node: Option<Node>,
     operation: WebdavOperation,
     lifecycle: RequestLifecycle,
+    conflict: Mutex<Option<ConflictKind>>,
     _mutation: Arc<body::Mutation>,
 }
 
@@ -303,6 +334,7 @@ impl Scope {
             source_node: params.source_node,
             operation: params.operation,
             lifecycle: RequestLifecycle::receiving_body(),
+            conflict: Mutex::new(None),
             _mutation: params.mutation,
         }
     }
@@ -356,12 +388,16 @@ impl Scope {
         self.lifecycle.is_body_complete()
     }
 
-    pub(crate) fn mark_conflict(&self) {
+    /// Record a filesystem conflict: blocks further commits of this request and keeps the
+    /// latest conflict cause for the response status.
+    pub(crate) fn mark_conflict(&self, kind: ConflictKind) {
         let _ = self.lifecycle.mark_conflict();
+        *self.conflict.lock() = Some(kind);
     }
 
-    pub(crate) fn has_conflict(&self) -> bool {
-        self.lifecycle.has_conflict()
+    /// The latest conflict cause, if the filesystem reported one.
+    pub(crate) fn conflict(&self) -> Option<ConflictKind> {
+        *self.conflict.lock()
     }
 
     pub(crate) fn complete_collection(&self) -> std::result::Result<(), LifecycleError> {
@@ -430,6 +466,7 @@ pub(crate) fn test_scope(state: Arc<State>, owner: &str) -> Arc<Scope> {
         source_node: None,
         operation: WebdavOperation::Lock,
         lifecycle: RequestLifecycle::ready(),
+        conflict: Mutex::new(None),
         _mutation: Arc::new(body::Mutation {
             _tree: None,
             _paths: Vec::new(),

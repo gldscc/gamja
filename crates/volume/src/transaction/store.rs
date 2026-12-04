@@ -45,6 +45,35 @@ pub struct Activity {
 }
 
 impl Store {
+    /// Raw-writer admission contention sentinels: transient `ResourceExhausted` texts that
+    /// consumers (approval checkpoint workers) retry with backoff. Byte-identical wire texts.
+    pub const RAW_WRITER_BUSY: &'static str = "raw writer is busy";
+    /// The raw writer stayed busy past the caller's admission deadline.
+    pub const RAW_WRITER_WAIT_TIMED_OUT: &'static str = "raw writer wait timed out";
+    /// Too many callers are already queued for the raw writer.
+    pub const RAW_WRITER_WAITER_LIMIT: &'static str = "raw writer waiter limit reached";
+    /// The writer admission ticket counter wrapped.
+    pub const WRITER_ADMISSION_EXHAUSTED: &'static str = "writer admission ticket exhausted";
+    const RAW_WRITER_CONTENTION: [&'static str; 4] = [
+        Self::RAW_WRITER_BUSY,
+        Self::RAW_WRITER_WAIT_TIMED_OUT,
+        Self::RAW_WRITER_WAITER_LIMIT,
+        Self::WRITER_ADMISSION_EXHAUSTED,
+    ];
+
+    /// Construct a raw-writer contention error; `sentinel` is one of the `RAW_WRITER_*` /
+    /// [`Self::WRITER_ADMISSION_EXHAUSTED`] texts.
+    pub(crate) fn raw_writer_contention(sentinel: &'static str) -> Error {
+        debug_assert!(Self::RAW_WRITER_CONTENTION.contains(&sentinel));
+        Error::ResourceExhausted(sentinel.into())
+    }
+
+    /// Returns `true` when `error` is transient raw-writer admission contention.
+    pub fn is_raw_writer_contention(error: &Error) -> bool {
+        matches!(error, Error::ResourceExhausted(message)
+            if Self::RAW_WRITER_CONTENTION.contains(&message.as_ref()))
+    }
+
     pub fn telemetry(&self) -> crate::telemetry::Counters {
         self.inner.metrics.counters()
     }
@@ -91,7 +120,7 @@ impl Store {
             return Err(fenced());
         }
         if admission.is_closed() {
-            return Err(Error::ResourceExhausted("raw store is draining".to_owned()));
+            return Err(Error::ResourceExhausted("raw store is draining".into()));
         }
         Ok(())
     }
@@ -259,7 +288,7 @@ impl Store {
             return Err(fenced());
         }
         if admission.is_closed() {
-            return Err(Error::ResourceExhausted("raw store is draining".to_owned()));
+            return Err(Error::ResourceExhausted("raw store is draining".into()));
         }
         match kind {
             Kind::Writer => {
@@ -277,7 +306,7 @@ impl Store {
                     }
                 }
                 if blocked {
-                    return Err(Error::ResourceExhausted("raw writer is busy".to_owned()));
+                    return Err(Self::raw_writer_contention(Self::RAW_WRITER_BUSY));
                 }
                 admission.writers = 1;
             }

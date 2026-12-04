@@ -89,9 +89,9 @@ pub fn read_bounded_utf8_config(
         .take((max_bytes + 1) as u64)
         .read_to_end(&mut raw)?;
     if raw.len() > max_bytes {
-        return Err(Error::InvalidArgument(too_large_msg));
+        return Err(Error::InvalidArgument(too_large_msg.into()));
     }
-    String::from_utf8(raw).map_err(|_| Error::InvalidArgument(utf8_msg))
+    String::from_utf8(raw).map_err(|_| Error::InvalidArgument(utf8_msg.into()))
 }
 
 /// Resolve `path` relative to `base` when `path` is not already absolute.
@@ -115,7 +115,7 @@ pub fn check_distinct_port(
             || metrics.ip().is_unspecified()
             || bind.ip().is_unspecified())
     {
-        return Err(Error::InvalidArgument(err_msg));
+        return Err(Error::InvalidArgument(err_msg.into()));
     }
     Ok(())
 }
@@ -125,7 +125,7 @@ pub fn parse_bool_env(raw: &str) -> Result<bool> {
     match raw.to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Ok(true),
         "0" | "false" | "no" | "off" => Ok(false),
-        _ => Err(Error::InvalidArgument("invalid boolean env value")),
+        _ => Err(Error::InvalidArgument("invalid boolean env value".into())),
     }
 }
 
@@ -216,7 +216,10 @@ where
     /// Parse `key` via [`FromStr`], mapping parse failure to `Error::InvalidArgument(err_msg)`.
     pub fn parse<T: FromStr>(&self, key: &str, err_msg: &'static str) -> Result<Option<T>> {
         self.get(key)
-            .map(|v| v.parse::<T>().map_err(|_| Error::InvalidArgument(err_msg)))
+            .map(|v| {
+                v.parse::<T>()
+                    .map_err(|_| Error::InvalidArgument(err_msg.into()))
+            })
             .transpose()
     }
 
@@ -292,7 +295,7 @@ where
             } else {
                 Some(
                     v.parse()
-                        .map_err(|_| Error::InvalidArgument("invalid GAMJA_METRICS_BIND"))?,
+                        .map_err(|_| Error::InvalidArgument("invalid GAMJA_METRICS_BIND".into()))?,
                 )
             };
         }
@@ -311,11 +314,11 @@ where
             for entry in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 let (name, ds) = entry
                     .split_once('=')
-                    .ok_or(Error::InvalidArgument(format_err))?;
+                    .ok_or(Error::InvalidArgument(format_err.into()))?;
                 let id = ds
                     .trim()
                     .parse::<u64>()
-                    .map_err(|_| Error::InvalidArgument(id_err))?;
+                    .map_err(|_| Error::InvalidArgument(id_err.into()))?;
                 target.insert(name.trim().to_owned(), id);
             }
         }
@@ -330,7 +333,7 @@ where
     ) -> Result<()> {
         self.set_csv_mapped(env::TRUSTED_PROXY_IPS, trusted_proxy_ips, |s| {
             s.parse()
-                .map_err(|_| Error::InvalidArgument("invalid GAMJA_TRUSTED_PROXY_IPS"))
+                .map_err(|_| Error::InvalidArgument("invalid GAMJA_TRUSTED_PROXY_IPS".into()))
         })?;
         self.set_csv(env::TRUSTED_PROXY_CIDRS, trusted_proxy_cidrs);
         Ok(())
@@ -469,7 +472,7 @@ mod tests {
         );
         assert!(matches!(
             env.parse::<u64>("BAD_NUM", "bad"),
-            Err(Error::InvalidArgument("bad"))
+            Err(Error::InvalidArgument(std::borrow::Cow::Borrowed("bad")))
         ));
         assert!(matches!(
             env.get_bool("BAD_BOOL"),
@@ -481,7 +484,7 @@ mod tests {
         assert!(read_bounded_utf8_config(tmp.path(), 1024, "big", "utf8")?.contains("9000"));
         assert!(matches!(
             read_bounded_utf8_config(tmp.path(), 4, "big", "utf8"),
-            Err(Error::InvalidArgument("big"))
+            Err(Error::InvalidArgument(std::borrow::Cow::Borrowed("big")))
         ));
         check_distinct_port(loopback_addr(9000), default_metrics_bind(), "clash")?;
         assert!(matches!(
@@ -490,7 +493,7 @@ mod tests {
                 default_metrics_bind(),
                 "clash"
             ),
-            Err(Error::InvalidArgument("clash"))
+            Err(Error::InvalidArgument(std::borrow::Cow::Borrowed("clash")))
         ));
         Ok(())
     }

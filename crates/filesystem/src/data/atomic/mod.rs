@@ -10,7 +10,7 @@ use crate::{
 };
 use contracts::{BlobPort, NamespacePort};
 use model::PreparedReceipt;
-pub use prepare::{PreparedBatch, PreparedGroupError};
+pub use prepare::PreparedBatch;
 pub use replay::{
     ApprovedBatch, ApprovedEdit, ApprovedPayload, ApprovedView, ApprovedWrite, WriteFragment,
     WriteSource,

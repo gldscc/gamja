@@ -44,40 +44,40 @@ pub const TEST_SK: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
 
 pub trait TestTablePort: Send + Sync {
     fn put_item(&self, _: &PutItemReq) -> ModelResult<PutItemResp> {
-        Err(Error::InvalidArgument("unused"))
+        Err(Error::InvalidArgument("unused".into()))
     }
     fn get_item(&self, _: &GetItemReq) -> ModelResult<GetItemResp> {
-        Err(Error::InvalidArgument("unused"))
+        Err(Error::InvalidArgument("unused".into()))
     }
     fn update_item(&self, _: &UpdateItemReq) -> ModelResult<UpdateItemResp> {
-        Err(Error::InvalidArgument("unused"))
+        Err(Error::InvalidArgument("unused".into()))
     }
     fn delete_item(&self, _: &DeleteItemReq) -> ModelResult<DeleteItemResp> {
-        Err(Error::InvalidArgument("unused"))
+        Err(Error::InvalidArgument("unused".into()))
     }
     fn query(&self, _: &QueryReq) -> ModelResult<QueryResp> {
-        Err(Error::InvalidArgument("unused"))
+        Err(Error::InvalidArgument("unused".into()))
     }
     fn scan(&self, _: &ScanReq) -> ModelResult<ScanResp> {
-        Err(Error::InvalidArgument("unused"))
+        Err(Error::InvalidArgument("unused".into()))
     }
     fn batch_get(&self, _: &BatchGetReq) -> ModelResult<BatchGetResp> {
-        Err(Error::InvalidArgument("unused"))
+        Err(Error::InvalidArgument("unused".into()))
     }
     fn batch_write(&self, _: &BatchWriteReq) -> ModelResult<BatchWriteResp> {
-        Err(Error::InvalidArgument("unused"))
+        Err(Error::InvalidArgument("unused".into()))
     }
     fn transact_write(&self, _: &TransactWriteReq) -> ModelResult<TransactWriteResp> {
-        Err(Error::InvalidArgument("unused"))
+        Err(Error::InvalidArgument("unused".into()))
     }
     fn prepare_transact_item(&self, _: &PrepareTransactReq) -> ModelResult<PrepareTransactResp> {
-        Err(Error::InvalidArgument("unused"))
+        Err(Error::InvalidArgument("unused".into()))
     }
     fn commit_transact(&self, _: &CommitTransactReq) -> ModelResult<()> {
-        Err(Error::InvalidArgument("unused"))
+        Err(Error::InvalidArgument("unused".into()))
     }
     fn abort_transact(&self, _: &AbortTransactReq) -> ModelResult<()> {
-        Err(Error::InvalidArgument("unused"))
+        Err(Error::InvalidArgument("unused".into()))
     }
     fn table_metrics(&self, table_id: TableId) -> ModelResult<TableMetricsSnapshot> {
         Ok(TableMetricsSnapshot {
@@ -175,10 +175,10 @@ impl TestTablePort for StubPort {}
 impl_table_port!(StubPort);
 impl VectorSearchPort for StubPort {
     fn vector_query(&self, _: &VectorQueryReq) -> ModelResult<VectorQueryResp> {
-        Err(Error::InvalidArgument("unused"))
+        Err(Error::InvalidArgument("unused".into()))
     }
     fn compact_vectors(&self, _: &CompactVectorsReq) -> ModelResult<CompactVectorsResp> {
-        Err(Error::InvalidArgument("unused"))
+        Err(Error::InvalidArgument("unused".into()))
     }
 }
 
@@ -263,7 +263,7 @@ pub fn pk_item(pk: &str, sk: Option<&str>) -> Item {
 pub fn item_key(item: &Item) -> ModelResult<TableKey> {
     let pk = item
         .get("pk")
-        .ok_or(Error::InvalidArgument("missing pk"))?
+        .ok_or(Error::InvalidArgument("missing pk".into()))?
         .as_key_scalar(AttributeType::String)?;
     let sk = item
         .get("sk")

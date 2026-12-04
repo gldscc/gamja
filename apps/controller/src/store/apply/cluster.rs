@@ -1,4 +1,4 @@
-use super::{ApplyRejection, ApplyResult};
+use super::{ApplyError, ApplyRejection, ApplyResult};
 use crate::audit::{AuditInput, append_audit_entry};
 use crate::store::{
     AUDIT_LOG, CLAIMS, MAX_RECORDS, OWNERS_TABLE, PLACEMENTS_TABLE, REPLICA_GROUPS_TABLE,
@@ -41,7 +41,7 @@ pub(super) fn apply_register_owner(
     let mut tbl = tx.open_table(OWNERS_TABLE.def())?;
     let bytes = OWNERS_TABLE.codec().encode(&owner)?;
     if let Err(err) = insert_bounded(&mut tbl, &owner.pool, &bytes, MAX_RECORDS) {
-        return Ok(ApplyOutcome::from_model_error(err));
+        return Err(ApplyError::classify(err));
     }
     drop(tbl);
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
@@ -86,13 +86,12 @@ pub(super) fn apply_create_placement(
     {
         let mut claims = tx.open_table(CLAIMS)?;
         insert_bounded(&mut claims, &placement.owner.pool, &key, MAX_RECORDS)
-            .map_err(ApplyRejection::from_model_error)?;
+            .map_err(ApplyError::classify)?;
     }
     {
         let mut placements = tx.open_table(PLACEMENTS_TABLE.def())?;
         let bytes = PLACEMENTS_TABLE.codec().encode(&placement)?;
-        insert_bounded(&mut placements, &key, &bytes, MAX_RECORDS)
-            .map_err(ApplyRejection::from_model_error)?;
+        insert_bounded(&mut placements, &key, &bytes, MAX_RECORDS).map_err(ApplyError::classify)?;
     }
     let mut audit_tbl = tx.open_table(AUDIT_LOG)?;
     let entry = append_audit_entry(

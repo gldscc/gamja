@@ -16,8 +16,8 @@ use crate::{
     admission::{TableAdmissionController, read_cost_rcu},
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorMapper},
-    gateway::gateway_backend::is_partition_retryable_error,
 };
+use contracts::table::is_partition_moved_error;
 use contracts::table::{
     AttributeValue, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp,
     TableSchema,
@@ -350,7 +350,7 @@ fn exec_single_partition_vector<T>(
     let port = vector_backend.vector_port_for_partition(schema.id, range.id)?;
     match op(port.as_ref()) {
         Ok(resp) => Ok(resp),
-        Err(err) if is_partition_retryable_error(&err) => {
+        Err(err) if is_partition_moved_error(&err) => {
             let _ = executor.refresh_directory(schema.id)?;
             let fresh = executor.route_key(schema.id, &pk_bytes)?;
             let fresh_port = vector_backend.vector_port_for_partition(schema.id, fresh.id)?;

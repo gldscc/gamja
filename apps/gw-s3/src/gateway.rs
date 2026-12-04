@@ -43,7 +43,7 @@ pub struct S3GatewayNode {
     sync_task: Option<JoinHandle<()>>,
     gateway: Option<s3::Gateway>,
     authority: Option<Arc<auth::Authority>>,
-    quarantine: Arc<auth::QuarantineSet>,
+    quarantine: Arc<contracts::QuarantineSet>,
     shield: Arc<GatewayShieldDetector>,
     outbox: Arc<S3OutboxEmitter>,
     metrics: Option<MetricsServerHandle>,
@@ -57,7 +57,7 @@ struct S3ObjectPipeline {
     catalog: Arc<dyn contracts::containers::Directory>,
     outbox: Arc<S3OutboxEmitter>,
     shield: Arc<GatewayShieldDetector>,
-    quarantine: Arc<auth::QuarantineSet>,
+    quarantine: Arc<contracts::QuarantineSet>,
     writers: Arc<RecentWriterTracker>,
 }
 
@@ -87,7 +87,7 @@ fn build_object_pipeline(
         outbox_sink,
     );
     let shield = Arc::new(GatewayShieldDetector::with_defaults());
-    let quarantine = Arc::new(auth::QuarantineSet::new());
+    let quarantine = Arc::new(contracts::QuarantineSet::new());
     let writers = Arc::new(RecentWriterTracker::default());
     let outbox_objects: Arc<dyn ObjectService> = Arc::new(
         OutboxObjectService::new(raw_objects, Arc::clone(&outbox))
@@ -183,7 +183,7 @@ async fn build_s3_config(
 
 fn spawn_quarantine_sync_task(
     pool: transport::AgentPool,
-    quarantine: Arc<auth::QuarantineSet>,
+    quarantine: Arc<contracts::QuarantineSet>,
     authority: Option<Arc<auth::Authority>>,
     mut stopping: watch::Receiver<bool>,
 ) -> JoinHandle<()> {

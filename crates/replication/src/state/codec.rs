@@ -68,7 +68,7 @@ pub(super) fn check_manifest_cas(
         (None, None) => {
             if next.manifest_epoch != 1 {
                 return Err(Error::InvalidArgument(
-                    "new stripe manifest must start at manifest_epoch = 1",
+                    "new stripe manifest must start at manifest_epoch = 1".into(),
                 ));
             }
             Ok(())
@@ -84,17 +84,20 @@ pub(super) fn check_manifest_cas(
         }
         (Some(expected), Some(prev)) => {
             if prev.manifest_epoch != expected {
-                return Err(Error::Conflict(format!(
-                    "stripe manifest CAS epoch mismatch: expected {expected}, found {}",
-                    prev.manifest_epoch
-                )));
+                return Err(Error::Conflict(
+                    format!(
+                        "stripe manifest CAS epoch mismatch: expected {expected}, found {}",
+                        prev.manifest_epoch
+                    )
+                    .into(),
+                ));
             }
             let wanted_next = expected
                 .checked_add(1)
                 .ok_or_else(|| Error::Conflict("stripe manifest epoch exhausted".into()))?;
             if next.manifest_epoch != wanted_next {
                 return Err(Error::InvalidArgument(
-                    "updated stripe manifest must increment manifest_epoch by 1",
+                    "updated stripe manifest must increment manifest_epoch by 1".into(),
                 ));
             }
             Ok(())
@@ -180,7 +183,7 @@ pub(super) fn encode_manifest(manifest: &StripeManifest) -> Result<Vec<u8>> {
     let total_len = MANIFEST_CODEC_MAGIC.len() + 2 + body_len + BLAKE3_TRAILER_LEN;
     if total_len > MAX_MANIFEST_BYTES {
         return Err(Error::InvalidArgument(
-            "serialized stripe manifest exceeds 64 KiB bound",
+            "serialized stripe manifest exceeds 64 KiB bound".into(),
         ));
     }
     let out = seal_versioned_frame(
@@ -222,7 +225,7 @@ pub(super) fn encode_manifest(manifest: &StripeManifest) -> Result<Vec<u8>> {
             });
             w.write_bool(manifest.hot_local_released);
             w.write_u8(u8::try_from(manifest.shards.len()).map_err(|_| {
-                Error::InvalidArgument("stripe manifest shard placement count exceeds u8")
+                Error::InvalidArgument("stripe manifest shard placement count exceeds u8".into())
             })?);
             for placement in &manifest.shards {
                 w.write_u8(placement.shard_index);

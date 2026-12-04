@@ -71,7 +71,7 @@ pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> R
         "worm-list" => cmd_worm_list(conn, &rest, effective_fmt),
         "worm-seal" => cmd_worm_seal(conn, &rest, effective_fmt),
         "worm-restore" => cmd_worm_restore(conn, &rest, effective_fmt),
-        _ => Err(Error::InvalidArgument(SHIELD_USAGE)),
+        _ => Err(Error::InvalidArgument(SHIELD_USAGE.into())),
     }
 }
 

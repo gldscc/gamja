@@ -64,7 +64,7 @@ impl Database {
     pub fn begin_read_at(&self, snapshot: volume::Snapshot) -> Result<ReadTransaction> {
         if !snapshot.belongs_to(&self.store) {
             return Err(Error::InvalidArgument(
-                "snapshot belongs to another native owner",
+                "snapshot belongs to another native owner".into(),
             ));
         }
         Ok(ReadTransaction {
@@ -120,7 +120,7 @@ impl Database {
     ) -> Result<WriteTransaction<'db>> {
         if !tx.belongs_to(&self.store) {
             return Err(Error::InvalidArgument(
-                "native writer belongs to another owner",
+                "native writer belongs to another owner".into(),
             ));
         }
         Ok(WriteTransaction {
@@ -151,7 +151,7 @@ impl ReadTransaction {
             .context
             .snapshot
             .get(&registry_key)?
-            .ok_or_else(|| encoding::corrupt("native table does not exist"))?;
+            .ok_or_else(|| Error::corruption("native table does not exist"))?;
         let registry = Registry::decode(registry.as_slice())?;
         registry.verify::<K, V>()?;
         let prefix = encoding::table_prefix(&self.context.namespace, definition.name(), false)?;

@@ -3,7 +3,7 @@
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
-        codec::{PreparedTxRecord, corrupt, hash_opt_item},
+        codec::{PreparedTxRecord, hash_opt_item},
         projection::{
             ItemTransition, apply_item_transition, enforce_split_range_tx, load_row_tx,
             load_schema_tx, validate_key_against_schema,
@@ -14,10 +14,10 @@ use crate::{
     keys,
 };
 use contracts::table::{
-    AbortTransactReq, CommitTransactReq, MAX_REQ_TOKEN_BYTES, MAX_TRANSACT_WRITE_ITEMS,
-    MAX_WIRE_FRAME_BYTES, PartitionId, PrepareTransactReq, PrepareTransactResp, ReturnValues,
-    TableId, TableKey, TableSchema, TransactId, TransactWriteAction, TransactWriteReq,
-    TransactWriteResp, encode_transact_action_into,
+    AbortTransactReq, CommitTransactReq, ConditionCheck, MAX_REQ_TOKEN_BYTES,
+    MAX_TRANSACT_WRITE_ITEMS, MAX_WIRE_FRAME_BYTES, PartitionId, PrepareTransactReq,
+    PrepareTransactResp, ReturnValues, TableConflict, TableId, TableKey, TableSchema, TransactId,
+    TransactWriteAction, TransactWriteReq, TransactWriteResp, encode_transact_action_into,
 };
 use model::{
     Error, Result,
@@ -92,13 +92,10 @@ impl TableEngine {
                 if let Some((tk, req_digest)) = &token_entry
                     && let Some(ts) = tx.with_value(tk, |raw| {
                         if raw.len() != 40 {
-                            return Err(corrupt("invalid client_request_token record"));
+                            return Err(Error::corruption("invalid client_request_token record"));
                         }
                         if &raw[..32] != req_digest.as_bytes() {
-                            return Err(Error::Conflict(
-                                "client_request_token reused with different transaction payload"
-                                    .into(),
-                            ));
+                            return Err(TableConflict::ClientRequestTokenReused.into());
                         }
                         model::binary::read_u64_be(&raw[32..40])
                     })?
@@ -114,7 +111,7 @@ impl TableEngine {
                     let r_key = keys::row_key(table_id, &key)?;
                     if !seen_row_keys.insert(r_key) {
                         return Err(Error::InvalidArgument(
-                            "TransactWriteItems cannot target the same item key twice",
+                            "TransactWriteItems cannot target the same item key twice".into(),
                         ));
                     }
                     apply_transact_action_tx(
@@ -168,8 +165,8 @@ impl TableEngine {
         self.execute_write_tx(table_id, &ctx, |tx| {
             if let Some(resp) = tx.with_value(&done_key, |done| match done {
                 [1] => Ok(PrepareTransactResp { prepared: true }),
-                [0] => Err(Error::Conflict("transaction already aborted".into())),
-                _ => Err(corrupt("invalid 2pc_done marker")),
+                [0] => Err(TableConflict::TransactionAborted.into()),
+                _ => Err(Error::corruption("invalid 2pc_done marker")),
             })? {
                 return Ok(resp);
             }
@@ -177,9 +174,7 @@ impl TableEngine {
                 if existing.action == req.action {
                     return Ok(PrepareTransactResp { prepared: true });
                 }
-                return Err(Error::Conflict(
-                    "tx_id already prepared with different action".into(),
-                ));
+                return Err(TableConflict::TxIdPreparedWithDifferentAction.into());
             }
 
             let schema = load_schema_tx(tx, table_id)?;
@@ -191,9 +186,7 @@ impl TableEngine {
                 .with_value(&lock_key, |holder| Ok(holder != req.tx_id.0))?
                 .unwrap_or(false)
             {
-                return Err(Error::Conflict(
-                    "item locked by an in-flight prepared transaction".into(),
-                ));
+                return Err(TableConflict::ItemLocked.into());
             }
 
             let old_item = load_row_tx(tx, table_id, &key)?.map(|(doc, _)| doc);
@@ -227,8 +220,8 @@ impl TableEngine {
         if let Some(done) = snap.get(&done_key)? {
             return match done.as_ref() {
                 [1] => Ok(()),
-                [0] => Err(Error::Conflict("transaction already aborted".into())),
-                _ => Err(corrupt("invalid 2pc_done marker")),
+                [0] => Err(TableConflict::TransactionAborted.into()),
+                _ => Err(Error::corruption("invalid 2pc_done marker")),
             };
         }
         let pre_rec_raw = snap.get(&rec_key)?.ok_or(Error::NotFound)?;
@@ -244,8 +237,8 @@ impl TableEngine {
         let committed_table = self.execute_write_tx(pre_rec.table_id, &write_ctx, |tx| {
             if let Some(()) = tx.with_value(&done_key, |done| match done {
                 [1] => Ok(()),
-                [0] => Err(Error::Conflict("transaction already aborted".into())),
-                _ => Err(corrupt("invalid 2pc_done marker")),
+                [0] => Err(TableConflict::TransactionAborted.into()),
+                _ => Err(Error::corruption("invalid 2pc_done marker")),
             })? {
                 return Ok(None);
             }
@@ -257,9 +250,7 @@ impl TableEngine {
             let key = extract_action_key(&rec.action, &schema)?;
             let cur_old = load_row_tx(tx, rec.table_id, &key)?.map(|(doc, _)| doc);
             if hash_opt_item(cur_old.as_ref())? != rec.expected_old_hash {
-                return Err(Error::Conflict(
-                    "prepared item changed before 2PC commit".into(),
-                ));
+                return Err(TableConflict::PreparedItemChanged.into());
             }
             apply_transact_action_tx(tx, &schema, req.partition_id, &rec.action, now_ms)?;
             if tx.value_equals(&rec.lock_key, &req.tx_id.0)? {
@@ -306,8 +297,8 @@ impl TableEngine {
         let aborted = self.execute_write_tx(table_id, &ctx, |tx| {
             if let Some(()) = tx.with_value(&done_key, |done| match done {
                 [0] => Ok(()),
-                [1] => Err(Error::Conflict("transaction already committed".into())),
-                _ => Err(corrupt("invalid 2pc_done marker")),
+                [1] => Err(TableConflict::TransactionCommitted.into()),
+                _ => Err(Error::corruption("invalid 2pc_done marker")),
             })? {
                 return Ok(false);
             }
@@ -353,7 +344,7 @@ fn validate_action_preconditions(
     match action {
         TransactWriteAction::ConditionCheck { condition, .. } => {
             if !CompiledCondition::compile(condition)?.eval_opt(old_item)? {
-                return Err(Error::Conflict("transaction ConditionCheck failed".into()));
+                return Err(TableConflict::Condition(ConditionCheck::TxConditionCheck).into());
             }
         }
         TransactWriteAction::Put {
@@ -362,7 +353,7 @@ fn validate_action_preconditions(
             if let Some(c) = condition
                 && !CompiledCondition::compile(c)?.eval_opt(old_item)?
             {
-                return Err(Error::Conflict("transaction Put condition failed".into()));
+                return Err(TableConflict::Condition(ConditionCheck::TxPut).into());
             }
             for vidx in &schema.vector_indexes {
                 if let Some(val) = item.get(&vidx.vector_attr) {
@@ -371,7 +362,7 @@ fn validate_action_preconditions(
                             if v.len() == vidx.dimension as usize => {}
                         _ => {
                             return Err(Error::InvalidArgument(
-                                "vector attribute invalid or dimension mismatch",
+                                "vector attribute invalid or dimension mismatch".into(),
                             ));
                         }
                     }
@@ -384,9 +375,7 @@ fn validate_action_preconditions(
             if let Some(c) = condition
                 && !CompiledCondition::compile(c)?.eval_opt(old_item)?
             {
-                return Err(Error::Conflict(
-                    "transaction Update condition failed".into(),
-                ));
+                return Err(TableConflict::Condition(ConditionCheck::TxUpdate).into());
             }
             let _ = CompiledUpdate::compile(update)?.apply(
                 old_item,
@@ -399,9 +388,7 @@ fn validate_action_preconditions(
             if let Some(c) = condition
                 && !CompiledCondition::compile(c)?.eval_opt(old_item)?
             {
-                return Err(Error::Conflict(
-                    "transaction Delete condition failed".into(),
-                ));
+                return Err(TableConflict::Condition(ConditionCheck::TxDelete).into());
             }
         }
     }
@@ -425,7 +412,7 @@ fn apply_transact_action_tx(
     match action {
         TransactWriteAction::ConditionCheck { condition, .. } => {
             if !CompiledCondition::compile(condition)?.eval_opt(old_item.as_ref())? {
-                return Err(Error::Conflict("transaction ConditionCheck failed".into()));
+                return Err(TableConflict::Condition(ConditionCheck::TxConditionCheck).into());
             }
             Ok(())
         }
@@ -435,7 +422,7 @@ fn apply_transact_action_tx(
             if let Some(c) = condition
                 && !CompiledCondition::compile(c)?.eval_opt(old_item.as_ref())?
             {
-                return Err(Error::Conflict("transaction Put condition failed".into()));
+                return Err(TableConflict::Condition(ConditionCheck::TxPut).into());
             }
             apply_item_transition(
                 tx,
@@ -457,9 +444,7 @@ fn apply_transact_action_tx(
             if let Some(c) = condition
                 && !CompiledCondition::compile(c)?.eval_opt(old_item.as_ref())?
             {
-                return Err(Error::Conflict(
-                    "transaction Update condition failed".into(),
-                ));
+                return Err(TableConflict::Condition(ConditionCheck::TxUpdate).into());
             }
             let (new_item, _) = CompiledUpdate::compile(update)?.apply(
                 old_item.as_ref(),
@@ -485,9 +470,7 @@ fn apply_transact_action_tx(
             if let Some(c) = condition
                 && !CompiledCondition::compile(c)?.eval_opt(old_item.as_ref())?
             {
-                return Err(Error::Conflict(
-                    "transaction Delete condition failed".into(),
-                ));
+                return Err(TableConflict::Condition(ConditionCheck::TxDelete).into());
             }
             if old_item.is_some() {
                 apply_item_transition(

@@ -83,9 +83,9 @@ impl ColdVectorManifest {
         let mut r = BinaryReader::new(body, "ColdVectorManifest");
         let version = r.read_u16_le()?;
         if version != COLD_MANIFEST_VERSION {
-            return Err(Error::Corruption(format!(
-                "corrupt ColdVectorManifest: unsupported version {version}"
-            )));
+            return Err(Error::Corruption(
+                format!("corrupt ColdVectorManifest: unsupported version {version}").into(),
+            ));
         }
         let segment_id = SegmentId(r.read_bytes::<16>()?);
         segment_id
@@ -166,7 +166,7 @@ pub(crate) fn write_stripe_manifest(w: &mut BinaryWriter, manifest: &StripeManif
     });
     w.write_bool(manifest.hot_local_released);
     let shard_count = u8::try_from(manifest.shards.len())
-        .map_err(|_| Error::InvalidArgument("stripe manifest shard count exceeds u8"))?;
+        .map_err(|_| Error::InvalidArgument("stripe manifest shard count exceeds u8".into()))?;
     w.write_u8(shard_count);
     for placement in &manifest.shards {
         w.write_u8(placement.shard_index);
@@ -186,9 +186,9 @@ pub(crate) fn write_stripe_manifest(w: &mut BinaryWriter, manifest: &StripeManif
 pub(crate) fn read_stripe_manifest(r: &mut BinaryReader<'_>) -> Result<StripeManifest> {
     let version = r.read_u16_le()?;
     if version != StripeManifest::VERSION {
-        return Err(Error::Corruption(format!(
-            "corrupt StripeManifest: unsupported version {version}"
-        )));
+        return Err(Error::Corruption(
+            format!("corrupt StripeManifest: unsupported version {version}").into(),
+        ));
     }
     let segment = SegmentId(r.read_bytes::<16>()?);
     let group = ReplicaGroupId(r.read_bytes::<16>()?);
@@ -204,14 +204,14 @@ pub(crate) fn read_stripe_manifest(r: &mut BinaryReader<'_>) -> Result<StripeMan
             global_parities: r.read_u8()?,
         },
         other => {
-            return Err(Error::Corruption(format!(
-                "corrupt StripeManifest: unknown scheme tag {other}"
-            )));
+            return Err(Error::Corruption(
+                format!("corrupt StripeManifest: unknown scheme tag {other}").into(),
+            ));
         }
     };
     scheme
         .validate()
-        .map_err(|e| Error::Corruption(format!("corrupt StripeManifest scheme: {e}")))?;
+        .map_err(|e| Error::Corruption(format!("corrupt StripeManifest scheme: {e}").into()))?;
     let segment_bytes = r.read_u64_le()?;
     let shard_bytes = r.read_u64_le()?;
     let segment_digest = ShardDigest(ChunkId(r.read_bytes::<32>()?));
@@ -220,9 +220,9 @@ pub(crate) fn read_stripe_manifest(r: &mut BinaryReader<'_>) -> Result<StripeMan
         1 => StripeState::Repairing,
         2 => StripeState::Retired,
         other => {
-            return Err(Error::Corruption(format!(
-                "corrupt StripeManifest: unknown state tag {other}"
-            )));
+            return Err(Error::Corruption(
+                format!("corrupt StripeManifest: unknown state tag {other}").into(),
+            ));
         }
     };
     let hot_local_released = r.read_bool()?;
@@ -262,7 +262,7 @@ pub(crate) fn read_stripe_manifest(r: &mut BinaryReader<'_>) -> Result<StripeMan
     };
     manifest
         .validate()
-        .map_err(|e| Error::Corruption(format!("corrupt StripeManifest: {e}")))?;
+        .map_err(|e| Error::Corruption(format!("corrupt StripeManifest: {e}").into()))?;
     Ok(manifest)
 }
 

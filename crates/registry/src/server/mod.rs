@@ -129,8 +129,7 @@ pub(crate) fn init_state(
     let PersistentState { objects, records } = persistent_state;
     config.validate()?;
     if records.load("control")?.is_none() {
-        let bytes = serde_json::to_vec(&Counters::default())
-            .map_err(|e| model::Error::Backend(Box::new(e)))?;
+        let bytes = serde_json::to_vec(&Counters::default()).map_err(model::Error::backend)?;
         match records.apply(&[StateMutation {
             key: "control".into(),
             condition: StateCondition::Missing,
@@ -268,14 +267,7 @@ pub(crate) async fn manifest_bytes(body: Incoming, limit: usize) -> Result<Vec<u
     streaming::http::collect_limited_body(body, limit)
         .await
         .map(|bytes| bytes.to_vec())
-        .map_err(|err| match err {
-            streaming::http::BodyReadError::TooLarge => {
-                Error::new(413, "SIZE_INVALID", "manifest too large")
-            }
-            streaming::http::BodyReadError::StreamFailed => {
-                Error::new(400, "SIZE_INVALID", "incomplete manifest body")
-            }
-        })
+        .map_err(|err| Error::new(err.request_status(), "SIZE_INVALID", err.message()))
 }
 
 #[cfg(test)]

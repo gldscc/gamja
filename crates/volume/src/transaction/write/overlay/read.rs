@@ -18,7 +18,7 @@ impl Overlay {
             || after.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
         {
             return Err(crate::Error::InvalidArgument(
-                "invalid overlay scan bound/limit",
+                "invalid overlay scan bound/limit".into(),
             ));
         }
         let base_charge = size_of::<tree::ScanPage>()

@@ -27,7 +27,7 @@ impl RelocationAdmin {
     pub fn new(owner: Arc<crate::approval::Block>, target: Arc<dyn BlockImport>) -> Result<Self> {
         if owner.pool_id() == target.pool_id() {
             return Err(Error::InvalidArgument(
-                "Block relocation target is the source Pool",
+                "Block relocation target is the source Pool".into(),
             ));
         }
         Ok(Self {
@@ -68,7 +68,7 @@ impl RelocationAdmin {
             || request.source.shard != self.owner.shard()
         {
             return Err(Error::InvalidArgument(
-                "Block relocation does not match this source or target",
+                "Block relocation does not match this source or target".into(),
             ));
         }
         let mut active = self

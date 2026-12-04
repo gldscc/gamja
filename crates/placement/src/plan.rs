@@ -96,10 +96,13 @@ impl<'a> PlanState<'a> {
                 .max_by_key(|(pool, _)| rank(pool))
                 .map(Some)
                 .ok_or_else(|| {
-                    Error::ResourceExhausted(format!(
-                        "no eligible Pool can reserve {} bytes for {:?}",
-                        unit.bytes, unit.id
-                    ))
+                    Error::ResourceExhausted(
+                        format!(
+                            "no eligible Pool can reserve {} bytes for {:?}",
+                            unit.bytes, unit.id
+                        )
+                        .into(),
+                    )
                 });
         }
 
@@ -118,10 +121,13 @@ impl<'a> PlanState<'a> {
             })
             .map(Some)
             .ok_or_else(|| {
-                Error::ResourceExhausted(format!(
-                    "no eligible Pool can reserve {} bytes for {:?}",
-                    unit.bytes, unit.id
-                ))
+                Error::ResourceExhausted(
+                    format!(
+                        "no eligible Pool can reserve {} bytes for {:?}",
+                        unit.bytes, unit.id
+                    )
+                    .into(),
+                )
             })
     }
 
@@ -153,7 +159,7 @@ impl<'a> PlanState<'a> {
                 owner
                     .epoch
                     .checked_add(1)
-                    .ok_or(Error::InvalidArgument("owner epoch cannot advance"))
+                    .ok_or(Error::InvalidArgument("owner epoch cannot advance".into()))
             })
             .transpose()?
             .unwrap_or(1);
@@ -165,14 +171,14 @@ impl<'a> PlanState<'a> {
             .usage
             .get_mut(target.pool.as_str())
             .ok_or(Error::InvalidArgument(
-                "invalid or duplicate placement Pool",
+                "invalid or duplicate placement Pool".into(),
             ))?;
         *usage_slot = reserved;
         let node_slot = self
             .nodes
             .get_mut(target.node.as_str())
             .ok_or(Error::InvalidArgument(
-                "invalid or duplicate placement Pool",
+                "invalid or duplicate placement Pool".into(),
             ))?;
         node_slot.reserved += unit.bytes;
         if unit.id.kind == StorageKind::BlockStripe {
@@ -229,14 +235,16 @@ impl Request {
                     .is_some()
             {
                 return Err(Error::InvalidArgument(
-                    "invalid or duplicate placement Pool",
+                    "invalid or duplicate placement Pool".into(),
                 ));
             }
             let node = nodes.entry(target.node.as_str()).or_default();
-            node.capacity = node
-                .capacity
-                .checked_add(target.capacity_bytes)
-                .ok_or(Error::InvalidArgument("node capacity exceeds 64-bit bytes"))?;
+            node.capacity =
+                node.capacity
+                    .checked_add(target.capacity_bytes)
+                    .ok_or(Error::InvalidArgument(
+                        "node capacity exceeds 64-bit bytes".into(),
+                    ))?;
         }
         let pools: BTreeMap<_, _> = self.pools.iter().map(|p| (p.pool.as_str(), p)).collect();
         Ok(ValidatedPools {
@@ -263,7 +271,7 @@ impl Request {
                     || !stores.is_disjoint(draining_stores)
                 {
                     return Err(Error::InvalidArgument(
-                        "invalid growth membership or move budget",
+                        "invalid growth membership or move budget".into(),
                     ));
                 }
                 Ok(stores)
@@ -281,7 +289,7 @@ impl Request {
         for unit in req.units {
             if !valid_id(&unit.id.resource) || unit.bytes == 0 || !seen.insert(&unit.id) {
                 return Err(Error::InvalidArgument(
-                    "invalid or duplicate placement unit",
+                    "invalid or duplicate placement unit".into(),
                 ));
             }
             if self.growth.is_some()
@@ -289,7 +297,7 @@ impl Request {
                 && (unit.lane.is_none() || pool_id(&unit.id.resource).is_err())
             {
                 return Err(Error::InvalidArgument(
-                    "Block growth needs a valid volume ID and stripe lane",
+                    "Block growth needs a valid volume ID and stripe lane".into(),
                 ));
             }
             if let Some(lane) = unit.lane
@@ -298,7 +306,7 @@ impl Request {
                     || !lanes.insert((&unit.id.resource, lane)))
             {
                 return Err(Error::InvalidArgument(
-                    "invalid or duplicate CSI stripe lane",
+                    "invalid or duplicate CSI stripe lane".into(),
                 ));
             }
             if let Some(current) = &unit.current {
@@ -307,7 +315,7 @@ impl Request {
                     .get(current.pool.as_str())
                     .filter(|pool| pool.protocols.contains(&unit.id.kind))
                     .ok_or(Error::InvalidArgument(
-                        "current owner is absent or incompatible",
+                        "current owner is absent or incompatible".into(),
                     ))?;
                 if unit.id.kind == StorageKind::BlockStripe {
                     stripes
@@ -316,13 +324,13 @@ impl Request {
                         .reserve(target);
                 }
                 if current.epoch == 0 {
-                    return Err(Error::InvalidArgument("owner epoch must be nonzero"));
+                    return Err(Error::InvalidArgument("owner epoch must be nonzero".into()));
                 }
                 let reserved =
                     req.usage
                         .get_mut(target.pool.as_str())
                         .ok_or(Error::InvalidArgument(
-                            "current owner is absent or incompatible",
+                            "current owner is absent or incompatible".into(),
                         ))?;
                 *reserved = reserved
                     .checked_add(unit.bytes)
@@ -338,7 +346,7 @@ impl Request {
                 .nodes
                 .get_mut(pool.node.as_str())
                 .ok_or(Error::InvalidArgument(
-                    "invalid or duplicate placement Pool",
+                    "invalid or duplicate placement Pool".into(),
                 ))?;
             node.reserved += req.usage.get(pool.pool.as_str()).copied().unwrap_or(0);
         }
@@ -352,7 +360,7 @@ impl Request {
             || self.units.len() > MAX_UNITS
         {
             return Err(Error::InvalidArgument(
-                "invalid placement inventory bounds or revision",
+                "invalid placement inventory bounds or revision".into(),
             ));
         }
 

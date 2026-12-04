@@ -100,11 +100,11 @@ impl BootstrapHandle {
     pub fn renew_now(&self) -> Result<PkiMaterial> {
         let Some(ctrl) = &self.controller else {
             return Err(Error::InvalidArgument(
-                "certificate renewal is only available in cluster mode",
+                "certificate renewal is only available in cluster mode".into(),
             ));
         };
         let Some(pki_slot) = &self.pki else {
-            return Err(Error::InvalidArgument("no PKI material loaded"));
+            return Err(Error::InvalidArgument("no PKI material loaded".into()));
         };
         renew_and_reload(
             ctrl,

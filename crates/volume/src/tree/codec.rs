@@ -27,15 +27,14 @@ const _: () = assert!(leaf_encoded_bytes(LEAF_MAX_ENTRIES, 8 * LEAF_MAX_ENTRIES)
 const _: () =
     assert!(leaf_encoded_bytes(LEAF_MAX_ENTRIES + 1, 8 * (LEAF_MAX_ENTRIES + 1)) > BODY_BYTES);
 
-pub(super) fn corrupt(message: &str) -> Error {
-    Error::Corruption(message.into())
-}
 pub(super) fn address(address: Address) -> Result<()> {
     Address::decode(&address.encode())?;
     if !address.offset.is_multiple_of(PAGE_BYTES as u32)
         || u64::from(address.offset) + PAGE_BYTES as u64 > SEGMENT_BYTES
     {
-        return Err(corrupt("unaligned/out-of-segment tree page address"));
+        return Err(Error::corruption(
+            "unaligned/out-of-segment tree page address",
+        ));
     }
     Ok(())
 }
@@ -48,12 +47,12 @@ pub(crate) struct Header {
 }
 pub(super) fn encode(header: Header, payload: &[u8]) -> Result<[u8; PAGE_BYTES]> {
     if payload.len() > BODY_BYTES {
-        return Err(corrupt("tree page encoding exceeds bounds"));
+        return Err(Error::corruption("tree page encoding exceeds bounds"));
     }
-    let count =
-        u16::try_from(header.count).map_err(|_| corrupt("tree page encoding exceeds bounds"))?;
-    let used =
-        u16::try_from(payload.len()).map_err(|_| corrupt("tree page encoding exceeds bounds"))?;
+    let count = u16::try_from(header.count)
+        .map_err(|_| Error::corruption("tree page encoding exceeds bounds"))?;
+    let used = u16::try_from(payload.len())
+        .map_err(|_| Error::corruption("tree page encoding exceeds bounds"))?;
     let mut page = [0; PAGE_BYTES];
     page[..8].copy_from_slice(MAGIC);
     page[8..10].copy_from_slice(&VERSION.to_le_bytes());
@@ -70,7 +69,7 @@ pub(super) fn encode(header: Header, payload: &[u8]) -> Result<[u8; PAGE_BYTES]>
 }
 pub(crate) fn decode(page: &[u8; PAGE_BYTES]) -> Result<Header> {
     if &page[..8] != MAGIC || page[8..10] != VERSION.to_le_bytes() {
-        return Err(corrupt("unsupported tree page format"));
+        return Err(Error::corruption("unsupported tree page format"));
     }
     #[cfg(test)]
     CHECKSUMS.with(|count| count.set(count.get() + 1));
@@ -78,7 +77,7 @@ pub(crate) fn decode(page: &[u8; PAGE_BYTES]) -> Result<Header> {
     hash.update(&page[..16]);
     hash.update(&page[48..]);
     if hash.finalize().as_bytes() != &page[16..48] {
-        return Err(corrupt("tree page checksum mismatch"));
+        return Err(Error::corruption("tree page checksum mismatch"));
     }
     let header = Header {
         kind: page[10],
@@ -90,7 +89,7 @@ pub(crate) fn decode(page: &[u8; PAGE_BYTES]) -> Result<Header> {
         || page[48..HEADER_BYTES].iter().any(|b| *b != 0)
         || page[HEADER_BYTES + header.used..].iter().any(|b| *b != 0)
     {
-        return Err(corrupt("invalid tree page bounds/padding"));
+        return Err(Error::corruption("invalid tree page bounds/padding"));
     }
     let valid_shape = match header.kind {
         LEAF => {
@@ -109,7 +108,7 @@ pub(crate) fn decode(page: &[u8; PAGE_BYTES]) -> Result<Header> {
         _ => false,
     };
     if !valid_shape {
-        return Err(corrupt("invalid tree page kind/level/count"));
+        return Err(Error::corruption("invalid tree page kind/level/count"));
     }
     Ok(header)
 }
@@ -136,11 +135,11 @@ impl<'a> Decoder<'a> {
         let end = self
             .position
             .checked_add(count)
-            .ok_or_else(|| corrupt("tree field overflow"))?;
+            .ok_or_else(|| Error::corruption("tree field overflow"))?;
         let bytes = self
             .bytes
             .get(self.position..end)
-            .ok_or_else(|| corrupt("truncated tree field"))?;
+            .ok_or_else(|| Error::corruption("truncated tree field"))?;
         self.position = end;
         Ok(bytes)
     }
@@ -160,7 +159,7 @@ impl<'a> Decoder<'a> {
     }
     pub fn finish(self) -> Result<()> {
         if self.position != self.bytes.len() {
-            Err(corrupt("trailing tree page fields"))
+            Err(Error::corruption("trailing tree page fields"))
         } else {
             Ok(())
         }

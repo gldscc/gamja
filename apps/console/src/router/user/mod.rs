@@ -122,12 +122,9 @@ impl RouterState {
 
         let method = UserRouteMethod::from_http(req.method());
         if !matches!(*req.method(), Method::GET | Method::HEAD)
-            && self
-                .authority
-                .check_write_allowed(&auth.principal, None)
-                .is_err()
+            && let Err(err) = self.authority.check_write_allowed(&auth.principal, None)
         {
-            return Err(UserApiError::Forbidden(contracts::QUARANTINED_MSG));
+            return Err(UserApiError::Core(err));
         }
 
         let path = req.uri().path().to_owned();

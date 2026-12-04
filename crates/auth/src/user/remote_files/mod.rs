@@ -28,7 +28,7 @@ use contracts::{
     containers::{Directory as CatalogDirectory, Kind as ContainerKind},
     files::{EntryCondition, FileAttributes, FileKind, FileSetAttributes, FilesError, FilesPort},
 };
-use io::{RemotePinnedReader, RemoteVersionReader, format_version, map_files_error, to_node};
+use io::{RemotePinnedReader, RemoteVersionReader, format_version, to_node};
 use model::{DatasetId, Error, Result};
 use policy::BoundedReader;
 use std::{
@@ -122,15 +122,15 @@ impl<P: RemoteFilesPolicy> RemoteFilesStorage<P> {
                 let result =
                     files.replace_file(parent, name, condition, metadata, None, &mut bounded);
                 if bounded.exceeded() {
-                    return Err(Error::ResourceExhausted(format!(
-                        "file exceeds maximum size of {limit} bytes"
-                    )));
+                    return Err(Error::ResourceExhausted(
+                        format!("file exceeds maximum size of {limit} bytes").into(),
+                    ));
                 }
-                result.map_err(map_files_error)
+                result.map_err(Error::from)
             }
             None => files
                 .replace_file(parent, name, condition, metadata, None, input)
-                .map_err(map_files_error),
+                .map_err(Error::from),
         }
     }
 }
@@ -156,9 +156,11 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
         self.with_share(share, |a, _, _| {
             let attrs = a.version(path, version)?;
             if attrs.kind != FileKind::File {
-                return Err(Error::InvalidArgument("only regular files can be read"));
+                return Err(Error::InvalidArgument(
+                    "only regular files can be read".into(),
+                ));
             }
-            a.files.open(attrs.inode).map_err(map_files_error)?;
+            a.files.open(attrs.inode)?;
             Ok(Box::new(RemotePinnedReader {
                 files: a.files.clone(),
                 attributes: attrs,
@@ -176,24 +178,24 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
         cancel: &AtomicBool,
     ) -> Result<Node> {
         if target_version.is_some() && !self.policy.allow_conditional_overwrite() {
-            return Err(Error::InvalidArgument("conditional overwrite unsupported"));
+            return Err(Error::InvalidArgument(
+                "conditional overwrite unsupported".into(),
+            ));
         }
         self.with_share(share, |a, c, shares| {
             self.check_writable_path(c, shares, target)?;
             a.writable()?;
             let attrs = a.version(path, version)?;
             if attrs.kind != FileKind::File {
-                return Err(Error::InvalidArgument("only regular files can be copied"));
+                return Err(Error::InvalidArgument(
+                    "only regular files can be copied".into(),
+                ));
             }
             let condition = a.target_condition(target, target_version)?;
-            let props = a
-                .files
-                .properties_get(attrs.inode)
-                .map_err(map_files_error)?;
-            let (_, metadata) = a
-                .files
-                .metadata_for_version(attrs.inode, attrs.generation, attrs.change)
-                .map_err(map_files_error)?;
+            let props = a.files.properties_get(attrs.inode)?;
+            let (_, metadata) =
+                a.files
+                    .metadata_for_version(attrs.inode, attrs.generation, attrs.change)?;
             let (parent, name) = a.parent(target)?;
             let mut input = RemoteVersionReader {
                 cancel,
@@ -201,17 +203,14 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
                 attributes: attrs,
                 offset: 0,
             };
-            let next = a
-                .files
-                .replace_file(
-                    parent,
-                    &name,
-                    condition,
-                    &metadata,
-                    Some(&props),
-                    &mut input,
-                )
-                .map_err(map_files_error)?;
+            let next = a.files.replace_file(
+                parent,
+                &name,
+                condition,
+                &metadata,
+                Some(&props),
+                &mut input,
+            )?;
             Ok(to_node(name, next))
         })
     }
@@ -226,7 +225,9 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
         cancel: &AtomicBool,
     ) -> Result<MoveOutcome> {
         if target_version.is_some() && !self.policy.allow_conditional_overwrite() {
-            return Err(Error::InvalidArgument("conditional overwrite unsupported"));
+            return Err(Error::InvalidArgument(
+                "conditional overwrite unsupported".into(),
+            ));
         }
         self.with_share(share, |a, c, shares| {
             self.check_writable_path(c, shares, path)?;
@@ -239,20 +240,18 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
             let target_cond = a.target_condition(target, target_version)?;
             let (from, name) = a.parent(path)?;
             let (to, new_name) = a.parent(target)?;
-            a.files
-                .rename_checked(
-                    from,
-                    &name,
-                    to,
-                    &new_name,
-                    EntryCondition::Version {
-                        inode: src.inode,
-                        generation: src.generation,
-                        change: src.change,
-                    },
-                    target_cond,
-                )
-                .map_err(map_files_error)?;
+            a.files.rename_checked(
+                from,
+                &name,
+                to,
+                &new_name,
+                EntryCondition::Version {
+                    inode: src.inode,
+                    generation: src.generation,
+                    change: src.change,
+                },
+                target_cond,
+            )?;
             Ok(MoveOutcome {
                 source_removed: true,
             })
@@ -291,11 +290,8 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
     ) -> Result<ListingDir> {
         self.with_share(share, |a, _, _| {
             let inode = a.resolve(path)?;
-            let before = a.files.getattr(inode).map_err(map_files_error)?;
-            let page = a
-                .files
-                .readdir_names(inode, after, limit)
-                .map_err(map_files_error)?;
+            let before = a.files.getattr(inode)?;
+            let page = a.files.readdir_names(inode, after, limit)?;
             let next_cursor = if page.eof {
                 None
             } else {
@@ -304,14 +300,9 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
             let entries = page
                 .entries
                 .into_iter()
-                .map(|e| {
-                    Ok(to_node(
-                        e.name,
-                        a.files.getattr(e.inode).map_err(map_files_error)?,
-                    ))
-                })
+                .map(|e| Ok(to_node(e.name, a.files.getattr(e.inode)?)))
                 .collect::<Result<Vec<_>>>()?;
-            let after_attrs = a.files.getattr(inode).map_err(map_files_error)?;
+            let after_attrs = a.files.getattr(inode)?;
             if before.change != after_attrs.change {
                 return Err(Error::Conflict("directory changed while listing".into()));
             }
@@ -326,7 +317,7 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
     fn stat(&self, share: &str, path: &str) -> Result<Node> {
         self.with_share(share, |a, _, _| {
             let inode = a.resolve(path)?;
-            let attrs = a.files.getattr(inode).map_err(map_files_error)?;
+            let attrs = a.files.getattr(inode)?;
             Ok(to_node(path.rsplit('/').next().unwrap_or("").into(), attrs))
         })
     }
@@ -340,11 +331,11 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
     ) -> Result<()> {
         self.with_share(share, |a, _, _| {
             let inode = a.resolve(path)?;
-            let attrs = a.files.getattr(inode).map_err(map_files_error)?;
+            let attrs = a.files.getattr(inode)?;
             if attrs.kind != FileKind::File || format_version(&attrs) != version {
                 return Err(Error::Conflict("file changed before download".into()));
             }
-            a.files.open(inode).map_err(map_files_error)?;
+            a.files.open(inode)?;
             let res = a
                 .files
                 .read_stream(
@@ -354,7 +345,7 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
                     attrs.size,
                     output,
                 )
-                .map_err(map_files_error)
+                .map_err(Error::from)
                 .and_then(|copied| {
                     if copied != attrs.size {
                         Err(Error::Conflict("file changed while downloading".into()))
@@ -362,7 +353,7 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
                         Ok(())
                     }
                 });
-            let closed = a.files.close(inode).map_err(map_files_error);
+            let closed = a.files.close(inode).map_err(Error::from);
             res.and(closed)
         })
     }
@@ -386,7 +377,7 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
             match a.files.lookup(parent, &name) {
                 Ok(_) => return Err(Error::Conflict("file already exists".into())),
                 Err(FilesError::NotFound) => {}
-                Err(e) => return Err(map_files_error(e)),
+                Err(e) => return Err(e.into()),
             }
             let attrs = self.replace_file_with_limit(
                 a.files.as_ref(),
@@ -435,21 +426,19 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
             self.check_writable_path(c, shares, path)?;
             a.writable()?;
             let (parent, name) = a.parent(path)?;
-            let parent_attrs = a.files.getattr(parent).map_err(map_files_error)?;
-            a.files
-                .create(
-                    parent,
-                    &name,
-                    FileKind::Directory,
-                    &FileSetAttributes {
-                        mode: Some(0o755),
-                        uid: Some(parent_attrs.uid),
-                        gid: Some(parent_attrs.gid),
-                        ..Default::default()
-                    },
-                    None,
-                )
-                .map_err(map_files_error)?;
+            let parent_attrs = a.files.getattr(parent)?;
+            a.files.create(
+                parent,
+                &name,
+                FileKind::Directory,
+                &FileSetAttributes {
+                    mode: Some(0o755),
+                    uid: Some(parent_attrs.uid),
+                    gid: Some(parent_attrs.gid),
+                    ..Default::default()
+                },
+                None,
+            )?;
             Ok(())
         })
     }
@@ -470,7 +459,7 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
                         change: attrs.change,
                     },
                 )
-                .map_err(map_files_error)
+                .map_err(Error::from)
         })
     }
 
@@ -484,7 +473,9 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
         cancel: &AtomicBool,
     ) -> Result<Node> {
         if share != target_share {
-            return Err(Error::InvalidArgument(self.policy.cross_share_copy_error()));
+            return Err(Error::InvalidArgument(
+                self.policy.cross_share_copy_error().into(),
+            ));
         }
         self.copy_conditional(share, path, version, target, None, cancel)
     }
@@ -499,7 +490,9 @@ impl<P: RemoteFilesPolicy> Storage for RemoteFilesStorage<P> {
         cancel: &AtomicBool,
     ) -> Result<MoveOutcome> {
         if share != target_share {
-            return Err(Error::InvalidArgument(self.policy.cross_share_move_error()));
+            return Err(Error::InvalidArgument(
+                self.policy.cross_share_move_error().into(),
+            ));
         }
         self.move_conditional(share, path, version, target, None, cancel)
     }

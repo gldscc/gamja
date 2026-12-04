@@ -11,8 +11,8 @@ use crate::{
         encode_key,
     },
     error::{DynamoError, DynamoErrorMapper},
-    gateway::gateway_backend::is_partition_retryable_error,
 };
+use contracts::table::is_partition_moved_error;
 use contracts::table::{
     AttributeType, AttributeValue, CompactVectorsReq, CompactVectorsResp, FilterExpr, KeyScalar,
     PartitionId, TableId, TableSchema, VectorQueryReq, VectorQueryResp, VectorSearchHit,
@@ -158,7 +158,7 @@ pub(crate) fn execute_vector_query_with_stats(
         let port = vector_backend.vector_port_for_partition(schema.id, range.id)?;
         let resp = match port.vector_query(req) {
             Ok(resp) => resp,
-            Err(err) if is_partition_retryable_error(&err) => {
+            Err(err) if is_partition_moved_error(&err) => {
                 let _ = executor.refresh_directory(schema.id)?;
                 let fresh = executor.route_key(schema.id, &pk_bytes)?;
                 let fresh_port = vector_backend.vector_port_for_partition(schema.id, fresh.id)?;

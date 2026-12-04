@@ -61,10 +61,10 @@ impl BootstrapSettings {
             self.agent_addr.as_deref(),
         ) {
             (true, Some(_)) => Err(Error::InvalidArgument(
-                "controller_seeds and agent_addr are mutually exclusive",
+                "controller_seeds and agent_addr are mutually exclusive".into(),
             )),
             (false, None) => Err(Error::InvalidArgument(
-                "must configure either GAMJA_CONTROLLER or GAMJA_AGENT",
+                "must configure either GAMJA_CONTROLLER or GAMJA_AGENT".into(),
             )),
             (true, None) => Ok(BootstrapConfig {
                 mode: BootstrapMode::Cluster {

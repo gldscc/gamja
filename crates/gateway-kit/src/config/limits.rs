@@ -56,12 +56,12 @@ impl RuntimeLimits {
     /// Validate `max_blocking_workers` in `1..=max_blocking_upper` and `io_worker_threads` in `1..=64`.
     pub const fn validate(&self, max_blocking_upper: usize, err_msg: &'static str) -> Result<()> {
         if self.max_blocking_workers == 0 || self.max_blocking_workers > max_blocking_upper {
-            return Err(Error::InvalidArgument(err_msg));
+            return Err(Error::InvalidArgument(std::borrow::Cow::Borrowed(err_msg)));
         }
         if let Some(workers) = self.io_worker_threads
             && (workers == 0 || workers > MAX_IO_WORKER_THREADS)
         {
-            return Err(Error::InvalidArgument(err_msg));
+            return Err(Error::InvalidArgument(std::borrow::Cow::Borrowed(err_msg)));
         }
         Ok(())
     }
@@ -200,7 +200,7 @@ impl TransferLimits {
             || !(1..=bounds.max_request_timeout_seconds).contains(&self.request_timeout_seconds)
             || !(bounds.min_spool_bytes..=bounds.max_spool_bytes).contains(&self.max_spool_bytes)
         {
-            return Err(Error::InvalidArgument(err_msg));
+            return Err(Error::InvalidArgument(std::borrow::Cow::Borrowed(err_msg)));
         }
         Ok(())
     }

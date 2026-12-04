@@ -1,8 +1,11 @@
 //! Cold Tier 2 `LRC(12,2,2)` / erasure-coded adapter implementing `ColdVectorTierPort`
 //! over `replication::{SegmentSealer, ErasureReader, ManifestStore}`.
 
-use contracts::replication::{
-    ErasureScheme, ReplicaGroupId, ReplicaId, SegmentId, ShardStore, StripeManifest,
+use contracts::{
+    replication::{
+        ErasureScheme, ReplicaGroupId, ReplicaId, SegmentId, ShardStore, StripeManifest,
+    },
+    table::TableConflict,
 };
 use model::Result;
 use parking_lot::{Mutex, MutexGuard};
@@ -58,9 +61,7 @@ impl ManifestStore for InMemoryManifestStore {
         if let Some(expected) = expected_epoch {
             let current = guard.get(&manifest.segment).map_or(0, |m| m.manifest_epoch);
             if current != expected {
-                return Err(model::Error::Conflict(
-                    "ColdVectorTier manifest epoch mismatch".into(),
-                ));
+                return Err(TableConflict::ColdTierManifestEpochMismatch.into());
             }
         }
         guard.insert(manifest.segment, manifest.clone());
@@ -73,9 +74,7 @@ impl ManifestStore for InMemoryManifestStore {
             && let Some(cur) = guard.get(&segment)
             && cur.manifest_epoch != expected
         {
-            return Err(model::Error::Conflict(
-                "ColdVectorTier manifest epoch mismatch".into(),
-            ));
+            return Err(TableConflict::ColdTierManifestEpochMismatch.into());
         }
         Ok(guard.remove(&segment).is_some())
     }

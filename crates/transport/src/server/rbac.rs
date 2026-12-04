@@ -53,7 +53,7 @@ pub(crate) fn authorize_route(
     allow_console_admin: bool,
 ) -> Result<AuthorizedScope> {
     let route = super::routes::lookup_by_path(path)
-        .ok_or(Error::InvalidArgument("unknown RPC service path"))?;
+        .ok_or(Error::InvalidArgument("unknown RPC service path".into()))?;
     authorize_resolved_route(
         route,
         headers,
@@ -167,7 +167,7 @@ pub(crate) fn validate_object_scope(scope: &str) -> Result<()> {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b':')
         })
     {
-        return Err(Error::InvalidArgument("invalid object scope header"));
+        return Err(Error::InvalidArgument("invalid object scope header".into()));
     }
     Ok(())
 }
@@ -179,7 +179,9 @@ pub(crate) fn validate_state_namespace(ns: &str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
-        return Err(Error::InvalidArgument("invalid state namespace header"));
+        return Err(Error::InvalidArgument(
+            "invalid state namespace header".into(),
+        ));
     }
     Ok(())
 }
@@ -190,11 +192,11 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &str) -> Result<Option<&'a st
         return Ok(None);
     };
     if values.next().is_some() {
-        return Err(Error::InvalidArgument("duplicate RPC scope header"));
+        return Err(Error::InvalidArgument("duplicate RPC scope header".into()));
     }
     let text = first
         .to_str()
-        .map_err(|_| Error::InvalidArgument("non-ASCII RPC scope header"))?;
+        .map_err(|_| Error::InvalidArgument("non-ASCII RPC scope header".into()))?;
     Ok(Some(text))
 }
 
@@ -209,8 +211,9 @@ fn extract_object_scope(headers: &HeaderMap) -> Result<String> {
 }
 
 fn extract_state_namespace(headers: &HeaderMap) -> Result<String> {
-    let ns = single_header(headers, contracts::headers::STATE_NS)?
-        .ok_or(Error::InvalidArgument("missing x-gamja-state-ns header"))?;
+    let ns = single_header(headers, contracts::headers::STATE_NS)?.ok_or(
+        Error::InvalidArgument("missing x-gamja-state-ns header".into()),
+    )?;
     validate_state_namespace(ns)?;
     Ok(ns.to_owned())
 }
@@ -220,11 +223,13 @@ fn extract_optional_dataset(headers: &HeaderMap) -> Result<Option<DatasetId>> {
         return Ok(None);
     };
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Error::InvalidArgument("invalid x-gamja-dataset header"));
+        return Err(Error::InvalidArgument(
+            "invalid x-gamja-dataset header".into(),
+        ));
     }
     let id = raw
         .parse::<u64>()
-        .map_err(|_| Error::InvalidArgument("invalid x-gamja-dataset header"))?;
+        .map_err(|_| Error::InvalidArgument("invalid x-gamja-dataset header".into()))?;
     Ok(Some(DatasetId(id)))
 }
 

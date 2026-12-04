@@ -24,7 +24,7 @@ use crate::{
 use auth::Authority;
 use bytes::Bytes;
 use contracts::StateStore;
-use http::{HeaderValue, Method, Request};
+use http::{HeaderValue, Method, Request, StatusCode};
 use http_body_util::Full;
 use model::{Error, Result};
 use serde::Serialize;
@@ -127,7 +127,7 @@ impl UserOpsService {
         path: &str,
         payload: &Value,
     ) -> ApiResult<Value> {
-        let body = serde_json::to_vec(payload).map_err(|e| Error::Backend(Box::new(e)))?;
+        let body = serde_json::to_vec(payload).map_err(Error::backend)?;
         let mut req = Request::builder()
             .method(Method::POST)
             .uri(path)
@@ -139,7 +139,7 @@ impl UserOpsService {
             .header("origin", self.public_origin.as_str())
             .header("x-csrf-token", auth.csrf_token.as_str())
             .body(Full::new(Bytes::from(body)))
-            .map_err(|e| Error::Backend(Box::new(e)))?;
+            .map_err(Error::backend)?;
         req.headers_mut()
             .insert(http::header::HOST, HeaderValue::from_static("127.0.0.1"));
         if self.public_origin.starts_with("https://") {
@@ -153,36 +153,73 @@ impl UserOpsService {
                 .handle_buffered_http_request(req, IpAddr::V4(Ipv4Addr::LOCALHOST)),
         )
         .await
-        .map_err(|_| Error::ResourceExhausted("authority request timed out".into()))?;
+        // The in-process authority may already have applied the command when
+        // the deadline drops it, so a timeout is an unknown outcome, not a
+        // retryable capacity error.
+        .map_err(|_| Error::OutcomeUnknown("authority request timed out".into()))?;
         let status = resp.status();
-        let bytes =
+        let body =
             streaming::http::collect_limited_body(resp.into_body(), MAX_AUTHORITY_REPLY_BYTES)
-                .await
-                .map_err(|_| {
-                    Error::ResourceExhausted("authority reply exceeds size limit".into())
-                })?;
+                .await;
+        authority_command_reply(status, body)
+    }
+}
 
-        ConsoleErrorMapper::map_authority_status(status)?;
-        if bytes.is_empty() {
-            Ok(serde_json::json!({ "ok": true }))
-        } else {
-            Ok(
-                serde_json::from_slice(&bytes)
-                    .unwrap_or_else(|_| serde_json::json!({ "ok": true })),
-            )
-        }
+/// Decide the result of a delegated authority command from its reply.
+///
+/// A rejection status is final whatever its body. Once the authority accepted
+/// and acted on the command, a reply that cannot be read leaves the caller
+/// without its result, so the outcome is reported as unknown rather than as a
+/// retryable or definite failure.
+fn authority_command_reply(
+    status: StatusCode,
+    body: std::result::Result<Bytes, streaming::http::BodyReadError>,
+) -> ApiResult<Value> {
+    ConsoleErrorMapper::map_authority_status(status)?;
+    let bytes = body.map_err(|err| Error::OutcomeUnknown(err.message().into()))?;
+    if bytes.is_empty() {
+        Ok(serde_json::json!({ "ok": true }))
+    } else {
+        Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| serde_json::json!({ "ok": true })))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authority_command_reply_never_turns_a_lost_reply_into_a_definite_failure() {
+        use streaming::http::BodyReadError;
+        for lost in [BodyReadError::TooLarge, BodyReadError::StreamFailed] {
+            assert!(matches!(
+                authority_command_reply(StatusCode::OK, Err(lost)),
+                Err(UserApiError::Core(Error::OutcomeUnknown(_)))
+            ));
+        }
+        assert!(matches!(
+            authority_command_reply(StatusCode::CONFLICT, Err(BodyReadError::TooLarge)),
+            Err(UserApiError::Core(Error::Conflict(_)))
+        ));
+        assert!(matches!(
+            authority_command_reply(StatusCode::FORBIDDEN, Ok(Bytes::new())),
+            Err(UserApiError::Forbidden(_))
+        ));
+        assert_eq!(
+            authority_command_reply(StatusCode::OK, Ok(Bytes::from_static(br#"{"id":7}"#)))
+                .unwrap(),
+            serde_json::json!({ "id": 7 })
+        );
+        assert_eq!(
+            authority_command_reply(StatusCode::CREATED, Ok(Bytes::new())).unwrap(),
+            serde_json::json!({ "ok": true })
+        );
+    }
     use crate::{
         provider::ClusterProvider,
         shared::tests::TestStateStore,
         user_volumes_hooks::{StoredVolumeRecord, VolumeSnapshot},
     };
-    use http::StatusCode;
     use std::net::SocketAddr;
     use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
 
@@ -233,8 +270,9 @@ mod tests {
     #[tokio::test]
     async fn state_save_failures_propagate_and_backends_roundtrip_cleanly() -> Result<()> {
         let failing = test_user_ops(Some(Arc::new(TestStateStore::failing()))).await;
-        let is_503 =
-            |e: Error| ConsoleErrorMapper::status_code(&e) == StatusCode::SERVICE_UNAVAILABLE;
+        let is_503 = |e: Error| {
+            ConsoleErrorMapper::to_response(&e).status() == StatusCode::SERVICE_UNAVAILABLE
+        };
         let vol: StoredVolumeRecord = serde_json::from_str(r#"{"id":"vol-fail-1","namespace":"alice","capacity_bytes":1024,"used_bytes":0,"tier":"nvme","mount_state":"Detached","owner":"alice","generation":1}"#).unwrap();
         let snap: VolumeSnapshot = serde_json::from_str(r#"{"snap_id":"snap-fail-1","volume_id":"vol-fail-1","name":"s1","size_bytes":1024,"state":"ready","created_at_ms":2}"#).unwrap();
         assert!(

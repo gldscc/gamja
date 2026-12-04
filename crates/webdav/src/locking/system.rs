@@ -126,7 +126,7 @@ impl DavLockSystem for Locks {
                         return Err(Error::ResourceExhausted("DAV lock limit reached".into()));
                     }
                     let mut bytes = [0; 16];
-                    getrandom::fill(&mut bytes).map_err(|e| Error::Backend(Box::new(e)))?;
+                    getrandom::fill(&mut bytes).map_err(Error::backend)?;
                     bytes[6] = (bytes[6] & 0x0f) | 0x40;
                     bytes[8] = (bytes[8] & 0x3f) | 0x80;
                     let h = model::hex::encode(&bytes);

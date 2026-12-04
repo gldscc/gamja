@@ -12,7 +12,7 @@ pub fn encode_receipt_payload(receipt: &PreparedReceipt, app_meta: &[u8]) -> Res
         .checked_add(app_meta.len())
         .filter(|&len| len < volume::tree::MAX_VALUE_BYTES)
         .ok_or(Error::InvalidArgument(
-            "branch receipt payload exceeds value limit",
+            "branch receipt payload exceeds value limit".into(),
         ))?;
     let mut out = Vec::with_capacity(total);
     out.extend_from_slice(BRANCH_RECEIPT_MAGIC);

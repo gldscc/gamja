@@ -1,15 +1,11 @@
-use super::{
-    NativeBlob, WRITER_WAIT,
-    format::{Stage, corrupt},
-    keys,
-};
+use super::{NativeBlob, WRITER_WAIT, format::Stage, keys};
 use contracts::OperationAllocator;
 use model::{DatasetId, Error, OperationId, Result};
 
 pub(super) fn counter(tx: &mut volume::Transaction<'_>) -> Result<u128> {
     match tx.get(&keys::operation_counter())? {
         Some(value) if value.len() == 16 => model::binary::read_u128_be(value.as_ref()),
-        Some(_) => Err(corrupt("invalid native operation counter")),
+        Some(_) => Err(Error::corruption("invalid native operation counter")),
         None => Ok(1),
     }
 }
@@ -66,7 +62,7 @@ impl NativeBlob {
             let floor = (operation.0 - NATIVE) + 1;
             if floor >= NATIVE {
                 return Err(Error::InvalidArgument(
-                    "imported native operation exhausts allocator",
+                    "imported native operation exhausts allocator".into(),
                 ));
             }
             if counter(tx)? < floor {

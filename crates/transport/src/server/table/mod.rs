@@ -108,19 +108,18 @@ pub(super) fn elapsed_ns_since(start: Instant) -> u64 {
 
 pub(super) fn require_vector(services: &TableServices) -> Result<&dyn VectorSearchPort> {
     services.vector.as_deref().ok_or(Error::InvalidArgument(
-        "vector search service is not mounted",
+        "vector search service is not mounted".into(),
     ))
 }
 
 pub(super) fn require_directory(services: &TableServices) -> Result<&dyn PartitionDirectoryPort> {
     services.directory.as_deref().ok_or(Error::InvalidArgument(
-        "partition directory service is not mounted",
+        "partition directory service is not mounted".into(),
     ))
 }
 
 pub(super) fn require_stream(services: &TableServices) -> Result<&dyn StreamConsumerPort> {
-    services
-        .stream
-        .as_deref()
-        .ok_or(Error::InvalidArgument("CDC stream service is not mounted"))
+    services.stream.as_deref().ok_or(Error::InvalidArgument(
+        "CDC stream service is not mounted".into(),
+    ))
 }

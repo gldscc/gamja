@@ -5,7 +5,7 @@ mod publish;
 use super::{
     Append, BUFFER_CHARGE, BatchPayload, MAX_MUTATION_BYTES, PublishedRecord, SLOTS, Segments,
     Shard, ZERO_PAGE, approval,
-    format::{Cursor, HEADER, Identity, corrupt},
+    format::{Cursor, HEADER, Identity},
 };
 use crate::{
     Error, PAGE_BYTES, Result,
@@ -16,13 +16,22 @@ use publish::{BatchPlan, FusedPublish};
 use std::sync::atomic::Ordering;
 
 impl Shard {
+    /// Capacity sentinel: the shard journal ring is full until a checkpoint frees slots.
+    pub const NEEDS_CHECKPOINT: &'static str = "shard journal needs a checkpoint";
+
+    fn needs_checkpoint() -> Error {
+        Error::ResourceExhausted(Self::NEEDS_CHECKPOINT.into())
+    }
+
     pub(in crate::journal) fn free_slots(&self) -> Result<usize> {
         let state = self.state()?;
         let occupied = state
             .committed
             .sequence
             .checked_sub(state.checkpointed.sequence)
-            .ok_or_else(|| corrupt("shard checkpoint sequence exceeds committed sequence"))?;
+            .ok_or_else(|| {
+                Error::corruption("shard checkpoint sequence exceeds committed sequence")
+            })?;
         Ok(SLOTS.saturating_sub(occupied) as usize)
     }
 
@@ -59,10 +68,12 @@ impl Shard {
             {
                 bytes
                     .checked_add(descriptor.len())
-                    .ok_or(Error::InvalidArgument("journal payload size overflow"))
+                    .ok_or(Error::InvalidArgument(
+                        "journal payload size overflow".into(),
+                    ))
             }
             _ => Err(Error::InvalidArgument(
-                "payload outside the existing transfer limit",
+                "payload outside the existing transfer limit".into(),
             )),
         }
     }
@@ -87,9 +98,7 @@ impl Shard {
         let cursor = {
             let state = self.state()?;
             if state.committed.sequence - state.checkpointed.sequence >= SLOTS {
-                return Err(Error::ResourceExhausted(
-                    "shard journal needs a checkpoint".into(),
-                ));
+                return Err(Self::needs_checkpoint());
             }
             state.committed
         };
@@ -148,7 +157,7 @@ impl Shard {
         let count = items.len();
         if count == 0 || count > approval::MAX_BATCH {
             return Err(Error::InvalidArgument(
-                "shard publication batch outside bound",
+                "shard publication batch outside bound".into(),
             ));
         }
 
@@ -158,7 +167,7 @@ impl Shard {
         for (idx, item) in items.iter().enumerate() {
             if item.encoded.is_empty() || item.encoded.len() > MAX_MUTATION_BYTES {
                 return Err(Error::InvalidArgument(
-                    "publication mutation outside page bound",
+                    "publication mutation outside page bound".into(),
                 ));
             }
             let bytes =
@@ -191,9 +200,7 @@ impl Shard {
             let state = self.state()?;
             let occupied = state.committed.sequence - state.checkpointed.sequence;
             if occupied + count as u64 > SLOTS {
-                return Err(Error::ResourceExhausted(
-                    "shard journal needs a checkpoint".into(),
-                ));
+                return Err(Self::needs_checkpoint());
             }
             state.committed
         };
@@ -270,7 +277,7 @@ impl Shard {
 
         let mut state = self.state().map_err(|error| {
             self.sync.fenced.store(true, Ordering::Release);
-            Error::OutcomeUnknown(format!("shard publication reached storage: {error}"))
+            Error::OutcomeUnknown(format!("shard publication reached storage: {error}").into())
         })?;
         state.committed = running_cut;
         self.io.segments.publish(state.committed.tail);
@@ -291,7 +298,7 @@ impl Append<'_> {
         self.shard.healthy()?;
         if mutation.is_empty() || mutation.len() > MAX_MUTATION_BYTES {
             return Err(Error::InvalidArgument(
-                "publication mutation outside page bound",
+                "publication mutation outside page bound".into(),
             ));
         }
         self.reply_memory
@@ -321,13 +328,13 @@ impl Append<'_> {
             .write_approval_batch(std::slice::from_ref(&record))
         {
             self.shard.sync.fenced.store(true, Ordering::Release);
-            return Err(Error::OutcomeUnknown(format!(
-                "shard publication may have reached storage: {e}"
-            )));
+            return Err(Error::OutcomeUnknown(
+                format!("shard publication may have reached storage: {e}").into(),
+            ));
         }
         let mut state = self.shard.state().map_err(|error| {
             self.shard.sync.fenced.store(true, Ordering::Release);
-            Error::OutcomeUnknown(format!("shard publication reached storage: {error}"))
+            Error::OutcomeUnknown(format!("shard publication reached storage: {error}").into())
         })?;
         state.committed = record.cut;
         self.shard.io.segments.publish(state.committed.tail);

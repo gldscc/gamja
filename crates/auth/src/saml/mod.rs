@@ -138,7 +138,9 @@ impl SamlConfig {
                 .as_ref()
                 .is_some_and(|v| v.is_empty() || v.len() > 64 || v.chars().any(char::is_control))
         {
-            return Err(Error::InvalidArgument("invalid SAML configuration limits"));
+            return Err(Error::InvalidArgument(
+                "invalid SAML configuration limits".into(),
+            ));
         }
         xml::parse_x509_pem(&self.idp_certificate_pem)?;
         Ok(())

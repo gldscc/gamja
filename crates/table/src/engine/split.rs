@@ -3,14 +3,14 @@
 use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
-        codec::{SplitFenceState, corrupt, decode_item_bytes, decode_row_from_snapshot},
+        codec::{SplitFenceState, decode_item_bytes, decode_row_from_snapshot},
         projection::{ItemTransition, apply_item_transition, load_schema_tx, load_split_state_tx},
         store_io::scan_snapshot_range,
     },
     keys,
 };
 use contracts::table::{
-    Item, MAX_WIRE_FRAME_BYTES, TableId, TableKey, TableSchema, decode_table_schema,
+    Item, MAX_WIRE_FRAME_BYTES, TableConflict, TableId, TableKey, TableSchema, decode_table_schema,
     encode_item_into, encode_table_schema,
 };
 use model::{Error, Result};
@@ -88,7 +88,7 @@ impl TableEngine {
                 let item = decode_row_from_snapshot(&snap, v)?;
                 append_split_snapshot_row(&mut out, &key, &item)?;
                 row_count = row_count.checked_add(1).ok_or_else(|| {
-                    Error::InvalidArgument("split snapshot row count exceeds u32")
+                    Error::InvalidArgument("split snapshot row count exceeds u32".into())
                 })?;
                 if out.len() > MAX_SPLIT_SNAPSHOT_BYTES {
                     return Err(Error::ResourceExhausted(
@@ -115,9 +115,7 @@ impl TableEngine {
 
         if let Ok(existing) = self.get_table_schema(table_id) {
             if existing.key_schema != parsed.schema.key_schema {
-                return Err(Error::Conflict(
-                    "import snapshot schema conflicts with existing table schema".into(),
-                ));
+                return Err(TableConflict::ImportSchemaMismatch.into());
             }
         } else {
             self.create_table(&parsed.schema)?;
@@ -194,7 +192,7 @@ impl TableEngine {
             && start_pk >= end
         {
             return Err(Error::InvalidArgument(
-                "split range start_pk must be strictly less than end_pk",
+                "split range start_pk must be strictly less than end_pk".into(),
             ));
         }
         let ctx = WriteContext {
@@ -264,9 +262,9 @@ fn begin_split_snapshot(
 ) -> Result<(Vec<u8>, usize)> {
     let schema_bytes = encode_table_schema(schema)?;
     let schema_len = u32::try_from(schema_bytes.len())
-        .map_err(|_| Error::InvalidArgument("schema exceeds u32"))?;
+        .map_err(|_| Error::InvalidArgument("schema exceeds u32".into()))?;
     let start_len = u16::try_from(start_pk.len())
-        .map_err(|_| Error::InvalidArgument("start_pk exceeds u16"))?;
+        .map_err(|_| Error::InvalidArgument("start_pk exceeds u16".into()))?;
 
     let mut out = Vec::with_capacity(64 + schema_bytes.len());
     out.extend_from_slice(SPLIT_SNAP_MAGIC);
@@ -280,7 +278,7 @@ fn begin_split_snapshot(
         Some(end) => {
             out.push(1);
             let end_len = u16::try_from(end.len())
-                .map_err(|_| Error::InvalidArgument("end_pk exceeds u16"))?;
+                .map_err(|_| Error::InvalidArgument("end_pk exceeds u16".into()))?;
             out.extend_from_slice(&end_len.to_be_bytes());
             out.extend_from_slice(end);
         }
@@ -298,7 +296,7 @@ fn begin_split_snapshot(
 fn append_split_snapshot_row(out: &mut Vec<u8>, key: &TableKey, item: &Item) -> Result<()> {
     let pk_ord = key.pk.encode_order_key()?;
     let pk_len =
-        u16::try_from(pk_ord.len()).map_err(|_| Error::InvalidArgument("pk exceeds u16"))?;
+        u16::try_from(pk_ord.len()).map_err(|_| Error::InvalidArgument("pk exceeds u16".into()))?;
     out.extend_from_slice(&pk_len.to_be_bytes());
     out.extend_from_slice(&pk_ord);
     match &key.sk {
@@ -307,7 +305,7 @@ fn append_split_snapshot_row(out: &mut Vec<u8>, key: &TableKey, item: &Item) -> 
             out.push(1);
             let sk_ord = sk.encode_order_key()?;
             let sk_len = u16::try_from(sk_ord.len())
-                .map_err(|_| Error::InvalidArgument("sk exceeds u16"))?;
+                .map_err(|_| Error::InvalidArgument("sk exceeds u16".into()))?;
             out.extend_from_slice(&sk_len.to_be_bytes());
             out.extend_from_slice(&sk_ord);
         }
@@ -317,17 +315,17 @@ fn append_split_snapshot_row(out: &mut Vec<u8>, key: &TableKey, item: &Item) -> 
     let item_start = out.len();
     encode_item_into(item, out)?;
     let item_len = u32::try_from(out.len() - item_start)
-        .map_err(|_| Error::InvalidArgument("item exceeds u32"))?;
+        .map_err(|_| Error::InvalidArgument("item exceeds u32".into()))?;
     out[len_pos..len_pos + 4].copy_from_slice(&item_len.to_be_bytes());
     Ok(())
 }
 
 fn decode_split_snapshot(bytes: &[u8]) -> Result<DecodedSplitSnapshot> {
     if bytes.len() > MAX_SPLIT_SNAPSHOT_BYTES {
-        return Err(corrupt("split snapshot exceeds 8 MiB limit"));
+        return Err(Error::corruption("split snapshot exceeds 8 MiB limit"));
     }
     if bytes.len() < 18 || &bytes[..6] != SPLIT_SNAP_MAGIC {
-        return Err(corrupt("invalid split snapshot magic"));
+        return Err(Error::corruption("invalid split snapshot magic"));
     }
     let mut cur = model::binary::ByteCursor::new(&bytes[6..]);
     let epoch = cur.read_u64_be()?;
@@ -341,7 +339,7 @@ fn decode_split_snapshot(bytes: &[u8]) -> Result<DecodedSplitSnapshot> {
             let end_len = cur.read_u16_be()? as usize;
             Some(cur.read_slice(end_len)?.to_vec())
         }
-        _ => return Err(corrupt("invalid split snapshot end flag")),
+        _ => return Err(Error::corruption("invalid split snapshot end flag")),
     };
     let row_count = cur.read_u32_be()? as usize;
     let mut rows = Vec::with_capacity(row_count.min(4096));
@@ -349,7 +347,7 @@ fn decode_split_snapshot(bytes: &[u8]) -> Result<DecodedSplitSnapshot> {
         let pk_len = cur.read_u16_be()? as usize;
         let (pk, rem) = keys::decode_order_key(cur.read_slice(pk_len)?)?;
         if !rem.is_empty() {
-            return Err(corrupt("trailing bytes in split row pk"));
+            return Err(Error::corruption("trailing bytes in split row pk"));
         }
         let sk = match cur.read_u8()? {
             0 => None,
@@ -357,11 +355,11 @@ fn decode_split_snapshot(bytes: &[u8]) -> Result<DecodedSplitSnapshot> {
                 let sk_len = cur.read_u16_be()? as usize;
                 let (sk_val, rem) = keys::decode_order_key(cur.read_slice(sk_len)?)?;
                 if !rem.is_empty() {
-                    return Err(corrupt("trailing bytes in split row sk"));
+                    return Err(Error::corruption("trailing bytes in split row sk"));
                 }
                 Some(sk_val)
             }
-            _ => return Err(corrupt("invalid split row sk flag")),
+            _ => return Err(Error::corruption("invalid split row sk flag")),
         };
         let item_len = cur.read_u32_be()? as usize;
         let item = decode_item_bytes(cur.read_slice(item_len)?)?;

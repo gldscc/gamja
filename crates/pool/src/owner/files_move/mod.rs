@@ -27,10 +27,10 @@ impl Pool {
         mut get: impl FnMut(&[u8]) -> Result<Option<volume::Value>>,
     ) -> Result<()> {
         if get(&key(OUT, dataset))?.is_some() {
-            return Err(conflict("Files dataset is fenced for transfer"));
+            return Err(Error::conflict("Files dataset is fenced for transfer"));
         }
         if get(&key(IN, dataset))?.is_some() && get(&key(READY, dataset))?.is_none() {
-            return Err(conflict("Files destination has not been verified"));
+            return Err(Error::conflict("Files destination has not been verified"));
         }
         Ok(())
     }
@@ -56,7 +56,7 @@ impl Pool {
     fn validate_files_move_inner(&self, target: &Self, dataset: DatasetId) -> Result<()> {
         if self.id() == target.id() || dataset == crate::SYSTEM_DATASET {
             return Err(Error::InvalidArgument(
-                "Files move requires distinct Pools and a user dataset",
+                "Files move requires distinct Pools and a user dataset".into(),
             ));
         }
         format::check(self.store.get(FORMAT_KEY)?.as_deref())?;
@@ -84,35 +84,41 @@ impl Pool {
         let prefix = kv::Database::native_namespace_prefix(&names)?;
         let fence = self.store.get(&outgoing)?;
         if fence.as_deref().is_some_and(|value| value != to) {
-            return Err(conflict("Files source is fenced for a different target"));
+            return Err(Error::conflict(
+                "Files source is fenced for a different target",
+            ));
         }
 
         if fence.is_none() {
             let files = self.filesystem(dataset, false)?;
-            if files.has_active_references().map_err(files_error)? {
-                return Err(conflict("Files source still has active references"));
+            if files.has_active_references()? {
+                return Err(Error::conflict("Files source still has active references"));
             }
-            files.reconcile().map_err(files_error)?;
+            files.reconcile()?;
         }
 
         let done = target.store.transaction_wait(WAIT, |tx| {
             if tx.get(&outgoing)?.is_some() {
-                return Err(conflict("Files destination was already moved out"));
+                return Err(Error::conflict("Files destination was already moved out"));
             }
             if let Some(value) = tx.get(&incoming)? {
                 if value.as_ref() != from {
-                    return Err(conflict("Files destination belongs to another source"));
+                    return Err(Error::conflict(
+                        "Files destination belongs to another source",
+                    ));
                 }
                 if let Some(proof) = tx.get(&ready)? {
                     if proof.as_ref() != from || fence.is_none() || tx.get(&catalogue)?.is_none() {
-                        return Err(conflict("Files completed transfer proof differs"));
+                        return Err(Error::conflict("Files completed transfer proof differs"));
                     }
                     return Ok(true);
                 }
                 return Ok(false);
             }
             if fence.is_some() {
-                return Err(conflict("original Files staging destination is missing"));
+                return Err(Error::conflict(
+                    "original Files staging destination is missing",
+                ));
             }
             let rows = tx.scan(Some(&prefix), 1)?;
             if tx.get(&catalogue)?.is_some()
@@ -121,7 +127,7 @@ impl Pool {
                     .first()
                     .is_some_and(|(row, _)| row.starts_with(&prefix))
             {
-                return Err(conflict("Files destination namespace is occupied"));
+                return Err(Error::conflict("Files destination namespace is occupied"));
             }
             tx.put(&incoming, &from)?;
             Ok(false)
@@ -134,7 +140,9 @@ impl Pool {
                 return if existing.as_ref() == to {
                     Ok(())
                 } else {
-                    Err(conflict("Files source is fenced for a different target"))
+                    Err(Error::conflict(
+                        "Files source is fenced for a different target",
+                    ))
                 };
             }
             tx.put(&outgoing, &to)
@@ -195,7 +203,9 @@ fn copy_rows(source: &Snapshot, target: &Pool, prefix: &[u8]) -> Result<()> {
                 match tx.get(row.key())?.as_deref() {
                     None => tx.put(row.key(), row.value())?,
                     Some(value) if value == row.value() => {}
-                    Some(_) => return Err(conflict("staged Files metadata differs from source")),
+                    Some(_) => {
+                        return Err(Error::conflict("staged Files metadata differs from source"));
+                    }
                 }
                 available -= size;
                 pending = next()?;
@@ -213,7 +223,7 @@ fn verify_publish(
     from: [u8; 16],
 ) -> Result<()> {
     if tx.get(incoming)?.as_deref() != Some(&from) {
-        return Err(conflict("Files destination proof changed"));
+        return Err(Error::conflict("Files destination proof changed"));
     }
     match crate::filesystem::read_registration(tx.get(catalogue)?.as_deref())? {
         true => Ok(()),
@@ -290,14 +300,6 @@ impl Read for ReceiptReader<'_> {
 
 fn key(prefix: &[u8], dataset: DatasetId) -> Vec<u8> {
     [prefix, &dataset.0.to_be_bytes()].concat()
-}
-
-fn conflict(reason: &'static str) -> Error {
-    Error::Conflict(reason.into())
-}
-
-fn files_error(error: filesystem::model::Error) -> Error {
-    Error::Backend(Box::new(error))
 }
 
 #[cfg(test)]

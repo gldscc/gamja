@@ -86,7 +86,7 @@ pub(in crate::server) async fn serve_http_connection(
             if request.method() != Method::POST {
                 return Ok::<_, Infallible>(response(
                     405,
-                    wire::error_response(&Error::InvalidArgument("RPC requires POST")),
+                    wire::error_response(&Error::InvalidArgument("RPC requires POST".into())),
                 ));
             }
             let (parts, body) = request.into_parts();
@@ -137,14 +137,14 @@ pub(super) fn validate_rpc_envelope(
         auth.authorize(request.headers())?;
     }
     if request.path().len() > 64 || request.path().contains('?') {
-        return Err(Error::InvalidArgument("invalid RPC path"));
+        return Err(Error::InvalidArgument("invalid RPC path".into()));
     }
     if request
         .headers()
         .contains_key(hyper::header::CONTENT_ENCODING)
     {
         return Err(Error::InvalidArgument(
-            "RPC content encoding is unsupported",
+            "RPC content encoding is unsupported".into(),
         ));
     }
     Ok(())
@@ -155,8 +155,24 @@ pub(crate) fn is_controller_json_path(path: &str) -> bool {
         || matches!(path, "/v1/owners" | "/v1/placements" | "/v1/authorize")
 }
 
-fn json_error_response(status: u16, message: &str) -> Response<ResponseBody> {
-    let body = crate::http_json::encode_json_error_bytes(message);
+/// A dispatch-level refusal that the endpoint states as a bare status and text:
+/// the typed envelope's kind follows the status ([`crate::http_json::status_error_kind`]).
+fn status_error_response(status: u16, message: &str) -> Response<ResponseBody> {
+    json_error_response(
+        status,
+        crate::http_json::encode_status_error_body(status, message),
+    )
+}
+
+/// A request body that could not be collected: the status comes from the body
+/// error authority, the typed envelope carries the exact domain kind.
+fn body_error_response(error: limits::BodyError) -> Response<ResponseBody> {
+    let status = error.request_status();
+    let error = Error::from(error);
+    json_error_response(status, crate::http_json::encode_domain_error_body(&error))
+}
+
+fn json_error_response(status: u16, body: Vec<u8>) -> Response<ResponseBody> {
     let mut response = Response::new(Full::new(Bytes::from(body)).boxed_unsync());
     *response.status_mut() = crate::http_json::status_from_u16(status);
     response.headers_mut().insert(
@@ -186,30 +202,26 @@ pub(super) async fn dispatch_controller_json(
             media.eq_ignore_ascii_case("application/json")
         });
     if !content_type_ok {
-        return json_error_response(400, "controller API requires application/json content type");
+        return status_error_response(400, "controller API requires application/json content type");
     }
 
     let (peer, fingerprint) = extract_peer_identity(peer);
     if state.config.enforces_role_rbac() && path != "/v1/ctrl/enroll" {
         let Some(ref principal) = peer else {
-            return json_error_response(401, "mTLS SPIFFE peer certificate required");
+            return status_error_response(401, "mTLS SPIFFE peer certificate required");
         };
         if path.starts_with("/v1/ctrl/consensus/") && principal.role != pki::PeerRole::Controller {
-            return json_error_response(403, "controller consensus requires PeerRole::Controller");
+            return status_error_response(
+                403,
+                "controller consensus requires PeerRole::Controller",
+            );
         }
     }
 
     let body =
-        match limits::body(body, MAX_CONTROLLER_JSON_BODY, state.config.request_timeout).await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                let status = match error {
-                    Error::ResourceExhausted(_) => 413,
-                    Error::OutcomeUnknown(_) => 408,
-                    _ => 400,
-                };
-                return json_error_response(status, &error.to_string());
-            }
+        match limits::read(body, MAX_CONTROLLER_JSON_BODY, state.config.request_timeout).await {
+            Ok(bytes) => Vec::from(bytes),
+            Err(error) => return body_error_response(error),
         };
 
     let reply = handler(ControllerHttpRequest {
@@ -245,8 +257,63 @@ pub(crate) fn response(status: u16, bytes: impl Into<Bytes>) -> Response<Respons
 }
 
 pub(crate) fn reply_error(error: Error) -> Response<ResponseBody> {
-    response(
-        crate::http_json::rpc_error_status(&error),
-        wire::error_response(&error),
-    )
+    response(error.kind().rpc_status(), wire::error_response(&error))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use model::ErrorKind;
+    use streaming::http::BodyReadError;
+
+    async fn decode(response: Response<ResponseBody>) -> (u16, crate::http_json::DomainErrorReply) {
+        let status = response.status().as_u16();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, crate::http_json::decode_domain_reply(status, &body))
+    }
+
+    #[tokio::test]
+    async fn body_failures_reply_with_the_body_status_and_a_typed_kind() {
+        for (error, status, kind) in [
+            (BodyReadError::TooLarge, 413, ErrorKind::InvalidArgument),
+            (BodyReadError::StreamFailed, 400, ErrorKind::InvalidArgument),
+            (BodyReadError::TimedOut, 408, ErrorKind::ResourceExhausted),
+        ] {
+            let (got, reply) = decode(body_error_response(limits::BodyError::Read(error))).await;
+            assert_eq!(got, status);
+            assert!(reply.typed, "{error:?} must carry a typed code");
+            assert_eq!(reply.error.kind(), kind);
+            assert_eq!(reply.error.message(), Some(error.message()));
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_refusals_carry_typed_kinds_and_keep_their_text() {
+        for (status, text, kind) in [
+            (
+                400,
+                "controller API requires application/json content type",
+                ErrorKind::InvalidArgument,
+            ),
+            (
+                401,
+                "mTLS SPIFFE peer certificate required",
+                ErrorKind::Unauthorized,
+            ),
+            (
+                403,
+                "controller consensus requires PeerRole::Controller",
+                ErrorKind::Unauthorized,
+            ),
+        ] {
+            let response = status_error_response(status, text);
+            let (got, reply) = decode(response).await;
+            assert_eq!(got, status);
+            assert!(reply.typed);
+            assert_eq!(reply.error.kind(), kind);
+        }
+        let body = crate::http_json::encode_status_error_body(400, "legacy text");
+        let legacy: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(legacy["error"], "legacy text");
+    }
 }

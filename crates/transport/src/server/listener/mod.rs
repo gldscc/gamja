@@ -14,7 +14,7 @@ use contracts::{
     replication::{QuorumReplica, ShardStore},
 };
 use model::{Error, Result};
-use std::{io, sync::Arc, thread, time::Duration};
+use std::{sync::Arc, thread, time::Duration};
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub struct ServerHandle {
@@ -53,7 +53,7 @@ impl ServerHandle {
     ) -> Result<()> {
         let Some(slot) = &self.tls else {
             return Err(Error::InvalidArgument(
-                "cannot reload TLS on a plaintext listener",
+                "cannot reload TLS on a plaintext listener".into(),
             ));
         };
         tls::reload_tls(
@@ -78,9 +78,9 @@ impl ServerHandle {
             let _ = stop.send(());
         }
         if let Some(thread) = self.thread.take() {
-            thread.join().map_err(|_| {
-                Error::Backend(Box::new(io::Error::other("RPC server thread failed")))
-            })??;
+            thread
+                .join()
+                .map_err(|_| Error::backend_message("RPC server thread failed"))??;
         }
         Ok(())
     }
@@ -101,7 +101,7 @@ impl Drop for ServerHandle {
 pub fn start_multiplex(config: ServerConfig, services: MultiplexServices) -> Result<ServerHandle> {
     if !config.bind.ip().is_loopback() {
         return Err(Error::InvalidArgument(
-            "non-loopback multiplexed RPC requires TLS",
+            "non-loopback multiplexed RPC requires TLS".into(),
         ));
     }
     start_multiplex_internal(config, services, None)
@@ -174,7 +174,7 @@ pub fn start_objects(
 ) -> Result<ServerHandle> {
     if !config.bind.ip().is_loopback() {
         return Err(Error::InvalidArgument(
-            "non-loopback owner RPC requires TLS",
+            "non-loopback owner RPC requires TLS".into(),
         ));
     }
     let epoch = wire::object_owner_epoch(epoch)?;
@@ -210,7 +210,7 @@ pub fn start_block(
 ) -> Result<ServerHandle> {
     if !config.bind.ip().is_loopback() || writer == [0; 16] {
         return Err(Error::InvalidArgument(
-            "plain block RPC needs a loopback and a configured writer",
+            "plain block RPC needs a loopback and a configured writer".into(),
         ));
     }
     start_multiplex_internal(
@@ -250,12 +250,12 @@ pub(crate) fn start_replication_server(
 ) -> Result<ServerHandle> {
     if quorum.is_none() && shards.is_none() {
         return Err(Error::InvalidArgument(
-            "replication server requires at least a quorum or shard service",
+            "replication server requires at least a quorum or shard service".into(),
         ));
     }
     if tls.is_none() && !config.bind.ip().is_loopback() {
         return Err(Error::InvalidArgument(
-            "non-loopback replication RPC requires TLS",
+            "non-loopback replication RPC requires TLS".into(),
         ));
     }
     let mut services = MultiplexServices::default();
@@ -289,7 +289,7 @@ fn start_multiplex_internal_opts(
 ) -> Result<ServerHandle> {
     if services.is_empty() {
         return Err(Error::InvalidArgument(
-            "RPC server requires at least one registered service",
+            "RPC server requires at least one registered service".into(),
         ));
     }
     config.validate(&services, tls.is_some())?;

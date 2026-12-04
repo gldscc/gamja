@@ -91,7 +91,7 @@ pub(super) fn parse_common_flags(
     let mut cursor = ArgCursor::new(args);
     while let Some(flag) = cursor.next_flag()? {
         if !bf.consume_common(flag, &mut cursor)? {
-            return Err(Error::InvalidArgument(SHIELD_USAGE));
+            return Err(Error::InvalidArgument(SHIELD_USAGE.into()));
         }
     }
     Ok(bf)
@@ -171,7 +171,7 @@ pub(super) fn parse_policy_args(
                     .exempt_buckets_remove
                     .push(cursor.next_string("--remove-exempt-bucket requires a bucket name")?);
             }
-            _ => return Err(Error::InvalidArgument(SHIELD_USAGE)),
+            _ => return Err(Error::InvalidArgument(SHIELD_USAGE.into())),
         }
     }
 
@@ -207,14 +207,14 @@ pub(super) fn parse_quarantine_args(
             other if !other.starts_with('-') && principal_id.is_none() => {
                 principal_id = Some(other.to_owned());
             }
-            _ => return Err(Error::InvalidArgument(SHIELD_USAGE)),
+            _ => return Err(Error::InvalidArgument(SHIELD_USAGE.into())),
         }
     }
 
     let req = QuarantineRequest {
         target: QuarantineTarget {
             principal_id: principal_id.ok_or(Error::InvalidArgument(
-                "shield quarantine requires --principal <id>",
+                "shield quarantine requires --principal <id>".into(),
             ))?,
             reason: reason.unwrap_or_else(|| "quarantined by gamja cli".to_owned()),
             worm_lock_id,
@@ -245,11 +245,11 @@ pub(super) fn parse_unquarantine_args(
             other if !other.starts_with('-') && principal_id.is_none() => {
                 principal_id = Some(other.to_owned());
             }
-            _ => return Err(Error::InvalidArgument(SHIELD_USAGE)),
+            _ => return Err(Error::InvalidArgument(SHIELD_USAGE.into())),
         }
     }
     let principal_id = principal_id.ok_or(Error::InvalidArgument(
-        "shield unquarantine requires <principal_id>",
+        "shield unquarantine requires <principal_id>".into(),
     ))?;
     let req = UnquarantineRequest {
         principal_id: principal_id.clone(),
@@ -288,7 +288,7 @@ pub(super) fn parse_worm_seal_args(
                 principal_id = Some(cursor.next_string("--principal requires a principal_id")?)
             }
             "--reason" => reason = Some(cursor.next_string("--reason requires a reason")?),
-            _ => return Err(Error::InvalidArgument(SHIELD_USAGE)),
+            _ => return Err(Error::InvalidArgument(SHIELD_USAGE.into())),
         }
     }
 
@@ -297,7 +297,7 @@ pub(super) fn parse_worm_seal_args(
         lock_id,
         target: WormLockTarget {
             scope: scope.ok_or(Error::InvalidArgument(
-                "shield worm-seal requires --scope <scope>",
+                "shield worm-seal requires --scope <scope>".into(),
             ))?,
             snapshot_id: snapshot_id.unwrap_or_else(|| format!("worm-snap-{ts}")),
             branch_id: None,
@@ -339,12 +339,12 @@ pub(super) fn parse_worm_restore_args(
             other if !other.starts_with('-') && lock_id.is_none() => {
                 lock_id = Some(other.to_owned());
             }
-            _ => return Err(Error::InvalidArgument(SHIELD_USAGE)),
+            _ => return Err(Error::InvalidArgument(SHIELD_USAGE.into())),
         }
     }
     let req = RestoreWormRequest {
         lock_id: lock_id.ok_or(Error::InvalidArgument(
-            "shield worm-restore requires <lock_id>",
+            "shield worm-restore requires <lock_id>".into(),
         ))?,
         target_scope,
         target_generation,
@@ -358,7 +358,7 @@ fn parse_bool_flag(raw: &str, err: &'static str) -> Result<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" => Ok(true),
         "false" | "0" | "no" => Ok(false),
-        _ => Err(Error::InvalidArgument(err)),
+        _ => Err(Error::InvalidArgument(err.into())),
     }
 }
 

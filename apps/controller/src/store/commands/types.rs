@@ -10,7 +10,7 @@ use contracts::{
     },
     replication::{AuthorityTerm, ReplicaId, ReplicaRole},
 };
-use model::{Error, Result};
+use model::{Error, ErrorKind, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use transport::control::GroupPromotionResult;
@@ -277,19 +277,55 @@ pub enum RejectedKind {
     ResourceExhausted,
 }
 
+impl RejectedKind {
+    /// Every rejectable kind; the domain of the [`Self::error_kind`] table.
+    pub const ALL: [Self; 5] = [
+        Self::NotFound,
+        Self::Unauthorized,
+        Self::Conflict,
+        Self::InvalidArgument,
+        Self::ResourceExhausted,
+    ];
+
+    /// Single `RejectedKind` -> [`ErrorKind`] table.
+    pub const fn error_kind(self) -> ErrorKind {
+        match self {
+            Self::NotFound => ErrorKind::NotFound,
+            Self::Unauthorized => ErrorKind::Unauthorized,
+            Self::Conflict => ErrorKind::Conflict,
+            Self::InvalidArgument => ErrorKind::InvalidArgument,
+            Self::ResourceExhausted => ErrorKind::ResourceExhausted,
+        }
+    }
+
+    /// Inverse of [`Self::error_kind`]: `None` for kinds that are infrastructure
+    /// faults (`Corruption`, `OutcomeUnknown`, `Io`, `Backend`) and therefore can
+    /// never be a deterministic apply rejection.
+    pub const fn from_error_kind(kind: ErrorKind) -> Option<Self> {
+        match kind {
+            ErrorKind::NotFound => Some(Self::NotFound),
+            ErrorKind::Unauthorized => Some(Self::Unauthorized),
+            ErrorKind::Conflict => Some(Self::Conflict),
+            ErrorKind::InvalidArgument => Some(Self::InvalidArgument),
+            ErrorKind::ResourceExhausted => Some(Self::ResourceExhausted),
+            ErrorKind::Corruption
+            | ErrorKind::OutcomeUnknown
+            | ErrorKind::Io
+            | ErrorKind::Backend => None,
+        }
+    }
+
+    /// Rebuild the domain error for this rejection, preserving its message.
+    pub fn into_error(self, message: String) -> Error {
+        Error::from_kind(self.error_kind(), message)
+    }
+}
+
 impl ApplyOutcome {
     pub fn into_result(self) -> Result<(u64, Option<AuditEntry>)> {
         match self {
             Self::Ok { revision, audit } => Ok((revision, audit.map(|b| *b))),
-            Self::Rejected { kind, message } => Err(match kind {
-                RejectedKind::NotFound => Error::NotFound,
-                RejectedKind::Unauthorized => Error::Unauthorized,
-                RejectedKind::Conflict => Error::Conflict(message),
-                RejectedKind::InvalidArgument => {
-                    Error::InvalidArgument("controller state transition rejected")
-                }
-                RejectedKind::ResourceExhausted => Error::ResourceExhausted(message),
-            }),
+            Self::Rejected { kind, message } => Err(kind.into_error(message)),
             Self::Batch(items) => match items.into_iter().last() {
                 Some(last) => last.into_result(),
                 None => Ok((0, None)),

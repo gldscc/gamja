@@ -1,9 +1,10 @@
 use super::node::KeyData;
 use super::{
     MAX_DEPTH,
-    codec::{self, corrupt},
+    codec::{self},
     node::{Child, Entry, Key, Node},
 };
+use crate::Error;
 use crate::{
     Address, Result,
     page::{PageRead, VerifiedPage},
@@ -34,7 +35,7 @@ impl Bounds {
     }
     fn validate<R: PageRead + ?Sized>(&self, reader: &R, node: &Node) -> Result<()> {
         let Some((min, max)) = node.min_max() else {
-            return Err(corrupt("empty tree node"));
+            return Err(Error::corruption("empty tree node"));
         };
         self.validate_keys(reader, min, max)
     }
@@ -47,12 +48,14 @@ impl Bounds {
         if let Some(minimum) = &self.minimum
             && first.compare_key(reader, minimum)? != Ordering::Equal
         {
-            return Err(corrupt("child minimum does not match parent boundary"));
+            return Err(Error::corruption(
+                "child minimum does not match parent boundary",
+            ));
         }
         if let Some(upper) = &self.upper
             && last.compare_key(reader, upper)? != Ordering::Less
         {
-            return Err(corrupt("node exceeds upper parent boundary"));
+            return Err(Error::corruption("node exceeds upper parent boundary"));
         }
         Ok(())
     }
@@ -68,7 +71,7 @@ impl Frame {
     pub fn decode<R: PageRead + ?Sized>(&self, reader: &R) -> Result<Node> {
         let node = Node::decode(reader, &self.page)?;
         if node.level() != self.level {
-            return Err(corrupt("tree node level changed"));
+            return Err(Error::corruption("tree node level changed"));
         }
         self.bounds.validate(reader, &node)?;
         Ok(node)
@@ -90,12 +93,12 @@ pub(super) fn load<R: PageRead + ?Sized>(
 ) -> Result<(Frame, Node)> {
     codec::address(address)?;
     if depth >= MAX_DEPTH || ancestors.into_iter().any(|a| a == address) {
-        return Err(corrupt("tree depth limit or child-pointer cycle"));
+        return Err(Error::corruption("tree depth limit or child-pointer cycle"));
     }
     let page = Box::new(reader.read_verified_page(address)?);
     let node = Node::decode(reader, &page)?;
     if expected.is_some_and(|level| level != node.level()) {
-        return Err(corrupt("child level does not follow parent"));
+        return Err(Error::corruption("child level does not follow parent"));
     }
     bounds.validate(reader, &node)?;
     Ok((

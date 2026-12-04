@@ -84,7 +84,7 @@ impl LocalReconstructionCode {
         let total = self.total_shards();
         if present.len() != total {
             return Err(Error::InvalidArgument(
-                "LRC presence bitmap length mismatch",
+                "LRC presence bitmap length mismatch".into(),
             ));
         }
 
@@ -169,9 +169,9 @@ impl LocalReconstructionCode {
         let candidates = self.collect_parity_candidates(present, &missing_data);
         let (selected, inv) =
             select_and_invert_rows(&candidates.proj_rows, t).ok_or_else(|| {
-                Error::Corruption(format!(
-                    "unrecoverable erasure pattern for LRC({k}, {l}, {r})"
-                ))
+                Error::Corruption(
+                    format!("unrecoverable erasure pattern for LRC({k}, {l}, {r})").into(),
+                )
             })?;
 
         Ok(Some(build_pruned_matrix_step(

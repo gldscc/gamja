@@ -103,13 +103,13 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
     for v in req.vector_indexes {
         if v.dimension == 0 || v.dimension > MAX_VECTOR_DIMENSION {
             return Err(Error::InvalidArgument(
-                "vector dimension must be within 1..=16384",
+                "vector dimension must be within 1..=16384".into(),
             ));
         }
         let nlist = v.nlist.unwrap_or(16);
         if nlist == 0 || nlist > MAX_VECTOR_NLIST {
             return Err(Error::InvalidArgument(
-                "vector nlist must be within 1..=16384",
+                "vector nlist must be within 1..=16384".into(),
             ));
         }
         vector_indexes.push(VectorIndexSpec {
@@ -129,12 +129,20 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
                 b_millis: 750,
             },
             "splade" | "dot" | "dot_product" => SparseMetric::DotProduct,
-            _ => return Err(Error::InvalidArgument("unsupported sparse index metric")),
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "unsupported sparse index metric".into(),
+                ));
+            }
         };
         let tokenizer = match s.tokenizer.as_deref() {
             None | Some("standard") => SparseTokenizerMode::UnicodeWordCjk2Gram,
             Some("whitespace") => SparseTokenizerMode::PreTokenizedSparse,
-            Some(_) => return Err(Error::InvalidArgument("unsupported sparse tokenizer")),
+            Some(_) => {
+                return Err(Error::InvalidArgument(
+                    "unsupported sparse tokenizer".into(),
+                ));
+            }
         };
         sparse_indexes.push(SparseIndexSpec {
             name: s.name,
@@ -150,7 +158,11 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
             "integer" | "float" | "numeric" => PayloadFieldType::Numeric,
             "bool" => PayloadFieldType::Bool,
             "tags" | "tagset" => PayloadFieldType::TagSet,
-            _ => return Err(Error::InvalidArgument("unsupported payload field_type")),
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "unsupported payload field_type".into(),
+                ));
+            }
         };
         payload_indexes.push(PayloadIndexSpec {
             name: p.name,
@@ -162,13 +174,17 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
     for mv in req.multi_vector_indexes {
         if mv.dimensions == 0 || mv.dimensions > MAX_MULTI_VECTOR_DIMENSION {
             return Err(Error::InvalidArgument(
-                "multi-vector dimensions must be within 1..=4096",
+                "multi-vector dimensions must be within 1..=4096".into(),
             ));
         }
         let metric = match mv.metric.to_ascii_lowercase().as_str() {
             "maxsim_cosine" | "cosine" => DistanceMetric::Cosine,
             "maxsim_dot" | "dot" => DistanceMetric::Dot,
-            _ => return Err(Error::InvalidArgument("unsupported multi-vector metric")),
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "unsupported multi-vector metric".into(),
+                ));
+            }
         };
         let compression = match mv.compression.as_deref() {
             None => QuantizationKind::RaBitQ4,
@@ -186,7 +202,7 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
     let wcu = req.write_capacity_units.unwrap_or(0);
     if rcu > 1_000_000 || wcu > 1_000_000 {
         return Err(Error::InvalidArgument(
-            "provisioned capacity exceeds 1,000,000 units",
+            "provisioned capacity exceeds 1,000,000 units".into(),
         ));
     }
     let schema = TableSchema {
@@ -219,7 +235,7 @@ fn parse_attr_type(kind: &str) -> Result<AttributeType> {
         "N" | "NUMBER" => Ok(AttributeType::Number),
         "B" | "BINARY" => Ok(AttributeType::Binary),
         _ => Err(Error::InvalidArgument(
-            "key attribute kind must be 'S', 'N', or 'B'",
+            "key attribute kind must be 'S', 'N', or 'B'".into(),
         )),
     }
 }
@@ -229,7 +245,7 @@ fn parse_distance_metric(raw: &str) -> Result<DistanceMetric> {
         "cosine" => Ok(DistanceMetric::Cosine),
         "l2" => Ok(DistanceMetric::L2),
         "dot" => Ok(DistanceMetric::Dot),
-        _ => Err(Error::InvalidArgument("unsupported distance metric")),
+        _ => Err(Error::InvalidArgument("unsupported distance metric".into())),
     }
 }
 
@@ -239,7 +255,9 @@ fn parse_quantization(raw: &str) -> Result<QuantizationKind> {
         "f32" | "float32" => Ok(QuantizationKind::Float32),
         "f16" | "float16" => Ok(QuantizationKind::Float16),
         "int8" | "int8scalar" => Ok(QuantizationKind::Int8Scalar),
-        _ => Err(Error::InvalidArgument("unsupported vector quantization")),
+        _ => Err(Error::InvalidArgument(
+            "unsupported vector quantization".into(),
+        )),
     }
 }
 

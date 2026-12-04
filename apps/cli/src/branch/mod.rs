@@ -63,7 +63,7 @@ pub fn run(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> R
         "diff" => cmd_diff(conn, &rest, effective_fmt),
         "merge" => cmd_merge(conn, &rest, effective_fmt),
         "delete" => cmd_delete(conn, &rest, effective_fmt),
-        _ => Err(Error::InvalidArgument(BRANCH_USAGE)),
+        _ => Err(Error::InvalidArgument(BRANCH_USAGE.into())),
     }
 }
 
@@ -91,14 +91,14 @@ fn cmd_create(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
             other if !other.starts_with('-') && branch_id.is_none() => {
                 branch_id = Some(other.to_owned());
             }
-            _ => return Err(Error::InvalidArgument(BRANCH_USAGE)),
+            _ => return Err(Error::InvalidArgument(BRANCH_USAGE.into())),
         }
     }
-    let branch_id = BranchId::parse(
-        branch_id.ok_or(Error::InvalidArgument("branch create requires <branch-id>"))?,
-    )?;
+    let branch_id = BranchId::parse(branch_id.ok_or(Error::InvalidArgument(
+        "branch create requires <branch-id>".into(),
+    ))?)?;
     let scope = parse_scope(scope_raw.as_deref().ok_or(Error::InvalidArgument(
-        "branch create requires --scope <kind>:<target>",
+        "branch create requires --scope <kind>:<target>".into(),
     ))?)?;
     let parent_branch = parent_branch.map(BranchId::parse).transpose()?;
     let as_of = as_of_raw.as_deref().map(parse_as_of).transpose()?;
@@ -139,7 +139,7 @@ fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
         }
         match flag {
             "--scope" => scope_raw = Some(cursor.next_string("--scope requires <kind>:<target>")?),
-            _ => return Err(Error::InvalidArgument(BRANCH_USAGE)),
+            _ => return Err(Error::InvalidArgument(BRANCH_USAGE.into())),
         }
     }
     let scope = scope_raw.as_deref().map(parse_scope).transpose()?;
@@ -195,15 +195,15 @@ fn cmd_diff(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
                 } else if target.is_none() {
                     target = Some(other.to_owned());
                 } else {
-                    return Err(Error::InvalidArgument(BRANCH_USAGE));
+                    return Err(Error::InvalidArgument(BRANCH_USAGE.into()));
                 }
             }
-            _ => return Err(Error::InvalidArgument(BRANCH_USAGE)),
+            _ => return Err(Error::InvalidArgument(BRANCH_USAGE.into())),
         }
     }
     let req = DiffBranchReq {
         source_branch: BranchId::parse(source.ok_or(Error::InvalidArgument(
-            "branch diff requires --source <branch>",
+            "branch diff requires --source <branch>".into(),
         ))?)?,
         target_branch: match target {
             Some(t) => BranchId::parse(t)?,
@@ -270,15 +270,15 @@ fn cmd_merge(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) ->
                 } else if target.is_none() {
                     target = Some(other.to_owned());
                 } else {
-                    return Err(Error::InvalidArgument(BRANCH_USAGE));
+                    return Err(Error::InvalidArgument(BRANCH_USAGE.into()));
                 }
             }
-            _ => return Err(Error::InvalidArgument(BRANCH_USAGE)),
+            _ => return Err(Error::InvalidArgument(BRANCH_USAGE.into())),
         }
     }
     let req = MergeBranchReq {
         source_branch: BranchId::parse(source.ok_or(Error::InvalidArgument(
-            "branch merge requires --source <branch>",
+            "branch merge requires --source <branch>".into(),
         ))?)?,
         target_branch: match target {
             Some(t) => BranchId::parse(t)?,
@@ -323,13 +323,13 @@ fn cmd_delete(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
         if !flag.starts_with('-') && branch_id.is_none() {
             branch_id = Some(flag.to_owned());
         } else {
-            return Err(Error::InvalidArgument(BRANCH_USAGE));
+            return Err(Error::InvalidArgument(BRANCH_USAGE.into()));
         }
     }
     let req = DeleteBranchReq {
-        branch_id: BranchId::parse(
-            branch_id.ok_or(Error::InvalidArgument("branch delete requires <branch-id>"))?,
-        )?,
+        branch_id: BranchId::parse(branch_id.ok_or(Error::InvalidArgument(
+            "branch delete requires <branch-id>".into(),
+        ))?)?,
     };
     req.validate()?;
     let out_fmt = if bf.json_flag {
@@ -366,7 +366,7 @@ fn cmd_delete(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
 pub fn parse_scope(raw: &str) -> Result<BranchScope> {
     let trimmed = raw.trim();
     let (kind, target) = trimmed.split_once(':').ok_or(Error::InvalidArgument(
-        "scope must use <bucket|table|volume|namespace>:<target> format",
+        "scope must use <bucket|table|volume|namespace>:<target> format".into(),
     ))?;
     let scope = match kind.trim().to_ascii_lowercase().as_str() {
         "bucket" => BranchScope::Bucket(target.trim().to_owned()),
@@ -375,7 +375,7 @@ pub fn parse_scope(raw: &str) -> Result<BranchScope> {
         "namespace" => BranchScope::Namespace(target.trim().to_owned()),
         _ => {
             return Err(Error::InvalidArgument(
-                "scope kind must be bucket, table, volume, or namespace",
+                "scope kind must be bucket, table, volume, or namespace".into(),
             ));
         }
     };
@@ -389,7 +389,8 @@ pub fn parse_strategy(raw: &str) -> Result<MergeStrategy> {
         "source-wins" | "source_wins" => Ok(MergeStrategy::SourceWins),
         "fail-on-conflict" | "fail_on_conflict" => Ok(MergeStrategy::FailOnConflict),
         _ => Err(Error::InvalidArgument(
-            "invalid merge strategy (expected fast-forward, source-wins, or fail-on-conflict)",
+            "invalid merge strategy (expected fast-forward, source-wins, or fail-on-conflict)"
+                .into(),
         )),
     }
 }

@@ -32,17 +32,6 @@ impl Gateway {
     }
 }
 
-fn error(e: wire::Error) -> Error {
-    match e.status {
-        404 => Error::NotFound,
-        401 | 403 => Error::Unauthorized,
-        400 => Error::InvalidArgument("invalid registry request"),
-        409 | 412 => Error::Conflict("registry reference changed or already exists".into()),
-        413 | 429 => Error::ResourceExhausted("registry metadata budget exhausted".into()),
-        _ => Error::Backend(Box::new(std::io::Error::other(e.message))),
-    }
-}
-
 impl Console {
     /// Construct a standalone registry metadata/console handle backed by `objects` and `records`
     /// without starting an HTTP [`Gateway`] or requiring an HTTP [`Authorizer`](crate::Authorizer).
@@ -81,12 +70,12 @@ impl Console {
             .as_ref()
             .map(|r| r(bytes))
             .transpose()?;
-        f(&state).map_err(error)
+        f(&state).map_err(Error::from)
     }
 }
 fn bounds(after: Option<&str>, limit: usize) -> Result<()> {
     if !(1..=64).contains(&limit) || after.is_some_and(|s| s.len() > 1024) {
-        return Err(Error::InvalidArgument("invalid registry page"));
+        return Err(Error::InvalidArgument("invalid registry page".into()));
     }
     Ok(())
 }
@@ -116,7 +105,7 @@ impl Registry for Console {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"._-/".contains(&b))
         {
-            return Err(Error::InvalidArgument("invalid repository prefix"));
+            return Err(Error::InvalidArgument("invalid repository prefix".into()));
         }
         self.work(64 * 1024, |state| {
             if let Some(after) = after {

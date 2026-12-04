@@ -1,11 +1,10 @@
 #![forbid(unsafe_code)]
-//! Attribute, export ID, and error mapping helpers for [`super::ProjectedFilesAdapter`].
+//! Attribute and export ID helpers for [`super::ProjectedFilesAdapter`].
 
 use crate::{
-    files::{FileAttributes, FileKind, FileTime, FilesError},
+    files::{FileAttributes, FileKind, FileTime},
     unified_view::{ProjectedInode, ProjectedInodeKind, ProjectionId},
 };
-use model::Error;
 
 pub(super) fn to_file_attributes(node: &ProjectedInode) -> FileAttributes {
     let kind = match node.kind {
@@ -68,36 +67,4 @@ pub(super) fn derive_export_id(projection_id: &ProjectionId) -> [u8; 16] {
         out[15] = 1;
     }
     out
-}
-
-/// Map a projection-layer [`model::Error`] into a POSIX [`FilesError`].
-pub fn map_proj_error(error: Error) -> FilesError {
-    match error {
-        Error::Unauthorized => FilesError::Permission,
-        Error::NotFound => FilesError::NotFound,
-        Error::Conflict(message) => {
-            if message.contains("already exists") {
-                FilesError::Exists
-            } else if message.contains("not empty") {
-                FilesError::NotEmpty
-            } else {
-                FilesError::Conflict { message }
-            }
-        }
-        Error::InvalidArgument(message) => map_invalid_proj_error(message),
-        Error::InvalidInput(message) => map_invalid_proj_error(&message),
-        other => FilesError::from(other),
-    }
-}
-
-fn map_invalid_proj_error(message: &str) -> FilesError {
-    if message.contains("not a directory") {
-        FilesError::NotDirectory
-    } else if message.contains("directory inode") {
-        FilesError::IsDirectory
-    } else {
-        FilesError::Invalid {
-            message: message.to_owned(),
-        }
-    }
 }

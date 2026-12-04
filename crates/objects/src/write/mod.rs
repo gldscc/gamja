@@ -5,7 +5,7 @@ use contracts::{BlobPort, NamespacePort};
 
 use model::{Error, ObjectCondition, ObjectInfo, Result};
 
-use crate::{FileObjects, map_error};
+use crate::{FileObjects, object_error};
 
 impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B> {
     pub(crate) fn entry_condition(
@@ -19,12 +19,12 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
             ObjectCondition::Version(version) => {
                 let attributes = self.file_attributes(key).map_err(|error| match error {
                     Error::NotFound => {
-                        Error::Conflict("conditional object no longer exists".to_owned())
+                        Error::Conflict("conditional object no longer exists".into())
                     }
                     other => other,
                 })?;
                 if self.describe(key, &attributes, None, vec![])?.version != version {
-                    return Err(Error::Conflict("shared object version changed".to_owned()));
+                    return Err(Error::Conflict("shared object version changed".into()));
                 }
                 EntryCondition::Version {
                     inode: attributes.inode,
@@ -48,7 +48,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
         let (attributes, hash) = self
             .filesystem
             .replace_object(parent, name, input, condition, metadata)
-            .map_err(map_error)?;
+            .map_err(object_error)?;
         self.describe(key, &attributes, Some(hash), metadata.to_vec())
     }
 
@@ -61,20 +61,20 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
             {
                 return Ok(());
             }
-            Err(error) => return Err(map_error(error)),
+            Err(error) => return Err(object_error(error)),
         };
-        let attributes = self.filesystem.getattr(inode).map_err(map_error)?;
+        let attributes = self.filesystem.getattr(inode).map_err(object_error)?;
         if attributes.kind != FileKind::File {
             return Err(Error::NotFound);
         }
         let expected = match condition {
             ObjectCondition::Missing => {
-                return Err(Error::Conflict("object already exists".to_owned()));
+                return Err(Error::Conflict("object already exists".into()));
             }
             ObjectCondition::Version(version)
                 if self.describe(key, &attributes, None, vec![])?.version != version =>
             {
-                return Err(Error::Conflict("shared object version changed".to_owned()));
+                return Err(Error::Conflict("shared object version changed".into()));
             }
             _ => EntryCondition::Version {
                 inode: attributes.inode,
@@ -84,6 +84,6 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
         };
         self.filesystem
             .remove_object(parent, name, expected)
-            .map_err(map_error)
+            .map_err(object_error)
     }
 }

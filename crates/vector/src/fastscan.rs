@@ -36,7 +36,7 @@ impl FastScanBlock32 {
     pub fn new(padded_dim: usize) -> Result<Self> {
         if padded_dim < 2 || !padded_dim.is_multiple_of(2) {
             return Err(Error::InvalidArgument(
-                "FastScanBlock32 requires even padded_dim >= 2",
+                "FastScanBlock32 requires even padded_dim >= 2".into(),
             ));
         }
         Ok(Self {
@@ -72,7 +72,7 @@ impl FastScanBlock32 {
     pub fn copy_from_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         if bytes.len() != Self::block_bytes(self.padded_dim) {
             return Err(Error::InvalidArgument(
-                "FastScanBlock32 source bytes length mismatch",
+                "FastScanBlock32 source bytes length mismatch".into(),
             ));
         }
         let (chunks, _) = bytes.as_chunks::<FASTSCAN_BLOCK_LANES>();
@@ -104,23 +104,23 @@ impl FastScanBlock32 {
     ) -> Result<()> {
         if padded_dim < 2 || !padded_dim.is_multiple_of(2) {
             return Err(Error::InvalidArgument(
-                "FastScanBlock32 requires even padded_dim >= 2",
+                "FastScanBlock32 requires even padded_dim >= 2".into(),
             ));
         }
         if count > FASTSCAN_BLOCK_LANES {
             return Err(Error::InvalidArgument(
-                "FastScanBlock32 count exceeds 32 lanes",
+                "FastScanBlock32 count exceeds 32 lanes".into(),
             ));
         }
         let code_bytes = padded_dim / 2;
         if codes_flat.len() != count * code_bytes {
             return Err(Error::InvalidArgument(
-                "FastScanBlock32 source codes length mismatch",
+                "FastScanBlock32 source codes length mismatch".into(),
             ));
         }
         if dst_blocks.len() != code_bytes {
             return Err(Error::InvalidArgument(
-                "FastScanBlock32 destination buffer length mismatch",
+                "FastScanBlock32 destination buffer length mismatch".into(),
             ));
         }
         dst_blocks.fill(AlignedBlock32::default());
@@ -197,12 +197,14 @@ pub(crate) fn pack_vector_into_blocks(
     per_vec_code: &[u8],
 ) -> Result<()> {
     if lane >= FASTSCAN_BLOCK_LANES {
-        return Err(Error::InvalidArgument("FastScanBlock32 lane out of bounds"));
+        return Err(Error::InvalidArgument(
+            "FastScanBlock32 lane out of bounds".into(),
+        ));
     }
     let code_bytes = padded_dim / 2;
     if per_vec_code.len() != code_bytes || dst_blocks.len() != code_bytes {
         return Err(Error::InvalidArgument(
-            "FastScanBlock32 pack buffer length mismatch",
+            "FastScanBlock32 pack buffer length mismatch".into(),
         ));
     }
     for (dst, &byte) in dst_blocks.iter_mut().zip(per_vec_code.iter()) {
@@ -236,7 +238,7 @@ impl QueryLut4 {
     pub fn build_into(rotated_query: &[f32], out: &mut Self) -> Result<()> {
         if rotated_query.len() < 2 || !rotated_query.len().is_multiple_of(2) {
             return Err(Error::InvalidArgument(
-                "QueryLut4 requires even rotated_query length >= 2",
+                "QueryLut4 requires even rotated_query length >= 2".into(),
             ));
         }
         out.padded_dim = rotated_query.len();

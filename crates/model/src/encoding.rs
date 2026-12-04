@@ -130,10 +130,10 @@ pub fn percent_decode_bytes(raw: &[u8]) -> Vec<u8> {
 
 fn percent_decode_utf8_with(raw: &str, plus_as_space: bool) -> Result<String> {
     let decoded = percent_decode_inner(raw.as_bytes(), plus_as_space, |_| {
-        Err(Error::InvalidArgument("invalid percent-encoding"))
+        Err(Error::InvalidArgument("invalid percent-encoding".into()))
     })?;
     String::from_utf8(decoded)
-        .map_err(|_| Error::InvalidArgument("invalid UTF-8 in URL path/query"))
+        .map_err(|_| Error::InvalidArgument("invalid UTF-8 in URL path/query".into()))
 }
 
 /// Strict URL/path percent-decoding into UTF-8: preserves `+` literally and rejects

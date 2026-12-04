@@ -148,7 +148,7 @@ impl AuthConfigBackend for InMemoryAuthConfigBackend {
     fn rotate_scim_token(&self) -> AuthConfigFuture<'_, ScimRotateTokenResp> {
         let res = (|| {
             let mut raw = Zeroizing::new([0u8; 32]);
-            getrandom::fill(raw.as_mut()).map_err(|e| Error::Backend(Box::new(e)))?;
+            getrandom::fill(raw.as_mut()).map_err(Error::backend)?;
             let mut tok = Zeroizing::new(String::with_capacity(69));
             tok.push_str("scim_");
             for b in raw.iter() {
@@ -473,7 +473,7 @@ fn build_config_from_authority(
 
 fn validate_metadata_url(raw: &str, allow_http: bool) -> Result<()> {
     let parsed = url::Url::parse(raw)
-        .map_err(|_| Error::InvalidArgument("invalid SAML idp_metadata_url"))?;
+        .map_err(|_| Error::InvalidArgument("invalid SAML idp_metadata_url".into()))?;
     let is_https = parsed.scheme() == "https";
     let is_loopback_http = allow_http
         && parsed.scheme() == "http"
@@ -482,7 +482,7 @@ fn validate_metadata_url(raw: &str, allow_http: bool) -> Result<()> {
             .is_some_and(|h| h == "localhost" || h == "127.0.0.1" || h == "::1");
     if !is_https && !is_loopback_http {
         return Err(Error::InvalidArgument(
-            "SAML idp_metadata_url requires https:// (or loopback http:// in dev)",
+            "SAML idp_metadata_url requires https:// (or loopback http:// in dev)".into(),
         ));
     }
     Ok(())

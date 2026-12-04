@@ -22,7 +22,7 @@ impl Runtime {
         crate::objects::journal::validate_key(key)?;
         if dataset == crate::SYSTEM_DATASET {
             return Err(Error::InvalidArgument(
-                "dataset is reserved for protocol state",
+                "dataset is reserved for protocol state".into(),
             ));
         }
         Ok(Footprint::Single([volume::journal::approval::Access {
@@ -46,7 +46,7 @@ impl Runtime {
         crate::objects::journal::validate_key(second)?;
         if dataset == crate::SYSTEM_DATASET {
             return Err(Error::InvalidArgument(
-                "dataset is reserved for protocol state",
+                "dataset is reserved for protocol state".into(),
             ));
         }
         let a = volume::journal::approval::Access {

@@ -78,7 +78,7 @@ pub(super) fn parse_args(
         "list" => parse_list(conn, &rest, effective_fmt)?,
         "status" => parse_id_command(conn, &rest, effective_fmt, true)?,
         "delete" => parse_id_command(conn, &rest, effective_fmt, false)?,
-        _ => return Err(Error::InvalidArgument(RAG_USAGE)),
+        _ => return Err(Error::InvalidArgument(RAG_USAGE.into())),
     };
     Ok(Some(cmd))
 }
@@ -151,16 +151,18 @@ fn parse_create(
             other if !other.starts_with('-') && id_raw.is_none() => {
                 id_raw = Some(other.to_owned());
             }
-            _ => return Err(Error::InvalidArgument(RAG_USAGE)),
+            _ => return Err(Error::InvalidArgument(RAG_USAGE.into())),
         }
     }
 
-    let policy_id = id_raw.ok_or(Error::InvalidArgument("rag create requires --id <id>"))?;
+    let policy_id = id_raw.ok_or(Error::InvalidArgument(
+        "rag create requires --id <id>".into(),
+    ))?;
     let source_bucket = bucket_raw.ok_or(Error::InvalidArgument(
-        "rag create requires --bucket <bucket>",
+        "rag create requires --bucket <bucket>".into(),
     ))?;
     let target_table = table_raw.ok_or(Error::InvalidArgument(
-        "rag create requires --table <table>",
+        "rag create requires --table <table>".into(),
     ))?;
 
     let dense_embed = match (embed_url, embed_model) {
@@ -173,12 +175,12 @@ fn parse_create(
         }),
         (Some(_), None) => {
             return Err(Error::InvalidArgument(
-                "rag create with --embed-url requires --embed-model <model>",
+                "rag create with --embed-url requires --embed-model <model>".into(),
             ));
         }
         (None, Some(_)) => {
             return Err(Error::InvalidArgument(
-                "rag create with --embed-model requires --embed-url <url>",
+                "rag create with --embed-model requires --embed-url <url>".into(),
             ));
         }
         (None, None) => None,
@@ -223,7 +225,7 @@ fn parse_list(
         }
         match flag {
             "--bucket" => bucket = Some(cursor.next_string("--bucket requires a bucket name")?),
-            _ => return Err(Error::InvalidArgument(RAG_USAGE)),
+            _ => return Err(Error::InvalidArgument(RAG_USAGE.into())),
         }
     }
 
@@ -254,7 +256,7 @@ fn parse_id_command(
             other if !other.starts_with('-') && id_raw.is_none() => {
                 id_raw = Some(other.to_owned());
             }
-            _ => return Err(Error::InvalidArgument(RAG_USAGE)),
+            _ => return Err(Error::InvalidArgument(RAG_USAGE.into())),
         }
     }
 
@@ -263,7 +265,7 @@ fn parse_id_command(
     } else {
         "rag delete requires <id>"
     };
-    let policy_id = id_raw.ok_or(Error::InvalidArgument(missing_err))?;
+    let policy_id = id_raw.ok_or(Error::InvalidArgument(missing_err.into()))?;
     validate_policy_id(&policy_id)?;
 
     let format = effective_format(&bf, format);
@@ -288,7 +290,7 @@ fn validate_policy_id(id: &str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
-        return Err(Error::InvalidArgument("invalid Auto-RAG policy_id"));
+        return Err(Error::InvalidArgument("invalid Auto-RAG policy_id".into()));
     }
     Ok(())
 }

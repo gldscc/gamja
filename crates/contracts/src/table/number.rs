@@ -43,7 +43,7 @@ impl CanonicalNumber {
     pub(crate) fn parse(raw: &str) -> Result<Self> {
         if raw.is_empty() || raw.len() > MAX_NUMBER_STR_BYTES || !raw.is_ascii() {
             return Err(Error::InvalidArgument(
-                "number must be 1..=128 ASCII characters",
+                "number must be 1..=128 ASCII characters".into(),
             ));
         }
         let bytes = raw.as_bytes();
@@ -65,26 +65,28 @@ impl CanonicalNumber {
             None => (rest, None),
         };
         if mantissa.is_empty() {
-            return Err(Error::InvalidArgument("invalid decimal mantissa"));
+            return Err(Error::InvalidArgument("invalid decimal mantissa".into()));
         }
         let (int_part, frac_part) = match mantissa.find('.') {
             Some(pos) => (&mantissa[..pos], Some(&mantissa[pos + 1..])),
             None => (mantissa, None),
         };
         if int_part.is_empty() && frac_part.is_none_or(str::is_empty) {
-            return Err(Error::InvalidArgument("decimal mantissa lacks digits"));
+            return Err(Error::InvalidArgument(
+                "decimal mantissa lacks digits".into(),
+            ));
         }
         if !int_part.bytes().all(|b| b.is_ascii_digit())
             || frac_part.is_some_and(|f| !f.bytes().all(|b| b.is_ascii_digit()))
         {
             return Err(Error::InvalidArgument(
-                "decimal mantissa contains non-digits",
+                "decimal mantissa contains non-digits".into(),
             ));
         }
         let explicit_exp: i32 = match exp_part {
             Some(exp) => exp
                 .parse::<i32>()
-                .map_err(|_| Error::InvalidArgument("invalid decimal exponent"))?,
+                .map_err(|_| Error::InvalidArgument("invalid decimal exponent".into()))?,
             None => 0,
         };
 
@@ -112,7 +114,9 @@ impl CanonicalNumber {
         let exponent = explicit_exp
             .checked_add(shift)
             .filter(|e| (-MAX_NUMBER_EXPONENT..=MAX_NUMBER_EXPONENT).contains(e))
-            .ok_or(Error::InvalidArgument("decimal exponent out of bounds"))?;
+            .ok_or(Error::InvalidArgument(
+                "decimal exponent out of bounds".into(),
+            ))?;
         Ok(Self {
             negative,
             exponent,

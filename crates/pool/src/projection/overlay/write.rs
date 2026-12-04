@@ -6,6 +6,7 @@ use super::{MAX_MERGED_SCAN, decode_inode_id};
 use crate::{branch::BranchOverlayView, projection::keys};
 use contracts::{
     BlobPort, OperationAllocator,
+    files::FilesError,
     unified_view::{
         ProjectedChunkSpan, ProjectedInode, ProjectedInodeKind, ProjectionId, ProjectionMode,
         ProjectionRef, encode_receipt_span_bytes, validate_entry_name,
@@ -46,15 +47,15 @@ pub(in crate::projection) fn write_file_overlay(
     let raw = view.get(&ikey)?.ok_or(Error::NotFound)?;
     let mut inode = keys::decode_inode(&raw)?;
     if inode.kind != ProjectedInodeKind::File {
-        return Err(Error::InvalidArgument("cannot write to directory inode"));
+        return Err(FilesError::IsDirectory.into());
     }
     if data.is_empty() {
         return Ok(0);
     }
     let write_len = data.len() as u64;
-    let write_end = offset
-        .checked_add(write_len)
-        .ok_or(Error::InvalidArgument("projected write offset overflow"))?;
+    let write_end = offset.checked_add(write_len).ok_or(Error::InvalidArgument(
+        "projected write offset overflow".into(),
+    ))?;
 
     let receipt = prepare_and_commit_blob(ctx.blob, ctx.allocator, record, inode_id, data)?;
     let new_span = ProjectedChunkSpan::from_receipt(offset, write_len, &receipt);
@@ -82,18 +83,11 @@ pub(in crate::projection) fn create_entry_overlay(
     validate_entry_name(name)?;
     let branch_id = require_cow_branch(&record.mode)?;
     let view = BranchOverlayView::open(Arc::clone(store), branch_id, None)?;
-    let parent = load_dir_inode(
-        &view,
-        &record.projection_id,
-        parent_inode,
-        "parent inode is not a directory",
-    )?;
+    let parent = load_dir_inode(&view, &record.projection_id, parent_inode)?;
 
     let dkey = keys::proj_dentry_key(&record.projection_id, parent_inode, name)?;
     if view.get(&dkey)?.is_some() {
-        return Err(Error::Conflict(format!(
-            "projected entry '{name}' already exists"
-        )));
+        return Err(FilesError::Exists.into());
     }
 
     let nkey = keys::proj_next_inode_key(&record.projection_id);
@@ -139,25 +133,20 @@ pub(in crate::projection) fn unlink_entry_overlay(
     validate_entry_name(name)?;
     let branch_id = require_cow_branch(&record.mode)?;
     let view = BranchOverlayView::open(Arc::clone(store), branch_id, None)?;
-    load_dir_inode(
-        &view,
-        &record.projection_id,
-        parent_inode,
-        "parent inode is not a directory",
-    )?;
+    load_dir_inode(&view, &record.projection_id, parent_inode)?;
 
     let dkey = keys::proj_dentry_key(&record.projection_id, parent_inode, name)?;
     let child_raw = view.get(&dkey)?.ok_or(Error::NotFound)?;
     let child_id = decode_inode_id(&child_raw)?;
     if child_id == 1 {
-        return Err(Error::InvalidArgument("cannot unlink root inode"));
+        return Err(Error::InvalidArgument("cannot unlink root inode".into()));
     }
     let ikey = keys::proj_inode_key(&record.projection_id, child_id);
     let child = keys::decode_inode(&view.get(&ikey)?.ok_or(Error::NotFound)?)?;
     if child.kind == ProjectedInodeKind::Directory {
         let dir_prefix = keys::proj_dentry_prefix(&record.projection_id, child_id);
         if !view.scan_merged(&dir_prefix, None, 1)?.is_empty() {
-            return Err(Error::Conflict("directory is not empty".into()));
+            return Err(FilesError::NotEmpty.into());
         }
     }
 
@@ -189,18 +178,8 @@ pub(in crate::projection) fn rename_entry_overlay(
     let branch_id = require_cow_branch(&record.mode)?;
     let view = BranchOverlayView::open(Arc::clone(store), branch_id, None)?;
 
-    load_dir_inode(
-        &view,
-        &record.projection_id,
-        src_parent,
-        "source parent is not a directory",
-    )?;
-    let dst_parent_inode = load_dir_inode(
-        &view,
-        &record.projection_id,
-        dst_parent,
-        "target parent is not a directory",
-    )?;
+    load_dir_inode(&view, &record.projection_id, src_parent)?;
+    let dst_parent_inode = load_dir_inode(&view, &record.projection_id, dst_parent)?;
 
     let src_dkey = keys::proj_dentry_key(&record.projection_id, src_parent, src_name)?;
     let src_id = decode_inode_id(&view.get(&src_dkey)?.ok_or(Error::NotFound)?)?;
@@ -215,7 +194,7 @@ pub(in crate::projection) fn rename_entry_overlay(
         && is_descendant_of(&view, &record.projection_id, dst_parent, src_id)?
     {
         return Err(Error::InvalidArgument(
-            "cannot move directory into its own descendant",
+            "cannot move directory into its own descendant".into(),
         ));
     }
 
@@ -226,15 +205,21 @@ pub(in crate::projection) fn rename_entry_overlay(
         let existing_id = decode_inode_id(&existing_raw)?;
         let existing_ikey = keys::proj_inode_key(&record.projection_id, existing_id);
         let existing = keys::decode_inode(&view.get(&existing_ikey)?.ok_or(Error::NotFound)?)?;
-        if existing.kind != src_inode.kind {
-            return Err(Error::InvalidArgument(
-                "cannot replace entry of different file kind",
-            ));
+        match (src_inode.kind, existing.kind) {
+            // rename(2): a non-directory cannot replace a directory (EISDIR) and a
+            // directory cannot replace a non-directory (ENOTDIR).
+            (ProjectedInodeKind::File, ProjectedInodeKind::Directory) => {
+                return Err(FilesError::IsDirectory.into());
+            }
+            (ProjectedInodeKind::Directory, ProjectedInodeKind::File) => {
+                return Err(FilesError::NotDirectory.into());
+            }
+            _ => {}
         }
         if existing.kind == ProjectedInodeKind::Directory {
             let dir_prefix = keys::proj_dentry_prefix(&record.projection_id, existing_id);
             if !view.scan_merged(&dir_prefix, None, 1)?.is_empty() {
-                return Err(Error::Conflict("target directory is not empty".into()));
+                return Err(FilesError::NotEmpty.into());
             }
         }
         replaced_receipts = collect_all_overlay_keys(
@@ -275,14 +260,13 @@ fn load_dir_inode(
     view: &BranchOverlayView,
     projection_id: &ProjectionId,
     inode_id: u64,
-    not_dir_msg: &'static str,
 ) -> Result<ProjectedInode> {
     let raw = view
         .get(&keys::proj_inode_key(projection_id, inode_id))?
         .ok_or(Error::NotFound)?;
     let inode = keys::decode_inode(&raw)?;
     if inode.kind != ProjectedInodeKind::Directory {
-        return Err(Error::InvalidArgument(not_dir_msg));
+        return Err(FilesError::NotDirectory.into());
     }
     Ok(inode)
 }
@@ -315,7 +299,9 @@ pub(super) fn splice_spans(
     let w_start = new_span.logical_offset;
     let w_end = w_start
         .checked_add(new_span.length)
-        .ok_or(Error::InvalidArgument("projected span offset overflow"))?;
+        .ok_or(Error::InvalidArgument(
+            "projected span offset overflow".into(),
+        ))?;
     let mut out = Vec::with_capacity(existing.len() + 2);
     let mut inserted = false;
 

@@ -20,8 +20,8 @@ use branch::{
 use contracts::{
     branch::BranchSelector,
     table::{
-        DeleteItemReq, DeleteItemResp, Item, PutItemReq, PutItemResp, TABLE_KEY_PREFIX,
-        TableBranchContext, TableId, TableKey, UpdateItemReq, UpdateItemResp,
+        ConditionCheck, DeleteItemReq, DeleteItemResp, Item, PutItemReq, PutItemResp,
+        TABLE_KEY_PREFIX, TableBranchContext, TableId, TableKey, UpdateItemReq, UpdateItemResp,
     },
 };
 use model::{Error, Result};
@@ -81,7 +81,7 @@ impl TableEngine {
         key: &TableKey,
         sel: &BranchSelector,
         cond: Option<&CompiledCondition<'_>>,
-        cond_failure_msg: &str,
+        cond_check: ConditionCheck,
         mut apply: impl FnMut(&mut Transaction<'_>, Option<&Item>) -> Result<T>,
     ) -> Result<T> {
         let _guard = self.lock_write_shard(table_id);
@@ -96,7 +96,7 @@ impl TableEngine {
                 Some(raw) => Some(decode_row_in_tx(tx, &view.chain, view.as_of_gen, &raw)?),
                 None => None,
             };
-            check_condition(cond, old_item.as_ref(), cond_failure_msg)?;
+            check_condition(cond, old_item.as_ref(), cond_check)?;
             apply(tx, old_item.as_ref())
         })?;
         self.record_write(table_id);
@@ -123,7 +123,7 @@ impl TableEngine {
         if is_main_latest_selector(selector) {
             return self.put_item_impl(req);
         }
-        let sel = selector.ok_or(Error::InvalidArgument("missing selector"))?;
+        let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
         let branch_id = require_writable_branch(sel)?;
         let PreparedPut { schema, key, cond } = self.prepare_put_item(req)?;
 
@@ -132,7 +132,7 @@ impl TableEngine {
             &key,
             sel,
             cond.as_ref(),
-            "conditional put check failed",
+            ConditionCheck::Put,
             |tx, old_item| {
                 apply_branch_transition(tx, &branch_id, &schema, &key, old_item, Some(&req.item))?;
                 compute_put_delete_return(req.return_values, old_item, Some(&req.item))
@@ -163,7 +163,7 @@ impl TableEngine {
         if is_main_latest_selector(selector) {
             return self.update_item_impl(req);
         }
-        let sel = selector.ok_or(Error::InvalidArgument("missing selector"))?;
+        let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
         let branch_id = require_writable_branch(sel)?;
         let PreparedUpdate {
             schema,
@@ -176,7 +176,7 @@ impl TableEngine {
             &req.key,
             sel,
             cond.as_ref(),
-            "conditional update check failed",
+            ConditionCheck::Update,
             |tx, old_item| {
                 let (new_item, returned) = compiled_update.apply(
                     old_item,
@@ -220,7 +220,7 @@ impl TableEngine {
         if is_main_latest_selector(selector) {
             return self.delete_item_impl(req);
         }
-        let sel = selector.ok_or(Error::InvalidArgument("missing selector"))?;
+        let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
         let branch_id = require_writable_branch(sel)?;
         let PreparedDelete { schema, cond } = self.prepare_delete_item(req)?;
 
@@ -229,7 +229,7 @@ impl TableEngine {
             &req.key,
             sel,
             cond.as_ref(),
-            "conditional delete check failed",
+            ConditionCheck::Delete,
             |tx, old_item| {
                 if old_item.is_some() {
                     apply_branch_transition(tx, &branch_id, &schema, &req.key, old_item, None)?;

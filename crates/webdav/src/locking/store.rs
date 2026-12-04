@@ -60,9 +60,11 @@ pub(super) fn mutation(key: String, value: Option<Vec<u8>>) -> contracts::StateM
 }
 
 pub(super) fn encode(v: &impl Serialize) -> Result<Vec<u8>> {
-    let b = serde_json::to_vec(v).map_err(|e| Error::Backend(Box::new(e)))?;
+    let b = serde_json::to_vec(v).map_err(Error::backend)?;
     if b.len() > 48 * 1024 {
-        return Err(Error::InvalidArgument("DAV lock record exceeds bound"));
+        return Err(Error::InvalidArgument(
+            "DAV lock record exceeds bound".into(),
+        ));
     }
     Ok(b)
 }
@@ -132,9 +134,9 @@ impl Locks {
     pub(super) fn key(&self, token: &str) -> Result<String> {
         let id = token
             .strip_prefix("urn:uuid:")
-            .ok_or(Error::InvalidArgument("invalid DAV lock token"))?;
+            .ok_or(Error::InvalidArgument("invalid DAV lock token".into()))?;
         if id.len() != 36 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
-            return Err(Error::InvalidArgument("invalid DAV lock token"));
+            return Err(Error::InvalidArgument("invalid DAV lock token".into()));
         }
         Ok(format!("{}{id}", self.prefix()))
     }

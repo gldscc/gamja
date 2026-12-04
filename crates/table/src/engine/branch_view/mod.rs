@@ -8,8 +8,7 @@ pub(crate) use tx::{
 
 use crate::{
     engine::codec::{
-        ROW_TAG_CHUNKED, ROW_TAG_INLINE, ROW_TAG_OVERFLOW, corrupt, decode_item_bytes,
-        parse_overflow_ptr,
+        ROW_TAG_CHUNKED, ROW_TAG_INLINE, ROW_TAG_OVERFLOW, decode_item_bytes, parse_overflow_ptr,
     },
     keys,
 };
@@ -19,6 +18,7 @@ use contracts::{
     branch::{BranchSelector, MAIN_BRANCH},
     table::{Item, TableBranchContext, TableId},
 };
+use model::Error;
 use model::Result;
 use volume::Snapshot;
 
@@ -78,7 +78,7 @@ pub(super) fn decode_branch_row<C: ?Sized>(
 ) -> Result<Item> {
     let (&tag, rest) = raw
         .split_first()
-        .ok_or_else(|| corrupt("empty stored branch row"))?;
+        .ok_or_else(|| Error::corruption("empty stored branch row"))?;
     match tag {
         ROW_TAG_INLINE => decode_item_bytes(rest),
         ROW_TAG_OVERFLOW => {
@@ -88,7 +88,7 @@ pub(super) fn decode_branch_row<C: ?Sized>(
             decode_item_bytes(&buf)
         }
         ROW_TAG_CHUNKED => decode_chunked_branch_row(ctx, rest, &mut get_chunk),
-        _ => Err(corrupt("unknown stored branch row tag")),
+        _ => Err(Error::corruption("unknown stored branch row tag")),
     }
 }
 
@@ -98,7 +98,7 @@ fn decode_chunked_branch_row<C: ?Sized>(
     get_chunk: &mut impl FnMut(&mut C, &[u8]) -> Result<Option<Bytes>>,
 ) -> Result<Item> {
     if rest.len() < 48 {
-        return Err(corrupt("invalid chunked branch row pointer"));
+        return Err(Error::corruption("invalid chunked branch row pointer"));
     }
     let table_id = TableId(model::binary::read_u64_be(&rest[..8])?);
     let total_len = model::binary::read_u32_be(&rest[8..12])? as usize;
@@ -108,11 +108,12 @@ fn decode_chunked_branch_row<C: ?Sized>(
     let mut buf = Vec::with_capacity(total_len);
     for idx in 0..chunk_count {
         let ckey = branch_blob_chunk_key(table_id, &key_hash, idx)?;
-        let chunk = get_chunk(ctx, &ckey)?.ok_or_else(|| corrupt("missing branch blob chunk"))?;
+        let chunk =
+            get_chunk(ctx, &ckey)?.ok_or_else(|| Error::corruption("missing branch blob chunk"))?;
         buf.extend_from_slice(&chunk);
     }
     if buf.len() != total_len {
-        return Err(corrupt("branch chunked row length mismatch"));
+        return Err(Error::corruption("branch chunked row length mismatch"));
     }
     decode_item_bytes(&buf)
 }

@@ -28,7 +28,7 @@ pub(in crate::server) async fn split(
     let state_c = Arc::clone(state);
     work::run_message(prepared, move || {
         let Some(services) = &state_c.services.data.table else {
-            return Err(Error::InvalidArgument("unknown RPC service path"));
+            return Err(Error::InvalidArgument("unknown RPC service path".into()));
         };
         dispatch_split(services, &bytes, &state_c.rpc_metrics)
     })
@@ -36,10 +36,9 @@ pub(in crate::server) async fn split(
 }
 
 fn dispatch_split(services: &TableServices, bytes: &[u8], metrics: &RpcMetrics) -> Result<Vec<u8>> {
-    let split = services
-        .split
-        .as_ref()
-        .ok_or(Error::InvalidArgument("table split service is not mounted"))?;
+    let split = services.split.as_ref().ok_or(Error::InvalidArgument(
+        "table split service is not mounted".into(),
+    ))?;
     let req = table_wire::decode_split_request(bytes)?;
     let start = Instant::now();
     let (is_seal, res) = match req {

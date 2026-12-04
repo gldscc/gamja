@@ -33,7 +33,9 @@ impl OperationRecord {
 
     pub(crate) fn check_request(&self, request: &UploadRequest) -> Result<()> {
         if &self.request != request {
-            return Err(conflict("operation ID was used with a different request"));
+            return Err(Error::conflict(
+                "operation ID was used with a different request",
+            ));
         }
         Ok(())
     }
@@ -44,7 +46,9 @@ impl OperationRecord {
             receipt,
         } = &self.outcome
         else {
-            return Err(corrupt("namespace refers to an uncommitted operation"));
+            return Err(Error::corruption(
+                "namespace refers to an uncommitted operation",
+            ));
         };
         Ok(CommittedObject {
             dataset_id: self.request.dataset_id,
@@ -99,12 +103,12 @@ impl OperationRecord {
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() > MAX_RECORD_BYTES {
-            return Err(corrupt("metadata record exceeds size limit"));
+            return Err(Error::corruption("metadata record exceeds size limit"));
         }
         let mut decoder = Decoder(bytes);
         let version = decoder.take::<1>()?[0];
         if version != RECORD_VERSION {
-            return Err(corrupt("unsupported metadata record version"));
+            return Err(Error::corruption("unsupported metadata record version"));
         }
         let state = decoder.take::<1>()?[0];
         let dataset_id = DatasetId(u64::from_be_bytes(decoder.take()?));
@@ -112,10 +116,10 @@ impl OperationRecord {
         let expected_generation = u64::from_be_bytes(decoder.take()?);
         let key_len = u16::from_be_bytes(decoder.take()?) as usize;
         if key_len == 0 || key_len > MAX_KEY_BYTES {
-            return Err(corrupt("invalid metadata key length"));
+            return Err(Error::corruption("invalid metadata key length"));
         }
         let key = std::str::from_utf8(decoder.bytes(key_len)?)
-            .map_err(|_| corrupt("invalid UTF-8 metadata key"))?
+            .map_err(|_| Error::corruption("invalid UTF-8 metadata key"))?
             .to_owned();
         let request = UploadRequest {
             dataset_id,
@@ -128,7 +132,7 @@ impl OperationRecord {
             1 => {
                 let generation = u64::from_be_bytes(decoder.take()?);
                 if expected_generation.checked_add(1) != Some(generation) {
-                    return Err(corrupt("invalid committed generation"));
+                    return Err(Error::corruption("invalid committed generation"));
                 }
                 let content_hash = ChunkId(decoder.take()?);
                 let logical_bytes = u64::from_be_bytes(decoder.take()?);
@@ -143,17 +147,17 @@ impl OperationRecord {
                 }
             }
             2 => Outcome::Aborted,
-            _ => return Err(corrupt("unknown metadata decision state")),
+            _ => return Err(Error::corruption("unknown metadata decision state")),
         };
         let application_metadata = {
             let len = u32::from_be_bytes(decoder.take()?) as usize;
             if len > MAX_META_BYTES {
-                return Err(corrupt("oversized application metadata"));
+                return Err(Error::corruption("oversized application metadata"));
             }
             decoder.bytes(len)?.to_vec()
         };
         if !decoder.0.is_empty() {
-            return Err(corrupt("trailing metadata record bytes"));
+            return Err(Error::corruption("trailing metadata record bytes"));
         }
         Ok(Self {
             request,

@@ -1,9 +1,6 @@
 //! Binary codecs and BM25 adapter for sparse inverted indexes and Cold Tier 2 manifests.
 
-use crate::engine::{
-    codec::corrupt,
-    vector_tiering::codec::{read_stripe_manifest, write_stripe_manifest},
-};
+use crate::engine::vector_tiering::codec::{read_stripe_manifest, write_stripe_manifest};
 use contracts::{
     replication::{SegmentId, StripeManifest},
     table::TableId,
@@ -53,7 +50,7 @@ impl SparseIndexMeta {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() != 30 || &bytes[..6] != SPARSE_META_MAGIC {
-            return Err(corrupt("invalid SparseIndexMeta record"));
+            return Err(Error::corruption("invalid SparseIndexMeta record"));
         }
         let mut cur = ByteCursor::new(&bytes[6..]);
         Ok(Self {
@@ -74,7 +71,7 @@ pub struct SparseDocRecord {
 impl SparseDocRecord {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let count = u32::try_from(self.term_ids.len())
-            .map_err(|_| Error::InvalidArgument("sparse_doc term count exceeds u32"))?;
+            .map_err(|_| Error::InvalidArgument("sparse_doc term count exceeds u32".into()))?;
         let mut out = Vec::with_capacity(14 + self.term_ids.len() * 4);
         out.extend_from_slice(SPARSE_DOC_MAGIC);
         out.extend_from_slice(&self.doc_len.to_le_bytes());
@@ -87,7 +84,7 @@ impl SparseDocRecord {
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 14 || &bytes[..6] != SPARSE_DOC_MAGIC {
-            return Err(corrupt("invalid SparseDocRecord header"));
+            return Err(Error::corruption("invalid SparseDocRecord header"));
         }
         let mut cur = ByteCursor::new(&bytes[6..]);
         let doc_len = cur.read_u32_le()?;
@@ -104,14 +101,14 @@ impl SparseDocRecord {
 /// Encodes one bucket of `(term_id, PostingList)` entries (each framed as `GJSLST01`).
 pub fn encode_sparse_bucket(lists: &BTreeMap<u32, PostingList>) -> Result<Vec<u8>> {
     let count = u32::try_from(lists.len())
-        .map_err(|_| Error::InvalidArgument("sparse bucket term count exceeds u32"))?;
+        .map_err(|_| Error::InvalidArgument("sparse bucket term count exceeds u32".into()))?;
     let mut out = Vec::with_capacity(10 + lists.len() * 96);
     out.extend_from_slice(SPARSE_BUCKET_MAGIC);
     out.extend_from_slice(&count.to_le_bytes());
     for (&term_id, list) in lists {
         let encoded = encode_posting_list(term_id, list)?;
         let len = u32::try_from(encoded.len())
-            .map_err(|_| Error::InvalidArgument("sparse posting list exceeds u32"))?;
+            .map_err(|_| Error::InvalidArgument("sparse posting list exceeds u32".into()))?;
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&encoded);
     }
@@ -121,7 +118,7 @@ pub fn encode_sparse_bucket(lists: &BTreeMap<u32, PostingList>) -> Result<Vec<u8
 /// Decodes and BLAKE3-verifies every `GJSLST01` posting list in a sparse bucket extent.
 pub fn decode_sparse_bucket(bytes: &[u8]) -> Result<BTreeMap<u32, PostingList>> {
     if bytes.len() < 10 || &bytes[..6] != SPARSE_BUCKET_MAGIC {
-        return Err(corrupt("invalid sparse bucket extent header"));
+        return Err(Error::corruption("invalid sparse bucket extent header"));
     }
     let mut cur = ByteCursor::new(&bytes[6..]);
     let count = cur.read_u32_le()? as usize;
@@ -131,7 +128,7 @@ pub fn decode_sparse_bucket(bytes: &[u8]) -> Result<BTreeMap<u32, PostingList>> 
         let slice = cur.read_slice(len)?;
         let (term_id, list) = decode_posting_list(slice)?;
         if out.insert(term_id, list).is_some() {
-            return Err(corrupt("duplicate term_id inside sparse bucket"));
+            return Err(Error::corruption("duplicate term_id inside sparse bucket"));
         }
     }
     cur.finish()?;
@@ -193,9 +190,9 @@ impl ColdSparseManifest {
         let mut r = BinaryReader::new(body, "ColdSparseManifest");
         let version = r.read_u16_le()?;
         if version != COLD_SPARSE_VERSION {
-            return Err(Error::Corruption(format!(
-                "corrupt ColdSparseManifest: unsupported version {version}"
-            )));
+            return Err(Error::Corruption(
+                format!("corrupt ColdSparseManifest: unsupported version {version}").into(),
+            ));
         }
         let segment_id = SegmentId(r.read_bytes::<16>()?);
         segment_id

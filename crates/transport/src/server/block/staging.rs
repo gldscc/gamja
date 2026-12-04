@@ -47,7 +47,9 @@ pub(super) fn dispatch(
             let sequence = d.u64()?;
             let count = d.u8()? as usize;
             if !(1..=MAX_RELOCATION_SECTORS).contains(&count) {
-                return Err(Error::InvalidArgument("invalid Block import batch size"));
+                return Err(Error::InvalidArgument(
+                    "invalid Block import batch size".into(),
+                ));
             }
             let mut changes = Vec::with_capacity(count);
             for _ in 0..count {
@@ -55,8 +57,9 @@ pub(super) fn dispatch(
                 let data = block::flag(&mut d)?
                     .then(|| {
                         d.take(SECTOR_BYTES).and_then(|s| {
-                            s.try_into()
-                                .map_err(|_| Error::InvalidArgument("expected exact sector width"))
+                            s.try_into().map_err(|_| {
+                                Error::InvalidArgument("expected exact sector width".into())
+                            })
                         })
                     })
                     .transpose()?;
@@ -79,7 +82,11 @@ pub(super) fn dispatch(
                 target.publish_import(import, revision, sequence)?;
             }
         }
-        _ => return Err(Error::InvalidArgument("unknown Block import command")),
+        _ => {
+            return Err(Error::InvalidArgument(
+                "unknown Block import command".into(),
+            ));
+        }
     }
     response.finish()
 }

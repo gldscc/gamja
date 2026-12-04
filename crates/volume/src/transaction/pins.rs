@@ -46,7 +46,9 @@ impl SnapshotPinPolicy {
             || self.high_pressure_disk_usage_pct == 0
             || self.high_pressure_disk_usage_pct > 100
         {
-            return Err(Error::InvalidArgument("invalid snapshot pin TTL policy"));
+            return Err(Error::InvalidArgument(
+                "invalid snapshot pin TTL policy".into(),
+            ));
         }
         Ok(())
     }

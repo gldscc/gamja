@@ -1,5 +1,6 @@
 //! Multi-seed `gamja-controller:7443` mTLS client with leader redirect & quorum failover.
 
+mod delivery;
 mod enroll;
 mod rpc;
 
@@ -35,9 +36,10 @@ pub(super) struct ControllerClientInner {
 
 /// Thread-safe, multi-seed mTLS client for `gamja-controller:7443`.
 ///
-/// Automatically follows HTTP `421` [`contracts::controller::LeaderRedirect`] hints and fails over
-/// across configured controller seeds on transport error or `503` (failing closed if quorum is
-/// lost everywhere).
+/// Follows HTTP `421` [`contracts::controller::LeaderRedirect`] hints and fails over across the
+/// configured controller seeds. Mutations move to another seed only after a definite
+/// non-delivery; an attempt that may have been applied returns
+/// [`model::Error::OutcomeUnknown`] instead of being replayed (see `delivery`).
 #[derive(Clone)]
 pub struct ControllerClient {
     pub(super) inner: Arc<RwLock<ControllerClientInner>>,
@@ -47,16 +49,16 @@ impl ControllerClient {
     pub fn discover(&self, request: &DiscoverRequest) -> Result<DiscoverReply> {
         request.validate()?;
         let extra = Duration::from_millis(request.wait_timeout_ms.saturating_add(5_000));
-        self.post_json("/v1/ctrl/discover", request, Some(extra))
+        self.query_json("/v1/ctrl/discover", request, Some(extra))
     }
 
     pub fn heartbeat(&self, request: &HeartbeatRequest) -> Result<HeartbeatReply> {
         request.validate()?;
-        self.post_json("/v1/ctrl/heartbeat", request, None)
+        self.query_json("/v1/ctrl/heartbeat", request, None)
     }
 
     pub fn cluster_snapshot(&self) -> Result<ClusterSnapshot> {
-        self.post_json("/v1/ctrl/cluster/snapshot", &serde_json::json!({}), None)
+        self.query_json("/v1/ctrl/cluster/snapshot", &serde_json::json!({}), None)
     }
 
     pub fn issue_join_token(&self, spec: &JoinTokenSpec) -> Result<IssuedJoinToken> {
@@ -65,7 +67,7 @@ impl ControllerClient {
     }
 
     pub fn list_join_tokens(&self) -> Result<Vec<JoinTokenSummary>> {
-        self.post_json("/v1/ctrl/tokens/list", &serde_json::json!({}), None)
+        self.query_json("/v1/ctrl/tokens/list", &serde_json::json!({}), None)
     }
 
     pub fn revoke_join_token(&self, token_id: [u8; 16]) -> Result<()> {
@@ -77,7 +79,7 @@ impl ControllerClient {
 
     pub fn list_audit(&self, request: &AuditListRequest) -> Result<AuditListReply> {
         request.validate()?;
-        self.post_json("/v1/ctrl/audit", request, None)
+        self.query_json("/v1/ctrl/audit", request, None)
     }
 
     pub fn admin_execute(&self, request: &AdminOpRequest) -> Result<AdminOpReply> {
@@ -112,7 +114,7 @@ impl ControllerClient {
 
     pub fn authorize_placement(&self, placement: &Placement) -> Result<()> {
         placement.validate()?;
-        let _: serde_json::Value = self.post_json("/v1/authorize", placement, None)?;
+        let _: serde_json::Value = self.query_json("/v1/authorize", placement, None)?;
         Ok(())
     }
 
@@ -122,7 +124,7 @@ impl ControllerClient {
     ) -> Result<WatchTopologyDeltaReply> {
         request.validate()?;
         let extra = Duration::from_millis(request.wait_timeout_ms.saturating_add(5_000));
-        self.post_json("/v1/ctrl/watch-delta", request, Some(extra))
+        self.query_json("/v1/ctrl/watch-delta", request, Some(extra))
     }
 
     pub fn report_liveness_delta(
@@ -130,7 +132,7 @@ impl ControllerClient {
         request: &AggregatedLivenessReport,
     ) -> Result<LivenessDeltaReply> {
         request.validate()?;
-        self.post_json("/v1/ctrl/liveness-delta", request, None)
+        self.query_json("/v1/ctrl/liveness-delta", request, None)
     }
 
     pub fn advance_drain(&self, request: &DrainNodeRequest) -> Result<DrainNodeReply> {
@@ -139,7 +141,7 @@ impl ControllerClient {
     }
 
     pub fn get_erasure_status(&self) -> Result<ErasureStatusReply> {
-        self.post_json("/v1/ctrl/erasure-status", &serde_json::json!({}), None)
+        self.query_json("/v1/ctrl/erasure-status", &serde_json::json!({}), None)
     }
 
     pub fn upsert_placement_policy(
@@ -154,7 +156,7 @@ impl ControllerClient {
         let req = PlacementPolicyGetRequest {
             policy_id: policy_id.map(str::to_owned),
         };
-        self.post_json("/v1/ctrl/placement-policy/get", &req, None)
+        self.query_json("/v1/ctrl/placement-policy/get", &req, None)
     }
 
     pub fn report_promotion_audit(
@@ -172,10 +174,10 @@ impl ControllerClient {
         let req = TreePositionRequest {
             node_id: node_id.map(str::to_owned),
         };
-        self.post_json("/v1/ctrl/tree-position", &req, None)
+        self.query_json("/v1/ctrl/tree-position", &req, None)
     }
 
     pub fn list_events(&self) -> Result<Vec<CloudEvent>> {
-        self.post_json("/v1/ctrl/events", &serde_json::json!({}), None)
+        self.query_json("/v1/ctrl/events", &serde_json::json!({}), None)
     }
 }

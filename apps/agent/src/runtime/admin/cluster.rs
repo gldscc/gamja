@@ -51,10 +51,9 @@ impl AgentAdminService {
     }
 
     pub(super) fn trigger_reconcile_inner(&self) -> Result<ReconcileReport> {
-        let repl = self
-            .replication
-            .as_ref()
-            .ok_or(Error::InvalidArgument("replication is not configured"))?;
+        let repl = self.replication.as_ref().ok_or(Error::InvalidArgument(
+            "replication is not configured".into(),
+        ))?;
         repl.trigger_reconcile()
     }
 
@@ -73,10 +72,9 @@ impl AgentAdminService {
         &self,
         request: StepDownRequest,
     ) -> Result<StepDownReply> {
-        let repl = self
-            .replication
-            .as_ref()
-            .ok_or(Error::InvalidArgument("replication is not configured"))?;
+        let repl = self.replication.as_ref().ok_or(Error::InvalidArgument(
+            "replication is not configured".into(),
+        ))?;
         let reply = repl.planned_step_down(request)?;
         self.set_state_local(NodeState::Fenced);
         Ok(reply)
@@ -86,10 +84,9 @@ impl AgentAdminService {
         &self,
         request: PromoteTermRequest,
     ) -> Result<PromoteTermReply> {
-        let repl = self
-            .replication
-            .as_ref()
-            .ok_or(Error::InvalidArgument("replication is not configured"))?;
+        let repl = self.replication.as_ref().ok_or(Error::InvalidArgument(
+            "replication is not configured".into(),
+        ))?;
         let reply = repl.promote_term(request)?;
         if !self.store.is_fenced() && self.current_node_state() == NodeState::Fenced {
             let _guard = self.node_state_lock.lock();
@@ -105,10 +102,9 @@ impl AgentAdminService {
         &self,
         request: SealSegmentRequest,
     ) -> Result<SealSegmentReport> {
-        let repl = self
-            .replication
-            .as_ref()
-            .ok_or(Error::InvalidArgument("replication is not configured"))?;
+        let repl = self.replication.as_ref().ok_or(Error::InvalidArgument(
+            "replication is not configured".into(),
+        ))?;
         repl.seal_segment(request)
     }
 }

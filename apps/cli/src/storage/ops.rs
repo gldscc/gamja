@@ -40,7 +40,8 @@ pub(super) fn dispatch_live_device_op(request: DeviceOpRequest) -> Result<()> {
             transport::AgentClient::with_tls(cfg, &ca, &cert, &key)?
         } else {
             let tok = env_non_empty(gamja_env::AGENT_TOKEN).ok_or(Error::InvalidArgument(
-                "replace-device/remove-device over loopback GAMJA_AGENT requires GAMJA_AGENT_TOKEN",
+                "replace-device/remove-device over loopback GAMJA_AGENT requires GAMJA_AGENT_TOKEN"
+                    .into(),
             ))?;
             transport::AgentClient::with_config(transport::ClientConfig::new(addr, &tok))?
         };
@@ -49,7 +50,7 @@ pub(super) fn dispatch_live_device_op(request: DeviceOpRequest) -> Result<()> {
         return Ok(());
     }
     Err(Error::InvalidArgument(
-        "live device replacement/removal requires GAMJA_AGENT=<host:port> (or execute via gamja-controller / gamja-console)",
+        "live device replacement/removal requires GAMJA_AGENT=<host:port> (or execute via gamja-controller / gamja-console)".into(),
     ))
 }
 
@@ -62,33 +63,33 @@ pub(super) fn parse_format_device(rest: &[OsString]) -> Result<(&Path, bool)> {
         match text(&rest[index])? {
             "--approval-directory" => {
                 if approval_dir.is_some() || index + 1 >= rest.len() {
-                    return Err(Error::InvalidArgument(USAGE));
+                    return Err(Error::InvalidArgument(USAGE.into()));
                 }
                 approval_dir = Some(Path::new(&rest[index + 1]));
                 index += 2;
             }
             "--destroy-existing-data" => {
                 if destroy {
-                    return Err(Error::InvalidArgument(USAGE));
+                    return Err(Error::InvalidArgument(USAGE.into()));
                 }
                 destroy = true;
                 index += 1;
             }
             "--require-blank-device" => {
                 if require_blank {
-                    return Err(Error::InvalidArgument(USAGE));
+                    return Err(Error::InvalidArgument(USAGE.into()));
                 }
                 require_blank = true;
                 index += 1;
             }
-            _ => return Err(Error::InvalidArgument(USAGE)),
+            _ => return Err(Error::InvalidArgument(USAGE.into())),
         }
     }
     let approval_dir = approval_dir.ok_or(Error::InvalidArgument(
-        "format-device requires --approval-directory <DIR>",
+        "format-device requires --approval-directory <DIR>".into(),
     ))?;
     if !destroy {
-        return Err(Error::InvalidArgument(USAGE));
+        return Err(Error::InvalidArgument(USAGE.into()));
     }
     Ok((approval_dir, require_blank))
 }
@@ -239,7 +240,7 @@ fn inspect_shard_directory(root: &Path) -> Result<(u64, u64)> {
 
 pub(super) fn run_block(args: &[OsString]) -> Result<()> {
     match args {
-        [cmd, ..] if cmd == "serve" => Err(Error::InvalidArgument(HARD_CUT_SERVE_ERROR)),
+        [cmd, ..] if cmd == "serve" => Err(Error::InvalidArgument(HARD_CUT_SERVE_ERROR.into())),
         [cmd, config, volume, epoch, bytes] if cmd == "create-volume" => {
             let cfg = OfflineConfig::read(Path::new(config))?;
             let shard_id = ShardId(cfg.shard.unwrap_or(1));
@@ -281,7 +282,8 @@ pub(super) fn run_block(args: &[OsString]) -> Result<()> {
             Ok(())
         }
         _ => Err(Error::InvalidArgument(
-            "usage: gamja storage block <create-volume|attach|detach|retire|peer-writer> ...",
+            "usage: gamja storage block <create-volume|attach|detach|retire|peer-writer> ..."
+                .into(),
         )),
     }
 }

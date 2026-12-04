@@ -44,7 +44,7 @@ fn dispatch(port: &dyn FilesPort, bytes: &[u8]) -> Result<Vec<u8>> {
         | files_wire::CMD_COMMIT
         | files_wire::CMD_PROPERTIES_PATCH
         | files_wire::CMD_TREE_COPY_MOVE => dispatch_meta_and_tree_op(port, cmd, d),
-        _ => Err(Error::InvalidArgument("unknown files RPC command")),
+        _ => Err(Error::InvalidArgument("unknown files RPC command".into())),
     }
 }
 
@@ -75,7 +75,7 @@ fn dispatch_directory_op(port: &dyn FilesPort, cmd: u8, mut d: Decoder<'_>) -> R
             let req: files_wire::ReaddirReq = files_wire::decode_json_payload(&mut d)?;
             d.finish()?;
             if req.limit == 0 || req.limit > MAX_DIR_PAGE_LIMIT {
-                return Err(Error::InvalidArgument("invalid files readdir limit"));
+                return Err(Error::InvalidArgument("invalid files readdir limit".into()));
             }
             let res = if let Some(after_cookie) = req.after_cookie {
                 port.readdir(req.directory, after_cookie, req.limit)
@@ -214,9 +214,9 @@ impl<'a> FilesReadStreamWriter<'a> {
 
     fn finish_error(&mut self, error: FilesError) -> Result<()> {
         if self.started_data {
-            return Err(error.into_model_error());
+            return Err(error.into());
         }
-        let json = serde_json::to_vec(&error).map_err(|e| Error::Backend(Box::new(e)))?;
+        let json = serde_json::to_vec(&error).map_err(Error::backend)?;
         let json_len = model::binary::checked_u32_len(json.len(), "files stream error JSON")?;
         self.inner.write_all(&[1u8])?;
         self.inner.write_all(&json_len.to_le_bytes())?;
@@ -265,14 +265,14 @@ pub(super) async fn read(
     let req = match (|| {
         let (cmd, mut d) = Decoder::request(&bytes)?;
         if cmd != files_wire::CMD_READ {
-            return Err(Error::InvalidArgument("invalid files read command"));
+            return Err(Error::InvalidArgument("invalid files read command".into()));
         }
         let req: files_wire::ReadReq = files_wire::decode_json_payload(&mut d)?;
         d.finish()?;
         if req.length > state.config.max_stream_bytes
             || req.offset.checked_add(req.length).is_none()
         {
-            return Err(Error::InvalidArgument("invalid files read range"));
+            return Err(Error::InvalidArgument("invalid files read range".into()));
         }
         Ok(req)
     })() {
@@ -327,7 +327,9 @@ fn handle_files_write(
     input.read_exact(&mut len_buf)?;
     let hdr_len = u32::from_le_bytes(len_buf) as usize;
     if hdr_len == 0 || hdr_len > files_wire::MAX_WRITE_HEADER_BYTES {
-        return Err(Error::InvalidArgument("oversized files write RPC header"));
+        return Err(Error::InvalidArgument(
+            "oversized files write RPC header".into(),
+        ));
     }
     let mut hdr_bytes = vec![0u8; hdr_len];
     input.read_exact(&mut hdr_bytes)?;
@@ -344,7 +346,9 @@ fn handle_files_write(
             d.finish()?;
             handle_write_group_command(port, headers, input, max_stream, memory_reserve)
         }
-        _ => Err(Error::InvalidArgument("unknown files write RPC command")),
+        _ => Err(Error::InvalidArgument(
+            "unknown files write RPC command".into(),
+        )),
     }
 }
 
@@ -358,7 +362,7 @@ fn read_bounded_write_payload(
     limit_message: &str,
 ) -> Result<ReservedWritePayload> {
     if length > files_wire::MAX_SINGLE_WRITE_BYTES || length as u64 > max_stream {
-        return Err(Error::ResourceExhausted(limit_message.into()));
+        return Err(Error::ResourceExhausted(limit_message.to_owned().into()));
     }
     let mem = if length > 0 {
         memory_reserve.map(|r| r(length)).transpose()?
@@ -446,14 +450,16 @@ fn handle_write_group_command(
 ) -> Result<Vec<u8>> {
     if headers.len() > MAX_WRITE_GROUP_OPS {
         return Err(Error::InvalidArgument(
-            "write_group exceeds MAX_WRITE_GROUP_OPS",
+            "write_group exceeds MAX_WRITE_GROUP_OPS".into(),
         ));
     }
     let mut total = 0usize;
     for item in &headers {
         total = total
             .checked_add(item.length)
-            .ok_or(Error::InvalidArgument("write_group byte length overflow"))?;
+            .ok_or(Error::InvalidArgument(
+                "write_group byte length overflow".into(),
+            ))?;
     }
     if total > files_wire::MAX_WRITE_GROUP_BYTES || total as u64 > max_stream {
         return Err(Error::ResourceExhausted(
@@ -492,7 +498,9 @@ fn handle_write_group_command(
 fn ensure_eof(input: &mut dyn Read) -> Result<()> {
     let mut extra = [0u8; 1];
     if input.read(&mut extra)? != 0 {
-        return Err(Error::InvalidArgument("trailing bytes in files write RPC"));
+        return Err(Error::InvalidArgument(
+            "trailing bytes in files write RPC".into(),
+        ));
     }
     Ok(())
 }

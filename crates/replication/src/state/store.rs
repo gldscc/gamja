@@ -116,7 +116,7 @@ impl ReplState {
             || committed_term > term
         {
             return Err(Error::InvalidArgument(
-                "invalid committed cursor or term for replication state",
+                "invalid committed cursor or term for replication state".into(),
             ));
         }
         self.store.transaction_wait(WRITE_WAIT, |tx| {

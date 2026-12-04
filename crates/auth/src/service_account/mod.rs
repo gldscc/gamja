@@ -210,31 +210,37 @@ pub fn is_service_account_key(access: &str) -> bool {
 
 pub(crate) fn sa_storage_key(access_key: &str) -> Result<String> {
     if !is_service_account_key(access_key) {
-        return Err(Error::InvalidArgument("invalid service account access key"));
+        return Err(Error::InvalidArgument(
+            "invalid service account access key".into(),
+        ));
     }
     Ok(format!("{SA_PREFIX}{access_key}"))
 }
 
 pub(crate) fn generate_access_key() -> Result<String> {
     let mut random = [0u8; 16];
-    getrandom::fill(&mut random).map_err(|e| Error::Backend(Box::new(e)))?;
+    getrandom::fill(&mut random).map_err(Error::backend)?;
     let hex = model::hex::encode(&random).to_ascii_uppercase();
     Ok(format!("{SA_ACCESS_KEY_PREFIX}{hex}"))
 }
 
 pub(crate) fn generate_secret_salt() -> Result<[u8; 16]> {
     let mut salt = [0u8; 16];
-    getrandom::fill(&mut salt).map_err(|e| Error::Backend(Box::new(e)))?;
+    getrandom::fill(&mut salt).map_err(Error::backend)?;
     Ok(salt)
 }
 
 pub(crate) fn validate_name(name: &str) -> Result<String> {
     if name.len() > MAX_SA_RAW_NAME_BYTES || name.chars().any(char::is_control) {
-        return Err(Error::InvalidArgument("invalid service account name"));
+        return Err(Error::InvalidArgument(
+            "invalid service account name".into(),
+        ));
     }
     let trimmed = name.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_SA_NAME_BYTES {
-        return Err(Error::InvalidArgument("invalid service account name"));
+        return Err(Error::InvalidArgument(
+            "invalid service account name".into(),
+        ));
     }
     Ok(trimmed.to_owned())
 }
@@ -242,7 +248,7 @@ pub(crate) fn validate_name(name: &str) -> Result<String> {
 pub(crate) fn validate_description(description: &str) -> Result<String> {
     if description.len() > MAX_SA_DESCRIPTION_BYTES || description.chars().any(char::is_control) {
         return Err(Error::InvalidArgument(
-            "invalid service account description",
+            "invalid service account description".into(),
         ));
     }
     Ok(description.trim().to_owned())

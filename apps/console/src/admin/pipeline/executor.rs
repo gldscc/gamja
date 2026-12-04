@@ -117,7 +117,7 @@ impl GuardedOpPipeline<'_> {
     ) -> Result<()> {
         if confirm_target != validated.target {
             return Err(Error::InvalidArgument(
-                "confirmation target does not match requested administrative operation",
+                "confirmation target does not match requested administrative operation".into(),
             ));
         }
         self.signer

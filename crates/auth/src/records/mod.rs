@@ -60,7 +60,7 @@ pub(crate) async fn initialize(store: Arc<dyn StateStore>) -> Result<[u8; 32]> {
                 ));
             }
             let mut key = [0; 32];
-            getrandom::fill(&mut key).map_err(|e| Error::Backend(Box::new(e)))?;
+            getrandom::fill(&mut key).map_err(Error::backend)?;
             let mut record = b"AUTHK001".to_vec();
             record.extend_from_slice(&key);
             let changes = [
@@ -72,10 +72,7 @@ pub(crate) async fn initialize(store: Arc<dyn StateStore>) -> Result<[u8; 32]> {
                 StateMutation {
                     key: COUNTERS.into(),
                     condition: StateCondition::Missing,
-                    value: Some(
-                        serde_json::to_vec(&Counters::default())
-                            .map_err(|e| Error::Backend(Box::new(e)))?,
-                    ),
+                    value: Some(serde_json::to_vec(&Counters::default()).map_err(Error::backend)?),
                 },
             ];
             if let Err(error) = store.apply(&changes)
@@ -100,9 +97,11 @@ pub(crate) async fn initialize(store: Arc<dyn StateStore>) -> Result<[u8; 32]> {
     .map_err(|_| Error::ResourceExhausted("authority initialization worker failed".into()))?
 }
 pub(crate) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(value).map_err(|e| Error::Backend(Box::new(e)))?;
+    let bytes = serde_json::to_vec(value).map_err(Error::backend)?;
     if bytes.len() > MAX_RECORD {
-        return Err(Error::InvalidArgument("authority record exceeds60KiB"));
+        return Err(Error::InvalidArgument(
+            "authority record exceeds60KiB".into(),
+        ));
     }
     Ok(bytes)
 }

@@ -113,14 +113,14 @@ pub(crate) fn validate_dynamo_identifier(name: &str, err: &'static str) -> Resul
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
     {
-        return Err(Error::InvalidArgument(err));
+        return Err(Error::InvalidArgument(err.into()));
     }
     Ok(())
 }
 
 pub(crate) fn validate_schema_attr_name(name: &str, err: &'static str) -> Result<()> {
     if name.is_empty() || name.len() > MAX_SCHEMA_ATTR_NAME_BYTES {
-        return Err(Error::InvalidArgument(err));
+        return Err(Error::InvalidArgument(err.into()));
     }
     Ok(())
 }

@@ -123,7 +123,7 @@ impl<'a> ErasureReader<'a> {
     pub fn read_segment_to_vec(&self, manifest: &StripeManifest) -> Result<(Vec<u8>, ReadReport)> {
         manifest.validate()?;
         let len = usize::try_from(manifest.segment_bytes)
-            .map_err(|_| Error::InvalidArgument("segment exceeds host address space"))?;
+            .map_err(|_| Error::InvalidArgument("segment exceeds host address space".into()))?;
         let _mem = self.store.reserve_memory(len)?;
         let mut out = Vec::with_capacity(len);
         let report = self.read_segment(manifest, &mut out)?;
@@ -154,7 +154,7 @@ impl<'a> ErasureReader<'a> {
         manifest.validate()?;
         if usize::from(shard_index) >= manifest.scheme.total_shards() {
             return Err(Error::InvalidArgument(
-                "repair target shard_index out of bounds",
+                "repair target shard_index out of bounds".into(),
             ));
         }
         let mut tracker = ReportTracker::new(manifest.scheme.total_shards());

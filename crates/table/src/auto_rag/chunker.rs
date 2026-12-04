@@ -143,8 +143,9 @@ pub fn stream_chunk_reader(
     policy: &AutoRagPolicy,
 ) -> Result<Vec<TextChunk>> {
     policy.validate()?;
-    let cap = usize::try_from(policy.max_object_bytes)
-        .map_err(|_| Error::InvalidArgument("max_object_bytes exceeds addressable memory"))?;
+    let cap = usize::try_from(policy.max_object_bytes).map_err(|_| {
+        Error::InvalidArgument("max_object_bytes exceeds addressable memory".into())
+    })?;
     let mut buf = Vec::with_capacity(cap.min(64 * 1024));
     let mut scratch = [0u8; 8192];
     loop {
@@ -153,7 +154,7 @@ pub fn stream_chunk_reader(
             Ok(n) => {
                 if buf.len().saturating_add(n) > cap {
                     return Err(Error::InvalidArgument(
-                        "object payload exceeds policy max_object_bytes",
+                        "object payload exceeds policy max_object_bytes".into(),
                     ));
                 }
                 buf.extend_from_slice(&scratch[..n]);
@@ -175,7 +176,7 @@ pub fn chunk_bytes(
     policy.validate()?;
     if (bytes.len() as u64) > policy.max_object_bytes {
         return Err(Error::InvalidArgument(
-            "object payload exceeds policy max_object_bytes",
+            "object payload exceeds policy max_object_bytes".into(),
         ));
     }
     if bytes.is_empty() || is_likely_binary(bytes) {

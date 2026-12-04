@@ -3,7 +3,7 @@
 use crate::{
     engine::{
         codec::{
-            ROW_TAG_CHUNKED, ROW_TAG_INLINE, ROW_TAG_OVERFLOW, append_chunk_from_snapshot, corrupt,
+            ROW_TAG_CHUNKED, ROW_TAG_INLINE, ROW_TAG_OVERFLOW, append_chunk_from_snapshot,
             decode_chunked_payload, decode_item_bytes, encode_inline_or_chunked_tx,
             encode_item_bytes, parse_overflow_ptr,
         },
@@ -54,11 +54,11 @@ impl PreparedTxRecord {
         let row_len = u32::try_from(self.row_key.len())
             .ok()
             .filter(|&n| n as usize <= MAX_LOCK_KEY_BYTES)
-            .ok_or(Error::InvalidArgument("2pc row_key exceeds bound"))?;
+            .ok_or(Error::InvalidArgument("2pc row_key exceeds bound".into()))?;
         let lock_len = u32::try_from(self.lock_key.len())
             .ok()
             .filter(|&n| n as usize <= MAX_LOCK_KEY_BYTES)
-            .ok_or(Error::InvalidArgument("2pc lock_key exceeds bound"))?;
+            .ok_or(Error::InvalidArgument("2pc lock_key exceeds bound".into()))?;
 
         let mut out = Vec::with_capacity(128 + self.row_key.len() + self.lock_key.len());
         out.extend_from_slice(LOCK_REC_MAGIC);
@@ -81,7 +81,7 @@ impl PreparedTxRecord {
         let act_start = out.len();
         encode_transact_action_into(&self.action, &mut out)?;
         let act_len = u32::try_from(out.len() - act_start)
-            .map_err(|_| Error::InvalidArgument("2pc action exceeds u32"))?;
+            .map_err(|_| Error::InvalidArgument("2pc action exceeds u32".into()))?;
         out[act_len_pos..act_len_pos + 4].copy_from_slice(&act_len.to_be_bytes());
         Ok(out)
     }
@@ -90,7 +90,7 @@ impl PreparedTxRecord {
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         const HEADER_BYTES: usize = 6 + 16 + 8 + 8 + 4;
         if bytes.len() < HEADER_BYTES || &bytes[..6] != LOCK_REC_MAGIC {
-            return Err(corrupt("invalid PreparedTxRecord header"));
+            return Err(Error::corruption("invalid PreparedTxRecord header"));
         }
         let mut cur = ByteCursor::new(&bytes[6..]);
         let tx_id = TransactId(cur.read_bytes::<16>()?);
@@ -106,7 +106,7 @@ impl PreparedTxRecord {
         let expected_old_hash = match cur.read_u8()? {
             0 => None,
             1 => Some(cur.read_bytes::<32>()?),
-            _ => return Err(corrupt("invalid 2pc expected_old_hash flag")),
+            _ => return Err(Error::corruption("invalid 2pc expected_old_hash flag")),
         };
 
         let act_slice = read_bounded_slice(
@@ -135,9 +135,9 @@ fn read_bounded_slice<'a>(
 ) -> Result<&'a [u8]> {
     let len = cur.read_u32_be()? as usize;
     if len > max_len {
-        return Err(Error::Corruption(format!(
-            "{label} length exceeds bound or payload"
-        )));
+        return Err(Error::Corruption(
+            format!("{label} length exceeds bound or payload").into(),
+        ));
     }
     cur.read_slice(len)
 }
@@ -158,7 +158,7 @@ pub fn encode_cdc_for_write_tx(
 pub fn decode_cdc_from_snapshot(snap: &Snapshot, raw: &[u8]) -> Result<TableStreamRecord> {
     let (&tag, rest) = raw
         .split_first()
-        .ok_or_else(|| corrupt("empty stored CDC record"))?;
+        .ok_or_else(|| Error::corruption("empty stored CDC record"))?;
     match tag {
         ROW_TAG_INLINE => decode_cdc_record(rest),
         ROW_TAG_OVERFLOW => {
@@ -172,7 +172,7 @@ pub fn decode_cdc_from_snapshot(snap: &Snapshot, raw: &[u8]) -> Result<TableStre
                 decode_chunked_payload(rest, |k, buf| append_chunk_from_snapshot(snap, k, buf))?;
             decode_cdc_record(&buf)
         }
-        _ => Err(corrupt("unknown stored CDC tag")),
+        _ => Err(Error::corruption("unknown stored CDC tag")),
     }
 }
 
@@ -195,7 +195,8 @@ fn encode_cdc_record_into(rec: &TableStreamRecord, out: &mut Vec<u8>) -> Result<
         CdcEventKind::Remove => 2,
     });
     let pk_ord = rec.key.pk.encode_order_key()?;
-    let pk_len = u16::try_from(pk_ord.len()).map_err(|_| Error::InvalidArgument("pk too long"))?;
+    let pk_len =
+        u16::try_from(pk_ord.len()).map_err(|_| Error::InvalidArgument("pk too long".into()))?;
     out.extend_from_slice(&pk_len.to_be_bytes());
     out.extend_from_slice(&pk_ord);
     match &rec.key.sk {
@@ -203,8 +204,8 @@ fn encode_cdc_record_into(rec: &TableStreamRecord, out: &mut Vec<u8>) -> Result<
         Some(sk) => {
             out.push(1);
             let sk_ord = sk.encode_order_key()?;
-            let sk_len =
-                u16::try_from(sk_ord.len()).map_err(|_| Error::InvalidArgument("sk too long"))?;
+            let sk_len = u16::try_from(sk_ord.len())
+                .map_err(|_| Error::InvalidArgument("sk too long".into()))?;
             out.extend_from_slice(&sk_len.to_be_bytes());
             out.extend_from_slice(&sk_ord);
         }
@@ -217,7 +218,7 @@ fn encode_cdc_record_into(rec: &TableStreamRecord, out: &mut Vec<u8>) -> Result<
 /// Decodes a binary `TableStreamRecord` from `/cdc/<seq>`.
 pub fn decode_cdc_record(bytes: &[u8]) -> Result<TableStreamRecord> {
     if bytes.len() < 41 || &bytes[..6] != b"GJCD01" {
-        return Err(corrupt("invalid CDC record magic"));
+        return Err(Error::corruption("invalid CDC record magic"));
     }
     let mut cur = ByteCursor::new(&bytes[6..]);
     let table_id = TableId(cur.read_u64_be()?);
@@ -228,13 +229,13 @@ pub fn decode_cdc_record(bytes: &[u8]) -> Result<TableStreamRecord> {
         0 => CdcEventKind::Insert,
         1 => CdcEventKind::Modify,
         2 => CdcEventKind::Remove,
-        _ => return Err(corrupt("invalid CDC event kind")),
+        _ => return Err(Error::corruption("invalid CDC event kind")),
     };
     let pk_len = cur.read_u16_be()? as usize;
     let pk_slice = cur.read_slice(pk_len)?;
     let (pk, rem) = keys::decode_order_key(pk_slice)?;
     if !rem.is_empty() {
-        return Err(corrupt("trailing bytes in CDC pk"));
+        return Err(Error::corruption("trailing bytes in CDC pk"));
     }
     let sk = match cur.read_u8()? {
         0 => None,
@@ -243,11 +244,11 @@ pub fn decode_cdc_record(bytes: &[u8]) -> Result<TableStreamRecord> {
             let sk_slice = cur.read_slice(sk_len)?;
             let (sk_val, rem) = keys::decode_order_key(sk_slice)?;
             if !rem.is_empty() {
-                return Err(corrupt("trailing bytes in CDC sk"));
+                return Err(Error::corruption("trailing bytes in CDC sk"));
             }
             Some(sk_val)
         }
-        _ => return Err(corrupt("invalid CDC sk flag")),
+        _ => return Err(Error::corruption("invalid CDC sk flag")),
     };
     let old_image = read_opt_item(&mut cur)?;
     let new_image = read_opt_item(&mut cur)?;
@@ -274,7 +275,7 @@ fn write_opt_item(out: &mut Vec<u8>, item: Option<&Item>) -> Result<()> {
             let item_start = out.len();
             encode_item_into(doc, out)?;
             let len = u32::try_from(out.len() - item_start)
-                .map_err(|_| Error::InvalidArgument("CDC image exceeds u32"))?;
+                .map_err(|_| Error::InvalidArgument("CDC image exceeds u32".into()))?;
             out[len_pos..len_pos + 4].copy_from_slice(&len.to_be_bytes());
         }
     }
@@ -289,7 +290,7 @@ fn read_opt_item(cur: &mut ByteCursor<'_>) -> Result<Option<Item>> {
             let slice = cur.read_slice(len)?;
             Ok(Some(decode_item_bytes(slice)?))
         }
-        _ => Err(corrupt("invalid CDC opt tag")),
+        _ => Err(Error::corruption("invalid CDC opt tag")),
     }
 }
 
@@ -328,7 +329,7 @@ pub fn parse_pk_ord_from_row_key(table_id: TableId, raw: &[u8]) -> Result<&[u8]>
     let prefix = keys::row_prefix(table_id)?;
     let rest = raw
         .strip_prefix(prefix.as_slice())
-        .ok_or_else(|| corrupt("row key missing prefix"))?;
+        .ok_or_else(|| Error::corruption("row key missing prefix"))?;
     let (_, after_pk) = keys::decode_order_key(rest)?;
     let pk_len = rest.len() - after_pk.len();
     Ok(&rest[..pk_len])

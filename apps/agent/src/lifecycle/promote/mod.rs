@@ -49,7 +49,7 @@ impl ReplicationCluster {
         epoch.validate()?;
         if epoch.min_term == 0 {
             return Err(Error::InvalidArgument(
-                "ClusterMapEpoch min_term must be >= 1 for promotion",
+                "ClusterMapEpoch min_term must be >= 1 for promotion".into(),
             ));
         }
         let target_term = AuthorityTerm(epoch.min_term);

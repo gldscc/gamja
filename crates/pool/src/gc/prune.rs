@@ -1,9 +1,9 @@
 //! Shared dead-metadata classification, retired-operation key construction, and pruning rules.
 use super::{
-    corrupt,
     mark::{self, MarkRead},
     native,
 };
+use model::Error;
 use model::{ChunkId, DatasetId, OperationId, Result};
 use volume::Snapshot;
 
@@ -70,9 +70,11 @@ pub(super) fn manifest_block_is_live(
     }
     let stage = source
         .get(&native::stage(dataset, operation))?
-        .ok_or_else(|| corrupt("native Manifest has no stage identity"))?;
+        .ok_or_else(|| Error::corruption("native Manifest has no stage identity"))?;
     if native::Stage::decode(&stage)?.shared.is_some() {
-        return Err(corrupt("canonical Manifest has no independent header"));
+        return Err(Error::corruption(
+            "canonical Manifest has no independent header",
+        ));
     }
     Ok(marks
         .get_mark(&mark::operation(dataset, operation))?
@@ -118,7 +120,7 @@ pub(super) fn index_is_live(
         return Ok(false);
     }
     if verify_locator_hash && native::read_locator(source, dataset, handle)?.hash != hash {
-        return Err(corrupt("marked index hash differs from locator"));
+        return Err(Error::corruption("marked index hash differs from locator"));
     }
     Ok(true)
 }

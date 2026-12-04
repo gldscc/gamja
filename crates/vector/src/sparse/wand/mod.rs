@@ -333,7 +333,7 @@ pub(super) fn merge_dot_terms(query_sv: &[(u32, f32)], out: &mut Vec<(u32, f32)>
     for &(tid, qw) in query_sv {
         if !qw.is_finite() || qw < 0.0 {
             return Err(Error::InvalidArgument(
-                "sparse query weight must be finite and non-negative",
+                "sparse query weight must be finite and non-negative".into(),
             ));
         }
         if qw > 0.0 {

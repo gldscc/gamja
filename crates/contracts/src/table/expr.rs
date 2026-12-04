@@ -31,19 +31,19 @@ pub(crate) fn validate_expr_maps(
 ) -> Result<()> {
     if expr.is_empty() || expr.len() > MAX_EXPR_BYTES {
         return Err(Error::InvalidArgument(
-            "expression string must be 1..=4096 UTF-8 bytes",
+            "expression string must be 1..=4096 UTF-8 bytes".into(),
         ));
     }
     validate_attr_names_map(names)?;
     if values.len() > MAX_EXPR_ATTR_VALUES {
         return Err(Error::InvalidArgument(
-            "expression attribute values map exceeds 256 entries",
+            "expression attribute values map exceeds 256 entries".into(),
         ));
     }
     for (k, v) in values {
         if k.len() < 2 || k.len() > 255 || !k.starts_with(':') {
             return Err(Error::InvalidArgument(
-                "expression attribute value placeholder must start with ':'",
+                "expression attribute value placeholder must start with ':'".into(),
             ));
         }
         v.validate()?;
@@ -54,18 +54,18 @@ pub(crate) fn validate_expr_maps(
 pub(crate) fn validate_attr_names_map(names: &BTreeMap<String, String>) -> Result<()> {
     if names.len() > MAX_EXPR_ATTR_NAMES {
         return Err(Error::InvalidArgument(
-            "expression attribute names map exceeds 256 entries",
+            "expression attribute names map exceeds 256 entries".into(),
         ));
     }
     for (k, v) in names {
         if k.len() < 2 || k.len() > 255 || !k.starts_with('#') {
             return Err(Error::InvalidArgument(
-                "expression attribute name placeholder must start with '#'",
+                "expression attribute name placeholder must start with '#'".into(),
             ));
         }
         if v.is_empty() || v.len() > 255 {
             return Err(Error::InvalidArgument(
-                "expression attribute target name must be 1..=255 bytes",
+                "expression attribute target name must be 1..=255 bytes".into(),
             ));
         }
     }
@@ -77,7 +77,7 @@ pub(crate) fn validate_projection_opt(projection: Option<&str>) -> Result<()> {
         && (p.is_empty() || p.len() > MAX_EXPR_BYTES)
     {
         return Err(Error::InvalidArgument(
-            "projection expression must be 1..=4096 UTF-8 bytes",
+            "projection expression must be 1..=4096 UTF-8 bytes".into(),
         ));
     }
     Ok(())
@@ -256,7 +256,7 @@ impl QueryReq {
         validate_projection_opt(self.projection_expr.as_deref())?;
         if self.limit == 0 || self.limit > MAX_QUERY_LIMIT {
             return Err(Error::InvalidArgument(
-                "query limit must be within 1..=1024",
+                "query limit must be within 1..=1024".into(),
             ));
         }
         if let Some(start) = &self.exclusive_start_key {
@@ -301,11 +301,13 @@ impl ScanReq {
             || self.segment >= self.total_segments
         {
             return Err(Error::InvalidArgument(
-                "scan segment must satisfy 0 <= segment < total_segments <= 1024",
+                "scan segment must satisfy 0 <= segment < total_segments <= 1024".into(),
             ));
         }
         if self.limit == 0 || self.limit > MAX_QUERY_LIMIT {
-            return Err(Error::InvalidArgument("scan limit must be within 1..=1024"));
+            return Err(Error::InvalidArgument(
+                "scan limit must be within 1..=1024".into(),
+            ));
         }
         if let Some(start) = &self.exclusive_start_key {
             start.validate()?;

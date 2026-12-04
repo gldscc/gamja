@@ -1,10 +1,8 @@
 use super::super::{Shared, operations::Handle, pair};
 use super::{Held, MAX_RECORDS, lock_state, original};
-use crate::{
-    filesystem::{WriteGroupError, WriteGroupResult},
-    wire::*,
-};
+use crate::{filesystem::WriteGroupResult, wire::*};
 use bytes::Bytes;
+use contracts::files::WriteGroupError;
 use std::{io, sync::atomic::Ordering};
 
 pub(super) fn execute_and_reply<'a>(
@@ -79,7 +77,7 @@ fn run_backend_writes<'a>(
     // A concurrent read/maintenance persistence failure must not reopen a fenced server.
     let result = result.map(|outcome| {
         outcome.and_then(|counts| {
-            state.ensure_serving().map_err(WriteGroupError::Failed)?;
+            state.ensure_serving().map_err(WriteGroupError::failed)?;
             Ok(counts)
         })
     });
@@ -136,7 +134,7 @@ fn build_batch_replies(
         {
             Ok(counts)
         } else {
-            Err(WriteGroupError::Failed(NfsError(SERVERFAULT)))
+            Err(WriteGroupError::failed(NfsError(SERVERFAULT)))
         }
     });
     if result.is_ok() {
@@ -163,7 +161,7 @@ fn build_batch_replies(
             Ok(counts) => Ok(counts[index]),
             Err(WriteGroupError::Rejected { inode, error }) if *inode == handle.0 => Err(*error),
             Err(WriteGroupError::Rejected { .. }) => Err(NfsError(DELAY)),
-            Err(WriteGroupError::Failed(error)) => Err(*error),
+            Err(WriteGroupError::Failed { error }) => Err(*error),
         };
         replies.push(Bytes::from(pair::reply::encode_cached(
             write, handle, outcome, shared, state, &mut post,
@@ -196,7 +194,7 @@ fn backend_write(
             Some(prepared) => prepared.and_then(|prepared| prepared.publish(&check)),
             None => shared.fs.write_batch(first.0, writes)?,
         };
-        return Some(result.map_err(WriteGroupError::Failed));
+        return Some(result.map_err(WriteGroupError::failed));
     }
     let mut group = [(0, 0, &[][..]); MAX_RECORDS];
     let entries = &mut group[..writes.len()];

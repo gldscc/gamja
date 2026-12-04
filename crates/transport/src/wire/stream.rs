@@ -214,5 +214,5 @@ fn read_stream_exact(
 }
 
 fn incomplete(error: std::io::Error) -> Error {
-    Error::OutcomeUnknown(format!("RPC stream incomplete: {}", error.kind()))
+    Error::OutcomeUnknown(format!("RPC stream incomplete: {}", error.kind()).into())
 }

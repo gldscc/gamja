@@ -17,7 +17,7 @@ use contracts::{
     ops::{IlmPolicy, SnapshotSchedule, TenantQuota},
     replication::{AutoSchemeResolution, ErasurePolicy},
 };
-use model::{Error, Result};
+use model::Result;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use transport::ControllerClient;
@@ -56,13 +56,10 @@ impl OpsProxyService {
         provider: Arc<ClusterProvider>,
         controller: Option<ControllerClient>,
     ) -> Result<Self> {
-        let hook_engine = Arc::new(
-            HookEngine::new(HookDispatcherConfig {
-                max_retries: 0,
-                ..HookDispatcherConfig::default()
-            })
-            .map_err(|e| Error::Backend(Box::new(std::io::Error::other(e.to_string()))))?,
-        );
+        let hook_engine = Arc::new(HookEngine::new(HookDispatcherConfig {
+            max_retries: 0,
+            ..HookDispatcherConfig::default()
+        })?);
         let backend: Arc<dyn OpsBackend> = match controller {
             Some(ctrl) => Arc::new(ControllerOpsBackend::new(ctrl, Arc::clone(&provider))),
             None => Arc::new(InMemoryOpsBackend::new(

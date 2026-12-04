@@ -87,7 +87,7 @@ impl BackupManifest {
         let mut canonical = self.clone();
         canonical.manifest_checksum_hex.clear();
         let bytes = serde_json::to_vec(&canonical)
-            .map_err(|_| Error::InvalidArgument("failed to encode backup manifest"))?;
+            .map_err(|_| Error::InvalidArgument("failed to encode backup manifest".into()))?;
         Ok(blake3::hash(&bytes).to_hex().to_string())
     }
 
@@ -153,7 +153,7 @@ impl IncrementalBackupEngine {
     pub fn open(root_dir: impl AsRef<Path>, block_size: usize) -> Result<Self> {
         if !(MIN_BACKUP_BLOCK_SIZE..=MAX_BACKUP_BLOCK_SIZE).contains(&block_size) {
             return Err(Error::InvalidArgument(
-                "backup block_size must be between 512 B and 4 MiB",
+                "backup block_size must be between 512 B and 4 MiB".into(),
             ));
         }
         let root_dir = root_dir.as_ref().to_path_buf();
@@ -189,9 +189,9 @@ impl IncrementalBackupEngine {
         validate_snapshot_id(snapshot_id)?;
         let snap_dir = self.snapshot_dir(snapshot_id);
         if snap_dir.exists() {
-            return Err(Error::Conflict(format!(
-                "backup snapshot '{snapshot_id}' already exists"
-            )));
+            return Err(Error::Conflict(
+                format!("backup snapshot '{snapshot_id}' already exists").into(),
+            ));
         }
 
         let mut known_base_chunks = HashSet::new();
@@ -199,7 +199,7 @@ impl IncrementalBackupEngine {
             validate_snapshot_id(base_id)?;
             if base_id == snapshot_id {
                 return Err(Error::InvalidArgument(
-                    "base_snapshot_id cannot equal snapshot_id",
+                    "base_snapshot_id cannot equal snapshot_id".into(),
                 ));
             }
             let chain = self.load_verified_chain(base_id)?;
@@ -219,7 +219,7 @@ impl IncrementalBackupEngine {
         for pair in sorted_objects.windows(2) {
             if pair[0].dataset_id == pair[1].dataset_id && pair[0].key == pair[1].key {
                 return Err(Error::InvalidArgument(
-                    "duplicate (dataset_id, key) in backup snapshot input",
+                    "duplicate (dataset_id, key) in backup snapshot input".into(),
                 ));
             }
         }
@@ -339,7 +339,7 @@ impl IncrementalBackupEngine {
         manifest.seal()?;
 
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)
-            .map_err(|_| Error::InvalidArgument("failed to encode backup manifest"))?;
+            .map_err(|_| Error::InvalidArgument("failed to encode backup manifest".into()))?;
         let manifest_path = dir.join("manifest.json");
         let mut mf = OpenOptions::new()
             .create(true)
@@ -383,38 +383,37 @@ impl IncrementalBackupEngine {
             let mut expected_offset = 0u64;
             for ext in &obj.extents {
                 if ext.offset != expected_offset {
-                    return Err(Error::Corruption(format!(
-                        "non-contiguous extent offset in '{}'",
-                        obj.key
-                    )));
+                    return Err(Error::Corruption(
+                        format!("non-contiguous extent offset in '{}'", obj.key).into(),
+                    ));
                 }
                 let chunk = chunk_data.get(&ext.blake3_hex).ok_or_else(|| {
-                    Error::Corruption(format!(
-                        "missing verified chunk {} for '{}'",
-                        ext.blake3_hex, obj.key
-                    ))
+                    Error::Corruption(
+                        format!(
+                            "missing verified chunk {} for '{}'",
+                            ext.blake3_hex, obj.key
+                        )
+                        .into(),
+                    )
                 })?;
                 if chunk.len() != ext.len as usize {
-                    return Err(Error::Corruption(format!(
-                        "chunk length mismatch for '{}'",
-                        obj.key
-                    )));
+                    return Err(Error::Corruption(
+                        format!("chunk length mismatch for '{}'", obj.key).into(),
+                    ));
                 }
                 buf.extend_from_slice(chunk);
                 expected_offset += u64::from(ext.len);
             }
             if buf.len() as u64 != obj.total_bytes {
-                return Err(Error::Corruption(format!(
-                    "restored object '{}' byte length mismatch",
-                    obj.key
-                )));
+                return Err(Error::Corruption(
+                    format!("restored object '{}' byte length mismatch", obj.key).into(),
+                ));
             }
             let actual_hash = blake3::hash(&buf).to_hex().to_string();
             if actual_hash != obj.content_blake3_hex {
-                return Err(Error::Corruption(format!(
-                    "restored object '{}' content BLAKE3 mismatch",
-                    obj.key
-                )));
+                return Err(Error::Corruption(
+                    format!("restored object '{}' content BLAKE3 mismatch", obj.key).into(),
+                ));
             }
             restored_objects.push(RestoredObject {
                 dataset_id: obj.dataset_id,
@@ -455,7 +454,7 @@ pub(super) fn validate_snapshot_id(id: &str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
     {
-        return Err(Error::InvalidArgument("invalid snapshot_id"));
+        return Err(Error::InvalidArgument("invalid snapshot_id".into()));
     }
     Ok(())
 }

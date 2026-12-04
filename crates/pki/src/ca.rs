@@ -71,12 +71,14 @@ impl CaAuthority {
     pub fn from_parts(cluster_id: String, cert_pem: &str, key_pkcs8_der: &[u8]) -> Result<Self> {
         validate_cluster_id(&cluster_id)?;
         let cert = CertificateDer::from_pem_slice(cert_pem.as_bytes())
-            .map_err(|_| Error::InvalidArgument("invalid Root CA certificate PEM"))?;
+            .map_err(|_| Error::InvalidArgument("invalid Root CA certificate PEM".into()))?;
         let cert_der = cert.as_ref().to_vec();
         let rng = SystemRandom::new();
         let key_pair =
             EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, key_pkcs8_der, &rng)
-                .map_err(|_| Error::InvalidArgument("invalid Root CA PKCS#8 P-256 private key"))?;
+                .map_err(|_| {
+                    Error::InvalidArgument("invalid Root CA PKCS#8 P-256 private key".into())
+                })?;
         let ski = compute_ski(key_pair.public_key().as_ref());
         let sha256_pin = cert_sha256_pin(&cert_der);
         let issuer_dn_der = extract_subject_dn_der(&cert_der)?;
@@ -116,12 +118,12 @@ impl CaAuthority {
     pub fn sign_leaf(&self, spec: &LeafCertSpec<'_>) -> Result<SignedLeafCert> {
         if spec.serial == 0 {
             return Err(Error::InvalidArgument(
-                "certificate serial number must be nonzero",
+                "certificate serial number must be nonzero".into(),
             ));
         }
         if spec.ttl_secs == 0 {
             return Err(Error::InvalidArgument(
-                "certificate TTL must be greater than zero",
+                "certificate TTL must be greater than zero".into(),
             ));
         }
         validate_node_id(spec.node_id)?;
@@ -131,7 +133,7 @@ impl CaAuthority {
         let not_after = spec
             .now_unix_secs
             .checked_add(spec.ttl_secs)
-            .ok_or(Error::InvalidArgument("certificate expiry overflow"))?;
+            .ok_or(Error::InvalidArgument("certificate expiry overflow".into()))?;
         let spiffe_uri = spec.role.spiffe_uri(spec.node_id)?;
         let cn = format!("{}:{}", spec.role.as_str(), spec.node_id);
         let subject_dn_der = encode_dn("Gamja", &cn);
@@ -183,10 +185,10 @@ impl CaAuthority {
         let sig = self
             .key_pair
             .sign(&self.rng, &tbs_der)
-            .map_err(|_| Error::Backend(Box::new(std::io::Error::other("ECDSA signing failed"))))?;
+            .map_err(|_| Error::backend_message("ECDSA signing failed"))?;
         let cert_der = encode_signed_certificate(&tbs_der, sig.as_ref());
         let cert_pem = pem_rfc7468::encode_string("CERTIFICATE", LineEnding::LF, &cert_der)
-            .map_err(|_| Error::InvalidArgument("failed to encode leaf certificate PEM"))?;
+            .map_err(|_| Error::InvalidArgument("failed to encode leaf certificate PEM".into()))?;
         let fingerprint = crate::tls::writer_id(&cert_der);
 
         Ok(SignedLeafCert {
@@ -220,7 +222,7 @@ impl LeafCertSpec<'_> {
             .iter()
             .map(|s| {
                 s.parse::<IpAddr>()
-                    .map_err(|_| Error::InvalidArgument("invalid IP SAN"))
+                    .map_err(|_| Error::InvalidArgument("invalid IP SAN".into()))
             })
             .collect()
     }
@@ -260,10 +262,10 @@ pub fn generate_root_ca(cluster_id: &str, now_unix_secs: u64) -> Result<CaRootMa
     validate_cluster_id(cluster_id)?;
     let rng = SystemRandom::new();
     let pkcs8_doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
-        .map_err(|_| Error::Backend(Box::new(std::io::Error::other("P-256 keygen failed"))))?;
+        .map_err(|_| Error::backend_message("P-256 keygen failed"))?;
     let key_pkcs8_der = Zeroizing::new(pkcs8_doc.as_ref().to_vec());
     let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_pkcs8_der, &rng)
-        .map_err(|_| Error::Backend(Box::new(std::io::Error::other("P-256 key parse failed"))))?;
+        .map_err(|_| Error::backend_message("P-256 key parse failed"))?;
     let pubkey_sec1 = key_pair.public_key().as_ref();
     validate_sec1_pubkey(pubkey_sec1)?;
 
@@ -272,7 +274,7 @@ pub fn generate_root_ca(cluster_id: &str, now_unix_secs: u64) -> Result<CaRootMa
     let not_before = now_unix_secs.saturating_sub(CERT_CLOCK_SKEW_SECS);
     let not_after = now_unix_secs
         .checked_add(ROOT_CA_TTL_SECS)
-        .ok_or(Error::InvalidArgument("Root CA expiry overflow"))?;
+        .ok_or(Error::InvalidArgument("Root CA expiry overflow".into()))?;
 
     let mut extensions = Vec::new();
     // BasicConstraints(critical, cA=TRUE, pathLen=0).
@@ -308,13 +310,13 @@ pub fn generate_root_ca(cluster_id: &str, now_unix_secs: u64) -> Result<CaRootMa
     )?;
     let sig = key_pair
         .sign(&rng, &tbs_der)
-        .map_err(|_| Error::Backend(Box::new(std::io::Error::other("Root CA signing failed"))))?;
+        .map_err(|_| Error::backend_message("Root CA signing failed"))?;
     let cert_der = encode_signed_certificate(&tbs_der, sig.as_ref());
     let cert_pem = pem_rfc7468::encode_string("CERTIFICATE", LineEnding::LF, &cert_der)
-        .map_err(|_| Error::InvalidArgument("failed to encode Root CA PEM"))?;
+        .map_err(|_| Error::InvalidArgument("failed to encode Root CA PEM".into()))?;
     let key_pem = Zeroizing::new(
         pem_rfc7468::encode_string("PRIVATE KEY", LineEnding::LF, &key_pkcs8_der)
-            .map_err(|_| Error::InvalidArgument("failed to encode Root CA key PEM"))?,
+            .map_err(|_| Error::InvalidArgument("failed to encode Root CA key PEM".into()))?,
     );
     let sha256_pin = cert_sha256_pin(&cert_der);
 
@@ -336,20 +338,20 @@ pub fn generate_keypair_and_pop(
 ) -> Result<GeneratedKeypair> {
     let rng = SystemRandom::new();
     let pkcs8_doc = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
-        .map_err(|_| Error::Backend(Box::new(std::io::Error::other("P-256 keygen failed"))))?;
+        .map_err(|_| Error::backend_message("P-256 keygen failed"))?;
     let key_pkcs8_der = Zeroizing::new(pkcs8_doc.as_ref().to_vec());
     let key_pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &key_pkcs8_der, &rng)
-        .map_err(|_| Error::Backend(Box::new(std::io::Error::other("P-256 key parse failed"))))?;
+        .map_err(|_| Error::backend_message("P-256 key parse failed"))?;
     let pubkey_sec1 = key_pair.public_key().as_ref().to_vec();
     validate_sec1_pubkey(&pubkey_sec1)?;
 
     let pop_msg = build_pop_message(&pubkey_sec1);
     let sig = key_pair
         .sign(&rng, &pop_msg)
-        .map_err(|_| Error::Backend(Box::new(std::io::Error::other("PoP signing failed"))))?;
+        .map_err(|_| Error::backend_message("PoP signing failed"))?;
     let key_pem = Zeroizing::new(
         pem_rfc7468::encode_string("PRIVATE KEY", LineEnding::LF, &key_pkcs8_der)
-            .map_err(|_| Error::InvalidArgument("failed to encode private key PEM"))?,
+            .map_err(|_| Error::InvalidArgument("failed to encode private key PEM".into()))?,
     );
     Ok(GeneratedKeypair {
         key_pkcs8_der,
@@ -394,7 +396,7 @@ pub fn verify_pop(pubkey_sec1: &[u8], pop_message: &[u8], pop_signature: &[u8]) 
 fn validate_sec1_pubkey(pubkey_sec1: &[u8]) -> Result<()> {
     if pubkey_sec1.len() != P256_UNCOMPRESSED_PUBKEY_LEN || pubkey_sec1[0] != 0x04 {
         return Err(Error::InvalidArgument(
-            "expected 65-byte uncompressed SEC1 P-256 public key",
+            "expected 65-byte uncompressed SEC1 P-256 public key".into(),
         ));
     }
     Ok(())

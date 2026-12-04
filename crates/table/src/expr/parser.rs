@@ -102,7 +102,7 @@ impl<'a> Parser<'a> {
     fn expect_eof(&self) -> Result<()> {
         if self.pos < self.tokens.len() {
             return Err(Error::InvalidArgument(
-                "unexpected trailing tokens in expression",
+                "unexpected trailing tokens in expression".into(),
             ));
         }
         Ok(())
@@ -112,7 +112,7 @@ impl<'a> Parser<'a> {
         self.depth += 1;
         if self.depth > MAX_AST_DEPTH {
             return Err(Error::InvalidArgument(
-                "expression nesting exceeds max depth of 64",
+                "expression nesting exceeds max depth of 64".into(),
             ));
         }
         Ok(())
@@ -135,7 +135,7 @@ impl<'a> Parser<'a> {
         if self.eat_kind(expected) {
             Ok(())
         } else {
-            Err(Error::InvalidArgument(msg))
+            Err(Error::InvalidArgument(msg.into()))
         }
     }
 
@@ -167,14 +167,14 @@ impl<'a> Parser<'a> {
             .get(placeholder)
             .cloned()
             .ok_or(Error::InvalidArgument(
-                "expression attribute name placeholder not found",
+                "expression attribute name placeholder not found".into(),
             ))
     }
 
     fn check_attr_value(&self, placeholder: &str) -> Result<String> {
         if !self.values.contains_key(placeholder) {
             return Err(Error::InvalidArgument(
-                "expression attribute value placeholder not found",
+                "expression attribute value placeholder not found".into(),
             ));
         }
         Ok(placeholder.to_owned())
@@ -265,7 +265,9 @@ impl<'a> Parser<'a> {
         if self.eat_keyword("BETWEEN") {
             let low = self.parse_operand()?;
             if !self.eat_keyword("AND") {
-                return Err(Error::InvalidArgument("expected AND in BETWEEN expression"));
+                return Err(Error::InvalidArgument(
+                    "expected AND in BETWEEN expression".into(),
+                ));
             }
             let high = self.parse_operand()?;
             return Ok(ConditionNode::Between {
@@ -280,7 +282,7 @@ impl<'a> Parser<'a> {
             loop {
                 if list.len() >= MAX_IN_OPERANDS {
                     return Err(Error::InvalidArgument(
-                        "IN list exceeds maximum of 100 operands",
+                        "IN list exceeds maximum of 100 operands".into(),
                     ));
                 }
                 list.push(self.parse_operand()?);
@@ -294,7 +296,7 @@ impl<'a> Parser<'a> {
         }
 
         Err(Error::InvalidArgument(
-            "expected comparator, BETWEEN, or IN after operand",
+            "expected comparator, BETWEEN, or IN after operand".into(),
         ))
     }
 
@@ -345,7 +347,7 @@ impl<'a> Parser<'a> {
                     }) => *i,
                     _ => {
                         return Err(Error::InvalidArgument(
-                            "expected non-negative integer list index",
+                            "expected non-negative integer list index".into(),
                         ));
                     }
                 };
@@ -356,7 +358,7 @@ impl<'a> Parser<'a> {
             }
             if segments.len() > MAX_ATTRIBUTE_DEPTH {
                 return Err(Error::InvalidArgument(
-                    "attribute path exceeds max nesting depth of 32",
+                    "attribute path exceeds max nesting depth of 32".into(),
                 ));
             }
         }
@@ -364,20 +366,22 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_attr_name_segment(&mut self) -> Result<String> {
-        let tok = self
-            .next()
-            .ok_or(Error::InvalidArgument("expected attribute name in path"))?;
+        let tok = self.next().ok_or(Error::InvalidArgument(
+            "expected attribute name in path".into(),
+        ))?;
         match &tok.kind {
             TokenKind::AttrName(placeholder) => self.resolve_attr_name(placeholder),
             TokenKind::Ident(ident) => {
                 if is_reserved_clause_keyword(ident) {
                     return Err(Error::InvalidArgument(
-                        "reserved keyword used as unescaped attribute name",
+                        "reserved keyword used as unescaped attribute name".into(),
                     ));
                 }
                 Ok(ident.clone())
             }
-            _ => Err(Error::InvalidArgument("expected attribute name in path")),
+            _ => Err(Error::InvalidArgument(
+                "expected attribute name in path".into(),
+            )),
         }
     }
 
@@ -389,7 +393,9 @@ impl<'a> Parser<'a> {
         while self.peek().is_some() {
             if self.eat_keyword("SET") {
                 if has_set {
-                    return Err(Error::InvalidArgument("duplicate SET clause in update"));
+                    return Err(Error::InvalidArgument(
+                        "duplicate SET clause in update".into(),
+                    ));
                 }
                 has_set = true;
                 loop {
@@ -403,7 +409,9 @@ impl<'a> Parser<'a> {
                 }
             } else if self.eat_keyword("REMOVE") {
                 if has_remove {
-                    return Err(Error::InvalidArgument("duplicate REMOVE clause in update"));
+                    return Err(Error::InvalidArgument(
+                        "duplicate REMOVE clause in update".into(),
+                    ));
                 }
                 has_remove = true;
                 loop {
@@ -414,7 +422,9 @@ impl<'a> Parser<'a> {
                 }
             } else if self.eat_keyword("ADD") {
                 if has_add {
-                    return Err(Error::InvalidArgument("duplicate ADD clause in update"));
+                    return Err(Error::InvalidArgument(
+                        "duplicate ADD clause in update".into(),
+                    ));
                 }
                 has_add = true;
                 loop {
@@ -427,7 +437,9 @@ impl<'a> Parser<'a> {
                 }
             } else if self.eat_keyword("DELETE") {
                 if has_delete {
-                    return Err(Error::InvalidArgument("duplicate DELETE clause in update"));
+                    return Err(Error::InvalidArgument(
+                        "duplicate DELETE clause in update".into(),
+                    ));
                 }
                 has_delete = true;
                 loop {
@@ -440,12 +452,12 @@ impl<'a> Parser<'a> {
                 }
             } else {
                 return Err(Error::InvalidArgument(
-                    "expected SET, REMOVE, ADD, or DELETE clause in update expression",
+                    "expected SET, REMOVE, ADD, or DELETE clause in update expression".into(),
                 ));
             }
         }
         if !has_set && !has_remove && !has_add && !has_delete {
-            return Err(Error::InvalidArgument("empty update expression"));
+            return Err(Error::InvalidArgument("empty update expression".into()));
         }
         Ok(plan)
     }
@@ -456,7 +468,7 @@ impl<'a> Parser<'a> {
                 kind: TokenKind::AttrValue(v),
                 ..
             }) => self.check_attr_value(v),
-            _ => Err(Error::InvalidArgument(msg)),
+            _ => Err(Error::InvalidArgument(msg.into())),
         }
     }
 
@@ -535,7 +547,7 @@ fn validate_disjoint_update_paths(plan: &UpdatePlan) -> Result<()> {
         for j in (i + 1)..paths.len() {
             if paths[i].overlaps(paths[j]) {
                 return Err(Error::InvalidArgument(
-                    "two document paths overlap in a single update expression",
+                    "two document paths overlap in a single update expression".into(),
                 ));
             }
         }

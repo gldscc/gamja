@@ -41,7 +41,7 @@ impl BlockClient {
         let maximum = maximum.min(limit) / SECTOR_BYTES * SECTOR_BYTES;
         if maximum == 0 {
             return Err(Error::InvalidArgument(
-                "block RPC needs at least one sector per transfer",
+                "block RPC needs at least one sector per transfer".into(),
             ));
         }
         Ok(Self {
@@ -238,7 +238,7 @@ impl contracts::block::BlockAdmin for BlockAdminClient {
     ) -> Result<contracts::block::RelocationState> {
         if request.source.shard != self.shard {
             return Err(Error::InvalidArgument(
-                "Block relocation shard differs from client",
+                "Block relocation shard differs from client".into(),
             ));
         }
         let mut encoder = self.admin_request(
@@ -307,7 +307,7 @@ impl contracts::block::BlockAdmin for BlockAdminClient {
     ) -> Result<()> {
         if proof.writer_generation != attachment.generation {
             return Err(Error::InvalidArgument(
-                "Block relocation attachment differs from proof",
+                "Block relocation attachment differs from proof".into(),
             ));
         }
         self.apply(block::ACTIVATE_RELOCATION, volume, epoch, |encoder| {
@@ -382,7 +382,9 @@ impl BlockImport for BlockAdminClient {
         changes: &[RelocationChange<'_>],
     ) -> Result<()> {
         if changes.is_empty() || changes.len() > MAX_RELOCATION_SECTORS {
-            return Err(Error::InvalidArgument("invalid Block import batch size"));
+            return Err(Error::InvalidArgument(
+                "invalid Block import batch size".into(),
+            ));
         }
         let mut encoder = self.import_request(block::IMPORT_BATCH, import);
         encoder.u64(revision);

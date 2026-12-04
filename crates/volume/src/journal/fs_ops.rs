@@ -37,7 +37,7 @@ pub(in crate::journal) fn open_file(
 
 pub(in crate::journal) fn lock(file: &mut IoFile) -> Result<()> {
     file.try_lock()
-        .map_err(|e| Error::Conflict(format!("shard journal already owned: {e}")))?;
+        .map_err(|e| Error::Conflict(format!("shard journal already owned: {e}").into()))?;
     file.mark_locked();
     Ok(())
 }
@@ -64,7 +64,7 @@ pub(in crate::journal) fn create_directory(
         store.attach_journal_io_file(&mut parent)?;
         let name = directory
             .file_name()
-            .ok_or(Error::InvalidArgument("invalid journal directory"))?;
+            .ok_or(Error::InvalidArgument("invalid journal directory".into()))?;
         mkdirat(&*parent, name, Mode::from_bits_truncate(0o777)).map_err(std::io::Error::from)?;
         let file = openat(
             &*parent,
@@ -96,7 +96,9 @@ pub(in crate::journal) fn prepare_instance_path(anchor: &Path) -> Result<(u128, 
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             if !fs::symlink_metadata(anchor)?.is_dir() {
-                return Err(Error::InvalidArgument("journal anchor is not a directory"));
+                return Err(Error::InvalidArgument(
+                    "journal anchor is not a directory".into(),
+                ));
             }
         }
         Err(error) => return Err(error.into()),

@@ -593,7 +593,7 @@ mod tests {
             r#"{"timestamp":"2024-02-29T00:00:00.042Z","level":"info","component":"gamja-console","message":"listening on http://127.0.0.1:8080"}"#
         );
 
-        let err = crate::Error::InvalidArgument("bad \"key\"\nline2");
+        let err = crate::Error::InvalidArgument("bad \"key\"\nline2".into());
         let metrics: Option<&str> = Some("127.0.0.1:9090");
         let with_fields = format_record(
             LogFormat::Json,

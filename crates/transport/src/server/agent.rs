@@ -43,7 +43,7 @@ pub(super) async fn read_only(
                 agent_wire::CMD_REPLICATION_STATUS,
             ) => agent_wire::encode_json_response(&service.replication_status()?),
             _ => Err(Error::InvalidArgument(
-                "unknown or disallowed read-only agent RPC command",
+                "unknown or disallowed read-only agent RPC command".into(),
             )),
         }
     })
@@ -112,7 +112,9 @@ pub(super) async fn admin(
                 let outcome = model::io::with_class(Class::Background, || service.device_op(req))?;
                 agent_wire::encode_json_response(&outcome)
             }
-            _ => Err(Error::InvalidArgument("unknown agent admin RPC command")),
+            _ => Err(Error::InvalidArgument(
+                "unknown agent admin RPC command".into(),
+            )),
         }
     })
     .await

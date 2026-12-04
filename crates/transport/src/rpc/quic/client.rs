@@ -30,7 +30,7 @@ pub(crate) fn build_client_config(
     idle_timeout: Duration,
 ) -> Result<quinn::ClientConfig> {
     let quic_tls = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
-        .map_err(|_| Error::InvalidArgument("invalid QUIC client TLS config"))?;
+        .map_err(|_| Error::InvalidArgument("invalid QUIC client TLS config".into()))?;
     let mut client = quinn::ClientConfig::new(Arc::new(quic_tls));
     client.transport_config(Arc::new(transport_config(idle_timeout)));
     Ok(client)
@@ -61,7 +61,7 @@ pub(crate) async fn connect_client(
     match tokio::time::timeout(handshake_wait, connecting).await {
         Ok(Ok(conn)) => Ok((endpoint, conn)),
         Ok(Err(err)) => {
-            if is_crypto_error(&err) {
+            if is_tls_auth_rejection(&err) {
                 Err(QuicConnectFailure::Unauthorized)
             } else {
                 endpoint.close(0u32.into(), b"connect-failed");
@@ -75,17 +75,26 @@ pub(crate) async fn connect_client(
     }
 }
 
-fn is_crypto_error(err: &quinn::ConnectionError) -> bool {
+fn is_tls_auth_rejection(err: &quinn::ConnectionError) -> bool {
     match err {
-        quinn::ConnectionError::ConnectionClosed(close) => is_crypto_code(close.error_code),
-        quinn::ConnectionError::TransportError(t) => is_crypto_code(t.code),
+        quinn::ConnectionError::ConnectionClosed(close) => is_tls_auth_code(close.error_code),
+        quinn::ConnectionError::TransportError(t) => is_tls_auth_code(t.code),
         _ => false,
     }
 }
 
-fn is_crypto_code(code: quinn::TransportErrorCode) -> bool {
+/// Whether a QUIC close code reports a TLS peer-authentication rejection.
+///
+/// QUIC carries TLS alerts as `CRYPTO_ERROR` codes `0x0100 + alert`
+/// (RFC 9001 section 4.8). Only certificate/authentication alerts are
+/// `Unauthorized`; other crypto failures (protocol, decode, negotiation such
+/// as a missing ALPN) are treated as an unreachable endpoint.
+fn is_tls_auth_code(code: quinn::TransportErrorCode) -> bool {
     let raw = u64::from(code);
     (0x0100..=0x01ff).contains(&raw)
+        && crate::http_client::is_tls_auth_alert(rustls::AlertDescription::from(
+            (raw - 0x0100) as u8,
+        ))
 }
 
 pub(crate) struct QuicCallSpec {
@@ -232,5 +241,39 @@ async fn read_quic_response(
             });
             Ok(response)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::AlertDescription as A;
+
+    #[test]
+    fn only_certificate_alerts_are_authentication_rejections() {
+        for alert in [
+            A::BadCertificate,
+            A::UnknownCA,
+            A::CertificateExpired,
+            A::CertificateRequired,
+        ] {
+            assert!(is_tls_auth_code(quinn::TransportErrorCode::crypto(
+                u8::from(alert)
+            )));
+        }
+        for alert in [
+            A::NoApplicationProtocol,
+            A::HandshakeFailure,
+            A::DecodeError,
+            A::InternalError,
+            A::ProtocolVersion,
+        ] {
+            assert!(!is_tls_auth_code(quinn::TransportErrorCode::crypto(
+                u8::from(alert)
+            )));
+        }
+        assert!(!is_tls_auth_code(
+            quinn::TransportErrorCode::PROTOCOL_VIOLATION
+        ));
     }
 }

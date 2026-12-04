@@ -165,7 +165,7 @@ impl contracts::puts::PutWorker for Gateway {
                 Ok(())
             })
             .await
-            .map_err(|error| model::Error::OutcomeUnknown(error.to_string()))
+            .map_err(|error| model::Error::OutcomeUnknown(error.to_string().into()))
         })
     }
 }

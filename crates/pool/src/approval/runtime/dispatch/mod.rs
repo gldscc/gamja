@@ -198,18 +198,3 @@ impl Runtime {
         self.notify_checkpoint();
     }
 }
-
-pub(super) fn replicate_batch_error(error: &Error) -> Error {
-    match error {
-        Error::OutcomeUnknown(message) => Error::OutcomeUnknown(message.clone()),
-        Error::Conflict(message) => Error::Conflict(message.clone()),
-        Error::ResourceExhausted(message) => Error::ResourceExhausted(message.clone()),
-        Error::Corruption(message) => Error::Corruption(message.clone()),
-        Error::InvalidArgument(message) => Error::InvalidArgument(message),
-        Error::InvalidInput(message) => Error::InvalidInput(message.clone()),
-        Error::NotFound => Error::NotFound,
-        Error::Unauthorized => Error::Unauthorized,
-        Error::Io(io_err) => Error::Io(std::io::Error::new(io_err.kind(), io_err.to_string())),
-        other => Error::OutcomeUnknown(other.to_string()),
-    }
-}

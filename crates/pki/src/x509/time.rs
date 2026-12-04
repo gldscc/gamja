@@ -32,7 +32,7 @@ fn utc_to_unix_secs(year: i64, month: u32, day: u32, hour: u32, min: u32, sec: u
         || sec > 59
         || year < 1970
     {
-        return Err(Error::InvalidArgument("invalid ASN.1 UTC timestamp"));
+        return Err(Error::InvalidArgument("invalid ASN.1 UTC timestamp".into()));
     }
     let y = year - i64::from(month <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -43,7 +43,9 @@ fn utc_to_unix_secs(year: i64, month: u32, day: u32, hour: u32, min: u32, sec: u
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe as i64 - 719_468;
     if days < 0 {
-        return Err(Error::InvalidArgument("timestamp precedes UNIX epoch"));
+        return Err(Error::InvalidArgument(
+            "timestamp precedes UNIX epoch".into(),
+        ));
     }
     Ok((days as u64) * 86_400 + u64::from(hour) * 3600 + u64::from(min) * 60 + u64::from(sec))
 }
@@ -68,7 +70,7 @@ pub(super) fn encode_asn1_time(unix_secs: u64) -> Result<Vec<u8>> {
         Ok(der_tlv(0x18, s.as_bytes()))
     } else {
         Err(Error::InvalidArgument(
-            "certificate timestamp outside X.509 range",
+            "certificate timestamp outside X.509 range".into(),
         ))
     }
 }

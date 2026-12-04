@@ -107,7 +107,7 @@ mod tests {
         let mut jobs = Jobs::default();
         let first = jobs.start("analyze").unwrap();
         assert!(jobs.start("grow").is_err());
-        jobs.finish(first.id, Err(Error::InvalidArgument("test failure")));
+        jobs.finish(first.id, Err(Error::InvalidArgument("test failure".into())));
         assert_eq!(jobs.records[0].state, "failed");
         for _ in 0..30 {
             let j = jobs.start("analyze").unwrap();

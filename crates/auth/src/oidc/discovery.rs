@@ -132,20 +132,21 @@ impl Client {
         max_bytes: usize,
     ) -> Result<String> {
         let parsed = url::Url::parse(raw_url.trim())
-            .map_err(|_| Error::InvalidArgument("invalid metadata URL"))?;
+            .map_err(|_| Error::InvalidArgument("invalid metadata URL".into()))?;
         if raw_url.len() > 2048
             || !crate::secure_url(&parsed, allow_http)
             || parsed.username() != ""
             || parsed.password().is_some()
             || parsed.fragment().is_some()
         {
-            return Err(Error::InvalidArgument("disallowed metadata URL"));
+            return Err(Error::InvalidArgument("disallowed metadata URL".into()));
         }
         let req =
             transport::http_client::HttpRequest::get(parsed.as_str()).max_response_bytes(max_bytes);
         let bytes =
             fetch_bounded_document(&self.http, req, "metadata transport unavailable").await?;
-        String::from_utf8(bytes).map_err(|_| Error::InvalidArgument("metadata must be UTF-8"))
+        String::from_utf8(bytes)
+            .map_err(|_| Error::InvalidArgument("metadata must be UTF-8".into()))
     }
 
     pub(crate) async fn probe_discovery(
@@ -395,7 +396,7 @@ impl Client {
             .http
             .send(request)
             .await
-            .map_err(|_| Error::Unauthorized)?;
+            .map_err(|err| idp_transport_error(&err, "OIDC token endpoint unavailable"))?;
         let bytes = bounded(resp)?;
         #[derive(Deserialize)]
         struct Tokens {
@@ -414,7 +415,7 @@ fn component(value: &str) -> String {
 }
 
 fn upstream(message: &'static str) -> Error {
-    Error::Backend(Box::new(std::io::Error::other(message)))
+    Error::backend_message(message)
 }
 
 async fn fetch_bounded_document(
@@ -424,10 +425,27 @@ async fn fetch_bounded_document(
 ) -> Result<Vec<u8>> {
     match http.send(req).await {
         Ok(resp) => bounded_document(resp),
-        Err(transport::http_client::HttpClientError::BodyTooLarge(_)) => {
-            Err(upstream("OIDC provider document unavailable or oversized"))
+        Err(err) => Err(idp_transport_error(&err, transport_err)),
+    }
+}
+
+/// Single mapping of an identity-provider transport failure.
+///
+/// Every `HttpClientError` while talking to the IdP is an upstream
+/// availability failure (`Backend`, counted by the key cache as upstream),
+/// never a caller authentication failure: an outage must not surface as
+/// `401`. The text is static so IdP addresses and TLS details never reach
+/// the caller; every IdP request is retried by the caller from scratch, so
+/// the delivery ambiguity of the failure does not change the decision.
+fn idp_transport_error(
+    err: &transport::http_client::HttpClientError,
+    context: &'static str,
+) -> Error {
+    match err {
+        transport::http_client::HttpClientError::BodyTooLarge(_) => {
+            upstream("OIDC provider document unavailable or oversized")
         }
-        Err(_) => Err(upstream(transport_err)),
+        _ => upstream(context),
     }
 }
 
@@ -622,5 +640,25 @@ mod tests {
         dcache.clear();
         kcache.clear();
         assert_eq!(kcache.stats(), (0, 0));
+    }
+
+    #[test]
+    fn idp_transport_failures_are_upstream_not_caller_auth() {
+        use transport::http_client::HttpClientError as E;
+        for err in [
+            E::Connect("refused".into()),
+            E::Timeout,
+            E::Transport("reset".into()),
+            E::Untrusted("unknown CA".into()),
+            E::Tls("handshake".into()),
+        ] {
+            let mapped = idp_transport_error(&err, "OIDC token endpoint unavailable");
+            assert!(matches!(mapped, Error::Backend(_)), "{err:?} -> {mapped:?}");
+            assert_eq!(mapped.to_string(), "OIDC token endpoint unavailable");
+        }
+        assert_eq!(
+            idp_transport_error(&E::BodyTooLarge(1), "x").to_string(),
+            "OIDC provider document unavailable or oversized"
+        );
     }
 }

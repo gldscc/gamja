@@ -64,7 +64,7 @@ impl OrphanShardGcConfig {
             || self.max_deletes_per_sweep > MAX_DELETES_PER_SWEEP
         {
             return Err(Error::InvalidArgument(
-                "invalid orphan shard GC configuration bounds",
+                "invalid orphan shard GC configuration bounds".into(),
             ));
         }
         Ok(())

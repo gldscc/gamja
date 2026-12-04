@@ -10,13 +10,13 @@ use std::io::Read;
 fn ensure_mutable_branch(sel: &BranchSelector) -> Result<()> {
     if sel.as_of_ms.is_some() {
         return Err(Error::InvalidArgument(
-            "cannot mutate historical as_of branch view",
+            "cannot mutate historical as_of branch view".into(),
         ));
     }
     let branch_id = sel.branch_id()?.unwrap_or_else(BranchId::main);
     if branch_id.is_main() {
         return Err(Error::InvalidArgument(
-            "cannot write branch overlay on reserved 'main' branch",
+            "cannot write branch overlay on reserved 'main' branch".into(),
         ));
     }
     Ok(())
@@ -79,7 +79,7 @@ impl BranchedObjectService {
 
         let (Some(blob), Some(ns)) = (&self.blob, &self.namespace) else {
             return Err(Error::InvalidArgument(
-                "large branch object write requires BlobPort",
+                "large branch object write requires BlobPort".into(),
             ));
         };
         let op = ns.allocate_operation(dataset)?;

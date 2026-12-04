@@ -236,7 +236,7 @@ impl AgentConfig {
             || self.storage.journal_wait_ms > 2000
         {
             return Err(Error::InvalidArgument(
-                "invalid gamja-agent worker, drain, heartbeat, or storage settings",
+                "invalid gamja-agent worker, drain, heartbeat, or storage settings".into(),
             ));
         }
         self.datasets.validate()?;
@@ -298,7 +298,7 @@ mod tests {
         )
         .unwrap();
         let err = AgentConfig::read(&cfg_path).unwrap_err();
-        assert!(matches!(err, Error::InvalidInput(_)));
+        assert!(matches!(err, Error::InvalidArgument(_)));
         let msg = err.to_string();
         assert!(
             msg.contains("invalid gamja-agent TOML configuration"),

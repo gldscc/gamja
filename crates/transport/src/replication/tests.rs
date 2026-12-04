@@ -148,7 +148,7 @@ impl ShardStore for MockShards {
         let mut d = vec![];
         input.read_to_end(&mut d)?;
         if d.len() as u64 != m.len {
-            return Err(Error::InvalidArgument("len"));
+            return Err(Error::InvalidArgument("len".into()));
         }
         if ShardDigest::from_bytes(&d) != m.digest {
             return Err(Error::Corruption("digest".into()));

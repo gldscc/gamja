@@ -163,7 +163,9 @@ pub(super) fn write_cow_offered(
         let second = peer.as_ref().map(|peer| {
             let peer_scope = if peer.access == first.access {
                 if peer.offset == first.offset {
-                    return Err(Error::InvalidArgument("paired Block sectors overlap"));
+                    return Err(Error::InvalidArgument(
+                        "paired Block sectors overlap".into(),
+                    ));
                 }
                 None
             } else {
@@ -220,7 +222,7 @@ pub(super) fn write_cow_offered(
 fn check_sector(capacity: u64, write: &BufferedSectorWrite) -> Result<()> {
     if write.body.len() != SECTOR_BYTES {
         return Err(Error::InvalidArgument(
-            "paired Block write must be one sector",
+            "paired Block write must be one sector".into(),
         ));
     }
     checked_end(capacity, write.offset, SECTOR_BYTES).map(|_| ())

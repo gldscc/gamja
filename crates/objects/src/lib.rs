@@ -38,7 +38,7 @@ pub struct FileObjects<M, B> {
 impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B> {
     pub fn new(filesystem: Arc<FileSystem<M, B>>) -> Result<Self> {
         let dataset = filesystem.dataset_id();
-        let export_id = filesystem.export_id().map_err(map_error)?;
+        let export_id = filesystem.export_id().map_err(object_error)?;
         Ok(Self {
             filesystem,
             dataset,
@@ -97,8 +97,8 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> FileObjects<M, B
 
     pub(crate) fn file_attributes(&self, key: &str) -> Result<FileAttributes> {
         let (parent, name) = self.resolve_parent(key, false)?;
-        let inode = self.filesystem.lookup(parent, name).map_err(map_error)?;
-        let attributes = self.filesystem.getattr(inode).map_err(map_error)?;
+        let inode = self.filesystem.lookup(parent, name).map_err(object_error)?;
+        let attributes = self.filesystem.getattr(inode).map_err(object_error)?;
         if attributes.kind != FileKind::File {
             return Err(Error::NotFound);
         }
@@ -131,8 +131,10 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
     fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
         self.check_dataset(dataset)?;
         crate::path::validate_key(key)?;
-        if let Some((attributes, hash, metadata)) =
-            self.filesystem.head_native_object(key).map_err(map_error)?
+        if let Some((attributes, hash, metadata)) = self
+            .filesystem
+            .head_native_object(key)
+            .map_err(object_error)?
         {
             return self.describe(key, &attributes, hash, metadata);
         }
@@ -140,7 +142,7 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
         let (hash, metadata) = self
             .filesystem
             .metadata_for_version(attributes.inode, attributes.generation, attributes.change)
-            .map_err(map_error)?;
+            .map_err(object_error)?;
         self.describe(key, &attributes, hash, metadata)
     }
 
@@ -195,7 +197,7 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
         let (target_parent, target_name) = self.resolve_parent(destination, true)?;
         self.filesystem
             .rename(source_parent, source_name, target_parent, target_name)
-            .map_err(map_error)
+            .map_err(object_error)
     }
 }
 
@@ -204,7 +206,7 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
 {
     fn branch_service(self: &Arc<Self>) -> Result<BranchedObjectService> {
         let store = self.branch_store.as_ref().ok_or_else(|| {
-            Error::InvalidArgument("FileObjects has no ObjectBranchStore attached")
+            Error::InvalidArgument("FileObjects has no ObjectBranchStore attached".into())
         })?;
         Ok(BranchedObjectService::new(
             Arc::clone(self) as Arc<dyn ObjectService>,
@@ -292,19 +294,25 @@ impl<M: NamespacePort + Send + Sync + 'static, B: BlobPort + Send + Sync + 'stat
     }
 }
 
-pub(crate) fn map_error(error: filesystem::model::Error) -> Error {
-    use filesystem::model::Error as FsError;
+/// [`Error::Conflict`] detail for an object key whose path shape collides with
+/// the shared filesystem namespace.
+pub(crate) const PATH_CONFLICT_MESSAGE: &str =
+    "shared object path conflicts with filesystem namespace";
+
+/// Object-service policy layered on the single file-kind codec
+/// (`From<filesystem::model::Error> for model::Error`, which encodes every kind
+/// exactly as `contracts::files::FilesError` does): an object key whose path
+/// shape collides with the shared namespace (a directory where an object is
+/// addressed, or a file where a key prefix is addressed) is a conflict for
+/// object clients rather than an invalid argument. Every other kind is
+/// classified by the codec unchanged; in particular a stale inode is the
+/// `FilesError::STALE_MESSAGE` conflict (409), as before the codec existed.
+pub(crate) fn object_error(error: filesystem::model::Error) -> Error {
     match error {
-        FsError::Conflict => Error::Conflict("filesystem namespace version changed".to_owned()),
-        FsError::NotFound => Error::NotFound,
-        FsError::Stale => Error::Conflict("filesystem version changed".to_owned()),
-        FsError::Exists | FsError::NotDirectory | FsError::IsDirectory | FsError::NotEmpty => {
-            Error::Conflict("shared object path conflicts with filesystem namespace".to_owned())
+        filesystem::model::Error::NotDirectory | filesystem::model::Error::IsDirectory => {
+            Error::conflict(PATH_CONFLICT_MESSAGE)
         }
-        FsError::Invalid => Error::InvalidArgument("invalid shared filesystem operation"),
-        FsError::Permission => Error::InvalidArgument("filesystem operation is not permitted"),
-        FsError::Resource => Error::ResourceExhausted("filesystem resources exhausted".to_owned()),
-        FsError::Storage(error) => error,
+        error => error.into(),
     }
 }
 
@@ -318,7 +326,7 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> ObjectPublicatio
         self.check_dataset(request.dataset_id)?;
         self.filesystem
             .lookup_object_publication(request)
-            .map_err(map_error)
+            .map_err(object_error)
     }
     fn put_object_once(
         &self,
@@ -333,6 +341,36 @@ impl<M: NamespacePort + Send + Sync, B: BlobPort + Send + Sync> ObjectPublicatio
         let condition = self.entry_condition(&request.key, request.condition)?;
         self.filesystem
             .replace_object_once(parent, name, input, condition, request)
-            .map_err(map_error)
+            .map_err(object_error)
+    }
+}
+
+#[cfg(test)]
+mod object_error_tests {
+    use super::*;
+    use filesystem::model::Error as FsError;
+
+    #[test]
+    fn path_shape_collisions_are_conflicts_and_the_rest_use_the_authority() {
+        for shape in [FsError::NotDirectory, FsError::IsDirectory] {
+            assert!(matches!(
+                object_error(shape),
+                Error::Conflict(message) if message == PATH_CONFLICT_MESSAGE
+            ));
+        }
+        assert!(matches!(object_error(FsError::NotFound), Error::NotFound));
+        assert!(matches!(
+            object_error(FsError::Stale),
+            Error::Conflict(message) if message == contracts::files::FilesError::STALE_MESSAGE
+        ));
+        assert_eq!(object_error(FsError::Stale).http_status(), 409);
+        assert!(matches!(
+            object_error(FsError::Resource),
+            Error::ResourceExhausted(_)
+        ));
+        assert!(matches!(
+            object_error(FsError::Storage(Error::OutcomeUnknown("lost".into()))),
+            Error::OutcomeUnknown(_)
+        ));
     }
 }

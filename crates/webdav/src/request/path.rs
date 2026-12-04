@@ -2,21 +2,21 @@ use model::{Error, Result, encoding, hex};
 
 pub fn decode(raw: &str) -> Result<String> {
     if raw.len() > 16 * 1024 || !raw.starts_with('/') {
-        return Err(Error::InvalidArgument("invalid DAV path"));
+        return Err(Error::InvalidArgument("invalid DAV path".into()));
     }
     let bytes = raw.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2)) else {
-                return Err(Error::InvalidArgument("invalid percent encoding"));
+                return Err(Error::InvalidArgument("invalid percent encoding".into()));
             };
             let (Some(hi), Some(lo)) = (hex::nibble(hi), hex::nibble(lo)) else {
-                return Err(Error::InvalidArgument("invalid percent encoding"));
+                return Err(Error::InvalidArgument("invalid percent encoding".into()));
             };
             if matches!((hi << 4) | lo, b'/' | b'\\' | 0) {
                 return Err(Error::InvalidArgument(
-                    "encoded DAV separators are forbidden",
+                    "encoded DAV separators are forbidden".into(),
                 ));
             }
             i += 3;
@@ -28,7 +28,7 @@ pub fn decode(raw: &str) -> Result<String> {
     let value = value.trim_end_matches('/');
     if value.split('/').skip(1).count() > 66 {
         return Err(Error::InvalidArgument(
-            "DAV path depth exceeds64 components",
+            "DAV path depth exceeds64 components".into(),
         ));
     }
     if value.chars().any(char::is_control)
@@ -39,7 +39,7 @@ pub fn decode(raw: &str) -> Result<String> {
             .skip(1)
             .any(|s| s.is_empty() || s == "." || s == ".." || s.len() > 255)
     {
-        return Err(Error::InvalidArgument("invalid DAV component"));
+        return Err(Error::InvalidArgument("invalid DAV component".into()));
     }
     Ok(value.into())
 }

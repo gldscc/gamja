@@ -66,7 +66,7 @@ impl SealWormRequest {
         self.target.validate()?;
         if self.retain_secs == 0 || self.retain_secs > MAX_WORM_RETAIN_SECS {
             return Err(Error::InvalidArgument(
-                "worm retain_secs must be within 1..=315360000",
+                "worm retain_secs must be within 1..=315360000".into(),
             ));
         }
         if let Some(sealed_by) = &self.sealed_by {
@@ -198,7 +198,7 @@ pub struct UnquarantineReply {
 
 impl ControllerClient {
     pub fn shield_status(&self) -> Result<ShieldStatusReply> {
-        self.post_json("/v1/ctrl/ops/shield/status", &serde_json::json!({}), None)
+        self.query_json("/v1/ctrl/ops/shield/status", &serde_json::json!({}), None)
     }
 
     pub fn shield_update_policy(&self, policy: &ShieldPolicy) -> Result<ShieldPolicy> {

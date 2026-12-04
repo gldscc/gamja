@@ -51,15 +51,15 @@ pub(crate) fn parse_create_projection_payload(
     default_owner: &str,
 ) -> Result<(CreateProjectionReq, bool)> {
     let raw: serde_json::Value = serde_json::from_slice(body_bytes)
-        .map_err(|_| Error::InvalidArgument("invalid projection create JSON payload"))?;
+        .map_err(|_| Error::InvalidArgument("invalid projection create JSON payload".into()))?;
     let serde_json::Value::Object(mut map) = raw else {
         return Err(Error::InvalidArgument(
-            "invalid projection create JSON payload",
+            "invalid projection create JSON payload".into(),
         ));
     };
     if map.contains_key("spec") {
         let req: CreateProjectionReq = serde_json::from_value(serde_json::Value::Object(map))
-            .map_err(|_| Error::InvalidArgument("invalid projection create JSON payload"))?;
+            .map_err(|_| Error::InvalidArgument("invalid projection create JSON payload".into()))?;
         req.validate()?;
         return Ok((req, true));
     }
@@ -67,19 +67,17 @@ pub(crate) fn parse_create_projection_payload(
     if !explicit_rbac {
         map.insert(
             "rbac".to_owned(),
-            serde_json::to_value(default_projection_rbac(default_owner))
-                .map_err(|e| Error::Backend(Box::new(e)))?,
+            serde_json::to_value(default_projection_rbac(default_owner)).map_err(Error::backend)?,
         );
     }
     if !map.contains_key("mode") {
         map.insert(
             "mode".to_owned(),
-            serde_json::to_value(ProjectionMode::default())
-                .map_err(|e| Error::Backend(Box::new(e)))?,
+            serde_json::to_value(ProjectionMode::default()).map_err(Error::backend)?,
         );
     }
     let spec: MountProjectionSpec = serde_json::from_value(serde_json::Value::Object(map))
-        .map_err(|_| Error::InvalidArgument("invalid projection create JSON payload"))?;
+        .map_err(|_| Error::InvalidArgument("invalid projection create JSON payload".into()))?;
     let req = CreateProjectionReq::new(spec);
     req.validate()?;
     Ok((req, explicit_rbac))
@@ -124,7 +122,7 @@ impl ProjectionBackend for StateStoreProjectionBackend {
     }
 
     fn persist_projection(&self, rec: &StoredConsoleProjection) -> Result<()> {
-        let encoded = serde_json::to_vec(rec).map_err(|e| Error::Backend(Box::new(e)))?;
+        let encoded = serde_json::to_vec(rec).map_err(Error::backend)?;
         self.state
             .save(&Self::meta_key(&rec.projection.projection_id), &encoded)
     }
@@ -217,10 +215,9 @@ impl ProjectionCatalogService {
             ));
         }
         if records.contains_key(req.spec.projection_id.as_str()) {
-            return Err(Error::Conflict(format!(
-                "projection '{}' already exists",
-                req.spec.projection_id
-            )));
+            return Err(Error::Conflict(
+                format!("projection '{}' already exists", req.spec.projection_id).into(),
+            ));
         }
 
         let (file_count, dir_count, total_bytes) = compute_tree_stats(req)?;
@@ -269,7 +266,9 @@ fn compute_tree_stats(req: &CreateProjectionReq) -> Result<(u64, u64, u64)> {
         }
         total_bytes = total_bytes
             .checked_add(entry.size_bytes)
-            .ok_or(Error::InvalidArgument("projection total_bytes overflow"))?;
+            .ok_or(Error::InvalidArgument(
+                "projection total_bytes overflow".into(),
+            ))?;
     }
     Ok((
         req.spec.entries.len() as u64,

@@ -327,7 +327,7 @@ pub struct SpaceStats {
 
 fn uuid() -> Result<[u8; 16]> {
     let mut id = [0; 16];
-    getrandom::fill(&mut id).map_err(|error| Error::Backend(Box::new(error)))?;
+    getrandom::fill(&mut id).map_err(Error::backend)?;
     if id == [0; 16] {
         return Err(Error::ResourceExhausted("zero random UUID".into()));
     }
@@ -337,7 +337,7 @@ fn align(offset: u64) -> Result<u64> {
     offset
         .checked_add(PAGE_BYTES as u64 - 1)
         .map(|n| n / PAGE_BYTES as u64 * PAGE_BYTES as u64)
-        .ok_or(Error::InvalidArgument("page alignment overflow"))
+        .ok_or(Error::InvalidArgument("page alignment overflow".into()))
 }
 fn injected() -> Error {
     std::io::Error::other("injected device I/O failure").into()

@@ -220,9 +220,9 @@ impl Shard {
                 return Err(Error::Io(io_err));
             }
             self.barriers.payload.fetch_add(1, Ordering::Relaxed);
-            return Err(Error::OutcomeUnknown(format!(
-                "shard publication may have reached storage: {io_err}"
-            )));
+            return Err(Error::OutcomeUnknown(
+                format!("shard publication may have reached storage: {io_err}").into(),
+            ));
         }
         self.barriers.payload.fetch_add(1, Ordering::Relaxed);
         self.barriers.proof.fetch_add(1, Ordering::Relaxed);
@@ -289,9 +289,9 @@ impl Shard {
         let (records, running_cut) = self.build_batch_records(items, plan)?;
         if let Err(e) = self.write_approval_batch(&records) {
             self.sync.fenced.store(true, Ordering::Release);
-            return Err(Error::OutcomeUnknown(format!(
-                "shard publication may have reached storage: {e}"
-            )));
+            return Err(Error::OutcomeUnknown(
+                format!("shard publication may have reached storage: {e}").into(),
+            ));
         }
         let published = records
             .into_iter()

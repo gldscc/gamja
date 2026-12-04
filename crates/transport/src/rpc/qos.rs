@@ -104,9 +104,9 @@ impl<T> QosScheduler<T> {
                 return Err(Error::OutcomeUnknown("RPC mux connection closed".into()));
             }
             if matches!(tier, QosTier::P1 | QosTier::P2) && queue.len() >= MAX_QOS_DATA_QUEUE_LEN {
-                return Err(Error::ResourceExhausted(format!(
-                    "GJRPC01 {tier:?} send queue exhausted"
-                )));
+                return Err(Error::ResourceExhausted(
+                    format!("GJRPC01 {tier:?} send queue exhausted").into(),
+                ));
             }
             queue.push_back(item);
             // Set the tier bit while holding its shard mutex so consumers cannot observe an empty mask.

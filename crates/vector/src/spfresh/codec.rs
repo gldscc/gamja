@@ -32,11 +32,11 @@ impl CentroidDirectory {
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.config.validate()?;
         let entry_count = u32::try_from(self.entries.len())
-            .map_err(|_| Error::InvalidArgument("directory entry count exceeds u32::MAX"))?;
+            .map_err(|_| Error::InvalidArgument("directory entry count exceeds u32::MAX".into()))?;
         for entry in &self.entries {
             if entry.centroid.len() != self.config.dim {
                 return Err(Error::InvalidArgument(
-                    "directory entry centroid dimension mismatch",
+                    "directory entry centroid dimension mismatch".into(),
                 ));
             }
         }
@@ -45,11 +45,15 @@ impl CentroidDirectory {
             .checked_add(8)
             .and_then(|v| v.checked_add(4))
             .and_then(|v| v.checked_add(self.config.dim.checked_mul(4)?))
-            .ok_or(Error::InvalidArgument("directory entry size overflow"))?;
+            .ok_or(Error::InvalidArgument(
+                "directory entry size overflow".into(),
+            ))?;
         let body_len = DIR_HEADER_LEN
             .checked_sub(DIRECTORY_MAGIC.len())
             .and_then(|hdr| hdr.checked_add(self.entries.len().checked_mul(entry_bytes)?))
-            .ok_or(Error::InvalidArgument("directory byte size overflow"))?;
+            .ok_or(Error::InvalidArgument(
+                "directory byte size overflow".into(),
+            ))?;
 
         seal_blake3_frame_with(&DIRECTORY_MAGIC, body_len, |out| {
             out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -87,9 +91,9 @@ impl CentroidDirectory {
 
         let version = cur.read_u32()?;
         if version != FORMAT_VERSION {
-            return Err(Error::Corruption(format!(
-                "unsupported SPFresh directory format version {version}"
-            )));
+            return Err(Error::Corruption(
+                format!("unsupported SPFresh directory format version {version}").into(),
+            ));
         }
         let max_list_size = cur.read_u32()? as usize;
         let min_list_size = cur.read_u32()? as usize;
@@ -121,7 +125,7 @@ impl CentroidDirectory {
         };
         config
             .validate()
-            .map_err(|e| Error::Corruption(format!("invalid directory config: {e}")))?;
+            .map_err(|e| Error::Corruption(format!("invalid directory config: {e}").into()))?;
 
         let centroid_bytes = dim
             .checked_mul(4)
@@ -136,7 +140,7 @@ impl CentroidDirectory {
             return Err(Error::Corruption(format!(
                 "SPFresh directory length mismatch: expected {expected_rem} entry bytes, got {}",
                 cur.remaining()
-            )));
+            ).into()));
         }
 
         let mut entries = Vec::with_capacity(entry_count);
@@ -144,9 +148,9 @@ impl CentroidDirectory {
         for _ in 0..entry_count {
             let list_id = cur.read_u32()?;
             if !seen_ids.insert(list_id) {
-                return Err(Error::Corruption(format!(
-                    "duplicate list_id {list_id} in SPFresh directory"
-                )));
+                return Err(Error::Corruption(
+                    format!("duplicate list_id {list_id} in SPFresh directory").into(),
+                ));
             }
             let entry_version = cur.read_u64()?;
             let count = cur.read_u32()?;
@@ -172,26 +176,26 @@ pub(crate) fn encode_posting_list(list: &PostingList) -> Result<Vec<u8>> {
     let spec = &list.spec;
     if spec.dim == 0 || spec.dim > u32::MAX as usize {
         return Err(Error::InvalidArgument(
-            "posting list dimension must be in 1..=u32::MAX",
+            "posting list dimension must be in 1..=u32::MAX".into(),
         ));
     }
     if list.centroid.len() != spec.dim {
         return Err(Error::InvalidArgument(
-            "posting list centroid dimension mismatch",
+            "posting list centroid dimension mismatch".into(),
         ));
     }
     let count = list.record_ids.len();
     let count_u32 = u32::try_from(count)
-        .map_err(|_| Error::InvalidArgument("posting list count exceeds u32::MAX"))?;
+        .map_err(|_| Error::InvalidArgument("posting list count exceeds u32::MAX".into()))?;
     if list.slot_meta.record_versions.len() != count || list.slot_meta.pk_hashes.len() != count {
         return Err(Error::InvalidArgument(
-            "posting list metadata array length mismatch",
+            "posting list metadata array length mismatch".into(),
         ));
     }
     let raw_stride = spec.raw_encoding.bytes_per_vec(spec.dim);
     if list.raw_vecs.len() != count * raw_stride {
         return Err(Error::InvalidArgument(
-            "posting list raw_vecs length mismatch",
+            "posting list raw_vecs length mismatch".into(),
         ));
     }
 
@@ -249,9 +253,9 @@ pub(crate) fn decode_posting_list(bytes: &[u8]) -> Result<PostingList> {
 
     let version = cur.read_u32()?;
     if version != FORMAT_VERSION {
-        return Err(Error::Corruption(format!(
-            "unsupported SPFresh posting format version {version}"
-        )));
+        return Err(Error::Corruption(
+            format!("unsupported SPFresh posting format version {version}").into(),
+        ));
     }
     let list_id: PostingListId = cur.read_u32()?;
     let list_version = cur.read_u64()?;
@@ -303,10 +307,13 @@ pub(crate) fn decode_posting_list(bytes: &[u8]) -> Result<PostingList> {
             .ok_or_else(|| Error::Corruption("posting total length overflow".into()))?;
 
     if cur.remaining() != expected_rem {
-        return Err(Error::Corruption(format!(
-            "SPFresh posting length mismatch: expected {expected_rem} body bytes, got {}",
-            cur.remaining()
-        )));
+        return Err(Error::Corruption(
+            format!(
+                "SPFresh posting length mismatch: expected {expected_rem} body bytes, got {}",
+                cur.remaining()
+            )
+            .into(),
+        ));
     }
 
     let centroid = cur.read_f32_vec(dim)?;
@@ -381,24 +388,24 @@ fn validate_posting_code_lengths(list: &PostingList, count: usize) -> Result<(us
             let expected_blocks = count.div_ceil(FASTSCAN_BLOCK_LANES);
             if list.packed_fastscan.len() != expected_blocks {
                 return Err(Error::InvalidArgument(
-                    "posting list FastScanBlock32 count mismatch",
+                    "posting list FastScanBlock32 count mismatch".into(),
                 ));
             }
             for block in &list.packed_fastscan {
                 if block.padded_dim() != padded_dim {
                     return Err(Error::InvalidArgument(
-                        "posting list FastScanBlock32 padded_dim mismatch",
+                        "posting list FastScanBlock32 padded_dim mismatch".into(),
                     ));
                 }
             }
             if list.rabitq4_metas.len() != count * rq.meta_bytes() {
                 return Err(Error::InvalidArgument(
-                    "posting list rabitq4_metas length mismatch",
+                    "posting list rabitq4_metas length mismatch".into(),
                 ));
             }
             if !list.std_codes.is_empty() || !list.std_metas.is_empty() {
                 return Err(Error::InvalidArgument(
-                    "RaBitQ4 posting list must have empty std_codes/std_metas",
+                    "RaBitQ4 posting list must have empty std_codes/std_metas".into(),
                 ));
             }
             Ok((block_bytes, expected_blocks))
@@ -407,14 +414,14 @@ fn validate_posting_code_lengths(list: &PostingList, count: usize) -> Result<(us
             let q = make_quantizer(list.spec.quantizer_kind, list.spec.dim);
             if !list.packed_fastscan.is_empty() || !list.rabitq4_metas.is_empty() {
                 return Err(Error::InvalidArgument(
-                    "non-RaBitQ4 posting list must have empty fastscan/rabitq4 fields",
+                    "non-RaBitQ4 posting list must have empty fastscan/rabitq4 fields".into(),
                 ));
             }
             if list.std_codes.len() != count * q.code_bytes()
                 || list.std_metas.len() != count * q.meta_bytes()
             {
                 return Err(Error::InvalidArgument(
-                    "posting list std_codes/std_metas length mismatch",
+                    "posting list std_codes/std_metas length mismatch".into(),
                 ));
             }
             Ok((0, 0))

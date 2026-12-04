@@ -86,13 +86,13 @@ impl Ledger {
         let key = format!("volume/{id}");
         table
             .get(key.as_str())?
-            .map(|entry| serde_json::from_slice(entry.value()).map_err(backend))
+            .map(|entry| serde_json::from_slice(entry.value()).map_err(Error::backend))
             .transpose()
     }
 
     pub fn save(&self, record: &Volume) -> Result<()> {
         let key = format!("volume/{}", record.id);
-        let bytes = serde_json::to_vec(record).map_err(backend)?;
+        let bytes = serde_json::to_vec(record).map_err(Error::backend)?;
         let transaction = self.0.begin_write()?;
         transaction
             .open_table(RECORDS)?
@@ -108,13 +108,12 @@ impl Ledger {
     ) -> Result<()> {
         let key = format!("volume/{}", record.id);
         let witness_key = format!("published-owner/{}/{lane}", record.id);
-        let lane_route = record
-            .routes
-            .get(lane)
-            .ok_or(Error::InvalidArgument("CSI relocation lane out of range"))?;
-        let route = serde_json::to_vec(lane_route).map_err(backend)?;
+        let lane_route = record.routes.get(lane).ok_or(Error::InvalidArgument(
+            "CSI relocation lane out of range".into(),
+        ))?;
+        let route = serde_json::to_vec(lane_route).map_err(Error::backend)?;
         let witness = owner.encode(&route);
-        let bytes = serde_json::to_vec(record).map_err(backend)?;
+        let bytes = serde_json::to_vec(record).map_err(Error::backend)?;
         let tx = self.0.begin_write()?;
         {
             let mut table = tx.open_table(RECORDS)?;
@@ -136,11 +135,11 @@ impl Ledger {
                     "CSI ledger exceeds its declared bound".into(),
                 ));
             }
-            let record: Volume = serde_json::from_slice(value.value()).map_err(backend)?;
+            let record: Volume = serde_json::from_slice(value.value()).map_err(Error::backend)?;
             for (lane, route) in record.routes.iter().enumerate() {
                 let witness = format!("published-owner/{}/{lane}", record.id);
                 if let Some(bytes) = table.get(witness.as_str())? {
-                    let route_bytes = serde_json::to_vec(route).map_err(backend)?;
+                    let route_bytes = serde_json::to_vec(route).map_err(Error::backend)?;
                     let owner = placement::PublishedOwner::decode(&route_bytes, bytes.value())?;
                     if owner.destination != crate::config::identity(&route.pool)?
                         || owner.epoch != route.epoch
@@ -181,10 +180,6 @@ fn open_or_create_store(path: &Path) -> Result<Arc<Store>> {
         Err(error) => return Err(error),
     };
     Ok(Arc::new(Store::new(group, Limits::default())?))
-}
-
-fn backend(error: impl std::error::Error + Send + Sync + 'static) -> Error {
-    Error::Backend(Box::new(error))
 }
 
 #[cfg(test)]

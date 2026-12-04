@@ -37,12 +37,12 @@ pub(super) fn exec_multivec_query(
         .iter()
         .find(|m| m.name == req.index_name)
         .ok_or(Error::InvalidArgument(
-            "multi-vector index not found in table",
+            "multi-vector index not found in table".into(),
         ))?;
     for tok in &req.query_vectors {
         if tok.len() != mv_spec.dimensions as usize {
             return Err(Error::InvalidArgument(
-                "multi-vector query token dimension mismatches index",
+                "multi-vector query token dimension mismatches index".into(),
             ));
         }
     }

@@ -43,10 +43,13 @@ impl QuorumCoordinator {
         // Persist and check monotonic authority term fail-closed BEFORE accepting leadership.
         let meta = state.ensure_meta(config.group, config.replica, config.term)?;
         if meta.current_term > config.term {
-            return Err(Error::Conflict(format!(
-                "configured primary term {} precedes durable term {}",
-                config.term, meta.current_term
-            )));
+            return Err(Error::Conflict(
+                format!(
+                    "configured primary term {} precedes durable term {}",
+                    config.term, meta.current_term
+                )
+                .into(),
+            ));
         }
 
         let quorum = quorum_size(1 + peers.len());
@@ -197,12 +200,12 @@ fn validate_coordinator_config(
     let total_replicas = 1 + peers.len();
     if total_replicas > MAX_REPLICAS_PER_GROUP {
         return Err(Error::InvalidArgument(
-            "Tier 1 quorum group exceeds MAX_REPLICAS_PER_GROUP",
+            "Tier 1 quorum group exceeds MAX_REPLICAS_PER_GROUP".into(),
         ));
     }
     if (initial_order == 0) != (initial_term == AuthorityTerm::ZERO) || initial_term > config.term {
         return Err(Error::InvalidArgument(
-            "invalid initial approval cursor for QuorumCoordinator",
+            "invalid initial approval cursor for QuorumCoordinator".into(),
         ));
     }
 
@@ -212,12 +215,12 @@ fn validate_coordinator_config(
         peer.replica.validate()?;
         if !seen.insert(peer.replica) {
             return Err(Error::InvalidArgument(
-                "duplicate or local replica ID in Tier 1 peer list",
+                "duplicate or local replica ID in Tier 1 peer list".into(),
             ));
         }
         if peer.client.replica_id() != peer.replica {
             return Err(Error::InvalidArgument(
-                "QuorumPeer client replica_id disagrees with configured replica",
+                "QuorumPeer client replica_id disagrees with configured replica".into(),
             ));
         }
     }

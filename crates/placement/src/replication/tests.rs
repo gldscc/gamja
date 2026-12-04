@@ -187,7 +187,7 @@ fn shard_replacement_and_json_entrypoints() -> Result<()> {
 
     let legacy: ReplicaTarget = serde_json::from_value(serde_json::json!({
         "replica": replica(1), "pool": format!("{:032x}", 1), "node": "node-legacy", "capacity_bytes": 1024
-    })).map_err(|_| Error::InvalidArgument("legacy target parse"))?;
+    })).map_err(|_| Error::InvalidArgument("legacy target parse".into()))?;
     assert_eq!(
         (
             legacy.media_class,

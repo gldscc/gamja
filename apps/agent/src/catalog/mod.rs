@@ -23,7 +23,7 @@ use model::{CachePadded, DatasetId, Error, Result};
 use parking_lot::{Mutex, RwLock};
 use state::{
     ActiveSet, ContainerRecord, ControlRecord, FileEntry, Gate, MAX_ACTIVE, RetiredRecord,
-    capacity_error, container_key, decode, encode, map_fs, map_port, put_state,
+    capacity_error, container_key, decode, encode, put_state,
 };
 use std::{
     collections::BTreeMap,
@@ -66,7 +66,7 @@ fn load_or_init_control(
     if let Some(nfs) = &config.nfs_root {
         if control.root_dataset.is_some_and(|id| id != nfs.dataset) {
             return Err(Error::InvalidArgument(
-                "NFS root dataset cannot change after catalog initialization",
+                "NFS root dataset cannot change after catalog initialization".into(),
             ));
         }
         if control.root_dataset.is_none() {
@@ -145,7 +145,7 @@ impl Catalog {
 
     fn register_root_nfs_files(&self, root_nfs_files: Option<Arc<pool::Files>>) -> Result<()> {
         if let Some(f) = root_nfs_files {
-            f.set_inode_limit(LOCAL_INODE_MAX).map_err(map_fs)?;
+            f.set_inode_limit(LOCAL_INODE_MAX)?;
             let dataset_id = f.dataset_id().0;
             if self
                 .files_shard(dataset_id)
@@ -324,7 +324,7 @@ impl Catalog {
                             "share name conflicts with a root NFS export entry".into(),
                         ));
                     }
-                    Err(e) => return Err(map_port(e)),
+                    Err(e) => return Err(e.into()),
                 }
             }
             let f = self.filesystem(&r.container)?;
@@ -336,8 +336,7 @@ impl Catalog {
                     gid: Some(r.gid),
                     ..Default::default()
                 },
-            )
-            .map_err(map_port)?;
+            )?;
         }
         Ok(())
     }
@@ -365,7 +364,7 @@ impl Catalog {
             .map_err(|_| Error::ResourceExhausted("active filesystem limit reached".into()))?;
         let opened = (|| -> Result<Arc<pool::Files>> {
             let f = self.pool.filesystem(dataset, create)?;
-            f.set_inode_limit(LOCAL_INODE_MAX).map_err(map_fs)?;
+            f.set_inode_limit(LOCAL_INODE_MAX)?;
             f.suspend_reclamation();
             cache.insert(dataset.0, FileEntry::new(f.clone())?);
             Ok(f)
@@ -438,9 +437,9 @@ impl Catalog {
         };
         let mut retired: RetiredRecord = decode(&bytes)?;
         let f = self.pool.filesystem(DatasetId(retired.dataset), false)?;
-        f.reconcile().map_err(map_fs)?;
+        f.reconcile()?;
         f.resume_reclamation();
-        retired.after = f.reap_orphans(retired.after, 32).map_err(map_fs)?;
+        retired.after = f.reap_orphans(retired.after, 32)?;
         if retired.after.is_some() {
             self.records.save(key, &encode(&retired)?)?;
         } else {
@@ -458,6 +457,25 @@ impl Catalog {
 mod tests {
     use super::*;
     use contracts::containers::{Create, Directory};
+
+    #[test]
+    fn capacity_error_classifies_typed_file_and_filesystem_exhaustion() {
+        assert!(capacity_error(&Error::from(FilesError::NoSpace)));
+        assert!(capacity_error(&Error::from(FilesError::resource("inodes"))));
+        assert!(capacity_error(&Error::from(
+            filesystem::model::Error::Resource
+        )));
+        assert!(capacity_error(&Error::from(
+            filesystem::model::Error::Storage(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "full"
+            )))
+        )));
+        assert!(!capacity_error(&Error::from(
+            filesystem::model::Error::Conflict
+        )));
+        assert!(!capacity_error(&Error::from(FilesError::Stale)));
+    }
 
     #[test]
     fn catalog_files_rwlock_allows_concurrent_shared_reads_and_delete_cleanup() -> Result<()> {
@@ -493,11 +511,7 @@ mod tests {
         let held = catalog.files_shard(share.dataset).read();
         assert!(held.contains_key(&share.dataset));
         assert_eq!(
-            catalog
-                .files_port(ds)?
-                .export_info()
-                .map_err(map_port)?
-                .root,
+            catalog.files_port(ds)?.export_info()?.root,
             catalog.filesystem_by_dataset(ds, false)?.root()
         );
         drop(held);

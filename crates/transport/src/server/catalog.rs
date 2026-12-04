@@ -83,7 +83,7 @@ pub(super) async fn handle(
     let state_c = Arc::clone(state);
     work::message_class(request.into_body(), state, Class::Control, move |bytes| {
         let Some(cat_cfg) = &state_c.services.data.catalog else {
-            return Err(Error::InvalidArgument("unknown RPC service path"));
+            return Err(Error::InvalidArgument("unknown RPC service path".into()));
         };
         dispatch(
             cat_cfg.directory.as_ref(),
@@ -181,7 +181,7 @@ fn dispatch(
             };
             enc.u8(u8::from(pending));
         }
-        _ => return Err(Error::InvalidArgument("unknown catalog RPC command")),
+        _ => return Err(Error::InvalidArgument("unknown catalog RPC command".into())),
     }
     enc.finish()
 }

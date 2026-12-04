@@ -93,7 +93,7 @@ pub(super) fn copy(
             Some(std::cmp::Ordering::Less) => return Err(invalid_sector()),
             Some(std::cmp::Ordering::Equal) => {
                 if prior.as_ref() != Some(&sector) {
-                    return Err(conflict("staged Block sector differs from source"));
+                    return Err(Error::conflict("staged Block sector differs from source"));
                 }
                 prior = match prior_rows.as_mut() {
                     Some(rows) => rows.next()?,

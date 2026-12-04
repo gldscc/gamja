@@ -55,20 +55,20 @@ impl PlacementPolicy {
     pub fn validate(&self) -> Result<()> {
         if self.primary_affinity_min > 100 {
             return Err(Error::InvalidArgument(
-                "primary_affinity_min must be within 0..=100",
+                "primary_affinity_min must be within 0..=100".into(),
             ));
         }
         for (key, value) in &self.required_labels {
             if !valid_id(key) || !valid_id(value) {
                 return Err(Error::InvalidArgument(
-                    "invalid placement policy required_labels entry",
+                    "invalid placement policy required_labels entry".into(),
                 ));
             }
         }
         for (key, value) in &self.preferred_labels {
             if !valid_id(key) || !valid_id(value) {
                 return Err(Error::InvalidArgument(
-                    "invalid placement policy preferred_labels entry",
+                    "invalid placement policy preferred_labels entry".into(),
                 ));
             }
         }

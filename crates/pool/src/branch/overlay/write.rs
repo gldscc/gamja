@@ -40,7 +40,7 @@ impl BranchOverlayView {
         let branch_id = self.inner.branch_id();
         if branch_id.is_main() {
             return Err(Error::InvalidArgument(
-                "cannot write branch overlay on reserved 'main' branch",
+                "cannot write branch overlay on reserved 'main' branch".into(),
             ));
         }
         if ops.is_empty() {
@@ -49,7 +49,7 @@ impl BranchOverlayView {
         for &(key, _) in ops {
             if keys::is_internal_branch_key(key) {
                 return Err(Error::InvalidArgument(
-                    "cannot store internal branch key inside overlay",
+                    "cannot store internal branch key inside overlay".into(),
                 ));
             }
         }
@@ -57,10 +57,9 @@ impl BranchOverlayView {
         self.inner.store().transaction_wait(WRITE_WAIT, |tx| {
             let mut meta = get_branch_in_tx(tx, &branch_id)?;
             if meta.status != BranchStatus::Active {
-                return Err(Error::Conflict(format!(
-                    "branch '{}' is not active",
-                    branch_id
-                )));
+                return Err(Error::Conflict(
+                    format!("branch '{}' is not active", branch_id).into(),
+                ));
             }
             let write_gen = tx.generation().saturating_add(1);
             let mut added_keys = 0u64;

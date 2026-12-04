@@ -39,7 +39,7 @@ impl ControllerPeerConfig {
         validate_node_id(&self.node_id)?;
         if !self.addr.starts_with("https://") || self.addr.len() > 256 {
             return Err(Error::InvalidArgument(
-                "controller peer addr must be an https:// origin",
+                "controller peer addr must be an https:// origin".into(),
             ));
         }
         Ok(())
@@ -131,18 +131,18 @@ impl ControllerConfig {
         validate_node_id(&self.node_id)?;
         if !self.state_dir.is_absolute() {
             return Err(Error::InvalidArgument(
-                "controller state_dir must be an absolute path",
+                "controller state_dir must be an absolute path".into(),
             ));
         }
         if !self.advertise_addr.starts_with("https://") || self.advertise_addr.len() > 256 {
             return Err(Error::InvalidArgument(
-                "controller advertise_addr must be an https:// origin",
+                "controller advertise_addr must be an https:// origin".into(),
             ));
         }
         let total = self.total_replicas();
         if !matches!(total, 1 | 3 | 5 | 7) {
             return Err(Error::InvalidArgument(
-                "controller ensemble size must be 1, 3, 5, or 7",
+                "controller ensemble size must be 1, 3, 5, or 7".into(),
             ));
         }
         let mut seen = BTreeSet::new();
@@ -151,7 +151,7 @@ impl ControllerConfig {
             peer.validate()?;
             if !seen.insert(peer.replica_id) {
                 return Err(Error::InvalidArgument(
-                    "duplicate replica_id in controller peers",
+                    "duplicate replica_id in controller peers".into(),
                 ));
             }
         }
@@ -164,19 +164,19 @@ impl ControllerConfig {
             || self.election_timeout_max_ms <= self.election_timeout_min_ms
         {
             return Err(Error::InvalidArgument(
-                "invalid controller heartbeat/election timeout bounds",
+                "invalid controller heartbeat/election timeout bounds".into(),
             ));
         }
         if (self.failover_grace_ms != 0 && !(200..=600_000).contains(&self.failover_grace_ms))
             || !(50..=60_000).contains(&self.failover_check_interval_ms)
         {
             return Err(Error::InvalidArgument(
-                "invalid controller failover grace or check interval bounds",
+                "invalid controller failover grace or check interval bounds".into(),
             ));
         }
         if self.state_capacity_bytes < MIN_STATE_CAPACITY_BYTES {
             return Err(Error::InvalidArgument(
-                "controller state_capacity_bytes must be >= 4 MiB",
+                "controller state_capacity_bytes must be >= 4 MiB".into(),
             ));
         }
         Ok(())
@@ -246,7 +246,7 @@ pub struct ClusterInitOutput {
 pub fn init_cluster(configs: &[ControllerConfig]) -> Result<ClusterInitOutput> {
     if configs.is_empty() {
         return Err(Error::InvalidArgument(
-            "init_cluster requires at least one controller config",
+            "init_cluster requires at least one controller config".into(),
         ));
     }
     let cluster_id = &configs[0].cluster_id;
@@ -254,7 +254,7 @@ pub fn init_cluster(configs: &[ControllerConfig]) -> Result<ClusterInitOutput> {
         cfg.validate()?;
         if &cfg.cluster_id != cluster_id {
             return Err(Error::InvalidArgument(
-                "all controllers in an ensemble must share cluster_id",
+                "all controllers in an ensemble must share cluster_id".into(),
             ));
         }
     }
@@ -325,7 +325,7 @@ pub fn init_cluster(configs: &[ControllerConfig]) -> Result<ClusterInitOutput> {
         ca_sha256_pin: ca_mat.sha256_pin,
         next_serial,
     };
-    let seed_json = serde_json::to_vec_pretty(&seed).map_err(|e| Error::Backend(Box::new(e)))?;
+    let seed_json = serde_json::to_vec_pretty(&seed).map_err(Error::backend)?;
 
     for (cfg, full_chain_pem, key_pem) in issued_controllers {
         let pki_dir = cfg.pki_dir();
@@ -357,7 +357,8 @@ pub fn ensure_single_node_pki(cfg: &ControllerConfig) -> Result<Option<ClusterIn
     }
     if !cfg.peers.is_empty() {
         return Err(Error::InvalidArgument(
-            "multi-node controller requires initialized PKI (run `gamja-controller init` first)",
+            "multi-node controller requires initialized PKI (run `gamja-controller init` first)"
+                .into(),
         ));
     }
     Ok(Some(init_cluster(std::slice::from_ref(cfg))?))
@@ -396,7 +397,7 @@ mod tests {
             state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
         };
         let ip_err = cfg.validate().unwrap_err();
-        assert!(matches!(ip_err, Error::InvalidInput(_)));
+        assert!(matches!(ip_err, Error::InvalidArgument(_)));
         assert!(
             ip_err.to_string().contains("invalid IP in cert_ip_addrs:"),
             "{ip_err}"
@@ -409,7 +410,7 @@ mod tests {
                 _ => None,
             })
             .unwrap_err();
-        assert!(matches!(env_err, Error::InvalidInput(_)));
+        assert!(matches!(env_err, Error::InvalidArgument(_)));
         assert!(
             env_err
                 .to_string()

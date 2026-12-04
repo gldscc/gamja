@@ -45,11 +45,11 @@ impl AutoRagObjectReader for CatalogAutoRagObjectReader {
         let info = self.objects.head_object(dataset, object_key)?;
         if info.size > max_bytes {
             return Err(Error::InvalidArgument(
-                "object payload exceeds policy max_object_bytes",
+                "object payload exceeds policy max_object_bytes".into(),
             ));
         }
         let len = usize::try_from(info.size)
-            .map_err(|_| Error::InvalidArgument("object size exceeds usize"))?;
+            .map_err(|_| Error::InvalidArgument("object size exceeds usize".into()))?;
         let mut buf = Vec::with_capacity(len);
         if info.size > 0 {
             self.objects.get_range(&info, 0, info.size, &mut buf)?;

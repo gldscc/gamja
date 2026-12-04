@@ -26,13 +26,13 @@ fn parse_as_of_from_query(params: &BTreeMap<String, String>) -> model::Result<As
     if let Some(raw) = query_param(params, "ts_ms") {
         let ts = raw
             .parse::<u64>()
-            .map_err(|_| Error::InvalidArgument("ts_ms must be an unsigned integer"))?;
+            .map_err(|_| Error::InvalidArgument("ts_ms must be an unsigned integer".into()))?;
         return Ok(AsOfPoint::TimestampMs(ts));
     }
     if let Some(raw) = query_param(params, "generation") {
         let g = raw
             .parse::<u64>()
-            .map_err(|_| Error::InvalidArgument("generation must be an unsigned integer"))?;
+            .map_err(|_| Error::InvalidArgument("generation must be an unsigned integer".into()))?;
         return Ok(AsOfPoint::Generation(g));
     }
     Ok(AsOfPoint::Latest)
@@ -58,7 +58,7 @@ fn parse_as_of_from_body(body_bytes: &[u8]) -> model::Result<AsOfPoint> {
 fn parse_diff_from_query(params: &BTreeMap<String, String>) -> model::Result<DiffBranchReq> {
     let source = query_param(params, "source")
         .or_else(|| query_param(params, "source_branch"))
-        .ok_or(Error::InvalidArgument("diff requires source branch"))?;
+        .ok_or(Error::InvalidArgument("diff requires source branch".into()))?;
     let target = query_param(params, "target")
         .or_else(|| query_param(params, "target_branch"))
         .unwrap_or("main");
@@ -66,7 +66,7 @@ fn parse_diff_from_query(params: &BTreeMap<String, String>) -> model::Result<Dif
     let limit = query_param(params, "limit")
         .map(|s| {
             s.parse::<usize>()
-                .map_err(|_| Error::InvalidArgument("diff limit must be an integer"))
+                .map_err(|_| Error::InvalidArgument("diff limit must be an integer".into()))
         })
         .transpose()?;
     let req = DiffBranchReq {

@@ -1,10 +1,10 @@
 //! RBAC-scoped User Table catalog CRUD and schema resolution.
 
 use super::{
-    CreateUserTableRequest, TableOpError, UserTablesResponse, authorize_table_access,
-    rules_can_attempt,
+    CreateUserTableRequest, UserTablesResponse, authorize_table_access, rules_can_attempt,
 };
 use crate::{
+    shared::error_mapper::{ApiResult, UserApiError},
     table_view::{TableOverviewView, collect_table_observability, models::build_table_view},
     user_table_codec::build_schema_from_req,
 };
@@ -55,9 +55,9 @@ pub fn list_scoped_tables(query: &ScopedTableQuery<'_>) -> UserTablesResponse {
 pub fn create_user_table(
     controller: Option<&ControllerClient>,
     req: CreateUserTableRequest,
-) -> std::result::Result<TableOverviewView, TableOpError> {
+) -> ApiResult<TableOverviewView> {
     let ctrl = controller.ok_or_else(|| {
-        TableOpError::Core(Error::ResourceExhausted(
+        UserApiError::Core(Error::ResourceExhausted(
             "gamja-controller unavailable for table creation".into(),
         ))
     })?;
@@ -69,13 +69,10 @@ pub fn create_user_table(
     Ok(build_table_view(reply.schema, Some(&reply.directory), None))
 }
 
-pub fn delete_user_table(
-    controller: Option<&ControllerClient>,
-    table_name: &str,
-) -> std::result::Result<(), TableOpError> {
+pub fn delete_user_table(controller: Option<&ControllerClient>, table_name: &str) -> ApiResult<()> {
     TableName::validate_str(table_name)?;
     let ctrl = controller.ok_or_else(|| {
-        TableOpError::Core(Error::ResourceExhausted(
+        UserApiError::Core(Error::ResourceExhausted(
             "gamja-controller unavailable for table deletion".into(),
         ))
     })?;

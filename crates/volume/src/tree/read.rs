@@ -1,10 +1,10 @@
 use super::{
     MAX_SCAN, ScanPage, Tree,
-    codec::corrupt,
     node::{self, Child, Entry, Key, Node, Value},
     path::{self, Bounds, Frame, Seek},
     validate_key,
 };
+use crate::Error;
 use crate::{Address, Result, page::PageRead};
 
 // At most MAX_DEPTH retained frames, each with a verified page and two inline
@@ -240,7 +240,7 @@ impl Cursor {
         let (Node::Branch { children: old, .. }, Node::Branch { children: new, .. }) =
             (left.decode(reader)?, right.decode(other_reader)?)
         else {
-            return Err(corrupt("cursor ancestor is not a branch"));
+            return Err(Error::corruption("cursor ancestor is not a branch"));
         };
         // Both cursors finished the same key. The next matching child ranges
         // can be passed using their parent descriptors without loading a page.
@@ -266,7 +266,7 @@ impl Cursor {
         while let Some(frame) = self.frames.last() {
             let node = frame.decode(reader)?;
             let Node::Branch { level, children } = node else {
-                return Err(corrupt("cursor ancestor is not a branch"));
+                return Err(Error::corruption("cursor ancestor is not a branch"));
             };
             let next = if self.reverse {
                 frame.index.checked_sub(1)
@@ -417,7 +417,7 @@ impl Tree {
     ) -> Result<ScanPage> {
         if limit == 0 || limit > MAX_SCAN {
             return Err(crate::Error::InvalidArgument(
-                "tree scan limit must contain 1..=128 entries",
+                "tree scan limit must contain 1..=128 entries".into(),
             ));
         }
         let mut cursor = Cursor::new(self.root, after, reverse)?;

@@ -160,7 +160,7 @@ fn approve_block_writes(dir: &Path, acknowledged: impl FnOnce() -> Result<()>) -
 #[ignore = "executed by the Block approval SIGKILL test"]
 fn block_approval_crash_child() -> Result<()> {
     let path = std::env::var_os("GAMJA_BLOCK_APPROVAL_CRASH").ok_or(Error::InvalidArgument(
-        "missing Block approval crash fixture",
+        "missing Block approval crash fixture".into(),
     ))?;
     let dir = Path::new(&path);
     approve_block_writes(dir, || {

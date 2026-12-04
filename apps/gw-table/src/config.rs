@@ -170,7 +170,7 @@ impl TableThroughputLimits {
             || self.directory_cache_capacity == 0
             || self.directory_cache_capacity > 1_048_576
         {
-            return Err(Error::InvalidArgument(err_msg));
+            return Err(Error::InvalidArgument(err_msg.into()));
         }
         Ok(())
     }
@@ -184,14 +184,14 @@ fn validate_table_auth(
     static_credentials: &[StaticTableCredential],
 ) -> Result<()> {
     if region.is_empty() || region.len() > 64 {
-        return Err(Error::InvalidArgument("invalid AWS region"));
+        return Err(Error::InvalidArgument("invalid AWS region".into()));
     }
     if use_identity_authority {
         auth.to_auth_config()?;
     }
     if require_sigv4 && !use_identity_authority && static_credentials.is_empty() {
         return Err(Error::InvalidArgument(
-            "gamja-gw-table requires use_identity_authority or static_credentials",
+            "gamja-gw-table requires use_identity_authority or static_credentials".into(),
         ));
     }
     Ok(())
@@ -343,7 +343,8 @@ impl TableGatewayConfig {
             path,
             &BASE_SPEC,
             |text| {
-                toml::from_str(text).map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err))
+                toml::from_str(text)
+                    .map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err.into()))
             },
             |base, cfg| resolve_relative_path(base, &mut cfg.work_directory),
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),

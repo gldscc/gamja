@@ -1,6 +1,10 @@
 //! Multi-share [`MountRouter`] backed remotely by `Directory` and `FilesPort`.
+//!
+//! Every lookup here resolves the share, dataset or export behind a client
+//! filehandle, so directory and factory errors are classified with
+//! [`NfsError::for_handle`]: a vanished share or dataset is `NFS4ERR_STALE`.
 
-use super::{RemoteExport, map_model_error};
+use super::RemoteExport;
 use crate::{
     filesystem::{
         FileSystem,
@@ -68,7 +72,7 @@ impl RemoteMountRouter {
             root.export_id()
         } else {
             return Err(model::Error::InvalidArgument(
-                "remote NFS mount router requires a nonzero export_id",
+                "remote NFS mount router requires a nonzero export_id".into(),
             ));
         };
         Ok(RoutedFileSystem::from_router(Self {
@@ -84,7 +88,7 @@ impl RemoteMountRouter {
     fn share_by_slot(&self, slot: u32) -> Result<Container> {
         self.directory
             .containers(ContainerKind::Share)
-            .map_err(map_model_error)?
+            .map_err(NfsError::for_handle)?
             .into_iter()
             .find(|c| c.slot == slot)
             .ok_or(NfsError(STALE))
@@ -94,7 +98,7 @@ impl RemoteMountRouter {
         if let Some(cached) = self.exports.load().get(&dataset.0).cloned() {
             return Ok(cached);
         }
-        let port = (self.open_files)(dataset).map_err(map_model_error)?;
+        let port = (self.open_files)(dataset).map_err(NfsError::for_handle)?;
         let export = Arc::new(RemoteExport::new(port)?);
         let _write = self.exports_write.lock();
         let current = self.exports.load_full();
@@ -123,7 +127,7 @@ impl MountRouter for RemoteMountRouter {
         let shares = self
             .directory
             .containers(ContainerKind::Share)
-            .map_err(map_model_error)?;
+            .map_err(NfsError::for_handle)?;
         if let Some(root) = &self.root_export {
             let mut attrs = root.getattr(EXPORT_ROOT)?;
             let max_rev = shares.iter().map(|c| c.revision).max().unwrap_or(0);
@@ -152,7 +156,7 @@ impl MountRouter for RemoteMountRouter {
         let shares = self
             .directory
             .containers(ContainerKind::Share)
-            .map_err(map_model_error)?;
+            .map_err(NfsError::for_handle)?;
         for share in shares {
             if share.slot != 0 && share.name == name {
                 let export = self.export_for_dataset(DatasetId(share.dataset))?;
@@ -179,7 +183,7 @@ impl MountRouter for RemoteMountRouter {
         let mut shares = self
             .directory
             .containers(ContainerKind::Share)
-            .map_err(map_model_error)?;
+            .map_err(NfsError::for_handle)?;
         shares.sort_unstable_by_key(|c| c.slot);
         for share in shares
             .into_iter()
@@ -215,7 +219,7 @@ impl MountRouter for RemoteMountRouter {
             let lease: Self::Lease = match self.directory.enter(root.dataset()) {
                 Ok(lease) => lease,
                 Err(model::Error::NotFound) => Box::new(()),
-                Err(err) => return Err(map_model_error(err)),
+                Err(err) => return Err(NfsError::for_handle(err)),
             };
             return run(root.as_ref(), lease);
         }
@@ -226,7 +230,7 @@ impl MountRouter for RemoteMountRouter {
         let lease = self
             .directory
             .enter(DatasetId(share.dataset))
-            .map_err(map_model_error)?;
+            .map_err(NfsError::for_handle)?;
         let export = self.export_for_dataset(DatasetId(share.dataset))?;
         run(export.as_ref(), lease)
     }
@@ -236,7 +240,7 @@ impl MountRouter for RemoteMountRouter {
             let shares = self
                 .directory
                 .containers(ContainerKind::Share)
-                .map_err(map_model_error)?;
+                .map_err(NfsError::for_handle)?;
             if shares.iter().any(|c| c.slot != 0 && c.name == name) {
                 return Err(NfsError(DELAY));
             }
@@ -265,6 +269,29 @@ mod tests {
             open_files,
             exports: ArcSwap::from_pointee(BTreeMap::new()),
             exports_write: Mutex::new(()),
+        }
+    }
+
+    #[test]
+    fn dataset_factory_errors_use_the_handle_context() {
+        let router = test_router(Arc::new(|ds| {
+            Err(match ds.0 {
+                1 => model::Error::NotFound,
+                2 => model::Error::Unauthorized,
+                3 => contracts::files::FilesError::NoSpace.into(),
+                _ => model::Error::conflict("catalog revision moved"),
+            })
+        }));
+        for (dataset, status) in [
+            (1, STALE),
+            (2, crate::wire::ACCESS),
+            (3, crate::wire::NOSPC),
+            (4, DELAY),
+        ] {
+            assert_eq!(
+                router.export_for_dataset(DatasetId(dataset)).err(),
+                Some(NfsError(status))
+            );
         }
     }
 

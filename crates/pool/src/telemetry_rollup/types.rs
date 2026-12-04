@@ -114,11 +114,13 @@ impl TelemetrySample {
             || self.metric.len() > MAX_METRIC_NAME_BYTES
             || self.metric.contains('\0')
         {
-            return Err(Error::InvalidArgument("invalid telemetry metric name"));
+            return Err(Error::InvalidArgument(
+                "invalid telemetry metric name".into(),
+            ));
         }
         if self.count == 0 {
             return Err(Error::InvalidArgument(
-                "telemetry sample count must be >= 1",
+                "telemetry sample count must be >= 1".into(),
             ));
         }
         Ok(())
@@ -218,6 +220,9 @@ impl Decode for RollupBucket {
 pub struct FlushReport {
     pub flushed_to_store: usize,
     pub spilled_to_ring: usize,
+    /// Buckets whose merge write ended with an unknown outcome; they are not
+    /// replayed because the merge is not idempotent.
+    pub dropped_indeterminate: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -229,6 +234,7 @@ pub struct DownsampleReport {
     pub pruned_5m: usize,
     pub pruned_1h: usize,
     pub spilled_to_ring: usize,
+    pub dropped_indeterminate: usize,
 }
 
 pub(super) struct RingRollupEnvelope {
@@ -329,13 +335,6 @@ pub(super) fn is_expired(resolution: RollupResolution, bucket_start_ms: u64, now
     now_ms
         .checked_sub(resolution.ttl_ms())
         .is_some_and(|cutoff| bucket_start_ms <= cutoff)
-}
-
-pub(super) fn is_transient_store_unavailable(err: &Error) -> bool {
-    matches!(
-        err,
-        Error::ResourceExhausted(_) | Error::OutcomeUnknown(_) | Error::Io(_)
-    )
 }
 
 #[cfg(test)]

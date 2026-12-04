@@ -156,7 +156,8 @@ impl NfsGatewayConfig {
             path,
             &BASE_SPEC,
             |text| {
-                toml::from_str(text).map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err))
+                toml::from_str(text)
+                    .map_err(|_| Error::InvalidArgument(BASE_SPEC.invalid_toml_err.into()))
             },
             |_, _| {},
             |cfg| cfg.apply_env_with(|k| std::env::var(k).ok()),
@@ -197,7 +198,7 @@ impl NfsGatewayConfig {
     pub fn parse_allowed_peers(&self) -> Result<AllowedPeers> {
         if self.allowed_peers.is_empty() || self.allowed_peers.len() > 256 {
             return Err(Error::InvalidArgument(
-                "gamja-gw-nfs requires 1..=256 allowed_peers entries",
+                "gamja-gw-nfs requires 1..=256 allowed_peers entries".into(),
             ));
         }
         let mut exact = Vec::new();
@@ -209,7 +210,7 @@ impl NfsGatewayConfig {
                 cidrs.push((net.network(), net.prefix_len()));
             } else {
                 return Err(Error::InvalidArgument(
-                    "allowed_peers entries must be valid IP addresses or CIDRs",
+                    "allowed_peers entries must be valid IP addresses or CIDRs".into(),
                 ));
             }
         }
@@ -238,7 +239,7 @@ impl NfsGatewayConfig {
             || self.lease_seconds == 0
             || self.lease_seconds > 3600
         {
-            return Err(Error::InvalidArgument(BASE_SPEC.invalid_limits_err));
+            return Err(Error::InvalidArgument(BASE_SPEC.invalid_limits_err.into()));
         }
         self.base().validate(&BASE_SPEC)
     }

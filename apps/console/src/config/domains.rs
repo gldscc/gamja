@@ -101,7 +101,7 @@ impl ConsoleTelemetryConfig {
         if !(1..=60).contains(&self.interval_seconds) || !(1..=120).contains(&self.history_samples)
         {
             return Err(Error::InvalidArgument(
-                "invalid gamja-console resource or sampling bounds",
+                "invalid gamja-console resource or sampling bounds".into(),
             ));
         }
         Ok(())
@@ -120,7 +120,7 @@ pub(super) fn validate_upload_limits(
         || !(60..=30 * 86_400).contains(&upload_ttl_seconds)
     {
         return Err(Error::InvalidArgument(
-            "invalid gamja-console resource or sampling bounds",
+            "invalid gamja-console resource or sampling bounds".into(),
         ));
     }
     Ok(())
@@ -137,7 +137,7 @@ pub(super) fn validate_autopilot_settings(
         && tok.trim().is_empty()
     {
         return Err(Error::InvalidArgument(
-            "autopilot_api_token must not be empty when set",
+            "autopilot_api_token must not be empty when set".into(),
         ));
     }
     Ok(())

@@ -26,13 +26,13 @@ pub(crate) fn require_writable_branch(selector: &BranchSelector) -> Result<Branc
     selector.validate()?;
     if selector.as_of_ms.is_some() {
         return Err(Error::InvalidArgument(
-            "cannot mutate historical as_of branch view",
+            "cannot mutate historical as_of branch view".into(),
         ));
     }
     let bid = selector.branch_id()?.unwrap_or_else(BranchId::main);
     if bid.is_main() {
         return Err(Error::InvalidArgument(
-            "cannot write branch overlay on reserved 'main' branch",
+            "cannot write branch overlay on reserved 'main' branch".into(),
         ));
     }
     Ok(bid)
@@ -114,10 +114,7 @@ pub(crate) fn apply_branch_transition(
         .ok_or(Error::NotFound)?;
     let mut meta = decode_ref(&meta_raw)?;
     if meta.status != BranchStatus::Active {
-        return Err(Error::Conflict(format!(
-            "branch '{}' is not active",
-            branch_id
-        )));
+        return Err(contracts::table::branch_not_active(branch_id));
     }
     let write_gen = tx.generation().saturating_add(1);
     let mut added = 0u64;
@@ -127,7 +124,7 @@ pub(crate) fn apply_branch_transition(
         let extracted = TableKey::from_item(item, &schema.key_schema)?;
         if &extracted != key {
             return Err(Error::InvalidArgument(
-                "item primary key attributes do not match target key",
+                "item primary key attributes do not match target key".into(),
             ));
         }
         let mut encoded = Vec::with_capacity(256);
@@ -139,7 +136,7 @@ pub(crate) fn apply_branch_transition(
             let payload = &encoded[1..];
             let key_hash = *blake3::hash(&r_key).as_bytes();
             let chunk_count = u32::try_from(payload.chunks(BLOB_CHUNK_BYTES).len())
-                .map_err(|_| Error::InvalidArgument("branch row chunks exceed u32"))?;
+                .map_err(|_| Error::InvalidArgument("branch row chunks exceed u32".into()))?;
             for (idx, chunk) in payload.chunks(BLOB_CHUNK_BYTES).enumerate() {
                 let ckey = branch_blob_chunk_key(schema.id, &key_hash, idx as u32)?;
                 write_overlay_kv(tx, branch_id, &ckey, Some(chunk), &mut added)?;
@@ -157,10 +154,9 @@ pub(crate) fn apply_branch_transition(
     }
 
     if !schema.lsis.is_empty() {
-        let base_sk = key
-            .sk
-            .as_ref()
-            .ok_or_else(|| Error::InvalidArgument("table with LSIs requires a base sort key"))?;
+        let base_sk = key.sk.as_ref().ok_or_else(|| {
+            Error::InvalidArgument("table with LSIs requires a base sort key".into())
+        })?;
         for lsi in &schema.lsis {
             let lsi_id = keys::deterministic_index_id(&lsi.name);
             let old_sk = old_item

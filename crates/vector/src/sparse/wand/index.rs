@@ -20,7 +20,7 @@ impl BlockMaxWandIndex {
         for &(tid, w) in sparse_terms {
             if !w.is_finite() || w < 0.0 {
                 return Err(Error::InvalidArgument(
-                    "sparse posting weight must be finite and non-negative",
+                    "sparse posting weight must be finite and non-negative".into(),
                 ));
             }
             if w > 0.0 {

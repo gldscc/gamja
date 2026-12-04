@@ -1,11 +1,7 @@
 //! TTL-bounded container-list and export-info caches backed by [`model::TtlCache`],
 //! plus cache-backed share opening and stale-entry retry logic.
 
-use super::{
-    RemoteFilesStorage,
-    io::{SingleShareAdapter, map_files_error},
-    policy::RemoteFilesPolicy,
-};
+use super::{RemoteFilesStorage, io::SingleShareAdapter, policy::RemoteFilesPolicy};
 use contracts::{
     containers::{Container, Directory as CatalogDirectory, Kind as ContainerKind},
     files::{FilesExportInfo, FilesPort},
@@ -103,7 +99,7 @@ impl ExportInfoCache {
         if let Some(&info) = self.cache.read().get(&dataset) {
             return Ok(info);
         }
-        let info = files.export_info().map_err(map_files_error)?;
+        let info = files.export_info()?;
         let _guard = self.write_lock.lock();
         let mut cache = self.cache.write();
         if let Some(&existing) = cache.get(&dataset) {

@@ -259,14 +259,14 @@ impl ObjectService for ShieldObjectService {
 impl ObjectCloning for ShieldObjectService {
     contracts::delegate_object_cloning!(self => self.inner; domain_id, max_bytes);
     contracts::delegate_object_cloning!(
-        self => guard self.check_write() => self.inner, "object cloning unavailable";
+        self => guard self.check_write() => self.inner, "object cloning unavailable".into();
         clone_object,
     );
 }
 
 impl ObjectPublication for ShieldObjectService {
     contracts::delegate_object_publication!(
-        self => self.inner, "publication service unavailable";
+        self => self.inner, "publication service unavailable".into();
         lookup_publication,
     );
 
@@ -276,10 +276,9 @@ impl ObjectPublication for ShieldObjectService {
         input: &mut dyn Read,
     ) -> Result<ObjectInfo> {
         let principal = self.check_write()?;
-        let pub_svc = self
-            .inner
-            .publication()
-            .ok_or(Error::InvalidArgument("publication service unavailable"))?;
+        let pub_svc = self.inner.publication().ok_or(Error::InvalidArgument(
+            "publication service unavailable".into(),
+        ))?;
         let mut reader = MagicCaptureReader::new(input);
         let info = pub_svc.put_object_once(request, &mut reader)?;
         self.shield.observe_put(
@@ -315,23 +314,23 @@ impl StateStore for ShieldStateHandler {
     fn load(&self, key: &str) -> Result<Option<StateValue>> {
         match key {
             "status" => {
-                let raw = serde_json::to_vec(&self.runtime.status_reply())
-                    .map_err(|e| Error::Backend(Box::new(e)))?;
+                let raw =
+                    serde_json::to_vec(&self.runtime.status_reply()).map_err(Error::backend)?;
                 Ok(Some(StateValue::from(raw)))
             }
             "policy" => {
                 let raw = serde_json::to_vec(&self.runtime.detector().policy())
-                    .map_err(|e| Error::Backend(Box::new(e)))?;
+                    .map_err(Error::backend)?;
                 Ok(Some(StateValue::from(raw)))
             }
             "quarantine_list" => {
                 let raw = serde_json::to_vec(&self.runtime.quarantine().list())
-                    .map_err(|e| Error::Backend(Box::new(e)))?;
+                    .map_err(Error::backend)?;
                 Ok(Some(StateValue::from(raw)))
             }
             "events" => {
-                let raw = serde_json::to_vec(&self.runtime.recent_events())
-                    .map_err(|e| Error::Backend(Box::new(e)))?;
+                let raw =
+                    serde_json::to_vec(&self.runtime.recent_events()).map_err(Error::backend)?;
                 Ok(Some(StateValue::from(raw)))
             }
             _ => Ok(None),
@@ -346,24 +345,27 @@ impl StateStore for ShieldStateHandler {
         match key {
             "policy" => {
                 let policy: ShieldPolicy = serde_json::from_slice(bytes)
-                    .map_err(|_| Error::InvalidArgument("invalid ShieldPolicy JSON"))?;
+                    .map_err(|_| Error::InvalidArgument("invalid ShieldPolicy JSON".into()))?;
                 self.runtime.detector().update_policy(policy)
             }
             "quarantine_list" => {
                 let records: Vec<QuarantinedPrincipal> = serde_json::from_slice(bytes)
-                    .map_err(|_| Error::InvalidArgument("invalid quarantine_list JSON"))?;
+                    .map_err(|_| Error::InvalidArgument("invalid quarantine_list JSON".into()))?;
                 self.runtime.quarantine().replace_list(records)
             }
             "quarantine" => {
-                let record: QuarantinedPrincipal = serde_json::from_slice(bytes)
-                    .map_err(|_| Error::InvalidArgument("invalid QuarantinedPrincipal JSON"))?;
+                let record: QuarantinedPrincipal = serde_json::from_slice(bytes).map_err(|_| {
+                    Error::InvalidArgument("invalid QuarantinedPrincipal JSON".into())
+                })?;
                 self.runtime.quarantine().quarantine(record)
             }
             "event" => {
                 let event = CloudEvent::from_json_bytes(bytes)?;
                 self.runtime.record_external_event(event)
             }
-            _ => Err(Error::InvalidArgument("unsupported __gamja_shield key")),
+            _ => Err(Error::InvalidArgument(
+                "unsupported __gamja_shield key".into(),
+            )),
         }
     }
 
@@ -373,7 +375,7 @@ impl StateStore for ShieldStateHandler {
             return Ok(());
         }
         Err(Error::InvalidArgument(
-            "unsupported __gamja_shield remove key",
+            "unsupported __gamja_shield remove key".into(),
         ))
     }
 
@@ -393,7 +395,7 @@ impl StateStore for ShieldStateHandler {
 
     fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
         Err(Error::InvalidArgument(
-            "apply is not supported on __gamja_shield",
+            "apply is not supported on __gamja_shield".into(),
         ))
     }
 }

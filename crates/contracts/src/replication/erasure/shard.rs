@@ -22,7 +22,7 @@ impl ShardKey {
         self.segment.validate()?;
         if usize::from(self.shard_index) >= MAX_SHARDS_PER_STRIPE {
             return Err(Error::InvalidArgument(
-                "shard_index exceeds MAX_SHARDS_PER_STRIPE",
+                "shard_index exceeds MAX_SHARDS_PER_STRIPE".into(),
             ));
         }
         Ok(())
@@ -113,7 +113,7 @@ impl ShardMeta {
         self.key.validate()?;
         if self.len == 0 || self.len > MAX_SEGMENT_BYTES || self.manifest_epoch == 0 {
             return Err(Error::InvalidArgument(
-                "invalid shard metadata length or manifest epoch",
+                "invalid shard metadata length or manifest epoch".into(),
             ));
         }
         Ok(())

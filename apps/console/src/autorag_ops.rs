@@ -63,7 +63,7 @@ enum UpsertAutoRagPayload {
 
 pub(crate) fn parse_upsert_autorag_payload(body_bytes: &[u8]) -> Result<CreateAutoRagPolicyReq> {
     let payload: UpsertAutoRagPayload = serde_json::from_slice(body_bytes)
-        .map_err(|_| Error::InvalidArgument("invalid Auto-RAG policy JSON payload"))?;
+        .map_err(|_| Error::InvalidArgument("invalid Auto-RAG policy JSON payload".into()))?;
     let req = match payload {
         UpsertAutoRagPayload::Create(r) => r,
         UpsertAutoRagPayload::Policy(p) => CreateAutoRagPolicyReq {
@@ -94,7 +94,7 @@ pub(crate) fn validate_policy_id(policy_id: &str) -> Result<()> {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
-        return Err(Error::InvalidArgument("invalid Auto-RAG policy_id"));
+        return Err(Error::InvalidArgument("invalid Auto-RAG policy_id".into()));
     }
     Ok(())
 }
@@ -138,7 +138,7 @@ impl AutoRagBackend for StateStoreAutoRagBackend {
     }
 
     fn persist_record(&self, rec: &StoredConsoleAutoRag) -> Result<()> {
-        let encoded = serde_json::to_vec(rec).map_err(|e| Error::Backend(Box::new(e)))?;
+        let encoded = serde_json::to_vec(rec).map_err(Error::backend)?;
         self.state
             .save(&Self::meta_key(&rec.policy.policy_id), &encoded)
     }

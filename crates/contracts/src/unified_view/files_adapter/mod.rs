@@ -16,8 +16,6 @@ mod meta_port;
 #[cfg(test)]
 mod tests;
 
-pub use helpers::map_proj_error;
-
 use crate::{
     files::{EntryCondition, FilesError, FilesResult},
     unified_view::{ProjectedInode, ProjectionId, ProjectionPort, ProjectionRef},
@@ -111,11 +109,11 @@ impl ProjectedFilesAdapter {
         let record = self
             .port
             .get_projection(&self.projection_id)
-            .map_err(map_proj_error)?;
+            .map_err(FilesError::from)?;
         record
             .rbac
             .authorize(&self.principal, &self.roles, true)
-            .map_err(map_proj_error)?;
+            .map_err(FilesError::from)?;
         if record.mode.is_read_only() {
             return Err(FilesError::ReadOnly);
         }
@@ -131,7 +129,7 @@ impl ProjectedFilesAdapter {
                 &self.principal,
                 &self.roles,
             )
-            .map_err(map_proj_error)
+            .map_err(FilesError::from)
     }
 
     pub(super) fn verify_entry_condition(

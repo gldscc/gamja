@@ -55,7 +55,9 @@ impl ScrubConfig {
             || self.max_extents_per_tick == 0
             || self.max_stripes_per_tick == 0
         {
-            return Err(Error::InvalidArgument("invalid BitRotScrubber config"));
+            return Err(Error::InvalidArgument(
+                "invalid BitRotScrubber config".into(),
+            ));
         }
         Ok(())
     }
@@ -156,8 +158,9 @@ impl ScrubFinding {
 
     /// Serialize this finding into the external JSON payload carried by [`CloudEvent::data`].
     pub fn to_json_value(&self) -> Result<serde_json::Value> {
-        serde_json::to_value(self)
-            .map_err(|err| Error::Corruption(format!("failed to serialize ScrubFinding: {err}")))
+        serde_json::to_value(self).map_err(|err| {
+            Error::Corruption(format!("failed to serialize ScrubFinding: {err}").into())
+        })
     }
 }
 

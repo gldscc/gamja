@@ -12,6 +12,7 @@ use contracts::{
 use hyper::Response;
 use model::{Error, Result, io::Class};
 use std::sync::Arc;
+use streaming::http::BodyReadError;
 
 pub(super) async fn handle(
     request: RpcRequest,
@@ -27,19 +28,17 @@ pub(super) async fn handle(
     while prefix.len() < state_wire::REQUEST_HEADER_BYTES {
         match tokio::time::timeout_at(deadline, body.next_chunk()).await {
             Err(_) => {
-                return reply_error(Error::OutcomeUnknown("RPC request body timed out".into()));
+                return reply_error(BodyReadError::TimedOut.into());
             }
             Ok(None) => {
-                return reply_error(Error::InvalidArgument("truncated state RPC header"));
+                return reply_error(Error::InvalidArgument("truncated state RPC header".into()));
             }
             Ok(Some(Err(err))) => {
                 return reply_error(err);
             }
             Ok(Some(Ok(data))) => {
                 if prefix.len() + data.len() > state_wire::MAX_APPLY_BODY_BYTES {
-                    return reply_error(Error::ResourceExhausted(
-                        "state RPC request exceeds limit".into(),
-                    ));
+                    return reply_error(BodyReadError::TooLarge.into());
                 }
                 prefix.extend_from_slice(&data);
             }
@@ -72,7 +71,7 @@ pub(super) async fn handle(
         state_wire::CMD_LIST => handle_list(prefix, body, store, state).await,
         state_wire::CMD_APPLY => handle_apply(prefix, body, store, state).await,
         state_wire::CMD_READ_INLINE => handle_read_inline(prefix, body, store, state).await,
-        _ => reply_error(Error::InvalidArgument("unknown state RPC command")),
+        _ => reply_error(Error::InvalidArgument("unknown state RPC command".into())),
     }
 }
 
@@ -83,9 +82,7 @@ async fn finish_body(
     state: &ServerState,
 ) -> Result<Vec<u8>> {
     if prefix.len() > limit {
-        return Err(Error::ResourceExhausted(
-            "RPC request body exceeds limit".into(),
-        ));
+        return Err(BodyReadError::TooLarge.into());
     }
     let rest = limits::body(body, limit - prefix.len(), state.config.request_timeout).await?;
     prefix.extend_from_slice(&rest);
@@ -157,18 +154,18 @@ async fn handle_save(
             input.read_exact(&mut hdr)?;
             let cmd = state_wire::parse_request_header(&hdr)?;
             if cmd != state_wire::CMD_SAVE {
-                return Err(Error::InvalidArgument("invalid STATE_SAVE command"));
+                return Err(Error::InvalidArgument("invalid STATE_SAVE command".into()));
             }
             let mut key_len_buf = [0u8; 4];
             input.read_exact(&mut key_len_buf)?;
             let key_len = u32::from_le_bytes(key_len_buf) as usize;
             if key_len == 0 || key_len > MAX_STATE_KEY_BYTES {
-                return Err(Error::InvalidArgument("invalid state record key"));
+                return Err(Error::InvalidArgument("invalid state record key".into()));
             }
             let mut key_bytes = vec![0u8; key_len];
             input.read_exact(&mut key_bytes)?;
             let key = String::from_utf8(key_bytes)
-                .map_err(|_| Error::InvalidArgument("state key is not UTF-8"))?;
+                .map_err(|_| Error::InvalidArgument("state key is not UTF-8".into()))?;
             let mut val_len_buf = [0u8; 8];
             input.read_exact(&mut val_len_buf)?;
             let val_len = u64::from_le_bytes(val_len_buf);
@@ -192,7 +189,9 @@ async fn handle_save(
             }
             let mut trailing = [0u8; 1];
             if input.read(&mut trailing)? != 0 {
-                return Err(Error::InvalidArgument("trailing bytes in STATE_SAVE"));
+                return Err(Error::InvalidArgument(
+                    "trailing bytes in STATE_SAVE".into(),
+                ));
             }
             store.save(&key, &value)?;
             Ok(Encoder::EMPTY_SUCCESS.to_vec())

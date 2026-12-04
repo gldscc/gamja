@@ -45,7 +45,7 @@ impl<T> AllocatedSlots<T> {
         let mut slots = Vec::new();
         slots
             .try_reserve_exact(WINDOW)
-            .map_err(|_| Error::ResourceExhausted(format!("{label} allocation failed")))?;
+            .map_err(|_| Error::ResourceExhausted(format!("{label} allocation failed").into()))?;
         slots.resize_with(WINDOW, || None);
         Ok(Self {
             slots,
@@ -60,7 +60,7 @@ impl<T> AllocatedSlots<T> {
         let mut slots = Vec::new();
         slots
             .try_reserve_exact(self.slots.len())
-            .map_err(|_| Error::ResourceExhausted(format!("{label} allocation failed")))?;
+            .map_err(|_| Error::ResourceExhausted(format!("{label} allocation failed").into()))?;
         slots.extend(self.slots.iter().cloned());
         Ok(Self {
             slots,
@@ -110,10 +110,9 @@ impl<T> SlotWindow<T> {
     /// Validate that an incoming proof payload belongs to this window's `Store`.
     pub(crate) fn check_payload(&self, payload: &Payload<'_>) -> Result<()> {
         if !payload.belongs_to(&self.store) {
-            return Err(Error::Corruption(format!(
-                "{} received proof from another Store",
-                self.label
-            )));
+            return Err(Error::Corruption(
+                format!("{} received proof from another Store", self.label).into(),
+            ));
         }
         Ok(())
     }
@@ -125,7 +124,7 @@ impl<T> SlotWindow<T> {
     {
         self.check_payload(payload)?;
         let slot = slot_index(payload.lane(), record.sequence()).ok_or_else(|| {
-            Error::Corruption(format!("{} lane is outside projection window", self.label))
+            Error::Corruption(format!("{} lane is outside projection window", self.label).into())
         })?;
         let _write = self.write_lock.lock().map_err(|_| self.poisoned())?;
         let current = self.inner.load();
@@ -135,7 +134,7 @@ impl<T> SlotWindow<T> {
         };
         drop(current);
         let target = next.slots.get_mut(slot).ok_or_else(|| {
-            Error::Corruption(format!("{} lane is outside projection window", self.label))
+            Error::Corruption(format!("{} lane is outside projection window", self.label).into())
         })?;
         let was_empty = target.is_none();
         *target = Some(value);
@@ -154,10 +153,9 @@ impl<T> SlotWindow<T> {
         T: SlotEntry + Clone,
     {
         if !checkpoint.belongs_to(&self.store) {
-            return Err(Error::Conflict(format!(
-                "{} checkpoint belongs to another Store",
-                self.label
-            )));
+            return Err(Error::Conflict(
+                format!("{} checkpoint belongs to another Store", self.label).into(),
+            ));
         }
         if self.occupied.load(Ordering::Acquire) == 0 {
             return Ok(());
@@ -265,7 +263,7 @@ impl<T> SlotWindow<T> {
     }
 
     fn poisoned(&self) -> Error {
-        Error::OutcomeUnknown(format!("{} is fenced", self.label))
+        Error::OutcomeUnknown(format!("{} is fenced", self.label).into())
     }
 }
 
@@ -287,13 +285,13 @@ pub(crate) fn record_lane_reader(
     reader: LaneCheckpoint,
     label: &str,
 ) -> Result<()> {
-    let slot = readers
-        .get_mut(lane)
-        .ok_or_else(|| Error::Corruption(format!("{label} lane is outside projection window")))?;
+    let slot = readers.get_mut(lane).ok_or_else(|| {
+        Error::Corruption(format!("{label} lane is outside projection window").into())
+    })?;
     if slot.is_some_and(|existing| existing != reader) {
-        return Err(Error::Corruption(format!(
-            "{label} lane checkpoint reader mismatch"
-        )));
+        return Err(Error::Corruption(
+            format!("{label} lane checkpoint reader mismatch").into(),
+        ));
     }
     *slot = Some(reader);
     Ok(())
@@ -743,7 +741,7 @@ mod tests {
                                     *s3_version = Some(o.version);
                                 }),
                             },
-                            Err(e) => Err(Error::OutcomeUnknown(e.to_string())),
+                            Err(e) => Err(Error::OutcomeUnknown(e.to_string().into())),
                         };
                         out.push((rec, r));
                     }

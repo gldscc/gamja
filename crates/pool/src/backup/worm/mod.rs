@@ -98,10 +98,13 @@ impl WormLockStore {
         let record = build_and_validate_lock_record(req)?;
         let lock_key = worm_lock_key(&record.lock_id);
         if self.storage.get(&lock_key)?.is_some() {
-            return Err(Error::Conflict(format!(
-                "WORM lock '{}' already exists and is immutable",
-                record.lock_id
-            )));
+            return Err(Error::Conflict(
+                format!(
+                    "WORM lock '{}' already exists and is immutable",
+                    record.lock_id
+                )
+                .into(),
+            ));
         }
 
         let sorted_objects = sort_and_validate_objects(&req.objects)?;
@@ -157,10 +160,13 @@ impl WormLockStore {
         let encoded_lock = encode_worm_lock(record)?;
         self.storage.write_tx_wait(WRITE_WAIT, &mut |tx| {
             if tx.get(lock_key)?.is_some() {
-                return Err(Error::Conflict(format!(
-                    "WORM lock '{}' already exists and is immutable",
-                    record.lock_id
-                )));
+                return Err(Error::Conflict(
+                    format!(
+                        "WORM lock '{}' already exists and is immutable",
+                        record.lock_id
+                    )
+                    .into(),
+                ));
             }
             tx.put(lock_key, &encoded_lock)
         })

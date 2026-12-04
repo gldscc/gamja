@@ -152,7 +152,7 @@ impl UserOpsService {
         if let Some(raw) = record.hook_id.strip_prefix(&prefix) {
             record.hook_id = raw.to_owned();
         }
-        Ok(serde_json::to_value(record).map_err(|e| Error::Backend(Box::new(e)))?)
+        Ok(serde_json::to_value(record).map_err(Error::backend)?)
     }
 }
 
@@ -166,7 +166,9 @@ fn scope_hook_id(principal: &str, raw_id: &str) -> Result<String> {
     validate_segment(raw_id, "invalid hook identifier")?;
     let scoped = format!("{}{raw_id}", user_hook_prefix(principal));
     if scoped.len() > 128 {
-        return Err(Error::InvalidArgument("hook identifier exceeds 109 chars"));
+        return Err(Error::InvalidArgument(
+            "hook identifier exceeds 109 chars".into(),
+        ));
     }
     Ok(scoped)
 }

@@ -53,7 +53,7 @@ impl Authority {
                     .get("limit")
                     .map(|n| n.parse())
                     .transpose()
-                    .map_err(|_| Error::InvalidArgument("invalid catalog limit"))?
+                    .map_err(|_| Error::InvalidArgument("invalid catalog limit".into()))?
                     .unwrap_or(64),
             }
         };
@@ -61,7 +61,9 @@ impl Authority {
             || q.prefix.len() > 4096
             || q.after.as_ref().is_some_and(|s| s.len() > 5600)
         {
-            return Err(Error::InvalidArgument("catalog request exceeds bounds"));
+            return Err(Error::InvalidArgument(
+                "catalog request exceeds bounds".into(),
+            ));
         }
         let Some(catalog) = self.config.ports.user_catalog.clone() else {
             return json(&serde_json::json!({"buckets":[],"objects":[],"next_cursor":null}));
@@ -76,7 +78,9 @@ impl Authority {
                     })
             })
         {
-            return Err(Error::InvalidArgument("invalid catalog bucket names"));
+            return Err(Error::InvalidArgument(
+                "invalid catalog bucket names".into(),
+            ));
         }
         let visible: Vec<_> = names
             .into_iter()
@@ -105,7 +109,11 @@ impl Authority {
                 Some(self.open_cursor(cookie, &bucket, &q.prefix, &revision, &token)?)
             }
             Some(raw) if !self.has_rbac() && raw.len() <= 4096 => Some(raw),
-            Some(_) => return Err(Error::InvalidArgument("opaque catalog cursor required")),
+            Some(_) => {
+                return Err(Error::InvalidArgument(
+                    "opaque catalog cursor required".into(),
+                ));
+            }
             None => None,
         };
         let permit = self
@@ -146,8 +154,7 @@ impl Authority {
             .map(|entry| {
                 let resource = format!("arn:aws:s3:::{}/{}", bucket, entry.key);
                 let available = enabled && entry.version.is_some();
-                let mut value =
-                    serde_json::to_value(&entry).map_err(|e| Error::Backend(Box::new(e)))?;
+                let mut value = serde_json::to_value(&entry).map_err(Error::backend)?;
                 let delete = available
                     && access.allows(contracts::iam_actions::s3::DELETE_OBJECT, &resource);
                 value["can_replace"] = (available

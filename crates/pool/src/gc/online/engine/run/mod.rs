@@ -68,7 +68,7 @@ impl OnlineGcEngine {
             && pct > 100
         {
             return Err(Error::InvalidArgument(
-                "disk_usage_override must be within 0..=100",
+                "disk_usage_override must be within 0..=100".into(),
             ));
         }
         let _guard = self

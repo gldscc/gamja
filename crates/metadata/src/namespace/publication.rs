@@ -1,5 +1,5 @@
 //! Immutable request-ID mapping points to the existing authoritative operation decision.
-use crate::{MetadataStore, error::*, format::*};
+use crate::{MetadataStore, format::*};
 use contracts::{NamespacePort, NamespacePublication};
 use kv::WriteTransaction;
 use model::*;
@@ -14,10 +14,10 @@ fn key(request: &PublicationRequest) -> [u8; 40] {
 }
 fn decode(bytes: &[u8], fingerprint: ChunkId) -> Result<OperationId> {
     if bytes.len() != 49 || bytes[0] != 1 {
-        return Err(corrupt("invalid publication mapping"));
+        return Err(Error::corruption("invalid publication mapping"));
     }
     if bytes[1..33] != fingerprint.0 {
-        return Err(conflict(
+        return Err(Error::conflict(
             "publication request ID reused with a different request",
         ));
     }
@@ -28,16 +28,15 @@ fn pending_in(
     request: &PublicationRequest,
     fingerprint: ChunkId,
 ) -> Result<Option<OperationRecord>> {
-    let table = tx.open_table(PUBLICATIONS).map_err(backend)?;
-    let Some(value) = table.get(key(request).as_slice()).map_err(backend)? else {
+    let table = tx.open_table(PUBLICATIONS)?;
+    let Some(value) = table.get(key(request).as_slice())? else {
         return Ok(None);
     };
     let operation = decode(value.value(), fingerprint)?;
-    let operations = tx.open_table(OPERATIONS).map_err(backend)?;
+    let operations = tx.open_table(OPERATIONS)?;
     let value = operations
-        .get(operation_key(request.dataset_id, operation).as_slice())
-        .map_err(backend)?
-        .ok_or_else(|| corrupt("publication points to missing operation"))?;
+        .get(operation_key(request.dataset_id, operation).as_slice())?
+        .ok_or_else(|| Error::corruption("publication points to missing operation"))?;
     Ok(Some(decode_operation(
         value.value(),
         request.dataset_id,
@@ -46,41 +45,40 @@ fn pending_in(
 }
 pub(crate) fn verify_schema(tx: &kv::ReadTransaction) -> Result<()> {
     let version = tx
-        .open_table(SYSTEM)
-        .map_err(backend)?
-        .get("object_publication_version")
-        .map_err(backend)?
+        .open_table(SYSTEM)?
+        .get("object_publication_version")?
         .map(|v| v.value());
     if version != Some(1) {
-        return Err(corrupt("missing or unsupported publication schema"));
+        return Err(Error::corruption(
+            "missing or unsupported publication schema",
+        ));
     }
-    tx.open_table(PUBLICATIONS).map_err(backend)?;
+    tx.open_table(PUBLICATIONS)?;
     Ok(())
 }
 impl NamespacePublication for MetadataStore {
     fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
         let fingerprint = request.fingerprint()?;
-        let tx = self.database.begin_read().map_err(backend)?;
-        let table = tx.open_table(PUBLICATIONS).map_err(backend)?;
-        let Some(value) = table.get(key(request).as_slice()).map_err(backend)? else {
+        let tx = self.database.begin_read()?;
+        let table = tx.open_table(PUBLICATIONS)?;
+        let Some(value) = table.get(key(request).as_slice())? else {
             return Ok(None);
         };
         let operation = decode(value.value(), fingerprint)?;
-        let operations = tx.open_table(OPERATIONS).map_err(backend)?;
+        let operations = tx.open_table(OPERATIONS)?;
         let value = operations
-            .get(operation_key(request.dataset_id, operation).as_slice())
-            .map_err(backend)?
-            .ok_or_else(|| corrupt("publication points to missing operation"))?;
+            .get(operation_key(request.dataset_id, operation).as_slice())?
+            .ok_or_else(|| Error::corruption("publication points to missing operation"))?;
         let record = decode_operation(value.value(), request.dataset_id, operation)?;
         if record.request.key != request.key
             || matches!(record.outcome, Outcome::Committed { .. })
                 && record.application_metadata != request.application_metadata
         {
-            return Err(corrupt("publication key mismatch"));
+            return Err(Error::corruption("publication key mismatch"));
         }
         match record.outcome {
             Outcome::Pending => Ok(None),
-            Outcome::Aborted => Err(conflict("publication operation was aborted")),
+            Outcome::Aborted => Err(Error::conflict("publication operation was aborted")),
             Outcome::Committed { .. } => Ok(Some(ObjectInfo::from_blob(
                 record.committed_object()?,
                 record.application_metadata,
@@ -90,25 +88,24 @@ impl NamespacePublication for MetadataStore {
     fn reserve_publication(&self, request: &PublicationRequest) -> Result<UploadRequest> {
         let fingerprint = request.fingerprint()?;
         let operation = self.allocate_operation(request.dataset_id)?;
-        let tx = self.database.begin_write().map_err(backend)?;
+        let tx = self.database.begin_write()?;
         if let Some(existing) = pending_in(&tx, request, fingerprint)? {
             if matches!(existing.outcome, Outcome::Aborted) {
-                return Err(conflict("publication operation was aborted"));
+                return Err(Error::conflict("publication operation was aborted"));
             }
             crate::outbox::admit_upload(&tx, &existing.request)?;
             return Ok(existing.request);
         }
-        let objects = tx.open_table(OBJECTS).map_err(backend)?;
+        let objects = tx.open_table(OBJECTS)?;
         let current = objects
-            .get(object_key(request.dataset_id, &request.key)?.as_slice())
-            .map_err(backend)?
+            .get(object_key(request.dataset_id, &request.key)?.as_slice())?
             .map(|v| decode_object(v.value(), request.dataset_id, &request.key))
             .transpose()?;
         match request.condition {
             ObjectCondition::Any => {}
             ObjectCondition::Missing => {
                 if current.is_some() {
-                    return Err(conflict("object exists"));
+                    return Err(Error::conflict("object exists"));
                 }
             }
             ObjectCondition::Version(version) => {
@@ -118,7 +115,7 @@ impl NamespacePublication for MetadataStore {
                     .transpose()?
                     .is_none_or(|object| object.version != version)
                 {
-                    return Err(conflict("object version changed"));
+                    return Err(Error::conflict("object version changed"));
                 }
             }
         }
@@ -132,23 +129,18 @@ impl NamespacePublication for MetadataStore {
         upload
             .expected_generation
             .checked_add(1)
-            .ok_or_else(|| conflict("namespace generation exhausted"))?;
+            .ok_or_else(|| Error::conflict("namespace generation exhausted"))?;
         let mut mapping = vec![1];
         mapping.extend(fingerprint.0);
         mapping.extend(operation.0.to_be_bytes());
-        tx.open_table(PUBLICATIONS)
-            .map_err(backend)?
-            .insert(key(request).as_slice(), mapping.as_slice())
-            .map_err(backend)?;
-        tx.open_table(OPERATIONS)
-            .map_err(backend)?
-            .insert(
-                operation_key(request.dataset_id, operation).as_slice(),
-                OperationRecord::pending(upload.clone()).encode().as_slice(),
-            )
-            .map_err(backend)?;
+        tx.open_table(PUBLICATIONS)?
+            .insert(key(request).as_slice(), mapping.as_slice())?;
+        tx.open_table(OPERATIONS)?.insert(
+            operation_key(request.dataset_id, operation).as_slice(),
+            OperationRecord::pending(upload.clone()).encode().as_slice(),
+        )?;
         drop(objects);
-        tx.commit().map_err(unknown_commit)?;
+        tx.commit()?;
         Ok(upload)
     }
     fn commit_publication(
@@ -158,7 +150,7 @@ impl NamespacePublication for MetadataStore {
         receipt: &PreparedReceipt,
     ) -> Result<CommittedObject> {
         let fingerprint = request.fingerprint()?;
-        let tx = self.database.begin_write().map_err(backend)?;
+        let tx = self.database.begin_write()?;
         let record = pending_in(&tx, request, fingerprint)?.ok_or(Error::NotFound)?;
         record.check_request(upload)?;
         drop(tx);

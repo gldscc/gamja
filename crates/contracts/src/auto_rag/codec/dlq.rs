@@ -137,9 +137,9 @@ fn read_object_event_body(reader: &mut BinaryReader<'_>) -> Result<AutoRagObject
         0 => AutoRagEventKind::Put,
         1 => AutoRagEventKind::Delete,
         other => {
-            return Err(Error::Corruption(format!(
-                "corrupt auto_rag event kind tag {other}"
-            )));
+            return Err(Error::Corruption(
+                format!("corrupt auto_rag event kind tag {other}").into(),
+            ));
         }
     };
     let bucket = reader
@@ -165,9 +165,9 @@ fn read_object_event_body(reader: &mut BinaryReader<'_>) -> Result<AutoRagObject
                 .to_vec(),
         ),
         other => {
-            return Err(Error::Corruption(format!(
-                "corrupt auto_rag event_payload tag {other}"
-            )));
+            return Err(Error::Corruption(
+                format!("corrupt auto_rag event_payload tag {other}").into(),
+            ));
         }
     };
     let source_chunks = match reader.read_u8()? {
@@ -185,9 +185,9 @@ fn read_object_event_body(reader: &mut BinaryReader<'_>) -> Result<AutoRagObject
             Some(chunks)
         }
         other => {
-            return Err(Error::Corruption(format!(
-                "corrupt auto_rag source_chunks tag {other}"
-            )));
+            return Err(Error::Corruption(
+                format!("corrupt auto_rag source_chunks tag {other}").into(),
+            ));
         }
     };
     Ok(AutoRagObjectEvent {

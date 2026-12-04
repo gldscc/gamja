@@ -191,7 +191,7 @@ fn check_source(
             && (!matches!(source.status, Status::MovingOut | Status::Retired)
                 || outgoing != Some(target)))
     {
-        return Err(conflict(
+        return Err(Error::conflict(
             "Block pre-copy does not match the source writer or destination",
         ));
     }
@@ -207,7 +207,7 @@ impl CowRelocation<'_> {
         let view = self.source.store.snapshot()?;
         let state = self.source.load_state(view.get(self.scope.key())?)?;
         if !matches!(state.status, Status::Attached | Status::Detached) {
-            return Err(conflict(
+            return Err(Error::conflict(
                 "Block relocation must finish after fencing the source",
             ));
         }
@@ -514,7 +514,7 @@ impl<'a> Batch<'a> {
         let next = self
             .sequence
             .checked_add(1)
-            .ok_or_else(|| conflict("Block import sequences exhausted"))?;
+            .ok_or_else(|| Error::conflict("Block import sequences exhausted"))?;
         let op = self.operation;
         op.target
             .import_batch(op.import, op.ticket.revision, next, changes)?;

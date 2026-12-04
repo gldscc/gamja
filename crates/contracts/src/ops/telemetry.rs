@@ -82,12 +82,12 @@ pub struct MetricSample {
 impl MetricSample {
     pub fn validate(&self) -> Result<()> {
         if self.name.is_empty() || self.name.len() > 128 {
-            return Err(Error::InvalidArgument("invalid metric sample name"));
+            return Err(Error::InvalidArgument("invalid metric sample name".into()));
         }
         let floats = [Some(self.value), self.p50, self.p95, self.p99];
         if floats.into_iter().flatten().any(|v| !v.is_finite()) {
             return Err(Error::InvalidArgument(
-                "metric sample values must be finite",
+                "metric sample values must be finite".into(),
             ));
         }
         Ok(())
@@ -119,10 +119,12 @@ pub struct NodeTelemetrySnapshot {
 impl NodeTelemetrySnapshot {
     pub fn validate(&self) -> Result<()> {
         if self.node_id.is_empty() || self.node_id.len() > 128 {
-            return Err(Error::InvalidArgument("invalid node_id in telemetry"));
+            return Err(Error::InvalidArgument(
+                "invalid node_id in telemetry".into(),
+            ));
         }
         if !self.cpu_usage_pct.is_finite() || self.cpu_usage_pct < 0.0 {
-            return Err(Error::InvalidArgument("invalid cpu_usage_pct"));
+            return Err(Error::InvalidArgument("invalid cpu_usage_pct".into()));
         }
         for sample in &self.samples {
             sample.validate()?;

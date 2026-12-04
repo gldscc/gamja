@@ -55,7 +55,7 @@ impl OidcConfig {
                 .any(|a| !matches!(a, Algorithm::RS256 | Algorithm::ES256 | Algorithm::EdDSA))
         {
             return Err(Error::InvalidArgument(
-                "invalid OIDC limits or algorithm allowlist",
+                "invalid OIDC limits or algorithm allowlist".into(),
             ));
         }
         validate_cache_and_origins(
@@ -72,6 +72,6 @@ pub(crate) fn parse_oidc_algorithm(raw: &str) -> Result<Algorithm> {
         "RS256" => Ok(Algorithm::RS256),
         "ES256" => Ok(Algorithm::ES256),
         "EdDSA" => Ok(Algorithm::EdDSA),
-        _ => Err(Error::InvalidArgument("unsupported OIDC algorithm")),
+        _ => Err(Error::InvalidArgument("unsupported OIDC algorithm".into())),
     }
 }

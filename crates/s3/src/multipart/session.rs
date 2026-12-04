@@ -105,7 +105,7 @@ impl Gateway {
         let state = self.state.clone();
         self.blocking(move || cleanup_state(&state))
             .await
-            .map_err(|error| model::Error::Backend(Box::new(error)))
+            .map_err(model::Error::backend)
     }
 }
 

@@ -36,8 +36,9 @@ impl IdentityAuthorizer {
                 .trusted_proxy_cidrs
                 .iter()
                 .map(|cidr| {
-                    cidr.parse()
-                        .map_err(|_| Error::InvalidArgument("invalid registry proxy network"))
+                    cidr.parse().map_err(|_| {
+                        Error::InvalidArgument("invalid registry proxy network".into())
+                    })
                 })
                 .collect::<Result<_>>()?,
             insecure_loopback: config.origin.allow_insecure_loopback
@@ -66,13 +67,13 @@ fn verify_transport(
     headers: &HeaderMap,
 ) -> Result<()> {
     let host = single(headers, HOST.as_str())
-        .ok_or(Error::InvalidArgument("registry Host is required"))?;
+        .ok_or(Error::InvalidArgument("registry Host is required".into()))?;
     if !matches!(
         (host_port(host, default_port), host_port(expected_host, default_port)),
         (Some(actual), Some(expected)) if actual == expected
     ) {
         return Err(Error::InvalidArgument(
-            "registry Host does not match public origin",
+            "registry Host does not match public origin".into(),
         ));
     }
     let secure = if trusted {
@@ -82,7 +83,7 @@ fn verify_transport(
     };
     if !secure {
         return Err(Error::InvalidArgument(
-            "registry credentials require a trusted HTTPS transport",
+            "registry credentials require a trusted HTTPS transport".into(),
         ));
     }
     Ok(())

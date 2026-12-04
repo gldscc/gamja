@@ -162,7 +162,7 @@ impl View {
             }
             if depth + 1 == MAX_BRANCH_DEPTH {
                 return Err(Error::InvalidArgument(
-                    "branch parent chain exceeds maximum nesting depth",
+                    "branch parent chain exceeds maximum nesting depth".into(),
                 ));
             }
         }
@@ -328,7 +328,7 @@ impl OverlayView {
     pub fn with_base_snapshot(mut self, base: Arc<Snapshot>) -> Result<Self> {
         if base.generation() != self.resolved.as_of_gen {
             return Err(Error::InvalidArgument(
-                "base snapshot generation does not match branch as_of_generation",
+                "base snapshot generation does not match branch as_of_generation".into(),
             ));
         }
         self.base_snapshot = Some(base);
@@ -376,7 +376,7 @@ impl OverlayView {
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         if limit == 0 || limit > MAX_MERGED_SCAN {
             return Err(Error::InvalidArgument(
-                "scan_merged limit must be within 1..=4096",
+                "scan_merged limit must be within 1..=4096".into(),
             ));
         }
         let snap = self.store.snapshot()?;

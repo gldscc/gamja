@@ -106,7 +106,7 @@ impl PreparingPut for CapturePrepare {
         _: VerifiedPut,
         _: &'a dyn PutWorker,
     ) -> PutFuture<'a, ObjectInfo> {
-        Box::pin(async { Err(Error::InvalidArgument("unused in staging unit test")) })
+        Box::pin(async { Err(Error::InvalidArgument("unused in staging unit test".into())) })
     }
 }
 
@@ -143,11 +143,11 @@ impl ObjectService for StubStorage {
     fn get_range(&self, _: &ObjectInfo, off: u64, len: u64, out: &mut dyn Write) -> Result<()> {
         let end = off
             .checked_add(len)
-            .ok_or(Error::InvalidArgument("range"))?;
+            .ok_or(Error::InvalidArgument("range".into()))?;
         let slice = self
             .range_data
             .get(off as usize..end as usize)
-            .ok_or(Error::InvalidArgument("range"))?;
+            .ok_or(Error::InvalidArgument("range".into()))?;
         out.write_all(slice)?;
         Ok(())
     }

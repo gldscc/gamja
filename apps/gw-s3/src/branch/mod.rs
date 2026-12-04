@@ -26,13 +26,17 @@ pub fn parse_branch_headers(headers: &[(String, String)]) -> Result<BranchSelect
     for (k, v) in headers {
         if k.eq_ignore_ascii_case(BRANCH) {
             if seen_branch {
-                return Err(Error::InvalidArgument("duplicate x-gamja-branch header"));
+                return Err(Error::InvalidArgument(
+                    "duplicate x-gamja-branch header".into(),
+                ));
             }
             seen_branch = true;
             branch_name = parse_branch_value(v)?;
         } else if k.eq_ignore_ascii_case(AS_OF) {
             if seen_as_of {
-                return Err(Error::InvalidArgument("duplicate x-gamja-as-of header"));
+                return Err(Error::InvalidArgument(
+                    "duplicate x-gamja-as-of header".into(),
+                ));
             }
             seen_as_of = true;
             as_of_ms = parse_as_of_value(v)?;
@@ -58,11 +62,11 @@ fn parse_as_of_value(raw: &str) -> Result<Option<u64>> {
     if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
         let ts = trimmed
             .parse::<u64>()
-            .map_err(|_| Error::InvalidArgument("invalid x-gamja-as-of timestamp"))?;
+            .map_err(|_| Error::InvalidArgument("invalid x-gamja-as-of timestamp".into()))?;
         return Ok(Some(ts));
     }
     Err(Error::InvalidArgument(
-        "x-gamja-as-of must be a Unix millisecond integer or 'latest'",
+        "x-gamja-as-of must be a Unix millisecond integer or 'latest'".into(),
     ))
 }
 
@@ -71,10 +75,13 @@ fn parse_branch_headers_from_meta(req: &RequestMeta<'_>) -> Result<BranchSelecto
     let mut seen_branch = false;
     for val in req.header_values(BRANCH) {
         if seen_branch {
-            return Err(Error::InvalidArgument("duplicate x-gamja-branch header"));
+            return Err(Error::InvalidArgument(
+                "duplicate x-gamja-branch header".into(),
+            ));
         }
         seen_branch = true;
-        let text = val.map_err(|_| Error::InvalidArgument("invalid x-gamja-branch header"))?;
+        let text =
+            val.map_err(|_| Error::InvalidArgument("invalid x-gamja-branch header".into()))?;
         branch_name = parse_branch_value(text)?;
     }
 
@@ -82,10 +89,13 @@ fn parse_branch_headers_from_meta(req: &RequestMeta<'_>) -> Result<BranchSelecto
     let mut seen_as_of = false;
     for val in req.header_values(AS_OF) {
         if seen_as_of {
-            return Err(Error::InvalidArgument("duplicate x-gamja-as-of header"));
+            return Err(Error::InvalidArgument(
+                "duplicate x-gamja-as-of header".into(),
+            ));
         }
         seen_as_of = true;
-        let text = val.map_err(|_| Error::InvalidArgument("invalid x-gamja-as-of header"))?;
+        let text =
+            val.map_err(|_| Error::InvalidArgument("invalid x-gamja-as-of header".into()))?;
         as_of_ms = parse_as_of_value(text)?;
     }
 
