@@ -6,6 +6,7 @@ mod http;
 mod types;
 mod users;
 
+pub(crate) use directory::matches_scim_user;
 pub use types::{
     DirectorySnapshot, ScimConfig, ScimEnrichment, ScimGroupMember, ScimGroupRecord,
     ScimTokenIssued, ScimTokenSummary, ScimUserRecord, ScimUserSummary,

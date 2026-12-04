@@ -77,6 +77,9 @@ impl Authority {
             max_users,
         )
         .await?;
+        if !record.active {
+            self.sts_cache.invalidate_all();
+        }
         let groups = self.load_all_scim_groups().await?;
         scim_json(201, &user_to_scim(&record, &groups))
     }
@@ -102,6 +105,7 @@ impl Authority {
             value: Some(records::encode(&record)?),
         }])
         .await?;
+        self.sts_cache.invalidate_all();
         let groups = self.load_all_scim_groups().await?;
         scim_json(200, &user_to_scim(&record, &groups))
     }
@@ -205,6 +209,7 @@ impl Authority {
             value: Some(records::encode(&record)?),
         }])
         .await?;
+        self.sts_cache.invalidate_all();
         let groups = self.load_all_scim_groups().await?;
         scim_json(200, &user_to_scim(&record, &groups))
     }
@@ -212,11 +217,14 @@ impl Authority {
     pub(super) async fn scim_delete_user(&self, id: &str) -> Result<Response<Full<Bytes>>> {
         validate_scim_id(id)?;
         let key = format!("{SCIM_USERS}{id}");
-        let (_, raw) = self
+        let (user, raw) = self
             .json::<ScimUserRecord>(key.clone())
             .await?
             .ok_or(Error::NotFound)?;
         self.delete_counted(Kind::ScimUser, &key, &raw).await?;
+        self.revoke_sts_for_scim_user(&user).await?;
+        self.revoke_service_accounts_for_scim_user(&user).await?;
+        self.sts_cache.invalidate_all();
         Ok(scim_empty(204))
     }
 }

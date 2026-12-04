@@ -277,6 +277,8 @@ pub enum DeviceOpRequest {
     },
     Drain {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
     },
 }

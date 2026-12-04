@@ -217,6 +217,13 @@ impl StsSessionCache {
         *role_gen = role_gen.wrapping_add(1);
         self.role_epochs.store(Arc::new(next));
     }
+
+    pub(crate) fn invalidate_all(&self) {
+        let _gate = self.invalidation_gate.write();
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.cache.clear();
+        self.role_epochs.store(Arc::new(HashMap::new()));
+    }
 }
 
 #[cfg(test)]

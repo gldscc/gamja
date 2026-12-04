@@ -115,6 +115,13 @@ impl Authority {
             Policy::parse_session_policy(policy_json)?;
         }
         let (identity, token_exp) = self.verify_external(token, None).await?;
+        if self
+            .scim_enrichment(&identity)
+            .await?
+            .is_some_and(|s| !s.active)
+        {
+            return Err(Error::Unauthorized);
+        }
         let mapping = self
             .mapping(role)
             .await?
@@ -176,6 +183,15 @@ impl Authority {
         else {
             return Ok(None);
         };
+        if issued.identity.provider != crate::identity::IdentityProvider::Local
+            && self
+                .scim_enrichment(&issued.identity)
+                .await?
+                .is_some_and(|s| !s.active)
+        {
+            self.sts_cache.invalidate_access(access);
+            return Ok(None);
+        }
         let (account_id, _) = assume::parse_role_account_and_name(&issued.role_arn);
         let user_id = format!("{access}:{}", issued.session_name);
         let cached = Arc::new(CachedSigningSession {

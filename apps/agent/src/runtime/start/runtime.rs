@@ -62,8 +62,21 @@ pub(super) fn start_rpc_and_metrics(
         .clamp(4, 32);
     server_cfg.max_connections = storage.zero_knob.max_connections.clamp(1, 1024);
     server_cfg.node_credits = credits;
+    const DRAINING_ADMIN_FRAME_CAP_BYTES: usize = 64 * 1024;
     server_cfg.memory_reserve = Some(Arc::new(move |bytes| {
-        Ok(Box::new(store_for_mem.reserve_memory(bytes)?))
+        match store_for_mem.reserve_memory(bytes) {
+            Ok(lease) => Ok(Box::new(lease)),
+            Err(_)
+                if store_for_mem.is_draining()
+                    && !store_for_mem.is_fenced()
+                    && bytes <= DRAINING_ADMIN_FRAME_CAP_BYTES =>
+            {
+                // Keep bounded control-plane admin RPCs (status/telemetry/node_state)
+                // reachable after Store drain; data-plane ops still fail closed at Store.
+                Ok(Box::new(()))
+            }
+            Err(err) => Err(err),
+        }
     }));
 
     if let Some(repl) = &repl_shield.replication {

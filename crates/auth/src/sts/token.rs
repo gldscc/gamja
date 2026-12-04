@@ -161,6 +161,8 @@ impl Issued {
     }
 }
 
+pub(crate) const CREDENTIAL_PREFIX: &str = "auth/v1/credential/";
+
 pub(crate) fn key(access: &str) -> Result<String> {
     if access.len() != 36
         || !access.starts_with("GJAS")
@@ -170,7 +172,7 @@ pub(crate) fn key(access: &str) -> Result<String> {
     {
         return Err(Error::Unauthorized);
     }
-    Ok(format!("auth/v1/credential/{access}"))
+    Ok(format!("{CREDENTIAL_PREFIX}{access}"))
 }
 
 pub(crate) fn validate_session_name(session_name: &str) -> Result<()> {
@@ -246,6 +248,15 @@ impl Authority {
         if issued.revoked || issued.expires <= crate::now()? {
             return Ok(None);
         }
+        if issued.identity.provider != crate::identity::IdentityProvider::Local
+            && self
+                .scim_enrichment(&issued.identity)
+                .await?
+                .is_some_and(|s| !s.active)
+        {
+            self.sts_cache.invalidate_access(access);
+            return Ok(None);
+        }
         if let Some(inline_json) = issued.inline_policy_json.as_deref() {
             if issued.identity.provider == crate::identity::IdentityProvider::Local
                 && self
@@ -267,6 +278,55 @@ impl Authority {
             return Ok(None);
         }
         Ok(Some(issued))
+    }
+
+    pub(crate) async fn revoke_sts_for_scim_user(
+        &self,
+        user: &crate::scim::ScimUserRecord,
+    ) -> Result<()> {
+        let max_items = self.config.limits.max_credentials as usize;
+        let mut cursor = None;
+        let mut scanned = 0usize;
+        loop {
+            let page = self.list(CREDENTIAL_PREFIX, cursor, 128).await?;
+            for key in page.keys {
+                if scanned >= max_items {
+                    break;
+                }
+                scanned += 1;
+                for _ in 0..2 {
+                    let Some((mut issued, raw)) = self.json::<Issued>(key.clone()).await? else {
+                        break;
+                    };
+                    if issued.revoked
+                        || issued.identity.provider == crate::identity::IdentityProvider::Local
+                        || !crate::scim::matches_scim_user(user, &issued.identity)
+                    {
+                        break;
+                    }
+                    issued.revoked = true;
+                    match self
+                        .apply(vec![contracts::StateMutation {
+                            key: key.clone(),
+                            condition: contracts::StateCondition::Revision(
+                                model::ChunkId::from_bytes(&raw),
+                            ),
+                            value: Some(crate::records::encode(&issued)?),
+                        }])
+                        .await
+                    {
+                        Ok(()) => break,
+                        Err(Error::Conflict(_)) => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+            if page.next_cursor.is_none() || scanned >= max_items {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        Ok(())
     }
 
     pub(crate) fn signing_session_from_cached(

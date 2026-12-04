@@ -6,6 +6,8 @@
 )]
 #[path = "integration/asymmetric_replication.rs"]
 mod asymmetric_replication;
+#[path = "integration/device_evacuation.rs"]
+mod device_evacuation;
 #[path = "integration/lifecycle_workers.rs"]
 mod lifecycle_workers;
 #[path = "integration/quota_enforcement.rs"]
@@ -354,8 +356,11 @@ fn standalone_agent_multiplexes_owner_services_admin_and_prometheus_metrics() ->
             && adm.analyze_capacity()?.generation > 0
     );
     assert!(
-        adm.device_op(DeviceOpRequest::Drain { timeout_ms: None })?
-            .submitted
+        adm.device_op(DeviceOpRequest::Drain {
+            device: None,
+            timeout_ms: None,
+        })?
+        .submitted
             && adm.status()?.node_state == NodeState::Draining
     );
     assert_eq!(
