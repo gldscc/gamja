@@ -4,7 +4,7 @@ use crate::{
     consensus::ConsensusEngine,
     svc::autorag::AutoRagService,
 };
-use contracts::auto_rag::{AutoRagPolicy, CreateAutoRagPolicyReq};
+use contracts::auto_rag::CreateAutoRagPolicyReq;
 use serde::Deserialize;
 use std::sync::Arc;
 use transport::{
@@ -49,35 +49,6 @@ const fn default_replay_limit() -> usize {
     64
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-enum UpsertAutoRagPayload {
-    Create(CreateAutoRagPolicyReq),
-    Policy(AutoRagPolicy),
-}
-
-impl UpsertAutoRagPayload {
-    fn into_create_req(self) -> CreateAutoRagPolicyReq {
-        match self {
-            Self::Create(req) => req,
-            Self::Policy(p) => CreateAutoRagPolicyReq {
-                policy_id: p.policy_id,
-                source_bucket: p.source_bucket,
-                prefix_filter: p.prefix_filter,
-                target_table: p.target_table,
-                vector_index_name: p.vector_index_name,
-                sparse_index_name: p.sparse_index_name,
-                chunk_tokens: p.chunk_tokens,
-                chunk_overlap: p.chunk_overlap,
-                sparse_bm25: p.sparse_bm25,
-                dense_embed: p.dense_embed,
-                max_object_bytes: p.max_object_bytes,
-                enabled: p.enabled,
-            },
-        }
-    }
-}
-
 pub(super) async fn handle_autorag_request(
     consensus: &Arc<ConsensusEngine>,
     route_path: &str,
@@ -112,11 +83,10 @@ pub(super) async fn handle_autorag_request(
             if let Err(resp) = require_roles(Some(&peer), OPS_ADMIN_ROLES) {
                 return resp;
             }
-            let payload: UpsertAutoRagPayload = match parse_json_body(&req.body) {
+            let body: CreateAutoRagPolicyReq = match parse_json_body(&req.body) {
                 Ok(v) => v,
                 Err(err) => return error_response(err),
             };
-            let body = payload.into_create_req();
             if let Err(err) = consensus.require_leader() {
                 return propose_error_response(err);
             }

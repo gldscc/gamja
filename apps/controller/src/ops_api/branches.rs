@@ -1,8 +1,6 @@
 use super::{OPS_ADMIN_ROLES, OPS_READ_ROLES};
 use crate::{
-    api::{
-        error_response, ok_json, ok_json_arcs, propose_error_response, require_roles, run_blocking,
-    },
+    api::{error_response, ok_json, propose_error_response, require_roles, run_blocking},
     consensus::ConsensusEngine,
     svc::branch::BranchService,
 };
@@ -66,8 +64,8 @@ async fn handle_list_branches(
         req,
         parse_optional_json_body::<BranchListRequest>,
         "branch list worker failed",
-        |svc, body| match svc.list_branches_arc(body.scope.as_ref()) {
-            Ok(branches) => ok_json_arcs(&branches),
+        |svc, body| match svc.list_branches(body.scope.as_ref()) {
+            Ok(branches) => ok_json(&branches),
             Err(err) => error_response(err),
         },
     )
@@ -83,8 +81,8 @@ async fn handle_get_branch(
         req,
         parse_json_body::<BranchGetRequest>,
         "branch get worker failed",
-        |svc, body| match svc.get_branch_arc(&body.branch_id) {
-            Ok(branch) => ok_json(&*branch),
+        |svc, body| match svc.get_branch(&body.branch_id) {
+            Ok(branch) => ok_json(&branch),
             Err(err) => error_response(err),
         },
     )

@@ -444,13 +444,22 @@ impl EnrolledMockAgent {
         mock: Arc<MockAgentAdmin>,
         shield_state: Option<Arc<dyn contracts::StateStore>>,
     ) -> Result<Self> {
+        let state = shield_state.map(|store| {
+            StateServices::new().with_namespace(contracts::security_shield::SHIELD_STATE_NS, store)
+        });
+        Self::start_with_state_services(admin, seeds, mock, state)
+    }
+
+    pub fn start_with_state_services(
+        admin: &ControllerClient,
+        seeds: &[String],
+        mock: Arc<MockAgentAdmin>,
+        state_services: Option<StateServices>,
+    ) -> Result<Self> {
         let (cert, kp, ctrl) = enroll_peer(admin, seeds, PeerRole::Agent, &mock.node_id)?;
         let mut services = MultiplexServices::default().with_agent_admin(mock.clone());
-        if let Some(store) = shield_state {
-            services = services.with_state(
-                StateServices::new()
-                    .with_namespace(contracts::security_shield::SHIELD_STATE_NS, store),
-            );
+        if let Some(state) = state_services {
+            services = services.with_state(state);
         }
         let srv = start_multiplex_tls(
             ServerConfig::mtls(SocketAddr::from((Ipv4Addr::LOCALHOST, free_port()))),
@@ -465,6 +474,13 @@ impl EnrolledMockAgent {
             server: Some(srv),
             ctrl,
         })
+    }
+
+    pub fn rpc_addr(&self) -> SocketAddr {
+        self.server
+            .as_ref()
+            .expect("mock agent server running")
+            .address()
     }
     pub fn heartbeat(&self) -> Result<()> {
         self.ctrl

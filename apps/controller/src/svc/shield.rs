@@ -8,7 +8,6 @@ use crate::{
 };
 use contracts::{
     StateStore,
-    agent::NodeState,
     controller::{AgentRecord, PeerRole},
     security_shield::{
         MAX_SHIELD_ID_BYTES, MAX_WORM_RETAIN_SECS, QuarantinedPrincipal, SHIELD_STATE_NS,
@@ -113,19 +112,7 @@ impl<'a> ShieldService<'a> {
     }
 
     fn online_storage_agents(&self, op: &str) -> Result<Vec<AgentRecord>> {
-        let agents: Vec<AgentRecord> = self
-            .consensus
-            .ephemeral()
-            .merge_agents(self.ctx.store().list_agents()?)
-            .into_iter()
-            .filter(|a| matches!(a.node_state, NodeState::Active | NodeState::Cordoned))
-            .collect();
-        if agents.is_empty() {
-            return Err(Error::resource_exhausted(format!(
-                "no online storage agents available for WORM {op}"
-            )));
-        }
-        Ok(agents)
+        super::online_storage_agents(self.consensus, "WORM", op)
     }
 
     fn execute_worm_seal(&self, agents: &[AgentRecord], req: &SealWormRequest) -> Result<()> {
@@ -412,6 +399,7 @@ mod tests {
         config::{ControllerConfig, init_cluster},
     };
     use contracts::{
+        agent::NodeState,
         replication::{ReplicaGroupId, ReplicaId, ReplicaRole},
         security_shield::WormLockTarget,
     };

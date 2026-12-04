@@ -1119,3 +1119,294 @@ fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()>
 
     node.shutdown()
 }
+
+#[test]
+fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
+    use super::sign_leaf;
+    use contracts::{
+        auto_rag::{
+            AUTO_RAG_KEY_LIST_POLICIES, AUTO_RAG_KEY_POLICY_PREFIX, AUTO_RAG_KEY_STATUS_PREFIX,
+            AutoRagPolicy, AutoRagStatusReply,
+        },
+        branch::{
+            BRANCH_KEY_CREATE_PREFIX, BRANCH_KEY_DELETE_ID_PREFIX, BRANCH_KEY_DIFF_PREFIX,
+            BRANCH_KEY_GET_PREFIX, BRANCH_KEY_LIST, BRANCH_KEY_MERGE_PREFIX, BRANCH_STATE_NS,
+            BranchDiffEntry, BranchDiffKind, BranchRef, DiffBranchReq, MergeBranchReq, MergeReport,
+            MergeStrategy,
+        },
+        projection::{
+            CreateProjectionReq, MountProjectionSpec, PROJECTION_KEY_CREATE,
+            PROJECTION_KEY_DELETE_ID_PREFIX, PROJECTION_KEY_LIST, PROJECTION_STATE_NS,
+            ProjectionId, ProjectionMode, ProjectionRbacScope, ProjectionRef, ProjectionSource,
+        },
+    };
+    use pki::{CaAuthority, PeerRole, now_secs};
+    use std::net::{IpAddr, Ipv4Addr};
+    use transport::{
+        ControllerHttpResponse, MultiplexServices, ServerConfig, bootstrap::write_pki_files_atomic,
+        start_controller_tls,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("ssot-3way.img");
+    drop(Pool::create_image(&img, 48 << 20, Limits::default())?);
+
+    // Bootstrap mTLS PKI with separate Controller, Agent, Console, and GatewayNfs certs.
+    let now = now_secs();
+    let (ca_mat, ca) = CaAuthority::generate("ssot-3way-test", now)?;
+    let ca_pem = ca_mat.cert_pem.into_bytes();
+    let (ctrl_cert, ctrl_key) = sign_leaf(&ca, now, 10, PeerRole::Controller, "ctrl-1")?;
+    let (ag_cert, ag_key) = sign_leaf(&ca, now, 11, PeerRole::Agent, "agent-3way")?;
+    let (con_cert, con_key) = sign_leaf(&ca, now, 12, PeerRole::Console, "console-1")?;
+    let (nfs_cert, nfs_key) = sign_leaf(&ca, now, 13, PeerRole::GatewayNfs, "gw-nfs-1")?;
+    let (s3_cert, s3_key) = sign_leaf(&ca, now, 14, PeerRole::GatewayS3, "gw-s3-1")?;
+
+    let pki_dir = dir.path().join("agent-pki");
+    write_pki_files_atomic(&pki_dir, &ca_pem, &ag_cert, &ag_key)?;
+
+    // Minimal mTLS controller stub for agent heartbeat startup.
+    let ctrl_handler = Arc::new(|req: transport::ControllerHttpRequest| {
+        Box::pin(async move {
+            match req.path.as_str() {
+                "/v1/ctrl/heartbeat" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&contracts::controller::HeartbeatReply {
+                        revision: 1,
+                        server_time_ms: 1_700_000_000_000,
+                        desired_state: None,
+                    })
+                    .unwrap(),
+                ),
+                "/v1/ctrl/discover" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&contracts::controller::DiscoverReply {
+                        revision: 1,
+                        leader_id: ReplicaId([1u8; 16]),
+                        leader_addr: "https://127.0.0.1:7443".into(),
+                        controller_seeds: vec![],
+                        agents: vec![],
+                        replica_groups: vec![],
+                    })
+                    .unwrap(),
+                ),
+                "/v1/ctrl/ops/runtime-limits" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&json!({ "scrub_iops_limits": [] })).unwrap(),
+                ),
+                "/v1/ctrl/ops/quotas/list" => ControllerHttpResponse::json(200, b"[]".to_vec()),
+                "/v1/ctrl/ops/shield/status" => ControllerHttpResponse::json(
+                    200,
+                    serde_json::to_vec(&ShieldStatusReply {
+                        policy: Default::default(),
+                        active_worm_locks: vec![],
+                        quarantined_principals: vec![],
+                        suspected_alerts_total: 0,
+                    })
+                    .unwrap(),
+                ),
+                _ => ControllerHttpResponse::json(404, br#"{"error":"not found"}"#.to_vec()),
+            }
+        })
+            as std::pin::Pin<Box<dyn std::future::Future<Output = ControllerHttpResponse> + Send>>
+    });
+    let ctrl_srv = start_controller_tls(
+        ServerConfig::mtls(SocketAddr::from((IpAddr::V4(Ipv4Addr::LOCALHOST), 0))),
+        MultiplexServices::default().with_controller_api(ctrl_handler),
+        &ctrl_cert,
+        &ctrl_key,
+        &ca_pem,
+    )?;
+
+    let mut cfg: AgentConfig = toml::from_str(&format!(
+        "node_id=\"agent-3way\"\nrack=\"rack-a\"\ndevices=[{:?}]\nrpc_bind=\"127.0.0.1:0\"\nheartbeat_interval_ms=200\nmax_blocking_workers=2\ndrain_timeout_seconds=10\nbuckets_enabled=true\nshares_enabled=false\n[cluster]\ncontroller_seeds=[\"https://{}\"]\npki_dir={:?}\n[gc]\ninterval_secs=0\nscrub_interval_secs=0\n",
+        img.to_str().unwrap(),
+        ctrl_srv.address(),
+        pki_dir.to_str().unwrap(),
+    ))
+    .unwrap();
+    cfg.network.metrics_bind = None;
+    cfg.datasets.buckets = BTreeMap::from([("kb".into(), 10)]);
+    let node = AgentNode::start(cfg)?;
+
+    let mk_state = |ns: &str, cert: &[u8], key: &[u8]| -> Result<StateClient> {
+        StateClient::with_tls(ClientConfig::mtls(node.rpc_addr()), ns, &ca_pem, cert, key)
+    };
+
+    // 1. Real Branch SSOT across Controller mTLS <-> Console mTLS <-> live BranchStore!
+    let ctrl_br = mk_state(BRANCH_STATE_NS, &ctrl_cert, &ctrl_key)?;
+    let con_br = mk_state(BRANCH_STATE_NS, &con_cert, &con_key)?;
+    let create_req = CreateBranchReq {
+        branch_id: BranchId::parse("exp/ctrl-3way")?,
+        parent_branch: None,
+        scope: BranchScope::Table("orders".into()),
+        as_of: None,
+    };
+    let created: BranchRef = serde_json::from_slice(
+        &ctrl_br
+            .load(&format!(
+                "{BRANCH_KEY_CREATE_PREFIX}{}",
+                serde_json::to_string(&create_req).unwrap()
+            ))?
+            .unwrap(),
+    )
+    .unwrap();
+    let con_fetched: BranchRef = serde_json::from_slice(
+        &con_br
+            .load(&format!("{BRANCH_KEY_GET_PREFIX}exp/ctrl-3way"))?
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(con_fetched, created);
+
+    // Mutate a real key on the branch overlay and verify Controller sees real non-empty diff & merge!
+    let raw_store = node.raw_store().expect("agent raw store");
+    let branch_store = pool::branch::BranchStore::new(Arc::clone(&raw_store));
+    let view = branch_store.open_view(&BranchId::parse("exp/ctrl-3way")?, None)?;
+    view.put(b"order/100", b"branch-value-100")?;
+
+    let diff_req = DiffBranchReq {
+        source_branch: BranchId::parse("exp/ctrl-3way")?,
+        target_branch: BranchId::main(),
+        prefix_hex: None,
+        limit: Some(64),
+    };
+    let diff: Vec<BranchDiffEntry> = serde_json::from_slice(
+        &ctrl_br
+            .load(&format!(
+                "{BRANCH_KEY_DIFF_PREFIX}{}",
+                serde_json::to_string(&diff_req).unwrap()
+            ))?
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(diff.len(), 1);
+    assert_eq!(diff[0].kind, BranchDiffKind::Added);
+
+    let merge_req = MergeBranchReq {
+        source_branch: BranchId::parse("exp/ctrl-3way")?,
+        target_branch: BranchId::main(),
+        strategy: MergeStrategy::FailOnConflict,
+    };
+    let report: MergeReport = serde_json::from_slice(
+        &ctrl_br
+            .load(&format!(
+                "{BRANCH_KEY_MERGE_PREFIX}{}",
+                serde_json::to_string(&merge_req).unwrap()
+            ))?
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(report.merged_keys, 1);
+    assert_eq!(
+        raw_store.snapshot()?.get(b"order/100")?.as_deref(),
+        Some(b"branch-value-100".as_slice())
+    );
+    ctrl_br.remove(&format!("{BRANCH_KEY_DELETE_ID_PREFIX}exp/ctrl-3way"))?;
+    let con_list_after: Vec<BranchRef> =
+        serde_json::from_slice(&con_br.load(BRANCH_KEY_LIST)?.unwrap()).unwrap();
+    assert!(con_list_after.is_empty());
+
+    // 2. Real Auto-RAG SSOT across Controller mTLS <-> Console mTLS <-> live AutoRagRuntime!
+    let ctrl_rag = mk_state(AUTO_RAG_STATE_NS, &ctrl_cert, &ctrl_key)?;
+    let con_rag = mk_state(AUTO_RAG_STATE_NS, &con_cert, &con_key)?;
+    let s3_rag = mk_state(AUTO_RAG_STATE_NS, &s3_cert, &s3_key)?;
+    let s3_objs = ObjectClient::with_tls(
+        ClientConfig::mtls(node.rpc_addr()),
+        1,
+        &ca_pem,
+        &s3_cert,
+        &s3_key,
+    )?
+    .with_scope("user")?;
+
+    let rt = node.table_runtime().unwrap();
+    let rag_pol = j::<CreateAutoRagPolicyReq>(
+        r#"{"policy_id":"ctrl-rag-3way","source_bucket":"kb","prefix_filter":"docs/","target_table":"rag_3way_tbl","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#,
+    )
+    .into_policy(1_700_000_000_000)?;
+    let _ = rt.ensure_auto_rag_table(TableId(976), &rag_pol)?;
+    ctrl_rag.save(
+        &format!("{AUTO_RAG_KEY_POLICY_PREFIX}ctrl-rag-3way"),
+        &serde_json::to_vec(&rag_pol).unwrap(),
+    )?;
+    let con_pols: Vec<AutoRagPolicy> =
+        serde_json::from_slice(&con_rag.load(AUTO_RAG_KEY_LIST_POLICIES)?.unwrap()).unwrap();
+    assert_eq!(con_pols.len(), 1);
+    assert_eq!(con_pols[0].policy_id, "ctrl-rag-3way");
+
+    s3_objs.put_object_bytes(
+        DatasetId(10),
+        "docs/hello.md",
+        b"gamja controller console agent unified auto-rag indexing",
+        ObjectCondition::Any,
+        &[],
+    )?;
+    let evt = CloudEvent::new(
+        "evt-3way-1",
+        "gamja/gw-s3",
+        "io.gamja.storage.object.put",
+        1_700_000_001_000,
+        "kb/docs/hello.md",
+        EventSeverity::Info,
+        json!({"bucket": "kb", "key": "docs/hello.md", "dataset_id": 10, "etag": "et-3way"}),
+    );
+    s3_rag.save("event/evt-3way-1", evt.to_json()?.as_bytes())?;
+    assert!(wait_for(5, || {
+        con_rag
+            .load(&format!("{AUTO_RAG_KEY_STATUS_PREFIX}ctrl-rag-3way"))
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_slice::<AutoRagStatusReply>(&raw).ok())
+            .is_some_and(|st| st.stats.indexed_objects == 1)
+    }));
+    let ctrl_status: AutoRagStatusReply = serde_json::from_slice(
+        &ctrl_rag
+            .load(&format!("{AUTO_RAG_KEY_STATUS_PREFIX}ctrl-rag-3way"))?
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ctrl_status.stats.indexed_objects, 1);
+
+    // 3. Real Projection SSOT across Controller mTLS <-> Console mTLS <-> GatewayNfs mTLS!
+    let ctrl_proj = mk_state(PROJECTION_STATE_NS, &ctrl_cert, &ctrl_key)?;
+    let con_proj = mk_state(PROJECTION_STATE_NS, &con_cert, &con_key)?;
+    let nfs_proj = mk_state(PROJECTION_STATE_NS, &nfs_cert, &nfs_key)?;
+    let proj_req = CreateProjectionReq::new(MountProjectionSpec {
+        projection_id: ProjectionId::parse("proj-3way")?,
+        export_path: "/s3/kb-3way".into(),
+        source: ProjectionSource::S3Bucket {
+            bucket: "kb".into(),
+            prefix: "docs/".into(),
+        },
+        mode: ProjectionMode::ReadOnly,
+        rbac: ProjectionRbacScope {
+            owner_principal: "alice".into(),
+            allowed_principals: Vec::new(),
+            allow_read_roles: Vec::new(),
+            allow_write_roles: Vec::new(),
+            read_only_for_non_owners: true,
+        },
+        entries: Vec::new(),
+    });
+    ctrl_proj.save(
+        PROJECTION_KEY_CREATE,
+        &serde_json::to_vec(&proj_req).unwrap(),
+    )?;
+    let con_projs: Vec<ProjectionRef> =
+        serde_json::from_slice(&con_proj.load(PROJECTION_KEY_LIST)?.unwrap()).unwrap();
+    let nfs_projs: Vec<ProjectionRef> =
+        serde_json::from_slice(&nfs_proj.load(PROJECTION_KEY_LIST)?.unwrap()).unwrap();
+    assert_eq!(con_projs.len(), 1);
+    assert_eq!(con_projs, nfs_projs);
+    assert!(matches!(
+        nfs_proj.remove(&format!("{PROJECTION_KEY_DELETE_ID_PREFIX}proj-3way")),
+        Err(Error::Unauthorized)
+    ));
+    ctrl_proj.remove(&format!("{PROJECTION_KEY_DELETE_ID_PREFIX}proj-3way"))?;
+    let nfs_after: Vec<ProjectionRef> =
+        serde_json::from_slice(&nfs_proj.load(PROJECTION_KEY_LIST)?.unwrap()).unwrap();
+    assert!(nfs_after.is_empty());
+
+    node.shutdown()?;
+    ctrl_srv.shutdown()
+}
