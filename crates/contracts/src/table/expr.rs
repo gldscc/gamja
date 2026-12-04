@@ -237,6 +237,8 @@ pub struct QueryReq {
     pub key_condition: KeyCondition,
     pub filter: Option<FilterExpr>,
     pub projection_expr: Option<String>,
+    #[serde(default)]
+    pub expr_attr_names: BTreeMap<String, String>,
     pub consistent_read: bool,
     pub scan_index_forward: bool,
     pub limit: usize,
@@ -254,6 +256,7 @@ impl QueryReq {
             filter.validate()?;
         }
         validate_projection_opt(self.projection_expr.as_deref())?;
+        validate_attr_names_map(&self.expr_attr_names)?;
         if self.limit == 0 || self.limit > MAX_QUERY_LIMIT {
             return Err(Error::InvalidArgument(
                 "query limit must be within 1..=1024".into(),
@@ -279,7 +282,12 @@ impl QueryReq {
         let pk_name = &schema.key_schema.partition_key.name;
         let expected_kind = schema.key_schema.partition_key.kind;
         let mut candidates = vec![pk_name.as_str()];
-        for (alias, target) in &self.key_condition.expr_attr_names {
+        for (alias, target) in self
+            .key_condition
+            .expr_attr_names
+            .iter()
+            .chain(self.expr_attr_names.iter())
+        {
             if target == pk_name {
                 candidates.push(alias.as_str());
             }
@@ -335,6 +343,8 @@ pub struct ScanReq {
     pub index_name: Option<String>,
     pub filter: Option<FilterExpr>,
     pub projection_expr: Option<String>,
+    #[serde(default)]
+    pub expr_attr_names: BTreeMap<String, String>,
     pub consistent_read: bool,
     pub segment: u32,
     pub total_segments: u32,
@@ -352,6 +362,7 @@ impl ScanReq {
             filter.validate()?;
         }
         validate_projection_opt(self.projection_expr.as_deref())?;
+        validate_attr_names_map(&self.expr_attr_names)?;
         if self.total_segments == 0
             || self.total_segments > MAX_SCAN_SEGMENTS
             || self.segment >= self.total_segments
@@ -453,6 +464,7 @@ mod tests {
             },
             filter: None,
             projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
             consistent_read: false,
             scan_index_forward: true,
             limit: 10,

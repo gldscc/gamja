@@ -5,10 +5,11 @@ use crate::{
         TableEngine,
         branch_view::{TableBranchViewExt, is_main_latest_context, selector_from_context},
         codec::{decode_lsi_value, parse_pk_ord_from_row_key},
-        projection::enforce_split_range_snapshot,
+        projection::{enforce_split_range_snapshot, project_gsi_item},
         scanner::{
-            PageCollector, lsi_query_start_after, lsi_sk_bounds, pk_segment,
-            primary_query_start_after, primary_sk_bounds,
+            PageCollector, ResolvedIndex, gsi_query_start_after, gsi_sk_bounds,
+            lsi_query_start_after, lsi_sk_bounds, pk_segment, primary_query_start_after,
+            primary_sk_bounds,
         },
     },
     keys,
@@ -90,12 +91,12 @@ impl TableEngine {
 
         let snap = self.store.snapshot()?;
         let view = View::open(&snap, sel)?;
-        enforce_split_range_snapshot(&snap, req.table_id, &prepared.parsed.pk)?;
         let mut page =
             PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
 
-        match prepared.lsi() {
-            None => {
+        match prepared.index() {
+            ResolvedIndex::Primary => {
+                enforce_split_range_snapshot(&snap, req.table_id, &prepared.parsed.pk)?;
                 let prefix = keys::row_pk_prefix(req.table_id, &prepared.parsed.pk)?;
                 let (range_start, range_end) =
                     primary_sk_bounds(&prefix, prepared.parsed.sk.as_ref())?;
@@ -121,7 +122,8 @@ impl TableEngine {
                     },
                 )?;
             }
-            Some(lsi) => {
+            ResolvedIndex::Lsi(lsi) => {
+                enforce_split_range_snapshot(&snap, req.table_id, &prepared.parsed.pk)?;
                 let lsi_id = keys::deterministic_index_id(&lsi.name);
                 let prefix = keys::lsi_pk_prefix(req.table_id, lsi_id, &prepared.parsed.pk)?;
                 let (range_start, range_end) = lsi_sk_bounds(&prefix, prepared.parsed.sk.as_ref())?;
@@ -162,6 +164,52 @@ impl TableEngine {
                             TableKey {
                                 pk: row_pk,
                                 sk: Some(lsi_sk),
+                            },
+                            item,
+                        )
+                    },
+                )?;
+            }
+            ResolvedIndex::Gsi(gsi) => {
+                let gsi_id = keys::deterministic_index_id(&gsi.name);
+                let prefix = keys::gsi_pk_prefix(req.table_id, gsi_id, &prepared.parsed.pk)?;
+                let (range_start, range_end) = gsi_sk_bounds(&prefix, prepared.parsed.sk.as_ref())?;
+                let start_after = gsi_query_start_after(
+                    &prefix,
+                    gsi,
+                    &prepared.parsed.pk,
+                    req.exclusive_start_key.as_ref(),
+                    req.scan_index_forward,
+                )?;
+                view.scan_merged_range(
+                    &snap,
+                    &range_start,
+                    range_end.as_deref(),
+                    start_after.as_deref(),
+                    req.scan_index_forward,
+                    |k, v| {
+                        if !page.has_budget() {
+                            return Ok(false);
+                        }
+                        let (gsi_pk, gsi_sk, base_key) =
+                            keys::decode_gsi_key(req.table_id, gsi_id, k)?;
+                        let item = match decode_lsi_value(v)? {
+                            Some(it) => it,
+                            None => {
+                                let r_key = keys::row_key(prepared.schema.id, &base_key)?;
+                                match view.get_key(&snap, &r_key)? {
+                                    Some(raw) => {
+                                        let full = view.decode_row(&snap, &raw)?;
+                                        project_gsi_item(&full, &prepared.schema, gsi).into_owned()
+                                    }
+                                    None => return Ok(true),
+                                }
+                            }
+                        };
+                        page.accept(
+                            TableKey {
+                                pk: gsi_pk,
+                                sk: gsi_sk,
                             },
                             item,
                         )

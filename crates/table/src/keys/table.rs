@@ -1,4 +1,4 @@
-//! Row, LSI, TTL, CDC, and composite table key codecs.
+//! Row, LSI, GSI, TTL, CDC, and composite table key codecs.
 
 use super::{append_table_header, check_key_len, decode_order_key, decode_pk_slash_sk, prefix_end};
 use contracts::table::{KeyScalar, TABLE_KEY_PREFIX, TableId, TableKey};
@@ -6,6 +6,7 @@ use model::{Error, Result};
 
 const ROW_TAG: &[u8] = b"/row/";
 const LSI_TAG: &[u8] = b"/lsi/";
+const GSI_TAG: &[u8] = b"/gsi/";
 const TTL_TAG: &[u8] = b"/ttl/";
 const CDC_TAG: &[u8] = b"/cdc/";
 
@@ -66,6 +67,49 @@ pub fn lsi_key(
     out.extend_from_slice(&lsi_sk.encode_order_key()?);
     out.push(b'/');
     out.extend_from_slice(&base_sk.encode_order_key()?);
+    check_key_len(out)
+}
+
+/// Returns `\x82tbl/<table_id_be>/gsi/<gsi_id_be>/`.
+pub fn gsi_index_prefix(table_id: TableId, gsi_id: u32) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(TABLE_KEY_PREFIX.len() + 8 + GSI_TAG.len() + 5);
+    append_table_header(&mut out, table_id, GSI_TAG)?;
+    out.extend_from_slice(&gsi_id.to_be_bytes());
+    out.push(b'/');
+    Ok(out)
+}
+
+/// Returns `\x82tbl/<table_id_be>/gsi/<gsi_id_be>/<gsi_pk_ord>/`.
+pub fn gsi_pk_prefix(table_id: TableId, gsi_id: u32, gsi_pk: &KeyScalar) -> Result<Vec<u8>> {
+    let pk_ord = gsi_pk.encode_order_key()?;
+    let mut out = gsi_index_prefix(table_id, gsi_id)?;
+    out.extend_from_slice(&pk_ord);
+    out.push(b'/');
+    check_key_len(out)
+}
+
+/// Returns `\x82tbl/<table_id_be>/gsi/<gsi_id_be>/<gsi_pk_ord>/<gsi_sk_ord>/<base_pk_ord>/<base_sk_ord>`.
+///
+/// When the GSI has no sort key, `<gsi_sk_ord>` is empty (separating `<gsi_pk_ord>` and
+/// `<base_pk_ord>` with `//`). When the base table has no sort key, `<base_sk_ord>` is empty.
+pub fn gsi_key(
+    table_id: TableId,
+    gsi_id: u32,
+    gsi_pk: &KeyScalar,
+    gsi_sk: Option<&KeyScalar>,
+    base_key: &TableKey,
+) -> Result<Vec<u8>> {
+    base_key.validate()?;
+    let mut out = gsi_pk_prefix(table_id, gsi_id, gsi_pk)?;
+    if let Some(sk) = gsi_sk {
+        out.extend_from_slice(&sk.encode_order_key()?);
+    }
+    out.push(b'/');
+    out.extend_from_slice(&base_key.pk.encode_order_key()?);
+    out.push(b'/');
+    if let Some(base_sk) = &base_key.sk {
+        out.extend_from_slice(&base_sk.encode_order_key()?);
+    }
     check_key_len(out)
 }
 
@@ -144,6 +188,33 @@ pub fn decode_lsi_key(
         return Err(Error::Corruption("trailing bytes in lsi key".into()));
     }
     Ok((pk, lsi_sk, base_sk))
+}
+
+/// Decodes `\x82tbl/<table_id_be>/gsi/<gsi_id_be>/<gsi_pk_ord>/<gsi_sk_ord>/<base_pk_ord>/<base_sk_ord>`.
+pub fn decode_gsi_key(
+    table_id: TableId,
+    gsi_id: u32,
+    raw: &[u8],
+) -> Result<(KeyScalar, Option<KeyScalar>, TableKey)> {
+    let prefix = gsi_index_prefix(table_id, gsi_id)?;
+    let rest = raw
+        .strip_prefix(prefix.as_slice())
+        .ok_or_else(|| Error::Corruption("gsi key prefix mismatch".into()))?;
+    let (gsi_pk, rest) = decode_order_key(rest)?;
+    let rest = rest
+        .strip_prefix(b"/")
+        .ok_or_else(|| Error::Corruption("gsi key missing gsi_pk separator".into()))?;
+    let (gsi_sk, rest) = if let Some(after_empty) = rest.strip_prefix(b"/") {
+        (None, after_empty)
+    } else {
+        let (sk, rem) = decode_order_key(rest)?;
+        let rem = rem
+            .strip_prefix(b"/")
+            .ok_or_else(|| Error::Corruption("gsi key missing gsi_sk separator".into()))?;
+        (Some(sk), rem)
+    };
+    let base_key = decode_pk_slash_sk(rest)?;
+    Ok((gsi_pk, gsi_sk, base_key))
 }
 
 /// Decodes a prefix-free composite `TableKey` (`pk_ord || [sk_ord]`).

@@ -13,8 +13,9 @@ use crate::{
     keys,
 };
 use contracts::table::{
-    AttributeType, AttributeValue, CdcEventKind, Item, KeyScalar, LocalSecondaryIndex, PartitionId,
-    Projection, TableId, TableKey, TableSchema, TableStreamRecord,
+    AttributeType, AttributeValue, CdcEventKind, GlobalSecondaryIndex, Item, KeyScalar,
+    LocalSecondaryIndex, PartitionId, Projection, TableId, TableKey, TableSchema,
+    TableStreamRecord,
 };
 use model::{Error, Result};
 use std::{borrow::Cow, collections::BTreeSet};
@@ -131,6 +132,7 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
     };
 
     project_lsis(tx, schema, key, old_item, new_item)?;
+    validate_gsi_key_types(schema, new_item)?;
     project_ttl(tx, schema, key, old_item, new_item)?;
     project_vec_deltas(tx, schema, key, new_item)?;
     crate::engine::hybrid::proj::project_hybrid_indexes_tx(tx, schema, key, new_item)?;
@@ -279,6 +281,80 @@ fn copy_attrs(item: &Item, names: BTreeSet<&str>) -> Item {
         }
     }
     out
+}
+
+fn validate_gsi_key_types(schema: &TableSchema, new_item: Option<&Item>) -> Result<()> {
+    let Some(item) = new_item else {
+        return Ok(());
+    };
+    for gsi in &schema.gsis {
+        if let Some(val) = item.get(&gsi.key_schema.partition_key.name) {
+            val.as_key_scalar(gsi.key_schema.partition_key.kind)?;
+        }
+        if let Some(sk) = &gsi.key_schema.sort_key
+            && let Some(val) = item.get(&sk.name)
+        {
+            val.as_key_scalar(sk.kind)?;
+        }
+    }
+    Ok(())
+}
+
+/// Extracts `(gsi_pk, optional gsi_sk)` from `item` when all required GSI key attributes are present.
+///
+/// Follows DynamoDB sparse GSI semantics: if the GSI partition key (or configured GSI sort key)
+/// is absent from `item`, returns `Ok(None)`.
+pub fn extract_gsi_keys(
+    item: &Item,
+    gsi: &GlobalSecondaryIndex,
+) -> Result<Option<(KeyScalar, Option<KeyScalar>)>> {
+    let Some(pk_val) = item.get(&gsi.key_schema.partition_key.name) else {
+        return Ok(None);
+    };
+    let gsi_pk = pk_val.as_key_scalar(gsi.key_schema.partition_key.kind)?;
+    let gsi_sk = match &gsi.key_schema.sort_key {
+        None => None,
+        Some(sk_attr) => match item.get(&sk_attr.name) {
+            None => return Ok(None),
+            Some(sk_val) => Some(sk_val.as_key_scalar(sk_attr.kind)?),
+        },
+    };
+    Ok(Some((gsi_pk, gsi_sk)))
+}
+
+/// Projects `item` according to `gsi.projection` (`All`, `KeysOnly`, or `Include`).
+pub fn project_gsi_item<'a>(
+    item: &'a Item,
+    schema: &TableSchema,
+    gsi: &GlobalSecondaryIndex,
+) -> Cow<'a, Item> {
+    match &gsi.projection {
+        Projection::All => Cow::Borrowed(item),
+        Projection::KeysOnly => Cow::Owned(copy_attrs(item, gsi_key_attr_names(schema, gsi, &[]))),
+        Projection::Include(extra) => {
+            Cow::Owned(copy_attrs(item, gsi_key_attr_names(schema, gsi, extra)))
+        }
+    }
+}
+
+fn gsi_key_attr_names<'a>(
+    schema: &'a TableSchema,
+    gsi: &'a GlobalSecondaryIndex,
+    extra: &'a [String],
+) -> BTreeSet<&'a str> {
+    let mut set = BTreeSet::new();
+    set.insert(schema.key_schema.partition_key.name.as_str());
+    if let Some(sk) = &schema.key_schema.sort_key {
+        set.insert(sk.name.as_str());
+    }
+    set.insert(gsi.key_schema.partition_key.name.as_str());
+    if let Some(sk) = &gsi.key_schema.sort_key {
+        set.insert(sk.name.as_str());
+    }
+    for name in extra {
+        set.insert(name.as_str());
+    }
+    set
 }
 
 fn project_ttl(
@@ -442,6 +518,29 @@ pub fn resolve_lsi_item_from_snap(
                 Some(raw_row) => Ok(Some(crate::engine::codec::decode_row_from_snapshot(
                     snap, &raw_row,
                 )?)),
+                None => Ok(None),
+            }
+        }
+    }
+}
+
+/// Decodes a materialized GSI entry, falling back to projecting the base row when pointer-only.
+pub fn resolve_gsi_item_from_snap(
+    snap: &volume::Snapshot,
+    schema: &TableSchema,
+    gsi: &GlobalSecondaryIndex,
+    base_key: &TableKey,
+    raw_gsi: &[u8],
+) -> Result<Option<Item>> {
+    match decode_lsi_value(raw_gsi)? {
+        Some(item) => Ok(Some(item)),
+        None => {
+            let r_key = keys::row_key(schema.id, base_key)?;
+            match snap.get(&r_key)? {
+                Some(raw_row) => {
+                    let full = crate::engine::codec::decode_row_from_snapshot(snap, &raw_row)?;
+                    Ok(Some(project_gsi_item(&full, schema, gsi).into_owned()))
+                }
                 None => Ok(None),
             }
         }

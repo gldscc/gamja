@@ -314,6 +314,7 @@ pub fn scan_req(table_id: TableId, limit: usize) -> ScanReq {
         index_name: None,
         filter: None,
         projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
         consistent_read: false,
         segment: 0,
         total_segments: 1,

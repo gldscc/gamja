@@ -472,6 +472,7 @@ fn query_object_items(engine: &TableEngine, schema: &TableSchema, pk: &str) -> R
             },
             filter: None,
             projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
             consistent_read: true,
             scan_index_forward: true,
             limit: MAX_QUERY_LIMIT,

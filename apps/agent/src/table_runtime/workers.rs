@@ -11,7 +11,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use table::workers::{GsiApplier, SpfreshMaintainer, TtlReaper};
+use table::{
+    engine::TableEngine,
+    workers::{GsiApplier, SpfreshMaintainer, TtlReaper},
+};
 use volume::fault::{RetryClass, retry_class};
 
 const TABLE_WORKER_STATE_BYTES: usize = 4096;
@@ -21,10 +24,30 @@ pub trait GsiRecordSink: Send + Sync {
     fn apply(&self, schema: &TableSchema, record: &TableStreamRecord) -> Result<()>;
 }
 
-/// Default no-op sink used when no external GSI router is attached.
+/// Storage-backed [`GsiRecordSink`] that materializes GSI index entries into `volume::Store`
+/// atomically through [`TableEngine`] on every CDC `Insert`/`Modify`/`Remove` record.
+pub struct LocalGsiRecordSink {
+    engine: TableEngine,
+}
+
+impl LocalGsiRecordSink {
+    pub fn new(engine: TableEngine) -> Self {
+        Self { engine }
+    }
+}
+
+impl GsiRecordSink for LocalGsiRecordSink {
+    fn apply(&self, schema: &TableSchema, record: &TableStreamRecord) -> Result<()> {
+        GsiApplier::new(&self.engine).apply_gsi_record(schema, record)
+    }
+}
+
+/// Test-only no-op sink for unit tests that do not exercise GSI storage materialization.
+#[cfg(test)]
 #[derive(Debug, Default)]
 pub struct NoopGsiRecordSink;
 
+#[cfg(test)]
 impl GsiRecordSink for NoopGsiRecordSink {
     fn apply(&self, _schema: &TableSchema, _record: &TableStreamRecord) -> Result<()> {
         Ok(())
