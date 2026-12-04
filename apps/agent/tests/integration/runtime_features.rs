@@ -919,3 +919,203 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
     let _ = srv.join();
     node.shutdown()
 }
+
+#[test]
+fn agent_console_ssot_auto_rag_and_projection_state_handlers_e2e() -> Result<()> {
+    use contracts::{
+        auto_rag::{
+            AUTO_RAG_KEY_LIST_DLQ_PREFIX, AUTO_RAG_KEY_LIST_POLICIES, AUTO_RAG_KEY_POLICY_PREFIX,
+            AUTO_RAG_KEY_REPLAY_DLQ_PREFIX, AUTO_RAG_KEY_STATUS_PREFIX, AutoRagDlqEntry,
+            AutoRagPolicy, AutoRagStatusReply,
+        },
+        projection::{
+            CreateProjectionReq, MountProjectionSpec, PROJECTION_KEY_CREATE,
+            PROJECTION_KEY_DELETE_ID_PREFIX, PROJECTION_KEY_GET_PREFIX, PROJECTION_KEY_LIST,
+            PROJECTION_STATE_NS, ProjectionId, ProjectionMode, ProjectionRbacScope, ProjectionRef,
+            ProjectionSource,
+        },
+    };
+
+    let dir = tempfile::tempdir()?;
+    let node = open_agent(dir.path(), "ssot-e2e", Some(("kb", 10)), false)?;
+    let rt = node.table_runtime().unwrap();
+    let cc = ClientConfig::new(node.rpc_addr(), TOK);
+    let objs = ObjectClient::with_config(cc.clone(), 1)?.with_scope("user")?;
+    let rag_st = StateClient::with_config(cc.clone(), AUTO_RAG_STATE_NS)?;
+    let proj_st = StateClient::with_config(cc, PROJECTION_STATE_NS)?;
+
+    // 1. Auto-RAG policy upsert via Console's real `__gamja_auto_rag` `policy/<id>` key
+    //    immediately registers in live `AutoRagRuntime`, masks secret on readback,
+    //    preserves secret on update, and executes real DLQ replay via `replay_dlq/<id>`.
+    let raw_secret = "sk-console-e2e-secret-4321";
+    let pol_with_secret = j::<CreateAutoRagPolicyReq>(&format!(
+        r#"{{"policy_id":"console-rag-1","source_bucket":"kb","prefix_filter":"docs/","target_table":"rag_console_tbl","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"dense_embed":{{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","api_key":"{raw_secret}","dimensions":1536}},"max_object_bytes":8388608,"enabled":true}}"#
+    ))
+    .into_policy(1_700_000_000_000)?;
+    rag_st.save(
+        &format!("{AUTO_RAG_KEY_POLICY_PREFIX}console-rag-1"),
+        &serde_json::to_vec(&pol_with_secret).unwrap(),
+    )?;
+
+    // Live agent runtime has the real unmasked secret; RPC readback MUST mask it.
+    let live_pol = rt.auto_rag().get_policy("console-rag-1")?.unwrap();
+    assert_eq!(
+        live_pol
+            .dense_embed
+            .as_ref()
+            .and_then(|d| d.api_key.as_ref())
+            .map(|k| k.expose_secret()),
+        Some(raw_secret)
+    );
+    let list_raw = rag_st.load(AUTO_RAG_KEY_LIST_POLICIES)?.unwrap();
+    let listed_pols: Vec<AutoRagPolicy> = serde_json::from_slice(&list_raw).unwrap();
+    assert_eq!(listed_pols.len(), 1);
+    assert!(!String::from_utf8_lossy(&list_raw).contains(raw_secret));
+    assert_eq!(
+        listed_pols[0]
+            .dense_embed
+            .as_ref()
+            .and_then(|d| d.api_key.as_ref())
+            .map(|k| k.expose_secret()),
+        Some("****4321")
+    );
+
+    // Updating the policy without `api_key` preserves the unmasked secret in live runtime.
+    let pol_update = j::<CreateAutoRagPolicyReq>(
+        r#"{"policy_id":"console-rag-1","source_bucket":"kb","prefix_filter":"docs/","target_table":"rag_console_tbl","chunk_tokens":128,"chunk_overlap":16,"sparse_bm25":true,"dense_embed":{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","dimensions":1536},"max_object_bytes":8388608,"enabled":true}"#,
+    )
+    .into_policy(1_700_000_005_000)?;
+    rag_st.save(
+        &format!("{AUTO_RAG_KEY_POLICY_PREFIX}console-rag-1"),
+        &serde_json::to_vec(&pol_update).unwrap(),
+    )?;
+    assert_eq!(
+        rt.auto_rag()
+            .get_policy("console-rag-1")?
+            .unwrap()
+            .dense_embed
+            .as_ref()
+            .and_then(|d| d.api_key.as_ref())
+            .map(|k| k.expose_secret()),
+        Some(raw_secret)
+    );
+
+    // Register a BM25-only policy without creating its target table yet -> event lands in real DLQ!
+    let bm25_pol = j::<CreateAutoRagPolicyReq>(
+        r#"{"policy_id":"console-dlq-1","source_bucket":"kb","prefix_filter":"notes/","target_table":"rag_dlq_tbl","sparse_index_name":"rag_bm25_idx","chunk_tokens":64,"chunk_overlap":12,"sparse_bm25":true,"max_object_bytes":8388608,"enabled":true}"#,
+    )
+    .into_policy(1_700_000_000_000)?;
+    rag_st.save(
+        &format!("{AUTO_RAG_KEY_POLICY_PREFIX}console-dlq-1"),
+        &serde_json::to_vec(&bm25_pol).unwrap(),
+    )?;
+    objs.put_object_bytes(
+        DatasetId(10),
+        "notes/replay.md",
+        b"gamja storage-native auto-rag replay document",
+        ObjectCondition::Any,
+        &[],
+    )?;
+    let evt = CloudEvent::new(
+        "evt-dlq-1",
+        "gamja/gw-s3",
+        "io.gamja.storage.object.put",
+        1_700_000_001_000,
+        "kb/notes/replay.md",
+        EventSeverity::Info,
+        json!({"bucket": "kb", "key": "notes/replay.md", "dataset_id": 10, "etag": "et-dlq"}),
+    );
+    rag_st.save("event/evt-dlq-1", evt.to_json()?.as_bytes())?;
+    assert!(wait_for(5, || rt
+        .list_auto_rag_dlq(Some("console-dlq-1"))
+        .is_ok_and(|d| d.len() == 1)));
+    let dlq_via_rpc: Vec<AutoRagDlqEntry> = serde_json::from_slice(
+        &rag_st
+            .load(&format!("{AUTO_RAG_KEY_LIST_DLQ_PREFIX}console-dlq-1"))?
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dlq_via_rpc.len(), 1);
+    let entry_id = dlq_via_rpc[0].entry_id.clone();
+
+    // Now create the missing target table and replay via Console's `replay_dlq/<id>` write key!
+    let _ = rt.ensure_auto_rag_table(TableId(975), &bm25_pol)?;
+    rag_st.save(
+        &format!("{AUTO_RAG_KEY_REPLAY_DLQ_PREFIX}console-dlq-1"),
+        &serde_json::to_vec(&json!({"entry_id": entry_id, "limit": 64})).unwrap(),
+    )?;
+    let after_status: AutoRagStatusReply = serde_json::from_slice(
+        &rag_st
+            .load(&format!("{AUTO_RAG_KEY_STATUS_PREFIX}console-dlq-1"))?
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(after_status.dlq_entries.is_empty());
+    assert_eq!(after_status.stats.indexed_objects, 1);
+
+    // Delete via `policy/<id>` removes from live runtime and fails closed with NotFound on retry.
+    rag_st.remove(&format!("{AUTO_RAG_KEY_POLICY_PREFIX}console-rag-1"))?;
+    assert!(
+        rag_st
+            .load(&format!("{AUTO_RAG_KEY_STATUS_PREFIX}console-rag-1"))?
+            .is_none()
+    );
+    assert!(matches!(
+        rag_st.remove(&format!("{AUTO_RAG_KEY_POLICY_PREFIX}console-rag-1")),
+        Err(model::Error::NotFound)
+    ));
+
+    // 2. Projection create/list/get/delete via `__gamja_projection` persists in live ProjectionStore.
+    let proj_req = CreateProjectionReq::new(MountProjectionSpec {
+        projection_id: ProjectionId::parse("proj-console-e2e")?,
+        export_path: "/s3/kb".into(),
+        source: ProjectionSource::S3Bucket {
+            bucket: "kb".into(),
+            prefix: "docs/".into(),
+        },
+        mode: ProjectionMode::ReadOnly,
+        rbac: ProjectionRbacScope {
+            owner_principal: "alice".into(),
+            allowed_principals: Vec::new(),
+            allow_read_roles: Vec::new(),
+            allow_write_roles: Vec::new(),
+            read_only_for_non_owners: true,
+        },
+        entries: Vec::new(),
+    });
+    proj_st.save(
+        PROJECTION_KEY_CREATE,
+        &serde_json::to_vec(&proj_req).unwrap(),
+    )?;
+    assert!(matches!(
+        proj_st.save(
+            PROJECTION_KEY_CREATE,
+            &serde_json::to_vec(&proj_req).unwrap()
+        ),
+        Err(model::Error::Conflict(_))
+    ));
+    let fetched: ProjectionRef = serde_json::from_slice(
+        &proj_st
+            .load(&format!("{PROJECTION_KEY_GET_PREFIX}proj-console-e2e"))?
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(fetched.projection_id.as_str(), "proj-console-e2e");
+    assert_eq!(fetched.copied_bytes, 0);
+    let listed: Vec<ProjectionRef> =
+        serde_json::from_slice(&proj_st.load(PROJECTION_KEY_LIST)?.unwrap()).unwrap();
+    assert_eq!(listed, vec![fetched]);
+    proj_st.remove(&format!(
+        "{PROJECTION_KEY_DELETE_ID_PREFIX}proj-console-e2e"
+    ))?;
+    assert!(
+        proj_st
+            .load(&format!("{PROJECTION_KEY_GET_PREFIX}proj-console-e2e"))?
+            .is_none()
+    );
+    let after_del: Vec<ProjectionRef> =
+        serde_json::from_slice(&proj_st.load(PROJECTION_KEY_LIST)?.unwrap()).unwrap();
+    assert!(after_del.is_empty());
+
+    node.shutdown()
+}

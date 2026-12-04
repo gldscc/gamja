@@ -253,8 +253,13 @@ fn state_namespace_access(role: PeerRole, ns: &str) -> Option<bool> {
     const SHIELD_NS: &str = contracts::security_shield::SHIELD_STATE_NS;
     const BRANCH_NS: &str = contracts::branch::BRANCH_STATE_NS;
     const BRANCH_TABLE_NS: &str = contracts::table::BRANCH_TABLE_STATE_NS;
-    const AUTO_RAG_NS: &str = "__gamja_auto_rag";
-    const PROJECTION_NS: &str = "__gamja_projection";
+    const AUTO_RAG_NS: &str = contracts::auto_rag::AUTO_RAG_STATE_NS;
+    const PROJECTION_NS: &str = contracts::projection::PROJECTION_STATE_NS;
+
+    // Hard-cut dead legacy dummy namespaces across every role.
+    if matches!(ns, "branches" | "projections" | "autorag") {
+        return None;
+    }
 
     match role {
         PeerRole::GatewayS3 => match ns {
@@ -283,9 +288,8 @@ fn state_namespace_access(role: PeerRole, ns: &str) -> Option<bool> {
             _ => None,
         },
         PeerRole::Console => match ns {
-            // Keep `"projections"` and `"autorag"` temporarily until fix-13 hard-cuts them.
             "identity" | "web-multipart" | BRANCH_NS | BRANCH_TABLE_NS | AUTO_RAG_NS
-            | PROJECTION_NS | "projections" | "autorag" => Some(false),
+            | PROJECTION_NS => Some(false),
             "registry" | SHIELD_NS => Some(true),
             _ => None,
         },
@@ -345,8 +349,8 @@ mod tests {
         contracts::security_shield::SHIELD_STATE_NS,
         contracts::branch::BRANCH_STATE_NS,
         contracts::table::BRANCH_TABLE_STATE_NS,
-        "__gamja_auto_rag",
-        "__gamja_projection",
+        contracts::auto_rag::AUTO_RAG_STATE_NS,
+        contracts::projection::PROJECTION_STATE_NS,
         "unknown-ns",
     ];
 
@@ -355,48 +359,52 @@ mod tests {
         const SHIELD: &str = contracts::security_shield::SHIELD_STATE_NS;
         const BRANCH: &str = contracts::branch::BRANCH_STATE_NS;
         const BRANCH_TABLE: &str = contracts::table::BRANCH_TABLE_STATE_NS;
+        const AUTO_RAG: &str = contracts::auto_rag::AUTO_RAG_STATE_NS;
+        const PROJECTION: &str = contracts::projection::PROJECTION_STATE_NS;
 
         for role in ALL_ROLES {
             for ns in ALL_NAMESPACES {
-                let expected = match role {
-                    PeerRole::Controller => Some(false),
-                    PeerRole::GatewayS3 => match ns {
-                        "s3-state" | "identity" | "__gamja_auto_rag" => Some(false),
-                        SHIELD => Some(true),
-                        _ => None,
-                    },
-                    PeerRole::GatewayNfs => match ns {
-                        "nfs-ds1" => Some(false),
-                        SHIELD | "__gamja_projection" => Some(true),
-                        _ => None,
-                    },
-                    PeerRole::GatewayTable => match ns {
-                        "identity" | BRANCH_TABLE => Some(false),
-                        SHIELD => Some(true),
-                        _ => None,
-                    },
-                    PeerRole::GatewayRegistry => match ns {
-                        "registry" | "identity" => Some(false),
-                        SHIELD => Some(true),
-                        _ => None,
-                    },
-                    PeerRole::GatewayWebdav => match ns {
-                        "webdav-locks" | "identity" => Some(false),
-                        SHIELD => Some(true),
-                        _ => None,
-                    },
-                    PeerRole::Console => match ns {
-                        "identity" | "web-multipart" | BRANCH | BRANCH_TABLE
-                        | "__gamja_auto_rag" | "__gamja_projection" | "projections" | "autorag" => {
-                            Some(false)
-                        }
-                        "registry" | SHIELD => Some(true),
-                        _ => None,
-                    },
-                    PeerRole::Agent
-                    | PeerRole::CsiNode
-                    | PeerRole::CsiController
-                    | PeerRole::CliAdmin => None,
+                let expected = if matches!(ns, "branches" | "projections" | "autorag") {
+                    None
+                } else {
+                    match role {
+                        PeerRole::Controller => Some(false),
+                        PeerRole::GatewayS3 => match ns {
+                            "s3-state" | "identity" | AUTO_RAG => Some(false),
+                            SHIELD => Some(true),
+                            _ => None,
+                        },
+                        PeerRole::GatewayNfs => match ns {
+                            "nfs-ds1" => Some(false),
+                            SHIELD | PROJECTION => Some(true),
+                            _ => None,
+                        },
+                        PeerRole::GatewayTable => match ns {
+                            "identity" | BRANCH_TABLE => Some(false),
+                            SHIELD => Some(true),
+                            _ => None,
+                        },
+                        PeerRole::GatewayRegistry => match ns {
+                            "registry" | "identity" => Some(false),
+                            SHIELD => Some(true),
+                            _ => None,
+                        },
+                        PeerRole::GatewayWebdav => match ns {
+                            "webdav-locks" | "identity" => Some(false),
+                            SHIELD => Some(true),
+                            _ => None,
+                        },
+                        PeerRole::Console => match ns {
+                            "identity" | "web-multipart" | BRANCH | BRANCH_TABLE | AUTO_RAG
+                            | PROJECTION => Some(false),
+                            "registry" | SHIELD => Some(true),
+                            _ => None,
+                        },
+                        PeerRole::Agent
+                        | PeerRole::CsiNode
+                        | PeerRole::CsiController
+                        | PeerRole::CliAdmin => None,
+                    }
                 };
                 assert_eq!(
                     state_namespace_access(role, ns),
@@ -405,7 +413,16 @@ mod tests {
                 );
             }
         }
-        // Explicitly verify removed dummy "branches" namespace is denied for Console & gateways.
-        assert_eq!(state_namespace_access(PeerRole::Console, "branches"), None);
+        // Explicitly verify removed dead dummy namespaces are denied for Console and every role.
+        for dead_ns in ["branches", "projections", "autorag"] {
+            assert_eq!(state_namespace_access(PeerRole::Console, dead_ns), None);
+            for role in ALL_ROLES {
+                assert_eq!(
+                    state_namespace_access(role, dead_ns),
+                    None,
+                    "dead dummy namespace {dead_ns:?} must be denied for {role:?}"
+                );
+            }
+        }
     }
 }

@@ -3,6 +3,7 @@
 mod fs;
 pub(crate) mod state;
 
+pub use contracts::projection::PROJECTION_STATE_NS;
 pub use fs::UnifiedExports;
 pub use state::ProjectionMountContext;
 

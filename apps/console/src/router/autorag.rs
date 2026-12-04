@@ -107,7 +107,9 @@ impl RouterState {
                 | "/console/api/admin/autorag/upsert",
             ) => {
                 let req = parse_upsert_autorag_payload(body_bytes)?;
-                to_val(autorag.upsert_policy(&req, principal)?)
+                let status = autorag.upsert_policy(&req)?;
+                let _ = self.user_ops.save_autorag_owner(&req.policy_id, principal);
+                to_val(status)
             }
             (false, true, p)
                 if p.starts_with("/console/api/admin/autorag/") && p.ends_with("/delete") =>
@@ -115,6 +117,7 @@ impl RouterState {
                 let policy_id =
                     parse_delete_policy_id(p, "/console/api/admin/autorag/", body_bytes)?;
                 autorag.delete_policy(&policy_id)?;
+                let _ = self.user_ops.remove_autorag_owner(&policy_id);
                 Ok(serde_json::json!({
                     "deleted": true,
                     "policy_id": policy_id,

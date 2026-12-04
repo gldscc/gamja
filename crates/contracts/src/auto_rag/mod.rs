@@ -19,6 +19,23 @@ use crate::{
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 
+/// State namespace registered on `gamja-agent` exposing the live Auto-RAG runtime (`:7000`).
+pub const AUTO_RAG_STATE_NS: &str = "__gamja_auto_rag";
+
+/// State key literals and prefixes used over [`AUTO_RAG_STATE_NS`].
+pub const AUTO_RAG_KEY_LIST_POLICIES: &str = "list_policies";
+pub const AUTO_RAG_KEY_STATUS_PREFIX: &str = "status/";
+pub const AUTO_RAG_KEY_LIST_DLQ: &str = "list_dlq";
+pub const AUTO_RAG_KEY_LIST_DLQ_PREFIX: &str = "list_dlq/";
+pub const AUTO_RAG_KEY_QUEUE_STATS: &str = "queue_stats";
+pub const AUTO_RAG_KEY_EVENT_PREFIX: &str = "event/";
+pub const AUTO_RAG_KEY_UPSERT_POLICY: &str = "upsert_policy";
+pub const AUTO_RAG_KEY_UPSERT_POLICY_WITH_TABLE: &str = "upsert_policy_with_table";
+pub const AUTO_RAG_KEY_REPLAY_DLQ: &str = "replay_dlq";
+pub const AUTO_RAG_KEY_REPLAY_DLQ_PREFIX: &str = "replay_dlq/";
+pub const AUTO_RAG_KEY_DRAIN_NOW: &str = "drain_now";
+pub const AUTO_RAG_KEY_POLICY_PREFIX: &str = "policy/";
+
 /// Maximum byte length of an Auto-RAG policy or DLQ entry identifier.
 pub const MAX_AUTO_RAG_ID_BYTES: usize = 128;
 

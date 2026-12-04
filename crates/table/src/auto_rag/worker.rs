@@ -233,6 +233,16 @@ impl AutoRagWorker {
 
     /// Replay pending `\x82rag_dlq/` entries (bounded by `limit`) and clear recovered items.
     pub fn replay_dlq(&self, policy_id: Option<&str>, limit: usize) -> Result<ReplayDlqReport> {
+        self.replay_dlq_filtered(policy_id, None, limit)
+    }
+
+    /// Replay pending `\x82rag_dlq/` entries for `policy_id` optionally restricted to `entry_id`.
+    pub fn replay_dlq_filtered(
+        &self,
+        policy_id: Option<&str>,
+        entry_id: Option<&str>,
+        limit: usize,
+    ) -> Result<ReplayDlqReport> {
         if limit == 0 {
             return Err(Error::InvalidArgument(
                 "replay_dlq limit must be >= 1".into(),
@@ -251,10 +261,16 @@ impl AutoRagWorker {
                     return Ok(false);
                 }
                 let rec = read_tagged_dlq_snap(&snap, v)?;
-                pending.push((k.to_vec(), rec));
+                if entry_id.is_none_or(|wanted| rec.entry.entry_id == wanted) {
+                    pending.push((k.to_vec(), rec));
+                }
                 Ok(true)
             })?;
             drop(snap);
+
+            if entry_id.is_some() && pending.is_empty() {
+                return Err(Error::NotFound);
+            }
 
             let mut report = ReplayDlqReport::default();
             for (dlq_key, mut rec) in pending {

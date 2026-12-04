@@ -142,7 +142,7 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         source_kind: Option<&str>,
     ) -> ApiResult<Vec<ProjectionRef>> {
-        let records = self.projections.list_records()?;
+        let projections = self.projections.list_projections(source_kind)?;
         let caller_roles: Vec<String> = auth
             .viewer_range
             .as_ref()
@@ -150,16 +150,10 @@ impl UserOpsService {
             .unwrap_or_default();
 
         let mut out = Vec::new();
-        for rec in records {
-            if let Some(kind) = source_kind
-                && rec.projection.source.kind_str() != kind
-            {
-                continue;
-            }
+        for proj in projections {
             if !auth.is_admin
-                && rec.owner != auth.principal
-                && rec
-                    .projection
+                && proj.rbac.owner_principal != auth.principal
+                && proj
                     .rbac
                     .authorize(&auth.principal, &caller_roles, false)
                     .is_err()
@@ -167,11 +161,11 @@ impl UserOpsService {
                 continue;
             }
             if self
-                .authorize_projection_source(auth, &rec.projection.source, false)
+                .authorize_projection_source(auth, &proj.source, false)
                 .await
                 .is_ok()
             {
-                out.push(rec.projection);
+                out.push(proj);
             }
         }
         Ok(out)
@@ -209,7 +203,7 @@ impl UserOpsService {
             ));
         }
 
-        Ok(self.projections.create_projection(&req, &auth.principal)?)
+        Ok(self.projections.create_projection(&req)?)
     }
 
     pub async fn user_delete_projection(
@@ -217,14 +211,14 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         projection_id: &ProjectionId,
     ) -> ApiResult<()> {
-        let rec = self.projections.get_record(projection_id)?;
+        let proj = self.projections.get_projection(projection_id)?;
         check_owner_or_admin(
             auth.is_admin,
-            &rec.owner,
+            &proj.rbac.owner_principal,
             &auth.principal,
             "cross-tenant projection unmount denied",
         )?;
-        self.authorize_projection_source(auth, &rec.projection.source, false)
+        self.authorize_projection_source(auth, &proj.source, false)
             .await?;
         Ok(self.projections.delete_projection(&DeleteProjectionReq {
             projection_id: projection_id.clone(),

@@ -52,7 +52,7 @@ impl RouterState {
                 "/console/api/admin/projections" | "/console/api/admin/projections/create",
             ) => {
                 let (req, _) = parse_create_projection_payload(body_bytes, principal)?;
-                let created = projections.create_projection(&req, principal)?;
+                let created = projections.create_projection(&req)?;
                 to_val(created)
             }
             (false, true, p)

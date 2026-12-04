@@ -13,7 +13,7 @@ mod quarantine;
 
 pub use config::NfsGatewayConfig;
 pub use gateway::NfsGatewayNode;
-pub use projection::ProjectionMountContext;
+pub use projection::{PROJECTION_STATE_NS, ProjectionMountContext};
 pub use quarantine::{DEFAULT_NFS_PRINCIPAL, ROOT_NFS_PRINCIPAL};
 
 use gateway_kit::{CliSpec, GatewayConfig};

@@ -16,9 +16,10 @@ use std::{
 
 const TABLE_OWNER_PREFIX: &str = "cu/table-owner/";
 const BRANCH_OWNER_PREFIX: &str = "cu/branch-owner/";
+const AUTORAG_OWNER_PREFIX: &str = "cu/autorag-owner/";
 const VOLUMES_PREFIX: &str = "cu/volumes/";
 
-/// Persistence port for User Space table/branch ownership, volumes, and snapshots.
+/// Persistence port for User Space table/branch/autorag ownership, volumes, and snapshots.
 pub(crate) trait UserStateBackend: Send + Sync {
     fn load_table_owners(&self) -> Result<BTreeMap<String, String>>;
     fn save_table_owner(&self, table: &str, owner: &str) -> Result<()>;
@@ -26,6 +27,9 @@ pub(crate) trait UserStateBackend: Send + Sync {
     fn load_branch_owners(&self) -> Result<BTreeMap<String, String>>;
     fn save_branch_owner(&self, branch_id: &str, owner: &str) -> Result<()>;
     fn remove_branch_owner(&self, branch_id: &str) -> Result<()>;
+    fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>>;
+    fn save_autorag_owner(&self, policy_id: &str, owner: &str) -> Result<()>;
+    fn remove_autorag_owner(&self, policy_id: &str) -> Result<()>;
     fn load_volumes(&self) -> Result<Vec<StoredVolumeRecord>>;
     fn find_volume(&self, volume_id: &str) -> Result<Option<StoredVolumeRecord>>;
     fn save_volume(&self, rec: &StoredVolumeRecord) -> Result<()>;
@@ -104,6 +108,37 @@ impl UserStateBackend for StateStoreUserStateBackend {
     fn remove_branch_owner(&self, branch_id: &str) -> Result<()> {
         let hex_id = model::hex::encode(branch_id.as_bytes());
         self.state.remove(&format!("{BRANCH_OWNER_PREFIX}{hex_id}"))
+    }
+
+    fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>> {
+        let mut map = BTreeMap::new();
+        load_state_entries(
+            Some(self.state.as_ref()),
+            AUTORAG_OWNER_PREFIX,
+            8,
+            |key, raw| {
+                if let Some(hex_id) = key.strip_prefix(AUTORAG_OWNER_PREFIX)
+                    && let Ok(bytes) = model::hex::decode_vec(hex_id)
+                    && let Ok(policy_id) = String::from_utf8(bytes)
+                    && let Ok(owner) = std::str::from_utf8(raw)
+                {
+                    map.insert(policy_id, owner.to_owned());
+                }
+            },
+        );
+        Ok(map)
+    }
+
+    fn save_autorag_owner(&self, policy_id: &str, owner: &str) -> Result<()> {
+        let hex_id = model::hex::encode(policy_id.as_bytes());
+        self.state
+            .save(&format!("{AUTORAG_OWNER_PREFIX}{hex_id}"), owner.as_bytes())
+    }
+
+    fn remove_autorag_owner(&self, policy_id: &str) -> Result<()> {
+        let hex_id = model::hex::encode(policy_id.as_bytes());
+        self.state
+            .remove(&format!("{AUTORAG_OWNER_PREFIX}{hex_id}"))
     }
 
     fn load_volumes(&self) -> Result<Vec<StoredVolumeRecord>> {
@@ -186,6 +221,18 @@ impl UserStateBackend for UnavailableUserStateBackend {
         Err(controller_unavailable())
     }
 
+    fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>> {
+        Err(controller_unavailable())
+    }
+
+    fn save_autorag_owner(&self, _policy_id: &str, _owner: &str) -> Result<()> {
+        Err(controller_unavailable())
+    }
+
+    fn remove_autorag_owner(&self, _policy_id: &str) -> Result<()> {
+        Err(controller_unavailable())
+    }
+
     fn load_volumes(&self) -> Result<Vec<StoredVolumeRecord>> {
         Err(controller_unavailable())
     }
@@ -216,6 +263,7 @@ impl UserStateBackend for UnavailableUserStateBackend {
 struct InMemoryUserState {
     table_owners: BTreeMap<String, String>,
     branch_owners: BTreeMap<String, String>,
+    autorag_owners: BTreeMap<String, String>,
     volumes: BTreeMap<String, StoredVolumeRecord>,
     snapshots: BTreeMap<String, BTreeMap<String, VolumeSnapshot>>,
 }
@@ -261,6 +309,23 @@ impl UserStateBackend for InMemoryUserStateBackend {
 
     fn remove_branch_owner(&self, branch_id: &str) -> Result<()> {
         self.state.lock().branch_owners.remove(branch_id);
+        Ok(())
+    }
+
+    fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>> {
+        Ok(self.state.lock().autorag_owners.clone())
+    }
+
+    fn save_autorag_owner(&self, policy_id: &str, owner: &str) -> Result<()> {
+        self.state
+            .lock()
+            .autorag_owners
+            .insert(policy_id.to_owned(), owner.to_owned());
+        Ok(())
+    }
+
+    fn remove_autorag_owner(&self, policy_id: &str) -> Result<()> {
+        self.state.lock().autorag_owners.remove(policy_id);
         Ok(())
     }
 
