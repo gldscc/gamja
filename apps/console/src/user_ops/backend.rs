@@ -1,12 +1,11 @@
-//! Backend port trait and StateStore / InMemory strategies for `UserOpsService`.
+//! Backend port trait and StateStore / Unavailable strategies for `UserOpsService`.
 
 use crate::{
-    shared::state_store::load_state_entries,
+    shared::{controller_unavailable, state_store::load_state_entries},
     user_volumes_hooks::{StoredVolumeRecord, VolumeSnapshot},
 };
 use contracts::StateStore;
 use model::{Error, Result};
-use parking_lot::Mutex;
 use std::{
     collections::BTreeMap,
     sync::{
@@ -124,6 +123,49 @@ impl UserStateBackend for StateStoreUserStateBackend {
     }
 }
 
+/// Fail-closed User Space metadata backend used when no durable `StateStore` is configured.
+#[derive(Default)]
+pub(crate) struct UnavailableUserStateBackend;
+
+impl UserStateBackend for UnavailableUserStateBackend {
+    fn load_table_owners(&self) -> Result<BTreeMap<String, String>> {
+        Err(controller_unavailable())
+    }
+
+    fn save_table_owner(&self, _table: &str, _owner: &str) -> Result<()> {
+        Err(controller_unavailable())
+    }
+
+    fn remove_table_owner(&self, _table: &str) -> Result<()> {
+        Err(controller_unavailable())
+    }
+
+    fn load_volumes(&self) -> Result<Vec<StoredVolumeRecord>> {
+        Err(controller_unavailable())
+    }
+
+    fn find_volume(&self, _volume_id: &str) -> Result<Option<StoredVolumeRecord>> {
+        Err(controller_unavailable())
+    }
+
+    fn save_volume(&self, _rec: &StoredVolumeRecord) -> Result<()> {
+        Err(controller_unavailable())
+    }
+
+    fn load_snapshots(&self, _volume_id: &str) -> Result<Vec<VolumeSnapshot>> {
+        Err(controller_unavailable())
+    }
+
+    fn save_snapshot(&self, _snap: &VolumeSnapshot) -> Result<()> {
+        Err(controller_unavailable())
+    }
+
+    fn next_snapshot_seq(&self) -> u64 {
+        0
+    }
+}
+
+#[cfg(test)]
 #[derive(Default)]
 struct InMemoryUserState {
     table_owners: BTreeMap<String, String>,
@@ -131,13 +173,15 @@ struct InMemoryUserState {
     snapshots: BTreeMap<String, BTreeMap<String, VolumeSnapshot>>,
 }
 
-/// Standalone / test in-memory User Space metadata backend.
+/// Test-only in-memory User Space metadata backend.
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct InMemoryUserStateBackend {
-    state: Mutex<InMemoryUserState>,
+    state: parking_lot::Mutex<InMemoryUserState>,
     next_snap_seq: AtomicU64,
 }
 
+#[cfg(test)]
 impl UserStateBackend for InMemoryUserStateBackend {
     fn load_table_owners(&self) -> Result<BTreeMap<String, String>> {
         Ok(self.state.lock().table_owners.clone())

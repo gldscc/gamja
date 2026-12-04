@@ -2,11 +2,12 @@
 //! Admin & tenant-scoped COW branch catalog service for `gamja-console`.
 //!
 //! Delegates persistence cleanly through `BranchBackend` (`StateStoreBranchBackend`
-//! for cluster/agent durable storage vs `InMemoryBranchBackend` for standalone/test runs).
+//! for cluster/agent durable storage vs fail-closed `UnavailableBranchBackend` when
+//! no durable state store is configured).
 
 use crate::{
     encode_hex,
-    shared::{now_ms, state_store::load_state_entries},
+    shared::{controller_unavailable, now_ms, state_store::load_state_entries},
 };
 use contracts::{
     StateCondition, StateMutation, StateStore,
@@ -16,7 +17,6 @@ use contracts::{
     },
 };
 use model::{Error, Result};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 use transport::PooledStateClient;
@@ -142,23 +142,49 @@ impl BranchBackend for StateStoreBranchBackend {
     }
 }
 
+/// Fail-closed branch catalog backend used when no durable `StateStore` is configured.
+#[derive(Default)]
+pub(crate) struct UnavailableBranchBackend;
+
+impl BranchBackend for UnavailableBranchBackend {
+    fn load_all(&self) -> Result<LoadedCatalog> {
+        Err(controller_unavailable())
+    }
+
+    fn persist_branch(
+        &self,
+        _rec: &StoredConsoleBranch,
+        _next_gen: u64,
+        _ts_ms: u64,
+    ) -> Result<()> {
+        Err(controller_unavailable())
+    }
+
+    fn remove_branch(&self, _branch_id: &BranchId) -> Result<()> {
+        Err(controller_unavailable())
+    }
+}
+
+#[cfg(test)]
 struct InMemoryBranchState {
     next_gen: u64,
     branches: BTreeMap<String, StoredConsoleBranch>,
     timestamps: BTreeMap<u64, u64>,
 }
 
-/// Standalone / test in-memory branch catalog backend.
+/// Test-only in-memory branch catalog backend.
+#[cfg(test)]
 pub(crate) struct InMemoryBranchBackend {
-    state: Mutex<InMemoryBranchState>,
+    state: parking_lot::Mutex<InMemoryBranchState>,
 }
 
+#[cfg(test)]
 impl Default for InMemoryBranchBackend {
     fn default() -> Self {
         let mut timestamps = BTreeMap::new();
         timestamps.insert(now_ms(), 1);
         Self {
-            state: Mutex::new(InMemoryBranchState {
+            state: parking_lot::Mutex::new(InMemoryBranchState {
                 next_gen: 1,
                 branches: BTreeMap::new(),
                 timestamps,
@@ -167,6 +193,7 @@ impl Default for InMemoryBranchBackend {
     }
 }
 
+#[cfg(test)]
 impl BranchBackend for InMemoryBranchBackend {
     fn load_all(&self) -> Result<LoadedCatalog> {
         let guard = self.state.lock();
@@ -210,7 +237,7 @@ impl BranchCatalogService {
     pub fn with_store(state: Option<Arc<dyn StateStore>>) -> Self {
         let backend: Arc<dyn BranchBackend> = match state {
             Some(store) => Arc::new(StateStoreBranchBackend::new(store)),
-            None => Arc::new(InMemoryBranchBackend::default()),
+            None => Arc::new(UnavailableBranchBackend),
         };
         Self::with_backend(backend)
     }
@@ -448,8 +475,9 @@ pub(crate) fn parse_scope_query(params: &BTreeMap<String, String>) -> Result<Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::tests::TestStateStore;
+    use crate::shared::{error_mapper::ConsoleErrorMapper, tests::TestStateStore};
     use contracts::branch::MergeStrategy;
+    use http::StatusCode;
 
     #[test]
     fn persist_remove_and_lifecycle_branch_catalog() -> Result<()> {
@@ -490,8 +518,8 @@ mod tests {
         })?;
         assert!(durable_svc.list_branches(None)?.is_empty());
 
-        // In-memory standalone backend lifecycle.
-        let svc = BranchCatalogService::new(None);
+        // Test-only in-memory backend lifecycle.
+        let svc = BranchCatalogService::with_backend(Arc::new(InMemoryBranchBackend::default()));
         let c1 = svc.create_branch(
             &serde_json::from_str(
                 r#"{"branch_id":"exp/t1","scope":{"kind":"table","target":"orders"}}"#,
@@ -518,6 +546,34 @@ mod tests {
         del("exp/t1-sub")?;
         del("exp/t1")?;
         assert!(svc.list_branches(None)?.is_empty());
+
+        // Missing store fails closed with 503.
+        let unavail = BranchCatalogService::new(None);
+        let is_503 = |e: Error| {
+            ConsoleErrorMapper::to_response(&e).status() == StatusCode::SERVICE_UNAVAILABLE
+        };
+        let create_req: CreateBranchReq = serde_json::from_str(
+            r#"{"branch_id":"exp/no-store","scope":{"kind":"table","target":"orders"}}"#,
+        )
+        .unwrap();
+        assert!(is_503(unavail.list_branches(None).unwrap_err()));
+        assert!(is_503(
+            unavail.create_branch(&create_req, "alice").unwrap_err()
+        ));
+        assert!(is_503(
+            unavail
+                .delete_branch(&DeleteBranchReq {
+                    branch_id: BranchId::parse("exp/no-store")?,
+                })
+                .unwrap_err()
+        ));
+        assert!(is_503(
+            unavail
+                .backend
+                .persist_branch(&mk("exp/no-store"), 2, 100)
+                .unwrap_err()
+        ));
+        assert!(is_503(unavail.backend.remove_branch(&id).unwrap_err()));
         Ok(())
     }
 }

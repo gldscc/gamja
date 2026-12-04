@@ -2,11 +2,12 @@
 //! Admin & tenant-scoped unified projection catalog service for `gamja-console`.
 //!
 //! Delegates persistence through `ProjectionBackend` (`StateStoreProjectionBackend`
-//! for cluster durable storage vs `InMemoryProjectionBackend` for standalone/test runs).
+//! for cluster durable storage vs fail-closed `UnavailableProjectionBackend` when no
+//! durable state store is configured).
 
 use crate::{
     encode_hex,
-    shared::{now_ms, state_store::load_state_entries},
+    shared::{controller_unavailable, now_ms, state_store::load_state_entries},
 };
 use contracts::{
     StateStore,
@@ -16,7 +17,6 @@ use contracts::{
     },
 };
 use model::{Error, Result};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -132,12 +132,32 @@ impl ProjectionBackend for StateStoreProjectionBackend {
     }
 }
 
-/// Standalone / test in-memory unified projection catalog backend.
+/// Fail-closed projection catalog backend used when no durable `StateStore` is configured.
 #[derive(Default)]
-pub(crate) struct InMemoryProjectionBackend {
-    projections: Mutex<BTreeMap<String, StoredConsoleProjection>>,
+pub(crate) struct UnavailableProjectionBackend;
+
+impl ProjectionBackend for UnavailableProjectionBackend {
+    fn load_all(&self) -> Result<BTreeMap<String, StoredConsoleProjection>> {
+        Err(controller_unavailable())
+    }
+
+    fn persist_projection(&self, _rec: &StoredConsoleProjection) -> Result<()> {
+        Err(controller_unavailable())
+    }
+
+    fn remove_projection(&self, _id: &ProjectionId) -> Result<()> {
+        Err(controller_unavailable())
+    }
 }
 
+/// Test-only in-memory unified projection catalog backend.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct InMemoryProjectionBackend {
+    projections: parking_lot::Mutex<BTreeMap<String, StoredConsoleProjection>>,
+}
+
+#[cfg(test)]
 impl ProjectionBackend for InMemoryProjectionBackend {
     fn load_all(&self) -> Result<BTreeMap<String, StoredConsoleProjection>> {
         Ok(self.projections.lock().clone())
@@ -171,7 +191,7 @@ impl ProjectionCatalogService {
     pub fn with_store(state: Option<Arc<dyn StateStore>>) -> Self {
         let backend: Arc<dyn ProjectionBackend> = match state {
             Some(store) => Arc::new(StateStoreProjectionBackend::new(store)),
-            None => Arc::new(InMemoryProjectionBackend::default()),
+            None => Arc::new(UnavailableProjectionBackend),
         };
         Self::with_backend(backend)
     }
@@ -280,7 +300,8 @@ fn compute_tree_stats(req: &CreateProjectionReq) -> Result<(u64, u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::tests::TestStateStore;
+    use crate::shared::{error_mapper::ConsoleErrorMapper, tests::TestStateStore};
+    use http::StatusCode;
 
     #[test]
     fn persist_and_remove_projection_propagate_state_errors_and_roundtrip_backends() -> Result<()> {
@@ -292,7 +313,7 @@ mod tests {
 
         for svc in [
             ProjectionCatalogService::with_store(Some(Arc::new(TestStateStore::mem()))),
-            ProjectionCatalogService::new(None),
+            ProjectionCatalogService::with_backend(Arc::new(InMemoryProjectionBackend::default())),
         ] {
             svc.backend.persist_projection(&rec)?;
             assert_eq!(svc.list_projections(Some("s3_bucket"))?.len(), 1);
@@ -301,6 +322,30 @@ mod tests {
             })?;
             assert!(svc.load_all()?.is_empty());
         }
+
+        let unavail = ProjectionCatalogService::new(None);
+        let is_503 = |e: Error| {
+            ConsoleErrorMapper::to_response(&e).status() == StatusCode::SERVICE_UNAVAILABLE
+        };
+        let (create_req, _) = parse_create_projection_payload(
+            br#"{"projection_id":"proj-no-store","export_path":"/s3/no-store","source":{"kind":"s3_bucket","bucket":"bucket-a","prefix":""}}"#,
+            "alice",
+        )?;
+        assert!(is_503(unavail.list_projections(None).unwrap_err()));
+        assert!(is_503(
+            unavail.create_projection(&create_req, "alice").unwrap_err()
+        ));
+        assert!(is_503(
+            unavail
+                .delete_projection(&DeleteProjectionReq {
+                    projection_id: id.clone(),
+                })
+                .unwrap_err()
+        ));
+        assert!(is_503(
+            unavail.backend.persist_projection(&rec).unwrap_err()
+        ));
+        assert!(is_503(unavail.backend.remove_projection(&id).unwrap_err()));
         Ok(())
     }
 

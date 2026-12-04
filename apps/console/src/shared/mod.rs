@@ -28,3 +28,9 @@ pub(crate) fn validate_segment(val: &str, msg: &'static str) -> Result<()> {
 pub(crate) fn validate_segment_id(id: &str) -> Result<()> {
     validate_segment(id, "invalid resource identifier")
 }
+
+/// Fail-closed error returned by console control-plane backends when no durable
+/// controller or state store is configured; maps to HTTP `503 Service Unavailable`.
+pub(crate) fn controller_unavailable() -> Error {
+    Error::backend_message("controller required for cluster control-plane operations")
+}

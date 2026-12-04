@@ -1,4 +1,4 @@
-//! Controller and in-memory implementations of the segregated [`OpsBackend`] sub-traits.
+//! Controller and fail-closed unavailable implementations of the segregated [`OpsBackend`] sub-traits.
 
 use super::ports::{
     OpsEventsBackend, OpsFuture, OpsHooksBackend, OpsPolicyBackend, OpsTelemetryBackend,
@@ -11,8 +11,10 @@ use super::{
         derive_preflight_from_provider, derive_telemetry_from_provider,
     },
 };
-use crate::{provider::ClusterProvider, shared::proxy_transport::ProxyTransport};
-use ::hooks::HookEngine;
+use crate::{
+    provider::ClusterProvider,
+    shared::{controller_unavailable, proxy_transport::ProxyTransport},
+};
 use contracts::{
     events::{
         CloudEvent, HookConfig, HookDeliveryRecord, HookDlqEntry, HookUpsertRequest,
@@ -23,15 +25,9 @@ use contracts::{
         SnapshotSchedule, TenantQuota,
     },
 };
-use model::{Error, Result};
-use parking_lot::Mutex;
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use model::Result;
+use std::sync::Arc;
 use transport::ControllerClient;
-
-const MAX_INMEMORY_OUTBOX: usize = 512;
 
 /// Controller-backed ops strategy forwarding control-plane ops to `ControllerClient`.
 pub struct ControllerOpsBackend {
@@ -176,32 +172,131 @@ impl OpsTelemetryBackend for ControllerOpsBackend {
     }
 }
 
+/// Fail-closed ops backend used when no cluster controller is configured.
+///
+/// Control-plane policy, outbox, and webhook operations fail closed with `503 Service Unavailable`;
+/// read-only diagnostics still derive live snapshots from `ClusterProvider`.
+pub struct UnavailableOpsBackend {
+    provider: Arc<ClusterProvider>,
+}
+
+impl UnavailableOpsBackend {
+    pub fn new(provider: Arc<ClusterProvider>) -> Self {
+        Self { provider }
+    }
+}
+
+impl OpsPolicyBackend for UnavailableOpsBackend {
+    fn list_quotas(&self) -> Result<Vec<TenantQuota>> {
+        Err(controller_unavailable())
+    }
+
+    fn upsert_quota(&self, _quota: TenantQuota) -> Result<TenantQuota> {
+        Err(controller_unavailable())
+    }
+
+    fn list_ilm(&self) -> Result<Vec<IlmPolicy>> {
+        Err(controller_unavailable())
+    }
+
+    fn upsert_ilm(&self, _policy: IlmPolicy) -> Result<IlmPolicy> {
+        Err(controller_unavailable())
+    }
+
+    fn list_backup_schedules(&self) -> Result<Vec<SnapshotSchedule>> {
+        Err(controller_unavailable())
+    }
+
+    fn upsert_backup_schedule(&self, _schedule: SnapshotSchedule) -> Result<SnapshotSchedule> {
+        Err(controller_unavailable())
+    }
+}
+
+impl OpsEventsBackend for UnavailableOpsBackend {
+    fn list_outbox(&self, _since_seq: u64, _limit: usize) -> Result<Vec<OutboxEventRecord>> {
+        Err(controller_unavailable())
+    }
+
+    fn record_synthetic_event(&self, _event: CloudEvent) {}
+}
+
+impl OpsHooksBackend for UnavailableOpsBackend {
+    fn list_hooks(&self) -> Result<Vec<HookConfig>> {
+        Err(controller_unavailable())
+    }
+
+    fn upsert_hook(&self, _req: &HookUpsertRequest) -> Result<HookConfig> {
+        Err(controller_unavailable())
+    }
+
+    fn delete_hook(&self, _hook_id: &str) -> Result<()> {
+        Err(controller_unavailable())
+    }
+
+    fn resolve_hook_for_test(&self, _hook_id: &str) -> Result<Option<HookUpsertRequest>> {
+        Err(controller_unavailable())
+    }
+
+    fn list_hook_dlq(&self) -> Result<Vec<HookDlqEntry>> {
+        Err(controller_unavailable())
+    }
+
+    fn replay_hook_dlq<'a>(&'a self, _entry_id: &'a str) -> OpsFuture<'a, HookDeliveryRecord> {
+        Box::pin(async { Err(controller_unavailable()) })
+    }
+}
+
+impl OpsTelemetryBackend for UnavailableOpsBackend {
+    fn telemetry(&self, window: RollupWindow) -> Result<ClusterTelemetrySummary> {
+        derive_telemetry_from_provider(&self.provider, window, None)
+    }
+
+    fn doctor(&self) -> Result<DoctorReport> {
+        derive_doctor_from_provider(&self.provider)
+    }
+
+    fn preflight(&self) -> Result<PreflightReport> {
+        derive_preflight_from_provider(&self.provider)
+    }
+
+    fn erasure_summary(&self) -> Result<ErasureSummaryReply> {
+        derive_erasure_from_provider(&self.provider)
+    }
+}
+
+#[cfg(test)]
+const MAX_INMEMORY_OUTBOX: usize = 512;
+
+#[cfg(test)]
 #[derive(Default)]
 struct InMemoryOpsState {
     next_seq: u64,
-    outbox: VecDeque<OutboxEventRecord>,
-    quotas: BTreeMap<String, TenantQuota>,
-    ilm: BTreeMap<String, IlmPolicy>,
-    schedules: BTreeMap<String, SnapshotSchedule>,
+    outbox: std::collections::VecDeque<OutboxEventRecord>,
+    quotas: std::collections::BTreeMap<String, TenantQuota>,
+    ilm: std::collections::BTreeMap<String, IlmPolicy>,
+    schedules: std::collections::BTreeMap<String, SnapshotSchedule>,
 }
 
-/// Standalone / test in-memory ops strategy backed by local `HookEngine` and `ClusterProvider`.
+/// Test-only in-memory ops strategy backed by local `HookEngine` and `ClusterProvider`.
+#[cfg(test)]
 pub struct InMemoryOpsBackend {
     provider: Arc<ClusterProvider>,
-    hook_engine: Arc<HookEngine>,
-    state: Mutex<InMemoryOpsState>,
+    hook_engine: Arc<::hooks::HookEngine>,
+    state: parking_lot::Mutex<InMemoryOpsState>,
 }
 
+#[cfg(test)]
 impl InMemoryOpsBackend {
-    pub fn new(provider: Arc<ClusterProvider>, hook_engine: Arc<HookEngine>) -> Self {
+    pub fn new(provider: Arc<ClusterProvider>, hook_engine: Arc<::hooks::HookEngine>) -> Self {
         Self {
             provider,
             hook_engine,
-            state: Mutex::new(InMemoryOpsState::default()),
+            state: parking_lot::Mutex::new(InMemoryOpsState::default()),
         }
     }
 }
 
+#[cfg(test)]
 impl OpsPolicyBackend for InMemoryOpsBackend {
     fn list_quotas(&self) -> Result<Vec<TenantQuota>> {
         Ok(self.state.lock().quotas.values().cloned().collect())
@@ -240,6 +335,7 @@ impl OpsPolicyBackend for InMemoryOpsBackend {
     }
 }
 
+#[cfg(test)]
 impl OpsEventsBackend for InMemoryOpsBackend {
     fn list_outbox(&self, since_seq: u64, limit: usize) -> Result<Vec<OutboxEventRecord>> {
         let guard = self.state.lock();
@@ -267,18 +363,21 @@ impl OpsEventsBackend for InMemoryOpsBackend {
     }
 }
 
+#[cfg(test)]
 impl OpsHooksBackend for InMemoryOpsBackend {
     fn list_hooks(&self) -> Result<Vec<HookConfig>> {
         Ok(self.hook_engine.list_hooks())
     }
 
     fn upsert_hook(&self, req: &HookUpsertRequest) -> Result<HookConfig> {
+        self.hook_engine.upsert_hook(req)?;
         self.hook_engine
             .get_hook(&req.id)
-            .ok_or_else(|| Error::backend_message("hook store error"))
+            .ok_or_else(|| model::Error::backend_message("hook store error"))
     }
 
-    fn delete_hook(&self, _hook_id: &str) -> Result<()> {
+    fn delete_hook(&self, hook_id: &str) -> Result<()> {
+        let _ = self.hook_engine.remove_hook(hook_id);
         Ok(())
     }
 
@@ -297,11 +396,12 @@ impl OpsHooksBackend for InMemoryOpsBackend {
             engine
                 .replay_dlq(&entry_id)
                 .await
-                .map_err(|_| Error::NotFound)
+                .map_err(|_| model::Error::NotFound)
         })
     }
 }
 
+#[cfg(test)]
 impl OpsTelemetryBackend for InMemoryOpsBackend {
     fn telemetry(&self, window: RollupWindow) -> Result<ClusterTelemetrySummary> {
         derive_telemetry_from_provider(&self.provider, window, None)
@@ -317,5 +417,85 @@ impl OpsTelemetryBackend for InMemoryOpsBackend {
 
     fn erasure_summary(&self) -> Result<ErasureSummaryReply> {
         derive_erasure_from_provider(&self.provider)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ops_proxy::OpsProxyService, shared::error_mapper::ConsoleErrorMapper};
+    use http::StatusCode;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use transport::{AgentEndpoint, AgentPool, AgentPoolConfig};
+
+    fn test_provider() -> Arc<ClusterProvider> {
+        let lo = SocketAddr::from((Ipv4Addr::LOCALHOST, 7000));
+        let pool =
+            AgentPool::direct(AgentEndpoint::direct(lo), AgentPoolConfig::loopback("tok")).unwrap();
+        Arc::new(ClusterProvider::new(pool, None, false))
+    }
+
+    #[tokio::test]
+    async fn ops_proxy_without_controller_fails_closed_with_503() -> Result<()> {
+        let svc = OpsProxyService::new(test_provider(), None, true)?;
+        let is_503 = |e: model::Error| {
+            ConsoleErrorMapper::to_response(&e).status() == StatusCode::SERVICE_UNAVAILABLE
+        };
+        let quota: TenantQuota = serde_json::from_str(
+            r#"{"tenant_id":"bucket-a","soft_bytes":1000,"hard_bytes":2000,"max_iops":100,"max_bandwidth_bps":1000,"warn_at_pct":80}"#,
+        )
+        .unwrap();
+        let ilm: IlmPolicy = serde_json::from_str(
+            r#"{"policy_id":"ilm-1","dataset":"bucket-a","rules":[{"id":"r1","prefix":"logs/","action":{"action":"expire","after_days":7},"enabled":true}],"updated_at_ms":1}"#,
+        )
+        .unwrap();
+        let sched: SnapshotSchedule = serde_json::from_str(
+            r#"{"schedule_id":"sched-1","dataset":"bucket-a","interval_secs":3600,"keep_last":7,"max_age_secs":604800,"enabled":true}"#,
+        )
+        .unwrap();
+        let hook: HookUpsertRequest = serde_json::from_str(
+            r#"{"id":"h1","name":"H1","preset":"webhook","url":"http://127.0.0.1:9999/hook","enabled":true,"dedup_window_secs":0,"filter":{"event_types":[],"min_severity":"info","subjects":[]}}"#,
+        )
+        .unwrap();
+
+        assert!(is_503(svc.list_quotas().unwrap_err()));
+        assert!(is_503(svc.upsert_quota(quota.clone()).unwrap_err()));
+        assert!(is_503(svc.list_ilm().unwrap_err()));
+        assert!(is_503(svc.upsert_ilm(ilm.clone()).unwrap_err()));
+        assert!(is_503(svc.list_backup_schedules().unwrap_err()));
+        assert!(is_503(
+            svc.upsert_backup_schedule(sched.clone()).unwrap_err()
+        ));
+        assert!(is_503(svc.list_outbox(0, 10).unwrap_err()));
+        assert!(is_503(svc.list_hooks().unwrap_err()));
+        assert!(is_503(svc.upsert_hook(hook.clone()).unwrap_err()));
+        assert!(is_503(svc.delete_hook("h1").unwrap_err()));
+        assert!(is_503(svc.list_hook_dlq().unwrap_err()));
+        assert!(is_503(svc.replay_hook_dlq("e1").await.unwrap_err()));
+
+        // Test-only InMemoryOpsBackend round-trips cleanly when wired explicitly.
+        let engine = Arc::new(::hooks::HookEngine::new(::hooks::HookDispatcherConfig {
+            max_retries: 0,
+            allow_loopback: true,
+            ..::hooks::HookDispatcherConfig::default()
+        })?);
+        let mem = Arc::new(InMemoryOpsBackend::new(
+            test_provider(),
+            Arc::clone(&engine),
+        ));
+        let mem_svc = OpsProxyService::with_backend(test_provider(), engine, mem, true);
+        mem_svc.upsert_quota(quota)?;
+        mem_svc.upsert_ilm(ilm)?;
+        mem_svc.upsert_backup_schedule(sched)?;
+        mem_svc.upsert_hook(hook)?;
+        assert_eq!(mem_svc.list_quotas()?.len(), 1);
+        assert_eq!(mem_svc.list_ilm()?.len(), 1);
+        assert_eq!(mem_svc.list_backup_schedules()?.len(), 1);
+        assert_eq!(mem_svc.list_hooks()?.len(), 1);
+        assert!(mem_svc.list_outbox(0, 10)?.is_empty());
+        assert!(mem_svc.list_hook_dlq()?.is_empty());
+        mem_svc.delete_hook("h1")?;
+        assert!(mem_svc.list_hooks()?.is_empty());
+        Ok(())
     }
 }

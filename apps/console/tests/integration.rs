@@ -342,9 +342,10 @@ POST /console/api/autopilot/tickets | 503 | {{"cluster":"p","zone":"a","subject"
 POST /console/api/autopilot/approvals/card-1/approve | 503 | {{}}
 POST /console/api/autopilot/approvals/card-1/reject | 503 | {{"reason":"no"}}
 POST /console/api/autopilot/mode | 503 | {{"mode":"auto_approve"}}
-POST /console/api/hooks | 200 | {{"id":"slack-test","name":"Slack","preset":"slack","url":"http://{haddr}/hook","secret":"whsec_super_secret_4321","enabled":true,"dedup_window_secs":0,"filter":{{"event_types":[],"min_severity":"info","subjects":[]}}}} | {{"secret_masked":"****4321"}}
-POST /console/api/hooks/test | 200 | {{"hook_id":"slack-test"}} | {{"ok":true}}
-POST /console/api/hooks/slack-test/delete | 200 | {{}} | {{"deleted":true}}
+POST /console/api/hooks | 503 | {{"id":"slack-test","name":"Slack","preset":"slack","url":"http://{haddr}/hook","secret":"whsec_super_secret_4321","enabled":true,"dedup_window_secs":0,"filter":{{"event_types":[],"min_severity":"info","subjects":[]}}}}
+POST /console/api/hooks/test | 503 | {{"hook_id":"slack-test"}}
+POST /console/api/hooks/slack-test/delete | 503 | {{}}
+POST /console/api/hooks/test | 200 | {{"hook":{{"id":"slack-test","name":"Slack","preset":"slack","url":"http://{haddr}/hook","secret":"whsec_super_secret_4321","enabled":true,"dedup_window_secs":0,"filter":{{"event_types":[],"min_severity":"info","subjects":[]}}}}}} | {{"ok":true}}
 "#
     ))
     .await;
@@ -359,6 +360,43 @@ POST /console/api/hooks/slack-test/delete | 200 | {{}} | {{"deleted":true}}
             && (sse.contains("cloudevent") || sse.contains(": connected"))
     );
     hsrv.abort();
+    h.shutdown().await
+}
+
+#[tokio::test]
+async fn console_direct_mode_fails_closed_503_on_control_plane_without_controller() -> Result<()> {
+    let h = DirectHarness::start("pw-direct-503", None, None, None, None).await?;
+    let adm = Session::login_local(&h.origin, "pw-direct-503").await;
+    adm.run_cases(
+        r#"
+GET /console/api/ops/telemetry?window=5m | 200 | - | {"window":"five_min"}
+GET /console/api/ops/doctor | 200
+GET /console/api/ops/preflight | 200
+GET /console/api/ops/erasure | 200 | - | {"policy":"auto"}
+GET /console/api/admin/shield/status | 503
+POST /console/api/admin/shield/policy | 503 | {"enabled":true,"compression_ratio_floor":0.95,"min_burst_ops":24,"min_burst_bytes":524288,"window_secs":20,"auto_worm_freeze":true,"auto_quarantine_principal":true,"worm_retain_secs":3600,"exempt_principals":[],"exempt_buckets":[]}
+POST /console/api/admin/shield/worm/seal | 503 | {"lock_id":"worm-1","scope":"bucket:docs","snapshot_id":"snap-1","base_generation":1,"retain_secs":3600,"principal_id":"alice","reason":"test"}
+POST /console/api/admin/shield/worm/restore | 503 | {"lock_id":"worm-1","reason":"verify"}
+POST /console/api/admin/shield/quarantine | 503 | {"principal_id":"alice","reason":"burst"}
+POST /console/api/admin/shield/unquarantine | 503 | {"principal_id":"alice"}
+GET /console/api/admin/auth/config | 503
+PUT /console/api/admin/auth/config | 503 | {}
+POST /console/api/admin/auth/scim/rotate | 503 | {}
+GET /console/api/ops/quotas | 503
+POST /console/api/ops/quotas | 503 | {"tenant_id":"bucket-a","soft_bytes":1000,"hard_bytes":2000,"max_iops":100,"max_bandwidth_bps":1000,"warn_at_pct":80}
+GET /console/api/ops/ilm | 503
+POST /console/api/ops/ilm | 503 | {"policy_id":"ilm-1","dataset":"bucket-a","rules":[{"id":"r1","prefix":"logs/","action":{"action":"expire","after_days":7},"enabled":true}],"updated_at_ms":1}
+GET /console/api/ops/backups/schedules | 503
+POST /console/api/ops/backups/schedules | 503 | {"schedule_id":"sched-1","dataset":"bucket-a","interval_secs":3600,"keep_last":7,"max_age_secs":604800,"enabled":true}
+GET /console/api/events/outbox | 503
+GET /console/api/hooks | 503
+POST /console/api/hooks | 503 | {"id":"h1","name":"H1","preset":"webhook","url":"http://127.0.0.1:9999/hook","enabled":true,"dedup_window_secs":0,"filter":{"event_types":[],"min_severity":"info","subjects":[]}}
+POST /console/api/hooks/h1/delete | 503 | {}
+GET /console/api/hooks/dlq | 503
+POST /console/api/hooks/dlq/entry-1/replay | 503 | {}
+"#,
+    )
+    .await;
     h.shutdown().await
 }
 
@@ -436,11 +474,11 @@ async fn console_external_auth_oidc_saml_scim_and_role_rbac() -> Result<()> {
         nonce: None,
     }));
     let (iss, idp_h) = start_mock_oidc_idp(mode.clone()).await;
-    let h = DirectHarness::start(
+    let h = TlsClusterHarness::start_with_autopilot(
         "console-pw-auth-123",
         None,
         None,
-        None,
+        false,
         Some((ap_addr, "ap-live")),
     )
     .await?;
