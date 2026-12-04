@@ -270,3 +270,728 @@ fn bounded_lru_and_pooled_table_cache_eviction_and_epoch_mismatch_retry() -> Res
     );
     srv.shutdown()
 }
+
+struct PartitionAgent {
+    rows: parking_lot::Mutex<BTreeMap<String, Item>>,
+    unp_get: Vec<String>,
+    unp_write: Vec<String>,
+    hybrid_hits: Vec<contracts::table::HybridScoredItem>,
+    multivec_hits: Vec<contracts::table::ScoredTableItem>,
+    commits: AtomicUsize,
+    aborts: AtomicUsize,
+    scans: AtomicUsize,
+    queries: AtomicUsize,
+    batch_gets: AtomicUsize,
+    batch_writes: AtomicUsize,
+    batch_get_keys: parking_lot::Mutex<Vec<String>>,
+    batch_write_pks: parking_lot::Mutex<Vec<String>>,
+    hybrid_calls: AtomicUsize,
+    multivec_calls: AtomicUsize,
+}
+
+impl PartitionAgent {
+    fn new(
+        pks: &[&str],
+        unp_get: &[&str],
+        unp_write: &[&str],
+        hybrid_hits: Vec<contracts::table::HybridScoredItem>,
+        multivec_hits: Vec<contracts::table::ScoredTableItem>,
+    ) -> Self {
+        let mut rows = BTreeMap::new();
+        for &pk in pks {
+            rows.insert(
+                pk.to_owned(),
+                BTreeMap::from([("pk".into(), AttributeValue::S(pk.into()))]),
+            );
+        }
+        Self {
+            rows: parking_lot::Mutex::new(rows),
+            unp_get: unp_get.iter().map(|s| (*s).to_owned()).collect(),
+            unp_write: unp_write.iter().map(|s| (*s).to_owned()).collect(),
+            hybrid_hits,
+            multivec_hits,
+            commits: AtomicUsize::new(0),
+            aborts: AtomicUsize::new(0),
+            scans: AtomicUsize::new(0),
+            queries: AtomicUsize::new(0),
+            batch_gets: AtomicUsize::new(0),
+            batch_writes: AtomicUsize::new(0),
+            batch_get_keys: parking_lot::Mutex::new(Vec::new()),
+            batch_write_pks: parking_lot::Mutex::new(Vec::new()),
+            hybrid_calls: AtomicUsize::new(0),
+            multivec_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+impl TablePort for PartitionAgent {
+    fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
+        if let Some(AttributeValue::S(pk)) = req.item.get("pk") {
+            self.rows.lock().insert(pk.clone(), req.item.clone());
+        }
+        Ok(PutItemResp { attributes: None })
+    }
+    fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
+        let pk = match &req.key.pk {
+            KeyScalar::String(s) => s.as_str(),
+            _ => return Ok(GetItemResp { item: None }),
+        };
+        Ok(GetItemResp {
+            item: self.rows.lock().get(pk).cloned(),
+        })
+    }
+    fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
+        Err(Error::NotFound)
+    }
+    fn delete_item(&self, _: &DeleteItemReq) -> Result<DeleteItemResp> {
+        Err(Error::NotFound)
+    }
+    fn query(&self, req: &QueryReq) -> Result<QueryResp> {
+        self.queries.fetch_add(1, Ordering::Relaxed);
+        let guard = self.rows.lock();
+        let wanted_pk = req.key_condition.expr_attr_values.values().find_map(|v| {
+            if let AttributeValue::S(s) = v {
+                Some(s.as_str())
+            } else {
+                None
+            }
+        });
+        let matched: Vec<Item> = if req.index_name.is_some() {
+            guard.values().cloned().collect()
+        } else if let Some(pk) = wanted_pk {
+            guard.get(pk).cloned().into_iter().collect()
+        } else {
+            guard.values().cloned().collect()
+        };
+        let take = matched.len().min(req.limit);
+        let last_evaluated_key = (take < matched.len() && take > 0).then(|| {
+            let pk = match &matched[take - 1]["pk"] {
+                AttributeValue::S(s) => s.clone(),
+                _ => String::new(),
+            };
+            TableKey {
+                pk: KeyScalar::String(pk),
+                sk: None,
+            }
+        });
+        Ok(QueryResp {
+            items: matched[..take].to_vec(),
+            last_evaluated_key,
+            scanned_count: take,
+        })
+    }
+    fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
+        self.scans.fetch_add(1, Ordering::Relaxed);
+        let start_pk = req.exclusive_start_key.as_ref().and_then(|k| match &k.pk {
+            KeyScalar::String(s) => Some(s.as_str()),
+            _ => None,
+        });
+        let guard = self.rows.lock();
+        let matched: Vec<(&String, &Item)> = guard
+            .iter()
+            .filter(|(pk, _)| start_pk.is_none_or(|s| pk.as_str() > s))
+            .collect();
+        let take = matched.len().min(req.limit);
+        let last_evaluated_key = (take < matched.len() && take > 0).then(|| TableKey {
+            pk: KeyScalar::String(matched[take - 1].0.clone()),
+            sk: None,
+        });
+        Ok(ScanResp {
+            items: matched[..take]
+                .iter()
+                .map(|(_, it)| (*it).clone())
+                .collect(),
+            last_evaluated_key,
+            scanned_count: take,
+        })
+    }
+    fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
+        self.batch_gets.fetch_add(1, Ordering::Relaxed);
+        let guard = self.rows.lock();
+        let mut seen = self.batch_get_keys.lock();
+        let mut tables = Vec::new();
+        for entry in &req.tables {
+            let mut items = Vec::new();
+            let mut unprocessed_keys = Vec::new();
+            for key in &entry.keys {
+                if let KeyScalar::String(pk) = &key.pk {
+                    seen.push(pk.clone());
+                    if self.unp_get.contains(pk) {
+                        unprocessed_keys.push(key.clone());
+                    } else if let Some(it) = guard.get(pk) {
+                        items.push(it.clone());
+                    }
+                }
+            }
+            tables.push(contracts::table::BatchGetTableItems {
+                table_id: entry.table_id,
+                items,
+                unprocessed_keys,
+            });
+        }
+        Ok(BatchGetResp { tables })
+    }
+    fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
+        self.batch_writes.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.rows.lock();
+        let mut seen = self.batch_write_pks.lock();
+        let mut unprocessed = Vec::new();
+        for entry in &req.tables {
+            let mut uops = Vec::new();
+            for op in &entry.ops {
+                let pk = match op {
+                    contracts::table::BatchWriteOp::Put(it) => match it.get("pk") {
+                        Some(AttributeValue::S(s)) => s.clone(),
+                        _ => String::new(),
+                    },
+                    contracts::table::BatchWriteOp::Delete(k) => match &k.pk {
+                        KeyScalar::String(s) => s.clone(),
+                        _ => String::new(),
+                    },
+                };
+                seen.push(pk.clone());
+                if self.unp_write.contains(&pk) {
+                    uops.push(op.clone());
+                } else if let contracts::table::BatchWriteOp::Put(it) = op {
+                    guard.insert(pk, it.clone());
+                } else {
+                    guard.remove(&pk);
+                }
+            }
+            if !uops.is_empty() {
+                unprocessed.push(contracts::table::BatchWriteTableOps {
+                    table_id: entry.table_id,
+                    ops: uops,
+                });
+            }
+        }
+        Ok(BatchWriteResp { unprocessed })
+    }
+    fn transact_write(&self, _: &TransactWriteReq) -> Result<TransactWriteResp> {
+        Err(Error::NotFound)
+    }
+    fn prepare_transact_item(&self, _: &PrepareTransactReq) -> Result<PrepareTransactResp> {
+        Ok(PrepareTransactResp { prepared: true })
+    }
+    fn commit_transact(&self, _: &CommitTransactReq) -> Result<()> {
+        self.commits.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn abort_transact(&self, _: &AbortTransactReq) -> Result<()> {
+        self.aborts.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    fn table_metrics(&self, _: TableId) -> Result<TableMetricsSnapshot> {
+        Err(Error::NotFound)
+    }
+}
+
+impl VectorSearchPort for PartitionAgent {
+    fn vector_query(&self, _: &VectorQueryReq) -> Result<VectorQueryResp> {
+        Ok(VectorQueryResp {
+            hits: self.multivec_hits.clone(),
+            probed_lists: 2,
+        })
+    }
+    fn compact_vectors(&self, _: &CompactVectorsReq) -> Result<CompactVectorsResp> {
+        Err(Error::NotFound)
+    }
+    fn hybrid_query(&self, _: &HybridQueryReq) -> Result<HybridQueryResp> {
+        self.hybrid_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(HybridQueryResp {
+            items: self.hybrid_hits.clone(),
+            plan: None,
+        })
+    }
+    fn multi_vector_query(&self, _: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
+        self.multivec_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(MultiVectorQueryResp {
+            items: self.multivec_hits.clone(),
+            plan: None,
+        })
+    }
+}
+
+impl StreamConsumerPort for PartitionAgent {
+    fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {
+        Err(Error::NotFound)
+    }
+    fn ack_cdc(&self, _: &AckCdcReq) -> Result<()> {
+        Ok(())
+    }
+}
+
+impl PartitionDirectoryPort for PartitionAgent {
+    fn get_table_schema(&self, tid: TableId) -> Result<TableSchema> {
+        let mut s = sample_schema(tid.0);
+        s.gsis.push(contracts::table::GlobalSecondaryIndex {
+            name: "gsi_status".into(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "status".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            projection: contracts::table::Projection::All,
+        });
+        Ok(s)
+    }
+    fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        let mut s = self.get_table_schema(TableId(77))?;
+        s.name = name.as_str().into();
+        Ok(s)
+    }
+    fn get_directory(&self, tid: TableId) -> Result<PartitionDirectorySnapshot> {
+        Ok(sample_dir(tid.0, 1))
+    }
+    fn route_key(&self, tid: TableId, pk: &[u8]) -> Result<PartitionRange> {
+        self.get_directory(tid)?.locate(pk).cloned()
+    }
+}
+
+fn hybrid_hit(pk: &str, score: f32) -> contracts::table::HybridScoredItem {
+    contracts::table::HybridScoredItem {
+        key: TableKey {
+            pk: KeyScalar::String(pk.into()),
+            sk: None,
+        },
+        item: Some(BTreeMap::from([(
+            "pk".into(),
+            AttributeValue::S(pk.into()),
+        )])),
+        score,
+        dense_rank: None,
+        sparse_rank: None,
+    }
+}
+
+fn scored_hit(pk: &str, score: f32) -> contracts::table::ScoredTableItem {
+    contracts::table::ScoredTableItem {
+        key: TableKey {
+            pk: KeyScalar::String(pk.into()),
+            sk: None,
+        },
+        item: Some(BTreeMap::from([(
+            "pk".into(),
+            AttributeValue::S(pk.into()),
+        )])),
+        score,
+    }
+}
+
+fn item_pks(items: &[Item]) -> Vec<String> {
+    items
+        .iter()
+        .map(|it| match &it["pk"] {
+            AttributeValue::S(s) => s.clone(),
+            _ => panic!("expected S pk"),
+        })
+        .collect()
+}
+
+#[test]
+fn pooled_table_client_routes_all_ops_across_split_partitions() -> Result<()> {
+    use contracts::{
+        controller::ReplicaGroupRecord,
+        replication::{AuthorityTerm, ReplicaId},
+        table::{
+            BatchGetTableKeys, BatchWriteOp, BatchWriteTableOps, FusionStrategy, KeyCondition,
+            TransactId, TransactWriteAction,
+        },
+    };
+
+    let group1 = ReplicaGroupId([1; 16]);
+    let group2 = ReplicaGroupId([2; 16]);
+    let rep1 = ReplicaId([11; 16]);
+    let rep2 = ReplicaId([22; 16]);
+    let tid = TableId(77);
+    let split_key = KeyScalar::String("m".into()).encode_order_key()?;
+
+    let agent_a = Arc::new(PartitionAgent::new(
+        &["alpha", "beta"],
+        &["beta_unp"],
+        &[],
+        vec![hybrid_hit("alpha", 0.7), hybrid_hit("beta", 0.4)],
+        vec![scored_hit("alpha", 0.7), scored_hit("beta", 0.4)],
+    ));
+    let agent_b = Arc::new(PartitionAgent::new(
+        &["mango", "zeta"],
+        &["zeta_unp"],
+        &["zeta_unp"],
+        vec![hybrid_hit("zeta", 0.95), hybrid_hit("mango", 0.7)],
+        vec![scored_hit("zeta", 0.95), scored_hit("mango", 0.7)],
+    ));
+
+    let srv_a = start_multiplex(
+        ServerConfig::loopback(0, TEST_TOKEN),
+        MultiplexServices::default().with_table(
+            TableServices::from_ports(agent_a.clone(), agent_a.clone(), agent_a.clone())
+                .with_directory(agent_a.clone()),
+        ),
+    )?;
+    let srv_b = start_multiplex(
+        ServerConfig::loopback(0, TEST_TOKEN),
+        MultiplexServices::default().with_table(
+            TableServices::from_ports(agent_b.clone(), agent_b.clone(), agent_b.clone())
+                .with_directory(agent_b.clone()),
+        ),
+    )?;
+
+    let ep_a = AgentEndpoint {
+        node_id: "agent-a".into(),
+        replica_id: Some(rep1),
+        address: SocketAddr::from((Ipv4Addr::LOCALHOST, srv_a.address().port())),
+        is_primary: true,
+        ready: true,
+    };
+    let ep_b = AgentEndpoint {
+        node_id: "agent-b".into(),
+        replica_id: Some(rep2),
+        address: SocketAddr::from((Ipv4Addr::LOCALHOST, srv_b.address().port())),
+        is_primary: false,
+        ready: true,
+    };
+    let groups = vec![
+        ReplicaGroupRecord {
+            group_id: group1,
+            leader_replica: rep1,
+            term: AuthorityTerm(1),
+            members: vec![rep1],
+            erasure: None,
+            last_promotion_ms: 1,
+            sub_quorum_fail_closed: false,
+        },
+        ReplicaGroupRecord {
+            group_id: group2,
+            leader_replica: rep2,
+            term: AuthorityTerm(1),
+            members: vec![rep2],
+            erasure: None,
+            last_promotion_ms: 1,
+            sub_quorum_fail_closed: false,
+        },
+    ];
+    let pool = AgentPool::new(
+        vec![ep_a.clone(), ep_b.clone()],
+        AgentPoolConfig::loopback(TEST_TOKEN),
+    )?;
+    pool.replace_topology(1, vec![ep_a, ep_b], &groups)?;
+
+    let split_dir = PartitionDirectorySnapshot {
+        table_id: tid,
+        epoch: 1,
+        partitions: vec![
+            PartitionRange {
+                id: PartitionId(1),
+                table_id: tid,
+                start_key: vec![],
+                end_key: Some(split_key.clone()),
+                group_id: group1,
+                epoch: 1,
+            },
+            PartitionRange {
+                id: PartitionId(2),
+                table_id: tid,
+                start_key: split_key,
+                end_key: None,
+                group_id: group2,
+                epoch: 1,
+            },
+        ],
+    };
+    let dir_for_fetcher = split_dir.clone();
+    let cli = pool
+        .pooled_table()
+        .with_cache_capacity(2)
+        .with_directory_fetcher(Arc::new(move |_| Ok(dir_for_fetcher.clone())));
+    cli.put_cached_directory(split_dir)?;
+
+    // 1. commit_transact & abort_transact route to PartitionId(2) on Agent B (never primary A).
+    cli.prepare_transact_item(&PrepareTransactReq {
+        tx_id: TransactId([9; 16]),
+        partition_id: PartitionId(2),
+        action: TransactWriteAction::Delete {
+            table_id: tid,
+            key: TableKey {
+                pk: KeyScalar::String("zeta".into()),
+                sk: None,
+            },
+            condition: None,
+        },
+    })?;
+    // Evict directory to verify partition_owners still routes commit/abort accurately.
+    cli.invalidate_directory(tid);
+    cli.commit_transact(&CommitTransactReq {
+        tx_id: TransactId([9; 16]),
+        partition_id: PartitionId(2),
+    })?;
+    cli.abort_transact(&AbortTransactReq {
+        tx_id: TransactId([10; 16]),
+        partition_id: PartitionId(2),
+    })?;
+    assert_eq!(
+        (
+            agent_a.commits.load(Ordering::Relaxed),
+            agent_b.commits.load(Ordering::Relaxed),
+            agent_a.aborts.load(Ordering::Relaxed),
+            agent_b.aborts.load(Ordering::Relaxed),
+        ),
+        (0, 1, 0, 1)
+    );
+
+    // 2. scan traverses both partitions, respects limit & exclusive_start_key boundary resume.
+    let full = cli.scan(&ScanReq {
+        table_id: tid,
+        index_name: None,
+        filter: None,
+        projection_expr: None,
+        consistent_read: false,
+        segment: 0,
+        total_segments: 1,
+        limit: 10,
+        exclusive_start_key: None,
+    })?;
+    assert_eq!(
+        item_pks(&full.items),
+        vec!["alpha", "beta", "mango", "zeta"]
+    );
+    assert_eq!(full.scanned_count, 4);
+    assert!(full.last_evaluated_key.is_none());
+
+    let page1 = cli.scan(&ScanReq {
+        table_id: tid,
+        index_name: None,
+        filter: None,
+        projection_expr: None,
+        consistent_read: false,
+        segment: 0,
+        total_segments: 1,
+        limit: 2,
+        exclusive_start_key: None,
+    })?;
+    assert_eq!(item_pks(&page1.items), vec!["alpha", "beta"]);
+    assert_eq!(
+        page1.last_evaluated_key,
+        Some(TableKey {
+            pk: KeyScalar::String("beta".into()),
+            sk: None,
+        })
+    );
+    let page2 = cli.scan(&ScanReq {
+        table_id: tid,
+        index_name: None,
+        filter: None,
+        projection_expr: None,
+        consistent_read: false,
+        segment: 0,
+        total_segments: 1,
+        limit: 10,
+        exclusive_start_key: page1.last_evaluated_key,
+    })?;
+    assert_eq!(item_pks(&page2.items), vec!["mango", "zeta"]);
+    assert!(page2.last_evaluated_key.is_none());
+
+    let prev_a_scans = agent_a.scans.load(Ordering::Relaxed);
+    let resume_p2 = cli.scan(&ScanReq {
+        table_id: tid,
+        index_name: None,
+        filter: None,
+        projection_expr: None,
+        consistent_read: false,
+        segment: 0,
+        total_segments: 1,
+        limit: 10,
+        exclusive_start_key: Some(TableKey {
+            pk: KeyScalar::String("mango".into()),
+            sk: None,
+        }),
+    })?;
+    assert_eq!(item_pks(&resume_p2.items), vec!["zeta"]);
+    assert_eq!(agent_a.scans.load(Ordering::Relaxed), prev_a_scans);
+
+    // 3. query extracts PK equality to route directly to Agent B, and fans out on GSI queries.
+    let q_p2 = cli.query(&QueryReq {
+        table_id: tid,
+        index_name: None,
+        key_condition: KeyCondition {
+            expression: "#pk = :pk".into(),
+            expr_attr_names: BTreeMap::from([("#pk".into(), "pk".into())]),
+            expr_attr_values: BTreeMap::from([(":pk".into(), AttributeValue::S("zeta".into()))]),
+        },
+        filter: None,
+        projection_expr: None,
+        consistent_read: false,
+        scan_index_forward: true,
+        limit: 10,
+        exclusive_start_key: None,
+    })?;
+    assert_eq!(item_pks(&q_p2.items), vec!["zeta"]);
+    assert_eq!(
+        (
+            agent_a.queries.load(Ordering::Relaxed),
+            agent_b.queries.load(Ordering::Relaxed),
+        ),
+        (0, 1)
+    );
+
+    let q_gsi = cli.query(&QueryReq {
+        table_id: tid,
+        index_name: Some("gsi_status".into()),
+        key_condition: KeyCondition {
+            expression: "status = :st".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(":st".into(), AttributeValue::S("active".into()))]),
+        },
+        filter: None,
+        projection_expr: None,
+        consistent_read: false,
+        scan_index_forward: true,
+        limit: 10,
+        exclusive_start_key: None,
+    })?;
+    assert_eq!(
+        item_pks(&q_gsi.items),
+        vec!["alpha", "beta", "mango", "zeta"]
+    );
+    assert_eq!(
+        (
+            agent_a.queries.load(Ordering::Relaxed),
+            agent_b.queries.load(Ordering::Relaxed),
+        ),
+        (1, 2)
+    );
+
+    // 4. batch_get groups keys by partition and merges items + unprocessed_keys.
+    let bg = cli.batch_get(&BatchGetReq {
+        tables: vec![BatchGetTableKeys {
+            table_id: tid,
+            keys: ["alpha", "beta_unp", "mango", "zeta_unp"]
+                .into_iter()
+                .map(|s| TableKey {
+                    pk: KeyScalar::String(s.into()),
+                    sk: None,
+                })
+                .collect(),
+            consistent_read: false,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+        }],
+    })?;
+    assert_eq!(bg.tables.len(), 1);
+    assert_eq!(item_pks(&bg.tables[0].items), vec!["alpha", "mango"]);
+    let unp_pks: Vec<String> = bg.tables[0]
+        .unprocessed_keys
+        .iter()
+        .map(|k| match &k.pk {
+            KeyScalar::String(s) => s.clone(),
+            _ => panic!("expected S"),
+        })
+        .collect();
+    assert_eq!(unp_pks, vec!["beta_unp", "zeta_unp"]);
+    assert_eq!(
+        *agent_a.batch_get_keys.lock(),
+        vec!["alpha".to_owned(), "beta_unp".to_owned()]
+    );
+    assert_eq!(
+        *agent_b.batch_get_keys.lock(),
+        vec!["mango".to_owned(), "zeta_unp".to_owned()]
+    );
+
+    // 5. batch_write groups ops by partition and merges unprocessed writes.
+    let bw = cli.batch_write(&BatchWriteReq {
+        tables: vec![BatchWriteTableOps {
+            table_id: tid,
+            ops: vec![
+                BatchWriteOp::Put(BTreeMap::from([(
+                    "pk".into(),
+                    AttributeValue::S("charlie".into()),
+                )])),
+                BatchWriteOp::Put(BTreeMap::from([(
+                    "pk".into(),
+                    AttributeValue::S("omega".into()),
+                )])),
+                BatchWriteOp::Delete(TableKey {
+                    pk: KeyScalar::String("zeta_unp".into()),
+                    sk: None,
+                }),
+            ],
+        }],
+    })?;
+    assert_eq!(bw.unprocessed.len(), 1);
+    assert_eq!(bw.unprocessed[0].ops.len(), 1);
+    assert!(agent_a.rows.lock().contains_key("charlie"));
+    assert!(agent_b.rows.lock().contains_key("omega"));
+    assert_eq!(*agent_a.batch_write_pks.lock(), vec!["charlie".to_owned()]);
+    assert_eq!(
+        *agent_b.batch_write_pks.lock(),
+        vec!["omega".to_owned(), "zeta_unp".to_owned()]
+    );
+
+    // 6. hybrid_query & multi_vector_query fan out across partitions and merge top-K via f32::total_cmp.
+    let hq = cli.hybrid_query(&HybridQueryReq {
+        table_id: tid,
+        dense_index: Some("emb_idx".into()),
+        dense_vector: Some(vec![1.0, 0.0]),
+        sparse_index: None,
+        sparse_vector: None,
+        text_query: None,
+        fusion: FusionStrategy::WeightedLinear {
+            dense_weight: 0.7,
+            sparse_weight: 0.3,
+        },
+        payload_filter: None,
+        top_k: 3,
+        nprobe: None,
+        ef_search: None,
+        consistent_read: false,
+        include_item: true,
+        explain: false,
+    })?;
+    let hq_pks: Vec<String> = hq
+        .items
+        .iter()
+        .map(|h| match &h.key.pk {
+            KeyScalar::String(s) => s.clone(),
+            _ => panic!("expected S"),
+        })
+        .collect();
+    assert_eq!(hq_pks, vec!["zeta", "alpha", "mango"]);
+    assert_eq!(
+        (
+            agent_a.hybrid_calls.load(Ordering::Relaxed),
+            agent_b.hybrid_calls.load(Ordering::Relaxed),
+        ),
+        (1, 1)
+    );
+
+    let mv = cli.multi_vector_query(&MultiVectorQueryReq {
+        table_id: tid,
+        index_name: "mv_idx".into(),
+        query_vectors: vec![vec![1.0, 0.0]],
+        payload_filter: None,
+        top_k: 3,
+        consistent_read: false,
+        include_item: true,
+        explain: false,
+    })?;
+    let mv_pks: Vec<String> = mv
+        .items
+        .iter()
+        .map(|h| match &h.key.pk {
+            KeyScalar::String(s) => s.clone(),
+            _ => panic!("expected S"),
+        })
+        .collect();
+    assert_eq!(mv_pks, vec!["zeta", "alpha", "mango"]);
+    assert_eq!(
+        (
+            agent_a.multivec_calls.load(Ordering::Relaxed),
+            agent_b.multivec_calls.load(Ordering::Relaxed),
+        ),
+        (1, 1)
+    );
+
+    srv_a.shutdown()?;
+    srv_b.shutdown()
+}

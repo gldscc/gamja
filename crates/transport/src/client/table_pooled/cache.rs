@@ -3,7 +3,7 @@
 
 use super::TableClient;
 use arc_swap::ArcSwap;
-use contracts::table::{PartitionDirectorySnapshot, TableId};
+use contracts::table::{PartitionDirectorySnapshot, PartitionId, ReplicaGroupId, TableId};
 use model::{CachePadded, Result, cache::ClockCache};
 use parking_lot::{Mutex, RwLock};
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
@@ -98,6 +98,32 @@ impl<V> ShardedBoundedLru<V> {
         self.shards[self.shard_index(table_id)]
             .write()
             .remove(&table_id);
+    }
+}
+
+pub(super) struct PartitionOwnerCache {
+    owners: RwLock<ClockCache<PartitionId, (TableId, ReplicaGroupId)>>,
+}
+
+impl PartitionOwnerCache {
+    pub(super) fn new(directory_capacity: usize) -> Self {
+        let cap = directory_capacity
+            .saturating_mul(4)
+            .clamp(64, DEFAULT_LRU_CAP * 4);
+        Self {
+            owners: RwLock::new(ClockCache::new(cap)),
+        }
+    }
+
+    pub(super) fn record_directory(&self, dir: &PartitionDirectorySnapshot) {
+        let mut guard = self.owners.write();
+        for part in &dir.partitions {
+            guard.insert(part.id, (dir.table_id, part.group_id));
+        }
+    }
+
+    pub(super) fn get(&self, pid: PartitionId) -> Option<(TableId, ReplicaGroupId)> {
+        self.owners.read().get(&pid).copied()
     }
 }
 

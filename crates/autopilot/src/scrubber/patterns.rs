@@ -1,163 +1,29 @@
 use super::{RedactionKind, ScrubReport};
+use contracts::redact;
 
 pub(super) fn redact_pem_private_keys(input: &str, report: &mut ScrubReport) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(start) = rest.find("-----BEGIN ") {
-        let after_begin = &rest[start..];
-        let Some(header_end_rel) = after_begin.find("-----") else {
-            break;
-        };
-        let header_end = start + header_end_rel;
-        let after_first_dashes = &rest[header_end + 5..];
-        let Some(close_header_rel) = after_first_dashes.find("-----") else {
-            break;
-        };
-        let header_title = &rest[start + 11..start + 11 + close_header_rel];
-        if !header_title.contains("PRIVATE KEY") {
-            let advance = header_end + 5 + close_header_rel + 5;
-            out.push_str(&rest[..advance]);
-            rest = &rest[advance..];
-            continue;
-        }
-        let body_start = start + 11 + close_header_rel + 5;
-        let body_rest = &rest[body_start..];
-        if let Some(end_marker_rel) = body_rest.find("-----END ") {
-            let after_end_prefix = &body_rest[end_marker_rel + 9..];
-            if let Some(end_dashes_rel) = after_end_prefix.find("-----") {
-                out.push_str(&rest[..start]);
-                out.push_str(RedactionKind::PemPrivateKey.tag());
-                report.record(RedactionKind::PemPrivateKey, 1);
-                let total_end = body_start + end_marker_rel + 9 + end_dashes_rel + 5;
-                rest = &rest[total_end..];
-                continue;
-            }
-        }
-        // Unterminated PEM private key block: redact to end to fail closed.
-        out.push_str(&rest[..start]);
-        out.push_str(RedactionKind::PemPrivateKey.tag());
-        report.record(RedactionKind::PemPrivateKey, 1);
-        rest = "";
-        break;
-    }
-    out.push_str(rest);
+    let (out, count) = redact::redact_pem_private_keys(input, RedactionKind::PemPrivateKey.tag());
+    report.record(RedactionKind::PemPrivateKey, count);
     out
 }
 
 pub(super) fn redact_url_userinfo(input: &str, report: &mut ScrubReport) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0;
-    let bytes = input.as_bytes();
-    while let Some(ch) = input[i..].chars().next() {
-        if input[i..].starts_with("://") && i > 0 {
-            let authority_start = i + 3;
-            let mut authority_end = authority_start;
-            while authority_end < bytes.len() {
-                let b = bytes[authority_end];
-                if matches!(
-                    b,
-                    b'/' | b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b')' | b']' | b'}'
-                ) || b.is_ascii_whitespace()
-                {
-                    break;
-                }
-                authority_end += 1;
-            }
-            let authority = &input[authority_start..authority_end];
-            if let Some(at_rel) = authority.rfind('@') {
-                let userinfo = &authority[..at_rel];
-                if !userinfo.is_empty() && userinfo != RedactionKind::UrlUserinfo.tag() {
-                    out.push_str(&input[i..authority_start]);
-                    out.push_str(RedactionKind::UrlUserinfo.tag());
-                    report.record(RedactionKind::UrlUserinfo, 1);
-                    i = authority_start + at_rel;
-                    continue;
-                }
-            }
-        }
-        out.push(ch);
-        i += ch.len_utf8();
-    }
+    let (out, count) =
+        redact::redact_url_userinfo_with_count(input, RedactionKind::UrlUserinfo.tag());
+    report.record(RedactionKind::UrlUserinfo, count);
     out
 }
 
 pub(super) fn redact_bearer_tokens(input: &str, report: &mut ScrubReport) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while let Some(ch) = input[i..].chars().next() {
-        if bytes.len().saturating_sub(i) >= 7
-            && input.is_char_boundary(i)
-            && input.is_char_boundary(i + 7)
-            && input[i..i + 7].eq_ignore_ascii_case("bearer ")
-            && is_boundary_before(bytes, i)
-        {
-            let mut tok_start = i + 7;
-            while tok_start < bytes.len() && bytes[tok_start] == b' ' {
-                tok_start += 1;
-            }
-            let mut tok_end = tok_start;
-            while tok_end < bytes.len() && is_token_char(bytes[tok_end]) {
-                tok_end += 1;
-            }
-            if tok_end > tok_start && !input[tok_start..tok_end].starts_with("[REDACTED:") {
-                out.push_str(RedactionKind::BearerToken.tag());
-                report.record(RedactionKind::BearerToken, 1);
-                i = tok_end;
-                continue;
-            }
-        }
-        out.push(ch);
-        i += ch.len_utf8();
-    }
+    let (out, count) = redact::redact_bearer_tokens(input, RedactionKind::BearerToken.tag());
+    report.record(RedactionKind::BearerToken, count);
     out
 }
 
 pub(super) fn redact_jwts(input: &str, report: &mut ScrubReport) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while let Some(ch) = input[i..].chars().next() {
-        if input[i..].starts_with("eyJ")
-            && is_boundary_before(bytes, i)
-            && let Some(end) = match_jwt_end(bytes, i)
-        {
-            out.push_str(RedactionKind::Jwt.tag());
-            report.record(RedactionKind::Jwt, 1);
-            i = end;
-            continue;
-        }
-        out.push(ch);
-        i += ch.len_utf8();
-    }
+    let (out, count) = redact::redact_jwts(input, RedactionKind::Jwt.tag());
+    report.record(RedactionKind::Jwt, count);
     out
-}
-
-fn match_jwt_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut pos = start;
-    let seg1_end = scan_b64url(bytes, pos);
-    if seg1_end - pos < 6 || seg1_end >= bytes.len() || bytes[seg1_end] != b'.' {
-        return None;
-    }
-    pos = seg1_end + 1;
-    if !bytes[pos..].starts_with(b"eyJ") {
-        return None;
-    }
-    let seg2_end = scan_b64url(bytes, pos);
-    if seg2_end - pos < 6 || seg2_end >= bytes.len() || bytes[seg2_end] != b'.' {
-        return None;
-    }
-    let seg3_end = scan_b64url(bytes, seg2_end + 1);
-    Some(seg3_end)
-}
-
-fn scan_b64url(bytes: &[u8], mut pos: usize) -> usize {
-    while pos < bytes.len()
-        && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'-' || bytes[pos] == b'_')
-    {
-        pos += 1;
-    }
-    pos
 }
 
 pub(super) fn redact_prefixed_keys(input: &str, report: &mut ScrubReport) -> String {
@@ -207,78 +73,12 @@ pub(super) fn redact_prefixed_keys(input: &str, report: &mut ScrubReport) -> Str
 }
 
 pub(super) fn redact_kv_secrets(input: &str, report: &mut ScrubReport) -> String {
-    const KEYS: [&str; 5] = ["password", "passwd", "secret", "token", "api_key"];
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while let Some(ch) = input[i..].chars().next() {
-        if is_boundary_before(bytes, i) && bytes[i] != b'_' {
-            let mut matched = None;
-            let key_quoted = i > 0 && matches!(bytes[i - 1], b'"' | b'\'');
-            for key in KEYS {
-                let klen = key.len();
-                if i + klen < bytes.len()
-                    && input.is_char_boundary(i)
-                    && input.is_char_boundary(i + klen)
-                    && input[i..i + klen].eq_ignore_ascii_case(key)
-                {
-                    let mut p = i + klen;
-                    if key_quoted && p < bytes.len() && bytes[p] == bytes[i - 1] {
-                        p += 1;
-                    }
-                    while p < bytes.len() && bytes[p] == b' ' {
-                        p += 1;
-                    }
-                    if p < bytes.len() && (bytes[p] == b'=' || bytes[p] == b':') {
-                        matched = Some(p + 1);
-                        break;
-                    }
-                }
-            }
-            if let Some(mut val_start) = matched {
-                while val_start < bytes.len() && bytes[val_start] == b' ' {
-                    val_start += 1;
-                }
-                if val_start < bytes.len() {
-                    let quote = match bytes[val_start] {
-                        b'"' | b'\'' => Some(bytes[val_start]),
-                        _ => None,
-                    };
-                    let (inner_start, val_end) = if let Some(q) = quote {
-                        let s = val_start + 1;
-                        let mut e = s;
-                        while e < bytes.len() && bytes[e] != q {
-                            e += 1;
-                        }
-                        let after = if e < bytes.len() { e + 1 } else { e };
-                        (s, after)
-                    } else {
-                        let mut e = val_start;
-                        while e < bytes.len() && is_kv_value_char(bytes[e]) {
-                            e += 1;
-                        }
-                        (val_start, e)
-                    };
-                    let inner = &input[inner_start..val_end.min(bytes.len())];
-                    if !inner.is_empty() && !inner.starts_with("[REDACTED:") {
-                        out.push_str(&input[i..val_start]);
-                        if let Some(q) = quote {
-                            out.push(q as char);
-                            out.push_str(RedactionKind::Secret.tag());
-                            out.push(q as char);
-                        } else {
-                            out.push_str(RedactionKind::Secret.tag());
-                        }
-                        report.record(RedactionKind::Secret, 1);
-                        i = val_end;
-                        continue;
-                    }
-                }
-            }
-        }
-        out.push(ch);
-        i += ch.len_utf8();
-    }
+    let (out, count) = redact::redact_kv_secrets(
+        input,
+        redact::DEFAULT_SECRET_KV_KEYS,
+        RedactionKind::Secret.tag(),
+    );
+    report.record(RedactionKind::Secret, count);
     out
 }
 
@@ -447,14 +247,6 @@ fn is_boundary_after(bytes: &[u8], idx: usize) -> bool {
 
 fn is_boundary_after_digit_sep(bytes: &[u8], idx: usize) -> bool {
     idx >= bytes.len() || (!bytes[idx].is_ascii_alphanumeric() && bytes[idx] != b'-')
-}
-
-fn is_token_char(b: u8) -> bool {
-    !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}' | b'>')
-}
-
-fn is_kv_value_char(b: u8) -> bool {
-    !b.is_ascii_whitespace() && !matches!(b, b'"' | b'\'' | b',' | b';' | b'&' | b')' | b']' | b'}')
 }
 
 fn scan_key_tail(bytes: &[u8], mut pos: usize) -> usize {

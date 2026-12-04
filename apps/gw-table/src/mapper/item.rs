@@ -270,7 +270,7 @@ pub(super) fn handle_query(
         Some(ctx) => {
             crate::branch::ensure_branch_port(executor.branch_port())?.query_branch(&req, ctx)?
         }
-        None => match extract_query_pk_bytes(&req, &schema) {
+        None => match req.extract_base_partition_key_bytes(&schema) {
             Some(pk_bytes) => {
                 exec_for_key(executor, schema.id, &pk_bytes, |port| port.query(&req))?
             }
@@ -314,44 +314,4 @@ fn effective_query_key_schema<'a>(
         return Ok(Cow::Borrowed(&gsi.key_schema));
     }
     Err(DynamoError::not_found(format!("index '{idx}' not found")))
-}
-
-fn extract_query_pk_bytes(req: &QueryReq, schema: &TableSchema) -> Option<Vec<u8>> {
-    let pk_name = &schema.key_schema.partition_key.name;
-    let expected_kind = schema.key_schema.partition_key.kind;
-    let mut candidates = vec![pk_name.as_str()];
-    for (alias, target) in &req.key_condition.expr_attr_names {
-        if target == pk_name {
-            candidates.push(alias.as_str());
-        }
-    }
-    let expr = &req.key_condition.expression;
-    for ident in candidates {
-        let mut search_from = 0;
-        while let Some(rel) = expr[search_from..].find(ident) {
-            let start = search_from + rel;
-            let end = start + ident.len();
-            let before_ok = start == 0
-                || (!expr.as_bytes()[start - 1].is_ascii_alphanumeric()
-                    && expr.as_bytes()[start - 1] != b'_');
-            let after = expr[end..].trim_start();
-            if before_ok
-                && let Some(rhs) = after.strip_prefix('=')
-                && let rhs = rhs.trim_start()
-                && rhs.starts_with(':')
-            {
-                let token_len = rhs
-                    .bytes()
-                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b':')
-                    .count();
-                if let Some(attr) = req.key_condition.expr_attr_values.get(&rhs[..token_len])
-                    && let Ok(scalar) = attr.as_key_scalar(expected_kind)
-                {
-                    return scalar.encode_order_key().ok();
-                }
-            }
-            search_from = end;
-        }
-    }
-    None
 }

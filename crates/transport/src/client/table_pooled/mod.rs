@@ -3,13 +3,14 @@
 //! transparent 1-hop split-fence (`PARTITION_OUT_OF_SPLIT_RANGE`) retry.
 
 mod cache;
+mod fanout;
 mod ports;
 #[cfg(test)]
 mod tests;
 
 pub use self::cache::{DEFAULT_LRU_CAP, DirectoryFetcher};
 
-use self::cache::{ClientCache, ShardedBoundedLru};
+use self::cache::{ClientCache, PartitionOwnerCache, ShardedBoundedLru};
 use super::{AgentPool, TableClient};
 use crate::{
     bootstrap::agents_to_endpoints_with_groups,
@@ -18,8 +19,8 @@ use crate::{
 use contracts::{
     controller::DiscoverRequest,
     table::{
-        Item, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, TableId,
-        TableSchema, is_partition_moved_error,
+        Item, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, PartitionRange,
+        TableId, TableSchema, is_partition_moved_error,
     },
 };
 use model::{Error, Result};
@@ -36,6 +37,7 @@ pub struct PooledTableClient {
     directory_fetcher: Option<Arc<DirectoryFetcher>>,
     directories: Arc<ShardedBoundedLru<Arc<PartitionDirectorySnapshot>>>,
     schemas: Arc<ShardedBoundedLru<Arc<TableSchema>>>,
+    partition_owners: Arc<PartitionOwnerCache>,
     clients: Arc<ClientCache>,
 }
 
@@ -56,6 +58,7 @@ impl PooledTableClient {
             directory_fetcher: None,
             directories: Arc::new(ShardedBoundedLru::new(cap)),
             schemas: Arc::new(ShardedBoundedLru::new(cap)),
+            partition_owners: Arc::new(PartitionOwnerCache::new(cap)),
             clients: Arc::new(ClientCache::new()),
         }
     }
@@ -64,6 +67,7 @@ impl PooledTableClient {
         let cap = lru_capacity.max(1);
         self.directories = Arc::new(ShardedBoundedLru::new(cap));
         self.schemas = Arc::new(ShardedBoundedLru::new(cap));
+        self.partition_owners = Arc::new(PartitionOwnerCache::new(cap));
         self
     }
 
@@ -99,6 +103,7 @@ impl PooledTableClient {
 
     pub fn put_cached_directory(&self, directory: PartitionDirectorySnapshot) -> Result<()> {
         directory.validate()?;
+        self.partition_owners.record_directory(&directory);
         self.directories
             .insert(directory.table_id, Arc::new(directory));
         Ok(())
@@ -143,6 +148,7 @@ impl PooledTableClient {
             self.primary_client()?.get_directory(table_id)?
         };
         fresh.validate()?;
+        self.partition_owners.record_directory(&fresh);
         let arc = Arc::new(fresh);
         self.directories.insert(table_id, Arc::clone(&arc));
         Ok(arc)
@@ -194,11 +200,15 @@ impl PooledTableClient {
             .get_or_insert(addr, generation, || self.pool.table_client_at(addr))
     }
 
+    pub(super) fn client_for_range(&self, range: &PartitionRange) -> Result<Arc<TableClient>> {
+        let ep = self.pool.group_endpoint(range.group_id)?;
+        self.client_at(ep.address)
+    }
+
     fn resolve_key_client(&self, table_id: TableId, pk_bytes: &[u8]) -> Result<Arc<TableClient>> {
         let dir = self.directory_for(table_id)?;
         let range = dir.locate(pk_bytes)?;
-        let ep = self.pool.group_endpoint(range.group_id)?;
-        self.client_at(ep.address)
+        self.client_for_range(range)
     }
 
     fn resolve_partition_client(
@@ -212,8 +222,34 @@ impl PooledTableClient {
             .iter()
             .find(|p| p.id == partition_id)
             .ok_or(Error::NotFound)?;
-        let ep = self.pool.group_endpoint(range.group_id)?;
-        self.client_at(ep.address)
+        self.client_for_range(range)
+    }
+
+    pub(super) fn execute_for_partition_id<T>(
+        &self,
+        partition_id: PartitionId,
+        op: impl Fn(&TableClient) -> Result<T>,
+    ) -> Result<T> {
+        if let Some((table_id, group_id)) = self.partition_owners.get(partition_id) {
+            let client = match self.resolve_partition_client(table_id, partition_id) {
+                Ok(c) => c,
+                Err(_) => match self.pool.group_endpoint(group_id) {
+                    Ok(ep) => self.client_at(ep.address)?,
+                    Err(_) => self.primary_client()?,
+                },
+            };
+            return match op(&client) {
+                Err(err) if is_partition_moved_error(&err) => {
+                    self.invalidate_directory(table_id);
+                    let _ = self.refresh_directory(table_id)?;
+                    let refreshed = self.resolve_partition_client(table_id, partition_id)?;
+                    op(&refreshed)
+                }
+                other => other,
+            };
+        }
+        let client = self.primary_client()?;
+        op(&client)
     }
 
     pub(super) fn execute_for_key<T>(
