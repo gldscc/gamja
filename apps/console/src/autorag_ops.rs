@@ -256,19 +256,7 @@ impl AutoRagCatalogService {
 
         let (stats, dlq_entries, effective_owner) = if let Some(prev) = existing {
             policy.created_at_ms = prev.policy.created_at_ms;
-            if let (Some(next_dense), Some(prev_dense)) = (
-                policy.dense_embed.as_mut(),
-                prev.policy.dense_embed.as_ref(),
-            ) {
-                let masked_prev = prev_dense.masked().api_key.clone();
-                let same_endpoint = next_dense.endpoint_url == prev_dense.endpoint_url;
-                let keep_secret = same_endpoint
-                    && (next_dense.api_key.is_none()
-                        || (next_dense.api_key.is_some() && next_dense.api_key == masked_prev));
-                if keep_secret {
-                    next_dense.api_key = prev_dense.api_key.clone();
-                }
-            }
+            policy.preserve_secrets_from(&prev.policy);
             (
                 prev.stats.clone(),
                 prev.dlq_entries.clone(),

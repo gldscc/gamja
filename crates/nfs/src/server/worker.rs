@@ -317,10 +317,7 @@ pub(super) fn dispatch(bytes: &[u8], shared: &Shared, allow_state: bool) -> Vec<
     }
     let trace = request_trace::current();
     let state_wait = trace.as_ref().map(|trace| trace.span(Stage::NfsStateWait));
-    let mut state = match shared.state.lock() {
-        Ok(state) => state,
-        Err(_) => return rpc::accepted(call.xid, 5, &[]),
-    };
+    let mut state = shared.state.lock();
     drop(state_wait);
     let _state_held = trace.as_ref().map(|trace| trace.span(Stage::NfsStateHeld));
     shared.sync_state_flags(&state);

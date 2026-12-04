@@ -138,7 +138,7 @@ fn add_hook(
         name: id.into(),
         preset,
         url,
-        secret: secret.map(str::to_owned),
+        secret: secret.map(contracts::SecretString::from),
         enabled: true,
         dedup_window_secs: dedup,
         filter,

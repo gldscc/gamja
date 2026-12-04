@@ -1,9 +1,10 @@
 //! Two bounded chunk loans share one read reservation and snapshot until the final frame clone.
 use super::*;
 use bytes::Bytes;
-use model::{CachePadded, LockExt, MutexExt};
+use model::CachePadded;
+use parking_lot::{Condvar, Mutex};
 use std::sync::{
-    Arc, Condvar, Mutex,
+    Arc,
     atomic::{AtomicBool, AtomicU16, AtomicUsize},
 };
 
@@ -63,7 +64,7 @@ impl Scope {
             }
             let offset = mask.rotate_right(start as u32).trailing_zeros() as usize;
             let idx = (start + offset) & FREE_SHARD_MASK;
-            let mut shard = self.free_shards[idx].lock_or_recover();
+            let mut shard = self.free_shards[idx].lock();
             if let Some(bytes) = shard.pop() {
                 if shard.is_empty() {
                     self.free_mask.fetch_and(!(1u16 << idx), Ordering::AcqRel);
@@ -91,10 +92,10 @@ impl Scope {
                 }
                 continue;
             }
-            let mut wait_guard = self.wait_lock.lock_or_recover();
+            let mut wait_guard = self.wait_lock.lock();
             self.waiters.fetch_add(1, Ordering::SeqCst);
             if self.available_credits.load(Ordering::SeqCst) == 0 {
-                wait_guard = self.available.wait(wait_guard).recover();
+                self.available.wait(&mut wait_guard);
             }
             self.waiters.fetch_sub(1, Ordering::SeqCst);
         }
@@ -109,7 +110,7 @@ impl Scope {
     fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         for (idx, shard) in self.free_shards.iter().enumerate() {
-            let mut guard = shard.lock_or_recover();
+            let mut guard = shard.lock();
             guard.clear();
             self.free_mask.fetch_and(!(1u16 << idx), Ordering::Release);
         }
@@ -135,7 +136,7 @@ impl Drop for Loan {
         let bytes = std::mem::take(&mut self.bytes);
         if !self.scope.closed.load(Ordering::Acquire) {
             let idx = current_free_shard();
-            let mut shard = self.scope.free_shards[idx].lock_or_recover();
+            let mut shard = self.scope.free_shards[idx].lock();
             if !self.scope.closed.load(Ordering::Acquire) {
                 shard.push(bytes);
                 self.scope
@@ -151,7 +152,7 @@ impl Drop for Loan {
         self.scope.counters.live.fetch_sub(1, Ordering::Relaxed);
         self.scope.available_credits.fetch_add(1, Ordering::SeqCst);
         if self.scope.waiters.load(Ordering::SeqCst) > 0 {
-            let _wait = self.scope.wait_lock.lock_or_recover();
+            let _wait = self.scope.wait_lock.lock();
             self.scope.available.notify_one();
         }
     }

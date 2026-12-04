@@ -825,7 +825,8 @@ fn agent_p2_auto_rag_mode1_bm25_mode2_incremental_and_dlq_replay() -> Result<()>
             .dense_embed
             .unwrap()
             .api_key
-            .as_deref(),
+            .as_ref()
+            .map(contracts::SecretString::expose_secret),
         Some("****9999")
     );
 

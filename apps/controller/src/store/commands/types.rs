@@ -121,7 +121,7 @@ pub struct StoredExternalAuthConfig {
 impl StoredExternalAuthConfig {
     pub fn from_upsert(req: &ExternalAuthUpsertReq, prev: &Self, now_ms: u64) -> Self {
         let secret = match &req.oidc.client_secret {
-            Some(s) if !s.is_empty() => Some(s.clone()),
+            Some(s) if !s.expose_secret().is_empty() => Some(s.clone()),
             _ => prev.oidc.client_secret.clone(),
         };
         Self {
@@ -180,7 +180,11 @@ impl StoredExternalAuthConfig {
                 preset: self.oidc.preset,
                 issuer_url: self.oidc.issuer_url.clone(),
                 client_id: self.oidc.client_id.clone(),
-                client_secret_masked: self.oidc.client_secret.as_deref().map(mask_secret),
+                client_secret_masked: self
+                    .oidc
+                    .client_secret
+                    .as_ref()
+                    .map(|s| mask_secret(s.expose_secret())),
                 admin_claim: self.oidc.admin_claim.clone(),
                 admin_value: self.oidc.admin_value.clone(),
             },

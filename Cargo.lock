@@ -217,6 +217,7 @@ dependencies = [
  "blake3",
  "contracts",
  "model",
+ "parking_lot 0.13.0",
  "pool",
  "serde",
  "serde_json",
@@ -388,6 +389,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.3",
  "model",
+ "parking_lot 0.13.0",
  "serde",
  "serde_json",
  "tokio",
@@ -893,6 +895,7 @@ dependencies = [
  "model",
  "nfs-v4",
  "onc-xdr",
+ "parking_lot 0.13.0",
  "pki",
  "placement",
  "pool",
@@ -3743,6 +3746,7 @@ dependencies = [
  "blake3",
  "bytes",
  "model",
+ "parking_lot 0.13.0",
 ]
 
 [[package]]

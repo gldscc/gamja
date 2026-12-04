@@ -193,11 +193,8 @@ pub(super) fn original(bytes: &[u8], shared: &Shared, state: &mut crate::state::
 
 pub(super) fn lock_state(
     shared: &Shared,
-) -> io::Result<std::sync::MutexGuard<'_, crate::state::State>> {
-    shared
-        .state
-        .lock()
-        .map_err(|_| io::Error::other("NFS state poisoned"))
+) -> io::Result<parking_lot::MutexGuard<'_, crate::state::State>> {
+    Ok(shared.state.lock())
 }
 
 #[cfg(test)]

@@ -169,7 +169,7 @@ fn parse_create(
         (Some(url), Some(model)) => Some(EmbedEndpointConfig {
             endpoint_url: url,
             model,
-            api_key: embed_key,
+            api_key: embed_key.map(contracts::SecretString::new),
             dimensions: embed_dims,
             allow_local_loopback,
         }),

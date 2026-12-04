@@ -27,6 +27,7 @@ hmac.workspace = true
 jsonwebtoken = { workspace = true, features = ["rust_crypto"] }
 nfs-v4.workspace = true
 onc-xdr.workspace = true
+parking_lot.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls"] }
 sha2.workspace = true
 tempfile.workspace = true

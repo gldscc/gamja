@@ -497,7 +497,7 @@ fn parse_hook_add_flags(args: &[OsString]) -> Result<HookUpsertRequest> {
         name: name.ok_or(Error::InvalidArgument("hook add requires --name".into()))?,
         preset,
         url: url.ok_or(Error::InvalidArgument("hook add requires --url".into()))?,
-        secret,
+        secret: secret.map(contracts::SecretString::new),
         enabled,
         dedup_window_secs,
         filter,

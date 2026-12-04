@@ -8,7 +8,7 @@ mod ssrf;
 #[cfg(feature = "control")]
 use crate::events::CloudEvent;
 use crate::{
-    secret::mask_secret,
+    secret::{SecretString, mask_secret},
     serde_defaults::default_true,
     table::{MAX_VECTOR_DIMENSION, TableName},
     validation::{
@@ -19,7 +19,6 @@ use crate::{
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 pub use ssrf::validate_embed_url;
-use std::fmt;
 
 /// Maximum byte length of an Auto-RAG policy or DLQ entry identifier.
 pub const MAX_AUTO_RAG_ID_BYTES: usize = 128;
@@ -72,17 +71,6 @@ const fn default_max_object_bytes() -> u64 {
     DEFAULT_MAX_BYTES
 }
 
-fn zeroize_string(secret: &mut String) {
-    let mut bytes = std::mem::take(secret).into_bytes();
-    let cap = bytes.capacity();
-    if cap == 0 {
-        return;
-    }
-    bytes.resize(cap, 0);
-    bytes.fill(0);
-    std::hint::black_box(bytes.as_slice());
-}
-
 fn validate_rag_id(id: &str, err: &'static str) -> Result<()> {
     validate_identifier(id, MAX_AUTO_RAG_ID_BYTES, err)
 }
@@ -96,13 +84,17 @@ fn validate_object_key(key: &str) -> Result<()> {
 }
 
 /// Optional external HTTP embedding service configuration with SSRF validation and zeroized secret.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EmbedEndpointConfig {
     pub endpoint_url: String,
     pub model: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub api_key: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::secret::serialize_option_exposed"
+    )]
+    pub api_key: Option<SecretString>,
     pub dimensions: usize,
     #[serde(default)]
     pub allow_local_loopback: bool,
@@ -120,7 +112,7 @@ impl EmbedEndpointConfig {
         }
         if let Some(key) = &self.api_key {
             non_empty_text(
-                key,
+                key.expose_secret(),
                 MAX_OBJECT_KEY_BYTES,
                 "embed api_key must be 1..=4096 non-control bytes",
             )?;
@@ -133,29 +125,26 @@ impl EmbedEndpointConfig {
         Self {
             endpoint_url: self.endpoint_url.clone(),
             model: self.model.clone(),
-            api_key: self.api_key.as_deref().map(mask_secret),
+            api_key: self
+                .api_key
+                .as_ref()
+                .map(|k| SecretString::new(mask_secret(k.expose_secret()))),
             dimensions: self.dimensions,
             allow_local_loopback: self.allow_local_loopback,
         }
     }
-}
 
-impl fmt::Debug for EmbedEndpointConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EmbedEndpointConfig")
-            .field("endpoint_url", &self.endpoint_url)
-            .field("model", &self.model)
-            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
-            .field("dimensions", &self.dimensions)
-            .field("allow_local_loopback", &self.allow_local_loopback)
-            .finish()
-    }
-}
-
-impl Drop for EmbedEndpointConfig {
-    fn drop(&mut self) {
-        if let Some(key) = self.api_key.as_mut() {
-            zeroize_string(key);
+    /// Preserve `prev.api_key` when updating the same endpoint and the incoming request
+    /// either omits `api_key` or echoes the previously masked placeholder.
+    pub fn preserve_secret_from(&mut self, prev: &Self) {
+        if self.endpoint_url != prev.endpoint_url {
+            return;
+        }
+        let masked_prev = prev.masked().api_key;
+        let keep_secret =
+            self.api_key.is_none() || (self.api_key.is_some() && self.api_key == masked_prev);
+        if keep_secret {
+            self.api_key = prev.api_key.clone();
         }
     }
 }
@@ -233,6 +222,15 @@ impl AutoRagPolicy {
             dense.validate()?;
         }
         Ok(())
+    }
+
+    /// Preserve `prev`'s embedded API secret when updating the same endpoint without a new secret.
+    pub fn preserve_secrets_from(&mut self, prev: &Self) {
+        if let (Some(next_dense), Some(prev_dense)) =
+            (self.dense_embed.as_mut(), prev.dense_embed.as_ref())
+        {
+            next_dense.preserve_secret_from(prev_dense);
+        }
     }
 
     /// Return the configured sparse index name or [`DEFAULT_SPARSE_IDX`].
@@ -525,7 +523,44 @@ mod tests {
         valid.validate()?;
         let dbg = format!("{valid:?}");
         assert!(!dbg.contains("sk-super-secret-123456") && dbg.contains("[REDACTED]"));
-        assert_eq!(valid.masked().api_key.as_deref(), Some("****3456"));
+        assert_eq!(
+            valid
+                .masked()
+                .api_key
+                .as_ref()
+                .map(SecretString::expose_secret),
+            Some("****3456")
+        );
+
+        // Secret preservation SSOT: omit or echo masked -> preserve on same endpoint, never leak on new endpoint.
+        let mut omitted = EmbedEndpointConfig {
+            api_key: None,
+            ..valid.clone()
+        };
+        omitted.preserve_secret_from(&valid);
+        assert_eq!(omitted.api_key, valid.api_key);
+
+        let mut echoed = valid.masked();
+        echoed.preserve_secret_from(&valid);
+        assert_eq!(echoed.api_key, valid.api_key);
+
+        let mut rotated = EmbedEndpointConfig {
+            api_key: Some("sk-rotated-key-9999".into()),
+            ..valid.clone()
+        };
+        rotated.preserve_secret_from(&valid);
+        assert_eq!(
+            rotated.api_key.as_ref().map(SecretString::expose_secret),
+            Some("sk-rotated-key-9999")
+        );
+
+        let mut moved = EmbedEndpointConfig {
+            endpoint_url: "https://other.example.com/v1/embeddings".into(),
+            api_key: None,
+            ..valid.clone()
+        };
+        moved.preserve_secret_from(&valid);
+        assert!(moved.api_key.is_none());
 
         for bad in [
             "http://169.254.169.254/latest/meta-data/",

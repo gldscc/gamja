@@ -7,10 +7,11 @@ struct Issued {
     principal: Principal,
     expires: u64,
 }
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub(crate) struct Credential {
     username: &'static str,
-    password: String,
+    #[serde(serialize_with = "contracts::secret::serialize_exposed")]
+    password: contracts::SecretString,
     expires_at: u64,
 }
 impl Authority {
@@ -49,7 +50,7 @@ impl Authority {
         .await?;
         Ok(Credential {
             username: "oidc",
-            password,
+            password: contracts::SecretString::new(password),
             expires_at: expires,
         })
     }

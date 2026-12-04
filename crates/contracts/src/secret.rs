@@ -140,6 +140,28 @@ impl Serialize for SecretString {
     }
 }
 
+/// Serialize a [`SecretString`] with its raw secret value preserved for explicit wire/persistence schemas.
+pub fn serialize_exposed<S>(secret: &SecretString, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    serializer.serialize_str(secret.expose_secret())
+}
+
+/// Serialize an `Option<SecretString>` with its raw secret value preserved for explicit wire/persistence schemas.
+pub fn serialize_option_exposed<S>(
+    secret: &Option<SecretString>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    match secret {
+        Some(value) => serializer.serialize_some(value.expose_secret()),
+        None => serializer.serialize_none(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +235,27 @@ mod tests {
         assert_eq!(wiped.expose_secret(), "");
         assert_eq!(wiped.len(), 0);
         assert!(wiped.is_empty());
+    }
+
+    #[test]
+    fn serialize_exposed_helpers_preserve_wire_values() {
+        #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+        struct Wire {
+            #[serde(serialize_with = "serialize_exposed")]
+            required: SecretString,
+            #[serde(default, serialize_with = "serialize_option_exposed")]
+            optional: Option<SecretString>,
+        }
+
+        let wire = Wire {
+            required: SecretString::new("raw-secret-1"),
+            optional: Some(SecretString::new("raw-secret-2")),
+        };
+        let dbg = format!("{wire:?}");
+        assert!(!dbg.contains("raw-secret-1") && !dbg.contains("raw-secret-2"));
+        let json = serde_json::to_string(&wire).unwrap();
+        assert!(json.contains("\"raw-secret-1\"") && json.contains("\"raw-secret-2\""));
+        let decoded: Wire = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, wire);
     }
 }

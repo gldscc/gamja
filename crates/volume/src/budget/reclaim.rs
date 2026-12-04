@@ -3,8 +3,6 @@
 
 use std::sync::{Arc, Weak, atomic::Ordering};
 
-use model::MutexExt;
-
 use crate::Result;
 
 use super::{Budget, Class, Lease, ReserveReject, State, exhausted};
@@ -20,13 +18,13 @@ pub(crate) trait Reclaimer: Send + Sync {
 
 impl Budget {
     pub(crate) fn register_reclaimer(&self, reclaimer: Weak<dyn Reclaimer>) {
-        let mut reclaimers = self.state.reclaimers.lock_or_recover();
+        let mut reclaimers = self.state.reclaimers.lock();
         reclaimers.retain(|existing| existing.strong_count() > 0);
         reclaimers.push(reclaimer);
     }
 
     pub(super) fn reserve_slow_general_in_state(state: &Arc<State>, bytes: usize) -> Result<Lease> {
-        let _reclaim_guard = state.reclaim_lock.lock_or_recover();
+        let _reclaim_guard = state.reclaim_lock.lock();
         let mut round = 0usize;
         let mut reclaim_stalled = false;
         loop {
@@ -90,7 +88,7 @@ impl Budget {
 
     fn reclaim_cache_in_state(state: &State, deficit_bytes: usize) -> usize {
         let active: Vec<Arc<dyn Reclaimer>> = {
-            let mut reclaimers = state.reclaimers.lock_or_recover();
+            let mut reclaimers = state.reclaimers.lock();
             let mut live = Vec::with_capacity(reclaimers.len());
             reclaimers.retain(|weak| match weak.upgrade() {
                 Some(reclaimer) => {

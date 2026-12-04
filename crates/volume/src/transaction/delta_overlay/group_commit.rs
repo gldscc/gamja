@@ -1,7 +1,6 @@
 //! Epoch-coalescing group commit pipeline for `OverlayWal`.
 
-use model::MutexExt;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, atomic::Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, atomic::Ordering};
 
 use super::OverlayOp;
 use crate::{
@@ -37,13 +36,13 @@ impl OwnedOverlayOp {
 }
 
 struct EpochSignal {
-    outcome: Mutex<Option<Result<()>>>,
+    outcome: parking_lot::Mutex<Option<Result<()>>>,
 }
 
 impl EpochSignal {
     fn new() -> Self {
         Self {
-            outcome: Mutex::new(None),
+            outcome: parking_lot::Mutex::new(None),
         }
     }
 
@@ -55,12 +54,12 @@ impl EpochSignal {
             // needed for fencing and any rewrite would only diverge their decisions.
             Err(err) => Err(err.duplicate()),
         };
-        let mut guard = self.outcome.lock_or_recover();
+        let mut guard = self.outcome.lock();
         *guard = Some(encoded);
     }
 
     fn try_get(&self) -> Option<Result<()>> {
-        let guard = self.outcome.lock_or_recover();
+        let guard = self.outcome.lock();
         guard.as_ref().map(|r| match r {
             Ok(()) => Ok(()),
             Err(err) => Err(err.duplicate()),
@@ -234,13 +233,21 @@ impl Drop for LeaderGuard<'_> {
         if let Some(sig) = self.signal.take() {
             self.inner.fenced.store(true, Ordering::Release);
             sig.set_result(&Err(fenced()));
-            let mut queue = self.committer.queue.lock_or_recover();
+            let mut queue = self
+                .committer
+                .queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             queue.leader_active = false;
             self.committer.leader_cv.notify_all();
             self.committer.space_cv.notify_all();
         } else if std::thread::panicking() {
             self.inner.fenced.store(true, Ordering::Release);
-            let mut queue = self.committer.queue.lock_or_recover();
+            let mut queue = self
+                .committer
+                .queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             queue.leader_active = false;
             self.committer.leader_cv.notify_all();
             self.committer.space_cv.notify_all();

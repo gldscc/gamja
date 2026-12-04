@@ -1,6 +1,5 @@
 //! Configuration for stateless `gamja-gw-table` (TOML + environment overrides).
 
-use contracts::secret::REDACTED;
 use gateway_kit::{
     BaseConfig, BaseSpec, BaseView, BaseViewMut, EnvReader, RuntimeLimits, default_agent_wait_secs,
     default_connections, default_drain_secs, default_metrics_bind, default_timeout_secs,
@@ -10,7 +9,6 @@ use model::{Error, Result, env as gamja_env};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fmt,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -59,11 +57,12 @@ const fn default_directory_cache_capacity() -> usize {
 }
 
 /// Optional static SigV4 credential for direct/dev setups (in addition to `auth::Authority`).
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct StaticTableCredential {
     pub access_key: String,
-    pub secret_key: String,
+    #[serde(serialize_with = "contracts::secret::serialize_exposed")]
+    pub secret_key: contracts::SecretString,
     #[serde(default)]
     pub tables: Vec<String>,
     #[serde(default = "default_true")]
@@ -72,19 +71,6 @@ pub struct StaticTableCredential {
     pub write: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_json: Option<String>,
-}
-
-impl fmt::Debug for StaticTableCredential {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("StaticTableCredential")
-            .field("access_key", &self.access_key)
-            .field("secret_key", &REDACTED)
-            .field("tables", &self.tables)
-            .field("read", &self.read)
-            .field("write", &self.write)
-            .field("policy_json", &self.policy_json)
-            .finish()
-    }
 }
 
 /// Minimal authority settings so `gamja-gw-table` can verify STS/OIDC/local-admin credentials.
@@ -399,7 +385,7 @@ impl TableGatewayConfig {
                 .unwrap_or_else(|| vec!["*".to_owned()]);
             self.static_credentials.push(StaticTableCredential {
                 access_key: ak,
-                secret_key: sk,
+                secret_key: contracts::SecretString::new(sk),
                 tables,
                 read: true,
                 write: true,
@@ -486,6 +472,7 @@ mod tests {
 
     #[test]
     fn static_table_credential_debug_redacts_secret_key() {
+        use contracts::secret::REDACTED;
         let cred = StaticTableCredential {
             access_key: "AKIATABLEEXAMPLE".into(),
             secret_key: "super-secret-dynamodb-key-9999".into(),

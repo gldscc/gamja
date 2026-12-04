@@ -22,7 +22,8 @@ use crate::{
 };
 use dir::CookieCursorCache;
 use helpers::{derive_export_id, to_file_attributes};
-use std::sync::{Arc, Mutex};
+use parking_lot::Mutex;
+use std::sync::Arc;
 
 pub(super) const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 

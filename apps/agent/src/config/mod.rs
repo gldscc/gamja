@@ -214,7 +214,7 @@ impl AgentConfig {
                 join_token: cluster
                     .join_token
                     .as_ref()
-                    .map(|t| Zeroizing::new(t.clone())),
+                    .map(|t| Zeroizing::new(t.expose_secret().to_owned())),
                 pki_dir: cluster.pki_dir.clone(),
                 node_id: self.identity.node_id.clone(),
                 dns_names: cluster.dns_names.clone(),

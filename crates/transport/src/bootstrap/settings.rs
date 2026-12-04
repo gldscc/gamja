@@ -13,8 +13,12 @@ use zeroize::Zeroizing;
 pub struct BootstrapSettings {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub controller_seeds: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub join_token: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "contracts::secret::serialize_option_exposed"
+    )]
+    pub join_token: Option<contracts::SecretString>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pki_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -69,7 +73,10 @@ impl BootstrapSettings {
             (true, None) => Ok(BootstrapConfig {
                 mode: BootstrapMode::Cluster {
                     controller_seeds: self.controller_seeds.clone(),
-                    join_token: self.join_token.as_ref().map(|t| Zeroizing::new(t.clone())),
+                    join_token: self
+                        .join_token
+                        .as_ref()
+                        .map(|t| Zeroizing::new(t.expose_secret().to_owned())),
                     pki_dir: self
                         .pki_dir
                         .clone()
@@ -116,7 +123,7 @@ impl BootstrapSettings {
                 ..
             } => Self {
                 controller_seeds,
-                join_token: join_token.map(|t| t.to_string()),
+                join_token: join_token.map(|t| contracts::SecretString::new(t.as_str())),
                 pki_dir: Some(pki_dir),
                 node_id: Some(node_id),
                 agent_addr: None,

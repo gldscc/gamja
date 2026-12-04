@@ -6,7 +6,8 @@ use super::{
 use bytes::Bytes;
 use contracts::block::{BlockOwner, BufferedSectorWrite, shared_approval_error};
 use model::{CachePadded, Error, Result};
-use std::sync::{Mutex, MutexGuard, mpsc};
+use parking_lot::{Mutex, MutexGuard};
+use std::sync::mpsc;
 
 pub(super) struct Lane {
     cross_volume: bool,
@@ -58,9 +59,7 @@ impl Lane {
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Option<Slot>>> {
-        self.slot
-            .lock()
-            .map_err(|_| Error::OutcomeUnknown("block pair lane lock poisoned".into()))
+        Ok(self.slot.lock())
     }
 
     pub(super) fn same_volume_only(&self) -> bool {

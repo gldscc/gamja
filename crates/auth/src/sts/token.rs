@@ -15,17 +15,19 @@ use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct TemporaryCredentials {
     pub access_key_id: String,
-    pub secret_access_key: String,
+    #[serde(serialize_with = "contracts::secret::serialize_exposed")]
+    pub secret_access_key: contracts::SecretString,
     pub session_token: String,
     pub expiration: u64,
     pub principal: String,
 }
 
+#[derive(Clone, Debug)]
 pub struct SigningCredential {
-    pub secret_key: String,
+    pub secret_key: contracts::SecretString,
     pub session_token: Option<String>,
     pub expires_at: Option<u64>,
     pub principal: String,
@@ -212,7 +214,7 @@ impl Authority {
             return Err(Error::Unauthorized);
         }
         Ok(TemporaryCredentials {
-            secret_access_key: self.secret(&access),
+            secret_access_key: contracts::SecretString::new(self.secret(&access)),
             session_token: self.token(&access),
             access_key_id: access,
             expiration: expires,
@@ -273,7 +275,7 @@ impl Authority {
     ) -> SigningSession {
         SigningSession {
             credential: SigningCredential {
-                secret_key: cached.secret_key.clone(),
+                secret_key: contracts::SecretString::new(cached.secret_key.clone()),
                 session_token: cached.session_token.clone(),
                 expires_at: cached.expires_at,
                 principal: cached.principal.clone(),

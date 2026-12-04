@@ -23,6 +23,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 getrandom = { workspace = true, optional = true }
 model = { path = "../model" }
+parking_lot.workspace = true
 bytes.workspace = true
 tokio = { workspace = true, features = ["sync", "time"], optional = true }
 

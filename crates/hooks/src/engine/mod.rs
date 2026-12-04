@@ -68,7 +68,10 @@ impl HookEngine {
         req.validate()
             .map_err(|e| HookError::InvalidArgument(e.to_string()))?;
         let masked = req.to_masked_config();
-        let secret = req.secret.as_deref().map(HookSecret::new);
+        let secret = req
+            .secret
+            .as_ref()
+            .map(|s| HookSecret::new(s.expose_secret()));
         let mut state = self.lock_state()?;
         let circuit = state
             .hooks

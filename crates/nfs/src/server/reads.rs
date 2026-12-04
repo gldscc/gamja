@@ -93,7 +93,7 @@ fn serve(
     // At most two final reply buffers replace the former READ data and XDR copies.
     // The wire limit still applies to each reply. Never wait for a second record.
     if let Some(size) = ready(stream, &mut frame)?
-        && let Ok(mut spare) = shared.reader.try_lock()
+        && let Some(mut spare) = shared.reader.try_lock()
     {
         if spare.is_none() {
             *spare = Lane::start(shared.fs.clone()).ok();
@@ -113,10 +113,7 @@ fn serve(
 
     let storage = trace.map(|trace| trace.span(super::Stage::Storage));
     let state_wait = trace.map(|trace| trace.span(super::Stage::NfsStateWait));
-    let mut state = shared
-        .state
-        .lock()
-        .map_err(|_| io::Error::other("NFS state poisoned"))?;
+    let mut state = shared.state.lock();
     drop(state_wait);
     let mut state_held = trace.map(|trace| trace.span(super::Stage::NfsStateHeld));
     let fs = shared.fs.as_ref();

@@ -333,7 +333,7 @@ mod tests {
         let body = b"Action=GetCallerIdentity&Version=2011-06-15";
         let headers = signed_sts_headers(
             &s3_creds.credentials.access_key_id,
-            &s3_creds.credentials.secret_access_key,
+            s3_creds.credentials.secret_access_key.expose_secret(),
             Some(&s3_creds.credentials.session_token),
             body,
         );

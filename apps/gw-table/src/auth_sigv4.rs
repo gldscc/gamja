@@ -69,7 +69,7 @@ impl SigV4Verifier {
                 c.access_key.clone(),
                 StaticEntry {
                     access_key: c.access_key.clone(),
-                    secret_key: SecretString::new(c.secret_key.clone()),
+                    secret_key: c.secret_key.clone(),
                     tables: c
                         .tables
                         .iter()
@@ -187,7 +187,7 @@ impl SigV4Verifier {
             }
         }
         validated
-            .verify_signature(&session.credential.secret_key)
+            .verify_signature(session.credential.secret_key.expose_secret())
             .map_err(map_sigv4_error)?;
 
         let allowed = session

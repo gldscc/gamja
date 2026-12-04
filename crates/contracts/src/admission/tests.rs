@@ -123,7 +123,7 @@ fn sync_wait_grant_rollback_and_notify_do_not_self_deadlock() {
         barrier.wait();
         for _ in 0..500 {
             let granted = {
-                let guard = pool.sync_wait_mutex.lock_or_recover();
+                let guard = pool.sync_wait_mutex.lock();
                 let _waiter = WaiterGuard::enter(&pool.synchronous_waiters.0);
                 pool.grant_holding_sync_lock(Class::S3, 1, 50, &guard)
                     .then(|| pool.lease(Class::S3, 1, 50))
@@ -137,7 +137,7 @@ fn sync_wait_grant_rollback_and_notify_do_not_self_deadlock() {
     assert_drained(&pool, 0, 0);
 
     // Also exercise `notify_waiters_holding_sync_lock` directly while holding `sync_wait_mutex`.
-    let guard = pool.sync_wait_mutex.lock_or_recover();
+    let guard = pool.sync_wait_mutex.lock();
     let _waiter = WaiterGuard::enter(&pool.synchronous_waiters.0);
     pool.notify_waiters_holding_sync_lock(&guard);
     drop(_waiter);

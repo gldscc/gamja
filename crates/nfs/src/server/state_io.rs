@@ -29,12 +29,8 @@ impl<'a> Pin<'a> {
 impl Drop for Pin<'_> {
     fn drop(&mut self) {
         if let Some(pins) = self.pins.take() {
-            let (mut state, poisoned) = match self.shared.state.lock() {
-                Ok(state) => (state, false),
-                Err(error) => (error.into_inner(), true),
-            };
-            // Previously unwinding through the held state guard poisoned all future state I/O.
-            state.unpin_write_clients(pins, poisoned || std::thread::panicking());
+            let mut state = self.shared.state.lock();
+            state.unpin_write_clients(pins, std::thread::panicking());
         }
     }
 }

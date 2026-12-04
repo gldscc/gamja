@@ -2,10 +2,8 @@
 
 use super::{Credits, FOREGROUND};
 use model::io::Class;
-use std::sync::{
-    MutexGuard,
-    atomic::{AtomicUsize, Ordering},
-};
+use parking_lot::MutexGuard;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy)]
 pub(super) enum SyncLockState<'a> {

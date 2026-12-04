@@ -282,7 +282,7 @@ impl AgentConfig {
                 self.identity.node_id = node_id;
                 self.cluster = Some(ClusterConfig {
                     controller_seeds,
-                    join_token: join_token.map(|t| t.to_string()),
+                    join_token: join_token.map(|t| contracts::SecretString::new(t.as_str())),
                     pki_dir,
                     dns_names,
                     ip_addrs,

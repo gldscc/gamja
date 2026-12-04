@@ -216,7 +216,7 @@ impl Authority {
             (None, None) => {}
             _ => return Err(Error::Unauthorized),
         }
-        validated.verify_signature(&session.credential.secret_key)?;
+        validated.verify_signature(session.credential.secret_key.expose_secret())?;
         session.check_quarantine(action)?;
         Ok((access_key, session))
     }
@@ -663,7 +663,7 @@ mod tests {
         let body = b"Action=AssumeRole&Version=2011-06-15";
         let headers = signed_sts_headers(
             &entry.access_key_id,
-            &entry.secret_access_key,
+            entry.secret_access_key.expose_secret(),
             Some(&entry.session_token),
             body,
         );

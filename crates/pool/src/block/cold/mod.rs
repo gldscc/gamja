@@ -16,7 +16,7 @@ use volume::{Snapshot, Value, budget::MemoryLease};
 pub(super) struct Runtime {
     heat: heat::Heat,
     stats: CachePadded<ArcSwap<ColdStats>>,
-    sweep: CachePadded<std::sync::Mutex<Sweep>>,
+    sweep: CachePadded<parking_lot::Mutex<Sweep>>,
 }
 
 impl Runtime {
@@ -26,7 +26,7 @@ impl Runtime {
         Ok(Self {
             heat: heat::Heat::new(&owner.store, config.idle_seconds(), config.is_adaptive())?,
             stats: CachePadded::new(ArcSwap::from_pointee(initial_stats)),
-            sweep: CachePadded::new(std::sync::Mutex::new(sweep)),
+            sweep: CachePadded::new(parking_lot::Mutex::new(sweep)),
         })
     }
 
@@ -48,7 +48,7 @@ impl Runtime {
         let mut sweep = self
             .sweep
             .try_lock()
-            .map_err(|_| Error::ResourceExhausted("Cold Block sweep is busy".into()))?;
+            .ok_or_else(|| Error::ResourceExhausted("Cold Block sweep is busy".into()))?;
         let before = sweep.stats;
         let result = sweep.step(owner, &self.heat);
         if sweep.stats != before {

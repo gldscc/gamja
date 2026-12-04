@@ -274,7 +274,7 @@ impl S3GatewayConfig {
                 .unwrap_or_default();
             self.access.static_credentials.push(s3::Credential {
                 access_key: ak,
-                secret_key: sk,
+                secret_key: contracts::SecretString::new(sk),
                 buckets,
                 read: true,
                 write: true,

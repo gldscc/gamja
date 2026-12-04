@@ -88,10 +88,7 @@ pub(super) fn dispatch(
     if execute.contains(peer, &digests)? {
         return Ok(None);
     }
-    let mut state = shared
-        .state
-        .lock()
-        .map_err(|_| io::Error::other("NFS state poisoned"))?;
+    let mut state = shared.state.lock();
     if let Err(error) = state
         .ensure_serving()
         .and_then(|_| state.expire_if_due(shared.fs.as_ref()))

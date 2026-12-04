@@ -227,7 +227,7 @@ pub struct AuthFileSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap_admin_password_file: Option<PathBuf>,
     #[serde(default, skip_serializing)]
-    pub bootstrap_admin_password: Option<String>,
+    pub bootstrap_admin_password: Option<contracts::SecretString>,
     #[serde(default)]
     pub mapping_files: Vec<PathBuf>,
     #[serde(default)]
@@ -266,7 +266,10 @@ impl AuthFileSettings {
                 oidc: self.oidc.as_ref().map(OidcBuildInput::from_client),
                 saml: self.saml.as_ref(),
                 scim: self.scim.as_ref(),
-                bootstrap_admin_password: self.bootstrap_admin_password.as_deref(),
+                bootstrap_admin_password: self
+                    .bootstrap_admin_password
+                    .as_ref()
+                    .map(contracts::SecretString::expose_secret),
                 bootstrap_admin_password_file: self.bootstrap_admin_password_file.as_ref(),
                 bootstrap_admin_password_env: self.bootstrap_admin_password_env.as_deref(),
                 mapping_files: &self.mapping_files,

@@ -153,7 +153,10 @@ impl HttpChunkEmbedder {
         Ok(Self {
             endpoint_url: config.endpoint_url.clone(),
             model: config.model.clone(),
-            api_key: config.api_key.as_ref().map(|k| Zeroizing::new(k.clone())),
+            api_key: config
+                .api_key
+                .as_ref()
+                .map(|k| Zeroizing::new(k.expose_secret().to_owned())),
             dimensions: config.dimensions,
             allow_local_loopback: config.allow_local_loopback,
             timeout: DEFAULT_EMBED_TIMEOUT,
