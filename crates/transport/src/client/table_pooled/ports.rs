@@ -10,8 +10,8 @@ use contracts::table::{
     MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange,
     PollCdcReq, PollCdcResp, PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp,
     QueryReq, QueryResp, ScanReq, ScanResp, StreamConsumerPort, TableId, TableMetricsSnapshot,
-    TableName, TablePort, TableSchema, TransactWriteAction, TransactWriteReq, TransactWriteResp,
-    UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
+    TableName, TablePort, TableSchema, TransactWriteReq, TransactWriteResp, UpdateItemReq,
+    UpdateItemResp, VectorQueryReq, VectorQueryResp, VectorSearchPort,
 };
 use model::Result;
 
@@ -44,22 +44,22 @@ impl TablePort for PooledTableClient {
 
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
         req.validate()?;
-        self.execute_primary_with_retry(req.table_id, |c| c.query(req))
+        self.execute_query(req)
     }
 
     fn scan(&self, req: &ScanReq) -> Result<ScanResp> {
         req.validate()?;
-        self.execute_primary_with_retry(req.table_id, |c| c.scan(req))
+        self.execute_scan(req)
     }
 
     fn batch_get(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         req.validate()?;
-        self.primary_client()?.batch_get(req)
+        self.execute_batch_get(req)
     }
 
     fn batch_write(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
         req.validate()?;
-        self.primary_client()?.batch_write(req)
+        self.execute_batch_write(req)
     }
 
     fn transact_write(&self, req: &TransactWriteReq) -> Result<TransactWriteResp> {
@@ -69,21 +69,20 @@ impl TablePort for PooledTableClient {
 
     fn prepare_transact_item(&self, req: &PrepareTransactReq) -> Result<PrepareTransactResp> {
         req.validate()?;
-        let table_id = match &req.action {
-            TransactWriteAction::ConditionCheck { table_id, .. }
-            | TransactWriteAction::Put { table_id, .. }
-            | TransactWriteAction::Update { table_id, .. }
-            | TransactWriteAction::Delete { table_id, .. } => *table_id,
-        };
+        let table_id = req.action.table_id();
         self.execute_for_partition(table_id, req.partition_id, |c| c.prepare_transact_item(req))
     }
 
     fn commit_transact(&self, req: &CommitTransactReq) -> Result<()> {
-        self.primary_client()?.commit_transact(req)
+        req.tx_id.validate()?;
+        req.partition_id.validate()?;
+        self.execute_for_partition_id(req.partition_id, |c| c.commit_transact(req))
     }
 
     fn abort_transact(&self, req: &AbortTransactReq) -> Result<()> {
-        self.primary_client()?.abort_transact(req)
+        req.tx_id.validate()?;
+        req.partition_id.validate()?;
+        self.execute_for_partition_id(req.partition_id, |c| c.abort_transact(req))
     }
 
     fn table_metrics(&self, table_id: TableId) -> Result<TableMetricsSnapshot> {
@@ -101,7 +100,7 @@ impl VectorSearchPort for PooledTableClient {
         {
             return self.execute_for_key(req.table_id, &pk_bytes, |c| c.vector_query(req));
         }
-        self.execute_primary_with_retry(req.table_id, |c| c.vector_query(req))
+        self.execute_vector_query_fanout(req)
     }
 
     fn compact_vectors(&self, req: &CompactVectorsReq) -> Result<CompactVectorsResp> {
@@ -114,12 +113,12 @@ impl VectorSearchPort for PooledTableClient {
 
     fn hybrid_query(&self, req: &HybridQueryReq) -> Result<HybridQueryResp> {
         req.validate()?;
-        self.execute_primary_with_retry(req.table_id, |c| c.hybrid_query(req))
+        self.execute_hybrid_query(req)
     }
 
     fn multi_vector_query(&self, req: &MultiVectorQueryReq) -> Result<MultiVectorQueryResp> {
         req.validate()?;
-        self.execute_primary_with_retry(req.table_id, |c| c.multi_vector_query(req))
+        self.execute_multi_vector_query(req)
     }
 }
 

@@ -3,7 +3,7 @@
 pub use super::dto::*;
 use super::{
     item::{AttributeValue, Item, TableKey, validate_item},
-    schema::{TableId, validate_dynamo_identifier},
+    schema::{TableId, TableSchema, validate_dynamo_identifier},
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -264,6 +264,62 @@ impl QueryReq {
         }
         Ok(())
     }
+
+    /// Extract the order-encoded base-table partition key from an equality predicate in
+    /// `key_condition` (`pk = :v` or `#alias = :v`) for base-table and LSI queries.
+    ///
+    /// Returns `None` for GSI queries (whose partition key differs from the base table's
+    /// partition boundaries) or when no equality predicate on the base partition key is found.
+    pub fn extract_base_partition_key_bytes(&self, schema: &TableSchema) -> Option<Vec<u8>> {
+        if let Some(idx) = &self.index_name
+            && !schema.lsis.iter().any(|lsi| lsi.name == *idx)
+        {
+            return None;
+        }
+        let pk_name = &schema.key_schema.partition_key.name;
+        let expected_kind = schema.key_schema.partition_key.kind;
+        let mut candidates = vec![pk_name.as_str()];
+        for (alias, target) in &self.key_condition.expr_attr_names {
+            if target == pk_name {
+                candidates.push(alias.as_str());
+            }
+        }
+        let expr = &self.key_condition.expression;
+        let bytes = expr.as_bytes();
+        for ident in candidates {
+            let mut search_from = 0;
+            while let Some(rel) = expr[search_from..].find(ident) {
+                let start = search_from + rel;
+                let end = start + ident.len();
+                let before_ok = start == 0
+                    || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
+                let after_ok = end == bytes.len()
+                    || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_');
+                let after = expr[end..].trim_start();
+                if before_ok
+                    && after_ok
+                    && let Some(rhs_raw) = after.strip_prefix('=')
+                    && !rhs_raw.starts_with('=')
+                {
+                    let rhs = rhs_raw.trim_start();
+                    if rhs.starts_with(':') {
+                        let token_len = rhs
+                            .bytes()
+                            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b':')
+                            .count();
+                        if let Some(attr) =
+                            self.key_condition.expr_attr_values.get(&rhs[..token_len])
+                            && let Ok(scalar) = attr.as_key_scalar(expected_kind)
+                        {
+                            return scalar.encode_order_key().ok();
+                        }
+                    }
+                }
+                search_from = end;
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -321,4 +377,101 @@ pub struct ScanResp {
     pub items: Vec<Item>,
     pub last_evaluated_key: Option<TableKey>,
     pub scanned_count: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::table::{
+        AttributeType, GlobalSecondaryIndex, KeyAttribute, KeyScalar, KeySchema,
+        LocalSecondaryIndex, Projection, ProvisionedThroughput,
+    };
+
+    fn test_schema() -> TableSchema {
+        TableSchema {
+            id: TableId(1),
+            name: "orders".into(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: Some(KeyAttribute {
+                    name: "sk".into(),
+                    kind: AttributeType::String,
+                }),
+            },
+            lsis: vec![LocalSecondaryIndex {
+                name: "lsi_ts".into(),
+                sort_key: KeyAttribute {
+                    name: "ts".into(),
+                    kind: AttributeType::Number,
+                },
+                projection: Projection::All,
+            }],
+            gsis: vec![GlobalSecondaryIndex {
+                name: "gsi_status".into(),
+                key_schema: KeySchema {
+                    partition_key: KeyAttribute {
+                        name: "status".into(),
+                        kind: AttributeType::String,
+                    },
+                    sort_key: None,
+                },
+                projection: Projection::All,
+            }],
+            vector_indexes: vec![],
+            sparse_indexes: vec![],
+            payload_indexes: vec![],
+            multi_vector_indexes: vec![],
+            ttl: None,
+            throughput: ProvisionedThroughput {
+                read_capacity_units: 10,
+                write_capacity_units: 10,
+            },
+            created_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    #[test]
+    fn extract_base_partition_key_bytes_handles_base_alias_lsi_and_skips_gsi() {
+        let schema = test_schema();
+        let expected = KeyScalar::String("acct-42".into())
+            .encode_order_key()
+            .unwrap();
+
+        let base_req = QueryReq {
+            table_id: TableId(1),
+            index_name: None,
+            key_condition: KeyCondition {
+                expression: "#p = :v AND sk > :s".into(),
+                expr_attr_names: BTreeMap::from([("#p".into(), "pk".into())]),
+                expr_attr_values: BTreeMap::from([
+                    (":v".into(), AttributeValue::S("acct-42".into())),
+                    (":s".into(), AttributeValue::S("2026".into())),
+                ]),
+            },
+            filter: None,
+            projection_expr: None,
+            consistent_read: false,
+            scan_index_forward: true,
+            limit: 10,
+            exclusive_start_key: None,
+        };
+        assert_eq!(
+            base_req.extract_base_partition_key_bytes(&schema),
+            Some(expected.clone())
+        );
+
+        let mut lsi_req = base_req.clone();
+        lsi_req.index_name = Some("lsi_ts".into());
+        assert_eq!(
+            lsi_req.extract_base_partition_key_bytes(&schema),
+            Some(expected)
+        );
+
+        let mut gsi_req = base_req;
+        gsi_req.index_name = Some("gsi_status".into());
+        assert_eq!(gsi_req.extract_base_partition_key_bytes(&schema), None);
+    }
 }

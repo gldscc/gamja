@@ -45,6 +45,7 @@ pub mod projection;
 pub mod puts;
 #[cfg(feature = "control")]
 pub mod quarantine;
+pub mod redact;
 #[cfg(feature = "object")]
 pub mod registry;
 #[cfg(feature = "control")]
