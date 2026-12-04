@@ -11,7 +11,13 @@ use contracts::{
 };
 use gamja_agent::config::{BlockConfig, NfsRootConfig};
 use model::{DatasetId, ObjectCondition};
-use std::{collections::BTreeMap, fs};
+use std::{
+    collections::BTreeMap,
+    fs::{self, TryLockError},
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
 use transport::{BlockClient, CatalogClient, ClientConfig, FilesClient, ObjectClient, StateClient};
 
 const TOK: &str = "gamja-agent-shared-approval-sigkill-token-32b";
@@ -19,6 +25,33 @@ const WRITER_ID: [u8; 16] = [
     0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0x00, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
 ];
 const VOL_ID: VolumeId = VolumeId([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
+
+/// Wait until the kernel finishes releasing the killed process's exclusive
+/// `flock` on the backing image (e.g. Linux `io_uring` `delayed_fput` work).
+fn wait_for_device_lock_release(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let probe = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        match probe.try_lock() {
+            Ok(()) => {
+                drop(probe);
+                return;
+            }
+            Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                drop(probe);
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(err) => panic!(
+                "device image lock on {} did not release after SIGKILL: {err}",
+                path.display()
+            ),
+        }
+    }
+}
 
 #[test]
 fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
@@ -124,6 +157,7 @@ fn sigkill_recovery_across_block_files_objects_and_state_on_one_agent() {
     assert_eq!(fs1.write(ino, 0, file_d).unwrap(), file_d.len());
     fs1.commit(ino, 0, file_d.len() as u32).unwrap();
     p1.kill_and_wait();
+    wait_for_device_lock_release(&img);
 
     let mut p2 = ProcessGuard::spawn(&cfg_p);
     p2.wait_ready(addr, TOK, None);
