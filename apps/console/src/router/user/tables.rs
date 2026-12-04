@@ -34,6 +34,17 @@ fn merge_branch_selector(header: Option<&str>, body: Option<String>) -> Result<O
     }
 }
 
+fn merge_as_of_selector(header: Option<u64>, body: Option<u64>) -> Result<Option<u64>> {
+    match (header, body) {
+        (Some(h), Some(b)) if h != b => Err(Error::InvalidArgument(
+            "conflicting x-gamja-as-of header and as_of_ms field".into(),
+        )),
+        (Some(h), _) => Ok(Some(h)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
+    }
+}
+
 impl RouterState {
     pub(super) async fn dispatch_user_tables(
         &self,
@@ -72,6 +83,7 @@ impl RouterState {
             TablePostSubroute::ItemsQuery => {
                 let mut req: TableItemsQueryRequest = parse_json(body_bytes)?;
                 req.branch_name = merge_branch_selector(ctx.branch_hdr, req.branch_name)?;
+                req.as_of_ms = merge_as_of_selector(ctx.as_of_hdr, req.as_of_ms)?;
                 self.user_ops
                     .validate_user_branch_selector(auth, req.branch_name.as_deref())
                     .await?;
@@ -80,6 +92,7 @@ impl RouterState {
                 )?)
             }
             TablePostSubroute::ItemsPut => {
+                ctx.reject_as_of_mutation()?;
                 let mut req: PutUserTableItemRequest = parse_json(body_bytes)?;
                 req.branch_name = merge_branch_selector(ctx.branch_hdr, req.branch_name)?;
                 self.user_ops
@@ -88,6 +101,7 @@ impl RouterState {
                 self.user_ops.put_table_item(auth, name, req).await
             }
             TablePostSubroute::ItemsUpdate => {
+                ctx.reject_as_of_mutation()?;
                 let mut req: UpdateUserTableItemRequest = parse_json(body_bytes)?;
                 req.branch_name = merge_branch_selector(ctx.branch_hdr, req.branch_name)?;
                 self.user_ops
@@ -96,6 +110,7 @@ impl RouterState {
                 self.user_ops.update_table_item(auth, name, req).await
             }
             TablePostSubroute::ItemsDelete => {
+                ctx.reject_as_of_mutation()?;
                 let mut req: DeleteUserTableItemRequest = parse_json(body_bytes)?;
                 req.branch_name = merge_branch_selector(ctx.branch_hdr, req.branch_name)?;
                 self.user_ops

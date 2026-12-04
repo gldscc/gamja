@@ -24,7 +24,7 @@ use transport::AgentPool;
 const INLINE_KEY_LIMIT: usize = 6 * 1024;
 static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Parse optional `BranchName`/`branch_name` and `AsOfMs`/`as_of_ms` fields from JSON body.
+/// Parse optional canonical DynamoDB PascalCase `BranchName` and `AsOfMs` fields from JSON body.
 pub fn parse_table_branch_context(
     body: &Value,
     is_write: bool,
@@ -33,8 +33,18 @@ pub fn parse_table_branch_context(
         return Ok(None);
     };
 
-    let raw_branch = extract_dual_field(obj, "BranchName", "branch_name")?;
-    let branch_name = match raw_branch {
+    if obj.contains_key("branch_name") {
+        return Err(DynamoError::validation(
+            "unsupported field 'branch_name'; use canonical 'BranchName'",
+        ));
+    }
+    if obj.contains_key("as_of_ms") {
+        return Err(DynamoError::validation(
+            "unsupported field 'as_of_ms'; use canonical 'AsOfMs'",
+        ));
+    }
+
+    let branch_name = match obj.get("BranchName") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
             let trimmed = s.trim();
@@ -51,8 +61,7 @@ pub fn parse_table_branch_context(
         }
     };
 
-    let raw_as_of = extract_dual_field(obj, "AsOfMs", "as_of_ms")?;
-    let as_of_ms = match raw_as_of {
+    let as_of_ms = match obj.get("AsOfMs") {
         None | Some(Value::Null) => None,
         Some(Value::Number(n)) => {
             let ts = n.as_u64().ok_or_else(|| {
@@ -96,21 +105,6 @@ pub fn parse_table_branch_context(
         branch_name,
         as_of_ms,
     }))
-}
-
-fn extract_dual_field<'a>(
-    obj: &'a serde_json::Map<String, Value>,
-    pascal: &str,
-    snake: &str,
-) -> Result<Option<&'a Value>, DynamoError> {
-    match (obj.get(pascal), obj.get(snake)) {
-        (Some(a), Some(b)) if a != b => Err(DynamoError::validation(format!(
-            "conflicting {pascal} and {snake} fields"
-        ))),
-        (Some(a), _) => Ok(Some(a)),
-        (None, Some(b)) => Ok(Some(b)),
-        (None, None) => Ok(None),
-    }
 }
 
 /// Extension port for executing branch-qualified table & vector operations.

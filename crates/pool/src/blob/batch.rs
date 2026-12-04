@@ -408,9 +408,10 @@ mod tests {
                 .enumerate()
                 .map(|(index, raw)| {
                     let hash = ChunkId::from_bytes(raw);
+                    let raw_len = model::binary::checked_u32_len(raw.len(), "blob batch chunk")?;
                     Ok(Chunk {
                         hash,
-                        logical: raw.len() as u32,
+                        logical: raw_len,
                         payload: None,
                         journal: Some(JournalFrame {
                             address: shard.segment_address(
@@ -419,7 +420,7 @@ mod tests {
                                 raw.len(),
                             )?,
                             codec: crate::blob::compression::RAW,
-                            stored: raw.len() as u32,
+                            stored: raw_len,
                             checksum: hash,
                         }),
                         verified: None,

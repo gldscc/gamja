@@ -356,7 +356,10 @@ mod tests {
             logical_bytes: payload.len() as u64,
         };
         let approved = journal.append(&payload)?.publish(b"singleton")?;
-        let frame = [Frame::raw(receipt.content_hash, payload.len() as u32)];
+        let frame = [Frame::raw(
+            receipt.content_hash,
+            model::binary::checked_u32_len(payload.len(), "blob journal payload")?,
+        )];
         let direct = |offset, bytes| journal.segment_address(approved.extent(), offset, bytes);
         let encoded =
             blob.restore_encoded(&receipt, &frame, |_, _| unreachable!(), Some(&direct))?;

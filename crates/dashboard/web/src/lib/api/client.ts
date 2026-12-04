@@ -28,7 +28,7 @@ export function buildBranchHeaders(
     headers['x-gamja-branch'] = trimmed;
   }
   if (typeof asOfMs === 'number' && Number.isFinite(asOfMs) && asOfMs > 0) {
-    headers['x-gamja-as-of-ms'] = String(Math.floor(asOfMs));
+    headers['x-gamja-as-of'] = String(Math.floor(asOfMs));
   }
   return headers;
 }

@@ -395,27 +395,51 @@ mod tests {
     fn encode_batch(ops: &[BatchOp<'_>]) -> Bytes {
         let mut out = Vec::new();
         out.extend_from_slice(TKV1_MAGIC);
-        out.extend_from_slice(&(ops.len() as u32).to_be_bytes());
+        out.extend_from_slice(
+            &model::binary::checked_u32_len(ops.len(), "tkv1 op count")
+                .unwrap()
+                .to_be_bytes(),
+        );
         for op in ops {
             match op {
                 BatchOp::Put(k, v) => {
                     out.push(OP_PUT);
-                    out.extend_from_slice(&(k.len() as u32).to_be_bytes());
+                    out.extend_from_slice(
+                        &model::binary::checked_u32_len(k.len(), "tkv1 put key")
+                            .unwrap()
+                            .to_be_bytes(),
+                    );
                     out.extend_from_slice(k);
-                    out.extend_from_slice(&(v.len() as u32).to_be_bytes());
+                    out.extend_from_slice(
+                        &model::binary::checked_u32_len(v.len(), "tkv1 put value")
+                            .unwrap()
+                            .to_be_bytes(),
+                    );
                     out.extend_from_slice(v);
                 }
                 BatchOp::Delete(k) => {
                     out.push(OP_DELETE);
-                    out.extend_from_slice(&(k.len() as u32).to_be_bytes());
+                    out.extend_from_slice(
+                        &model::binary::checked_u32_len(k.len(), "tkv1 delete key")
+                            .unwrap()
+                            .to_be_bytes(),
+                    );
                     out.extend_from_slice(k);
                 }
                 BatchOp::ExtentPut(k, flags, payload) => {
                     out.push(OP_EXTENT_PUT);
-                    out.extend_from_slice(&(k.len() as u32).to_be_bytes());
+                    out.extend_from_slice(
+                        &model::binary::checked_u32_len(k.len(), "tkv1 extent key")
+                            .unwrap()
+                            .to_be_bytes(),
+                    );
                     out.extend_from_slice(k);
                     out.extend_from_slice(&flags.to_be_bytes());
-                    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                    out.extend_from_slice(
+                        &model::binary::checked_u32_len(payload.len(), "tkv1 extent payload")
+                            .unwrap()
+                            .to_be_bytes(),
+                    );
                     out.extend_from_slice(payload);
                 }
             }
