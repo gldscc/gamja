@@ -315,7 +315,7 @@ mod tests {
         m
     }
 
-    struct Sts(reqwest::Client, SocketAddr);
+    struct Sts(transport::http_client::HttpClient, SocketAddr);
     type Creds<'a> = (&'a str, &'a str, Option<&'a str>);
     impl Sts {
         async fn post(
@@ -323,7 +323,7 @@ mod tests {
             path: &str,
             (ak, sk, tok): Creds<'_>,
             params: &[(&str, &str)],
-        ) -> reqwest::Response {
+        ) -> transport::http_client::HttpResponse {
             let body = url::form_urlencoded::Serializer::new(String::new())
                 .extend_pairs(params.iter().copied())
                 .finish();
@@ -351,17 +351,22 @@ mod tests {
                 &amz,
                 &hash,
             );
-            let mut r = self
-                .0
-                .post(format!("http://{}{path}", self.1))
-                .header("content-type", "application/x-www-form-urlencoded")
-                .header(contracts::headers::amz::DATE, &amz)
-                .header(contracts::headers::amz::CONTENT_SHA256, &hash)
-                .header("authorization", az);
+            let mut r =
+                transport::http_client::HttpRequest::post(format!("http://{}{path}", self.1))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .unwrap()
+                    .header(contracts::headers::amz::DATE, &amz)
+                    .unwrap()
+                    .header(contracts::headers::amz::CONTENT_SHA256, &hash)
+                    .unwrap()
+                    .header("authorization", &az)
+                    .unwrap();
             if let Some(t) = tok {
-                r = r.header(contracts::headers::amz::SECURITY_TOKEN, t);
+                r = r
+                    .header(contracts::headers::amz::SECURITY_TOKEN, t)
+                    .unwrap();
             }
-            r.body(body).send().await.unwrap()
+            self.0.send(r.body(body)).await.unwrap()
         }
         async fn assume(
             &self,
@@ -369,7 +374,7 @@ mod tests {
             role: &str,
             sess: &str,
             extra: &[(&str, &str)],
-        ) -> reqwest::Response {
+        ) -> transport::http_client::HttpResponse {
             let mut p = vec![
                 ("Action", "AssumeRole"),
                 ("Version", "2011-06-15"),
@@ -379,7 +384,7 @@ mod tests {
             p.extend_from_slice(extra);
             self.post("/sts", c, &p).await
         }
-        async fn gci(&self, path: &str, c: Creds<'_>) -> reqwest::Response {
+        async fn gci(&self, path: &str, c: Creds<'_>) -> transport::http_client::HttpResponse {
             self.post(
                 path,
                 c,
@@ -445,27 +450,37 @@ mod tests {
             .serve("127.0.0.1:0".parse().unwrap())
             .await
             .unwrap();
-        let sts = Sts(reqwest::Client::new(), srv.local_addr());
+        let sts = Sts(
+            transport::http_client::HttpClient::new(Default::default()).unwrap(),
+            srv.local_addr(),
+        );
 
         // 1. AssumeRoleWithWebIdentity + narrowing Policy.
         let epol = json!({"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:GetObject","sts:AssumeRole"],"Resource":"*"}]}).to_string();
-        let web = sts
-            .0
-            .post(format!("http://{}/sts", sts.1))
-            .form(&[
+        let jwt0 = idp.sign_jwt("alice", &["devs"]);
+        let form0 = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([
                 ("Action", "AssumeRoleWithWebIdentity"),
                 ("Version", "2011-06-15"),
                 ("RoleArn", ENTRY),
                 ("RoleSessionName", "web-entry"),
-                ("WebIdentityToken", &idp.sign_jwt("alice", &["devs"])),
+                ("WebIdentityToken", jwt0.as_str()),
                 ("DurationSeconds", "1800"),
-                ("Policy", &epol),
+                ("Policy", epol.as_str()),
             ])
-            .send()
+            .finish();
+        let web = sts
+            .0
+            .send(
+                transport::http_client::HttpRequest::post(format!("http://{}/sts", sts.1))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .unwrap()
+                    .body(form0),
+            )
             .await
             .unwrap();
-        assert_eq!(web.status(), 200);
-        let (ak0, sk0, tok0) = parse_creds(&web.text().await.unwrap());
+        assert_eq!(web.status, 200);
+        let (ak0, sk0, tok0) = parse_creds(web.text().unwrap());
         let c0 = (ak0.as_str(), sk0.as_str(), Some(tok0.as_str()));
         let s0 = auth.signing_session(&ak0).await.unwrap().unwrap();
         use contracts::iam_actions::s3 as s3_actions;
@@ -500,13 +515,13 @@ mod tests {
 
         // 2. GetCallerIdentity via SigV4 POST /.
         let gci = sts.gci("/", c0).await;
-        assert_eq!(gci.status(), 200);
-        let gxml = gci.text().await.unwrap();
+        assert_eq!(gci.status, 200);
+        let gxml = gci.text().unwrap();
         assert_eq!(
             (
-                xml_tag(&gxml, "Account").as_deref(),
-                xml_tag(&gxml, "Arn").as_deref(),
-                xml_tag(&gxml, "UserId").as_deref()
+                xml_tag(gxml, "Account").as_deref(),
+                xml_tag(gxml, "Arn").as_deref(),
+                xml_tag(gxml, "UserId").as_deref()
             ),
             (
                 Some("123456789012"),
@@ -526,7 +541,7 @@ mod tests {
             ),
             (HOP2, &[][..], 403),
         ] {
-            assert_eq!(sts.assume(c0, role, "h1", extra).await.status(), code);
+            assert_eq!(sts.assume(c0, role, "h1", extra).await.status, code);
         }
 
         // 4. Hop 0->1 narrowing + non-escalation, hop 1->2, hop 2->3 denied (depth >= 2).
@@ -543,13 +558,13 @@ mod tests {
                 ],
             )
             .await;
-        assert_eq!(h1.status(), 200);
-        let h1x = h1.text().await.unwrap();
+        assert_eq!(h1.status, 200);
+        let h1x = h1.text().unwrap();
         assert_eq!(
-            xml_tag(&h1x, "Arn").as_deref(),
+            xml_tag(h1x, "Arn").as_deref(),
             Some("arn:aws:sts::123456789012:assumed-role/hop-one/hop1-sess")
         );
-        let (ak1, sk1, tok1) = parse_creds(&h1x);
+        let (ak1, sk1, tok1) = parse_creds(h1x);
         let c1 = (ak1.as_str(), sk1.as_str(), Some(tok1.as_str()));
         let s1 = auth.signing_session(&ak1).await.unwrap().unwrap();
         assert!(
@@ -568,8 +583,8 @@ mod tests {
         let h2 = sts
             .assume(c1, HOP2, "hop2-sess", &[("DurationSeconds", "900")])
             .await;
-        assert_eq!(h2.status(), 200);
-        let (ak2, sk2, tok2) = parse_creds(&h2.text().await.unwrap());
+        assert_eq!(h2.status, 200);
+        let (ak2, sk2, tok2) = parse_creds(h2.text().unwrap());
         let c2 = (ak2.as_str(), sk2.as_str(), Some(tok2.as_str()));
         assert_eq!(
             auth.signing_session(&ak2)
@@ -579,7 +594,7 @@ mod tests {
                 .chain_depth(),
             2
         );
-        assert_eq!(sts.assume(c2, HOP3, "h3", &[]).await.status(), 403);
+        assert_eq!(sts.assume(c2, HOP3, "h3", &[]).await.status, 403);
 
         // 5. Quarantine blocks GetCallerIdentity & AssumeRole, unquarantine restores.
         auth.quarantine_principal(QuarantinedPrincipal {
@@ -597,13 +612,11 @@ mod tests {
             sts.gci("/sts", c1).await,
             sts.assume(c1, HOP2, "blk", &[]).await,
         ] {
-            assert!(
-                r.status() == 403 && r.text().await.unwrap().contains(contracts::QUARANTINED_MSG)
-            );
+            assert!(r.status == 403 && r.text().unwrap().contains(contracts::QUARANTINED_MSG));
         }
         assert!(
             auth.unquarantine_principal("alice").is_some()
-                && sts.gci("/sts", c1).await.status() == 200
+                && sts.gci("/sts", c1).await.status == 200
         );
 
         // 6. Expiry rejects GetCallerIdentity; removing trusted_principals revokes hop1.
@@ -614,7 +627,7 @@ mod tests {
             .save(&k2, &records::encode(&issued2).unwrap())
             .unwrap();
         auth.sts_cache.invalidate_access(&ak2);
-        assert_eq!(sts.gci("/sts", c2).await.status(), 403);
+        assert_eq!(sts.gci("/sts", c2).await.status, 403);
 
         let admin = auth.create_session(Principal::LocalAdmin).await.unwrap();
         let mut upd = hop1;

@@ -171,15 +171,13 @@ async fn webdav_remote_storage_and_gateway_serve_over_remote_agent() -> Result<(
     probe.read_to_string(&mut raw)?;
     assert!(raw.starts_with("HTTP/1.1 200"));
 
-    let res = reqwest::Client::new()
-        .request(
-            reqwest::Method::from_bytes(b"PROPFIND").unwrap(),
-            format!("http://{}/dav/docs/", gw.webdav_addr()),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert!(res.status() == 401 && res.headers().contains_key("www-authenticate"));
+    let client = transport::http_client::HttpClient::new(Default::default()).unwrap();
+    let req = transport::http_client::HttpRequest::new(
+        transport::http_client::Method::from_bytes(b"PROPFIND").unwrap(),
+        format!("http://{}/dav/docs/", gw.webdav_addr()),
+    );
+    let res = client.send(req).await.unwrap();
+    assert!(res.status == 401 && res.headers.contains_key("www-authenticate"));
 
     gw.shutdown().await?;
     agent.shutdown()?;

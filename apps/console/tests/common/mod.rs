@@ -797,7 +797,7 @@ pub async fn start_mock_oidc_idp(
 }
 
 pub struct Session {
-    pub client: reqwest::Client,
+    pub client: transport::http_client::HttpClient,
     pub origin: String,
     pub cookie: String,
     pub csrf: String,
@@ -805,13 +805,15 @@ pub struct Session {
     pub info: Value,
 }
 impl Session {
-    pub fn anon() -> reqwest::Client {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap()
+    pub fn anon() -> transport::http_client::HttpClient {
+        transport::http_client::HttpClient::new(Default::default()).unwrap()
     }
-    fn from_info(client: reqwest::Client, origin: &str, cookie: String, info: Value) -> Self {
+    fn from_info(
+        client: transport::http_client::HttpClient,
+        origin: &str,
+        cookie: String,
+        info: Value,
+    ) -> Self {
         let (csrf, principal) = (
             info["csrf_token"].as_str().unwrap().into(),
             info["principal"].as_str().unwrap_or("admin").into(),
@@ -825,8 +827,8 @@ impl Session {
             info,
         }
     }
-    fn cookies(r: &reqwest::Response) -> Vec<String> {
-        r.headers()
+    fn cookies(r: &transport::http_client::HttpResponse) -> Vec<String> {
+        r.headers
             .get_all("set-cookie")
             .iter()
             .filter_map(|v| v.to_str().ok())
@@ -836,102 +838,119 @@ impl Session {
     pub async fn login_local(origin: &str, pw: &str) -> Self {
         let c = Self::anon();
         let r = c
-            .post(format!("{origin}/auth/local/login"))
-            .header("Origin", origin)
-            .header("content-type", "application/json")
-            .body(format!(r#"{{"username":"admin","password":"{pw}"}}"#))
-            .send()
+            .send(
+                transport::http_client::HttpRequest::post(format!("{origin}/auth/local/login"))
+                    .header("Origin", origin)
+                    .unwrap()
+                    .header("content-type", "application/json")
+                    .unwrap()
+                    .body(format!(r#"{{"username":"admin","password":"{pw}"}}"#)),
+            )
             .await
             .unwrap();
-        assert_eq!(r.status(), 200);
+        assert_eq!(r.status, 200);
         let ck = Self::cookies(&r).remove(0);
-        Self::from_info(c, origin, ck, r.json().await.unwrap())
+        Self::from_info(c, origin, ck, r.json().unwrap())
     }
     pub async fn login_oidc(origin: &str) -> Self {
         let c = Self::anon();
         let r1 = c
-            .get(format!("{origin}/auth/oidc/start"))
-            .send()
+            .send(transport::http_client::HttpRequest::get(format!(
+                "{origin}/auth/oidc/start"
+            )))
             .await
             .unwrap();
         let r2 = c
-            .get(r1.headers()["location"].to_str().unwrap())
-            .send()
+            .send(transport::http_client::HttpRequest::get(
+                r1.headers["location"].to_str().unwrap(),
+            ))
             .await
             .unwrap();
         let r3 = c
-            .get(r2.headers()["location"].to_str().unwrap())
-            .header("Cookie", Self::cookies(&r1).join("; "))
-            .send()
+            .send(
+                transport::http_client::HttpRequest::get(r2.headers["location"].to_str().unwrap())
+                    .header("Cookie", &Self::cookies(&r1).join("; "))
+                    .unwrap(),
+            )
             .await
             .unwrap();
-        assert!(r1.status() == 302 && r2.status() == 302 && r3.status() == 200);
+        assert!(r1.status == 302 && r2.status == 302 && r3.status == 200);
         let ck = Self::cookies(&r3)
             .into_iter()
             .find(|s| s.starts_with("gamja_session="))
             .unwrap();
         let info = c
-            .get(format!("{origin}/auth/session"))
-            .header("Cookie", &ck)
-            .send()
+            .send(
+                transport::http_client::HttpRequest::get(format!("{origin}/auth/session"))
+                    .header("Cookie", &ck)
+                    .unwrap(),
+            )
             .await
             .unwrap()
             .json()
-            .await
             .unwrap();
         Self::from_info(c, origin, ck, info)
     }
     pub async fn req(
         &self,
-        m: reqwest::Method,
+        m: transport::http_client::Method,
         path: &str,
         origin: Option<&str>,
         csrf: Option<&str>,
         body: Option<&str>,
-    ) -> reqwest::Response {
-        let mut r = self
-            .client
-            .request(m, format!("{}{path}", self.origin))
-            .header("Cookie", &self.cookie);
+    ) -> transport::http_client::HttpResponse {
+        let mut r = transport::http_client::HttpRequest::new(m, format!("{}{path}", self.origin))
+            .header("Cookie", &self.cookie)
+            .unwrap();
         if let Some(o) = origin {
-            r = r.header("Origin", o);
+            r = r.header("Origin", o).unwrap();
         }
         if let Some(c) = csrf {
-            r = r.header("X-CSRF-Token", c);
+            r = r.header("X-CSRF-Token", c).unwrap();
         }
         if let Some(b) = body {
             r = r
                 .header("content-type", "application/json")
+                .unwrap()
                 .body(b.to_owned());
         }
-        r.send().await.unwrap()
+        self.client.send(r).await.unwrap()
     }
-    pub async fn send(&self, m: reqwest::Method, p: &str, b: Option<&str>) -> reqwest::Response {
+    pub async fn send(
+        &self,
+        m: transport::http_client::Method,
+        p: &str,
+        b: Option<&str>,
+    ) -> transport::http_client::HttpResponse {
         self.req(m, p, Some(&self.origin), Some(&self.csrf), b)
             .await
     }
-    pub async fn get(&self, p: &str) -> reqwest::Response {
-        self.send(reqwest::Method::GET, p, None).await
+    pub async fn get(&self, p: &str) -> transport::http_client::HttpResponse {
+        self.send(transport::http_client::Method::GET, p, None)
+            .await
     }
-    pub async fn post(&self, p: &str, b: &str) -> reqwest::Response {
-        self.send(reqwest::Method::POST, p, Some(b)).await
+    pub async fn post(&self, p: &str, b: &str) -> transport::http_client::HttpResponse {
+        self.send(transport::http_client::Method::POST, p, Some(b))
+            .await
     }
-    async fn req_j(&self, m: reqwest::Method, p: &str, b: Option<&str>) -> Value {
+    async fn req_j(&self, m: transport::http_client::Method, p: &str, b: Option<&str>) -> Value {
         let r = self.send(m.clone(), p, b).await;
-        let (s, t) = (r.status(), r.text().await.unwrap());
+        let (s, t) = (r.status, r.text().unwrap());
         assert_eq!(s, 200, "{m} {p}: {t}");
-        j(&t)
+        j(t)
     }
     pub async fn get_j(&self, p: &str) -> Value {
-        self.req_j(reqwest::Method::GET, p, None).await
+        self.req_j(transport::http_client::Method::GET, p, None)
+            .await
     }
     pub async fn post_j(&self, p: &str, b: &str) -> Value {
-        self.req_j(reqwest::Method::POST, p, Some(b)).await
+        self.req_j(transport::http_client::Method::POST, p, Some(b))
+            .await
     }
     pub async fn post_raw(&self, p: &str, o: Option<&str>, c: Option<&str>, b: &str) -> u16 {
-        self.req(reqwest::Method::POST, p, o, c, Some(b))
+        self.req(transport::http_client::Method::POST, p, o, c, Some(b))
             .await
-            .status()
+            .status
             .as_u16()
     }
     pub async fn exec_op(&self, op: &str) -> Value {
@@ -968,13 +987,13 @@ impl Session {
                     p.next().filter(|s| !s.is_empty() && *s != "-"),
                 )
                 .await;
-            let (st, txt) = (r.status().as_u16(), r.text().await.unwrap());
+            let (st, txt) = (r.status.as_u16(), r.text().unwrap());
             assert!(
                 codes.contains(&st),
                 "{m} {path}: got {st}, expected {codes:?}: {txt}"
             );
             if let Some(e) = p.next().filter(|s| !s.is_empty()) {
-                assert_subset(&j(&txt), &j(e));
+                assert_subset(&j(txt), &j(e));
             }
         }
     }

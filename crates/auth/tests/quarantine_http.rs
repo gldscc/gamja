@@ -2,8 +2,8 @@
 mod common;
 use auth::{Authority, Mapping, OidcConfig, oidc::JwtAlgorithm};
 use common::{
-    Http, Memory, MockIdp, NullConsole, StubFiles, free_addr, loopback_cfg, oidc_session,
-    rbac_policy, share,
+    Http, Memory, MockIdp, NullConsole, StubFiles, form_body, free_addr, loopback_cfg,
+    oidc_session, rbac_policy, share,
 };
 use contracts::{
     QUARANTINED_MSG,
@@ -80,15 +80,22 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_with_403_and_allows_
     // Before quarantine: STS + SigV4 + mkdir succeed.
     let jwt = idp.token_for("mallory", "gamja-console", &["devs"]);
     let sts = |sn: &str| {
-        h.cli.post(format!("{origin}/")).form(&[
+        let body = form_body(&[
             ("Action", "AssumeRoleWithWebIdentity"),
             ("Version", "2011-06-15"),
             ("RoleArn", role_arn),
             ("RoleSessionName", sn),
             ("WebIdentityToken", jwt.as_str()),
-        ])
+        ]);
+        h.send(
+            transport::http_client::HttpRequest::post(format!("{origin}/"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .unwrap()
+                .body(body),
+        )
     };
-    let sts_xml = sts("s1").send().await.unwrap().text().await.unwrap();
+    let sts_resp = sts("s1").await;
+    let sts_xml = sts_resp.text().unwrap();
     let ak = &sts_xml
         [sts_xml.find("<AccessKeyId>").unwrap() + 13..sts_xml.find("</AccessKeyId>").unwrap()];
     let sig = auth.signing_session(ak).await?.unwrap();
@@ -132,8 +139,8 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_with_403_and_allows_
             && auth.check_sigv4_allowed("mallory", "s3:GetObject").is_ok()
     );
 
-    let sts_blk = sts("s2").send().await.unwrap();
-    assert!(sts_blk.status() == 403 && sts_blk.text().await.unwrap().contains(QUARANTINED_MSG));
+    let sts_blk = sts("s2").await;
+    assert!(sts_blk.status == 403 && sts_blk.text().unwrap().contains(QUARANTINED_MSG));
     for (p, body) in [
         (
             "/console/api/user/files/mkdir",
@@ -144,8 +151,8 @@ async fn wait_free_arcswap_quarantine_blocks_writes_and_sts_with_403_and_allows_
             json!({"operation":"create","kind":"bucket","name":"evil-bkt"}),
         ),
     ] {
-        let r = h.post(p, sc, body).send().await.unwrap();
-        assert!(r.status() == 403 && r.text().await.unwrap() == QUARANTINED_MSG);
+        let r = h.send(h.post(p, sc, body)).await;
+        assert!(r.status == 403 && r.text().unwrap() == QUARANTINED_MSG);
     }
     assert_eq!(
         h.post_st(

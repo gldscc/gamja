@@ -3,7 +3,7 @@ mod common;
 use auth::{Authority, ScimConfig};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use common::{
-    Http, Memory, NullConsole, StubFiles, TestSaml, free_addr, iso_offset, loopback_cfg,
+    Http, Memory, NullConsole, StubFiles, TestSaml, form_body, free_addr, iso_offset, loopback_cfg,
     rbac_policy, share,
 };
 use model::{Error, Result};
@@ -55,10 +55,8 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
         .await
         .unwrap();
     let server = auth.clone().serve(addr).await.unwrap();
-    let cli = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
+    use transport::http_client::{HttpClient, HttpRequest};
+    let cli = HttpClient::new(Default::default()).unwrap();
     let h = Http {
         cli: cli.clone(),
         base: origin.clone(),
@@ -66,15 +64,13 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
     };
 
     let meta = cli
-        .get(format!("{origin}/auth/saml/metadata"))
-        .send()
+        .send(HttpRequest::get(format!("{origin}/auth/saml/metadata")))
         .await
         .unwrap();
     assert!(
-        meta.status() == 200
+        meta.status == 200
             && meta
                 .text()
-                .await
                 .unwrap()
                 .contains(&format!("{origin}/auth/saml/acs"))
     );
@@ -96,11 +92,32 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
     let (tid, bearer) = (tok["id"].as_str().unwrap(), tok["token"].as_str().unwrap());
     assert_eq!(h.get_st("/scim/v2/Users", None).await, 401);
 
-    let su: Value = cli.post(format!("{origin}/scim/v2/Users")).bearer_auth(bearer)
-        .json(&json!({"userName":"alice@corp.io","externalId":"alice@corp.io","displayName":"Alice","active":true,"emails":[{"value":"alice@corp.io","primary":true}]}))
-        .send().await.unwrap().json().await.unwrap();
+    let su: Value = cli
+        .send(
+            HttpRequest::post(format!("{origin}/scim/v2/Users"))
+                .bearer_auth(bearer)
+                .unwrap()
+                .json(&json!({"userName":"alice@corp.io","externalId":"alice@corp.io","displayName":"Alice","active":true,"emails":[{"value":"alice@corp.io","primary":true}]}))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .json()
+        .unwrap();
     let suid = su["id"].as_str().unwrap();
-    assert_eq!(cli.post(format!("{origin}/scim/v2/Groups")).bearer_auth(bearer).json(&json!({"displayName":"team-share-editors","members":[{"value":suid,"display":"Alice"}]})).send().await.unwrap().status(), 201);
+    assert_eq!(
+        cli.send(
+            HttpRequest::post(format!("{origin}/scim/v2/Groups"))
+                .bearer_auth(bearer)
+                .unwrap()
+                .json(&json!({"displayName":"team-share-editors","members":[{"value":suid,"display":"Alice"}]}))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status,
+        201
+    );
 
     let (acs, sp_ent) = (
         format!("{origin}/auth/saml/acs"),
@@ -108,19 +125,18 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
     );
     let start_flow = || async {
         let r = cli
-            .get(format!("{origin}/auth/saml/start"))
-            .send()
+            .send(HttpRequest::get(format!("{origin}/auth/saml/start")))
             .await
             .unwrap();
-        assert_eq!(r.status(), 302);
-        let ck = r.headers()["set-cookie"]
+        assert_eq!(r.status, 302);
+        let ck = r.headers["set-cookie"]
             .to_str()
             .unwrap()
             .split(';')
             .next()
             .unwrap()
             .to_owned();
-        let rs = url::Url::parse(r.headers()["location"].to_str().unwrap())
+        let rs = url::Url::parse(r.headers["location"].to_str().unwrap())
             .unwrap()
             .query_pairs()
             .find(|(k, _)| k == "RelayState")
@@ -141,14 +157,22 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
             &["finance-readers"],
         )
         .replace("finance-readers", "admin");
+    let bad_b64 = STANDARD.encode(bad);
     assert_eq!(
-        cli.post(&acs)
-            .header("cookie", &p1)
-            .form(&[("SAMLResponse", STANDARD.encode(bad)), ("RelayState", rs1)])
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        cli.send(
+            HttpRequest::post(&acs)
+                .header("cookie", &p1)
+                .unwrap()
+                .header("content-type", "application/x-www-form-urlencoded")
+                .unwrap()
+                .body(form_body(&[
+                    ("SAMLResponse", &bad_b64),
+                    ("RelayState", &rs1)
+                ])),
+        )
+        .await
+        .unwrap()
+        .status,
         401
     );
 
@@ -162,15 +186,22 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
         "alice@corp.io",
         &["finance-readers"],
     );
+    let good_b64 = STANDARD.encode(good);
     let alice: Value = cli
-        .post(&acs)
-        .header("cookie", &p2)
-        .form(&[("SAMLResponse", STANDARD.encode(good)), ("RelayState", rs2)])
-        .send()
+        .send(
+            HttpRequest::post(&acs)
+                .header("cookie", &p2)
+                .unwrap()
+                .header("content-type", "application/x-www-form-urlencoded")
+                .unwrap()
+                .body(form_body(&[
+                    ("SAMLResponse", &good_b64),
+                    ("RelayState", &rs2),
+                ])),
+        )
         .await
         .unwrap()
         .json()
-        .await
         .unwrap();
     let vr = &alice["viewer_range"];
     assert!(
@@ -186,7 +217,19 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
             && sim["access_level"] == "read_only"
     );
 
-    assert_eq!(cli.patch(format!("{origin}/scim/v2/Users/{suid}")).bearer_auth(bearer).json(&json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"replace","path":"active","value":false}]})).send().await.unwrap().status(), 200);
+    assert_eq!(
+        cli.send(
+            HttpRequest::patch(format!("{origin}/scim/v2/Users/{suid}"))
+                .bearer_auth(bearer)
+                .unwrap()
+                .json(&json!({"schemas":["urn:ietf:params:scim:api:messages:2.0:PatchOp"],"Operations":[{"op":"replace","path":"active","value":false}]}))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status,
+        200
+    );
     assert_eq!(
         h.get_st("/auth/range", Some(alice["cookie"].as_str().unwrap()))
             .await,
@@ -198,12 +241,14 @@ async fn saml_sso_scim_enrichment_runtime_rbac_and_viewer_range() {
         204
     );
     assert_eq!(
-        cli.get(format!("{origin}/scim/v2/Users"))
-            .bearer_auth(bearer)
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        cli.send(
+            HttpRequest::get(format!("{origin}/scim/v2/Users"))
+                .bearer_auth(bearer)
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status,
         401
     );
     server.shutdown().await.unwrap();

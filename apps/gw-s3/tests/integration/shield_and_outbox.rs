@@ -83,7 +83,7 @@ async fn s3_gateway_emits_outbox_cloudevents_and_never_blocks_on_slow_sink() -> 
             &[("content-type", "text/markdown")]
         )
         .await
-        .status(),
+        .status,
         200
     );
     assert_eq!(
@@ -95,15 +95,15 @@ async fn s3_gateway_emits_outbox_cloudevents_and_never_blocks_on_slow_sink() -> 
             &[("x-amz-copy-source", "/demo/docs/guide.md")]
         )
         .await
-        .status(),
+        .status,
         200
     );
 
     let init = h
         .call("POST", "/demo/docs/multi.md", "uploads=", b"", &[])
         .await;
-    assert_eq!(init.status(), 200);
-    let uid = xml_tag(&init.text().await.unwrap(), "UploadId").to_owned();
+    assert_eq!(init.status, 200);
+    let uid = xml_tag(init.text().unwrap(), "UploadId").to_owned();
     let part = h
         .call(
             "PUT",
@@ -113,8 +113,8 @@ async fn s3_gateway_emits_outbox_cloudevents_and_never_blocks_on_slow_sink() -> 
             &[],
         )
         .await;
-    assert_eq!(part.status(), 200);
-    let etag = part.headers()["etag"].to_str().unwrap().to_owned();
+    assert_eq!(part.status, 200);
+    let etag = part.headers["etag"].to_str().unwrap().to_owned();
     let xml = format!(
         "<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>{etag}</ETag></Part></CompleteMultipartUpload>"
     );
@@ -127,7 +127,7 @@ async fn s3_gateway_emits_outbox_cloudevents_and_never_blocks_on_slow_sink() -> 
             &[]
         )
         .await
-        .status(),
+        .status,
         200
     );
     assert_eq!(h.del_status("/demo/docs/guide.md").await, 204);

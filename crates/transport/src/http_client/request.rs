@@ -33,8 +33,24 @@ impl HttpRequest {
         Self::new(Method::GET, url)
     }
 
+    pub fn head(url: impl Into<String>) -> Self {
+        Self::new(Method::HEAD, url)
+    }
+
     pub fn post(url: impl Into<String>) -> Self {
         Self::new(Method::POST, url)
+    }
+
+    pub fn put(url: impl Into<String>) -> Self {
+        Self::new(Method::PUT, url)
+    }
+
+    pub fn patch(url: impl Into<String>) -> Self {
+        Self::new(Method::PATCH, url)
+    }
+
+    pub fn delete(url: impl Into<String>) -> Self {
+        Self::new(Method::DELETE, url)
     }
 
     pub fn header(mut self, name: &str, value: &str) -> std::result::Result<Self, HttpClientError> {

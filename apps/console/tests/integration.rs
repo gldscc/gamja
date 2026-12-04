@@ -33,11 +33,12 @@ async fn check_anon(origin: &str, cases: &[(&str, u16)]) {
     let anon = Session::anon();
     for &(p, c) in cases {
         assert_eq!(
-            anon.get(format!("{origin}{p}"))
-                .send()
-                .await
-                .unwrap()
-                .status(),
+            anon.send(transport::http_client::HttpRequest::get(format!(
+                "{origin}{p}"
+            )))
+            .await
+            .unwrap()
+            .status,
             c,
             "{p}"
         );
@@ -307,7 +308,6 @@ POST /console/api/admin/ops | 401 | {{"op":{gc},"confirmation_token":"v1.9999999
         .get("/console/api/admin/audit?after_seq=0&limit=32")
         .await
         .json()
-        .await
         .unwrap();
     verify_audit_chain(&audit.entries, Some([0; 32]))?;
     assert!(
@@ -349,12 +349,8 @@ POST /console/api/hooks/slack-test/delete | 200 | {{}} | {{"deleted":true}}
     ))
     .await;
 
-    let sse = adm
-        .get("/console/api/events/stream?once=1")
-        .await
-        .text()
-        .await
-        .unwrap();
+    let sse_resp = adm.get("/console/api/events/stream?once=1").await;
+    let sse = sse_resp.text().unwrap();
     assert!(
         hits.lock().unwrap()[0]
             .0
@@ -456,14 +452,14 @@ async fn console_external_auth_oidc_saml_scim_and_role_rbac() -> Result<()> {
 
     assert_eq!(
         adm.req(
-            reqwest::Method::PUT,
+            transport::http_client::Method::PUT,
             "/console/api/admin/auth/config",
             Some(&h.origin),
             None,
             Some("{}")
         )
         .await
-        .status(),
+        .status,
         401
     );
     adm.run_cases(&format!(
@@ -489,12 +485,14 @@ POST /auth/mapping | 204 | {{"role_arn":"arn:aws:iam::123456789012:role/viewer",
     for (tok, c) in [("bad", 401), (scim_tok.as_str(), 200)] {
         assert_eq!(
             adm.client
-                .get(format!("{}/scim/v2/Users", h.origin))
-                .header("Authorization", format!("Bearer {tok}"))
-                .send()
+                .send(
+                    transport::http_client::HttpRequest::get(format!("{}/scim/v2/Users", h.origin))
+                        .header("Authorization", &format!("Bearer {tok}"))
+                        .unwrap(),
+                )
                 .await
                 .unwrap()
-                .status(),
+                .status,
             c
         );
     }
@@ -784,7 +782,7 @@ POST /console/api/user/autorag/create | 403 | {"policy_id":"rx","source_bucket":
     .await;
 
     let sec = "sk-tenant-a-secret-5566";
-    let rag_txt = fx
+    let rag_resp = fx
         .a
         .post(
             "/console/api/user/autorag/create",
@@ -792,21 +790,13 @@ POST /console/api/user/autorag/create | 403 | {"policy_id":"rx","source_bucket":
                 r#"{{"policy_id":"rag-a","source_bucket":"bucket-a","prefix_filter":"docs/","target_table":"team_a_rag","chunk_tokens":512,"chunk_overlap":64,"sparse_bm25":true,"dense_embed":{{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","api_key":"{sec}","dimensions":1536}}}}"#
             ),
         )
-        .await
-        .text()
-        .await
-        .unwrap();
+        .await;
+    let rag_txt = rag_resp.text().unwrap();
+    let rag_list = fx.a.get("/console/api/user/autorag").await;
     assert!(
         !rag_txt.contains(sec)
             && rag_txt.contains("****5566")
-            && !fx
-                .a
-                .get("/console/api/user/autorag")
-                .await
-                .text()
-                .await
-                .unwrap()
-                .contains(sec)
+            && !rag_list.text().unwrap().contains(sec)
             && fx.b.get_j("/console/api/user/branches").await["branches"]
                 .as_array()
                 .unwrap()
@@ -822,13 +812,19 @@ POST /console/api/user/autorag/create | 403 | {"policy_id":"rx","source_bucket":
             && fx
                 .b
                 .client
-                .get(format!("{}/console/api/user/tables", fx.h.origin))
-                .header("Cookie", &fx.b.cookie)
-                .header(contracts::headers::BRANCH, "exp/a-bucket")
-                .send()
+                .send(
+                    transport::http_client::HttpRequest::get(format!(
+                        "{}/console/api/user/tables",
+                        fx.h.origin
+                    ))
+                    .header("Cookie", &fx.b.cookie)
+                    .unwrap()
+                    .header(contracts::headers::BRANCH, "exp/a-bucket")
+                    .unwrap(),
+                )
                 .await
                 .unwrap()
-                .status()
+                .status
                 == 403
     );
     fx.b.run_cases(
@@ -929,16 +925,11 @@ POST /console/api/admin/shield/worm/restore | 200 | {{"lock_id":"worm-42","targe
             .get("/console/api/admin/shield/status")
             .await
             .json::<ShieldStatusReply>()
-            .await
             .unwrap()
             .policy
             == new_pol
-            && blk.status() == 403
-            && blk
-                .text()
-                .await
-                .unwrap()
-                .contains(contracts::QUARANTINED_MSG)
+            && blk.status == 403
+            && blk.text().unwrap().contains(contracts::QUARANTINED_MSG)
             && authority
                 .signing_session(&s3_ak)
                 .await?
@@ -979,9 +970,8 @@ async fn console_workload_oidc_k8s_irsa_and_managed_service_accounts() -> Result
         ),
         "rsa-test-1",
     );
-    let sts = Session::anon()
-        .post(format!("{}/sts", fx.h.origin))
-        .form(&[
+    let form_body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs([
             ("Action", "AssumeRoleWithWebIdentity"),
             ("Version", "2011-06-15"),
             ("RoleArn", WORKLOAD_ROLE_ARN),
@@ -993,10 +983,17 @@ async fn console_workload_oidc_k8s_irsa_and_managed_service_accounts() -> Result
                 r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::prod-bucket/*"}]}"#,
             ),
         ])
-        .send()
+        .finish();
+    let sts = Session::anon()
+        .send(
+            transport::http_client::HttpRequest::post(format!("{}/sts", fx.h.origin))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .unwrap()
+                .body(form_body),
+        )
         .await
         .unwrap();
-    let (st, xml) = (sts.status(), sts.text().await.unwrap());
+    let (st, xml) = (sts.status, sts.text().unwrap());
     let cr = fx
         .adm
         .post(
@@ -1008,9 +1005,9 @@ async fn console_workload_oidc_k8s_irsa_and_managed_service_accounts() -> Result
         st == 200
             && xml.contains("<AccessKeyId>GJAS")
             && xml.contains("<SessionToken>")
-            && cr.status() == 201
+            && cr.status == 201
     );
-    let key = cr.json::<Value>().await.unwrap()["access_key"]
+    let key = cr.json::<Value>().unwrap()["access_key"]
         .as_str()
         .unwrap()
         .to_owned();

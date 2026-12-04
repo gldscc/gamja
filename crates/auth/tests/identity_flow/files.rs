@@ -1,6 +1,5 @@
 use super::*;
 use auth::user::storage::{Directory, MoveOutcome, Node, Share, Storage};
-use bytes::Bytes;
 use std::{
     collections::BTreeMap,
     io::{Read, Write},
@@ -229,12 +228,13 @@ fn file_and_object_http_operations_streaming_isolation_and_cancel_lease() {
         let payload = vec![37u8; 2 * 1024 * 1024 + 17];
         for (k, id) in [("files", "dataset-7"), ("objects", "data")] {
             let p = format!("/console/api/user/{k}");
-            let up = h.post_raw(&format!("{p}/upload?share={id}&path=docs%2Fbody"), sc).body(payload.clone()).send().await.unwrap();
-            assert_eq!(up.status(), 201);
-            let ver = up.json::<Value>().await.unwrap()["version"].as_str().unwrap().to_owned();
-            let dl = h.get(&format!("{p}/download"), Some(&sess.cookie)).query(&[("share", id), ("path", "docs/body"), ("version", &ver)]).send().await.unwrap();
-            assert!(dl.status() == 200 && dl.headers()["content-disposition"].to_str().unwrap().starts_with("attachment") && dl.bytes().await.unwrap().as_ref() == payload);
-            assert_eq!(status(h.post_raw(&format!("{p}/upload?share={id}&path=docs%2Fbody"), sc).body("x")).await, 409);
+            let up = h.send(h.post_raw(&format!("{p}/upload?share={id}&path=docs%2Fbody"), sc).body(payload.clone())).await;
+            assert_eq!(up.status, 201);
+            let ver = up.json::<Value>().unwrap()["version"].as_str().unwrap().to_owned();
+            let q = form_body(&[("share", id), ("path", "docs/body"), ("version", &ver)]);
+            let dl = h.send(h.get(&format!("{p}/download?{q}"), Some(&sess.cookie))).await;
+            assert!(dl.status == 200 && dl.headers["content-disposition"].to_str().unwrap().starts_with("attachment") && dl.body.as_ref() == payload);
+            assert_eq!(h.send(h.post_raw(&format!("{p}/upload?share={id}&path=docs%2Fbody"), sc).body("x")).await.status.as_u16(), 409);
             let cmd = format!("{p}/command");
             assert_eq!(h.post_st(&cmd, sc, json!({"operation":"copy","share":id,"path":"docs/body","version":ver,"target":"docs/copied","target_share":id})).await, 200);
             assert_eq!(h.post_st(&cmd, sc, json!({"operation":"move","share":id,"path":"docs/body","version":ver,"target":"docs/moved","target_share":id})).await, 200);
@@ -250,7 +250,7 @@ fn file_and_object_http_operations_streaming_isolation_and_cancel_lease() {
         let cv = tree.stat("data", "docs/copied").unwrap().version;
         assert_eq!(h.post_st("/console/api/user/objects/command", sc, json!({"operation":"copy","share":"data","path":"docs/copied","version":cv,"target":"docs/denied","target_share":"private"})).await, 401);
         tree.ro.store(true, Ordering::SeqCst);
-        assert_eq!(status(h.post_raw("/console/api/user/files/upload?share=dataset-7&path=docs%2Fdenied", sc).body("data")).await, 401);
+        assert_eq!(h.send(h.post_raw("/console/api/user/files/upload?share=dataset-7&path=docs%2Fdenied", sc).body("data")).await.status.as_u16(), 401);
         srv.shutdown().await.unwrap();
         auth.quiesce(Duration::from_secs(2)).await.unwrap();
 
@@ -268,8 +268,9 @@ fn file_and_object_http_operations_streaming_isolation_and_cancel_lease() {
         let srv = auth.clone().serve("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let h = Http::new(srv.local_addr(), "http://127.0.0.1:33333");
         let tasks: Vec<_> = ["one", "two"].into_iter().map(|n| {
+            let cli = h.cli.clone();
             let req = h.post_raw(&format!("/console/api/user/files/upload?share=dataset-7&path=docs%2F{n}"), sc).body("data");
-            tokio::spawn(async move { status(req).await })
+            tokio::spawn(async move { cli.send(req).await.unwrap().status.as_u16() })
         }).collect();
         tokio::time::timeout(Duration::from_secs(2), async { while gated.starts.load(Ordering::SeqCst) < 2 { tokio::task::yield_now().await; } }).await.unwrap();
         assert_eq!(tokio::time::timeout(Duration::from_secs(1), h.get_st("/auth/session", Some(&sess.cookie))).await.unwrap(), 200);
@@ -289,13 +290,21 @@ fn file_and_object_http_operations_streaming_isolation_and_cancel_lease() {
         cfg.ports.memory_reserve = Some(Arc::new(move |n| { obs.fetch_add(n, Ordering::SeqCst); Ok(Box::new(Lease(obs.clone(), n))) }));
         let auth = Authority::new(Arc::new(Memory::default()), cfg).await.unwrap();
         let sess = oidc_session(&idp, &auth).await;
-        let sc = Some((sess.cookie.as_str(), sess.csrf_token.as_str()));
         let srv = auth.clone().serve_with_shutdown_timeout("127.0.0.1:0".parse().unwrap(), Duration::from_millis(100)).await.unwrap();
-        let h = Http::new(srv.local_addr(), "http://127.0.0.1:33333");
-        use futures_util::StreamExt;
-        let body = futures_util::stream::once(async { Ok::<_, std::io::Error>(Bytes::from(vec![9; 64 * 1024])) }).chain(futures_util::stream::pending());
-        let req = h.post_raw("/console/api/user/files/upload?share=dataset-7&path=docs%2Finterrupted", sc).header("Content-Length", 128 * 1024).body(reqwest::Body::wrap_stream(body));
-        let t = tokio::spawn(async move { req.send().await });
+        let addr = srv.local_addr();
+        let head = format!(
+            "POST /console/api/user/files/upload?share=dataset-7&path=docs%2Finterrupted HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://127.0.0.1:33333\r\nCookie: gamja_session={}\r\nX-CSRF-Token: {}\r\nContent-Length: {}\r\n\r\n",
+            sess.cookie,
+            sess.csrf_token,
+            128 * 1024
+        );
+        let t = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(head.as_bytes()).await.unwrap();
+            s.write_all(&vec![9u8; 64 * 1024]).await.unwrap();
+            std::future::pending::<()>().await;
+        });
         tokio::time::timeout(Duration::from_secs(2), async { while gated.starts.load(Ordering::SeqCst) == 0 { tokio::task::yield_now().await; } }).await.unwrap();
         t.abort();
         let _ = t.await;

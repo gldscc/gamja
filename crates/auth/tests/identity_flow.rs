@@ -13,8 +13,8 @@ mod registry_http;
 use auth::{Authority, Config, oidc::JwtAlgorithm};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use common::{
-    Http, Memory, MockIdp, NullConsole, loopback_cfg, mapping, now_secs, oidc_session, rbac_policy,
-    secret, sign_eddsa, start_oidc, status,
+    Http, Memory, MockIdp, NullConsole, form_body, loopback_cfg, mapping, now_secs, oidc_session,
+    rbac_policy, secret, sign_eddsa, start_oidc,
 };
 use contracts::StateStore;
 use ed25519_dalek::SigningKey;
@@ -39,20 +39,21 @@ async fn serve(a: &Arc<Authority>) -> (auth::http::RunningServer, Http) {
     let h = Http::new(s.local_addr(), ORG);
     (s, h)
 }
-async fn sts_web(h: &Http, role: &str, tok: &str) -> reqwest::Response {
-    h.cli
-        .post(format!("{}/sts", h.base))
-        .form(&[
-            ("Action", "AssumeRoleWithWebIdentity"),
-            ("Version", "2011-06-15"),
-            ("RoleArn", role),
-            ("RoleSessionName", "http"),
-            ("WebIdentityToken", tok),
-            ("DurationSeconds", "900"),
-        ])
-        .send()
-        .await
-        .unwrap()
+async fn sts_web(h: &Http, role: &str, tok: &str) -> transport::http_client::HttpResponse {
+    h.send(
+        transport::http_client::HttpRequest::post(format!("{}/sts", h.base))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .unwrap()
+            .body(form_body(&[
+                ("Action", "AssumeRoleWithWebIdentity"),
+                ("Version", "2011-06-15"),
+                ("RoleArn", role),
+                ("RoleSessionName", "http"),
+                ("WebIdentityToken", tok),
+                ("DurationSeconds", "900"),
+            ])),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -121,8 +122,8 @@ async fn cryptographic_oidc_pkce_sts_persistence_revocation_jwt_and_http() {
 
     let (srv, h) = serve(&restored).await;
     let sts = sts_web(&h, &role, &idp.token()).await;
-    assert_eq!(sts.status(), 200);
-    let xml = sts.text().await.unwrap();
+    assert_eq!(sts.status, 200);
+    let xml = sts.text().unwrap();
     assert!(xml.contains("<SessionToken>") && xml.contains("<Expiration>20"));
     assert_eq!(
         h.post_st("/auth/admin/disable", None, json!({"disabled":true}))
@@ -231,18 +232,16 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
     );
     let (srv, h) = serve(&auth).await;
     let lr = h
-        .post(
+        .send(h.post(
             "/auth/local/login",
             None,
             json!({"username":"admin","password":"a-strong-bootstrap-password"}),
-        )
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(lr.status(), 200);
-    let sc = lr.headers()["set-cookie"].to_str().unwrap().to_owned();
+        ))
+        .await;
+    assert_eq!(lr.status, 200);
+    let sc = lr.headers["set-cookie"].to_str().unwrap().to_owned();
     assert!(sc.contains("HttpOnly") && sc.contains("SameSite=Strict"));
-    let sess: Value = lr.json().await.unwrap();
+    let sess: Value = lr.json().unwrap();
     let (ck, csrf) = (
         sess["cookie"].as_str().unwrap(),
         sess["csrf_token"].as_str().unwrap(),
@@ -266,24 +265,18 @@ async fn admin_argon_reserve_rate_limit_origin_csrf_and_oidc_replay_revocation()
         204
     );
     let bad = h
-        .cli
-        .post(format!("{}/sts", h.base))
-        .form(&[
-            ("Action", "AssumeRoleWithWebIdentity"),
-            ("Version", "2011-06-15"),
-            ("Policy", "{}"),
-        ])
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        bad.status() == 400
-            && bad
-                .text()
-                .await
+        .send(
+            transport::http_client::HttpRequest::post(format!("{}/sts", h.base))
+                .header("content-type", "application/x-www-form-urlencoded")
                 .unwrap()
-                .contains("<Code>ValidationError</Code>")
-    );
+                .body(form_body(&[
+                    ("Action", "AssumeRoleWithWebIdentity"),
+                    ("Version", "2011-06-15"),
+                    ("Policy", "{}"),
+                ])),
+        )
+        .await;
+    assert!(bad.status == 400 && bad.text().unwrap().contains("<Code>ValidationError</Code>"));
     srv.shutdown().await.unwrap();
 
     let restored = Authority::new(state, loopback_cfg(ORG, Some("another-password")))
@@ -411,20 +404,20 @@ async fn jwks_bounds_outage_503_recovery_and_nonblocking_cached_kid() {
         .unwrap();
     let (srv, h) = serve(&auth).await;
     let role = mapping(&idp.issuer).role_arn;
-    assert_eq!(sts_web(&h, &role, &idp.token()).await.status(), 503);
+    assert_eq!(sts_web(&h, &role, &idp.token()).await.status, 503);
     assert!(matches!(
         auth.verify_identity(&idp.token()).await,
         Err(Error::Backend(_))
     ));
-    assert_eq!(sts_web(&h, &role, &idp.token()).await.status(), 503);
+    assert_eq!(sts_web(&h, &role, &idp.token()).await.status, 503);
     tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(sts_web(&h, &role, &idp.token()).await.status(), 200);
+    assert_eq!(sts_web(&h, &role, &idp.token()).await.status, 200);
     let mut inv = idp.claims();
     inv["aud"] = "wrong".into();
     let bad = sign_eddsa(&idp.key, "test-key", &inv);
     assert!(
         matches!(auth.verify_identity(&bad).await, Err(Error::Unauthorized))
-            && sts_web(&h, &role, &bad).await.status() == 403
+            && sts_web(&h, &role, &bad).await.status == 403
     );
     srv.shutdown().await.unwrap();
     auth.quiesce(Duration::from_secs(2)).await.unwrap();

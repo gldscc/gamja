@@ -9,9 +9,9 @@ use crate::{
 };
 use contracts::security_shield::QuarantinedPrincipal;
 use model::{Error, Result};
-use reqwest::Method;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
+use transport::http_client::{HttpClient, HttpRequest, HttpResponse, Method};
 
 const ORIGIN: &str = "http://127.0.0.1:34444";
 const ISS: &str = "https://idp.sa.example.test";
@@ -65,7 +65,7 @@ fn req_sa(
     }
 }
 
-struct Api(reqwest::Client, String);
+struct Api(HttpClient, String);
 impl Api {
     async fn call(
         &self,
@@ -74,35 +74,35 @@ impl Api {
         s: Option<(&str, &str)>,
         org: bool,
         b: Option<Value>,
-    ) -> reqwest::Response {
-        let mut r = self.0.request(m, format!("{}{p}", self.1));
+    ) -> HttpResponse {
+        let mut r = HttpRequest::new(m, format!("{}{p}", self.1));
         if org {
-            r = r.header("origin", ORIGIN);
+            r = r.header("origin", ORIGIN).unwrap();
         }
         if let Some((ck, csrf)) = s {
-            r = r.header("cookie", ck);
+            r = r.header("cookie", ck).unwrap();
             if !csrf.is_empty() {
-                r = r.header("x-csrf-token", csrf);
+                r = r.header("x-csrf-token", csrf).unwrap();
             }
         }
         if let Some(v) = b {
-            r = r.json(&v);
+            r = r.json(&v).unwrap();
         }
-        r.send().await.unwrap()
+        self.0.send(r).await.unwrap()
     }
-    async fn get(&self, p: &str, ck: &str) -> reqwest::Response {
+    async fn get(&self, p: &str, ck: &str) -> HttpResponse {
         self.call(Method::GET, p, Some((ck, "")), false, None).await
     }
-    async fn post(&self, p: &str, s: Option<(&str, &str)>, b: Value) -> reqwest::Response {
+    async fn post(&self, p: &str, s: Option<(&str, &str)>, b: Value) -> HttpResponse {
         self.call(Method::POST, p, s, true, Some(b)).await
     }
-    async fn patch(&self, p: &str, s: (&str, &str), b: Value) -> reqwest::Response {
+    async fn patch(&self, p: &str, s: (&str, &str), b: Value) -> HttpResponse {
         self.call(Method::PATCH, p, Some(s), true, Some(b)).await
     }
-    async fn del(&self, p: &str, s: (&str, &str)) -> reqwest::Response {
+    async fn del(&self, p: &str, s: (&str, &str)) -> HttpResponse {
         self.call(Method::DELETE, p, Some(s), true, None).await
     }
-    async fn sts(&self, ak: &str, sk: &str, body: &str) -> reqwest::Response {
+    async fn sts(&self, ak: &str, sk: &str, body: &str) -> HttpResponse {
         let dt = crate::http::iso8601(crate::now().unwrap()).replace(['-', ':'], "");
         let hash = sha256_hex(body.as_bytes());
         let az = sign_v4(
@@ -124,14 +124,20 @@ impl Api {
             &hash,
         );
         self.0
-            .post(format!("{}/sts", self.1))
-            .header("host", "127.0.0.1")
-            .header("content-type", "application/x-www-form-urlencoded")
-            .header(contracts::headers::amz::DATE, dt)
-            .header(contracts::headers::amz::CONTENT_SHA256, hash)
-            .header("authorization", az)
-            .body(body.to_owned())
-            .send()
+            .send(
+                HttpRequest::post(format!("{}/sts", self.1))
+                    .header("host", "127.0.0.1")
+                    .unwrap()
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .unwrap()
+                    .header(contracts::headers::amz::DATE, &dt)
+                    .unwrap()
+                    .header(contracts::headers::amz::CONTENT_SHA256, &hash)
+                    .unwrap()
+                    .header("authorization", &az)
+                    .unwrap()
+                    .body(body.to_owned()),
+            )
             .await
             .unwrap()
     }
@@ -195,7 +201,7 @@ async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Res
     let auth = test_auth(Arc::new(MemState::default()), 2, Some(rbac), None).await?;
     let srv = auth.clone().serve("127.0.0.1:0".parse().unwrap()).await?;
     let api = Api(
-        reqwest::Client::new(),
+        HttpClient::new(Default::default()).unwrap(),
         format!("http://{}", srv.local_addr()),
     );
 
@@ -206,14 +212,14 @@ async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Res
             json!({"username":"admin","password":"Admin-Test-Pass-1234!"}),
         )
         .await;
-    let ack = login.headers()["set-cookie"]
+    let ack = login.headers["set-cookie"]
         .to_str()
         .unwrap()
         .split(';')
         .next()
         .unwrap()
         .to_owned();
-    let acsrf = login.json::<Value>().await.unwrap()["csrf_token"]
+    let acsrf = login.json::<Value>().unwrap()["csrf_token"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -260,7 +266,7 @@ async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Res
                 Some(json!({"name":"x"}))
             )
             .await
-            .status(),
+            .status,
             401
         );
     }
@@ -277,7 +283,7 @@ async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Res
         assert_eq!(
             api.post("/auth/service-accounts", Some(as_), bad)
                 .await
-                .status(),
+                .status,
             400
         );
     }
@@ -291,14 +297,12 @@ async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Res
         .await;
     assert_eq!(
         (
-            r.status().as_u16(),
-            r.headers()
-                .get("cache-control")
-                .and_then(|v| v.to_str().ok())
+            r.status.as_u16(),
+            r.headers.get("cache-control").and_then(|v| v.to_str().ok())
         ),
         (201, Some("no-store"))
     );
-    let cv: Value = r.json().await.unwrap();
+    let cv: Value = r.json().unwrap();
     let al_ak = cv["access_key"].as_str().unwrap().to_owned();
     assert!(
         is_service_account_key(&al_ak)
@@ -314,7 +318,6 @@ async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Res
         )
         .await
         .json::<Value>()
-        .await
         .unwrap()["access_key"]
         .as_str()
         .unwrap()
@@ -322,7 +325,7 @@ async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Res
     assert_eq!(
         api.post("/auth/service-accounts", Some(as_), json!({"name":"over"}))
             .await
-            .status(),
+            .status,
         429
     );
 
@@ -331,7 +334,6 @@ async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Res
             .get("/auth/service-accounts", ck)
             .await
             .json::<Value>()
-            .await
             .unwrap()["service_accounts"]
             .as_array()
             .unwrap()
@@ -343,12 +345,12 @@ async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Res
         format!("/auth/service-accounts/{al_ak}"),
         format!("/auth/service-accounts/{ca_ak}"),
     );
-    assert_eq!(api.get(&cp, &al_ck).await.status(), 401);
+    assert_eq!(api.get(&cp, &al_ck).await.status, 401);
     assert_eq!(
-        api.patch(&cp, as_, json!({"disabled":true})).await.status(),
+        api.patch(&cp, as_, json!({"disabled":true})).await.status,
         401
     );
-    assert_eq!(api.del(&cp, as_).await.status(), 401);
+    assert_eq!(api.del(&cp, as_).await.status, 401);
     assert_eq!(
         api.call(
             Method::PATCH,
@@ -358,7 +360,7 @@ async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Res
             Some(json!({"disabled":true}))
         )
         .await
-        .status(),
+        .status,
         401
     );
 
@@ -371,7 +373,6 @@ async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Res
         )
         .await
         .json()
-        .await
         .unwrap();
     assert!(
         p1["description"] == "p"
@@ -387,13 +388,12 @@ async fn crud_http_lifecycle_secret_omission_owner_isolation_and_bounds() -> Res
         )
         .await
         .json()
-        .await
         .unwrap();
     assert!(p2["expires_at"].is_null() && p2["policy_json"].is_null() && p2["disabled"] == false);
 
-    assert_eq!(api.del(&cp, ads).await.status(), 204);
+    assert_eq!(api.del(&cp, ads).await.status, 204);
     assert_eq!(
-        api.get(&cp, &ca_ck).await.json::<Value>().await.unwrap()["revoked"],
+        api.get(&cp, &ca_ck).await.json::<Value>().unwrap()["revoked"],
         true
     );
     srv.shutdown().await
@@ -601,7 +601,7 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
     let sts_sa = auth.create_service_account(&alice.cookie, &alice.csrf_token, req_sa("sts", None, Some(&format!(r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":["sts:GetCallerIdentity","sts:AssumeRole"],"Resource":["*","{ROLE}"]}}]}}"#)), None)).await?;
     let srv = auth.clone().serve("127.0.0.1:0".parse().unwrap()).await?;
     let api = Api(
-        reqwest::Client::new(),
+        HttpClient::new(Default::default()).unwrap(),
         format!("http://{}", srv.local_addr()),
     );
     let gci = api
@@ -612,8 +612,8 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
         )
         .await;
     assert!(
-        gci.status() == 200
-            && xml_tag(&gci.text().await.unwrap(), "UserId").as_deref()
+        gci.status == 200
+            && xml_tag(gci.text().unwrap(), "UserId").as_deref()
                 == Some(sts_sa.access_key.as_str())
     );
     let ar_b = url::form_urlencoded::Serializer::new(String::new())
@@ -628,8 +628,8 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
             &ar_b,
         )
         .await;
-    assert_eq!(ar.status(), 200);
-    let ak = xml_tag(&ar.text().await.unwrap(), "AccessKeyId").unwrap();
+    assert_eq!(ar.status, 200);
+    let ak = xml_tag(ar.text().unwrap(), "AccessKeyId").unwrap();
     let asess = auth.signing_session(&ak).await?.unwrap();
     assert!(
         ak.starts_with("GJAS")
@@ -652,7 +652,7 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
             "Action=GetCallerIdentity&Version=2011-06-15"
         )
         .await
-        .status(),
+        .status,
         403
     );
     srv.shutdown().await?;

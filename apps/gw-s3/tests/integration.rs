@@ -211,7 +211,7 @@ fn xml_tag<'a>(xml: &'a str, tag: &str) -> &'a str {
 
 #[allow(clippy::too_many_arguments)]
 async fn send_signed(
-    client: &reqwest::Client,
+    client: &transport::http_client::HttpClient,
     method: &str,
     addr: SocketAddr,
     path: &str,
@@ -219,7 +219,7 @@ async fn send_signed(
     body: &[u8],
     extra: &[(&str, &str)],
     (ak, sk, tok): (&str, &str, Option<&str>),
-) -> reqwest::Response {
+) -> transport::http_client::HttpResponse {
     let host = addr.to_string();
     let (date, hash) = (amz_date_now(), sha256_hex(body));
     let mut hdrs = vec![
@@ -247,20 +247,25 @@ async fn send_signed(
     } else {
         format!("http://{host}{path}?{query}")
     };
-    let mut req = client
-        .request(method.parse().unwrap(), url)
+    let mut req = transport::http_client::HttpRequest::new(method.parse().unwrap(), url)
         .header("host", &host)
+        .unwrap()
         .header(contracts::headers::amz::DATE, &date)
+        .unwrap()
         .header(contracts::headers::amz::CONTENT_SHA256, &hash)
-        .header("authorization", authz)
+        .unwrap()
+        .header("authorization", &authz)
+        .unwrap()
         .body(body.to_vec());
     if let Some(t) = tok {
-        req = req.header(contracts::headers::amz::SECURITY_TOKEN, t);
+        req = req
+            .header(contracts::headers::amz::SECURITY_TOKEN, t)
+            .unwrap();
     }
     for (k, v) in extra {
-        req = req.header(*k, *v);
+        req = req.header(k, v).unwrap();
     }
-    req.send().await.unwrap()
+    client.send(req).await.unwrap()
 }
 
 fn start_agent(
@@ -291,7 +296,7 @@ struct Harness {
     _dir: tempfile::TempDir,
     agent: ServerHandle,
     gw: S3GatewayNode,
-    client: reqwest::Client,
+    client: transport::http_client::HttpClient,
     outbox: Arc<MemState>,
     shield: Arc<MemState>,
 }
@@ -316,7 +321,7 @@ impl Harness {
             _dir: dir,
             agent,
             gw,
-            client: reqwest::Client::new(),
+            client: transport::http_client::HttpClient::new(Default::default()).unwrap(),
             outbox,
             shield,
         })
@@ -328,7 +333,7 @@ impl Harness {
         q: &str,
         b: &[u8],
         h: &[(&str, &str)],
-    ) -> reqwest::Response {
+    ) -> transport::http_client::HttpResponse {
         send_signed(
             &self.client,
             m,
@@ -342,13 +347,13 @@ impl Harness {
         .await
     }
     async fn put_ok(&self, p: &str, b: &[u8]) {
-        assert_eq!(self.call("PUT", p, "", b, &[]).await.status(), 200);
+        assert_eq!(self.call("PUT", p, "", b, &[]).await.status, 200);
     }
     async fn put_status(&self, p: &str, b: &[u8]) -> u16 {
-        self.call("PUT", p, "", b, &[]).await.status().as_u16()
+        self.call("PUT", p, "", b, &[]).await.status.as_u16()
     }
     async fn del_status(&self, p: &str) -> u16 {
-        self.call("DELETE", p, "", b"", &[]).await.status().as_u16()
+        self.call("DELETE", p, "", b"", &[]).await.status.as_u16()
     }
     async fn shutdown(self) -> Result<()> {
         self.gw.shutdown().await?;
@@ -453,7 +458,7 @@ async fn s3_gateway_sigv4_probes_and_branch_isolation_rbac() -> Result<()> {
         ("PUT", b"denied", &feat[..], r, 403),
         ("GET", b"", &feat[..], o, 403),
     ] {
-        assert_eq!(go(m, b, hdrs, c).await.status(), want);
+        assert_eq!(go(m, b, hdrs, c).await.status, want);
     }
     let main_h = [
         (contracts::headers::BRANCH, "main"),
@@ -465,10 +470,7 @@ async fn s3_gateway_sigv4_probes_and_branch_isolation_rbac() -> Result<()> {
         (&feat[..], b"feat-v2"),
     ] {
         let res = go("GET", b"", hdrs, r).await;
-        assert_eq!(
-            (res.status().as_u16(), res.bytes().await.unwrap().as_ref()),
-            (200, want)
-        );
+        assert_eq!((res.status.as_u16(), res.body.as_ref()), (200, want));
     }
     h.shutdown().await
 }

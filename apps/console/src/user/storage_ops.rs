@@ -748,14 +748,15 @@ mod tests {
         assert!(put_presigned.url.contains("X-Amz-SignedHeaders=host"));
         assert!(put_presigned.url.contains("X-Amz-Signature="));
 
-        let client = reqwest::Client::new();
+        let client = transport::http_client::HttpClient::new(Default::default()).unwrap();
         let put_resp = client
-            .put(&put_presigned.url)
-            .body("hello standard sigv4!")
-            .send()
+            .send(
+                transport::http_client::HttpRequest::put(&put_presigned.url)
+                    .body("hello standard sigv4!"),
+            )
             .await
             .unwrap();
-        assert_eq!(put_resp.status().as_u16(), 200);
+        assert_eq!(put_resp.status.as_u16(), 200);
 
         let get_presigned = svc
             .presign_object(
@@ -769,9 +770,12 @@ mod tests {
             )
             .await
             .unwrap();
-        let get_resp = client.get(&get_presigned.url).send().await.unwrap();
-        assert_eq!(get_resp.status().as_u16(), 200);
-        assert_eq!(get_resp.text().await.unwrap(), "hello standard sigv4!");
+        let get_resp = client
+            .send(transport::http_client::HttpRequest::get(&get_presigned.url))
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status.as_u16(), 200);
+        assert_eq!(get_resp.text().unwrap(), "hello standard sigv4!");
 
         // Tampered signature is rejected by live S3 gateway.
         let flipped = if get_presigned.url.ends_with('0') {
@@ -783,8 +787,11 @@ mod tests {
             "{}{flipped}",
             &get_presigned.url[..get_presigned.url.len() - 1]
         );
-        let bad_resp = client.get(&tampered).send().await.unwrap();
-        assert_eq!(bad_resp.status().as_u16(), 403);
+        let bad_resp = client
+            .send(transport::http_client::HttpRequest::get(&tampered))
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status.as_u16(), 403);
 
         // Revoking the issued GJAS STS credential immediately invalidates the presigned URL.
         let parsed = url::Url::parse(&get_presigned.url).unwrap();
@@ -800,8 +807,11 @@ mod tests {
             .revoke(&admin_sess.cookie, &admin_sess.csrf_token, access_key)
             .await
             .unwrap();
-        let revoked_resp = client.get(&get_presigned.url).send().await.unwrap();
-        assert_eq!(revoked_resp.status().as_u16(), 403);
+        let revoked_resp = client
+            .send(transport::http_client::HttpRequest::get(&get_presigned.url))
+            .await
+            .unwrap();
+        assert_eq!(revoked_resp.status.as_u16(), 403);
 
         // Missing bucket returns NotFound before issuing STS credentials.
         let missing = svc
