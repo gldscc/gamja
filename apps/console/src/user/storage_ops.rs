@@ -3,7 +3,7 @@
 
 use crate::{
     router::user::UserHttpAuth,
-    user_ops::{ApiResult, UserApiError, UserOpsService, now_secs, validate_segment},
+    user_ops::{ApiResult, UserApiError, UserOpsService, now_secs},
     user_tables_ops::eval_effective_rules,
 };
 use auth::{
@@ -11,8 +11,14 @@ use auth::{
     sts::{IssueUserStsRequest, UserStsScope},
     user::storage::{Storage, validate_path},
 };
-use contracts::ops::IlmAction;
-use model::{Error, Result};
+use contracts::{
+    ops::IlmAction,
+    validation::{
+        MAX_IDENTIFIER_BYTES, oci_repo, validate_bucket_name, validate_identifier,
+        validate_object_key,
+    },
+};
+use model::Error;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
@@ -337,7 +343,7 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         req: RenameFileRequest,
     ) -> ApiResult<Value> {
-        validate_segment(&req.share, "invalid share identifier")?;
+        validate_identifier(&req.share, MAX_IDENTIFIER_BYTES, "invalid share identifier")?;
         validate_path(&req.path)?;
         validate_path(&req.target)?;
         if req.path.is_empty() || req.target.is_empty() || req.path == req.target {
@@ -399,7 +405,7 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         req: CreateRepositoryRequest,
     ) -> ApiResult<Value> {
-        validate_repo_name(&req.repository)?;
+        oci_repo(&req.repository)?;
         if let Some(range) = &auth.viewer_range {
             if !range.spaces.registry.configured {
                 return Err(Error::NotFound.into());
@@ -446,18 +452,6 @@ fn has_full_bucket_access(auth: &UserHttpAuth, bucket: &str) -> bool {
             .any(|p| p == "*" || p.ends_with(":*") || p.ends_with(&format!("{bucket}/*")))
 }
 
-fn validate_bucket_name(bucket: &str) -> Result<()> {
-    contracts::validation::validate_bucket_label(bucket, "invalid bucket name")
-}
-
-fn validate_object_key(key: &str) -> Result<()> {
-    contracts::validation::object_key(key, "invalid object key")
-}
-
-fn validate_repo_name(repo: &str) -> Result<()> {
-    contracts::validation::oci_repo(repo)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -473,7 +467,9 @@ mod tests {
         ObjectService,
         containers::{Container, Create, Directory, Kind},
     };
-    use model::{ChunkId, DatasetId, FileReference, ObjectCondition, ObjectInfo, ObjectPage};
+    use model::{
+        ChunkId, DatasetId, FileReference, ObjectCondition, ObjectInfo, ObjectPage, Result,
+    };
     use parking_lot::Mutex;
     use std::{
         collections::BTreeMap,

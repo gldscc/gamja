@@ -10,24 +10,9 @@ pub(crate) mod state_store;
 #[cfg(test)]
 pub(crate) mod tests;
 
+pub(crate) use contracts::validation::validate_segment_id;
+use model::Error;
 pub(crate) use model::time::{now_ms, now_secs};
-use model::{Error, Result};
-
-pub(crate) fn validate_segment(val: &str, msg: &'static str) -> Result<()> {
-    if val.is_empty()
-        || val.len() > 128
-        || !val
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        return Err(Error::InvalidArgument(msg.into()));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_segment_id(id: &str) -> Result<()> {
-    validate_segment(id, "invalid resource identifier")
-}
 
 /// Fail-closed error returned by console control-plane backends when no durable
 /// controller or state store is configured; maps to HTTP `503 Service Unavailable`.

@@ -1,16 +1,16 @@
 use super::{OPS_ADMIN_ROLES, OPS_READ_ROLES};
 use crate::{
-    api::{
-        error_response, ok_json, parse_json, parse_optional_json, propose_error_response,
-        require_roles, run_blocking,
-    },
+    api::{error_response, ok_json, propose_error_response, require_roles, run_blocking},
     consensus::ConsensusEngine,
     svc::autorag::AutoRagService,
 };
 use contracts::auto_rag::{AutoRagPolicy, CreateAutoRagPolicyReq};
 use serde::Deserialize;
 use std::sync::Arc;
-use transport::{ControllerHttpRequest, ControllerHttpResponse};
+use transport::{
+    ControllerHttpRequest, ControllerHttpResponse,
+    http_json::{parse_json_body, parse_optional_json_body},
+};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -91,9 +91,9 @@ pub(super) async fn handle_autorag_request(
             if let Err(resp) = require_roles(Some(&peer), OPS_READ_ROLES) {
                 return resp;
             }
-            let body: AutoRagListRequest = match parse_optional_json(&req.body) {
+            let body: AutoRagListRequest = match parse_optional_json_body(&req.body) {
                 Ok(v) => v,
-                Err(resp) => return resp,
+                Err(err) => return error_response(err),
             };
             let consensus = Arc::clone(consensus);
             run_blocking("autorag list worker failed", move || {
@@ -112,9 +112,9 @@ pub(super) async fn handle_autorag_request(
             if let Err(resp) = require_roles(Some(&peer), OPS_ADMIN_ROLES) {
                 return resp;
             }
-            let payload: UpsertAutoRagPayload = match parse_json(&req.body) {
+            let payload: UpsertAutoRagPayload = match parse_json_body(&req.body) {
                 Ok(v) => v,
-                Err(resp) => return resp,
+                Err(err) => return error_response(err),
             };
             let body = payload.into_create_req();
             if let Err(err) = consensus.require_leader() {
@@ -137,9 +137,9 @@ pub(super) async fn handle_autorag_request(
             if let Err(resp) = require_roles(Some(&peer), OPS_ADMIN_ROLES) {
                 return resp;
             }
-            let body: AutoRagDeleteRequest = match parse_json(&req.body) {
+            let body: AutoRagDeleteRequest = match parse_json_body(&req.body) {
                 Ok(v) => v,
-                Err(resp) => return resp,
+                Err(err) => return error_response(err),
             };
             if let Err(err) = consensus.require_leader() {
                 return propose_error_response(err);
@@ -164,9 +164,9 @@ pub(super) async fn handle_autorag_request(
             if let Err(resp) = require_roles(Some(&peer), OPS_READ_ROLES) {
                 return resp;
             }
-            let body: AutoRagDlqListRequest = match parse_optional_json(&req.body) {
+            let body: AutoRagDlqListRequest = match parse_optional_json_body(&req.body) {
                 Ok(v) => v,
-                Err(resp) => return resp,
+                Err(err) => return error_response(err),
             };
             let consensus = Arc::clone(consensus);
             run_blocking("autorag dlq list worker failed", move || {
@@ -185,9 +185,9 @@ pub(super) async fn handle_autorag_request(
             if let Err(resp) = require_roles(Some(&peer), OPS_ADMIN_ROLES) {
                 return resp;
             }
-            let body: AutoRagDlqReplayRequest = match parse_optional_json(&req.body) {
+            let body: AutoRagDlqReplayRequest = match parse_optional_json_body(&req.body) {
                 Ok(v) => v,
-                Err(resp) => return resp,
+                Err(err) => return error_response(err),
             };
             if let Err(err) = consensus.require_leader() {
                 return propose_error_response(err);

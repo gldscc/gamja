@@ -4,9 +4,10 @@ use super::{CreateVolumeSnapshotRequest, StoredVolumeRecord, UserVolumesResponse
 use crate::{
     encode_hex,
     router::user::UserHttpAuth,
-    user_ops::{ApiResult, UserApiError, UserOpsService, now_ms, validate_segment},
+    user_ops::{ApiResult, UserApiError, UserOpsService, now_ms},
     user_tables_ops::eval_effective_rules,
 };
+use contracts::validation::{MAX_IDENTIFIER_BYTES, validate_identifier};
 use model::{Error, Result};
 use serde_json::Value;
 
@@ -30,7 +31,7 @@ impl UserOpsService {
         auth: &UserHttpAuth,
         volume_id: &str,
     ) -> ApiResult<Vec<VolumeSnapshot>> {
-        validate_segment(volume_id, "invalid volume id")?;
+        validate_identifier(volume_id, MAX_IDENTIFIER_BYTES, "invalid volume id")?;
         let rbac = self.is_rbac_configured().await?;
         let vol = self.find_volume(volume_id)?.ok_or(Error::NotFound)?;
         if !can_access_volume(auth, rbac, &vol, "get") {
@@ -45,9 +46,9 @@ impl UserOpsService {
         volume_id: &str,
         req: CreateVolumeSnapshotRequest,
     ) -> ApiResult<VolumeSnapshot> {
-        validate_segment(volume_id, "invalid volume id")?;
+        validate_identifier(volume_id, MAX_IDENTIFIER_BYTES, "invalid volume id")?;
         let snap_name = req.name.trim();
-        validate_segment(snap_name, "invalid snapshot name")?;
+        validate_identifier(snap_name, MAX_IDENTIFIER_BYTES, "invalid snapshot name")?;
         let rbac = self.is_rbac_configured().await?;
         let vol = self.find_volume(volume_id)?.ok_or(Error::NotFound)?;
         if !can_access_volume(auth, rbac, &vol, "snapshot") {
@@ -74,8 +75,8 @@ impl UserOpsService {
         volume_id: &str,
         snap_id: &str,
     ) -> ApiResult<Value> {
-        validate_segment(volume_id, "invalid volume id")?;
-        validate_segment(snap_id, "invalid snapshot id")?;
+        validate_identifier(volume_id, MAX_IDENTIFIER_BYTES, "invalid volume id")?;
+        validate_identifier(snap_id, MAX_IDENTIFIER_BYTES, "invalid snapshot id")?;
         let rbac = self.is_rbac_configured().await?;
         let mut vol = self.find_volume(volume_id)?.ok_or(Error::NotFound)?;
         if !can_access_volume(auth, rbac, &vol, "restore") {

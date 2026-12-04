@@ -63,41 +63,17 @@ const fn default_worm_retain_secs() -> u64 {
 
 /// Validate a shield identifier (`1..=MAX_SHIELD_ID_BYTES`, non-`.`/`..`, ASCII `[A-Za-z0-9._-:/]`).
 pub fn validate_identifier(value: &str, err: &'static str) -> Result<()> {
-    if value.is_empty()
-        || value.len() > MAX_SHIELD_ID_BYTES
-        || value == "."
-        || value == ".."
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
-    {
-        return Err(Error::InvalidArgument(err.into()));
-    }
-    Ok(())
+    crate::validation::validate_identifier_with(value, 1, MAX_SHIELD_ID_BYTES, b":/", err)
 }
 
 /// Validate a path-safe shield identifier (`1..=MAX_SHIELD_ID_BYTES`, non-`.`/`..`, ASCII `[A-Za-z0-9._-]`).
 pub fn validate_path_safe_id(value: &str, err: &'static str) -> Result<()> {
-    if value.is_empty()
-        || value.len() > MAX_SHIELD_ID_BYTES
-        || value == "."
-        || value == ".."
-        || !value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(Error::InvalidArgument(err.into()));
-    }
-    Ok(())
+    crate::validation::validate_identifier(value, MAX_SHIELD_ID_BYTES, err)
 }
 
 /// Validate non-empty printable text bounded to `max_bytes` without control characters.
 pub fn validate_non_empty_text(value: &str, max_bytes: usize, err: &'static str) -> Result<()> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() || value.len() > max_bytes || value.chars().any(char::is_control) {
-        return Err(Error::InvalidArgument(err.into()));
-    }
-    Ok(())
+    crate::validation::non_empty_trimmed_text(value, max_bytes, err)
 }
 
 /// Configurable policy governing zero-ms ransomware burst detection and automated defense.

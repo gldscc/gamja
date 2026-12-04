@@ -116,8 +116,8 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
             name: v.name,
             vector_attr: v.vector_attr,
             dimension: v.dimension,
-            metric: parse_distance_metric(&v.metric)?,
-            quantization: parse_quantization(&v.quantization)?,
+            metric: v.metric.parse::<DistanceMetric>()?,
+            quantization: v.quantization.parse::<QuantizationKind>()?,
             nlist,
         });
     }
@@ -188,7 +188,7 @@ pub(crate) fn build_schema_from_req(req: CreateUserTableRequest) -> Result<Table
         };
         let compression = match mv.compression.as_deref() {
             None => QuantizationKind::RaBitQ4,
-            Some(c) => parse_quantization(c)?,
+            Some(c) => c.parse::<QuantizationKind>()?,
         };
         multi_vector_indexes.push(MultiVectorIndexSpec {
             name: mv.name,
@@ -236,27 +236,6 @@ fn parse_attr_type(kind: &str) -> Result<AttributeType> {
         "B" | "BINARY" => Ok(AttributeType::Binary),
         _ => Err(Error::InvalidArgument(
             "key attribute kind must be 'S', 'N', or 'B'".into(),
-        )),
-    }
-}
-
-fn parse_distance_metric(raw: &str) -> Result<DistanceMetric> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "cosine" => Ok(DistanceMetric::Cosine),
-        "l2" => Ok(DistanceMetric::L2),
-        "dot" => Ok(DistanceMetric::Dot),
-        _ => Err(Error::InvalidArgument("unsupported distance metric".into())),
-    }
-}
-
-fn parse_quantization(raw: &str) -> Result<QuantizationKind> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "rabitq4" => Ok(QuantizationKind::RaBitQ4),
-        "f32" | "float32" => Ok(QuantizationKind::Float32),
-        "f16" | "float16" => Ok(QuantizationKind::Float16),
-        "int8" | "int8scalar" => Ok(QuantizationKind::Int8Scalar),
-        _ => Err(Error::InvalidArgument(
-            "unsupported vector quantization".into(),
         )),
     }
 }

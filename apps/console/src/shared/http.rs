@@ -5,9 +5,12 @@ use http::{HeaderName, HeaderValue, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use model::{Error, Result};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use std::collections::BTreeMap;
 use transport::http_json;
+pub(crate) use transport::http_json::{
+    parse_json_body as parse_json, parse_optional_json_body as parse_optional_json,
+};
 
 pub(crate) type BoxBody = http_json::BoxHttpBody;
 
@@ -16,18 +19,6 @@ const CSP_HEADER: &str = "default-src 'none'; script-src 'self'; style-src 'self
 
 pub(crate) async fn read_json_body(req: Request<Incoming>) -> Result<Bytes> {
     http_json::read_bounded_body(req.into_body(), MAX_JSON_BODY).await
-}
-
-pub(crate) fn parse_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    http_json::parse_json_body(bytes)
-}
-
-pub(crate) fn parse_optional_json<T: DeserializeOwned + Default>(bytes: &[u8]) -> Result<T> {
-    if bytes.iter().all(u8::is_ascii_whitespace) {
-        http_json::parse_optional_json_body(&[])
-    } else {
-        http_json::parse_json_body(bytes)
-    }
 }
 
 pub(crate) fn to_val<T: Serialize>(v: T) -> Result<serde_json::Value> {

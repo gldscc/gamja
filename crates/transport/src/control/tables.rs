@@ -3,7 +3,7 @@
 use crate::control::ControllerClient;
 use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, MAX_PARTITIONS_PER_TABLE, PartitionDirectorySnapshot,
-    PartitionId, PartitionRange, TableId, TableName, TableSchema,
+    PartitionId, PartitionRange, TableId, TableName, TableSchema, validate_table_selector,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -229,21 +229,6 @@ pub struct SplitPartitionReply {
     pub lower_partition: PartitionRange,
     pub upper_partition: PartitionRange,
     pub directory: PartitionDirectorySnapshot,
-}
-
-fn validate_table_selector(table_id: Option<TableId>, table_name: Option<&str>) -> Result<()> {
-    if table_id.is_none() && table_name.is_none() {
-        return Err(Error::InvalidArgument(
-            "table request requires table_id or table_name".into(),
-        ));
-    }
-    if let Some(id) = table_id {
-        id.validate()?;
-    }
-    if let Some(name) = table_name {
-        TableName::validate_str(name)?;
-    }
-    Ok(())
 }
 
 impl ControllerClient {

@@ -2,9 +2,7 @@
 
 use crate::{
     ArgCursor,
-    branch::http::{
-        BackendFlags, ProjectionBackend, console_get, console_post, encode_query_component,
-    },
+    branch::http::{BackendFlags, CliTarget, encode_query_component},
     output::OutputFormat,
     remote::ConnectionFlags,
     text,
@@ -142,22 +140,8 @@ fn cmd_create(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
         format
     };
     match bf.open_projection_backend()? {
-        ProjectionBackend::Local(store) => out_fmt.present(&store.create_projection(&req)?),
-        ProjectionBackend::Console {
-            origin,
-            prefix,
-            cookie,
-            csrf,
-        } => {
-            let val = console_post(
-                &origin,
-                &format!("{prefix}/create"),
-                cookie.as_deref(),
-                csrf.as_deref(),
-                &req,
-            )?;
-            out_fmt.present(&val)
-        }
+        CliTarget::Local(store) => out_fmt.present(&store.create_projection(&req)?),
+        CliTarget::Console(ep) => out_fmt.present(&ep.post("/create", &req)?),
     }
 }
 
@@ -186,25 +170,19 @@ fn cmd_list(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -> 
         format
     };
     match bf.open_projection_backend()? {
-        ProjectionBackend::Local(store) => {
+        CliTarget::Local(store) => {
             let mut list = store.list_projections()?;
             if let Some(kind) = source_kind.as_deref() {
                 list.retain(|p| p.source.kind_str() == kind);
             }
             out_fmt.present(&json!({ "projections": list }))
         }
-        ProjectionBackend::Console {
-            origin,
-            prefix,
-            cookie,
-            csrf,
-        } => {
-            let path = match &source_kind {
-                Some(kind) => format!("{prefix}?source_kind={}", encode_query_component(kind)),
-                None => prefix.to_owned(),
+        CliTarget::Console(ep) => {
+            let suffix = match &source_kind {
+                Some(kind) => format!("?source_kind={}", encode_query_component(kind)),
+                None => String::new(),
             };
-            let val = console_get(&origin, &path, cookie.as_deref(), csrf.as_deref())?;
-            out_fmt.present(&val)
+            out_fmt.present(&ep.get(&suffix)?)
         }
     }
 }
@@ -241,27 +219,15 @@ fn cmd_delete(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) -
         format
     };
     match bf.open_projection_backend()? {
-        ProjectionBackend::Local(store) => {
+        CliTarget::Local(store) => {
             store.delete_projection(&req)?;
             out_fmt.present(&json!({
                 "deleted": true,
                 "projection_id": projection_id,
             }))
         }
-        ProjectionBackend::Console {
-            origin,
-            prefix,
-            cookie,
-            csrf,
-        } => {
-            let val = console_post(
-                &origin,
-                &format!("{prefix}/{}/delete", projection_id.as_str()),
-                cookie.as_deref(),
-                csrf.as_deref(),
-                &json!({}),
-            )?;
-            out_fmt.present(&val)
+        CliTarget::Console(ep) => {
+            out_fmt.present(&ep.post(&format!("/{}/delete", projection_id.as_str()), &json!({}))?)
         }
     }
 }

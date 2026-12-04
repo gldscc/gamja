@@ -4,7 +4,6 @@ use crate::error::DynamoError;
 use bytes::Bytes;
 use http::{HeaderMap, Method};
 use hyper::body::Incoming;
-use serde_json::Value;
 use std::sync::Arc;
 
 /// Parsed HTTP endpoint route supported by `gamja-gw-table`.
@@ -102,10 +101,4 @@ pub(super) fn extract_amz_target(headers: &HeaderMap) -> Result<Arc<str>, Dynamo
         .and_then(|v| v.to_str().ok())
         .map(Arc::from)
         .ok_or_else(|| DynamoError::validation("missing X-Amz-Target header"))
-}
-
-/// Parse a JSON request body from raw HTTP payload bytes.
-pub(super) fn parse_json_body(body_bytes: &[u8]) -> Result<Value, DynamoError> {
-    transport::parse_json_body(body_bytes)
-        .map_err(|_| DynamoError::validation("invalid JSON request body"))
 }

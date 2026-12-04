@@ -6,7 +6,7 @@ use contracts::{
     controller::{AdminOpReply, AuditListRequest},
     table::{
         CompactVectorsReq, MAX_BOUNDARY_BYTES, PartitionDirectoryPort, PartitionId, TableId,
-        TableName, VectorSearchPort,
+        TableName, VectorSearchPort, validate_table_selector_str,
     },
 };
 use model::{Error, Result};
@@ -18,7 +18,7 @@ pub(crate) fn validate_split_args(
     split_key_hex: Option<&str>,
     expected_epoch: Option<u64>,
 ) -> Result<()> {
-    validate_table_selector(table)?;
+    validate_table_selector_str(table)?;
     PartitionId(partition_id).validate()?;
     if let Some(hex) = split_key_hex {
         let _ = decode_variable_hex(hex)?;
@@ -36,27 +36,12 @@ pub(crate) fn validate_compact_args(
     index_name: &str,
     partition_id: Option<u64>,
 ) -> Result<()> {
-    validate_table_selector(table)?;
+    validate_table_selector_str(table)?;
     TableName::validate_str(index_name)?;
     if let Some(pid) = partition_id {
         PartitionId(pid).validate()?;
     }
     Ok(())
-}
-
-fn validate_table_selector(table: &str) -> Result<()> {
-    let trimmed = table.trim();
-    if trimmed.is_empty() {
-        return Err(Error::InvalidArgument(
-            "table selector must be non-empty".into(),
-        ));
-    }
-    if let Ok(id) = trimmed.parse::<u64>()
-        && id > 0
-    {
-        return Ok(());
-    }
-    TableName::validate_str(trimmed)
 }
 
 fn decode_variable_hex(input: &str) -> Result<Vec<u8>> {

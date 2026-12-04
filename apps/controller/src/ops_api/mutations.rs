@@ -1,5 +1,5 @@
 use crate::{
-    api::{GuardedMutation, error_response, parse_optional_json, run_guarded_op},
+    api::{GuardedMutation, error_response, run_guarded_op},
     consensus::ConsensusEngine,
     store::{ControllerCommand, RotateScimTokenCmd, StoredExternalAuthConfig},
 };
@@ -22,7 +22,7 @@ struct SseStreamRequest {
 }
 
 fn parse_sse_request(body: &[u8]) -> std::result::Result<SseStreamRequest, ControllerHttpResponse> {
-    parse_optional_json(body)
+    transport::http_json::parse_optional_json_body(body).map_err(error_response)
 }
 
 pub(super) async fn handle_events_sse(

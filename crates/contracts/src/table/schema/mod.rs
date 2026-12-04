@@ -11,6 +11,7 @@ pub use identifiers::{
     MAX_MULTIVEC_IDX, MAX_PARTITIONS_PER_TABLE, MAX_PAYLOAD_IDX, MAX_PROJECTION_ATTRS,
     MAX_SCHEMA_ATTR_NAME_BYTES, MAX_SPARSE_IDX, MAX_TABLE_NAME_BYTES, MAX_VECTOR_DIMENSION,
     MAX_VECTOR_IDX, MAX_VECTOR_NLIST, MIN_TABLE_NAME_BYTES, TableId, TableName,
+    validate_table_selector, validate_table_selector_str,
 };
 pub(crate) use identifiers::{validate_dynamo_identifier, validate_schema_attr_name};
 pub use indexes::{

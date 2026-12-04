@@ -41,13 +41,13 @@ pub(in crate::table_cmd) fn parse_dense_spec(raw: &str) -> Result<VectorIndexSpe
     let metric = parts
         .get(3)
         .copied()
-        .map(parse_metric)
+        .map(str::parse::<DistanceMetric>)
         .transpose()?
         .unwrap_or(DistanceMetric::Cosine);
     let quantization = parts
         .get(4)
         .copied()
-        .map(parse_quant)
+        .map(str::parse::<QuantizationKind>)
         .transpose()?
         .unwrap_or(QuantizationKind::Int8Scalar);
     let nlist = parts
@@ -174,13 +174,13 @@ pub(in crate::table_cmd) fn parse_multivec_spec(raw: &str) -> Result<MultiVector
     let metric = parts
         .get(3)
         .copied()
-        .map(parse_metric)
+        .map(str::parse::<DistanceMetric>)
         .transpose()?
         .unwrap_or(DistanceMetric::Dot);
     let compression = parts
         .get(4)
         .copied()
-        .map(parse_quant)
+        .map(str::parse::<QuantizationKind>)
         .transpose()?
         .unwrap_or(QuantizationKind::RaBitQ4);
     Ok(MultiVectorIndexSpec {
@@ -190,27 +190,4 @@ pub(in crate::table_cmd) fn parse_multivec_spec(raw: &str) -> Result<MultiVector
         metric,
         compression,
     })
-}
-
-fn parse_metric(raw: &str) -> Result<DistanceMetric> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "cosine" => Ok(DistanceMetric::Cosine),
-        "dot" => Ok(DistanceMetric::Dot),
-        "l2" => Ok(DistanceMetric::L2),
-        _ => Err(Error::InvalidArgument(
-            "invalid metric (expected cosine, dot, or l2)".into(),
-        )),
-    }
-}
-
-fn parse_quant(raw: &str) -> Result<QuantizationKind> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "float32" | "exactf32" | "f32" => Ok(QuantizationKind::Float32),
-        "float16" | "f16" => Ok(QuantizationKind::Float16),
-        "int8" | "int8scalar" => Ok(QuantizationKind::Int8Scalar),
-        "rabitq4" => Ok(QuantizationKind::RaBitQ4),
-        _ => Err(Error::InvalidArgument(
-            "invalid quantization/compression (expected float32, float16, int8, or rabitq4)".into(),
-        )),
-    }
 }

@@ -81,6 +81,7 @@ pub use schema::{
     MAX_VECTOR_DIMENSION, MAX_VECTOR_IDX, MAX_VECTOR_NLIST, MIN_TABLE_NAME_BYTES,
     MultiVectorIndexSpec, PayloadFieldType, PayloadIndexSpec, Projection, ProvisionedThroughput,
     QuantizationKind, SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableId, TableName,
-    TableSchema, TtlSpec, VectorCompression, VectorIndexSpec,
+    TableSchema, TtlSpec, VectorCompression, VectorIndexSpec, validate_table_selector,
+    validate_table_selector_str,
 };
 pub use telemetry::TableTelemetrySummary;

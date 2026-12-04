@@ -51,9 +51,9 @@ pub fn parse_json_body<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
         .map_err(|_| Error::InvalidArgument("invalid JSON request body".into()))
 }
 
-/// Parse an optional JSON request body, returning `T::default()` when the body is empty.
+/// Parse an optional JSON request body, returning `T::default()` when the body is empty or ASCII whitespace.
 pub fn parse_optional_json_body<T: DeserializeOwned + Default>(bytes: &[u8]) -> Result<T> {
-    if bytes.is_empty() {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
         Ok(T::default())
     } else {
         parse_json_body(bytes)
@@ -314,6 +314,8 @@ mod tests {
     fn parse_optional_json_body_defaults_on_empty_and_parses_non_empty() {
         let empty: SamplePayload = parse_optional_json_body(b"").unwrap();
         assert_eq!(empty, SamplePayload::default());
+        let ws: SamplePayload = parse_optional_json_body(b" \t\r\n ").unwrap();
+        assert_eq!(ws, SamplePayload::default());
 
         let parsed: SamplePayload =
             parse_optional_json_body(br#"{"name":"opt","count":2}"#).unwrap();

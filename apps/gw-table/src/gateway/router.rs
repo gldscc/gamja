@@ -1,8 +1,7 @@
 //! HTTP routing, SigV4/IAM authorization, and blocking task dispatch for `gamja-gw-table`.
 
 use super::validate::{
-    RestVectorKind, RouteKind, collect_limited_body, extract_amz_target, parse_json_body,
-    parse_route,
+    RestVectorKind, RouteKind, collect_limited_body, extract_amz_target, parse_route,
 };
 use crate::{
     admission::TableAdmissionController,
@@ -137,9 +136,14 @@ impl GatewayApp {
             Ok(t) => t,
             Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
         };
-        let json_body = match parse_json_body(body_bytes) {
+        let json_body: Value = match transport::parse_json_body(body_bytes) {
             Ok(v) => v,
-            Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
+            Err(err) => {
+                return DynamoErrorMapper::to_http_response(
+                    &DynamoErrorMapper::from_model_error(err),
+                    req_id,
+                );
+            }
         };
         let auth_meta = match inspect_target_auth(&target, &json_body) {
             Ok(m) => m,
@@ -197,9 +201,14 @@ impl GatewayApp {
             kind,
             req_id,
         } = req;
-        let json_body = match parse_json_body(body_bytes) {
+        let json_body: Value = match transport::parse_json_body(body_bytes) {
             Ok(v) => v,
-            Err(err) => return DynamoErrorMapper::to_http_response(&err, req_id),
+            Err(err) => {
+                return DynamoErrorMapper::to_http_response(
+                    &DynamoErrorMapper::from_model_error(err),
+                    req_id,
+                );
+            }
         };
         let iam_action = kind.iam_action();
         let table_name = match kind.path_table_name() {

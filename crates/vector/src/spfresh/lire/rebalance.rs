@@ -10,7 +10,6 @@ use super::{LireOutcome, PostingStorage, VectorUpsert};
 use crate::{
     DistanceMetric, Error, KmeansConfig, Result,
     kmeans::train_kmeans,
-    simd,
     spfresh::{
         CentroidDirectory, DirEntry, PostingListId, VectorRecordId,
         list::{PostingList, PostingListAppendScratch},
@@ -136,7 +135,7 @@ impl LireState {
             let inv = 1.0 / (upserts.len() as f64);
             let mut c: Vec<f32> = mean.into_iter().map(|s| (s * inv) as f32).collect();
             if self.dir.config.metric == DistanceMetric::Cosine {
-                normalize_in_place(&mut c);
+                crate::normalize_l2_in_place(&mut c);
             }
             c
         } else {
@@ -250,19 +249,9 @@ pub(super) fn mean_centroid(
     };
     let mut out: Vec<f32> = acc.into_iter().map(|s| (s * inv) as f32).collect();
     if metric == DistanceMetric::Cosine {
-        normalize_in_place(&mut out);
+        crate::normalize_l2_in_place(&mut out);
     }
     out
-}
-
-fn normalize_in_place(v: &mut [f32]) {
-    let norm = simd::dot_f32(v, v).sqrt();
-    if norm > 0.0 && norm.is_finite() {
-        let inv = 1.0 / norm;
-        for x in v.iter_mut() {
-            *x *= inv;
-        }
-    }
 }
 
 pub(super) fn verify_no_duplicate_live_ids(

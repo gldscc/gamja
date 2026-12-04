@@ -1,8 +1,7 @@
 use super::{OPS_ADMIN_ROLES, OPS_READ_ROLES};
 use crate::{
     api::{
-        error_json, error_response, ok_json, parse_json, propose_error_response, require_roles,
-        run_blocking,
+        error_json, error_response, ok_json, propose_error_response, require_roles, run_blocking,
     },
     consensus::ConsensusEngine,
     svc::shield::ShieldService,
@@ -167,9 +166,9 @@ where
         Ok(peer) => peer,
         Err(resp) => return resp,
     };
-    let body: Req = match parse_json(&req.body) {
+    let body: Req = match transport::http_json::parse_json_body(&req.body) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(err) => return error_response(err),
     };
     if let Err(err) = validate(&body) {
         return error_response(err);

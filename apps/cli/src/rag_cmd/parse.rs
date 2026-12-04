@@ -5,7 +5,7 @@ use crate::{
 };
 use contracts::auto_rag::{
     CreateAutoRagPolicyReq, DEFAULT_CHUNK_TOKENS, DEFAULT_MAX_BYTES, DEFAULT_OVERLAP,
-    EmbedEndpointConfig, MAX_AUTO_RAG_ID_BYTES,
+    EmbedEndpointConfig, validate_policy_id,
 };
 use model::{Error, Result};
 use std::ffi::OsString;
@@ -279,18 +279,4 @@ fn parse_id_command(
         format,
         action,
     })
-}
-
-fn validate_policy_id(id: &str) -> Result<()> {
-    if id.is_empty()
-        || id.len() > MAX_AUTO_RAG_ID_BYTES
-        || id == "."
-        || id == ".."
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(Error::InvalidArgument("invalid Auto-RAG policy_id".into()));
-    }
-    Ok(())
 }

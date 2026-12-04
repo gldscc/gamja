@@ -6,6 +6,7 @@ use super::identifiers::{
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::str::FromStr;
 
 /// Similarity metric used for approximate and exact vector ranking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -15,6 +16,21 @@ pub enum DistanceMetric {
     L2,
 }
 
+impl FromStr for DistanceMetric {
+    type Err = Error;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cosine" => Ok(Self::Cosine),
+            "dot" => Ok(Self::Dot),
+            "l2" | "euclidean" => Ok(Self::L2),
+            _ => Err(Error::InvalidArgument(
+                format!("unsupported distance metric '{raw}'").into(),
+            )),
+        }
+    }
+}
+
 /// Vector quantization representation stored inside IVF posting lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum QuantizationKind {
@@ -22,6 +38,22 @@ pub enum QuantizationKind {
     Float16,
     Int8Scalar,
     RaBitQ4,
+}
+
+impl FromStr for QuantizationKind {
+    type Err = Error;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "float32" | "exactf32" | "f32" => Ok(Self::Float32),
+            "float16" | "f16" => Ok(Self::Float16),
+            "int8" | "int8scalar" | "int8_scalar" => Ok(Self::Int8Scalar),
+            "rabitq4" | "rabitq" => Ok(Self::RaBitQ4),
+            _ => Err(Error::InvalidArgument(
+                format!("unsupported vector quantization '{raw}'").into(),
+            )),
+        }
+    }
 }
 
 /// Compression mode alias used by dense and multi-vector index specifications.
@@ -162,5 +194,54 @@ impl VectorIndexSpec {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distance_metric_and_quantization_from_str_cover_all_aliases() {
+        assert_eq!(
+            "cosine".parse::<DistanceMetric>().unwrap(),
+            DistanceMetric::Cosine
+        );
+        assert_eq!(
+            " COSINE ".parse::<DistanceMetric>().unwrap(),
+            DistanceMetric::Cosine
+        );
+        assert_eq!(
+            "dot".parse::<DistanceMetric>().unwrap(),
+            DistanceMetric::Dot
+        );
+        assert_eq!("L2".parse::<DistanceMetric>().unwrap(), DistanceMetric::L2);
+        assert_eq!(
+            "Euclidean".parse::<DistanceMetric>().unwrap(),
+            DistanceMetric::L2
+        );
+        assert!(matches!(
+            "manhattan".parse::<DistanceMetric>(),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        for (raw, expected) in [
+            ("float32", QuantizationKind::Float32),
+            ("exactf32", QuantizationKind::Float32),
+            ("F32", QuantizationKind::Float32),
+            ("float16", QuantizationKind::Float16),
+            ("f16", QuantizationKind::Float16),
+            ("int8", QuantizationKind::Int8Scalar),
+            ("int8scalar", QuantizationKind::Int8Scalar),
+            ("INT8_SCALAR", QuantizationKind::Int8Scalar),
+            ("rabitq4", QuantizationKind::RaBitQ4),
+            ("RABITQ", QuantizationKind::RaBitQ4),
+        ] {
+            assert_eq!(raw.parse::<QuantizationKind>().unwrap(), expected, "{raw}");
+        }
+        assert!(matches!(
+            "pq8".parse::<QuantizationKind>(),
+            Err(Error::InvalidArgument(_))
+        ));
     }
 }

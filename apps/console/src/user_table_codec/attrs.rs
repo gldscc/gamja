@@ -1,8 +1,9 @@
 //! JSON <-> `AttributeValue` / `TableKey` / `Item` conversion for User Tables.
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use contracts::table::{
-    AttributeType, AttributeValue, Item, KeyScalar, KeySchema, TableKey, TableSchema,
+use contracts::{
+    table::{AttributeType, AttributeValue, Item, KeyScalar, KeySchema, TableKey, TableSchema},
+    validation::parse_f32_json_array,
 };
 use model::{Error, Result};
 use serde::Deserialize as _;
@@ -143,28 +144,18 @@ fn json_array_to_attr(
             let row_arr = row.as_array().ok_or(Error::InvalidArgument(
                 "MV attribute must be 2D array".into(),
             ))?;
-            tokens.push(parse_f32_vec(row_arr)?);
+            tokens.push(parse_f32_json_array(row_arr)?);
         }
         return Ok(AttributeValue::MultiVector(tokens));
     }
     if is_vector_attr {
-        return Ok(AttributeValue::V(parse_f32_vec(arr)?));
+        return Ok(AttributeValue::V(parse_f32_json_array(arr)?));
     }
     let list = arr
         .iter()
         .map(|elem| json_to_attr(elem, None, false, false))
         .collect::<Result<Vec<_>>>()?;
     Ok(AttributeValue::L(list))
-}
-
-fn parse_f32_vec(arr: &[Value]) -> Result<Vec<f32>> {
-    arr.iter()
-        .map(|x| {
-            x.as_f64().map(|f| f as f32).ok_or(Error::InvalidArgument(
-                "vector elements must be numbers".into(),
-            ))
-        })
-        .collect()
 }
 
 pub(crate) fn item_to_json(item: Item) -> Value {

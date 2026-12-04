@@ -1,8 +1,7 @@
 use super::{OPS_ADMIN_ROLES, OPS_READ_ROLES};
 use crate::{
     api::{
-        error_response, ok_json, ok_json_arcs, parse_json, parse_optional_json,
-        propose_error_response, require_roles, run_blocking,
+        error_response, ok_json, ok_json_arcs, propose_error_response, require_roles, run_blocking,
     },
     consensus::ConsensusEngine,
     svc::branch::BranchService,
@@ -17,7 +16,10 @@ use contracts::{
 use pki::PeerPrincipal;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::sync::Arc;
-use transport::{ControllerHttpRequest, ControllerHttpResponse};
+use transport::{
+    ControllerHttpRequest, ControllerHttpResponse,
+    http_json::{parse_json_body, parse_optional_json_body},
+};
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,7 +64,7 @@ async fn handle_list_branches(
     dispatch_read(
         consensus,
         req,
-        parse_optional_json::<BranchListRequest>,
+        parse_optional_json_body::<BranchListRequest>,
         "branch list worker failed",
         |svc, body| match svc.list_branches_arc(body.scope.as_ref()) {
             Ok(branches) => ok_json_arcs(&branches),
@@ -79,7 +81,7 @@ async fn handle_get_branch(
     dispatch_read(
         consensus,
         req,
-        parse_json::<BranchGetRequest>,
+        parse_json_body::<BranchGetRequest>,
         "branch get worker failed",
         |svc, body| match svc.get_branch_arc(&body.branch_id) {
             Ok(branch) => ok_json(&*branch),
@@ -109,7 +111,7 @@ async fn handle_diff_branches(
     dispatch_read(
         consensus,
         req,
-        parse_json::<DiffBranchReq>,
+        parse_json_body::<DiffBranchReq>,
         "branch diff worker failed",
         |svc, body| map_branch_result(svc.diff_branches(&body)),
     )
@@ -155,7 +157,7 @@ async fn handle_resolve_as_of(
     dispatch_read(
         consensus,
         req,
-        parse_json::<ResolveAsOfRequest>,
+        parse_json_body::<ResolveAsOfRequest>,
         "branch resolve-as-of worker failed",
         |svc, body| match svc.resolve_as_of(body.as_of) {
             Ok(generation) => ok_json(&serde_json::json!({ "generation": generation })),
@@ -185,7 +187,7 @@ async fn dispatch_read<Req, P, F>(
 ) -> ControllerHttpResponse
 where
     Req: Send + 'static,
-    P: FnOnce(&[u8]) -> Result<Req, ControllerHttpResponse>,
+    P: FnOnce(&[u8]) -> model::Result<Req>,
     F: FnOnce(&BranchService<'_>, Req) -> ControllerHttpResponse + Send + 'static,
 {
     let peer = match authenticate_peer(&req, OPS_READ_ROLES) {
@@ -194,7 +196,7 @@ where
     };
     let body = match parse(&req.body) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(err) => return error_response(err),
     };
     run_branch_service(consensus, peer, worker_label, move |svc| op(svc, body)).await
 }
@@ -213,9 +215,9 @@ where
         Ok(peer) => peer,
         Err(resp) => return resp,
     };
-    let body: Req = match parse_json(&req.body) {
+    let body: Req = match parse_json_body(&req.body) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(err) => return error_response(err),
     };
     if let Err(err) = consensus.require_leader() {
         return propose_error_response(err);
@@ -289,12 +291,14 @@ mod tests {
             PeerRole::Agent
         );
 
-        let empty_list: BranchListRequest = parse_optional_json(b"").unwrap();
+        let empty_list: BranchListRequest = parse_optional_json_body(b"").unwrap();
         assert!(empty_list.scope.is_none());
         assert_eq!(
-            parse_json::<BranchGetRequest>(br#"{"branch_id":"exp/a","extra":1}"#)
-                .unwrap_err()
-                .status,
+            error_response(
+                parse_json_body::<BranchGetRequest>(br#"{"branch_id":"exp/a","extra":1}"#)
+                    .unwrap_err()
+            )
+            .status,
             400
         );
     }

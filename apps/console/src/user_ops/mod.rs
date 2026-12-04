@@ -6,7 +6,7 @@ mod sts;
 mod tables;
 
 pub use crate::shared::error_mapper::{ApiResult, UserApiError};
-pub(crate) use crate::shared::{now_ms, now_secs, validate_segment};
+pub(crate) use crate::shared::{now_ms, now_secs};
 pub use crate::user::storage_ops::{
     CopyObjectRequest, CreateRepositoryRequest, PresignObjectRequest, RenameFileRequest,
 };

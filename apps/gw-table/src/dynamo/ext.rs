@@ -1,10 +1,10 @@
 //! Sparse, Payload, and Multi-Vector index DDL codecs for `CreateTable` and `TableDescription`.
 
-use super::schema::{first_str, parse_distance_metric, parse_quantization};
-use crate::error::DynamoError;
+use super::schema::first_str;
+use crate::error::{DynamoError, DynamoErrorMapper};
 use contracts::table::{
-    AttributeType, MultiVectorIndexSpec, PayloadFieldType, PayloadIndexSpec, Projection,
-    SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableSchema,
+    AttributeType, DistanceMetric, MultiVectorIndexSpec, PayloadFieldType, PayloadIndexSpec,
+    Projection, QuantizationKind, SparseIndexSpec, SparseMetric, SparseTokenizerMode, TableSchema,
 };
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -156,11 +156,20 @@ pub(super) fn decode_multi_vector_index(val: &Value) -> Result<MultiVectorIndexS
         .ok_or_else(|| DynamoError::validation("MultiVectorIndex requires Dimensions"))?;
     let dimensions = u16::try_from(dim_u64)
         .map_err(|_| DynamoError::validation("MultiVectorIndex Dimensions exceeds u16"))?;
-    let metric = parse_distance_metric(first_str(obj, &["DistanceMetric", "metric"]))?;
-    let compression = parse_quantization(first_str(
-        obj,
-        &["Compression", "Quantization", "compression"],
-    ))?;
+    let metric = first_str(obj, &["DistanceMetric", "metric"])
+        .map(|s| {
+            s.parse::<DistanceMetric>()
+                .map_err(DynamoErrorMapper::from_model_error)
+        })
+        .transpose()?
+        .unwrap_or(DistanceMetric::Cosine);
+    let compression = first_str(obj, &["Compression", "Quantization", "compression"])
+        .map(|s| {
+            s.parse::<QuantizationKind>()
+                .map_err(DynamoErrorMapper::from_model_error)
+        })
+        .transpose()?
+        .unwrap_or(QuantizationKind::Float32);
     Ok(MultiVectorIndexSpec {
         name: name.to_owned(),
         attribute: attribute.to_owned(),

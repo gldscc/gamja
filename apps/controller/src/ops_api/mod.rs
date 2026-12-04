@@ -9,8 +9,8 @@ mod shield;
 
 use crate::{
     api::{
-        dispatch_with_roles, error_json, error_response, ok_json, ok_json_arcs, parse_json,
-        parse_optional_json, propose_error_response, require_roles, run_blocking,
+        dispatch_with_roles, error_json, error_response, ok_json, ok_json_arcs,
+        propose_error_response, require_roles, run_blocking,
     },
     consensus::ConsensusEngine,
     ops_telemetry,
@@ -134,10 +134,11 @@ async fn handle_events_routes(
             if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
                 return resp;
             }
-            let body: OutboxListRequest = match parse_optional_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
+            let body: OutboxListRequest =
+                match transport::http_json::parse_optional_json_body(&req.body) {
+                    Ok(v) => v,
+                    Err(err) => return error_response(err),
+                };
             if let Err(err) = body.validate() {
                 return error_response(err);
             }
@@ -156,10 +157,11 @@ async fn handle_events_routes(
             if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
                 return resp;
             }
-            let body: OutboxReplayRequest = match parse_optional_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
+            let body: OutboxReplayRequest =
+                match transport::http_json::parse_optional_json_body(&req.body) {
+                    Ok(v) => v,
+                    Err(err) => return error_response(err),
+                };
             if let Err(err) = body.validate() {
                 return error_response(err);
             }
@@ -247,9 +249,10 @@ async fn handle_hooks_routes(
             if let Err(err) = consensus.require_leader() {
                 return propose_error_response(err);
             }
-            let body: HookDlqReplayRequest = match parse_json(&req.body) {
+            let body: HookDlqReplayRequest = match transport::http_json::parse_json_body(&req.body)
+            {
                 Ok(v) => v,
-                Err(resp) => return resp,
+                Err(err) => return error_response(err),
             };
             if let Err(err) = body.validate() {
                 return error_response(err);
@@ -271,9 +274,9 @@ async fn handle_hooks_routes(
             if let Err(err) = consensus.require_leader() {
                 return propose_error_response(err);
             }
-            let body: HookTestRequest = match parse_json(&req.body) {
+            let body: HookTestRequest = match transport::http_json::parse_json_body(&req.body) {
                 Ok(v) => v,
-                Err(resp) => return resp,
+                Err(err) => return error_response(err),
             };
             let check = HookIdRequest {
                 hook_id: body.hook_id.clone(),
@@ -305,10 +308,11 @@ async fn handle_ops_diagnostics_routes(
             if let Err(resp) = require_roles(req.peer.as_ref(), OPS_READ_ROLES) {
                 return resp;
             }
-            let body: TelemetryQueryRequest = match parse_optional_json(&req.body) {
-                Ok(v) => v,
-                Err(resp) => return resp,
-            };
+            let body: TelemetryQueryRequest =
+                match transport::http_json::parse_optional_json_body(&req.body) {
+                    Ok(v) => v,
+                    Err(err) => return error_response(err),
+                };
             if let Err(err) = consensus.require_readable_quorum() {
                 return propose_error_response(err);
             }
@@ -358,9 +362,10 @@ async fn handle_ops_diagnostics_routes(
             if let Err(resp) = require_roles(req.peer.as_ref(), OPS_ADMIN_ROLES) {
                 return resp;
             }
-            let body: UpgradeTargetRequest = match parse_json(&req.body) {
+            let body: UpgradeTargetRequest = match transport::http_json::parse_json_body(&req.body)
+            {
                 Ok(v) => v,
-                Err(resp) => return resp,
+                Err(err) => return error_response(err),
             };
             if let Err(err) = body.validate() {
                 return error_response(err);

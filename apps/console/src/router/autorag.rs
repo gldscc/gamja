@@ -3,10 +3,8 @@ use super::{
     codec::{parse_json, parse_optional_json, parse_query, query_param, to_val},
     user::UserHttpAuth,
 };
-use crate::{
-    autorag_ops::{parse_upsert_autorag_payload, validate_policy_id},
-    user_ops::ApiResult,
-};
+use crate::{autorag_ops::parse_upsert_autorag_payload, user_ops::ApiResult};
+use contracts::auto_rag::validate_policy_id;
 use model::Error;
 use serde::Deserialize;
 

@@ -19,19 +19,6 @@ pub(crate) fn require_roles<'a>(
     Ok(principal)
 }
 
-pub(crate) fn parse_json<T: DeserializeOwned>(
-    body: &[u8],
-) -> std::result::Result<T, ControllerHttpResponse> {
-    http_json::parse_json_body(body).map_err(|_| error_json(400, "invalid controller request JSON"))
-}
-
-pub(crate) fn parse_optional_json<T: DeserializeOwned + Default>(
-    body: &[u8],
-) -> std::result::Result<T, ControllerHttpResponse> {
-    http_json::parse_optional_json_body(body)
-        .map_err(|_| error_json(400, "invalid controller request JSON"))
-}
-
 pub(crate) async fn run_blocking(
     worker_label: &'static str,
     task: impl FnOnce() -> ControllerHttpResponse + Send + 'static,
@@ -56,9 +43,9 @@ where
         Ok(p) => p.clone(),
         Err(resp) => return resp,
     };
-    let body: Req = match parse_json(&req.body) {
+    let body: Req = match http_json::parse_json_body(&req.body) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(err) => return error_response(err),
     };
     run_blocking(worker_label, move || handler(peer, body)).await
 }
@@ -77,9 +64,9 @@ where
         Ok(p) => p.clone(),
         Err(resp) => return resp,
     };
-    let body: Req = match parse_optional_json(&req.body) {
+    let body: Req = match http_json::parse_optional_json_body(&req.body) {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(err) => return error_response(err),
     };
     run_blocking(worker_label, move || handler(peer, body)).await
 }
@@ -167,13 +154,16 @@ mod tests {
 
     #[test]
     fn json_helpers_delegate_to_http_json_and_map_errors() {
-        let parsed: Sample = parse_json(br#"{"value":7}"#).unwrap();
+        let parsed: Sample = http_json::parse_json_body(br#"{"value":7}"#).unwrap();
         assert_eq!(parsed, Sample { value: 7 });
-        assert_eq!(parse_json::<Sample>(b"{bad").unwrap_err().status, 400);
+        assert_eq!(
+            error_response(http_json::parse_json_body::<Sample>(b"{bad").unwrap_err()).status,
+            400
+        );
 
-        let opt_empty: Sample = parse_optional_json(b"").unwrap();
+        let opt_empty: Sample = http_json::parse_optional_json_body(b"").unwrap();
         assert_eq!(opt_empty, Sample::default());
-        let opt_val: Sample = parse_optional_json(br#"{"value":9}"#).unwrap();
+        let opt_val: Sample = http_json::parse_optional_json_body(br#"{"value":9}"#).unwrap();
         assert_eq!(opt_val, Sample { value: 9 });
 
         let ok = ok_json(&Sample { value: 11 });
