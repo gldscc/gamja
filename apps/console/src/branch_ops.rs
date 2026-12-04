@@ -17,6 +17,7 @@ use contracts::{
 };
 use model::{Error, Result};
 use std::{collections::BTreeMap, sync::Arc};
+#[cfg(test)]
 use transport::PooledStateClient;
 
 /// Durable `StateStore`-backed client forwarding to `gamja-agent`'s `__gamja_branch`.
@@ -337,6 +338,7 @@ pub struct BranchCatalogService {
 }
 
 impl BranchCatalogService {
+    #[cfg(test)]
     pub fn new(state: Option<PooledStateClient>) -> Self {
         Self::with_store(state.map(|s| Arc::new(s) as Arc<dyn StateStore>))
     }

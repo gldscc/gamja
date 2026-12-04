@@ -380,6 +380,7 @@ pub struct TableState {
 pub struct MockBranchState {
     next_gen: u64,
     branches: BTreeMap<String, contracts::branch::BranchRef>,
+    block_volumes: BTreeMap<String, contracts::block::BlockVolumeInfo>,
     timestamps: BTreeMap<u64, u64>,
     table_state: Arc<Mutex<TableState>>,
 }
@@ -396,9 +397,28 @@ impl MockBranchStateHandler {
             inner: Mutex::new(MockBranchState {
                 next_gen: 1,
                 branches: BTreeMap::new(),
+                block_volumes: BTreeMap::new(),
                 timestamps,
                 table_state,
             }),
+        }
+    }
+
+    pub fn seed_block_volume(&self, info: contracts::block::BlockVolumeInfo) {
+        self.inner
+            .lock()
+            .unwrap()
+            .block_volumes
+            .insert(info.volume_id.clone(), info);
+    }
+
+    pub fn set_block_volume_status(
+        &self,
+        volume_id: &str,
+        status: contracts::block::BlockVolumeStatus,
+    ) {
+        if let Some(v) = self.inner.lock().unwrap().block_volumes.get_mut(volume_id) {
+            v.status = status;
         }
     }
 }
@@ -559,6 +579,86 @@ impl StateStore for MockBranchStateHandler {
                 conflicts: Vec::new(),
                 committed_generation: Some(g.next_gen),
                 merged_at_ms: 1_700_000_000_000 + g.next_gen,
+            });
+        }
+        if key == BRANCH_KEY_BLOCK_VOLUMES_LIST {
+            let list: Vec<contracts::block::BlockVolumeInfo> =
+                g.block_volumes.values().cloned().collect();
+            return enc(&list);
+        }
+        if let Some(vid) = key.strip_prefix(BRANCH_KEY_BLOCK_VOLUME_GET_PREFIX) {
+            let _ = contracts::block::VolumeId::from_hex(vid)?;
+            return match g.block_volumes.get(vid) {
+                Some(info) => enc(info),
+                None => Ok(None),
+            };
+        }
+        if let Some(rest) = key.strip_prefix(BRANCH_KEY_BLOCK_SNAPSHOT_CREATE_PREFIX) {
+            let req: contracts::block::BlockBranchCloneReq =
+                serde_json::from_str(rest).map_err(Error::backend)?;
+            let vid = req.source_volume.to_hex();
+            let vol = g.block_volumes.get(&vid).cloned().ok_or(Error::NotFound)?;
+            let name = req
+                .branch_name
+                .clone()
+                .ok_or_else(|| Error::InvalidArgument("missing branch_name".into()))?;
+            let bid = BranchId::parse(&name)?;
+            if g.branches.contains_key(bid.as_str()) {
+                return Err(Error::Conflict("branch already exists".into()));
+            }
+            let base_gen = g.next_gen;
+            g.next_gen += 1;
+            let now = 1_700_000_000_000 + g.next_gen;
+            g.branches.insert(
+                bid.as_str().to_owned(),
+                BranchRef {
+                    branch_id: bid.clone(),
+                    parent_branch: None,
+                    scope: BranchScope::Volume(vid),
+                    base_generation: base_gen,
+                    base_timestamp_ms: now,
+                    created_at_ms: now,
+                    overlay_key_count: 0,
+                    status: BranchStatus::Active,
+                },
+            );
+            return enc(&contracts::block::BlockBranchCloneResp {
+                branch_id: bid.as_str().to_owned(),
+                base_generation: base_gen,
+                bytes: vol.capacity_bytes,
+                branch_name: req.branch_name,
+                as_of_ms: req.as_of_ms,
+            });
+        }
+        if let Some(rest) = key.strip_prefix(BRANCH_KEY_BLOCK_SNAPSHOT_RESTORE_PREFIX) {
+            let req: contracts::block::BlockVolumeRestoreReq =
+                serde_json::from_str(rest).map_err(Error::backend)?;
+            let vol = g
+                .block_volumes
+                .get(&req.volume_id)
+                .cloned()
+                .ok_or(Error::NotFound)?;
+            if vol.status != contracts::block::BlockVolumeStatus::Detached {
+                return Err(Error::Conflict(
+                    "cannot restore snapshot onto an attached block volume; detach volume first"
+                        .into(),
+                ));
+            }
+            let b = g.branches.get(&req.branch_id).ok_or(Error::NotFound)?;
+            if b.scope != BranchScope::Volume(req.volume_id.clone()) {
+                return Err(Error::InvalidArgument(
+                    "snapshot branch does not belong to target block volume".into(),
+                ));
+            }
+            g.next_gen += 1;
+            return enc(&contracts::block::BlockVolumeRestoreResp {
+                volume_id: req.volume_id,
+                branch_id: req.branch_id,
+                shard: vol.shard,
+                restored_sectors: 1,
+                deleted_sectors: 0,
+                committed_generation: g.next_gen,
+                restored_at_ms: 1_700_000_000_000 + g.next_gen,
             });
         }
         Err(Error::InvalidArgument(
@@ -1771,6 +1871,7 @@ pub struct TlsClusterHarness {
     pub origin: String,
     pub objects: Arc<MemObjects>,
     pub web_state: Arc<MemState>,
+    pub branch_state: Arc<MockBranchStateHandler>,
     pub files: Arc<MemFiles>,
     pub dlq: Arc<Mutex<Vec<HookDlqEntry>>>,
 }
@@ -1863,14 +1964,12 @@ impl TlsClusterHarness {
                 Arc::new(MemObjects::default()),
             )
             .with_scope("protocol:registry", Arc::new(MemObjects::default()));
+        let branch_state = Arc::new(MockBranchStateHandler::new(ts.clone()));
         let sts = StateServices::new()
             .with_namespace("web-multipart", web_state.clone())
             .with_namespace("registry", reg_state)
             .with_namespace("identity", Arc::new(MemState::default()))
-            .with_namespace(
-                contracts::branch::BRANCH_STATE_NS,
-                Arc::new(MockBranchStateHandler::new(ts.clone())),
-            )
+            .with_namespace(contracts::branch::BRANCH_STATE_NS, branch_state.clone())
             .with_namespace(
                 contracts::table::BRANCH_TABLE_STATE_NS,
                 Arc::new(MockBranchTableHandler::new(ts.clone())),
@@ -2067,6 +2166,7 @@ impl TlsClusterHarness {
             origin,
             objects,
             web_state,
+            branch_state,
             files,
             dlq,
         })

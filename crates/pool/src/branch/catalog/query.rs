@@ -96,7 +96,7 @@ pub(in crate::branch) fn read_main_last_write_gen_tx(tx: &mut Transaction<'_>) -
     }
 }
 
-pub(super) fn has_any_branch_pins_tx(tx: &mut Transaction<'_>) -> Result<bool> {
+pub(crate) fn has_any_branch_pins_tx(tx: &mut Transaction<'_>) -> Result<bool> {
     let scan = tx.scan(Some(keys::PIN), 1)?;
     Ok(scan
         .entries

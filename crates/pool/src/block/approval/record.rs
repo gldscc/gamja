@@ -116,10 +116,14 @@ impl Entry {
         })
     }
 
-    pub fn checkpoint(&self, tx: &mut volume::Transaction<'_>) -> Result<()> {
+    pub fn checkpoint(&self, tx: &mut volume::Transaction<'_>, pinned: bool) -> Result<()> {
         let scope = Scope::new(self.span.shard, self.span.volume)?;
+        let write_gen = tx.generation().saturating_add(1);
         for index in self.span.first..self.span.end() {
             let key = scope.sector(index);
+            if pinned {
+                crate::branch::record_main_preimage(tx, &key, write_gen)?;
+            }
             if let Some(reference) = self.sector(index) {
                 tx.put(&key, &reference.encode())?;
             } else {

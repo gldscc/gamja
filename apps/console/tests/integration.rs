@@ -26,7 +26,9 @@ use std::{
     sync::{Arc, Mutex, atomic::Ordering},
 };
 
-const TENANT_RBAC_POLICY: &str = "g, gamja_role:team-a, role:team-a\np, role:team-a, buckets, get, bucket-a, allow\np, role:team-a, objects, *, bucket-a/*, allow\np, role:team-a, shares, get, share-a, allow\np, role:team-a, files, *, share-a/*, allow\np, role:team-a, registry, push, team-a/*, allow\np, role:team-a, tables, *, team_a_*, allow\ng, gamja_role:team-b, role:team-b\np, role:team-b, buckets, get, bucket-b, allow\np, role:team-b, objects, *, bucket-b/*, allow\np, role:team-b, shares, get, share-b, allow\np, role:team-b, files, *, share-b/*, allow\np, role:team-b, registry, push, team-b/*, allow\np, role:team-b, tables, *, team_b_*, allow\ng, k8s_namespace:prod-apps, role:k8s-worker\np, role:k8s-worker, objects, *, *, allow\np, role:k8s-worker, tables, *, *, allow\np, role:k8s-worker, credentials, create, *, allow\n";
+const VOL_A_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const VOL_B_ID: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const TENANT_RBAC_POLICY: &str = "g, gamja_role:team-a, role:team-a\np, role:team-a, buckets, get, bucket-a, allow\np, role:team-a, objects, *, bucket-a/*, allow\np, role:team-a, shares, get, share-a, allow\np, role:team-a, files, *, share-a/*, allow\np, role:team-a, registry, push, team-a/*, allow\np, role:team-a, tables, *, team_a_*, allow\np, role:team-a, volumes, *, aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, allow\ng, gamja_role:team-b, role:team-b\np, role:team-b, buckets, get, bucket-b, allow\np, role:team-b, objects, *, bucket-b/*, allow\np, role:team-b, shares, get, share-b, allow\np, role:team-b, files, *, share-b/*, allow\np, role:team-b, registry, push, team-b/*, allow\np, role:team-b, tables, *, team_b_*, allow\np, role:team-b, volumes, get, bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, allow\ng, k8s_namespace:prod-apps, role:k8s-worker\np, role:k8s-worker, objects, *, *, allow\np, role:k8s-worker, tables, *, *, allow\np, role:k8s-worker, credentials, create, *, allow\n";
 const WORKLOAD_ROLE_ARN: &str = "arn:aws:iam::123456789012:role/k8s-irsa-worker";
 
 async fn check_anon(origin: &str, cases: &[(&str, u16)]) {
@@ -125,11 +127,20 @@ POST /auth/mapping | 204 | {{"role_arn":"{WORKLOAD_ROLE_ARN}","issuer":"{iss}","
             (m.sub, m.gamja_role) = ("tenant-b".into(), "team-b".into());
         }
         let b = Session::login_oidc(&h.origin).await;
-        for (id, own) in [("vol-a", &a.principal), ("vol-b", &b.principal)] {
+        for (id, own) in [(VOL_A_ID, &a.principal), (VOL_B_ID, &b.principal)] {
+            h.branch_state
+                .seed_block_volume(contracts::block::BlockVolumeInfo {
+                    volume_id: id.to_owned(),
+                    shard: contracts::routing::ShardId(1),
+                    owner_epoch: contracts::routing::OwnerEpoch(1),
+                    capacity_bytes: 10_737_418_240,
+                    status: contracts::block::BlockVolumeStatus::Attached,
+                    attachment_generation: 1,
+                });
             h.web_state.save(
-                &format!("cu/volumes/{id}"),
+                &format!("cu/volume-owner/{id}"),
                 format!(
-                    r#"{{"id":"{id}","namespace":"{own}","capacity_bytes":10737418240,"used_bytes":0,"tier":"nvme","storage_class":"gamja-nvme","mount_state":"Attached","owner":"{own}","generation":1}}"#
+                    r#"{{"namespace":"{own}","tier":"nvme","storage_class":"gamja-nvme","owner":"{own}"}}"#
                 )
                 .as_bytes(),
             )?;
@@ -740,26 +751,38 @@ async fn console_user_space_objects_files_registry_tables_and_volumes_isolation(
     // (transport::server::rbac), so a permitted user's repository create is
     // denied by the storage backend. That denial is reported as 403, never
     // masked as an unavailable (503) registry.
-    fx.a.run_cases(
+    fx.a.run_cases(&format!(
         r#"
-GET /console/api/user/endpoints | 200 | - | {"s3":"https://s3.wave25.test"}
-GET /console/api/user/objects/summary?bucket=bucket-a | 200 | - | {"soft_bytes":1000000}
+GET /console/api/user/endpoints | 200 | - | {{"s3":"https://s3.wave25.test"}}
+GET /console/api/user/objects/summary?bucket=bucket-a | 200 | - | {{"soft_bytes":1000000}}
 GET /console/api/user/objects/summary?bucket=bucket-b | 403
-POST /console/api/user/objects/copy | 200 | {"source_bucket":"bucket-a","source_key":"hello.txt","dest_bucket":"bucket-a","dest_key":"hello-copy.txt"}
-POST /console/api/user/files/rename | 400 | {"share":"share-a","path":"notes/v1.txt","target":"../escape.txt"}
-POST /console/api/user/files/rename | 200 | {"share":"share-a","path":"notes/v1.txt","target":"notes/v2.txt"}
-POST /console/api/user/registry/repositories | 403 | {"repository":"team-a/app"}
-POST /console/api/user/registry/repositories | 403 | {"repository":"team-b/app"}
-POST /console/api/user/tables | 200 | {"name":"team_a_docs","partition_key":{"name":"pk","kind":"S"},"sort_key":{"name":"sk","kind":"S"},"vector_indexes":[{"name":"emb_idx","vector_attr":"emb","dimension":4,"metric":"cosine","quantization":"f32"}],"multi_vector_indexes":[{"name":"mv_idx","attribute":"mv","dimensions":4,"metric":"cosine"}]}
-POST /console/api/user/tables/team_a_docs/items/put | 200 | {"item":{"pk":"doc-1","sk":"v1","title":"hello","emb":[0.1,0.2,0.3,0.4]}}
-POST /console/api/user/tables/team_a_docs/items/query | 200 | {"mode":"get","pk":"doc-1","sk":"v1"} | {"count":1}
-POST /console/api/user/tables/team_a_docs/items/update | 200 | {"key":{"pk":"doc-1","sk":"v1"},"updates":{"title":"u"}}
-POST /console/api/user/tables/team_a_docs/hybrid-search | 200 | {"dense_index":"emb_idx","dense_vector":[0.1,0.2,0.3,0.4],"top_k":5}
-POST /console/api/user/tables/team_a_docs/multivec-search | 200 | {"index_name":"mv_idx","query_vectors":[[0.1,0.2,0.3,0.4]],"top_k":5}
-GET /console/api/user/volumes | 200 | - | {"volumes":[{"id":"vol-a"}]}
-GET /console/api/user/volumes/vol-b/snapshots | 403
-"#,
-    )
+POST /console/api/user/objects/copy | 200 | {{"source_bucket":"bucket-a","source_key":"hello.txt","dest_bucket":"bucket-a","dest_key":"hello-copy.txt"}}
+POST /console/api/user/files/rename | 400 | {{"share":"share-a","path":"notes/v1.txt","target":"../escape.txt"}}
+POST /console/api/user/files/rename | 200 | {{"share":"share-a","path":"notes/v1.txt","target":"notes/v2.txt"}}
+POST /console/api/user/registry/repositories | 403 | {{"repository":"team-a/app"}}
+POST /console/api/user/registry/repositories | 403 | {{"repository":"team-b/app"}}
+POST /console/api/user/tables | 200 | {{"name":"team_a_docs","partition_key":{{"name":"pk","kind":"S"}},"sort_key":{{"name":"sk","kind":"S"}},"vector_indexes":[{{"name":"emb_idx","vector_attr":"emb","dimension":4,"metric":"cosine","quantization":"f32"}}],"multi_vector_indexes":[{{"name":"mv_idx","attribute":"mv","dimensions":4,"metric":"cosine"}}]}}
+POST /console/api/user/tables/team_a_docs/items/put | 200 | {{"item":{{"pk":"doc-1","sk":"v1","title":"hello","emb":[0.1,0.2,0.3,0.4]}}}}
+POST /console/api/user/tables/team_a_docs/items/query | 200 | {{"mode":"get","pk":"doc-1","sk":"v1"}} | {{"count":1}}
+POST /console/api/user/tables/team_a_docs/items/update | 200 | {{"key":{{"pk":"doc-1","sk":"v1"}},"updates":{{"title":"u"}}}}
+POST /console/api/user/tables/team_a_docs/hybrid-search | 200 | {{"dense_index":"emb_idx","dense_vector":[0.1,0.2,0.3,0.4],"top_k":5}}
+POST /console/api/user/tables/team_a_docs/multivec-search | 200 | {{"index_name":"mv_idx","query_vectors":[[0.1,0.2,0.3,0.4]],"top_k":5}}
+GET /console/api/user/volumes | 200 | - | {{"volumes":[{{"id":"{VOL_A_ID}","mount_state":"attached"}}]}}
+GET /console/api/user/volumes/{VOL_B_ID}/snapshots | 403
+"#
+    ))
+    .await;
+
+    // Read-only owner (`team-b` only has `volumes:get` on VOL_B_ID) can view volumes/snapshots
+    // but MUST be denied snapshot creation and restore (RBAC bypass regression guard).
+    fx.b.run_cases(&format!(
+        r#"
+GET /console/api/user/volumes | 200 | - | {{"volumes":[{{"id":"{VOL_B_ID}"}}]}}
+GET /console/api/user/volumes/{VOL_B_ID}/snapshots | 200
+POST /console/api/user/volumes/{VOL_B_ID}/snapshots | 403 | {{"name":"ro-denied"}}
+POST /console/api/user/volumes/{VOL_B_ID}/snapshots/snap-1/restore | 403 | {{}}
+"#
+    ))
     .await;
 
     assert!(
@@ -783,18 +806,28 @@ GET /console/api/user/volumes/vol-b/snapshots | 403
     .await;
     let sid =
         fx.a.post_j(
-            "/console/api/user/volumes/vol-a/snapshots",
+            &format!("/console/api/user/volumes/{VOL_A_ID}/snapshots"),
             r#"{"name":"snap-1"}"#,
         )
         .await["snap_id"]
             .as_str()
             .unwrap()
             .to_owned();
+    // Live restore while volume is still Attached MUST fail closed with 409 Conflict!
     fx.a.run_cases(&format!(
         r#"
 POST /console/api/user/tables/team_a_docs/items/delete | 200 | {{"key":{{"pk":"doc-1","sk":"v1"}}}}
 POST /console/api/user/tables/team_a_docs/delete | 200 | {{}}
-POST /console/api/user/volumes/vol-a/snapshots/{sid}/restore | 200 | {{}} | {{"ok":true}}
+POST /console/api/user/volumes/{VOL_A_ID}/snapshots/{sid}/restore | 409 | {{}}
+"#
+    ))
+    .await;
+    // After detaching VOL_A_ID on the storage backend, snapshot restore succeeds cleanly.
+    fx.h.branch_state
+        .set_block_volume_status(VOL_A_ID, contracts::block::BlockVolumeStatus::Detached);
+    fx.a.run_cases(&format!(
+        r#"
+POST /console/api/user/volumes/{VOL_A_ID}/snapshots/{sid}/restore | 200 | {{}} | {{"ok":true,"restored_sectors":1}}
 "#
     ))
     .await;

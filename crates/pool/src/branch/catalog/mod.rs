@@ -4,7 +4,9 @@
 mod mutate;
 mod query;
 
+pub(crate) use mutate::record_main_preimage;
 pub(super) use mutate::record_main_preimage_if_pinned;
+pub(crate) use query::has_any_branch_pins_tx;
 pub(super) use query::{get_branch_in_tx, read_internal_state_tx, read_main_last_write_gen_tx};
 
 use super::overlay::BranchOverlayView;

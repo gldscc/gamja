@@ -8,7 +8,7 @@ use volume::Value;
 // Sector bytes are ordinary Volume tree values. The existing tree collector follows
 // their overflow pages, so an opaque physical pointer never escapes the block store.
 pub(super) const PREFIX: &[u8] = b"\x82pool/block/v1/";
-const SHARD_PREFIX_BYTES: usize = PREFIX.len() + 4;
+pub(super) const SHARD_PREFIX_BYTES: usize = PREFIX.len() + 4;
 pub(super) const SCOPE_BYTES: usize = SHARD_PREFIX_BYTES + 16;
 pub(super) const SECTOR_KEY_BYTES: usize = SCOPE_BYTES + 8;
 const STATE_BYTES: usize = 8 + 8 + 8 + 16 + 1;
@@ -63,6 +63,18 @@ pub(super) enum Status {
     Retired = 2,
     MovingOut = 3,
     Staging = 4,
+}
+
+impl Status {
+    pub(super) const fn to_contract(self) -> contracts::block::BlockVolumeStatus {
+        match self {
+            Self::Detached => contracts::block::BlockVolumeStatus::Detached,
+            Self::Attached => contracts::block::BlockVolumeStatus::Attached,
+            Self::Retired => contracts::block::BlockVolumeStatus::Retired,
+            Self::MovingOut => contracts::block::BlockVolumeStatus::MovingOut,
+            Self::Staging => contracts::block::BlockVolumeStatus::Staging,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -537,6 +537,123 @@ fn block_volume_cow_branch_clone_isolation_diff_and_restore() -> model::Result<(
 }
 
 #[test]
+fn block_volume_catalog_snapshot_restore_reverts_post_snapshot_writes_and_guards_attachment()
+-> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("block-restore.img");
+    let store = open_test_store(&img, 128 << 20);
+    let shard = crate::block::NativeBlockShard::new(Arc::clone(&store), ShardId(3));
+    let vol_a = VolumeId([0xAA; 16]);
+    let vol_b = VolumeId([0xBB; 16]);
+    let epoch = OwnerEpoch(1);
+    let att_a = Attachment {
+        generation: 1,
+        writer: [0x21; 16],
+    };
+    let access_a = contracts::block::Access {
+        volume: vol_a,
+        shard: ShardId(3),
+        owner_epoch: epoch,
+        attachment: att_a,
+    };
+
+    shard.create_volume(vol_a, epoch, (SECTOR_BYTES * 16) as u64)?;
+    shard.create_volume(vol_b, epoch, (SECTOR_BYTES * 8) as u64)?;
+    shard.attach(vol_a, epoch, att_a)?;
+
+    // Write initial sectors 0 and 1 on vol_a.
+    let s0_v1 = vec![0x11u8; SECTOR_BYTES];
+    let s1_v1 = vec![0x22u8; SECTOR_BYTES];
+    let mut initial = Vec::with_capacity(SECTOR_BYTES * 2);
+    initial.extend_from_slice(&s0_v1);
+    initial.extend_from_slice(&s1_v1);
+    shard.write(access_a, 0, &initial)?;
+
+    // Catalog listing discovers both volumes in O(#volumes) without scanning sectors.
+    let listed = crate::block::list_block_volumes(&store, None, 64)?;
+    assert_eq!(listed.len(), 2);
+    let info_a = crate::block::get_block_volume(&store, None, vol_a)?.expect("vol_a exists");
+    assert_eq!(info_a.shard, ShardId(3));
+    assert_eq!(info_a.capacity_bytes, (SECTOR_BYTES * 16) as u64);
+    assert_eq!(info_a.status, contracts::block::BlockVolumeStatus::Attached);
+
+    // Take COW snapshot snap-1 while vol_a holds [0x11, 0x22, 0x00].
+    let snap_id = BranchId::parse("snap-01020304-base")?;
+    let cloned = shard.clone_volume_cow_branch(vol_a, snap_id.clone(), None)?;
+    assert_eq!(cloned.bytes(), (SECTOR_BYTES * 16) as u64);
+
+    // Mutate main AFTER snapshot: overwrite sector 0, discard sector 1, write new sector 2.
+    shard.write(access_a, 0, &vec![0x99u8; SECTOR_BYTES])?;
+    shard.discard(access_a, SECTOR_BYTES as u64, SECTOR_BYTES)?;
+    shard.write(
+        access_a,
+        (SECTOR_BYTES * 2) as u64,
+        &vec![0x77u8; SECTOR_BYTES],
+    )?;
+
+    // Cross-volume restore attempt fails closed.
+    assert!(matches!(
+        crate::block::restore_volume_cow_branch(Arc::clone(&store), None, vol_b, &snap_id),
+        Err(model::Error::InvalidArgument(_))
+    ));
+
+    // Restoring while vol_a is still Attached MUST fail closed with Conflict!
+    assert!(matches!(
+        crate::block::restore_volume_cow_branch(
+            Arc::clone(&store),
+            Some(ShardId(3)),
+            vol_a,
+            &snap_id
+        ),
+        Err(model::Error::Conflict(_))
+    ));
+    // Verify failed restore did NOT touch sector 0.
+    let mut check_s0 = vec![0u8; SECTOR_BYTES];
+    shard.read(access_a, 0, &mut check_s0)?;
+    assert_eq!(check_s0, vec![0x99u8; SECTOR_BYTES]);
+
+    // Detach vol_a, then execute real storage-layer snapshot restore!
+    shard.detach(vol_a, epoch, att_a)?;
+    let restored = crate::block::restore_volume_cow_branch(
+        Arc::clone(&store),
+        Some(ShardId(3)),
+        vol_a,
+        &snap_id,
+    )?;
+    assert_eq!(restored.volume_id, vol_a.to_hex());
+    assert_eq!(restored.branch_id, snap_id.as_str());
+    assert_eq!(restored.restored_sectors, 2); // sectors 0 and 1 restored
+    assert_eq!(restored.deleted_sectors, 1); // post-snapshot sector 2 deleted
+    assert!(restored.committed_generation > cloned.base_generation());
+
+    // Reopen store and verify actual sector bytes on disk reverted cleanly!
+    drop((cloned, shard, store));
+    let reopened = Arc::new(Store::new(
+        Group::open(std::slice::from_ref(&img))?,
+        Limits::default(),
+    )?);
+    let shard2 = crate::block::NativeBlockShard::new(Arc::clone(&reopened), ShardId(3));
+    let att_a2 = Attachment {
+        generation: 2,
+        writer: [0x21; 16],
+    };
+    shard2.attach(vol_a, epoch, att_a2)?;
+    let access_a2 = contracts::block::Access {
+        attachment: att_a2,
+        ..access_a
+    };
+    let mut after = vec![0xFFu8; SECTOR_BYTES * 3];
+    shard2.read(access_a2, 0, &mut after)?;
+    assert_eq!(&after[..SECTOR_BYTES], s0_v1.as_slice());
+    assert_eq!(&after[SECTOR_BYTES..SECTOR_BYTES * 2], s1_v1.as_slice());
+    assert_eq!(
+        &after[SECTOR_BYTES * 2..],
+        vec![0u8; SECTOR_BYTES].as_slice()
+    );
+    Ok(())
+}
+
+#[test]
 fn branch_ref_binary_frame_hardcut_rejects_corrupt_bad_magic_and_legacy_json() -> model::Result<()>
 {
     let dir = tempfile::tempdir()?;

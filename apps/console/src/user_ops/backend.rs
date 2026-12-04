@@ -2,24 +2,21 @@
 
 use crate::{
     shared::{controller_unavailable, state_store::load_state_entries},
-    user_volumes_hooks::{StoredVolumeRecord, VolumeSnapshot},
+    user_volumes_hooks::VolumeOwnerMeta,
 };
 use contracts::StateStore;
-use model::{Error, Result};
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use model::Result;
+use std::{collections::BTreeMap, sync::Arc};
 
 const TABLE_OWNER_PREFIX: &str = "cu/table-owner/";
 const BRANCH_OWNER_PREFIX: &str = "cu/branch-owner/";
 const AUTORAG_OWNER_PREFIX: &str = "cu/autorag-owner/";
-const VOLUMES_PREFIX: &str = "cu/volumes/";
+const VOLUME_OWNER_PREFIX: &str = "cu/volume-owner/";
 
-/// Persistence port for User Space table/branch/autorag ownership, volumes, and snapshots.
+/// Persistence port for User Space table/branch/autorag/volume ownership metadata.
+///
+/// Never stores standalone block volumes or snapshots; real volumes and COW snapshots
+/// live exclusively in `gamja-agent`'s `pool::block` and `BranchStore`.
 pub(crate) trait UserStateBackend: Send + Sync {
     fn load_table_owners(&self) -> Result<BTreeMap<String, String>>;
     fn save_table_owner(&self, table: &str, owner: &str) -> Result<()>;
@@ -30,26 +27,20 @@ pub(crate) trait UserStateBackend: Send + Sync {
     fn load_autorag_owners(&self) -> Result<BTreeMap<String, String>>;
     fn save_autorag_owner(&self, policy_id: &str, owner: &str) -> Result<()>;
     fn remove_autorag_owner(&self, policy_id: &str) -> Result<()>;
-    fn load_volumes(&self) -> Result<Vec<StoredVolumeRecord>>;
-    fn find_volume(&self, volume_id: &str) -> Result<Option<StoredVolumeRecord>>;
-    fn save_volume(&self, rec: &StoredVolumeRecord) -> Result<()>;
-    fn load_snapshots(&self, volume_id: &str) -> Result<Vec<VolumeSnapshot>>;
-    fn save_snapshot(&self, snap: &VolumeSnapshot) -> Result<()>;
-    fn next_snapshot_seq(&self) -> u64;
+    fn load_volume_meta(&self) -> Result<BTreeMap<String, VolumeOwnerMeta>>;
+    fn find_volume_meta(&self, volume_id: &str) -> Result<Option<VolumeOwnerMeta>>;
+    #[cfg(test)]
+    fn save_volume_meta(&self, volume_id: &str, meta: &VolumeOwnerMeta) -> Result<()>;
 }
 
 /// Durable `StateStore`-backed User Space metadata backend.
 pub(crate) struct StateStoreUserStateBackend {
     state: Arc<dyn StateStore>,
-    next_snap_seq: AtomicU64,
 }
 
 impl StateStoreUserStateBackend {
     pub(crate) fn new(state: Arc<dyn StateStore>) -> Self {
-        Self {
-            state,
-            next_snap_seq: AtomicU64::new(0),
-        }
+        Self { state }
     }
 }
 
@@ -141,54 +132,38 @@ impl UserStateBackend for StateStoreUserStateBackend {
             .remove(&format!("{AUTORAG_OWNER_PREFIX}{hex_id}"))
     }
 
-    fn load_volumes(&self) -> Result<Vec<StoredVolumeRecord>> {
+    fn load_volume_meta(&self) -> Result<BTreeMap<String, VolumeOwnerMeta>> {
         let mut map = BTreeMap::new();
-        load_state_entries(Some(self.state.as_ref()), VOLUMES_PREFIX, 8, |_, raw| {
-            if let Ok(rec) = serde_json::from_slice::<StoredVolumeRecord>(raw) {
-                map.insert(rec.volume.id.clone(), rec);
-            }
-        });
-        Ok(map.into_values().collect())
+        load_state_entries(
+            Some(self.state.as_ref()),
+            VOLUME_OWNER_PREFIX,
+            8,
+            |key, raw| {
+                if let Some(vol_id) = key.strip_prefix(VOLUME_OWNER_PREFIX)
+                    && let Ok(meta) = serde_json::from_slice::<VolumeOwnerMeta>(raw)
+                {
+                    map.insert(vol_id.to_owned(), meta);
+                }
+            },
+        );
+        Ok(map)
     }
 
-    fn find_volume(&self, volume_id: &str) -> Result<Option<StoredVolumeRecord>> {
-        let Some(raw) = self.state.load(&format!("{VOLUMES_PREFIX}{volume_id}"))? else {
+    fn find_volume_meta(&self, volume_id: &str) -> Result<Option<VolumeOwnerMeta>> {
+        let Some(raw) = self
+            .state
+            .load(&format!("{VOLUME_OWNER_PREFIX}{volume_id}"))?
+        else {
             return Ok(None);
         };
-        Ok(serde_json::from_slice::<StoredVolumeRecord>(&raw).ok())
+        Ok(serde_json::from_slice::<VolumeOwnerMeta>(&raw).ok())
     }
 
-    fn save_volume(&self, rec: &StoredVolumeRecord) -> Result<()> {
-        let bytes = serde_json::to_vec(rec).map_err(Error::backend)?;
+    #[cfg(test)]
+    fn save_volume_meta(&self, volume_id: &str, meta: &VolumeOwnerMeta) -> Result<()> {
+        let bytes = serde_json::to_vec(meta).map_err(model::Error::backend)?;
         self.state
-            .save(&format!("{VOLUMES_PREFIX}{}", rec.volume.id), &bytes)
-    }
-
-    fn load_snapshots(&self, volume_id: &str) -> Result<Vec<VolumeSnapshot>> {
-        let mut map = BTreeMap::new();
-        let prefix = format!("cu/snapshots/{volume_id}/");
-        load_state_entries(Some(self.state.as_ref()), &prefix, 8, |_, raw| {
-            if let Ok(snap) = serde_json::from_slice::<VolumeSnapshot>(raw) {
-                map.insert(snap.snap_id.clone(), snap);
-            }
-        });
-        let mut list: Vec<VolumeSnapshot> = map.into_values().collect();
-        list.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
-        Ok(list)
-    }
-
-    fn save_snapshot(&self, snap: &VolumeSnapshot) -> Result<()> {
-        let bytes = serde_json::to_vec(snap).map_err(Error::backend)?;
-        self.state.save(
-            &format!("cu/snapshots/{}/{}", snap.volume_id, snap.snap_id),
-            &bytes,
-        )
-    }
-
-    fn next_snapshot_seq(&self) -> u64 {
-        self.next_snap_seq
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1)
+            .save(&format!("{VOLUME_OWNER_PREFIX}{volume_id}"), &bytes)
     }
 }
 
@@ -233,28 +208,17 @@ impl UserStateBackend for UnavailableUserStateBackend {
         Err(controller_unavailable())
     }
 
-    fn load_volumes(&self) -> Result<Vec<StoredVolumeRecord>> {
+    fn load_volume_meta(&self) -> Result<BTreeMap<String, VolumeOwnerMeta>> {
         Err(controller_unavailable())
     }
 
-    fn find_volume(&self, _volume_id: &str) -> Result<Option<StoredVolumeRecord>> {
+    fn find_volume_meta(&self, _volume_id: &str) -> Result<Option<VolumeOwnerMeta>> {
         Err(controller_unavailable())
     }
 
-    fn save_volume(&self, _rec: &StoredVolumeRecord) -> Result<()> {
+    #[cfg(test)]
+    fn save_volume_meta(&self, _volume_id: &str, _meta: &VolumeOwnerMeta) -> Result<()> {
         Err(controller_unavailable())
-    }
-
-    fn load_snapshots(&self, _volume_id: &str) -> Result<Vec<VolumeSnapshot>> {
-        Err(controller_unavailable())
-    }
-
-    fn save_snapshot(&self, _snap: &VolumeSnapshot) -> Result<()> {
-        Err(controller_unavailable())
-    }
-
-    fn next_snapshot_seq(&self) -> u64 {
-        0
     }
 }
 
@@ -264,8 +228,7 @@ struct InMemoryUserState {
     table_owners: BTreeMap<String, String>,
     branch_owners: BTreeMap<String, String>,
     autorag_owners: BTreeMap<String, String>,
-    volumes: BTreeMap<String, StoredVolumeRecord>,
-    snapshots: BTreeMap<String, BTreeMap<String, VolumeSnapshot>>,
+    volume_meta: BTreeMap<String, VolumeOwnerMeta>,
 }
 
 /// Test-only in-memory User Space metadata backend.
@@ -273,7 +236,6 @@ struct InMemoryUserState {
 #[derive(Default)]
 pub(crate) struct InMemoryUserStateBackend {
     state: parking_lot::Mutex<InMemoryUserState>,
-    next_snap_seq: AtomicU64,
 }
 
 #[cfg(test)]
@@ -329,47 +291,19 @@ impl UserStateBackend for InMemoryUserStateBackend {
         Ok(())
     }
 
-    fn load_volumes(&self) -> Result<Vec<StoredVolumeRecord>> {
-        Ok(self.state.lock().volumes.values().cloned().collect())
+    fn load_volume_meta(&self) -> Result<BTreeMap<String, VolumeOwnerMeta>> {
+        Ok(self.state.lock().volume_meta.clone())
     }
 
-    fn find_volume(&self, volume_id: &str) -> Result<Option<StoredVolumeRecord>> {
-        Ok(self.state.lock().volumes.get(volume_id).cloned())
+    fn find_volume_meta(&self, volume_id: &str) -> Result<Option<VolumeOwnerMeta>> {
+        Ok(self.state.lock().volume_meta.get(volume_id).cloned())
     }
 
-    fn save_volume(&self, rec: &StoredVolumeRecord) -> Result<()> {
+    fn save_volume_meta(&self, volume_id: &str, meta: &VolumeOwnerMeta) -> Result<()> {
         self.state
             .lock()
-            .volumes
-            .insert(rec.volume.id.clone(), rec.clone());
+            .volume_meta
+            .insert(volume_id.to_owned(), meta.clone());
         Ok(())
-    }
-
-    fn load_snapshots(&self, volume_id: &str) -> Result<Vec<VolumeSnapshot>> {
-        let mut list: Vec<VolumeSnapshot> = self
-            .state
-            .lock()
-            .snapshots
-            .get(volume_id)
-            .map(|m| m.values().cloned().collect())
-            .unwrap_or_default();
-        list.sort_by_key(|a| std::cmp::Reverse(a.created_at_ms));
-        Ok(list)
-    }
-
-    fn save_snapshot(&self, snap: &VolumeSnapshot) -> Result<()> {
-        self.state
-            .lock()
-            .snapshots
-            .entry(snap.volume_id.clone())
-            .or_default()
-            .insert(snap.snap_id.clone(), snap.clone());
-        Ok(())
-    }
-
-    fn next_snapshot_seq(&self) -> u64 {
-        self.next_snap_seq
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1)
     }
 }
