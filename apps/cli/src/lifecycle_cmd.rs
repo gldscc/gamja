@@ -151,7 +151,7 @@ fn cmd_backup_restore(args: &[OsString], format: OutputFormat) -> Result<()> {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::write(&dst, &obj.payload)?;
+        model::fs::atomic_write(&dst, &obj.payload, None)?;
         total_bytes = total_bytes.saturating_add(obj.payload.len() as u64);
     }
     format.present(&json!({

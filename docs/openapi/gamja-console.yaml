@@ -1164,6 +1164,30 @@ paths:
   # ---------------------------------------------------------------------------
   # Admin Autopilot Proxy (forwarded to standalone gamja-autopilot :8082)
   # ---------------------------------------------------------------------------
+  /console/api/autopilot:
+    get:
+      tags: [Autopilot Proxy]
+      summary: Admin-gated autopilot proxy root namespace (returns 404; use concrete `/console/api/autopilot/*` subpaths)
+      description: |
+        Intercepted by the console admin router so requests to the bare prefix require an
+        authenticated `console_admin` session rather than falling through to `auth::Authority`.
+        Concrete operations live under `/console/api/autopilot/status`, `/prescriptions`,
+        `/decide`, `/tickets`, `/ask`, `/mode`, and `/approvals/{id}/{approve,reject}`.
+      security:
+        - SessionCookie: []
+      responses:
+        '401':
+          description: Unauthenticated or non-admin session
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: No direct operation at bare `/console/api/autopilot`; use a concrete subpath
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /console/api/autopilot/status:
     get:
       tags: [Autopilot Proxy]
@@ -1466,6 +1490,26 @@ paths:
       responses:
         '200':
           description: Created projection
+  /console/api/admin/projections/create:
+    post:
+      tags: [Admin Data Management]
+      summary: Create a zero-copy Unified Projection (explicit `/create` alias for `POST /console/api/admin/projections`)
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateProjectionReq'
+      responses:
+        '200':
+          description: Created projection
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /console/api/admin/projections/{id}/delete:
     post:
       tags: [Admin Data Management]
@@ -1511,6 +1555,46 @@ paths:
       responses:
         '200':
           description: Saved Auto-RAG policy
+  /console/api/admin/autorag/create:
+    post:
+      tags: [Admin Data Management]
+      summary: Create or update an Auto-RAG policy (explicit `/create` alias for `POST /console/api/admin/autorag`)
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AutoRagUpsertReq'
+      responses:
+        '200':
+          description: Saved Auto-RAG policy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
+  /console/api/admin/autorag/upsert:
+    post:
+      tags: [Admin Data Management]
+      summary: Create or update an Auto-RAG policy (explicit `/upsert` alias for `POST /console/api/admin/autorag`)
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AutoRagUpsertReq'
+      responses:
+        '200':
+          description: Saved Auto-RAG policy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /console/api/admin/autorag/dlq:
     get:
       tags: [Admin Data Management]
@@ -2190,6 +2274,26 @@ paths:
       responses:
         '200':
           description: Created projection
+  /console/api/user/projections/create:
+    post:
+      tags: [User Space]
+      summary: Mount a zero-copy Unified Projection (explicit `/create` alias for `POST /console/api/user/projections`)
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateProjectionReq'
+      responses:
+        '200':
+          description: Created projection
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /console/api/user/projections/{id}/delete:
     post:
       tags: [User Space]
@@ -2231,6 +2335,46 @@ paths:
       responses:
         '200':
           description: Saved policy
+  /console/api/user/autorag/create:
+    post:
+      tags: [User Space]
+      summary: Create or update an Auto-RAG policy (explicit `/create` alias for `POST /console/api/user/autorag`)
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AutoRagUpsertReq'
+      responses:
+        '200':
+          description: Saved policy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
+  /console/api/user/autorag/upsert:
+    post:
+      tags: [User Space]
+      summary: Create or update an Auto-RAG policy (explicit `/upsert` alias for `POST /console/api/user/autorag`)
+      security:
+        - SessionCookie: []
+          CsrfToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AutoRagUpsertReq'
+      responses:
+        '200':
+          description: Saved policy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JsonObject'
   /console/api/user/autorag/{policy_id}:
     get:
       tags: [User Space]
