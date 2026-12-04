@@ -81,9 +81,9 @@ pub use auto_rag::{
 };
 #[cfg(feature = "object")]
 pub use branch::{
-    AsOfPoint, BranchDiffEntry, BranchDiffKind, BranchId, BranchPort, BranchRef, BranchScope,
-    BranchSelector, BranchStatus, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MAIN_BRANCH,
-    MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
+    AsOfPoint, BRANCH_STATE_NS, BranchDiffEntry, BranchDiffKind, BranchId, BranchPort, BranchRef,
+    BranchScope, BranchSelector, BranchStatus, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
+    MAIN_BRANCH, MergeBranchReq, MergeConflict, MergeReport, MergeStrategy,
 };
 #[cfg(feature = "control")]
 pub use quarantine::QuarantineSet;

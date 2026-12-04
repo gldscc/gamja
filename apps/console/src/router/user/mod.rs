@@ -97,6 +97,18 @@ pub(super) struct UserRouteCtx<'a> {
     pub(super) path: &'a str,
     pub(super) query: &'a str,
     pub(super) body_bytes: &'a [u8],
+    pub(super) branch_hdr: Option<&'a str>,
+}
+
+impl UserRouteCtx<'_> {
+    pub(super) fn reject_unsupported_branch(&self) -> Result<()> {
+        if self.branch_hdr.is_some() {
+            return Err(Error::InvalidArgument(
+                "x-gamja-branch is not supported on this endpoint".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn is_user_wave25_route(path: &str) -> bool {
@@ -140,6 +152,11 @@ impl RouterState {
                 .await?;
         }
 
+        let normalized_branch = branch_hdr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != contracts::branch::MAIN_BRANCH);
+
         let body_bytes = if method.is_post() {
             read_json_body(req).await?
         } else {
@@ -152,6 +169,7 @@ impl RouterState {
             path: &path,
             query: &query,
             body_bytes: &body_bytes,
+            branch_hdr: normalized_branch,
         };
         let val = self.dispatch_user_wave25(ctx).await?;
         Ok(json_response(&val)?)
@@ -159,6 +177,7 @@ impl RouterState {
 
     async fn dispatch_user_wave25(&self, ctx: UserRouteCtx<'_>) -> ApiResult<serde_json::Value> {
         if let Some(exact) = match_exact_route(ctx.method, ctx.path) {
+            ctx.reject_unsupported_branch()?;
             return self.dispatch_exact_user_route(ctx, exact).await;
         }
         let Some((domain, sub_path)) = match_domain_route(ctx.path) else {
@@ -166,9 +185,16 @@ impl RouterState {
         };
         match domain {
             UserDomain::Tables => self.dispatch_user_tables(ctx, sub_path).await,
-            UserDomain::Volumes => self.dispatch_user_volumes(ctx, sub_path).await,
-            UserDomain::Webhooks => self.dispatch_user_webhooks(ctx, sub_path).await,
+            UserDomain::Volumes => {
+                ctx.reject_unsupported_branch()?;
+                self.dispatch_user_volumes(ctx, sub_path).await
+            }
+            UserDomain::Webhooks => {
+                ctx.reject_unsupported_branch()?;
+                self.dispatch_user_webhooks(ctx, sub_path).await
+            }
             UserDomain::Branches => {
+                ctx.reject_unsupported_branch()?;
                 self.handle_user_branches(
                     ctx.auth,
                     ctx.method.is_get(),
@@ -180,6 +206,7 @@ impl RouterState {
                 .await
             }
             UserDomain::Projections => {
+                ctx.reject_unsupported_branch()?;
                 self.handle_user_projections(
                     ctx.auth,
                     ctx.method.is_get(),
@@ -191,6 +218,7 @@ impl RouterState {
                 .await
             }
             UserDomain::AutoRag => {
+                ctx.reject_unsupported_branch()?;
                 self.handle_user_autorag(
                     ctx.auth,
                     ctx.method.is_get(),

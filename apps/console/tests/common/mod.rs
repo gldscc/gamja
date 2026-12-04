@@ -373,7 +373,417 @@ pub struct TableState {
     pub by_name: BTreeMap<String, TableSchema>,
     pub by_id: BTreeMap<u64, TableSchema>,
     pub items: BTreeMap<u64, BTreeMap<String, Item>>,
+    pub branch_overlays: BTreeMap<(String, u64), BTreeMap<String, Option<Item>>>,
     pub compactions: Vec<CompactVectorsReq>,
+}
+
+pub struct MockBranchState {
+    next_gen: u64,
+    branches: BTreeMap<String, contracts::branch::BranchRef>,
+    timestamps: BTreeMap<u64, u64>,
+    table_state: Arc<Mutex<TableState>>,
+}
+
+pub struct MockBranchStateHandler {
+    inner: Mutex<MockBranchState>,
+}
+
+impl MockBranchStateHandler {
+    pub fn new(table_state: Arc<Mutex<TableState>>) -> Self {
+        let mut timestamps = BTreeMap::new();
+        timestamps.insert(1_700_000_000_000, 1);
+        Self {
+            inner: Mutex::new(MockBranchState {
+                next_gen: 1,
+                branches: BTreeMap::new(),
+                timestamps,
+                table_state,
+            }),
+        }
+    }
+}
+
+impl StateStore for MockBranchStateHandler {
+    fn load(&self, key: &str) -> Result<Option<StateValue>> {
+        use contracts::branch::*;
+        fn enc<T: serde::Serialize>(v: &T) -> Result<Option<StateValue>> {
+            Ok(Some(StateValue::from(
+                serde_json::to_vec(v).map_err(Error::backend)?,
+            )))
+        }
+        let mut g = self.inner.lock().unwrap();
+        if key == BRANCH_KEY_LIST {
+            let list: Vec<BranchRef> = g.branches.values().cloned().collect();
+            return enc(&list);
+        }
+        if let Some(rest) = key.strip_prefix(BRANCH_KEY_LIST_PREFIX) {
+            let scope: BranchScope = serde_json::from_str(rest).map_err(Error::backend)?;
+            let list: Vec<BranchRef> = g
+                .branches
+                .values()
+                .filter(|b| b.scope == scope)
+                .cloned()
+                .collect();
+            return enc(&list);
+        }
+        if let Some(raw_id) = key.strip_prefix(BRANCH_KEY_GET_PREFIX) {
+            let id = BranchId::parse(raw_id)?;
+            if id.is_main() {
+                return enc(&BranchRef {
+                    branch_id: BranchId::main(),
+                    parent_branch: None,
+                    scope: BranchScope::Namespace("main".into()),
+                    base_generation: g.next_gen,
+                    base_timestamp_ms: 0,
+                    created_at_ms: 0,
+                    overlay_key_count: 0,
+                    status: BranchStatus::Active,
+                });
+            }
+            return match g.branches.get(id.as_str()) {
+                Some(b) => enc(b),
+                None => Ok(None),
+            };
+        }
+        if let Some(rest) = key.strip_prefix(BRANCH_KEY_RESOLVE_AS_OF_PREFIX) {
+            let pt: AsOfPoint = serde_json::from_str(rest).map_err(Error::backend)?;
+            let gen_num = match pt {
+                AsOfPoint::Latest => g.next_gen,
+                AsOfPoint::Generation(v) if v <= g.next_gen => v,
+                AsOfPoint::TimestampMs(ts) => g
+                    .timestamps
+                    .range(..=ts)
+                    .next_back()
+                    .map(|(_, v)| *v)
+                    .ok_or(Error::NotFound)?,
+                _ => return Err(Error::NotFound),
+            };
+            return enc(&gen_num);
+        }
+        if let Some(rest) = key.strip_prefix(BRANCH_KEY_CREATE_PREFIX) {
+            let req: CreateBranchReq = serde_json::from_str(rest).map_err(Error::backend)?;
+            req.validate()?;
+            if g.branches.contains_key(req.branch_id.as_str()) {
+                return Err(Error::Conflict("branch already exists".into()));
+            }
+            let base_gen = g.next_gen;
+            g.next_gen += 1;
+            let now = 1_700_000_000_000 + g.next_gen;
+            let next_gen = g.next_gen;
+            g.timestamps.insert(now, next_gen);
+            let b = BranchRef {
+                branch_id: req.branch_id.clone(),
+                parent_branch: req.parent_branch,
+                scope: req.scope,
+                base_generation: base_gen,
+                base_timestamp_ms: now,
+                created_at_ms: now,
+                overlay_key_count: 0,
+                status: BranchStatus::Active,
+            };
+            g.branches
+                .insert(req.branch_id.as_str().to_owned(), b.clone());
+            return enc(&b);
+        }
+        if let Some(rest) = key.strip_prefix(BRANCH_KEY_DIFF_PREFIX) {
+            let req: DiffBranchReq = serde_json::from_str(rest).map_err(Error::backend)?;
+            req.validate()?;
+            if !req.source_branch.is_main() && !g.branches.contains_key(req.source_branch.as_str())
+            {
+                return Err(Error::NotFound);
+            }
+            let ts = g.table_state.lock().unwrap();
+            let mut entries = Vec::new();
+            for ((br, _tid), map) in &ts.branch_overlays {
+                if br == req.source_branch.as_str() {
+                    for (k, v) in map {
+                        entries.push(BranchDiffEntry {
+                            key_hex: model::hex::encode(k.as_bytes()),
+                            kind: if v.is_some() {
+                                BranchDiffKind::Modified
+                            } else {
+                                BranchDiffKind::Deleted
+                            },
+                            source_size: v.as_ref().map(|_| 1),
+                            target_size: None,
+                        });
+                    }
+                }
+            }
+            return enc(&entries);
+        }
+        if let Some(rest) = key.strip_prefix(BRANCH_KEY_MERGE_PREFIX) {
+            let req: MergeBranchReq = serde_json::from_str(rest).map_err(Error::backend)?;
+            req.validate()?;
+            let src = g
+                .branches
+                .get_mut(req.source_branch.as_str())
+                .ok_or(Error::NotFound)?;
+            src.status = BranchStatus::Merged;
+            let mut merged_keys = 0u64;
+            let mut deleted_keys = 0u64;
+            if req.target_branch.is_main() {
+                let mut ts = g.table_state.lock().unwrap();
+                let matching: Vec<(String, u64)> = ts
+                    .branch_overlays
+                    .keys()
+                    .filter(|(b, _)| b == req.source_branch.as_str())
+                    .cloned()
+                    .collect();
+                for k_ov in matching {
+                    if let Some(ov) = ts.branch_overlays.remove(&k_ov) {
+                        let main_tbl = ts.items.entry(k_ov.1).or_default();
+                        for (rk, opt_item) in ov {
+                            match opt_item {
+                                Some(it) => {
+                                    main_tbl.insert(rk, it);
+                                    merged_keys += 1;
+                                }
+                                None => {
+                                    main_tbl.remove(&rk);
+                                    deleted_keys += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            g.next_gen += 1;
+            return enc(&MergeReport {
+                source_branch: req.source_branch,
+                target_branch: req.target_branch,
+                strategy: req.strategy,
+                merged_keys,
+                deleted_keys,
+                overwritten_keys: 0,
+                conflicts: Vec::new(),
+                committed_generation: Some(g.next_gen),
+                merged_at_ms: 1_700_000_000_000 + g.next_gen,
+            });
+        }
+        Err(Error::InvalidArgument(
+            "unsupported __gamja_branch key".into(),
+        ))
+    }
+
+    fn read_inline(&self, _visit: &mut RecordVisit<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn save(&self, _key: &str, _bytes: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
+    fn remove(&self, key: &str) -> Result<()> {
+        use contracts::branch::{BRANCH_KEY_DELETE_ID_PREFIX, BranchId};
+        let raw_id = key
+            .strip_prefix(BRANCH_KEY_DELETE_ID_PREFIX)
+            .ok_or(Error::InvalidArgument("bad remove key".into()))?;
+        let id = BranchId::parse(raw_id)?;
+        let mut g = self.inner.lock().unwrap();
+        g.branches.remove(id.as_str()).ok_or(Error::NotFound)?;
+        Ok(())
+    }
+
+    fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
+        Ok(StatePage {
+            keys: Vec::new(),
+            next_cursor: None,
+        })
+    }
+
+    fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
+        Err(Error::InvalidArgument("apply unsupported".into()))
+    }
+}
+
+pub struct MockBranchTableHandler {
+    state: Arc<Mutex<TableState>>,
+    staged: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+impl MockBranchTableHandler {
+    pub fn new(state: Arc<Mutex<TableState>>) -> Self {
+        Self {
+            state,
+            staged: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn merged_items(g: &TableState, tid: u64, branch: Option<&str>) -> BTreeMap<String, Item> {
+        let mut out = g.items.get(&tid).cloned().unwrap_or_default();
+        if let Some(br) = branch
+            && let Some(ov) = g.branch_overlays.get(&(br.to_owned(), tid))
+        {
+            for (k, v) in ov {
+                match v {
+                    Some(it) => {
+                        out.insert(k.clone(), it.clone());
+                    }
+                    None => {
+                        out.remove(k);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn execute(&self, raw: &[u8]) -> Result<Vec<u8>> {
+        let req: BranchTableRpcReq = serde_json::from_slice(raw)
+            .map_err(|_| Error::InvalidArgument("invalid BranchTableRpcReq".into()))?;
+        let mut g = self.state.lock().unwrap();
+        let resp = match req {
+            BranchTableRpcReq::PutItem { req, ctx } => {
+                if ctx.as_of_ms.is_some() {
+                    BranchTableRpcResp::Err(BranchRpcError::from_model(&Error::InvalidArgument(
+                        "cannot mutate historical as_of_ms".into(),
+                    )))
+                } else {
+                    let s = match g.by_id.get(&req.table_id.0) {
+                        Some(s) => s.clone(),
+                        None => {
+                            return serde_json::to_vec(&BranchTableRpcResp::Err(
+                                BranchRpcError::from_model(&Error::NotFound),
+                            ))
+                            .map_err(Error::backend);
+                        }
+                    };
+                    let rk = rk_item(&s, &req.item);
+                    let br = ctx.branch_name.unwrap_or_else(|| "main".into());
+                    g.branch_overlays
+                        .entry((br, req.table_id.0))
+                        .or_default()
+                        .insert(rk, Some(req.item));
+                    BranchTableRpcResp::PutItem(PutItemResp { attributes: None })
+                }
+            }
+            BranchTableRpcReq::GetItem { req, ctx } => {
+                let merged = Self::merged_items(&g, req.table_id.0, ctx.branch_name.as_deref());
+                BranchTableRpcResp::GetItem(GetItemResp {
+                    item: merged.get(&rk_tk(&req.key)).cloned(),
+                })
+            }
+            BranchTableRpcReq::UpdateItem { req, ctx } => {
+                if ctx.as_of_ms.is_some() {
+                    BranchTableRpcResp::Err(BranchRpcError::from_model(&Error::InvalidArgument(
+                        "cannot mutate historical as_of_ms".into(),
+                    )))
+                } else {
+                    let rk = rk_tk(&req.key);
+                    let mut cur =
+                        Self::merged_items(&g, req.table_id.0, ctx.branch_name.as_deref())
+                            .remove(&rk)
+                            .unwrap_or_default();
+                    for (i, nm) in req.update.expr_attr_names.values().enumerate() {
+                        if let Some(v) = req.update.expr_attr_values.get(&format!(":u{i}")) {
+                            cur.insert(nm.clone(), v.clone());
+                        }
+                    }
+                    let br = ctx.branch_name.unwrap_or_else(|| "main".into());
+                    g.branch_overlays
+                        .entry((br, req.table_id.0))
+                        .or_default()
+                        .insert(rk, Some(cur.clone()));
+                    BranchTableRpcResp::UpdateItem(UpdateItemResp {
+                        attributes: Some(cur),
+                    })
+                }
+            }
+            BranchTableRpcReq::DeleteItem { req, ctx } => {
+                if ctx.as_of_ms.is_some() {
+                    BranchTableRpcResp::Err(BranchRpcError::from_model(&Error::InvalidArgument(
+                        "cannot mutate historical as_of_ms".into(),
+                    )))
+                } else {
+                    let br = ctx.branch_name.unwrap_or_else(|| "main".into());
+                    g.branch_overlays
+                        .entry((br, req.table_id.0))
+                        .or_default()
+                        .insert(rk_tk(&req.key), None);
+                    BranchTableRpcResp::DeleteItem(DeleteItemResp { attributes: None })
+                }
+            }
+            BranchTableRpcReq::Query { req, ctx } => {
+                let merged = Self::merged_items(&g, req.table_id.0, ctx.branch_name.as_deref());
+                let pk_val = req.key_condition.expr_attr_values.get(":pk");
+                let pk_name = req.key_condition.expr_attr_names.get("#pk");
+                let items: Vec<Item> = merged
+                    .into_values()
+                    .filter(|it| match (pk_name, pk_val) {
+                        (Some(n), Some(v)) => it.get(n) == Some(v),
+                        _ => true,
+                    })
+                    .take(req.limit)
+                    .collect();
+                let scanned_count = items.len();
+                BranchTableRpcResp::Query(QueryResp {
+                    items,
+                    scanned_count,
+                    last_evaluated_key: None,
+                })
+            }
+            BranchTableRpcReq::Scan { req, ctx } => {
+                let merged = Self::merged_items(&g, req.table_id.0, ctx.branch_name.as_deref());
+                let items: Vec<Item> = merged.into_values().take(req.limit).collect();
+                let scanned_count = items.len();
+                BranchTableRpcResp::Scan(ScanResp {
+                    items,
+                    scanned_count,
+                    last_evaluated_key: None,
+                })
+            }
+            _ => BranchTableRpcResp::Err(BranchRpcError::from_model(&Error::InvalidArgument(
+                "unsupported mock branch op".into(),
+            ))),
+        };
+        serde_json::to_vec(&resp).map_err(Error::backend)
+    }
+}
+
+impl StateStore for MockBranchTableHandler {
+    fn load(&self, key: &str) -> Result<Option<StateValue>> {
+        let payload = if let Some(stage_key) = key.strip_prefix("staged:") {
+            let bytes = self
+                .staged
+                .lock()
+                .unwrap()
+                .remove(stage_key)
+                .ok_or(Error::NotFound)?;
+            self.execute(&bytes)?
+        } else {
+            self.execute(key.as_bytes())?
+        };
+        Ok(Some(StateValue::from(payload)))
+    }
+
+    fn read_inline(&self, _visit: &mut RecordVisit<'_>) -> Result<()> {
+        Ok(())
+    }
+
+    fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.staged
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn remove(&self, key: &str) -> Result<()> {
+        self.staged.lock().unwrap().remove(key);
+        Ok(())
+    }
+
+    fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
+        Ok(StatePage {
+            keys: Vec::new(),
+            next_cursor: None,
+        })
+    }
+
+    fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
+        Err(Error::InvalidArgument("apply unsupported".into()))
+    }
 }
 pub struct MockTableService {
     pub state: Arc<Mutex<TableState>>,
@@ -1213,8 +1623,16 @@ impl TlsClusterHarness {
             .with_scope("protocol:registry", Arc::new(MemObjects::default()));
         let mut sts = StateServices::new()
             .with_namespace("web-multipart", web_state.clone())
-            .with_namespace("registry", reg_state);
-        for ns in ["identity", "branches", "projections", "autorag"] {
+            .with_namespace("registry", reg_state)
+            .with_namespace(
+                contracts::branch::BRANCH_STATE_NS,
+                Arc::new(MockBranchStateHandler::new(ts.clone())),
+            )
+            .with_namespace(
+                contracts::table::BRANCH_TABLE_STATE_NS,
+                Arc::new(MockBranchTableHandler::new(ts.clone())),
+            );
+        for ns in ["identity", "projections", "autorag"] {
             sts = sts.with_namespace(ns, Arc::new(MemState::default()));
         }
         let tbls = TableServices::new(tsvc.clone())

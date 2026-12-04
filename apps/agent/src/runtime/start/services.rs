@@ -401,6 +401,9 @@ fn build_state_services(
     data: &DataServices,
     shield: &Arc<AgentShieldRuntime>,
 ) -> StateServices {
+    let branch_state: Arc<dyn StateStore> = Arc::new(crate::catalog::BranchStateHandler::new(
+        storage.owner.raw_store(),
+    ));
     let branch_table_state: Arc<dyn StateStore> = Arc::new(
         crate::table_runtime::BranchTableStateHandler::new(data.table_runtime.clone()),
     );
@@ -418,6 +421,9 @@ fn build_state_services(
         MAX_CACHED_STATE_NAMESPACES,
     ));
     StateServices::new().with_resolver(Arc::new(move |ns: &str| {
+        if ns == contracts::branch::BRANCH_STATE_NS {
+            return Ok(branch_state.clone());
+        }
         if ns == crate::table_runtime::BRANCH_TABLE_STATE_NS {
             return Ok(branch_table_state.clone());
         }

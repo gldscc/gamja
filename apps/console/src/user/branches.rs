@@ -30,14 +30,17 @@ impl UserOpsService {
         if parsed.is_main() {
             return Ok(());
         }
-        let rec = self.branches.get_record(&parsed)?;
-        check_owner_or_admin(
-            auth.is_admin,
-            &rec.owner,
-            &auth.principal,
-            "cross-tenant branch access denied",
-        )?;
-        self.authorize_branch_scope(auth, &rec.branch.scope, false)
+        let branch = self.branches.get_branch(&parsed)?;
+        let owners = self.user_state.load_branch_owners()?;
+        if let Some(owner) = owners.get(parsed.as_str()) {
+            check_owner_or_admin(
+                auth.is_admin,
+                owner,
+                &auth.principal,
+                "cross-tenant branch access denied",
+            )?;
+        }
+        self.authorize_branch_scope(auth, &branch.scope, false)
             .await
     }
 
@@ -146,6 +149,14 @@ impl UserOpsService {
         }
     }
 
+    pub(crate) fn save_branch_owner(&self, branch_id: &BranchId, owner: &str) -> model::Result<()> {
+        self.user_state.save_branch_owner(branch_id.as_str(), owner)
+    }
+
+    pub(crate) fn remove_branch_owner(&self, branch_id: &BranchId) -> model::Result<()> {
+        self.user_state.remove_branch_owner(branch_id.as_str())
+    }
+
     pub async fn user_list_branches(
         &self,
         auth: &UserHttpAuth,
@@ -154,23 +165,22 @@ impl UserOpsService {
         if let Some(s) = scope {
             self.authorize_branch_scope(auth, s, false).await?;
         }
-        let (_, records, _) = self.branches.load_all()?;
+        let branches = self.branches.list_branches(scope)?;
+        let owners = self.user_state.load_branch_owners()?;
         let mut out = Vec::new();
-        for rec in records.into_values() {
-            if let Some(wanted) = scope
-                && &rec.branch.scope != wanted
+        for branch in branches {
+            if !auth.is_admin
+                && let Some(owner) = owners.get(branch.branch_id.as_str())
+                && owner != &auth.principal
             {
-                continue;
-            }
-            if !auth.is_admin && rec.owner != auth.principal {
                 continue;
             }
             if self
-                .authorize_branch_scope(auth, &rec.branch.scope, false)
+                .authorize_branch_scope(auth, &branch.scope, false)
                 .await
                 .is_ok()
             {
-                out.push(rec.branch);
+                out.push(branch);
             }
         }
         Ok(out)
@@ -186,14 +196,22 @@ impl UserOpsService {
         if let Some(parent) = &req.parent_branch
             && !parent.is_main()
         {
-            let p_rec = self.branches.get_record(parent)?;
-            if !auth.is_admin && p_rec.owner != auth.principal {
+            let parent_ref = self.branches.get_branch(parent)?;
+            let owners = self.user_state.load_branch_owners()?;
+            if !auth.is_admin
+                && let Some(owner) = owners.get(parent.as_str())
+                && owner != &auth.principal
+            {
                 return Err(UserApiError::Forbidden(
                     "cross-tenant parent branch access denied",
                 ));
             }
+            self.authorize_branch_scope(auth, &parent_ref.scope, false)
+                .await?;
         }
-        Ok(self.branches.create_branch(&req, &auth.principal)?)
+        let created = self.branches.create_branch(&req)?;
+        self.save_branch_owner(&created.branch_id, &auth.principal)?;
+        Ok(created)
     }
 
     pub async fn user_diff_branches(
@@ -202,13 +220,17 @@ impl UserOpsService {
         req: &DiffBranchReq,
     ) -> ApiResult<Vec<BranchDiffEntry>> {
         req.validate()?;
+        let owners = self.user_state.load_branch_owners()?;
         for id in [&req.source_branch, &req.target_branch] {
             if !id.is_main() {
-                let rec = self.branches.get_record(id)?;
-                if !auth.is_admin && rec.owner != auth.principal {
+                let branch = self.branches.get_branch(id)?;
+                if !auth.is_admin
+                    && let Some(owner) = owners.get(id.as_str())
+                    && owner != &auth.principal
+                {
                     return Err(UserApiError::Forbidden("cross-tenant branch diff denied"));
                 }
-                self.authorize_branch_scope(auth, &rec.branch.scope, false)
+                self.authorize_branch_scope(auth, &branch.scope, false)
                     .await?;
             }
         }
@@ -221,21 +243,26 @@ impl UserOpsService {
         req: MergeBranchReq,
     ) -> ApiResult<MergeReport> {
         req.validate()?;
-        let src = self.branches.get_record(&req.source_branch)?;
-        if !auth.is_admin && src.owner != auth.principal {
+        let owners = self.user_state.load_branch_owners()?;
+        let src = self.branches.get_branch(&req.source_branch)?;
+        if !auth.is_admin
+            && let Some(owner) = owners.get(req.source_branch.as_str())
+            && owner != &auth.principal
+        {
             return Err(UserApiError::Forbidden("cross-tenant branch merge denied"));
         }
-        self.authorize_branch_scope(auth, &src.branch.scope, true)
-            .await?;
+        self.authorize_branch_scope(auth, &src.scope, true).await?;
         if !req.target_branch.is_main() {
-            let dst = self.branches.get_record(&req.target_branch)?;
-            if !auth.is_admin && dst.owner != auth.principal {
+            let dst = self.branches.get_branch(&req.target_branch)?;
+            if !auth.is_admin
+                && let Some(owner) = owners.get(req.target_branch.as_str())
+                && owner != &auth.principal
+            {
                 return Err(UserApiError::Forbidden(
                     "cross-tenant target branch merge denied",
                 ));
             }
-            self.authorize_branch_scope(auth, &dst.branch.scope, true)
-                .await?;
+            self.authorize_branch_scope(auth, &dst.scope, true).await?;
         }
         Ok(self.branches.merge_branch(&req)?)
     }
@@ -246,12 +273,18 @@ impl UserOpsService {
         req: &DeleteBranchReq,
     ) -> ApiResult<()> {
         req.validate()?;
-        let rec = self.branches.get_record(&req.branch_id)?;
-        if !auth.is_admin && rec.owner != auth.principal {
+        let branch = self.branches.get_branch(&req.branch_id)?;
+        let owners = self.user_state.load_branch_owners()?;
+        if !auth.is_admin
+            && let Some(owner) = owners.get(req.branch_id.as_str())
+            && owner != &auth.principal
+        {
             return Err(UserApiError::Forbidden("cross-tenant branch delete denied"));
         }
-        self.authorize_branch_scope(auth, &rec.branch.scope, true)
+        self.authorize_branch_scope(auth, &branch.scope, true)
             .await?;
-        Ok(self.branches.delete_branch(req)?)
+        self.branches.delete_branch(req)?;
+        self.remove_branch_owner(&req.branch_id)?;
+        Ok(())
     }
 }

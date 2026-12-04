@@ -15,13 +15,17 @@ use std::{
 };
 
 const TABLE_OWNER_PREFIX: &str = "cu/table-owner/";
+const BRANCH_OWNER_PREFIX: &str = "cu/branch-owner/";
 const VOLUMES_PREFIX: &str = "cu/volumes/";
 
-/// Persistence port for User Space table ownership, volumes, and snapshots.
+/// Persistence port for User Space table/branch ownership, volumes, and snapshots.
 pub(crate) trait UserStateBackend: Send + Sync {
     fn load_table_owners(&self) -> Result<BTreeMap<String, String>>;
     fn save_table_owner(&self, table: &str, owner: &str) -> Result<()>;
     fn remove_table_owner(&self, table: &str) -> Result<()>;
+    fn load_branch_owners(&self) -> Result<BTreeMap<String, String>>;
+    fn save_branch_owner(&self, branch_id: &str, owner: &str) -> Result<()>;
+    fn remove_branch_owner(&self, branch_id: &str) -> Result<()>;
     fn load_volumes(&self) -> Result<Vec<StoredVolumeRecord>>;
     fn find_volume(&self, volume_id: &str) -> Result<Option<StoredVolumeRecord>>;
     fn save_volume(&self, rec: &StoredVolumeRecord) -> Result<()>;
@@ -70,6 +74,36 @@ impl UserStateBackend for StateStoreUserStateBackend {
 
     fn remove_table_owner(&self, table: &str) -> Result<()> {
         self.state.remove(&format!("{TABLE_OWNER_PREFIX}{table}"))
+    }
+
+    fn load_branch_owners(&self) -> Result<BTreeMap<String, String>> {
+        let mut map = BTreeMap::new();
+        load_state_entries(
+            Some(self.state.as_ref()),
+            BRANCH_OWNER_PREFIX,
+            8,
+            |key, raw| {
+                if let Some(hex_id) = key.strip_prefix(BRANCH_OWNER_PREFIX)
+                    && let Ok(bytes) = model::hex::decode_vec(hex_id)
+                    && let Ok(branch_id) = String::from_utf8(bytes)
+                    && let Ok(owner) = std::str::from_utf8(raw)
+                {
+                    map.insert(branch_id, owner.to_owned());
+                }
+            },
+        );
+        Ok(map)
+    }
+
+    fn save_branch_owner(&self, branch_id: &str, owner: &str) -> Result<()> {
+        let hex_id = model::hex::encode(branch_id.as_bytes());
+        self.state
+            .save(&format!("{BRANCH_OWNER_PREFIX}{hex_id}"), owner.as_bytes())
+    }
+
+    fn remove_branch_owner(&self, branch_id: &str) -> Result<()> {
+        let hex_id = model::hex::encode(branch_id.as_bytes());
+        self.state.remove(&format!("{BRANCH_OWNER_PREFIX}{hex_id}"))
     }
 
     fn load_volumes(&self) -> Result<Vec<StoredVolumeRecord>> {
@@ -140,6 +174,18 @@ impl UserStateBackend for UnavailableUserStateBackend {
         Err(controller_unavailable())
     }
 
+    fn load_branch_owners(&self) -> Result<BTreeMap<String, String>> {
+        Err(controller_unavailable())
+    }
+
+    fn save_branch_owner(&self, _branch_id: &str, _owner: &str) -> Result<()> {
+        Err(controller_unavailable())
+    }
+
+    fn remove_branch_owner(&self, _branch_id: &str) -> Result<()> {
+        Err(controller_unavailable())
+    }
+
     fn load_volumes(&self) -> Result<Vec<StoredVolumeRecord>> {
         Err(controller_unavailable())
     }
@@ -169,6 +215,7 @@ impl UserStateBackend for UnavailableUserStateBackend {
 #[derive(Default)]
 struct InMemoryUserState {
     table_owners: BTreeMap<String, String>,
+    branch_owners: BTreeMap<String, String>,
     volumes: BTreeMap<String, StoredVolumeRecord>,
     snapshots: BTreeMap<String, BTreeMap<String, VolumeSnapshot>>,
 }
@@ -197,6 +244,23 @@ impl UserStateBackend for InMemoryUserStateBackend {
 
     fn remove_table_owner(&self, table: &str) -> Result<()> {
         self.state.lock().table_owners.remove(table);
+        Ok(())
+    }
+
+    fn load_branch_owners(&self) -> Result<BTreeMap<String, String>> {
+        Ok(self.state.lock().branch_owners.clone())
+    }
+
+    fn save_branch_owner(&self, branch_id: &str, owner: &str) -> Result<()> {
+        self.state
+            .lock()
+            .branch_owners
+            .insert(branch_id.to_owned(), owner.to_owned());
+        Ok(())
+    }
+
+    fn remove_branch_owner(&self, branch_id: &str) -> Result<()> {
+        self.state.lock().branch_owners.remove(branch_id);
         Ok(())
     }
 

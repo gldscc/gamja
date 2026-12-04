@@ -250,29 +250,47 @@ fn object_scope_allowed(role: PeerRole, scope: &str) -> bool {
 
 /// Returns `Some(read_only)` if allowed, `None` if denied.
 fn state_namespace_access(role: PeerRole, ns: &str) -> Option<bool> {
-    if ns == contracts::security_shield::SHIELD_STATE_NS {
-        return match role {
-            PeerRole::Controller => Some(false),
-            PeerRole::GatewayS3
-            | PeerRole::GatewayNfs
-            | PeerRole::GatewayRegistry
-            | PeerRole::GatewayWebdav
-            | PeerRole::Console => Some(true),
-            _ => None,
-        };
-    }
+    const SHIELD_NS: &str = contracts::security_shield::SHIELD_STATE_NS;
+    const BRANCH_NS: &str = contracts::branch::BRANCH_STATE_NS;
+    const BRANCH_TABLE_NS: &str = contracts::table::BRANCH_TABLE_STATE_NS;
+    const AUTO_RAG_NS: &str = "__gamja_auto_rag";
+    const PROJECTION_NS: &str = "__gamja_projection";
+
     match role {
-        PeerRole::GatewayS3 => matches!(ns, "s3-state" | "identity").then_some(false),
-        PeerRole::GatewayNfs => (ns.starts_with("nfs-") && ns.len() > 4).then_some(false),
-        PeerRole::GatewayRegistry => matches!(ns, "registry" | "identity").then_some(false),
-        PeerRole::GatewayWebdav => matches!(ns, "webdav-locks" | "identity").then_some(false),
+        PeerRole::GatewayS3 => match ns {
+            "s3-state" | "identity" | AUTO_RAG_NS => Some(false),
+            SHIELD_NS => Some(true),
+            _ => None,
+        },
+        PeerRole::GatewayNfs => match ns {
+            SHIELD_NS | PROJECTION_NS => Some(true),
+            other if other.starts_with("nfs-") && other.len() > 4 => Some(false),
+            _ => None,
+        },
+        PeerRole::GatewayTable => match ns {
+            "identity" | BRANCH_TABLE_NS => Some(false),
+            SHIELD_NS => Some(true),
+            _ => None,
+        },
+        PeerRole::GatewayRegistry => match ns {
+            "registry" | "identity" => Some(false),
+            SHIELD_NS => Some(true),
+            _ => None,
+        },
+        PeerRole::GatewayWebdav => match ns {
+            "webdav-locks" | "identity" => Some(false),
+            SHIELD_NS => Some(true),
+            _ => None,
+        },
         PeerRole::Console => match ns {
-            "identity" | "web-multipart" | "branches" | "projections" | "autorag" => Some(false),
-            "registry" => Some(true),
+            // Keep `"projections"` and `"autorag"` temporarily until fix-13 hard-cuts them.
+            "identity" | "web-multipart" | BRANCH_NS | BRANCH_TABLE_NS | AUTO_RAG_NS
+            | PROJECTION_NS | "projections" | "autorag" => Some(false),
+            "registry" | SHIELD_NS => Some(true),
             _ => None,
         },
         PeerRole::Controller => Some(false),
-        _ => None,
+        PeerRole::Agent | PeerRole::CsiNode | PeerRole::CsiController | PeerRole::CliAdmin => None,
     }
 }
 
@@ -299,40 +317,95 @@ pub(crate) fn authorize_catalog_mutation(
 mod tests {
     use super::*;
 
-    #[test]
-    fn console_state_namespace_access_allows_catalog_rw_and_registry_ro() {
-        for ns in [
-            "identity",
-            "web-multipart",
-            "branches",
-            "projections",
-            "autorag",
-        ] {
-            assert_eq!(state_namespace_access(PeerRole::Console, ns), Some(false));
-        }
-        assert_eq!(
-            state_namespace_access(PeerRole::Console, "registry"),
-            Some(true)
-        );
-        assert_eq!(state_namespace_access(PeerRole::Console, "s3-state"), None);
-    }
+    const ALL_ROLES: [PeerRole; 11] = [
+        PeerRole::Agent,
+        PeerRole::Controller,
+        PeerRole::Console,
+        PeerRole::GatewayS3,
+        PeerRole::GatewayNfs,
+        PeerRole::GatewayTable,
+        PeerRole::GatewayRegistry,
+        PeerRole::GatewayWebdav,
+        PeerRole::CsiNode,
+        PeerRole::CsiController,
+        PeerRole::CliAdmin,
+    ];
+
+    const ALL_NAMESPACES: [&str; 16] = [
+        "identity",
+        "s3-state",
+        "nfs-ds1",
+        "nfs-",
+        "registry",
+        "webdav-locks",
+        "web-multipart",
+        "branches",
+        "projections",
+        "autorag",
+        contracts::security_shield::SHIELD_STATE_NS,
+        contracts::branch::BRANCH_STATE_NS,
+        contracts::table::BRANCH_TABLE_STATE_NS,
+        "__gamja_auto_rag",
+        "__gamja_projection",
+        "unknown-ns",
+    ];
 
     #[test]
-    fn shield_state_namespace_allows_gateway_and_console_readonly_only() {
-        let ns = contracts::security_shield::SHIELD_STATE_NS;
-        for role in [
-            PeerRole::GatewayS3,
-            PeerRole::GatewayNfs,
-            PeerRole::GatewayRegistry,
-            PeerRole::GatewayWebdav,
-            PeerRole::Console,
-        ] {
-            assert_eq!(state_namespace_access(role, ns), Some(true));
+    fn state_namespace_access_exhaustive_matrix_across_all_roles() {
+        const SHIELD: &str = contracts::security_shield::SHIELD_STATE_NS;
+        const BRANCH: &str = contracts::branch::BRANCH_STATE_NS;
+        const BRANCH_TABLE: &str = contracts::table::BRANCH_TABLE_STATE_NS;
+
+        for role in ALL_ROLES {
+            for ns in ALL_NAMESPACES {
+                let expected = match role {
+                    PeerRole::Controller => Some(false),
+                    PeerRole::GatewayS3 => match ns {
+                        "s3-state" | "identity" | "__gamja_auto_rag" => Some(false),
+                        SHIELD => Some(true),
+                        _ => None,
+                    },
+                    PeerRole::GatewayNfs => match ns {
+                        "nfs-ds1" => Some(false),
+                        SHIELD | "__gamja_projection" => Some(true),
+                        _ => None,
+                    },
+                    PeerRole::GatewayTable => match ns {
+                        "identity" | BRANCH_TABLE => Some(false),
+                        SHIELD => Some(true),
+                        _ => None,
+                    },
+                    PeerRole::GatewayRegistry => match ns {
+                        "registry" | "identity" => Some(false),
+                        SHIELD => Some(true),
+                        _ => None,
+                    },
+                    PeerRole::GatewayWebdav => match ns {
+                        "webdav-locks" | "identity" => Some(false),
+                        SHIELD => Some(true),
+                        _ => None,
+                    },
+                    PeerRole::Console => match ns {
+                        "identity" | "web-multipart" | BRANCH | BRANCH_TABLE
+                        | "__gamja_auto_rag" | "__gamja_projection" | "projections" | "autorag" => {
+                            Some(false)
+                        }
+                        "registry" | SHIELD => Some(true),
+                        _ => None,
+                    },
+                    PeerRole::Agent
+                    | PeerRole::CsiNode
+                    | PeerRole::CsiController
+                    | PeerRole::CliAdmin => None,
+                };
+                assert_eq!(
+                    state_namespace_access(role, ns),
+                    expected,
+                    "RBAC mismatch for role={role:?} ns={ns:?}"
+                );
+            }
         }
-        assert_eq!(
-            state_namespace_access(PeerRole::Controller, ns),
-            Some(false)
-        );
-        assert_eq!(state_namespace_access(PeerRole::CsiNode, ns), None);
+        // Explicitly verify removed dummy "branches" namespace is denied for Console & gateways.
+        assert_eq!(state_namespace_access(PeerRole::Console, "branches"), None);
     }
 }

@@ -196,9 +196,13 @@ impl UserOpsService {
             .await?;
 
         if let ProjectionMode::CowBranchOverlay { branch_id } = &req.spec.mode
-            && let Ok(branch_rec) = self.branches.get_record(branch_id)
+            && self.branches.get_branch(branch_id).is_ok()
             && !auth.is_admin
-            && branch_rec.owner != auth.principal
+            && let Some(owner) = self
+                .user_state
+                .load_branch_owners()?
+                .get(branch_id.as_str())
+            && owner != &auth.principal
         {
             return Err(UserApiError::Forbidden(
                 "cross-tenant projection overlay branch denied",

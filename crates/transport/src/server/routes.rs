@@ -130,6 +130,7 @@ const ROLES_AGENT_READ: &[PeerRole] = &[
 const ROLES_TABLE_OP: &[PeerRole] = &[
     PeerRole::GatewayS3,
     PeerRole::GatewayNfs,
+    PeerRole::GatewayTable,
     PeerRole::GatewayRegistry,
     PeerRole::GatewayWebdav,
     PeerRole::Console,
@@ -480,12 +481,13 @@ mod tests {
     use pki::PeerPrincipal;
     use std::collections::HashSet;
 
-    const ALL_ROLES: [PeerRole; 10] = [
+    const ALL_ROLES: [PeerRole; 11] = [
         PeerRole::Agent,
         PeerRole::Controller,
         PeerRole::Console,
         PeerRole::GatewayS3,
         PeerRole::GatewayNfs,
+        PeerRole::GatewayTable,
         PeerRole::GatewayRegistry,
         PeerRole::GatewayWebdav,
         PeerRole::CsiNode,
@@ -679,6 +681,7 @@ mod tests {
                         let expected_ok = matches!(
                             role,
                             PeerRole::GatewayS3
+                                | PeerRole::GatewayTable
                                 | PeerRole::GatewayRegistry
                                 | PeerRole::GatewayWebdav
                                 | PeerRole::Console

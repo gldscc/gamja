@@ -26,6 +26,7 @@ const TABLE_READ_ROLES: &[PeerRole] = &[
     PeerRole::Agent,
     PeerRole::GatewayS3,
     PeerRole::GatewayNfs,
+    PeerRole::GatewayTable,
     PeerRole::GatewayRegistry,
     PeerRole::GatewayWebdav,
     PeerRole::CsiController,
@@ -37,6 +38,7 @@ const TABLE_MUTATE_ROLES: &[PeerRole] = &[
     PeerRole::Console,
     PeerRole::CliAdmin,
     PeerRole::GatewayS3,
+    PeerRole::GatewayTable,
 ];
 
 const TABLE_ADMIN_ROLES: &[PeerRole] = &[
@@ -44,6 +46,7 @@ const TABLE_ADMIN_ROLES: &[PeerRole] = &[
     PeerRole::Console,
     PeerRole::CliAdmin,
     PeerRole::GatewayS3,
+    PeerRole::GatewayTable,
 ];
 
 pub(crate) async fn handle_request(

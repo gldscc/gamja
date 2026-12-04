@@ -1,19 +1,98 @@
-//! User Table item get/query/scan/put/update/delete execution.
+//! User Table item get/query/scan/put/update/delete execution (with branch & `as_of_ms` routing).
 
-use super::{TableItemsQueryRequest, TableItemsResponse, resolve_table};
+use super::{
+    DeleteUserTableItemRequest, PutUserTableItemRequest, TableItemsQueryRequest,
+    TableItemsResponse, UpdateUserTableItemRequest, resolve_table,
+};
 use crate::user_table_codec::{
     client_for_key, decode_cursor, encode_cursor, item_to_json, json_to_item, json_to_table_key,
     parse_key_scalar_str, primary_table_client,
 };
-use contracts::table::{
-    AttributeType, DeleteItemReq, GetItemReq, Item, KeyCondition, KeyScalar, MAX_QUERY_LIMIT,
-    PartitionDirectorySnapshot, PutItemReq, QueryReq, ReturnValues, ScanReq, TableKey, TablePort,
-    TableSchema, UpdateExpr, UpdateItemReq, validate_item,
+use contracts::{
+    StateStore,
+    branch::BranchId,
+    table::{
+        AttributeType, BRANCH_STAGING_PREFIX, BRANCH_TABLE_STATE_NS, BranchTableRpcReq,
+        BranchTableRpcResp, DeleteItemReq, GetItemReq, Item, KeyCondition, KeyScalar,
+        MAX_QUERY_LIMIT, PartitionDirectorySnapshot, PutItemReq, QueryReq, ReturnValues, ScanReq,
+        TableBranchContext, TableKey, TablePort, TableSchema, UpdateExpr, UpdateItemReq,
+        validate_item,
+    },
 };
 use model::{Error, Result};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use transport::{AgentPool, ControllerClient};
+
+const INLINE_BRANCH_KEY_LIMIT: usize = 6 * 1024;
+static BRANCH_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct QueryExecOpts<'a> {
+    limit: usize,
+    exclusive_start_key: Option<TableKey>,
+    branch_ctx: Option<&'a TableBranchContext>,
+}
+
+/// Validate `(branch_name, as_of_ms)` and build an optional [`TableBranchContext`].
+///
+/// Fails closed immediately on any write request targeting a historical `as_of_ms` snapshot.
+pub fn resolve_table_branch_context(
+    branch_name: Option<&str>,
+    as_of_ms: Option<u64>,
+    is_write: bool,
+) -> Result<Option<TableBranchContext>> {
+    if is_write && as_of_ms.is_some() {
+        return Err(Error::InvalidArgument(
+            "cannot mutate a read-only historical as_of_ms snapshot".into(),
+        ));
+    }
+    let normalized_branch = match branch_name.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let id = BranchId::parse(raw)?;
+            if id.is_main() {
+                None
+            } else {
+                Some(id.as_str().to_owned())
+            }
+        }
+        None => None,
+    };
+    if normalized_branch.is_none() && as_of_ms.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(TableBranchContext {
+        branch_name: normalized_branch,
+        as_of_ms,
+    }))
+}
+
+fn send_branch_table_rpc(
+    pool: &AgentPool,
+    rpc_req: &BranchTableRpcReq,
+) -> Result<BranchTableRpcResp> {
+    let client = pool.state_client(BRANCH_TABLE_STATE_NS)?;
+    let encoded = serde_json::to_string(rpc_req).map_err(Error::backend)?;
+    let raw_bytes = if encoded.len() <= INLINE_BRANCH_KEY_LIMIT {
+        client.load(&encoded)?
+    } else {
+        let stage_key = format!(
+            "{BRANCH_STAGING_PREFIX}{}",
+            BRANCH_STAGE_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        client.save(&stage_key, encoded.as_bytes())?;
+        client.load(&format!("staged:{stage_key}"))?
+    };
+    let bytes = raw_bytes
+        .ok_or_else(|| Error::backend_message("empty response from branch table state handler"))?;
+    let resp: BranchTableRpcResp = serde_json::from_slice(&bytes).map_err(Error::backend)?;
+    if let BranchTableRpcResp::Err(err) = resp {
+        return Err(err.into_model());
+    }
+    Ok(resp)
+}
 
 pub fn query_table_items(
     pool: &AgentPool,
@@ -21,6 +100,7 @@ pub fn query_table_items(
     table_name: &str,
     req: TableItemsQueryRequest,
 ) -> Result<TableItemsResponse> {
+    let branch_ctx = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, false)?;
     let (schema, dir) = resolve_table(pool, controller, table_name)?;
     let limit = crate::shared::http::parse_bounded_limit(
         req.limit,
@@ -34,18 +114,16 @@ pub fn query_table_items(
         .filter(|s| !s.is_empty())
         .map(decode_cursor)
         .transpose()?;
+    let opts = QueryExecOpts {
+        limit,
+        exclusive_start_key,
+        branch_ctx: branch_ctx.as_ref(),
+    };
 
     match req.mode.as_str() {
-        "get" => run_get_item(pool, dir.as_ref(), &schema, &req),
-        "query" => run_query_items(
-            pool,
-            dir.as_ref(),
-            &schema,
-            &req,
-            limit,
-            exclusive_start_key,
-        ),
-        "scan" => run_scan_items(pool, dir.as_ref(), &schema, limit, exclusive_start_key),
+        "get" => run_get_item(pool, dir.as_ref(), &schema, &req, opts.branch_ctx),
+        "query" => run_query_items(pool, dir.as_ref(), &schema, &req, opts),
+        "scan" => run_scan_items(pool, dir.as_ref(), &schema, opts),
         _ => Err(Error::InvalidArgument(
             "query mode must be 'get', 'query', or 'scan'".into(),
         )),
@@ -83,6 +161,7 @@ fn run_get_item(
     dir: Option<&PartitionDirectorySnapshot>,
     schema: &TableSchema,
     req: &TableItemsQueryRequest,
+    branch_ctx: Option<&TableBranchContext>,
 ) -> Result<TableItemsResponse> {
     let pk = parse_required_pk(
         req.pk.as_deref(),
@@ -98,14 +177,30 @@ fn run_get_item(
     };
     let key = TableKey { pk, sk };
     key.validate()?;
-    let client = client_for_key(pool, dir, schema.id, &key)?;
-    let resp = client.get_item(&GetItemReq {
+    let get_req = GetItemReq {
         table_id: schema.id,
-        key,
+        key: key.clone(),
         consistent_read: false,
         projection_expr: None,
         expr_attr_names: BTreeMap::new(),
-    })?;
+    };
+    let resp = if let Some(ctx) = branch_ctx {
+        match send_branch_table_rpc(
+            pool,
+            &BranchTableRpcReq::GetItem {
+                req: get_req,
+                ctx: ctx.clone(),
+            },
+        )? {
+            BranchTableRpcResp::GetItem(r) => r,
+            _ => {
+                return Err(Error::backend_message("unexpected branch GetItem response"));
+            }
+        }
+    } else {
+        let client = client_for_key(pool, dir, schema.id, &key)?;
+        client.get_item(&get_req)?
+    };
     let items: Vec<Value> = resp.item.into_iter().map(item_to_json).collect();
     let count = items.len();
     Ok(TableItemsResponse {
@@ -120,8 +215,7 @@ fn run_query_items(
     dir: Option<&PartitionDirectorySnapshot>,
     schema: &TableSchema,
     req: &TableItemsQueryRequest,
-    limit: usize,
-    exclusive_start_key: Option<TableKey>,
+    opts: QueryExecOpts<'_>,
 ) -> Result<TableItemsResponse> {
     let pk_scalar = parse_required_pk(
         req.pk.as_deref(),
@@ -146,8 +240,7 @@ fn run_query_items(
         expr_attr_values.insert(":sk".into(), sk_scalar.to_attribute_value());
         expression.push_str(" AND #sk = :sk");
     }
-    let client = client_for_key(pool, dir, schema.id, &key_for_route)?;
-    let resp = client.query(&QueryReq {
+    let query_req = QueryReq {
         table_id: schema.id,
         index_name: None,
         key_condition: KeyCondition {
@@ -159,9 +252,24 @@ fn run_query_items(
         projection_expr: None,
         consistent_read: false,
         scan_index_forward: true,
-        limit,
-        exclusive_start_key,
-    })?;
+        limit: opts.limit,
+        exclusive_start_key: opts.exclusive_start_key,
+    };
+    let resp = if let Some(ctx) = opts.branch_ctx {
+        match send_branch_table_rpc(
+            pool,
+            &BranchTableRpcReq::Query {
+                req: query_req,
+                ctx: ctx.clone(),
+            },
+        )? {
+            BranchTableRpcResp::Query(r) => r,
+            _ => return Err(Error::backend_message("unexpected branch Query response")),
+        }
+    } else {
+        let client = client_for_key(pool, dir, schema.id, &key_for_route)?;
+        client.query(&query_req)?
+    };
     build_items_response(resp.items, resp.last_evaluated_key)
 }
 
@@ -169,11 +277,9 @@ fn run_scan_items(
     pool: &AgentPool,
     dir: Option<&PartitionDirectorySnapshot>,
     schema: &TableSchema,
-    limit: usize,
-    exclusive_start_key: Option<TableKey>,
+    opts: QueryExecOpts<'_>,
 ) -> Result<TableItemsResponse> {
-    let client = primary_table_client(pool, dir)?;
-    let resp = client.scan(&ScanReq {
+    let scan_req = ScanReq {
         table_id: schema.id,
         index_name: None,
         filter: None,
@@ -181,9 +287,24 @@ fn run_scan_items(
         consistent_read: false,
         segment: 0,
         total_segments: 1,
-        limit,
-        exclusive_start_key,
-    })?;
+        limit: opts.limit,
+        exclusive_start_key: opts.exclusive_start_key,
+    };
+    let resp = if let Some(ctx) = opts.branch_ctx {
+        match send_branch_table_rpc(
+            pool,
+            &BranchTableRpcReq::Scan {
+                req: scan_req,
+                ctx: ctx.clone(),
+            },
+        )? {
+            BranchTableRpcResp::Scan(r) => r,
+            _ => return Err(Error::backend_message("unexpected branch Scan response")),
+        }
+    } else {
+        let client = primary_table_client(pool, dir)?;
+        client.scan(&scan_req)?
+    };
     build_items_response(resp.items, resp.last_evaluated_key)
 }
 
@@ -191,19 +312,30 @@ pub fn put_table_item(
     pool: &AgentPool,
     controller: Option<&ControllerClient>,
     table_name: &str,
-    raw_item: Value,
+    req: PutUserTableItemRequest,
 ) -> Result<Value> {
+    let branch_ctx = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
     let (schema, dir) = resolve_table(pool, controller, table_name)?;
-    let item = json_to_item(&raw_item, &schema)?;
+    let item = json_to_item(&req.item, &schema)?;
     validate_item(&item)?;
     let key = TableKey::from_item(&item, &schema.key_schema)?;
-    let client = client_for_key(pool, dir.as_ref(), schema.id, &key)?;
-    client.put_item(&PutItemReq {
+    let put_req = PutItemReq {
         table_id: schema.id,
         item,
         condition: None,
         return_values: ReturnValues::None,
-    })?;
+    };
+    if let Some(ctx) = branch_ctx {
+        match send_branch_table_rpc(pool, &BranchTableRpcReq::PutItem { req: put_req, ctx })? {
+            BranchTableRpcResp::PutItem(_) => {}
+            _ => {
+                return Err(Error::backend_message("unexpected branch PutItem response"));
+            }
+        }
+    } else {
+        let client = client_for_key(pool, dir.as_ref(), schema.id, &key)?;
+        client.put_item(&put_req)?;
+    }
     Ok(serde_json::json!({ "ok": true }))
 }
 
@@ -211,12 +343,12 @@ pub fn update_table_item(
     pool: &AgentPool,
     controller: Option<&ControllerClient>,
     table_name: &str,
-    raw_key: Value,
-    raw_updates: Value,
+    req: UpdateUserTableItemRequest,
 ) -> Result<Value> {
+    let branch_ctx = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
     let (schema, dir) = resolve_table(pool, controller, table_name)?;
-    let key = json_to_table_key(&raw_key, &schema.key_schema)?;
-    let updates_item = json_to_item(&raw_updates, &schema)?;
+    let key = json_to_table_key(&req.key, &schema.key_schema)?;
+    let updates_item = json_to_item(&req.updates, &schema)?;
     let pk_name = &schema.key_schema.partition_key.name;
     let sk_name = schema.key_schema.sort_key.as_ref().map(|k| k.name.as_str());
 
@@ -242,14 +374,32 @@ pub fn update_table_item(
         expr_attr_values,
     };
     update.validate()?;
-    let client = client_for_key(pool, dir.as_ref(), schema.id, &key)?;
-    let resp = client.update_item(&UpdateItemReq {
+    let update_req = UpdateItemReq {
         table_id: schema.id,
-        key,
+        key: key.clone(),
         update,
         condition: None,
         return_values: ReturnValues::AllNew,
-    })?;
+    };
+    let resp = if let Some(ctx) = branch_ctx {
+        match send_branch_table_rpc(
+            pool,
+            &BranchTableRpcReq::UpdateItem {
+                req: update_req,
+                ctx,
+            },
+        )? {
+            BranchTableRpcResp::UpdateItem(r) => r,
+            _ => {
+                return Err(Error::backend_message(
+                    "unexpected branch UpdateItem response",
+                ));
+            }
+        }
+    } else {
+        let client = client_for_key(pool, dir.as_ref(), schema.id, &key)?;
+        client.update_item(&update_req)?
+    };
     Ok(serde_json::json!({
         "ok": true,
         "attributes": resp.attributes.map(item_to_json),
@@ -260,16 +410,66 @@ pub fn delete_table_item(
     pool: &AgentPool,
     controller: Option<&ControllerClient>,
     table_name: &str,
-    raw_key: Value,
+    req: DeleteUserTableItemRequest,
 ) -> Result<Value> {
+    let branch_ctx = resolve_table_branch_context(req.branch_name.as_deref(), req.as_of_ms, true)?;
     let (schema, dir) = resolve_table(pool, controller, table_name)?;
-    let key = json_to_table_key(&raw_key, &schema.key_schema)?;
-    let client = client_for_key(pool, dir.as_ref(), schema.id, &key)?;
-    client.delete_item(&DeleteItemReq {
+    let key = json_to_table_key(&req.key, &schema.key_schema)?;
+    let delete_req = DeleteItemReq {
         table_id: schema.id,
-        key,
+        key: key.clone(),
         condition: None,
         return_values: ReturnValues::None,
-    })?;
+    };
+    if let Some(ctx) = branch_ctx {
+        match send_branch_table_rpc(
+            pool,
+            &BranchTableRpcReq::DeleteItem {
+                req: delete_req,
+                ctx,
+            },
+        )? {
+            BranchTableRpcResp::DeleteItem(_) => {}
+            _ => {
+                return Err(Error::backend_message(
+                    "unexpected branch DeleteItem response",
+                ));
+            }
+        }
+    } else {
+        let client = client_for_key(pool, dir.as_ref(), schema.id, &key)?;
+        client.delete_item(&delete_req)?;
+    }
     Ok(serde_json::json!({ "ok": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_table_branch_context_rejects_as_of_writes_and_normalizes_main() -> Result<()> {
+        assert_eq!(resolve_table_branch_context(None, None, true)?, None);
+        assert_eq!(
+            resolve_table_branch_context(Some("main"), None, true)?,
+            None
+        );
+        let write_ctx = resolve_table_branch_context(Some("exp/1"), None, true)?.unwrap();
+        assert_eq!(write_ctx.branch_name.as_deref(), Some("exp/1"));
+        assert_eq!(write_ctx.as_of_ms, None);
+
+        let err =
+            resolve_table_branch_context(Some("exp/1"), Some(1_700_000_000_000), true).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::InvalidArgument(ref msg)
+                if msg.as_ref() == "cannot mutate a read-only historical as_of_ms snapshot"
+        ));
+
+        let read_ctx =
+            resolve_table_branch_context(Some("main"), Some(1_700_000_000_000), false)?.unwrap();
+        assert_eq!(read_ctx.branch_name, None);
+        assert_eq!(read_ctx.as_of_ms, Some(1_700_000_000_000));
+        Ok(())
+    }
 }

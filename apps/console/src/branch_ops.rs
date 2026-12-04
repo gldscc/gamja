@@ -1,144 +1,98 @@
 #![forbid(unsafe_code)]
 //! Admin & tenant-scoped COW branch catalog service for `gamja-console`.
 //!
-//! Delegates persistence cleanly through `BranchBackend` (`StateStoreBranchBackend`
-//! for cluster/agent durable storage vs fail-closed `UnavailableBranchBackend` when
-//! no durable state store is configured).
+//! Forwards all branch operations directly to `gamja-agent`'s live `pool::BranchStore`
+//! over [`contracts::branch::BRANCH_STATE_NS`] (`__gamja_branch`), or fails closed
+//! via [`UnavailableBranchBackend`] when no agent state store is configured.
 
-use crate::{
-    encode_hex,
-    shared::{controller_unavailable, now_ms, state_store::load_state_entries},
-};
+use crate::shared::controller_unavailable;
 use contracts::{
-    StateCondition, StateMutation, StateStore,
+    StateStore,
     branch::{
-        AsOfPoint, BranchDiffEntry, BranchId, BranchRef, BranchScope, BranchStatus,
-        CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+        AsOfPoint, BRANCH_KEY_CREATE_PREFIX, BRANCH_KEY_DELETE_ID_PREFIX, BRANCH_KEY_DIFF_PREFIX,
+        BRANCH_KEY_GET_PREFIX, BRANCH_KEY_LIST, BRANCH_KEY_LIST_PREFIX, BRANCH_KEY_MERGE_PREFIX,
+        BRANCH_KEY_RESOLVE_AS_OF_PREFIX, BranchDiffEntry, BranchId, BranchPort, BranchRef,
+        BranchScope, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
     },
 };
 use model::{Error, Result};
-use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 use transport::PooledStateClient;
 
-type LoadedCatalog = (
-    u64,
-    BTreeMap<String, StoredConsoleBranch>,
-    BTreeMap<u64, u64>,
-);
-
-const MAX_BRANCHES: usize = 4096;
-const STATE_META_PREFIX: &str = "br/meta/";
-const STATE_GEN_KEY: &str = "br/gen";
-const STATE_TS_PREFIX: &str = "br/ts/";
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct StoredConsoleBranch {
-    pub branch: BranchRef,
-    pub owner: String,
-}
-
-/// Persistence port for [`BranchCatalogService`].
-pub(crate) trait BranchBackend: Send + Sync {
-    fn load_all(&self) -> Result<LoadedCatalog>;
-    fn persist_branch(&self, rec: &StoredConsoleBranch, next_gen: u64, ts_ms: u64) -> Result<()>;
-    fn remove_branch(&self, branch_id: &BranchId) -> Result<()>;
-}
-
-/// Durable `StateStore`-backed branch catalog backend.
+/// Durable `StateStore`-backed client forwarding to `gamja-agent`'s `__gamja_branch`.
 pub(crate) struct StateStoreBranchBackend {
     state: Arc<dyn StateStore>,
-    initial_ts_ms: u64,
 }
 
 impl StateStoreBranchBackend {
     pub(crate) fn new(state: Arc<dyn StateStore>) -> Self {
-        Self {
-            state,
-            initial_ts_ms: now_ms(),
-        }
+        Self { state }
     }
 
-    fn meta_key(branch_id: &BranchId) -> String {
-        format!("{STATE_META_PREFIX}{}", encode_hex(branch_id.as_bytes()))
-    }
-
-    fn ts_key(ts_ms: u64, gen_num: u64) -> String {
-        format!("{STATE_TS_PREFIX}{ts_ms:016x}:{gen_num:016x}")
-    }
-
-    fn parse_ts_key(key: &str) -> Option<u64> {
-        let rest = key.strip_prefix(STATE_TS_PREFIX)?;
-        let (ts_hex, _) = rest.split_once(':')?;
-        u64::from_str_radix(ts_hex, 16).ok()
+    fn load_json<T: serde::de::DeserializeOwned>(&self, key: &str, label: &str) -> Result<T> {
+        let raw = self.state.load(key)?.ok_or_else(|| {
+            Error::backend_message(format!("empty response from __gamja_branch {label}"))
+        })?;
+        serde_json::from_slice(&raw)
+            .map_err(|_| Error::Corruption(format!("invalid __gamja_branch {label} JSON").into()))
     }
 }
 
-impl BranchBackend for StateStoreBranchBackend {
-    fn load_all(&self) -> Result<LoadedCatalog> {
-        let mut next_gen = 1u64;
-        let mut branches = BTreeMap::new();
-        let mut timestamps = BTreeMap::from([(self.initial_ts_ms, 1u64)]);
-
-        if let Ok(Some(raw)) = self.state.load(STATE_GEN_KEY)
-            && raw.len() == 8
-            && let Ok(g) = model::binary::read_u64_be(&raw)
-        {
-            next_gen = next_gen.max(g);
-        }
-        load_state_entries(
-            Some(self.state.as_ref()),
-            STATE_META_PREFIX,
-            32,
-            |_, raw| {
-                if let Ok(rec) = serde_json::from_slice::<StoredConsoleBranch>(raw) {
-                    branches.insert(rec.branch.branch_id.as_str().to_owned(), rec);
-                }
-            },
-        );
-        load_state_entries(
-            Some(self.state.as_ref()),
-            STATE_TS_PREFIX,
-            32,
-            |key, raw| {
-                if let Some(ts) = Self::parse_ts_key(key)
-                    && raw.len() == 8
-                    && let Ok(g) = model::binary::read_u64_be(raw)
-                {
-                    timestamps
-                        .entry(ts)
-                        .and_modify(|cur| *cur = (*cur).max(g))
-                        .or_insert(g);
-                }
-            },
-        );
-        Ok((next_gen, branches, timestamps))
+impl BranchPort for StateStoreBranchBackend {
+    fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
+        req.validate()?;
+        let payload = serde_json::to_string(req).map_err(Error::backend)?;
+        self.load_json(&format!("{BRANCH_KEY_CREATE_PREFIX}{payload}"), "create")
     }
 
-    fn persist_branch(&self, rec: &StoredConsoleBranch, next_gen: u64, ts_ms: u64) -> Result<()> {
-        let encoded = serde_json::to_vec(rec).map_err(Error::backend)?;
-        let gen_bytes = next_gen.to_be_bytes().to_vec();
-        self.state.apply(&[
-            StateMutation {
-                key: Self::meta_key(&rec.branch.branch_id),
-                condition: StateCondition::Any,
-                value: Some(encoded),
-            },
-            StateMutation {
-                key: STATE_GEN_KEY.to_owned(),
-                condition: StateCondition::Any,
-                value: Some(gen_bytes.clone()),
-            },
-            StateMutation {
-                key: Self::ts_key(ts_ms, next_gen),
-                condition: StateCondition::Any,
-                value: Some(gen_bytes),
-            },
-        ])
+    fn get_branch(&self, branch_id: &BranchId) -> Result<BranchRef> {
+        let Some(raw) = self
+            .state
+            .load(&format!("{BRANCH_KEY_GET_PREFIX}{branch_id}"))?
+        else {
+            return Err(Error::NotFound);
+        };
+        serde_json::from_slice(&raw)
+            .map_err(|_| Error::Corruption("invalid __gamja_branch get JSON".into()))
     }
 
-    fn remove_branch(&self, branch_id: &BranchId) -> Result<()> {
-        self.state.remove(&Self::meta_key(branch_id))
+    fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
+        let key = match scope {
+            Some(s) => {
+                s.validate()?;
+                let payload = serde_json::to_string(s).map_err(Error::backend)?;
+                format!("{BRANCH_KEY_LIST_PREFIX}{payload}")
+            }
+            None => BRANCH_KEY_LIST.to_owned(),
+        };
+        self.load_json(&key, "list")
+    }
+
+    fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
+        req.validate()?;
+        self.state
+            .remove(&format!("{BRANCH_KEY_DELETE_ID_PREFIX}{}", req.branch_id))
+    }
+
+    fn diff_branches(&self, req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>> {
+        req.validate()?;
+        let payload = serde_json::to_string(req).map_err(Error::backend)?;
+        self.load_json(&format!("{BRANCH_KEY_DIFF_PREFIX}{payload}"), "diff")
+    }
+
+    fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
+        req.validate()?;
+        let payload = serde_json::to_string(req).map_err(Error::backend)?;
+        self.load_json(&format!("{BRANCH_KEY_MERGE_PREFIX}{payload}"), "merge")
+    }
+
+    fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
+        as_of.validate()?;
+        let payload = serde_json::to_string(&as_of).map_err(Error::backend)?;
+        self.load_json(
+            &format!("{BRANCH_KEY_RESOLVE_AS_OF_PREFIX}{payload}"),
+            "resolve_as_of",
+        )
     }
 }
 
@@ -146,21 +100,32 @@ impl BranchBackend for StateStoreBranchBackend {
 #[derive(Default)]
 pub(crate) struct UnavailableBranchBackend;
 
-impl BranchBackend for UnavailableBranchBackend {
-    fn load_all(&self) -> Result<LoadedCatalog> {
+impl BranchPort for UnavailableBranchBackend {
+    fn create_branch(&self, _req: &CreateBranchReq) -> Result<BranchRef> {
         Err(controller_unavailable())
     }
 
-    fn persist_branch(
-        &self,
-        _rec: &StoredConsoleBranch,
-        _next_gen: u64,
-        _ts_ms: u64,
-    ) -> Result<()> {
+    fn get_branch(&self, _branch_id: &BranchId) -> Result<BranchRef> {
         Err(controller_unavailable())
     }
 
-    fn remove_branch(&self, _branch_id: &BranchId) -> Result<()> {
+    fn list_branches(&self, _scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
+        Err(controller_unavailable())
+    }
+
+    fn delete_branch(&self, _req: &DeleteBranchReq) -> Result<()> {
+        Err(controller_unavailable())
+    }
+
+    fn diff_branches(&self, _req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>> {
+        Err(controller_unavailable())
+    }
+
+    fn merge_branch(&self, _req: &MergeBranchReq) -> Result<MergeReport> {
+        Err(controller_unavailable())
+    }
+
+    fn resolve_as_of(&self, _as_of: AsOfPoint) -> Result<u64> {
         Err(controller_unavailable())
     }
 }
@@ -168,7 +133,7 @@ impl BranchBackend for UnavailableBranchBackend {
 #[cfg(test)]
 struct InMemoryBranchState {
     next_gen: u64,
-    branches: BTreeMap<String, StoredConsoleBranch>,
+    branches: BTreeMap<String, BranchRef>,
     timestamps: BTreeMap<u64, u64>,
 }
 
@@ -182,7 +147,7 @@ pub(crate) struct InMemoryBranchBackend {
 impl Default for InMemoryBranchBackend {
     fn default() -> Self {
         let mut timestamps = BTreeMap::new();
-        timestamps.insert(now_ms(), 1);
+        timestamps.insert(crate::shared::now_ms(), 1);
         Self {
             state: parking_lot::Mutex::new(InMemoryBranchState {
                 next_gen: 1,
@@ -194,39 +159,181 @@ impl Default for InMemoryBranchBackend {
 }
 
 #[cfg(test)]
-impl BranchBackend for InMemoryBranchBackend {
-    fn load_all(&self) -> Result<LoadedCatalog> {
-        let guard = self.state.lock();
-        Ok((
-            guard.next_gen.max(1),
-            guard.branches.clone(),
-            guard.timestamps.clone(),
-        ))
-    }
-
-    fn persist_branch(&self, rec: &StoredConsoleBranch, next_gen: u64, ts_ms: u64) -> Result<()> {
+impl BranchPort for InMemoryBranchBackend {
+    fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
+        req.validate()?;
         let mut guard = self.state.lock();
-        guard.next_gen = guard.next_gen.max(next_gen);
-        guard
-            .branches
-            .insert(rec.branch.branch_id.as_str().to_owned(), rec.clone());
+        if guard.branches.contains_key(req.branch_id.as_str()) {
+            return Err(Error::Conflict(
+                format!("branch '{}' already exists", req.branch_id).into(),
+            ));
+        }
+        let parent_base = if let Some(parent) = &req.parent_branch
+            && !parent.is_main()
+        {
+            let p = guard.branches.get(parent.as_str()).ok_or(Error::NotFound)?;
+            if p.status != contracts::branch::BranchStatus::Active {
+                return Err(Error::Conflict(
+                    format!("parent branch '{}' is not active", parent).into(),
+                ));
+            }
+            Some(p.base_generation)
+        } else {
+            None
+        };
+        let resolved_as_of = match req.as_of {
+            Some(AsOfPoint::Generation(g)) if g > guard.next_gen => return Err(Error::NotFound),
+            Some(AsOfPoint::Generation(g)) => Some(g),
+            Some(AsOfPoint::TimestampMs(ts)) => Some(
+                guard
+                    .timestamps
+                    .range(..=ts)
+                    .next_back()
+                    .map(|(_, g)| *g)
+                    .ok_or(Error::NotFound)?,
+            ),
+            Some(AsOfPoint::Latest) | None => None,
+        };
+        let now = crate::shared::now_ms();
+        let base_generation = resolved_as_of.or(parent_base).unwrap_or(guard.next_gen);
+        guard.next_gen = guard.next_gen.saturating_add(1);
+        let gen_now = guard.next_gen;
         guard
             .timestamps
-            .entry(ts_ms)
-            .and_modify(|cur| *cur = (*cur).max(next_gen))
-            .or_insert(next_gen);
+            .entry(now)
+            .and_modify(|cur| *cur = (*cur).max(gen_now))
+            .or_insert(gen_now);
+        let branch = BranchRef {
+            branch_id: req.branch_id.clone(),
+            parent_branch: req.parent_branch.clone(),
+            scope: req.scope.clone(),
+            base_generation,
+            base_timestamp_ms: match req.as_of {
+                Some(AsOfPoint::TimestampMs(ts)) => ts,
+                _ => now,
+            },
+            created_at_ms: now,
+            overlay_key_count: 0,
+            status: contracts::branch::BranchStatus::Active,
+        };
+        guard
+            .branches
+            .insert(req.branch_id.as_str().to_owned(), branch.clone());
+        Ok(branch)
+    }
+
+    fn get_branch(&self, branch_id: &BranchId) -> Result<BranchRef> {
+        let guard = self.state.lock();
+        if branch_id.is_main() {
+            return Ok(BranchRef {
+                branch_id: BranchId::main(),
+                parent_branch: None,
+                scope: BranchScope::Namespace("main".into()),
+                base_generation: guard.next_gen,
+                base_timestamp_ms: 0,
+                created_at_ms: 0,
+                overlay_key_count: 0,
+                status: contracts::branch::BranchStatus::Active,
+            });
+        }
+        guard
+            .branches
+            .get(branch_id.as_str())
+            .cloned()
+            .ok_or(Error::NotFound)
+    }
+
+    fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
+        if let Some(s) = scope {
+            s.validate()?;
+        }
+        let guard = self.state.lock();
+        Ok(guard
+            .branches
+            .values()
+            .filter(|b| scope.is_none_or(|wanted| &b.scope == wanted))
+            .cloned()
+            .collect())
+    }
+
+    fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
+        req.validate()?;
+        let mut guard = self.state.lock();
+        if !guard.branches.contains_key(req.branch_id.as_str()) {
+            return Err(Error::NotFound);
+        }
+        for other in guard.branches.values() {
+            if other.branch_id != req.branch_id
+                && other.status == contracts::branch::BranchStatus::Active
+                && other.parent_branch.as_ref() == Some(&req.branch_id)
+            {
+                return Err(Error::Conflict(
+                    format!(
+                        "cannot delete branch '{}' while child branch '{}' is active",
+                        req.branch_id, other.branch_id
+                    )
+                    .into(),
+                ));
+            }
+        }
+        guard.branches.remove(req.branch_id.as_str());
         Ok(())
     }
 
-    fn remove_branch(&self, branch_id: &BranchId) -> Result<()> {
+    fn diff_branches(&self, req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>> {
+        req.validate()?;
+        let _ = self.get_branch(&req.source_branch)?;
+        let _ = self.get_branch(&req.target_branch)?;
+        Ok(Vec::new())
+    }
+
+    fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
+        req.validate()?;
         let mut guard = self.state.lock();
-        guard.branches.remove(branch_id.as_str());
-        Ok(())
+        let src = guard
+            .branches
+            .get_mut(req.source_branch.as_str())
+            .ok_or(Error::NotFound)?;
+        if src.status != contracts::branch::BranchStatus::Active {
+            return Err(Error::Conflict(
+                format!("source branch '{}' is not active", req.source_branch).into(),
+            ));
+        }
+        let merged_keys = src.overlay_key_count;
+        src.status = contracts::branch::BranchStatus::Merged;
+        guard.next_gen = guard.next_gen.saturating_add(1);
+        Ok(MergeReport {
+            source_branch: req.source_branch.clone(),
+            target_branch: req.target_branch.clone(),
+            strategy: req.strategy,
+            merged_keys,
+            deleted_keys: 0,
+            overwritten_keys: 0,
+            conflicts: Vec::new(),
+            committed_generation: Some(guard.next_gen),
+            merged_at_ms: crate::shared::now_ms(),
+        })
+    }
+
+    fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
+        as_of.validate()?;
+        let guard = self.state.lock();
+        match as_of {
+            AsOfPoint::Latest => Ok(guard.next_gen),
+            AsOfPoint::Generation(g) if g > guard.next_gen => Err(Error::NotFound),
+            AsOfPoint::Generation(g) => Ok(g),
+            AsOfPoint::TimestampMs(ts) => guard
+                .timestamps
+                .range(..=ts)
+                .next_back()
+                .map(|(_, g)| *g)
+                .ok_or(Error::NotFound),
+        }
     }
 }
 
 pub struct BranchCatalogService {
-    backend: Arc<dyn BranchBackend>,
+    backend: Arc<dyn BranchPort>,
 }
 
 impl BranchCatalogService {
@@ -235,209 +342,51 @@ impl BranchCatalogService {
     }
 
     pub fn with_store(state: Option<Arc<dyn StateStore>>) -> Self {
-        let backend: Arc<dyn BranchBackend> = match state {
+        let backend: Arc<dyn BranchPort> = match state {
             Some(store) => Arc::new(StateStoreBranchBackend::new(store)),
             None => Arc::new(UnavailableBranchBackend),
         };
         Self::with_backend(backend)
     }
 
-    pub(crate) fn with_backend(backend: Arc<dyn BranchBackend>) -> Self {
+    pub(crate) fn with_backend(backend: Arc<dyn BranchPort>) -> Self {
         Self { backend }
-    }
-
-    pub(crate) fn load_all(&self) -> Result<LoadedCatalog> {
-        self.backend.load_all()
     }
 
     pub fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
         if let Some(s) = scope {
             s.validate()?;
         }
-        let (_, branches, _) = self.load_all()?;
-        Ok(branches
-            .into_values()
-            .map(|r| r.branch)
-            .filter(|b| scope.is_none_or(|wanted| &b.scope == wanted))
-            .collect())
+        self.backend.list_branches(scope)
     }
 
-    pub(crate) fn get_record(&self, branch_id: &BranchId) -> Result<StoredConsoleBranch> {
-        let (next_gen, branches, _) = self.load_all()?;
-        if branch_id.is_main() {
-            return Ok(StoredConsoleBranch {
-                branch: BranchRef {
-                    branch_id: BranchId::main(),
-                    parent_branch: None,
-                    scope: BranchScope::Namespace("main".into()),
-                    base_generation: next_gen,
-                    base_timestamp_ms: 0,
-                    created_at_ms: 0,
-                    overlay_key_count: 0,
-                    status: BranchStatus::Active,
-                },
-                owner: "system".to_owned(),
-            });
-        }
-        branches
-            .get(branch_id.as_str())
-            .cloned()
-            .ok_or(Error::NotFound)
+    pub fn get_branch(&self, branch_id: &BranchId) -> Result<BranchRef> {
+        self.backend.get_branch(branch_id)
     }
 
     pub fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64> {
         as_of.validate()?;
-        let (current_gen, _, timestamps) = self.load_all()?;
-        match as_of {
-            AsOfPoint::Latest => Ok(current_gen),
-            AsOfPoint::Generation(g) => {
-                if g > current_gen {
-                    Err(Error::NotFound)
-                } else {
-                    Ok(g)
-                }
-            }
-            AsOfPoint::TimestampMs(ts) => timestamps
-                .range(..=ts)
-                .next_back()
-                .map(|(_, g)| *g)
-                .ok_or(Error::NotFound),
-        }
+        self.backend.resolve_as_of(as_of)
     }
 
-    pub fn create_branch(&self, req: &CreateBranchReq, owner: &str) -> Result<BranchRef> {
+    pub fn create_branch(&self, req: &CreateBranchReq) -> Result<BranchRef> {
         req.validate()?;
-        let (current_gen, branches, timestamps) = self.load_all()?;
-        if branches.len() >= MAX_BRANCHES {
-            return Err(Error::ResourceExhausted(
-                "branch catalog limit reached".into(),
-            ));
-        }
-        if branches.contains_key(req.branch_id.as_str()) {
-            return Err(Error::Conflict(
-                format!("branch '{}' already exists", req.branch_id).into(),
-            ));
-        }
-        let mut parent_base = None;
-        if let Some(parent) = &req.parent_branch
-            && !parent.is_main()
-        {
-            let p = branches.get(parent.as_str()).ok_or(Error::NotFound)?;
-            if p.branch.status != BranchStatus::Active {
-                return Err(Error::Conflict(
-                    format!("parent branch '{}' is not active", parent).into(),
-                ));
-            }
-            parent_base = Some(p.branch.base_generation);
-        }
-        let resolved_as_of = match req.as_of {
-            Some(AsOfPoint::Generation(g)) => {
-                if g > current_gen {
-                    return Err(Error::NotFound);
-                }
-                Some(g)
-            }
-            Some(AsOfPoint::TimestampMs(ts)) => Some(
-                timestamps
-                    .range(..=ts)
-                    .next_back()
-                    .map(|(_, g)| *g)
-                    .ok_or(Error::NotFound)?,
-            ),
-            Some(AsOfPoint::Latest) | None => None,
-        };
-        let now = now_ms();
-        let next_gen = current_gen.saturating_add(1);
-        let base_generation = resolved_as_of.or(parent_base).unwrap_or(current_gen);
-        let base_timestamp_ms = match req.as_of {
-            Some(AsOfPoint::TimestampMs(ts)) => ts,
-            _ => now,
-        };
-        let branch = BranchRef {
-            branch_id: req.branch_id.clone(),
-            parent_branch: req.parent_branch.clone(),
-            scope: req.scope.clone(),
-            base_generation,
-            base_timestamp_ms,
-            created_at_ms: now,
-            overlay_key_count: 0,
-            status: BranchStatus::Active,
-        };
-        let rec = StoredConsoleBranch {
-            branch: branch.clone(),
-            owner: owner.to_owned(),
-        };
-        self.backend.persist_branch(&rec, next_gen, now)?;
-        Ok(branch)
+        self.backend.create_branch(req)
     }
 
     pub fn diff_branches(&self, req: &DiffBranchReq) -> Result<Vec<BranchDiffEntry>> {
         req.validate()?;
-        let _src = self.get_record(&req.source_branch)?;
-        let _dst = self.get_record(&req.target_branch)?;
-        Ok(Vec::new())
+        self.backend.diff_branches(req)
     }
 
     pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
         req.validate()?;
-        let (current_gen, branches, _) = self.load_all()?;
-        let mut src = branches
-            .get(req.source_branch.as_str())
-            .cloned()
-            .ok_or(Error::NotFound)?;
-        if src.branch.status != BranchStatus::Active {
-            return Err(Error::Conflict(
-                format!("source branch '{}' is not active", req.source_branch).into(),
-            ));
-        }
-        if !req.target_branch.is_main() {
-            let dst = branches
-                .get(req.target_branch.as_str())
-                .ok_or(Error::NotFound)?;
-            if dst.branch.status != BranchStatus::Active {
-                return Err(Error::Conflict(
-                    format!("target branch '{}' is not active", req.target_branch).into(),
-                ));
-            }
-        }
-        let now = now_ms();
-        let next_gen = current_gen.saturating_add(1);
-        src.branch.status = BranchStatus::Merged;
-        self.backend.persist_branch(&src, next_gen, now)?;
-        Ok(MergeReport {
-            source_branch: req.source_branch.clone(),
-            target_branch: req.target_branch.clone(),
-            strategy: req.strategy,
-            merged_keys: src.branch.overlay_key_count,
-            deleted_keys: 0,
-            overwritten_keys: 0,
-            conflicts: Vec::new(),
-            committed_generation: Some(next_gen),
-            merged_at_ms: now,
-        })
+        self.backend.merge_branch(req)
     }
 
     pub fn delete_branch(&self, req: &DeleteBranchReq) -> Result<()> {
         req.validate()?;
-        let (_, branches, _) = self.load_all()?;
-        if !branches.contains_key(req.branch_id.as_str()) {
-            return Err(Error::NotFound);
-        }
-        for other in branches.values() {
-            if other.branch.branch_id != req.branch_id
-                && other.branch.status == BranchStatus::Active
-                && other.branch.parent_branch.as_ref() == Some(&req.branch_id)
-            {
-                return Err(Error::Conflict(
-                    format!(
-                        "cannot delete branch '{}' while child branch '{}' is active",
-                        req.branch_id, other.branch.branch_id
-                    )
-                    .into(),
-                ));
-            }
-        }
-        self.backend.remove_branch(&req.branch_id)
+        self.backend.delete_branch(req)
     }
 }
 
@@ -476,72 +425,152 @@ pub(crate) fn parse_scope_query(params: &BTreeMap<String, String>) -> Result<Opt
 mod tests {
     use super::*;
     use crate::shared::{error_mapper::ConsoleErrorMapper, tests::TestStateStore};
-    use contracts::branch::MergeStrategy;
+    use contracts::{
+        StateMutation, StatePage, StateValue,
+        branch::{BranchDiffKind, BranchStatus, MergeStrategy},
+        state::RecordVisit,
+    };
     use http::StatusCode;
 
-    #[test]
-    fn persist_remove_and_lifecycle_branch_catalog() -> Result<()> {
-        let mk = |id: &str| -> StoredConsoleBranch {
-            serde_json::from_str(&format!(r#"{{"branch":{{"branch_id":"{id}","parent_branch":null,"scope":{{"kind":"table","target":"orders"}},"base_generation":1,"base_timestamp_ms":10,"created_at_ms":10,"overlay_key_count":0,"status":"active"}},"owner":"alice"}}"#)).unwrap()
-        };
-        for n in [0, 1, 2] {
-            let svc = BranchCatalogService::with_store(Some(Arc::new(
-                TestStateStore::fail_after_saves(n),
-            )));
-            assert!(
-                svc.backend
-                    .persist_branch(&mk("exp/fail-1"), 2, 100)
-                    .is_err()
-            );
-            let (cur_gen, branches, timestamps) = svc.load_all()?;
-            assert!(branches.is_empty() && cur_gen == 1 && !timestamps.contains_key(&100));
+    struct RpcMockBranchState {
+        inner: InMemoryBranchBackend,
+        diff_entries: Vec<BranchDiffEntry>,
+    }
+
+    impl StateStore for RpcMockBranchState {
+        fn load(&self, key: &str) -> Result<Option<StateValue>> {
+            fn enc<T: serde::Serialize>(v: &T) -> Result<Option<StateValue>> {
+                Ok(Some(StateValue::from(
+                    serde_json::to_vec(v).map_err(Error::backend)?,
+                )))
+            }
+            if key == BRANCH_KEY_LIST {
+                return enc(&self.inner.list_branches(None)?);
+            }
+            if let Some(rest) = key.strip_prefix(BRANCH_KEY_LIST_PREFIX) {
+                let scope: BranchScope = serde_json::from_str(rest).map_err(Error::backend)?;
+                return enc(&self.inner.list_branches(Some(&scope))?);
+            }
+            if let Some(id) = key.strip_prefix(BRANCH_KEY_GET_PREFIX) {
+                return match self.inner.get_branch(&BranchId::parse(id)?) {
+                    Ok(b) => enc(&b),
+                    Err(Error::NotFound) => Ok(None),
+                    Err(e) => Err(e),
+                };
+            }
+            if let Some(rest) = key.strip_prefix(BRANCH_KEY_RESOLVE_AS_OF_PREFIX) {
+                let pt: AsOfPoint = serde_json::from_str(rest).map_err(Error::backend)?;
+                return enc(&self.inner.resolve_as_of(pt)?);
+            }
+            if let Some(rest) = key.strip_prefix(BRANCH_KEY_CREATE_PREFIX) {
+                let req: CreateBranchReq = serde_json::from_str(rest).map_err(Error::backend)?;
+                return enc(&self.inner.create_branch(&req)?);
+            }
+            if let Some(rest) = key.strip_prefix(BRANCH_KEY_DIFF_PREFIX) {
+                let req: DiffBranchReq = serde_json::from_str(rest).map_err(Error::backend)?;
+                let _ = self.inner.diff_branches(&req)?;
+                return enc(&self.diff_entries);
+            }
+            if let Some(rest) = key.strip_prefix(BRANCH_KEY_MERGE_PREFIX) {
+                let req: MergeBranchReq = serde_json::from_str(rest).map_err(Error::backend)?;
+                return enc(&self.inner.merge_branch(&req)?);
+            }
+            Err(Error::InvalidArgument("unsupported key".into()))
         }
 
-        let failing_store = Arc::new(TestStateStore::failing());
-        let id = BranchId::parse("exp/seeded")?;
-        let svc = BranchCatalogService::with_store(Some(failing_store));
-        assert!(svc.backend.remove_branch(&id).is_err());
+        fn read_inline(&self, _visit: &mut RecordVisit<'_>) -> Result<()> {
+            Ok(())
+        }
 
-        // Durable StateStore backend round-trips cleanly.
-        let durable_svc = BranchCatalogService::with_store(Some(Arc::new(TestStateStore::mem())));
-        let created = durable_svc.create_branch(
-            &serde_json::from_str(
-                r#"{"branch_id":"exp/durable","scope":{"kind":"table","target":"orders"}}"#,
-            )
-            .unwrap(),
-            "alice",
-        )?;
-        assert_eq!(created.status, BranchStatus::Active);
-        assert_eq!(durable_svc.list_branches(None)?.len(), 1);
-        durable_svc.delete_branch(&DeleteBranchReq {
-            branch_id: BranchId::parse("exp/durable")?,
-        })?;
-        assert!(durable_svc.list_branches(None)?.is_empty());
+        fn save(&self, _key: &str, _bytes: &[u8]) -> Result<()> {
+            Ok(())
+        }
 
-        // Test-only in-memory backend lifecycle.
-        let svc = BranchCatalogService::with_backend(Arc::new(InMemoryBranchBackend::default()));
+        fn remove(&self, key: &str) -> Result<()> {
+            let id = key
+                .strip_prefix(BRANCH_KEY_DELETE_ID_PREFIX)
+                .ok_or(Error::InvalidArgument("bad remove key".into()))?;
+            self.inner.delete_branch(&DeleteBranchReq {
+                branch_id: BranchId::parse(id)?,
+            })
+        }
+
+        fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
+            Ok(StatePage {
+                keys: Vec::new(),
+                next_cursor: None,
+            })
+        }
+
+        fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
+            Err(Error::InvalidArgument("apply unsupported".into()))
+        }
+    }
+
+    #[test]
+    fn branch_catalog_forwards_over_state_store_and_fails_closed_when_unavailable() -> Result<()> {
+        let failing = BranchCatalogService::with_store(Some(Arc::new(TestStateStore::failing())));
+        assert!(failing.list_branches(None).is_err());
+
+        let diff_entry = BranchDiffEntry {
+            key_hex: "6b6579".into(),
+            kind: BranchDiffKind::Added,
+            source_size: Some(12),
+            target_size: None,
+        };
+        let rpc_state = Arc::new(RpcMockBranchState {
+            inner: InMemoryBranchBackend::default(),
+            diff_entries: vec![diff_entry.clone()],
+        });
+        let svc = BranchCatalogService::with_store(Some(rpc_state));
         let c1 = svc.create_branch(
             &serde_json::from_str(
                 r#"{"branch_id":"exp/t1","scope":{"kind":"table","target":"orders"}}"#,
             )
             .unwrap(),
-            "alice",
         )?;
-        let c2 = svc.create_branch(&serde_json::from_str(r#"{"branch_id":"exp/t1-sub","parent_branch":"exp/t1","scope":{"kind":"table","target":"orders"},"as_of":{"kind":"generation","value":1}}"#).unwrap(), "alice")?;
+        let c2 = svc.create_branch(
+            &serde_json::from_str(
+                r#"{"branch_id":"exp/t1-sub","parent_branch":"exp/t1","scope":{"kind":"table","target":"orders"},"as_of":{"kind":"generation","value":1}}"#,
+            )
+            .unwrap(),
+        )?;
         let del = |s: &str| {
             svc.delete_branch(&DeleteBranchReq {
                 branch_id: BranchId::parse(s).unwrap(),
             })
         };
-        assert!(
-            c1.status == BranchStatus::Active
-                && c2.base_generation == 1
-                && matches!(del("exp/t1"), Err(Error::Conflict(_)))
-                && svc.list_branches(Some(&BranchScope::Table("orders".into())))?.len() == 2
-                && svc.resolve_as_of(AsOfPoint::TimestampMs(u64::MAX))? >= 2
-                && matches!(svc.resolve_as_of(AsOfPoint::Generation(999)), Err(Error::NotFound))
-                && svc.diff_branches(&serde_json::from_str(r#"{"source_branch":"exp/t1-sub","target_branch":"main","limit":64}"#).unwrap())?.is_empty()
-                && svc.merge_branch(&serde_json::from_str(r#"{"source_branch":"exp/t1-sub","target_branch":"main","strategy":"fail_on_conflict"}"#).unwrap())?.strategy == MergeStrategy::FailOnConflict
+        assert_eq!(c1.status, BranchStatus::Active);
+        assert_eq!(c2.base_generation, 1);
+        assert!(matches!(del("exp/t1"), Err(Error::Conflict(_))));
+        assert_eq!(
+            svc.list_branches(Some(&BranchScope::Table("orders".into())))?
+                .len(),
+            2
+        );
+        assert!(svc.resolve_as_of(AsOfPoint::TimestampMs(u64::MAX))? >= 2);
+        assert!(matches!(
+            svc.resolve_as_of(AsOfPoint::Generation(999)),
+            Err(Error::NotFound)
+        ));
+        assert_eq!(
+            svc.diff_branches(
+                &serde_json::from_str(
+                    r#"{"source_branch":"exp/t1-sub","target_branch":"main","limit":64}"#
+                )
+                .unwrap()
+            )?,
+            vec![diff_entry]
+        );
+        assert_eq!(
+            svc.merge_branch(
+                &serde_json::from_str(
+                    r#"{"source_branch":"exp/t1-sub","target_branch":"main","strategy":"fail_on_conflict"}"#
+                )
+                .unwrap()
+            )?
+            .strategy,
+            MergeStrategy::FailOnConflict
         );
         del("exp/t1-sub")?;
         del("exp/t1")?;
@@ -557,9 +586,7 @@ mod tests {
         )
         .unwrap();
         assert!(is_503(unavail.list_branches(None).unwrap_err()));
-        assert!(is_503(
-            unavail.create_branch(&create_req, "alice").unwrap_err()
-        ));
+        assert!(is_503(unavail.create_branch(&create_req).unwrap_err()));
         assert!(is_503(
             unavail
                 .delete_branch(&DeleteBranchReq {
@@ -568,12 +595,8 @@ mod tests {
                 .unwrap_err()
         ));
         assert!(is_503(
-            unavail
-                .backend
-                .persist_branch(&mk("exp/no-store"), 2, 100)
-                .unwrap_err()
+            unavail.resolve_as_of(AsOfPoint::Latest).unwrap_err()
         ));
-        assert!(is_503(unavail.backend.remove_branch(&id).unwrap_err()));
         Ok(())
     }
 }
