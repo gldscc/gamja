@@ -9,7 +9,7 @@ auth = { path = "../auth" }
 contracts = { path = "../contracts" }
 model = { path = "../model" }
 streaming = { path = "../streaming", features = ["http"] }
-dav-server = { version = "=0.12.0", default-features = false, features = ["proppatch"] }
+dav-server = { workspace = true, features = ["proppatch"] }
 bytes.workspace = true
 http.workspace = true
 hyper = { workspace = true, features = ["http1", "server"] }
@@ -20,7 +20,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 url.workspace = true
 getrandom.workspace = true
-xmltree = "0.12"
+xmltree.workspace = true
 parking_lot.workspace = true
 [lints]
 workspace = true

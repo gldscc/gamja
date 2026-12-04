@@ -10,10 +10,10 @@ contracts = { path = "../contracts", features = ["object", "control", "async-adm
 model = { path = "../model" }
 streaming = { path = "../streaming" }
 # The ordinary SigV4 PUT path relies on UploadStream verifying the literal body digest.
-s3s = "=0.17.0"
+s3s.workspace = true
 async-trait.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "sync", "time"] }
-tokio-util = "0.7"
+tokio-util.workspace = true
 hyper = { workspace = true, features = ["http1", "server", "client"] }
 hyper-util = { workspace = true, features = ["tokio"] }
 http.workspace = true
@@ -23,9 +23,9 @@ tempfile.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 getrandom.workspace = true
-md-5 = "0.11"
+md-5.workspace = true
 sha2.workspace = true
-crc32fast = "1"
+crc32fast.workspace = true
 base64.workspace = true
 hex.workspace = true
 constant_time_eq.workspace = true

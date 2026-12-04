@@ -10,9 +10,9 @@ model = { path = "../model" }
 contracts = { path = "../contracts", features = ["control"] }
 blake3.workspace = true
 constant_time_eq.workspace = true
-der = { version = "0.8.3", default-features = false, features = ["oid"] }
+der = { workspace = true, features = ["oid"] }
 getrandom.workspace = true
-pem-rfc7468 = { version = "1.0.0", default-features = false, features = ["alloc"] }
+pem-rfc7468 = { workspace = true, features = ["alloc"] }
 ring.workspace = true
 rustls = { workspace = true, features = ["std", "ring"] }
 tokio-rustls = { workspace = true, features = ["ring"] }
@@ -20,7 +20,7 @@ webpki-roots.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-rustls-webpki = { version = "0.103.16", default-features = false, features = ["std", "ring"] }
+rustls-webpki = { workspace = true, features = ["std", "ring"] }
 tempfile.workspace = true
 
 [lints]

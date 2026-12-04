@@ -19,10 +19,10 @@ getrandom.workspace = true
 rustix = { workspace = true, features = ["fs", "thread", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-io-uring = "0.7"
+io-uring.workspace = true
 
 [target.'cfg(all(unix, not(target_os = "linux")))'.dependencies]
-libc = "0.2.191"
+libc.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
