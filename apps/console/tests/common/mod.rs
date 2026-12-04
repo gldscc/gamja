@@ -1129,6 +1129,16 @@ impl TlsClusterHarness {
         webhook_url: Option<String>,
         with_ep: bool,
     ) -> Result<Self> {
+        Self::start_with_autopilot(pw, Some(rbac), webhook_url, with_ep, None).await
+    }
+
+    pub async fn start_with_autopilot(
+        pw: &str,
+        rbac: Option<auth::rbac::Settings>,
+        webhook_url: Option<String>,
+        with_ep: bool,
+        ap: Option<(SocketAddr, &str)>,
+    ) -> Result<Self> {
         let dir = tempfile::tempdir().unwrap();
         let (ca_mat, ca) = CaAuthority::generate("test-ca", now_secs())?;
         let (ca_pem, mut serial) = (ca_mat.cert_pem.into_bytes(), 100u64);
@@ -1283,14 +1293,15 @@ impl TlsClusterHarness {
                     "/v1/ctrl/tables/delete" => { let p: DeleteTableRequest = js(&req.body); let mut g = ts.lock().unwrap(); match p.table_name.as_deref().and_then(|n| g.by_name.remove(n)).or_else(|| p.table_id.and_then(|id| g.by_id.remove(&id.0))) { Some(s) => { g.by_id.remove(&s.id.0); g.by_name.remove(&s.name); g.items.remove(&s.id.0); ok(&json!({"deleted": true, "table_id": s.id, "table_name": s.name})) } None => nf() } }
                     "/v1/ctrl/tables/directory" => ok(&mk_dir(js::<TableDirectoryRequest>(&req.body).table_id.unwrap_or(TableId(1)))),
                     "/v1/ctrl/hooks/list" => ok(&*hooks.lock().unwrap()),
-                    "/v1/ctrl/hooks/upsert" => { let up: HookUpsertRequest = js(&req.body); let cfg = HookConfig { id: up.id, name: up.name, preset: up.preset, url: up.url, secret_masked: up.secret.as_ref().map(|_| "****".into()), enabled: up.enabled, dedup_window_secs: up.dedup_window_secs, filter: up.filter }; let mut g = hooks.lock().unwrap(); if let Some(i) = g.iter().position(|h| h.id == cfg.id) { g[i] = cfg.clone(); } else { g.push(cfg.clone()); } ok(&cfg) }
+                    "/v1/ctrl/hooks/upsert" => { let up: HookUpsertRequest = js(&req.body); let cfg = HookConfig { id: up.id, name: up.name, preset: up.preset, url: up.url, secret_masked: up.secret.as_ref().map(|s| contracts::events::mask_secret(s.expose_secret())), enabled: up.enabled, dedup_window_secs: up.dedup_window_secs, filter: up.filter }; let mut g = hooks.lock().unwrap(); if let Some(i) = g.iter().position(|h| h.id == cfg.id) { g[i] = cfg.clone(); } else { g.push(cfg.clone()); } ok(&cfg) }
                     "/v1/ctrl/hooks/delete" => { let id = js::<Value>(&req.body)["hook_id"].as_str().unwrap_or("").to_owned(); hooks.lock().unwrap().retain(|h| h.id != id); Chr::json(200, br#"{"deleted":true}"#.to_vec()) }
                     "/v1/ctrl/hooks/dlq/list" => ok(&*dlq.lock().unwrap()),
                     "/v1/ctrl/hooks/dlq/replay" => { let id = js::<Value>(&req.body)["entry_id"].as_str().unwrap_or("").to_owned(); let mut g = dlq.lock().unwrap(); g.iter().position(|e| e.entry_id == id).map_or_else(nf, |i| { let e = g.remove(i); ok(&json!({"delivery_id":format!("deliv-{}", e.entry_id),"hook_id":e.hook_id,"event_id":e.event.id,"event_type":e.event.event_type,"status":"delivered","attempt":e.attempts+1,"http_status":200,"error":null,"updated_at_ms":1700000005000u64})) }) }
                     "/v1/ctrl/ops/quotas/list" => Chr::json(200, br#"[{"tenant_id":"bucket-a","soft_bytes":1000000,"hard_bytes":2000000,"max_iops":1000,"max_bandwidth_bps":10000000,"warn_at_pct":80}]"#.to_vec()),
                     "/v1/ctrl/ops/ilm/list" => Chr::json(200, br#"[{"policy_id":"ilm-a","dataset":"bucket-a","rules":[{"id":"expire-logs","prefix":"logs/","action":{"action":"expire","after_days":30},"enabled":true}],"updated_at_ms":1700000000000}]"#.to_vec()),
                     "/v1/ctrl/ops/auth/get" => ok(&*auth_cfg.lock().unwrap()),
-                    "/v1/ctrl/ops/auth/upsert" => { let up: contracts::ops::ExternalAuthUpsertReq = js(&req.body); let oidc = contracts::ops::OidcExternalAuthConfig { enabled: up.oidc.enabled, preset: up.oidc.preset, issuer_url: up.oidc.issuer_url.clone(), client_id: up.oidc.client_id.clone(), client_secret_masked: up.oidc.client_secret.as_ref().map(|_| "****".into()), admin_claim: up.oidc.admin_claim.clone(), admin_value: up.oidc.admin_value.clone() }; let cfg = contracts::ops::ExternalAuthConfig { oidc, workload_oidc_issuers: up.workload_oidc_issuers.iter().map(contracts::ops::WorkloadOidcIssuerConfig::normalized).collect(), updated_at_ms: 1_700_000_000_000, ..Default::default() }; *auth_cfg.lock().unwrap() = cfg.clone(); ok(&cfg) }
+                    "/v1/ctrl/ops/auth/upsert" => { let up: contracts::ops::ExternalAuthUpsertReq = js(&req.body); let mut g = auth_cfg.lock().unwrap(); let secret_masked = up.oidc.client_secret.as_ref().map(|s| contracts::events::mask_secret(s.expose_secret())).or_else(|| g.oidc.client_secret_masked.clone()); let oidc = contracts::ops::OidcExternalAuthConfig { enabled: up.oidc.enabled, preset: up.oidc.preset, issuer_url: up.oidc.issuer_url.clone(), client_id: up.oidc.client_id.clone(), client_secret_masked: secret_masked, admin_claim: up.oidc.admin_claim.clone(), admin_value: up.oidc.admin_value.clone() }; let saml = contracts::ops::SamlExternalAuthConfig { enabled: up.saml.enabled, idp_metadata_url: up.saml.idp_metadata_url.clone(), idp_metadata_xml: up.saml.idp_metadata_xml.clone(), sp_entity_id: up.saml.sp_entity_id.clone(), acs_url: None }; let scim = contracts::ops::ScimExternalAuthConfig { enabled: up.scim.enabled, token_masked: g.scim.token_masked.clone(), scim_endpoint: None }; let cfg = contracts::ops::ExternalAuthConfig { oidc, saml, scim, workload_oidc_issuers: up.workload_oidc_issuers.iter().map(contracts::ops::WorkloadOidcIssuerConfig::normalized).collect(), updated_at_ms: 1_700_000_000_000 }; *g = cfg.clone(); ok(&cfg) }
+                    "/v1/ctrl/ops/auth/scim/rotate" => { let tok = "scim_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"; let masked = contracts::events::mask_secret(tok); auth_cfg.lock().unwrap().scim.token_masked = Some(masked.clone()); ok(&contracts::ops::ScimRotateTokenResp { token: tok.into(), token_masked: masked }) }
                     "/v1/ctrl/ops/shield/status" => ok(&*shield.lock().unwrap()),
                     "/v1/ctrl/ops/shield/policy" => { let pol: contracts::security_shield::ShieldPolicy = js(&req.body); shield.lock().unwrap().policy = pol.clone(); ok(&pol) }
                     "/v1/ctrl/ops/shield/worm/seal" => { let s: transport::SealWormRequest = js(&req.body); let now = 1_700_000_100_000u64; let lock = contracts::security_shield::WormLockRecord { lock_id: s.lock_id.unwrap_or_else(|| format!("worm-{}", s.target.base_generation)), target: s.target, retain_until_ms: s.retain_until_ms.unwrap_or(now + s.retain_secs * 1000), sealed_at_ms: s.sealed_at_ms.unwrap_or(now), sealed_by: s.sealed_by.unwrap_or_else(|| "console".into()) }; shield.lock().unwrap().active_worm_locks.push(lock.clone()); ok(&lock) }
@@ -1314,8 +1325,7 @@ impl TlsClusterHarness {
             node_id: Some("console-tls".into()),
             ..Default::default()
         };
-        let (node, origin) =
-            start_console(dir.path(), pw, Some(rbac), None, with_ep, None, boot).await;
+        let (node, origin) = start_console(dir.path(), pw, rbac, None, with_ep, ap, boot).await;
         Ok(Self {
             _dir: dir,
             node,

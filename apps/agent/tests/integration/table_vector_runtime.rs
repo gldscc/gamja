@@ -785,7 +785,7 @@ fn pool_cold_tier_lrc_12_2_2_dense_and_sparse_range_reads_and_local_xor_recovery
         configured_scheme: None,
         targets,
         stores,
-        manifests: None,
+        manifests: Arc::new(replication::ReplState::new(store.clone())),
     })?);
     assert_eq!(cold.scheme(), ErasureScheme::LRC_12_2_2);
 

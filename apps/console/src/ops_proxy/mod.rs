@@ -7,7 +7,7 @@ mod hooks;
 pub mod ports;
 mod telemetry;
 
-pub use backend::{ControllerOpsBackend, InMemoryOpsBackend};
+pub use backend::{ControllerOpsBackend, UnavailableOpsBackend};
 pub use ports::{OpsBackend, OpsPolicyBackend};
 
 use crate::provider::ClusterProvider;
@@ -44,7 +44,7 @@ pub struct ErasureSummaryReply {
 }
 
 /// Proxy service delegating control-plane operations to an injected [`OpsBackend`]
-/// (`ControllerOpsBackend` in cluster mode, `InMemoryOpsBackend` in standalone/test mode).
+/// (`ControllerOpsBackend` in cluster mode, fail-closed `UnavailableOpsBackend` without a controller).
 pub struct OpsProxyService {
     pub(super) provider: Arc<ClusterProvider>,
     pub(super) hook_engine: Arc<HookEngine>,
@@ -69,10 +69,7 @@ impl OpsProxyService {
                 Arc::clone(&provider),
                 allow_loopback_hooks,
             )),
-            None => Arc::new(InMemoryOpsBackend::new(
-                Arc::clone(&provider),
-                Arc::clone(&hook_engine),
-            )),
+            None => Arc::new(UnavailableOpsBackend::new(Arc::clone(&provider))),
         };
         Ok(Self::with_backend(
             provider,

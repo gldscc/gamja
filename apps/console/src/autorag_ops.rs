@@ -2,12 +2,12 @@
 //! Admin & tenant-scoped Auto-RAG policy catalog, stats, and DLQ service for `gamja-console`.
 //!
 //! Delegates persistence through `AutoRagBackend` (`StateStoreAutoRagBackend` for cluster
-//! durable storage vs `InMemoryAutoRagBackend` for standalone/test runs).
+//! durable storage vs fail-closed `UnavailableAutoRagBackend` when no store is configured).
 //! All read/status replies ALWAYS return `.masked()` policies so `api_key` never leaks.
 
 use crate::{
     encode_hex,
-    shared::{now_ms, state_store::load_state_entries},
+    shared::{controller_unavailable, now_ms, state_store::load_state_entries},
 };
 use contracts::{
     StateStore,
@@ -17,7 +17,6 @@ use contracts::{
     },
 };
 use model::{Error, Result};
-use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 use transport::PooledStateClient;
@@ -148,12 +147,32 @@ impl AutoRagBackend for StateStoreAutoRagBackend {
     }
 }
 
-/// Standalone / test in-memory Auto-RAG policy catalog backend.
+/// Fail-closed Auto-RAG backend used when no durable `StateStore` is configured.
 #[derive(Default)]
-pub(crate) struct InMemoryAutoRagBackend {
-    policies: Mutex<BTreeMap<String, StoredConsoleAutoRag>>,
+pub(crate) struct UnavailableAutoRagBackend;
+
+impl AutoRagBackend for UnavailableAutoRagBackend {
+    fn load_all(&self) -> Result<BTreeMap<String, StoredConsoleAutoRag>> {
+        Err(controller_unavailable())
+    }
+
+    fn persist_record(&self, _rec: &StoredConsoleAutoRag) -> Result<()> {
+        Err(controller_unavailable())
+    }
+
+    fn remove_record(&self, _policy_id: &str) -> Result<()> {
+        Err(controller_unavailable())
+    }
 }
 
+/// Test-only in-memory Auto-RAG policy catalog backend.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct InMemoryAutoRagBackend {
+    policies: parking_lot::Mutex<BTreeMap<String, StoredConsoleAutoRag>>,
+}
+
+#[cfg(test)]
 impl AutoRagBackend for InMemoryAutoRagBackend {
     fn load_all(&self) -> Result<BTreeMap<String, StoredConsoleAutoRag>> {
         Ok(self.policies.lock().clone())
@@ -184,7 +203,7 @@ impl AutoRagCatalogService {
     pub fn with_store(state: Option<Arc<dyn StateStore>>) -> Self {
         let backend: Arc<dyn AutoRagBackend> = match state {
             Some(store) => Arc::new(StateStoreAutoRagBackend::new(store)),
-            None => Arc::new(InMemoryAutoRagBackend::default()),
+            None => Arc::new(UnavailableAutoRagBackend),
         };
         Self::with_backend(backend)
     }
@@ -336,7 +355,8 @@ impl AutoRagCatalogService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::tests::TestStateStore;
+    use crate::shared::{error_mapper::ConsoleErrorMapper, tests::TestStateStore};
+    use http::StatusCode;
 
     #[test]
     fn persist_and_remove_autorag_propagate_state_errors_and_roundtrip_backends() -> Result<()> {
@@ -352,13 +372,29 @@ mod tests {
 
         for svc in [
             AutoRagCatalogService::with_store(Some(Arc::new(TestStateStore::mem()))),
-            AutoRagCatalogService::new(None),
+            AutoRagCatalogService::with_backend(Arc::new(InMemoryAutoRagBackend::default())),
         ] {
             svc.backend.persist_record(&rec)?;
             assert_eq!(svc.list_statuses(Some("bucket-a"), None)?.len(), 1);
             svc.delete_policy("rag-fail-1")?;
             assert!(svc.load_all()?.is_empty());
         }
+
+        let unavail = AutoRagCatalogService::new(None);
+        let is_503 = |e: Error| {
+            ConsoleErrorMapper::to_response(&e).status() == StatusCode::SERVICE_UNAVAILABLE
+        };
+        let create_req: CreateAutoRagPolicyReq = serde_json::from_str(
+            r#"{"policy_id":"rag-1","source_bucket":"bucket-a","target_table":"docs_tbl"}"#,
+        )
+        .unwrap();
+        assert!(is_503(unavail.list_statuses(None, None).unwrap_err()));
+        assert!(is_503(
+            unavail.upsert_policy(&create_req, "alice").unwrap_err()
+        ));
+        assert!(is_503(unavail.delete_policy("rag-1").unwrap_err()));
+        assert!(is_503(unavail.backend.persist_record(&rec).unwrap_err()));
+        assert!(is_503(unavail.backend.remove_record("rag-1").unwrap_err()));
         Ok(())
     }
 }

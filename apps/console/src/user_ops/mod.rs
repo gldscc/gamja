@@ -10,7 +10,11 @@ pub(crate) use crate::shared::{now_ms, now_secs, validate_segment};
 pub use crate::user::storage_ops::{
     CopyObjectRequest, CreateRepositoryRequest, PresignObjectRequest, RenameFileRequest,
 };
-pub(crate) use backend::{InMemoryUserStateBackend, StateStoreUserStateBackend, UserStateBackend};
+#[cfg(test)]
+pub(crate) use backend::InMemoryUserStateBackend;
+pub(crate) use backend::{
+    StateStoreUserStateBackend, UnavailableUserStateBackend, UserStateBackend,
+};
 pub use sts::StsCredentialsRequest;
 
 use crate::{
@@ -85,7 +89,7 @@ impl UserOpsService {
             Some(store) => Arc::new(StateStoreUserStateBackend::new(
                 Arc::new(store) as Arc<dyn StateStore>
             )),
-            None => Arc::new(InMemoryUserStateBackend::default()),
+            None => Arc::new(UnavailableUserStateBackend),
         };
         let branch_state = pool.pooled_state("branches").ok();
         let proj_state = pool.pooled_state("projections").ok();
@@ -108,8 +112,14 @@ impl UserOpsService {
     pub(crate) fn with_state_store(mut self, state: Option<Arc<dyn StateStore>>) -> Self {
         self.user_state = match state {
             Some(store) => Arc::new(StateStoreUserStateBackend::new(store)),
-            None => Arc::new(InMemoryUserStateBackend::default()),
+            None => Arc::new(UnavailableUserStateBackend),
         };
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_user_state_backend(mut self, backend: Arc<dyn UserStateBackend>) -> Self {
+        self.user_state = backend;
         self
     }
 
@@ -285,9 +295,23 @@ mod tests {
                 && failing.find_volume("vol-fail-1")?.is_none()
         );
 
+        let unavail = test_user_ops(None).await;
+        assert!(
+            is_503(unavail.load_table_owners().unwrap_err())
+                && is_503(unavail.save_table_owner("orders", "alice").unwrap_err())
+                && is_503(unavail.remove_table_owner("orders").unwrap_err())
+                && is_503(unavail.user_state.load_volumes().unwrap_err())
+                && is_503(unavail.find_volume("vol-fail-1").unwrap_err())
+                && is_503(unavail.save_volume(&vol).unwrap_err())
+                && is_503(unavail.user_state.load_snapshots("vol-fail-1").unwrap_err())
+                && is_503(unavail.save_snapshot(&snap).unwrap_err())
+        );
+
         for svc in [
             test_user_ops(Some(Arc::new(TestStateStore::mem()))).await,
-            test_user_ops(None).await,
+            test_user_ops(None)
+                .await
+                .with_user_state_backend(Arc::new(InMemoryUserStateBackend::default())),
         ] {
             svc.save_table_owner("orders", "alice")?;
             assert_eq!(

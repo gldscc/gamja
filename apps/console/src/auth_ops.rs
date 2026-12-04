@@ -2,12 +2,12 @@
 //! Live External Auth (`OIDC / SAML 2.0 / SCIM 2.0`) Console admin service.
 //!
 //! Delegates external-auth persistence through [`AuthConfigBackend`]
-//! (`ControllerAuthConfigBackend` for Controller Raft persistence vs
-//! `InMemoryAuthConfigBackend` for standalone/test runs), while handling safe OIDC
-//! discovery probing, bounded SAML metadata parsing, SCIM token rotation, and live
-//! `Authority` reload.
+//! (`ControllerAuthConfigBackend` for Controller Raft persistence vs fail-closed
+//! `UnavailableAuthConfigBackend` when no controller is configured), while handling
+//! safe OIDC discovery probing, bounded SAML metadata parsing, SCIM token rotation,
+//! and live `Authority` reload.
 
-use crate::shared::{now_ms, proxy_transport::ProxyTransport};
+use crate::shared::{controller_unavailable, proxy_transport::ProxyTransport};
 use auth::{
     Authority, ExternalAuthState, OidcConfig, ScimConfig, WorkloadOidcConfig,
     parse_saml_idp_metadata_xml,
@@ -17,18 +17,17 @@ use contracts::{
     ops::{
         ExternalAuthConfig, ExternalAuthUpsertReq, OidcDiscoveryTestReq, OidcDiscoveryTestResp,
         OidcExternalAuthConfig, OidcPreset, SamlExternalAuthConfig, ScimExternalAuthConfig,
-        ScimRotateTokenResp, WorkloadOidcIssuerConfig,
+        ScimRotateTokenResp,
     },
 };
 use model::{Error, Result, cache::ShardedCache};
-use parking_lot::Mutex;
-use std::{fmt::Write as _, future::Future, pin::Pin, sync::Arc};
+use std::{future::Future, pin::Pin, sync::Arc};
 use transport::ControllerClient;
 use zeroize::Zeroizing;
 
 pub type AuthConfigFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
-/// Domain port abstracting Controller Raft persistence vs standalone in-memory auth config state.
+/// Domain port abstracting Controller Raft persistence vs fail-closed unavailable backend.
 pub trait AuthConfigBackend: Send + Sync {
     fn get_config(&self) -> AuthConfigFuture<'_, ExternalAuthConfig>;
     fn upsert_config(
@@ -86,19 +85,44 @@ impl AuthConfigBackend for ControllerAuthConfigBackend {
     }
 }
 
-/// Standalone / test in-memory External Auth persistence strategy.
-pub struct InMemoryAuthConfigBackend {
-    state: Mutex<ExternalAuthConfig>,
+/// Fail-closed External Auth backend used when no cluster controller is configured.
+#[derive(Default)]
+pub struct UnavailableAuthConfigBackend;
+
+impl AuthConfigBackend for UnavailableAuthConfigBackend {
+    fn get_config(&self) -> AuthConfigFuture<'_, ExternalAuthConfig> {
+        Box::pin(async { Err(controller_unavailable()) })
+    }
+
+    fn upsert_config(
+        &self,
+        _req: ExternalAuthUpsertReq,
+        _effective_secret: Option<Zeroizing<String>>,
+    ) -> AuthConfigFuture<'_, ExternalAuthConfig> {
+        Box::pin(async { Err(controller_unavailable()) })
+    }
+
+    fn rotate_scim_token(&self) -> AuthConfigFuture<'_, ScimRotateTokenResp> {
+        Box::pin(async { Err(controller_unavailable()) })
+    }
 }
 
+/// Test-only in-memory External Auth persistence strategy.
+#[cfg(test)]
+pub struct InMemoryAuthConfigBackend {
+    state: parking_lot::Mutex<ExternalAuthConfig>,
+}
+
+#[cfg(test)]
 impl InMemoryAuthConfigBackend {
     pub fn new(initial: ExternalAuthConfig) -> Self {
         Self {
-            state: Mutex::new(initial),
+            state: parking_lot::Mutex::new(initial),
         }
     }
 }
 
+#[cfg(test)]
 impl AuthConfigBackend for InMemoryAuthConfigBackend {
     fn get_config(&self) -> AuthConfigFuture<'_, ExternalAuthConfig> {
         let cfg = self.state.lock().clone();
@@ -137,15 +161,16 @@ impl AuthConfigBackend for InMemoryAuthConfigBackend {
             workload_oidc_issuers: req
                 .workload_oidc_issuers
                 .iter()
-                .map(WorkloadOidcIssuerConfig::normalized)
+                .map(contracts::ops::WorkloadOidcIssuerConfig::normalized)
                 .collect(),
-            updated_at_ms: now_ms(),
+            updated_at_ms: crate::shared::now_ms(),
         };
         *guard = cfg.clone();
         Box::pin(async move { Ok(cfg) })
     }
 
     fn rotate_scim_token(&self) -> AuthConfigFuture<'_, ScimRotateTokenResp> {
+        use std::fmt::Write as _;
         let res = (|| {
             let mut raw = Zeroizing::new([0u8; 32]);
             getrandom::fill(raw.as_mut()).map_err(Error::backend)?;
@@ -157,7 +182,7 @@ impl AuthConfigBackend for InMemoryAuthConfigBackend {
             let masked = mask_secret(&tok);
             let mut guard = self.state.lock();
             guard.scim.token_masked = Some(masked.clone());
-            guard.updated_at_ms = now_ms();
+            guard.updated_at_ms = crate::shared::now_ms();
             Ok(ScimRotateTokenResp {
                 token: tok.as_str().to_owned(),
                 token_masked: masked,
@@ -236,13 +261,9 @@ impl ConsoleAuthService {
         public_origin: String,
         allow_insecure_loopback: bool,
     ) -> Self {
-        let active = authority.active_external_auth();
         let backend: Arc<dyn AuthConfigBackend> = match controller {
             Some(ctrl) => Arc::new(ControllerAuthConfigBackend::new(ctrl)),
-            None => Arc::new(InMemoryAuthConfigBackend::new(build_config_from_authority(
-                &active,
-                &public_origin,
-            ))),
+            None => Arc::new(UnavailableAuthConfigBackend),
         };
         Self::with_backend(authority, backend, public_origin, allow_insecure_loopback)
     }
@@ -478,6 +499,7 @@ fn validate_metadata_url(raw: &str, allow_http: bool) -> Result<()> {
         .map_err(|_| Error::InvalidArgument("invalid or disallowed SAML idp_metadata_url".into()))
 }
 
+#[cfg(test)]
 fn trim_opt(val: Option<&str>) -> Option<String> {
     val.map(str::trim)
         .filter(|s| !s.is_empty())
@@ -487,7 +509,8 @@ fn trim_opt(val: Option<&str>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shared::tests::TestStateStore;
+    use crate::shared::{error_mapper::ConsoleErrorMapper, tests::TestStateStore};
+    use http::StatusCode;
 
     #[tokio::test]
     async fn workload_oidc_config_seeds_hot_reloads_and_preserves_across_scim_rotate() -> Result<()>
@@ -499,10 +522,12 @@ mod tests {
             vec!["gamja-sts".into()],
         )];
         let auth = Authority::new(Arc::new(TestStateStore::mem()), cfg).await?;
-        let svc = ConsoleAuthService::new(
+        let origin = "https://console.example.test".to_owned();
+        let initial = build_config_from_authority(&auth.active_external_auth(), &origin);
+        let svc = ConsoleAuthService::with_backend(
             auth.clone(),
-            None,
-            "https://console.example.test".into(),
+            Arc::new(InMemoryAuthConfigBackend::new(initial)),
+            origin,
             false,
         );
         let bad: ExternalAuthUpsertReq = serde_json::from_str(r#"{"workload_oidc_issuers":[{"name":"bad-http","issuer_url":"http://127.0.0.1:8088","audiences":["gamja-sts"],"allowed_algorithms":[],"enabled":true}]}"#).unwrap();
@@ -531,6 +556,24 @@ mod tests {
                 && auth.active_external_auth().workload_oidc.is_empty()
                 && svc.get_config().await?.workload_oidc_issuers.is_empty()
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_auth_without_controller_fails_closed_with_503() -> Result<()> {
+        let cfg = auth::Config::new("https://console.example.test")?;
+        let auth = Authority::new(Arc::new(TestStateStore::mem()), cfg).await?;
+        let svc = ConsoleAuthService::new(auth, None, "https://console.example.test".into(), false);
+        let is_503 = |e: Error| {
+            ConsoleErrorMapper::to_response(&e).status() == StatusCode::SERVICE_UNAVAILABLE
+        };
+        assert!(is_503(svc.get_config().await.unwrap_err()));
+        assert!(is_503(
+            svc.upsert_config(ExternalAuthUpsertReq::default())
+                .await
+                .unwrap_err()
+        ));
+        assert!(is_503(svc.rotate_scim_token().await.unwrap_err()));
         Ok(())
     }
 

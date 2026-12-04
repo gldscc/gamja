@@ -15,7 +15,9 @@ pub use auto_rag::{
 };
 pub use branch::{BRANCH_TABLE_STATE_NS, BranchTableStateHandler};
 pub use bridge::PoolDurabilityBridge;
-pub use cold_tier::{ColdTierArgs, InMemoryManifestStore, PoolColdVectorTier};
+#[cfg(test)]
+pub use cold_tier::InMemoryManifestStore;
+pub use cold_tier::{ColdTierArgs, PoolColdVectorTier};
 pub use embedder::HttpChunkEmbedder;
 pub use metrics::{TableRuntimeMetrics, TableRuntimeMetricsSnapshot};
 pub use workers::{GsiRecordSink, NoopGsiRecordSink};

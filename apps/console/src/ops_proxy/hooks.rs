@@ -19,13 +19,14 @@ impl OpsProxyService {
 
     pub fn upsert_hook(&self, req: HookUpsertRequest) -> Result<HookConfig> {
         req.validate_with_loopback(self.allow_loopback_hooks)?;
+        let saved = self.backend.upsert_hook(&req)?;
         let _ = self.hook_engine.upsert_hook(&req);
-        self.backend.upsert_hook(&req)
+        Ok(saved)
     }
 
     pub fn delete_hook(&self, hook_id: &str) -> Result<serde_json::Value> {
-        let _ = self.hook_engine.remove_hook(hook_id);
         self.backend.delete_hook(hook_id)?;
+        let _ = self.hook_engine.remove_hook(hook_id);
         Ok(serde_json::json!({ "deleted": true, "hook_id": hook_id }))
     }
 
