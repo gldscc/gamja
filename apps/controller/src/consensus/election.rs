@@ -1,6 +1,6 @@
 use super::{
     ConsensusEngine,
-    peers::catch_up_peer,
+    peers::CatchUpTask,
     types::{ConsensusRole, random_duration_ms, random_election_timeout},
 };
 use crate::store::ControllerCommand;
@@ -9,13 +9,12 @@ use contracts::{
     replication::AuthorityTerm,
 };
 use gateway_kit::ShutdownSignal;
+use model::Error;
 use pki::now_ms;
 use std::{
     sync::Arc,
-    thread,
     time::{Duration, Instant},
 };
-use transport::ControllerClient;
 
 impl ConsensusEngine {
     // -----------------------------------------------------------------------
@@ -42,6 +41,7 @@ impl ConsensusEngine {
                     if last_hb_sent.elapsed() >= heartbeat_period {
                         last_hb_sent = Instant::now();
                         self.send_leader_heartbeats(AuthorityTerm(term));
+                        self.ensure_leader_barrier_and_ca_seed(term);
                     }
                     // Step down if majority hasn't confirmed within election_timeout_min.
                     let lease_expired = {
@@ -99,33 +99,12 @@ impl ConsensusEngine {
 
         let quorum = self.config.quorum();
         let total_peers = self.peers.len();
-        // Bounded fan-out reply channel for OS-thread Raft RequestVote RPCs (1 reply per peer).
-        #[allow(clippy::disallowed_methods)]
-        let (tx, rx) = std::sync::mpsc::sync_channel(total_peers.max(1));
-
-        for peer in self.peers.iter() {
-            let peer = Arc::clone(peer);
-            let tx = tx.clone();
-            let tls = Arc::clone(&self.tls);
-            let req = vote_req;
-            let _ = thread::spawn(move || {
-                let reply = ControllerClient::request_vote_once(
-                    &peer.addr,
-                    &tls.ca_pem,
-                    &tls.cert_pem,
-                    &tls.key_pem,
-                    &req,
-                    Duration::from_millis(350),
-                );
-                let _ = tx.try_send((peer.replica_id, reply));
-            });
-        }
-        drop(tx);
+        let deadline = Instant::now() + Duration::from_millis(450);
+        let rx = self.dispatcher.dispatch_vote(vote_req, deadline);
 
         let mut votes = 1usize; // self vote
         let mut received = 0usize;
         let mut any_responded = false;
-        let deadline = Instant::now() + Duration::from_millis(450);
 
         while received < total_peers && !signal.is_stopped() {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -176,7 +155,7 @@ impl ConsensusEngine {
         }
     }
 
-    fn promote_to_leader(&self, term: u64) {
+    pub(super) fn promote_to_leader(&self, term: u64) {
         {
             let mut st = self.state.lock();
             if st.role != ConsensusRole::Candidate || st.current_term != term {
@@ -188,16 +167,62 @@ impl ConsensusEngine {
             st.leader_addr = Some(Arc::clone(&self.advertise_addr));
             st.last_quorum_ack = now;
             st.last_leader_contact = now;
+            st.barrier_committed_term = None;
         }
         // Start leader_grace_window (2 * heartbeat_interval) before running any failover checks.
         self.ephemeral.on_become_leader(now_ms());
         // Immediately announce leadership and commit a Noop barrier + CA seed if needed.
         self.send_leader_heartbeats(AuthorityTerm(term));
-        let _ = self.propose(ControllerCommand::Noop);
-        let _ = self.ensure_ca_seed_committed();
+        self.ensure_leader_barrier_and_ca_seed(term);
     }
 
-    fn send_leader_heartbeats(&self, term: AuthorityTerm) {
+    pub(super) fn ensure_leader_barrier_and_ca_seed(&self, term: u64) {
+        let (needs_barrier, needs_ca) = {
+            let st = self.state.lock();
+            if st.role != ConsensusRole::Leader || st.current_term != term {
+                return;
+            }
+            (st.barrier_committed_term != Some(term), !st.ca_initialized)
+        };
+        if !needs_barrier && !needs_ca {
+            return;
+        }
+
+        if needs_barrier {
+            match self.propose(ControllerCommand::Noop) {
+                Ok(_) => {
+                    let mut st = self.state.lock();
+                    if st.role == ConsensusRole::Leader && st.current_term == term {
+                        st.barrier_committed_term = Some(term);
+                    }
+                }
+                Err(err) => {
+                    model::log::warn(
+                        "gamja-controller",
+                        "leader noop barrier proposal failed; barrier remains uncommitted",
+                        &[
+                            model::log::Field::u64("term", term),
+                            model::log::Field::display("error", &Error::from(err)),
+                        ],
+                    );
+                    return;
+                }
+            }
+        }
+
+        if needs_ca && let Err(err) = self.ensure_ca_seed_committed() {
+            model::log::warn(
+                "gamja-controller",
+                "leader ca-seed commit failed; will retry while leader",
+                &[
+                    model::log::Field::u64("term", term),
+                    model::log::Field::display("error", &err),
+                ],
+            );
+        }
+    }
+
+    pub(super) fn send_leader_heartbeats(&self, term: AuthorityTerm) {
         let meta = self.store.raft_meta();
         let (my_last_order, _) = self.store.last_log_cursor();
         let hb = Arc::new(ConsensusHeartbeat {
@@ -209,32 +234,11 @@ impl ConsensusEngine {
         });
         let total_peers = self.peers.len();
         let quorum = self.config.quorum();
-        // Bounded fan-out reply channel for OS-thread Raft leader heartbeats (1 reply per peer).
-        #[allow(clippy::disallowed_methods)]
-        let (tx, rx) = std::sync::mpsc::sync_channel(total_peers.max(1));
-
-        for peer in self.peers.iter() {
-            let peer = Arc::clone(peer);
-            let tx = tx.clone();
-            let tls = Arc::clone(&self.tls);
-            let hb = Arc::clone(&hb);
-            let _ = thread::spawn(move || {
-                let res = ControllerClient::consensus_heartbeat_once(
-                    &peer.addr,
-                    &tls.ca_pem,
-                    &tls.cert_pem,
-                    &tls.key_pem,
-                    &hb,
-                    Duration::from_millis(300),
-                );
-                let _ = tx.try_send((peer, res));
-            });
-        }
-        drop(tx);
+        let deadline = Instant::now() + Duration::from_millis(350);
+        let rx = self.dispatcher.dispatch_heartbeat(hb, deadline);
 
         let mut acks = 1usize;
         let mut lagging_peers = Vec::new();
-        let deadline = Instant::now() + Duration::from_millis(350);
 
         for _ in 0..total_peers {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -277,23 +281,19 @@ impl ConsensusEngine {
             }
         }
 
-        // Catch up any lagging follower in background without blocking heartbeat ticks.
+        // Catch up any lagging follower on its bounded per-peer worker without spawning threads.
         let leader_id = self.config.replica_id;
         let leader_commit = meta.committed_order;
         for (peer, durable_order) in lagging_peers {
-            let store = Arc::clone(&self.store);
-            let tls = Arc::clone(&self.tls);
-            let _ = thread::spawn(move || {
-                catch_up_peer(
-                    &peer,
-                    &tls,
-                    &store,
-                    durable_order,
-                    term,
+            self.dispatcher.dispatch_catch_up(
+                peer.replica_id,
+                CatchUpTask {
+                    from_order: durable_order,
+                    leader_term: term,
                     leader_id,
                     leader_commit,
-                );
-            });
+                },
+            );
         }
     }
 
@@ -305,20 +305,6 @@ impl ConsensusEngine {
             leader_commit,
             leader_addr: self.advertise_addr.as_ref().to_owned(),
         });
-        for peer in self.peers.iter() {
-            let peer = Arc::clone(peer);
-            let tls = Arc::clone(&self.tls);
-            let hb = Arc::clone(&hb);
-            let _ = thread::spawn(move || {
-                let _ = ControllerClient::consensus_heartbeat_once(
-                    &peer.addr,
-                    &tls.ca_pem,
-                    &tls.cert_pem,
-                    &tls.key_pem,
-                    &hb,
-                    Duration::from_millis(250),
-                );
-            });
-        }
+        self.dispatcher.dispatch_commit_heartbeat(hb);
     }
 }

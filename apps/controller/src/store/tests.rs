@@ -273,7 +273,6 @@ fn store_dedups_group_wait_free_reads_and_poisoned_mutex_fail_closed() {
         store.inner.is_poisoned()
             && is_unk(store.persist_term_and_vote(2, None))
             && is_unk(store.stage_leader_batch(AuthorityTerm(1), &Cmd::Noop))
-            && is_unk(store.rollback_uncommitted_from(2))
             && is_unk(store.apply_committed_up_to(2))
             && is_unk(store.handle_replicate_batch(&rep_b))
             && is_unk(store.handle_fetch_log(fl))
@@ -344,12 +343,6 @@ fn snapshot_parity_tables_epoch_fencing_batch_ring_gc_and_arc_sharing() {
     ] {
         apply_j(&store, &raw);
     }
-    let staged = store
-        .stage_leader_batch(AuthorityTerm(1), &Cmd::Noop)
-        .unwrap();
-    store
-        .rollback_uncommitted_from(staged.last_order())
-        .unwrap();
     assert_parity(&store);
     assert_eq!(store.token_and_cert_counts(250).unwrap(), (1, 2));
 

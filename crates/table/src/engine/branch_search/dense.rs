@@ -1,6 +1,6 @@
 //! Branch-isolated Dense Vector query strategy.
 
-use super::{TopKEntry, push_top_k};
+use super::{TopKEntry, check_branch_scan_row_cap, push_top_k};
 use crate::{
     engine::{
         TableEngine,
@@ -23,6 +23,7 @@ pub(super) fn execute_vector_query_selector(
     engine: &TableEngine,
     req: &VectorQueryReq,
     sel: &BranchSelector,
+    max_scan_rows: usize,
 ) -> Result<VectorQueryResp> {
     req.validate()?;
     let schema = engine.get_table_schema(req.table_id)?;
@@ -78,6 +79,7 @@ pub(super) fn execute_vector_query_selector(
     };
 
     let mut heap: BinaryHeap<TopKEntry<false>> = BinaryHeap::with_capacity(req.top_k);
+    let mut scanned_rows = 0usize;
     view.scan_merged_range(
         &snap,
         &scan_start,
@@ -85,6 +87,7 @@ pub(super) fn execute_vector_query_selector(
         None,
         true,
         |k, v| {
+            check_branch_scan_row_cap(&mut scanned_rows, max_scan_rows)?;
             let key = keys::decode_row_key(req.table_id, k)?;
             if let Some(pk_filter) = &req.partition_key
                 && !key_matches_partition(&key.pk, pk_filter, schema.key_schema.partition_key.kind)?

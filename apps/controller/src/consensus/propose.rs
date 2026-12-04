@@ -1,7 +1,7 @@
 use super::{
     ConsensusEngine,
-    peers::{PeerReplicateResult, replicate_to_single_peer},
-    types::{ConsensusRole, PendingProposal, ProposeError},
+    peers::PeerReplicateResult,
+    types::{ConsensusRole, PendingProposal, ProposalWaiterTx, ProposeError},
 };
 use crate::{
     ca::CaRootRecord,
@@ -67,8 +67,15 @@ impl ConsensusEngine {
                 ));
             }
         }
-        if needs_ca {
-            let _ = self.ensure_ca_seed_committed();
+        if needs_ca && let Err(err) = self.ensure_ca_seed_committed() {
+            model::log::warn(
+                "gamja-controller",
+                "leader ca-seed commit failed during require_leader",
+                &[
+                    model::log::Field::u64("term", term),
+                    model::log::Field::display("error", &err),
+                ],
+            );
         }
         Ok(AuthorityTerm(term))
     }
@@ -211,38 +218,7 @@ impl ConsensusEngine {
                 self.propose_locked(proposal)
             };
 
-            match result {
-                Ok(ApplyOutcome::Batch(outcomes)) if !single => {
-                    let mut out_iter = outcomes.into_iter();
-                    for tx in waiters {
-                        let res = out_iter.next().unwrap_or(ApplyOutcome::Ok {
-                            revision: self.store.raft_meta().revision,
-                            audit: None,
-                        });
-                        let _ = tx.send(Ok(res));
-                    }
-                }
-                Ok(outcome) => {
-                    let mut iter = waiters.into_iter().peekable();
-                    while let Some(tx) = iter.next() {
-                        if iter.peek().is_none() {
-                            let _ = tx.send(Ok(outcome));
-                            break;
-                        }
-                        let _ = tx.send(Ok(outcome.clone()));
-                    }
-                }
-                Err(err) => {
-                    let mut iter = waiters.into_iter().peekable();
-                    while let Some(tx) = iter.next() {
-                        if iter.peek().is_none() {
-                            let _ = tx.send(Err(err));
-                            break;
-                        }
-                        let _ = tx.send(Err(err.duplicate()));
-                    }
-                }
-            }
+            deliver_proposal_outcomes(single, waiters, result);
         }
     }
 
@@ -270,15 +246,15 @@ impl ConsensusEngine {
         let batch = Arc::new(self.store.stage_leader_batch(term, &command)?);
         let target_order = batch.last_order();
 
-        if !self.peers.is_empty() {
-            match self.replicate_batch_to_quorum(&batch) {
-                Ok(()) => {}
-                Err(err) => {
-                    let _ = self.store.rollback_uncommitted_from(target_order);
-                    // Peers may already hold the batch: the outcome is open.
-                    return Err(err.after_local_append());
-                }
-            }
+        if !self.peers.is_empty()
+            && let Err(err) = self.replicate_batch_to_quorum(&batch)
+        {
+            // Raft §5.3 Log Matching: NEVER truncate and reuse `(term, order)` while staying
+            // Leader in the same term. Leave the uncommitted entry in `catchup.log` and step down
+            // immediately so a higher term `T' > T` safely reconciles or overwrites it.
+            self.step_down_quorum_lost();
+            // Peers may already hold the batch: the outcome is open.
+            return Err(err.after_local_append());
         }
 
         // Quorum (>= q replicas) has durably fsynced `batch` -> commit & apply locally!
@@ -317,16 +293,11 @@ impl ConsensusEngine {
         let raw = model::fs::read_bounded(&seed_path, contracts::validation::MAX_CONFIG_BYTES)?;
         let root: CaRootRecord = serde_json::from_slice(&raw)
             .map_err(|_| Error::InvalidArgument("invalid ca-seed.json".into()))?;
-        match self.propose(ControllerCommand::InitCa {
+        self.propose(ControllerCommand::InitCa {
             root: Box::new(root),
-        }) {
-            Ok(_) => Ok(()),
-            // An unresolved seed proposal is retried: the next call re-reads
-            // the committed CA root before proposing again.
-            Err(ProposeError::Other(Error::OutcomeUnknown(_))) => Ok(()),
-            Err(ProposeError::Other(e)) => Err(e),
-            Err(_) => Ok(()),
-        }
+        })
+        .map(|_| ())
+        .map_err(Error::from)
     }
 
     fn replicate_batch_to_quorum(
@@ -335,26 +306,13 @@ impl ConsensusEngine {
     ) -> std::result::Result<(), ProposeError> {
         let quorum = self.config.quorum();
         let total_peers = self.peers.len();
-        // Bounded fan-out reply channel for OS-thread Raft peer replication (1 reply per peer).
-        #[allow(clippy::disallowed_methods)]
-        let (tx, rx) = mpsc::sync_channel(total_peers.max(1));
-
-        for peer in self.peers.iter() {
-            let peer = Arc::clone(peer);
-            let tx = tx.clone();
-            let store = Arc::clone(&self.store);
-            let tls = Arc::clone(&self.tls);
-            let batch = Arc::clone(batch);
-            let _ = thread::spawn(move || {
-                let res = replicate_to_single_peer(&peer, &tls, &store, &batch);
-                let _ = tx.try_send((peer.replica_id, res));
-            });
-        }
-        drop(tx);
+        let deadline = Instant::now() + Duration::from_millis(1_200);
+        let rx = self
+            .dispatcher
+            .dispatch_replicate(Arc::clone(batch), deadline);
 
         let mut acks = 1usize; // self already fsynced locally
         let mut received = 0usize;
-        let deadline = Instant::now() + Duration::from_millis(1_200);
 
         while received < total_peers {
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -393,6 +351,54 @@ impl ConsensusEngine {
             Err(ProposeError::NoQuorum(format!(
                 "controller quorum unavailable ({acks}/{quorum} replicas acknowledged)"
             )))
+        }
+    }
+}
+
+pub(super) fn deliver_proposal_outcomes(
+    single: bool,
+    waiters: Vec<ProposalWaiterTx>,
+    result: std::result::Result<ApplyOutcome, ProposeError>,
+) {
+    match result {
+        Ok(ApplyOutcome::Batch(outcomes)) if !single => {
+            let mut out_iter = outcomes.into_iter();
+            for tx in waiters {
+                let reply = match out_iter.next() {
+                    Some(outcome) => Ok(outcome),
+                    None => Err(ProposeError::Other(Error::outcome_unknown(
+                        "batch outcome count mismatch",
+                    ))),
+                };
+                let _ = tx.send(reply);
+            }
+        }
+        Ok(_) if !single => {
+            for tx in waiters {
+                let _ = tx.send(Err(ProposeError::Other(Error::outcome_unknown(
+                    "batch outcome count mismatch",
+                ))));
+            }
+        }
+        Ok(outcome) => {
+            let mut iter = waiters.into_iter().peekable();
+            while let Some(tx) = iter.next() {
+                if iter.peek().is_none() {
+                    let _ = tx.send(Ok(outcome));
+                    break;
+                }
+                let _ = tx.send(Ok(outcome.clone()));
+            }
+        }
+        Err(err) => {
+            let mut iter = waiters.into_iter().peekable();
+            while let Some(tx) = iter.next() {
+                if iter.peek().is_none() {
+                    let _ = tx.send(Err(err));
+                    break;
+                }
+                let _ = tx.send(Err(err.duplicate()));
+            }
         }
     }
 }

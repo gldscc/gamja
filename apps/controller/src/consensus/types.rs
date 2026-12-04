@@ -11,11 +11,14 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+// Sync reply channel for blocking ConsensusEngine::propose group-commit waiters.
+#[allow(clippy::disallowed_types)]
+pub(super) type ProposalWaiterTx =
+    mpsc::SyncSender<std::result::Result<ApplyOutcome, ProposeError>>;
+
 pub(super) struct PendingProposal {
     pub(super) command: ControllerCommand,
-    // Sync reply channel for blocking ConsensusEngine::propose group-commit waiters.
-    #[allow(clippy::disallowed_types)]
-    pub(super) tx: mpsc::SyncSender<std::result::Result<ApplyOutcome, ProposeError>>,
+    pub(super) tx: ProposalWaiterTx,
 }
 
 #[derive(Default)]
@@ -40,6 +43,7 @@ pub(super) struct ConsensusState {
     pub(super) last_quorum_ack: Instant,
     pub(super) last_leader_contact: Instant,
     pub(super) ca_initialized: bool,
+    pub(super) barrier_committed_term: Option<u64>,
 }
 
 /// Error returned when a proposal cannot execute locally on this controller node.
