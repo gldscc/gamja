@@ -19,7 +19,7 @@ objects = { path = "../objects" }
 arc-swap.workspace = true
 blake3.workspace = true
 bytes.workspace = true
-fastcdc = "5.0.0"
+fastcdc.workspace = true
 getrandom.workspace = true
 parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
