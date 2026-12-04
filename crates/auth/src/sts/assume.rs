@@ -519,9 +519,9 @@ mod tests {
         let gxml = gci.text().unwrap();
         assert_eq!(
             (
-                xml_tag(&gxml, "Account").as_deref(),
-                xml_tag(&gxml, "Arn").as_deref(),
-                xml_tag(&gxml, "UserId").as_deref()
+                xml_tag(gxml, "Account").as_deref(),
+                xml_tag(gxml, "Arn").as_deref(),
+                xml_tag(gxml, "UserId").as_deref()
             ),
             (
                 Some("123456789012"),
@@ -561,10 +561,10 @@ mod tests {
         assert_eq!(h1.status, 200);
         let h1x = h1.text().unwrap();
         assert_eq!(
-            xml_tag(&h1x, "Arn").as_deref(),
+            xml_tag(h1x, "Arn").as_deref(),
             Some("arn:aws:sts::123456789012:assumed-role/hop-one/hop1-sess")
         );
-        let (ak1, sk1, tok1) = parse_creds(&h1x);
+        let (ak1, sk1, tok1) = parse_creds(h1x);
         let c1 = (ak1.as_str(), sk1.as_str(), Some(tok1.as_str()));
         let s1 = auth.signing_session(&ak1).await.unwrap().unwrap();
         assert!(
