@@ -8,7 +8,10 @@ use contracts::replication::{
 };
 use erasure::ShardHasher;
 use model::{ChunkId, Error, Result, STRIPE_CHUNK_BYTES};
-use placement::replication::{StripePlan, plan_erasure_stripe};
+use placement::{
+    PlacementPolicy,
+    replication::{StripePlan, plan_stripe_with_policy},
+};
 use std::{
     fs::{File, OpenOptions},
     io::Write,
@@ -32,14 +35,16 @@ pub(super) struct EncodedStripe {
 pub(super) fn plan_and_resolve_targets(
     request: &SealRequest<'_>,
     shard_bytes: u64,
+    policy: &PlacementPolicy,
 ) -> Result<(StripePlan, Vec<Arc<dyn ShardStore>>)> {
     let total_shards = request.scheme.total_shards();
-    let plan = plan_erasure_stripe(
+    let plan = plan_stripe_with_policy(
         request.segment,
         request.scheme,
         shard_bytes,
         request.targets,
         request.exclude_replicas,
+        policy,
     )?;
     let mut target_stores = Vec::with_capacity(total_shards);
     for planned in &plan.placements {

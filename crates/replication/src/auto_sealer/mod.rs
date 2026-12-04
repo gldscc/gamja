@@ -13,6 +13,7 @@ mod sweep;
 use super::{
     Clock, ClusterSnapshot, LocalShardStore, ManifestStore, SealRequest, SegmentSealer, SystemClock,
 };
+use arc_swap::ArcSwap;
 use contracts::replication::{
     AutoSealStats, ErasureScheme, ReplicaGroupId, ReplicaId, SegmentId, ShardStore, StripeManifest,
 };
@@ -123,6 +124,7 @@ pub struct AutoSealer {
     pub(super) sealer: Arc<SegmentSealer>,
     pub(super) scratch_root: PathBuf,
     pub(super) config: AutoSealerConfig,
+    pub(super) placement_policy: Arc<ArcSwap<PlacementPolicy>>,
     pub(super) stop: CachePadded<AtomicBool>,
     pub(super) throttle: Mutex<BandwidthBucket>,
     sealed_segments_total: CachePadded<AtomicU64>,
@@ -151,6 +153,7 @@ impl AutoSealer {
             scratch_root: tmp_root,
             throttle: Mutex::new(bucket),
             config,
+            placement_policy: Arc::new(ArcSwap::from_pointee(PlacementPolicy::default())),
             stop: CachePadded::new(AtomicBool::new(false)),
             sealed_segments_total: CachePadded::new(AtomicU64::new(0)),
             sealed_bytes_total: CachePadded::new(AtomicU64::new(0)),
@@ -171,6 +174,17 @@ impl AutoSealer {
 
     pub fn config(&self) -> &AutoSealerConfig {
         &self.config
+    }
+
+    /// Attach a live shared [`PlacementPolicy`] slot refreshed from Controller policy updates.
+    pub fn with_placement_policy(mut self, policy: Arc<ArcSwap<PlacementPolicy>>) -> Self {
+        self.placement_policy = policy;
+        self
+    }
+
+    /// Load the current live [`PlacementPolicy`] snapshot.
+    pub fn placement_policy(&self) -> Arc<PlacementPolicy> {
+        self.placement_policy.load_full()
     }
 
     /// Signal any in-progress throttled sweep to stop promptly during clean SIGTERM drain.
@@ -268,7 +282,14 @@ impl AutoSealer {
             }
             let segment_bytes = meta.len();
             let shard_bytes = self.config.scheme.shard_bytes_for(segment_bytes)?;
-            if !has_sufficient_domains(segment, self.config.scheme, shard_bytes, cluster) {
+            let policy = self.placement_policy.load_full();
+            if !has_sufficient_domains(
+                segment,
+                self.config.scheme,
+                shard_bytes,
+                cluster,
+                policy.as_ref(),
+            ) {
                 self.skipped_insufficient_domains_total
                     .fetch_add(1, Ordering::Relaxed);
                 return Ok(None);
@@ -277,7 +298,7 @@ impl AutoSealer {
                 return Ok(None);
             }
             let exclude = BTreeSet::new();
-            let manifest = match self.sealer.seal_file(
+            let manifest = match self.sealer.seal_file_with_policy(
                 source_path,
                 SealRequest {
                     group: self.config.group,
@@ -288,6 +309,7 @@ impl AutoSealer {
                     stores: &cluster.stores,
                     manifests,
                 },
+                policy.as_ref(),
             ) {
                 Ok(manifest) => manifest,
                 Err(Error::Conflict(_)) if manifests.get_manifest(segment)?.is_some() => {
@@ -411,18 +433,13 @@ pub(super) fn has_sufficient_domains_with_map(
     scheme: ErasureScheme,
     shard_bytes: u64,
     cluster: &ClusterSnapshot,
+    policy: &PlacementPolicy,
 ) -> bool {
     let Some(cluster_map) = get_or_build_cluster_map(cached, cluster) else {
         return false;
     };
     let exclude = BTreeSet::new();
-    match cluster_map.plan_stripe(
-        segment,
-        scheme,
-        shard_bytes,
-        &PlacementPolicy::default(),
-        &exclude,
-    ) {
+    match cluster_map.plan_stripe(segment, scheme, shard_bytes, policy, &exclude) {
         Ok(plan) => plan
             .placements
             .iter()
@@ -432,15 +449,16 @@ pub(super) fn has_sufficient_domains_with_map(
 }
 
 /// Check whether `cluster` currently has enough healthy failure-domain-disjoint targets AND
-/// reachable `ShardStore` handles to place a complete stripe for `scheme`.
+/// reachable `ShardStore` handles to place a complete stripe for `scheme` under `policy`.
 pub fn has_sufficient_domains(
     segment: SegmentId,
     scheme: ErasureScheme,
     shard_bytes: u64,
     cluster: &ClusterSnapshot,
+    policy: &PlacementPolicy,
 ) -> bool {
     let mut cached = None;
-    has_sufficient_domains_with_map(&mut cached, segment, scheme, shard_bytes, cluster)
+    has_sufficient_domains_with_map(&mut cached, segment, scheme, shard_bytes, cluster, policy)
 }
 
 /// Remove any stray local shard files for `manifest.segment` whose `shard_index` is NOT assigned
@@ -545,9 +563,16 @@ mod tests {
                 seg,
                 scheme,
                 shard_bytes,
-                &cluster
+                &cluster,
+                &policy,
             ));
-            assert!(has_sufficient_domains(seg, scheme, shard_bytes, &cluster));
+            assert!(has_sufficient_domains(
+                seg,
+                scheme,
+                shard_bytes,
+                &cluster,
+                &policy
+            ));
             let map = get_or_build_cluster_map(&mut cached, &cluster).unwrap();
             assert!(Arc::ptr_eq(map.tree(), &first_tree_ptr));
             assert_eq!(
@@ -559,15 +584,23 @@ mod tests {
         let partial = make_cluster(3, 2);
         let (mut partial_cache, seg) = (None, seg_id(10));
         assert_eq!(
-            has_sufficient_domains_with_map(&mut partial_cache, seg, scheme, shard_bytes, &partial),
-            has_sufficient_domains(seg, scheme, shard_bytes, &partial)
+            has_sufficient_domains_with_map(
+                &mut partial_cache,
+                seg,
+                scheme,
+                shard_bytes,
+                &partial,
+                &policy
+            ),
+            has_sufficient_domains(seg, scheme, shard_bytes, &partial, &policy)
         );
         assert!(!has_sufficient_domains_with_map(
             &mut partial_cache,
             seg,
             scheme,
             shard_bytes,
-            &partial
+            &partial,
+            &policy
         ));
 
         let mut empty_cache = None;
@@ -576,7 +609,8 @@ mod tests {
             seg,
             scheme,
             shard_bytes,
-            &make_cluster(0, 0)
+            &make_cluster(0, 0),
+            &policy
         ));
         assert!(empty_cache.is_none());
         Ok(())

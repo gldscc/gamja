@@ -52,7 +52,9 @@ pub struct AgentAdminService {
     pub(in crate::runtime) rpc_addr: ArcSwap<String>,
     pub(in crate::runtime) metrics_addr: ArcSwapOption<String>,
     pub(in crate::runtime) heartbeat_wake: ShutdownSignal,
-    pub(in crate::runtime) scrub_iops_limit: AtomicU32,
+    pub(in crate::runtime) scrub_iops_limit: Arc<AtomicU32>,
+    pub(in crate::runtime) rebalance_throttle_mbps: Arc<AtomicU32>,
+    pub(in crate::runtime) placement_policy: Arc<ArcSwap<placement::PlacementPolicy>>,
 }
 
 impl AgentAdminService {
@@ -97,9 +99,30 @@ impl AgentAdminService {
         }
     }
 
+    pub fn scrub_iops_limit(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.scrub_iops_limit)
+    }
+
     pub(in crate::runtime) fn set_scrub_iops_limit(&self, limit: Option<u32>) {
         self.scrub_iops_limit
             .store(limit.unwrap_or(0), Ordering::Release);
+    }
+
+    pub fn rebalance_throttle_mbps(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.rebalance_throttle_mbps)
+    }
+
+    pub(in crate::runtime) fn set_rebalance_throttle_mbps(&self, mbps: Option<u32>) {
+        self.rebalance_throttle_mbps
+            .store(mbps.unwrap_or(0), Ordering::Release);
+    }
+
+    pub fn placement_policy(&self) -> Arc<ArcSwap<placement::PlacementPolicy>> {
+        Arc::clone(&self.placement_policy)
+    }
+
+    pub(in crate::runtime) fn set_placement_policy(&self, policy: placement::PlacementPolicy) {
+        self.placement_policy.store(Arc::new(policy));
     }
 
     pub fn online_gc_snapshot(&self) -> pool::gc::OnlineGcSnapshot {

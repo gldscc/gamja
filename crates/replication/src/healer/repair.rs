@@ -10,7 +10,10 @@ use contracts::replication::{
 };
 use model::{Error, Result};
 use placement::{ClusterMap, PlacementPolicy, replication::ReplicaTarget};
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use volume::Store;
 
 pub(super) struct SweepContext<'a> {
@@ -18,7 +21,7 @@ pub(super) struct SweepContext<'a> {
     pub(super) target_by_replica: BTreeMap<ReplicaId, &'a ReplicaTarget>,
     pub(super) reader: ErasureReader<'a>,
     pub(super) cluster_map: Option<ClusterMap>,
-    pub(super) placement_policy: PlacementPolicy,
+    pub(super) placement_policy: Arc<PlacementPolicy>,
     pub(super) now_ms: u64,
 }
 
@@ -74,7 +77,12 @@ pub(super) fn plan_assignments(
         .map(|&idx| manifest.shards[usize::from(idx)].replica)
         .collect();
     let cached_map = get_or_build_cluster_map(&mut ctx.cluster_map, &ctx.cluster.targets)?;
-    match cached_map.plan_replacement(manifest, &need_relocation, &ctx.placement_policy, &exclude) {
+    match cached_map.plan_replacement(
+        manifest,
+        &need_relocation,
+        ctx.placement_policy.as_ref(),
+        &exclude,
+    ) {
         Ok(planned) => {
             if planned
                 .iter()
@@ -220,10 +228,13 @@ fn get_or_build_cluster_map<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::placement_policy_from_record;
     use crate::test_support::{grp_id, make_target, seg_id};
-    use contracts::replication::{ErasureScheme, ShardDigest};
+    use contracts::{
+        controller::PlacementPolicyRecord,
+        replication::{ErasureScheme, ShardDigest},
+    };
     use placement::replication::plan_shard_replacement;
-    use std::sync::Arc;
 
     fn make_manifest(seg: u8, targets: &[ReplicaTarget], epoch: u64) -> Result<StripeManifest> {
         let scheme = ErasureScheme::RS_2_1;
@@ -261,7 +272,11 @@ mod tests {
             .map(|i| make_target(i, &format!("rack-{i}")))
             .collect();
         targets[0].unhealthy = true;
-        let (mut cached, policy) = (None, PlacementPolicy::default());
+        let policy = placement_policy_from_record(&PlacementPolicyRecord {
+            policy_id: "default".to_owned(),
+            ..PlacementPolicyRecord::default()
+        })?;
+        let mut cached = None;
         let first_tree_ptr = Arc::clone(get_or_build_cluster_map(&mut cached, &targets)?.tree());
 
         for idx in 1..=5u8 {

@@ -161,6 +161,87 @@ fn bitrot_scrubber_and_worm_store_accept_arc_pool_via_storage_access_port() -> R
 }
 
 #[test]
+fn bitrot_scrubber_respects_live_dynamic_iops_limit_on_next_tick() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = create_image(
+        dir.path(),
+        "scrub-dynamic.img",
+        64 << 20,
+        volume::Limits::default(),
+    )?;
+    let pool = Pool::open(&[img], volume::Limits::default())?;
+    let store = pool.raw_store();
+
+    // Commit 6 distinct physical extents so partial ticks are directly observable.
+    for idx in 0..6u8 {
+        let mut ext_key = EXTENT_REF_PREFIX.to_vec();
+        ext_key.extend_from_slice(format!("dyn/{idx}").as_bytes());
+        let ext_payload = vec![0x40u8 + idx; 4096];
+        store.transaction(|tx| {
+            let addr = tx.append_bytes(&ext_payload)?;
+            tx.put(
+                &ext_key,
+                &ExtentRef {
+                    address: addr,
+                    byte_len: ext_payload.len() as u32,
+                    flags: 1,
+                }
+                .encode(),
+            )
+        })?;
+    }
+    pool.checkpoint()?;
+
+    let dynamic_limit = Arc::new(AtomicU32::new(0));
+    let scrubber = BitRotScrubber::with_config(
+        store,
+        ScrubConfig {
+            max_extents_per_tick: 10,
+            ..ScrubConfig::default()
+        },
+    )?
+    .with_dynamic_iops_limit(Arc::clone(&dynamic_limit));
+
+    // Default 0 falls back to static `config.max_extents_per_tick`.
+    assert_eq!(scrubber.effective_max_extents_per_tick(), 10);
+
+    // Override to 2 extents/tick: next tick checks exactly 2 extents and does not complete pass.
+    dynamic_limit.store(2, Ordering::Release);
+    assert_eq!(scrubber.effective_max_extents_per_tick(), 2);
+    let tick1 = scrubber.scrub_once(None, None)?;
+    assert_eq!(tick1.extents_checked, 2);
+    assert!(
+        !tick1
+            .events
+            .iter()
+            .any(|e| e.event_type == "scrub.pass_completed")
+    );
+
+    // Tighten live to 1 extent/tick: immediately honored on the very next tick.
+    dynamic_limit.store(1, Ordering::Release);
+    assert_eq!(scrubber.effective_max_extents_per_tick(), 1);
+    let tick2 = scrubber.scrub_once(None, None)?;
+    assert_eq!(tick2.extents_checked, 1);
+
+    // Values above 4096 clamp to 4096.
+    dynamic_limit.store(99_999, Ordering::Release);
+    assert_eq!(scrubber.effective_max_extents_per_tick(), 4096);
+
+    // Resetting back to 0 restores static limit (10) and finishes the remaining 3 extents.
+    dynamic_limit.store(0, Ordering::Release);
+    assert_eq!(scrubber.effective_max_extents_per_tick(), 10);
+    let tick3 = scrubber.scrub_once(None, None)?;
+    assert_eq!(tick3.extents_checked, 3);
+    assert!(
+        tick3
+            .events
+            .iter()
+            .any(|e| e.event_type == "scrub.pass_completed")
+    );
+    Ok(())
+}
+
+#[test]
 fn typed_scrub_finding_preserves_external_json_schema_and_roundtrips() -> Result<()> {
     let cases = [
         (

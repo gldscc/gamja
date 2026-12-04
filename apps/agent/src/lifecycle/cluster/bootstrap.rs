@@ -17,7 +17,7 @@ use replication::{
     OrphanShardGcConfig, QuorumConfig, QuorumCoordinator, QuorumPeer, ReplMeta, ReplState,
     ReplicaApplier, SegmentSealer, SelfHealer, SystemClock,
 };
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicU32};
 use volume::Store;
 use zeroize::Zeroizing;
 
@@ -139,26 +139,33 @@ fn build_repair_components(
     config: &ReplicationConfig,
     ec: &EcSettings,
     state: &Arc<ReplState>,
+    rebalance_throttle_mbps: Arc<AtomicU32>,
+    placement_policy: Arc<ArcSwap<placement::PlacementPolicy>>,
 ) -> Result<RepairComponents> {
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let healer = Arc::new(
         SelfHealer::new(store.clone(), config.reconcile.clone(), clock.clone())?
-            .with_orphan_delete_grace_ms(ec.orphan_grace_ms())?,
+            .with_orphan_delete_grace_ms(ec.orphan_grace_ms())?
+            .with_rebalance_throttle(rebalance_throttle_mbps)
+            .with_placement_policy(Arc::clone(&placement_policy)),
     );
-    let sealer = Arc::new(SegmentSealer::new(
-        store.clone(),
-        config.shard_directory.clone(),
-    )?);
+    let sealer = Arc::new(
+        SegmentSealer::new(store.clone(), config.shard_directory.clone())?
+            .with_placement_policy(Arc::clone(&placement_policy)),
+    );
     let mut auto_seal_cfg =
         AutoSealerConfig::new(config.group_id, config.replica_id, config.erasure);
     auto_seal_cfg.max_bytes_per_sec = ec.auto_seal_max_bytes_per_sec();
-    let auto_sealer = Arc::new(AutoSealer::new(
-        store,
-        sealer.clone(),
-        config.shard_directory.clone(),
-        auto_seal_cfg,
-        clock.clone(),
-    )?);
+    let auto_sealer = Arc::new(
+        AutoSealer::new(
+            store,
+            sealer.clone(),
+            config.shard_directory.clone(),
+            auto_seal_cfg,
+            clock.clone(),
+        )?
+        .with_placement_policy(placement_policy),
+    );
     let orphan_gc = Arc::new(OrphanShardGc::new(
         state.clone(),
         OrphanShardGcConfig {
@@ -200,6 +207,8 @@ impl ReplicationCluster {
             tls,
             bearer,
             heartbeat_wake,
+            rebalance_throttle_mbps,
+            placement_policy,
         } = params;
         let runtime = owner.runtime().clone();
         let store = owner.raw_store();
@@ -237,7 +246,14 @@ impl ReplicationCluster {
             None
         };
 
-        let repair = build_repair_components(store, config, ec, &state)?;
+        let repair = build_repair_components(
+            store,
+            config,
+            ec,
+            &state,
+            rebalance_throttle_mbps,
+            placement_policy,
+        )?;
         let peer_tls = tls.map(|(ca, cert, key)| PeerTls {
             ca: ca.to_vec(),
             cert: cert.to_vec(),

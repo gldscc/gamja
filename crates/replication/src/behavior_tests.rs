@@ -591,3 +591,217 @@ fn self_healer_relocation_enqueues_pending_delete_and_orphan_gc_respects_grace_w
     );
     Ok(())
 }
+
+#[test]
+fn self_healer_enforces_live_rebalance_throttle_mbps_and_uncaps_at_zero() -> Result<()> {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let dir = tempfile::tempdir()?;
+    let store = create_store(
+        dir.path(),
+        "healer-throttle.img",
+        128 << 20,
+        Limits::default(),
+    )?;
+    let repl_state = ReplState::new(store.clone());
+    let group = grp_id(0x71);
+    let cluster = ShardCluster::open(dir.path(), &store, 4, 0)?;
+    let sealer = SegmentSealer::new(store.clone(), dir.path().join("seal-tmp"))?;
+
+    // Seal two 2 MiB RS(2,1) stripes -> each shard is 1_048_576 bytes (> 1_000_000 bytes).
+    let (seg1, seg2) = (seg_id(0x71), seg_id(0x72));
+    let data1 = pattern_bytes(2 * 1024 * 1024, 0x71);
+    let data2 = pattern_bytes(2 * 1024 * 1024, 0x72);
+    let m1 = cluster.seal(
+        &sealer,
+        group,
+        seg1,
+        ErasureScheme::RS_2_1,
+        &data1,
+        &repl_state,
+        &BTreeSet::new(),
+    )?;
+    let m2 = cluster.seal(
+        &sealer,
+        group,
+        seg2,
+        ErasureScheme::RS_2_1,
+        &data2,
+        &repl_state,
+        &BTreeSet::new(),
+    )?;
+
+    // Corrupt 1 shard on each stripe so immediate bit-rot healing wants 2 * 1 MiB.
+    for m in [&m1, &m2] {
+        flip_bit_on_disk(
+            &cluster.raw_stores[&m.shards[0].replica].shard_path(ShardKey {
+                segment: m.segment,
+                shard_index: 0,
+            }),
+            1024,
+        )?;
+    }
+
+    let throttle_mbps = Arc::new(AtomicU32::new(1)); // 1 MB/s = 1_000_000 bytes/sec
+    let clock = ManualClock::new(10_000);
+    let healer = SelfHealer::new(
+        store,
+        ReconcilePolicy {
+            grace_window_secs: 0,
+            // Static cap is very large (64 MiB/s) so only dynamic rebalance_throttle can brake.
+            max_repair_bytes_per_sec: 64 * 1024 * 1024,
+            ..ReconcilePolicy::default()
+        },
+        clock.clone(),
+    )?
+    .with_rebalance_throttle(Arc::clone(&throttle_mbps));
+
+    // First sweep heals 1 stripe (1 MiB) and hits dynamic throttle brake before stripe 2.
+    let rep1 = healer.sweep(&repl_state, &cluster.snapshot())?;
+    assert_eq!(rep1.stripes_repaired, 1);
+    assert_eq!(
+        rep1.brake_triggered,
+        Some(BrakeReason::BandwidthBudgetExhausted)
+    );
+
+    // With 0 elapsed time, dynamic throttle still blocks stripe 2.
+    let rep2 = healer.sweep(&repl_state, &cluster.snapshot())?;
+    assert_eq!(rep2.stripes_repaired, 0);
+    assert_eq!(
+        rep2.brake_triggered,
+        Some(BrakeReason::BandwidthBudgetExhausted)
+    );
+
+    // Setting dynamic throttle back to 0 uncapped immediately allows stripe 2 to heal!
+    throttle_mbps.store(0, Ordering::Release);
+    let rep3 = healer.sweep(&repl_state, &cluster.snapshot())?;
+    assert_eq!(rep3.stripes_repaired, 1);
+    assert_eq!(rep3.brake_triggered, None);
+    Ok(())
+}
+
+#[test]
+fn auto_sealer_and_healer_load_live_placement_policy_from_record() -> Result<()> {
+    use crate::{AutoSealer, AutoSealerConfig, placement_policy_from_record};
+    use arc_swap::ArcSwap;
+    use contracts::controller::PlacementPolicyRecord;
+    use placement::PlacementPolicy;
+
+    let dir = tempfile::tempdir()?;
+    let store = create_store(dir.path(), "live-policy.img", 128 << 20, Limits::default())?;
+    let repl_state = ReplState::new(store.clone());
+    let group = grp_id(0x88);
+    let mut cluster = ShardCluster::open(dir.path(), &store, 6, 0)?;
+
+    // Nodes 0..3 live in zone "us-east-1a"; nodes 3..6 live in zone "us-west-2a".
+    for (idx, target) in cluster.targets.iter_mut().enumerate() {
+        let zone = if idx < 3 { "us-east-1a" } else { "us-west-2a" };
+        target.zone = Some(zone.to_owned());
+        target.labels.insert("zone".to_owned(), zone.to_owned());
+    }
+    let east_replicas: BTreeSet<_> = cluster.targets[..3].iter().map(|t| t.replica).collect();
+    let west_replicas: BTreeSet<_> = cluster.targets[3..].iter().map(|t| t.replica).collect();
+
+    let shared_policy = Arc::new(ArcSwap::from_pointee(PlacementPolicy::default()));
+    let sealer = Arc::new(
+        SegmentSealer::new(store.clone(), dir.path().join("seal-tmp"))?
+            .with_placement_policy(Arc::clone(&shared_policy)),
+    );
+    let mut auto_cfg =
+        AutoSealerConfig::new(group, cluster.targets[0].replica, ErasureScheme::RS_2_1);
+    auto_cfg.sleep_on_throttle = false;
+    let auto_sealer = AutoSealer::new(
+        store.clone(),
+        Arc::clone(&sealer),
+        dir.path().join("auto-seal-tmp"),
+        auto_cfg,
+        ManualClock::new(1_000),
+    )?
+    .with_placement_policy(Arc::clone(&shared_policy));
+
+    // Push live Controller PlacementPolicyRecord requiring zone "us-east-1a".
+    let east_policy = placement_policy_from_record(&PlacementPolicyRecord {
+        policy_id: "default".to_owned(),
+        failure_domain: Some("zone".to_owned()),
+        required_zone: Some("us-east-1a".to_owned()),
+        preferred_media_class: Some("nvme".to_owned()),
+        ..PlacementPolicyRecord::default()
+    })?;
+    shared_policy.store(Arc::new(east_policy));
+
+    let seg_path = dir.path().join("staged-east.seg");
+    model::fs::atomic_write(&seg_path, &pattern_bytes(128 * 1024, 0x88), None)?;
+    let sealed = auto_sealer
+        .seal_staged_file(
+            seg_id(0x88),
+            &seg_path,
+            &repl_state,
+            &cluster.snapshot(),
+            None,
+        )?
+        .expect("AutoSealer must seal onto the 3 east-zone targets");
+    assert!(
+        sealed
+            .shards
+            .iter()
+            .all(|s| east_replicas.contains(&s.replica)),
+        "AutoSealer must enforce live required_zone=us-east-1a"
+    );
+
+    // Switch live policy to a nonexistent zone -> AutoSealer skips cleanly with 0 errors.
+    let missing_zone = placement_policy_from_record(&PlacementPolicyRecord {
+        policy_id: "default".to_owned(),
+        required_zone: Some("eu-central-1a".to_owned()),
+        ..PlacementPolicyRecord::default()
+    })?;
+    shared_policy.store(Arc::new(missing_zone));
+    let seg_path_2 = dir.path().join("staged-none.seg");
+    model::fs::atomic_write(&seg_path_2, &pattern_bytes(128 * 1024, 0x89), None)?;
+    assert!(
+        auto_sealer
+            .seal_staged_file(
+                seg_id(0x89),
+                &seg_path_2,
+                &repl_state,
+                &cluster.snapshot(),
+                None
+            )?
+            .is_none(),
+        "AutoSealer must skip when live required_zone has insufficient targets"
+    );
+
+    // Now test SelfHealer live policy swap: take one east shard offline and set policy to west.
+    let west_policy = placement_policy_from_record(&PlacementPolicyRecord {
+        policy_id: "default".to_owned(),
+        required_zone: Some("us-west-2a".to_owned()),
+        ..PlacementPolicyRecord::default()
+    })?;
+    shared_policy.store(Arc::new(west_policy));
+
+    let victim_rep = sealed.shards[2].replica;
+    cluster.inst_stores[&victim_rep].set_offline(true);
+    for t in &mut cluster.targets {
+        if t.replica == victim_rep {
+            t.unhealthy = true;
+        }
+    }
+    let healer = SelfHealer::new(
+        store,
+        ReconcilePolicy {
+            grace_window_secs: 0,
+            max_unhealthy_node_bps: 3334,
+            ..ReconcilePolicy::default()
+        },
+        ManualClock::new(2_000),
+    )?
+    .with_placement_policy(Arc::clone(&shared_policy));
+
+    let heal = healer.sweep(&repl_state, &cluster.snapshot())?;
+    assert_eq!(heal.shards_repaired, 1);
+    let healed = repl_state.get_stripe_manifest(seg_id(0x88))?.unwrap();
+    assert!(
+        west_replicas.contains(&healed.shards[2].replica),
+        "SelfHealer must relocate failed shard into live required_zone=us-west-2a"
+    );
+    Ok(())
+}
