@@ -414,24 +414,14 @@ fn filtered_vector_delta_sealed_include_item_false_and_2pc_codec() -> Result<()>
             condition: None,
         },
         expected_old_hash: Some([0xAB; 32]),
+        expires_at_ms: 1_700_000_030_000,
     };
-    let enc = rec.encode()?;
-    assert_eq!(
-        (
-            &enc[..6],
-            crate::engine::codec::PreparedTxRecord::decode(&enc)?
-        ),
-        (&b"GJTL01"[..], rec)
+    model::binary::assert_sealed_codec_contract(
+        &rec,
+        model::binary::Magic::TableLockRecord,
+        crate::engine::codec::PreparedTxRecord::encode,
+        crate::engine::codec::PreparedTxRecord::decode,
     );
-    let (mut bad, mut trail) = (enc.clone(), enc);
-    bad[0] = b'X';
-    trail.push(0);
-    for c in [&bad, &trail] {
-        assert!(matches!(
-            crate::engine::codec::PreparedTxRecord::decode(c),
-            Err(Error::Corruption(_))
-        ));
-    }
     Ok(())
 }
 

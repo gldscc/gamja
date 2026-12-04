@@ -8,6 +8,7 @@ use crate::{
             ItemTransition, apply_item_transition, enforce_split_range_snapshot,
             enforce_split_range_tx, load_row_tx, load_schema_tx, validate_key_against_schema,
         },
+        tx_2pc::enforce_no_active_2pc_lock,
         write_tx::TableWriteTx,
     },
     expr::{CompiledCondition, CompiledProjection, CompiledUpdate, compute_put_delete_return},
@@ -170,10 +171,12 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
-        let now_ms = (self.now_ms)();
         let returned = self.execute_write_tx(req.table_id, &ctx, |tx| {
+            let now_ms = (self.now_ms)();
             let schema = load_schema_tx(tx, req.table_id)?;
             enforce_split_range_tx(tx, req.table_id, &key.pk)?;
+            let r_key = keys::row_key(req.table_id, &key)?;
+            enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
             let (old_item, old_bytes) = load_existing_row(tx, req.table_id, &key)?;
             check_condition(cond.as_ref(), old_item.as_ref(), ConditionCheck::Put)?;
             apply_item_transition(
@@ -221,10 +224,12 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
-        let now_ms = (self.now_ms)();
         let returned = self.execute_write_tx(req.table_id, &ctx, |tx| {
+            let now_ms = (self.now_ms)();
             let schema = load_schema_tx(tx, req.table_id)?;
             enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
+            let r_key = keys::row_key(req.table_id, &req.key)?;
+            enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
             let (old_item, old_bytes) = load_existing_row(tx, req.table_id, &req.key)?;
             check_condition(cond.as_ref(), old_item.as_ref(), ConditionCheck::Update)?;
             let (new_item, returned) = compiled_update.apply(
@@ -264,10 +269,12 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
-        let now_ms = (self.now_ms)();
         let returned = self.execute_write_tx(req.table_id, &ctx, |tx| {
+            let now_ms = (self.now_ms)();
             let schema = load_schema_tx(tx, req.table_id)?;
             enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
+            let r_key = keys::row_key(req.table_id, &req.key)?;
+            enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
             let (old_item, old_bytes) = load_existing_row(tx, req.table_id, &req.key)?;
             check_condition(cond.as_ref(), old_item.as_ref(), ConditionCheck::Delete)?;
             if old_item.is_some() {
@@ -346,7 +353,6 @@ impl TableEngine {
             self.bridge.before_write(&ctx)?;
         }
 
-        let now_ms = (self.now_ms)();
         let primary_tid = req.tables[0].table_id;
         let primary_ctx = WriteContext {
             table_id: primary_tid,
@@ -354,6 +360,7 @@ impl TableEngine {
         };
         let table_ids: Vec<TableId> = req.tables.iter().map(|t| t.table_id).collect();
         self.execute_write_tx_multi(&table_ids, primary_tid, &primary_ctx, |tx| {
+            let now_ms = (self.now_ms)();
             let mut seen_keys = BTreeSet::new();
             for table_ops in &req.tables {
                 let schema = load_schema_tx(tx, table_ops.table_id)?;
@@ -398,12 +405,14 @@ impl TableEngine {
     ) -> Result<()> {
         let (key, new_item) = resolve_batch_op(op, &schema.key_schema)?;
         let r_key = keys::row_key(table_id, &key)?;
-        if !seen_keys.insert(r_key) {
+        if seen_keys.contains(&r_key) {
             return Err(Error::InvalidArgument(
                 "duplicate key in single BatchWrite request".into(),
             ));
         }
         enforce_split_range_tx(tx, table_id, &key.pk)?;
+        enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
+        seen_keys.insert(r_key);
         let (old_item, old_bytes) = load_existing_row(tx, table_id, &key)?;
         if new_item.is_none() && old_item.is_none() {
             return Ok(());

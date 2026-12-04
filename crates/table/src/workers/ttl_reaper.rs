@@ -3,11 +3,12 @@ use crate::{
         TableEngine, WriteContext, WriteOpKind,
         projection::{ItemTransition, apply_item_transition, load_row_tx, load_schema_tx},
         store_io::scan_snapshot_range,
+        tx_2pc::enforce_no_active_2pc_lock,
         write_tx::TableWriteTx,
     },
     keys,
 };
-use contracts::table::{TableId, TableKey, TableSchema};
+use contracts::table::{TableConflict, TableId, TableKey, TableSchema};
 use model::Result;
 
 /// Micro-batch TTL expiration worker scanning `/ttl/` up to `now_secs` without full-table scans.
@@ -120,6 +121,14 @@ impl<'a> TtlReaper<'a> {
     ) -> Result<bool> {
         if tx.get(ttl_k)?.is_none() {
             return Ok(false);
+        }
+        let r_key = keys::row_key(table_id, key)?;
+        match enforce_no_active_2pc_lock(tx, &r_key, None, now_ms) {
+            Ok(()) => {}
+            Err(err) if TableConflict::of(&err) == Some(TableConflict::ItemLocked) => {
+                return Ok(false);
+            }
+            Err(err) => return Err(err),
         }
         let Some((old_item, old_bytes)) = load_row_tx(tx, table_id, key)? else {
             tx.delete(ttl_k)?;
