@@ -1,5 +1,7 @@
 //! Epoch-coalescing group commit pipeline for `OverlayWal`.
 
+#[allow(clippy::disallowed_types)]
+// Paired with std::sync::Condvar + fail-closed poison fence for group commit.
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, atomic::Ordering};
 
 use super::OverlayOp;
@@ -82,6 +84,8 @@ struct GroupQueue {
 /// Leaf-locked group commit queue that coalesces concurrent `OverlayOp` writers into
 /// a single contiguous `OverlayWal` frame and single durable `sync_data` per epoch.
 pub(super) struct GroupCommitter {
+    #[allow(clippy::disallowed_types)]
+    // Paired with std::sync::Condvar + fail-closed poison fence.
     queue: Mutex<GroupQueue>,
     leader_cv: Condvar,
     space_cv: Condvar,
@@ -92,6 +96,7 @@ impl GroupCommitter {
     pub(super) fn new(limits: &Limits) -> Self {
         let max_group_bytes = (limits.memory_bytes / 16).clamp(16 * 1024, 4 * 1024 * 1024);
         Self {
+            #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar + fail-closed poison fence.
             queue: Mutex::new(GroupQueue {
                 leader_active: false,
                 pending: Vec::new(),

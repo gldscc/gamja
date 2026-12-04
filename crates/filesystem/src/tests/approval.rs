@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use super::blob::TestBlob;
 use crate::{
     ApprovedBatch, ApprovedEdit, ApprovedPayload, ApprovedView, ApprovedWrite, ApprovedWriteCheck,

@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use crate::support::*;
 use contracts::{StateMutation, StatePage, StateStore};
 use model::{Error, Result};

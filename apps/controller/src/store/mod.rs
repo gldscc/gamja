@@ -44,6 +44,8 @@ use contracts::{
 use kv::{Database, Table, TableDefinition};
 use model::{Error, Result};
 use snapshot::{ControllerReadSnapshot, build_snapshot_from_db};
+#[allow(clippy::disallowed_types)]
+// Deliberate fail-closed panic fence for controller durable store.
 use std::{
     fs, io,
     path::Path,
@@ -156,6 +158,8 @@ pub struct ControllerStore {
     pub(in crate::store) state_capacity_bytes: u64,
     pub(in crate::store) wal_syncs: Arc<AtomicU64>,
     pub(in crate::store) db: Database,
+    #[allow(clippy::disallowed_types)]
+    // Deliberate fail-closed panic fence for controller durable store.
     pub(in crate::store) inner: Mutex<StoreInner>,
     pub(in crate::store) snapshot: ArcSwap<ControllerReadSnapshot>,
     pub(in crate::store) outbox_tx:
@@ -235,6 +239,7 @@ impl ControllerStore {
             state_capacity_bytes,
             wal_syncs,
             db,
+            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for controller durable store.
             inner: Mutex::new(StoreInner { meta, log }),
             snapshot: ArcSwap::from_pointee(initial_snapshot),
             outbox_tx,

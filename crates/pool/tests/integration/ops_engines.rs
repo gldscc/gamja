@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 use model::{DatasetId, Error, ObjectCondition};
 use pool::{
     BackupObjectInput, IlmAction, IlmEvaluator, IlmObject, IlmRule, IlmStorageClass,

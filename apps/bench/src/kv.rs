@@ -227,7 +227,7 @@ pub fn run(args: &Args) -> Result<KvBenchReport> {
     };
 
     let out_bytes = serde_json::to_vec_pretty(&report)?;
-    fs::write(args.directory.join("kv_result.json"), out_bytes)?;
+    model::fs::atomic_write(&args.directory.join("kv_result.json"), &out_bytes, None)?;
     Ok(report)
 }
 

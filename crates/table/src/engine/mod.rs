@@ -280,6 +280,7 @@ impl StreamConsumerPort for TableEngine {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_types)]
 mod tests {
     use super::*;
     use crate::test_support::{get, put, simple_schema, temp_engine, tkey};

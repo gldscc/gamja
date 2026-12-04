@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use crate::ProjectedFilesAdapter;
 use contracts::{
     files::{

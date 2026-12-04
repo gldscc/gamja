@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 use super::common::{TestCerts, mtls_addr};
 use contracts::{
     block::{

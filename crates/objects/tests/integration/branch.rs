@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use super::*;
 use contracts::branch::{AsOfPoint, BranchId, BranchSelector};
 use objects::{

@@ -113,6 +113,7 @@ fn sysfs_device(sysfs: &Path, major: u32, minor: u32) -> Option<LinuxDevice> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

@@ -6,6 +6,8 @@ use contracts::replication::{
     AuthorityTerm, ReadFenceRequest, ReplicaGroupId, ReplicaId, ReplicatedBatch,
 };
 use model::{OrderedMutex, lock_order};
+#[allow(clippy::disallowed_types)]
+// Paired with std::sync::Condvar + fail-closed poison fences for quorum votes/queues.
 use std::{
     collections::VecDeque,
     sync::{
@@ -19,6 +21,8 @@ pub(super) const LIFECYCLE_LOCK_LEVEL: u8 = 7;
 pub(super) const CURSOR_LOCK_LEVEL: u8 = 8;
 
 pub(super) struct VoteState {
+    #[allow(clippy::disallowed_types)]
+    // Paired with std::sync::Condvar + fail-closed poison fence.
     lock: Mutex<Votes>,
     changed: Condvar,
     poisoned: AtomicBool,
@@ -33,6 +37,7 @@ struct Votes {
 impl VoteState {
     pub(super) fn new(peer_count: usize) -> Arc<Self> {
         Arc::new(Self {
+            #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar + fail-closed poison fence.
             lock: Mutex::new(Votes {
                 successes: 1, // Local Primary is already counted (durable or active).
                 in_flight: peer_count,
@@ -135,6 +140,7 @@ pub(super) enum PeerCommand {
 }
 
 pub(super) struct BarrierState {
+    #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar for barrier rendezvous.
     remaining: Mutex<usize>,
     done: Condvar,
 }
@@ -142,6 +148,7 @@ pub(super) struct BarrierState {
 impl BarrierState {
     pub(super) fn new(count: usize) -> Arc<Self> {
         Arc::new(Self {
+            #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar for barrier rendezvous.
             remaining: Mutex::new(count),
             done: Condvar::new(),
         })
@@ -203,6 +210,8 @@ impl Drop for BatchGuard {
 }
 
 pub(super) struct PeerQueue {
+    #[allow(clippy::disallowed_types)]
+    // Paired with std::sync::Condvar + fail-closed poison fence.
     items: Mutex<VecDeque<PeerCommand>>,
     ready: Condvar,
     closed: AtomicBool,
@@ -211,6 +220,7 @@ pub(super) struct PeerQueue {
 impl PeerQueue {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
+            #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar + fail-closed poison fence.
             items: Mutex::new(VecDeque::with_capacity(MAX_PEER_QUEUE)),
             ready: Condvar::new(),
             closed: AtomicBool::new(false),

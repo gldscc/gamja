@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use super::*;
 use auth::user::storage::{Binding, Directory, MoveOutcome, Node, Share, Storage};
 use contracts::{StateCondition, StateMutation, StatePage};

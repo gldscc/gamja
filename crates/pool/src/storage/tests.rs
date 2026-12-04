@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use std::{
     io::{self, Read, Write},
     sync::{Arc, Mutex},

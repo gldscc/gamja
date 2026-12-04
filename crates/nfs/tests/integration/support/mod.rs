@@ -1,4 +1,5 @@
 //! Independent NFSWolf v4 client codecs exercise the TCP server, not its own request parser.
+#![allow(clippy::disallowed_types)]
 use contracts::files::{
     DirEntry, DirPage, FileAttributes, FileKind, FileSetAttributes, FileTime, WriteGroupError,
 };

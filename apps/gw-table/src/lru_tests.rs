@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use crate::{
     config::TableGatewayConfig,
     coordinator_2pc::PartitionExecutor,

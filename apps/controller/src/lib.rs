@@ -473,6 +473,7 @@ async fn wait_for_controller_shutdown(node: &ControllerNode) -> Result<()> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

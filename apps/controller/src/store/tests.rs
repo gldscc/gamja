@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use super::{
     COMMAND_MUTATION_TAG, ControllerCommand as Cmd, ControllerStore, MAX_CATCHUP_LOG_BYTES,
     catchup::CatchupLog,

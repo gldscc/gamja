@@ -5,14 +5,12 @@
 use super::DIRECT_ALIGN;
 use crate::{Error, PAGE_BYTES, Result, Store, budget::MemoryLease};
 use model::CachePadded;
+use parking_lot::Mutex;
 use std::{
     alloc::{self, Layout},
     ops::{Deref, DerefMut},
     ptr::NonNull,
-    sync::{
-        Mutex,
-        atomic::{AtomicU16, AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicU16, AtomicUsize, Ordering},
 };
 
 /// 4 KiB-aligned single page buffer on the stack (zero heap allocation, zero `unsafe`).
@@ -257,9 +255,8 @@ impl AlignedPool {
                 let offset = remaining.trailing_zeros() as usize;
                 remaining &= remaining - 1;
                 let idx = (start + offset) & POOL_SHARD_MASK;
-                if let Ok(mut shard) = self.shards[idx].lock()
-                    && let Some(pos) = shard.iter().position(|buf| buf.capacity() >= needed)
-                {
+                let mut shard = self.shards[idx].lock();
+                if let Some(pos) = shard.iter().position(|buf| buf.capacity() >= needed) {
                     let mut buf = shard.swap_remove(pos);
                     if shard.is_empty() {
                         self.non_empty_mask
@@ -321,22 +318,17 @@ impl AlignedPool {
             return;
         }
         let idx = current_pool_shard();
-        if let Ok(mut shard) = self.shards[idx].lock() {
-            let _ = buf.set_len(cap);
-            shard.push(buf);
-            self.non_empty_mask.fetch_or(1u16 << idx, Ordering::Release);
-        } else {
-            self.cached_bytes.fetch_sub(cap, Ordering::AcqRel);
-            self.cached_buffers.fetch_sub(1, Ordering::AcqRel);
-        }
+        let mut shard = self.shards[idx].lock();
+        let _ = buf.set_len(cap);
+        shard.push(buf);
+        self.non_empty_mask.fetch_or(1u16 << idx, Ordering::Release);
     }
 
     #[cfg(test)]
     pub(crate) fn clear(&self) {
         for (idx, shard) in self.shards.iter().enumerate() {
-            if let Ok(mut guard) = shard.lock()
-                && !guard.is_empty()
-            {
+            let mut guard = shard.lock();
+            if !guard.is_empty() {
                 let removed_bufs = guard.len();
                 let removed_bytes: usize = guard.iter().map(AlignedBuf::capacity).sum();
                 guard.clear();

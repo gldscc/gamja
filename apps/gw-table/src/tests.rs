@@ -1,4 +1,5 @@
 //! Unit tests for DynamoDB JSON 1.0 codec, error mapper, SigV4 + IAM Deny-wins, RCU/WCU admission, and HTTP gateway.
+#![allow(clippy::disallowed_types)]
 
 use crate::{
     admission::{read_cost_rcu, transact_cost_wcu, write_cost_wcu},
@@ -24,7 +25,7 @@ use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
@@ -204,10 +205,7 @@ async fn sigv4_deny_wins_and_http_gateway_roundtrip() {
     let ver = make_verifier(true, Some(pol));
     let (body, now) = (
         br#"{"TableName":"protected_1"}"#.as_slice(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
+        model::time::now_secs(),
     );
     let dt = format_amz_date(now);
     let az = sign_v4(

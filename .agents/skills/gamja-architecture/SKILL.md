@@ -1,0 +1,75 @@
+---
+name: gamja-architecture
+description: Gamja Clean Architecture Layer Constitution, Single Source of Truth (SSOT) reuse catalog, binary codec contract requirements, and pre-PR verification workflow. Read before designing or modifying crates, contracts, codecs, gateways, or Console UI code.
+---
+
+# Gamja Architecture Constitution
+
+Gamja enforces Clean Architecture, strict MSA dependency isolation, and binary durability invariants as **executable compile-time and test-time proofs** rather than informal guidelines.
+
+## 1. Layer Constitution (Strict Downward DAG)
+
+Every workspace member is explicitly classified in `crates/contracts/tests/architecture.rs`. Normal (`[dependencies]`) edges must flow downward (`member.layer >= dep.layer`), and `L6Binaries` may never depend on other binaries.
+
+| Layer | Crates | Responsibility |
+| --- | --- | --- |
+| `L0Foundation` | `model` | Zero-business-logic primitives, error taxonomy, binary framing/magic registry, `fs`, `time`, `cache`, `encoding`, `hex`, `env`, `lock_order` |
+| `L1Contracts` | `contracts`, `pki`, `erasure`, `vector`, `streaming` | Boundary ports/DTOs, PKI/mTLS primitives, Reed-Solomon erasure, SIMD vector kernels, streaming framing/net helpers |
+| `L2CoreAndTransport` | `volume`, `kv`, `metadata`, `placement`, `transport` | Single-node durable storage core (`volume`, `kv`, `metadata`), cluster placement math, and wire RPC/HTTP transport (isolated from storage engines) |
+| `L3StorageFabric` | `branch`, `replication`, `filesystem`, `objects`, `table` | Copy-on-write branching, quorum replication, POSIX filesystem, object engine, and table/Auto-RAG engine |
+| `L4PoolAndControl` | `pool`, `auth`, `autopilot`, `gateway-kit`, `dashboard`, `hooks` | Multi-device storage pool orchestration, RBAC/OIDC/SigV4 auth, autopilot advisor, shared gateway harness, console dashboard assets, webhook/alert engine |
+| `L5Protocols` | `s3`, `nfs`, `registry`, `webdav` | Protocol wire adapters over `contracts` ports (zero storage-engine dependencies) |
+| `L6Binaries` | `gamja`, `gamja-agent`, `gamja-autopilot`, `gamja-console`, `gamja-controller`, `gamja-csi`, `gamja-gw-nfs`, `gamja-gw-registry`, `gamja-gw-s3`, `gamja-gw-table`, `gamja-gw-webdav`, `bench` | MSA binary composition, configuration loading, and process entrypoints |
+
+### Domain Isolation Invariants
+
+- **`branch`**: depends only on `model`, `contracts`, `volume` (never `pool`, `table`, `replication`, `filesystem`, `objects`, or `transport`).
+- **`replication`**: isolated from `pool`, `branch`, `filesystem`, `objects`, `table`, `transport`, and protocol/control crates.
+- **`table`**: isolated from `pool`, `replication`, `filesystem`, `objects`, `transport`, and protocol/control crates.
+- **`transport` vs. Storage**: `transport` never depends on storage engines or `gateway-kit`; storage engines (`volume`..`pool`) never depend on `transport`, `gateway-kit`, `auth`, `autopilot`, `dashboard`, `hooks`, or protocol crates.
+- **Stateless Protocol Gateways**: `s3`, `nfs`, `registry`, `webdav` and `gamja-gw-*` binaries never link storage engines (`pool`, `replication`, `volume`, `kv`, `metadata`, `filesystem`, `objects`, `branch`, `erasure`, `table`, `vector`).
+- **Storage-Core JSON Ban**: `volume`, `kv`, `metadata`, `branch`, `replication`, `filesystem`, `objects`, `table`, `vector`, and `erasure` must never add `serde_json` to `[dependencies]`. (`pool` keeps a documented exception for external backup manifest verification.)
+
+## 2. SSOT Reuse Rules & Compiler Locks
+
+Before writing new helper code, check the canonical SSOT in `AGENTS.md`:
+
+- **Workspace dependencies**: Every external dependency in every member `Cargo.toml` must use `workspace = true` (no inline version literals). `reqwest` and `percent-encoding` are banned workspace-wide (`deny.toml` + `architecture.rs`).
+- **Crash-safe & bounded I/O (`clippy.toml`)**:
+  - Use `model::fs::read_bounded` / `model::fs::read_text` instead of `std::fs::read` / `std::fs::read_to_string`.
+  - Use `model::fs::atomic_write` instead of `std::fs::write`.
+  - Use `model::time::{now_ms, now_secs, now_parts, Clock}` instead of `std::time::SystemTime::now`.
+  - Use `parking_lot::{Mutex, RwLock}` instead of `std::sync::{Mutex, RwLock}` (annotate genuine fail-closed panic fences or `Condvar` bridges with `#[allow(clippy::disallowed_types)]` and a rationale comment).
+  - Keep function arity `<= 7` (`too-many-arguments-threshold = 7`, i.e. `<= 6` explicit parameters on methods since Clippy counts `&self`); group related parameters into typed request/context structs instead of adding `#[allow(clippy::too_many_arguments)]`.
+- **Unsafe & Hygiene**:
+  - `#![forbid(unsafe_code)]` everywhere except documented SIMD kernels in `crates/vector/src/simd/`.
+  - Zero production `#[allow(dead_code)]` or `#[allow(clippy::too_many_arguments)]`.
+  - Production `.rs` files must remain `<= 620` production LOC (excluding `#[cfg(test)]` blocks and the narrow SIMD kernel allowlist).
+- **Console Web (`crates/dashboard/web/src/`)**:
+  - Use `useLatestRequest` for async state updates and `useCopyToClipboard` for clipboard writes.
+  - Route all HTTP calls through `src/lib/api`; avoid `: any` / `as any`.
+
+## 3. Binary Magic Registry & Codec Contract Helper
+
+1. **Magic Constants**: Never declare raw `const *_MAGIC = b"GJ..."` or `b"GAMJA..."` outside `crates/model/src/binary/magic.rs`. Add new formats to `model::binary::Magic` (compile-time uniqueness proof over `Magic::ALL`) and reference `Magic::<Variant>`.
+2. **Codec Contract Tests**: Every binary codec must test its invariants with `model::binary::contract`:
+   - `assert_codec_contract(&sample, encode, decode)` (or `assert_sealed_codec_contract` / `assert_unchecksummed_codec_contract`) proves:
+     1. Exact round-trip equality (`decode(&encoded) == Ok(sample)`)
+     2. Every truncated prefix `0..encoded.len()` fails closed with `Err(Error::Corruption(_))`
+     3. Single-byte bit-flips across magic header, payload, and checksum/trailer fail closed with `Err(Error::Corruption(_))`
+     4. Trailing garbage bytes fail closed with `Err(Error::Corruption(_))`
+   - Pair with `assert_rejects_legacy_json(decode)` for binary-only formats so legacy JSON payloads fail closed with `Err(Error::Corruption(_))`.
+
+## 4. Pre-PR Verification Checklist
+
+Run these checks before opening or updating a PR:
+
+```bash
+cargo fmt --all -- --check
+bash scripts/ci/dag.sh
+cargo clippy --locked --workspace --all-targets -- -D warnings
+GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file .config/nextest.toml --locked -p contracts --test architecture --profile fast
+GAMJA_TEST_FAST_SYNC=1 cargo nextest run --config-file .config/nextest.toml --locked -p <modified-crates> --profile fast --status-level fail
+```
+
+If deployment manifests or Helm charts changed, also run `mise run check deploy`. If Console frontend code changed, run `npm --prefix crates/dashboard/web test && npm --prefix crates/dashboard/web run build`.

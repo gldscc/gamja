@@ -21,7 +21,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use transport::{AgentClient, ClientConfig, ControllerClient, http_client::HttpClient};
 
@@ -194,7 +194,7 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
         assert!(cli_tbl("list", &co, &pki)["tables"].as_array().unwrap().iter().any(|t| t["name"] == "orders_tbl"));
         assert_eq!(cli_tbl("describe orders_tbl", &co, &pki)["schema"]["name"], "orders_tbl");
 
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let now = model::time::now_secs();
         for (pk, sk, sc, cnt, ttl) in [("u1", 1, 50, 1, None), ("u1", 2, 90, 2, None), ("u1", 3, 20, 3, None), ("u2", 1, 70, 5, None), ("u1", 999, 99, 1, Some(now - 60))] {
             let mut it = json!({"pk":{"S":pk},"sk":{"N":sk.to_string()},"score":{"N":sc.to_string()},"cnt":{"N":cnt.to_string()},"status":{"S":"open"}});
             if let Some(t) = ttl { it["ttl"] = json!({"N": t.to_string()}); }

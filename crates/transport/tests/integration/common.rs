@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 use model::{Error, Result};
 use pki::{CaAuthority, LeafCertSpec, PeerRole, generate_keypair_and_pop, now_secs};
 use std::{

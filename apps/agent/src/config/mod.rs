@@ -257,6 +257,7 @@ impl AgentConfig {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use contracts::secret::REDACTED;

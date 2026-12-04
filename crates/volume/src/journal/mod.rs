@@ -26,6 +26,8 @@ use crate::{
     transaction::Permit,
 };
 use model::lock_order::{OrderedMutex, OrderedMutexGuard};
+#[allow(clippy::disallowed_types)]
+// Deliberate fail-closed panic fence for journal shard writer serialization.
 use std::{
     fs::{self, File},
     ops::Deref,
@@ -64,6 +66,8 @@ struct ShardIo {
 
 struct ShardSync {
     // One append or group-commit batch owns the unpublished tail while checkpoints advance their cut.
+    #[allow(clippy::disallowed_types)]
+    // Deliberate fail-closed panic fence for journal shard writer.
     writer: Mutex<()>,
     state: OrderedMutex<SHARD_STATE_LOCK_LEVEL, State>,
     fenced: AtomicBool,
@@ -276,6 +280,7 @@ impl Shard {
                 aligned_pool: AlignedPool::new(2, 2 * 1024 * 1024),
             },
             sync: ShardSync {
+                #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for journal shard writer.
                 writer: Mutex::new(()),
                 state: OrderedMutex::new(State {
                     committed: zero,
@@ -328,6 +333,7 @@ impl Shard {
                 aligned_pool: AlignedPool::new(2, 2 * 1024 * 1024),
             },
             sync: ShardSync {
+                #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for journal shard writer.
                 writer: Mutex::new(()),
                 state: OrderedMutex::new(State {
                     committed: checkpointed,

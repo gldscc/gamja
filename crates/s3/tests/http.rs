@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::disallowed_types)]
 #[path = "http/admission.rs"]
 mod admission;
 #[path = "http/authentication.rs"]
@@ -15,7 +16,7 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 use ::hex;
@@ -283,10 +284,7 @@ fn memory_persistent_state() -> PersistentState {
 }
 
 fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
+    model::time::now_secs()
 }
 
 fn matches_cond(c: ObjectCondition, prev: Option<&ObjectInfo>) -> bool {
@@ -513,12 +511,7 @@ fn hmac(key: &[u8], data: &str) -> Vec<u8> {
 }
 
 fn amz_timestamp() -> String {
-    let mut ts = Vec::new();
-    let fmt = s3s::dto::TimestampFormat::DateTime;
-    s3s::dto::Timestamp::from(SystemTime::now())
-        .format(fmt, &mut ts)
-        .unwrap();
-    String::from_utf8(ts).unwrap()[..19].replace(['-', ':'], "") + "Z"
+    model::time::format_amz_date(model::time::now_secs())
 }
 
 fn sigv4_signature(sec: &str, date: &str, sts: &str) -> String {

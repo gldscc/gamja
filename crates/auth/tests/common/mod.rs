@@ -37,7 +37,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 #[derive(Default)]
@@ -291,10 +291,7 @@ pub fn form_body(pairs: &[(&str, &str)]) -> String {
 }
 
 pub fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
+    model::time::now_secs()
 }
 pub fn secret(v: &str) -> zeroize::Zeroizing<String> {
     zeroize::Zeroizing::new(v.into())

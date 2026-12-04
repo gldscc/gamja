@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 use contracts::BlobPort;
 use filesystem::FileSystem;
 use metadata::MetadataStore;

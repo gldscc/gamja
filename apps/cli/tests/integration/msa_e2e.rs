@@ -1,4 +1,5 @@
 //! Full Multi-Process MSA End-to-End Test Suite (`#283` §3).
+#![allow(clippy::disallowed_methods)]
 
 use base64::{
     Engine,
@@ -37,7 +38,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 use transport::{
     AgentClient, ClientConfig, ControllerClient, ObjectClient, ReplicationClient,
@@ -72,10 +73,8 @@ pub(crate) struct ProcessGuard {
 }
 impl ProcessGuard {
     pub(crate) fn spawn(name: &str, mut cmd: Command, logs: &Path) -> Self {
-        let ns = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        let (s, sub_ns) = model::time::now_parts();
+        let ns = u128::from(s) * 1_000_000_000 + u128::from(sub_ns);
         let stderr_path = logs.join(format!("{name}-{ns}.stderr.log"));
         let child = cmd
             .stdout(Stdio::null())
@@ -301,10 +300,7 @@ pub(crate) async fn sigv4_request(
     target: Option<&str>,
     body: &[u8],
 ) -> (u16, Vec<u8>) {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+    let secs = model::time::now_secs();
     let (sec, min, hr, z) = (
         (secs % 60) as u32,
         ((secs / 60) % 60) as u32,
@@ -630,10 +626,7 @@ impl MockIdp {
         }
     }
     fn sign(&self, aud: &str) -> String {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        let now = model::time::now_secs();
         let claims = json!({"iss": self.issuer, "sub": "pub", "aud": aud, "iat": now - 1, "exp": now + 600, "groups": ["operators"], "roles": ["registry-admin"]});
         let mut h = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA);
         h.kid = Some("msa-e2e-kid".into());

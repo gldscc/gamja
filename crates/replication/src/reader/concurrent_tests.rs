@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use super::*;
 use crate::test_support::{create_store, grp_id, make_target_ex, pattern_bytes, rep_id, seg_id};
 use crate::{LocalShardStore, ReplState, SealRequest, SegmentSealer};

@@ -22,6 +22,8 @@ use contracts::{
     replication::{ReplicaGroupId, ReplicaId},
 };
 use model::{Error, Result};
+#[allow(clippy::disallowed_types)]
+// Paired with std::sync::Condvar for generation change notifications.
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -117,6 +119,8 @@ struct PoolState {
 struct PoolInner {
     state: ArcSwap<PoolState>,
     write_lock: parking_lot::Mutex<()>,
+    #[allow(clippy::disallowed_types)]
+    // Paired with std::sync::Condvar for generation change notifications.
     changed_lock: Mutex<u64>,
     changed: Condvar,
 }
@@ -146,6 +150,7 @@ impl AgentPool {
                     config,
                 }),
                 write_lock: parking_lot::Mutex::new(()),
+                #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar for generation change notifications.
                 changed_lock: Mutex::new(1),
                 changed: Condvar::new(),
             }),

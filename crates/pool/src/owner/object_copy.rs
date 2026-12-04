@@ -337,6 +337,7 @@ fn new_file(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use crate::approval::Owner;

@@ -2,6 +2,8 @@ use super::SmallObjects;
 use crate::blob::EncodedBlob;
 use metadata::NativeObjectTarget;
 use model::{CachePadded, DatasetId, Error, ObjectCondition, ObjectInfo, Result};
+#[allow(clippy::disallowed_types)]
+// Deliberate fail-closed panic fence for small-object publication rendezvous.
 use std::{
     sync::{
         Mutex,
@@ -16,6 +18,8 @@ use volume::budget::MemoryLease;
 pub(super) struct Publications {
     active: CachePadded<AtomicUsize>,
     sequence: CachePadded<AtomicU64>,
+    #[allow(clippy::disallowed_types)]
+    // Deliberate fail-closed panic fence for small-object publication rendezvous.
     waiting: CachePadded<Mutex<Option<Waiting>>>,
 }
 

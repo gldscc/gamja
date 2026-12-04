@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use super::{token_cache::MAX_TOKEN_CACHE, *};
 use crate::{
     error::DynamoErrorCode,

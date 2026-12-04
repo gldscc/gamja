@@ -3,6 +3,8 @@ use super::*;
 use contracts::block::{
     BlockImport, Relocation, RelocationAction, RelocationRequest, RelocationState,
 };
+#[allow(clippy::disallowed_types)]
+// Deliberate fail-closed panic fence for block relocation state.
 use std::sync::{
     Mutex, TryLockError,
     atomic::{AtomicBool, Ordering},
@@ -11,6 +13,8 @@ use std::sync::{
 pub struct RelocationAdmin {
     owner: Arc<crate::approval::Block>,
     target: Arc<dyn BlockImport>,
+    #[allow(clippy::disallowed_types)]
+    // Deliberate fail-closed panic fence for block relocation state.
     active: Mutex<Option<Session>>,
     draining: AtomicBool,
 }
@@ -33,6 +37,7 @@ impl RelocationAdmin {
         Ok(Self {
             owner,
             target,
+            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for block relocation state.
             active: Mutex::new(None),
             draining: AtomicBool::new(false),
         })

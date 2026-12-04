@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_types)]
 use super::{
     Controller, DetachAuthority, HeldLane, LaneRelocation, Ledger, LiveRelocation, PublishGrant,
     ResumedLane, RouteChange, Target,

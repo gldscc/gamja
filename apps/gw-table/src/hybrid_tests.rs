@@ -1,5 +1,6 @@
 //! Tests for `"SV"`/`"MV"` codec, Sparse/Payload/MultiVector DDL, scatter-gather RRF/MaxSim merge,
 //! non-hydrated pushdown + top-K BatchGet hydration, and HybridSearch/MultiVectorSearch HTTP + RBAC.
+#![allow(clippy::disallowed_types)]
 
 use crate::{
     dynamo::{

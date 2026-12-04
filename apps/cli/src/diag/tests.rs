@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 use super::bundle::build_diag_bundle;
 use super::*;
 
