@@ -383,7 +383,8 @@ mod tests {
 
     fn raw_string_frame(bytes: &[u8]) -> Vec<u8> {
         let mut buf = Vec::with_capacity(4 + bytes.len());
-        buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        let len = model::binary::checked_u32_len(bytes.len(), "RPC string frame").unwrap();
+        buf.extend_from_slice(&len.to_le_bytes());
         buf.extend_from_slice(bytes);
         buf
     }

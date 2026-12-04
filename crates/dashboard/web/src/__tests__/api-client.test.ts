@@ -70,7 +70,7 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
     expect(buildBranchHeaders('   ', Number.NaN)).toEqual({});
     expect(buildBranchHeaders('feature-branch', 1700000000123.9)).toEqual({
       'x-gamja-branch': 'feature-branch',
-      'x-gamja-as-of-ms': '1700000000123',
+      'x-gamja-as-of': '1700000000123',
     });
   });
 
@@ -173,7 +173,7 @@ describe('lib/api/client.ts & endpoint wrappers', () => {
           'X-CSRF-Token': 'csrf-1',
           'X-Custom': 'yes',
           'x-gamja-branch': 'dev',
-          'x-gamja-as-of-ms': '12345',
+          'x-gamja-as-of': '12345',
         },
       }),
     );

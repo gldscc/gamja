@@ -8,7 +8,10 @@ mod volumes_webhooks;
 
 use super::{
     RouterState,
-    codec::{RouterBoxBody as BoxBody, json_response, read_json_body},
+    codec::{
+        RouterBoxBody as BoxBody, json_response, parse_as_of_header, parse_branch_header,
+        read_json_body,
+    },
 };
 use crate::{
     shared::{
@@ -98,10 +101,30 @@ pub(super) struct UserRouteCtx<'a> {
     pub(super) query: &'a str,
     pub(super) body_bytes: &'a [u8],
     pub(super) branch_hdr: Option<&'a str>,
+    pub(super) as_of_hdr: Option<u64>,
 }
 
 impl UserRouteCtx<'_> {
+    pub(super) fn reject_as_of_mutation(&self) -> Result<()> {
+        if self.as_of_hdr.is_some() {
+            return Err(Error::InvalidArgument(
+                "cannot mutate historical x-gamja-as-of view".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn reject_unsupported_branch(&self) -> Result<()> {
+        if self.as_of_hdr.is_some() {
+            if !self.method.is_get() {
+                return Err(Error::InvalidArgument(
+                    "cannot mutate historical x-gamja-as-of view".into(),
+                ));
+            }
+            return Err(Error::InvalidArgument(
+                "x-gamja-as-of is not supported on this endpoint".into(),
+            ));
+        }
         if self.branch_hdr.is_some() {
             return Err(Error::InvalidArgument(
                 "x-gamja-branch is not supported on this endpoint".into(),
@@ -141,11 +164,8 @@ impl RouterState {
 
         let path = req.uri().path().to_owned();
         let query = req.uri().query().unwrap_or("").to_owned();
-        let branch_hdr = req
-            .headers()
-            .get(contracts::headers::BRANCH)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+        let branch_hdr = parse_branch_header(req.headers())?;
+        let as_of_hdr = parse_as_of_header(req.headers())?;
         if let Some(ref b) = branch_hdr {
             self.user_ops
                 .validate_user_branch_selector(&auth, Some(b))
@@ -170,6 +190,7 @@ impl RouterState {
             query: &query,
             body_bytes: &body_bytes,
             branch_hdr: normalized_branch,
+            as_of_hdr,
         };
         let val = self.dispatch_user_wave25(ctx).await?;
         Ok(json_response(&val)?)

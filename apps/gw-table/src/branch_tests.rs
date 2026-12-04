@@ -318,7 +318,7 @@ fn branch_context_validation_and_mapper_vector_isolation() {
         assert!(parse_table_branch_context(&raw, false).unwrap().is_none());
     }
     let ctx = parse_table_branch_context(
-        &json!({"branch_name":"feat-1","as_of_ms":1700000123000u64}),
+        &json!({"BranchName":"feat-1","AsOfMs":1700000123000u64}),
         false,
     )
     .unwrap()
@@ -332,6 +332,9 @@ fn branch_context_validation_and_mapper_vector_isolation() {
         (json!({"AsOfMs":"abc"}), false),
         (json!({"AsOfMs":-5}), false),
         (json!({"BranchName":"feat-1","AsOfMs":100}), true),
+        (json!({"branch_name":"feat-1"}), false),
+        (json!({"as_of_ms":100}), false),
+        (json!({"BranchName":"feat-1","branch_name":"feat-1"}), false),
     ] {
         assert!(parse_table_branch_context(&raw, w).is_err());
     }
@@ -377,7 +380,7 @@ fn branch_context_validation_and_mapper_vector_isolation() {
     assert_eq!(
         call(
             "DynamoDB_20120810.Scan",
-            json!({"TableName":"items","branch_name":"feat-x"})
+            json!({"TableName":"items","BranchName":"feat-x"})
         )["Count"],
         1
     );
@@ -391,13 +394,13 @@ fn branch_context_validation_and_mapper_vector_isolation() {
 
     let vr = handle_rest_vector_query(
         "items",
-        &json!({"branch_name":"feat-x","index_name":"vec-idx","vector":[0.0,1.0],"top_k":5}),
+        &json!({"BranchName":"feat-x","index_name":"vec-idx","vector":[0.0,1.0],"top_k":5}),
         b.as_ref(),
         b.as_ref(),
         &adm,
     )
     .unwrap();
-    let hr = hybrid::handle_rest_hybrid_search(Some("items"), &json!({"branch_name":"feat-x","dense_index":"vec-idx","dense_vector":[0.0,1.0],"sparse_index":"bm25-idx","text_query":"branch","fusion":{"Rrf":{"k":60}},"top_k":5}), b.as_ref(), b.as_ref(), &adm).unwrap();
+    let hr = hybrid::handle_rest_hybrid_search(Some("items"), &json!({"BranchName":"feat-x","dense_index":"vec-idx","dense_vector":[0.0,1.0],"sparse_index":"bm25-idx","text_query":"branch","fusion":{"Rrf":{"k":60}},"top_k":5}), b.as_ref(), b.as_ref(), &adm).unwrap();
     assert_eq!(
         (
             vr["hits"].as_array().unwrap().len(),

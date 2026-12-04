@@ -113,7 +113,8 @@ pub(crate) fn encode_list_request(
             encode_state_key(&mut out, cursor, false)?;
         }
     }
-    out.extend_from_slice(&(limit as u32).to_le_bytes());
+    let limit_u32 = model::binary::checked_u32_len(limit, "state list batch limit")?;
+    out.extend_from_slice(&limit_u32.to_le_bytes());
     Ok(out)
 }
 
@@ -372,7 +373,8 @@ mod tests {
 
     fn frame_state_key(raw: &[u8]) -> Vec<u8> {
         let mut buf = Vec::with_capacity(4 + raw.len());
-        buf.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        let len = model::binary::checked_u32_len(raw.len(), "state key frame").unwrap();
+        buf.extend_from_slice(&len.to_le_bytes());
         buf.extend_from_slice(raw);
         buf
     }

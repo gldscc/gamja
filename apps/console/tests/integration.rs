@@ -1181,7 +1181,7 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","p
     )
     .await;
 
-    // 5. `x-gamja-branch` header on an unsupported endpoint fails closed with 400 (never silently drops).
+    // 5. `x-gamja-branch` and `x-gamja-as-of` headers on unsupported endpoints or write mutations fail closed with 400.
     let unsupported =
         fx.a.client
             .send(
@@ -1197,6 +1197,107 @@ POST /console/api/user/tables/team_a_orders/items/query | 200 | {"mode":"get","p
             .await
             .unwrap();
     assert_eq!(unsupported.status, 400);
+
+    let unsupported_as_of =
+        fx.a.client
+            .send(
+                transport::http_client::HttpRequest::get(format!(
+                    "{}/console/api/user/tables",
+                    fx.h.origin
+                ))
+                .header("Cookie", &fx.a.cookie)
+                .unwrap()
+                .header(contracts::headers::AS_OF, "1700000000000")
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    assert_eq!(unsupported_as_of.status, 400);
+
+    let as_of_query =
+        fx.a.client
+            .send(
+                transport::http_client::HttpRequest::post(format!(
+                    "{}/console/api/user/tables/team_a_orders/items/query",
+                    fx.h.origin
+                ))
+                .header("Cookie", &fx.a.cookie)
+                .unwrap()
+                .header("Origin", &fx.h.origin)
+                .unwrap()
+                .header("X-CSRF-Token", &fx.a.csrf)
+                .unwrap()
+                .header("Content-Type", "application/json")
+                .unwrap()
+                .header(contracts::headers::AS_OF, "1700000000000")
+                .unwrap()
+                .body(br#"{"mode":"get","pk":"o1","sk":"v1"}"#.to_vec()),
+            )
+            .await
+            .unwrap();
+    assert_eq!(as_of_query.status, 200);
+
+    let as_of_conflict =
+        fx.a.client
+            .send(
+                transport::http_client::HttpRequest::post(format!(
+                    "{}/console/api/user/tables/team_a_orders/items/query",
+                    fx.h.origin
+                ))
+                .header("Cookie", &fx.a.cookie)
+                .unwrap()
+                .header("Origin", &fx.h.origin)
+                .unwrap()
+                .header("X-CSRF-Token", &fx.a.csrf)
+                .unwrap()
+                .header("Content-Type", "application/json")
+                .unwrap()
+                .header(contracts::headers::AS_OF, "1700000000000")
+                .unwrap()
+                .body(br#"{"mode":"get","pk":"o1","sk":"v1","as_of_ms":9999}"#.to_vec()),
+            )
+            .await
+            .unwrap();
+    assert_eq!(as_of_conflict.status, 400);
+
+    let as_of_write_rejected =
+        fx.a.client
+            .send(
+                transport::http_client::HttpRequest::post(format!(
+                    "{}/console/api/user/tables/team_a_orders/items/put",
+                    fx.h.origin
+                ))
+                .header("Cookie", &fx.a.cookie)
+                .unwrap()
+                .header("Origin", &fx.h.origin)
+                .unwrap()
+                .header("X-CSRF-Token", &fx.a.csrf)
+                .unwrap()
+                .header("Content-Type", "application/json")
+                .unwrap()
+                .header(contracts::headers::AS_OF, "1700000000000")
+                .unwrap()
+                .body(br#"{"item":{"pk":"o3","sk":"v1","status":"blocked"}}"#.to_vec()),
+            )
+            .await
+            .unwrap();
+    assert_eq!(as_of_write_rejected.status, 400);
+
+    let as_of_catalog_rejected =
+        fx.a.client
+            .send(
+                transport::http_client::HttpRequest::get(format!(
+                    "{}/console/api/user/catalog",
+                    fx.h.origin
+                ))
+                .header("Cookie", &fx.a.cookie)
+                .unwrap()
+                .header(contracts::headers::AS_OF, "1700000000000")
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+    assert_eq!(as_of_catalog_rejected.status, 400);
 
     fx.shutdown().await
 }

@@ -44,7 +44,8 @@ use tokio::{
 };
 
 use codec::{
-    RouterBoxBody as BoxBody, boxed_text, json_response, map_error_response, read_json_body,
+    RouterBoxBody as BoxBody, boxed_text, json_response, map_error_response, parse_as_of_header,
+    parse_branch_header, read_json_body, reject_as_of_for_unsupported_endpoint,
 };
 
 pub struct RouterConfig {
@@ -241,11 +242,16 @@ impl RouterState {
                 Err(err) => user::map_user_error_response(&err),
             })
         } else {
-            if let Some(branch_hdr) = req
-                .headers()
-                .get(contracts::headers::BRANCH)
-                .and_then(|v| v.to_str().ok())
-                && req.uri().path().starts_with("/console/api/user/")
+            let branch_hdr = match parse_branch_header(req.headers()) {
+                Ok(v) => v,
+                Err(err) => return into_http_reply(map_error_response(&err)),
+            };
+            let as_of_hdr = match parse_as_of_header(req.headers()) {
+                Ok(v) => v,
+                Err(err) => return into_http_reply(map_error_response(&err)),
+            };
+            if req.uri().path().starts_with("/console/api/user/")
+                && (branch_hdr.is_some() || as_of_hdr.is_some())
             {
                 match user::authorize_user_http(
                     &self.authority,
@@ -256,16 +262,22 @@ impl RouterState {
                 .await
                 {
                     Ok(auth) => {
-                        if let Err(err) = self
-                            .user_ops
-                            .validate_user_branch_selector(&auth, Some(branch_hdr))
-                            .await
+                        if let Some(ref b) = branch_hdr
+                            && let Err(err) = self
+                                .user_ops
+                                .validate_user_branch_selector(&auth, Some(b))
+                                .await
                         {
                             return into_http_reply(user::map_user_error_response(&err));
                         }
                     }
                     Err(err) => return into_http_reply(map_error_response(&err)),
                 }
+            }
+            if req.uri().path().starts_with("/console/api/")
+                && let Err(err) = reject_as_of_for_unsupported_endpoint(req.method(), as_of_hdr)
+            {
+                return into_http_reply(map_error_response(&err));
             }
             self.authority.handle_http_request(req, peer).await
         }
@@ -279,6 +291,9 @@ impl RouterState {
             &self.cfg.public_origin,
         )
         .await?;
+
+        let as_of_hdr = parse_as_of_header(req.headers())?;
+        reject_as_of_for_unsupported_endpoint(req.method(), as_of_hdr)?;
 
         let method = AdminRouteMethod::from_http(req.method());
         let is_get = method == AdminRouteMethod::Get;
