@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { useToast } from '@/components/shared/ToastProvider';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { ApiError, createUserRepository, getRegistry, getUserUsage, registryCommand } from '@/lib/api';
 import type {
   RegistryImage,
@@ -39,64 +40,72 @@ export function useRegistryState({
   const [mountTargetRepo, setMountTargetRepo] = React.useState<string | null>(null);
   const [mountTargetRef, setMountTargetRef] = React.useState<string>('latest');
 
+  const reposReq = useLatestRequest();
+  const imagesReq = useLatestRequest();
+  const manifestReq = useLatestRequest();
+
   const loadRepos = React.useCallback(
     async (prefix = '') => {
       setLoadingRepos(true);
-      try {
-        const [res, usageRes] = await Promise.all([
-          getRegistry({ prefix }, { csrf: csrfToken }),
-          getUserUsage().catch(() => null),
-        ]);
-        setRepoData(res);
-        setUsage(usageRes);
-        const repos = (res.items ?? []).filter((x): x is string => typeof x === 'string');
-        onReposLoaded?.(repos);
-      } catch {
-        toast('Failed to load OCI registry.', 'error');
-      } finally {
-        setLoadingRepos(false);
-      }
+      await reposReq.run(
+        () =>
+          Promise.all([
+            getRegistry({ prefix }, { csrf: csrfToken }),
+            getUserUsage().catch(() => null),
+          ]),
+        ([res, usageRes]) => {
+          setRepoData(res);
+          setUsage(usageRes);
+          const repos = (res.items ?? []).filter((x): x is string => typeof x === 'string');
+          onReposLoaded?.(repos);
+        },
+        () => {
+          toast('Failed to load OCI registry.', 'error');
+        },
+        () => setLoadingRepos(false),
+      );
     },
-    [csrfToken, onReposLoaded, toast],
+    [csrfToken, onReposLoaded, reposReq, toast],
   );
 
   const loadRepoImages = React.useCallback(
     async (repo: string, viewMode: 'tags' | 'manifests') => {
       setLoadingImages(true);
-      try {
-        const res = await getRegistry(
-          { repository: repo, manifests: viewMode === 'manifests' },
-          { csrf: csrfToken },
-        );
-        setRepoImagesData(res);
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 404) {
-          toast(`Repository ${repo} not found.`, 'error');
-        } else {
-          toast('Failed to load repository images.', 'error');
-        }
-        setRepoImagesData(null);
-      } finally {
-        setLoadingImages(false);
-      }
+      await imagesReq.run(
+        () =>
+          getRegistry(
+            { repository: repo, manifests: viewMode === 'manifests' },
+            { csrf: csrfToken },
+          ),
+        (res) => setRepoImagesData(res),
+        (err) => {
+          if (err instanceof ApiError && err.status === 404) {
+            toast(`Repository ${repo} not found.`, 'error');
+          } else {
+            toast('Failed to load repository images.', 'error');
+          }
+          setRepoImagesData(null);
+        },
+        () => setLoadingImages(false),
+      );
     },
-    [csrfToken, toast],
+    [csrfToken, imagesReq, toast],
   );
 
   const loadManifestDetail = React.useCallback(
     async (repo: string, reference: string) => {
       setLoadingImages(true);
-      try {
-        const res = await getRegistry({ repository: repo, reference }, { csrf: csrfToken });
-        setManifestData(res);
-      } catch {
-        toast('Failed to load manifest details.', 'error');
-        setManifestData(null);
-      } finally {
-        setLoadingImages(false);
-      }
+      await manifestReq.run(
+        () => getRegistry({ repository: repo, reference }, { csrf: csrfToken }),
+        (res) => setManifestData(res),
+        () => {
+          toast('Failed to load manifest details.', 'error');
+          setManifestData(null);
+        },
+        () => setLoadingImages(false),
+      );
     },
-    [csrfToken, toast],
+    [csrfToken, manifestReq, toast],
   );
 
   React.useEffect(() => {
@@ -104,20 +113,25 @@ export function useRegistryState({
   }, [loadRepos]);
 
   React.useEffect(() => {
+    manifestReq.invalidate();
     setSelectedRef(null);
     setManifestData(null);
     if (selectedRepo) {
       void loadRepoImages(selectedRepo, mode);
     } else {
+      imagesReq.invalidate();
+      setLoadingImages(false);
       setRepoImagesData(null);
     }
-  }, [selectedRepo, mode, loadRepoImages]);
+  }, [selectedRepo, mode, loadRepoImages, imagesReq, manifestReq]);
 
   React.useEffect(() => {
     if (selectedRepo && selectedRef) {
       void loadManifestDetail(selectedRepo, selectedRef);
+    } else {
+      manifestReq.invalidate();
     }
-  }, [selectedRepo, selectedRef, loadManifestDetail]);
+  }, [selectedRepo, selectedRef, loadManifestDetail, manifestReq]);
 
   async function handleCreateRepo(event: React.FormEvent) {
     event.preventDefault();

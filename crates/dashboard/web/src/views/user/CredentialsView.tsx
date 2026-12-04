@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { useToast } from '@/components/shared/ToastProvider';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { getUserEndpoints, getUserUsage } from '@/lib/api';
 import type {
   Locale,
@@ -23,20 +24,26 @@ export function CredentialsView({ session, locale }: CredentialsViewProps) {
   const [usage, setUsage] = React.useState<UserUsageResponse | null>(null);
   const [endpoints, setEndpoints] = React.useState<UserEndpointsResponse | null>(null);
   const [loading, setLoading] = React.useState(true);
+  const loadReq = useLatestRequest();
 
   const loadData = React.useCallback(async () => {
     setLoading(true);
-    const [usageRes, epRes] = await Promise.allSettled([getUserUsage(), getUserEndpoints()]);
-    if (usageRes.status === 'fulfilled') {
-      setUsage(usageRes.value);
-    } else {
-      toast('Usage summary unavailable.', 'warning');
-    }
-    if (epRes.status === 'fulfilled') {
-      setEndpoints(epRes.value);
-    }
-    setLoading(false);
-  }, [toast]);
+    await loadReq.run(
+      () => Promise.allSettled([getUserUsage(), getUserEndpoints()]),
+      ([usageRes, epRes]) => {
+        if (usageRes.status === 'fulfilled') {
+          setUsage(usageRes.value);
+        } else {
+          toast('Usage summary unavailable.', 'warning');
+        }
+        if (epRes.status === 'fulfilled') {
+          setEndpoints(epRes.value);
+        }
+      },
+      undefined,
+      () => setLoading(false),
+    );
+  }, [loadReq, toast]);
 
   React.useEffect(() => {
     void loadData();

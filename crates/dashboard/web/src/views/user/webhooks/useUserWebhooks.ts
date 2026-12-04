@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { useToast } from '@/components/shared/ToastProvider';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import {
   ApiError,
   deleteUserWebhook,
@@ -31,20 +32,26 @@ export function useUserWebhooks(csrfToken: string) {
   const [busyDlqId, setBusyDlqId] = React.useState<string | null>(null);
   const [replayingAll, setReplayingAll] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
+  const loadReq = useLatestRequest();
 
   const loadAll = React.useCallback(async () => {
     setLoading(true);
-    const [hooksRes, dlqRes] = await Promise.allSettled([getUserWebhooks(), getUserWebhookDlq()]);
-    if (hooksRes.status === 'fulfilled') {
-      setHooks(hooksRes.value.hooks ?? []);
-    } else if (!(hooksRes.reason instanceof ApiError && hooksRes.reason.status === 404)) {
-      toast('Failed to load webhooks.', 'error');
-    }
-    if (dlqRes.status === 'fulfilled') {
-      setDlq(dlqRes.value.entries ?? []);
-    }
-    setLoading(false);
-  }, [toast]);
+    await loadReq.run(
+      () => Promise.allSettled([getUserWebhooks(), getUserWebhookDlq()]),
+      ([hooksRes, dlqRes]) => {
+        if (hooksRes.status === 'fulfilled') {
+          setHooks(hooksRes.value.hooks ?? []);
+        } else if (!(hooksRes.reason instanceof ApiError && hooksRes.reason.status === 404)) {
+          toast('Failed to load webhooks.', 'error');
+        }
+        if (dlqRes.status === 'fulfilled') {
+          setDlq(dlqRes.value.entries ?? []);
+        }
+      },
+      undefined,
+      () => setLoading(false),
+    );
+  }, [loadReq, toast]);
 
   React.useEffect(() => {
     void loadAll();

@@ -23,6 +23,7 @@ import {
 } from '@/components/ui/table';
 import { ApiError, deleteAdminProjection, listAdminProjections } from '@/lib/api';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { byteText } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { ProjectionRef } from '@/lib/types';
@@ -43,15 +44,15 @@ export function ProjectionPanel({
   const [page, setPage] = React.useState(1);
   const [pageSize, setPageSize] = React.useState(5);
   const [busy, setBusy] = React.useState(false);
+  const projectionsReq = useLatestRequest();
 
   const loadProjections = React.useCallback(async () => {
-    try {
-      const list = await Promise.resolve(listAdminProjections());
-      setProjections(Array.isArray(list) ? list : []);
-    } catch {
-      setProjections([]);
-    }
-  }, []);
+    await projectionsReq.run(
+      () => Promise.resolve(listAdminProjections()),
+      (list) => setProjections(Array.isArray(list) ? list : []),
+      () => setProjections([]),
+    );
+  }, [projectionsReq]);
 
   React.useEffect(() => {
     void loadProjections();

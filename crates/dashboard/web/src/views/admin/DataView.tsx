@@ -13,6 +13,7 @@ import type {
 } from '@/components/admin/types';
 import { AutoRagPanel } from '@/components/shared/AutoRagPanel';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import type { Snapshot } from '@/lib/types';
 import { StorageOverviewTab } from './data/StorageOverviewTab';
 import { TablesVectorTab } from './data/TablesVectorTab';
@@ -27,17 +28,23 @@ export function DataView({
   const [nodeSnap, setNodeSnap] = React.useState<Snapshot | null>(null);
   const [quotas, setQuotas] = React.useState<TenantQuota[]>([]);
   const [ilmPolicies, setIlmPolicies] = React.useState<IlmPolicy[]>([]);
+  const opsReq = useLatestRequest();
 
   const refreshOps = React.useCallback(async () => {
-    const [snapRes, quotaRes, ilmRes] = await Promise.allSettled([
-      loadNodeSnapshotSafe(),
-      loadQuotas(),
-      loadIlmPolicies(),
-    ]);
-    if (snapRes.status === 'fulfilled' && snapRes.value) setNodeSnap(snapRes.value);
-    if (quotaRes.status === 'fulfilled') setQuotas(quotaRes.value);
-    if (ilmRes.status === 'fulfilled') setIlmPolicies(ilmRes.value);
-  }, []);
+    await opsReq.run(
+      () =>
+        Promise.allSettled([
+          loadNodeSnapshotSafe(),
+          loadQuotas(),
+          loadIlmPolicies(),
+        ]),
+      ([snapRes, quotaRes, ilmRes]) => {
+        if (snapRes.status === 'fulfilled' && snapRes.value) setNodeSnap(snapRes.value);
+        if (quotaRes.status === 'fulfilled') setQuotas(quotaRes.value);
+        if (ilmRes.status === 'fulfilled') setIlmPolicies(ilmRes.value);
+      },
+    );
+  }, [opsReq]);
 
   React.useEffect(() => {
     void refreshOps();

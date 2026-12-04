@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { useToast } from '@/components/shared/ToastProvider';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import {
   ApiError,
   deleteAdminAutoRag,
@@ -27,19 +28,20 @@ export function useAutoRagPolicies({
   const { toast } = useToast();
   const [items, setItems] = React.useState<AutoRagStatusReply[]>([]);
   const [busy, setBusy] = React.useState(false);
+  const policiesReq = useLatestRequest();
 
   const loadPolicies = React.useCallback(async () => {
-    try {
-      const bucketArg = defaultBucket ?? undefined;
-      const list =
-        scope === 'admin'
+    await policiesReq.run(
+      async () => {
+        const bucketArg = defaultBucket ?? undefined;
+        return scope === 'admin'
           ? await Promise.resolve(listAdminAutoRag(bucketArg))
           : await Promise.resolve(listUserAutoRag(bucketArg));
-      setItems(Array.isArray(list) ? list : []);
-    } catch {
-      setItems([]);
-    }
-  }, [scope, defaultBucket]);
+      },
+      (list) => setItems(Array.isArray(list) ? list : []),
+      () => setItems([]),
+    );
+  }, [policiesReq, scope, defaultBucket]);
 
   React.useEffect(() => {
     void loadPolicies();

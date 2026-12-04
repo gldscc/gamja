@@ -7,6 +7,7 @@ import { BucketListPanel } from '@/components/user/buckets/BucketListPanel';
 import { ObjectActionDialogs } from '@/components/user/buckets/ObjectActionDialogs';
 import { ObjectBrowserPanel } from '@/components/user/buckets/ObjectBrowserPanel';
 import { Card, CardContent } from '@/components/ui/card';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import {
   ApiError,
   containerCommand,
@@ -72,14 +73,19 @@ export function BucketsView({
   const [mountOpen, setMountOpen] = React.useState(false);
   const [mountTargetBucket, setMountTargetBucket] = React.useState<string | null>(null);
   const uploadAbortRef = React.useRef<AbortController | null>(null);
+  const bucketsReq = useLatestRequest();
+  const objectsReq = useLatestRequest();
+  const summaryReq = useLatestRequest();
 
   const loadBuckets = React.useCallback(async () => {
+    const token = bucketsReq.begin();
     setLoadingBuckets(true);
     try {
       const [cat, usageRes] = await Promise.all([
         getCatalog(),
         getUserUsage().catch(() => null),
       ]);
+      if (!bucketsReq.isCurrent(token)) return;
       const list = cat.buckets ?? [];
       setBuckets(list);
       setS3Endpoint(cat.s3_endpoint ?? null);
@@ -91,23 +97,29 @@ export function BucketsView({
           { operation: 'list', kind: 'bucket', name: '' },
           csrfToken,
         )) as { containers?: ContainerRecord[]; can_create?: boolean };
+        if (!bucketsReq.isCurrent(token)) return;
         setContainers(res.containers ?? []);
         setCanCreateBucket(res.can_create === true);
       } catch (err) {
+        if (!bucketsReq.isCurrent(token)) return;
         if (err instanceof ApiError && err.status === 404) {
           setContainers([]);
           setCanCreateBucket(false);
         }
       }
     } catch {
+      if (!bucketsReq.isCurrent(token)) return;
       toast('Failed to load buckets.', 'error');
     } finally {
-      setLoadingBuckets(false);
+      if (bucketsReq.isCurrent(token)) {
+        setLoadingBuckets(false);
+      }
     }
-  }, [csrfToken, onBucketsLoaded, toast]);
+  }, [bucketsReq, csrfToken, onBucketsLoaded, toast]);
 
   const loadObjects = React.useCallback(
     async (bucket: string, targetPrefix: string, branch = selectedBranch, asOfRaw = asOfInput) => {
+      const token = objectsReq.begin();
       setLoadingObjects(true);
       try {
         const asOfMs = parseAsOfMs(asOfRaw);
@@ -125,6 +137,7 @@ export function BucketsView({
             ...(asOfMs ? { asOfMs } : {}),
           },
         );
+        if (!objectsReq.isCurrent(token)) return;
         setCatalogPage(res);
         setObjectPage(1);
 
@@ -134,14 +147,17 @@ export function BucketsView({
               { csrf: csrfToken, kind: 'objects', share: bucket, path: targetPrefix },
               'list',
             )) as unknown as { sessions?: UploadSession[] };
+            if (!objectsReq.isCurrent(token)) return;
             setPendingUploads(upRes.sessions ?? []);
           } catch {
+            if (!objectsReq.isCurrent(token)) return;
             setPendingUploads([]);
           }
         } else {
           setPendingUploads([]);
         }
       } catch (err) {
+        if (!objectsReq.isCurrent(token)) return;
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
           toast('Access denied for bucket.', 'error');
         } else {
@@ -149,10 +165,12 @@ export function BucketsView({
         }
         setCatalogPage(null);
       } finally {
-        setLoadingObjects(false);
+        if (objectsReq.isCurrent(token)) {
+          setLoadingObjects(false);
+        }
       }
     },
-    [csrfToken, toast, selectedBranch, asOfInput],
+    [objectsReq, csrfToken, toast, selectedBranch, asOfInput],
   );
 
   React.useEffect(() => {
@@ -170,15 +188,20 @@ export function BucketsView({
       setPrefixInput('');
       setBucketSummary(null);
       void loadObjects(selectedBucket, '', selectedBranch, asOfInput);
-      void getBucketQuotaIlmSummary(selectedBucket)
-        .then(setBucketSummary)
-        .catch(() => setBucketSummary(null));
+      void summaryReq.run(
+        () => getBucketQuotaIlmSummary(selectedBucket),
+        setBucketSummary,
+        () => setBucketSummary(null),
+      );
     } else {
+      objectsReq.invalidate();
+      summaryReq.invalidate();
+      setLoadingObjects(false);
       setCatalogPage(null);
       setPendingUploads([]);
       setBucketSummary(null);
     }
-  }, [selectedBucket, selectedBranch, asOfInput, loadObjects]);
+  }, [selectedBucket, selectedBranch, asOfInput, loadObjects, objectsReq, summaryReq]);
 
   async function performUpload(file: File, resumeSession?: UploadSession) {
     if (!selectedBucket) return;

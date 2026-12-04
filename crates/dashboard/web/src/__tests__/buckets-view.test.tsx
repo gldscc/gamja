@@ -1,9 +1,10 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToastProvider } from '@/components/shared/ToastProvider';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
+import type { BucketQuotaIlmSummary } from '@/lib/types';
 import { BucketsView } from '@/views/user/BucketsView';
 
 vi.mock('@/lib/api', async (importOriginal) => {
@@ -319,5 +320,95 @@ describe('BucketsView interactive flows, validation, pagination, and error banne
 
     expect(await screen.findByText(/huge\.bin exceeds max upload size/)).toBeInTheDocument();
     expect(api.uploadFile).not.toHaveBeenCalled();
+  });
+
+  it('ignores slow Bucket A quota/ILM summary when fast bucket switch selects Bucket B', async () => {
+    let resolveBucketASummary!: (value: BucketQuotaIlmSummary) => void;
+    const bucketASummaryPromise = new Promise<BucketQuotaIlmSummary>((resolve) => {
+      resolveBucketASummary = resolve;
+    });
+
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: false });
+    vi.mocked(api.getCatalog).mockImplementation(async (params) => {
+      if (!params?.bucket) {
+        return { buckets: ['bucket-a', 'bucket-b'], prefixes: [], objects: [] };
+      }
+      return {
+        buckets: ['bucket-a', 'bucket-b'],
+        prefixes: [],
+        objects: [
+          {
+            key: `${params.bucket}-file.parquet`,
+            size: 1024,
+            modified_unix_seconds: 1_700_000_000,
+          },
+        ],
+      };
+    });
+    vi.mocked(api.getBucketQuotaIlmSummary).mockImplementation((bucket) => {
+      if (bucket === 'bucket-a') {
+        return bucketASummaryPromise;
+      }
+      return Promise.resolve({
+        bucket: 'bucket-b',
+        used_bytes: 2 * 1024 * 1024,
+        object_count: 222,
+        soft_bytes: 5 * 1024 * 1024,
+        hard_bytes: 10 * 1024 * 1024,
+        ilm_rules: [
+          { id: 'rule-b', prefix: 'logs/', action: 'expire', after_days: 30, enabled: true },
+        ],
+      });
+    });
+
+    const { rerender } = wrap(
+      <BucketsView
+        csrfToken="csrf-user"
+        locale="en"
+        selectedBucket="bucket-a"
+        onSelectBucket={vi.fn()}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(api.getBucketQuotaIlmSummary).toHaveBeenCalledWith('bucket-a'),
+    );
+
+    rerender(
+      <TooltipProvider>
+        <ToastProvider>
+          <BucketsView
+            csrfToken="csrf-user"
+            locale="en"
+            selectedBucket="bucket-b"
+            onSelectBucket={vi.fn()}
+          />
+        </ToastProvider>
+      </TooltipProvider>,
+    );
+
+    // Bucket B summary and objects both load cleanly without cancelling each other
+    expect(await screen.findByText('bucket-b-file.parquet')).toBeInTheDocument();
+    expect(await screen.findByText('222')).toBeInTheDocument();
+    expect(screen.getByText('1/1 active')).toBeInTheDocument();
+
+    // Now resolve stale slow summary for Bucket A
+    await act(async () => {
+      resolveBucketASummary({
+        bucket: 'bucket-a',
+        used_bytes: 1024,
+        object_count: 111,
+        soft_bytes: 2048,
+        hard_bytes: 4096,
+        ilm_rules: [],
+      });
+      await bucketASummaryPromise;
+    });
+
+    // Bucket B summary state must remain intact
+    expect(screen.getByText('222')).toBeInTheDocument();
+    expect(screen.getByText('1/1 active')).toBeInTheDocument();
+    expect(screen.queryByText('111')).not.toBeInTheDocument();
+    expect(screen.queryByText('No rules')).not.toBeInTheDocument();
   });
 });

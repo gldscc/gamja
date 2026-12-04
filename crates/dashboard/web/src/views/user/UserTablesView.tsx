@@ -8,6 +8,7 @@ import { TableListCard } from '@/components/user/tables/TableListCard';
 import { VectorHybridWorkbench } from '@/components/user/tables/VectorHybridWorkbench';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { ApiError, getUserEndpoints, getUserTables, queryUserTableItems } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { Locale, TableItemRecord, TableOverviewView } from '@/lib/types';
@@ -44,28 +45,30 @@ export function UserTablesView({
   const [itemsLoading, setItemsLoading] = React.useState(false);
   const [itemPage, setItemPage] = React.useState(1);
 
+  const tablesReq = useLatestRequest();
+  const itemsReq = useLatestRequest();
+
   const loadTables = React.useCallback(async () => {
     setLoading(true);
-    try {
-      const [res, epRes] = await Promise.all([
-        getUserTables(),
-        getUserEndpoints().catch(() => null),
-      ]);
-      const list = res.tables ?? [];
-      setTables(list);
-      onTablesLoaded?.(list);
-      if (epRes?.table || epRes?.dynamodb) {
-        setTableEndpoint(epRes.table || epRes.dynamodb || '');
-      }
-    } catch (err) {
-      if (!(err instanceof ApiError && err.status === 404)) {
-        toast('Failed to load user tables.', 'error');
-      }
-      setTables([]);
-    } finally {
-      setLoading(false);
-    }
-  }, [onTablesLoaded, toast]);
+    await tablesReq.run(
+      () => Promise.all([getUserTables(), getUserEndpoints().catch(() => null)]),
+      ([res, epRes]) => {
+        const list = res.tables ?? [];
+        setTables(list);
+        onTablesLoaded?.(list);
+        if (epRes?.table || epRes?.dynamodb) {
+          setTableEndpoint(epRes.table || epRes.dynamodb || '');
+        }
+      },
+      (err) => {
+        if (!(err instanceof ApiError && err.status === 404)) {
+          toast('Failed to load user tables.', 'error');
+        }
+        setTables([]);
+      },
+      () => setLoading(false),
+    );
+  }, [onTablesLoaded, tablesReq, toast]);
 
   React.useEffect(() => {
     void loadTables();
@@ -89,30 +92,33 @@ export function UserTablesView({
   const loadItems = React.useCallback(
     async (tableName: string, mode: 'scan' | 'query' | 'get', pk: string, sk: string) => {
       setItemsLoading(true);
-      try {
-        const res = await queryUserTableItems(
-          tableName,
-          {
-            mode,
-            ...(pk.trim() ? { pk: pk.trim() } : {}),
-            ...(sk.trim() ? { sk: sk.trim() } : {}),
-            limit: 100,
-          },
-          csrfToken,
-          branchRequestOptions,
-        );
-        setItems(res.items ?? []);
-        setItemPage(1);
-      } catch (err) {
-        if (!(err instanceof ApiError && err.status === 404)) {
-          toast('Failed to query table items.', 'error');
-        }
-        setItems([]);
-      } finally {
-        setItemsLoading(false);
-      }
+      await itemsReq.run(
+        () =>
+          queryUserTableItems(
+            tableName,
+            {
+              mode,
+              ...(pk.trim() ? { pk: pk.trim() } : {}),
+              ...(sk.trim() ? { sk: sk.trim() } : {}),
+              limit: 100,
+            },
+            csrfToken,
+            branchRequestOptions,
+          ),
+        (res) => {
+          setItems(res.items ?? []);
+          setItemPage(1);
+        },
+        (err) => {
+          if (!(err instanceof ApiError && err.status === 404)) {
+            toast('Failed to query table items.', 'error');
+          }
+          setItems([]);
+        },
+        () => setItemsLoading(false),
+      );
     },
-    [csrfToken, toast, branchRequestOptions],
+    [branchRequestOptions, csrfToken, itemsReq, toast],
   );
 
   React.useEffect(() => {
@@ -122,11 +128,13 @@ export function UserTablesView({
 
   React.useEffect(() => {
     if (!activeTable) {
+      itemsReq.invalidate();
+      setItemsLoading(false);
       setItems([]);
       return;
     }
     void loadItems(activeTable.name, 'scan', '', '');
-  }, [activeTable, loadItems]);
+  }, [activeTable, itemsReq, loadItems]);
 
   if (!activeTable) {
     return (
