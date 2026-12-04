@@ -156,3 +156,113 @@ async fn read_admission_bounds_opens_bad_meta_terminal_error_and_cancel() {
     gw.quiesce(Duration::from_secs(2)).await.unwrap();
     assert!(be.live.load(Ordering::SeqCst) == 0 && gw.state.read_workers.available_permits() == 2);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_get_inlines_bounded_ranges_releases_permit_and_tracks_memory_charge() {
+    let dir = tempfile::tempdir().unwrap();
+    let be = Arc::new(Backend::default());
+    let charged = Arc::new(AtomicUsize::new(0));
+    let charged_clone = Arc::clone(&charged);
+    struct Charge(Arc<AtomicUsize>, usize);
+    impl Drop for Charge {
+        fn drop(&mut self) {
+            self.0.fetch_sub(self.1, Ordering::SeqCst);
+        }
+    }
+    let mut cfg = crate::Config::new(
+        dir.path().join("spool"),
+        crate::test_support::in_memory_persistent_state(),
+    );
+    cfg.security.buckets.insert("bucket".into(), DatasetId(7));
+    cfg.security.credentials.push(crate::Credential {
+        access_key: "key".into(),
+        secret_key: "secret".into(),
+        buckets: vec!["bucket".into()],
+        read: true,
+        write: true,
+    });
+    cfg.limits.stream_buffer_bytes = 4096;
+    cfg.admission.memory_reserve = Some(Arc::new(move |n| {
+        charged_clone.fetch_add(n, Ordering::SeqCst);
+        Ok(Box::new(Charge(Arc::clone(&charged_clone), n)) as Box<dyn Send>)
+    }));
+    let gw = Gateway::new(be.clone(), cfg).unwrap();
+
+    // Small range (<= stream_buffer_bytes): completes in single hop, releases read_workers permit immediately.
+    let prepared = gw
+        .open_get(GetReadRequest {
+            dataset: DatasetId(7),
+            key: "small".into(),
+            range: Some(s3s::dto::Range::Int {
+                first: 0,
+                last: Some(1023),
+            }),
+            if_match: None,
+            if_none_match: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(prepared.body, GetReadBody::Inline { .. }));
+    assert_eq!(gw.state.read_workers.available_permits(), 2);
+    assert_eq!(be.live.load(Ordering::SeqCst), 0);
+    assert_eq!(charged.load(Ordering::SeqCst), 1024);
+    let mut blob = gw.finish_get_body(prepared.body, 0, 1024).unwrap();
+    let mut received = 0usize;
+    while let Some(chunk) = blob.next().await {
+        received += chunk.unwrap().len();
+    }
+    drop(blob);
+    assert_eq!(received, 1024);
+    assert_eq!(charged.load(Ordering::SeqCst), 0);
+
+    // Large read (> stream_buffer_bytes): falls back to streaming path.
+    let streamed = gw
+        .open_get(GetReadRequest {
+            dataset: DatasetId(7),
+            key: "large".into(),
+            range: None,
+            if_match: None,
+            if_none_match: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(streamed.body, GetReadBody::Stream(_)));
+    let mut blob = gw
+        .finish_get_body(streamed.body, 0, DATA.len() as u64)
+        .unwrap();
+    let mut total = 0usize;
+    while let Some(chunk) = blob.next().await {
+        total += chunk.unwrap().len();
+    }
+    assert_eq!(total, DATA.len());
+
+    // Precondition & invalid range errors inside open_get.
+    let mismatch = gw
+        .open_get(GetReadRequest {
+            dataset: DatasetId(7),
+            key: "cond".into(),
+            range: None,
+            if_match: Some(ETagCondition::ETag(ETag::Strong("wrong".into()))),
+            if_none_match: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(mismatch.code(), &s3s::S3ErrorCode::PreconditionFailed);
+
+    let bad_range = gw
+        .open_get(GetReadRequest {
+            dataset: DatasetId(7),
+            key: "range".into(),
+            range: Some(s3s::dto::Range::Int {
+                first: DATA.len() as u64 + 10,
+                last: None,
+            }),
+            if_match: None,
+            if_none_match: None,
+        })
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(bad_range.code(), &s3s::S3ErrorCode::InvalidRange);
+}

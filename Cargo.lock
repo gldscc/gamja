@@ -214,14 +214,20 @@ name = "bench"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "bytes",
  "contracts",
+ "futures-util",
+ "http",
  "model",
  "parking_lot 0.13.0",
  "pool",
+ "s3",
+ "s3s",
  "serde",
  "serde_json",
  "table",
  "tempfile",
+ "tokio",
  "vector",
  "volume",
 ]

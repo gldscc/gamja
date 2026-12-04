@@ -123,3 +123,40 @@ fn rejects_unbounded_workload_capacity_and_cache_bounds_before_creating_output()
         assert!(!output.exists());
     }
 }
+
+#[test]
+fn suite_mode_emits_structured_json_for_vector_and_s3_filters() {
+    let root = tempfile::tempdir().unwrap();
+    for (filter, expected_min) in [("vector", 11usize), ("s3", 5usize)] {
+        let output = root.path().join(format!("suite-{filter}"));
+        let result = Command::new(env!("CARGO_BIN_EXE_gamja-bench"))
+            .arg(&output)
+            .args([
+                "--suite",
+                "--filter",
+                filter,
+                "--iterations",
+                "16",
+                "--seed",
+                "42",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(report["errors"], 0);
+        assert_eq!(report["filter"], filter);
+        let rows = report["benchmarks"].as_array().unwrap();
+        assert!(rows.len() >= expected_min);
+        assert!(
+            rows.iter()
+                .all(|r| r["ops_per_sec"].as_f64().unwrap() > 0.0)
+        );
+        assert!(output.join("suite_result.json").is_file());
+    }
+}
