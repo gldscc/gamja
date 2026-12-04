@@ -1,10 +1,10 @@
-//! Crash-safe filesystem durability helpers (POSIX parent-directory `fsync` after rename).
+//! Crash-safe filesystem durability and bounded file-read helpers.
 
 use crate::{Error, Result};
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -208,6 +208,29 @@ pub fn ensure_dir(dir: &Path, not_dir_err: &'static str) -> Result<()> {
     }
 }
 
+/// Read at most `max_bytes` bytes from `path`, failing closed with [`Error::ResourceExhausted`]
+/// if the file exceeds `max_bytes`.
+pub fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    File::open(path)?.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(Error::ResourceExhausted(
+            format!("file '{}' exceeds {max_bytes}-byte limit", path.display()).into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Read a UTF-8 text file bounded to `max_bytes`, failing closed with [`Error::ResourceExhausted`]
+/// when oversized or [`Error::InvalidArgument`] when the bytes are not valid UTF-8.
+pub fn read_text(path: &Path, max_bytes: usize) -> Result<String> {
+    let bytes = read_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|err| Error::invalid_input("file must be valid UTF-8", err))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -272,7 +295,7 @@ mod tests {
 
         atomic_rename(&src, &dst)?;
         assert!(!src.exists());
-        assert_eq!(fs::read(&dst)?, b"new-content");
+        assert_eq!(read_bounded(&dst, 64)?, b"new-content");
         Ok(())
     }
 
@@ -288,7 +311,7 @@ mod tests {
         atomic_rename(&tmp_snap, &final_snap)?;
         assert!(!tmp_snap.exists());
         assert_eq!(
-            fs::read(final_snap.join("manifest.json"))?,
+            read_bounded(&final_snap.join("manifest.json"), 64)?,
             b"{\"version\":1}"
         );
         Ok(())
@@ -332,10 +355,10 @@ mod tests {
         let target = dir.path().join("config.json");
 
         atomic_write(&target, b"first-version", None)?;
-        assert_eq!(fs::read(&target)?, b"first-version");
+        assert_eq!(read_bounded(&target, 64)?, b"first-version");
 
         atomic_write(&target, b"second-version", Some(0o644))?;
-        assert_eq!(fs::read(&target)?, b"second-version");
+        assert_eq!(read_bounded(&target, 64)?, b"second-version");
 
         let entries: Vec<_> = fs::read_dir(dir.path())?.collect::<std::io::Result<Vec<_>>>()?;
         assert_eq!(entries.len(), 1);
@@ -356,7 +379,7 @@ mod tests {
 
         atomic_write(&secret, b"secret-v2", Some(0o600))?;
         assert_eq!(fs::metadata(&secret)?.permissions().mode() & 0o777, 0o600);
-        assert_eq!(fs::read(&secret)?, b"secret-v2");
+        assert_eq!(read_bounded(&secret, 64)?, b"secret-v2");
         Ok(())
     }
 
@@ -388,7 +411,7 @@ mod tests {
             err,
             Error::InvalidArgument(ref m) if m == "injected overwrite failure"
         ));
-        assert_eq!(fs::read(&existing_target)?, b"intact");
+        assert_eq!(read_bounded(&existing_target, 64)?, b"intact");
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
         Ok(())
     }
@@ -401,5 +424,50 @@ mod tests {
                 Err(Error::InvalidArgument(_))
             ));
         }
+    }
+
+    #[test]
+    fn read_bounded_and_read_text_enforce_limits_utf8_and_not_found() -> Result<()> {
+        let dir = TempDirGuard::new("read-bounded")?;
+
+        let exact = dir.path().join("exact.txt");
+        fs::write(&exact, b"gamja")?;
+        assert_eq!(read_bounded(&exact, 5)?, b"gamja");
+        assert_eq!(read_text(&exact, 5)?, "gamja");
+
+        let empty = dir.path().join("empty.txt");
+        fs::write(&empty, b"")?;
+        assert_eq!(read_bounded(&empty, 0)?, b"");
+        assert_eq!(read_text(&empty, 0)?, "");
+
+        let over = dir.path().join("over.txt");
+        fs::write(&over, b"gamja!")?;
+        assert!(matches!(
+            read_bounded(&over, 5),
+            Err(Error::ResourceExhausted(_))
+        ));
+        assert!(matches!(
+            read_text(&over, 5),
+            Err(Error::ResourceExhausted(_))
+        ));
+
+        let bad_utf8 = dir.path().join("bad-utf8.bin");
+        fs::write(&bad_utf8, [0xff, 0xfe, 0x00])?;
+        assert_eq!(read_bounded(&bad_utf8, 3)?, vec![0xff, 0xfe, 0x00]);
+        assert!(matches!(
+            read_text(&bad_utf8, 3),
+            Err(Error::InvalidArgument(_))
+        ));
+
+        let missing = dir.path().join("missing.txt");
+        match read_bounded(&missing, 16) {
+            Err(Error::Io(io_err)) => assert_eq!(io_err.kind(), ErrorKind::NotFound),
+            other => panic!("expected Error::Io(NotFound), got {other:?}"),
+        }
+        match read_text(&missing, 16) {
+            Err(Error::Io(io_err)) => assert_eq!(io_err.kind(), ErrorKind::NotFound),
+            other => panic!("expected Error::Io(NotFound), got {other:?}"),
+        }
+        Ok(())
     }
 }

@@ -113,6 +113,7 @@ fn incremental_backup_dedups_delta_verifies_and_fails_closed_on_corruption() -> 
     }
 
     let bundle = engine.snapshot_dir("snap-1").join("chunks.bundle");
+    #[allow(clippy::disallowed_methods)]
     let mut bytes = fs::read(&bundle)?;
     *bytes.last_mut().unwrap() ^= 0xFF;
     fs::write(&bundle, bytes)?;

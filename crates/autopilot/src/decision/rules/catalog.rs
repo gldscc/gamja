@@ -2,9 +2,9 @@
 
 use super::eval::RuleCondition;
 use crate::policy::{ActionTier, Tier1Action};
-use contracts::serde_defaults::default_true;
+use contracts::{serde_defaults::default_true, validation::MAX_CONFIG_BYTES};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fs, path::Path};
+use std::{collections::HashSet, path::Path};
 
 mod tier1_template_serde {
     use crate::policy::{Tier1Action, normalize_name};
@@ -327,7 +327,7 @@ impl RuleSet {
 
     /// Load, validate, and clamp bounds on a JSON [`RuleSet`] file from disk.
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
-        let raw = fs::read_to_string(path)
+        let raw = model::fs::read_text(path, MAX_CONFIG_BYTES)
             .map_err(|e| format!("failed to read decision rules '{}': {e}", path.display()))?;
         Self::from_json_str(&raw)
     }

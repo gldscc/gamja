@@ -12,8 +12,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fmt,
-    fs::File,
-    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -399,18 +397,8 @@ fn parse_console_http_reply(status: u16, body: &[u8]) -> Result<Value> {
 }
 
 fn read_devices_from_toml(path: &Path) -> Result<Vec<PathBuf>> {
-    let mut raw = Vec::new();
-    File::open(path)?
-        .take((MAX_CONFIG_BYTES + 1) as u64)
-        .read_to_end(&mut raw)?;
-    if raw.len() > MAX_CONFIG_BYTES {
-        return Err(Error::InvalidArgument(
-            "storage configuration exceeds 256 KiB".into(),
-        ));
-    }
-    let txt = std::str::from_utf8(&raw)
-        .map_err(|e| Error::invalid_input("storage configuration must be UTF-8", e))?;
-    let cfg: LocalDevicesConfig = toml::from_str(txt)
+    let txt = model::fs::read_text(path, MAX_CONFIG_BYTES)?;
+    let cfg: LocalDevicesConfig = toml::from_str(&txt)
         .map_err(|e| Error::invalid_input("invalid storage TOML configuration", e))?;
     if cfg.devices.is_empty() {
         return Err(Error::InvalidArgument(

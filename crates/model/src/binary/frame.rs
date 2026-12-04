@@ -313,7 +313,7 @@ mod tests {
             file.write_all(b"0123456789")?;
             truncate(&file, 4)?;
         }
-        let content = std::fs::read(&path)?;
+        let content = crate::fs::read_bounded(&path, 64)?;
         let _ = std::fs::remove_file(&path);
         assert_eq!(content, b"0123");
         Ok(())

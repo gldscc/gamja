@@ -107,7 +107,7 @@ fn segmented_binding_slot_validation_and_held_directory_open() -> Result<()> {
     assert!(
         store.generation()? == before + 1
             && both.iter().all(|s| !s.has_pending().unwrap())
-            && fs::read(&sentinel)? == b"unpublished sibling"
+            && model::fs::read_bounded(&sentinel, 64)? == b"unpublished sibling"
     );
     let events = store.inner.group.lock().unwrap().io_events();
     assert!(events > 4);

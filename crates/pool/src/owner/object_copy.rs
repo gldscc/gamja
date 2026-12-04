@@ -412,7 +412,10 @@ mod tests {
                 .prepare_object_owner_copy(&existing, |_| unreachable!())
                 .is_err()
         );
-        assert_eq!(fs::read(existing.join("pool.img"))?, b"leave untouched");
+        assert_eq!(
+            model::fs::read_bounded(&existing.join("pool.img"), 64)?,
+            b"leave untouched"
+        );
 
         let destination = root.path().join("target");
         let copied = source.prepare_object_owner_copy(&destination, |pool| {

@@ -2,8 +2,6 @@ use contracts::{replication::ReplicaId, validation::MAX_PEM_BYTES};
 use model::{ChunkId, Error, Result};
 use std::{
     collections::BTreeSet,
-    fs::File,
-    io::Read,
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
@@ -58,15 +56,14 @@ pub(super) fn synthetic_peer_pool_id(replica: ReplicaId) -> String {
 }
 
 pub(super) fn read_token_file(path: &Path) -> Result<Zeroizing<String>> {
-    let mut raw = Zeroizing::new(Vec::new());
-    File::open(path)?
-        .take((MAX_TOKEN_BYTES + 1) as u64)
-        .read_to_end(&mut raw)?;
-    if raw.len() > MAX_TOKEN_BYTES {
-        return Err(Error::InvalidArgument(
-            "RPC token file exceeds bound".into(),
-        ));
-    }
+    let raw = Zeroizing::new(model::fs::read_bounded(path, MAX_TOKEN_BYTES).map_err(
+        |err| match err {
+            Error::ResourceExhausted(_) => {
+                Error::InvalidArgument("RPC token file exceeds bound".into())
+            }
+            other => other,
+        },
+    )?);
     let text = std::str::from_utf8(&raw)
         .map_err(|_| Error::InvalidArgument("RPC token file must be UTF-8".into()))?;
     let trimmed = text
@@ -77,11 +74,15 @@ pub(super) fn read_token_file(path: &Path) -> Result<Zeroizing<String>> {
 }
 
 pub(super) fn read_pem_file(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    let mut raw = Zeroizing::new(Vec::new());
-    File::open(path)?
-        .take((MAX_PEM_BYTES + 1) as u64)
-        .read_to_end(&mut raw)?;
-    if raw.is_empty() || raw.len() > MAX_PEM_BYTES {
+    let raw = Zeroizing::new(model::fs::read_bounded(path, MAX_PEM_BYTES).map_err(
+        |err| match err {
+            Error::ResourceExhausted(_) => {
+                Error::InvalidArgument("invalid TLS PEM credential size".into())
+            }
+            other => other,
+        },
+    )?);
+    if raw.is_empty() {
         return Err(Error::InvalidArgument(
             "invalid TLS PEM credential size".into(),
         ));

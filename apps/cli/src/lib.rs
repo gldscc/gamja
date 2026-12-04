@@ -126,10 +126,11 @@ impl<'a> ArgCursor<'a> {
 }
 
 pub(crate) fn read_tls_dir(dir: &Path) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    use contracts::validation::MAX_PEM_BYTES;
     Ok((
-        std::fs::read(dir.join("ca.crt"))?,
-        std::fs::read(dir.join("tls.crt"))?,
-        std::fs::read(dir.join("tls.key"))?,
+        model::fs::read_bounded(&dir.join("ca.crt"), MAX_PEM_BYTES)?,
+        model::fs::read_bounded(&dir.join("tls.crt"), MAX_PEM_BYTES)?,
+        model::fs::read_bounded(&dir.join("tls.key"), MAX_PEM_BYTES)?,
     ))
 }
 

@@ -15,8 +15,6 @@ use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::Read,
     path::Path,
 };
 
@@ -403,7 +401,19 @@ pub fn plan_quorum_bytes(bytes: &[u8]) -> Result<QuorumPlan> {
 }
 
 pub fn plan_quorum_file(path: &Path) -> Result<QuorumPlan> {
-    plan_quorum_bytes(&read_bounded_file(path)?)
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(Error::InvalidArgument(
+            "placement inventory must be a regular file".into(),
+        ));
+    }
+    let bytes =
+        model::fs::read_bounded(path, MAX_REPLICATION_INPUT_BYTES).map_err(|err| match err {
+            Error::ResourceExhausted(_) => {
+                Error::InvalidArgument("quorum placement inventory exceeds 2 MiB".into())
+            }
+            other => other,
+        })?;
+    plan_quorum_bytes(&bytes)
 }
 
 pub fn plan_quorum_json(path: &Path) -> Result<String> {
@@ -430,29 +440,23 @@ pub fn plan_stripe_bytes(bytes: &[u8]) -> Result<StripePlan> {
 }
 
 pub fn plan_stripe_file(path: &Path) -> Result<StripePlan> {
-    plan_stripe_bytes(&read_bounded_file(path)?)
-}
-
-pub fn plan_stripe_json(path: &Path) -> Result<String> {
-    serde_json::to_string_pretty(&plan_stripe_file(path)?).map_err(Error::backend)
-}
-
-fn read_bounded_file(path: &Path) -> Result<Vec<u8>> {
     if !std::fs::metadata(path)?.is_file() {
         return Err(Error::InvalidArgument(
             "placement inventory must be a regular file".into(),
         ));
     }
-    let file = File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(Error::InvalidArgument(
-            "placement inventory must be a regular file".into(),
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take((MAX_REPLICATION_INPUT_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    Ok(bytes)
+    let bytes =
+        model::fs::read_bounded(path, MAX_REPLICATION_INPUT_BYTES).map_err(|err| match err {
+            Error::ResourceExhausted(_) => {
+                Error::InvalidArgument("stripe placement inventory exceeds 2 MiB".into())
+            }
+            other => other,
+        })?;
+    plan_stripe_bytes(&bytes)
+}
+
+pub fn plan_stripe_json(path: &Path) -> Result<String> {
+    serde_json::to_string_pretty(&plan_stripe_file(path)?).map_err(Error::backend)
 }
 
 pub(crate) fn validate_targets(targets: &[ReplicaTarget]) -> Result<()> {

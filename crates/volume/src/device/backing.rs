@@ -56,13 +56,7 @@ pub(super) struct LinuxDevice {
 impl LinuxDevice {
     pub(super) fn stable_id(&self) -> Option<String> {
         ["wwid", "device/wwid"].into_iter().find_map(|name| {
-            use std::io::Read;
-            let mut value = String::new();
-            std::fs::File::open(self.path.join(name))
-                .ok()?
-                .take(257)
-                .read_to_string(&mut value)
-                .ok()?;
+            let value = model::fs::read_text(&self.path.join(name), 256).ok()?;
             wwid_id(&value)
         })
     }
@@ -107,7 +101,7 @@ fn sysfs_device(sysfs: &Path, major: u32, minor: u32) -> Option<LinuxDevice> {
     {
         return None;
     }
-    let dev = std::fs::read_to_string(path.join("dev")).ok()?;
+    let dev = model::fs::read_text(&path.join("dev"), 64 * 1024).ok()?;
     let (major, minor) = dev.trim().split_once(':')?;
     Some(LinuxDevice {
         domain: IoDomain::LinuxBlock {

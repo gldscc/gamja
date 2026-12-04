@@ -1,5 +1,5 @@
 //! Bounded TLS inputs for the controller's owner clients.
-use crate::config::{Credentials, read_file};
+use crate::config::Credentials;
 use model::Result;
 use std::{net::SocketAddr, time::Duration};
 use transport::ClientConfig;
@@ -13,9 +13,9 @@ pub(crate) struct OwnerTls {
 
 impl OwnerTls {
     pub fn read(credentials: &Credentials) -> Result<Self> {
-        let ca = read_file(&credentials.ca, 64 * 1024)?;
-        let certificate = read_file(&credentials.certificate, 64 * 1024)?;
-        let key = Zeroizing::new(read_file(&credentials.key, 64 * 1024)?);
+        let ca = model::fs::read_bounded(&credentials.ca, 64 * 1024)?;
+        let certificate = model::fs::read_bounded(&credentials.certificate, 64 * 1024)?;
+        let key = Zeroizing::new(model::fs::read_bounded(&credentials.key, 64 * 1024)?);
         Ok(Self {
             ca,
             certificate,

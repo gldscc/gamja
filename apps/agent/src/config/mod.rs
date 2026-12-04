@@ -22,10 +22,7 @@ pub use zero_knob::{
 };
 
 use contracts::validation::{MAX_CONFIG_BYTES, RejectUnknownFields};
-use gateway_kit::{
-    default_drain_secs, default_metrics_bind, default_workers, loopback_addr,
-    read_bounded_utf8_config,
-};
+use gateway_kit::{default_drain_secs, default_metrics_bind, default_workers, loopback_addr};
 use helpers::{read_pem_file, read_token_file, resolve};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -126,12 +123,7 @@ pub struct AgentConfig {
 impl AgentConfig {
     /// Load TOML config from `path`, resolve relative paths, apply env overrides, and validate.
     pub fn read(path: &Path) -> Result<Self> {
-        let text = read_bounded_utf8_config(
-            path,
-            MAX_CONFIG_BYTES,
-            "agent config exceeds 256 KiB",
-            "agent config must be valid UTF-8",
-        )?;
+        let text = model::fs::read_text(path, MAX_CONFIG_BYTES)?;
         let mut cfg: Self = toml::from_str(&text)
             .map_err(|e| Error::invalid_input("invalid gamja-agent TOML configuration", e))?;
         let base = path.parent().unwrap_or_else(|| Path::new("."));

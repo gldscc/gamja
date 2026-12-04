@@ -6,7 +6,7 @@ use pool::{TELEMETRY_RING_CAPACITY_BYTES, TelemetryRingBuffer};
 use serde::Serialize;
 use std::{
     fs::{self, File},
-    io::{Read, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -57,16 +57,7 @@ pub(super) fn build_diag_bundle(
     ));
 
     if let Some(cfg_path) = config_path {
-        let mut raw = Vec::new();
-        let mut f = File::open(cfg_path)?;
-        std::io::Read::by_ref(&mut f)
-            .take((MAX_CONFIG_BYTES + 1) as u64)
-            .read_to_end(&mut raw)?;
-        if raw.len() > MAX_CONFIG_BYTES {
-            return Err(Error::InvalidArgument(
-                "diag --config exceeds 256 KiB".into(),
-            ));
-        }
+        let raw = model::fs::read_bounded(cfg_path, MAX_CONFIG_BYTES)?;
         let text_cfg = String::from_utf8_lossy(&raw);
         entries_to_pack.push((
             "gamja-diag/config-redacted.toml".to_owned(),

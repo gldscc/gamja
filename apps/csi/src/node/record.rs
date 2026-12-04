@@ -30,7 +30,7 @@ pub(super) struct KernelRelocation {
 
 impl Record {
     pub fn load(path: &Path) -> io::Result<Option<Self>> {
-        let raw = match crate::config::read_file(path, 32 * 1024) {
+        let raw = match model::fs::read_bounded(path, 32 * 1024) {
             Ok(raw) => raw,
             Err(model::Error::Io(error)) if error.kind() == io::ErrorKind::NotFound => {
                 return Ok(None);

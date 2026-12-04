@@ -337,9 +337,11 @@ fn local_checks(
     checks
 }
 
+const MAX_PROC_SYS_BYTES: usize = 64 * 1024;
+
 fn detect_total_ram_bytes() -> u64 {
     #[cfg(target_os = "linux")]
-    if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+    if let Ok(meminfo) = model::fs::read_text(Path::new("/proc/meminfo"), MAX_PROC_SYS_BYTES) {
         for line in meminfo.lines() {
             if let Some(rest) = line.strip_prefix("MemTotal:") {
                 let kb: u64 = rest
@@ -368,7 +370,7 @@ fn detect_cgroup_ram_limit(total_ram: u64) -> Option<u64> {
         "/sys/fs/cgroup/memory.max",
         "/sys/fs/cgroup/memory/memory.limit_in_bytes",
     ] {
-        if let Ok(raw) = fs::read_to_string(path) {
+        if let Ok(raw) = model::fs::read_text(Path::new(path), MAX_PROC_SYS_BYTES) {
             let t = raw.trim();
             if t == "max" {
                 continue;
@@ -404,7 +406,7 @@ fn detect_nvme_disks() -> usize {
 
 fn detect_nofile_limits() -> (Option<u64>, Option<u64>) {
     #[cfg(target_os = "linux")]
-    if let Ok(raw) = fs::read_to_string("/proc/self/limits") {
+    if let Ok(raw) = model::fs::read_text(Path::new("/proc/self/limits"), MAX_PROC_SYS_BYTES) {
         for line in raw.lines() {
             if line.starts_with("Max open files") {
                 let nums: Vec<u64> = line

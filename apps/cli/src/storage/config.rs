@@ -4,11 +4,7 @@ use crate::decode_hex;
 use contracts::validation::MAX_CONFIG_BYTES;
 use model::{Error, Result};
 use serde::Deserialize;
-use std::{
-    fs::File,
-    io::Read,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 use volume::Limits;
 
 #[derive(Debug, Default, Deserialize)]
@@ -57,10 +53,8 @@ pub(super) struct OfflineReplication {
 
 impl OfflineConfig {
     pub(super) fn read(path: &Path) -> Result<Self> {
-        let raw = read_bounded(path, MAX_CONFIG_BYTES)?;
-        let raw = std::str::from_utf8(&raw)
-            .map_err(|e| Error::invalid_input("storage configuration must be UTF-8", e))?;
-        let mut cfg: Self = toml::from_str(raw)
+        let raw = model::fs::read_text(path, MAX_CONFIG_BYTES)?;
+        let mut cfg: Self = toml::from_str(&raw)
             .map_err(|e| Error::invalid_input("invalid storage TOML configuration", e))?;
         if cfg.devices.is_empty() || cfg.devices.len() > 32 {
             return Err(Error::InvalidArgument(
@@ -166,18 +160,6 @@ fn resolve_path(base: &Path, path: &Path) -> PathBuf {
     } else {
         base.join(path)
     }
-}
-
-pub(super) fn read_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
-    let mut file = File::open(path)?;
-    let mut raw = Vec::new();
-    file.by_ref()
-        .take(max_bytes as u64 + 1)
-        .read_to_end(&mut raw)?;
-    if raw.len() > max_bytes {
-        return Err(Error::InvalidArgument("file exceeds maximum size".into()));
-    }
-    Ok(raw)
 }
 
 #[cfg(test)]

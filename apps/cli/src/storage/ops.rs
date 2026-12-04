@@ -1,9 +1,6 @@
 //! Offline device inspection, stripe inspection, live device ops, and block owner maintenance.
 
-use super::{
-    USAGE,
-    config::{OfflineConfig, read_bounded},
-};
+use super::{USAGE, config::OfflineConfig};
 use crate::{
     HARD_CUT_SERVE_ERROR, decode_hex, encode_hex, number,
     output::{env_non_empty, to_pretty_json},
@@ -276,7 +273,10 @@ pub(super) fn run_block(args: &[OsString]) -> Result<()> {
             pool.block_owner(shard_id).retire_volume(volume, epoch)
         }
         [cmd, certificate] if cmd == "peer-writer" => {
-            let cert = read_bounded(Path::new(certificate), contracts::validation::MAX_PEM_BYTES)?;
+            let cert = model::fs::read_bounded(
+                Path::new(certificate),
+                contracts::validation::MAX_PEM_BYTES,
+            )?;
             let id = pki::peer_writer_identity(&cert)?;
             println!("{}", encode_hex(&id));
             Ok(())

@@ -34,6 +34,7 @@ impl TestBlob {
         fs::rename(tmp, p)?;
         Ok(())
     }
+    #[allow(clippy::disallowed_methods)]
     pub fn corrupt_first_slice(&self) {
         let p = fs::read_dir(&self.0)
             .unwrap()
@@ -47,6 +48,7 @@ impl TestBlob {
         fs::write(p, b).unwrap();
     }
 }
+#[allow(clippy::disallowed_methods)]
 impl BlobPort for TestBlob {
     fn prepare(
         &self,

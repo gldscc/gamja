@@ -7,7 +7,6 @@ use contracts::{
 use std::{
     cell::RefCell,
     fs::{self, File, OpenOptions},
-    io::Read,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -67,7 +66,9 @@ impl Persistence {
     }
     pub fn load_control(&self) -> Result<Option<StateValue>> {
         let raw = match &self.backend {
-            Backend::File { path, .. } => read_file(&path.join("state"), 128 + 2048 * 32 + 256)?,
+            Backend::File { path, .. } => {
+                load_state_file(&path.join("state"), 128 + 2048 * 32 + 256)?
+            }
             Backend::Native { store, prefix } => {
                 store.load(&format!("{prefix}recovery")).map_err(error)?
             }
@@ -102,7 +103,7 @@ impl Persistence {
         let previous = self.revision.borrow();
         let raw: StateValue = match &self.backend {
             Backend::File { path, .. } => {
-                let current = read_file(&path.join("state"), 128 + 2048 * 32 + 256)?;
+                let current = load_state_file(&path.join("state"), 128 + 2048 * 32 + 256)?;
                 if current.as_deref() != previous.as_deref() {
                     return Err(NfsError(STALE_CLIENTID));
                 }
@@ -173,7 +174,7 @@ impl Persistence {
         let key_suffix = model::hex::encode(&id);
         match &self.backend {
             Backend::File { path, .. } => {
-                read_file(&path.join(format!("handoff-{key_suffix}")), MAX_STATE_BYTES)
+                load_state_file(&path.join(format!("handoff-{key_suffix}")), MAX_STATE_BYTES)
             }
             Backend::Native { store, prefix } => {
                 let result = store
@@ -224,23 +225,11 @@ fn pointer(bytes: &[u8]) -> Result<([u8; 32], usize)> {
         .map_err(|_| NfsError(SERVERFAULT))?;
     Ok((digest, length))
 }
-fn read_file(path: &Path, max: usize) -> Result<Option<StateValue>> {
-    match File::open(path) {
-        Ok(mut file) => {
-            let size = usize::try_from(file.metadata()?.len()).map_err(|_| NfsError(RESOURCE))?;
-            if size > max {
-                return Err(NfsError(RESOURCE));
-            }
-            let mut bytes = vec![0; size];
-            file.read_exact(&mut bytes)?;
-            let mut extra = [0; 1];
-            if file.read(&mut extra)? != 0 {
-                return Err(NfsError(RESOURCE));
-            }
-            Ok(Some(bytes.into()))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.into()),
+fn load_state_file(path: &Path, max: usize) -> Result<Option<StateValue>> {
+    match model::fs::read_bounded(path, max) {
+        Ok(bytes) => Ok(Some(bytes.into())),
+        Err(model::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(error(e)),
     }
 }
 fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {

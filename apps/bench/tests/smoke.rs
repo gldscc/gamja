@@ -75,9 +75,11 @@ fn real_roundtrip_writes_reproducible_measurements_and_refuses_existing_output()
     );
     #[cfg(unix)]
     assert!(report["disk"]["allocated_bytes"].as_u64().unwrap() < capacity);
+    #[allow(clippy::disallowed_methods)]
     let saved = std::fs::read(output.join("result.json")).unwrap();
     let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
     assert_eq!(saved, report);
+    #[allow(clippy::disallowed_methods)]
     let latencies = std::fs::read_to_string(output.join("latencies.jsonl")).unwrap();
     let rows: Vec<serde_json::Value> = latencies
         .lines()
@@ -93,10 +95,9 @@ fn real_roundtrip_writes_reproducible_measurements_and_refuses_existing_output()
         .output()
         .unwrap();
     assert!(!refused.status.success());
-    assert_eq!(
-        std::fs::read_to_string(output.join("latencies.jsonl")).unwrap(),
-        latencies
-    );
+    #[allow(clippy::disallowed_methods)]
+    let after_refusal = std::fs::read_to_string(output.join("latencies.jsonl")).unwrap();
+    assert_eq!(after_refusal, latencies);
 }
 
 #[test]

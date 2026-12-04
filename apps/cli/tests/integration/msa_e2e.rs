@@ -85,6 +85,7 @@ impl ProcessGuard {
             stderr_path,
         }
     }
+    #[allow(clippy::disallowed_methods)]
     fn stderr(&self) -> String {
         fs::read_to_string(&self.stderr_path).unwrap_or_default()
     }
@@ -729,6 +730,7 @@ pub(crate) fn issue_token_rpc(c: &ControllerClient, role: PeerRole, hint: &str) 
     .token
 }
 
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn read_pki_bundle(d: &Path) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (
         fs::read(d.join("ca.crt")).unwrap(),

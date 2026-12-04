@@ -244,7 +244,7 @@ async fn live_relocation(
         Some("resume-relocation") => {
             let node = gamja_csi::node::Node::open(gamja_csi::config::read_config(config)?)?;
             let grant =
-                gamja_csi::config::read_file(grant.ok_or("missing successor grant")?, 16 * 1024)?;
+                model::fs::read_bounded(grant.ok_or("missing successor grant")?, 16 * 1024)?;
             node.finish_relocation(intent, serde_json::from_slice(&grant)?)
                 .await?;
         }

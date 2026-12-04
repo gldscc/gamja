@@ -59,7 +59,7 @@ impl Node {
             .write(true)
             .open(directory.join("node.lock"))?;
         lock.try_lock().map_err(io::Error::other)?;
-        let certificate = config::read_file(&config.credentials.certificate, 64 * 1024)
+        let certificate = model::fs::read_bounded(&config.credentials.certificate, 64 * 1024)
             .map_err(io::Error::other)?;
         let writer = pki::peer_writer_identity(&certificate).map_err(io::Error::other)?;
         let name = config

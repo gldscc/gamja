@@ -26,6 +26,7 @@ impl TestBlob {
         Ok(())
     }
 }
+#[allow(clippy::disallowed_methods)]
 impl BlobPort for TestBlob {
     fn prepare(
         &self,

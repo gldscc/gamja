@@ -15,8 +15,6 @@ pub use rank::{MAX_WEIGHT, block_key, score};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
-    io::Read,
     path::Path,
 };
 
@@ -175,15 +173,12 @@ pub fn plan_file(path: &Path) -> Result<Plan> {
             "placement inventory must be a regular file".into(),
         ));
     }
-    let file = File::open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(Error::InvalidArgument(
-            "placement inventory must be a regular file".into(),
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take((MAX_INPUT_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
+    let bytes = model::fs::read_bounded(path, MAX_INPUT_BYTES).map_err(|err| match err {
+        Error::ResourceExhausted(_) => {
+            Error::InvalidArgument("placement inventory exceeds 1 MiB".into())
+        }
+        other => other,
+    })?;
     plan_bytes(&bytes)
 }
 

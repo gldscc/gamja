@@ -1,7 +1,10 @@
 //! Lifecycle & governance CLI commands: `backup`, `quota`, `ilm`, and `upgrade`.
 
 use crate::{ArgCursor, output::OutputFormat, remote::ConnectionFlags, text};
-use contracts::ops::{IlmAction, IlmPolicy, IlmRule, QuotaRule, SnapshotSchedule, TenantQuota};
+use contracts::{
+    ops::{IlmAction, IlmPolicy, IlmRule, QuotaRule, SnapshotSchedule, TenantQuota},
+    validation::MAX_CONFIG_BYTES,
+};
 use model::{Error, Result, time::now_ms};
 use pool::{
     BackupObjectInput, IncrementalBackupEngine, PitrTarget, backup::DEFAULT_BACKUP_BLOCK_SIZE,
@@ -12,6 +15,8 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
 };
+
+const MAX_BACKUP_OBJECT_BYTES: usize = 64 * 1024 * 1024;
 
 const BACKUP_USAGE: &str = "Usage:
   gamja backup run --backup-dir <dir> --snapshot-id <id> --input <dir> [--base <base-id>] [--dataset-id <n>] [--block-size <bytes>]
@@ -286,7 +291,7 @@ pub fn run_ilm(conn: &ConnectionFlags, args: &[OsString], format: OutputFormat) 
                 }
             }
             let policy = if let Some(path) = json_file {
-                let raw = fs::read(path)?;
+                let raw = model::fs::read_bounded(&path, MAX_CONFIG_BYTES)?;
                 let mut loaded: IlmPolicy = serde_json::from_slice(&raw)
                     .map_err(|e| Error::invalid_input("invalid ILM policy JSON", e))?;
                 loaded.policy_id = policy_id;
@@ -388,7 +393,7 @@ fn visit_dir(
                 .strip_prefix(root)
                 .map_err(|e| Error::invalid_input("invalid backup input path", e))?;
             let key = rel.to_string_lossy().replace('\\', "/");
-            let payload = fs::read(&path)?;
+            let payload = model::fs::read_bounded(&path, MAX_BACKUP_OBJECT_BYTES)?;
             out.push(BackupObjectInput {
                 dataset_id,
                 key,

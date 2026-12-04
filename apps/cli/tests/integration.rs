@@ -214,10 +214,9 @@ fn cli_dx_context_output_completions_diag_backup_ask_and_sse() {
         &format!("backup restore --backup-dir {ks} --snapshot-id s1 --out {rs}"),
         env,
     );
-    assert_eq!(
-        std::fs::read(rst.join("data.txt")).unwrap(),
-        b"chaos-backup-data"
-    );
+    #[allow(clippy::disallowed_methods)]
+    let restored = std::fs::read(rst.join("data.txt")).unwrap();
+    assert_eq!(restored, b"chaos-backup-data");
 
     let (addr, srv) = mock_http(4, |req, _| {
         if req.contains("POST /v1/autopilot/ask") {
