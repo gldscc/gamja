@@ -108,12 +108,12 @@ jobs:
       - name: Run workspace clippy (-D warnings)
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
-  test-and-deploy:
-    name: Test & Deploy (fast, durability, helm, compose)
+  build-tests:
+    name: Build Test Archive & 11 MSA Binaries
     needs: [web]
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
@@ -130,10 +130,66 @@ jobs:
           name: dashboard-ui-dist
           path: crates/dashboard/ui/dist
 
-      - name: Install system tools (lld, ruby)
+      - name: Install lld linker
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends lld ruby
+          sudo apt-get install -y --no-install-recommends lld
+
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+
+      - name: Install cargo-nextest v0.9.152
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: test-archive
+
+      - name: Environment diagnostics
+        run: |
+          uname -a
+          df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+          rustc --version
+          cargo nextest --version
+
+      - name: Build 11 MSA binaries
+        run: bash scripts/ci/run.sh build bins
+
+      - name: Verify E2E nextest profile discovery
+        run: cargo nextest list --config-file .config/nextest.toml --locked -p gamja --profile e2e >/dev/null
+
+      - name: Archive workspace tests and 11 MSA binaries
+        run: |
+          cargo nextest archive \
+            --config-file .config/nextest.toml \
+            --locked \
+            --workspace \
+            --archive-file "$RUNNER_TEMP/gamja-tests.tar.zst"
+          ls -lh "$RUNNER_TEMP/gamja-tests.tar.zst"
+
+      - name: Upload test archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: gamja-test-archive
+          path: ${{ runner.temp }}/gamja-tests.tar.zst
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  deploy-check:
+    name: Deploy Checks (helm, compose, scripts)
+    needs: [build-tests]
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install system tools (ruby, zstd)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ruby zstd
 
       - name: Install Helm v4.3.1
         run: |
@@ -147,49 +203,129 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
 
-      - name: Install cargo-nextest v0.9.152
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+      - name: Download test archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          tool: cargo-nextest@0.9.152
+          name: gamja-test-archive
+          path: ${{ runner.temp }}/archive
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: test-and-deploy
+      - name: Extract 11 MSA binaries from test archive
+        run: |
+          mkdir -p "$RUNNER_TEMP/msa-bins"
+          tar --zstd -xf "$RUNNER_TEMP/archive/gamja-tests.tar.zst" -C "$RUNNER_TEMP/msa-bins" \
+            target/debug/gamja \
+            target/debug/gamja-controller \
+            target/debug/gamja-agent \
+            target/debug/gamja-console \
+            target/debug/gamja-autopilot \
+            target/debug/gamja-gw-s3 \
+            target/debug/gamja-gw-nfs \
+            target/debug/gamja-gw-registry \
+            target/debug/gamja-gw-webdav \
+            target/debug/gamja-gw-table \
+            target/debug/gamja-csi
+          rm -f "$RUNNER_TEMP/archive/gamja-tests.tar.zst"
 
       - name: Environment diagnostics
         run: |
-          uname -a
-          df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
-          rustc --version
-          cargo nextest --version
           helm version
           docker compose version
           ruby --version
           python3 --version
 
-      - name: Build 11 MSA binaries
-        run: bash scripts/ci/run.sh build bins
-
-      - name: Run fast workspace & MSA E2E test suite
-        run: |
-          rm -rf "$RUNNER_TEMP/gamja-fast" && mkdir -p "$RUNNER_TEMP/gamja-fast"
-          GAMJA_TEST_FAST_SYNC=1 TMPDIR="$RUNNER_TEMP/gamja-fast" \
-            cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile fast
-          rm -rf "$RUNNER_TEMP/gamja-fast"
-
-      - name: Run real-sync durability test suite
-        run: |
-          rm -rf "$RUNNER_TEMP/gamja-durability" && mkdir -p "$RUNNER_TEMP/gamja-durability"
-          GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-durability" \
-            cargo nextest run --config-file .config/nextest.toml --locked --workspace --profile durability
-          rm -rf "$RUNNER_TEMP/gamja-durability"
-
-      - name: Run MSA deploy render checks and CLI/profile smoke
+      - name: Run MSA deploy render checks and CLI/script smoke
         run: |
           bash scripts/ci/run.sh --help >/dev/null
           python3 scripts/ci/affected.py list --json >/dev/null
-          cargo nextest list --config-file .config/nextest.toml --locked -p gamja --profile e2e >/dev/null
-          python3 scripts/ci/deploy.py
+          GAMJA_BIN_DIR="$RUNNER_TEMP/msa-bins/target/debug" python3 scripts/ci/deploy.py
+
+  test-shard:
+    name: Test Shard (${{ matrix.shard }}/5)
+    needs: [build-tests]
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    steps:
+      - name: Free preinstalled runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download built dashboard UI assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: dashboard-ui-dist
+          path: crates/dashboard/ui/dist
+
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99.1
+
+      - name: Install cargo-nextest v0.9.152
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2
+        with:
+          tool: cargo-nextest@0.9.152
+
+      - name: Download test archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: gamja-test-archive
+          path: ${{ runner.temp }}/archive
+
+      - name: Run fast workspace & MSA E2E test shard (${{ matrix.shard }}/5)
+        run: |
+          rm -rf "$RUNNER_TEMP/gamja-fast" && mkdir -p "$RUNNER_TEMP/gamja-fast"
+          GAMJA_TEST_FAST_SYNC=1 TMPDIR="$RUNNER_TEMP/gamja-fast" \
+            cargo nextest run \
+              --config-file .config/nextest.toml \
+              --archive-file "$RUNNER_TEMP/archive/gamja-tests.tar.zst" \
+              --extract-to . \
+              --extract-overwrite \
+              --workspace-remap . \
+              --profile fast \
+              --test-threads num-cpus \
+              --partition "hash:${{ matrix.shard }}/5"
+          rm -rf "$RUNNER_TEMP/gamja-fast"
+
+      - name: Run real-sync durability test shard (${{ matrix.shard }}/5)
+        run: |
+          rm -rf "$RUNNER_TEMP/gamja-durability" && mkdir -p "$RUNNER_TEMP/gamja-durability"
+          GAMJA_TEST_FAST_SYNC=0 TMPDIR="$RUNNER_TEMP/gamja-durability" \
+            cargo nextest run \
+              --config-file .config/nextest.toml \
+              --archive-file "$RUNNER_TEMP/archive/gamja-tests.tar.zst" \
+              --extract-to . \
+              --extract-overwrite \
+              --workspace-remap . \
+              --profile durability \
+              --test-threads num-cpus \
+              --partition "hash:${{ matrix.shard }}/5"
+          rm -rf "$RUNNER_TEMP/gamja-durability"
+
+  test-and-deploy:
+    name: Test & Deploy (fast, durability, helm, compose)
+    needs: [deploy-check, build-tests, test-shard]
+    if: always() && !cancelled() && github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Verify all test shards and deploy checks succeeded
+        env:
+          DEPLOY_RESULT: ${{ needs.deploy-check.result }}
+          BUILD_RESULT: ${{ needs.build-tests.result }}
+          SHARD_RESULT: ${{ needs.test-shard.result }}
+        run: |
+          echo "deploy-check: ${DEPLOY_RESULT}"
+          echo "build-tests:  ${BUILD_RESULT}"
+          echo "test-shard:   ${SHARD_RESULT}"
+          if [[ "${DEPLOY_RESULT}" != "success" || "${BUILD_RESULT}" != "success" || "${SHARD_RESULT}" != "success" ]]; then
+            echo "::error::One or more required test/deploy jobs did not succeed."
+            exit 1
+          fi
 
   heavy-nightly:
     name: Heavy Nightly Soak & Real-Disk Durability
