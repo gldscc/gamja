@@ -22,7 +22,8 @@ impl IncrementalBackupEngine {
         let mut verified_bytes = 0u64;
         for (manifest, chunks) in &chain {
             for (hex, data) in chunks {
-                chunk_set.insert(hex.as_str(), data.len() as u32);
+                let chunk_len = model::binary::checked_u32_len(data.len(), "backup chunk")?;
+                chunk_set.insert(hex.as_str(), chunk_len);
                 verified_chunks += 1;
                 verified_bytes += data.len() as u64;
             }

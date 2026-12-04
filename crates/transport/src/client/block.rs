@@ -389,7 +389,10 @@ impl BlockImport for BlockAdminClient {
         let mut encoder = self.import_request(block::IMPORT_BATCH, import);
         encoder.u64(revision);
         encoder.u64(sequence);
-        encoder.u8(changes.len() as u8);
+        encoder.u8(model::binary::checked_u8_len(
+            changes.len(),
+            "block import batch",
+        )?);
         let header = encoder.finish()?;
         let length = header.len()
             + changes

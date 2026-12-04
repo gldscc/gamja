@@ -486,3 +486,73 @@ fn overlay_precedence_tombstones_cow_history_and_multipage_scans() {
             .all(|(k, _)| !keys::is_internal_branch_key(k))
     );
 }
+
+#[test]
+fn corrupt_overlay_record_fails_closed_instead_of_falling_back_to_base() {
+    let (_dir, store) = temp_store("corrupt-overlay.img", 16 << 20);
+    store
+        .transaction(|tx| {
+            tx.put(b"u/01", b"base-01")?;
+            tx.put(b"u/02", b"base-02")?;
+            Ok(())
+        })
+        .unwrap();
+
+    let base_gen = store.generation().unwrap();
+    let bid = put_branch_meta(&store, "corrupt-ov", None, base_gen, BranchStatus::Active);
+
+    // Inject an invalid overlay value tag (0x02) directly into the branch overlay prefix.
+    let corrupt_key = keys::branch_overlay_key(&bid, b"u/01").unwrap();
+    store
+        .transaction(|tx| {
+            tx.put(&corrupt_key, &[0x02, b'b', b'a', b'd'])?;
+            Ok(())
+        })
+        .unwrap();
+
+    let view = OverlayView::open(Arc::clone(&store), &bid, None).unwrap();
+    assert!(matches!(
+        view.scan_merged(b"u/", None, 16),
+        Err(Error::Corruption(_))
+    ));
+
+    // Also test a corrupt overlay record encountered during paged refill (`u/02` after `u/01`).
+    let corrupt_key_2 = keys::branch_overlay_key(&bid, b"u/02").unwrap();
+    let live_01 = keys::encode_live_value(b"live-01").unwrap();
+    store
+        .transaction(|tx| {
+            tx.put(&corrupt_key, &live_01)?;
+            tx.put(&corrupt_key_2, &[0xFF])?;
+            Ok(())
+        })
+        .unwrap();
+
+    let snap = store.snapshot().unwrap();
+    let mut scanner = RangeScanner::new(
+        &snap,
+        &bid,
+        ScanRange {
+            start_inclusive: b"u/00",
+            end_exclusive: Some(b"u/99"),
+            after_exclusive: None,
+            forward: true,
+        },
+    )
+    .unwrap();
+    scanner.ensure_buffered().unwrap();
+    assert_eq!(
+        scanner.head_entry().unwrap(),
+        Some((b"u/01".as_slice(), Some(b"live-01".as_slice())))
+    );
+    scanner.discard_head();
+    assert!(matches!(
+        scanner.ensure_buffered(),
+        Err(Error::Corruption(_))
+    ));
+
+    let view2 = OverlayView::open(Arc::clone(&store), &bid, None).unwrap();
+    assert!(matches!(
+        view2.scan_merged(b"u/", None, 16),
+        Err(Error::Corruption(_))
+    ));
+}

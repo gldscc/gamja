@@ -223,6 +223,8 @@ pub struct FlushReport {
     /// Buckets whose merge write ended with an unknown outcome; they are not
     /// replayed because the merge is not idempotent.
     pub dropped_indeterminate: usize,
+    /// Spilled ring records skipped because envelope decoding failed or had an unsupported kind.
+    pub corrupt_ring_envelopes: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -235,6 +237,7 @@ pub struct DownsampleReport {
     pub pruned_1h: usize,
     pub spilled_to_ring: usize,
     pub dropped_indeterminate: usize,
+    pub corrupt_ring_envelopes: usize,
 }
 
 pub(super) struct RingRollupEnvelope {

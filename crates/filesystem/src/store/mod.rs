@@ -183,9 +183,10 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
                 parent: 1,
                 target: String::new(),
             };
+            let root_bytes = encode_node(&root)?;
             tx.open_table(NODES)
                 .map_err(backend)?
-                .insert(1, encode_node(&root).as_slice())
+                .insert(1, root_bytes.as_slice())
                 .map_err(backend)?;
             tx.open_table(ENTRIES).map_err(backend)?;
             tx.open_table(COOKIES).map_err(backend)?;

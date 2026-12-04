@@ -269,7 +269,8 @@ impl<'db> RawWriter<'db> {
         }
         for state in self.tables.into_inner() {
             if state.dirty {
-                transaction.put(&state.registry_key, &state.registry.encode())?;
+                let encoded = state.registry.encode()?;
+                transaction.put(&state.registry_key, &encoded)?;
             }
         }
         Ok(transaction)
@@ -318,7 +319,8 @@ impl<'db> RawWriter<'db> {
             registry
         } else {
             let registry = Registry::new::<K, V>()?;
-            transaction.put(&registry_key, &registry.encode())?;
+            let encoded = registry.encode()?;
+            transaction.put(&registry_key, &encoded)?;
             registry
         };
         let index = tables.len();

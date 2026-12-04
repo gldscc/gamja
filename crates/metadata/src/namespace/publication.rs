@@ -135,9 +135,10 @@ impl NamespacePublication for MetadataStore {
         mapping.extend(operation.0.to_be_bytes());
         tx.open_table(PUBLICATIONS)?
             .insert(key(request).as_slice(), mapping.as_slice())?;
+        let encoded = OperationRecord::pending(upload.clone()).encode()?;
         tx.open_table(OPERATIONS)?.insert(
             operation_key(request.dataset_id, operation).as_slice(),
-            OperationRecord::pending(upload.clone()).encode().as_slice(),
+            encoded.as_slice(),
         )?;
         drop(objects);
         tx.commit()?;

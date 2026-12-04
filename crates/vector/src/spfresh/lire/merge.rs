@@ -77,7 +77,10 @@ impl LireState {
             if small.is_empty() {
                 sibling.version = sibling.version.saturating_add(1);
             }
-            (sibling.len() as u32, sibling.version)
+            (
+                model::binary::checked_u32_len(sibling.len(), "posting list count")?,
+                sibling.version,
+            )
         };
         for (rec_id, new_ver) in merged_records {
             self.moved.insert(rec_id, (sibling_id, new_ver));

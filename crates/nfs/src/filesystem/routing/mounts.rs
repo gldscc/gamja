@@ -129,7 +129,7 @@ impl MountRouter for MountTable {
             mode: 0o555,
             uid: 0,
             gid: 0,
-            nlink: 2 + self.root.len() as u32,
+            nlink: 2u32.saturating_add(u32::try_from(self.root.len()).unwrap_or(u32::MAX)),
             change: self.owners.epoch(),
             atime: FileTime::default(),
             mtime: FileTime::default(),

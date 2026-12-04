@@ -81,16 +81,18 @@ impl LireState {
             (&c2, id2, &mut list2),
         )?;
 
+        let list1_count = model::binary::checked_u32_len(list1.len(), "posting list count")?;
+        let list2_count = model::binary::checked_u32_len(list2.len(), "posting list count")?;
         self.dir.entries.push(DirEntry {
             list_id: id1,
             version: list1.version,
-            count: list1.len() as u32,
+            count: list1_count,
             centroid: c1,
         });
         self.dir.entries.push(DirEntry {
             list_id: id2,
             version: list2.version,
-            count: list2.len() as u32,
+            count: list2_count,
             centroid: c2,
         });
         self.lists.insert(id1, list1);
@@ -261,7 +263,10 @@ impl LireState {
             }
             let (nc, nv) = {
                 let neighbor = self.lists.get(&neighbor_id).ok_or(Error::NotFound)?;
-                (neighbor.len() as u32, neighbor.version)
+                (
+                    model::binary::checked_u32_len(neighbor.len(), "posting list count")?,
+                    neighbor.version,
+                )
             };
             self.sync_dir_entry(neighbor_id, nc, nv);
             self.touched.insert(neighbor_id);

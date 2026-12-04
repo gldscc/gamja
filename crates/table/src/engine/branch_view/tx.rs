@@ -141,10 +141,12 @@ pub(crate) fn apply_branch_transition(
                 let ckey = branch_blob_chunk_key(schema.id, &key_hash, idx as u32)?;
                 write_overlay_kv(tx, branch_id, &ckey, Some(chunk), &mut added)?;
             }
+            let payload_len =
+                model::binary::checked_u32_len(payload.len(), "branch chunked row payload")?;
             let mut ptr = Vec::with_capacity(49);
             ptr.push(ROW_TAG_CHUNKED);
             ptr.extend_from_slice(&schema.id.get().to_be_bytes());
-            ptr.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            ptr.extend_from_slice(&payload_len.to_be_bytes());
             ptr.extend_from_slice(&chunk_count.to_be_bytes());
             ptr.extend_from_slice(&key_hash);
             write_overlay_kv(tx, branch_id, &r_key, Some(&ptr), &mut added)?;

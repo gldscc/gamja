@@ -114,7 +114,8 @@ fn extract_sparse_terms(
         }
         (SparseTokenizerMode::PreTokenizedSparse, AttributeValue::SparseVector(sv)) => {
             let terms = merge_query_weights(sv.iter().copied())?;
-            Ok(Some(((terms.len() as u32).max(1), terms)))
+            let term_len = model::binary::checked_u32_len(terms.len(), "sparse terms")?.max(1);
+            Ok(Some((term_len, terms)))
         }
         _ => Err(Error::InvalidArgument(
             "sparse attribute type does not match SparseIndexSpec tokenizer mode".into(),

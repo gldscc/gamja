@@ -101,7 +101,7 @@ impl Writer<'_> {
 
     pub(crate) fn write_item(&mut self, item: &Item) -> Result<()> {
         validate_item(item)?;
-        self.u32(item.len() as u32);
+        self.len_u32(item.len(), "table item attributes")?;
         for (k, v) in item {
             self.str(k)?;
             self.write_attr(v, 0)?;

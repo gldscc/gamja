@@ -34,12 +34,14 @@ pub(super) fn flush_failure_action(err: &model::Error) -> FlushFailureAction {
 impl TelemetryRollupStore {
     pub(super) fn flush_pending_inner(&self) -> Result<FlushReport> {
         let mut buckets = self.take_pending_buckets()?;
-        self.append_replayed_ring_buckets(&mut buckets);
+        let mut report = FlushReport {
+            corrupt_ring_envelopes: self.append_replayed_ring_buckets(&mut buckets),
+            ..FlushReport::default()
+        };
         if buckets.is_empty() {
-            return Ok(FlushReport::default());
+            return Ok(report);
         }
 
-        let mut report = FlushReport::default();
         if self.storage.is_fenced() || self.storage.is_draining() {
             report.spilled_to_ring = self.spill_buckets_to_ring(&buckets)?;
             return Ok(report);
@@ -76,23 +78,28 @@ impl TelemetryRollupStore {
         }
     }
 
-    fn append_replayed_ring_buckets(&self, buckets: &mut Vec<RollupBucket>) {
+    fn append_replayed_ring_buckets(&self, buckets: &mut Vec<RollupBucket>) -> usize {
         // Also drain any previously spilled rollups from `telemetry.ring` when store is writable.
         if self.storage.is_fenced() || self.storage.is_draining() {
-            return;
+            return 0;
         }
         let last_seq = self.replayed_ring_seq.load(Ordering::Acquire);
         let Ok(spilled) = self.ring.read_since(last_seq, 256) else {
-            return;
+            return 0;
         };
+        let mut corrupt = 0usize;
         for rec in spilled {
-            if let Ok(env) = decode_ring_envelope(&rec.payload)
-                && env.kind == 1
-            {
-                buckets.push(env.bucket);
+            match decode_ring_envelope(&rec.payload) {
+                Ok(env) if env.kind == 1 => buckets.push(env.bucket),
+                Ok(_) | Err(_) => corrupt += 1,
             }
             self.replayed_ring_seq.fetch_max(rec.seq, Ordering::Release);
         }
+        if corrupt > 0 {
+            self.corrupt_ring_envelopes
+                .fetch_add(corrupt as u64, Ordering::Relaxed);
+        }
+        corrupt
     }
 
     pub(super) fn downsample_and_prune_inner(&self, now_ms: u64) -> Result<DownsampleReport> {
@@ -101,6 +108,7 @@ impl TelemetryRollupStore {
         report.flushed_1m = flush.flushed_to_store;
         report.spilled_to_ring = flush.spilled_to_ring;
         report.dropped_indeterminate = flush.dropped_indeterminate;
+        report.corrupt_ring_envelopes = flush.corrupt_ring_envelopes;
 
         if self.storage.is_fenced() || self.storage.is_draining() {
             return Ok(report);
@@ -477,6 +485,38 @@ mod tests {
         assert_eq!((replay.flushed_to_store, replay.spilled_to_ring), (1, 0));
         assert_eq!(rollups.flush_pending()?, Default::default());
         assert_eq!(rollup_count(&rollups)?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_ring_envelopes_are_counted_without_dropping_valid_spilled_buckets() -> Result<()> {
+        let (_dir, _port, rollups) = harness(REFUSE)?;
+        rollups.record_sample(TelemetrySample::point("m", 60_000, 10))?;
+        let spilled = rollups.flush_pending()?;
+        assert_eq!(spilled.spilled_to_ring, 1);
+
+        // Append a corrupt ring payload and an unknown-kind envelope alongside the valid spilled bucket.
+        rollups
+            .ring()
+            .try_append(61_000, b"not-a-valid-tre1-envelope")?;
+        let bad_kind = super::encode_ring_envelope(&super::RingRollupEnvelope {
+            kind: 99,
+            bucket: super::RollupBucket::from_sample(
+                RollupResolution::OneMinute,
+                &TelemetrySample::point("m", 60_000, 5),
+            ),
+        })?;
+        rollups.ring().try_append(62_000, &bad_kind)?;
+
+        let replay = rollups.flush_pending()?;
+        assert_eq!(replay.flushed_to_store, 1);
+        assert_eq!(replay.corrupt_ring_envelopes, 2);
+        assert_eq!(rollups.corrupt_ring_envelopes(), 2);
+        assert_eq!(rollup_count(&rollups)?, 1);
+
+        // Subsequent flush does not double-count already scanned ring entries.
+        assert_eq!(rollups.flush_pending()?, Default::default());
+        assert_eq!(rollups.corrupt_ring_envelopes(), 2);
         Ok(())
     }
 }

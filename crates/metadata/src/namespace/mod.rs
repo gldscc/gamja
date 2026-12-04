@@ -260,7 +260,7 @@ impl NamespacePort for MetadataStore {
             {
                 *old = generation;
             }
-            let bytes = record.encode();
+            let bytes = record.encode()?;
             table.insert(destination_key.as_slice(), bytes.as_slice())?;
             table.remove(source_key.as_slice())?;
         }

@@ -128,7 +128,7 @@ mod tests {
             let tx = files.database.begin_write().unwrap();
             tx.open_table(NODES)
                 .unwrap()
-                .insert(ov, encode_node(&node).as_slice())
+                .insert(ov, encode_node(&node).unwrap().as_slice())
                 .unwrap();
             tx.commit().unwrap();
             let before = store.generation().unwrap();
@@ -196,7 +196,7 @@ mod tests {
                 n.attrs.generation += 1;
                 tx.open_table(NODES)
                     .unwrap()
-                    .insert(i, encode_node(&n).as_slice())
+                    .insert(i, encode_node(&n).unwrap().as_slice())
                     .unwrap();
             }
             tx.commit().unwrap();

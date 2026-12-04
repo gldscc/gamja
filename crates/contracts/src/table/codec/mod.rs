@@ -295,10 +295,14 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
+    pub(crate) fn len_u32(&mut self, len: usize, field: &'static str) -> Result<()> {
+        let n = model::binary::checked_u32_len(len, field)?;
+        self.u32(n);
+        Ok(())
+    }
+
     pub(crate) fn bytes(&mut self, b: &[u8]) -> Result<()> {
-        let len = u32::try_from(b.len())
-            .map_err(|_| Error::InvalidArgument("slice exceeds u32".into()))?;
-        self.u32(len);
+        self.len_u32(b.len(), "table wire bytes")?;
         self.buf.extend_from_slice(b);
         Ok(())
     }

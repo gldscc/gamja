@@ -313,7 +313,7 @@ impl NativeObjectTarget<'_> {
             application_metadata: metadata.to_vec(),
         };
         let object = record.committed_object()?;
-        let bytes = record.encode();
+        let bytes = record.encode()?;
         tx.open_table(OPERATIONS)?
             .insert(operation.as_slice(), bytes.as_slice())?;
         tx.open_table(OBJECTS)?.insert(encoded, bytes.as_slice())?;

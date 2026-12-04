@@ -120,8 +120,9 @@ impl Persistence {
                     } else {
                         store.save(&key, bytes).map_err(error)?;
                     }
+                    let bytes_len = u32::try_from(bytes.len()).map_err(|_| NfsError(RESOURCE))?;
                     let mut raw = b"GAMJAP01".to_vec();
-                    raw.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+                    raw.extend_from_slice(&bytes_len.to_be_bytes());
                     raw.extend_from_slice(&digest);
                     let checksum = blake3::hash(&raw);
                     raw.extend_from_slice(checksum.as_bytes());

@@ -64,9 +64,10 @@ pub fn namespace(name: &[u8]) -> Result<Vec<u8>> {
             "native database namespace must contain 1..=128 bytes".into(),
         ));
     }
+    let name_len = model::binary::checked_u16_len(name.len(), "native database namespace")?;
     let mut prefix = Vec::with_capacity(name.len() + 6);
     prefix.extend_from_slice(b"KV01");
-    prefix.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    prefix.extend_from_slice(&name_len.to_be_bytes());
     prefix.extend_from_slice(name);
     Ok(prefix)
 }
@@ -76,10 +77,11 @@ pub fn table_prefix(namespace: &[u8], name: &str, registry: bool) -> Result<Vec<
             "native table name must contain 1..=128 bytes".into(),
         ));
     }
+    let name_len = model::binary::checked_u16_len(name.len(), "native table name")?;
     let mut prefix = Vec::with_capacity(namespace.len() + name.len() + 4);
     prefix.extend_from_slice(namespace);
     prefix.push(if registry { 0 } else { 1 });
-    prefix.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    prefix.extend_from_slice(&name_len.to_be_bytes());
     prefix.extend_from_slice(name.as_bytes());
     if !registry {
         prefix.push(0);
@@ -147,7 +149,7 @@ impl Registry {
     pub fn encoded_len(&self) -> usize {
         20 + self.key_name.len() + self.value_name.len()
     }
-    pub fn encode(&self) -> Vec<u8> {
+    pub fn encode(&self) -> Result<Vec<u8>> {
         let mut bytes = Vec::with_capacity(self.encoded_len());
         bytes.extend_from_slice(b"KVT1");
         bytes.push(self.key as u8);
@@ -155,10 +157,11 @@ impl Registry {
         bytes.extend_from_slice(&[0, 0]);
         bytes.extend_from_slice(&self.rows.to_be_bytes());
         for name in [&self.key_name, &self.value_name] {
-            bytes.extend_from_slice(&(name.len() as u16).to_be_bytes());
+            let name_len = model::binary::checked_u16_len(name.len(), "native table typename")?;
+            bytes.extend_from_slice(&name_len.to_be_bytes());
             bytes.extend_from_slice(name.as_bytes());
         }
-        bytes
+        Ok(bytes)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         if bytes.len() < 20

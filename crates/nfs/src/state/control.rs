@@ -75,7 +75,9 @@ impl Control {
         out.fixed(&self.owner);
         out.bool(self.frozen.is_some());
         out.fixed(&self.frozen.unwrap_or([0; 16]));
-        out.u32(self.identities.len() as u32);
+        let identity_count =
+            u32::try_from(self.identities.len()).map_err(|_| NfsError(RESOURCE))?;
+        out.u32(identity_count);
         for identity in &self.identities {
             out.fixed(identity);
         }

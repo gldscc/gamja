@@ -159,31 +159,39 @@ pub(super) fn submit_batch(ops: &mut [DirectOp<'_>]) -> io::Result<BatchResults>
                         offset,
                         buf,
                         link,
-                    } => (
-                        opcode::Read::new(
-                            types::Fd(file.as_raw_fd()),
-                            buf.as_mut_ptr(),
-                            buf.len() as u32,
+                    } => {
+                        let len = u32::try_from(buf.len()).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "direct I/O read length exceeds u32::MAX",
+                            )
+                        })?;
+                        (
+                            opcode::Read::new(types::Fd(file.as_raw_fd()), buf.as_mut_ptr(), len)
+                                .offset(*offset)
+                                .build(),
+                            *link,
                         )
-                        .offset(*offset)
-                        .build(),
-                        *link,
-                    ),
+                    }
                     DirectOp::Write {
                         file,
                         offset,
                         buf,
                         link,
-                    } => (
-                        opcode::Write::new(
-                            types::Fd(file.as_raw_fd()),
-                            buf.as_ptr(),
-                            buf.len() as u32,
+                    } => {
+                        let len = u32::try_from(buf.len()).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "direct I/O write length exceeds u32::MAX",
+                            )
+                        })?;
+                        (
+                            opcode::Write::new(types::Fd(file.as_raw_fd()), buf.as_ptr(), len)
+                                .offset(*offset)
+                                .build(),
+                            *link,
                         )
-                        .offset(*offset)
-                        .build(),
-                        *link,
-                    ),
+                    }
                     DirectOp::Fsync {
                         file,
                         datasync,

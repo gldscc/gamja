@@ -4,8 +4,11 @@ use crate::keys::{
 };
 use bytes::Bytes;
 use contracts::branch::BranchId;
-use model::Result;
+use model::{Error, Result};
 use volume::Snapshot;
+
+/// Borrowed `(user_key, Some(live_bytes) | None /* tombstone */)` yielded by branch scanners.
+pub type HeadEntry<'a> = (&'a [u8], Option<&'a [u8]>);
 
 /// Streaming scanner over a single branch's `\x82br/<branch_id>\0` overlay entries.
 pub struct RangeScanner<'a> {
@@ -62,17 +65,23 @@ impl<'a> RangeScanner<'a> {
     }
 
     /// Peek the current `(user_key, Some(live_bytes) | None /* tombstone */)` without advancing.
-    pub fn head_entry(&self) -> Option<(&[u8], Option<&[u8]>)> {
+    pub fn head_entry(&self) -> Result<Option<HeadEntry<'_>>> {
         if let Some(val_opt) = &self.initial {
-            return Some((self.pager.range.start_inclusive, val_opt.as_deref()));
+            return Ok(Some((self.pager.range.start_inclusive, val_opt.as_deref())));
         }
-        let (ok, ov) = self.pager.current_entry()?;
-        let uk = ok.strip_prefix(self.branch_prefix.as_slice())?;
-        let val = match decode_overlay_value(ov).ok()? {
+        let Some((ok, ov)) = self.pager.current_entry() else {
+            return Ok(None);
+        };
+        let Some(uk) = ok.strip_prefix(self.branch_prefix.as_slice()) else {
+            return Err(Error::corruption(
+                "overlay scanner encountered key outside branch overlay prefix",
+            ));
+        };
+        let val = match decode_overlay_value(ov)? {
             OverlayEntry::Live(bytes) => Some(bytes),
             OverlayEntry::Tombstone => None,
         };
-        Some((uk, val))
+        Ok(Some((uk, val)))
     }
 
     /// Consume the current head entry.

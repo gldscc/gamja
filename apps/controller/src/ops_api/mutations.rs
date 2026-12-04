@@ -1,5 +1,5 @@
 use crate::{
-    api::{GuardedMutation, error_response, run_guarded_op},
+    api::{GuardedMutation, error_response, parse_optional_json, run_guarded_op},
     consensus::ConsensusEngine,
     store::{ControllerCommand, RotateScimTokenCmd, StoredExternalAuthConfig},
 };
@@ -21,15 +21,18 @@ struct SseStreamRequest {
     wait_ms: u64,
 }
 
+fn parse_sse_request(body: &[u8]) -> std::result::Result<SseStreamRequest, ControllerHttpResponse> {
+    parse_optional_json(body)
+}
+
 pub(super) async fn handle_events_sse(
     consensus: &Arc<ConsensusEngine>,
     query: Option<&str>,
     body: &[u8],
 ) -> ControllerHttpResponse {
-    let mut params = if body.is_empty() {
-        SseStreamRequest::default()
-    } else {
-        serde_json::from_slice(body).unwrap_or_default()
+    let mut params = match parse_sse_request(body) {
+        Ok(parsed) => parsed,
+        Err(resp) => return resp,
     };
     if let Some(q) = query {
         for pair in q.split('&') {
@@ -323,4 +326,23 @@ pub(super) fn handle_upsert_schedule(
         },
         |_, _| {},
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_sse_request;
+
+    #[test]
+    fn sse_request_defaults_on_empty_body_and_rejects_malformed_json() {
+        let empty = parse_sse_request(b"").unwrap();
+        assert_eq!((empty.since_seq, empty.wait_ms), (0, 0));
+
+        let valid = parse_sse_request(br#"{"since_seq":42,"wait_ms":500}"#).unwrap();
+        assert_eq!((valid.since_seq, valid.wait_ms), (42, 500));
+
+        let err_resp = parse_sse_request(b"{not-valid-json").unwrap_err();
+        assert_eq!(err_resp.status, 400);
+        let reply = transport::http_json::decode_domain_reply(err_resp.status, &err_resp.body);
+        assert!(matches!(reply.error, model::Error::InvalidArgument(_)));
+    }
 }

@@ -234,10 +234,12 @@ pub(crate) fn apply_ops_to_store(store: &Store, ops: &[TableKvOp<'_>]) -> Result
                     flags,
                     payload,
                 } => {
+                    let byte_len =
+                        model::binary::checked_u32_len(payload.len(), "TKV1 extent payload")?;
                     let addr = tx.append_bytes(payload)?;
                     let ext = ExtentRef {
                         address: addr,
-                        byte_len: payload.len() as u32,
+                        byte_len,
                         flags: *flags,
                     };
                     tx.put(key, &ext.encode())?;

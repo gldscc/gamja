@@ -33,11 +33,12 @@ pub fn encode(
         ));
     }
 
+    let route_count = model::binary::checked_u16_len(grant.routes.len(), "kernel map routes")?;
     let mut bytes = Vec::with_capacity(HEADER_BYTES + ROUTE_BYTES * grant.routes.len());
     bytes.extend_from_slice(MAGIC);
     bytes.extend_from_slice(&VERSION.to_le_bytes());
     bytes.extend_from_slice(&[0; 2]);
-    bytes.extend_from_slice(&(grant.routes.len() as u16).to_le_bytes());
+    bytes.extend_from_slice(&route_count.to_le_bytes());
     bytes.extend_from_slice(&[0; 2]);
     bytes.extend_from_slice(&map_epoch.to_le_bytes());
     bytes.extend_from_slice(&attachment.generation.to_le_bytes());

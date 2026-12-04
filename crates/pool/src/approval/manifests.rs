@@ -190,9 +190,7 @@ impl ManifestView {
             if !row.key().starts_with(STRIPE_PREFIX) {
                 break;
             }
-            if let Ok(seg) = decode_stripe_manifest_key(row.key()) {
-                seen.insert(seg);
-            }
+            seen.insert(decode_stripe_manifest_key(row.key())?);
         }
         for row in pending {
             if row.manifest.is_some() {
@@ -229,5 +227,43 @@ impl ManifestView {
             latest.insert(row.segment, row);
         }
         Ok((snapshot, latest.into_values().collect()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ManifestView;
+    use contracts::replication::SegmentId;
+    use model::{Error, Result};
+    use replication::{STRIPE_PREFIX, stripe_manifest_key};
+    use std::sync::Arc;
+
+    #[test]
+    fn count_ignores_sibling_prefixes_and_fails_closed_on_corrupt_stripe_key() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Arc::new(volume::Store::new(
+            volume::device::Group::create_image(dir.path().join("manifests.img"), 16 << 20)?,
+            volume::Limits::default(),
+        )?);
+        let seg = SegmentId([7u8; 16]);
+        let valid_key = stripe_manifest_key(seg);
+        store.transaction(|tx| {
+            tx.put(b"\x80repl/meta/v1", b"sibling-before")?;
+            tx.put(&valid_key, b"placeholder")?;
+            tx.put(b"\x80repl/stripes/v2/other", b"sibling-after")?;
+            Ok(())
+        })?;
+
+        let view = ManifestView::new(Arc::clone(&store));
+        assert_eq!(view.count()?, 1);
+
+        let mut corrupt_key = STRIPE_PREFIX.to_vec();
+        corrupt_key.extend_from_slice(&[1, 2, 3]);
+        store.transaction(|tx| {
+            tx.put(&corrupt_key, b"bad")?;
+            Ok(())
+        })?;
+        assert!(matches!(view.count(), Err(Error::Corruption(_))));
+        Ok(())
     }
 }

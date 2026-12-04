@@ -3,13 +3,14 @@ use contracts::{BlobPort, NamespacePort};
 use crate::{FileSystem, format::*, model::*};
 use ::model::ChunkId;
 
-pub(crate) fn encode_metadata(change: u64, hash: ChunkId, metadata: &[u8]) -> Vec<u8> {
+pub(crate) fn encode_metadata(change: u64, hash: ChunkId, metadata: &[u8]) -> Result<Vec<u8>> {
+    let meta_len = u32::try_from(metadata.len()).map_err(|_| Error::Invalid)?;
     let mut bytes = Vec::with_capacity(44 + metadata.len());
     bytes.extend(change.to_be_bytes());
     bytes.extend(hash.0);
-    bytes.extend((metadata.len() as u32).to_be_bytes());
+    bytes.extend(meta_len.to_be_bytes());
     bytes.extend(metadata);
-    bytes
+    Ok(bytes)
 }
 
 impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
