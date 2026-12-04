@@ -213,7 +213,7 @@ fn geometry(file: &File) -> Result<(bool, u64, u32, u32)> {
                 || !(PAGE_BYTES as u32).is_multiple_of(logical)
             {
                 return Err(Error::InvalidArgument(
-                    "unsupported raw block sector geometry",
+                    "unsupported raw block sector geometry".into(),
                 ));
             }
             let capacity = file.try_clone()?.seek(SeekFrom::End(0))?;
@@ -253,7 +253,7 @@ pub(super) fn read(file: &IoFile, mut offset: u64, mut output: &mut [u8]) -> Res
     {
         let _ = (file, offset, output);
         Err(Error::InvalidArgument(
-            "positional raw I/O requires a supported Unix target",
+            "positional raw I/O requires a supported Unix target".into(),
         ))
     }
 }
@@ -285,7 +285,7 @@ pub(super) fn write(file: &IoFile, mut offset: u64, mut input: &[u8]) -> Result<
     {
         let _ = (file, offset, input);
         Err(Error::InvalidArgument(
-            "positional raw I/O requires a supported Unix target",
+            "positional raw I/O requires a supported Unix target".into(),
         ))
     }
 }
