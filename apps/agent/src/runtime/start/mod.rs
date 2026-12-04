@@ -45,6 +45,7 @@ impl AgentNode {
                 root_files: storage.root_files,
                 block_handle: data.block_handle,
                 table_runtime: Some(data.table_runtime),
+                quota: data.quota,
                 shield: repl_shield.shield,
                 replication: repl_shield.replication,
             },
