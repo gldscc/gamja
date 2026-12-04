@@ -701,6 +701,7 @@ mod tests {
                 OpsProxyService::new(
                     Arc::new(ClusterProvider::new(pool.clone(), None, false)),
                     None,
+                    true,
                 )
                 .unwrap(),
             ),

@@ -37,13 +37,19 @@ const MAX_INMEMORY_OUTBOX: usize = 512;
 pub struct ControllerOpsBackend {
     controller: ControllerClient,
     provider: Arc<ClusterProvider>,
+    allow_loopback_hooks: bool,
 }
 
 impl ControllerOpsBackend {
-    pub fn new(controller: ControllerClient, provider: Arc<ClusterProvider>) -> Self {
+    pub fn new(
+        controller: ControllerClient,
+        provider: Arc<ClusterProvider>,
+        allow_loopback_hooks: bool,
+    ) -> Self {
         Self {
             controller,
             provider,
+            allow_loopback_hooks,
         }
     }
 }
@@ -88,7 +94,8 @@ impl OpsHooksBackend for ControllerOpsBackend {
     }
 
     fn upsert_hook(&self, req: &HookUpsertRequest) -> Result<HookConfig> {
-        self.controller.upsert_hook(req)
+        self.controller
+            .upsert_hook_with_loopback(req, self.allow_loopback_hooks)
     }
 
     fn delete_hook(&self, hook_id: &str) -> Result<()> {

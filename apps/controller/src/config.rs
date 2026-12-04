@@ -81,6 +81,10 @@ pub struct ControllerConfig {
     /// Configurable sparse `ControllerStore` capacity in bytes (default 64 MiB).
     #[serde(default = "default_state_capacity_bytes")]
     pub state_capacity_bytes: u64,
+    /// Explicitly permit loopback (`127.0.0.1` / `::1` / `localhost`) webhook targets for
+    /// local development or mock integration tests; must remain `false` in production.
+    #[serde(default)]
+    pub allow_loopback_hooks: bool,
 }
 
 const fn default_heartbeat_ms() -> u64 {
@@ -395,6 +399,7 @@ mod tests {
             failover_grace_ms: DEFAULT_FAILOVER_GRACE_MS,
             failover_check_interval_ms: DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
             state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
+            allow_loopback_hooks: false,
         };
         let ip_err = cfg.validate().unwrap_err();
         assert!(matches!(ip_err, Error::InvalidArgument(_)));

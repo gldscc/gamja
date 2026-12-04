@@ -120,6 +120,7 @@ fn mk_engine(retries: u32, cb: CircuitBreakerConfig, max_dedup: usize) -> HookEn
         max_dlq_entries: 16,
         max_delivery_history: 32,
         max_dedup_entries: max_dedup,
+        allow_loopback: true,
     })
     .unwrap()
 }
@@ -477,5 +478,101 @@ async fn circuit_breaker_retries_dlq_replay_and_dedup_cache_bounds() {
     assert!(!zero.dispatch_event_at(&ea, 1_000).await.unwrap()[0].suppressed_dedup);
     assert!(!zero.dispatch_event_at(&ea, 1_500).await.unwrap()[0].suppressed_dedup);
     assert_eq!(zero.dedup_cache_len(), 0);
+    srv.abort();
+}
+
+struct MockDnsResolver(Vec<std::net::SocketAddr>);
+
+impl transport::http_client::HostResolver for MockDnsResolver {
+    fn resolve<'a>(
+        &'a self,
+        _host: &'a str,
+        _port: u16,
+        _is_https: bool,
+    ) -> transport::http_client::ResolveFuture<'a> {
+        let addrs = self.0.clone();
+        Box::pin(async move { Ok(addrs) })
+    }
+}
+
+#[tokio::test]
+async fn hook_engine_blocks_ssrf_urls_and_dns_rebinding_by_default() {
+    let default_eng = HookEngine::new(HookDispatcherConfig::default()).unwrap();
+    for bad_url in [
+        "http://169.254.169.254/latest/meta-data/",
+        "https://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:8080/hook",
+        "https://127.0.0.1/hook",
+        "https://10.0.0.1/internal",
+        "https://[::ffff:127.0.0.1]/hook",
+        "https://0x7f000001/hook",
+        "https://user:pass@example.com/hook",
+    ] {
+        let res = default_eng.upsert_hook(&HookUpsertRequest {
+            id: "ssrf-target".into(),
+            name: "SSRF".into(),
+            preset: HookTargetPreset::Webhook,
+            url: bad_url.into(),
+            secret: None,
+            enabled: true,
+            dedup_window_secs: 0,
+            filter: HookEventFilter::default(),
+        });
+        assert!(res.is_err(), "expected SSRF rejection for {bad_url}");
+    }
+
+    // DNS rebinding: public hostname resolves to IMDS or loopback and is blocked before TCP connect.
+    let (lp_url, _cap, hits, srv) = mock_http(vec![200], Duration::ZERO).await;
+    let lp_port: u16 = lp_url.rsplit(':').next().unwrap().parse().unwrap();
+    let rebind_targets: Vec<std::net::SocketAddr> = vec![
+        std::net::SocketAddr::new("169.254.169.254".parse().unwrap(), 443),
+        std::net::SocketAddr::new("10.0.0.1".parse().unwrap(), 443),
+        std::net::SocketAddr::new("127.0.0.1".parse().unwrap(), lp_port),
+        std::net::SocketAddr::new("::ffff:127.0.0.1".parse().unwrap(), lp_port),
+    ];
+    for target in rebind_targets {
+        let eng = HookEngine::with_host_resolver(
+            HookDispatcherConfig {
+                max_retries: 0,
+                ..HookDispatcherConfig::default()
+            },
+            Arc::new(MockDnsResolver(vec![target])),
+        )
+        .unwrap();
+        add_hook(
+            &eng,
+            "rebind",
+            HookTargetPreset::Webhook,
+            format!("https://hooks.rebind.example.com:{}/hook", target.port()),
+            None,
+            0,
+            HookEventFilter::default(),
+        );
+        let rep = eng
+            .dispatch_event_at(
+                &evt("io.gamja.node.degraded", "node-1", EventSeverity::Critical),
+                1_000,
+            )
+            .await
+            .unwrap();
+        let rec = rep[0].record.as_ref().unwrap();
+        assert_eq!(
+            rec.status,
+            HookDeliveryStatus::DeadLetter,
+            "rebound target {target} must fail delivery"
+        );
+        assert!(
+            rec.error
+                .as_deref()
+                .is_some_and(|e| e.contains("transport error")),
+            "expected SSRF connect block for {target}: {:?}",
+            rec.error
+        );
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "loopback mock server must receive zero requests on DNS rebinding"
+    );
     srv.abort();
 }

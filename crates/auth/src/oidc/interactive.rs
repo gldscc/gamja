@@ -37,6 +37,8 @@ impl OidcConfig {
 
     pub(crate) fn validate(&self, allow_http: bool) -> Result<()> {
         validate_issuer_url(&self.issuer, allow_http, "invalid OIDC issuer")?;
+        contracts::ssrf::validate_external_url(&self.issuer, allow_http)
+            .map_err(|_| Error::InvalidArgument("invalid OIDC issuer".into()))?;
         if self.client_id.is_empty()
             || self.client_id.len() > 256
             || self.client_secret.as_ref().is_some_and(|s| s.len() > 1024)

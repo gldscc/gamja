@@ -248,7 +248,11 @@ async fn build_control_services(
         config.autopilot_url.as_deref(),
         config.autopilot_api_token.as_deref(),
     )?);
-    let ops_proxy = Arc::new(OpsProxyService::new(Arc::clone(&provider), controller)?);
+    let ops_proxy = Arc::new(OpsProxyService::new(
+        Arc::clone(&provider),
+        controller,
+        config.allow_insecure_loopback,
+    )?);
     let console_ui: Arc<dyn ConsoleUi> = Arc::new(ConsoleApp {
         dashboard,
         provider,

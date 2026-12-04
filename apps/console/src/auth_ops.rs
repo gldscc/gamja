@@ -474,20 +474,8 @@ fn build_config_from_authority(
 }
 
 fn validate_metadata_url(raw: &str, allow_http: bool) -> Result<()> {
-    let parsed = url::Url::parse(raw)
-        .map_err(|_| Error::InvalidArgument("invalid SAML idp_metadata_url".into()))?;
-    let is_https = parsed.scheme() == "https";
-    let is_loopback_http = allow_http
-        && parsed.scheme() == "http"
-        && parsed
-            .host_str()
-            .is_some_and(|h| h == "localhost" || h == "127.0.0.1" || h == "::1");
-    if !is_https && !is_loopback_http {
-        return Err(Error::InvalidArgument(
-            "SAML idp_metadata_url requires https:// (or loopback http:// in dev)".into(),
-        ));
-    }
-    Ok(())
+    contracts::ssrf::validate_external_url(raw, allow_http)
+        .map_err(|_| Error::InvalidArgument("invalid or disallowed SAML idp_metadata_url".into()))
 }
 
 fn trim_opt(val: Option<&str>) -> Option<String> {

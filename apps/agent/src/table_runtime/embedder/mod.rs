@@ -5,16 +5,10 @@
 use contracts::auto_rag::{EmbedEndpointConfig, validate_embed_url};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-use std::{
-    fmt,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{fmt, sync::Arc, time::Duration};
 use table::auto_rag::ChunkEmbedder;
 use transport::http_client::{
-    Bytes, HostResolver, HttpClient, HttpClientConfig, HttpClientError, HttpRequest, ResolveFuture,
-    TlsMode,
+    Bytes, HttpClient, HttpClientConfig, HttpClientError, HttpRequest, SsrfSafeResolver, TlsMode,
 };
 use zeroize::Zeroizing;
 
@@ -42,77 +36,8 @@ struct OpenAiEmbedItem {
     embedding: Vec<f32>,
 }
 
-#[derive(Clone, Debug)]
-struct SsrfSafeDnsResolver {
-    allow_local_loopback: bool,
-    #[cfg(test)]
-    override_addrs: Option<Vec<SocketAddr>>,
-}
-
-impl SsrfSafeDnsResolver {
-    fn new(allow_local_loopback: bool) -> Self {
-        Self {
-            allow_local_loopback,
-            #[cfg(test)]
-            override_addrs: None,
-        }
-    }
-
-    #[cfg(test)]
-    fn with_override(allow_local_loopback: bool, addrs: Vec<SocketAddr>) -> Self {
-        Self {
-            allow_local_loopback,
-            override_addrs: Some(addrs),
-        }
-    }
-
-    fn verify_and_pin_addrs(
-        addrs: Vec<SocketAddr>,
-        is_https: bool,
-        allow_local_loopback: bool,
-    ) -> Result<Vec<SocketAddr>> {
-        if addrs.is_empty() {
-            return Err(Error::backend_message(
-                "embed DNS resolution returned no addresses",
-            ));
-        }
-        for addr in &addrs {
-            verify_resolved_ip(addr.ip(), is_https, allow_local_loopback)?;
-        }
-        Ok(addrs)
-    }
-}
-
-impl HostResolver for SsrfSafeDnsResolver {
-    fn resolve<'a>(&'a self, host: &'a str, port: u16, is_https: bool) -> ResolveFuture<'a> {
-        Box::pin(async move {
-            #[cfg(test)]
-            let raw_addrs = match &self.override_addrs {
-                Some(addrs) => addrs.clone(),
-                None => resolve_host_addrs(host, port).await?,
-            };
-            #[cfg(not(test))]
-            let raw_addrs = resolve_host_addrs(host, port).await?;
-
-            Self::verify_and_pin_addrs(raw_addrs, is_https, self.allow_local_loopback)
-                .map_err(|e| HttpClientError::Connect(e.to_string()))
-        })
-    }
-}
-
-async fn resolve_host_addrs(
-    host: &str,
-    port: u16,
-) -> std::result::Result<Vec<SocketAddr>, HttpClientError> {
-    let bare_host = host.trim_matches(|c| c == '[' || c == ']');
-    let addrs = tokio::net::lookup_host((bare_host, port))
-        .await
-        .map_err(|e| HttpClientError::Connect(format!("embed DNS resolution failed: {e}")))?;
-    Ok(addrs.collect())
-}
-
 fn build_http_client(
-    resolver: Arc<SsrfSafeDnsResolver>,
+    resolver: Arc<SsrfSafeResolver>,
     allow_local_loopback: bool,
     timeout: Duration,
 ) -> Result<HttpClient> {
@@ -147,7 +72,7 @@ impl HttpChunkEmbedder {
     /// bound to the injected Tokio `runtime` handle.
     pub fn new(config: &EmbedEndpointConfig, runtime: tokio::runtime::Handle) -> Result<Self> {
         config.validate()?;
-        let resolver = Arc::new(SsrfSafeDnsResolver::new(config.allow_local_loopback));
+        let resolver = Arc::new(SsrfSafeResolver::new(config.allow_local_loopback));
         let client =
             build_http_client(resolver, config.allow_local_loopback, DEFAULT_EMBED_TIMEOUT)?;
         Ok(Self {
@@ -167,7 +92,7 @@ impl HttpChunkEmbedder {
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout.max(Duration::from_millis(50));
-        let resolver = Arc::new(SsrfSafeDnsResolver::new(self.allow_local_loopback));
+        let resolver = Arc::new(SsrfSafeResolver::new(self.allow_local_loopback));
         if let Ok(client) = build_http_client(resolver, self.allow_local_loopback, self.timeout) {
             self.client = client;
         }
@@ -175,8 +100,8 @@ impl HttpChunkEmbedder {
     }
 
     #[cfg(test)]
-    fn with_dns_override(mut self, addrs: Vec<SocketAddr>) -> Result<Self> {
-        let resolver = Arc::new(SsrfSafeDnsResolver::with_override(
+    fn with_dns_override(mut self, addrs: Vec<std::net::SocketAddr>) -> Result<Self> {
+        let resolver = Arc::new(SsrfSafeResolver::with_static_addrs(
             self.allow_local_loopback,
             addrs,
         ));
@@ -305,65 +230,6 @@ impl ChunkEmbedder for HttpChunkEmbedder {
             })
             .collect()
     }
-}
-
-fn verify_resolved_ip(ip: IpAddr, is_https: bool, allow_local_loopback: bool) -> Result<()> {
-    let is_loopback = match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-    };
-    if is_loopback {
-        if !allow_local_loopback {
-            return Err(Error::InvalidArgument(
-                "resolved loopback address requires allow_local_loopback=true".into(),
-            ));
-        }
-        return Ok(());
-    }
-    if !is_https {
-        return Err(Error::InvalidArgument(
-            "non-loopback embed endpoint requires https://".into(),
-        ));
-    }
-    let forbidden = match ip {
-        IpAddr::V4(v4) => is_forbidden_v4(v4),
-        IpAddr::V6(v6) => is_forbidden_v6(v6),
-    };
-    if forbidden {
-        return Err(Error::InvalidArgument(
-            "resolved IP targets a forbidden private/link-local/unspecified range".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn is_forbidden_v4(ip: Ipv4Addr) -> bool {
-    let oct = ip.octets();
-    ip.is_unspecified()
-        || oct[0] == 0
-        || ip.is_private()
-        || ip.is_link_local()
-        || ip.is_multicast()
-        || ip.is_broadcast()
-        || ip.is_documentation()
-        || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
-        || (oct[0] == 198 && (oct[1] & 0b1111_1110) == 18)
-        || oct[0] >= 240
-}
-
-fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return v4.is_loopback() || is_forbidden_v4(v4);
-    }
-    let s0 = ip.segments()[0];
-    ip.is_unspecified()
-        || ip.is_multicast()
-        || (s0 & 0xfe00) == 0xfc00
-        || (s0 & 0xffc0) == 0xfe80
-        || (s0 & 0xffc0) == 0xfec0
-        || (s0 == 0x2001 && ip.segments()[1] == 0x0db8)
 }
 
 #[cfg(test)]

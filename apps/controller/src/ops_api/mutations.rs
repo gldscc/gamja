@@ -96,11 +96,12 @@ pub(super) fn handle_upsert_hook(
     peer: PeerPrincipal,
     req: HookUpsertRequest,
 ) -> ControllerHttpResponse {
+    let allow_loopback = consensus.config().allow_loopback_hooks;
     run_guarded_op(
         consensus,
         &peer,
         req,
-        |r| r.validate(),
+        |r| r.validate_with_loopback(allow_loopback),
         |ctx, r| {
             let masked = r.to_masked_config();
             let audit = ctx.audit(

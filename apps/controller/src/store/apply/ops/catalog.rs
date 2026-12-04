@@ -20,8 +20,10 @@ pub(super) fn apply_upsert_hook(
     meta: &mut RaftMeta,
     hook: HookUpsertRequest,
     audit: AuditInput,
+    allow_loopback_hooks: bool,
 ) -> ApplyResult {
-    hook.validate().map_err(ApplyRejection::invalid)?;
+    hook.validate_with_loopback(allow_loopback_hooks)
+        .map_err(ApplyRejection::invalid)?;
     HOOK_CONFIGS_TABLE.put(tx, hook.id.as_bytes(), &hook)?;
 
     let delta = SnapshotDelta {

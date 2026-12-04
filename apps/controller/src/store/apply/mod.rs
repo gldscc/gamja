@@ -177,7 +177,8 @@ pub(super) fn apply_locked(
         next_meta.applied_order = next_order;
         next_meta.applied_term = batch_entry_term(&batch).0;
 
-        let (outcome, delta) = apply_command_in_tx(&tx, &mut next_meta, cmd)?;
+        let (outcome, delta) =
+            apply_command_in_tx(&tx, &mut next_meta, cmd, guard.allow_loopback_hooks)?;
         let outbox_events = delta.ops.outbox_events.clone();
         save_raft_meta(&tx, &next_meta)?;
         tx.commit()?;
@@ -196,20 +197,21 @@ fn apply_command_in_tx(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
+    allow_loopback_hooks: bool,
 ) -> Result<(ApplyOutcome, SnapshotDelta)> {
     // Batch sub-commands carry independent outcomes, so validate only leaf commands upfront.
     if !matches!(cmd, ControllerCommand::Batch { .. })
-        && let Err((kind, message)) = cmd.validate_payload()
+        && let Err((kind, message)) = cmd.validate_payload_with_loopback(allow_loopback_hooks)
     {
         return Ok(ApplyOutcome::rejected(kind, message));
     }
 
     match cmd.domain() {
-        CommandDomain::Control => apply_control_command(tx, meta, cmd),
+        CommandDomain::Control => apply_control_command(tx, meta, cmd, allow_loopback_hooks),
         CommandDomain::Pki => finish_apply(apply_pki_command(tx, meta, cmd)),
         CommandDomain::Topology => finish_apply(apply_topology_command(tx, meta, cmd)),
         CommandDomain::Tables => finish_apply(apply_tables_command(tx, meta, cmd)),
-        CommandDomain::Ops => finish_apply(apply_ops_command(tx, meta, cmd)),
+        CommandDomain::Ops => finish_apply(apply_ops_command(tx, meta, cmd, allow_loopback_hooks)),
         CommandDomain::Branches => finish_apply(apply_branches_command(tx, meta, cmd)),
         CommandDomain::Projections => finish_apply(apply_projections_command(tx, meta, cmd)),
         CommandDomain::AutoRag => finish_apply(apply_autorag_command(tx, meta, cmd)),
@@ -221,6 +223,7 @@ fn apply_control_command(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
+    allow_loopback_hooks: bool,
 ) -> Result<(ApplyOutcome, SnapshotDelta)> {
     match cmd {
         ControllerCommand::Noop => Ok((
@@ -234,7 +237,8 @@ fn apply_control_command(
             let mut outcomes = Vec::with_capacity(cmds.len());
             let mut combined_delta = SnapshotDelta::default();
             for sub in cmds {
-                let (outcome, sub_delta) = apply_command_in_tx(tx, meta, sub)?;
+                let (outcome, sub_delta) =
+                    apply_command_in_tx(tx, meta, sub, allow_loopback_hooks)?;
                 outcomes.push(outcome);
                 combined_delta.merge(sub_delta);
             }

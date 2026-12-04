@@ -84,6 +84,7 @@ pub(super) fn apply_ops_command(
     tx: &kv::WriteTransaction<'_>,
     meta: &mut RaftMeta,
     cmd: ControllerCommand,
+    allow_loopback_hooks: bool,
 ) -> ApplyResult {
     match cmd {
         ControllerCommand::RecordOutboxEvent {
@@ -91,7 +92,7 @@ pub(super) fn apply_ops_command(
             created_at_ms,
         } => runtime::apply_record_outbox_event(tx, meta, *event, created_at_ms),
         ControllerCommand::UpsertHook { hook, audit } => {
-            catalog::apply_upsert_hook(tx, meta, *hook, *audit)
+            catalog::apply_upsert_hook(tx, meta, *hook, *audit, allow_loopback_hooks)
         }
         ControllerCommand::DeleteHook { hook_id, audit } => {
             catalog::apply_delete_hook(tx, meta, hook_id, *audit)

@@ -249,10 +249,41 @@ pub(super) fn trusts_proxy_peer(
 }
 
 pub(crate) fn secure_url(url: &url::Url, allow_loopback: bool) -> bool {
-    url.scheme() == "https"
-        || (allow_loopback
-            && url.scheme() == "http"
-            && url.host_str().is_some_and(|host| {
-                host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-            }))
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let host = raw_host
+        .trim_matches(|c| c == '[' || c == ']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty() || contracts::ssrf::is_obfuscated_numeric_host(&host) {
+        return false;
+    }
+    let is_https = url.scheme() == "https";
+    let is_http = url.scheme() == "http";
+    if !is_https && !is_http {
+        return false;
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if contracts::ssrf::is_loopback_ip(ip) {
+            return is_https || allow_loopback;
+        }
+        if !is_https {
+            return false;
+        }
+        // Reject link-local/IMDS, unspecified, multicast, broadcast, CGNAT, and mapped loopback;
+        // RFC1918 private IPs remain configurable only for explicit in-cluster K8s workload overrides
+        // (outbound HTTP fetches still enforce `SsrfSafeResolver` + `validate_external_url`).
+        return match ip {
+            IpAddr::V4(v4) => v4.is_private() || !contracts::ssrf::is_forbidden_ipv4(v4),
+            IpAddr::V6(v6) => !contracts::ssrf::is_forbidden_ipv6(v6),
+        };
+    }
+    if host == "localhost" {
+        return is_https || allow_loopback;
+    }
+    is_https
 }

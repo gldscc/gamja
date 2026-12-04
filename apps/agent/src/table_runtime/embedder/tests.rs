@@ -2,8 +2,9 @@
 use super::*;
 use std::{
     io::{Read, Write},
-    net::TcpListener,
+    net::{SocketAddr, TcpListener},
 };
+use transport::http_client::HostResolver;
 
 fn read_req(s: &mut std::net::TcpStream) -> Option<String> {
     let (mut raw, mut buf, mut end, mut clen) = (Vec::new(), [0u8; 4096], None, 0usize);
@@ -88,7 +89,7 @@ fn ssrf_guard_dns_pinning_and_secret_redaction() -> Result<()> {
     );
 
     let res = |https, lp, ips: Vec<SocketAddr>, h: &str| {
-        let r = SsrfSafeDnsResolver::with_override(lp, ips);
+        let r = SsrfSafeResolver::with_static_addrs(lp, ips);
         rt.block_on(r.resolve(h, if https { 443 } else { 80 }, https))
     };
     let ip = |s: &str, p| SocketAddr::new(s.parse().unwrap(), p);

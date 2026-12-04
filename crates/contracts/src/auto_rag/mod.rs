@@ -3,10 +3,10 @@
 //! policy bounds, incremental chunk tracking, and DLQ records.
 
 pub mod codec;
-mod ssrf;
 
 #[cfg(feature = "control")]
 use crate::events::CloudEvent;
+pub use crate::ssrf::validate_external_url as validate_embed_url;
 use crate::{
     secret::{SecretString, mask_secret},
     serde_defaults::default_true,
@@ -18,7 +18,6 @@ use crate::{
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
-pub use ssrf::validate_embed_url;
 
 /// Maximum byte length of an Auto-RAG policy or DLQ entry identifier.
 pub const MAX_AUTO_RAG_ID_BYTES: usize = 128;

@@ -191,16 +191,15 @@ fn validate_hook_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_hook_url(url: &str) -> Result<()> {
-    if url.is_empty()
-        || url.len() > 2048
-        || (!url.starts_with("https://") && !url.starts_with("http://"))
-    {
-        return Err(Error::InvalidArgument(
-            "hook url must use http:// or https:// within 2048 bytes".into(),
-        ));
-    }
-    Ok(())
+/// Validate a webhook target URL against SSRF vectors (loopback disallowed by default).
+pub fn validate_hook_url(url: &str) -> Result<()> {
+    validate_hook_url_with_loopback(url, false)
+}
+
+/// Validate a webhook target URL against SSRF vectors, permitting loopback only when
+/// `allow_loopback` is explicitly enabled for local development or mock tests.
+pub fn validate_hook_url_with_loopback(url: &str, allow_loopback: bool) -> Result<()> {
+    crate::ssrf::validate_external_url(url, allow_loopback)
 }
 
 pub use crate::secret::mask_secret;
@@ -289,11 +288,15 @@ pub struct HookConfig {
 
 impl HookConfig {
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_loopback(false)
+    }
+
+    pub fn validate_with_loopback(&self, allow_loopback: bool) -> Result<()> {
         validate_hook_id(&self.id)?;
         if self.name.is_empty() || self.name.len() > 128 {
             return Err(Error::InvalidArgument("invalid hook name".into()));
         }
-        validate_hook_url(&self.url)?;
+        validate_hook_url_with_loopback(&self.url, allow_loopback)?;
         if self.dedup_window_secs > MAX_HOOK_DEDUP_WINDOW_SECS {
             return Err(Error::InvalidArgument(
                 "hook dedup_window_secs exceeds 24h cap".into(),
@@ -349,11 +352,15 @@ pub struct HookUpsertRequest {
 
 impl HookUpsertRequest {
     pub fn validate(&self) -> Result<()> {
+        self.validate_with_loopback(false)
+    }
+
+    pub fn validate_with_loopback(&self, allow_loopback: bool) -> Result<()> {
         validate_hook_id(&self.id)?;
         if self.name.is_empty() || self.name.len() > 128 {
             return Err(Error::InvalidArgument("invalid hook name".into()));
         }
-        validate_hook_url(&self.url)?;
+        validate_hook_url_with_loopback(&self.url, allow_loopback)?;
         if let Some(secret) = &self.secret
             && (secret.expose_secret().is_empty() || secret.len() > 1024)
         {
@@ -620,5 +627,56 @@ mod tests {
         assert_eq!(typed.data["node"], json!("n1"));
         assert_eq!(typed.data["count"], json!(3));
         Ok(())
+    }
+
+    #[test]
+    fn hook_url_validation_rejects_ssrf_and_requires_opt_in_for_loopback() {
+        for bad in [
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "http://127.0.0.1:8080/hook",
+            "https://127.0.0.1/hook",
+            "https://10.0.0.1/hook",
+            "https://[::ffff:127.0.0.1]/hook",
+            "https://0x7f000001/hook",
+            "https://user:pass@example.com/hook",
+            "http://hooks.example.com/webhook",
+        ] {
+            let req = HookUpsertRequest {
+                id: "ssrf-check".into(),
+                name: "SSRF Check".into(),
+                preset: HookTargetPreset::Webhook,
+                url: bad.into(),
+                secret: None,
+                enabled: true,
+                dedup_window_secs: 0,
+                filter: HookEventFilter::default(),
+            };
+            assert!(
+                req.validate().is_err(),
+                "default validate must reject {bad}"
+            );
+            assert!(
+                validate_hook_url(bad).is_err(),
+                "validate_hook_url must reject {bad}"
+            );
+        }
+
+        let loopback_req = HookUpsertRequest {
+            id: "local-dev".into(),
+            name: "Local".into(),
+            preset: HookTargetPreset::Webhook,
+            url: "http://127.0.0.1:9999/hook".into(),
+            secret: None,
+            enabled: true,
+            dedup_window_secs: 0,
+            filter: HookEventFilter::default(),
+        };
+        assert!(loopback_req.validate().is_err());
+        assert!(loopback_req.validate_with_loopback(true).is_ok());
+        assert!(
+            validate_hook_url_with_loopback("http://169.254.169.254/latest/meta-data/", true)
+                .is_err()
+        );
     }
 }

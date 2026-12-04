@@ -158,7 +158,15 @@ impl ControllerClient {
     }
 
     pub fn upsert_hook(&self, request: &HookUpsertRequest) -> Result<HookConfig> {
-        request.validate()?;
+        self.upsert_hook_with_loopback(request, false)
+    }
+
+    pub fn upsert_hook_with_loopback(
+        &self,
+        request: &HookUpsertRequest,
+        allow_loopback: bool,
+    ) -> Result<HookConfig> {
+        request.validate_with_loopback(allow_loopback)?;
         self.post_json("/v1/ctrl/hooks/upsert", request, None)
     }
 
