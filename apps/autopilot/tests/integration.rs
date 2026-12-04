@@ -678,7 +678,11 @@ POST /v1/autopilot/decide | 200 | {"subject":"node-03","kind":"io.gamja.node_deg
     ] {
         assert!(
             be.execute_tier1(&act).await.unwrap()["applied"] == true
-                && sa.execute_tier1(&act).await.unwrap()["recorded_standalone"] == true
+                && sa
+                    .execute_tier1(&act)
+                    .await
+                    .unwrap_err()
+                    .contains("controller endpoint not configured")
         );
     }
     for act in [
@@ -694,9 +698,27 @@ POST /v1/autopilot/decide | 200 | {"subject":"node-03","kind":"io.gamja.node_deg
     ] {
         assert!(
             be.execute_tier2_approved(&act).await.unwrap()["executed"] == true
-                && sa.execute_tier2_approved(&act).await.unwrap()["recorded_approval"] == true
+                && sa
+                    .execute_tier2_approved(&act)
+                    .await
+                    .unwrap_err()
+                    .contains("controller endpoint not configured")
         );
     }
+    assert!(
+        be.execute_tier2_approved(&Tier2Action::UpgradeCommit {
+            target_version: "2.0.0".into(),
+            reason: "t".into(),
+        })
+        .await
+        .unwrap_err()
+        .contains("is not supported for automated controller execution")
+    );
+    assert!(
+        sa.snapshot_metadata()
+            .unwrap_err()
+            .contains("controller endpoint not configured")
+    );
     assert!(
         st.s.lock().unwrap().scrub_limits.len() == 1
             && st.s.lock().unwrap().throttle_limits.len() == 1
@@ -727,6 +749,19 @@ async fn headless_subscriber_approvals_maintenance_and_conversational_ops() -> R
     .await?;
     let (api, ops) = (node.http_addr(), node.metrics_addr().unwrap());
 
+    // Pre-existing historical anomaly (seq=2) must be skipped by tail-init on startup.
+    let (_, initial_rx) =
+        api_raw(api, Method::GET, "/v1/autopilot/prescriptions", None, None).await;
+    assert_eq!(j(&initial_rx)["total"], 0);
+
+    // Newly arriving anomaly after startup is ingested by the live subscriber.
+    st.push_evt(
+        3,
+        "io.gamja.disk.io_slow",
+        "node-01",
+        EventSeverity::Critical,
+        j(r#"{"cluster":"prod-kr","zone":"az-a","summary":"nvme0 p99 > 350ms"}"#),
+    );
     poll(api, "/v1/autopilot/prescriptions", |v| {
         (v["total"].as_u64().unwrap_or(0) >= 1).then_some(())
     })
@@ -830,6 +865,17 @@ async fn keyless_two_plane_and_ransomware_shield_e2e() -> Result<()> {
     .await?;
     let api = node.http_addr();
 
+    // Pre-existing historical anomaly (seq=2) is skipped by tail-init; push a new anomaly after startup.
+    let (_, initial_rx) =
+        api_raw(api, Method::GET, "/v1/autopilot/prescriptions", None, None).await;
+    assert_eq!(j(&initial_rx)["total"], 0);
+    st.push_evt(
+        3,
+        "io.gamja.disk.io_slow",
+        "node-01",
+        EventSeverity::Critical,
+        j(r#"{"cluster":"prod-kr","zone":"az-a","summary":"nvme0 p99 > 350ms"}"#),
+    );
     assert_eq!(
         poll(api, "/v1/autopilot/prescriptions", |v| (v["total"]
             .as_u64()
@@ -840,14 +886,14 @@ async fn keyless_two_plane_and_ransomware_shield_e2e() -> Result<()> {
         "executed"
     );
     st.push_evt(
-        3,
+        4,
         "io.gamja.node.heartbeat",
         "node-02",
         EventSeverity::Info,
         j(r#"{"summary":"hb"}"#),
     );
     st.push_evt(
-        4,
+        5,
         "io.gamja.scrub.lag",
         "node-02",
         EventSeverity::Warning,
@@ -891,7 +937,7 @@ async fn keyless_two_plane_and_ransomware_shield_e2e() -> Result<()> {
     );
     assert!(rw.has_ransomware_signal() && !non_rw.has_ransomware_signal());
     st.s.lock().unwrap().outbox.push(OutboxEventRecord {
-        seq: 5,
+        seq: 6,
         created_at_ms: now_ms(),
         event: rw.to_cloud_event("evt-rw", "gamja-gw-s3/n1").unwrap(),
     });
@@ -913,7 +959,7 @@ async fn keyless_two_plane_and_ransomware_shield_e2e() -> Result<()> {
     );
 
     st.s.lock().unwrap().outbox.push(OutboxEventRecord {
-        seq: 6,
+        seq: 7,
         created_at_ms: now_ms(),
         event: non_rw
             .to_cloud_event("evt-non-rw", "gamja-gw-s3/n2")

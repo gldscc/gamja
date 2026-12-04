@@ -2,9 +2,8 @@
 
 use super::{
     ActionCommand, CommandContext, MaintenanceCheck, dispatch_command,
-    promote::resolve_promote_term_request, tier1_applied_response, tier1_standalone_response,
+    promote::resolve_promote_term_request, tier1_applied_response,
 };
-use crate::backend::shield::{quarantine_principal_blocking, seal_worm_snapshot_blocking};
 use autopilot::Tier1Action;
 use contracts::controller::AdminOpKind;
 
@@ -75,13 +74,11 @@ impl ActionCommand for AdjustScrubIopsCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
+        let ctrl = ctx.require_controller(self.action_name())?;
         let fields = serde_json::json!({
             "node_id": self.node_id,
             "iops_limit": self.iops_limit,
         });
-        let Some(ctrl) = ctx.controller() else {
-            return Ok(tier1_standalone_response(self.action_name(), fields));
-        };
         let digest = format!(
             "tier1:adjust_scrub_iops:{}:{}",
             self.node_id, self.iops_limit
@@ -110,13 +107,11 @@ impl ActionCommand for SetRebalanceThrottleCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
+        let ctrl = ctx.require_controller(self.action_name())?;
         let fields = serde_json::json!({
             "target": self.target,
             "mbps": self.mbps,
         });
-        let Some(ctrl) = ctx.controller() else {
-            return Ok(tier1_standalone_response(self.action_name(), fields));
-        };
         let digest = format!("tier1:set_rebalance_throttle:{}:{}", self.target, self.mbps);
         let op = AdminOpKind::SetRebalanceThrottle {
             target: self.target.to_owned(),
@@ -142,15 +137,7 @@ impl ActionCommand for PromoteHealthyStandbyCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        let Some(ctrl) = ctx.controller() else {
-            return Ok(tier1_standalone_response(
-                self.action_name(),
-                serde_json::json!({
-                    "group_id": self.group_id,
-                    "standby_replica_id": self.standby_replica_id,
-                }),
-            ));
-        };
+        let ctrl = ctx.require_controller(self.action_name())?;
         let snap = ctrl.cluster_snapshot()?;
         let (target_node_id, request) =
             resolve_promote_term_request(&snap, self.group_id, self.standby_replica_id, false)?;
@@ -182,7 +169,8 @@ impl ActionCommand for AcknowledgeResolvedAlertCommand<'_> {
         "AcknowledgeResolvedAlert"
     }
 
-    fn execute(&self, _ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
+    fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
+        let _ctrl = ctx.require_controller(self.action_name())?;
         Ok(serde_json::json!({
             "acknowledged": true,
             "incident_id": self.incident_id,
@@ -205,10 +193,8 @@ impl ActionCommand for SealWormSnapshotCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        match ctx.controller() {
-            Some(ctrl) => ctrl.seal_worm_snapshot(self.action),
-            None => seal_worm_snapshot_blocking(None, self.action),
-        }
+        let ctrl = ctx.require_controller(self.action_name())?;
+        ctrl.seal_worm_snapshot(self.action)
     }
 }
 
@@ -226,9 +212,7 @@ impl ActionCommand for QuarantinePrincipalCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        match ctx.controller() {
-            Some(ctrl) => ctrl.quarantine_principal(self.action),
-            None => quarantine_principal_blocking(None, self.action),
-        }
+        let ctrl = ctx.require_controller(self.action_name())?;
+        ctrl.quarantine_principal(self.action)
     }
 }

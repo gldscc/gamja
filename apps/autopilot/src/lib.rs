@@ -165,7 +165,7 @@ impl AutopilotNode {
         };
 
         let subscriber =
-            EventSubscriberHandle::start(controller, Arc::clone(&service), poll_interval);
+            EventSubscriberHandle::start(controller, Arc::clone(&service), poll_interval).await;
         service.metrics().set_ready(true);
 
         Ok(Self {

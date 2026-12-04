@@ -15,11 +15,9 @@ pub(super) fn snapshot_metadata(
     controller: Option<&ControllerClient>,
 ) -> Result<serde_json::Value, String> {
     let Some(ctrl) = controller else {
-        return Ok(serde_json::json!({
-            "mode": "standalone_headless",
-            "controller_connected": false,
-            "in_flight_maintenance": [],
-        }));
+        return Err(
+            "controller endpoint not configured: cannot capture cluster snapshot".to_owned(),
+        );
     };
     let snap = ctrl.cluster_snapshot().map_err(|e| e.to_string())?;
     let maint = collect_in_flight_maintenance(&snap);

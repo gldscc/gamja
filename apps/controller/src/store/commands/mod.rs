@@ -113,7 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_registry_exhaustively_covers_all_49_variants_and_wire_tags() {
+    fn metadata_registry_exhaustively_covers_all_50_variants_and_wire_tags() {
         let audit = r#"{"timestamp_ms":1700000000000,"actor":"admin","actor_role":"cli_admin","action":"a","target":"t","confirmation_digest":null,"outcome":"ok","detail":"d"}"#;
         let id16 = "01010101010101010101010101010101";
         let arr16 = "[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]";
@@ -179,8 +179,9 @@ mod tests {
             format!(
                 r#"{{"cmd":"flip_partition_directory","table_id":42,"expected_epoch":1,"directory":{dir}}}"#
             ),
-            // Ops (13)
+            // Ops (14)
             format!(r#"{{"cmd":"record_outbox_event","event":{cloud_evt},"created_at_ms":1}}"#),
+            r#"{"cmd":"set_outbox_dispatch_cursor","seq":1}"#.into(),
             format!(
                 r#"{{"cmd":"upsert_hook","hook":{{"id":"h1","name":"n","url":"https://example.com/hook"}},"audit":{audit}}}"#
             ),
@@ -254,7 +255,7 @@ mod tests {
             ),
         ];
 
-        assert_eq!(ControllerCommand::METADATA.len(), 49);
+        assert_eq!(ControllerCommand::METADATA.len(), 50);
         assert_eq!(all_raw_commands.len(), ControllerCommand::METADATA.len());
 
         let mut seen_names = HashSet::new();
@@ -298,12 +299,12 @@ mod tests {
             }
         }
 
-        // Verify exact 1-to-1 match between METADATA table and our 49 parsed variants.
+        // Verify exact 1-to-1 match between METADATA table and our 50 parsed variants.
         let metadata_names: HashSet<&str> = ControllerCommand::METADATA
             .iter()
             .map(|m| m.cmd_name)
             .collect();
-        assert_eq!(metadata_names.len(), 49);
+        assert_eq!(metadata_names.len(), 50);
         assert_eq!(seen_names, metadata_names);
         assert!(CommandDomain::ALL.iter().all(|d| seen_domains.contains(d)));
         assert_eq!(ControllerCommand::metadata_by_name("unknown_cmd"), None);

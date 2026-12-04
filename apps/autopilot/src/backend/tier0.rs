@@ -10,7 +10,10 @@ pub(super) fn execute_tier0_blocking(
     tool: &Tier0Tool,
 ) -> Result<serde_json::Value, String> {
     let Some(ctrl) = controller else {
-        return Ok(standalone_tier0_fallback(tool));
+        return Err(format!(
+            "controller endpoint not configured: cannot execute Tier-0 tool '{}'",
+            tool.name()
+        ));
     };
 
     match tool {
@@ -223,23 +226,4 @@ fn list_log_metadata(
         })
         .collect();
     Ok(serde_json::json!({ "events": events }))
-}
-
-fn standalone_tier0_fallback(tool: &Tier0Tool) -> serde_json::Value {
-    match tool {
-        Tier0Tool::GetClusterHealth => serde_json::json!({
-            "mode": "standalone_headless",
-            "controller_connected": false,
-            "agents_count": 0,
-            "in_flight_maintenance": [],
-        }),
-        Tier0Tool::GetNodeMetrics { .. } => serde_json::json!({ "nodes": [] }),
-        Tier0Tool::GetScrubStatus { .. } => serde_json::json!({ "scrub": [] }),
-        Tier0Tool::ExplainPlacement { key_or_group } => serde_json::json!({
-            "query": key_or_group,
-            "erasure_status": null,
-            "matching_groups": [],
-        }),
-        Tier0Tool::ListLogMetadata { .. } => serde_json::json!({ "events": [] }),
-    }
 }

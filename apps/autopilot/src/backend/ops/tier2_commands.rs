@@ -3,9 +3,8 @@
 use super::{
     ActionCommand, CommandContext, dispatch_command,
     promote::{parse_erasure_policy, resolve_promote_term_request},
-    tier2_executed_response, tier2_standalone_response,
+    tier2_executed_response,
 };
-use crate::backend::shield::restore_worm_snapshot_blocking;
 use autopilot::{Tier2Action, now_ms};
 use contracts::{
     agent::{NodeState, NodeStateRequest},
@@ -36,25 +35,20 @@ pub(super) fn dispatch_tier2_action(
         Tier2Action::DrainRack { rack_id, reason } => {
             dispatch_command(&DrainRackCommand { rack_id, reason }, ctx)
         }
-        Tier2Action::ChangeErasurePolicy {
-            target,
-            policy,
-            reason,
-        } => dispatch_command(
-            &ChangeErasurePolicyCommand {
-                target,
-                policy,
-                reason,
-            },
-            ctx,
-        ),
+        Tier2Action::ChangeErasurePolicy { target, policy, .. } => {
+            dispatch_command(&ChangeErasurePolicyCommand { target, policy }, ctx)
+        }
         Tier2Action::RestoreWormSnapshot { .. } => {
             dispatch_command(&RestoreWormSnapshotCommand { action }, ctx)
         }
         Tier2Action::DeleteBucketOrVolume { .. }
         | Tier2Action::UpgradeCommit { .. }
         | Tier2Action::UnrecognizedAction { .. } => {
-            dispatch_command(&RecordedApprovalCommand { action }, ctx)
+            let _ctrl = ctx.require_controller(action.name())?;
+            Err(format!(
+                "Tier2Action::{} is not supported for automated controller execution",
+                action.name()
+            ))
         }
     }
 }
@@ -70,15 +64,7 @@ impl ActionCommand for DecommissionNodeCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        let Some(ctrl) = ctx.controller() else {
-            return Ok(tier2_standalone_response(
-                self.action_name(),
-                serde_json::json!({
-                    "node_id": self.node_id,
-                    "reason": self.reason,
-                }),
-            ));
-        };
+        let ctrl = ctx.require_controller(self.action_name())?;
         let digest = format!("tier2:decommission:{}", self.node_id);
         let op = AdminOpKind::SetNodeState {
             target_node_id: self.node_id.to_owned(),
@@ -109,16 +95,7 @@ impl ActionCommand for ForceFailoverCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        let Some(ctrl) = ctx.controller() else {
-            return Ok(tier2_standalone_response(
-                self.action_name(),
-                serde_json::json!({
-                    "group_id": self.group_id,
-                    "target_replica_id": self.target_replica_id,
-                    "reason": self.reason,
-                }),
-            ));
-        };
+        let ctrl = ctx.require_controller(self.action_name())?;
         let snap = ctrl.cluster_snapshot()?;
         let (target_node_id, request) =
             resolve_promote_term_request(&snap, self.group_id, self.target_replica_id, true)?;
@@ -153,13 +130,11 @@ impl ActionCommand for DrainRackCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
+        let ctrl = ctx.require_controller(self.action_name())?;
         let fields = serde_json::json!({
             "rack_id": self.rack_id,
             "reason": self.reason,
         });
-        let Some(ctrl) = ctx.controller() else {
-            return Ok(tier2_standalone_response(self.action_name(), fields));
-        };
         let digest = format!("tier2:drain_rack:{}", self.rack_id);
         let op = AdminOpKind::DrainRack {
             rack_id: self.rack_id.to_owned(),
@@ -178,7 +153,6 @@ impl ActionCommand for DrainRackCommand<'_> {
 struct ChangeErasurePolicyCommand<'a> {
     target: &'a str,
     policy: &'a str,
-    reason: &'a str,
 }
 
 impl ActionCommand for ChangeErasurePolicyCommand<'_> {
@@ -187,16 +161,7 @@ impl ActionCommand for ChangeErasurePolicyCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        let Some(ctrl) = ctx.controller() else {
-            return Ok(tier2_standalone_response(
-                self.action_name(),
-                serde_json::json!({
-                    "target": self.target,
-                    "policy": self.policy,
-                    "reason": self.reason,
-                }),
-            ));
-        };
+        let ctrl = ctx.require_controller(self.action_name())?;
         let record = PlacementPolicyRecord {
             policy_id: self.target.to_owned(),
             erasure_policy: parse_erasure_policy(self.policy),
@@ -226,29 +191,7 @@ impl ActionCommand for RestoreWormSnapshotCommand<'_> {
     }
 
     fn execute(&self, ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        match ctx.controller() {
-            Some(ctrl) => ctrl.restore_worm_snapshot(self.action),
-            None => restore_worm_snapshot_blocking(None, self.action),
-        }
-    }
-}
-
-struct RecordedApprovalCommand<'a> {
-    action: &'a Tier2Action,
-}
-
-impl ActionCommand for RecordedApprovalCommand<'_> {
-    fn action_name(&self) -> &str {
-        self.action.name()
-    }
-
-    fn execute(&self, _ctx: &CommandContext<'_>) -> Result<serde_json::Value, String> {
-        Ok(tier2_standalone_response(
-            self.action_name(),
-            serde_json::json!({
-                "blast_radius": self.action.blast_radius(),
-                "rollback_hint": self.action.rollback_hint(),
-            }),
-        ))
+        let ctrl = ctx.require_controller(self.action_name())?;
+        ctrl.restore_worm_snapshot(self.action)
     }
 }

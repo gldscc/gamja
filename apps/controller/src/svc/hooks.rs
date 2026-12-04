@@ -180,15 +180,19 @@ impl ControllerHooks {
         for rec in records {
             let rec = rec.borrow();
             if let Some(hook_id) = target_hook_id {
-                if let Ok(report) = self.engine.send_test_event(hook_id, &rec.event).await
-                    && let Some(entry) = report.dlq_entry
-                {
-                    let _ = persist_dlq_entry(consensus, entry).await;
+                let report = self.engine.send_test_event(hook_id, &rec.event).await?;
+                if let Some(entry) = report.dlq_entry {
+                    persist_dlq_entry(consensus, entry)
+                        .await
+                        .map_err(after_delivery)?;
                 }
-            } else if let Ok(reports) = self.engine.dispatch_event(&rec.event).await {
+            } else {
+                let reports = self.engine.dispatch_event(&rec.event).await?;
                 for report in reports {
                     if let Some(entry) = report.dlq_entry {
-                        let _ = persist_dlq_entry(consensus, entry).await;
+                        persist_dlq_entry(consensus, entry)
+                            .await
+                            .map_err(after_delivery)?;
                     }
                 }
             }
@@ -197,28 +201,161 @@ impl ControllerHooks {
     }
 }
 
-async fn run_outbox_dispatch_loop<F, Fut>(
+const OUTBOX_DISPATCH_BATCH_LIMIT: usize = 64;
+const OUTBOX_CATCHUP_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+trait OutboxDispatchDriver {
+    fn can_dispatch(&self) -> bool;
+    fn current_cursor(&self) -> u64;
+    fn list_after(&self, cursor: u64, limit: usize) -> Result<Vec<Arc<OutboxEventRecord>>>;
+    fn dispatch_record(
+        &self,
+        record: Arc<OutboxEventRecord>,
+    ) -> impl Future<Output = Result<()>> + Send;
+    fn advance_cursor(&self, seq: u64) -> impl Future<Output = Result<()>> + Send;
+}
+
+struct ConsensusOutboxDriver {
+    consensus: Arc<ConsensusEngine>,
+}
+
+impl OutboxDispatchDriver for ConsensusOutboxDriver {
+    fn can_dispatch(&self) -> bool {
+        self.consensus.is_leader()
+            && self.consensus.has_active_quorum()
+            && self.consensus.store().has_enabled_hooks()
+    }
+
+    fn current_cursor(&self) -> u64 {
+        self.consensus.store().outbox_dispatch_cursor()
+    }
+
+    fn list_after(&self, cursor: u64, limit: usize) -> Result<Vec<Arc<OutboxEventRecord>>> {
+        self.consensus.store().list_outbox_events(cursor, limit)
+    }
+
+    async fn dispatch_record(&self, record: Arc<OutboxEventRecord>) -> Result<()> {
+        self.consensus
+            .ephemeral()
+            .hooks()
+            .dispatch_outbox_records(&self.consensus, &[record], None)
+            .await
+    }
+
+    async fn advance_cursor(&self, seq: u64) -> Result<()> {
+        persist_outbox_dispatch_cursor(&self.consensus, seq)
+            .await
+            .map_err(Into::into)
+    }
+}
+
+async fn drain_outbox_catchup<D: OutboxDispatchDriver>(driver: &D, signal: &ShutdownSignal) {
+    if signal.is_stopped() || !driver.can_dispatch() {
+        return;
+    }
+    let mut cursor = driver.current_cursor();
+    loop {
+        if signal.is_stopped() || !driver.can_dispatch() {
+            break;
+        }
+        let batch = match driver.list_after(cursor, OUTBOX_DISPATCH_BATCH_LIMIT) {
+            Ok(records) => records,
+            Err(err) => {
+                model::log::warn(
+                    "gamja-controller",
+                    "failed to read outbox events for catch-up dispatch",
+                    &[
+                        model::log::Field::u64("cursor", cursor),
+                        model::log::Field::display("error", &err),
+                    ],
+                );
+                break;
+            }
+        };
+        if batch.is_empty() {
+            break;
+        }
+        let batch_len = batch.len();
+        for record in batch {
+            if signal.is_stopped() || !driver.can_dispatch() {
+                return;
+            }
+            let seq = record.seq;
+            let dispatch_res = tokio::select! {
+                biased;
+                _ = signal.wait_shutdown_async() => return,
+                res = driver.dispatch_record(record) => res,
+            };
+            if let Err(err) = dispatch_res {
+                model::log::warn(
+                    "gamja-controller",
+                    "outbox webhook dispatch failed; preserving cursor for retry",
+                    &[
+                        model::log::Field::u64("seq", seq),
+                        model::log::Field::u64("cursor", cursor),
+                        model::log::Field::display("error", &err),
+                    ],
+                );
+                return;
+            }
+            let cursor_res = tokio::select! {
+                biased;
+                _ = signal.wait_shutdown_async() => return,
+                res = driver.advance_cursor(seq) => res,
+            };
+            if let Err(err) = cursor_res {
+                model::log::warn(
+                    "gamja-controller",
+                    "failed to persist outbox_dispatch_cursor; will retry",
+                    &[
+                        model::log::Field::u64("seq", seq),
+                        model::log::Field::display("error", &err),
+                    ],
+                );
+                return;
+            }
+            cursor = seq;
+        }
+        if batch_len < OUTBOX_DISPATCH_BATCH_LIMIT {
+            break;
+        }
+    }
+}
+
+async fn run_outbox_dispatch_loop<D: OutboxDispatchDriver>(
     rx: &mut tokio::sync::broadcast::Receiver<OutboxEventRecord>,
     signal: &ShutdownSignal,
-    mut on_record: F,
-) where
-    F: FnMut(OutboxEventRecord) -> Fut,
-    Fut: Future<Output = ()>,
-{
+    catchup_interval: Duration,
+    driver: &D,
+) {
+    drain_outbox_catchup(driver, signal).await;
+
+    let mut tick = tokio::time::interval(catchup_interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let _ = tick.tick().await;
+
     while !signal.is_stopped() {
         tokio::select! {
             biased;
             _ = signal.wait_shutdown_async() => break,
             recv = rx.recv() => match recv {
                 Ok(record) => {
-                    tokio::select! {
-                        biased;
-                        _ = signal.wait_shutdown_async() => break,
-                        _ = on_record(record) => {}
+                    if record.seq > driver.current_cursor() {
+                        drain_outbox_catchup(driver, signal).await;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    model::log::warn(
+                        "gamja-controller",
+                        "outbox broadcast receiver lagged; running durable catch-up drain",
+                        &[model::log::Field::u64("skipped", skipped)],
+                    );
+                    drain_outbox_catchup(driver, signal).await;
+                }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            },
+            _ = tick.tick() => {
+                drain_outbox_catchup(driver, signal).await;
             }
         }
     }
@@ -231,21 +368,10 @@ pub fn start_outbox_dispatcher(
 ) -> Result<SupervisedWorker> {
     let node_id = consensus.config().node_id.clone();
     let mut rx = consensus.store().subscribe_outbox();
+    let driver = ConsensusOutboxDriver { consensus };
     SupervisedWorker::spawn(format!("gamja-ctrl-hooks-{node_id}"), move |signal| {
         runtime.block_on(async move {
-            run_outbox_dispatch_loop(&mut rx, &signal, |record| {
-                let consensus = consensus.clone();
-                async move {
-                    if consensus.is_leader() && consensus.has_active_quorum() {
-                        let _ = consensus
-                            .ephemeral()
-                            .hooks()
-                            .dispatch_outbox_records(&consensus, &[record], None)
-                            .await;
-                    }
-                }
-            })
-            .await;
+            run_outbox_dispatch_loop(&mut rx, &signal, OUTBOX_CATCHUP_POLL_INTERVAL, &driver).await;
         });
         Ok(())
     })
@@ -256,6 +382,20 @@ pub fn start_outbox_dispatcher(
 /// client would replay: that would deliver the event a second time.
 fn after_delivery(err: ProposeError) -> Error {
     err.after_external_effect().into()
+}
+
+async fn persist_outbox_dispatch_cursor(
+    consensus: &Arc<ConsensusEngine>,
+    seq: u64,
+) -> std::result::Result<(), ProposeError> {
+    let consensus = consensus.clone();
+    tokio::task::spawn_blocking(move || {
+        let outcome = consensus.propose(ControllerCommand::SetOutboxDispatchCursor { seq })?;
+        let _ = outcome.into_result()?;
+        Ok(())
+    })
+    .await
+    .map_err(|_| Error::OutcomeUnknown("outbox cursor persist worker failed".into()))?
 }
 
 async fn persist_dlq_entry(
@@ -316,14 +456,148 @@ mod tests {
         }
     }
 
+    fn make_test_outbox_event(seq: u64) -> OutboxEventRecord {
+        let event = CloudEvent::new(
+            format!("evt-{seq}"),
+            "ctrl",
+            "io.gamja.test",
+            seq,
+            "subj",
+            EventSeverity::Info,
+            serde_json::json!({ "seq": seq }),
+        );
+        OutboxEventRecord {
+            seq,
+            created_at_ms: seq,
+            event,
+        }
+    }
+
+    struct HangingDriver {
+        records: Vec<Arc<OutboxEventRecord>>,
+        entered_tx: parking_lot::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl OutboxDispatchDriver for HangingDriver {
+        fn can_dispatch(&self) -> bool {
+            true
+        }
+
+        fn current_cursor(&self) -> u64 {
+            0
+        }
+
+        fn list_after(&self, cursor: u64, limit: usize) -> Result<Vec<Arc<OutboxEventRecord>>> {
+            Ok(self
+                .records
+                .iter()
+                .filter(|r| r.seq > cursor)
+                .take(limit)
+                .cloned()
+                .collect())
+        }
+
+        async fn dispatch_record(&self, _record: Arc<OutboxEventRecord>) -> Result<()> {
+            if let Some(tx) = self.entered_tx.lock().take() {
+                let _ = tx.send(());
+            }
+            std::future::pending::<Result<()>>().await
+        }
+
+        async fn advance_cursor(&self, _seq: u64) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    struct StoreBackedDriver {
+        store: Arc<ControllerStore>,
+        term: contracts::replication::AuthorityTerm,
+        leader: std::sync::atomic::AtomicBool,
+        fail_on_seq: parking_lot::Mutex<Option<u64>>,
+        dispatched: parking_lot::Mutex<Vec<u64>>,
+        notify: tokio::sync::Notify,
+    }
+
+    impl StoreBackedDriver {
+        fn new(store: Arc<ControllerStore>, leader: bool) -> Self {
+            Self {
+                store,
+                term: contracts::replication::AuthorityTerm(1),
+                leader: std::sync::atomic::AtomicBool::new(leader),
+                fail_on_seq: parking_lot::Mutex::new(None),
+                dispatched: parking_lot::Mutex::new(Vec::new()),
+                notify: tokio::sync::Notify::new(),
+            }
+        }
+
+        fn set_leader(&self, is_leader: bool) {
+            self.leader
+                .store(is_leader, std::sync::atomic::Ordering::Release);
+        }
+
+        fn dispatched_seqs(&self) -> Vec<u64> {
+            self.dispatched.lock().clone()
+        }
+    }
+
+    impl OutboxDispatchDriver for StoreBackedDriver {
+        fn can_dispatch(&self) -> bool {
+            self.leader.load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn current_cursor(&self) -> u64 {
+            self.store.outbox_dispatch_cursor()
+        }
+
+        fn list_after(&self, cursor: u64, limit: usize) -> Result<Vec<Arc<OutboxEventRecord>>> {
+            self.store.list_outbox_events(cursor, limit)
+        }
+
+        async fn dispatch_record(&self, record: Arc<OutboxEventRecord>) -> Result<()> {
+            if self.fail_on_seq.lock().as_ref() == Some(&record.seq) {
+                return Err(Error::OutcomeUnknown(
+                    "injected persist_dlq_entry failure".into(),
+                ));
+            }
+            self.dispatched.lock().push(record.seq);
+            Ok(())
+        }
+
+        async fn advance_cursor(&self, seq: u64) -> Result<()> {
+            let batch = self.store.stage_leader_batch(
+                self.term,
+                &ControllerCommand::SetOutboxDispatchCursor { seq },
+            )?;
+            let _ = self.store.apply_committed_up_to(batch.last_order())?;
+            self.notify.notify_waiters();
+            Ok(())
+        }
+    }
+
+    fn commit_store_cmd(store: &ControllerStore, cmd: &ControllerCommand) {
+        let batch = store
+            .stage_leader_batch(contracts::replication::AuthorityTerm(1), cmd)
+            .unwrap();
+        let outcomes = store.apply_committed_up_to(batch.last_order()).unwrap();
+        assert!(matches!(
+            outcomes[0].1,
+            crate::store::ApplyOutcome::Ok { .. }
+        ));
+    }
+
     #[tokio::test]
     async fn outbox_dispatch_loop_exits_immediately_on_shutdown_and_cancels_inflight() {
-        // 1. Idle receiver exits immediately on ShutdownSignal without 250ms timeout polling.
+        // 1. Idle receiver exits immediately on ShutdownSignal without timeout polling.
         let (_tx, mut rx) = tokio::sync::broadcast::channel::<OutboxEventRecord>(4);
         let signal = ShutdownSignal::new();
         let signal_task = signal.clone();
+        let idle_driver = HangingDriver {
+            records: Vec::new(),
+            entered_tx: parking_lot::Mutex::new(None),
+        };
         let task = tokio::spawn(async move {
-            run_outbox_dispatch_loop(&mut rx, &signal_task, |_| async {}).await;
+            run_outbox_dispatch_loop(&mut rx, &signal_task, Duration::from_secs(60), &idle_driver)
+                .await;
         });
         tokio::task::yield_now().await;
         let t0 = std::time::Instant::now();
@@ -335,39 +609,165 @@ mod tests {
         let (tx2, mut rx2) = tokio::sync::broadcast::channel::<OutboxEventRecord>(4);
         let signal2 = ShutdownSignal::new();
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let mut entered_tx = Some(entered_tx);
+        let rec = make_test_outbox_event(1);
+        let hang_driver = HangingDriver {
+            records: vec![Arc::new(rec.clone())],
+            entered_tx: parking_lot::Mutex::new(Some(entered_tx)),
+        };
         let signal2_task = signal2.clone();
         let task2 = tokio::spawn(async move {
-            run_outbox_dispatch_loop(&mut rx2, &signal2_task, move |_| {
-                let tx = entered_tx.take();
-                async move {
-                    if let Some(tx) = tx {
-                        let _ = tx.send(());
-                    }
-                    std::future::pending::<()>().await;
-                }
-            })
+            run_outbox_dispatch_loop(
+                &mut rx2,
+                &signal2_task,
+                Duration::from_secs(60),
+                &hang_driver,
+            )
             .await;
         });
-        let event = CloudEvent::new(
-            "evt-1",
-            "ctrl",
-            "io.gamja.test",
-            1,
-            "subj",
-            EventSeverity::Info,
-            serde_json::json!({}),
-        );
-        tx2.send(OutboxEventRecord {
-            seq: 1,
-            created_at_ms: 1,
-            event,
-        })
-        .unwrap();
+        let _ = tx2.send(rec);
         entered_rx.await.unwrap();
         let t1 = std::time::Instant::now();
         signal2.notify_shutdown();
         task2.await.unwrap();
         assert!(t1.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn outbox_dispatcher_catches_up_after_broadcast_lag_without_dropping_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let gid = contracts::replication::ReplicaGroupId([1; 16]);
+        let rid = contracts::replication::ReplicaId([2; 16]);
+        let store = Arc::new(ControllerStore::open(dir.path(), gid, rid).unwrap());
+        let (lag_tx, mut lag_rx) = tokio::sync::broadcast::channel::<OutboxEventRecord>(2);
+
+        // Commit 8 outbox events and overflow the capacity-2 broadcast channel so `lag_rx` sees `Lagged`.
+        for i in 1..=8u64 {
+            let rec = make_test_outbox_event(i);
+            commit_store_cmd(
+                &store,
+                &ControllerCommand::RecordOutboxEvent {
+                    event: Box::new(rec.event.clone()),
+                    created_at_ms: i,
+                },
+            );
+            let _ = lag_tx.send(rec);
+        }
+
+        // Start as non-leader so initial catch-up does not run yet; force `RecvError::Lagged` path.
+        let driver = Arc::new(StoreBackedDriver::new(Arc::clone(&store), false));
+        let signal = ShutdownSignal::new();
+        let signal_task = signal.clone();
+        let driver_task = Arc::clone(&driver);
+        let task = tokio::spawn(async move {
+            run_outbox_dispatch_loop(
+                &mut lag_rx,
+                &signal_task,
+                Duration::from_secs(60),
+                driver_task.as_ref(),
+            )
+            .await;
+        });
+
+        // Promote to leader and push one more event while `lag_rx` is lagged.
+        driver.set_leader(true);
+        let rec9 = make_test_outbox_event(9);
+        commit_store_cmd(
+            &store,
+            &ControllerCommand::RecordOutboxEvent {
+                event: Box::new(rec9.event.clone()),
+                created_at_ms: 9,
+            },
+        );
+        let _ = lag_tx.send(rec9);
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while store.outbox_dispatch_cursor() < 9 {
+                driver.notify.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        signal.notify_shutdown();
+        task.await.unwrap();
+
+        assert_eq!(driver.dispatched_seqs(), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(store.outbox_dispatch_cursor(), 9);
+    }
+
+    #[tokio::test]
+    async fn outbox_dispatcher_resumes_from_persisted_cursor_after_failover_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let gid = contracts::replication::ReplicaGroupId([3; 16]);
+        let rid = contracts::replication::ReplicaId([4; 16]);
+
+        {
+            let store = Arc::new(ControllerStore::open(dir.path(), gid, rid).unwrap());
+            for i in 1..=5u64 {
+                let rec = make_test_outbox_event(i);
+                commit_store_cmd(
+                    &store,
+                    &ControllerCommand::RecordOutboxEvent {
+                        event: Box::new(rec.event),
+                        created_at_ms: i,
+                    },
+                );
+            }
+
+            // Inject a dispatch / DLQ persistence failure on seq=3: cursor must stop at 2.
+            let driver = StoreBackedDriver::new(Arc::clone(&store), true);
+            *driver.fail_on_seq.lock() = Some(3);
+            let signal = ShutdownSignal::new();
+            drain_outbox_catchup(&driver, &signal).await;
+            assert_eq!(driver.dispatched_seqs(), vec![1, 2]);
+            assert_eq!(store.outbox_dispatch_cursor(), 2);
+
+            // Monotonicity check: lower cursor proposal must never move cursor backward.
+            commit_store_cmd(
+                &store,
+                &ControllerCommand::SetOutboxDispatchCursor { seq: 1 },
+            );
+            assert_eq!(store.outbox_dispatch_cursor(), 2);
+        }
+
+        // Reopen store from disk (restart / new leader failover) and verify cursor persisted at 2.
+        let reopened = Arc::new(ControllerStore::open(dir.path(), gid, rid).unwrap());
+        assert_eq!(reopened.outbox_dispatch_cursor(), 2);
+
+        let mut rx = reopened.subscribe_outbox();
+        let driver = Arc::new(StoreBackedDriver::new(Arc::clone(&reopened), false));
+        let signal = ShutdownSignal::new();
+        let signal_task = signal.clone();
+        let driver_task = Arc::clone(&driver);
+        let task = tokio::spawn(async move {
+            run_outbox_dispatch_loop(
+                &mut rx,
+                &signal_task,
+                Duration::from_millis(15),
+                driver_task.as_ref(),
+            )
+            .await;
+        });
+
+        // While follower, zero events are dispatched.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(driver.dispatched_seqs().is_empty());
+        assert_eq!(reopened.outbox_dispatch_cursor(), 2);
+
+        // Simulate leader transition: periodic catch-up drains 3..=5 without replaying 1..=2.
+        driver.set_leader(true);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while reopened.outbox_dispatch_cursor() < 5 {
+                driver.notify.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        signal.notify_shutdown();
+        task.await.unwrap();
+
+        assert_eq!(driver.dispatched_seqs(), vec![3, 4, 5]);
+        assert_eq!(reopened.outbox_dispatch_cursor(), 5);
     }
 }
