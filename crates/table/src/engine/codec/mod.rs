@@ -13,9 +13,9 @@ pub use meta::{
 use model::{Error, Result, binary::ByteCursor};
 use std::borrow::Cow;
 pub use tx_cdc::{
-    PreparedTxRecord, decode_cdc_from_snapshot, decode_cdc_record, encode_cdc_for_write_tx,
-    encode_cdc_record, hash_opt_item, key_scalar_from_attr, parse_pk_ord_from_row_key,
-    to_vector_metric, to_vector_quantizer,
+    PreparedTxRecord, decode_cdc_from_snapshot, decode_cdc_record, decode_lock_holder,
+    encode_cdc_for_write_tx, encode_cdc_record, encode_lock_holder, hash_opt_item,
+    key_scalar_from_attr, parse_pk_ord_from_row_key, to_vector_metric, to_vector_quantizer,
 };
 use volume::{Address, Snapshot};
 

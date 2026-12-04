@@ -68,6 +68,7 @@ pub struct TableEngine {
     pub(crate) default_partition_id: PartitionId,
     pub(crate) write_timeout: Duration,
     pub(crate) now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    pub(crate) tx_lock_ttl_ms: u64,
     pub(crate) write_locks: Arc<WriteLockShards>,
     ops: Arc<CowMap<TableId, Arc<AtomicTableOps>>>,
     schema_catalog: SchemaCatalog,
@@ -102,6 +103,7 @@ impl TableEngine {
             default_partition_id: PartitionId(1),
             write_timeout: Duration::from_secs(10),
             now_ms: Arc::new(model::time::now_ms),
+            tx_lock_ttl_ms: tx_2pc::DEFAULT_2PC_LOCK_TTL_MS,
             write_locks: Arc::new(std::array::from_fn(|_| CachePadded::new(Mutex::new(())))),
             ops: Arc::new(CowMap::new()),
             schema_catalog,
@@ -141,6 +143,12 @@ impl TableEngine {
     /// Overrides the clock source (in epoch milliseconds) for deterministic tests.
     pub fn with_clock(mut self, now_ms: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.now_ms = now_ms;
+        self
+    }
+
+    /// Overrides the 2PC prepare lock lease TTL in milliseconds (clamped to `[1, MAX_2PC_LOCK_TTL_MS]`).
+    pub fn with_2pc_lock_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.tx_lock_ttl_ms = ttl_ms.clamp(1, tx_2pc::MAX_2PC_LOCK_TTL_MS);
         self
     }
 

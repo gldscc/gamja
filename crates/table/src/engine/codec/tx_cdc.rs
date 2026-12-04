@@ -18,13 +18,37 @@ use contracts::table::{
 };
 use model::{
     Error, Result,
-    binary::{ByteCursor, Magic},
+    binary::{ByteCursor, Magic, seal_blake3_frame_with, verify_blake3_frame},
 };
 use volume::Snapshot;
 
 const LOCK_REC_MAGIC: &[u8; 6] = &Magic::TableLockRecord.as_6();
 const CDC_REC_MAGIC: &[u8; 6] = &Magic::TableCdcRecord.as_6();
 const MAX_LOCK_KEY_BYTES: usize = 64 * 1024;
+const LOCK_HOLDER_BYTES: usize = 16 + 8;
+
+/// Encodes the 24-byte lock-holder payload (`tx_id: 16B || partition_id_be: 8B`) stored at
+/// `2pc_lock/<row_key>`.
+pub fn encode_lock_holder(tx_id: TransactId, partition_id: PartitionId) -> [u8; LOCK_HOLDER_BYTES] {
+    let mut out = [0u8; LOCK_HOLDER_BYTES];
+    out[..16].copy_from_slice(&tx_id.0);
+    out[16..24].copy_from_slice(&partition_id.get().to_be_bytes());
+    out
+}
+
+/// Decodes the 24-byte lock-holder payload stored at `2pc_lock/<row_key>`.
+pub fn decode_lock_holder(bytes: &[u8]) -> Result<(TransactId, PartitionId)> {
+    if bytes.len() != LOCK_HOLDER_BYTES {
+        return Err(Error::corruption("invalid 2pc_lock holder payload length"));
+    }
+    let mut cur = ByteCursor::new(bytes);
+    let tx_id = TransactId(cur.read_bytes::<16>()?);
+    tx_id.validate()?;
+    let partition_id = PartitionId(cur.read_u64_be()?);
+    partition_id.validate()?;
+    cur.finish()?;
+    Ok((tx_id, partition_id))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreparedTxRecord {
@@ -35,6 +59,7 @@ pub struct PreparedTxRecord {
     pub lock_key: Vec<u8>,
     pub action: TransactWriteAction,
     pub expected_old_hash: Option<[u8; 32]>,
+    pub expires_at_ms: u64,
 }
 
 impl PreparedTxRecord {
@@ -53,8 +78,11 @@ impl PreparedTxRecord {
         keys::global_meta_key(&suffix)
     }
 
-    /// Encodes this 2PC prepared transaction lock record in compact deterministic `GJTL01` format.
+    /// Encodes this 2PC prepared transaction lock record in BLAKE3-sealed `GJTL01` format.
     pub fn encode(&self) -> Result<Vec<u8>> {
+        self.tx_id.validate()?;
+        self.partition_id.validate()?;
+        self.table_id.validate()?;
         let row_len = u32::try_from(self.row_key.len())
             .ok()
             .filter(|&n| n as usize <= MAX_LOCK_KEY_BYTES)
@@ -64,45 +92,46 @@ impl PreparedTxRecord {
             .filter(|&n| n as usize <= MAX_LOCK_KEY_BYTES)
             .ok_or(Error::InvalidArgument("2pc lock_key exceeds bound".into()))?;
 
-        let mut out = Vec::with_capacity(128 + self.row_key.len() + self.lock_key.len());
-        out.extend_from_slice(LOCK_REC_MAGIC);
-        out.extend_from_slice(&self.tx_id.0);
-        out.extend_from_slice(&self.partition_id.get().to_be_bytes());
-        out.extend_from_slice(&self.table_id.get().to_be_bytes());
-        out.extend_from_slice(&row_len.to_be_bytes());
-        out.extend_from_slice(&self.row_key);
-        out.extend_from_slice(&lock_len.to_be_bytes());
-        out.extend_from_slice(&self.lock_key);
-        match &self.expected_old_hash {
-            None => out.push(0),
-            Some(hash) => {
-                out.push(1);
-                out.extend_from_slice(hash);
+        let body_hint = 128 + self.row_key.len() + self.lock_key.len();
+        seal_blake3_frame_with(LOCK_REC_MAGIC, body_hint, |out| {
+            out.extend_from_slice(&self.tx_id.0);
+            out.extend_from_slice(&self.partition_id.get().to_be_bytes());
+            out.extend_from_slice(&self.table_id.get().to_be_bytes());
+            out.extend_from_slice(&self.expires_at_ms.to_be_bytes());
+            out.extend_from_slice(&row_len.to_be_bytes());
+            out.extend_from_slice(&self.row_key);
+            out.extend_from_slice(&lock_len.to_be_bytes());
+            out.extend_from_slice(&self.lock_key);
+            match &self.expected_old_hash {
+                None => out.push(0),
+                Some(hash) => {
+                    out.push(1);
+                    out.extend_from_slice(hash);
+                }
             }
-        }
-        let act_len_pos = out.len();
-        out.extend_from_slice(&[0u8; 4]);
-        let act_start = out.len();
-        encode_transact_action_into(&self.action, &mut out)?;
-        let act_len = u32::try_from(out.len() - act_start)
-            .map_err(|_| Error::InvalidArgument("2pc action exceeds u32".into()))?;
-        out[act_len_pos..act_len_pos + 4].copy_from_slice(&act_len.to_be_bytes());
-        Ok(out)
+            let act_len_pos = out.len();
+            out.extend_from_slice(&[0u8; 4]);
+            let act_start = out.len();
+            encode_transact_action_into(&self.action, out)?;
+            let act_len = u32::try_from(out.len() - act_start)
+                .map_err(|_| Error::InvalidArgument("2pc action exceeds u32".into()))?;
+            out[act_len_pos..act_len_pos + 4].copy_from_slice(&act_len.to_be_bytes());
+            Ok(())
+        })
     }
 
-    /// Decodes a `GJTL01` 2PC prepared transaction lock record with strict bounds checks.
+    /// Decodes a BLAKE3-sealed `GJTL01` 2PC prepared transaction lock record with strict bounds checks.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
-        const HEADER_BYTES: usize = 6 + 16 + 8 + 8 + 4;
-        if bytes.len() < HEADER_BYTES || &bytes[..6] != LOCK_REC_MAGIC {
-            return Err(Error::corruption("invalid PreparedTxRecord header"));
-        }
-        let mut cur = ByteCursor::new(&bytes[6..]);
+        const MIN_BODY_BYTES: usize = 16 + 8 + 8 + 8 + 4 + 4 + 1 + 4;
+        let body = verify_blake3_frame(bytes, LOCK_REC_MAGIC, MIN_BODY_BYTES)?;
+        let mut cur = ByteCursor::new(body);
         let tx_id = TransactId(cur.read_bytes::<16>()?);
         tx_id.validate()?;
         let partition_id = PartitionId(cur.read_u64_be()?);
         partition_id.validate()?;
         let table_id = TableId(cur.read_u64_be()?);
         table_id.validate()?;
+        let expires_at_ms = cur.read_u64_be()?;
 
         let row_key = read_bounded_slice(&mut cur, MAX_LOCK_KEY_BYTES, "2pc row_key")?.to_vec();
         let lock_key = read_bounded_slice(&mut cur, MAX_LOCK_KEY_BYTES, "2pc lock_key")?.to_vec();
@@ -128,6 +157,7 @@ impl PreparedTxRecord {
             lock_key,
             action,
             expected_old_hash,
+            expires_at_ms,
         })
     }
 }
