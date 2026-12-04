@@ -2,8 +2,14 @@
 //!
 //! Enforces Clean Architecture layer boundaries, domain isolation invariants,
 //! workspace dependency SSOT, banned crates, Magic registry centralization,
-//! and production hygiene rules on every `cargo nextest run`.
+//! production hygiene rules, and v0.4.6 anti-regression meta-guards on every
+//! `cargo nextest run`.
 #![forbid(unsafe_code)]
+
+#[path = "architecture/meta_guards.rs"]
+mod meta_guards;
+#[path = "architecture/parity_guards.rs"]
+mod parity_guards;
 
 use serde_json::Value;
 use std::{
@@ -630,6 +636,12 @@ fn is_cfg_test_attr(trimmed: &str) -> bool {
 /// Extract production lines `(1-based line_no, text)` by stripping `#[cfg(test)]` items/blocks.
 fn extract_production_lines(content: &str) -> Vec<(usize, &str)> {
     let lines: Vec<&str> = content.lines().collect();
+    if lines
+        .iter()
+        .any(|line| line.trim().starts_with("#![cfg(test)]"))
+    {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(lines.len());
     let mut i = 0;
 
@@ -678,6 +690,256 @@ fn extract_production_lines(content: &str) -> Vec<(usize, &str)> {
         i += 1;
     }
     out
+}
+
+/// Strip Rust `//` and nested `/* ... */` comments across production lines while preserving
+/// exact line numbers and string literals.
+fn strip_rust_comments(prod_lines: &[(usize, &str)]) -> Vec<(usize, String)> {
+    let mut out = Vec::with_capacity(prod_lines.len());
+    let mut block_depth: usize = 0;
+
+    for &(line_no, line) in prod_lines {
+        let bytes = line.as_bytes();
+        let mut cleaned = String::with_capacity(line.len());
+        let mut i = 0;
+        let mut in_string = false;
+        let mut raw_hashes: Option<usize> = None;
+
+        while i < bytes.len() {
+            if block_depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    block_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+
+            if let Some(hashes) = raw_hashes {
+                let ch = line[i..].chars().next().unwrap_or('\0');
+                cleaned.push(ch);
+                i += ch.len_utf8();
+                if ch == '"'
+                    && i + hashes <= bytes.len()
+                    && bytes[i..i + hashes].iter().all(|&b| b == b'#')
+                {
+                    for _ in 0..hashes {
+                        cleaned.push('#');
+                    }
+                    i += hashes;
+                    raw_hashes = None;
+                }
+                continue;
+            }
+
+            if in_string {
+                let ch = line[i..].chars().next().unwrap_or('\0');
+                cleaned.push(ch);
+                i += ch.len_utf8();
+                if ch == '\\' && i < bytes.len() {
+                    let next = line[i..].chars().next().unwrap_or('\0');
+                    cleaned.push(next);
+                    i += next.len_utf8();
+                } else if ch == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+
+            // Detect raw string literals: r"...", r#"..."#, br"...", br#"..."#
+            if let Some((prefix_len, hashes)) = detect_raw_string_start(bytes, i) {
+                cleaned.push_str(&line[i..i + prefix_len]);
+                i += prefix_len;
+                raw_hashes = Some(hashes);
+                continue;
+            }
+
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            }
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth = 1;
+                i += 2;
+                continue;
+            }
+
+            // Skip single-character literals like '\'' or '"' so they do not toggle `in_string`.
+            if bytes[i] == b'\''
+                && let Some(char_len) = detect_char_literal_len(bytes, i)
+            {
+                cleaned.push_str(&line[i..i + char_len]);
+                i += char_len;
+                continue;
+            }
+
+            let ch = line[i..].chars().next().unwrap_or('\0');
+            if ch == '"' {
+                in_string = true;
+            }
+            cleaned.push(ch);
+            i += ch.len_utf8();
+        }
+
+        out.push((line_no, cleaned));
+    }
+    out
+}
+
+fn detect_raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    // Must not be preceded by an identifier character (e.g. `foo_r"..."` is not a raw string).
+    if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+        return None;
+    }
+    let start = if bytes[i] == b'b' && i + 1 < bytes.len() && bytes[i + 1] == b'r' {
+        i + 2
+    } else if bytes[i] == b'r' {
+        i + 1
+    } else {
+        return None;
+    };
+    let mut k = start;
+    while k < bytes.len() && bytes[k] == b'#' {
+        k += 1;
+    }
+    if k < bytes.len() && bytes[k] == b'"' {
+        Some((k + 1 - i, k - start))
+    } else {
+        None
+    }
+}
+
+fn detect_char_literal_len(bytes: &[u8], i: usize) -> Option<usize> {
+    if i + 2 >= bytes.len() || bytes[i] != b'\'' {
+        return None;
+    }
+    if bytes[i + 1] == b'\\' {
+        // Escaped char like '\'' or '\n' or '\x7f'
+        let mut k = i + 2;
+        while k < bytes.len() && k <= i + 10 {
+            if bytes[k] == b'\'' {
+                return Some(k + 1 - i);
+            }
+            k += 1;
+        }
+        None
+    } else if bytes[i + 2] == b'\'' {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// Blank out string literal contents (replacing bytes inside `"..."` with spaces) so token
+/// scanners only inspect executable Rust code, never string contents.
+fn mask_rust_string_literals(code: &str) -> String {
+    let bytes = code.as_bytes();
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut raw_hashes: Option<usize> = None;
+
+    while i < bytes.len() {
+        if let Some(hashes) = raw_hashes {
+            let ch = code[i..].chars().next().unwrap_or('\0');
+            i += ch.len_utf8();
+            if ch == '"'
+                && i + hashes <= bytes.len()
+                && bytes[i..i + hashes].iter().all(|&b| b == b'#')
+            {
+                out.push('"');
+                i += hashes;
+                raw_hashes = None;
+            } else {
+                out.push(' ');
+            }
+            continue;
+        }
+
+        if in_string {
+            let ch = code[i..].chars().next().unwrap_or('\0');
+            i += ch.len_utf8();
+            if ch == '\\' && i < bytes.len() {
+                let next = code[i..].chars().next().unwrap_or('\0');
+                i += next.len_utf8();
+                out.push_str("  ");
+            } else if ch == '"' {
+                out.push('"');
+                in_string = false;
+            } else {
+                out.push(' ');
+            }
+            continue;
+        }
+
+        if let Some((prefix_len, hashes)) = detect_raw_string_start(bytes, i) {
+            out.push('"');
+            i += prefix_len;
+            raw_hashes = Some(hashes);
+            continue;
+        }
+
+        if bytes[i] == b'\''
+            && let Some(char_len) = detect_char_literal_len(bytes, i)
+        {
+            out.push_str("' '");
+            i += char_len;
+            continue;
+        }
+
+        let ch = code[i..].chars().next().unwrap_or('\0');
+        i += ch.len_utf8();
+        if ch == '"' {
+            in_string = true;
+            out.push('"');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Extract Rust identifier tokens (`[A-Za-z_][A-Za-z0-9_]*`) from non-string Rust code.
+fn rust_identifiers(code: &str) -> Vec<&str> {
+    let mut idents = Vec::new();
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            idents.push(&code[start..i]);
+        } else {
+            i += 1;
+        }
+    }
+    idents
+}
+
+/// Collect all production `.rs` files under `crates/` and `apps/` sorted by workspace-relative path.
+fn collect_production_rs_files(root: &Path) -> Vec<(String, PathBuf)> {
+    let mut rs_files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut rs_files);
+    collect_rs_files(&root.join("apps"), &mut rs_files);
+    rs_files.sort();
+    rs_files
+        .into_iter()
+        .filter_map(|path| {
+            let rel_path = path.strip_prefix(root).unwrap_or(&path);
+            let rel = rel_path.to_string_lossy().replace('\\', "/");
+            if is_test_only_file(&rel) {
+                None
+            } else {
+                Some((rel, path))
+            }
+        })
+        .collect()
 }
 
 fn contains_raw_gamja_magic_decl(lines: &[&str], idx: usize) -> bool {
