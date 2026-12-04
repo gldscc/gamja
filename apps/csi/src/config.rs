@@ -2,8 +2,6 @@ use contracts::block::SECTOR_BYTES;
 use model::{Error, Result, env};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    fs::File,
-    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -149,30 +147,8 @@ impl Route {
 }
 
 pub fn read_config<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let bytes = read_file(path, 64 * 1024)?;
-    toml::from_str(
-        std::str::from_utf8(&bytes)
-            .map_err(|_| Error::InvalidArgument("CSI config must be UTF-8".into()))?,
-    )
-    .map_err(|_| Error::InvalidArgument("invalid CSI config".into()))
-}
-
-pub fn read_file(path: &Path, maximum: usize) -> Result<Vec<u8>> {
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(Error::InvalidArgument(
-            "CSI input must be a regular file".into(),
-        ));
-    }
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(maximum as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > maximum {
-        return Err(Error::InvalidArgument(
-            "CSI input exceeds its size bound".into(),
-        ));
-    }
-    Ok(bytes)
+    let text = model::fs::read_text(path, 64 * 1024)?;
+    toml::from_str(&text).map_err(|_| Error::InvalidArgument("invalid CSI config".into()))
 }
 
 pub fn identity(value: &str) -> Result<[u8; 16]> {

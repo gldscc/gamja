@@ -15,9 +15,8 @@ pub use limits::{
 };
 pub use security::{OriginSecurity, OriginSecurityView, OriginSecurityViewMut};
 
-use crate::read_bounded_utf8_config;
 use contracts::validation::MAX_CONFIG_BYTES;
-use model::Result;
+use model::{Error, Result};
 use std::path::Path;
 
 /// Read a bounded UTF-8 gateway config file, parse it, run post-parse path normalization,
@@ -30,12 +29,11 @@ pub fn read_config<C>(
     apply_env: impl FnOnce(&mut C) -> Result<()>,
     validate: impl FnOnce(&C) -> Result<()>,
 ) -> Result<C> {
-    let text = read_bounded_utf8_config(
-        path,
-        MAX_CONFIG_BYTES,
-        spec.config_too_large_err,
-        spec.config_utf8_err,
-    )?;
+    let text = model::fs::read_text(path, MAX_CONFIG_BYTES).map_err(|err| match err {
+        Error::ResourceExhausted(_) => Error::InvalidArgument(spec.config_too_large_err.into()),
+        Error::InvalidArgument(_) => Error::InvalidArgument(spec.config_utf8_err.into()),
+        other => other,
+    })?;
     let mut cfg = parse(&text)?;
     let base = path.parent().unwrap_or_else(|| Path::new("."));
     after_parse(base, &mut cfg);

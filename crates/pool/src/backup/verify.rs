@@ -113,11 +113,15 @@ impl IncrementalBackupEngine {
     }
 }
 
+const MAX_BACKUP_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
+
 fn read_and_verify_manifest(path: &Path) -> Result<BackupManifest> {
-    let bytes = match fs::read(path) {
+    let bytes = match model::fs::read_bounded(path, MAX_BACKUP_MANIFEST_BYTES) {
         Ok(b) => b,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Err(Error::NotFound),
-        Err(err) => return Err(err.into()),
+        Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::NotFound);
+        }
+        Err(err) => return Err(err),
     };
     let manifest: BackupManifest = serde_json::from_slice(&bytes)
         .map_err(|_| Error::Corruption("corrupt backup manifest JSON".into()))?;

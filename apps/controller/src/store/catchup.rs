@@ -372,7 +372,7 @@ mod tests {
             log.append(batch1.clone(), 0).unwrap();
             log.append(batch2.clone(), 1).unwrap();
         }
-        let full_bytes = fs::read(&torn_path).unwrap();
+        let full_bytes = model::fs::read_bounded(&torn_path, MAX_CATCHUP_LOG_BYTES).unwrap();
         let frame1_len = encode_frame(&batch1).unwrap().len();
 
         // Truncated second frame body -> recovers batch 1 and truncates file to frame1_len.

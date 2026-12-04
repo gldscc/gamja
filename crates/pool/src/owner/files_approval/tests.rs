@@ -341,7 +341,7 @@ fn one_store_checkpoints_block_files_and_s3_and_replays_pending_decisions_after_
     }
     child.kill()?;
     assert_eq!(child.wait()?.signal(), Some(9));
-    let inode = u64::from_be_bytes(fs::read(marker)?.try_into().unwrap());
+    let inode = u64::from_be_bytes(model::fs::read_bounded(&marker, 64)?.try_into().unwrap());
     let image = dir.path().join("group");
     assert!(matches!(
         Pool::open(std::slice::from_ref(&image), Limits::default()),

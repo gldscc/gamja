@@ -7,7 +7,7 @@ use autopilot::{
 use contracts::validation::MAX_CONFIG_BYTES;
 use gateway_kit::{
     EnvReader, check_distinct_port, default_metrics_bind, loopback_addr, parse_bool_env,
-    read_bounded_utf8_config, resolve_relative_path,
+    resolve_relative_path,
 };
 use model::{Error, Result, env};
 use pki::{DEFAULT_RENEW_BEFORE_SECS, JoinToken, validate_node_id};
@@ -90,12 +90,7 @@ impl Default for AutopilotAppConfig {
 impl AutopilotAppConfig {
     /// Load TOML config from `path`, apply environment overrides, and validate.
     pub fn read(path: &Path) -> Result<Self> {
-        let text = read_bounded_utf8_config(
-            path,
-            MAX_CONFIG_BYTES,
-            "gamja-autopilot config exceeds 256 KiB",
-            "gamja-autopilot config must be UTF-8",
-        )?;
+        let text = model::fs::read_text(path, MAX_CONFIG_BYTES)?;
         let mut cfg = Self::parse_str(&text)?;
         if let Some(dir) = &mut cfg.tls_dir {
             let base = path.parent().unwrap_or_else(|| Path::new("."));

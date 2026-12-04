@@ -96,16 +96,13 @@ impl ContextsFile {
     }
 
     pub fn load(path: &Path) -> Result<Self> {
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-        let meta = fs::metadata(path)?;
-        if meta.len() > MAX_CONFIG_BYTES as u64 {
-            return Err(Error::InvalidArgument(
-                "contexts.toml exceeds 256 KiB".into(),
-            ));
-        }
-        let raw = fs::read_to_string(path)?;
+        let raw = match model::fs::read_text(path, MAX_CONFIG_BYTES) {
+            Ok(raw) => raw,
+            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
+            Err(err) => return Err(err),
+        };
         toml::from_str(&raw).map_err(|e| Error::invalid_input("invalid contexts.toml", e))
     }
 

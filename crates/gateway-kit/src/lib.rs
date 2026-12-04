@@ -26,7 +26,7 @@ pub use defaults::{
     default_connections, default_drain_secs, default_metrics_bind, default_nfs_host,
     default_nfs_port, default_public_origin, default_spool_bytes, default_stream_bytes,
     default_stream_count, default_timeout_secs, default_true, default_workers, loopback_addr,
-    parse_bool_env, read_bounded_utf8_config, resolve_relative_path, split_csv_entries,
+    parse_bool_env, resolve_relative_path, split_csv_entries,
 };
 pub use lifecycle::{
     bootstrap_gateway_async, bootstrap_gateway_sync, capture_error, remaining_drain, shutdown_all,

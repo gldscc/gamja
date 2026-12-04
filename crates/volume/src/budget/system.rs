@@ -161,17 +161,20 @@ pub(crate) fn detect_system_memory() -> SystemMemory {
 }
 
 #[cfg(target_os = "linux")]
+const MAX_PROC_SYS_BYTES: usize = 64 * 1024;
+
+#[cfg(target_os = "linux")]
 #[forbid(unsafe_code)]
 fn detect_linux_system_memory() -> SystemMemory {
     use std::path::{Path, PathBuf};
 
     let root = Path::new("/sys/fs/cgroup");
-    let mut cgroup_limit = std::fs::read_to_string(root.join("memory.max"))
+    let mut cgroup_limit = model::fs::read_text(&root.join("memory.max"), MAX_PROC_SYS_BYTES)
         .ok()
         .as_deref()
         .and_then(parse_cgroup_v2_memory_max);
 
-    if let Ok(proc_cg) = std::fs::read_to_string("/proc/self/cgroup")
+    if let Ok(proc_cg) = model::fs::read_text(Path::new("/proc/self/cgroup"), MAX_PROC_SYS_BYTES)
         && let Some(rel) = parse_cgroup_v2_relative_path(&proc_cg)
     {
         let rel = rel.trim_start_matches('/');
@@ -180,10 +183,11 @@ fn detect_linux_system_memory() -> SystemMemory {
             for component in Path::new(rel).components() {
                 if let std::path::Component::Normal(part) = component {
                     dir.push(part);
-                    if let Some(limit) = std::fs::read_to_string(dir.join("memory.max"))
-                        .ok()
-                        .as_deref()
-                        .and_then(parse_cgroup_v2_memory_max)
+                    if let Some(limit) =
+                        model::fs::read_text(&dir.join("memory.max"), MAX_PROC_SYS_BYTES)
+                            .ok()
+                            .as_deref()
+                            .and_then(parse_cgroup_v2_memory_max)
                     {
                         cgroup_limit = Some(cgroup_limit.map_or(limit, |prev| prev.min(limit)));
                     }
@@ -193,13 +197,16 @@ fn detect_linux_system_memory() -> SystemMemory {
     }
 
     if cgroup_limit.is_none() {
-        cgroup_limit = std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes")
-            .ok()
-            .as_deref()
-            .and_then(parse_cgroup_v1_memory_limit);
+        cgroup_limit = model::fs::read_text(
+            Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+            MAX_PROC_SYS_BYTES,
+        )
+        .ok()
+        .as_deref()
+        .and_then(parse_cgroup_v1_memory_limit);
     }
 
-    let host_memory_bytes = std::fs::read_to_string("/proc/meminfo")
+    let host_memory_bytes = model::fs::read_text(Path::new("/proc/meminfo"), MAX_PROC_SYS_BYTES)
         .ok()
         .as_deref()
         .and_then(parse_proc_meminfo);

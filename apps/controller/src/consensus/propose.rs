@@ -314,7 +314,7 @@ impl ConsensusEngine {
         if !seed_path.is_file() {
             return Ok(());
         }
-        let raw = std::fs::read(&seed_path)?;
+        let raw = model::fs::read_bounded(&seed_path, contracts::validation::MAX_CONFIG_BYTES)?;
         let root: CaRootRecord = serde_json::from_slice(&raw)
             .map_err(|_| Error::InvalidArgument("invalid ca-seed.json".into()))?;
         match self.propose(ControllerCommand::InitCa {

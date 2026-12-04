@@ -21,7 +21,7 @@ pub fn without_sampling<T>(operation: impl FnOnce() -> T) -> T {
 
 #[cfg(target_os = "linux")]
 fn proc_value(field: &str) -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let status = model::fs::read_text(std::path::Path::new("/proc/self/status"), 64 * 1024).ok()?;
     let line = status.lines().find(|line| line.starts_with(field))?;
     let mut words = line.split_whitespace();
     words.next()?;

@@ -116,13 +116,9 @@ fn incremental_backup_chain_from_pool_objects_pitr_and_manifest_tamper_fail_clos
     );
 
     let manifest_path = engine.snapshot_dir("snap-002").join("manifest.json");
-    fs::write(
-        &manifest_path,
-        fs::read_to_string(&manifest_path)
-            .unwrap()
-            .replace("20000", "20001"),
-    )
-    .unwrap();
+    #[allow(clippy::disallowed_methods)]
+    let manifest_text = fs::read_to_string(&manifest_path).unwrap();
+    fs::write(&manifest_path, manifest_text.replace("20000", "20001")).unwrap();
     assert!(matches!(
         engine.verify_backup("snap-002"),
         Err(Error::Corruption(_))

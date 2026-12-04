@@ -98,13 +98,15 @@ pub(super) async fn command(args: &[std::ffi::OsString]) -> Result<(), Box<dyn s
         _ => return Err("invalid Block lane action".into()),
     };
     let grant = match (step, rest) {
-        (Step::Resume, [path]) => config::read_file(Path::new(path), DOCUMENT_LIMIT)?,
+        (Step::Resume, [path]) => model::fs::read_bounded(Path::new(path), DOCUMENT_LIMIT)?,
         (Step::Resume, _) => return Err("lane resume requires the published grant".into()),
         (_, []) => Vec::new(),
         _ => return Err("unexpected Block lane arguments".into()),
     };
     let record = match step {
-        Step::CutOver | Step::Complete => config::read_file(Path::new(document), DOCUMENT_LIMIT)?,
+        Step::CutOver | Step::Complete => {
+            model::fs::read_bounded(Path::new(document), DOCUMENT_LIMIT)?
+        }
         _ => write(&config::read_config::<LaneRelocation>(Path::new(document))?)?,
     };
     let path = Path::new(socket).to_owned();

@@ -8,8 +8,6 @@ use contracts::{
 use model::{ChunkId, Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::File,
-    io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
@@ -132,25 +130,23 @@ pub fn read_token(path: &Path) -> Result<String> {
 }
 
 pub fn read_file(path: &Path, bound: usize) -> Result<Zeroizing<Vec<u8>>> {
-    let mut bytes = Zeroizing::new(Vec::new());
     if !path.is_absolute() {
         return Err(Error::InvalidArgument(
             "control configuration paths must be absolute".into(),
         ));
     }
-    let file = File::open(path)?;
-    if !file.metadata()?.is_file() {
+    if !std::fs::metadata(path)?.is_file() {
         return Err(Error::InvalidArgument(
             "control input must be a regular file".into(),
         ));
     }
-    file.take((bound + 1) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > bound {
-        return Err(Error::InvalidArgument(
-            "control file exceeds size limit".into(),
-        ));
-    }
-    Ok(bytes)
+    let bytes = model::fs::read_bounded(path, bound).map_err(|err| match err {
+        Error::ResourceExhausted(_) => {
+            Error::InvalidArgument("control file exceeds size limit".into())
+        }
+        other => other,
+    })?;
+    Ok(Zeroizing::new(bytes))
 }
 
 /// Controller acknowledgment for tree-aggregated `POST /v1/ctrl/liveness-delta`.

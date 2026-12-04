@@ -22,7 +22,7 @@ pub(super) struct Response {
 }
 
 pub(super) fn agent(ca: &Path) -> Result<Agent> {
-    let pem = crate::config::read_file(ca, contracts::validation::MAX_PEM_BYTES)?;
+    let pem = model::fs::read_bounded(ca, contracts::validation::MAX_PEM_BYTES)?;
     let tls = client_tls_ca(&pem)?;
     let http = HttpClient::new(HttpClientConfig {
         tls: TlsMode::Custom(tls),
@@ -122,11 +122,7 @@ fn push_component(out: &mut String, value: &str) {
 }
 
 pub(super) fn secret(path: &Path) -> Result<Zeroizing<String>> {
-    let bytes = crate::config::read_file(path, 16 * 1024)?;
-    let mut text = Zeroizing::new(
-        String::from_utf8(bytes)
-            .map_err(|_| Error::InvalidArgument("failover credential is not UTF-8".into()))?,
-    );
+    let mut text = Zeroizing::new(model::fs::read_text(path, 16 * 1024)?);
     let len = text.trim_end_matches(['\r', '\n']).len();
     text.truncate(len);
     if text.is_empty() {

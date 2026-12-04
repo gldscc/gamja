@@ -331,6 +331,7 @@ async fn console_serves_dynamic_split_js_chunks_and_rejects_unknown_assets() -> 
             continue;
         };
         if name.ends_with(".js") && name != "console.js" {
+            #[allow(clippy::disallowed_methods)]
             split_chunks.push((name, std::fs::read(&path)?));
         }
     }

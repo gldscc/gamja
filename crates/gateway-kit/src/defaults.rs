@@ -1,11 +1,9 @@
-//! Shared daemon configuration defaults, bounded file readers, port checks,
+//! Shared daemon configuration defaults, port checks,
 //! and declarative environment-override helpers (`EnvReader`).
 
 use model::{Error, Result, env};
 use std::{
     collections::BTreeMap,
-    fs::File,
-    io::Read,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     str::FromStr,
@@ -75,23 +73,6 @@ pub const fn default_stream_count() -> usize {
 /// Default upload/staging spool ceiling in bytes (`16 GiB`).
 pub const fn default_spool_bytes() -> u64 {
     16 * 1024 * 1024 * 1024
-}
-
-/// Read a UTF-8 configuration file bounded to `max_bytes`, preserving caller-specific error messages.
-pub fn read_bounded_utf8_config(
-    path: &Path,
-    max_bytes: usize,
-    too_large_msg: &'static str,
-    utf8_msg: &'static str,
-) -> Result<String> {
-    let mut raw = Vec::new();
-    File::open(path)?
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut raw)?;
-    if raw.len() > max_bytes {
-        return Err(Error::InvalidArgument(too_large_msg.into()));
-    }
-    String::from_utf8(raw).map_err(|_| Error::InvalidArgument(utf8_msg.into()))
 }
 
 /// Resolve `path` relative to `base` when `path` is not already absolute.
@@ -387,10 +368,9 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     #[test]
-    fn defaults_env_reader_bounded_file_and_port_validation() -> Result<()> {
+    fn defaults_env_reader_and_port_validation() -> Result<()> {
         assert_eq!(
             default_metrics_bind(),
             Some(loopback_addr(DEFAULT_METRICS_PORT))
@@ -479,13 +459,6 @@ mod tests {
             Err(Error::InvalidArgument(_))
         ));
 
-        let mut tmp = tempfile::NamedTempFile::new()?;
-        writeln!(tmp, "bind = \"127.0.0.1:9000\"")?;
-        assert!(read_bounded_utf8_config(tmp.path(), 1024, "big", "utf8")?.contains("9000"));
-        assert!(matches!(
-            read_bounded_utf8_config(tmp.path(), 4, "big", "utf8"),
-            Err(Error::InvalidArgument(std::borrow::Cow::Borrowed("big")))
-        ));
         check_distinct_port(loopback_addr(9000), default_metrics_bind(), "clash")?;
         assert!(matches!(
             check_distinct_port(
