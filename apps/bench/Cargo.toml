@@ -17,6 +17,7 @@ table = { path = "../../crates/table" }
 vector = { path = "../../crates/vector" }
 volume = { path = "../../crates/volume" }
 blake3.workspace = true
+parking_lot.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 

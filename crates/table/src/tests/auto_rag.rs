@@ -208,10 +208,10 @@ fn auto_rag_chunking_fastcdc_incremental_diff_and_bm25_lifecycle() -> Result<()>
     assert!(v2[0].succeeded && delta > 0 && delta < init && v2[0].skipped_unchanged_chunks > 0);
     let st = worker.status("hybrid-diff")?;
     assert_eq!(
-        st.policy
-            .dense_embed
+        st.policy.dense_embed.as_ref().and_then(|d| d
+            .api_key
             .as_ref()
-            .and_then(|d| d.api_key.as_deref()),
+            .map(contracts::SecretString::expose_secret)),
         Some("****9999")
     );
 

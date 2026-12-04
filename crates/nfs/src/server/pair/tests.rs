@@ -48,11 +48,7 @@ impl Fixture {
         let mut cfg = Config::new(dir.path().join("state"));
         (cfg.max_io_bytes, cfg.max_record_bytes) = (bytes as u32, bytes + 4096);
         let server = Server::bind("127.0.0.1:0", fs.clone(), cfg).unwrap();
-        let handle = operations::handle(
-            (inode, 1),
-            &server.shared.state.lock().unwrap(),
-            fs.export_id(),
-        );
+        let handle = operations::handle((inode, 1), &server.shared.state.lock(), fs.export_id());
         Self {
             _dir: dir,
             server,
@@ -274,7 +270,7 @@ fn permissions_state_share_locks_read_only_paused_and_fh_gen_cannot_be_batched_a
                     sequence: 0,
                     confirmed: true,
                 };
-                f.server.shared.state.lock().unwrap().opens.insert(1, open);
+                f.server.shared.state.lock().opens.insert(1, open);
                 SHARE_DENIED
             }
             3 => {
@@ -290,7 +286,7 @@ fn permissions_state_share_locks_read_only_paused_and_fh_gen_cannot_be_batched_a
                     sequence: 0,
                     ranges,
                 };
-                f.server.shared.state.lock().unwrap().locks.insert(1, lock);
+                f.server.shared.state.lock().locks.insert(1, lock);
                 LOCKED
             }
             4 => {

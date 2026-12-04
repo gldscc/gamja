@@ -170,14 +170,14 @@ impl Authority {
         #[serde(deny_unknown_fields)]
         struct Login {
             username: String,
-            password: String,
+            password: contracts::SecretString,
         }
         let login: Login = body_json(request).await?;
         let session = self
             .local_login(
                 ctx.peer,
                 &login.username,
-                zeroize::Zeroizing::new(login.password),
+                zeroize::Zeroizing::new(login.password.expose_secret().to_owned()),
             )
             .await?;
         let mut response = json(&session)?;

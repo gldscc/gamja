@@ -3,7 +3,6 @@
 use super::OnlineGcEngine;
 use crate::gc::online::{AdaptiveThresholdTier, OnlineGcSnapshot};
 use contracts::agent::OnlineGcReport;
-use model::MutexExt;
 use std::sync::atomic::Ordering;
 use volume::{SEGMENT_BYTES, Store};
 
@@ -17,7 +16,7 @@ pub(super) struct EngineState {
 impl OnlineGcEngine {
     /// Live telemetry snapshot (never blocks on an active GC run or writer lock).
     pub fn snapshot(&self) -> OnlineGcSnapshot {
-        let state = self.state.lock_or_recover();
+        let state = self.state.lock();
         OnlineGcSnapshot {
             adaptive_threshold_tier: state.adaptive_threshold_tier,
             disk_usage_pct: state.disk_usage_pct,
@@ -33,7 +32,7 @@ impl OnlineGcEngine {
     }
 
     pub(super) fn update_pressure_state(&self, disk_usage_pct: u8, tier: AdaptiveThresholdTier) {
-        let mut state = self.state.lock_or_recover();
+        let mut state = self.state.lock();
         state.disk_usage_pct = disk_usage_pct;
         state.adaptive_threshold_tier = tier;
     }

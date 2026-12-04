@@ -6,7 +6,7 @@ use crate::{
     files::{DirEntry, DirPage, FilesError, FilesResult, MAX_DIR_PAGE_LIMIT},
     unified_view::{ProjectedDirPage, ProjectedInode},
 };
-use model::MutexExt;
+use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 
 const MAX_COOKIE_CACHE_ENTRIES: usize = 16_384;
@@ -83,7 +83,7 @@ impl ProjectedFilesAdapter {
 
     pub(super) fn readdir_with_cursor_cache(
         &self,
-        cache: &std::sync::Mutex<CookieCursorCache>,
+        cache: &Mutex<CookieCursorCache>,
         directory: u64,
         after_cookie: u64,
         limit: usize,
@@ -109,7 +109,7 @@ impl ProjectedFilesAdapter {
                     &self.roles,
                 )
                 .map_err(FilesError::from)?
-        } else if let Some(after_name) = cache.lock_or_recover().get(directory, after_cookie) {
+        } else if let Some(after_name) = cache.lock().get(directory, after_cookie) {
             self.port
                 .readdir_page(
                     &self.projection_id,
@@ -136,7 +136,7 @@ impl ProjectedFilesAdapter {
             });
         }
 
-        let mut guard = cache.lock_or_recover();
+        let mut guard = cache.lock();
         for entry in &entries {
             guard.insert(directory, entry.cookie, entry.name.clone());
         }

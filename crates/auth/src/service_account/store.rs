@@ -179,7 +179,7 @@ impl Authority {
         let secret = self.derive_service_account_secret(&record.access_key, &record.secret_salt);
         Ok(ServiceAccountCreated {
             access_key: record.access_key.clone(),
-            secret_access_key: secret.as_str().to_owned(),
+            secret_access_key: contracts::SecretString::new(secret.as_str()),
             name: record.name.clone(),
             description: record.description.clone(),
             owner_subject: record.owner_subject.clone(),

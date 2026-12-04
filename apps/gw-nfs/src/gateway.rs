@@ -7,12 +7,13 @@ use crate::{
 };
 use contracts::{QuarantineSet, files::FilesPort, security_shield::QuarantinedPrincipal};
 use gateway_kit::{bootstrap_gateway_sync, capture_error, shutdown_all, start_gateway_metrics};
-use model::{DatasetId, Error, LockExt, MutexExt, Result};
+use model::{DatasetId, Error, Result};
 use nfs::remote::RemoteMountRouter;
+use parking_lot::{Condvar, Mutex};
 use std::{
     net::SocketAddr,
     sync::{
-        Arc, Condvar, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -118,14 +119,11 @@ impl NfsGatewayNode {
             .spawn(move || {
                 loop {
                     let _ = pool.sync_quarantine_set(&sync_q_bg);
-                    let guard = sync_stop_bg.0.lock_or_recover();
+                    let mut guard = sync_stop_bg.0.lock();
                     if *guard {
                         break;
                     }
-                    let (guard, _) = sync_stop_bg
-                        .1
-                        .wait_timeout(guard, Duration::from_secs(2))
-                        .recover();
+                    let _ = sync_stop_bg.1.wait_for(&mut guard, Duration::from_secs(2));
                     if *guard {
                         break;
                     }
@@ -190,7 +188,7 @@ impl NfsGatewayNode {
             metrics.set_ready(false);
         }
         {
-            let mut guard = self.sync_stop.0.lock_or_recover();
+            let mut guard = self.sync_stop.0.lock();
             *guard = true;
             self.sync_stop.1.notify_all();
         }

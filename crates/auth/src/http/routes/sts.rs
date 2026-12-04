@@ -70,7 +70,7 @@ impl Authority {
         Ok(format!(
             "<AssumeRoleWithWebIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><AssumeRoleWithWebIdentityResult><Credentials><AccessKeyId>{}</AccessKeyId><SecretAccessKey>{}</SecretAccessKey><SessionToken>{}</SessionToken><Expiration>{}</Expiration></Credentials><AssumedRoleUser><AssumedRoleId>{}</AssumedRoleId><Arn>{}</Arn></AssumedRoleUser></AssumeRoleWithWebIdentityResult><ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata></AssumeRoleWithWebIdentityResponse>",
             escape(&credential.access_key_id),
-            escape(&credential.secret_access_key),
+            escape(credential.secret_access_key.expose_secret()),
             escape(&credential.session_token),
             iso8601(credential.expiration),
             escape(&credential.principal),
@@ -120,7 +120,7 @@ impl Authority {
         Ok(format!(
             "<AssumeRoleResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><AssumeRoleResult><Credentials><AccessKeyId>{}</AccessKeyId><SecretAccessKey>{}</SecretAccessKey><SessionToken>{}</SessionToken><Expiration>{}</Expiration></Credentials><AssumedRoleUser><AssumedRoleId>{}</AssumedRoleId><Arn>{}</Arn></AssumedRoleUser></AssumeRoleResult><ResponseMetadata><RequestId>{}</RequestId></ResponseMetadata></AssumeRoleResponse>",
             escape(&assumed.credentials.access_key_id),
-            escape(&assumed.credentials.secret_access_key),
+            escape(assumed.credentials.secret_access_key.expose_secret()),
             escape(&assumed.credentials.session_token),
             iso8601(assumed.credentials.expiration),
             escape(&assumed.assumed_role_id),

@@ -13,11 +13,12 @@ pub use signatures::{
 
 use super::types::{RansomwareAlertPayload, ShieldPolicy};
 use arc_swap::ArcSwap;
-use model::{MutexExt, Result};
+use model::Result;
+use parking_lot::Mutex;
 use signatures::{PPM_SCALE, ratio_to_ppm};
 use slots::{AtomicSlot, SLOT_TABLE_LEN, hash_principal_bucket};
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -107,7 +108,7 @@ impl ShieldDetector {
     /// Atomically update the active [`ShieldPolicy`].
     pub fn update_policy(&self, policy: ShieldPolicy) -> Result<()> {
         policy.validate()?;
-        let _guard = self.policy_lock.lock_or_recover();
+        let _guard = self.policy_lock.lock();
         let floor_ppm = ratio_to_ppm(policy.compression_ratio_floor);
         let window_ms = policy.window_secs.saturating_mul(1000).max(1);
         let has_exemptions =

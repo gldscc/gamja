@@ -6,9 +6,10 @@ mod state;
 use super::{AdaptiveThresholdTier, OnlineGcConfig};
 use crate::{Pool, approval::Runtime, blob::NativeBlob};
 use model::{CachePadded, Result};
+use parking_lot::Mutex;
 use state::{EngineState, compute_store_disk_usage_pct};
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use volume::Store;

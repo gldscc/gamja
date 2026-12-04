@@ -6,7 +6,7 @@ impl Reclaimer for PoolReclaimer {
         let mut evicted = Vec::new();
         let mut freed = 0usize;
         {
-            let mut guard = self.0.lock().unwrap();
+            let mut guard = self.0.lock();
             while freed < deficit_bytes {
                 let Some(lease) = guard.pop() else { break };
                 freed += lease.bytes();
@@ -66,7 +66,6 @@ fn elastic_reclaimer_frees_cache_for_general_and_prunes_dead_refs() {
         reclaimer
             .0
             .lock()
-            .unwrap()
             .push(budget.reserve(64 * 1024, Class::Cache).unwrap());
     }
     assert_eq!(budget.stats().cache_bytes, 4 << 20);
@@ -88,7 +87,7 @@ fn elastic_reclaimer_frees_cache_for_general_and_prunes_dead_refs() {
     drop(fill);
     let dead = Arc::new(PoolReclaimer(Mutex::new(Vec::new())));
     budget.register_reclaimer(Arc::downgrade(&dead) as Weak<dyn Reclaimer>);
-    assert_eq!(budget.state.reclaimers.lock().unwrap().len(), 1);
+    assert_eq!(budget.state.reclaimers.lock().len(), 1);
 }
 
 #[test]
@@ -213,7 +212,7 @@ fn atomic_budget_high_concurrency_stress_and_reclaim_recovery() {
     let reclaimer = Arc::new(PoolReclaimer(Mutex::new(Vec::new())));
     reclaim_budget.register_reclaimer(Arc::downgrade(&reclaimer) as Weak<dyn Reclaimer>);
     {
-        let mut guard = reclaimer.0.lock().unwrap();
+        let mut guard = reclaimer.0.lock();
         let mut remaining = reclaim_limits.cache_bytes;
         while remaining > 0 {
             let chunk = remaining.min(64 * 1024);

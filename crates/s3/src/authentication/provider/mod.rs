@@ -1,7 +1,7 @@
 /// A validated signing identity. No Debug implementation can accidentally log its secrets.
 #[derive(Clone)]
 pub struct SigningCredential {
-    pub secret_key: String,
+    pub secret_key: contracts::SecretString,
     pub session_token: Option<String>,
     pub expires_at: Option<u64>,
     pub principal: String,
@@ -65,10 +65,10 @@ impl s3s::auth::S3Auth for Signer {
             validate(&session.credential)?;
             let secret = std::mem::take(&mut session.credential.secret_key);
             PUT_SIGNING.with(|slot| *slot.borrow_mut() = Some((access_key.to_owned(), session)));
-            return Ok(secret.into());
+            return Ok(secret.expose_secret().to_owned().into());
         }
         let credential = lookup(self.0.as_ref(), access_key).await?;
-        Ok(credential.secret_key.into())
+        Ok(credential.secret_key.expose_secret().to_owned().into())
     }
 }
 
@@ -93,7 +93,7 @@ fn valid_key(access_key: &str) -> bool {
 }
 
 fn validate(credential: &SigningCredential) -> s3s::S3Result<()> {
-    if credential.secret_key.is_empty()
+    if credential.secret_key.expose_secret().is_empty()
         || credential.secret_key.len() > 1024
         || credential.principal.is_empty()
         || credential.principal.len() > 256

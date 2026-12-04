@@ -655,7 +655,7 @@ POST /console/api/user/objects/presign | 400 | {"bucket":"bucket-a","key":"hello
         .expect("Console DynamoDB STS key must validate in Authority::signing_session");
     assert!(
         s3_ak.starts_with("GJAS")
-            && s3_sess.credential.secret_key == s3_sk
+            && s3_sess.credential.secret_key.expose_secret() == s3_sk
             && s3_sess.credential.session_token.as_deref() == Some(s3_tok.as_str())
             && s3_sess.allows("s3:GetObject", "arn:aws:s3:::bucket-a/hello.txt")?
             && !s3_sess.allows("s3:GetObject", "arn:aws:s3:::bucket-b/hello.txt")?

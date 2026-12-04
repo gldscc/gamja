@@ -17,7 +17,7 @@ use contracts::{
 };
 use ed25519_dalek::{SigningKey, pkcs8::EncodePrivateKey};
 use hmac::{Hmac, KeyInit, Mac};
-use model::{DatasetId, MutexExt, ObjectCondition};
+use model::{DatasetId, ObjectCondition};
 use nfs_v4::{
     ArgOp, CompoundArgs, CompoundRes, CreateMode4, LockOwner4, LockType4, Locker4, OpenClaim4,
     OpenFlag4, OpenOwner4, ResOpData, Stateid4,
@@ -33,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -129,10 +129,10 @@ impl Drop for ProcessGuard {
     }
 }
 
-static PORT_MUTEX: Mutex<()> = Mutex::new(());
+static PORT_MUTEX: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 pub(crate) fn reserve_loopback_addrs(count: usize) -> Vec<SocketAddr> {
-    let _g = PORT_MUTEX.lock_or_recover();
+    let _g = PORT_MUTEX.lock();
     let dir = if Path::new("/tmp").is_dir() {
         PathBuf::from("/tmp")
     } else {

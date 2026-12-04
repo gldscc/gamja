@@ -59,18 +59,7 @@ pub(super) fn apply_upsert_autorag_policy(
     let p_key = autorag_policy_key(&policy.policy_id);
     if let Some(existing) = AUTORAG_POLICY_CODEC.get_from(&tbl, p_key.as_slice())? {
         policy.created_at_ms = existing.created_at_ms;
-        if let (Some(next_dense), Some(prev_dense)) =
-            (policy.dense_embed.as_mut(), existing.dense_embed.as_ref())
-        {
-            let masked_prev = prev_dense.masked().api_key.clone();
-            let same_endpoint = next_dense.endpoint_url == prev_dense.endpoint_url;
-            let keep_secret = same_endpoint
-                && (next_dense.api_key.is_none()
-                    || (next_dense.api_key.is_some() && next_dense.api_key == masked_prev));
-            if keep_secret {
-                next_dense.api_key = prev_dense.api_key.clone();
-            }
-        }
+        policy.preserve_secrets_from(&existing);
     }
     policy.validate().map_err(ApplyRejection::invalid)?;
 

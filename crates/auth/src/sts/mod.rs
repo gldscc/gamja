@@ -228,7 +228,7 @@ impl Authority {
         }
         let _permit = self.enter()?;
         Ok(self.issued(access).await?.map(|issued| SigningCredential {
-            secret_key: self.secret(access),
+            secret_key: contracts::SecretString::new(self.secret(access)),
             session_token: Some(self.token(access)),
             expires_at: Some(issued.expires),
             principal: issued.identity.principal(&issued.role_arn),

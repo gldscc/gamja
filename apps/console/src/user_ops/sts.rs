@@ -22,7 +22,8 @@ pub struct StsCredentialsRequest {
 #[derive(Clone, Debug, Serialize)]
 pub struct StsCredentialsResponse {
     pub access_key_id: String,
-    pub secret_access_key: String,
+    #[serde(serialize_with = "contracts::secret::serialize_exposed")]
+    pub secret_access_key: contracts::SecretString,
     pub session_token: String,
     pub expiration: u64,
     pub scope: String,

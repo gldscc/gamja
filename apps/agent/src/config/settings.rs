@@ -421,12 +421,16 @@ impl MemoryLimits {
 }
 
 /// Cluster-mode enrollment and discovery settings (`GAMJA_CONTROLLER` + `GAMJA_JOIN_TOKEN`).
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClusterConfig {
     pub controller_seeds: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub join_token: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "contracts::secret::serialize_option_exposed"
+    )]
+    pub join_token: Option<contracts::SecretString>,
     pub pki_dir: PathBuf,
     #[serde(default)]
     pub dns_names: Vec<String>,
@@ -434,19 +438,6 @@ pub struct ClusterConfig {
     pub ip_addrs: Vec<String>,
     #[serde(default = "default_renew_before")]
     pub renew_before_secs: u64,
-}
-
-impl fmt::Debug for ClusterConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ClusterConfig")
-            .field("controller_seeds", &self.controller_seeds)
-            .field("join_token", &self.join_token.as_ref().map(|_| REDACTED))
-            .field("pki_dir", &self.pki_dir)
-            .field("dns_names", &self.dns_names)
-            .field("ip_addrs", &self.ip_addrs)
-            .field("renew_before_secs", &self.renew_before_secs)
-            .finish()
-    }
 }
 
 impl ClusterConfig {

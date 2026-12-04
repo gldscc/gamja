@@ -27,7 +27,7 @@ fn write_embed_config(writer: &mut BinaryWriter, cfg: &EmbedEndpointConfig) -> R
     )?;
     writer.write_str_u16(&cfg.model, MAX_MODEL_OR_TYPE_BYTES, "embed_model", ENDIAN)?;
     writer.write_opt_str_u16(
-        cfg.api_key.as_deref(),
+        cfg.api_key.as_ref().map(crate::SecretString::expose_secret),
         MAX_OBJECT_KEY_BYTES,
         "embed_api_key",
         ENDIAN,
@@ -47,7 +47,7 @@ fn read_embed_config(reader: &mut BinaryReader<'_>) -> Result<EmbedEndpointConfi
         .to_owned();
     let api_key = reader
         .read_opt_str_u16(MAX_OBJECT_KEY_BYTES, "embed_api_key", ENDIAN)?
-        .map(str::to_owned);
+        .map(crate::SecretString::from);
     let dimensions = read_usize_u32(reader, "embed_dimensions")?;
     let allow_local_loopback = reader.read_bool()?;
     Ok(EmbedEndpointConfig {

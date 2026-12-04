@@ -74,7 +74,7 @@ impl Incoming {
 impl receive::Input for Incoming {
     fn preview(&mut self, inode: u64, sh: &Shared) -> io::Result<receive::Available> {
         if self.previews == 0 {
-            assert!(sh.replays.execution_idle() && sh.state.try_lock().is_ok());
+            assert!(sh.replays.execution_idle() && sh.state.try_lock().is_some());
         }
         self.previews += 1;
         let Some(bytes) = self.frames.front() else {
@@ -136,7 +136,7 @@ fn run(f: &Fixture, bytes: Vec<u8>, inc: &mut Incoming) -> Vec<bytes::Bytes> {
 }
 
 fn stateful_writer(f: &Fixture) -> [u8; 16] {
-    let mut s = f.server.shared.state.lock().unwrap();
+    let mut s = f.server.shared.state.lock();
     let (client, conf) = s.set_client(b"stateful-writer", [7; 8], 1000).unwrap();
     s.confirm(client, conf, 1000, f.fs.as_ref()).unwrap();
     f.fs.open(f.inode).unwrap();
@@ -288,11 +288,8 @@ fn cross_inode_group_returns_member_results_and_never_splits_an_uncertain_commit
                 None,
             )
             .unwrap();
-        let ofh = server::operations::handle(
-            (other, 1),
-            &f.server.shared.state.lock().unwrap(),
-            f.fs.export_id(),
-        );
+        let ofh =
+            server::operations::handle((other, 1), &f.server.shared.state.lock(), f.fs.export_id());
         f.fs.late_group_denial
             .store(if reject { other as usize } else { 0 }, Ordering::Relaxed);
         f.fs.batch_lost_result.store(lost, Ordering::Relaxed);
@@ -566,14 +563,14 @@ fn stateful_backend_error_fence_and_prepared_hook_single_publish() {
     let replies = run(&f, first(&calls[0], &f), &mut inc);
     assert!(replies.iter().all(|r| decode(r).status == IO) && cnt(&f.fs.batch_calls) == 1);
     {
-        let s = f.server.shared.state.lock().unwrap();
+        let s = f.server.shared.state.lock();
         assert!(s.io_pin_count() == 0 && s.ensure_serving().is_ok());
     }
 
     let sh = f.server.shared.clone();
     assert!(
         thread::spawn(move || {
-            let mut s = sh.state.lock().unwrap();
+            let mut s = sh.state.lock();
             let id = StateId::decode(&mut Decoder::new(&sid)).unwrap();
             let _pin =
                 super::super::state_io::Pin::begin(&sh, &mut s, std::iter::once(id)).unwrap();
@@ -584,7 +581,7 @@ fn stateful_backend_error_fence_and_prepared_hook_single_publish() {
         .is_err()
     );
     {
-        let s = f.server.shared.state.lock().unwrap();
+        let s = f.server.shared.state.lock();
         assert!(s.io_pin_count() == 0 && s.ensure_serving() == Err(NfsError(IO)));
     }
 

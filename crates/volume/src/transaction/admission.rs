@@ -8,10 +8,11 @@ use crate::{
     Error, Result,
     budget::{Class as BudgetClass, MemoryLease},
 };
-use model::{LockExt, MutexExt, OrderedMutexGuard};
+use model::OrderedMutexGuard;
+use parking_lot::{Condvar, Mutex};
 use std::{
     mem::size_of,
-    sync::{Arc, Condvar, Mutex, atomic::Ordering},
+    sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
 
@@ -49,7 +50,7 @@ impl State {
 impl NodeJournalAdmission {
     fn admit(self: &Arc<Self>, store: &Store) -> Result<NodeJournalPermit> {
         let class = model::io::current();
-        let mut state = self.state.lock().map_err(|_| lock_error())?;
+        let mut state = self.state.lock();
         let mut capture = None;
         if state.appends < SLOTS && state.waiters == 0 {
             if let Some(queue) = state.queue() {
@@ -88,7 +89,7 @@ impl NodeJournalAdmission {
                 {
                     break Ok(());
                 }
-                state = self.changed.wait_timeout(state, remaining).recover().0;
+                self.changed.wait_for(&mut state, remaining);
             };
             state.waiters -= 1;
             let waited = start.elapsed();
@@ -133,12 +134,12 @@ impl NodeJournalAdmission {
     }
 
     pub(super) fn notify_waiters(&self) {
-        let _state = self.state.lock_or_recover();
+        let _state = self.state.lock();
         self.changed.notify_all();
     }
 
     fn stats(&self) -> CommitQueueStats {
-        let mut state = self.state.lock_or_recover();
+        let mut state = self.state.lock();
         let waiting = state.waiters;
         state
             .queue()
@@ -153,7 +154,7 @@ pub(super) struct NodeJournalPermit {
 
 impl Drop for NodeJournalPermit {
     fn drop(&mut self) {
-        let mut state = self.node.state.lock_or_recover();
+        let mut state = self.node.state.lock();
         let capture = self
             .traced_slot
             .and_then(|slot| state.history.as_mut()?.release(slot));

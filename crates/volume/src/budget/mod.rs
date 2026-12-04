@@ -6,8 +6,9 @@ mod escrow;
 mod reclaim;
 mod system;
 
+use parking_lot::Mutex;
 use std::sync::{
-    Arc, Mutex, Weak,
+    Arc, Weak,
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 

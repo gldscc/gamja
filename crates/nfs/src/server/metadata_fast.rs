@@ -543,7 +543,7 @@ mod tests {
             )
             .unwrap();
         let (root_fh, dir_fh, link_fh) = {
-            let st = fx.server.shared.state.lock().unwrap();
+            let st = fx.server.shared.state.lock();
             let ex = fx.fs.export_id();
             (
                 operations::handle((1, 1), &st, ex),
@@ -743,7 +743,7 @@ mod tests {
             i2.fetch_sub(1, Ordering::AcqRel);
         }));
         let _rg = srv.shared.replays.exclusive().unwrap();
-        let _sg = srv.shared.state.lock().unwrap();
+        let _sg = srv.shared.state.lock();
         let hs: Vec<_> = (0..4u32).map(|i| thread::spawn(move || {
             let mut s = TcpStream::connect(addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -760,7 +760,7 @@ mod tests {
         drop((_sg, _rg));
 
         // 2. Metadata fast-path does not pollute replay log and respects freeze/pause draining.
-        let fh = operations::handle((file, 1), &srv.shared.state.lock().unwrap(), fs.export_id());
+        let fh = operations::handle((file, 1), &srv.shared.state.lock(), fs.export_id());
         let gate = Arc::new(WriteGate::default());
         let active = Arc::new(AtomicBool::new(true));
         let (g2, a2) = (gate.clone(), active.clone());

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 //! Canonical live External Auth (`OIDC / SAML 2.0 / SCIM 2.0`) configuration DTOs.
 
+use crate::secret::SecretString;
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fmt};
@@ -141,7 +142,7 @@ pub struct ExternalAuthConfig {
 }
 
 /// Upsert payload for OIDC; `client_secret` is zeroized on drop and left untouched when `None`.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OidcExternalAuthUpsertReq {
     #[serde(default)]
@@ -152,41 +153,12 @@ pub struct OidcExternalAuthUpsertReq {
     pub issuer_url: String,
     #[serde(default)]
     pub client_id: String,
-    #[serde(default)]
-    pub client_secret: Option<String>,
+    #[serde(default, serialize_with = "crate::secret::serialize_option_exposed")]
+    pub client_secret: Option<SecretString>,
     #[serde(default)]
     pub admin_claim: String,
     #[serde(default)]
     pub admin_value: String,
-}
-
-impl fmt::Debug for OidcExternalAuthUpsertReq {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("OidcExternalAuthUpsertReq")
-            .field("enabled", &self.enabled)
-            .field("preset", &self.preset)
-            .field("issuer_url", &self.issuer_url)
-            .field("client_id", &self.client_id)
-            .field(
-                "client_secret",
-                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("admin_claim", &self.admin_claim)
-            .field("admin_value", &self.admin_value)
-            .finish()
-    }
-}
-
-impl Drop for OidcExternalAuthUpsertReq {
-    fn drop(&mut self) {
-        if let Some(secret) = self.client_secret.as_mut()
-            && !secret.is_empty()
-        {
-            let zeros = "\0".repeat(secret.len());
-            secret.replace_range(.., &zeros);
-            secret.clear();
-        }
-    }
 }
 
 /// Upsert payload for SAML 2.0 configuration.

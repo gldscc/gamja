@@ -27,12 +27,9 @@ use contracts::{
     ObjectService,
     security_shield::{WormLockRecord, WormLockTarget},
 };
-use model::{DatasetId, Error, MutexExt, ObjectCondition, PreparedReceipt, Result};
-use std::{
-    collections::BTreeMap,
-    io::Cursor,
-    sync::{Arc, Mutex},
-};
+use model::{DatasetId, Error, ObjectCondition, PreparedReceipt, Result};
+use parking_lot::Mutex;
+use std::{collections::BTreeMap, io::Cursor, sync::Arc};
 use volume::{Snapshot, Store};
 
 /// Request to seal a fail-closed immutable WORM snapshot lock.
@@ -87,9 +84,7 @@ impl WormLockStore {
     pub fn capture_baseline_snapshot(&self) -> Result<u64> {
         let snap = Arc::new(self.storage.snapshot()?);
         let gen_num = snap.generation();
-        self.pinned_snapshots
-            .lock_or_recover()
-            .insert(gen_num, snap);
+        self.pinned_snapshots.lock().insert(gen_num, snap);
         Ok(gen_num)
     }
 
@@ -139,10 +134,7 @@ impl WormLockStore {
         base_generation: u64,
     ) -> Result<Vec<PreparedReceipt>> {
         let mut receipts = req.pinned_receipts.clone();
-        let baseline = self
-            .pinned_snapshots
-            .lock_or_recover()
-            .remove(&base_generation);
+        let baseline = self.pinned_snapshots.lock().remove(&base_generation);
         if receipts.is_empty()
             && let Some(snap) = baseline
         {
@@ -225,7 +217,7 @@ impl WormLockStore {
             .any(|other| other.target.base_generation == record.target.base_generation)
         {
             self.pinned_snapshots
-                .lock_or_recover()
+                .lock()
                 .remove(&record.target.base_generation);
         }
 

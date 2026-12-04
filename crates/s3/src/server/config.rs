@@ -21,28 +21,17 @@ pub type MemoryReserve = dyn Fn(usize) -> Result<Box<dyn Send>> + Send + Sync;
 pub type PutMemoryReserve = dyn Fn(usize) -> Result<Box<dyn std::any::Any + Send>> + Send + Sync;
 
 /// A grant is explicitly scoped to named configured buckets. Empty grants allow nothing.
-#[derive(Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Credential {
     pub access_key: String,
-    pub secret_key: String,
+    #[serde(serialize_with = "contracts::secret::serialize_exposed")]
+    pub secret_key: contracts::SecretString,
     pub buckets: Vec<String>,
     #[serde(default = "default_true")]
     pub read: bool,
     #[serde(default = "default_true")]
     pub write: bool,
-}
-
-impl std::fmt::Debug for Credential {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Credential")
-            .field("access_key", &self.access_key)
-            .field("secret_key", &contracts::REDACTED)
-            .field("buckets", &self.buckets)
-            .field("read", &self.read)
-            .field("write", &self.write)
-            .finish()
-    }
 }
 
 #[derive(Clone)]
@@ -191,7 +180,11 @@ fn validate_buckets_and_credentials(config: &Config) -> Result<BTreeSet<String>>
             MAX_IDENTIFIER_BYTES,
             "invalid S3 credential grant",
         )?;
-        validate_non_empty_len(&credential.secret_key, 1024, "invalid S3 credential grant")?;
+        validate_non_empty_len(
+            credential.secret_key.expose_secret(),
+            1024,
+            "invalid S3 credential grant",
+        )?;
         if !access_keys.insert(credential.access_key.clone())
             || credential.buckets.len() > 128
             || credential

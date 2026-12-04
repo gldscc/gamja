@@ -295,8 +295,8 @@ impl ConsoleAuthService {
             .oidc
             .client_secret
             .take()
-            .filter(|s| !s.is_empty())
-            .map(Zeroizing::new);
+            .filter(|s| !s.expose_secret().is_empty())
+            .map(|s| Zeroizing::new(s.expose_secret().to_owned()));
 
         let effective_secret = incoming_secret
             .clone()
@@ -378,7 +378,9 @@ impl ConsoleAuthService {
         next_state.validate(self.allow_insecure_loopback)?;
 
         // Restore incoming secret into request for backend persistence.
-        req.oidc.client_secret = incoming_secret.as_ref().map(|s| s.as_str().to_owned());
+        req.oidc.client_secret = incoming_secret
+            .as_ref()
+            .map(|s| contracts::SecretString::new(s.as_str()));
 
         let mut saved = self
             .backend

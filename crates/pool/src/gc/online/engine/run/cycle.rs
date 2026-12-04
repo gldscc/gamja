@@ -13,7 +13,7 @@ use crate::gc::{
     trace::max_pinned_generation,
 };
 use contracts::agent::{OnlineGcReport, OnlineGcRequest};
-use model::{Error, MutexExt, Result};
+use model::{Error, Result};
 use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
@@ -198,7 +198,7 @@ impl OnlineGcEngine {
                 telemetry.expired_this_run,
             ),
         };
-        self.state.lock_or_recover().last_report = Some(report.clone());
+        self.state.lock().last_report = Some(report.clone());
         report
     }
 }

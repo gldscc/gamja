@@ -441,7 +441,7 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
         let az = sign_v4(
             SigV4Credentials {
                 access_key: &multi.access_key,
-                secret_key: &multi.secret_access_key,
+                secret_key: multi.secret_access_key.expose_secret(),
                 region: "us-east-1",
                 service: svc,
             },
@@ -482,7 +482,8 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
             .unwrap();
         assert!(
             v.access_key() == multi.access_key
-                && v.verify_signature(&ms.credential.secret_key).is_ok()
+                && v.verify_signature(ms.credential.secret_key.expose_secret())
+                    .is_ok()
                 && v.verify_signature("wrong").is_err()
         );
     }
@@ -606,7 +607,7 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
     let gci = api
         .sts(
             &sts_sa.access_key,
-            &sts_sa.secret_access_key,
+            sts_sa.secret_access_key.expose_secret(),
             "Action=GetCallerIdentity&Version=2011-06-15",
         )
         .await;
@@ -621,7 +622,11 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
         .append_pair("ExternalId", "ext-sa-42").append_pair("DurationSeconds", "900")
         .append_pair("Policy", r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"dynamodb:GetItem","Resource":"arn:aws:dynamodb:*:*:table/orders"}]}"#).finish();
     let ar = api
-        .sts(&sts_sa.access_key, &sts_sa.secret_access_key, &ar_b)
+        .sts(
+            &sts_sa.access_key,
+            sts_sa.secret_access_key.expose_secret(),
+            &ar_b,
+        )
         .await;
     assert_eq!(ar.status(), 200);
     let ak = xml_tag(&ar.text().await.unwrap(), "AccessKeyId").unwrap();
@@ -643,7 +648,7 @@ async fn sigv4_intersection_cache_invalidation_quarantine_expiry_and_sts() -> Re
     assert_eq!(
         api.sts(
             &sts_sa.access_key,
-            &sts_sa.secret_access_key,
+            sts_sa.secret_access_key.expose_secret(),
             "Action=GetCallerIdentity&Version=2011-06-15"
         )
         .await

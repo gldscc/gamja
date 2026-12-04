@@ -6,11 +6,8 @@ use model::{
     CachePadded,
     io::trace::{Stage, Trace},
 };
-use std::{
-    io,
-    net::IpAddr,
-    sync::{Arc, Mutex, MutexGuard},
-};
+use parking_lot::{Mutex, MutexGuard};
+use std::{io, net::IpAddr, sync::Arc};
 
 const INODE_LOCKS: usize = 64;
 
@@ -26,18 +23,13 @@ impl Inodes {
     fn enter(&self, inode: u64) -> io::Result<MutexGuard<'_, ()>> {
         // Include the shard bits as well as the local inode in routed handles.
         let index = (inode ^ (inode >> 16) ^ (inode >> INODE_BITS)) as usize & (INODE_LOCKS - 1);
-        self.0[index]
-            .lock()
-            .map_err(|_| io::Error::other("NFS WRITE lock poisoned"))
+        Ok(self.0[index].lock())
     }
 }
 
 fn state<'a>(shared: &'a Shared, trace: Option<&Arc<Trace>>) -> io::Result<MutexGuard<'a, State>> {
     let _wait = trace.map(|trace| trace.span(Stage::NfsStateWait));
-    shared
-        .state
-        .lock()
-        .map_err(|_| io::Error::other("NFS state poisoned"))
+    Ok(shared.state.lock())
 }
 
 pub(super) fn try_execute(

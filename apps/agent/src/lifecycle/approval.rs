@@ -1,9 +1,10 @@
 use super::capture;
-use model::{Error, ExponentialBackoff, MutexExt, Result, io};
+use model::{Error, ExponentialBackoff, Result, io};
+use parking_lot::{Condvar, Mutex};
 use pool::approval::{Owner, Runtime};
 use std::{
     sync::{
-        Arc, Condvar, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -39,24 +40,24 @@ impl CheckpointSignal {
     }
 
     fn is_stopped(&self) -> bool {
-        self.state.lock_or_recover().stopped
+        self.state.lock().stopped
     }
 
     fn signal_stop(&self) {
-        let mut state = self.state.lock_or_recover();
+        let mut state = self.state.lock();
         state.stopped = true;
         self.wakeup.notify_all();
     }
 
     fn signal_failed(&self) {
-        let mut state = self.state.lock_or_recover();
+        let mut state = self.state.lock();
         state.failed = true;
         self.wakeup.notify_all();
     }
 
     fn wait_backoff(&self, duration: Duration, already_stopping: bool) {
         let deadline = Instant::now() + duration;
-        let mut state = self.state.lock_or_recover();
+        let mut state = self.state.lock();
         loop {
             if state.failed || (!already_stopping && state.stopped) {
                 return;
@@ -65,11 +66,7 @@ impl CheckpointSignal {
             if remaining.is_zero() {
                 return;
             }
-            let (next, wait) = self
-                .wakeup
-                .wait_timeout(state, remaining)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            state = next;
+            let wait = self.wakeup.wait_for(&mut state, remaining);
             if wait.timed_out() {
                 return;
             }

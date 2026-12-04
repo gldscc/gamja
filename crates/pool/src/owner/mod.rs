@@ -1,13 +1,14 @@
 use crate::blob::NativeBlob;
 use arc_swap::ArcSwapOption;
 use metadata::MetadataStore;
-use model::{CachePadded, DatasetId, Error, Result, RwLockExt};
+use model::{CachePadded, DatasetId, Error, Result};
+use parking_lot::RwLock;
 use std::{
     borrow::Borrow,
     collections::BTreeMap,
     path::PathBuf,
     sync::{
-        Arc, RwLock, Weak,
+        Arc, Weak,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -97,7 +98,7 @@ impl<K: Ord, V> ShardedWeakRegistry<K, V> {
         Q: Ord + ?Sized,
     {
         self.shards[shard_idx]
-            .read_or_recover()
+            .read()
             .get(key)
             .and_then(Weak::upgrade)
     }
@@ -138,7 +139,7 @@ impl<K: Ord, V> ShardedWeakRegistry<K, V> {
     fn sweep_dead_entries(&self) -> bool {
         let mut pruned = 0usize;
         for shard in &self.shards {
-            let mut guard = shard.write_or_recover();
+            let mut guard = shard.write();
             pruned += self.prune_shard(&mut guard);
         }
         pruned > 0 || self.count.load(Ordering::Acquire) < self.limit
@@ -157,7 +158,7 @@ impl<K: Ord, V> ShardedWeakRegistry<K, V> {
         Q: Ord + ?Sized,
     {
         let (mut shard, mut slot) = loop {
-            let mut shard = self.shards[shard_idx].write_or_recover();
+            let mut shard = self.shards[shard_idx].write();
             if let Some(existing) = shard.get(key).and_then(Weak::upgrade) {
                 return Ok(existing);
             }

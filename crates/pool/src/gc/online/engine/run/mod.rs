@@ -45,7 +45,7 @@ impl OnlineGcEngine {
     /// Non-overlapping periodic-worker entry point: skips cleanly if another run is active.
     pub fn try_run_once(&self, request: OnlineGcRequest) -> Result<Option<OnlineGcReport>> {
         request.validate()?;
-        let Ok(_guard) = self.run_lock.try_lock() else {
+        let Some(_guard) = self.run_lock.try_lock() else {
             return Ok(None);
         };
         if self.stop.load(Ordering::Acquire) || self.store.is_fenced() || self.store.is_draining() {
@@ -71,10 +71,7 @@ impl OnlineGcEngine {
                 "disk_usage_override must be within 0..=100".into(),
             ));
         }
-        let _guard = self
-            .run_lock
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("online GC lock poisoned".into()))?;
+        let _guard = self.run_lock.lock();
         if self.stop.load(Ordering::Acquire) {
             return Err(Error::ResourceExhausted("online GC is stopping".into()));
         }

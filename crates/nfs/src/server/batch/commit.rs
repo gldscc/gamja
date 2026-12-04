@@ -11,8 +11,8 @@ pub(super) fn execute_and_reply<'a>(
     held: &[Held<'_>],
     parsed: &[pair::shape::Write<'_>],
     shared: &'a Shared,
-    state: std::sync::MutexGuard<'a, crate::state::State>,
-) -> io::Result<(Vec<Bytes>, std::sync::MutexGuard<'a, crate::state::State>)> {
+    state: parking_lot::MutexGuard<'a, crate::state::State>,
+) -> io::Result<(Vec<Bytes>, parking_lot::MutexGuard<'a, crate::state::State>)> {
     let writes: Vec<_> = parsed.iter().map(|r| (r.offset, r.data)).collect();
     let mut handles = [handle; MAX_RECORDS];
     for (entry, record) in handles[1..].iter_mut().zip(held) {
@@ -40,14 +40,14 @@ pub(super) fn execute_and_reply<'a>(
 
 fn run_backend_writes<'a>(
     shared: &'a Shared,
-    mut state: std::sync::MutexGuard<'a, crate::state::State>,
+    mut state: parking_lot::MutexGuard<'a, crate::state::State>,
     parsed: &[pair::shape::Write<'_>],
     writes: &[(u64, &[u8])],
     handles: &[Handle],
     multiple: bool,
 ) -> io::Result<(
     Option<WriteGroupResult>,
-    std::sync::MutexGuard<'a, crate::state::State>,
+    parking_lot::MutexGuard<'a, crate::state::State>,
 )> {
     if writes.len() < 2 {
         return Ok((None, state));

@@ -109,7 +109,10 @@ fn build_s3_service(gateway: &Gateway) -> S3Service {
     } else {
         let mut auth = s3s::auth::SimpleAuth::new();
         for grant in &gateway.state.config.security.credentials {
-            auth.register(grant.access_key.clone(), grant.secret_key.clone().into());
+            auth.register(
+                grant.access_key.clone(),
+                grant.secret_key.expose_secret().to_owned().into(),
+            );
         }
         builder.set_auth(auth);
     }

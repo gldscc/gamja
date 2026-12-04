@@ -72,7 +72,7 @@ pub(crate) struct BackendFlags {
     pub console_url: Option<String>,
     pub user_space: bool,
     pub username: Option<String>,
-    pub password: Option<String>,
+    pub password: Option<contracts::SecretString>,
     pub cookie: Option<String>,
     pub csrf: Option<String>,
     pub json_flag: bool,
@@ -102,7 +102,7 @@ impl BackendFlags {
             console_url,
             user_space: false,
             username: env_non_empty(model::env::CONSOLE_USER),
-            password: env_non_empty(model::env::CONSOLE_PASSWORD),
+            password: env_non_empty(model::env::CONSOLE_PASSWORD).map(contracts::SecretString::new),
             cookie: env_non_empty(model::env::CONSOLE_COOKIE),
             csrf: env_non_empty(model::env::CONSOLE_CSRF),
             json_flag: false,
@@ -136,7 +136,9 @@ impl BackendFlags {
                 Ok(true)
             }
             "--password" => {
-                self.password = Some(cursor.next_string("--password requires a password")?);
+                self.password = Some(contracts::SecretString::new(
+                    cursor.next_string("--password requires a password")?,
+                ));
                 Ok(true)
             }
             "--cookie" => {
@@ -176,7 +178,12 @@ impl BackendFlags {
         let mut cookie = self.cookie.clone();
         let mut csrf = self.csrf.clone();
         if cookie.is_none()
-            && let (Some(u), Some(p)) = (self.username.as_deref(), self.password.as_deref())
+            && let (Some(u), Some(p)) = (
+                self.username.as_deref(),
+                self.password
+                    .as_ref()
+                    .map(contracts::SecretString::expose_secret),
+            )
         {
             let sess = console_login(&origin, u, p, Duration::from_secs(10))?;
             cookie = sess.cookie;
@@ -220,7 +227,12 @@ impl BackendFlags {
         let mut cookie = self.cookie.clone();
         let mut csrf = self.csrf.clone();
         if cookie.is_none()
-            && let (Some(u), Some(p)) = (self.username.as_deref(), self.password.as_deref())
+            && let (Some(u), Some(p)) = (
+                self.username.as_deref(),
+                self.password
+                    .as_ref()
+                    .map(contracts::SecretString::expose_secret),
+            )
         {
             let sess = console_login(&origin, u, p, Duration::from_secs(10))?;
             cookie = sess.cookie;
@@ -262,7 +274,12 @@ impl BackendFlags {
         let mut cookie = self.cookie.clone();
         let mut csrf = self.csrf.clone();
         if cookie.is_none()
-            && let (Some(u), Some(p)) = (self.username.as_deref(), self.password.as_deref())
+            && let (Some(u), Some(p)) = (
+                self.username.as_deref(),
+                self.password
+                    .as_ref()
+                    .map(contracts::SecretString::expose_secret),
+            )
         {
             let sess = console_login(&origin, u, p, Duration::from_secs(10))?;
             cookie = sess.cookie;
@@ -304,7 +321,12 @@ impl BackendFlags {
         let mut cookie = self.cookie.clone();
         let mut csrf = self.csrf.clone();
         if cookie.is_none()
-            && let (Some(u), Some(p)) = (self.username.as_deref(), self.password.as_deref())
+            && let (Some(u), Some(p)) = (
+                self.username.as_deref(),
+                self.password
+                    .as_ref()
+                    .map(contracts::SecretString::expose_secret),
+            )
         {
             let sess = console_login(&origin, u, p, Duration::from_secs(10))?;
             cookie = sess.cookie;

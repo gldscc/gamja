@@ -115,10 +115,11 @@ pub struct ServiceAccountSummary {
 }
 
 /// One-time response returned only when creating a managed service account.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServiceAccountCreated {
     pub access_key: String,
-    pub secret_access_key: String,
+    #[serde(serialize_with = "contracts::secret::serialize_exposed")]
+    pub secret_access_key: contracts::SecretString,
     pub name: String,
     pub description: String,
     pub owner_subject: String,
@@ -130,32 +131,6 @@ pub struct ServiceAccountCreated {
     pub expires_at: Option<u64>,
     pub disabled: bool,
     pub revoked: bool,
-}
-
-impl fmt::Debug for ServiceAccountCreated {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ServiceAccountCreated")
-            .field("access_key", &self.access_key)
-            .field("secret_access_key", &"[REDACTED]")
-            .field("name", &self.name)
-            .field("description", &self.description)
-            .field("owner_subject", &self.owner_subject)
-            .field("owner_provider", &self.owner_provider)
-            .field("owner_issuer", &self.owner_issuer)
-            .field("role_arn", &self.role_arn)
-            .field("policy_json", &self.policy_json)
-            .field("created_at", &self.created_at)
-            .field("expires_at", &self.expires_at)
-            .field("disabled", &self.disabled)
-            .field("revoked", &self.revoked)
-            .finish()
-    }
-}
-
-impl Drop for ServiceAccountCreated {
-    fn drop(&mut self) {
-        self.secret_access_key.zeroize();
-    }
 }
 
 /// Request payload for `POST /auth/service-accounts`.

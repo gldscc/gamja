@@ -20,11 +20,12 @@ pub use atomic::EncodedBlob;
 pub use format::{Locator, ManifestId, SCHEMA, SharedManifest, StageKind};
 pub use keys::PREFIX;
 use model::{CachePadded, DatasetId, Error, OperationId, Result};
+use parking_lot::Mutex;
 pub use read::{ManifestChunk, ManifestCursor, NativeFrameStats};
 pub use stage::Cleanup;
 pub use stats::{NativeBlobStats, StageInfo, StagePage, StagePageData};
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicUsize, Ordering},
 };
 use volume::Store;
@@ -133,11 +134,11 @@ impl NativeBlob {
         &self,
         dataset: DatasetId,
         operation: OperationId,
-    ) -> Result<std::sync::MutexGuard<'_, ()>> {
+    ) -> Result<parking_lot::MutexGuard<'_, ()>> {
         let index = ((dataset.0 as usize) ^ (operation.0 as usize)) % self.inner.stripes.len();
         self.inner.stripes[index]
             .try_lock()
-            .map_err(|_| Error::ResourceExhausted("native Blob operation stripe is busy".into()))
+            .ok_or_else(|| Error::ResourceExhausted("native Blob operation stripe is busy".into()))
     }
 }
 

@@ -8,10 +8,11 @@ mod tests;
 
 pub use credit::Credit;
 
-use model::{Error, LockExt, MutexExt, Result, io::Class};
+use model::{Error, Result, io::Class};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::{
     sync::{
-        Arc, Condvar, Mutex, MutexGuard,
+        Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering, fence},
     },
     time::Instant,
@@ -165,7 +166,7 @@ impl Credits {
             return self.deny(class);
         }
         let start = Instant::now();
-        let mut guard = self.sync_wait_mutex.lock_or_recover();
+        let mut guard = self.sync_wait_mutex.lock();
         let _waiter = WaiterGuard::enter(&self.synchronous_waiters.0);
         // Ensure waiter registration is visible before the re-check loads freed credits.
         fence(Ordering::SeqCst);
@@ -178,7 +179,7 @@ impl Credits {
             if remaining.is_zero() {
                 break;
             }
-            (guard, _) = self.changed.wait_timeout(guard, remaining).recover();
+            self.changed.wait_for(&mut guard, remaining);
             if deadline.saturating_duration_since(Instant::now()).is_zero() {
                 break;
             }
@@ -313,7 +314,7 @@ impl Credits {
         // Pair with the waiter's fence(SeqCst) after waiter-count registration.
         fence(Ordering::SeqCst);
         if self.synchronous_waiters.0.load(Ordering::Acquire) != 0 {
-            let _guard = self.sync_wait_mutex.lock_or_recover();
+            let _guard = self.sync_wait_mutex.lock();
             self.changed.notify_all();
         }
         #[cfg(feature = "async-admission")]

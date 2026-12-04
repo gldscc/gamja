@@ -21,7 +21,6 @@ pub mod object;
 pub mod pattern;
 pub mod publication;
 pub mod ring;
-pub mod sync;
 pub mod time;
 pub mod token_bucket;
 pub use atomic::{AtomicPeak, ShardedCounter};
@@ -43,7 +42,6 @@ pub use lock_order::{
 pub use object::*;
 pub use publication::*;
 pub use ring::BoundedRing;
-pub use sync::{LockExt, MutexExt, RwLockExt};
 pub use token_bucket::{AtomicTokenBucket, RateLimitDecision};
 
 pub use error::{Error, ErrorKind, Message, Result};

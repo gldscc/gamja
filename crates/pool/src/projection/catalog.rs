@@ -18,10 +18,8 @@ use contracts::{
     },
 };
 use model::{Error, Result, time::now_ms};
-use std::{
-    io::Write,
-    sync::{Arc, Mutex},
-};
+use parking_lot::Mutex;
+use std::{io::Write, sync::Arc};
 use volume::Store;
 
 /// Embedded cross-protocol zero-copy unified view catalog and POSIX/range engine.
@@ -311,10 +309,8 @@ impl ProjectionStore {
         )
     }
 
-    fn lock_overlay(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
-        self.overlay_lock
-            .lock()
-            .map_err(|_| Error::ResourceExhausted("projection overlay lock poisoned".into()))
+    fn lock_overlay(&self) -> Result<parking_lot::MutexGuard<'_, ()>> {
+        Ok(self.overlay_lock.lock())
     }
 }
 

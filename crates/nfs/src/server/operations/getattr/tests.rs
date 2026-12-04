@@ -30,7 +30,7 @@ fn lazy_attrs_identity_generation_and_unrequested_fsid_error_handling() {
     reset(&f);
     let (cur, cfg) = (Some((f.inode, 1)), &f.server.shared.config);
     {
-        let st = f.server.shared.state.lock().unwrap();
+        let st = f.server.shared.state.lock();
         let mut cached = None;
         encode(1 << 4, cur, f.fs.as_ref(), &st, cfg, Some(&mut cached)).unwrap();
         assert_eq!(
@@ -89,7 +89,7 @@ fn lazy_attrs_identity_generation_and_unrequested_fsid_error_handling() {
     // Normal GETATTR/VERIFY/NVERIFY/READDIR & invalid bitmaps ignore unrequested fsid errors; stale gen checked.
     reset(&f);
     f.fs.fsid_failures.store(usize::MAX, Ordering::Relaxed);
-    let mut st = f.server.shared.state.lock().unwrap();
+    let mut st = f.server.shared.state.lock();
     let p = Principal {
         uid: 1000,
         gid: 1000,

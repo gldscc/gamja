@@ -1,6 +1,6 @@
 //! Canonical CloudEvents 1.0 audit and control-plane event envelope (`unsafe_code` forbidden).
 
-use crate::serde_defaults::default_true;
+use crate::{secret::SecretString, serde_defaults::default_true};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -325,7 +325,7 @@ impl fmt::Display for HookConfig {
 }
 
 /// Create/update request for registering a webhook target; `Debug` redacts `secret`.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HookUpsertRequest {
     pub id: String,
@@ -333,8 +333,12 @@ pub struct HookUpsertRequest {
     #[serde(default)]
     pub preset: HookTargetPreset,
     pub url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub secret: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "crate::secret::serialize_option_exposed"
+    )]
+    pub secret: Option<SecretString>,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
@@ -351,7 +355,7 @@ impl HookUpsertRequest {
         }
         validate_hook_url(&self.url)?;
         if let Some(secret) = &self.secret
-            && (secret.is_empty() || secret.len() > 1024)
+            && (secret.expose_secret().is_empty() || secret.len() > 1024)
         {
             return Err(Error::InvalidArgument("invalid hook secret length".into()));
         }
@@ -370,26 +374,11 @@ impl HookUpsertRequest {
             name: self.name.clone(),
             preset: self.preset,
             url: self.url.clone(),
-            secret_masked: self.secret.as_deref().map(mask_secret),
+            secret_masked: self.secret.as_ref().map(|s| mask_secret(s.expose_secret())),
             enabled: self.enabled,
             dedup_window_secs: self.dedup_window_secs,
             filter: self.filter.clone(),
         }
-    }
-}
-
-impl fmt::Debug for HookUpsertRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("HookUpsertRequest")
-            .field("id", &self.id)
-            .field("name", &self.name)
-            .field("preset", &self.preset)
-            .field("url", &self.url)
-            .field("secret", &self.secret.as_ref().map(|_| "[REDACTED]"))
-            .field("enabled", &self.enabled)
-            .field("dedup_window_secs", &self.dedup_window_secs)
-            .field("filter", &self.filter)
-            .finish()
     }
 }
 

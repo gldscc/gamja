@@ -37,7 +37,7 @@ fn ecfg(url: String, key: Option<&str>, dim: usize) -> EmbedEndpointConfig {
     EmbedEndpointConfig {
         endpoint_url: url,
         model: "nomic-embed-text".into(),
-        api_key: key.map(str::to_owned),
+        api_key: key.map(contracts::SecretString::from),
         dimensions: dim,
         allow_local_loopback: true,
     }

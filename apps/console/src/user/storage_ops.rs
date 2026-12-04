@@ -216,7 +216,7 @@ impl UserOpsService {
         let url = presign_v4(SigV4PresignRequest {
             credentials: SigV4Credentials {
                 access_key: &issued.credentials.access_key_id,
-                secret_key: &issued.credentials.secret_access_key,
+                secret_key: issued.credentials.secret_access_key.expose_secret(),
                 region: "us-east-1",
                 service: "s3",
             },

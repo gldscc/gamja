@@ -63,7 +63,7 @@ impl ConsoleConfig {
                     "GAMJA_ADMIN_BOOTSTRAP_PASSWORD and GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE are mutually exclusive".into(),
                 ));
             }
-            self.auth.bootstrap_admin_password = Some(v);
+            self.auth.bootstrap_admin_password = Some(contracts::SecretString::new(v));
         } else if let Some(v) = env.get("GAMJA_ADMIN_BOOTSTRAP_PASSWORD_FILE") {
             let path = PathBuf::from(v);
             if !path.is_absolute() {

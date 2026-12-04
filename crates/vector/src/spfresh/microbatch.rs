@@ -2,9 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+use parking_lot::{Condvar, Mutex};
 use std::{
     collections::VecDeque,
-    sync::{Arc, Condvar, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -19,7 +20,6 @@ use super::{
     },
 };
 use crate::{Error, Result};
-use model::{LockExt, MutexExt};
 
 /// Configuration for [`MicroBatchFusion`] concurrent query coalescing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +95,7 @@ struct SlotGuard<'a> {
 impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
         if self.active {
-            let mut guard = self.state.lock_or_recover();
+            let mut guard = self.state.lock();
             guard.in_flight = false;
             self.cv.notify_all();
         }
@@ -146,7 +146,7 @@ impl MicroBatchFusion {
 
     /// Returns a snapshot of accumulated [`MicroBatchStats`].
     pub fn stats(&self) -> MicroBatchStats {
-        let guard = self.state.lock_or_recover();
+        let guard = self.state.lock();
         guard.stats
     }
 
@@ -191,7 +191,7 @@ impl MicroBatchFusion {
         L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
         R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
     {
-        let mut guard = self.state.lock_or_recover();
+        let mut guard = self.state.lock();
         if !guard.in_flight && guard.waiting.is_empty() {
             guard.in_flight = true;
             guard.stats.total_queries += 1;
@@ -241,11 +241,9 @@ impl MicroBatchFusion {
                         if now >= deadline {
                             break;
                         }
-                        let (next_g, wait_res) = self
+                        let wait_res = self
                             .cv
-                            .wait_timeout(guard, deadline.saturating_duration_since(now))
-                            .recover();
-                        guard = next_g;
+                            .wait_for(&mut guard, deadline.saturating_duration_since(now));
                         if wait_res.timed_out() {
                             break;
                         }
@@ -267,7 +265,7 @@ impl MicroBatchFusion {
                     active: true,
                 };
                 let batch_res = execute_batch(ctx.dir, &batch, load_list, rerank_fetch);
-                let mut guard = self.state.lock_or_recover();
+                let mut guard = self.state.lock();
                 let leader_res = match batch_res {
                     Ok(mut items) => {
                         let mut iter = items.drain(..);
@@ -293,7 +291,7 @@ impl MicroBatchFusion {
                 self.cv.notify_all();
                 return leader_res;
             }
-            guard = self.cv.wait(guard).recover();
+            self.cv.wait(&mut guard);
         }
     }
 }

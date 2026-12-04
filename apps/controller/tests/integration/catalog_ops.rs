@@ -76,11 +76,10 @@ fn branches_projections_autorag_and_shield_lifecycle_reopen_and_rbac() -> Result
     assert!(matches!(rag.upsert_policy(&de::<CreateAutoRagPolicyReq>(r#"{"policy_id":"bad-ssrf","source_bucket":"docs","prefix_filter":"","target_table":"rag_tbl","chunk_tokens":512,"chunk_overlap":64,"sparse_bm25":true,"dense_embed":{"endpoint_url":"http://169.254.169.254/latest/meta-data/","model":"m","dimensions":1536,"allow_local_loopback":true},"max_object_bytes":16777216,"enabled":true}"#)), Err(Error::InvalidArgument(_))));
     let cr_rag = rag.upsert_policy(&de::<CreateAutoRagPolicyReq>(&format!(r#"{{"policy_id":"docs-hybrid","source_bucket":"ml-docs","prefix_filter":"guides/","target_table":"ml_rag_chunks","chunk_tokens":512,"chunk_overlap":64,"sparse_bm25":true,"dense_embed":{{"endpoint_url":"https://api.example.com/v1/embeddings","model":"text-embedding-3-small","api_key":"{secret}","dimensions":1536,"allow_local_loopback":false}},"max_object_bytes":16777216,"enabled":true}}"#)))?;
     assert_eq!(
-        cr_rag
-            .policy
-            .dense_embed
+        cr_rag.policy.dense_embed.as_ref().and_then(|d| d
+            .api_key
             .as_ref()
-            .and_then(|d| d.api_key.as_deref()),
+            .map(contracts::SecretString::expose_secret)),
         Some("****8877")
     );
     rag.record_status(
