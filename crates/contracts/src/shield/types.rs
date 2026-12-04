@@ -20,6 +20,15 @@ pub const SHIELD_STATE_NS: &str = "__gamja_shield";
 /// State key inside [`SHIELD_STATE_NS`] holding the JSON-encoded [`QuarantinedPrincipal`] list.
 pub const QUARANTINE_LIST_KEY: &str = "quarantine_list";
 
+/// State key inside [`SHIELD_STATE_NS`] executing storage-layer WORM snapshot seal on `save`.
+pub const WORM_SEAL_KEY: &str = "worm_seal";
+
+/// State key inside [`SHIELD_STATE_NS`] executing verified WORM snapshot restore on `save`.
+pub const WORM_RESTORE_KEY: &str = "worm_restore";
+
+/// State key prefix inside [`SHIELD_STATE_NS`] (`worm_delete/<lock_id>`) expiring a WORM lock on `remove`.
+pub const WORM_DELETE_PREFIX: &str = "worm_delete/";
+
 /// Reserved `volume::Store` keyspace prefix for fail-closed WORM lock records (`\x82worm_lock/<lock_id>`).
 pub const WORM_LOCK_PREFIX: &[u8] = b"\x82worm_lock/";
 

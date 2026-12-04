@@ -12,6 +12,7 @@ mod worm_guard;
 
 pub use approval::ApprovalWorkers;
 pub use cluster::{ReplicationCluster, ReplicationOpenParams};
+pub(crate) use dataset::resolve_target_datasets;
 pub use dataset::scheduled_snapshot_id;
 pub(crate) use ilm_worker::ilm_worker_loop;
 pub use ilm_worker::{AgentIlmRuntime, IlmStats, IlmTickReport};

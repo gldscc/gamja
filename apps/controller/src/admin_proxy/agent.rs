@@ -16,7 +16,7 @@ use std::{
     net::{SocketAddr, ToSocketAddrs},
     time::Duration,
 };
-use transport::{AgentClient, ClientConfig};
+use transport::{AgentClient, ClientConfig, StateClient};
 
 struct AgentRpcOutcome {
     ok: bool,
@@ -351,15 +351,31 @@ fn build_agent_client(consensus: &ConsensusEngine, rpc_addr: SocketAddr) -> Resu
     build_agent_client_with_timeout(consensus, rpc_addr, Duration::from_secs(15))
 }
 
+fn mtls_client_config(rpc_addr: SocketAddr, timeout: Duration) -> ClientConfig {
+    let mut cfg = ClientConfig::mtls(rpc_addr);
+    cfg.timeout = timeout;
+    cfg
+}
+
 pub(crate) fn build_agent_client_with_timeout(
     consensus: &ConsensusEngine,
     rpc_addr: SocketAddr,
     timeout: Duration,
 ) -> Result<AgentClient> {
     let tls = consensus.tls();
-    let mut cfg = ClientConfig::mtls(rpc_addr);
-    cfg.timeout = timeout;
+    let cfg = mtls_client_config(rpc_addr, timeout);
     AgentClient::with_tls(cfg, &tls.ca_pem, &tls.cert_pem, &tls.key_pem)
+}
+
+pub(crate) fn build_agent_state_client_with_timeout(
+    consensus: &ConsensusEngine,
+    rpc_addr: SocketAddr,
+    namespace: &str,
+    timeout: Duration,
+) -> Result<StateClient> {
+    let tls = consensus.tls();
+    let cfg = mtls_client_config(rpc_addr, timeout);
+    StateClient::with_tls(cfg, namespace, &tls.ca_pem, &tls.cert_pem, &tls.key_pem)
 }
 
 #[cfg(test)]

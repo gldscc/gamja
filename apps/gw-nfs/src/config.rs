@@ -70,6 +70,9 @@ pub struct NfsGatewayConfig {
     /// Optional root export dataset served at `/` alongside catalog shares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_dataset: Option<u64>,
+    /// Optional gateway principal identity enforced against Ransomware Shield quarantine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<String>,
     /// Explicit peer IP or CIDR allowlist (e.g. `["127.0.0.1/32", "10.0.0.0/8"]`).
     #[serde(default = "default_allowed_peers")]
     pub allowed_peers: Vec<String>,
@@ -107,6 +110,7 @@ impl Default for NfsGatewayConfig {
             metrics_bind: base.metrics_bind,
             state_dataset: default_dataset(),
             root_dataset: None,
+            principal: None,
             allowed_peers: default_allowed_peers(),
             root_squash: true,
             read_only: false,
@@ -188,6 +192,9 @@ impl NfsGatewayConfig {
         env.set_csv("GAMJA_NFS_ALLOWED_PEERS", &mut self.allowed_peers);
         env.set_bool("GAMJA_NFS_ROOT_SQUASH", &mut self.root_squash)?;
         env.set_bool("GAMJA_NFS_READ_ONLY", &mut self.read_only)?;
+        if let Some(principal) = env.get("GAMJA_NFS_PRINCIPAL") {
+            self.principal = Some(principal);
+        }
         env.set_parsed(
             "GAMJA_NFS_LEASE_SECS",
             &mut self.lease_seconds,
@@ -223,6 +230,13 @@ impl NfsGatewayConfig {
 
     pub fn validate(&self) -> Result<()> {
         self.parse_allowed_peers()?;
+        if let Some(principal) = &self.principal {
+            contracts::security_shield::validate_non_empty_text(
+                principal,
+                contracts::security_shield::MAX_SHIELD_ID_BYTES,
+                "invalid gamja-gw-nfs principal",
+            )?;
+        }
         if self.state_dataset == model::DatasetId::SYSTEM.0
             || self
                 .root_dataset

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-//! Thin Decorator enforcing [`QuarantineSet`] containment around [`FilesPort`] projections.
+//! Thin Decorator enforcing [`QuarantineSet`] containment around [`FilesPort`] exports
+//! (standard NFSv4 shares, root exports, and `/proj/<id>` projections).
 
 use contracts::{
     FileProperty, QuarantineSet,
@@ -9,31 +10,86 @@ use contracts::{
         PropertyChange, TreeEditRequest, WriteGroupError, WriteOp, WriteSlice,
     },
 };
+use model::DatasetId;
 use std::{
     io::{Read, Write},
     sync::{Arc, atomic::AtomicBool},
 };
 
-/// Decorator wrapping any [`FilesPort`] (e.g. [`contracts::ProjectedFilesAdapter`]) with
-/// wait-free [`QuarantineSet`] write/read containment checks for `principal`.
-pub(super) struct QuarantineFilesDecorator<F> {
+/// Default gateway-wide NFS principal checked against [`QuarantineSet`] on standard shares.
+pub const DEFAULT_NFS_PRINCIPAL: &str = "nfs:default";
+
+/// Root-export NFS principal checked against [`QuarantineSet`] when `root_dataset` is configured.
+pub const ROOT_NFS_PRINCIPAL: &str = "nfs:root";
+
+/// Build the deduplicated candidate principal list enforced on a regular NFSv4 share or root export.
+pub(crate) fn share_principals(
+    gateway_principal: Option<&str>,
+    projection_principal: Option<&str>,
+    dataset: DatasetId,
+    share_name: Option<&str>,
+    is_root: bool,
+) -> Vec<String> {
+    let mut out = Vec::with_capacity(6);
+    push_unique(&mut out, DEFAULT_NFS_PRINCIPAL);
+    push_unique(&mut out, &format!("nfs:dataset:{}", dataset.0));
+    if is_root {
+        push_unique(&mut out, ROOT_NFS_PRINCIPAL);
+    }
+    if let Some(name) = share_name {
+        push_unique(&mut out, &format!("nfs:share:{name}"));
+    }
+    if let Some(p) = gateway_principal {
+        push_unique(&mut out, p);
+    }
+    if let Some(p) = projection_principal {
+        push_unique(&mut out, p);
+    }
+    out
+}
+
+fn push_unique(out: &mut Vec<String>, candidate: &str) {
+    let trimmed = candidate.trim();
+    if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+        out.push(trimmed.to_owned());
+    }
+}
+
+/// Decorator wrapping any [`FilesPort`] with wait-free [`QuarantineSet`] write/read containment
+/// checks returning [`FilesError::Permission`] (`NFS4ERR_PERM`) for quarantined principals.
+pub(crate) struct QuarantineFilesDecorator<F> {
     inner: F,
-    principal: String,
+    principals: Vec<String>,
     quarantine: Arc<QuarantineSet>,
 }
 
 impl<F> QuarantineFilesDecorator<F> {
-    pub(super) fn new(inner: F, principal: String, quarantine: Arc<QuarantineSet>) -> Self {
+    pub(crate) fn new(inner: F, principal: String, quarantine: Arc<QuarantineSet>) -> Self {
+        Self::for_principals(inner, vec![principal], quarantine)
+    }
+
+    pub(crate) fn for_principals(
+        inner: F,
+        principals: Vec<String>,
+        quarantine: Arc<QuarantineSet>,
+    ) -> Self {
+        let mut deduped = Vec::with_capacity(principals.len());
+        for p in principals {
+            push_unique(&mut deduped, &p);
+        }
         Self {
             inner,
-            principal,
+            principals: deduped,
             quarantine,
         }
     }
 
     fn ensure_not_quarantined(&self, is_write: bool) -> FilesResult<()> {
-        if self.quarantine.is_quarantined(&self.principal)
-            && (is_write || self.quarantine.block_reads())
+        if (is_write || self.quarantine.block_reads())
+            && self
+                .principals
+                .iter()
+                .any(|p| self.quarantine.is_quarantined(p))
         {
             return Err(FilesError::Permission);
         }
@@ -312,6 +368,19 @@ mod tests {
         unified_view::{ProjectedFilesAdapter, ProjectionId},
     };
 
+    fn quarantine_record(principal: &str) -> QuarantinedPrincipal {
+        QuarantinedPrincipal {
+            target: QuarantineTarget {
+                principal_id: principal.into(),
+                reason: "ransomware".into(),
+                worm_lock_id: None,
+            },
+            incident_id: "inc-1".into(),
+            quarantined_at_ms: 1,
+            quarantined_by: "engine".into(),
+        }
+    }
+
     #[test]
     fn quarantine_decorator_blocks_writes_and_optional_reads() {
         let adapter = ProjectedFilesAdapter::new(
@@ -327,17 +396,7 @@ mod tests {
         assert_eq!(d.write(2, 0, b"ok").unwrap(), 2);
         assert_eq!(d.readdir(1, 0, 8).unwrap().entries.len(), 1);
 
-        q.quarantine(QuarantinedPrincipal {
-            target: QuarantineTarget {
-                principal_id: "mallory".into(),
-                reason: "ransomware".into(),
-                worm_lock_id: None,
-            },
-            incident_id: "inc-1".into(),
-            quarantined_at_ms: 1,
-            quarantined_by: "engine".into(),
-        })
-        .unwrap();
+        q.quarantine(quarantine_record("mallory")).unwrap();
         assert_eq!(d.write(2, 0, b"nope"), Err(FilesError::Permission));
         assert!(matches!(
             d.write_group(&[WriteOp {
@@ -359,5 +418,40 @@ mod tests {
         q.unquarantine("mallory");
         assert_eq!(d.write(2, 0, b"ok").unwrap(), 2);
         assert!(d.getattr(2).is_ok());
+    }
+
+    #[test]
+    fn multi_principal_decorator_blocks_any_matching_share_principal() {
+        let adapter = ProjectedFilesAdapter::new(
+            Arc::new(StubProjectionPort::with_doc("alice")),
+            ProjectionId::parse("cow").unwrap(),
+            "alice",
+            vec![],
+        )
+        .with_cursor_paging(true);
+        let q = Arc::new(QuarantineSet::new());
+        let principals = share_principals(
+            Some("user:ops"),
+            Some("alice"),
+            DatasetId(20),
+            Some("finance"),
+            true,
+        );
+        let d = QuarantineFilesDecorator::for_principals(adapter, principals, q.clone());
+
+        assert_eq!(d.write(2, 0, b"ok").unwrap(), 2);
+        for candidate in [
+            DEFAULT_NFS_PRINCIPAL,
+            ROOT_NFS_PRINCIPAL,
+            "nfs:dataset:20",
+            "nfs:share:finance",
+            "user:ops",
+            "alice",
+        ] {
+            q.quarantine(quarantine_record(candidate)).unwrap();
+            assert_eq!(d.write(2, 0, b"nope"), Err(FilesError::Permission));
+            q.unquarantine(candidate);
+            assert_eq!(d.write(2, 0, b"ok").unwrap(), 2);
+        }
     }
 }

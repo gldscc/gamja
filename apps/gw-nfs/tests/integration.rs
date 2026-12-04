@@ -758,3 +758,191 @@ fn nfs_gateway_serves_proj_exports_with_chunk_range_cow_rbac_and_quarantine() ->
     agent.shutdown()?;
     Ok(())
 }
+
+#[test]
+fn nfs_gateway_enforces_quarantine_on_standard_shares_and_root_export() -> Result<()> {
+    let shield = Arc::new(MemState::default());
+    let team_share = Container {
+        kind: ContainerKind::Share,
+        name: "team-share".into(),
+        id: "team-share".into(),
+        dataset: 41,
+        revision: 1,
+        slot: 1,
+        read_only: false,
+    };
+    let svcs = MultiplexServices::default()
+        .with_files(
+            FilesServices::new()
+                .with_dataset(DatasetId(40), mem_files(40))
+                .with_dataset(DatasetId(41), mem_files(41)),
+        )
+        .with_state(
+            StateServices::new()
+                .with_namespace("nfs-40", Arc::new(MemState::default()))
+                .with_namespace("__gamja_shield", shield.clone()),
+        )
+        .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![team_share]))));
+    let agent = start_multiplex(ServerConfig::loopback(0, AGENT_TOKEN), svcs)?;
+    let gw = NfsGatewayNode::start(
+        gw_cfg(agent.address(), 40, Some(40), "127.0.0.0/8", false),
+        None,
+    )?;
+
+    let mut rpc = Rpc::connect(gw.nfs_addr());
+    let cid = rpc.handshake(b"gw-nfs-standard-quarantine");
+    let mut empty = nfs::wire::Encoder::default();
+    empty.bitmap(0);
+    empty.opaque(&[]);
+    let create_how = || OpenFlag4::Create {
+        mode: CreateMode4::Unchecked,
+        attrs: empty.bytes.clone(),
+    };
+
+    // Open a file on the standard catalog share (/team-share/notes.txt) and on root export (/root.txt).
+    let (share_fh, share_st) = rpc.open_ok(
+        vec![ArgOp::Putrootfh, ArgOp::Lookup("team-share".into())],
+        cid,
+        b"sh1",
+        "notes.txt",
+        create_how(),
+    );
+    let (root_fh, root_st) = rpc.open_ok(
+        vec![ArgOp::Putrootfh],
+        cid,
+        b"rt1",
+        "root.txt",
+        create_how(),
+    );
+    let write_op = |stateid, data: &[u8]| ArgOp::Write {
+        stateid,
+        offset: 0,
+        stable: 2,
+        data: data.to_vec(),
+    };
+    let read_op = |stateid| ArgOp::Read {
+        stateid,
+        offset: 0,
+        count: 16,
+    };
+
+    // 1. Before quarantine: writes & reads succeed on both standard share and root export.
+    assert_eq!(
+        rpc.call(vec![
+            ArgOp::Putfh(share_fh.clone()),
+            write_op(share_st, b"share-clean")
+        ])
+        .status,
+        0
+    );
+    assert_eq!(
+        rpc.call(vec![
+            ArgOp::Putfh(root_fh.clone()),
+            write_op(root_st, b"root-clean")
+        ])
+        .status,
+        0
+    );
+
+    let set_quarantine = |principals: &[&str]| -> Result<()> {
+        let records: Vec<QuarantinedPrincipal> = principals
+            .iter()
+            .map(|p| QuarantinedPrincipal {
+                target: contracts::security_shield::QuarantineTarget {
+                    principal_id: (*p).into(),
+                    reason: "ransomware".into(),
+                    worm_lock_id: None,
+                },
+                incident_id: "inc-std-1".into(),
+                quarantined_at_ms: 1,
+                quarantined_by: "engine".into(),
+            })
+            .collect();
+        shield.save("quarantine_list", &serde_json::to_vec(&records).unwrap())?;
+        gw.sync_quarantine_now()
+    };
+
+    // 2. Quarantine standard share principal ("nfs:share:team-share"):
+    //    writes fail with NFS4ERR_PERM (1), reads still work until block_reads is enabled.
+    set_quarantine(&["nfs:share:team-share"])?;
+    assert!(gw.is_quarantined("nfs:share:team-share"));
+    assert_eq!(
+        rpc.call(vec![
+            ArgOp::Putfh(share_fh.clone()),
+            write_op(share_st, b"blocked")
+        ])
+        .status,
+        nfs::wire::PERM
+    );
+    assert_eq!(
+        rpc.call(vec![ArgOp::Putfh(share_fh.clone()), read_op(share_st)])
+            .status,
+        0
+    );
+    // Root export is unaffected by share-specific quarantine.
+    assert_eq!(
+        rpc.call(vec![
+            ArgOp::Putfh(root_fh.clone()),
+            write_op(root_st, b"root-still-ok")
+        ])
+        .status,
+        0
+    );
+
+    // 3. When block_reads() is true, reads on the quarantined standard share also return NFS4ERR_PERM.
+    gw.set_quarantine_block_reads(true);
+    assert_eq!(
+        rpc.call(vec![ArgOp::Putfh(share_fh.clone()), read_op(share_st)])
+            .status,
+        nfs::wire::PERM
+    );
+    gw.set_quarantine_block_reads(false);
+
+    // 4. Unquarantine restores standard share writes immediately.
+    set_quarantine(&[])?;
+    assert_eq!(
+        rpc.call(vec![
+            ArgOp::Putfh(share_fh.clone()),
+            write_op(share_st, b"restored")
+        ])
+        .status,
+        0
+    );
+
+    // 5. Gateway-wide default principal ("nfs:default") blocks BOTH root_files AND standard shares.
+    set_quarantine(&[gamja_gw_nfs::DEFAULT_NFS_PRINCIPAL])?;
+    assert_eq!(
+        rpc.call(vec![
+            ArgOp::Putfh(root_fh.clone()),
+            write_op(root_st, b"blocked-root")
+        ])
+        .status,
+        nfs::wire::PERM
+    );
+    assert_eq!(
+        rpc.call(vec![
+            ArgOp::Putfh(share_fh.clone()),
+            write_op(share_st, b"blocked-share")
+        ])
+        .status,
+        nfs::wire::PERM
+    );
+    set_quarantine(&[])?;
+    assert_eq!(
+        rpc.call(vec![ArgOp::Putfh(root_fh), write_op(root_st, b"root-ok")])
+            .status,
+        0
+    );
+    assert_eq!(
+        rpc.call(vec![
+            ArgOp::Putfh(share_fh),
+            write_op(share_st, b"share-ok")
+        ])
+        .status,
+        0
+    );
+
+    gw.shutdown()?;
+    agent.shutdown()?;
+    Ok(())
+}
