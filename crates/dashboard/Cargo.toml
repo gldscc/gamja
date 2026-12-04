@@ -15,7 +15,7 @@ parking_lot.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "signal"] }
 
 [dev-dependencies]
-reqwest = { workspace = true, features = ["json"] }
+transport = { path = "../transport" }
 zeroize.workspace = true
 
 [lints]

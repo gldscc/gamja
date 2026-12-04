@@ -39,7 +39,6 @@ zeroize.workspace = true
 [dev-dependencies]
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 pki = { path = "../../crates/pki" }
-reqwest = { workspace = true, features = ["json", "rustls-tls"] }
 tempfile.workspace = true
 
 [lints]

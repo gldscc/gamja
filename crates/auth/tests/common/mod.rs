@@ -221,53 +221,73 @@ pub fn node(path: &str, kind: &str, size: u64) -> auth::user::storage::Node {
 }
 
 pub struct Http {
-    pub cli: reqwest::Client,
+    pub cli: transport::http_client::HttpClient,
     pub base: String,
     pub origin: String,
 }
 impl Http {
     pub fn new(addr: SocketAddr, origin: &str) -> Self {
         Self {
-            cli: reqwest::Client::new(),
+            cli: transport::http_client::HttpClient::new(Default::default()).unwrap(),
             base: format!("http://{addr}"),
             origin: origin.into(),
         }
     }
-    pub fn get(&self, p: &str, ck: Option<&str>) -> reqwest::RequestBuilder {
-        let mut r = self.cli.get(format!("{}{p}", self.base));
+    pub fn get(&self, p: &str, ck: Option<&str>) -> transport::http_client::HttpRequest {
+        let mut r = transport::http_client::HttpRequest::get(format!("{}{p}", self.base));
         if let Some(c) = ck {
-            r = r.header("cookie", format!("gamja_session={c}"));
+            r = r.header("cookie", &format!("gamja_session={c}")).unwrap();
         }
         r
     }
-    pub fn post_raw(&self, p: &str, s: Option<(&str, &str)>) -> reqwest::RequestBuilder {
-        let mut r = self
-            .cli
-            .post(format!("{}{p}", self.base))
-            .header("origin", &self.origin);
+    pub fn post_raw(
+        &self,
+        p: &str,
+        s: Option<(&str, &str)>,
+    ) -> transport::http_client::HttpRequest {
+        let mut r = transport::http_client::HttpRequest::post(format!("{}{p}", self.base))
+            .header("origin", &self.origin)
+            .unwrap();
         if let Some((ck, csrf)) = s {
-            r = r.header("cookie", format!("gamja_session={ck}"));
+            r = r.header("cookie", &format!("gamja_session={ck}")).unwrap();
             if !csrf.is_empty() {
-                r = r.header("x-csrf-token", csrf);
+                r = r.header("x-csrf-token", csrf).unwrap();
             }
         }
         r
     }
-    pub fn post(&self, p: &str, s: Option<(&str, &str)>, b: Value) -> reqwest::RequestBuilder {
-        self.post_raw(p, s).json(&b)
+    pub fn post(
+        &self,
+        p: &str,
+        s: Option<(&str, &str)>,
+        b: Value,
+    ) -> transport::http_client::HttpRequest {
+        self.post_raw(p, s).json(&b).unwrap()
+    }
+    pub async fn send(
+        &self,
+        req: transport::http_client::HttpRequest,
+    ) -> transport::http_client::HttpResponse {
+        self.cli.send(req).await.unwrap()
     }
     pub async fn get_st(&self, p: &str, ck: Option<&str>) -> u16 {
-        status(self.get(p, ck)).await
+        self.send(self.get(p, ck)).await.status.as_u16()
     }
     pub async fn get_json(&self, p: &str, ck: Option<&str>) -> Value {
-        json_resp(self.get(p, ck)).await
+        self.send(self.get(p, ck)).await.json().unwrap()
     }
     pub async fn post_st(&self, p: &str, s: Option<(&str, &str)>, b: Value) -> u16 {
-        status(self.post(p, s, b)).await
+        self.send(self.post(p, s, b)).await.status.as_u16()
     }
     pub async fn post_json(&self, p: &str, s: Option<(&str, &str)>, b: Value) -> Value {
-        json_resp(self.post(p, s, b)).await
+        self.send(self.post(p, s, b)).await.json().unwrap()
     }
+}
+
+pub fn form_body(pairs: &[(&str, &str)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(pairs.iter().copied())
+        .finish()
 }
 
 pub fn now_secs() -> u64 {
@@ -320,12 +340,6 @@ pub fn share(id: &str, name: &str, ro: bool, exp: &str) -> auth::user::storage::
         read_only: ro,
         export_path: exp.into(),
     }
-}
-pub async fn status(req: reqwest::RequestBuilder) -> u16 {
-    req.send().await.unwrap().status().as_u16()
-}
-pub async fn json_resp(req: reqwest::RequestBuilder) -> Value {
-    req.send().await.unwrap().json().await.unwrap()
 }
 
 pub fn ed25519_keypair(seed: u8, kid: &str) -> (SigningKey, Value) {

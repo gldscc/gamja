@@ -23,23 +23,23 @@ use std::{
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use transport::{AgentClient, ClientConfig, ControllerClient};
+use transport::{AgentClient, ClientConfig, ControllerClient, http_client::HttpClient};
 
 const AK: &str = "AKIA_GAMJA_TBL_E2E";
 const SK: &str = "secret-gamja-table-vector-e2e-32b";
 
-async fn dyn_raw(c: &reqwest::Client, a: SocketAddr, op: &str, body: &[u8]) -> (u16, Value) {
+async fn dyn_raw(c: &HttpClient, a: SocketAddr, op: &str, body: &[u8]) -> (u16, Value) {
     let (s, b) = sigv4_request(c, a, "dynamodb", AK, SK, "POST", "/", Some(op), body).await;
     let v =
         serde_json::from_slice(&b).unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&b)}));
     (s, v)
 }
-async fn dyn_ok(c: &reqwest::Client, a: SocketAddr, op: &str, body: &Value) -> Value {
+async fn dyn_ok(c: &HttpClient, a: SocketAddr, op: &str, body: &Value) -> Value {
     let (s, v) = dyn_raw(c, a, op, &serde_json::to_vec(body).unwrap()).await;
     assert_eq!(s, 200, "{op} failed: {v}");
     v
 }
-async fn vec_q(c: &reqwest::Client, a: SocketAddr, tbl: &str, body: &Value) -> Value {
+async fn vec_q(c: &HttpClient, a: SocketAddr, tbl: &str, body: &Value) -> Value {
     let raw = serde_json::to_vec(body).unwrap();
     let p = format!("/v1/tables/{tbl}/vectors/query");
     let (s, b) = sigv4_request(c, a, "gamjavector", AK, SK, "POST", &p, None, &raw).await;
@@ -186,7 +186,7 @@ fn table_vector_e2e_dynamo_hybrid_vector_and_online_split() {
         let _a2 = spawn_agent(dir.path(), "agent-2", "rack-2", a[4], a[5], &co, &t2, &logs);
         wait_until(15, "2 agents", || (cc.cluster_snapshot().ok()?.agents.len() >= 2).then_some(()));
         let _gw = spawn_gw(dir.path(), a[8], a[9], &co, &tgw, &logs);
-        let (http, gw) = (reqwest::Client::new(), a[8]);
+        let (http, gw) = (HttpClient::new(Default::default()).unwrap(), a[8]);
 
         // 1. DynamoDB CRUD, LSI, ConditionExpression, TransactWrite (abort+commit), TTL, CLI list/describe.
         let ct: Value = serde_json::from_str(r#"{"TableName":"orders_tbl","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"N"},{"AttributeName":"score","AttributeType":"N"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}],"LocalSecondaryIndexes":[{"IndexName":"by_score","KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"score","KeyType":"RANGE"}],"Projection":{"ProjectionType":"ALL"}}],"TimeToLiveSpecification":{"AttributeName":"ttl","Enabled":true}}"#).unwrap();
@@ -342,7 +342,7 @@ fn table_vector_e2e_tier1_primary_failover_rpo0() {
         let (grp, rep_ids) = (id_group(91), [id_replica(21), id_replica(22), id_replica(23)]);
         let (_rcfg, [mut a1, _a2, _a3]) = boot_replicated_agents(dir.path(), &co, &cc, grp, rep_ids, ag_addrs, ag_metrics, &logs);
         let _gw = spawn_gw(dir.path(), a[8], a[9], &co, &issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-table-1"), &logs);
-        let (http, gw) = (reqwest::Client::new(), a[8]);
+        let (http, gw) = (HttpClient::new(Default::default()).unwrap(), a[8]);
 
         dyn_ok(&http, gw, "DynamoDB_20120810.CreateTable", &serde_json::from_str(r#"{"TableName":"failover_tbl","AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},{"AttributeName":"sk","AttributeType":"N"}],"KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},{"AttributeName":"sk","KeyType":"RANGE"}],"VectorIndexes":[{"IndexName":"emb_idx","VectorAttribute":"emb","Dimension":16,"DistanceMetric":"COSINE","Quantization":"RABITQ4","Nlist":2}]}"#).unwrap()).await;
         let (vecs, _) = build_vecs(0xFA11_0001, 16, 2, 20, 1);

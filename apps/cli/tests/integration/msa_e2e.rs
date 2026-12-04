@@ -39,7 +39,10 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use transport::{AgentClient, ClientConfig, ControllerClient, ObjectClient, ReplicationClient};
+use transport::{
+    AgentClient, ClientConfig, ControllerClient, ObjectClient, ReplicationClient,
+    http_client::{HttpClient, HttpClientConfig, HttpRequest, Method},
+};
 
 const S3_AK: &str = "AKIA_GAMJA_MSA_E2E";
 const S3_SK: &str = "secret-gamja-msa-e2e-signing-key-32b";
@@ -288,7 +291,7 @@ fn hmac256(k: &[u8], m: &[u8]) -> Vec<u8> {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn sigv4_request(
-    c: &reqwest::Client,
+    c: &HttpClient,
     addr: SocketAddr,
     svc: &str,
     ak: &str,
@@ -357,27 +360,32 @@ pub(crate) async fn sigv4_request(
         hex_lower(&hmac256(&k, sts.as_bytes()))
     );
 
-    let mut req = c
-        .request(
-            reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
-            format!("http://{host}{path}"),
-        )
-        .header("host", &host)
-        .header(contracts::headers::amz::DATE, &amz)
-        .header(contracts::headers::amz::CONTENT_SHA256, &ph)
-        .header("authorization", auth);
+    let mut req = HttpRequest::new(
+        Method::from_bytes(method.as_bytes()).unwrap(),
+        format!("http://{host}{path}"),
+    )
+    .header("host", &host)
+    .unwrap()
+    .header(contracts::headers::amz::DATE, &amz)
+    .unwrap()
+    .header(contracts::headers::amz::CONTENT_SHA256, &ph)
+    .unwrap()
+    .header("authorization", &auth)
+    .unwrap();
     if let Some(t) = target {
         req = req
             .header("x-amz-target", t)
-            .header("content-type", "application/x-amz-json-1.0");
+            .unwrap()
+            .header("content-type", "application/x-amz-json-1.0")
+            .unwrap();
     } else if svc != "s3" {
-        req = req.header("content-type", "application/json");
+        req = req.header("content-type", "application/json").unwrap();
     }
-    let r = req.body(body.to_vec()).send().await.unwrap();
-    (r.status().as_u16(), r.bytes().await.unwrap().to_vec())
+    let r = c.send(req.body(body.to_vec())).await.unwrap();
+    (r.status.as_u16(), r.body.to_vec())
 }
 
-async fn s3(c: &reqwest::Client, a: SocketAddr, m: &str, p: &str, b: &[u8]) -> (u16, Vec<u8>) {
+async fn s3(c: &HttpClient, a: SocketAddr, m: &str, p: &str, b: &[u8]) -> (u16, Vec<u8>) {
     sigv4_request(c, a, "s3", S3_AK, S3_SK, m, p, None, b).await
 }
 
@@ -646,49 +654,53 @@ impl Drop for MockIdp {
     }
 }
 
-async fn login_admin(c: &reqwest::Client, o: &str) -> (String, String) {
+async fn login_admin(c: &HttpClient, o: &str) -> (String, String) {
     let r = c
-        .post(format!("{o}/auth/local/login"))
-        .header("origin", o)
-        .header("content-type", "application/json")
-        .body(format!(r#"{{"username":"admin","password":"{ADMIN_PW}"}}"#))
-        .send()
+        .send(
+            HttpRequest::post(format!("{o}/auth/local/login"))
+                .header("origin", o)
+                .unwrap()
+                .header("content-type", "application/json")
+                .unwrap()
+                .body(format!(r#"{{"username":"admin","password":"{ADMIN_PW}"}}"#)),
+        )
         .await
         .unwrap();
-    assert_eq!(r.status(), 200);
+    assert_eq!(r.status, 200);
     let ck = r
-        .headers()
+        .headers
         .get_all("set-cookie")
         .iter()
         .filter_map(|v| v.to_str().ok())
         .find_map(|s| s.split(';').next().map(str::to_owned))
         .unwrap();
-    let v: Value = serde_json::from_slice(&r.bytes().await.unwrap()).unwrap();
+    let v: Value = r.json().unwrap();
     (ck, v["csrf_token"].as_str().unwrap().into())
 }
 
-async fn exec_2step(c: &reqwest::Client, o: &str, ck: &str, csrf: &str, op: Value) -> Value {
+async fn exec_2step(c: &HttpClient, o: &str, ck: &str, csrf: &str, op: Value) -> Value {
     let post = |path: &str, b: Value| {
-        c.post(format!("{o}{path}"))
-            .header("origin", o)
-            .header("cookie", ck)
-            .header("x-csrf-token", csrf)
-            .header("content-type", "application/json")
-            .body(serde_json::to_vec(&b).unwrap())
-            .send()
+        c.send(
+            HttpRequest::post(format!("{o}{path}"))
+                .header("origin", o)
+                .unwrap()
+                .header("cookie", ck)
+                .unwrap()
+                .header("x-csrf-token", csrf)
+                .unwrap()
+                .header("content-type", "application/json")
+                .unwrap()
+                .body(serde_json::to_vec(&b).unwrap()),
+        )
     };
-    let prev: Value = serde_json::from_slice(
-        &post("/console/api/admin/ops/preview", json!({"op": op}))
-            .await
-            .unwrap()
-            .bytes()
-            .await
-            .unwrap(),
-    )
-    .unwrap();
+    let prev: Value = post("/console/api/admin/ops/preview", json!({"op": op}))
+        .await
+        .unwrap()
+        .json()
+        .unwrap();
     let r = post("/console/api/admin/ops", json!({"op": op, "confirmation_token": prev["confirmation_token"], "confirm_target": prev["expected_confirmation"]})).await.unwrap();
-    assert_eq!(r.status(), 200);
-    let v: Value = serde_json::from_slice(&r.bytes().await.unwrap()).unwrap();
+    assert_eq!(r.status, 200);
+    let v: Value = r.json().unwrap();
     assert_eq!(v["ok"], true);
     v
 }
@@ -931,7 +943,7 @@ fn msa_auto_join_token_mtls_bootstrap() {
         let davp = spawn_svc("gamja-gw-webdav", "dav", &["serve", dav_c.to_str().unwrap()], &format!("GAMJA_NODE_ID=gw-dav-1\nGAMJA_ADMIN_BOOTSTRAP_PASSWORD={ADMIN_PW}\n{}", cauth(&co, &t_dav, &dir.path().join("pki-dav"))), a[11], &logs);
         let con_o = format!("http://{}", a[12]);
         let conp = spawn_console(dir.path(), "1", a[12], a[13], &cauth(&co, &t_con, &dir.path().join("pki-con")), &logs);
-        let http = reqwest::Client::new();
+        let http = HttpClient::new(Default::default()).unwrap();
 
         assert_eq!(s3(&http, a[4], "PUT", "/photos/msa.txt", b"hello-s3").await.0, 200);
         assert_eq!(s3(&http, a[4], "GET", "/photos/msa.txt", b"").await, (200, b"hello-s3".to_vec()));
@@ -941,29 +953,29 @@ fn msa_auto_join_token_mtls_bootstrap() {
         assert_eq!(ns.read(&fh, st, 0, 13), b"hello-nfs-msa");
 
         let rauth = format!("Basic {}", STANDARD.encode(format!("publisher:{}", idp.sign("gamja-registry"))));
-        assert_eq!(http.get(format!("{reg_o}/v2/")).header("authorization", &rauth).send().await.unwrap().status(), 200);
+        assert_eq!(http.send(HttpRequest::get(format!("{reg_o}/v2/")).header("authorization", &rauth).unwrap()).await.unwrap().status, 200);
         let (cb, lb) = (&br#"{"architecture":"arm64","os":"linux"}"#[..], &b"oci-layer"[..]);
         let (cd, ld) = (format!("sha256:{}", hex_lower(&Sha256::digest(cb))), format!("sha256:{}", hex_lower(&Sha256::digest(lb))));
         for (d, b) in [(&cd, cb), (&ld, lb)] {
-            assert_eq!(http.post(format!("{reg_o}/v2/team/app/blobs/uploads/?digest={d}")).header("authorization", &rauth).header("content-type", "application/octet-stream").body(b.to_vec()).send().await.unwrap().status(), 201);
+            assert_eq!(http.send(HttpRequest::post(format!("{reg_o}/v2/team/app/blobs/uploads/?digest={d}")).header("authorization", &rauth).unwrap().header("content-type", "application/octet-stream").unwrap().body(b.to_vec())).await.unwrap().status, 201);
         }
         let mf = format!(r#"{{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"{cd}","size":{}}},"layers":[{{"mediaType":"application/vnd.oci.image.layer.v1.tar","digest":"{ld}","size":{}}}]}}"#, cb.len(), lb.len()).into_bytes();
-        assert_eq!(http.put(format!("{reg_o}/v2/team/app/manifests/v1")).header("authorization", &rauth).header("content-type", "application/vnd.oci.image.manifest.v1+json").body(mf.clone()).send().await.unwrap().status(), 201);
-        assert_eq!(http.get(format!("{reg_o}/v2/team/app/manifests/v1")).header("authorization", &rauth).send().await.unwrap().bytes().await.unwrap().as_ref(), mf.as_slice());
+        assert_eq!(http.send(HttpRequest::put(format!("{reg_o}/v2/team/app/manifests/v1")).header("authorization", &rauth).unwrap().header("content-type", "application/vnd.oci.image.manifest.v1+json").unwrap().body(mf.clone())).await.unwrap().status, 201);
+        assert_eq!(http.send(HttpRequest::get(format!("{reg_o}/v2/team/app/manifests/v1")).header("authorization", &rauth).unwrap()).await.unwrap().body.as_ref(), mf.as_slice());
 
         let (dc, dcs) = login_admin(&http, &dav_o).await;
-        let cred: Value = serde_json::from_slice(&http.post(format!("{dav_o}/auth/dav/credentials")).header("origin", &dav_o).header("cookie", &dc).header("x-csrf-token", &dcs).send().await.unwrap().bytes().await.unwrap()).unwrap();
+        let cred: Value = http.send(HttpRequest::post(format!("{dav_o}/auth/dav/credentials")).header("origin", &dav_o).unwrap().header("cookie", &dc).unwrap().header("x-csrf-token", &dcs).unwrap()).await.unwrap().json().unwrap();
         let db = format!("Basic {}", STANDARD.encode(format!("{}:{}", cred["username"].as_str().unwrap(), cred["password"].as_str().unwrap())));
-        let pf = http.request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), format!("{dav_o}/dav/dataset-20/")).header("authorization", &db).header("depth", "1").send().await.unwrap();
-        assert!(pf.status() == 207 && pf.text().await.unwrap().contains("nfs-msa.txt"));
-        assert!(matches!(http.put(format!("{dav_o}/dav/dataset-20/dav.txt")).header("authorization", &db).body("hello-dav").send().await.unwrap().status().as_u16(), 200 | 201 | 204));
-        assert_eq!(http.get(format!("{dav_o}/dav/dataset-20/dav.txt")).header("authorization", &db).send().await.unwrap().text().await.unwrap(), "hello-dav");
+        let pf = http.send(HttpRequest::new(Method::from_bytes(b"PROPFIND").unwrap(), format!("{dav_o}/dav/dataset-20/")).header("authorization", &db).unwrap().header("depth", "1").unwrap()).await.unwrap();
+        assert!(pf.status == 207 && pf.text().unwrap().contains("nfs-msa.txt"));
+        assert!(matches!(http.send(HttpRequest::put(format!("{dav_o}/dav/dataset-20/dav.txt")).header("authorization", &db).unwrap().body("hello-dav")).await.unwrap().status.as_u16(), 200 | 201 | 204));
+        assert_eq!(http.send(HttpRequest::get(format!("{dav_o}/dav/dataset-20/dav.txt")).header("authorization", &db).unwrap()).await.unwrap().text().unwrap(), "hello-dav");
 
         let (cc, ccs) = login_admin(&http, &con_o).await;
-        let csnap: Value = serde_json::from_slice(&http.get(format!("{con_o}/console/api/cluster/snapshot")).header("cookie", &cc).send().await.unwrap().bytes().await.unwrap()).unwrap();
+        let csnap: Value = http.send(HttpRequest::get(format!("{con_o}/console/api/cluster/snapshot")).header("cookie", &cc).unwrap()).await.unwrap().json().unwrap();
         assert!(csnap["mode"] == "cluster" && csnap["agents"][0]["node_id"] == "agent-1");
         assert!(exec_2step(&http, &con_o, &cc, &ccs, json!({"action":"gc_trigger","target_node_id":"agent-1","dry_run":true})).await["audit_seq"].as_u64().unwrap() >= 1);
-        let aud: contracts::controller::AuditListReply = serde_json::from_slice(&http.get(format!("{con_o}/console/api/admin/audit")).header("cookie", &cc).send().await.unwrap().bytes().await.unwrap()).unwrap();
+        let aud: contracts::controller::AuditListReply = http.send(HttpRequest::get(format!("{con_o}/console/api/admin/audit")).header("cookie", &cc).unwrap()).await.unwrap().json().unwrap();
         verify_audit_chain(&aud.entries, Some([0; 32])).unwrap();
         assert!(aud.entries.iter().any(|e| e.action == "gc_trigger" && e.target == "agent-1"));
 
@@ -993,14 +1005,14 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         let mut s3p = spawn_s3(dir.path(), "v1", a[2], a[3], &da, &logs);
         let nfsp = spawn_nfs(a[4], a[5], &da, &logs);
         let mut conp = spawn_console(dir.path(), "v1", a[6], a[7], &ca, &logs);
-        let http = reqwest::Client::builder().pool_max_idle_per_host(0).build().unwrap();
+        let http = HttpClient::new(HttpClientConfig { pool_max_idle_per_host: 0, ..Default::default() }).unwrap();
         let con_o = format!("http://{}", a[6]);
 
         assert_eq!(s3(&http, a[2], "PUT", "/photos/d.txt", b"direct-s3").await.0, 200);
         assert_eq!(s3(&http, a[2], "GET", "/photos/d.txt", b"").await, (200, b"direct-s3".to_vec()));
         let (ck, _) = login_admin(&http, &con_o).await;
-        assert_eq!(http.get(format!("{con_o}/console/api/snapshot")).header("cookie", &ck).send().await.unwrap().status(), 200);
-        let cs: Value = serde_json::from_slice(&http.get(format!("{con_o}/console/api/cluster/snapshot")).header("cookie", &ck).send().await.unwrap().bytes().await.unwrap()).unwrap();
+        assert_eq!(http.send(HttpRequest::get(format!("{con_o}/console/api/snapshot")).header("cookie", &ck).unwrap()).await.unwrap().status, 200);
+        let cs: Value = http.send(HttpRequest::get(format!("{con_o}/console/api/cluster/snapshot")).header("cookie", &ck).unwrap()).await.unwrap().json().unwrap();
         assert!(cs["mode"] == "direct" && cs["agents"][0]["node_id"] == "direct-agent-1");
         for (m, mk) in [(a[1], "gamja_agent_info"), (a[3], "gamja_node_ready 1"), (a[5], "gamja_node_ready 1"), (a[7], "gamja_node_ready 1")] {
             let (code, body) = http_get_raw(m, "/metrics").unwrap();
@@ -1027,7 +1039,7 @@ fn msa_direct_single_node_bypass_and_gateway_rolling_restart() {
         assert_eq!(s3(&http, a[2], "PUT", "/photos/post.txt", b"ok-v2").await.0, 200);
         assert_eq!(s3(&http, a[2], "GET", "/photos/post.txt", b"").await, (200, b"ok-v2".to_vec()));
         let (c2, _) = login_admin(&http, &con_o).await;
-        let s2: Value = serde_json::from_slice(&http.get(format!("{con_o}/console/api/cluster/snapshot")).header("cookie", &c2).send().await.unwrap().bytes().await.unwrap()).unwrap();
+        let s2: Value = http.send(HttpRequest::get(format!("{con_o}/console/api/cluster/snapshot")).header("cookie", &c2).unwrap()).await.unwrap().json().unwrap();
         assert_eq!(s2["agents"][0]["node_id"], "direct-agent-1");
         for mut p in [con_v2, s3_v2, nfsp, agent] { p.terminate_and_wait(); }
     });
@@ -1070,7 +1082,7 @@ fn msa_controller_3node_quorum_leader_kill_and_control_outage() {
         run_bin_ok("gamja", &["storage", "create-image", img.to_str().unwrap(), "67108864"], &[]);
         let mut agent = spawn_svc("gamja-agent", "agent", &["serve"], &format!("GAMJA_NODE_ID=agent-ha-1\nGAMJA_DEVICES={}\nGAMJA_AGENT_BIND={}\nGAMJA_METRICS_BIND={}\nGAMJA_HEARTBEAT_INTERVAL_MS=300\nGAMJA_BUCKETS=photos=10\n{}", img.display(), a[6], a[7], cauth(&seeds, &t_ag, &dir.path().join("pki-ag"))), a[7], &logs);
         let mut s3p = spawn_s3(dir.path(), "ha", a[8], a[9], &cauth(&seeds, &t_s3, &dir.path().join("pki-s3")), &logs);
-        let http = reqwest::Client::new();
+        let http = HttpClient::new(Default::default()).unwrap();
         assert_eq!(s3(&http, a[8], "PUT", "/photos/pre.txt", b"pre-kill").await.0, 200);
         let aud0 = cc.list_audit(&AuditListRequest::default()).unwrap().head_seq;
 
@@ -1121,14 +1133,14 @@ fn msa_tier1_auto_failover_rpo0_and_subquorum_fail_closed() {
         let (rcfg, [mut a1, mut a2, mut a3]) = boot_replicated_agents(dir.path(), &co, &cc, grp, rids, ag_a, ag_m, &logs);
         let mut s3p = spawn_s3(dir.path(), "t1", a[8], a[9], &cauth(&co, &issue_token_rpc(&cc, PeerRole::GatewayS3, "gw-s3-t1"), &dir.path().join("pki-s3")), &logs);
         let mut conp = spawn_console(dir.path(), "t1", a[10], a[11], &cauth(&co, &issue_token_rpc(&cc, PeerRole::Console, "console-t1"), &dir.path().join("pki-con")), &logs);
-        let (http, con_o) = (reqwest::Client::new(), format!("http://{}", a[10]));
+        let (http, con_o) = (HttpClient::new(Default::default()).unwrap(), format!("http://{}", a[10]));
 
         let (ck, csrf) = login_admin(&http, &con_o).await;
-        let snap: Value = serde_json::from_slice(&http.get(format!("{con_o}/console/api/cluster/snapshot")).header("cookie", &ck).send().await.unwrap().bytes().await.unwrap()).unwrap();
+        let snap: Value = http.send(HttpRequest::get(format!("{con_o}/console/api/cluster/snapshot")).header("cookie", &ck).unwrap()).await.unwrap().json().unwrap();
         assert!(snap["mode"] == "cluster" && snap["agents"].as_array().unwrap().len() == 3 && snap["replica_groups"][0]["quorum_size"] == 2);
         let a1t = snap["agents"].as_array().unwrap().iter().find(|x| x["node_id"] == "agent-1").unwrap();
         assert!(matches!(a1t["disk"]["gc_adaptive_threshold_percent"].as_u64(), Some(50 | 70 | 85)) && a1t["replication"]["auto_seal"]["sealed_segments_total"].is_u64() && a1t["replication"]["orphan_gc"]["pending_deletes"].is_u64());
-        assert_eq!(http.post(format!("{con_o}/console/api/admin/ops/preview")).header("origin", &con_o).header("cookie", &ck).header("x-csrf-token", "bad").header("content-type", "application/json").body(r#"{"op":{"action":"gc_trigger","target_node_id":"agent-1","dry_run":true}}"#).send().await.unwrap().status(), 401);
+        assert_eq!(http.send(HttpRequest::post(format!("{con_o}/console/api/admin/ops/preview")).header("origin", &con_o).unwrap().header("cookie", &ck).unwrap().header("x-csrf-token", "bad").unwrap().header("content-type", "application/json").unwrap().body(r#"{"op":{"action":"gc_trigger","target_node_id":"agent-1","dry_run":true}}"#)).await.unwrap().status, 401);
         for op in [
             json!({"action":"gc_trigger","target_node_id":"agent-1","dry_run":true}),
             json!({"action":"repl_reconcile","target_node_id":"agent-1"}),

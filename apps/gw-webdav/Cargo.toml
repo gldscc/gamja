@@ -20,7 +20,6 @@ url.workspace = true
 [dev-dependencies]
 bytes.workspace = true
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
-reqwest = { workspace = true, features = ["rustls-tls"] }
 tokio = { workspace = true, features = ["rt", "net", "time", "signal", "sync", "macros"] }
 
 [lints]

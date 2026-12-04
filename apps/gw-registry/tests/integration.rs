@@ -241,36 +241,40 @@ async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Resul
     probe.read_to_string(&mut raw)?;
     assert!(raw.starts_with("HTTP/1.1 200"));
 
-    let client = reqwest::Client::new();
+    let client = transport::http_client::HttpClient::new(Default::default()).unwrap();
     let base = format!("http://{}/v2", gw.registry_addr());
     let base_b = format!("http://{}/v2", gw_b.registry_addr());
     assert_eq!(
         client
-            .get(format!("{base}/"))
-            .send()
+            .send(transport::http_client::HttpRequest::get(format!("{base}/")))
             .await
             .unwrap()
-            .status(),
+            .status,
         200
     );
     let empty = format!("sha256:{}", sha256_hex(b""));
     assert_eq!(
         client
-            .post(format!("{base}/team/app/blobs/uploads/?digest={empty}"))
-            .header("content-length", "0")
-            .send()
+            .send(
+                transport::http_client::HttpRequest::post(format!(
+                    "{base}/team/app/blobs/uploads/?digest={empty}"
+                ))
+                .header("content-length", "0")
+                .unwrap(),
+            )
             .await
             .unwrap()
-            .status(),
+            .status,
         201
     );
     assert_eq!(
         client
-            .head(format!("{base}/team/app/blobs/{empty}"))
-            .send()
+            .send(transport::http_client::HttpRequest::head(format!(
+                "{base}/team/app/blobs/{empty}"
+            )))
             .await
             .unwrap()
-            .status(),
+            .status,
         200
     );
 
@@ -286,30 +290,35 @@ async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Resul
         .collect();
     let d = format!("sha256:{}", sha256_hex(&layer));
     let init = client
-        .post(format!("{base}/models/safetensors/blobs/uploads/"))
-        .send()
+        .send(transport::http_client::HttpRequest::post(format!(
+            "{base}/models/safetensors/blobs/uploads/"
+        )))
         .await
         .unwrap();
-    assert_eq!(init.status(), 202);
-    let loc = init.headers()["location"].to_str().unwrap().to_owned();
+    assert_eq!(init.status, 202);
+    let loc = init.headers["location"].to_str().unwrap().to_owned();
     let p = loc.strip_prefix("http://127.0.0.1:5000/v2").unwrap_or(&loc);
     // Stream the 320 KiB chunk to replica B, then finalize on replica A!
     let patch = client
-        .patch(format!("{base_b}{p}"))
-        .header("content-type", "application/octet-stream")
-        .header("content-range", format!("0-{}", layer.len() - 1))
-        .body(layer.clone())
-        .send()
+        .send(
+            transport::http_client::HttpRequest::patch(format!("{base_b}{p}"))
+                .header("content-type", "application/octet-stream")
+                .unwrap()
+                .header("content-range", &format!("0-{}", layer.len() - 1))
+                .unwrap()
+                .body(layer.clone()),
+        )
         .await
         .unwrap();
-    assert_eq!(patch.status(), 202);
+    assert_eq!(patch.status, 202);
     assert_eq!(
         client
-            .put(format!("{base}{p}?digest={d}"))
-            .send()
+            .send(transport::http_client::HttpRequest::put(format!(
+                "{base}{p}?digest={d}"
+            )))
             .await
             .unwrap()
-            .status(),
+            .status,
         201
     );
 
@@ -326,52 +335,56 @@ async fn registry_gateway_readyz_v2_fastcdc_dedup_and_range_lazy_pull() -> Resul
     let u2 = format!("{base}/models/safetensors-v2/blobs/uploads/?digest={d}");
     assert_eq!(
         client
-            .post(u2)
-            .body(layer.clone())
-            .send()
+            .send(transport::http_client::HttpRequest::post(u2).body(layer.clone()))
             .await
             .unwrap()
-            .status(),
+            .status,
         201
     );
     assert_eq!(cdc_n(), c1);
 
     let url = format!("{base_b}/models/safetensors/blobs/{d}");
     let part = client
-        .get(&url)
-        .header("range", "bytes=100000-104095")
-        .send()
+        .send(
+            transport::http_client::HttpRequest::get(&url)
+                .header("range", "bytes=100000-104095")
+                .unwrap(),
+        )
         .await
         .unwrap();
-    assert_eq!(part.status(), 206);
-    assert_eq!(part.headers()["accept-ranges"], "bytes");
+    assert_eq!(part.status, 206);
+    assert_eq!(part.headers["accept-ranges"], "bytes");
     assert_eq!(
-        part.headers()["content-range"],
+        part.headers["content-range"],
         format!("bytes 100000-104095/{}", layer.len()).as_str()
     );
-    assert_eq!(&part.bytes().await.unwrap()[..], &layer[100_000..104_096]);
+    assert_eq!(&part.body[..], &layer[100_000..104_096]);
 
     let hd = client
-        .head(&url)
-        .header("range", "bytes=0-63")
-        .send()
+        .send(
+            transport::http_client::HttpRequest::head(&url)
+                .header("range", "bytes=0-63")
+                .unwrap(),
+        )
         .await
         .unwrap();
-    assert_eq!(hd.status(), 206);
-    assert_eq!(hd.headers()["accept-ranges"], "bytes");
-    assert_eq!(hd.headers()["content-length"], "64");
+    assert_eq!(hd.status, 206);
+    assert_eq!(hd.headers["accept-ranges"], "bytes");
+    assert_eq!(hd.headers["content-length"], "64");
     assert_eq!(
-        hd.headers()["content-range"],
+        hd.headers["content-range"],
         format!("bytes 0-63/{}", layer.len()).as_str()
     );
     assert_eq!(
         client
-            .get(&url)
-            .header("range", "bytes=9999999-")
-            .send()
+            .send(
+                transport::http_client::HttpRequest::get(&url)
+                    .header("range", "bytes=9999999-")
+                    .unwrap(),
+            )
             .await
             .unwrap()
-            .status(),
+            .status,
         416
     );
 

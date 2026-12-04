@@ -168,16 +168,16 @@ async fn start_mock_oidc() -> (String, tokio::task::JoinHandle<()>) {
 }
 
 async fn sts_post(
-    client: &reqwest::Client,
+    client: &transport::http_client::HttpClient,
     addr: SocketAddr,
     cred: Option<(&str, &str, &str)>,
     params: &[(&str, &str)],
-) -> reqwest::Response {
+) -> transport::http_client::HttpResponse {
     let body = form_encode(params);
     let host = addr.to_string();
-    let mut req = client
-        .post(format!("http://{host}/sts"))
-        .header("content-type", "application/x-www-form-urlencoded");
+    let mut req = transport::http_client::HttpRequest::post(format!("http://{host}/sts"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .unwrap();
     if let Some((ak, sk, tok)) = cred {
         let (date, hash) = (amz_date_now(), sha256_hex(body.as_bytes()));
         let hdrs = [
@@ -195,12 +195,17 @@ async fn sts_post(
         let authz = sign_v4(creds, "POST", "/sts", "", &hdrs, &date, &hash);
         req = req
             .header("host", &host)
+            .unwrap()
             .header(contracts::headers::amz::DATE, &date)
+            .unwrap()
             .header(contracts::headers::amz::CONTENT_SHA256, &hash)
+            .unwrap()
             .header(contracts::headers::amz::SECURITY_TOKEN, tok)
-            .header("authorization", authz);
+            .unwrap()
+            .header("authorization", &authz)
+            .unwrap();
     }
-    req.body(body).send().await.unwrap()
+    client.send(req.body(body)).await.unwrap()
 }
 
 fn sts_creds(xml: &str) -> (String, String, String) {
@@ -292,7 +297,10 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
     gw_cfg.access.use_identity_authority = true;
     gw_cfg.access.auth.rbac = Some(rbac_cfg);
     let gw = S3GatewayNode::start(gw_cfg).await?;
-    let (s3_addr, client) = (gw.s3_addr(), reqwest::Client::new());
+    let (s3_addr, client) = (
+        gw.s3_addr(),
+        transport::http_client::HttpClient::new(Default::default()).unwrap(),
+    );
     let s3 = |m, p, b, c| send_signed(&client, m, s3_addr, p, "", b, &[], c);
 
     // 1. K8s Projected SA JWT -> STS AssumeRoleWithWebIdentity -> AssumeRole hop1 -> hop2 denied.
@@ -319,23 +327,23 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
         ],
     )
     .await;
-    assert_eq!(r0.status(), 200);
-    let (ak0, sk0, tok0) = sts_creds(&r0.text().await.unwrap());
+    assert_eq!(r0.status, 200);
+    let (ak0, sk0, tok0) = sts_creds(r0.text().unwrap());
     assert!(ak0.starts_with("GJAS"));
     let c0 = (ak0.as_str(), sk0.as_str(), Some(tok0.as_str()));
     assert_eq!(
         s3("PUT", "/prod/irsa/hello.txt", b"irsa-payload", c0)
             .await
-            .status(),
+            .status,
         200
     );
     let g0 = s3("GET", "/prod/irsa/hello.txt", b"", c0).await;
     assert_eq!(
-        (g0.status().as_u16(), g0.bytes().await.unwrap().as_ref()),
+        (g0.status.as_u16(), g0.body.as_ref()),
         (200, b"irsa-payload".as_slice())
     );
     assert_eq!(
-        s3("PUT", "/prod/other/nope.txt", b"x", c0).await.status(),
+        s3("PUT", "/prod/other/nope.txt", b"x", c0).await.status,
         403
     );
 
@@ -354,17 +362,12 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
         ],
     )
     .await;
-    assert_eq!(r1.status(), 200);
-    let (ak1, sk1, tok1) = sts_creds(&r1.text().await.unwrap());
+    assert_eq!(r1.status, 200);
+    let (ak1, sk1, tok1) = sts_creds(r1.text().unwrap());
     let c1 = (ak1.as_str(), sk1.as_str(), Some(tok1.as_str()));
+    assert_eq!(s3("GET", "/prod/irsa/hello.txt", b"", c1).await.status, 200);
     assert_eq!(
-        s3("GET", "/prod/irsa/hello.txt", b"", c1).await.status(),
-        200
-    );
-    assert_eq!(
-        s3("PUT", "/prod/irsa/blocked.txt", b"no", c1)
-            .await
-            .status(),
+        s3("PUT", "/prod/irsa/blocked.txt", b"no", c1).await.status,
         403
     );
     let r2 = sts_post(
@@ -379,7 +382,7 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
         ],
     )
     .await;
-    assert_eq!(r2.status(), 403);
+    assert_eq!(r2.status, 403);
 
     // 2. Managed Service Account (GJSA...) -> SigV4 S3 + quarantine + PATCH/DELETE revocation.
     let origin = "http://127.0.0.1:8080";
@@ -388,49 +391,59 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
     )
     .unwrap();
     let login = client
-        .post(format!("http://{auth_addr}/auth/local/login"))
-        .header("Origin", origin)
-        .header("content-type", "application/json")
-        .body(lbody)
-        .send()
+        .send(
+            transport::http_client::HttpRequest::post(format!(
+                "http://{auth_addr}/auth/local/login"
+            ))
+            .header("Origin", origin)
+            .unwrap()
+            .header("content-type", "application/json")
+            .unwrap()
+            .body(lbody),
+        )
         .await
         .unwrap();
-    assert_eq!(login.status(), 200);
-    let cookie = login.headers()["set-cookie"]
+    assert_eq!(login.status, 200);
+    let cookie = login.headers["set-cookie"]
         .to_str()
         .unwrap()
         .split(';')
         .next()
         .unwrap()
         .to_owned();
-    let lv: serde_json::Value = serde_json::from_slice(&login.bytes().await.unwrap()).unwrap();
+    let lv: serde_json::Value = login.json().unwrap();
     let csrf = lv["csrf_token"].as_str().unwrap().to_owned();
-    let auth_call = |m: reqwest::Method, path: String, body: Option<serde_json::Value>| {
-        let mut r = client
-            .request(m, format!("http://{auth_addr}{path}"))
-            .header("Cookie", &cookie)
-            .header("Origin", origin)
-            .header("X-CSRF-Token", &csrf);
-        if let Some(v) = body {
-            r = r
-                .header("content-type", "application/json")
-                .body(serde_json::to_vec(&v).unwrap());
-        }
-        r.send()
-    };
+    let auth_call =
+        |m: transport::http_client::Method, path: String, body: Option<serde_json::Value>| {
+            let mut r =
+                transport::http_client::HttpRequest::new(m, format!("http://{auth_addr}{path}"))
+                    .header("Cookie", &cookie)
+                    .unwrap()
+                    .header("Origin", origin)
+                    .unwrap()
+                    .header("X-CSRF-Token", &csrf)
+                    .unwrap();
+            if let Some(v) = body {
+                r = r
+                    .header("content-type", "application/json")
+                    .unwrap()
+                    .body(serde_json::to_vec(&v).unwrap());
+            }
+            client.send(r)
+        };
 
     let sa_pol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["s3:PutObject","s3:GetObject"],"Resource":"arn:aws:s3:::prod/sa/*"}]}"#;
     let mut sas = Vec::new();
     for name in ["s3-sa-patch", "s3-sa-del"] {
         let r = auth_call(
-            reqwest::Method::POST,
+            transport::http_client::Method::POST,
             "/auth/service-accounts".into(),
             Some(serde_json::json!({"name": name, "description": "e2e", "policy_json": sa_pol})),
         )
         .await
         .unwrap();
-        assert_eq!(r.status(), 201);
-        let v: serde_json::Value = serde_json::from_slice(&r.bytes().await.unwrap()).unwrap();
+        assert_eq!(r.status, 201);
+        let v: serde_json::Value = r.json().unwrap();
         let (ak, sk) = (
             v["access_key"].as_str().unwrap().to_owned(),
             v["secret_access_key"].as_str().unwrap().to_owned(),
@@ -444,13 +457,11 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
         (d_ak.as_str(), d_sk.as_str(), None),
     );
     for (c, key) in [(cp, "/prod/sa/patch.txt"), (cd, "/prod/sa/del.txt")] {
-        assert_eq!(s3("PUT", key, b"sa-body", c).await.status(), 200);
-        assert_eq!(s3("GET", key, b"", c).await.status(), 200);
+        assert_eq!(s3("PUT", key, b"sa-body", c).await.status, 200);
+        assert_eq!(s3("GET", key, b"", c).await.status, 200);
     }
     assert_eq!(
-        s3("PUT", "/restricted/secret.txt", b"no", cp)
-            .await
-            .status(),
+        s3("PUT", "/restricted/secret.txt", b"no", cp).await.status,
         403
     );
 
@@ -466,29 +477,29 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
     }];
     shield_st.save("quarantine_list", &serde_json::to_vec(&q).unwrap())?;
     tokio::time::sleep(Duration::from_millis(2300)).await;
-    assert_eq!(s3("PUT", "/prod/sa/quar.txt", b"q", cp).await.status(), 403);
+    assert_eq!(s3("PUT", "/prod/sa/quar.txt", b"q", cp).await.status, 403);
     shield_st.save("quarantine_list", b"[]")?;
     tokio::time::sleep(Duration::from_millis(2300)).await;
     assert_eq!(
-        s3("PUT", "/prod/sa/unquar.txt", b"ok", cp).await.status(),
+        s3("PUT", "/prod/sa/unquar.txt", b"ok", cp).await.status,
         200
     );
 
     let pr = auth_call(
-        reqwest::Method::PATCH,
+        transport::http_client::Method::PATCH,
         format!("/auth/service-accounts/{p_ak}"),
         Some(serde_json::json!({"disabled": true})),
     )
     .await
     .unwrap();
     let dr = auth_call(
-        reqwest::Method::DELETE,
+        transport::http_client::Method::DELETE,
         format!("/auth/service-accounts/{d_ak}"),
         None,
     )
     .await
     .unwrap();
-    assert_eq!((pr.status().as_u16(), dr.status().as_u16()), (200, 204));
+    assert_eq!((pr.status.as_u16(), dr.status.as_u16()), (200, 204));
     assert!(
         authority.signing_session(p_ak).await?.is_none()
             && authority.signing_session(d_ak).await?.is_none()
@@ -496,7 +507,7 @@ async fn gw_s3_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Result
 
     tokio::time::sleep(Duration::from_millis(5200)).await;
     for (c, key) in [(cp, "/prod/sa/patch.txt"), (cd, "/prod/sa/del.txt")] {
-        assert_eq!(s3("GET", key, b"", c).await.status(), 403);
+        assert_eq!(s3("GET", key, b"", c).await.status, 403);
     }
 
     k8s_task.abort();

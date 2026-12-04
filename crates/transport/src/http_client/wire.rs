@@ -99,7 +99,7 @@ pub(super) fn build_hyper_request(
     if close_after {
         out_headers.insert(CONNECTION, HeaderValue::from_static("close"));
     }
-    if (!body.is_empty() || *method == Method::POST)
+    if (!body.is_empty() || matches!(*method, Method::POST | Method::PUT))
         && !out_headers.contains_key(CONTENT_LENGTH)
         && let Ok(len_val) = HeaderValue::from_str(&body.len().to_string())
     {
