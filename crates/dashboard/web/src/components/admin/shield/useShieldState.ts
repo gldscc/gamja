@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { useToast } from '@/components/shared/ToastProvider';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import {
   ApiError,
   getShieldStatus,
@@ -27,6 +28,7 @@ export function useShieldState(csrfToken: string) {
   const [exemptPrincipalsText, setExemptPrincipalsText] = React.useState('');
   const [exemptBucketsText, setExemptBucketsText] = React.useState('');
   const [savingPolicy, setSavingPolicy] = React.useState(false);
+  const statusReq = useLatestRequest();
 
   const syncPolicyDraft = React.useCallback((nextPolicy: ShieldPolicy) => {
     const normalized = normalizeShieldPolicy(nextPolicy);
@@ -36,15 +38,18 @@ export function useShieldState(csrfToken: string) {
   }, []);
 
   const refreshStatus = React.useCallback(async () => {
-    try {
-      const next = await getShieldStatus();
-      const normalizedPolicy = normalizeShieldPolicy(next.policy);
-      setStatus({ ...next, policy: normalizedPolicy });
-      syncPolicyDraft(normalizedPolicy);
-    } catch {
-      // Keep default/last state if shield status endpoint is unavailable.
-    }
-  }, [syncPolicyDraft]);
+    await statusReq.run(
+      () => getShieldStatus(),
+      (next) => {
+        const normalizedPolicy = normalizeShieldPolicy(next.policy);
+        setStatus({ ...next, policy: normalizedPolicy });
+        syncPolicyDraft(normalizedPolicy);
+      },
+      () => {
+        // Keep default/last state if shield status endpoint is unavailable.
+      },
+    );
+  }, [statusReq, syncPolicyDraft]);
 
   React.useEffect(() => {
     void refreshStatus();

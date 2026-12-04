@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { useToast } from '@/components/shared/ToastProvider';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import {
   ApiError,
   createUserVolumeSnapshot,
@@ -32,40 +33,44 @@ export function UserVolumesView({
   const [snapshots, setSnapshots] = React.useState<VolumeSnapshot[]>([]);
   const [snapLoading, setSnapLoading] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
+  const volumesReq = useLatestRequest();
+  const snapshotsReq = useLatestRequest();
 
   const loadVolumes = React.useCallback(async () => {
     setLoading(true);
-    try {
-      const res = await getUserVolumes();
-      const list = res.volumes ?? [];
-      setVolumes(list);
-      onVolumesLoaded?.(list);
-    } catch (err) {
-      if (!(err instanceof ApiError && err.status === 404)) {
-        toast('Failed to load block volumes.', 'error');
-      }
-      setVolumes([]);
-    } finally {
-      setLoading(false);
-    }
-  }, [onVolumesLoaded, toast]);
+    await volumesReq.run(
+      () => getUserVolumes(),
+      (res) => {
+        const list = res.volumes ?? [];
+        setVolumes(list);
+        onVolumesLoaded?.(list);
+      },
+      (err) => {
+        if (!(err instanceof ApiError && err.status === 404)) {
+          toast('Failed to load block volumes.', 'error');
+        }
+        setVolumes([]);
+      },
+      () => setLoading(false),
+    );
+  }, [onVolumesLoaded, toast, volumesReq]);
 
   const loadSnapshots = React.useCallback(
     async (volumeId: string) => {
       setSnapLoading(true);
-      try {
-        const res = await getUserVolumeSnapshots(volumeId);
-        setSnapshots(res.snapshots ?? []);
-      } catch (err) {
-        if (!(err instanceof ApiError && err.status === 404)) {
-          toast('Failed to load COW snapshots.', 'error');
-        }
-        setSnapshots([]);
-      } finally {
-        setSnapLoading(false);
-      }
+      await snapshotsReq.run(
+        () => getUserVolumeSnapshots(volumeId),
+        (res) => setSnapshots(res.snapshots ?? []),
+        (err) => {
+          if (!(err instanceof ApiError && err.status === 404)) {
+            toast('Failed to load COW snapshots.', 'error');
+          }
+          setSnapshots([]);
+        },
+        () => setSnapLoading(false),
+      );
     },
-    [toast],
+    [snapshotsReq, toast],
   );
 
   React.useEffect(() => {
@@ -76,9 +81,11 @@ export function UserVolumesView({
     if (selectedVolumeId) {
       void loadSnapshots(selectedVolumeId);
     } else {
+      snapshotsReq.invalidate();
+      setSnapLoading(false);
       setSnapshots([]);
     }
-  }, [selectedVolumeId, loadSnapshots]);
+  }, [selectedVolumeId, loadSnapshots, snapshotsReq]);
 
   const activeVolume = React.useMemo(
     () => volumes.find((v) => v.id === selectedVolumeId) ?? null,

@@ -1,5 +1,6 @@
 import * as React from 'react';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import {
   ApiError,
   askAutopilot,
@@ -122,6 +123,9 @@ export function usePilotSession({
   const [inspectedCard, setInspectedCard] = React.useState<AutopilotApprovalCard | null>(null);
   const [inspectedRx, setInspectedRx] = React.useState<DecisionPrescription | null>(null);
   const scrollEndRef = React.useRef<HTMLDivElement>(null);
+  const prescriptionsReq = useLatestRequest();
+  const promptReq = useLatestRequest();
+  const analyzeReq = useLatestRequest();
 
   const isConnectedAndConfigured = isAutopilotActive(autopilotStatus);
 
@@ -138,21 +142,25 @@ export function usePilotSession({
   }, [messages, open]);
 
   React.useEffect(() => {
-    if (!open || workspace !== 'admin' || !isAdmin || !isConnectedAndConfigured) return;
-    let canceled = false;
-    getAutopilotPrescriptions()
-      .then((res) => {
-        if (!canceled && Array.isArray(res?.prescriptions)) {
+    if (!open || workspace !== 'admin' || !isAdmin || !isConnectedAndConfigured) {
+      prescriptionsReq.invalidate();
+      return;
+    }
+    void prescriptionsReq.run(
+      () => getAutopilotPrescriptions(),
+      (res) => {
+        if (Array.isArray(res?.prescriptions)) {
           setLivePrescriptions(res.prescriptions);
         }
-      })
-      .catch(() => {
+      },
+      () => {
         // Keep status-provided prescriptions if endpoint is unavailable.
-      });
+      },
+    );
     return () => {
-      canceled = true;
+      prescriptionsReq.invalidate();
     };
-  }, [open, workspace, isAdmin, isConnectedAndConfigured]);
+  }, [open, workspace, isAdmin, isConnectedAndConfigured, prescriptionsReq]);
 
   async function handleTier2ModeChange(nextMode: Tier2ApprovalMode) {
     if (modeBusy || nextMode === tier2Mode) return;
@@ -180,6 +188,7 @@ export function usePilotSession({
     const trimmed = promptText.trim();
     if (!trimmed || busy) return;
 
+    const token = promptReq.begin();
     const userMsg: PilotMessage = {
       id: `u-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       role: 'user',
@@ -191,6 +200,7 @@ export function usePilotSession({
 
     try {
       const reply = await askAutopilot(trimmed, csrfToken, attachedTarget);
+      if (!promptReq.isCurrent(token)) return;
       if (Array.isArray(reply.suggested_prompts)) {
         setSuggestedFromServer(
           reply.suggested_prompts.filter((p) => typeof p === 'string' && p.trim().length > 0),
@@ -207,12 +217,21 @@ export function usePilotSession({
         decisionStatus: reply.decision_status ?? null,
       };
       setMessages((prev) => [...prev, assistantMsg]);
-      const refreshed = await getAutopilotPrescriptions().catch(() => null);
-      if (Array.isArray(refreshed?.prescriptions)) {
-        setLivePrescriptions(refreshed.prescriptions);
-      }
+      await prescriptionsReq.run(
+        () => getAutopilotPrescriptions(),
+        (refreshed) => {
+          if (Array.isArray(refreshed?.prescriptions)) {
+            setLivePrescriptions(refreshed.prescriptions);
+          }
+        },
+        () => {
+          // Keep existing prescriptions if refresh fails.
+        },
+      );
+      if (!promptReq.isCurrent(token)) return;
       onAfterAction();
     } catch (err) {
+      if (!promptReq.isCurrent(token)) return;
       const errorText =
         err instanceof ApiError
           ? `Pilot request failed (${err.status}).`
@@ -226,12 +245,15 @@ export function usePilotSession({
         },
       ]);
     } finally {
-      setBusy(false);
+      if (promptReq.isCurrent(token)) {
+        setBusy(false);
+      }
     }
   }
 
   async function handleRunAnalyze() {
     if (busy || analyzing) return;
+    const token = analyzeReq.begin();
     setAnalyzing(true);
     try {
       const payload = attachedTarget
@@ -246,17 +268,22 @@ export function usePilotSession({
             summary: `On-demand cluster decision analysis (${activeViewLabel})`,
           };
       const evalResult = await runAutopilotDecide(payload, csrfToken);
+      if (!analyzeReq.isCurrent(token)) return;
+      const rxToken = prescriptionsReq.begin();
       const refreshed = await getAutopilotPrescriptions().catch(() => null);
-      if (Array.isArray(refreshed?.prescriptions)) {
-        setLivePrescriptions(refreshed.prescriptions);
-      } else if (evalResult?.prescription) {
-        const created = evalResult.prescription;
-        setLivePrescriptions((prev) => {
-          const base = prev ?? autopilotStatus?.prescriptions ?? [];
-          const deduped = base.filter((item) => item.prescription_id !== created.prescription_id);
-          return [created, ...deduped];
-        });
+      if (prescriptionsReq.isCurrent(rxToken)) {
+        if (Array.isArray(refreshed?.prescriptions)) {
+          setLivePrescriptions(refreshed.prescriptions);
+        } else if (evalResult?.prescription) {
+          const created = evalResult.prescription;
+          setLivePrescriptions((prev) => {
+            const base = prev ?? autopilotStatus?.prescriptions ?? [];
+            const deduped = base.filter((item) => item.prescription_id !== created.prescription_id);
+            return [created, ...deduped];
+          });
+        }
       }
+      if (!analyzeReq.isCurrent(token)) return;
       if (evalResult?.prescription) {
         const rx = evalResult.prescription;
         setMessages((prev) => [
@@ -274,6 +301,7 @@ export function usePilotSession({
       setPrescriptionsOpen(true);
       onAfterAction();
     } catch (err) {
+      if (!analyzeReq.isCurrent(token)) return;
       const errorText =
         err instanceof ApiError
           ? `Native decision failed (${err.status}).`
@@ -287,7 +315,9 @@ export function usePilotSession({
         },
       ]);
     } finally {
-      setAnalyzing(false);
+      if (analyzeReq.isCurrent(token)) {
+        setAnalyzing(false);
+      }
     }
   }
 

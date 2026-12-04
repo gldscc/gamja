@@ -18,6 +18,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { ApiError, createUserBranch, listUserBranches } from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { BranchRef, BranchScope, Locale } from '@/lib/types';
@@ -56,15 +57,15 @@ export function BranchTimeTravelBar({
   const [parentBranch, setParentBranch] = React.useState('main');
   const [createAsOf, setCreateAsOf] = React.useState('');
   const [busy, setBusy] = React.useState(false);
+  const branchesReq = useLatestRequest();
 
   const loadBranches = React.useCallback(async () => {
-    try {
-      const list = await listUserBranches(scope);
-      setBranches(list.filter((b) => b.status === 'active'));
-    } catch {
-      setBranches([]);
-    }
-  }, [scope.kind, scope.target]);
+    await branchesReq.run(
+      () => listUserBranches(scope),
+      (list) => setBranches(list.filter((b) => b.status === 'active')),
+      () => setBranches([]),
+    );
+  }, [branchesReq, scope.kind, scope.target]);
 
   React.useEffect(() => {
     void loadBranches();

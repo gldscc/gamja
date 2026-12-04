@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
 import { useToast } from '@/components/shared/ToastProvider';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import {
   ApiError,
   createAdminBranch,
@@ -30,15 +31,16 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
   const [busy, setBusy] = React.useState(false);
   const [diffEntries, setDiffEntries] = React.useState<BranchDiffEntry[]>([]);
   const [diffLoading, setDiffLoading] = React.useState(false);
+  const branchesReq = useLatestRequest();
+  const diffReq = useLatestRequest();
 
   const loadBranches = React.useCallback(async () => {
-    try {
-      const list = await listAdminBranches();
-      setBranches(list);
-    } catch {
-      setBranches([]);
-    }
-  }, []);
+    await branchesReq.run(
+      () => listAdminBranches(),
+      (list) => setBranches(list),
+      () => setBranches([]),
+    );
+  }, [branchesReq]);
 
   React.useEffect(() => {
     void loadBranches();
@@ -78,20 +80,17 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
   const runDiff = React.useCallback(
     async (source: string, target: string) => {
       setDiffLoading(true);
-      try {
-        const res = await diffAdminBranches(
-          { source_branch: source, target_branch: target },
-          csrfToken,
-        );
-        setDiffEntries(res.entries ?? []);
-      } catch (err) {
-        toast(err instanceof ApiError ? `Diff failed (${err.status})` : 'Diff failed', 'error');
-        setDiffEntries([]);
-      } finally {
-        setDiffLoading(false);
-      }
+      await diffReq.run(
+        () => diffAdminBranches({ source_branch: source, target_branch: target }, csrfToken),
+        (res) => setDiffEntries(res.entries ?? []),
+        (err) => {
+          toast(err instanceof ApiError ? `Diff failed (${err.status})` : 'Diff failed', 'error');
+          setDiffEntries([]);
+        },
+        () => setDiffLoading(false),
+      );
     },
-    [csrfToken, toast],
+    [csrfToken, diffReq, toast],
   );
 
   const mergeBranch = React.useCallback(

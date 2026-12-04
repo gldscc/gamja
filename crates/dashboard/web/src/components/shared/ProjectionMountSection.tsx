@@ -4,6 +4,7 @@ import { StatusPill } from '@/components/admin/StatusPill';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { useToast } from '@/components/shared/ToastProvider';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -99,19 +100,22 @@ export function ProjectionMountSection({
   const [prefixOrRef, setPrefixOrRef] = React.useState('');
   const [modeKind, setModeKind] = React.useState<'read_only' | 'cow_branch_overlay'>('read_only');
   const [branchId, setBranchId] = React.useState('');
+  const projectionsReq = useLatestRequest();
 
   const loadProjections = React.useCallback(async () => {
-    try {
-      const [list, ep] = await Promise.all([
-        Promise.resolve(listUserProjections(sourceKind)).then((v) => (Array.isArray(v) ? v : [])),
-        Promise.resolve(getUserEndpoints()).catch(() => null),
-      ]);
-      setProjections(list);
-      setEndpoints(ep ?? null);
-    } catch {
-      setProjections([]);
-    }
-  }, [sourceKind]);
+    await projectionsReq.run(
+      () =>
+        Promise.all([
+          Promise.resolve(listUserProjections(sourceKind)).then((v) => (Array.isArray(v) ? v : [])),
+          Promise.resolve(getUserEndpoints()).catch(() => null),
+        ]),
+      ([list, ep]) => {
+        setProjections(list);
+        setEndpoints(ep ?? null);
+      },
+      () => setProjections([]),
+    );
+  }, [projectionsReq, sourceKind]);
 
   React.useEffect(() => {
     void loadProjections();

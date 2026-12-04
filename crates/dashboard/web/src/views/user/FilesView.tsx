@@ -4,6 +4,7 @@ import { FileActionDialogs } from '@/components/user/files/FileActionDialogs';
 import { ShareDirectoryPanel } from '@/components/user/files/ShareDirectoryPanel';
 import { ShareListPanel } from '@/components/user/files/ShareListPanel';
 import { ShareMountCards } from '@/components/user/files/ShareMountCards';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import { ApiError, containerCommand, getShares, getUserUsage, listFiles, uploadFile } from '@/lib/api';
 import { byteText } from '@/lib/format';
 import type {
@@ -53,14 +54,18 @@ export function FilesView({
   const [deleteEntryTarget, setDeleteEntryTarget] = React.useState<FileEntry | null>(null);
 
   const uploadAbortRef = React.useRef<AbortController | null>(null);
+  const sharesReq = useLatestRequest();
+  const dirReq = useLatestRequest();
 
   const loadShares = React.useCallback(async () => {
+    const token = sharesReq.begin();
     setLoadingShares(true);
     try {
       const [res, usageRes] = await Promise.all([
         getShares(),
         getUserUsage().catch(() => null),
       ]);
+      if (!sharesReq.isCurrent(token)) return;
       setShares(res.shares ?? []);
       setDavEndpoint(res.dav_endpoint ?? null);
       setUsage(usageRes);
@@ -71,43 +76,47 @@ export function FilesView({
           { operation: 'list', kind: 'share', name: '' },
           csrfToken,
         )) as { containers?: ContainerRecord[]; can_create?: boolean };
+        if (!sharesReq.isCurrent(token)) return;
         setContainers(contRes.containers ?? []);
         setCanCreateShare(contRes.can_create === true);
       } catch (err) {
+        if (!sharesReq.isCurrent(token)) return;
         if (err instanceof ApiError && err.status === 404) {
           setContainers([]);
           setCanCreateShare(false);
         }
       }
     } catch {
+      if (!sharesReq.isCurrent(token)) return;
       toast('Failed to load file shares.', 'error');
     } finally {
-      setLoadingShares(false);
+      if (sharesReq.isCurrent(token)) {
+        setLoadingShares(false);
+      }
     }
-  }, [csrfToken, onSharesLoaded, toast]);
+  }, [sharesReq, csrfToken, onSharesLoaded, toast]);
 
   const loadDirectory = React.useCallback(
     async (shareId: string, path: string) => {
       setLoadingEntries(true);
-      try {
-        const res = await listFiles(
-          { share: shareId, path, after: null, limit: 200 },
-          { csrf: csrfToken },
-        );
-        setFileList(res);
-        setEntryPage(1);
-      } catch (err) {
-        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-          toast('Access denied for share.', 'error');
-        } else {
-          toast('Failed to list directory.', 'error');
-        }
-        setFileList(null);
-      } finally {
-        setLoadingEntries(false);
-      }
+      await dirReq.run(
+        () => listFiles({ share: shareId, path, after: null, limit: 200 }, { csrf: csrfToken }),
+        (res) => {
+          setFileList(res);
+          setEntryPage(1);
+        },
+        (err) => {
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+            toast('Access denied for share.', 'error');
+          } else {
+            toast('Failed to list directory.', 'error');
+          }
+          setFileList(null);
+        },
+        () => setLoadingEntries(false),
+      );
     },
-    [csrfToken, toast],
+    [csrfToken, dirReq, toast],
   );
 
   React.useEffect(() => {
@@ -120,9 +129,11 @@ export function FilesView({
       setPathInput('');
       void loadDirectory(selectedShareId, '');
     } else {
+      dirReq.invalidate();
+      setLoadingEntries(false);
       setFileList(null);
     }
-  }, [selectedShareId, loadDirectory]);
+  }, [selectedShareId, loadDirectory, dirReq]);
 
   async function handleUploadFile(file: File) {
     if (!selectedShareId) return;

@@ -2,6 +2,7 @@ import * as React from 'react';
 import { loadBackupSchedules } from '@/components/admin/adminApi';
 import type { AdminViewsSharedProps, SnapshotSchedule } from '@/components/admin/types';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { useLatestRequest } from '@/hooks/useLatestRequest';
 import {
   getHookDlq,
   getHooks,
@@ -21,21 +22,27 @@ export function AutomationView({ snapshot, csrfToken }: AdminViewsSharedProps) {
   const [events, setEvents] = React.useState<OutboxEventRecord[]>([]);
   const [schedules, setSchedules] = React.useState<SnapshotSchedule[]>([]);
   const [streaming, setStreaming] = React.useState(true);
+  const loadReq = useLatestRequest();
 
   const loadAll = React.useCallback(async () => {
-    const [hooksRes, dlqRes, outboxRes, schedRes] = await Promise.allSettled([
-      getHooks(),
-      getHookDlq(),
-      getOutboxEvents({ since_seq: 0, limit: 100 }),
-      loadBackupSchedules(),
-    ]);
-    if (hooksRes.status === 'fulfilled') setHooks(hooksRes.value.hooks ?? []);
-    if (dlqRes.status === 'fulfilled') setDlq(dlqRes.value.entries ?? []);
-    if (outboxRes.status === 'fulfilled') {
-      setEvents([...(outboxRes.value.events ?? [])].reverse());
-    }
-    if (schedRes.status === 'fulfilled') setSchedules(schedRes.value);
-  }, []);
+    await loadReq.run(
+      () =>
+        Promise.allSettled([
+          getHooks(),
+          getHookDlq(),
+          getOutboxEvents({ since_seq: 0, limit: 100 }),
+          loadBackupSchedules(),
+        ]),
+      ([hooksRes, dlqRes, outboxRes, schedRes]) => {
+        if (hooksRes.status === 'fulfilled') setHooks(hooksRes.value.hooks ?? []);
+        if (dlqRes.status === 'fulfilled') setDlq(dlqRes.value.entries ?? []);
+        if (outboxRes.status === 'fulfilled') {
+          setEvents([...(outboxRes.value.events ?? [])].reverse());
+        }
+        if (schedRes.status === 'fulfilled') setSchedules(schedRes.value);
+      },
+    );
+  }, [loadReq]);
 
   React.useEffect(() => {
     void loadAll();
