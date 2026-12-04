@@ -140,9 +140,15 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       CARGO_INCREMENTAL: "0"
     steps:
-      - name: Free preinstalled runner disk space
+      - name: Free preinstalled runner disk space (conditional)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          avail_kb="$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')"
+          if [[ "${avail_kb:-0}" -lt $((16 * 1024 * 1024)) ]]; then
+            echo "Available space on $GITHUB_WORKSPACE is ${avail_kb} KiB (< 16 GiB); removing /usr/local/lib/android"
+            sudo rm -rf /usr/local/lib/android
+          else
+            echo "Available space on $GITHUB_WORKSPACE is ${avail_kb} KiB (>= 16 GiB); skipping disk cleanup"
+          fi
           df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -186,11 +192,8 @@ jobs:
           rustc --version
           cargo nextest --version
 
-      - name: Build 11 MSA binaries
-        run: bash scripts/ci/run.sh build bins
-
-      - name: Verify E2E nextest profile discovery
-        run: cargo nextest list --config-file .config/nextest.toml --locked -p gamja --profile e2e >/dev/null
+      - name: Build workspace tests and 11 MSA binaries
+        run: cargo build --locked --workspace --bins --tests
 
       - name: Archive workspace tests and 11 MSA binaries
         run: |
@@ -200,6 +203,15 @@ jobs:
             --workspace \
             --archive-file "$RUNNER_TEMP/gamja-tests.tar.zst"
           ls -lh "$RUNNER_TEMP/gamja-tests.tar.zst"
+
+      - name: Verify E2E nextest profile discovery
+        run: |
+          cargo nextest list \
+            --no-pager \
+            --config-file .config/nextest.toml \
+            --archive-file "$RUNNER_TEMP/gamja-tests.tar.zst" \
+            --workspace-remap . \
+            --profile e2e >/dev/null
 
       - name: Upload test archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -290,9 +302,15 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5]
     steps:
-      - name: Free preinstalled runner disk space
+      - name: Free preinstalled runner disk space (conditional)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          avail_kb="$(df -Pk "$RUNNER_TEMP" | awk 'NR==2 {print $4}')"
+          if [[ "${avail_kb:-0}" -lt $((10 * 1024 * 1024)) ]]; then
+            echo "Available space on $RUNNER_TEMP is ${avail_kb} KiB (< 10 GiB); removing /usr/local/lib/android"
+            sudo rm -rf /usr/local/lib/android
+          else
+            echo "Available space on $RUNNER_TEMP is ${avail_kb} KiB (>= 10 GiB); skipping disk cleanup"
+          fi
           df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -378,9 +396,15 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       CARGO_INCREMENTAL: "0"
     steps:
-      - name: Free preinstalled runner disk space
+      - name: Free preinstalled runner disk space (conditional)
         run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          avail_kb="$(df -Pk "$GITHUB_WORKSPACE" | awk 'NR==2 {print $4}')"
+          if [[ "${avail_kb:-0}" -lt $((16 * 1024 * 1024)) ]]; then
+            echo "Available space on $GITHUB_WORKSPACE is ${avail_kb} KiB (< 16 GiB); removing /usr/local/lib/android"
+            sudo rm -rf /usr/local/lib/android
+          else
+            echo "Available space on $GITHUB_WORKSPACE is ${avail_kb} KiB (>= 16 GiB); skipping disk cleanup"
+          fi
           df -hT "$RUNNER_TEMP" "$GITHUB_WORKSPACE"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -422,8 +446,8 @@ jobs:
           npm --prefix crates/dashboard/web ci --prefer-offline --no-audit --no-fund
           npm --prefix crates/dashboard/web run build
 
-      - name: Build 11 MSA binaries
-        run: bash scripts/ci/run.sh build bins
+      - name: Build workspace tests and 11 MSA binaries
+        run: cargo build --locked --workspace --bins --tests
 
       - name: Run heavy soak & throughput stress suite
         run: |
