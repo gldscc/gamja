@@ -13,8 +13,9 @@ export interface ControllerPeerStatus {
 export interface JoinTokenSummary {
   token_id: string;
   role: string;
-  node_hint: string | null;
-  ttl_secs: number;
+  node_hint?: string | null;
+  created_by?: string;
+  created_at_ms?: number;
   max_uses: number;
   used_count: number;
   revoked: boolean;
@@ -63,7 +64,7 @@ export interface ElasticMemoryStats {
   used_bytes: number;
   peak_bytes: number;
   cache_bytes: number;
-  rss_bytes: number | null;
+  rss_bytes?: number | null;
   s3_fifo_small_entries: number;
   s3_fifo_main_entries: number;
   s3_fifo_ghost_entries: number;
@@ -108,10 +109,15 @@ export type SelfHealerBrake =
     };
 
 export interface ReconcileReport {
+  stripes_scanned?: number;
   stripes_healthy: number;
   stripes_degraded: number;
+  stripes_unrecoverable?: number;
   stripes_repaired: number;
-  brake_triggered: SelfHealerBrake | null;
+  shards_repaired?: number;
+  corrupt_shards_healed?: number;
+  bytes_repaired?: number;
+  brake_triggered?: SelfHealerBrake | null;
 }
 
 export interface ReplicationStatus {

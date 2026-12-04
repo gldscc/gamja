@@ -1,0 +1,1608 @@
+{
+  "cluster_view": {
+    "mode": "cluster",
+    "cluster_id": "prod-seoul-01",
+    "revision": 91,
+    "term": 5,
+    "committed_order": 42000,
+    "applied_order": 42000,
+    "leader_addr": "10.0.0.10:7443",
+    "quorum_size": 2,
+    "ca_sha256_pin": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "active_join_tokens": 1,
+    "issued_certs_count": 12,
+    "audit_head_seq": 108,
+    "audit_head_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "captured_at_ms": 1794582000000,
+    "controllers": [
+      {
+        "replica_id": "01010101010101010101010101010101",
+        "node_id": "ctrl-01",
+        "addr": "10.0.0.10:7443",
+        "is_leader": true,
+        "reachable": true,
+        "durable_order": 42000
+      }
+    ],
+    "replica_groups": [
+      {
+        "group_id": "11111111111111111111111111111111",
+        "leader_replica": "22222222222222222222222222222222",
+        "leader_node_id": "node-01",
+        "term": 5,
+        "quorum_size": 2,
+        "members": [
+          {
+            "replica_id": "22222222222222222222222222222222",
+            "node_id": "node-01",
+            "role": "primary",
+            "node_state": "active",
+            "reachable": true,
+            "term": 5,
+            "committed_order": 42000,
+            "applied_order": 42000,
+            "lag": 0
+          }
+        ],
+        "erasure": "RS(2, 1)",
+        "last_promotion_ms": 1794581400000,
+        "sub_quorum_fail_closed": false
+      }
+    ],
+    "join_tokens": [
+      {
+        "token_id": "0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a",
+        "role": "agent",
+        "node_hint": "node-04",
+        "created_by": "admin",
+        "created_at_ms": 1794581940000,
+        "expires_at_ms": 1794585540000,
+        "max_uses": 1,
+        "used_count": 0,
+        "revoked": false
+      }
+    ],
+    "agents": [
+      {
+        "replica_id": "22222222222222222222222222222222",
+        "group_id": "11111111111111111111111111111111",
+        "node_id": "node-01",
+        "pool_id": "pool-prod-01",
+        "rack": "rack-a",
+        "rpc_addr": "10.0.1.11:7000",
+        "metrics_addr": "10.0.1.11:9090",
+        "role": "primary",
+        "node_state": "active",
+        "generation": 128,
+        "uptime_secs": 86400,
+        "version": "0.4.0",
+        "last_heartbeat_ms": 1794582000000,
+        "snapshot_pin_ttl_secs": 1800,
+        "disk": {
+          "capacity_bytes": 1000000000000,
+          "committed_bytes": 250000000000,
+          "reusable_bytes": 12000000000,
+          "unallocated_bytes": 738000000000,
+          "append_only": false,
+          "oldest_pinned_snapshot_age_secs": 120,
+          "pending_free_segments": 2,
+          "gc_runs_total": 18,
+          "gc_reclaimed_bytes_total": 64000000000,
+          "gc_adaptive_threshold_percent": 25
+        },
+        "memory": {
+          "budget_bytes": 8589934592,
+          "used_bytes": 2147483648,
+          "peak_bytes": 3221225472,
+          "cache_bytes": 1610612736,
+          "rss_bytes": 2400000000,
+          "s3_fifo_small_entries": 4096,
+          "s3_fifo_main_entries": 32768,
+          "s3_fifo_ghost_entries": 1024,
+          "s3_fifo_hits_total": 980000,
+          "s3_fifo_misses_total": 20000,
+          "s3_fifo_promotions_total": 14500,
+          "elastic_reclaims_total": 12,
+          "elastic_reclaimed_bytes_total": 268435456,
+          "memory_denials_total": 0
+        },
+        "replication": {
+          "role": "primary",
+          "group": "11111111111111111111111111111111",
+          "replica": "22222222222222222222222222222222",
+          "term": 5,
+          "committed_order": 42000,
+          "applied_order": 42000,
+          "fenced": false,
+          "peers": [
+            {
+              "replica": "33333333333333333333333333333333",
+              "node": "node-02",
+              "reachable": true,
+              "durable_order": 41998
+            }
+          ],
+          "local_shards": 128,
+          "local_shard_bytes": 8589934592,
+          "stripe_manifests": 64,
+          "last_reconcile": {
+            "stripes_scanned": 64,
+            "stripes_healthy": 63,
+            "stripes_degraded": 1,
+            "stripes_unrecoverable": 0,
+            "stripes_repaired": 1,
+            "shards_repaired": 1,
+            "corrupt_shards_healed": 0,
+            "bytes_repaired": 67108864,
+            "brake_triggered": {
+              "reason": "cluster_unhealthy_ratio_exceeded",
+              "unhealthy_nodes": 2,
+              "total_nodes": 3,
+              "limit_bps": 3334
+            }
+          },
+          "auto_seal": {
+            "sealed_segments_total": 64,
+            "sealed_bytes_total": 4294967296,
+            "skipped_insufficient_domains_total": 0,
+            "errors_total": 0,
+            "last_seal_unix_ms": 1794581990000
+          },
+          "orphan_gc": {
+            "pending_deletes": 0,
+            "deleted_remote_shards_total": 12,
+            "deleted_local_orphans_total": 4,
+            "reclaimed_shard_bytes_total": 268435456,
+            "reverse_scrub_runs_total": 9
+          }
+        },
+        "devices": [
+          {
+            "id": 0,
+            "uuid": "nvme0n1-uuid-0001",
+            "path": "/dev/nvme0n1",
+            "kind": "nvme",
+            "state": "active",
+            "capacity_bytes": 1000000000000,
+            "observed_capacity_bytes": 1000000000000,
+            "committed_bytes": 250000000000,
+            "pending_bytes": 4194304,
+            "logical_sector_bytes": 4096,
+            "physical_sector_bytes": 4096
+          }
+        ]
+      }
+    ],
+    "tables": [
+      {
+        "table_id": 42,
+        "name": "docs_rag",
+        "partition_key": {
+          "name": "doc_id",
+          "kind": "String"
+        },
+        "sort_key": {
+          "name": "chunk_seq",
+          "kind": "Number"
+        },
+        "lsi_count": 1,
+        "gsi_count": 1,
+        "secondary_indexes": [
+          {
+            "name": "lsi_updated",
+            "kind": "LSI",
+            "sort_key": {
+              "name": "updated_at",
+              "kind": "Number"
+            },
+            "projection": "KEYS_ONLY"
+          },
+          {
+            "name": "gsi_tenant",
+            "kind": "GSI",
+            "partition_key": {
+              "name": "tenant_id",
+              "kind": "String"
+            },
+            "projection": "ALL"
+          }
+        ],
+        "vector_indexes": [
+          {
+            "name": "rag_dense_idx",
+            "vector_attr": "embedding",
+            "dimension": 1536,
+            "metric": "Cosine",
+            "quantization": "RaBitQ4",
+            "nlist": 256
+          }
+        ],
+        "sparse_indexes": [
+          {
+            "name": "rag_bm25_idx",
+            "attribute": "body",
+            "metric": "BM25",
+            "k1_millis": 1200,
+            "b_millis": 750,
+            "tokenizer": "UnicodeWordCjk2Gram"
+          }
+        ],
+        "payload_indexes": [
+          {
+            "name": "payload_tags",
+            "attribute": "tags",
+            "field_type": "TagSet"
+          }
+        ],
+        "multi_vector_indexes": [
+          {
+            "name": "colbert_idx",
+            "attribute": "token_vecs",
+            "dimensions": 128,
+            "metric": "Dot",
+            "compression": "RaBitQ4"
+          }
+        ],
+        "ttl_attr": "expires_at",
+        "ttl_enabled": true,
+        "read_capacity_units": 200,
+        "write_capacity_units": 100,
+        "directory_epoch": 7,
+        "partition_count": 1,
+        "partitions": [
+          {
+            "partition_id": 1,
+            "group_id": "11111111111111111111111111111111",
+            "epoch": 7,
+            "start_key_hex": "00",
+            "end_key_hex": "ff"
+          }
+        ],
+        "metrics": {
+          "item_count": 250000,
+          "total_bytes": 1073741824,
+          "read_ops_total": 12500,
+          "write_ops_total": 3200,
+          "vector_queries_total": 4800,
+          "cdc_events_pending": 14,
+          "captured_at_ms": 1794582000000
+        },
+        "created_at_ms": 1794578400000
+      }
+    ],
+    "table_telemetry": {
+      "read_ops_total": 12500,
+      "write_ops_total": 3200,
+      "read_errors_total": 2,
+      "write_errors_total": 1,
+      "vector_query_errors_total": 0,
+      "items_total": 250000,
+      "total_bytes": 1073741824,
+      "cdc_events_pending": 14,
+      "partition_splits_total": 3,
+      "vector_queries_total": 4800,
+      "vector_recall_ratio": 0.96,
+      "vector_oversample": 4,
+      "vector_nprobe": 16,
+      "vector_segments": 8,
+      "vector_segment_bytes": 268435456,
+      "vector_compacted_delta_total": 640,
+      "vector_hot_extent_bytes": 67108864,
+      "vector_cold_lrc_range_bytes_total": 16777216,
+      "vector_cold_lrc_segment_bytes": 201326592,
+      "vector_cold_cache_hits_total": 920,
+      "vector_cold_cache_misses_total": 42,
+      "vector_spfresh_splits_total": 5,
+      "vector_spfresh_merges_total": 2,
+      "vector_rabitq4_fastscan_queries_total": 4100
+    },
+    "read_write_series": {
+      "15m": [
+        {
+          "ts_ms": 1794582000000,
+          "read_bps": 128000000.0,
+          "write_bps": 64000000.0,
+          "read_iops": 4200.0,
+          "write_iops": 1850.0
+        }
+      ],
+      "1h": [
+        {
+          "ts_ms": 1794582000000,
+          "read_bps": 128000000.0,
+          "write_bps": 64000000.0,
+          "read_iops": 4200.0,
+          "write_iops": 1850.0
+        }
+      ],
+      "6h": [
+        {
+          "ts_ms": 1794582000000,
+          "read_bps": 128000000.0,
+          "write_bps": 64000000.0,
+          "read_iops": 4200.0,
+          "write_iops": 1850.0
+        }
+      ]
+    },
+    "latency_histogram": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      120,
+      0,
+      480,
+      0,
+      40,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "p50_ms": 0.75,
+    "p99_ms": 3.25,
+    "qos_pipe": {
+      "p0": 256,
+      "p1": 128,
+      "p2": 32,
+      "credit_stalls": 0,
+      "quic_pct": 82.5
+    },
+    "micro_stores": [
+      {
+        "id": "node-01",
+        "latency_ms": 1.4,
+        "pressure_pct": 24.5,
+        "in_flight_maintenance": [
+          "scrub"
+        ],
+        "memory_lease_bytes": 536870912
+      }
+    ],
+    "capacity_waterfall": {
+      "logical": 8000000000,
+      "fastcdc": 6000000000,
+      "zstd": 3600000000,
+      "physical": 4500000000
+    },
+    "elastic_memory": {
+      "used": 2147483648,
+      "budget": 8589934592
+    },
+    "delta_overlay_pressure_pct": 12.5,
+    "scrub_pct": 99.2,
+    "workload_mix": {
+      "s3": 45,
+      "table": 30,
+      "csi": 15,
+      "oci_nfs": 10
+    }
+  },
+  "agent_card_view": {
+    "replica_id": "22222222222222222222222222222222",
+    "group_id": "11111111111111111111111111111111",
+    "node_id": "node-01",
+    "pool_id": "pool-prod-01",
+    "rack": "rack-a",
+    "rpc_addr": "10.0.1.11:7000",
+    "metrics_addr": "10.0.1.11:9090",
+    "role": "primary",
+    "node_state": "active",
+    "generation": 128,
+    "uptime_secs": 86400,
+    "version": "0.4.0",
+    "last_heartbeat_ms": 1794582000000,
+    "snapshot_pin_ttl_secs": 1800,
+    "disk": {
+      "capacity_bytes": 1000000000000,
+      "committed_bytes": 250000000000,
+      "reusable_bytes": 12000000000,
+      "unallocated_bytes": 738000000000,
+      "append_only": false,
+      "oldest_pinned_snapshot_age_secs": 120,
+      "pending_free_segments": 2,
+      "gc_runs_total": 18,
+      "gc_reclaimed_bytes_total": 64000000000,
+      "gc_adaptive_threshold_percent": 25
+    },
+    "memory": {
+      "budget_bytes": 8589934592,
+      "used_bytes": 2147483648,
+      "peak_bytes": 3221225472,
+      "cache_bytes": 1610612736,
+      "rss_bytes": 2400000000,
+      "s3_fifo_small_entries": 4096,
+      "s3_fifo_main_entries": 32768,
+      "s3_fifo_ghost_entries": 1024,
+      "s3_fifo_hits_total": 980000,
+      "s3_fifo_misses_total": 20000,
+      "s3_fifo_promotions_total": 14500,
+      "elastic_reclaims_total": 12,
+      "elastic_reclaimed_bytes_total": 268435456,
+      "memory_denials_total": 0
+    },
+    "replication": {
+      "role": "primary",
+      "group": "11111111111111111111111111111111",
+      "replica": "22222222222222222222222222222222",
+      "term": 5,
+      "committed_order": 42000,
+      "applied_order": 42000,
+      "fenced": false,
+      "peers": [
+        {
+          "replica": "33333333333333333333333333333333",
+          "node": "node-02",
+          "reachable": true,
+          "durable_order": 41998
+        }
+      ],
+      "local_shards": 128,
+      "local_shard_bytes": 8589934592,
+      "stripe_manifests": 64,
+      "last_reconcile": {
+        "stripes_scanned": 64,
+        "stripes_healthy": 63,
+        "stripes_degraded": 1,
+        "stripes_unrecoverable": 0,
+        "stripes_repaired": 1,
+        "shards_repaired": 1,
+        "corrupt_shards_healed": 0,
+        "bytes_repaired": 67108864,
+        "brake_triggered": {
+          "reason": "cluster_unhealthy_ratio_exceeded",
+          "unhealthy_nodes": 2,
+          "total_nodes": 3,
+          "limit_bps": 3334
+        }
+      },
+      "auto_seal": {
+        "sealed_segments_total": 64,
+        "sealed_bytes_total": 4294967296,
+        "skipped_insufficient_domains_total": 0,
+        "errors_total": 0,
+        "last_seal_unix_ms": 1794581990000
+      },
+      "orphan_gc": {
+        "pending_deletes": 0,
+        "deleted_remote_shards_total": 12,
+        "deleted_local_orphans_total": 4,
+        "reclaimed_shard_bytes_total": 268435456,
+        "reverse_scrub_runs_total": 9
+      }
+    },
+    "devices": [
+      {
+        "id": 0,
+        "uuid": "nvme0n1-uuid-0001",
+        "path": "/dev/nvme0n1",
+        "kind": "nvme",
+        "state": "active",
+        "capacity_bytes": 1000000000000,
+        "observed_capacity_bytes": 1000000000000,
+        "committed_bytes": 250000000000,
+        "pending_bytes": 4194304,
+        "logical_sector_bytes": 4096,
+        "physical_sector_bytes": 4096
+      }
+    ]
+  },
+  "table_overview_view": {
+    "table_id": 42,
+    "name": "docs_rag",
+    "partition_key": {
+      "name": "doc_id",
+      "kind": "String"
+    },
+    "sort_key": {
+      "name": "chunk_seq",
+      "kind": "Number"
+    },
+    "lsi_count": 1,
+    "gsi_count": 1,
+    "secondary_indexes": [
+      {
+        "name": "lsi_updated",
+        "kind": "LSI",
+        "sort_key": {
+          "name": "updated_at",
+          "kind": "Number"
+        },
+        "projection": "KEYS_ONLY"
+      },
+      {
+        "name": "gsi_tenant",
+        "kind": "GSI",
+        "partition_key": {
+          "name": "tenant_id",
+          "kind": "String"
+        },
+        "projection": "ALL"
+      }
+    ],
+    "vector_indexes": [
+      {
+        "name": "rag_dense_idx",
+        "vector_attr": "embedding",
+        "dimension": 1536,
+        "metric": "Cosine",
+        "quantization": "RaBitQ4",
+        "nlist": 256
+      }
+    ],
+    "sparse_indexes": [
+      {
+        "name": "rag_bm25_idx",
+        "attribute": "body",
+        "metric": "BM25",
+        "k1_millis": 1200,
+        "b_millis": 750,
+        "tokenizer": "UnicodeWordCjk2Gram"
+      }
+    ],
+    "payload_indexes": [
+      {
+        "name": "payload_tags",
+        "attribute": "tags",
+        "field_type": "TagSet"
+      }
+    ],
+    "multi_vector_indexes": [
+      {
+        "name": "colbert_idx",
+        "attribute": "token_vecs",
+        "dimensions": 128,
+        "metric": "Dot",
+        "compression": "RaBitQ4"
+      }
+    ],
+    "ttl_attr": "expires_at",
+    "ttl_enabled": true,
+    "read_capacity_units": 200,
+    "write_capacity_units": 100,
+    "directory_epoch": 7,
+    "partition_count": 1,
+    "partitions": [
+      {
+        "partition_id": 1,
+        "group_id": "11111111111111111111111111111111",
+        "epoch": 7,
+        "start_key_hex": "00",
+        "end_key_hex": "ff"
+      }
+    ],
+    "metrics": {
+      "item_count": 250000,
+      "total_bytes": 1073741824,
+      "read_ops_total": 12500,
+      "write_ops_total": 3200,
+      "vector_queries_total": 4800,
+      "cdc_events_pending": 14,
+      "captured_at_ms": 1794582000000
+    },
+    "created_at_ms": 1794578400000
+  },
+  "table_overview_view_null_metrics": {
+    "table_id": 42,
+    "name": "docs_rag",
+    "partition_key": {
+      "name": "doc_id",
+      "kind": "String"
+    },
+    "sort_key": {
+      "name": "chunk_seq",
+      "kind": "Number"
+    },
+    "lsi_count": 1,
+    "gsi_count": 1,
+    "secondary_indexes": [
+      {
+        "name": "lsi_updated",
+        "kind": "LSI",
+        "sort_key": {
+          "name": "updated_at",
+          "kind": "Number"
+        },
+        "projection": "KEYS_ONLY"
+      },
+      {
+        "name": "gsi_tenant",
+        "kind": "GSI",
+        "partition_key": {
+          "name": "tenant_id",
+          "kind": "String"
+        },
+        "projection": "ALL"
+      }
+    ],
+    "vector_indexes": [
+      {
+        "name": "rag_dense_idx",
+        "vector_attr": "embedding",
+        "dimension": 1536,
+        "metric": "Cosine",
+        "quantization": "RaBitQ4",
+        "nlist": 256
+      }
+    ],
+    "sparse_indexes": [
+      {
+        "name": "rag_bm25_idx",
+        "attribute": "body",
+        "metric": "BM25",
+        "k1_millis": 1200,
+        "b_millis": 750,
+        "tokenizer": "UnicodeWordCjk2Gram"
+      }
+    ],
+    "payload_indexes": [
+      {
+        "name": "payload_tags",
+        "attribute": "tags",
+        "field_type": "TagSet"
+      }
+    ],
+    "multi_vector_indexes": [
+      {
+        "name": "colbert_idx",
+        "attribute": "token_vecs",
+        "dimensions": 128,
+        "metric": "Dot",
+        "compression": "RaBitQ4"
+      }
+    ],
+    "ttl_attr": "expires_at",
+    "ttl_enabled": true,
+    "read_capacity_units": 200,
+    "write_capacity_units": 100,
+    "directory_epoch": 7,
+    "partition_count": 1,
+    "partitions": [
+      {
+        "partition_id": 1,
+        "group_id": "11111111111111111111111111111111",
+        "epoch": 7,
+        "start_key_hex": "00",
+        "end_key_hex": "ff"
+      }
+    ],
+    "metrics": {
+      "item_count": null,
+      "total_bytes": null,
+      "read_ops_total": null,
+      "write_ops_total": null,
+      "vector_queries_total": null,
+      "cdc_events_pending": null,
+      "captured_at_ms": null
+    },
+    "created_at_ms": 1794578400000
+  },
+  "table_telemetry_summary": {
+    "read_ops_total": 12500,
+    "write_ops_total": 3200,
+    "read_errors_total": 2,
+    "write_errors_total": 1,
+    "vector_query_errors_total": 0,
+    "items_total": 250000,
+    "total_bytes": 1073741824,
+    "cdc_events_pending": 14,
+    "partition_splits_total": 3,
+    "vector_queries_total": 4800,
+    "vector_recall_ratio": 0.96,
+    "vector_oversample": 4,
+    "vector_nprobe": 16,
+    "vector_segments": 8,
+    "vector_segment_bytes": 268435456,
+    "vector_compacted_delta_total": 640,
+    "vector_hot_extent_bytes": 67108864,
+    "vector_cold_lrc_range_bytes_total": 16777216,
+    "vector_cold_lrc_segment_bytes": 201326592,
+    "vector_cold_cache_hits_total": 920,
+    "vector_cold_cache_misses_total": 42,
+    "vector_spfresh_splits_total": 5,
+    "vector_spfresh_merges_total": 2,
+    "vector_rabitq4_fastscan_queries_total": 4100
+  },
+  "cluster_telemetry_summary": {
+    "captured_at_ms": 1794582000000,
+    "window": "one_min",
+    "total_nodes": 3,
+    "healthy_nodes": 3,
+    "degraded_nodes": 0,
+    "total_capacity_bytes": 3000000000000,
+    "used_capacity_bytes": 750000000000,
+    "total_iops": 6050,
+    "total_bandwidth_bps": 192000000,
+    "p99_latency_us": 3250,
+    "nodes": [
+      {
+        "node_id": "node-01",
+        "captured_at_ms": 1794582000000,
+        "window": "one_min",
+        "cpu_usage_pct": 32.5,
+        "memory_used_bytes": 2147483648,
+        "memory_total_bytes": 8589934592,
+        "disk_used_bytes": 250000000000,
+        "disk_total_bytes": 1000000000000,
+        "iops_read": 4200,
+        "iops_write": 1850,
+        "throughput_read_bps": 128000000,
+        "throughput_write_bps": 64000000,
+        "p99_latency_us": 3250,
+        "samples": [
+          {
+            "name": "gamja_io_latency_ms",
+            "timestamp_ms": 1794582000000,
+            "value": 1.25,
+            "p50": 0.75,
+            "p95": 2.1,
+            "p99": 3.25,
+            "labels": {
+              "rack": "rack-a"
+            }
+          }
+        ]
+      }
+    ],
+    "read_write_series": {
+      "15m": [
+        {
+          "ts_ms": 1794582000000,
+          "read_bps": 128000000.0,
+          "write_bps": 64000000.0,
+          "read_iops": 4200.0,
+          "write_iops": 1850.0
+        }
+      ],
+      "1h": [
+        {
+          "ts_ms": 1794582000000,
+          "read_bps": 128000000.0,
+          "write_bps": 64000000.0,
+          "read_iops": 4200.0,
+          "write_iops": 1850.0
+        }
+      ],
+      "6h": [
+        {
+          "ts_ms": 1794582000000,
+          "read_bps": 128000000.0,
+          "write_bps": 64000000.0,
+          "read_iops": 4200.0,
+          "write_iops": 1850.0
+        }
+      ]
+    },
+    "latency_histogram": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      120,
+      0,
+      480,
+      0,
+      40,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "p50_ms": 0.75,
+    "p99_ms": 3.25,
+    "qos_pipe": {
+      "p0": 256,
+      "p1": 128,
+      "p2": 32,
+      "credit_stalls": 0,
+      "quic_pct": 82.5
+    },
+    "micro_stores": [
+      {
+        "id": "node-01",
+        "latency_ms": 1.4,
+        "pressure_pct": 24.5,
+        "in_flight_maintenance": [
+          "scrub"
+        ],
+        "memory_lease_bytes": 536870912
+      }
+    ],
+    "capacity_waterfall": {
+      "logical": 8000000000,
+      "fastcdc": 6000000000,
+      "zstd": 3600000000,
+      "physical": 4500000000
+    },
+    "elastic_memory": {
+      "used": 2147483648,
+      "budget": 8589934592
+    },
+    "delta_overlay_pressure_pct": 12.5,
+    "scrub_pct": 99.2,
+    "workload_mix": {
+      "s3": 45,
+      "table": 30,
+      "csi": 15,
+      "oci_nfs": 10
+    }
+  },
+  "autopilot_status_unconfigured": {
+    "audit_entries": [],
+    "audit_head_hash": "",
+    "cards": [],
+    "chain_valid": true,
+    "circuit_breaker": {
+      "count": 0,
+      "limit": 0,
+      "remaining": 0,
+      "tripped": false
+    },
+    "configured": false,
+    "enabled": false,
+    "incidents": [],
+    "llm_enabled": false,
+    "mode": "disabled",
+    "native_decision_enabled": false,
+    "pending_count": 0,
+    "prescriptions": [],
+    "prescriptions_count": 0,
+    "reason": "Standalone gamja-autopilot service not configured (set GAMJA_AUTOPILOT_URL)",
+    "standalone": true,
+    "tier2_approval_mode": "manual_only",
+    "total": 0
+  },
+  "auto_rag_policy": {
+    "policy_id": "kb-docs-sync",
+    "source_bucket": "knowledge-base",
+    "prefix_filter": "guides/",
+    "target_table": "docs_rag",
+    "vector_index_name": "rag_dense_idx",
+    "sparse_index_name": "rag_bm25_idx",
+    "chunk_tokens": 512,
+    "chunk_overlap": 64,
+    "sparse_bm25": true,
+    "dense_embed": {
+      "endpoint_url": "https://embed.internal.example/v1/embeddings",
+      "model": "text-embedding-3-small",
+      "api_key": "****9999",
+      "dimensions": 1536,
+      "allow_local_loopback": false
+    },
+    "max_object_bytes": 16777216,
+    "enabled": true,
+    "created_at_ms": 1794578400000,
+    "updated_at_ms": 1794582000000
+  },
+  "auto_rag_status_reply": {
+    "policy": {
+      "policy_id": "kb-docs-sync",
+      "source_bucket": "knowledge-base",
+      "prefix_filter": "guides/",
+      "target_table": "docs_rag",
+      "vector_index_name": "rag_dense_idx",
+      "sparse_index_name": "rag_bm25_idx",
+      "chunk_tokens": 512,
+      "chunk_overlap": 64,
+      "sparse_bm25": true,
+      "dense_embed": {
+        "endpoint_url": "https://embed.internal.example/v1/embeddings",
+        "model": "text-embedding-3-small",
+        "api_key": "****9999",
+        "dimensions": 1536,
+        "allow_local_loopback": false
+      },
+      "max_object_bytes": 16777216,
+      "enabled": true,
+      "created_at_ms": 1794578400000,
+      "updated_at_ms": 1794582000000
+    },
+    "stats": {
+      "policy_id": "kb-docs-sync",
+      "indexed_objects": 120,
+      "indexed_chunks": 1480,
+      "skipped_unchanged_chunks": 910,
+      "deleted_objects": 4,
+      "failed_events": 1,
+      "dlq_count": 1,
+      "last_sync_ms": 1794582000000,
+      "last_error": "upstream timeout"
+    },
+    "dlq_entries": [
+      {
+        "entry_id": "dlq-0001",
+        "policy_id": "kb-docs-sync",
+        "event_type": "object.put",
+        "bucket": "knowledge-base",
+        "object_key": "guides/large.md",
+        "error": "upstream timeout",
+        "retry_count": 3,
+        "failed_at_ms": 1794581995000
+      }
+    ]
+  },
+  "auto_rag_replay_reply": {
+    "policy_id": "kb-docs-sync",
+    "attempted": 1,
+    "recovered": 1,
+    "still_failing": 0,
+    "replayed_ids": [
+      "dlq-0001"
+    ],
+    "status": {
+      "policy": {
+        "policy_id": "kb-docs-sync",
+        "source_bucket": "knowledge-base",
+        "prefix_filter": "guides/",
+        "target_table": "docs_rag",
+        "vector_index_name": "rag_dense_idx",
+        "sparse_index_name": "rag_bm25_idx",
+        "chunk_tokens": 512,
+        "chunk_overlap": 64,
+        "sparse_bm25": true,
+        "dense_embed": {
+          "endpoint_url": "https://embed.internal.example/v1/embeddings",
+          "model": "text-embedding-3-small",
+          "api_key": "****9999",
+          "dimensions": 1536,
+          "allow_local_loopback": false
+        },
+        "max_object_bytes": 16777216,
+        "enabled": true,
+        "created_at_ms": 1794578400000,
+        "updated_at_ms": 1794582000000
+      },
+      "stats": {
+        "policy_id": "kb-docs-sync",
+        "indexed_objects": 120,
+        "indexed_chunks": 1480,
+        "skipped_unchanged_chunks": 910,
+        "deleted_objects": 4,
+        "failed_events": 1,
+        "dlq_count": 1,
+        "last_sync_ms": 1794582000000,
+        "last_error": "upstream timeout"
+      },
+      "dlq_entries": [
+        {
+          "entry_id": "dlq-0001",
+          "policy_id": "kb-docs-sync",
+          "event_type": "object.put",
+          "bucket": "knowledge-base",
+          "object_key": "guides/large.md",
+          "error": "upstream timeout",
+          "retry_count": 3,
+          "failed_at_ms": 1794581995000
+        }
+      ]
+    }
+  },
+  "branch_ref": {
+    "branch_id": "exp-rerank-v2",
+    "parent_branch": "main",
+    "scope": {
+      "kind": "bucket",
+      "target": "knowledge-base"
+    },
+    "base_generation": 88,
+    "base_timestamp_ms": 1794581880000,
+    "created_at_ms": 1794581880000,
+    "overlay_key_count": 14,
+    "status": "active"
+  },
+  "branch_diff_reply": {
+    "source_branch": "exp-rerank-v2",
+    "target_branch": "main",
+    "entries": [
+      {
+        "key_hex": "646f63732f612e6d64",
+        "kind": "modified",
+        "source_size": 4096,
+        "target_size": 2048
+      }
+    ]
+  },
+  "merge_report": {
+    "source_branch": "exp-rerank-v2",
+    "target_branch": "main",
+    "strategy": "fail_on_conflict",
+    "merged_keys": 13,
+    "deleted_keys": 1,
+    "overwritten_keys": 0,
+    "conflicts": [
+      {
+        "key_hex": "646f63732f612e6d64",
+        "source_kind": "modified",
+        "source_size": 4096,
+        "target_size": 2048,
+        "reason": "target modified concurrently"
+      }
+    ],
+    "committed_generation": 89,
+    "merged_at_ms": 1794582000000
+  },
+  "projection_ref_s3_ro": {
+    "projection_id": "proj-lake-ro",
+    "export_path": "/lake/parquet",
+    "source": {
+      "kind": "s3_bucket",
+      "bucket": "analytics-lake",
+      "prefix": "parquet/"
+    },
+    "mode": {
+      "kind": "read_only"
+    },
+    "rbac": {
+      "owner_principal": "alice",
+      "allowed_principals": [
+        "bob"
+      ],
+      "allow_read_roles": [
+        "analyst"
+      ],
+      "allow_write_roles": [
+        "trainer"
+      ],
+      "read_only_for_non_owners": true
+    },
+    "file_count": 1240,
+    "dir_count": 32,
+    "total_bytes": 536870912,
+    "copied_bytes": 0,
+    "created_at_ms": 1794581400000
+  },
+  "projection_ref_oci_cow": {
+    "projection_id": "proj-oci-cow",
+    "export_path": "/models/llama",
+    "source": {
+      "kind": "oci_repository_tag",
+      "repository": "ml/weights",
+      "reference": "v4"
+    },
+    "mode": {
+      "kind": "cow_branch_overlay",
+      "branch_id": "exp-rerank-v2"
+    },
+    "rbac": {
+      "owner_principal": "alice",
+      "allowed_principals": [
+        "bob"
+      ],
+      "allow_read_roles": [
+        "analyst"
+      ],
+      "allow_write_roles": [
+        "trainer"
+      ],
+      "read_only_for_non_owners": true
+    },
+    "file_count": 42,
+    "dir_count": 4,
+    "total_bytes": 16000000000,
+    "copied_bytes": 0,
+    "created_at_ms": 1794581700000
+  },
+  "shield_status_reply": {
+    "policy": {
+      "enabled": true,
+      "compression_ratio_floor": 0.96,
+      "min_burst_ops": 32,
+      "min_burst_bytes": 1048576,
+      "window_secs": 30,
+      "auto_worm_freeze": true,
+      "auto_quarantine_principal": true,
+      "worm_retain_secs": 86400,
+      "exempt_principals": [
+        "svc:backup"
+      ],
+      "exempt_buckets": [
+        "archive-encrypted"
+      ]
+    },
+    "active_worm_locks": [
+      {
+        "lock_id": "worm-0001",
+        "scope": "bucket:finance",
+        "snapshot_id": "snap-pre-0001",
+        "branch_id": "main",
+        "base_generation": 120,
+        "principal_id": "user:compromised",
+        "reason": "suspected ransomware burst",
+        "retain_until_ms": 1794668400000,
+        "sealed_at_ms": 1794582000000,
+        "sealed_by": "gamja-shield"
+      }
+    ],
+    "quarantined_principals": [
+      {
+        "principal_id": "user:compromised",
+        "reason": "suspected ransomware burst",
+        "worm_lock_id": "worm-0001",
+        "incident_id": "inc-sec-0001",
+        "quarantined_at_ms": 1794582000000,
+        "quarantined_by": "gamja-shield"
+      }
+    ],
+    "suspected_alerts_total": 1
+  },
+  "restore_worm_reply": {
+    "restored": true,
+    "lock": {
+      "lock_id": "worm-0001",
+      "scope": "bucket:finance",
+      "snapshot_id": "snap-pre-0001",
+      "branch_id": "main",
+      "base_generation": 120,
+      "principal_id": "user:compromised",
+      "reason": "suspected ransomware burst",
+      "retain_until_ms": 1794668400000,
+      "sealed_at_ms": 1794582000000,
+      "sealed_by": "gamja-shield"
+    },
+    "target_scope": "bucket:finance",
+    "target_generation": 120,
+    "restored_at_ms": 1794582060000
+  },
+  "unquarantine_reply": {
+    "unquarantined": true,
+    "principal": {
+      "principal_id": "user:compromised",
+      "reason": "suspected ransomware burst",
+      "worm_lock_id": "worm-0001",
+      "incident_id": "inc-sec-0001",
+      "quarantined_at_ms": 1794582000000,
+      "quarantined_by": "gamja-shield"
+    }
+  },
+  "doctor_report": {
+    "generated_at_ms": 1794582000000,
+    "overall": "warn",
+    "passed": 1,
+    "warned": 1,
+    "failed": 0,
+    "checks": [
+      {
+        "id": "quorum-health",
+        "category": "replication",
+        "status": "pass",
+        "summary": "all replica groups hold strict majority quorum"
+      },
+      {
+        "id": "scrub-age",
+        "category": "durability",
+        "status": "warn",
+        "summary": "one stripe pending scheduled scrub",
+        "remediation": "trigger reconcile sweep"
+      }
+    ]
+  },
+  "preflight_report": {
+    "generated_at_ms": 1794582000000,
+    "ready": true,
+    "checks": [
+      {
+        "id": "quorum-health",
+        "category": "replication",
+        "status": "pass",
+        "summary": "all replica groups hold strict majority quorum"
+      },
+      {
+        "id": "scrub-age",
+        "category": "durability",
+        "status": "warn",
+        "summary": "one stripe pending scheduled scrub",
+        "remediation": "trigger reconcile sweep"
+      }
+    ],
+    "limits": {
+      "effective_ram_bytes": 17179869184,
+      "page_cache_bytes": 6442450944,
+      "write_buffer_bytes": 2147483648,
+      "metadata_cache_bytes": 1073741824,
+      "worker_threads": 8,
+      "io_queues": 4,
+      "max_concurrent_rebalance": 2,
+      "scrub_iops_limit": 1000,
+      "max_open_files": 65536
+    }
+  },
+  "erasure_summary_reply": {
+    "policy": "auto",
+    "healthy_nodes": 3,
+    "resolution": {
+      "tier1_replicas": 3,
+      "tier2_scheme": {
+        "kind": "rs",
+        "data_shards": 2,
+        "parity_shards": 1
+      },
+      "single_node_disk_ec": false,
+      "next_upgrade_hint": "add 3 more healthy node(s) (need 6) to upgrade to RS(4,2)"
+    },
+    "active_policy_id": "default",
+    "parity_layout": "RS(2+1)",
+    "node_tolerance": 1
+  },
+  "admin_op_preview_reply": {
+    "action": "node_cordon",
+    "target": "node-02",
+    "expected_confirmation": "node-02",
+    "impact": "marks node-02 cordoned for new placement",
+    "confirmation_token": "tok.v1.signed",
+    "confirmation_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "expires_at": 1794582060,
+    "ttl_seconds": 60
+  },
+  "admin_op_execute_reply": {
+    "ok": true,
+    "audit_seq": 109,
+    "audit_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "outcome": "applied",
+    "detail": "node-02 cordoned"
+  },
+  "audit_log_reply": {
+    "entries": [
+      {
+        "seq": 109,
+        "timestamp_ms": 1794582000000,
+        "actor": "admin",
+        "actor_role": "console",
+        "action": "node_cordon",
+        "target": "node-02",
+        "confirmation_digest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "outcome": "applied",
+        "detail": "node-02 cordoned",
+        "prev_hash": "1111111111111111111111111111111111111111111111111111111111111111",
+        "entry_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+      }
+    ],
+    "head_seq": 109,
+    "head_hash": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "has_more": false
+  },
+  "external_auth_config": {
+    "oidc": {
+      "enabled": true,
+      "preset": "okta",
+      "issuer_url": "https://idp.example.com/oauth2/default",
+      "client_id": "gamja-console",
+      "client_secret_masked": "****abcd",
+      "admin_claim": "groups",
+      "admin_value": "gamja-admins"
+    },
+    "saml": {
+      "enabled": false,
+      "idp_metadata_url": null,
+      "idp_metadata_xml": null,
+      "sp_entity_id": "urn:gamja:console",
+      "acs_url": "https://console.example.com/console/auth/saml/acs"
+    },
+    "scim": {
+      "enabled": true,
+      "token_masked": "****9876",
+      "scim_endpoint": "https://console.example.com/scim/v2"
+    },
+    "workload_oidc_issuers": [
+      {
+        "name": "k8s-prod",
+        "issuer_url": "https://oidc.eks.example.com/id/1234",
+        "audiences": [
+          "sts.gamja.internal"
+        ],
+        "allowed_algorithms": [
+          "RS256"
+        ],
+        "jwks_uri_override": null,
+        "enabled": true
+      }
+    ],
+    "updated_at_ms": 1794582000000
+  },
+  "hook_config": {
+    "id": "ops-slack",
+    "name": "Ops Alerts",
+    "preset": "slack",
+    "url": "https://hooks.example.com/services/ops",
+    "secret_masked": "****4321",
+    "enabled": true,
+    "dedup_window_secs": 60,
+    "filter": {
+      "event_types": [
+        "io.gamja.node.degraded"
+      ],
+      "min_severity": "warning",
+      "subjects": [
+        "node-*"
+      ]
+    }
+  },
+  "hook_dlq_entry": {
+    "entry_id": "hdlq-0001",
+    "hook_id": "ops-slack",
+    "event": {
+      "specversion": "1.0",
+      "id": "evt-0001",
+      "source": "gamja://controller/ctrl-01",
+      "type": "io.gamja.node.degraded",
+      "time_ms": 1794582000000,
+      "subject": "node-02",
+      "severity": "warning",
+      "data": {
+        "node_id": "node-02",
+        "summary": "node-02 heartbeat delayed"
+      }
+    },
+    "attempts": 5,
+    "last_error": "HTTP 502 Bad Gateway",
+    "last_http_status": 502,
+    "failed_at_ms": 1794582000000
+  },
+  "outbox_event_record": {
+    "seq": 44,
+    "event": {
+      "specversion": "1.0",
+      "id": "evt-0001",
+      "source": "gamja://controller/ctrl-01",
+      "type": "io.gamja.node.degraded",
+      "time_ms": 1794582000000,
+      "subject": "node-02",
+      "severity": "warning",
+      "data": {
+        "node_id": "node-02",
+        "summary": "node-02 heartbeat delayed"
+      }
+    },
+    "created_at_ms": 1794582000000
+  },
+  "snapshot": {
+    "source": "cluster",
+    "captured_at_ms": 1794582000000,
+    "runtime": {
+      "started_at_ms": 1794495600000,
+      "name": "gamja-agent",
+      "version": "0.4.0",
+      "uptime_seconds": 86400,
+      "state": "active",
+      "transactions": 4,
+      "read_views": 12,
+      "write_waiters": 0
+    },
+    "volume": {
+      "id": "vol-prod-01",
+      "generation": 128,
+      "capacity_bytes": 1000000000000,
+      "committed_bytes": 250000000000,
+      "append_only": false,
+      "buffered_io": false
+    },
+    "memory": {
+      "accounted_bytes": 2147483648,
+      "cache_bytes": 1610612736,
+      "budget_bytes": 8589934592,
+      "rss_bytes": 2400000000,
+      "idle_target_bytes": 1073741824
+    },
+    "performance": {
+      "read_iops": 4200.0,
+      "write_iops": 1850.0,
+      "read_bytes_per_second": 128000000.0,
+      "write_bytes_per_second": 64000000.0,
+      "p50_ms": 0.75,
+      "p95_ms": 2.1,
+      "p99_ms": 3.25,
+      "errors_per_second": 0.0,
+      "compression_ratio": 1.8,
+      "dedup_ratio": 1.3
+    },
+    "devices": [
+      {
+        "id": 0,
+        "uuid": "nvme0n1-uuid-0001",
+        "path": "/dev/nvme0n1",
+        "kind": "nvme",
+        "state": "active",
+        "capacity_bytes": 1000000000000,
+        "observed_capacity_bytes": 1000000000000,
+        "committed_bytes": 250000000000,
+        "pending_bytes": 4194304,
+        "logical_sector_bytes": 4096,
+        "physical_sector_bytes": 4096
+      }
+    ],
+    "services": [
+      {
+        "name": "s3-gateway",
+        "state": "running",
+        "endpoint": "https://s3.example.com",
+        "detail": "healthy"
+      }
+    ],
+    "jobs": [
+      {
+        "id": 7,
+        "updated_at_ms": 1794582000000,
+        "name": "scrub",
+        "state": "running",
+        "progress": 0.75,
+        "detail": "verifying cold stripes"
+      }
+    ],
+    "notices": [
+      {
+        "level": "info",
+        "title": "Tier 2 auto-seal active",
+        "detail": "RS(2+1) active across 3 nodes"
+      }
+    ],
+    "history": [
+      {
+        "at_ms": 1794582000000,
+        "read_iops": 4200.0,
+        "write_iops": 1850.0,
+        "p99_ms": 3.25,
+        "rss_bytes": 2400000000,
+        "accounted_bytes": 2147483648
+      }
+    ],
+    "history_hour": [],
+    "history_six_hours": [],
+    "analysis": {
+      "allocated_extent_bytes": 250000000000,
+      "reusable_extent_bytes": 12000000000,
+      "unallocated_extent_bytes": 738000000000,
+      "reserved_bytes": 1073741824,
+      "captured_at_ms": 1794582000000,
+      "generation": 128,
+      "unique_logical_bytes": 180000000000,
+      "stored_payload_bytes": 110000000000,
+      "manifest_references": 42000,
+      "unique_chunks": 18500,
+      "referenced_logical_bytes": 234000000000,
+      "metadata_record_bytes": 268435456
+    },
+    "management": [
+      "analyze",
+      "drain"
+    ],
+    "candidates": [
+      "/dev/nvme1n1"
+    ],
+    "candidate_states": [
+      "new_image_path"
+    ],
+    "unapproved_devices": [
+      "/dev/nvme2n1"
+    ],
+    "storage_usage": [
+      {
+        "kind": "bucket",
+        "id": "knowledge-base",
+        "name": "knowledge-base",
+        "dataset": 10,
+        "logical_bytes": 104857600,
+        "stored_bytes": 52428800,
+        "item_count": 120,
+        "truncated": false,
+        "read_only": false,
+        "owner": "alice",
+        "updated_at_ms": 1794582000000
+      }
+    ],
+    "storage_usage_summary": {
+      "total_logical_bytes": 104857600,
+      "total_stored_bytes": 52428800,
+      "total_items": 120,
+      "bucket_logical_bytes": 104857600,
+      "share_logical_bytes": 0,
+      "registry_logical_bytes": 0,
+      "bucket_count": 1,
+      "share_count": 0,
+      "registry_count": 0,
+      "truncated": false,
+      "captured_at_ms": 1794582000000
+    }
+  }
+}

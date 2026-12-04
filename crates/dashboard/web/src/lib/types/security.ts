@@ -92,10 +92,20 @@ export interface ScimExternalAuthConfig {
   scim_endpoint: string | null;
 }
 
+export interface WorkloadOidcIssuerConfig {
+  name: string;
+  issuer_url: string;
+  audiences: string[];
+  allowed_algorithms: string[];
+  jwks_uri_override?: string | null;
+  enabled: boolean;
+}
+
 export interface ExternalAuthConfig {
   oidc: OidcExternalAuthConfig;
   saml: SamlExternalAuthConfig;
   scim: ScimExternalAuthConfig;
+  workload_oidc_issuers?: WorkloadOidcIssuerConfig[];
   updated_at_ms: number;
 }
 
@@ -141,14 +151,17 @@ export interface AuditEntry {
   actor_role: string;
   action: string;
   target: string;
+  confirmation_digest?: string | null;
   outcome?: string | null;
   detail?: string | null;
+  prev_hash?: string;
   entry_hash?: string | null;
 }
 
 export interface AuditLogReply {
   head_seq: number;
   head_hash?: string;
+  has_more?: boolean;
   entries: AuditEntry[];
 }
 

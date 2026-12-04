@@ -322,7 +322,17 @@ export const FULL_CLUSTER_SNAPSHOT: ClusterSnapshot = {
     },
   ],
   join_tokens: [
-    { token_id: 'tok-1', role: 'agent', node_hint: null, ttl_secs: 3600, max_uses: 1, used_count: 0, revoked: false },
+    {
+      token_id: 'tok-1',
+      role: 'agent',
+      node_hint: null,
+      created_by: 'admin',
+      created_at_ms: 1_700_000_000_000,
+      expires_at_ms: 1_700_003_600_000,
+      max_uses: 1,
+      used_count: 0,
+      revoked: false,
+    },
   ],
   agents: [SAMPLE_AGENT],
   tables: [SAMPLE_TABLE],

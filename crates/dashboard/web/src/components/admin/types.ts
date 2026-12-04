@@ -4,6 +4,7 @@ import type {
   ClusterSnapshot,
   ClusterTelemetrySummary,
   ConsoleAdminOp,
+  ErasureStatus,
   MicroStoreCell,
   OidcDiscoveryTestResp,
   OidcPreset,
@@ -100,17 +101,4 @@ export interface SnapshotSchedule {
   last_run_ms?: number | null;
 }
 
-export interface ExtendedErasureStatus {
-  policy: 'auto' | { manual: unknown };
-  healthy_nodes: number;
-  parity_layout: string;
-  node_tolerance: number;
-  active_policy_id?: string;
-  resolution: {
-    tier1_replicas: number;
-    tier2_scheme: string | null;
-    single_node_disk_ec: boolean;
-    upgrade_blocked_reason: string | null;
-    next_upgrade_hint: string | null;
-  };
-}
+export type ExtendedErasureStatus = ErasureStatus;
