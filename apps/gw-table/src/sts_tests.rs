@@ -809,3 +809,154 @@ async fn gw_table_k8s_irsa_sts_chaining_and_managed_service_account_e2e() -> Res
     oidc_task.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn table_gateway_syncs_quarantine_from_agent_and_rejects_requests() -> Result<()> {
+    let token = "gamja-gw-table-quarantine-sync-32b";
+    let identity_state = Arc::new(MemState::default());
+    let shield_state = Arc::new(MemState::default());
+
+    // Pre-seed a managed Service Account in the shared `identity` StateStore.
+    let mut seed_cfg = Config::new("http://127.0.0.1:8080")?;
+    seed_cfg.network.allow_insecure_loopback = true;
+    seed_cfg.providers.bootstrap_admin_password =
+        Some(zeroize::Zeroizing::new("GwTable-Admin-Pass-1234!".into()));
+    let seed_auth = Authority::new(identity_state.clone(), seed_cfg).await?;
+    let seed_srv = Arc::clone(&seed_auth)
+        .serve("127.0.0.1:0".parse().unwrap())
+        .await?;
+    let seed_addr = seed_srv.local_addr();
+    let org = "http://127.0.0.1:8080";
+    let (st, hdrs, lbody) = http(
+        seed_addr,
+        "POST",
+        "/auth/local/login",
+        &[("Content-Type", "application/json"), ("Origin", org)],
+        json!({"username":"admin","password":"GwTable-Admin-Pass-1234!"})
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let ck = hdrs
+        .iter()
+        .find(|(k, _)| k == "set-cookie")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let csrf = serde_json::from_str::<Value>(&lbody).unwrap()["csrf_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let sa_req = json!({
+        "name": "tbl-quarantine-sa",
+        "description": "quarantine sync e2e",
+        "policy_json": r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":["dynamodb:PutItem","dynamodb:GetItem"],"Resource":"*"}]}"#
+    })
+    .to_string();
+    let (st, _, r) = http(
+        seed_addr,
+        "POST",
+        "/auth/service-accounts",
+        &[
+            ("Content-Type", "application/json"),
+            ("Cookie", &ck),
+            ("Origin", org),
+            ("X-CSRF-Token", &csrf),
+        ],
+        sa_req.as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let v: Value = serde_json::from_str(&r).unwrap();
+    let sa_creds = Creds(
+        v["access_key"].as_str().unwrap().into(),
+        v["secret_access_key"].as_str().unwrap().into(),
+        None,
+    );
+    seed_srv.shutdown().await?;
+    seed_auth.quiesce(Duration::from_secs(2)).await?;
+
+    // Start a mock Agent exposing `identity` + `__gamja_shield` state namespaces.
+    let svcs = transport::MultiplexServices::default().with_state(
+        transport::StateServices::new()
+            .with_namespace("identity", identity_state)
+            .with_namespace(
+                contracts::security_shield::SHIELD_STATE_NS,
+                shield_state.clone(),
+            ),
+    );
+    let agent = transport::start_multiplex(transport::ServerConfig::loopback(0, token), svcs)?;
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "gamja-gw-table-quarantine-{}-{}",
+        std::process::id(),
+        now_secs()
+    ));
+    let mut cfg = TableGatewayConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        metrics_bind: None,
+        work_directory: work_dir.clone(),
+        use_identity_authority: true,
+        require_sigv4: true,
+        bootstrap: Some(transport::BootstrapSettings {
+            controller_seeds: vec![],
+            join_token: None,
+            pki_dir: None,
+            node_id: None,
+            agent_addr: Some(agent.address().to_string()),
+            tls_dir: None,
+            agent_token: Some(token.into()),
+            agent_token_file: None,
+        }),
+        ..TableGatewayConfig::default()
+    };
+    cfg.auth.public_origin = org.into();
+    cfg.auth.allow_insecure_loopback = true;
+
+    let gw = crate::TableGatewayNode::start(cfg).await?;
+    let addr = gw.http_addr();
+    let put_body = json!({"TableName":"orders","Item":{"pk":{"S":"k1"},"sk":{"N":"1"}}});
+    let deny = Some(format!(
+        "com.amazonaws.dynamodb.v20120810#{}",
+        DynamoErrorCode::AccessDeniedException.as_str()
+    ));
+
+    // 1. Before quarantine: SigV4 + IAM passes (request reaches table backend rather than AccessDeniedException).
+    let (_, pre_body) = ddb(addr, "PutItem", &sa_creds, &put_body).await;
+    assert_ne!(pre_body["__type"].as_str(), deny.as_deref());
+
+    // 2. Agent publishes principal in `__gamja_shield/quarantine_list` -> gw-table syncs & denies!
+    let q = vec![QuarantinedPrincipal {
+        target: contracts::security_shield::QuarantineTarget {
+            principal_id: sa_creds.0.clone(),
+            reason: "ransomware suspected".into(),
+            worm_lock_id: None,
+        },
+        incident_id: "inc-tbl-1".into(),
+        quarantined_at_ms: now_secs() * 1000,
+        quarantined_by: "controller".into(),
+    }];
+    shield_state.save("quarantine_list", &serde_json::to_vec(&q).unwrap())?;
+    gw.sync_quarantine_now()?;
+    assert!(gw.authority().unwrap().is_quarantined(&sa_creds.0));
+
+    let (q_st, q_body) = ddb(addr, "PutItem", &sa_creds, &put_body).await;
+    assert_eq!(q_st, 400);
+    assert_eq!(q_body["__type"].as_str(), deny.as_deref());
+
+    // 3. Clearing quarantine list on agent and re-syncing restores access immediately.
+    shield_state.save("quarantine_list", b"[]")?;
+    gw.sync_quarantine_now()?;
+    assert!(!gw.authority().unwrap().is_quarantined(&sa_creds.0));
+    let (_, post_body) = ddb(addr, "PutItem", &sa_creds, &put_body).await;
+    assert_ne!(post_body["__type"].as_str(), deny.as_deref());
+
+    gw.shutdown().await?;
+    agent.shutdown()?;
+    let _ = std::fs::remove_dir_all(&work_dir);
+    Ok(())
+}

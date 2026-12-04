@@ -15,6 +15,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
+use tokio::{sync::watch, task::JoinHandle};
 use transport::{BootstrapHandle, MetricsServerHandle};
 
 /// Running stateless `gamja-gw-webdav` server handle.
@@ -23,6 +24,8 @@ pub struct WebdavGatewayNode {
     metrics_addr: Option<SocketAddr>,
     drain_timeout: Duration,
     ready: Arc<AtomicBool>,
+    stop: watch::Sender<bool>,
+    sync_task: Option<JoinHandle<()>>,
     server: Option<auth::http::RunningServer>,
     authority: Option<Arc<auth::Authority>>,
     metrics: Option<MetricsServerHandle>,
@@ -77,6 +80,9 @@ impl WebdavGatewayNode {
             .await?;
         let webdav_addr = server.local_addr();
 
+        let (stop, stopping) = watch::channel(false);
+        let sync_task = spawn_quarantine_sync_task(pool.clone(), Arc::clone(&authority), stopping);
+
         let ready = Arc::new(AtomicBool::new(true));
         let (metrics, metrics_addr) =
             start_gateway_metrics(config.metrics_bind, ready.clone(), pool)?;
@@ -86,6 +92,8 @@ impl WebdavGatewayNode {
             metrics_addr,
             drain_timeout,
             ready,
+            stop,
+            sync_task: Some(sync_task),
             server: Some(server),
             authority: Some(authority),
             metrics,
@@ -101,6 +109,17 @@ impl WebdavGatewayNode {
         self.metrics_addr
     }
 
+    pub fn authority(&self) -> Option<&Arc<auth::Authority>> {
+        self.authority.as_ref()
+    }
+
+    pub fn sync_quarantine_now(&self) -> Result<()> {
+        let (Some(boot), Some(auth)) = (&self.bootstrap, &self.authority) else {
+            return Ok(());
+        };
+        sync_authority_quarantine(boot.agent_pool(), auth)
+    }
+
     /// Graceful SIGTERM shutdown: fail `/readyz`, drain HTTP listener & `webdav::Gateway` + `Authority`.
     pub async fn shutdown(mut self) -> Result<()> {
         let deadline = Instant::now() + self.drain_timeout;
@@ -109,6 +128,15 @@ impl WebdavGatewayNode {
         self.ready.store(false, Ordering::Release);
         if let Some(metrics) = &self.metrics {
             metrics.set_ready(false);
+        }
+        let _ = self.stop.send(true);
+        if let Some(mut sync_task) = self.sync_task.take()
+            && tokio::time::timeout(remaining_drain(deadline), &mut sync_task)
+                .await
+                .is_err()
+        {
+            sync_task.abort();
+            let _ = sync_task.await;
         }
         if let Some(server) = self.server.take() {
             capture_error(&mut failure, server.shutdown().await);
@@ -120,4 +148,45 @@ impl WebdavGatewayNode {
         shutdown_runtime_async(self.bootstrap.take(), self.metrics.take(), &mut failure).await;
         failure.map_or(Ok(()), Err)
     }
+}
+
+fn spawn_quarantine_sync_task(
+    pool: transport::AgentPool,
+    authority: Arc<auth::Authority>,
+    mut stopping: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let p = pool.clone();
+            let a = Arc::clone(&authority);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(err) = sync_authority_quarantine(&p, &a) {
+                    model::log::warn(
+                        "gamja-gw-webdav",
+                        "quarantine sync failed; preserving last-known list",
+                        &[model::log::Field::display("error", &err)],
+                    );
+                }
+            })
+            .await;
+            tokio::select! {
+                _ = stopping.changed() => {
+                    if *stopping.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        }
+    })
+}
+
+fn sync_authority_quarantine(
+    pool: &transport::AgentPool,
+    authority: &auth::Authority,
+) -> Result<()> {
+    if let Some(records) = pool.load_quarantine_list()? {
+        authority.replace_quarantine_list(records)?;
+    }
+    Ok(())
 }

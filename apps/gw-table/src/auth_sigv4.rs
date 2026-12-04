@@ -190,6 +190,11 @@ impl SigV4Verifier {
             .verify_signature(session.credential.secret_key.expose_secret())
             .map_err(map_sigv4_error)?;
 
+        if authority.is_quarantined(access_key) && (is_write || authority.quarantine_blocks_reads())
+        {
+            return Err(DynamoError::access_denied(contracts::QUARANTINED_MSG));
+        }
+
         let allowed = session
             .allows(action, &resource)
             .map_err(|e| DynamoError::access_denied(e.to_string()))?;

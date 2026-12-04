@@ -31,7 +31,7 @@ pub trait ShieldBackend: Send + Sync {
         &self,
         req: QuarantineRequest,
         actor: String,
-    ) -> ShieldFuture<'_, (QuarantinedPrincipal, Vec<QuarantinedPrincipal>)>;
+    ) -> ShieldFuture<'_, (QuarantinedPrincipal, Option<Vec<QuarantinedPrincipal>>)>;
     fn unquarantine(
         &self,
         req: UnquarantineRequest,
@@ -101,7 +101,7 @@ impl ShieldBackend for ControllerShieldBackend {
         &self,
         mut req: QuarantineRequest,
         actor: String,
-    ) -> ShieldFuture<'_, (QuarantinedPrincipal, Vec<QuarantinedPrincipal>)> {
+    ) -> ShieldFuture<'_, (QuarantinedPrincipal, Option<Vec<QuarantinedPrincipal>>)> {
         let ctrl = self.controller.clone();
         if req.quarantined_by.is_none() {
             req.quarantined_by = Some(actor);
@@ -109,10 +109,7 @@ impl ShieldBackend for ControllerShieldBackend {
         Box::pin(async move {
             ProxyTransport::run_blocking("shield quarantine worker failed", move || {
                 let rec = ctrl.shield_quarantine(&req)?;
-                let list = ctrl
-                    .shield_status()
-                    .map(|s| s.quarantined_principals)
-                    .unwrap_or_else(|_| vec![rec.clone()]);
+                let list = ctrl.shield_status().ok().map(|s| s.quarantined_principals);
                 Ok((rec, list))
             })
             .await
@@ -161,7 +158,7 @@ impl ShieldBackend for UnavailableShieldBackend {
         &self,
         _req: QuarantineRequest,
         _actor: String,
-    ) -> ShieldFuture<'_, (QuarantinedPrincipal, Vec<QuarantinedPrincipal>)> {
+    ) -> ShieldFuture<'_, (QuarantinedPrincipal, Option<Vec<QuarantinedPrincipal>>)> {
         Box::pin(async { Err(controller_unavailable()) })
     }
 
@@ -272,7 +269,7 @@ impl ShieldBackend for InMemoryShieldBackend {
         &self,
         req: QuarantineRequest,
         actor: String,
-    ) -> ShieldFuture<'_, (QuarantinedPrincipal, Vec<QuarantinedPrincipal>)> {
+    ) -> ShieldFuture<'_, (QuarantinedPrincipal, Option<Vec<QuarantinedPrincipal>>)> {
         let res = (|| {
             let ts = crate::shared::now_ms();
             let record = QuarantinedPrincipal {
@@ -287,7 +284,7 @@ impl ShieldBackend for InMemoryShieldBackend {
                 .quarantined
                 .insert(record.target.principal_id.clone(), record.clone());
             let list = guard.quarantined.values().cloned().collect();
-            Ok((record, list))
+            Ok((record, Some(list)))
         })();
         Box::pin(async move { res })
     }
@@ -360,16 +357,19 @@ impl ConsoleShieldService {
         self.backend.restore_worm(req).await
     }
 
-    /// Quarantine a principal and immediately mirror the update into `Authority::replace_quarantine_list`.
+    /// Quarantine a principal and immediately mirror the update into `Authority`.
     pub async fn quarantine(
         &self,
         req: QuarantineRequest,
         actor: &str,
     ) -> Result<QuarantinedPrincipal> {
         req.validate()?;
-        let (record, list) = self.backend.quarantine(req, actor.to_owned()).await?;
-        self.authority.replace_quarantine_list(list)?;
-        let _ = self.authority.quarantine_principal(record.clone());
+        let (record, maybe_list) = self.backend.quarantine(req, actor.to_owned()).await?;
+        if let Some(list) = maybe_list {
+            self.authority.replace_quarantine_list(list)?;
+        } else {
+            self.authority.quarantine_principal(record.clone())?;
+        }
         Ok(record)
     }
 
@@ -465,6 +465,89 @@ mod tests {
         assert!(is_503(svc.quarantine(qreq, "admin").await.unwrap_err()));
         assert!(is_503(svc.unquarantine(ureq).await.unwrap_err()));
         assert!(!authority.is_quarantined("alice"));
+        Ok(())
+    }
+
+    struct StatusFailingQuarantineBackend;
+
+    impl ShieldBackend for StatusFailingQuarantineBackend {
+        fn status(&self) -> ShieldFuture<'_, ShieldStatusReply> {
+            Box::pin(async { Err(Error::ResourceExhausted("transient status outage".into())) })
+        }
+
+        fn update_policy(&self, _policy: ShieldPolicy) -> ShieldFuture<'_, ShieldPolicy> {
+            Box::pin(async { Err(Error::ResourceExhausted("unused".into())) })
+        }
+
+        fn seal_worm(
+            &self,
+            _req: SealWormRequest,
+            _actor: String,
+        ) -> ShieldFuture<'_, WormLockRecord> {
+            Box::pin(async { Err(Error::ResourceExhausted("unused".into())) })
+        }
+
+        fn restore_worm(&self, _req: RestoreWormRequest) -> ShieldFuture<'_, RestoreWormReply> {
+            Box::pin(async { Err(Error::ResourceExhausted("unused".into())) })
+        }
+
+        fn quarantine(
+            &self,
+            req: QuarantineRequest,
+            actor: String,
+        ) -> ShieldFuture<'_, (QuarantinedPrincipal, Option<Vec<QuarantinedPrincipal>>)> {
+            let record = QuarantinedPrincipal {
+                target: req.target,
+                incident_id: req.incident_id.unwrap_or_else(|| "inc-c".into()),
+                quarantined_at_ms: crate::shared::now_ms(),
+                quarantined_by: req.quarantined_by.unwrap_or(actor),
+            };
+            // Simulate `ctrl.shield_quarantine` succeeding while follow-up `ctrl.shield_status` fails.
+            Box::pin(async move { Ok((record, None)) })
+        }
+
+        fn unquarantine(
+            &self,
+            _req: UnquarantineRequest,
+        ) -> ShieldFuture<'_, (UnquarantineReply, Option<Vec<QuarantinedPrincipal>>)> {
+            Box::pin(async { Err(Error::ResourceExhausted("unused".into())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn quarantine_preserves_existing_principals_when_status_refresh_fails() -> Result<()> {
+        let mut cfg = auth::Config::new("http://127.0.0.1:8080")?;
+        cfg.network.allow_insecure_loopback = true;
+        let authority = Authority::new(Arc::new(TestStateStore::mem()), cfg).await?;
+
+        for (principal, inc) in [("alice", "inc-a"), ("bob", "inc-b")] {
+            authority.quarantine_principal(QuarantinedPrincipal {
+                target: contracts::security_shield::QuarantineTarget {
+                    principal_id: principal.into(),
+                    reason: "pre-existing".into(),
+                    worm_lock_id: None,
+                },
+                incident_id: inc.into(),
+                quarantined_at_ms: 1_700_000_000_000,
+                quarantined_by: "admin".into(),
+            })?;
+        }
+        assert!(authority.is_quarantined("alice") && authority.is_quarantined("bob"));
+
+        let svc = ConsoleShieldService::with_backend(
+            Arc::clone(&authority),
+            Arc::new(StatusFailingQuarantineBackend),
+        );
+        let qreq: QuarantineRequest =
+            serde_json::from_str(r#"{"principal_id":"charlie","reason":"burst"}"#).unwrap();
+        let rec = svc.quarantine(qreq, "admin").await?;
+        assert_eq!(rec.target.principal_id, "charlie");
+
+        // Pre-existing principals A & B MUST remain quarantined alongside newly added C!
+        assert!(authority.is_quarantined("alice"));
+        assert!(authority.is_quarantined("bob"));
+        assert!(authority.is_quarantined("charlie"));
+        assert_eq!(authority.list_quarantined().len(), 3);
         Ok(())
     }
 }

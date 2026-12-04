@@ -212,6 +212,15 @@ impl Authorizer for IdentityAuthorizer {
         if !selected(role, &identity) || !permitted(role, repository, action) {
             return Ok(None);
         }
+        let principal = identity.principal(&format!("registry:{}", role.name));
+        let is_write = matches!(action, Action::Push | Action::Delete);
+        if is_write {
+            self.authority
+                .check_write_allowed(&principal, Some(&identity.subject))?;
+        } else {
+            self.authority
+                .check_read_allowed(&principal, Some(&identity.subject))?;
+        }
         let verb = match action {
             Action::Discover => None,
             Action::Pull => Some("pull"),
@@ -229,7 +238,7 @@ impl Authorizer for IdentityAuthorizer {
         {
             return Ok(None);
         }
-        Ok(Some(identity.principal(&format!("registry:{}", role.name))))
+        Ok(Some(principal))
     }
 
     fn challenge(&self, _repository: Option<&str>, _action: Action) -> String {

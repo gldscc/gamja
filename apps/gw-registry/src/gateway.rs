@@ -31,6 +31,7 @@ pub struct RegistryGatewayNode {
     stop: watch::Sender<bool>,
     exited: Option<oneshot::Receiver<()>>,
     task: Option<JoinHandle<Result<()>>>,
+    sync_task: Option<JoinHandle<()>>,
     gateway: Option<registry::Gateway>,
     authority: Option<Arc<auth::Authority>>,
     metrics: Option<MetricsServerHandle>,
@@ -78,6 +79,8 @@ impl RegistryGatewayNode {
 
         let (stop, mut stopping) = watch::channel(false);
         let (exited_tx, exited) = oneshot::channel();
+        let sync_task =
+            spawn_quarantine_sync_task(pool.clone(), Arc::clone(&authority), stop.subscribe());
         let gw_clone = gateway.clone();
         let task = tokio::spawn(async move {
             let res = gw_clone
@@ -103,6 +106,7 @@ impl RegistryGatewayNode {
             stop,
             exited: Some(exited),
             task: Some(task),
+            sync_task: Some(sync_task),
             gateway: Some(gateway),
             authority: Some(authority),
             metrics,
@@ -120,6 +124,17 @@ impl RegistryGatewayNode {
 
     pub fn gateway(&self) -> Option<&registry::Gateway> {
         self.gateway.as_ref()
+    }
+
+    pub fn authority(&self) -> Option<&Arc<auth::Authority>> {
+        self.authority.as_ref()
+    }
+
+    pub fn sync_quarantine_now(&self) -> Result<()> {
+        let (Some(boot), Some(auth)) = (&self.bootstrap, &self.authority) else {
+            return Ok(());
+        };
+        sync_authority_quarantine(boot.agent_pool(), auth)
     }
 
     pub(crate) fn exit_future(
@@ -149,6 +164,14 @@ impl RegistryGatewayNode {
             metrics.set_ready(false);
         }
         let _ = self.stop.send(true);
+        if let Some(mut sync_task) = self.sync_task.take()
+            && tokio::time::timeout(remaining_drain(deadline), &mut sync_task)
+                .await
+                .is_err()
+        {
+            sync_task.abort();
+            let _ = sync_task.await;
+        }
 
         if let Some(mut task) = self.task.take() {
             match tokio::time::timeout(remaining_drain(deadline), &mut task).await {
@@ -182,4 +205,45 @@ impl RegistryGatewayNode {
         shutdown_runtime_async(self.bootstrap.take(), self.metrics.take(), &mut failure).await;
         failure.map_or(Ok(()), Err)
     }
+}
+
+fn spawn_quarantine_sync_task(
+    pool: transport::AgentPool,
+    authority: Arc<auth::Authority>,
+    mut stopping: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let p = pool.clone();
+            let a = Arc::clone(&authority);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Err(err) = sync_authority_quarantine(&p, &a) {
+                    model::log::warn(
+                        "gamja-gw-registry",
+                        "quarantine sync failed; preserving last-known list",
+                        &[model::log::Field::display("error", &err)],
+                    );
+                }
+            })
+            .await;
+            tokio::select! {
+                _ = stopping.changed() => {
+                    if *stopping.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+        }
+    })
+}
+
+fn sync_authority_quarantine(
+    pool: &transport::AgentPool,
+    authority: &auth::Authority,
+) -> Result<()> {
+    if let Some(records) = pool.load_quarantine_list()? {
+        authority.replace_quarantine_list(records)?;
+    }
+    Ok(())
 }
