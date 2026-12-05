@@ -156,10 +156,7 @@ impl Group {
         self.external_sync(&target.file)?;
         let old = std::mem::replace(&mut self.devices[index].physical, target);
         self.devices[index].header = target_header;
-        #[allow(clippy::disallowed_types)]
-        // Deliberate fail-closed panic fence for segment header cache.
-        let fresh_cache = Mutex::new(HeaderEntries::default());
-        self.devices[index].cache = fresh_cache;
+        self.devices[index].cache.clear();
         let inventory = Arc::new(crate::space::BankCache::default());
         for device in &mut self.devices {
             device.inventory = inventory.clone();

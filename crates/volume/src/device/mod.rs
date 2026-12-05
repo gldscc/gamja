@@ -17,6 +17,8 @@ pub(crate) mod frame_io;
 #[forbid(unsafe_code)]
 mod gc;
 #[forbid(unsafe_code)]
+mod header_cache;
+#[forbid(unsafe_code)]
 mod image;
 #[forbid(unsafe_code)]
 mod io;
@@ -47,6 +49,7 @@ use crate::{
     format::{self, Cursor, DeviceHeader, Member, Root, Witness},
     page::{PageRead, PageWrite},
 };
+use header_cache::SegmentHeaderCache;
 use io::Physical;
 pub(crate) struct BlankDevice(Physical);
 #[cfg(all(test, unix))]
@@ -54,7 +57,7 @@ pub(crate) use io::read_syscalls;
 #[cfg(test)]
 use std::fs::File;
 #[allow(clippy::disallowed_types)]
-// Deliberate fail-closed panic fences for device header cache & snapshot reader.
+// Deliberate fail-closed panic fence for snapshot reader.
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -63,47 +66,13 @@ use std::{
     },
 };
 
-// Generation zero cannot identify an allocated segment. Two fixed MRU identities avoid
-// alternating data/metadata segments evicting each other; no page bytes are retained.
-#[derive(Default)]
-struct HeaderEntries {
-    entries: [(u64, u64); 2],
-}
-impl HeaderEntries {
-    fn touch(&mut self, identity: (u64, u64)) -> bool {
-        if identity.1 == 0 {
-            return false;
-        }
-        if self.entries[0] == identity {
-            return true;
-        }
-        if self.entries[1] == identity {
-            self.entries.swap(0, 1);
-            return true;
-        }
-        false
-    }
-    fn insert(&mut self, identity: (u64, u64)) {
-        if identity.1 == 0 || self.touch(identity) {
-            return;
-        }
-        // Reuse overwrites a segment header: never retain its previous generation proof.
-        // Replacing slot0 preserves the other segment; shifting evicts any old slot1 identity.
-        if self.entries[0].0 != identity.0 {
-            self.entries[1] = self.entries[0];
-        }
-        self.entries[0] = identity;
-    }
-}
-#[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for segment header cache.
-type HeaderCache = Mutex<HeaderEntries>;
 struct Device {
     physical: Physical,
     header: DeviceHeader,
     capacity: u64,
     tail: u64,
     needs_flush: bool,
-    cache: HeaderCache,
+    cache: SegmentHeaderCache,
     bank: u8,
     bank_digest: [u8; 32],
     free_cursor: u64,
@@ -131,6 +100,7 @@ impl Device {
         self.free_cursor = *free_cursor;
         self.data = data.clone();
         self.metadata = metadata.clone();
+        self.cache.clear();
     }
 }
 struct Pending {
@@ -266,7 +236,7 @@ struct ReadDevice {
     header: DeviceHeader,
     capacity: u64,
     tail: u64,
-    cache: HeaderCache,
+    cache: SegmentHeaderCache,
     bank: u8,
     free_cursor: u64,
     data: Option<Cursor>,

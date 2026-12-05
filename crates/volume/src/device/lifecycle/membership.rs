@@ -132,8 +132,7 @@ impl Group {
             capacity,
             tail: format::DATA_START,
             needs_flush: false,
-            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for segment header cache.
-            cache: Mutex::new(HeaderEntries::default()),
+            cache: SegmentHeaderCache::new(),
             bank: 0,
             bank_digest: [1; 32],
             free_cursor: 0,

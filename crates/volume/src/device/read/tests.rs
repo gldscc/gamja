@@ -15,7 +15,7 @@ fn segment_header_cache_bounds_retirement_and_failed_verification() {
         let reader = group.snapshot_reader().unwrap();
         reader.validate_read(data, 4).unwrap();
         reader.validate_read(metadata, PAGE_BYTES).unwrap();
-        *reader.inner.devices[0].cache.lock().unwrap() = HeaderEntries::default();
+        reader.inner.devices[0].cache.clear();
         let before = io::read_syscalls();
         for _ in 0..32 {
             reader.validate_read(data, 4).unwrap();
@@ -51,7 +51,7 @@ fn segment_header_cache_bounds_retirement_and_failed_verification() {
         assert!(reader.validate_read(pending, 7).is_err());
 
         // Corrupt metadata header on disk: failed check never memoizes or evicts verified data identity.
-        *reader.inner.devices[0].cache.lock().unwrap() = HeaderEntries::default();
+        reader.inner.devices[0].cache.clear();
         reader.validate_read(data, 4).unwrap();
         let offset = format::DATA_START + metadata.segment * SEGMENT_BYTES;
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
@@ -69,7 +69,10 @@ fn segment_header_cache_bounds_retirement_and_failed_verification() {
             std::mem::size_of::<ReadDevice>() * format::MAX_DEVICES + 512
                 <= crate::budget::VIEW_BYTES
         );
-        assert_eq!(std::mem::size_of::<HeaderEntries>(), 32);
+        assert_eq!(
+            std::mem::size_of::<SegmentHeaderCache>(),
+            std::mem::size_of::<usize>()
+        );
     }
 
     // 2. Reused segment cannot retain old header proof after cursor retirement.
@@ -98,14 +101,33 @@ fn segment_header_cache_bounds_retirement_and_failed_verification() {
             Ok(())
         })
         .unwrap();
-    let mut entries = HeaderEntries::default();
-    entries.insert((5, 1));
-    entries.insert((6, 1));
-    entries.insert((5, 2));
-    assert!(!entries.touch((5, 1)));
-    entries.insert((5, 3));
-    assert!(!entries.touch((5, 2)));
-    assert!(entries.touch((6, 1)));
-    entries.insert((0, 0));
-    assert!(!entries.touch((0, 0)));
+    // 3. Multi-segment (>16 segments) SnapshotReader validation warms once and hits with 0 syscalls.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("multi-segment-headers.img");
+    let mut group = Group::create_image(&path, format::DATA_START + 24 * SEGMENT_BYTES).unwrap();
+    group.mode.maintenance = true;
+    let mut addrs = Vec::with_capacity(20);
+    for idx in 0..20u8 {
+        let addr = group.append_bytes(&[idx; 16]).unwrap();
+        addrs.push(addr);
+        if idx < 19 {
+            group.retire_data_segment(addr).unwrap();
+        }
+    }
+    group.commit(None).unwrap();
+    let reader = group.snapshot_reader().unwrap();
+    reader.inner.devices[0].cache.clear();
+    let warm_before = io::read_syscalls();
+    for &addr in &addrs {
+        reader.validate_read(addr, 16).unwrap();
+    }
+    // 20 segment headers + 1 allocation inventory page on cold cache.
+    assert_eq!(io::read_syscalls() - warm_before, 21);
+    let cached_before = io::read_syscalls();
+    for _ in 0..8 {
+        for &addr in &addrs {
+            reader.validate_read(addr, 16).unwrap();
+        }
+    }
+    assert_eq!(io::read_syscalls() - cached_before, 0);
 }

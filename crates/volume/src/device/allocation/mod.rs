@@ -140,10 +140,7 @@ impl Group {
             SegmentClass::Data => d.data = cursor,
         }
         d.tail = d.tail.max(base + PAGE_BYTES as u64);
-        d.cache
-            .lock()
-            .map_err(|_| Error::Corruption("segment cache poisoned".into()))?
-            .insert((req.candidate, generation));
+        d.cache.insert(req.candidate, generation);
         self.mode.metadata_headroom = None;
         Ok((req.device_index, base + PAGE_BYTES as u64))
     }

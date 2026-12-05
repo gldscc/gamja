@@ -5,7 +5,7 @@ pub(in crate::device) struct Access<'a> {
     pub(in crate::device) header: &'a DeviceHeader,
     pub(in crate::device) capacity: u64,
     pub(in crate::device) tail: u64,
-    pub(in crate::device) cache: &'a HeaderCache,
+    pub(in crate::device) cache: &'a SegmentHeaderCache,
     pub(in crate::device) bank: u8,
     pub(in crate::device) free_cursor: u64,
     pub(in crate::device) data: Option<&'a Cursor>,
@@ -82,14 +82,7 @@ pub(in crate::device) fn validate_range(
 }
 
 pub(in crate::device) fn check_header(access: &Access<'_>, address: Address) -> Result<()> {
-    let lock_cache = || {
-        access
-            .cache
-            .lock()
-            .map_err(|_| Error::Corruption("segment header cache poisoned".into()))
-    };
-    let identity = (address.segment, address.generation);
-    if lock_cache()?.touch(identity) {
+    if access.cache.contains(address.segment, address.generation) {
         return Ok(());
     }
     // The snapshot pin protects the segment while other readers use the cache.
@@ -101,6 +94,6 @@ pub(in crate::device) fn check_header(access: &Access<'_>, address: Address) -> 
     let mut page = AlignedPage::zeroed();
     io::read(access.file, base, page.as_mut_slice())?;
     format::check_segment(&page, access.header, address.segment, address.generation)?;
-    lock_cache()?.insert(identity);
+    access.cache.insert(address.segment, address.generation);
     Ok(())
 }
