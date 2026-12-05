@@ -1,11 +1,13 @@
 //! SCIM 2.0 User/Group provisioning, bearer token management, and live RBAC enrichment.
 
+mod cache;
 mod directory;
 mod groups;
 mod http;
 mod types;
 mod users;
 
+pub(crate) use cache::ScimDirectoryCache;
 pub(crate) use directory::matches_scim_user;
 pub use types::{
     DirectorySnapshot, ScimConfig, ScimEnrichment, ScimGroupMember, ScimGroupRecord,

@@ -84,6 +84,8 @@ impl Authority {
             max_groups,
         )
         .await?;
+        self.invalidate_scim_cache();
+        self.bump_revocation_epoch_async().await?;
         scim_json(201, &group_to_scim(&record))
     }
 
@@ -117,6 +119,7 @@ impl Authority {
             value: Some(records::encode(&record)?),
         }])
         .await?;
+        self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
         scim_json(200, &group_to_scim(&record))
     }
@@ -219,6 +222,7 @@ impl Authority {
             value: Some(records::encode(&record)?),
         }])
         .await?;
+        self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
         scim_json(200, &group_to_scim(&record))
     }
@@ -231,6 +235,7 @@ impl Authority {
             .await?
             .ok_or(Error::NotFound)?;
         self.delete_counted(Kind::ScimGroup, &key, &raw).await?;
+        self.invalidate_scim_cache();
         self.bump_revocation_epoch_async().await?;
         Ok(scim_empty(204))
     }

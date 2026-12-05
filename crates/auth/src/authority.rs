@@ -1,6 +1,6 @@
 //! Runtime identity [`Authority`], sharded login rate-limiter, quarantine checks, and crypto helpers.
 
-use crate::{Config, ExternalAuthState, cache, oidc, rbac, records, revocation, sts};
+use crate::{Config, ExternalAuthState, cache, oidc, rbac, records, revocation, scim, sts};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use contracts::StateStore;
@@ -62,6 +62,7 @@ pub struct Authority {
     pub(crate) catalog_slots: Arc<Semaphore>,
     pub(crate) jwt_slots: Arc<Semaphore>,
     pub(crate) sts_cache: sts::StsSessionCache,
+    pub(crate) scim_cache: scim::ScimDirectoryCache,
     pub(crate) local_revocation_epoch: AtomicU64,
     closing: AtomicBool,
 }
@@ -97,6 +98,7 @@ impl Authority {
             file_slots: Arc::new(Semaphore::new(2)),
             jwt_slots: Arc::new(Semaphore::new(8)),
             sts_cache: sts::StsSessionCache::new(max_credentials),
+            scim_cache: scim::ScimDirectoryCache::new(),
             local_revocation_epoch: AtomicU64::new(0),
             closing: AtomicBool::new(false),
         });
