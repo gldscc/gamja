@@ -36,6 +36,21 @@ pub(super) fn verified_source(
     if source.size != part.bytes || source.size != value.bytes {
         return Err(Error::new(500, "UNKNOWN", "clone part length differs"));
     }
+    // Fast path: ingress already computed SHA-256 while persisting this exact object version,
+    // and `ObjectCloning::clone_object` atomically rechecks `source.version` on the server.
+    if let (Some(recorded_sha256), Some(recorded_version)) =
+        (&part.sha256, part.object_version.as_deref())
+        && model::hex::decode_array_lower::<32>(recorded_version, "").ok() == Some(source.version.0)
+    {
+        if recorded_sha256 != digest {
+            return Err(Error::new(
+                400,
+                "DIGEST_INVALID",
+                "uploaded bytes do not match digest",
+            ));
+        }
+        return Ok(Some(source));
+    }
     let mut verify = Verify {
         hash: sha2::Sha256::new(),
         bytes: 0,
@@ -51,7 +66,7 @@ pub(super) fn verified_source(
     if verify.bytes != source.size {
         return Err(Error::new(500, "UNKNOWN", "clone source was truncated"));
     }
-    if format!("sha256:{}", hex::encode(verify.hash.finalize())) != digest {
+    if format!("sha256:{}", model::hex::encode(&verify.hash.finalize())) != digest {
         return Err(Error::new(
             400,
             "DIGEST_INVALID",

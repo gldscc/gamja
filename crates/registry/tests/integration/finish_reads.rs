@@ -7,6 +7,8 @@ use std::sync::{
 
 async fn counted_server(p: &pool::Pool, bytes: Arc<AtomicU64>, fault: Arc<AtomicU64>) -> Running {
     let mut h = HookObjects::new(p.tenant_protocol_objects("counted-registry").unwrap());
+    // Force copy-publish path so single-pass part reads and producer faults are exercised.
+    h.allow_clone = false;
     h.on_read_before = Some(Box::new(move |o, n| {
         if o.key.starts_with("upload-data/") {
             bytes.fetch_add(n, Ordering::Relaxed);

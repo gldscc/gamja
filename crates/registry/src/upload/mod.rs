@@ -25,6 +25,10 @@ pub(crate) struct Upload {
 struct Part {
     key: String,
     bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    object_version: Option<String>,
 }
 fn key(id: &str) -> String {
     format!("upload/{id}")
@@ -50,3 +54,32 @@ use cleanup::{cleanup_parts, terminal};
 pub(crate) use finish::finish;
 pub(crate) use preflight::{validate_append, validate_start};
 pub(crate) use start::{create, get};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn part_provenance_fields_are_backward_compatible() {
+        let legacy: Part =
+            serde_json::from_slice(br#"{"key":"upload-data/u1/0","bytes":42}"#).unwrap();
+        assert_eq!(legacy.key, "upload-data/u1/0");
+        assert_eq!(legacy.bytes, 42);
+        assert_eq!(legacy.sha256, None);
+        assert_eq!(legacy.object_version, None);
+        let serialized_legacy = serde_json::to_string(&legacy).unwrap();
+        assert!(!serialized_legacy.contains("sha256"));
+        assert!(!serialized_legacy.contains("object_version"));
+
+        let enriched = Part {
+            key: "upload-data/u1/0".into(),
+            bytes: 42,
+            sha256: Some(format!("sha256:{}", "a".repeat(64))),
+            object_version: Some("b".repeat(64)),
+        };
+        let encoded = serde_json::to_vec(&enriched).unwrap();
+        let decoded: Part = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.sha256, enriched.sha256);
+        assert_eq!(decoded.object_version, enriched.object_version);
+    }
+}
