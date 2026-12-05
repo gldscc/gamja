@@ -298,12 +298,11 @@ pub(super) fn recover_segment(
     })
 }
 
-pub(super) fn read_verified_frame(
-    path: &Path,
+pub(super) fn read_verified_frame_from_file(
+    file: &mut File,
     frame: &FrameIndex,
     store: &Store,
 ) -> Result<ReplicatedBatch> {
-    let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(frame.offset))?;
     let mut header = [0u8; FRAME_HEADER_BYTES];
     file.read_exact(&mut header)?;
