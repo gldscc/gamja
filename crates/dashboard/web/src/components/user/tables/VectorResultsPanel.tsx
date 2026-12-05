@@ -2,7 +2,7 @@ import { Copy } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { QueryPlanBanner } from '@/components/shared/QueryPlanBanner';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
-import { useToast } from '@/components/shared/ToastProvider';
+import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {

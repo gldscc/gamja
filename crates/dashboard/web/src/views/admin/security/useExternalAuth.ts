@@ -9,7 +9,7 @@ import type {
   NormalizedExternalAuthState,
   OidcDiscoveryTestResp,
 } from '@/components/admin/types';
-import { useToast } from '@/components/shared/ToastProvider';
+import { useToast } from '@/components/shared/notifications';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { ApiError } from '@/lib/api';
 

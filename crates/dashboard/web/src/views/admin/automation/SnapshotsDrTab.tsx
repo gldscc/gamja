@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Plus } from 'lucide-react';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import type { SnapshotSchedule } from '@/components/admin/types';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
@@ -107,7 +107,7 @@ export function SnapshotsDrTab({
                       {utcTimestamp(s.last_run_ms)}
                     </TableCell>
                     <TableCell>
-                      <StatusPill state={s.enabled ? 'enabled' : 'disabled'} />
+                      <StatusLabel state={s.enabled ? 'enabled' : 'disabled'} />
                     </TableCell>
                   </TableRow>
                 ))

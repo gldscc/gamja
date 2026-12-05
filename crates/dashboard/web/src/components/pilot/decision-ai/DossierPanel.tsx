@@ -89,10 +89,8 @@ export function DossierPanel({ dossier, locale }: DossierPanelProps) {
           </span>
           <span
             className={cn(
-              'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-2xs font-medium',
-              dossier.maintenance.conflict_detected
-                ? 'border-warn-line bg-warn-bg text-warn-strong'
-                : 'border-success-line bg-success-bg text-success-strong',
+              'inline-flex items-center gap-1 text-2xs font-medium',
+              dossier.maintenance.conflict_detected ? 'text-warn-strong' : 'text-success-strong',
             )}
           >
             {dossier.maintenance.conflict_detected ? (
@@ -108,16 +106,9 @@ export function DossierPanel({ dossier, locale }: DossierPanelProps) {
           </span>
         </div>
         {dossier.maintenance.in_flight.length > 0 && (
-          <div className="flex flex-wrap gap-1 pt-1">
-            {dossier.maintenance.in_flight.map((item) => (
-              <span
-                key={item}
-                className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono-gamja text-2xs text-ink-2"
-              >
-                {item}
-              </span>
-            ))}
-          </div>
+          <p className="pt-1 font-mono-gamja text-2xs text-ink-2">
+            {dossier.maintenance.in_flight.join(', ')}
+          </p>
         )}
         {dossier.maintenance.conflict_detail && (
           <p className="mt-1.5 text-2xs text-warn-strong">{dossier.maintenance.conflict_detail}</p>

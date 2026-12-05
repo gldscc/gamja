@@ -75,7 +75,7 @@ export const SelectContent = React.forwardRef<
         position={position}
         sideOffset={4}
         className={cn(
-          'z-50 max-h-64 min-w-[8rem] overflow-hidden rounded-lg border shadow-lg transition-gamja-fast',
+          'menu-pop z-50 max-h-64 min-w-[8rem] overflow-hidden rounded-lg border shadow-lg',
           isObsidian
             ? 'border-rail-border bg-rail-surface text-rail-ink'
             : 'border-line bg-surface text-ink',

@@ -1,9 +1,9 @@
 import * as React from 'react';
 import { Play, Plus, Trash2 } from 'lucide-react';
 import { HookCreateSheet } from '@/components/admin/HookCreateSheet';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
-import { useToast } from '@/components/shared/ToastProvider';
+import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { Switch } from '@/components/ui/switch';
@@ -132,7 +132,7 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
                       {h.url}
                     </TableCell>
                     <TableCell>
-                      <StatusPill state={h.filter?.min_severity || 'info'} />
+                      <StatusLabel state={h.filter?.min_severity || 'info'} />
                     </TableCell>
                     <TableCell>
                       <Switch

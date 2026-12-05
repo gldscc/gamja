@@ -7,12 +7,13 @@ import {
   useAdminOverlays,
   type UserSelectionState,
 } from '@/components/modals/DiagnosticsModals';
-import { ToastProvider, useToast } from '@/components/shared/ToastProvider';
+import { NotificationProvider, useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import { useConsolePolling } from '@/hooks/useConsolePolling';
 import { useConsoleSession } from '@/hooks/useConsoleSession';
+import { useSyncNotifications } from '@/hooks/useSyncNotifications';
 import { formatHashRoute, getPageTitle, parseHashRoute, resolveWorkspace } from '@/lib/routing';
 
 export { ViewErrorBoundary } from '@/components/layout/PageRouter';
@@ -75,6 +76,7 @@ function ConsoleApp() {
     workspace,
     onSessionExpired: sessionState.handleSessionExpired,
   });
+  useSyncNotifications(polling.adminSync, polling.refreshAdminState);
   const overlays = useAdminOverlays({
     session,
     enabled: phase === 'ready',
@@ -196,9 +198,9 @@ function ConsoleApp() {
 export function App() {
   return (
     <TooltipProvider delayDuration={250}>
-      <ToastProvider>
+      <NotificationProvider>
         <ConsoleApp />
-      </ToastProvider>
+      </NotificationProvider>
     </TooltipProvider>
   );
 }

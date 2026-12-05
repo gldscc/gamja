@@ -1,4 +1,5 @@
 import { DecisionAiCardDrawer } from '@/components/pilot/DecisionAiCardDrawer';
+import { useDockFootprint } from '@/components/shared/notifications';
 import { t } from '@/lib/i18n';
 import { Header, PilotDecisionBar } from './Header';
 import { InputBar } from './InputBar';
@@ -14,7 +15,6 @@ export function PilotWidget(props: PilotWidgetProps) {
     workspace,
     isAdmin,
     autopilotStatus,
-    activeViewLabel,
     attachedTarget,
     open,
     onOpenChange,
@@ -25,8 +25,10 @@ export function PilotWidget(props: PilotWidgetProps) {
   } = props;
 
   const session = usePilotSession(props);
+  const visible = workspace === 'admin' && isAdmin && session.isConnectedAndConfigured && Boolean(autopilotStatus);
+  useDockFootprint(!visible ? 'none' : open ? 'panel' : 'launcher');
 
-  if (workspace !== 'admin' || !isAdmin || !session.isConnectedAndConfigured || !autopilotStatus) {
+  if (!visible || !autopilotStatus) {
     return null;
   }
 
@@ -38,18 +40,18 @@ export function PilotWidget(props: PilotWidgetProps) {
         autopilotStatus.mode !== 'native' &&
         Boolean(autopilotStatus.configured);
 
-  const modePillLabel = isLlmEnabled
+  const modeLabel = isLlmEnabled
     ? t('autopilot.mode_hybrid', undefined, locale)
     : t('autopilot.mode_native', undefined, locale);
 
   if (!open) {
     return (
-      <div className="fixed right-4 bottom-4 z-40">
+      <div className="launcher-enter fixed right-4 bottom-4 z-40">
         <button
           type="button"
           onClick={() => onOpenChange(true)}
           aria-label="Open Pilot"
-          className="inline-flex h-10 items-center gap-2 rounded-full border border-rail-border bg-rail px-4 text-xs font-medium text-rail-ink shadow-lg transition-gamja hover:bg-rail-surface"
+          className="inline-flex h-10 items-center gap-2 rounded-full border border-rail-border bg-rail px-4 text-xs font-medium text-rail-ink shadow-lg transition-gamja hover:-translate-y-px hover:bg-rail-surface active:scale-95"
         >
           <img
             src="/console/assets/brand/mark-inverse.svg"
@@ -58,9 +60,7 @@ export function PilotWidget(props: PilotWidgetProps) {
           />
           <span>Pilot</span>
           {session.pendingCount > 0 && (
-            <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-rail-ink px-1.5 font-mono-gamja text-2xs font-semibold text-rail tabular-nums">
-              {session.pendingCount}
-            </span>
+            <span className="font-mono-gamja text-rail-muted tabular-nums">{session.pendingCount}</span>
           )}
         </button>
       </div>
@@ -71,12 +71,10 @@ export function PilotWidget(props: PilotWidgetProps) {
     <>
       <section
         aria-label={t('autopilot.title', undefined, locale)}
-        className="fixed right-3 bottom-3 z-40 flex h-[min(560px,calc(100vh-1.5rem))] w-[min(392px,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-xl border border-line bg-surface text-ink shadow-2xl"
+        className="panel-pop fixed right-3 bottom-3 z-40 flex h-[min(560px,calc(100vh-1.5rem))] w-[min(392px,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-xl border border-line bg-surface text-ink shadow-2xl"
       >
         <Header
-          isLlmEnabled={isLlmEnabled}
-          modePillLabel={modePillLabel}
-          activeViewLabel={activeViewLabel}
+          modeLabel={modeLabel}
           attachedTarget={attachedTarget}
           busy={session.busy}
           analyzing={session.analyzing}

@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/ToastProvider';
+import { useToast } from '@/components/shared/notifications';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import {

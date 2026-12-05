@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/ToastProvider';
+import { useToast } from '@/components/shared/notifications';
 import { ApiError, createUserTable } from '@/lib/api';
 
 export type KeyKind = 'S' | 'N' | 'B';

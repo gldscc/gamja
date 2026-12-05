@@ -3,7 +3,7 @@ import { Plus } from 'lucide-react';
 import { saveQuota } from '@/components/admin/adminApi';
 import type { TenantQuota } from '@/components/admin/types';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
-import { useToast } from '@/components/shared/ToastProvider';
+import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';

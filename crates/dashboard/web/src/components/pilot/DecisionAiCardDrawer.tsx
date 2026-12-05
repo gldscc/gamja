@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { Button } from '@/components/ui/button';
 import {
   Sheet,
@@ -90,11 +90,9 @@ export function DecisionAiCardDrawer({
         <SheetHeader>
           <div className="flex flex-wrap items-center gap-2">
             <SheetTitle>{t('decision_ai.drawer_title', undefined, locale)}</SheetTitle>
-            <StatusPill state={status} />
+            <StatusLabel state={status} />
             {cardId && (
-              <span className="rounded border border-line bg-canvas px-2 py-0.5 font-mono-gamja text-2xs text-ink-2">
-                {cardId}
-              </span>
+              <span className="font-mono-gamja text-2xs text-muted">{cardId}</span>
             )}
           </div>
           <SheetDescription>

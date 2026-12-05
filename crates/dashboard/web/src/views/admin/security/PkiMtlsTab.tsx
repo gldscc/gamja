@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -85,7 +85,7 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
                       {number(peer.durable_order)}
                     </TableCell>
                     <TableCell>
-                      <StatusPill state={peer.reachable ? 'ready' : 'unreachable'} />
+                      <StatusLabel state={peer.reachable ? 'ready' : 'unreachable'} />
                     </TableCell>
                   </TableRow>
                 ))
@@ -137,7 +137,7 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
                       {utcTimestamp(agent.last_heartbeat_ms)}
                     </TableCell>
                     <TableCell>
-                      <StatusPill state={agent.node_state} />
+                      <StatusLabel state={agent.node_state} />
                     </TableCell>
                   </TableRow>
                 ))

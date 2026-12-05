@@ -14,7 +14,7 @@ import {
   createInitialAutoRagForm,
   filterAutoRagPolicies,
 } from '@/components/shared/auto-rag/autoRagForm';
-import { ToastProvider } from '@/components/shared/ToastProvider';
+import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import { t } from '@/lib/i18n';
@@ -42,7 +42,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
 function wrap(ui: React.ReactNode) {
   return render(
     <TooltipProvider>
-      <ToastProvider>{ui}</ToastProvider>
+      <NotificationProvider>{ui}</NotificationProvider>
     </TooltipProvider>,
   );
 }

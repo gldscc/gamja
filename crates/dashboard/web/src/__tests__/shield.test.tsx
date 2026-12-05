@@ -1,7 +1,7 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ToastProvider } from '@/components/shared/ToastProvider';
+import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import { SecurityView } from '@/views/admin/SecurityView';
@@ -127,7 +127,7 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
     const user = userEvent.setup();
     render(
       <TooltipProvider>
-        <ToastProvider>
+        <NotificationProvider>
           <SecurityView
             snapshot={FULL_CLUSTER_SNAPSHOT}
             telemetry={null}
@@ -138,7 +138,7 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
             telemetrySync={LIVE_SYNC}
             onNavigate={vi.fn()}
           />
-        </ToastProvider>
+        </NotificationProvider>
       </TooltipProvider>,
     );
 

@@ -1,5 +1,5 @@
 import { Database, RotateCcw, Trash2 } from 'lucide-react';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Button } from '@/components/ui/button';
@@ -85,7 +85,7 @@ export function AutoRagPolicyTable({
                     </div>
                   </TableCell>
                   <TableCell>
-                    <StatusPill
+                    <StatusLabel
                       state={isHybrid ? 'active' : 'enabled'}
                       label={
                         isHybrid
@@ -102,7 +102,7 @@ export function AutoRagPolicyTable({
                   </TableCell>
                   <TableCell>
                     <div className="inline-flex items-center gap-1.5">
-                      <StatusPill
+                      <StatusLabel
                         state={dlqTotal > 0 ? 'failed' : 'enabled'}
                         label={`${dlqTotal} DLQ`}
                       />

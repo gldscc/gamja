@@ -1,5 +1,5 @@
 import { Bot, Cpu, HardDrive, Layers } from 'lucide-react';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { Button } from '@/components/ui/button';
 import {
   Sheet,
@@ -66,13 +66,13 @@ export function DetailSheet({
           <SheetDescription className="flex items-center gap-2 font-mono-gamja">
             {target.kind === 'node' && (
               <>
-                <StatusPill state={target.agent.node_state} />
+                <StatusLabel state={target.agent.node_state} />
                 <span>{target.agent.rpc_addr}</span>
               </>
             )}
             {target.kind === 'micro_store' && (
               <>
-                <StatusPill state={target.device.state} />
+                <StatusLabel state={target.device.state} />
                 <span>{target.device.uuid}</span>
               </>
             )}

@@ -103,10 +103,10 @@ describe('lib/format.ts SSOT formatters', () => {
       expect(duration(45)).toBe('45s');
       expect(duration(3_660)).toBe('1h 1m');
       expect(statusLabel('ready')).toBe('Ready');
-      expect(statusTone('ready')).toBe('solid');
+      expect(statusTone('ready')).toBe('success');
       expect(statusTone('fenced')).toBe('danger');
       expect(statusTone('degraded')).toBe('warn');
-      expect(statusTone(null)).toBe('outline');
+      expect(statusTone(null)).toBe('idle');
     });
 
     it('handles number() and latency() precision and non-finite edge cases', () => {
@@ -187,10 +187,10 @@ describe('lib/format.ts SSOT formatters', () => {
         expect(statusTone(state)).toBe('warn');
       }
       for (const state of ['unavailable', 'disabled', 'not_supported', 'manual', 'unknown']) {
-        expect(statusTone(state)).toBe('outline');
+        expect(statusTone(state)).toBe('idle');
       }
       for (const state of ['active', 'online', 'verified', 'ok']) {
-        expect(statusTone(state)).toBe('solid');
+        expect(statusTone(state)).toBe('success');
       }
       expect(statusTone('running')).toBe('neutral');
       expect(statusTone('custom_phase')).toBe('neutral');

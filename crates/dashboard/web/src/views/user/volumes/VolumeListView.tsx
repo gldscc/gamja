@@ -15,7 +15,7 @@ import {
 import { byteText, number } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, UserVolume } from '@/lib/types';
-import { MountBadge } from './MountBadge';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 
 export interface VolumeListViewProps {
   volumes: UserVolume[];
@@ -139,7 +139,7 @@ export function VolumeListView({
                     {vol.tier || '-'}
                   </TableCell>
                   <TableCell>
-                    <MountBadge state={vol.mount_state} />
+                    <StatusLabel state={(vol.mount_state ?? '').toLowerCase()} label={vol.mount_state || '-'} />
                   </TableCell>
                   <TableCell className="font-mono-gamja text-xs text-muted">
                     {vol.attached_node || '-'}

@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -60,7 +60,7 @@ export function JoinTokensCard({ tokens, onTriggerAdminOp }: JoinTokensCardProps
                     {utcTimestamp(tok.expires_at_ms)}
                   </TableCell>
                   <TableCell>
-                    <StatusPill state={tok.revoked ? 'disabled' : 'active'} />
+                    <StatusLabel state={tok.revoked ? 'disabled' : 'active'} />
                   </TableCell>
                   <TableCell className="text-right">
                     <Button

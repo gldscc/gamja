@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/ToastProvider';
+import { useToast } from '@/components/shared/notifications';
 import { FileActionDialogs } from '@/components/user/files/FileActionDialogs';
 import { ShareDirectoryPanel } from '@/components/user/files/ShareDirectoryPanel';
 import { ShareListPanel } from '@/components/user/files/ShareListPanel';

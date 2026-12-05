@@ -13,7 +13,7 @@ const SheetOverlay = React.forwardRef<
   <DialogPrimitive.Overlay
     ref={ref}
     className={cn(
-      'fixed inset-0 z-50 bg-rail/40 backdrop-blur-[1px] transition-gamja-fast',
+      'overlay-fade fixed inset-0 z-50 bg-rail/40 backdrop-blur-[1px]',
       className,
     )}
     {...props}
@@ -25,8 +25,8 @@ export type SheetSide = 'right' | 'left';
 export type SheetSize = 'default' | 'master-detail';
 
 const SIDE_CLASSES: Record<SheetSide, string> = {
-  right: 'inset-y-0 right-0 border-l',
-  left: 'inset-y-0 left-0 border-r',
+  right: 'sheet-from-right inset-y-0 right-0 border-l',
+  left: 'sheet-from-left inset-y-0 left-0 border-r',
 };
 
 const SIZE_CLASSES: Record<SheetSize, string> = {
@@ -49,7 +49,7 @@ export const SheetContent = React.forwardRef<
     <DialogPrimitive.Content
       ref={ref}
       className={cn(
-        'fixed z-50 flex h-full flex-col border-line bg-surface text-ink shadow-2xl transition-gamja focus:outline-none',
+        'fixed z-50 flex h-full flex-col border-line bg-surface text-ink shadow-2xl focus:outline-none',
         SIDE_CLASSES[side],
         SIZE_CLASSES[size],
         className,

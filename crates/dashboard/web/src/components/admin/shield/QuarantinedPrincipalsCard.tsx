@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Button } from '@/components/ui/button';
@@ -58,7 +58,7 @@ export function QuarantinedPrincipalsCard({
                   </TableCell>
                   <TableCell className="text-xs">{q.reason}</TableCell>
                   <TableCell>
-                    <StatusPill state="fenced" />
+                    <StatusLabel state="fenced" />
                   </TableCell>
                   <TableCell className="text-right">
                     <Button

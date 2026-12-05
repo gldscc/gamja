@@ -1,7 +1,7 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ToastProvider } from '@/components/shared/ToastProvider';
+import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import type { ProjectionRef } from '@/lib/types';
@@ -35,7 +35,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
 function wrap(ui: React.ReactNode) {
   return render(
     <TooltipProvider>
-      <ToastProvider>{ui}</ToastProvider>
+      <NotificationProvider>{ui}</NotificationProvider>
     </TooltipProvider>,
   );
 }

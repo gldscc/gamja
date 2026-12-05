@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Search, ShieldCheck } from 'lucide-react';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -150,7 +150,7 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
                   <TableCell className="font-mono-gamja text-xs">{entry.action ?? '-'}</TableCell>
                   <TableCell className="font-mono-gamja text-xs">{entry.target ?? '-'}</TableCell>
                   <TableCell>
-                    <StatusPill state={(entry.outcome ?? '').toLowerCase()} />
+                    <StatusLabel state={(entry.outcome ?? '').toLowerCase()} />
                   </TableCell>
                   <TableCell className="font-mono-gamja text-xs text-muted">
                     {entry.entry_hash ? `${entry.entry_hash.slice(0, 16)}...` : '-'}

@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -150,7 +150,7 @@ export function StorageSpacesSection({
                       {number(sp.item_count)}
                     </TableCell>
                     <TableCell>
-                      <StatusPill
+                      <StatusLabel
                         state={sp.read_only ? 'cordoned' : 'active'}
                         label={sp.read_only ? 'Read-Only' : 'Read/Write'}
                       />

@@ -20,9 +20,7 @@ export function MessageList({
   return (
     <div className="flex-1 space-y-3 overflow-y-auto bg-canvas p-3.5">
       {messages.length === 0 ? (
-        <div className="rounded-lg border border-line bg-surface p-3 text-xs text-muted">
-          {t('autopilot.ask_placeholder', undefined, locale)}
-        </div>
+        <p className="px-1 pt-1 text-xs text-subtle">{t('autopilot.empty_conversation', undefined, locale)}</p>
       ) : (
         messages.map((msg) => (
           <div

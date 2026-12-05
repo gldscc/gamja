@@ -3,7 +3,7 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { PilotWidget } from '@/components/pilot/PilotWidget';
-import { ToastProvider } from '@/components/shared/ToastProvider';
+import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import { AutomationView } from '@/views/admin/AutomationView';
@@ -264,7 +264,7 @@ describe('Admin-only pure conversational PilotWidget', () => {
     expect(within(panel).getByText('Active Prescriptions')).toBeInTheDocument();
     expect(within(panel).getByText('Drain degraded node-2')).toBeInTheDocument();
     expect(within(panel).getByText('Tier 2')).toBeInTheDocument();
-    expect(within(panel).getByText('pending_approval')).toBeInTheDocument();
+    expect(within(panel).getByText('Pending approval')).toBeInTheDocument();
 
     // Explain <prescription_id> chip
     await user.click(within(panel).getByRole('button', { name: 'Explain rx-001' }));
@@ -449,7 +449,7 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
     const user = userEvent.setup();
     render(
       <TooltipProvider>
-        <ToastProvider>
+        <NotificationProvider>
           <AutomationView
             snapshot={FULL_CLUSTER_SNAPSHOT}
             telemetry={null}
@@ -460,7 +460,7 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
             telemetrySync={LIVE_SYNC}
             onNavigate={vi.fn()}
           />
-        </ToastProvider>
+        </NotificationProvider>
       </TooltipProvider>,
     );
 
@@ -581,7 +581,7 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
     const user = userEvent.setup();
     render(
       <TooltipProvider>
-        <ToastProvider>
+        <NotificationProvider>
           <SecurityView
             snapshot={FULL_CLUSTER_SNAPSHOT}
             telemetry={null}
@@ -592,7 +592,7 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
             telemetrySync={LIVE_SYNC}
             onNavigate={vi.fn()}
           />
-        </ToastProvider>
+        </NotificationProvider>
       </TooltipProvider>,
     );
 
@@ -649,7 +649,7 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
 
     render(
       <TooltipProvider>
-        <ToastProvider>
+        <NotificationProvider>
           <SecurityView
             snapshot={FULL_CLUSTER_SNAPSHOT}
             telemetry={null}
@@ -660,7 +660,7 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
             telemetrySync={LIVE_SYNC}
             onNavigate={vi.fn()}
           />
-        </ToastProvider>
+        </NotificationProvider>
       </TooltipProvider>,
     );
 

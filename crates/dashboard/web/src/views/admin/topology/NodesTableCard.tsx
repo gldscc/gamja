@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Search } from 'lucide-react';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import type { DetailTarget } from '@/components/shared/DetailSheet';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
@@ -168,7 +168,7 @@ export function NodesTableCard({
                       {agent.rack || '-'} / {agent.pool_id || '-'}
                     </TableCell>
                     <TableCell>
-                      <StatusPill state={agent.node_state} />
+                      <StatusLabel state={agent.node_state} />
                     </TableCell>
                     <TableCell className="font-mono-gamja tabular-nums text-xs">
                       {byteText(agent.disk.committed_bytes)} ({number(diskPct, 0)}%)
