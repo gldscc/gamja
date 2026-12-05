@@ -200,24 +200,28 @@ fn cow_peer_claim_crash_child() -> Result<()> {
         valid?;
         assert!(
             matches!(invalid, Err(Error::InvalidArgument(_)))
-                && owner.store.generation()? == before + 1
+                && owner.store.generation()? == before
         );
     }
 
+    owner.store.flush_delta_overlay()?;
     let before = owner.store.generation()?;
     let peer = std::sync::Mutex::new(None);
+    let entered = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|threads| -> Result<()> {
         let writer = owner.store.begin_write()?;
         let req = threads.spawn(|| {
+            entered.store(true, Ordering::Release);
             owner.write_and_claim_ready_peer(buffered(access, 0, 7), &mut || {
                 peer.lock().unwrap().take()
             })
         });
-        let until = std::time::Instant::now() + Duration::from_secs(1);
-        while owner.store.activity().write_waiters == 0 {
-            assert!(std::time::Instant::now() < until);
+        while !entered.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
+        // Sync OS-thread test waits briefly so the spawned thread enters `begin_overlay_write_wait`.
+        #[allow(clippy::disallowed_methods)]
+        std::thread::sleep(Duration::from_millis(20));
         *peer.lock().unwrap() = Some(buffered(access, SECTOR_BYTES as u64, 9));
         writer.abort()?;
         let (first, second) = req.join().unwrap();
@@ -225,7 +229,8 @@ fn cow_peer_claim_crash_child() -> Result<()> {
         second.unwrap()?;
         Ok(())
     })?;
-    assert_eq!(owner.store.generation()?, before + 1);
+    assert_eq!(owner.store.generation()?, before);
+    assert!(owner.store.overlay_pending_ops() > 0);
     std::process::Command::new("kill")
         .args(["-KILL", &std::process::id().to_string()])
         .status()?;
@@ -1012,5 +1017,287 @@ fn concurrent_detach_and_write_serialize_via_per_volume_rwlock() -> Result<()> {
             assert_eq!(sector, [fill; SECTOR_BYTES]);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn unpinned_paired_writes_use_wal_with_zero_cow_bumps_and_preserve_parity() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("pair-wal.img");
+    let shard = ShardId(7);
+    let vol_a = VolumeId([0x21; 16]);
+    let vol_b = VolumeId([0x22; 16]);
+    assert_ne!(
+        VolumeLocks::shard_index(vol_a),
+        VolumeLocks::shard_index(vol_b)
+    );
+    let acc_a = Access {
+        volume: vol_a,
+        shard,
+        owner_epoch: EPOCH,
+        attachment: OLD,
+    };
+    let acc_b = Access {
+        volume: vol_b,
+        shard,
+        owner_epoch: EPOCH,
+        attachment: OLD,
+    };
+    let cap = 4 * SECTOR_BYTES as u64;
+    let gen_before;
+    {
+        let pool = Pool::create_image(&path, 64 << 20, Limits::default())?;
+        let owner = NativeBlockShard::new(pool.raw_store(), shard).with_coalesced_writes();
+        assert_eq!(owner.ready_sector_pairing(), ReadySectorPairing::AtWriter);
+        for vol in [vol_a, vol_b] {
+            owner.create_volume(vol, EPOCH, cap)?;
+            owner.attach(vol, EPOCH, OLD)?;
+        }
+
+        gen_before = owner.store.generation()?;
+        let commits_before = owner.store.telemetry().commit.device_commit.count;
+
+        // 1. Same-volume pair commits both sectors with 0 CoW generation bumps.
+        let (f, p) = owner.write_and_claim_ready_peer(buffered(acc_a, 0, 0x11), &mut || {
+            Some(buffered(acc_a, SECTOR_BYTES as u64, 0x22))
+        });
+        f?;
+        p.unwrap()?;
+        assert_eq!(owner.store.generation()?, gen_before);
+        assert_eq!(
+            owner.store.telemetry().commit.device_commit.count,
+            commits_before
+        );
+        assert!(owner.store.overlay_pending_ops() > 0);
+
+        // 2. Distinct-volume pair (in both shard-index orders) commits both with 0 CoW bumps.
+        let (f, p) = owner.write_and_claim_ready_peer(
+            buffered(acc_a, (2 * SECTOR_BYTES) as u64, 0x33),
+            &mut || Some(buffered(acc_b, 0, 0x44)),
+        );
+        f?;
+        p.unwrap()?;
+        let (f, p) = owner
+            .write_and_claim_ready_peer(buffered(acc_b, SECTOR_BYTES as u64, 0x55), &mut || {
+                Some(buffered(acc_a, (3 * SECTOR_BYTES) as u64, 0x66))
+            });
+        f?;
+        p.unwrap()?;
+        assert_eq!(owner.store.generation()?, gen_before);
+
+        // 3. Same-volume overlapping sector: first commits, peer fails InvalidArgument.
+        let (f, p) = owner.write_and_claim_ready_peer(buffered(acc_a, 0, 0x77), &mut || {
+            Some(buffered(acc_a, 0, 0x88))
+        });
+        f?;
+        assert!(matches!(p, Some(Err(Error::InvalidArgument(_)))));
+        assert_eq!(owner.store.generation()?, gen_before);
+
+        // 4. Zero-sector pair deletes the persisted key cleanly via KvOp::Delete.
+        let (f, p) = owner
+            .write_and_claim_ready_peer(buffered(acc_a, SECTOR_BYTES as u64, 0x00), &mut || {
+                Some(buffered(acc_b, (2 * SECTOR_BYTES) as u64, 0x99))
+            });
+        f?;
+        p.unwrap()?;
+        let scope_a = Scope::new(shard, vol_a)?;
+        assert!(owner.store.get(&scope_a.sector(1))?.is_none());
+        assert_eq!(owner.store.generation()?, gen_before);
+
+        // 5. Error isolation: first invalid vs peer valid, and cross-volume unauthorized isolation.
+        let (f, p) = owner.write_and_claim_ready_peer(buffered(acc_a, cap, 0xAA), &mut || {
+            Some(buffered(acc_b, (3 * SECTOR_BYTES) as u64, 0xBB))
+        });
+        assert!(matches!(f, Err(Error::InvalidArgument(_))));
+        p.unwrap()?;
+
+        let stale_a = Access {
+            attachment: NEW,
+            ..acc_a
+        };
+        let (f, p) = owner.write_and_claim_ready_peer(buffered(stale_a, 0, 0xCC), &mut || {
+            Some(buffered(acc_b, 0, 0xDD))
+        });
+        assert!(matches!(f, Err(Error::Unauthorized)));
+        p.unwrap()?;
+
+        let (f, p) = owner.write_and_claim_ready_peer(buffered(stale_a, 0, 0xEE), &mut || {
+            Some(buffered(stale_a, SECTOR_BYTES as u64, 0xFF))
+        });
+        assert!(matches!(f, Err(Error::Unauthorized)));
+        assert!(matches!(p, Some(Err(Error::Unauthorized))));
+        assert_eq!(owner.store.generation()?, gen_before);
+        assert_eq!(
+            owner.store.telemetry().commit.device_commit.count,
+            commits_before
+        );
+    }
+
+    // Reopen without flushing delta overlay -> RPO=0 WAL replay recovers all committed pairs.
+    let reopened = Pool::open(std::slice::from_ref(&path), Limits::default())?;
+    assert_eq!(reopened.raw_store().generation()?, gen_before);
+    let owner = NativeBlockShard::new(reopened.raw_store(), shard).with_coalesced_writes();
+    let mut buf_a = vec![0xffu8; cap as usize];
+    let mut buf_b = vec![0xffu8; cap as usize];
+    owner.read(acc_a, 0, &mut buf_a)?;
+    owner.read(acc_b, 0, &mut buf_b)?;
+
+    assert_eq!(&buf_a[..SECTOR_BYTES], &[0x77; SECTOR_BYTES][..]);
+    assert_eq!(
+        &buf_a[SECTOR_BYTES..2 * SECTOR_BYTES],
+        &[0x00; SECTOR_BYTES][..]
+    );
+    assert_eq!(
+        &buf_a[2 * SECTOR_BYTES..3 * SECTOR_BYTES],
+        &[0x33; SECTOR_BYTES][..]
+    );
+    assert_eq!(
+        &buf_a[3 * SECTOR_BYTES..4 * SECTOR_BYTES],
+        &[0x66; SECTOR_BYTES][..]
+    );
+
+    assert_eq!(&buf_b[..SECTOR_BYTES], &[0xDD; SECTOR_BYTES][..]);
+    assert_eq!(
+        &buf_b[SECTOR_BYTES..2 * SECTOR_BYTES],
+        &[0x55; SECTOR_BYTES][..]
+    );
+    assert_eq!(
+        &buf_b[2 * SECTOR_BYTES..3 * SECTOR_BYTES],
+        &[0x99; SECTOR_BYTES][..]
+    );
+    assert_eq!(
+        &buf_b[3 * SECTOR_BYTES..4 * SECTOR_BYTES],
+        &[0xBB; SECTOR_BYTES][..]
+    );
+    Ok(())
+}
+
+#[test]
+fn pinned_paired_writes_capture_preimages_and_return_to_wal_after_unpin() -> Result<()> {
+    use contracts::branch::BranchId;
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("pair-pinned.img"),
+        64 << 20,
+        Limits::default(),
+    )?;
+    let shard = ShardId(8);
+    let owner = NativeBlockShard::new(pool.raw_store(), shard).with_coalesced_writes();
+    let cap = 4 * SECTOR_BYTES as u64;
+    owner.create_volume(VOLUME, EPOCH, cap)?;
+    owner.attach(VOLUME, EPOCH, OLD)?;
+    let acc = access(shard, OLD);
+
+    let gen_initial = owner.store.generation()?;
+    let (f, p) = owner.write_and_claim_ready_peer(buffered(acc, 0, 0xA0), &mut || {
+        Some(buffered(acc, SECTOR_BYTES as u64, 0xB0))
+    });
+    f?;
+    p.unwrap()?;
+    assert_eq!(owner.store.generation()?, gen_initial);
+
+    // Pin via COW branch -> paired writes must take begin_write_wait() and record preimages.
+    let branch = owner.clone_volume_cow_branch(VOLUME, BranchId::parse("pair-snap")?, None)?;
+    let gen_after_clone = owner.store.generation()?;
+    let (f, p) = owner.write_and_claim_ready_peer(buffered(acc, 0, 0xA1), &mut || {
+        Some(buffered(acc, SECTOR_BYTES as u64, 0x00))
+    });
+    f?;
+    p.unwrap()?;
+    assert!(owner.store.generation()? > gen_after_clone);
+
+    let mut main_buf = vec![0xffu8; 2 * SECTOR_BYTES];
+    owner.read(acc, 0, &mut main_buf)?;
+    assert_eq!(&main_buf[..SECTOR_BYTES], &[0xA1; SECTOR_BYTES][..]);
+    assert_eq!(
+        &main_buf[SECTOR_BYTES..2 * SECTOR_BYTES],
+        &[0x00; SECTOR_BYTES][..]
+    );
+
+    let mut snap_buf = vec![0xffu8; 2 * SECTOR_BYTES];
+    branch.read(0, &mut snap_buf)?;
+    assert_eq!(&snap_buf[..SECTOR_BYTES], &[0xA0; SECTOR_BYTES][..]);
+    assert_eq!(
+        &snap_buf[SECTOR_BYTES..2 * SECTOR_BYTES],
+        &[0xB0; SECTOR_BYTES][..]
+    );
+
+    // Deleting the branch returns paired writes to the unpinned WAL fast path.
+    branch.delete()?;
+    let gen_after_delete = owner.store.generation()?;
+    let (f, p) = owner
+        .write_and_claim_ready_peer(buffered(acc, (2 * SECTOR_BYTES) as u64, 0xC1), &mut || {
+            Some(buffered(acc, (3 * SECTOR_BYTES) as u64, 0xD1))
+        });
+    f?;
+    p.unwrap()?;
+    assert_eq!(owner.store.generation()?, gen_after_delete);
+    Ok(())
+}
+
+#[test]
+fn cross_volume_paired_writes_and_concurrent_detach_do_not_deadlock() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("pair-cross-detach.img"),
+        64 << 20,
+        Limits::default(),
+    )?;
+    let shard = ShardId(9);
+    let owner = NativeBlockShard::new(pool.raw_store(), shard).with_coalesced_writes();
+    let vol_a = VolumeId([0x31; 16]);
+    let vol_b = VolumeId([0x32; 16]);
+    assert_ne!(
+        VolumeLocks::shard_index(vol_a),
+        VolumeLocks::shard_index(vol_b)
+    );
+    let cap = 2 * SECTOR_BYTES as u64;
+    for vol in [vol_a, vol_b] {
+        owner.create_volume(vol, EPOCH, cap)?;
+        owner.attach(vol, EPOCH, OLD)?;
+    }
+    let acc_a = Access {
+        volume: vol_a,
+        shard,
+        owner_epoch: EPOCH,
+        attachment: OLD,
+    };
+    let acc_b = Access {
+        volume: vol_b,
+        shard,
+        owner_epoch: EPOCH,
+        attachment: OLD,
+    };
+
+    // Hold vol_b write lock while a cross-volume pair starts with vol_a and claims vol_b,
+    // forcing the contended canonical-lock fallback path, then detach vol_b.
+    let write_b = owner.volume_locks.write(vol_b);
+    let entered = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| -> Result<()> {
+        let paired = scope.spawn(|| {
+            entered.store(true, Ordering::Release);
+            owner.write_and_claim_ready_peer(buffered(acc_a, 0, 0x5A), &mut || {
+                Some(buffered(acc_b, 0, 0x6B))
+            })
+        });
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        // Sync OS-thread test waits briefly so the paired thread enters `try_read_if_distinct` / fallback.
+        #[allow(clippy::disallowed_methods)]
+        std::thread::sleep(Duration::from_millis(20));
+        drop(write_b);
+        owner.detach(vol_b, EPOCH, OLD)?;
+        let (res_a, res_b) = paired.join().expect("cross-volume pair panicked");
+        res_a?;
+        match res_b.unwrap() {
+            Ok(()) | Err(Error::Unauthorized) => {}
+            Err(other) => return Err(other),
+        }
+        Ok(())
+    })?;
+    let mut sector_a = [0u8; SECTOR_BYTES];
+    owner.read(acc_a, 0, &mut sector_a)?;
+    assert_eq!(sector_a, [0x5A; SECTOR_BYTES]);
     Ok(())
 }
