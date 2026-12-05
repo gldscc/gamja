@@ -1,176 +1,23 @@
-//! Binary codecs with fail-closed BLAKE3 integrity verification for SPFresh
-//! [`CentroidDirectory`] (`GJSPCD01`) and [`PostingList`] (`GJSPFR01`).
+//! Binary codec for SPFresh [`PostingList`] (`GJSPFR01`).
 
 #![forbid(unsafe_code)]
 
-use model::int_hash_set_with_capacity;
-
-use super::{
-    CentroidDirectory, DIRECTORY_MAGIC, DirEntry, POSTING_MAGIC, PostingListId, SpfreshConfig,
-    list::{PostingList, PostingListSpec, PostingSlotMeta},
-};
+use super::{ByteCursor, FORMAT_VERSION, write_f32_slice};
 use crate::{
     DistanceMetric, Error, Quantizer, QuantizerKind, RaBitQ4Quantizer, RawEncoding, Result,
     fastscan::{FASTSCAN_BLOCK_LANES, FastScanBlock32},
     quantizer::{make_quantizer, read_f32_le},
     rabitq4::{binary_code_bytes, pack_binary_sign_code_from_blocks},
+    spfresh::{
+        POSTING_MAGIC, PostingListId,
+        list::{PostingList, PostingListSpec, PostingSlotMeta},
+    },
 };
-
 use model::binary::{seal_blake3_frame_with, verify_blake3_frame};
 
-const FORMAT_VERSION: u32 = 1;
-
-// Directory header: magic(8) + ver(4) + max(4) + min(4) + kneigh(4) + dim(4)
-//   + metric(1) + qkind(1) + raw(1) + pad(1) + seed(8) + next_id(4) + global_ver(8) + count(4) = 56 bytes
-const DIR_HEADER_LEN: usize = 56;
 // Posting header: magic(8) + ver(4) + list_id(4) + list_ver(8) + dim(4)
 //   + metric(1) + qkind(1) + raw(1) + pad(1) + seed(8) + count(4) = 44 bytes
 const POSTING_HEADER_LEN: usize = 44;
-
-impl CentroidDirectory {
-    /// Encodes the directory into `GJSPCD01` bytes with a trailing 32-byte BLAKE3 checksum.
-    pub fn encode(&self) -> Result<Vec<u8>> {
-        self.config.validate()?;
-        let entry_count = u32::try_from(self.entries.len())
-            .map_err(|_| Error::InvalidArgument("directory entry count exceeds u32::MAX".into()))?;
-        for entry in &self.entries {
-            if entry.centroid.len() != self.config.dim {
-                return Err(Error::InvalidArgument(
-                    "directory entry centroid dimension mismatch".into(),
-                ));
-            }
-        }
-
-        let entry_bytes = 4usize
-            .checked_add(8)
-            .and_then(|v| v.checked_add(4))
-            .and_then(|v| v.checked_add(self.config.dim.checked_mul(4)?))
-            .ok_or(Error::InvalidArgument(
-                "directory entry size overflow".into(),
-            ))?;
-        let body_len = DIR_HEADER_LEN
-            .checked_sub(DIRECTORY_MAGIC.len())
-            .and_then(|hdr| hdr.checked_add(self.entries.len().checked_mul(entry_bytes)?))
-            .ok_or(Error::InvalidArgument(
-                "directory byte size overflow".into(),
-            ))?;
-
-        seal_blake3_frame_with(&DIRECTORY_MAGIC, body_len, |out| {
-            out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-            out.extend_from_slice(&(self.config.max_list_size as u32).to_le_bytes());
-            out.extend_from_slice(&(self.config.min_list_size as u32).to_le_bytes());
-            out.extend_from_slice(&(self.config.k_neighbors as u32).to_le_bytes());
-            out.extend_from_slice(&(self.config.dim as u32).to_le_bytes());
-            out.push(self.config.metric as u8);
-            out.push(self.config.quantizer_kind as u8);
-            out.push(self.config.raw_encoding as u8);
-            out.push(0);
-            out.extend_from_slice(&self.config.rotation_seed.to_le_bytes());
-            out.extend_from_slice(&self.next_list_id.to_le_bytes());
-            out.extend_from_slice(&self.global_version.to_le_bytes());
-            out.extend_from_slice(&entry_count.to_le_bytes());
-
-            for entry in &self.entries {
-                out.extend_from_slice(&entry.list_id.to_le_bytes());
-                out.extend_from_slice(&entry.version.to_le_bytes());
-                out.extend_from_slice(&entry.count.to_le_bytes());
-                write_f32_slice(&entry.centroid, out);
-            }
-            Ok(())
-        })
-    }
-
-    /// Decodes a `GJSPCD01` directory and verifies its 32-byte BLAKE3 checksum fail-closed.
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        let body = verify_blake3_frame(
-            bytes,
-            &DIRECTORY_MAGIC,
-            DIR_HEADER_LEN - DIRECTORY_MAGIC.len(),
-        )?;
-        let mut cur = ByteCursor::new(body);
-
-        let version = cur.read_u32()?;
-        if version != FORMAT_VERSION {
-            return Err(Error::Corruption(
-                format!("unsupported SPFresh directory format version {version}").into(),
-            ));
-        }
-        let max_list_size = cur.read_u32()? as usize;
-        let min_list_size = cur.read_u32()? as usize;
-        let k_neighbors = cur.read_u32()? as usize;
-        let dim = cur.read_u32()? as usize;
-        let metric = DistanceMetric::from_u8(cur.read_u8()?)?;
-        let quantizer_kind = QuantizerKind::from_u8(cur.read_u8()?)?;
-        let raw_encoding = RawEncoding::from_u8(cur.read_u8()?)?;
-        let reserved = cur.read_u8()?;
-        if reserved != 0 {
-            return Err(Error::Corruption(
-                "non-zero reserved byte in SPFresh directory".into(),
-            ));
-        }
-        let rotation_seed = cur.read_u64()?;
-        let next_list_id = cur.read_u32()?;
-        let global_version = cur.read_u64()?;
-        let entry_count = cur.read_u32()? as usize;
-
-        let config = SpfreshConfig {
-            max_list_size,
-            min_list_size,
-            k_neighbors,
-            dim,
-            metric,
-            quantizer_kind,
-            raw_encoding,
-            rotation_seed,
-        };
-        config
-            .validate()
-            .map_err(|e| Error::Corruption(format!("invalid directory config: {e}").into()))?;
-
-        let centroid_bytes = dim
-            .checked_mul(4)
-            .ok_or_else(|| Error::Corruption("centroid byte length overflow".into()))?;
-        let per_entry = 16usize
-            .checked_add(centroid_bytes)
-            .ok_or_else(|| Error::Corruption("directory entry byte length overflow".into()))?;
-        let expected_rem = entry_count
-            .checked_mul(per_entry)
-            .ok_or_else(|| Error::Corruption("directory entries length overflow".into()))?;
-        if cur.remaining() != expected_rem {
-            return Err(Error::Corruption(format!(
-                "SPFresh directory length mismatch: expected {expected_rem} entry bytes, got {}",
-                cur.remaining()
-            ).into()));
-        }
-
-        let mut entries = Vec::with_capacity(entry_count);
-        let mut seen_ids = int_hash_set_with_capacity(entry_count);
-        for _ in 0..entry_count {
-            let list_id = cur.read_u32()?;
-            if !seen_ids.insert(list_id) {
-                return Err(Error::Corruption(
-                    format!("duplicate list_id {list_id} in SPFresh directory").into(),
-                ));
-            }
-            let entry_version = cur.read_u64()?;
-            let count = cur.read_u32()?;
-            let centroid = cur.read_f32_vec(dim)?;
-            entries.push(DirEntry {
-                list_id,
-                version: entry_version,
-                count,
-                centroid,
-            });
-        }
-
-        Ok(Self {
-            config,
-            next_list_id,
-            global_version,
-            entries,
-        })
-    }
-}
 
 pub(crate) fn encode_posting_list(list: &PostingList) -> Result<Vec<u8>> {
     let spec = &list.spec;
@@ -456,72 +303,5 @@ fn expected_code_section_sizes(
                 .ok_or_else(|| Error::Corruption("std_metas length overflow".into()))?;
             Ok((0, 0, 0, 0, std_code_bytes, std_meta_bytes))
         }
-    }
-}
-
-fn write_f32_slice(src: &[f32], out: &mut Vec<u8>) {
-    for &v in src {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-}
-
-struct ByteCursor<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> ByteCursor<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    fn remaining(&self) -> usize {
-        self.data.len() - self.pos
-    }
-
-    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8]> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| Error::Corruption("SPFresh decode offset overflow".into()))?;
-        if end > self.data.len() {
-            return Err(Error::Corruption("truncated SPFresh encoded buffer".into()));
-        }
-        let slice = &self.data[self.pos..end];
-        self.pos = end;
-        Ok(slice)
-    }
-
-    fn read_u8(&mut self) -> Result<u8> {
-        Ok(self.read_bytes(1)?[0])
-    }
-
-    fn read_u32(&mut self) -> Result<u32> {
-        let b = self.read_bytes(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn read_u64(&mut self) -> Result<u64> {
-        model::binary::read_u64_le(self.read_bytes(8)?)
-    }
-
-    fn read_f32_vec(&mut self, count: usize) -> Result<Vec<f32>> {
-        let bytes = self.read_bytes(
-            count
-                .checked_mul(4)
-                .ok_or_else(|| Error::Corruption("f32 vec byte count overflow".into()))?,
-        )?;
-        let (chunks, _) = bytes.as_chunks::<4>();
-        Ok(chunks.iter().map(|c| f32::from_le_bytes(*c)).collect())
-    }
-
-    fn read_u64_vec(&mut self, count: usize) -> Result<Vec<u64>> {
-        let bytes = self.read_bytes(
-            count
-                .checked_mul(8)
-                .ok_or_else(|| Error::Corruption("u64 vec byte count overflow".into()))?,
-        )?;
-        let (chunks, _) = bytes.as_chunks::<8>();
-        Ok(chunks.iter().map(|c| u64::from_le_bytes(*c)).collect())
     }
 }
