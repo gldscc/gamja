@@ -150,6 +150,8 @@ function ConsoleApp() {
         onSignOut={() => void sessionState.handleSignOut()}
         onOpenQuickOpen={() => overlays.setQuickOpen(true)}
         onOpenDoctor={resolvedWorkspace === 'admin' ? () => overlays.setDoctorOpen(true) : undefined}
+        adminSync={polling.adminSync}
+        onRetrySync={polling.refreshAdminState}
       >
         <PageRouter
           workspace={resolvedWorkspace}
@@ -158,9 +160,12 @@ function ConsoleApp() {
           locale={sessionState.locale}
           clusterSnapshot={polling.clusterSnapshot}
           telemetry={polling.telemetry}
+          adminSync={polling.adminSync}
+          telemetrySync={polling.telemetrySync}
           onOpenDetail={overlays.openDetail}
           onTriggerAdminOp={(op) => void overlays.triggerAdminOp(op)}
           onRefreshAdmin={() => void polling.refreshAdminState()}
+          onNavigateAdmin={(page) => navigate('admin', page)}
           selection={selection}
           onUpdateSelection={updateSelection}
           inventorySetters={polling.inventorySetters}

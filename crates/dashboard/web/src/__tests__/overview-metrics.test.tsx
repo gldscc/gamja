@@ -6,7 +6,7 @@ import { TooltipProvider } from '@/components/ui/tooltip';
 import type { ClusterSnapshot, Snapshot } from '@/lib/types';
 import { OverviewView } from '@/views/admin/OverviewView';
 import { computeOverviewMetrics } from '@/views/admin/overview/overviewMetrics';
-import { FULL_CLUSTER_SNAPSHOT, FULL_TELEMETRY, SAMPLE_AGENT } from './fixtures';
+import { FULL_CLUSTER_SNAPSHOT, FULL_TELEMETRY, SAMPLE_AGENT, LIVE_SYNC } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
@@ -72,23 +72,43 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
     vi.mocked(api.getSnapshot).mockRejectedValue(new api.ApiError(404));
   });
 
-  it('computes safe zero defaults when cluster has no agents, no telemetry, and no node snapshot', () => {
+  it('reports unmeasured metrics as null instead of synthesizing values', () => {
     const metrics = computeOverviewMetrics(EMPTY_CLUSTER_SNAPSHOT, null, null);
 
-    expect(metrics.totalCap).toBe(0);
-    expect(metrics.usedCap).toBe(0);
-    expect(metrics.capPct).toBe(0);
-    expect(metrics.totalIops).toBe(0);
-    expect(metrics.totalBps).toBe(0);
-    expect(metrics.p99Ms).toBe(0);
-    expect(metrics.p50Ms).toBe(0);
-    expect(metrics.s3HitRate).toBe(0);
+    expect(metrics.totalCap).toBeNull();
+    expect(metrics.usedCap).toBeNull();
+    expect(metrics.capPct).toBeNull();
+    expect(metrics.logicalCap).toBeNull();
+    expect(metrics.totalIops).toBeNull();
+    expect(metrics.totalBps).toBeNull();
+    expect(metrics.p99Ms).toBeNull();
+    expect(metrics.p50Ms).toBeNull();
+    expect(metrics.qos).toBeNull();
+    expect(metrics.s3HitRate).toBeNull();
+    expect(metrics.memPct).toBeNull();
+    expect(metrics.deltaOverlayPct).toBeNull();
+    expect(metrics.scrubPct).toBeNull();
+    expect(metrics.histogram).toBeNull();
+    expect(metrics.waterfall).toBeNull();
+    expect(metrics.workloadMix).toBeNull();
+    expect(metrics.iopsSpark).toEqual([]);
+    expect(metrics.bwSpark).toEqual([]);
+    expect(metrics.latSpark).toEqual([]);
     expect(metrics.vecQueries).toBe(0);
     expect(metrics.vecRecall).toBeNull();
-    expect(metrics.scrubPct).toBe(100);
-    expect(metrics.qos.quic_pct).toBe(0);
-    expect(metrics.histogram).toHaveLength(64);
-    expect(metrics.histogram.every((v) => v === 0)).toBe(true);
+  });
+
+  it('never derives p50, QoS lanes or a histogram from p99 alone', () => {
+    const snap: ClusterSnapshot = {
+      ...EMPTY_CLUSTER_SNAPSHOT,
+      agents: [{ ...SAMPLE_AGENT, p50_ms: null, p99_ms: 7.5 }],
+    };
+    const metrics = computeOverviewMetrics(snap, null, null);
+
+    expect(metrics.p99Ms).toBe(7.5);
+    expect(metrics.p50Ms).toBeNull();
+    expect(metrics.qos).toBeNull();
+    expect(metrics.histogram).toBeNull();
   });
 
   it('derives capacity, waterfall, latency, history sparklines, and workload mix from nodeSnap when telemetry is null', () => {
@@ -112,21 +132,16 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
       zstd: 60 * 1024 ** 3,
       physical: 50 * 1024 ** 3,
     });
-    expect(metrics.workloadMix).toEqual({
-      s3: 20 * 1024 ** 3,
-      table: 0,
-      csi: 30 * 1024 ** 3,
-      oci_nfs: 8 * 1024 ** 3,
-    });
+    // No workload band reported: the CSI share would only be a remainder guess.
+    expect(metrics.workloadMix).toBeNull();
     expect(metrics.rwSeries['15m']).toHaveLength(2);
     expect(metrics.iopsSpark).toEqual([3000, 4500]);
     expect(metrics.latSpark).toEqual([2.5, 3.2]);
-    // Fallback 64-bucket histogram populated because totalOps > 0
-    expect(metrics.histogram).toHaveLength(64);
-    expect(metrics.histogram.some((v) => v > 0)).toBe(true);
+    // No measured histogram: none is synthesized from p50/p99.
+    expect(metrics.histogram).toBeNull();
   });
 
-  it('computes agent-level p99/p50, S3-FIFO hit rate, and degraded scrub percentage when telemetry is absent', () => {
+  it('computes agent-level p99/p50 and S3-FIFO hit rate when telemetry is absent', () => {
     const degradedAgent = {
       ...SAMPLE_AGENT,
       node_id: 'node-2',
@@ -149,7 +164,8 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
     expect(metrics.p50Ms).toBeCloseTo((0.42 + 1.58) / 2, 5);
     // (9800 + 200) / (9800 + 200 + 200 + 800) = 10000 / 11000
     expect(metrics.s3HitRate).toBeCloseTo((10000 / 11000) * 100, 3);
-    expect(metrics.scrubPct).toBe(50);
+    // Scrub progress comes only from the reported band, never from agent health.
+    expect(metrics.scrubPct).toBe(FULL_CLUSTER_SNAPSHOT.scrub_pct ?? null);
   });
 
   it('renders OverviewView cleanly with null telemetry and handles late nodeSnap resolution after unmount', async () => {
@@ -170,12 +186,14 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
           onOpenDetail={vi.fn()}
           onTriggerAdminOp={vi.fn()}
           onRefresh={vi.fn()}
+          telemetrySync={LIVE_SYNC}
+          onNavigate={vi.fn()}
         />
       </TooltipProvider>,
     );
 
-    expect(screen.getByText('Physical / Logical Capacity')).toBeInTheDocument();
-    expect(screen.getByText('Cluster IOPS')).toBeInTheDocument();
+    expect(screen.getByText('Capacity used')).toBeInTheDocument();
+    expect(screen.getByText('IOPS')).toBeInTheDocument();
     expect(screen.getByText('0 / 64 Micro-Stores active')).toBeInTheDocument();
 
     unmount();
@@ -197,16 +215,18 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
           onOpenDetail={vi.fn()}
           onTriggerAdminOp={vi.fn()}
           onRefresh={vi.fn()}
+          telemetrySync={LIVE_SYNC}
+          onNavigate={vi.fn()}
         />
       </TooltipProvider>,
     );
 
     await waitFor(() => {
-      expect(screen.getByText('3.0k Read · 1.5k Write')).toBeInTheDocument();
+      expect(screen.getByText('3.0k read · 1.5k write')).toBeInTheDocument();
     });
     expect(screen.getByText('180 MB/s')).toBeInTheDocument();
     expect(screen.getAllByText('50.0 GiB').length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText('25% / 200 GiB · 2.0x dedup · 1.5x zstd')).toBeInTheDocument();
+    expect(screen.getByText('25% of 200 GiB · 2.0x dedup · 1.5x compression')).toBeInTheDocument();
   });
 
   it('uses explicit telemetry latency_histogram and read_write_series over fallbacks', () => {
@@ -265,13 +285,15 @@ describe('OverviewView node snapshot failure visibility', () => {
           onOpenDetail={vi.fn()}
           onTriggerAdminOp={vi.fn()}
           onRefresh={vi.fn()}
+          telemetrySync={LIVE_SYNC}
+          onNavigate={vi.fn()}
         />
       </TooltipProvider>,
     );
 
     expect(await screen.findByText('Node telemetry is unavailable.')).toBeInTheDocument();
     expect(screen.getByText(/temporarily unavailable/)).toBeInTheDocument();
-    expect(screen.getByText('Physical / Logical Capacity')).toBeInTheDocument();
+    expect(screen.getByText('Capacity used')).toBeInTheDocument();
 
     vi.mocked(api.getSnapshot).mockResolvedValueOnce(makeNodeSnapshot());
     await act(async () => {

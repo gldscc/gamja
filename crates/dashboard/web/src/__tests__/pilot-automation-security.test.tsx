@@ -13,8 +13,7 @@ import {
   FULL_CLUSTER_SNAPSHOT,
   NATIVE_ONLY_AUTOPILOT_STATUS,
   SAMPLE_DOSSIER,
-  SAMPLE_PRESCRIPTIONS,
-} from './fixtures';
+  SAMPLE_PRESCRIPTIONS, LIVE_SYNC } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
@@ -458,6 +457,8 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
             onOpenDetail={vi.fn()}
             onTriggerAdminOp={vi.fn()}
             onRefresh={vi.fn()}
+            telemetrySync={LIVE_SYNC}
+            onNavigate={vi.fn()}
           />
         </ToastProvider>
       </TooltipProvider>,
@@ -588,6 +589,8 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
             onOpenDetail={vi.fn()}
             onTriggerAdminOp={vi.fn()}
             onRefresh={vi.fn()}
+            telemetrySync={LIVE_SYNC}
+            onNavigate={vi.fn()}
           />
         </ToastProvider>
       </TooltipProvider>,
@@ -654,6 +657,8 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
             onOpenDetail={vi.fn()}
             onTriggerAdminOp={vi.fn()}
             onRefresh={vi.fn()}
+            telemetrySync={LIVE_SYNC}
+            onNavigate={vi.fn()}
           />
         </ToastProvider>
       </TooltipProvider>,

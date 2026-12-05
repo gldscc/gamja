@@ -8,7 +8,7 @@ import type { BranchRef } from '@/lib/types';
 import { DataView } from '@/views/admin/DataView';
 import { BucketsView } from '@/views/user/BucketsView';
 import { UserTablesView } from '@/views/user/UserTablesView';
-import { FULL_CLUSTER_SNAPSHOT, SAMPLE_TABLE } from './fixtures';
+import { FULL_CLUSTER_SNAPSHOT, SAMPLE_TABLE, LIVE_SYNC } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
@@ -92,6 +92,8 @@ describe('Console Branch & Time-Travel UI (Admin DataView + User Space)', () => 
         onOpenDetail={vi.fn()}
         onTriggerAdminOp={vi.fn()}
         onRefresh={vi.fn()}
+        telemetrySync={LIVE_SYNC}
+        onNavigate={vi.fn()}
       />,
     );
 

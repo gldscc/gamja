@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App, createPollingController } from '@/App';
 import * as api from '@/lib/api';
@@ -259,5 +259,43 @@ describe('App polling & preload AbortController integration', () => {
 
     // State must still reflect the newer 64/64 snapshot, NOT overwritten by stale 1/1.
     expect(screen.getByText('64 / 64 Micro-Stores active')).toBeInTheDocument();
+  });
+  it('shows a retryable error instead of an endless loader when the first snapshot fails', async () => {
+    vi.mocked(api.getClusterSnapshot)
+      .mockRejectedValueOnce(new api.ApiError(503))
+      .mockResolvedValue(FULL_CLUSTER_SNAPSHOT);
+
+    render(React.createElement(App));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Could not load the cluster snapshot');
+    expect(screen.getByText('Cannot reach the cluster')).toBeInTheDocument();
+
+    fireEvent.click(within(alert).getByRole('button', { name: /Try again/ }));
+
+    expect(await screen.findByText('Nodes active')).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText(/^Live · updated/)).toBeInTheDocument());
+    expect(screen.queryByText('Cannot reach the cluster')).not.toBeInTheDocument();
+  });
+
+  it('keeps the last snapshot on screen and marks it stale when a later poll fails', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.mocked(api.getClusterSnapshot)
+      .mockResolvedValueOnce(FULL_CLUSTER_SNAPSHOT)
+      .mockRejectedValue(new TypeError('Failed to fetch'));
+    vi.mocked(api.getOpsTelemetry).mockRejectedValue(new api.ApiError(500));
+
+    render(React.createElement(App));
+
+    await waitFor(() => expect(screen.getByText(/^Live · updated/)).toBeInTheDocument());
+    expect(await screen.findByText('Cluster telemetry is unavailable.')).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+
+    await waitFor(() => expect(screen.getByText(/^Connection lost · showing data from/)).toBeInTheDocument());
+    expect(screen.getByText('Capacity used')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 });

@@ -1,3 +1,4 @@
+import type * as React from 'react';
 import {
   CapacityWaterfallSvg,
   DonutRingGauge,
@@ -9,7 +10,9 @@ import {
 } from '@/components/admin/TelemetryCharts';
 import type { DetailTarget } from '@/components/shared/DetailSheet';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
-import { byteText, number } from '@/lib/format';
+import { byteText, MISSING_VALUE, number } from '@/lib/format';
+import { t } from '@/lib/i18n';
+import { NotReportedChart } from './NotReported';
 import type { OverviewMetrics } from './overviewMetrics';
 
 export interface OverviewChartsGridProps {
@@ -18,115 +21,101 @@ export interface OverviewChartsGridProps {
   onOpenDetail: (target: DetailTarget) => void;
 }
 
-export function OverviewChartsGrid({
-  metrics,
-  quorumSize,
-  onOpenDetail,
-}: OverviewChartsGridProps) {
-  const {
-    rwSeries,
-    qos,
-    histogram,
-    p50Ms,
-    p99Ms,
-    heatmapSlots,
-    waterfall,
-    workloadMix,
-    memPct,
-    memUsed,
-    memBudget,
-    deltaOverlayPct,
-    scrubPct,
-  } = metrics;
+function ChartCard({
+  title,
+  source,
+  className,
+  children,
+}: {
+  title: string;
+  /** Internal mechanism behind the chart, shown next to the title. */
+  source?: string;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <Card className={className}>
+      <CardHeader>
+        <CardTitle>
+          {title}
+          {source && <span className="ml-2 text-xs font-normal text-subtle">{source}</span>}
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4">{children}</CardContent>
+    </Card>
+  );
+}
+
+export function OverviewChartsGrid({ metrics, quorumSize, onOpenDetail }: OverviewChartsGridProps) {
+  const m = metrics;
+  const hasRwSeries =
+    m.rwSeries['15m'].length > 0 || m.rwSeries['1h'].length > 0 || m.rwSeries['6h'].length > 0;
+  const notReported = t('state.not_reported');
 
   return (
     <>
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-        <Card className="lg:col-span-2">
-          <CardHeader>
-            <CardTitle>Read vs Write Throughput</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <ReadWriteDualChart series={rwSeries} />
-          </CardContent>
-        </Card>
+        <ChartCard title="Throughput" source="read vs write" className="lg:col-span-2">
+          {hasRwSeries ? <ReadWriteDualChart series={m.rwSeries} /> : <NotReportedChart />}
+        </ChartCard>
 
-        <Card>
-          <CardHeader>
-            <CardTitle>GJRPC01 3-Tier QoS Pipe</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <QosStackedPipe qos={qos} />
-          </CardContent>
-        </Card>
+        <ChartCard title="Request priority" source="GJRPC01 QoS lanes">
+          {m.qos ? <QosStackedPipe qos={m.qos} /> : <NotReportedChart />}
+        </ChartCard>
       </div>
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <Card>
-          <CardHeader>
-            <CardTitle>64-Bucket Latency Distribution</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <LatencyHistogramSvg histogram={histogram} p50Ms={p50Ms} p99Ms={p99Ms} />
-          </CardContent>
-        </Card>
+        <ChartCard title="Latency distribution" source="64 log-scale buckets">
+          {m.histogram ? (
+            <LatencyHistogramSvg histogram={m.histogram} p50Ms={m.p50Ms} p99Ms={m.p99Ms} />
+          ) : (
+            <NotReportedChart />
+          )}
+        </ChartCard>
 
-        <Card>
-          <CardHeader>
-            <CardTitle>64-Cell Micro-Store Heatmap</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <MicroStoreHeatmap
-              slots={heatmapSlots}
-              onSelectSlot={(device, nodeId) =>
-                onOpenDetail({ kind: 'micro_store', device, nodeId })
+        <ChartCard title="Storage device load" source="micro-store heatmap">
+          <MicroStoreHeatmap
+            slots={m.heatmapSlots}
+            onSelectSlot={(device, nodeId) => onOpenDetail({ kind: 'micro_store', device, nodeId })}
+          />
+        </ChartCard>
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+        <ChartCard title="Space savings" source="dedup → compression → erasure coding">
+          {m.waterfall ? <CapacityWaterfallSvg waterfall={m.waterfall} /> : <NotReportedChart />}
+          {m.workloadMix && <WorkloadMixBar mix={m.workloadMix} />}
+        </ChartCard>
+
+        <ChartCard title="Memory & maintenance">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+            <DonutRingGauge
+              label="Memory used"
+              percentValue={m.memPct ?? 0}
+              centerText={m.memPct !== null ? `${number(m.memPct, 0)}%` : MISSING_VALUE}
+              detailText={
+                m.memPct !== null ? `${byteText(m.memUsed)} / ${byteText(m.memBudget)}` : notReported
+              }
+              strokeClass={m.memPct !== null && m.memPct >= 85 ? 'stroke-danger' : 'stroke-ink'}
+            />
+            <DonutRingGauge
+              label="Overlay pressure"
+              percentValue={m.deltaOverlayPct ?? 0}
+              centerText={m.deltaOverlayPct !== null ? `${number(m.deltaOverlayPct, 1)}%` : MISSING_VALUE}
+              detailText={m.deltaOverlayPct !== null ? 'Compaction backlog' : notReported}
+              strokeClass={
+                m.deltaOverlayPct !== null && m.deltaOverlayPct >= 80 ? 'stroke-warn' : 'stroke-accent'
               }
             />
-          </CardContent>
-        </Card>
-      </div>
-
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <Card>
-          <CardHeader>
-            <CardTitle>Capacity Reduction Waterfall</CardTitle>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <CapacityWaterfallSvg waterfall={waterfall} />
-            <WorkloadMixBar mix={workloadMix} />
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader>
-            <CardTitle>Memory, Overlay & Durability Gauges</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <DonutRingGauge
-                label="Elastic Memory"
-                percentValue={memPct}
-                centerText={`${number(memPct, 0)}%`}
-                detailText={`${byteText(memUsed)} / ${byteText(memBudget)}`}
-                strokeClass={memPct >= 85 ? 'stroke-danger' : 'stroke-ink'}
-              />
-              <DonutRingGauge
-                label="Delta Overlay"
-                percentValue={deltaOverlayPct}
-                centerText={`${number(deltaOverlayPct, 1)}%`}
-                detailText="Compaction pressure"
-                strokeClass={deltaOverlayPct >= 80 ? 'stroke-warn' : 'stroke-accent'}
-              />
-              <DonutRingGauge
-                label="Durability & Scrub"
-                percentValue={scrubPct}
-                centerText={`${number(scrubPct, 0)}%`}
-                detailText={`Quorum ${quorumSize} · LRC`}
-                strokeClass="stroke-accent"
-              />
-            </div>
-          </CardContent>
-        </Card>
+            <DonutRingGauge
+              label="Scrub progress"
+              percentValue={m.scrubPct ?? 0}
+              centerText={m.scrubPct !== null ? `${number(m.scrubPct, 0)}%` : MISSING_VALUE}
+              detailText={m.scrubPct !== null ? `Quorum ${quorumSize}` : notReported}
+              strokeClass="stroke-accent"
+            />
+          </div>
+        </ChartCard>
       </div>
     </>
   );
