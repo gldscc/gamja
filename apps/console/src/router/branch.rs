@@ -3,7 +3,10 @@ use super::{
     codec::{parse_json, parse_query, query_param, to_val},
     user::UserHttpAuth,
 };
-use crate::{branch_ops::parse_scope_query, user_ops::ApiResult};
+use crate::{
+    branch_ops::parse_scope_query,
+    user_ops::{ApiResult, UserOpsService},
+};
 use contracts::branch::{
     AsOfPoint, BranchId, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq,
 };
@@ -79,6 +82,56 @@ fn parse_diff_from_query(params: &BTreeMap<String, String>) -> model::Result<Dif
     Ok(req)
 }
 
+fn create_admin_branch(
+    user_ops: &UserOpsService,
+    body_bytes: &[u8],
+    principal: &str,
+) -> model::Result<serde_json::Value> {
+    let req: CreateBranchReq = parse_json(body_bytes)?;
+    let created = user_ops.branch_catalog().create_branch(&req)?;
+    if let Err(err) = user_ops.save_branch_owner(&created.branch_id, principal) {
+        model::log::error(
+            "gamja-console",
+            "branch created upstream but failed to persist owner",
+            &[
+                model::log::Field::display("branch_id", &created.branch_id),
+                model::log::Field::str("principal", principal),
+                model::log::Field::display("error", &err),
+            ],
+        );
+        return Err(Error::OutcomeUnknown(
+            format!(
+                "branch '{}' created but ownership registration failed: {err}",
+                created.branch_id
+            )
+            .into(),
+        ));
+    }
+    to_val(created)
+}
+
+fn delete_admin_branch(
+    user_ops: &UserOpsService,
+    body_bytes: &[u8],
+) -> model::Result<serde_json::Value> {
+    let req: DeleteBranchReq = parse_json(body_bytes)?;
+    user_ops.branch_catalog().delete_branch(&req)?;
+    if let Err(err) = user_ops.remove_branch_owner(&req.branch_id) {
+        model::log::warn(
+            "gamja-console",
+            "branch deleted upstream but failed to remove owner record",
+            &[
+                model::log::Field::display("branch_id", &req.branch_id),
+                model::log::Field::display("error", &err),
+            ],
+        );
+    }
+    Ok(serde_json::json!({
+        "deleted": true,
+        "branch_id": req.branch_id,
+    }))
+}
+
 impl RouterState {
     pub(super) async fn handle_admin_branches(
         &self,
@@ -98,12 +151,7 @@ impl RouterState {
                 Ok(serde_json::json!({ "branches": list }))
             }
             (false, true, "/console/api/admin/branches") => {
-                let req: CreateBranchReq = parse_json(body_bytes)?;
-                let created = branches.create_branch(&req)?;
-                let _ = self
-                    .user_ops
-                    .save_branch_owner(&created.branch_id, principal);
-                to_val(created)
+                create_admin_branch(&self.user_ops, body_bytes, principal)
             }
             (true, false, "/console/api/admin/branches/diff") => {
                 let params = parse_query(query);
@@ -129,13 +177,7 @@ impl RouterState {
                 to_val(branches.merge_branch(&req)?)
             }
             (false, true, "/console/api/admin/branches/delete") => {
-                let req: DeleteBranchReq = parse_json(body_bytes)?;
-                branches.delete_branch(&req)?;
-                let _ = self.user_ops.remove_branch_owner(&req.branch_id);
-                Ok(serde_json::json!({
-                    "deleted": true,
-                    "branch_id": req.branch_id,
-                }))
+                delete_admin_branch(&self.user_ops, body_bytes)
             }
             (true, false, "/console/api/admin/branches/resolve-as-of") => {
                 let params = parse_query(query);
@@ -219,5 +261,61 @@ impl RouterState {
             }
             _ => Err(Error::NotFound.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        branch_ops::{BranchCatalogService, InMemoryBranchBackend},
+        shared::tests::TestStateStore,
+        user_ops::tests::test_user_ops,
+    };
+    use std::sync::Arc;
+
+    const SAMPLE_CREATE_BODY: &[u8] =
+        br#"{"branch_id":"admin/owner-err","scope":{"kind":"namespace","target":"global"}}"#;
+    const SAMPLE_DELETE_BODY: &[u8] = br#"{"branch_id":"admin/owner-err"}"#;
+
+    #[tokio::test]
+    async fn admin_branch_owner_persistence_failure_fails_closed_and_delete_tolerates_owner_error()
+    {
+        let mut failing_ops = test_user_ops(Some(Arc::new(TestStateStore::failing()))).await;
+        failing_ops.branches =
+            BranchCatalogService::with_backend(Arc::new(InMemoryBranchBackend::default()));
+
+        let err = create_admin_branch(&failing_ops, SAMPLE_CREATE_BODY, "admin").unwrap_err();
+        assert!(
+            matches!(err, Error::OutcomeUnknown(ref msg) if msg.contains("admin/owner-err")),
+            "expected Error::OutcomeUnknown when branch owner persistence fails, got {err:?}"
+        );
+        let branch_id = BranchId::parse("admin/owner-err").unwrap();
+        assert!(failing_ops.branch_catalog().get_branch(&branch_id).is_ok());
+
+        let deleted = delete_admin_branch(&failing_ops, SAMPLE_DELETE_BODY).unwrap();
+        assert_eq!(deleted["deleted"], serde_json::json!(true));
+        assert!(matches!(
+            failing_ops.branch_catalog().get_branch(&branch_id),
+            Err(Error::NotFound)
+        ));
+
+        // Healthy user_state persists and cleans up branch owner metadata cleanly.
+        let mut ok_ops = test_user_ops(Some(Arc::new(TestStateStore::mem()))).await;
+        ok_ops.branches =
+            BranchCatalogService::with_backend(Arc::new(InMemoryBranchBackend::default()));
+        let created = create_admin_branch(&ok_ops, SAMPLE_CREATE_BODY, "admin").unwrap();
+        assert_eq!(created["branch_id"], serde_json::json!("admin/owner-err"));
+        assert_eq!(
+            ok_ops
+                .user_state
+                .load_branch_owners()
+                .unwrap()
+                .get("admin/owner-err")
+                .map(String::as_str),
+            Some("admin")
+        );
+        delete_admin_branch(&ok_ops, SAMPLE_DELETE_BODY).unwrap();
+        assert!(ok_ops.user_state.load_branch_owners().unwrap().is_empty());
     }
 }

@@ -901,3 +901,62 @@ fn projected_posix_outcomes_reach_files_port_as_typed_errors() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn cow_mount_on_inactive_branch_rolls_back_and_rollback_failure_reports_outcome_unknown()
+-> Result<()> {
+    use contracts::branch::{BranchScope, CreateBranchReq, MergeBranchReq, MergeStrategy};
+
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(
+        dir.path().join("rollback.img"),
+        128 << 20,
+        Limits::default(),
+    )?;
+    let proj = pool.projection_store();
+    let branches = BranchStore::new(pool.raw_store());
+    let branch_id = BranchId::parse("exp/merged-branch")?;
+    branches.create_branch(&CreateBranchReq {
+        branch_id: branch_id.clone(),
+        parent_branch: None,
+        scope: BranchScope::Namespace("projection:rollback-test".into()),
+        as_of: None,
+    })?;
+    branches.merge_branch(&MergeBranchReq {
+        source_branch: branch_id.clone(),
+        target_branch: BranchId::main(),
+        strategy: MergeStrategy::FailOnConflict,
+    })?;
+
+    let span = prepare_span(&pool, DatasetId(12), 0x99, 0, b"payload")?;
+    let pid = ProjectionId::parse("rollback-test")?;
+    let err = proj
+        .create_projection(&mount_spec(
+            "rollback-test",
+            "/rollback",
+            ProjectionMode::CowBranchOverlay { branch_id },
+            false,
+            vec![entry("data/file.bin", 7, vec![span])],
+        ))
+        .unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(ref msg) if msg.contains("is not active")),
+        "expected Conflict for inactive branch, got {err:?}"
+    );
+    assert!(matches!(proj.get_projection(&pid), Err(Error::NotFound)));
+    assert!(
+        pool.raw_store()
+            .snapshot()?
+            .scan_prefix(&keys::proj_inode_prefix(&pid), None, 16)?
+            .entries
+            .is_empty()
+    );
+
+    // When rollback itself fails (e.g., missing catalog record), report Error::OutcomeUnknown fail-closed.
+    let rollback_err = proj.rollback_projection(&pid, Error::Conflict("primary failure".into()));
+    assert!(
+        matches!(rollback_err, Error::OutcomeUnknown(ref msg) if msg.contains("rollback-test")),
+        "expected OutcomeUnknown on rollback failure, got {rollback_err:?}"
+    );
+    Ok(())
+}

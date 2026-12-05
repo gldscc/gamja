@@ -84,7 +84,17 @@ impl ProjectionStore {
                 }
                 tx.put(&meta_key, &encoded_ref)
             }) {
-                let _ = self.delete_inode_keys(&spec.projection_id);
+                if let Err(cleanup_err) = self.delete_inode_keys(&spec.projection_id) {
+                    model::log::warn(
+                        "gamja-pool",
+                        "failed to clean up staged projection inode keys after meta commit error",
+                        &[
+                            model::log::Field::display("projection_id", &spec.projection_id),
+                            model::log::Field::display("cause", &err),
+                            model::log::Field::display("error", &cleanup_err),
+                        ],
+                    );
+                }
                 return Err(err);
             }
         }
@@ -95,12 +105,9 @@ impl ProjectionStore {
             match branches.get_branch(branch_id) {
                 Ok(existing) => {
                     if existing.status != BranchStatus::Active {
-                        let _ = self.delete_projection(&DeleteProjectionReq {
-                            projection_id: spec.projection_id.clone(),
-                        });
-                        return Err(Error::Conflict(
-                            format!("branch '{branch_id}' is not active").into(),
-                        ));
+                        let cause =
+                            Error::Conflict(format!("branch '{branch_id}' is not active").into());
+                        return Err(self.rollback_projection(&spec.projection_id, cause));
                     }
                 }
                 Err(Error::NotFound) => {
@@ -110,17 +117,11 @@ impl ProjectionStore {
                         scope: BranchScope::Namespace(format!("projection:{}", spec.projection_id)),
                         as_of: None,
                     }) {
-                        let _ = self.delete_projection(&DeleteProjectionReq {
-                            projection_id: spec.projection_id.clone(),
-                        });
-                        return Err(err);
+                        return Err(self.rollback_projection(&spec.projection_id, err));
                     }
                 }
                 Err(err) => {
-                    let _ = self.delete_projection(&DeleteProjectionReq {
-                        projection_id: spec.projection_id.clone(),
-                    });
-                    return Err(err);
+                    return Err(self.rollback_projection(&spec.projection_id, err));
                 }
             }
         }
@@ -139,6 +140,31 @@ impl ProjectionStore {
         self.store
             .transaction_wait(WRITE_WAIT, |tx| tx.delete(&meta_key))?;
         Ok(())
+    }
+
+    pub(crate) fn rollback_projection(&self, projection_id: &ProjectionId, cause: Error) -> Error {
+        match self.delete_projection(&DeleteProjectionReq {
+            projection_id: projection_id.clone(),
+        }) {
+            Ok(()) => cause,
+            Err(cleanup_err) => {
+                model::log::warn(
+                    "gamja-pool",
+                    "projection rollback failed after mount error",
+                    &[
+                        model::log::Field::display("projection_id", projection_id),
+                        model::log::Field::display("cause", &cause),
+                        model::log::Field::display("error", &cleanup_err),
+                    ],
+                );
+                Error::OutcomeUnknown(
+                    format!(
+                        "projection '{projection_id}' mount failed ({cause}) and rollback failed ({cleanup_err})"
+                    )
+                    .into(),
+                )
+            }
+        }
     }
 
     fn delete_inode_keys(&self, projection_id: &ProjectionId) -> Result<()> {
