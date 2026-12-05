@@ -14,7 +14,7 @@ use super::{
 
 /// Hot-path fan-out directories permanently locked to `model::exec::FanoutPool`.
 const BOUNDED_FANOUT_PREFIXES: &[&str] = &[
-    "apps/gw-table/src/mapper/",
+    "apps/gw-table/src/",
     "crates/table/src/engine/hybrid_search/",
     "crates/replication/src/reader/",
     "crates/replication/src/sealer/",
@@ -248,6 +248,8 @@ fn ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests
     let hot_cleaned = strip_rust_comments(&extract_production_lines(hot_path_sample));
     for rel in [
         "apps/gw-table/src/mapper/scan.rs",
+        "apps/gw-table/src/coordinator_2pc/phases.rs",
+        "apps/gw-table/src/vector/pushdown.rs",
         "crates/vector/src/spfresh/search/parallel.rs",
         "crates/erasure/src/rs.rs",
     ] {

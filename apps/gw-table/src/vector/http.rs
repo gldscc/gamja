@@ -195,18 +195,17 @@ pub(crate) fn execute_vector_query_with_stats(
 
     // Parallel agent-side pushdown: request non-hydrated O(K) hits, merge globally,
     // and hydrate at most the final global <= top_k winners when include_item=true.
-    let pushdown_req = if req.include_item {
-        Some(VectorQueryReq {
+    let effective_req = if req.include_item {
+        VectorQueryReq {
             include_item: false,
             ..req.clone()
-        })
+        }
     } else {
-        None
+        req.clone()
     };
-    let effective_req = pushdown_req.as_ref().unwrap_or(req);
     let per_partition =
-        scatter_gather_partitions(&dir.partitions, schema.id, vector_backend, |port| {
-            port.vector_query(effective_req)
+        scatter_gather_partitions(&dir.partitions, schema.id, vector_backend, move |port| {
+            port.vector_query(&effective_req)
         })?;
 
     let mut all_hits: Vec<VectorSearchHit> = Vec::new();
