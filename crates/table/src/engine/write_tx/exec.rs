@@ -28,7 +28,7 @@ impl TableEngine {
         self.run_write_tx_locked(primary_tid, ctx, f)
     }
 
-    fn run_write_tx_locked<T>(
+    pub(crate) fn run_write_tx_locked<T>(
         &self,
         table_id: TableId,
         ctx: &WriteContext,

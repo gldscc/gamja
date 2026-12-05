@@ -6,7 +6,7 @@ use crate::{
         codec::decode_row_from_snapshot,
         projection::{
             ItemTransition, apply_item_transition, enforce_split_range_snapshot,
-            enforce_split_range_tx, load_row_tx, load_schema_tx, validate_key_against_schema,
+            enforce_split_range_tx, load_row_tx, validate_key_against_schema,
         },
         tx_2pc::enforce_no_active_2pc_lock,
         write_tx::TableWriteTx,
@@ -173,7 +173,7 @@ impl TableEngine {
 
         let returned = self.execute_write_tx(req.table_id, &ctx, |tx| {
             let now_ms = (self.now_ms)();
-            let schema = load_schema_tx(tx, req.table_id)?;
+            let schema = self.get_table_schema_for_write(tx, req.table_id)?;
             enforce_split_range_tx(tx, req.table_id, &key.pk)?;
             let r_key = keys::row_key(req.table_id, &key)?;
             enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
@@ -226,7 +226,7 @@ impl TableEngine {
 
         let returned = self.execute_write_tx(req.table_id, &ctx, |tx| {
             let now_ms = (self.now_ms)();
-            let schema = load_schema_tx(tx, req.table_id)?;
+            let schema = self.get_table_schema_for_write(tx, req.table_id)?;
             enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
             let r_key = keys::row_key(req.table_id, &req.key)?;
             enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
@@ -271,7 +271,7 @@ impl TableEngine {
 
         let returned = self.execute_write_tx(req.table_id, &ctx, |tx| {
             let now_ms = (self.now_ms)();
-            let schema = load_schema_tx(tx, req.table_id)?;
+            let schema = self.get_table_schema_for_write(tx, req.table_id)?;
             enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
             let r_key = keys::row_key(req.table_id, &req.key)?;
             enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
@@ -363,7 +363,7 @@ impl TableEngine {
             let now_ms = (self.now_ms)();
             let mut seen_keys = BTreeSet::new();
             for table_ops in &req.tables {
-                let schema = load_schema_tx(tx, table_ops.table_id)?;
+                let schema = self.get_table_schema_for_write(tx, table_ops.table_id)?;
                 for op in &table_ops.ops {
                     self.apply_batch_write_op(
                         tx,

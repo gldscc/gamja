@@ -11,7 +11,7 @@ use crate::{
 use contracts::table::{
     AckCdcReq, PollCdcReq, PollCdcResp, TableId, TableSchema, TableStreamRecord,
 };
-use model::{Error, Result};
+use model::Result;
 
 /// Ordered CDC outbox consumer and idempotent GSI applier.
 pub struct GsiApplier<'a> {
@@ -205,11 +205,8 @@ impl<'a> GsiApplier<'a> {
             kind: WriteOpKind::GsiApply,
         };
         self.engine.bridge.before_write(&ctx)?;
-        let local_schema_key = keys::meta_key(schema.id, b"schema")?;
         self.engine.execute_write_tx(schema.id, &ctx, |tx| {
-            if tx.get(&local_schema_key)?.is_none() {
-                return Err(Error::NotFound);
-            }
+            let _ = self.engine.get_table_schema_for_write(tx, schema.id)?;
             for dk in &deletions {
                 tx.delete(dk)?;
             }

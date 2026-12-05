@@ -9,7 +9,7 @@ use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         codec::{PreparedTxRecord, decode_lock_holder, encode_lock_holder, hash_opt_item},
-        projection::{enforce_split_range_tx, load_row_tx, load_schema_tx},
+        projection::{enforce_split_range_tx, load_row_tx},
         write_tx::TableWriteTx,
     },
     keys,
@@ -197,7 +197,7 @@ impl TableEngine {
                 let mut seen_row_keys: BTreeSet<Vec<u8>> = BTreeSet::new();
                 for action in &req.items {
                     let table_id = action.table_id();
-                    let schema = load_schema_tx(tx, table_id)?;
+                    let schema = self.get_table_schema_for_write(tx, table_id)?;
                     let key = extract_action_key(action, &schema)?;
                     let r_key = keys::row_key(table_id, &key)?;
                     if seen_row_keys.contains(&r_key) {
@@ -287,7 +287,7 @@ impl TableEngine {
                 return Err(TableConflict::TxIdPreparedWithDifferentAction.into());
             }
 
-            let schema = load_schema_tx(tx, table_id)?;
+            let schema = self.get_table_schema_for_write(tx, table_id)?;
             let key = extract_action_key(&req.action, &schema)?;
             enforce_split_range_tx(tx, table_id, &key.pk)?;
             let r_key = keys::row_key(table_id, &key)?;
@@ -369,7 +369,7 @@ impl TableEngine {
                 return Ok(CommitOutcome::ExpiredAborted);
             }
 
-            let schema = load_schema_tx(tx, rec.table_id)?;
+            let schema = self.get_table_schema_for_write(tx, rec.table_id)?;
             let key = extract_action_key(&rec.action, &schema)?;
             let cur_old = load_row_tx(tx, rec.table_id, &key)?.map(|(doc, _)| doc);
             if hash_opt_item(cur_old.as_ref())? != rec.expected_old_hash {
