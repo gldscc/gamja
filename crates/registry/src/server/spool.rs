@@ -15,6 +15,8 @@ pub(crate) struct StagedObject {
     pub intent_key: String,
     pub intent: crate::upload::Intent,
     pub intent_bytes: Vec<u8>,
+    pub sha256: Option<String>,
+    pub object_version: Option<String>,
 }
 
 pub(crate) enum StagedPayload {
@@ -208,15 +210,28 @@ struct StreamReader {
     rx: mpsc::Receiver<StreamMsg>,
     current: Bytes,
     done: bool,
+    hash: sha2::Sha256,
+    bytes_read: u64,
 }
 
 impl StreamReader {
     fn new(rx: mpsc::Receiver<StreamMsg>) -> Self {
+        use sha2::Digest;
         Self {
             rx,
             current: Bytes::new(),
             done: false,
+            hash: sha2::Sha256::new(),
+            bytes_read: 0,
         }
+    }
+
+    fn finish_hash(self) -> (String, u64) {
+        use sha2::Digest;
+        (
+            format!("sha256:{}", model::hex::encode(&self.hash.finalize())),
+            self.bytes_read,
+        )
     }
 }
 
@@ -251,14 +266,23 @@ impl io::Read for StreamReader {
         }
         let take = out.len().min(self.current.len());
         out[..take].copy_from_slice(&self.current[..take]);
+        use sha2::Digest;
+        self.hash.update(&out[..take]);
+        self.bytes_read = self.bytes_read.saturating_add(take as u64);
         let _ = self.current.split_to(take);
         Ok(take)
     }
 }
 
+struct StagedPutResult {
+    info: model::ObjectInfo,
+    sha256: String,
+    bytes_read: u64,
+}
+
 struct ActiveStream {
     tx: Option<mpsc::Sender<StreamMsg>>,
-    handle: JoinHandle<DomainResult<model::ObjectInfo>>,
+    handle: JoinHandle<DomainResult<StagedPutResult>>,
     staged: StagedObject,
 }
 
@@ -291,6 +315,8 @@ impl ActiveStream {
             intent_key,
             intent,
             intent_bytes,
+            sha256: None,
+            object_version: None,
         };
 
         if state.is_closed() {
@@ -333,13 +359,19 @@ impl ActiveStream {
             let _permit = permit;
             let _memory = memory;
             let mut reader = StreamReader::new(rx);
-            objects.put_object(
+            let info = objects.put_object(
                 dataset,
                 &object_key,
                 &mut reader,
                 ObjectCondition::Missing,
                 &[],
-            )
+            )?;
+            let (sha256, bytes_read) = reader.finish_hash();
+            Ok(StagedPutResult {
+                info,
+                sha256,
+                bytes_read,
+            })
         });
 
         Ok(Self {
@@ -402,7 +434,13 @@ impl ActiveStream {
         }
         let put_res = self.handle.await;
         match put_res {
-            Ok(Ok(info)) if info.size == expected_bytes => Ok(self.staged),
+            Ok(Ok(result))
+                if result.info.size == expected_bytes && result.bytes_read == expected_bytes =>
+            {
+                self.staged.sha256 = Some(result.sha256);
+                self.staged.object_version = Some(model::hex::encode(&result.info.version.0));
+                Ok(self.staged)
+            }
             Ok(Ok(_)) => {
                 cleanup_staged_intent(gateway, self.staged).await;
                 Err(Error::new(500, "UNKNOWN", "staged upload size mismatch"))

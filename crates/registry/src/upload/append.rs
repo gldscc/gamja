@@ -1,4 +1,5 @@
 use super::*;
+use sha2::Digest;
 
 pub(crate) fn append(
     state: &Arc<State>,
@@ -63,10 +64,6 @@ fn append_inline(
     };
     let intent_key = format!("intent/{:020}/{id}/{nonce}", value.expires);
     let intent_bytes = encoded(&intent)?;
-    let part = Part {
-        key: object_key.clone(),
-        bytes: byte_len,
-    };
     let mut next = value.clone();
     next.bytes += byte_len;
     next.parts += 1;
@@ -75,7 +72,6 @@ fn append_inline(
         next.phase = "finalizing".into();
     }
     let next_bytes = encoded(&next)?;
-    let part_bytes = encoded(&part)?;
     let mut reserved = false;
     {
         let _counter = state.lock_counter();
@@ -111,23 +107,49 @@ fn append_inline(
     if !reserved {
         return Err(Error::busy());
     }
-    let changes = [
-        change(key(id), Some(raw), Some(next_bytes)),
-        change(part_key(id, value.parts), None, Some(part_bytes)),
-        change(intent_key.clone(), Some(&intent_bytes), None),
-    ];
-    storage::preflight(&changes)?;
-    if let Err(error) = state.objects.put_object_bytes(
+    let uploaded = match state.objects.put_object_bytes(
         state.config.dataset,
         &object_key,
         bytes,
         ObjectCondition::Missing,
         &[],
     ) {
-        if !matches!(error, model::Error::OutcomeUnknown(_)) {
-            let _ = cleanup_intent(state, &intent_key, &intent, &intent_bytes);
+        Ok(info) => info,
+        Err(error) => {
+            if !matches!(error, model::Error::OutcomeUnknown(_)) {
+                let _ = cleanup_intent(state, &intent_key, &intent, &intent_bytes);
+            }
+            return Err(error.into());
         }
-        return Err(error.into());
+    };
+    if uploaded.size != byte_len {
+        let _ = cleanup_intent(state, &intent_key, &intent, &intent_bytes);
+        return Err(Error::new(500, "UNKNOWN", "uploaded part size mismatch"));
+    }
+    let part = Part {
+        key: object_key.clone(),
+        bytes: byte_len,
+        sha256: Some(format!(
+            "sha256:{}",
+            model::hex::encode(&sha2::Sha256::digest(bytes))
+        )),
+        object_version: Some(model::hex::encode(&uploaded.version.0)),
+    };
+    let part_bytes = match encoded(&part) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = cleanup_intent(state, &intent_key, &intent, &intent_bytes);
+            return Err(error);
+        }
+    };
+    let changes = [
+        change(key(id), Some(raw), Some(next_bytes)),
+        change(part_key(id, value.parts), None, Some(part_bytes)),
+        change(intent_key.clone(), Some(&intent_bytes), None),
+    ];
+    if let Err(error) = storage::preflight(&changes) {
+        let _ = cleanup_intent(state, &intent_key, &intent, &intent_bytes);
+        return Err(error);
     }
     match state.records.apply(&changes) {
         Ok(()) => Ok(next),
@@ -204,6 +226,8 @@ fn append_staged_object(
         let part = Part {
             key: obj.object_key.clone(),
             bytes: staged_bytes,
+            sha256: obj.sha256.clone(),
+            object_version: obj.object_version.clone(),
         };
         let mut next = value.clone();
         next.bytes += staged_bytes;
