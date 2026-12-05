@@ -5,13 +5,14 @@ mod ask_confirm;
 mod backend;
 mod config;
 mod dto;
+mod read_snapshot;
 mod server;
 mod service;
 mod subscriber;
 
 pub use backend::ControllerBackend;
 pub use config::AutopilotAppConfig;
-pub use service::AutopilotService;
+pub use service::{AskRequest, AutopilotService, SetModeRequest};
 
 use gateway_kit::{CliSpec, GatewayConfig, GatewayRuntime};
 use model::{Error, Result};

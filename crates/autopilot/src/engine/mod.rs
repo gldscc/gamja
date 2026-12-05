@@ -1,8 +1,11 @@
 //! AutopilotEngine orchestrating Plane 1 (Pure-Rust Decision AI) & Plane 2 (On-Demand LLM Pilot).
 
+mod ask;
 mod cards;
 mod runner;
 mod tier2_review;
+
+pub use ask::{AskExecutionPlan, CompletedAskExecution, PreparedAsk};
 
 use crate::{
     audit::AuditLog,
@@ -13,13 +16,13 @@ use crate::{
         DecisionPrescription, HourlyCircuitBreaker, RuleSet, VerificationOutcome,
     },
     playbooks::{ClusterBackend, EvidenceBundle},
-    policy::{ActionTier, ApprovalCardStatus, HumanApprovalCard, ToolRegistry},
-    provider::{LlmClient, ModelTier, ProviderError},
+    policy::{ApprovalCardStatus, HumanApprovalCard},
+    provider::{LlmClient, ProviderError},
     scrubber::{ScrubReport, scrub_json_value, scrub_outbound},
 };
-use runner::{build_grounded_native_context, build_native_fallback_answer};
 use serde::{Deserialize, Serialize};
 use std::{fmt, fmt::Write as _, path::Path, sync::Arc};
+use tier2_review::{CompletedTier2Reviews, Tier2ReviewPlan};
 
 /// Errors returned by [`AutopilotEngine`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +119,74 @@ pub enum TicketOutcome {
     },
 }
 
+/// Result of Phase 1 (`AutopilotEngine::prepare_ticket`).
+pub enum PreparedTicket {
+    /// Ticket completed without external LLM review (coalesced, maintenance, Tier-0/1, manual/offline).
+    Done(Box<TicketOutcome>),
+    /// Tier-2 card(s) issued and ready for unlocked Phase 2 Decision AI LLM review.
+    NeedsTier2Review(Box<PendingTicketReview>),
+}
+
+/// Owned Phase 2 plan for unlocked Tier-2 LLM review triggered by `handle_ticket`.
+pub struct PendingTicketReview {
+    incident_id: String,
+    eval: DecisionEvalResult,
+    scrub_report: ScrubReport,
+    review_plan: Tier2ReviewPlan,
+}
+
+impl PendingTicketReview {
+    /// Phase 2 (Unlocked Async I/O): run Decision AI Tier-2 LLM review calls without holding any lock.
+    pub async fn execute_review(self) -> CompletedTicketReview {
+        let completed_reviews = self.review_plan.execute().await;
+        CompletedTicketReview {
+            incident_id: self.incident_id,
+            eval: self.eval,
+            scrub_report: self.scrub_report,
+            completed_reviews,
+        }
+    }
+}
+
+/// Output of Phase 2 (`PendingTicketReview::execute_review`) ready for Phase 3 (`commit_ticket`).
+pub struct CompletedTicketReview {
+    incident_id: String,
+    eval: DecisionEvalResult,
+    scrub_report: ScrubReport,
+    completed_reviews: CompletedTier2Reviews,
+}
+
+/// Result of Phase 1 (`AutopilotEngine::prepare_decide`).
+pub enum PreparedDecide {
+    /// Decision evaluation completed without external LLM review.
+    Done(Box<DecisionEvalResult>),
+    /// Tier-2 card(s) issued and ready for unlocked Phase 2 Decision AI LLM review.
+    NeedsTier2Review(Box<PendingDecideReview>),
+}
+
+/// Owned Phase 2 plan for unlocked Tier-2 LLM review triggered by `decide_now`.
+pub struct PendingDecideReview {
+    eval: DecisionEvalResult,
+    review_plan: Tier2ReviewPlan,
+}
+
+impl PendingDecideReview {
+    /// Phase 2 (Unlocked Async I/O): run Decision AI Tier-2 LLM review calls without holding any lock.
+    pub async fn execute_review(self) -> CompletedDecideReview {
+        let completed_reviews = self.review_plan.execute().await;
+        CompletedDecideReview {
+            eval: self.eval,
+            completed_reviews,
+        }
+    }
+}
+
+/// Output of Phase 2 (`PendingDecideReview::execute_review`) ready for Phase 3 (`commit_decide`).
+pub struct CompletedDecideReview {
+    eval: DecisionEvalResult,
+    completed_reviews: CompletedTier2Reviews,
+}
+
 /// Outcome returned by [`AutopilotEngine::ask_operator`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperatorAnswer {
@@ -142,11 +213,11 @@ pub const MAX_RETAINED_CARDS: usize = 2_048;
 /// Core 2-plane AI Ops Harness runtime.
 ///
 /// - Plane 1 (`handle_ticket`, `ingest_ticket`, `decide_now`): pure-Rust deterministic Decision AI
-///   (`0` LLM calls, works offline with `api_key: None`).
+///   (`0` LLM calls for Tier-0/1, works offline with `api_key: None`).
 /// - Plane 2 (`ask_operator`): on-demand generative LLM Admin Pilot grounded with active
 ///   `DecisionPrescription`s & BLAKE3 audit context, with native prescription-feed fallback.
 pub struct AutopilotEngine {
-    pub(super) client: LlmClient,
+    pub(super) client: Arc<LlmClient>,
     coalescer: IncidentCoalescer,
     maintenance: MaintenanceConflictGuard,
     pub(super) decision: DecisionEngine,
@@ -166,7 +237,7 @@ impl AutopilotEngine {
         let coalesce_secs = config.coalesce_window_secs;
         let tier2_approval_mode = config.tier2_approval_mode;
         let hourly_cap = config.tier2_max_auto_approvals_per_hour;
-        let client = LlmClient::new(config)?;
+        let client = Arc::new(LlmClient::new(config)?);
         Ok(Self {
             client,
             coalescer: IncidentCoalescer::new(coalesce_secs),
@@ -185,6 +256,10 @@ impl AutopilotEngine {
         self.client.config()
     }
 
+    pub fn llm_client(&self) -> Arc<LlmClient> {
+        Arc::clone(&self.client)
+    }
+
     pub fn is_llm_enabled(&self) -> bool {
         self.client.is_enabled()
     }
@@ -195,6 +270,10 @@ impl AutopilotEngine {
 
     pub fn set_tier2_approval_mode(&mut self, mode: Tier2ApprovalMode) {
         self.tier2_approval_mode = mode;
+    }
+
+    pub fn circuit_breaker(&self) -> &HourlyCircuitBreaker {
+        &self.circuit_breaker
     }
 
     pub fn circuit_breaker_status(&self) -> CircuitBreakerStatus {
@@ -287,14 +366,12 @@ impl AutopilotEngine {
         });
     }
 
-    /// Process an incoming operational alert deterministically through Plane 1 Decision AI
-    /// (Coalescer -> Maintenance Guard -> Pre-Flight Playbook -> Feature Extraction -> Rule Engine
-    /// -> PolicyGate -> Tier-1 Exec/Verify/Rollback or Tier-2 Approval Card -> BLAKE3 Audit).
-    /// Makes ZERO LLM calls even when an LLM provider is configured.
-    pub async fn handle_ticket(
+    /// Phase 1 (Short Lock) for `handle_ticket`: coalesce, evaluate Plane 1 rules, and either
+    /// finish immediately or return a [`PendingTicketReview`] for unlocked Phase 2 LLM I/O.
+    pub async fn prepare_ticket(
         &mut self,
         alert: AlertEvent,
-    ) -> Result<TicketOutcome, AutopilotError> {
+    ) -> Result<PreparedTicket, AutopilotError> {
         let mut scrub_report = scrub_outbound(&alert.summary).report;
         let (_, details_report) = scrub_json_value(&alert.details);
         scrub_report.merge(&details_report);
@@ -316,42 +393,74 @@ impl AutopilotEngine {
             CoalescedDecisionOutcome::CoalescedDuplicate {
                 incident_id,
                 suppressed_duplicates,
-            } => Ok(TicketOutcome::CoalescedDuplicate {
-                incident_id,
-                suppressed_duplicates,
-            }),
+            } => Ok(PreparedTicket::Done(Box::new(
+                TicketOutcome::CoalescedDuplicate {
+                    incident_id,
+                    suppressed_duplicates,
+                },
+            ))),
             CoalescedDecisionOutcome::SuppressedByMaintenance {
                 incident_id,
                 marker_id,
                 kind,
                 ..
-            } => Ok(TicketOutcome::SuppressedByMaintenance {
-                incident_id,
-                marker_id,
-                kind,
-            }),
+            } => Ok(PreparedTicket::Done(Box::new(
+                TicketOutcome::SuppressedByMaintenance {
+                    incident_id,
+                    marker_id,
+                    kind,
+                },
+            ))),
             CoalescedDecisionOutcome::Evaluated {
                 incident_id,
                 mut eval,
             } => {
                 let review_now_ms = eval.prescription.created_at_ms;
-                self.process_tier2_reviews(&mut eval, review_now_ms).await;
+                if let Some(review_plan) = self.prepare_tier2_reviews(&mut eval, review_now_ms) {
+                    self.prune_cards();
+                    return Ok(PreparedTicket::NeedsTier2Review(Box::new(
+                        PendingTicketReview {
+                            incident_id,
+                            eval,
+                            scrub_report,
+                            review_plan,
+                        },
+                    )));
+                }
                 self.prune_cards();
-                let summary = format_prescription_summary(&eval.prescription);
-                Ok(TicketOutcome::Completed {
-                    incident_id,
-                    model_used: "native-decision-engine".to_owned(),
-                    escalated_to_deep: false,
-                    steps_taken: 0,
-                    step_cap_reached: false,
-                    summary,
-                    executed_tier1: eval.executed_tier1,
-                    blocked_cards: eval.blocked_cards,
-                    rejected_forbidden_tools: Vec::new(),
-                    evidence: eval.evidence,
-                    scrub_report,
-                    prescription: Some(Box::new(eval.prescription)),
-                })
+                Ok(PreparedTicket::Done(Box::new(
+                    build_completed_ticket_outcome(incident_id, eval, scrub_report),
+                )))
+            }
+        }
+    }
+
+    /// Phase 3 (Short Lock) for `handle_ticket`: re-validate mode/card/circuit-breaker and commit.
+    pub async fn commit_ticket(&mut self, completed: CompletedTicketReview) -> TicketOutcome {
+        let CompletedTicketReview {
+            incident_id,
+            mut eval,
+            scrub_report,
+            completed_reviews,
+        } = completed;
+        self.commit_tier2_reviews(&mut eval, completed_reviews)
+            .await;
+        build_completed_ticket_outcome(incident_id, eval, scrub_report)
+    }
+
+    /// Process an incoming operational alert deterministically through Plane 1 Decision AI
+    /// (Coalescer -> Maintenance Guard -> Pre-Flight Playbook -> Feature Extraction -> Rule Engine
+    /// -> PolicyGate -> Tier-1 Exec/Verify/Rollback or Tier-2 Approval Card -> BLAKE3 Audit).
+    /// Makes ZERO LLM calls for Tier-0/Tier-1 rules even when an LLM provider is configured.
+    pub async fn handle_ticket(
+        &mut self,
+        alert: AlertEvent,
+    ) -> Result<TicketOutcome, AutopilotError> {
+        match self.prepare_ticket(alert).await? {
+            PreparedTicket::Done(outcome) => Ok(*outcome),
+            PreparedTicket::NeedsTier2Review(pending) => {
+                let completed = (*pending).execute_review().await;
+                Ok(self.commit_ticket(completed).await)
             }
         }
     }
@@ -364,14 +473,12 @@ impl AutopilotEngine {
         self.handle_ticket(alert).await
     }
 
-    /// Immediately evaluate an alert via Plane 1 [`DecisionEngine`] (bypasses 60s coalescer dedup
-    /// for on-demand `POST /v1/autopilot/decide`, while still enforcing `MaintenanceConflictGuard`
-    /// and `PolicyGate`). Makes ZERO LLM calls for Tier-0/Tier-1 rules; runs Decision AI review
-    /// on newly emitted Tier-2 cards according to [`Tier2ApprovalMode`].
-    pub async fn decide_now(
+    /// Phase 1 (Short Lock) for `decide_now`: run Plane 1 rule evaluation and either finish
+    /// immediately or return a [`PendingDecideReview`] for unlocked Phase 2 LLM I/O.
+    pub async fn prepare_decide(
         &mut self,
         alert: AlertEvent,
-    ) -> Result<DecisionEvalResult, AutopilotError> {
+    ) -> Result<PreparedDecide, AutopilotError> {
         let incident_id = if alert.event_id.trim().is_empty() {
             format!("decide-{}", alert.timestamp_ms)
         } else {
@@ -391,94 +498,64 @@ impl AutopilotEngine {
                 next_card_seq: &mut self.next_card_seq,
             })
             .await;
-        self.process_tier2_reviews(&mut eval, review_now_ms).await;
+        if let Some(review_plan) = self.prepare_tier2_reviews(&mut eval, review_now_ms) {
+            self.prune_cards();
+            return Ok(PreparedDecide::NeedsTier2Review(Box::new(
+                PendingDecideReview { eval, review_plan },
+            )));
+        }
         self.prune_cards();
-        Ok(eval)
+        Ok(PreparedDecide::Done(Box::new(eval)))
     }
 
-    /// Plane 2: On-demand Admin Pilot Q&A grounded with active [`DecisionPrescription`]s,
-    /// pending [`HumanApprovalCard`]s, and BLAKE3 audit context.
-    ///
-    /// When LLM execution is disabled (`GAMJA_AI_API_KEY` unset), cleanly falls back to a
-    /// deterministic native prescription-feed summary (`model_used: "native-decision-fallback"`).
-    pub async fn ask_operator(
+    /// Phase 3 (Short Lock) for `decide_now`: re-validate mode/card/circuit-breaker and commit.
+    pub async fn commit_decide(&mut self, completed: CompletedDecideReview) -> DecisionEvalResult {
+        let CompletedDecideReview {
+            mut eval,
+            completed_reviews,
+        } = completed;
+        self.commit_tier2_reviews(&mut eval, completed_reviews)
+            .await;
+        eval
+    }
+
+    /// Immediately evaluate an alert via Plane 1 [`DecisionEngine`] (bypasses 60s coalescer dedup
+    /// for on-demand `POST /v1/autopilot/decide`, while still enforcing `MaintenanceConflictGuard`
+    /// and `PolicyGate`). Makes ZERO LLM calls for Tier-0/Tier-1 rules; runs Decision AI review
+    /// on newly emitted Tier-2 cards according to [`Tier2ApprovalMode`].
+    pub async fn decide_now(
         &mut self,
-        question: &str,
-        context: &str,
-        now_ms: u64,
-    ) -> Result<OperatorAnswer, AutopilotError> {
-        let q_out = scrub_outbound(question);
-        let c_out = scrub_outbound(context);
-        let mut scrub_report = q_out.report;
-        scrub_report.merge(&c_out.report);
-
-        let native_brief =
-            build_grounded_native_context(self.decision.prescriptions(), &self.cards, &self.audit);
-        let brief_out = scrub_outbound(&native_brief);
-        scrub_report.merge(&brief_out.report);
-
-        if !self.is_llm_enabled() {
-            self.audit.append(
-                now_ms,
-                "autopilot:native-decision-fallback",
-                ActionTier::Tier0ReadOnly,
-                "ask_operator",
-                "native_decision_fallback",
-            );
-            let pending = self.pending_cards();
-            let answer = build_native_fallback_answer(
-                &q_out.sanitized,
-                self.decision.prescriptions(),
-                &pending,
-                &self.audit,
-            );
-            return Ok(OperatorAnswer {
-                model_used: "native-decision-fallback".to_owned(),
-                escalated_to_deep: false,
-                steps_taken: 0,
-                step_cap_reached: false,
-                answer,
-                rejected_forbidden_tools: Vec::new(),
-                blocked_cards: Vec::new(),
-                scrub_report,
-            });
+        alert: AlertEvent,
+    ) -> Result<DecisionEvalResult, AutopilotError> {
+        match self.prepare_decide(alert).await? {
+            PreparedDecide::Done(eval) => Ok(*eval),
+            PreparedDecide::NeedsTier2Review(pending) => {
+                let completed = (*pending).execute_review().await;
+                Ok(self.commit_decide(completed).await)
+            }
         }
+    }
+}
 
-        let user_prompt = format!(
-            "Operator question: {}\nScrubbed cluster context: {}\n{}",
-            q_out.sanitized, c_out.sanitized, brief_out.sanitized
-        );
-        let system_prompt = concat!(
-            "You are Gamja Autopilot On-Demand Admin Pilot (Plane 2). ",
-            "Explain native DecisionPrescriptions, root causes, and BLAKE3 audit status concisely using ONLY Tier-0 metadata tools. ",
-            "Whenever a pending HumanApprovalCard exists, tell the operator the exact 'confirm <card_id>' command to approve it. ",
-            "Never request data-body reads."
-        );
-        let tools = ToolRegistry::tier0_only_definitions();
-        let loop_res = self
-            .run_llm_loop(runner::LlmLoopRequest {
-                incident_id: None,
-                system_prompt,
-                user_prompt: &user_prompt,
-                tools: &tools,
-                initial_tier: ModelTier::Fast,
-                readonly_only: true,
-                maintenance_active: false,
-                now_ms,
-            })
-            .await?;
-        scrub_report.merge(&loop_res.scrub_report);
-
-        Ok(OperatorAnswer {
-            model_used: loop_res.model_used,
-            escalated_to_deep: loop_res.escalated_to_deep,
-            steps_taken: loop_res.steps_taken,
-            step_cap_reached: loop_res.step_cap_reached,
-            answer: loop_res.final_text,
-            rejected_forbidden_tools: loop_res.rejected_forbidden_tools,
-            blocked_cards: loop_res.blocked_cards,
-            scrub_report,
-        })
+fn build_completed_ticket_outcome(
+    incident_id: String,
+    eval: DecisionEvalResult,
+    scrub_report: ScrubReport,
+) -> TicketOutcome {
+    let summary = format_prescription_summary(&eval.prescription);
+    TicketOutcome::Completed {
+        incident_id,
+        model_used: "native-decision-engine".to_owned(),
+        escalated_to_deep: false,
+        steps_taken: 0,
+        step_cap_reached: false,
+        summary,
+        executed_tier1: eval.executed_tier1,
+        blocked_cards: eval.blocked_cards,
+        rejected_forbidden_tools: Vec::new(),
+        evidence: eval.evidence,
+        scrub_report,
+        prescription: Some(Box::new(eval.prescription)),
     }
 }
 

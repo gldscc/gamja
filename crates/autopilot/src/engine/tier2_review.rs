@@ -1,4 +1,9 @@
 //! Decision AI Tier-2 OpenRouter JSON review, circuit-breaker gating, and safe fallbacks.
+//!
+//! Decomposed into 3-phase Snapshot-Release-Commit:
+//! - Phase 1 (`prepare_tier2_reviews`): short lock, build scrubbed review messages + clone `Arc<LlmClient>`.
+//! - Phase 2 (`Tier2ReviewPlan::execute`): unlocked async `complete_tier` LLM HTTP calls.
+//! - Phase 3 (`commit_tier2_reviews`): short lock, re-validate mode/card state/circuit breaker & apply.
 
 use super::AutopilotEngine;
 use crate::{
@@ -6,14 +11,15 @@ use crate::{
     config::Tier2ApprovalMode,
     decision::{
         DecisionEvalResult, DecisionPrescription, PrescriptionStatus, ReviewVerdict, Tier2AiReview,
-        Tier2EvidenceDossier, build_tier2_review_messages, parse_tier2_review_response,
+        build_tier2_review_messages, parse_tier2_review_response,
     },
-    policy::{ActionTier, HumanApprovalCard},
-    provider::ModelTier,
+    policy::{ActionTier, ApprovalCardStatus, HumanApprovalCard},
+    provider::{ChatMessage, LlmClient, ModelTier},
     scrubber::scrub_outbound,
 };
+use std::sync::Arc;
 
-struct ReviewContext {
+pub(super) struct ReviewContext {
     mode: Tier2ApprovalMode,
     model: String,
     actor: String,
@@ -27,22 +33,118 @@ struct ReviewFetchError {
     audit_detail: String,
 }
 
+struct Tier2ReviewJob {
+    card_index: usize,
+    card_id: String,
+    evidence_hash: String,
+    messages: Vec<ChatMessage>,
+}
+
+/// Owned Phase 2 plan for unlocked Tier-2 Decision AI LLM review calls.
+pub(super) struct Tier2ReviewPlan {
+    client: Arc<LlmClient>,
+    ctx: ReviewContext,
+    jobs: Vec<Tier2ReviewJob>,
+}
+
+struct CompletedCardReview {
+    card_index: usize,
+    card_id: String,
+    evidence_hash: String,
+    result: Result<Tier2AiReview, ReviewFetchError>,
+}
+
+/// Phase 2 output ready for Phase 3 re-validation and commit under a short engine lock.
+pub(super) struct CompletedTier2Reviews {
+    ctx: ReviewContext,
+    reviews: Vec<CompletedCardReview>,
+}
+
+impl Tier2ReviewPlan {
+    /// Phase 2 (Unlocked Async I/O): invoke `LlmClient::complete_tier` without holding any lock.
+    pub(super) async fn execute(self) -> CompletedTier2Reviews {
+        let mut reviews = Vec::with_capacity(self.jobs.len());
+        for job in self.jobs {
+            let result =
+                fetch_and_parse_review(&self.client, &job.messages, &job.evidence_hash, &self.ctx)
+                    .await;
+            reviews.push(CompletedCardReview {
+                card_index: job.card_index,
+                card_id: job.card_id,
+                evidence_hash: job.evidence_hash,
+                result,
+            });
+        }
+        CompletedTier2Reviews {
+            ctx: self.ctx,
+            reviews,
+        }
+    }
+}
+
+async fn fetch_and_parse_review(
+    client: &LlmClient,
+    messages: &[ChatMessage],
+    evidence_hash: &str,
+    ctx: &ReviewContext,
+) -> Result<Tier2AiReview, ReviewFetchError> {
+    let resp = client
+        .complete_tier(ModelTier::Deep, messages, true)
+        .await
+        .map_err(|err| {
+            let clean_err = scrub_outbound(&err.to_string()).sanitized;
+            ReviewFetchError {
+                reasoning: format!(
+                    "Decision AI review call failed ({clean_err}); awaiting human operator approval"
+                ),
+                fallback_reason: "llm_error",
+                audit_detail: format!(
+                    "evidence_hash={evidence_hash} reason=llm_error error={clean_err}"
+                ),
+            }
+        })?
+        .0;
+
+    let raw_content = resp
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|c| c.message.content)
+        .unwrap_or_default();
+
+    parse_tier2_review_response(
+        &raw_content,
+        &ctx.model,
+        &ctx.actor,
+        evidence_hash,
+        ctx.now_ms,
+    )
+    .map_err(|parse_err| {
+        let clean_err = scrub_outbound(&parse_err).sanitized;
+        ReviewFetchError {
+            reasoning: format!(
+                "Decision AI review JSON invalid ({clean_err}); awaiting human operator approval"
+            ),
+            fallback_reason: "invalid_json",
+            audit_detail: format!(
+                "evidence_hash={evidence_hash} reason=invalid_json error={clean_err}"
+            ),
+        }
+    })
+}
+
 impl AutopilotEngine {
-    /// Run Decision AI Tier-2 review on any newly emitted Tier-2 `HumanApprovalCard`s.
-    ///
-    /// - Never invoked for Tier-0 / Tier-1 rules (0ms / $0 steady-state overhead).
-    /// - Respects `ManualOnly`, `Advisory`, and `AutoApprove` (default).
-    /// - Safely falls back to `PendingApproval` on air-gapped configs, LLM/JSON errors,
-    ///   low confidence, `escalate_to_human`, or tripped `HourlyCircuitBreaker`.
-    pub(super) async fn process_tier2_reviews(
+    /// Phase 1 (Short Lock): inspect emitted Tier-2 cards, handle immediate air-gapped fallback,
+    /// or return an owned [`Tier2ReviewPlan`] for unlocked Phase 2 LLM I/O.
+    pub(super) fn prepare_tier2_reviews(
         &mut self,
         eval: &mut DecisionEvalResult,
         now_ms: u64,
-    ) {
+    ) -> Option<Tier2ReviewPlan> {
         if eval.blocked_cards.is_empty()
             || self.tier2_approval_mode == Tier2ApprovalMode::ManualOnly
         {
-            return;
+            return None;
         }
 
         let cfg = self.client.config().clone();
@@ -53,151 +155,167 @@ impl AutopilotEngine {
             min_confidence: cfg.tier2_auto_approve_min_confidence,
             now_ms,
         };
-        let rule_id = eval.prescription.rule_id.clone();
-        let title = eval.prescription.title.clone();
-
-        for card in &mut eval.blocked_cards {
-            self.review_single_card(card, &mut eval.prescription, &rule_id, &title, &ctx)
-                .await;
-        }
-    }
-
-    async fn review_single_card(
-        &mut self,
-        card: &mut HumanApprovalCard,
-        prescription: &mut DecisionPrescription,
-        rule_id: &str,
-        title: &str,
-        ctx: &ReviewContext,
-    ) {
-        let Some(dossier) = card.dossier.clone() else {
-            return;
-        };
 
         if !self.is_llm_enabled() {
             if ctx.mode == Tier2ApprovalMode::AutoApprove {
-                let fallback = make_fallback_review(
-                    &ctx.model,
-                    &ctx.actor,
-                    &dossier.evidence_hash,
-                    ctx.now_ms,
-                    "Decision AI LLM unconfigured (air-gapped); awaiting human operator approval",
-                    "llm_unconfigured",
-                );
-                let detail = format!(
-                    "evidence_hash={} reason=llm_unconfigured",
-                    dossier.evidence_hash
-                );
-                self.attach_review_and_audit(
-                    card,
-                    prescription,
-                    fallback,
-                    ctx,
-                    "fallback_pending_human",
-                    detail,
-                );
+                for card in &mut eval.blocked_cards {
+                    let Some(dossier) = card.dossier.as_ref() else {
+                        continue;
+                    };
+                    let evidence_hash = dossier.evidence_hash.clone();
+                    let fallback = make_fallback_review(
+                        &ctx.model,
+                        &ctx.actor,
+                        &evidence_hash,
+                        ctx.now_ms,
+                        "Decision AI LLM unconfigured (air-gapped); awaiting human operator approval",
+                        "llm_unconfigured",
+                    );
+                    let detail = format!("evidence_hash={evidence_hash} reason=llm_unconfigured");
+                    self.attach_review_and_audit(
+                        card,
+                        &mut eval.prescription,
+                        fallback,
+                        &ctx,
+                        "fallback_pending_human",
+                        detail,
+                    );
+                }
             }
-            return;
+            return None;
         }
 
-        let review = match self
-            .fetch_and_parse_review(card, rule_id, title, &dossier, ctx)
-            .await
-        {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                let fallback = make_fallback_review(
-                    &ctx.model,
-                    &ctx.actor,
-                    &dossier.evidence_hash,
-                    ctx.now_ms,
-                    &err.reasoning,
-                    err.fallback_reason,
-                );
-                self.attach_review_and_audit(
-                    card,
-                    prescription,
-                    fallback,
-                    ctx,
-                    "fallback_pending_human",
-                    err.audit_detail,
-                );
-                return;
-            }
-        };
-
-        if ctx.mode == Tier2ApprovalMode::Advisory {
-            let detail = format_review_audit_detail(&dossier.evidence_hash, &review, None);
-            self.attach_review_and_audit(
-                card,
-                prescription,
-                review,
-                ctx,
-                "advisory_review_attached",
-                detail,
-            );
-            return;
+        let rule_id = &eval.prescription.rule_id;
+        let title = &eval.prescription.title;
+        let mut jobs = Vec::with_capacity(eval.blocked_cards.len());
+        for (card_index, card) in eval.blocked_cards.iter().enumerate() {
+            let Some(dossier) = card.dossier.as_ref() else {
+                continue;
+            };
+            let messages = build_tier2_review_messages(&card.action, rule_id, title, dossier);
+            jobs.push(Tier2ReviewJob {
+                card_index,
+                card_id: card.card_id.clone(),
+                evidence_hash: dossier.evidence_hash.clone(),
+                messages,
+            });
+        }
+        if jobs.is_empty() {
+            return None;
         }
 
-        self.apply_review_verdict(card, prescription, review, &dossier.evidence_hash, ctx)
-            .await;
+        Some(Tier2ReviewPlan {
+            client: Arc::clone(&self.client),
+            ctx,
+            jobs,
+        })
     }
 
-    async fn fetch_and_parse_review(
-        &self,
-        card: &HumanApprovalCard,
-        rule_id: &str,
-        title: &str,
-        dossier: &Tier2EvidenceDossier,
-        ctx: &ReviewContext,
-    ) -> Result<Tier2AiReview, ReviewFetchError> {
-        let messages = build_tier2_review_messages(&card.action, rule_id, title, dossier);
-        let resp = self
-            .client
-            .complete_tier(ModelTier::Deep, &messages, true)
-            .await
-            .map_err(|err| {
-                let clean_err = scrub_outbound(&err.to_string()).sanitized;
-                ReviewFetchError {
-                    reasoning: format!(
-                        "Decision AI review call failed ({clean_err}); awaiting human operator approval"
-                    ),
-                    fallback_reason: "llm_error",
-                    audit_detail: format!(
-                        "evidence_hash={} reason=llm_error error={clean_err}",
-                        dossier.evidence_hash
-                    ),
+    /// Phase 3 (Short Lock): re-validate current `tier2_approval_mode`, pending card status,
+    /// and `HourlyCircuitBreaker`, then commit review outcomes and audit entries.
+    pub(super) async fn commit_tier2_reviews(
+        &mut self,
+        eval: &mut DecisionEvalResult,
+        completed: CompletedTier2Reviews,
+    ) {
+        let current_mode = self.tier2_approval_mode;
+        if current_mode == Tier2ApprovalMode::ManualOnly {
+            self.sync_eval_from_stored_state(eval);
+            self.prune_cards();
+            return;
+        }
+
+        let mut ctx = completed.ctx;
+        ctx.mode = current_mode;
+
+        for item in completed.reviews {
+            let Some(card) = eval.blocked_cards.get_mut(item.card_index) else {
+                continue;
+            };
+            // Re-validate card is still Pending (human operator may have decided it while LLM was in-flight).
+            if !self.is_card_still_pending(&item.card_id) {
+                if let Some(stored) = self.cards.iter().find(|c| c.card_id == item.card_id) {
+                    *card = stored.clone();
                 }
-            })?
-            .0;
-
-        let raw_content = resp
-            .choices
-            .into_iter()
-            .next()
-            .and_then(|c| c.message.content)
-            .unwrap_or_default();
-
-        parse_tier2_review_response(
-            &raw_content,
-            &ctx.model,
-            &ctx.actor,
-            &dossier.evidence_hash,
-            ctx.now_ms,
-        )
-        .map_err(|parse_err| {
-            let clean_err = scrub_outbound(&parse_err).sanitized;
-            ReviewFetchError {
-                reasoning: format!(
-                    "Decision AI review JSON invalid ({clean_err}); awaiting human operator approval"
-                ),
-                fallback_reason: "invalid_json",
-                audit_detail: format!(
-                    "evidence_hash={} reason=invalid_json error={clean_err}",
-                    dossier.evidence_hash
-                ),
+                self.sync_prescription_from_history(&mut eval.prescription);
+                continue;
             }
-        })
+
+            let review = match item.result {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    let fallback = make_fallback_review(
+                        &ctx.model,
+                        &ctx.actor,
+                        &item.evidence_hash,
+                        ctx.now_ms,
+                        &err.reasoning,
+                        err.fallback_reason,
+                    );
+                    self.attach_review_and_audit(
+                        card,
+                        &mut eval.prescription,
+                        fallback,
+                        &ctx,
+                        "fallback_pending_human",
+                        err.audit_detail,
+                    );
+                    continue;
+                }
+            };
+
+            if ctx.mode == Tier2ApprovalMode::Advisory {
+                let detail = format_review_audit_detail(&item.evidence_hash, &review, None);
+                self.attach_review_and_audit(
+                    card,
+                    &mut eval.prescription,
+                    review,
+                    &ctx,
+                    "advisory_review_attached",
+                    detail,
+                );
+                continue;
+            }
+
+            self.apply_review_verdict(
+                card,
+                &mut eval.prescription,
+                review,
+                &item.evidence_hash,
+                &ctx,
+            )
+            .await;
+        }
+
+        self.prune_cards();
+    }
+
+    fn is_card_still_pending(&self, card_id: &str) -> bool {
+        self.cards
+            .iter()
+            .any(|c| c.card_id == card_id && c.status == ApprovalCardStatus::Pending)
+    }
+
+    fn sync_eval_from_stored_state(&self, eval: &mut DecisionEvalResult) {
+        for card in &mut eval.blocked_cards {
+            if let Some(stored) = self.cards.iter().find(|c| c.card_id == card.card_id) {
+                *card = stored.clone();
+            }
+        }
+        self.sync_prescription_from_history(&mut eval.prescription);
+    }
+
+    fn sync_prescription_from_history(&self, prescription: &mut DecisionPrescription) {
+        if let Some(stored) = self
+            .decision
+            .prescriptions()
+            .iter()
+            .rev()
+            .find(|rx| rx.prescription_id == prescription.prescription_id)
+        {
+            prescription.status = stored.status;
+            prescription.ai_review = stored.ai_review.clone();
+        }
     }
 
     async fn apply_review_verdict(

@@ -277,6 +277,7 @@ async fn execute_confirm_directive(
             "60s confirmation window expired",
             now_ms,
         )?;
+        service.remove_card_window(&card.card_id);
         service.sync_after_card_decision(engine);
         let audit_seq = engine.audit_log().entries().last().map(|e| e.seq);
         return build_directive_response(
@@ -296,11 +297,13 @@ async fn execute_confirm_directive(
     if let Err(reason) = verify_tier2_policy_gate(&card.action) {
         return Err(Error::Conflict(reason.into()));
     }
+    let _restore_actor = service.actor_restore_guard(engine);
     service.set_backend_human_actor(actor_name);
     let exec = engine
         .approve_card(&card.card_id, actor_name, now_ms)
         .await?;
-    service.sync_backend_decision_ai_actor(engine);
+    drop(_restore_actor);
+    service.remove_card_window(&card.card_id);
     service.sync_after_card_decision(engine);
     let local_seq = engine.audit_log().entries().last().map(|e| e.seq);
     let ctrl_seq = exec
@@ -332,6 +335,7 @@ fn execute_reject_directive(
     now_ms: u64,
 ) -> Result<serde_json::Value> {
     let rejected = engine.reject_card(&card.card_id, actor_name, reason, now_ms)?;
+    service.remove_card_window(&card.card_id);
     service.sync_after_card_decision(engine);
     let audit_seq = engine.audit_log().entries().last().map(|e| e.seq);
     build_directive_response(
