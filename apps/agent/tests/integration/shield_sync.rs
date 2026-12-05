@@ -8,7 +8,7 @@
 use super::{base_cfg, sign_leaf};
 use contracts::{
     StateStore,
-    controller::{DiscoverReply, HeartbeatReply},
+    controller::{ControlDomainRevisions, DiscoverReply, HeartbeatReply},
     replication::ReplicaId,
     security_shield::{
         QuarantineTarget, QuarantinedPrincipal, SHIELD_STATE_NS, ShieldPolicy, ShieldStatusReply,
@@ -192,6 +192,10 @@ fn agent_controller_shield_sync_propagates_quarantine_policy_and_survives_outage
                         revision: rev,
                         server_time_ms: 1_700_000_000_000,
                         desired_state: None,
+                        domain_revisions: ControlDomainRevisions {
+                            shield: rev,
+                            ..Default::default()
+                        },
                     })
                     .unwrap(),
                 ),

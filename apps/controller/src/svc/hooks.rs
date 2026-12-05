@@ -11,12 +11,25 @@ use contracts::events::{
 use gateway_kit::{ShutdownSignal, SupervisedWorker};
 use hooks::{HookDispatcherConfig, HookEngine};
 use model::{Error, Result};
+use parking_lot::Mutex;
 use pki::now_ms;
-use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+const HOOKS_UNSYNCED_SENTINEL: u64 = u64::MAX;
 
 /// Thread-safe wrapper synchronizing `crates/hooks::HookEngine` with Raft-persisted hook configs & DLQ.
 pub struct ControllerHooks {
     engine: HookEngine,
+    last_synced_hooks_rev: AtomicU64,
+    sync_lock: Mutex<()>,
 }
 
 impl ControllerHooks {
@@ -34,10 +47,27 @@ impl ControllerHooks {
             ..HookDispatcherConfig::default()
         };
         let engine = HookEngine::new(cfg)?;
-        Ok(Self { engine })
+        Ok(Self {
+            engine,
+            last_synced_hooks_rev: AtomicU64::new(HOOKS_UNSYNCED_SENTINEL),
+            sync_lock: Mutex::new(()),
+        })
     }
 
     pub fn sync_from_store(&self, store: &ControllerStore) -> Result<()> {
+        let current_rev = store.raft_meta().domain_revisions.hooks;
+        if current_rev != HOOKS_UNSYNCED_SENTINEL
+            && self.last_synced_hooks_rev.load(Ordering::Acquire) == current_rev
+        {
+            return Ok(());
+        }
+        let _guard = self.sync_lock.lock();
+        let locked_rev = store.raft_meta().domain_revisions.hooks;
+        if locked_rev != HOOKS_UNSYNCED_SENTINEL
+            && self.last_synced_hooks_rev.load(Ordering::Acquire) == locked_rev
+        {
+            return Ok(());
+        }
         let stored = store.list_hooks_internal()?;
         let mut desired_ids = BTreeSet::new();
         for rec in &stored {
@@ -49,6 +79,8 @@ impl ControllerHooks {
                 let _ = self.engine.remove_hook(&existing.id);
             }
         }
+        self.last_synced_hooks_rev
+            .store(locked_rev, Ordering::Release);
         Ok(())
     }
 
@@ -249,6 +281,89 @@ impl OutboxDispatchDriver for ConsensusOutboxDriver {
     }
 }
 
+enum BatchDrainOutcome {
+    Completed { cursor: u64, full_batch: bool },
+    Halted,
+}
+
+async fn drain_outbox_batch<D: OutboxDispatchDriver>(
+    driver: &D,
+    signal: &ShutdownSignal,
+    cursor: u64,
+    batch: Vec<Arc<OutboxEventRecord>>,
+) -> BatchDrainOutcome {
+    let full_batch = batch.len() >= OUTBOX_DISPATCH_BATCH_LIMIT;
+    let mut last_succeeded_seq: Option<u64> = None;
+    let mut halted = false;
+
+    for record in batch {
+        if signal.is_stopped() || !driver.can_dispatch() {
+            halted = true;
+            break;
+        }
+        let seq = record.seq;
+        let dispatch_res = tokio::select! {
+            biased;
+            _ = signal.wait_shutdown_async() => {
+                halted = true;
+                break;
+            }
+            res = driver.dispatch_record(record) => res,
+        };
+        match dispatch_res {
+            Ok(()) => {
+                last_succeeded_seq = Some(seq);
+            }
+            Err(err) => {
+                model::log::warn(
+                    "gamja-controller",
+                    "outbox webhook dispatch failed; preserving cursor for retry",
+                    &[
+                        model::log::Field::u64("seq", seq),
+                        model::log::Field::u64("cursor", last_succeeded_seq.unwrap_or(cursor)),
+                        model::log::Field::display("error", &err),
+                    ],
+                );
+                halted = true;
+                break;
+            }
+        }
+    }
+
+    let Some(commit_seq) = last_succeeded_seq else {
+        return BatchDrainOutcome::Halted;
+    };
+    if signal.is_stopped() || !driver.can_dispatch() {
+        return BatchDrainOutcome::Halted;
+    }
+
+    let cursor_res = tokio::select! {
+        biased;
+        _ = signal.wait_shutdown_async() => return BatchDrainOutcome::Halted,
+        res = driver.advance_cursor(commit_seq) => res,
+    };
+    if let Err(err) = cursor_res {
+        model::log::warn(
+            "gamja-controller",
+            "failed to persist outbox_dispatch_cursor; will retry",
+            &[
+                model::log::Field::u64("seq", commit_seq),
+                model::log::Field::display("error", &err),
+            ],
+        );
+        return BatchDrainOutcome::Halted;
+    }
+
+    if halted {
+        BatchDrainOutcome::Halted
+    } else {
+        BatchDrainOutcome::Completed {
+            cursor: commit_seq,
+            full_batch,
+        }
+    }
+}
+
 async fn drain_outbox_catchup<D: OutboxDispatchDriver>(driver: &D, signal: &ShutdownSignal) {
     if signal.is_stopped() || !driver.can_dispatch() {
         return;
@@ -275,49 +390,17 @@ async fn drain_outbox_catchup<D: OutboxDispatchDriver>(driver: &D, signal: &Shut
         if batch.is_empty() {
             break;
         }
-        let batch_len = batch.len();
-        for record in batch {
-            if signal.is_stopped() || !driver.can_dispatch() {
-                return;
+        match drain_outbox_batch(driver, signal, cursor, batch).await {
+            BatchDrainOutcome::Completed {
+                cursor: next_cursor,
+                full_batch,
+            } => {
+                cursor = next_cursor;
+                if !full_batch {
+                    break;
+                }
             }
-            let seq = record.seq;
-            let dispatch_res = tokio::select! {
-                biased;
-                _ = signal.wait_shutdown_async() => return,
-                res = driver.dispatch_record(record) => res,
-            };
-            if let Err(err) = dispatch_res {
-                model::log::warn(
-                    "gamja-controller",
-                    "outbox webhook dispatch failed; preserving cursor for retry",
-                    &[
-                        model::log::Field::u64("seq", seq),
-                        model::log::Field::u64("cursor", cursor),
-                        model::log::Field::display("error", &err),
-                    ],
-                );
-                return;
-            }
-            let cursor_res = tokio::select! {
-                biased;
-                _ = signal.wait_shutdown_async() => return,
-                res = driver.advance_cursor(seq) => res,
-            };
-            if let Err(err) = cursor_res {
-                model::log::warn(
-                    "gamja-controller",
-                    "failed to persist outbox_dispatch_cursor; will retry",
-                    &[
-                        model::log::Field::u64("seq", seq),
-                        model::log::Field::display("error", &err),
-                    ],
-                );
-                return;
-            }
-            cursor = seq;
-        }
-        if batch_len < OUTBOX_DISPATCH_BATCH_LIMIT {
-            break;
+            BatchDrainOutcome::Halted => break,
         }
     }
 }
@@ -515,6 +598,7 @@ mod tests {
         leader: std::sync::atomic::AtomicBool,
         fail_on_seq: parking_lot::Mutex<Option<u64>>,
         dispatched: parking_lot::Mutex<Vec<u64>>,
+        cursor_commits: std::sync::atomic::AtomicUsize,
         notify: tokio::sync::Notify,
     }
 
@@ -526,6 +610,7 @@ mod tests {
                 leader: std::sync::atomic::AtomicBool::new(leader),
                 fail_on_seq: parking_lot::Mutex::new(None),
                 dispatched: parking_lot::Mutex::new(Vec::new()),
+                cursor_commits: std::sync::atomic::AtomicUsize::new(0),
                 notify: tokio::sync::Notify::new(),
             }
         }
@@ -537,6 +622,11 @@ mod tests {
 
         fn dispatched_seqs(&self) -> Vec<u64> {
             self.dispatched.lock().clone()
+        }
+
+        fn cursor_commit_count(&self) -> usize {
+            self.cursor_commits
+                .load(std::sync::atomic::Ordering::Acquire)
         }
     }
 
@@ -564,6 +654,8 @@ mod tests {
         }
 
         async fn advance_cursor(&self, seq: u64) -> Result<()> {
+            self.cursor_commits
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             let batch = self.store.stage_leader_batch(
                 self.term,
                 &ControllerCommand::SetOutboxDispatchCursor { seq },
@@ -769,5 +861,141 @@ mod tests {
 
         assert_eq!(driver.dispatched_seqs(), vec![3, 4, 5]);
         assert_eq!(reopened.outbox_dispatch_cursor(), 5);
+    }
+
+    #[test]
+    fn sync_from_store_skips_when_hooks_revision_unchanged_and_resyncs_on_bump() {
+        use crate::audit::AuditInput;
+        use contracts::{
+            controller::PeerRole,
+            events::{HookEventFilter, HookTargetPreset, HookUpsertRequest},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let gid = contracts::replication::ReplicaGroupId([5; 16]);
+        let rid = contracts::replication::ReplicaId([6; 16]);
+        let store = ControllerStore::open(dir.path(), gid, rid).unwrap();
+        store.set_allow_loopback_hooks(true);
+        let hooks = ControllerHooks::new_with_loopback(true).unwrap();
+
+        let audit = || AuditInput {
+            timestamp_ms: 100,
+            actor: "test".into(),
+            actor_role: PeerRole::CliAdmin,
+            action: "hook_upsert".into(),
+            target: "hook-a".into(),
+            confirmation_digest: None,
+            outcome: "ok".into(),
+            detail: "test".into(),
+        };
+
+        // Initial upsert bumps hooks revision to 1 and sync loads hook-a into engine.
+        commit_store_cmd(
+            &store,
+            &ControllerCommand::UpsertHook {
+                hook: Box::new(HookUpsertRequest {
+                    id: "hook-a".into(),
+                    name: "Hook A".into(),
+                    url: "http://127.0.0.1:9999/hook".into(),
+                    preset: HookTargetPreset::Webhook,
+                    secret: None,
+                    dedup_window_secs: 0,
+                    filter: HookEventFilter::default(),
+                    enabled: true,
+                }),
+                audit: Box::new(audit()),
+            },
+        );
+        assert_eq!(store.raft_meta().domain_revisions.hooks, 1);
+        hooks.sync_from_store(&store).unwrap();
+        assert_eq!(hooks.engine.list_hooks().len(), 1);
+
+        // Remove hook-a directly from in-memory engine to detect whether sync_from_store re-reads store.
+        hooks.engine.remove_hook("hook-a").unwrap();
+        assert!(hooks.engine.list_hooks().is_empty());
+
+        // Commit an unrelated outbox event: global revision advances, hooks revision stays 1.
+        let prev_global = store.raft_meta().revision;
+        let evt = make_test_outbox_event(1);
+        commit_store_cmd(
+            &store,
+            &ControllerCommand::RecordOutboxEvent {
+                event: Box::new(evt.event),
+                created_at_ms: 101,
+            },
+        );
+        assert!(store.raft_meta().revision > prev_global);
+        assert_eq!(store.raft_meta().domain_revisions.hooks, 1);
+
+        // sync_from_store MUST take O(1) fast path and skip store scan (engine remains empty).
+        hooks.sync_from_store(&store).unwrap();
+        assert!(hooks.engine.list_hooks().is_empty());
+
+        // Bump hooks revision via another hook upsert -> sync_from_store MUST re-sync from store.
+        commit_store_cmd(
+            &store,
+            &ControllerCommand::UpsertHook {
+                hook: Box::new(HookUpsertRequest {
+                    id: "hook-a".into(),
+                    name: "Hook A v2".into(),
+                    url: "http://127.0.0.1:9999/hook".into(),
+                    preset: HookTargetPreset::Webhook,
+                    secret: None,
+                    dedup_window_secs: 0,
+                    filter: HookEventFilter::default(),
+                    enabled: true,
+                }),
+                audit: Box::new(audit()),
+            },
+        );
+        assert_eq!(store.raft_meta().domain_revisions.hooks, 2);
+        hooks.sync_from_store(&store).unwrap();
+        assert_eq!(hooks.engine.list_hooks().len(), 1);
+        assert_eq!(hooks.engine.list_hooks()[0].name, "Hook A v2");
+    }
+
+    #[tokio::test]
+    async fn drain_outbox_batch_commits_cursor_once_per_batch_and_stops_before_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let gid = contracts::replication::ReplicaGroupId([7; 16]);
+        let rid = contracts::replication::ReplicaId([8; 16]);
+        let store = Arc::new(ControllerStore::open(dir.path(), gid, rid).unwrap());
+        for i in 1..=10u64 {
+            let rec = make_test_outbox_event(i);
+            commit_store_cmd(
+                &store,
+                &ControllerCommand::RecordOutboxEvent {
+                    event: Box::new(rec.event),
+                    created_at_ms: i,
+                },
+            );
+        }
+
+        // 1. All 10 events succeed -> cursor persisted ONCE for the entire batch (not 10 times).
+        let driver = StoreBackedDriver::new(Arc::clone(&store), true);
+        let signal = ShutdownSignal::new();
+        drain_outbox_catchup(&driver, &signal).await;
+        assert_eq!(driver.dispatched_seqs(), (1..=10).collect::<Vec<_>>());
+        assert_eq!(store.outbox_dispatch_cursor(), 10);
+        assert_eq!(driver.cursor_commit_count(), 1);
+
+        // 2. Append 5 more events (11..=15) and inject failure on seq=13 -> dispatches [11, 12],
+        //    stops immediately before 14 & 15, and commits cursor ONCE at 12.
+        for i in 11..=15u64 {
+            let rec = make_test_outbox_event(i);
+            commit_store_cmd(
+                &store,
+                &ControllerCommand::RecordOutboxEvent {
+                    event: Box::new(rec.event),
+                    created_at_ms: i,
+                },
+            );
+        }
+        let driver2 = StoreBackedDriver::new(Arc::clone(&store), true);
+        *driver2.fail_on_seq.lock() = Some(13);
+        drain_outbox_catchup(&driver2, &signal).await;
+        assert_eq!(driver2.dispatched_seqs(), vec![11, 12]);
+        assert_eq!(store.outbox_dispatch_cursor(), 12);
+        assert_eq!(driver2.cursor_commit_count(), 1);
     }
 }

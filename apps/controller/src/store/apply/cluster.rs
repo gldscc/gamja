@@ -16,6 +16,7 @@ pub(super) fn apply_upsert_replica_group(
 ) -> ApplyResult {
     REPLICA_GROUPS_TABLE.put(tx, record.group_id.as_bytes().as_slice(), &record)?;
     meta.revision = meta.revision.saturating_add(1);
+    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
     let delta = SnapshotDelta {
         topology: TopologySnapshotDelta {
             replica_groups: vec![record],
@@ -52,6 +53,7 @@ pub(super) fn apply_register_owner(
         audit,
     )?;
     meta.revision = meta.revision.saturating_add(1);
+    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
     Ok((
         ApplyOutcome::Ok {
             revision: meta.revision,
@@ -101,6 +103,7 @@ pub(super) fn apply_create_placement(
         audit,
     )?;
     meta.revision = meta.revision.saturating_add(1);
+    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
     let delta = SnapshotDelta {
         topology: TopologySnapshotDelta {
             placements: vec![(key, placement)],

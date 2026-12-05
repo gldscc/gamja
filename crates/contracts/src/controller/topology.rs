@@ -222,6 +222,19 @@ impl HeartbeatRequest {
     }
 }
 
+/// Domain-scoped monotonic revision counters advertised in [`HeartbeatReply`] so agents
+/// and control-plane workers only re-sync domains whose state actually changed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ControlDomainRevisions {
+    pub topology: u64,
+    pub limits: u64,
+    pub policy: u64,
+    pub quota: u64,
+    pub shield: u64,
+    pub hooks: u64,
+}
+
 /// Controller acknowledgment returned to `POST /v1/ctrl/heartbeat`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -230,6 +243,8 @@ pub struct HeartbeatReply {
     pub server_time_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_state: Option<NodeState>,
+    #[serde(default)]
+    pub domain_revisions: ControlDomainRevisions,
 }
 
 /// Health and replication progress of one controller replica in the quorum ensemble.

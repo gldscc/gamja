@@ -33,6 +33,7 @@ pub(super) fn apply_upsert_hook(
         },
         ..SnapshotDelta::default()
     };
+    meta.domain_revisions.hooks = meta.domain_revisions.hooks.saturating_add(1);
     finish_audited_op(tx, meta, audit, delta)
 }
 
@@ -53,6 +54,7 @@ pub(super) fn apply_delete_hook(
         },
         ..SnapshotDelta::default()
     };
+    meta.domain_revisions.hooks = meta.domain_revisions.hooks.saturating_add(1);
     finish_audited_op(tx, meta, audit, delta)
 }
 
@@ -141,6 +143,7 @@ pub(super) fn apply_upsert_tenant_quota(
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
 
+    meta.domain_revisions.quota = meta.domain_revisions.quota.saturating_add(1);
     finish_audited_op(tx, meta, audit, delta)
 }
 

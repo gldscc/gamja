@@ -53,6 +53,7 @@ fn finalize_shield_tx(
         audit,
     )?;
     meta.revision = next_rev;
+    meta.domain_revisions.shield = meta.domain_revisions.shield.saturating_add(1);
     Ok((
         ApplyOutcome::Ok {
             revision: meta.revision,

@@ -14,7 +14,6 @@ use contracts::{
 use model::{Error, Result};
 use std::{
     sync::{Arc, mpsc},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -171,15 +170,26 @@ impl ConsensusEngine {
             engine: self,
             armed: true,
         };
+        let mut flushed_in_turn = false;
         loop {
+            let now = Instant::now();
             let should_linger = {
-                let q = self.propose_queue.lock();
-                q.pending.len() == 1 && !self.shutdown_signal.is_stopped()
+                let mut q = self.propose_queue.lock();
+                if q.pending.is_empty() {
+                    q.flushing = false;
+                    guard.armed = false;
+                    return;
+                }
+                if flushed_in_turn {
+                    // Another caller arrived while the previous flush was in-flight.
+                    q.last_multi_batch_at = Some(now);
+                }
+                !self.shutdown_signal.is_stopped() && q.should_linger(now, flushed_in_turn)
             };
             if should_linger {
-                // Short sync coalesce linger window inside Raft group-commit flusher.
-                #[allow(clippy::disallowed_methods)]
-                thread::sleep(GROUP_COMMIT_COALESCE_WINDOW);
+                let _ = self
+                    .shutdown_signal
+                    .wait_timeout(GROUP_COMMIT_COALESCE_WINDOW);
             }
 
             let batch_items: Vec<PendingProposal> = {
@@ -190,6 +200,9 @@ impl ConsensusEngine {
                     return;
                 }
                 let take = q.pending.len().min(MAX_GROUP_COMMIT_COMMANDS);
+                if take > 1 {
+                    q.last_multi_batch_at = Some(Instant::now());
+                }
                 q.pending.drain(..take).collect()
             };
 
@@ -219,6 +232,7 @@ impl ConsensusEngine {
             };
 
             deliver_proposal_outcomes(single, waiters, result);
+            flushed_in_turn = true;
         }
     }
 

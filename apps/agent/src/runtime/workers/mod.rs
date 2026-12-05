@@ -1,3 +1,9 @@
+mod control_sync;
+
+use self::control_sync::{
+    ControlSyncInit, ControlSyncLoopContext, ControlSyncMailbox, LiveControlSyncBackend,
+    control_sync_loop, sync_placement_policy, sync_runtime_limits,
+};
 use super::{
     admin::AgentAdminService,
     maintenance::ActiveMaintenanceTracker,
@@ -15,9 +21,11 @@ use crate::{
     },
 };
 use contracts::{
-    agent::{AgentAdmin, MaintenanceKind, OnlineGcRequest},
+    agent::{AgentAdmin, MaintenanceKind, NodeState, OnlineGcRequest},
     containers::{Directory, Kind as ContainerKind},
-    controller::{DiscoverRequest, WatchTopologyDeltaRequest},
+    controller::{
+        ControlDomainRevisions, DiscoverRequest, HeartbeatReply, WatchTopologyDeltaRequest,
+    },
 };
 use gateway_kit::{ShutdownSignal, TaskSupervisor};
 use model::{DatasetId, Result};
@@ -128,153 +136,63 @@ pub(super) fn epoch_watch_loop(
     }
 }
 
-struct HeartbeatSyncState {
-    last_limits_revision: u64,
-    last_policy_revision: u64,
-    last_quota_revision: u64,
-    quota_synced_once: bool,
-    last_shield_revision: u64,
-    shield_synced_once: bool,
+trait HeartbeatClient: Send + 'static {
+    fn send_heartbeat(&self, signal: &ShutdownSignal) -> Option<HeartbeatReply>;
+    fn apply_desired_state(&self, desired: NodeState);
 }
 
-struct HeartbeatLoopContext {
+struct LiveHeartbeatClient {
     controller: ControllerClient,
     admin: Arc<AgentAdminService>,
     tree_state: Arc<TreeSyncState>,
-    quota: Arc<AgentQuotaRuntime>,
-    shield: Arc<AgentShieldRuntime>,
-    interval: Duration,
-    initial_quota_synced: bool,
-    initial_shield_synced: bool,
 }
 
-fn heartbeat_loop(ctx: HeartbeatLoopContext, signal: ShutdownSignal) {
-    let mut last_revision = 0u64;
-    let mut sync_state = HeartbeatSyncState {
-        last_limits_revision: 0,
-        last_policy_revision: 0,
-        last_quota_revision: 0,
-        quota_synced_once: ctx.initial_quota_synced,
-        last_shield_revision: 0,
-        shield_synced_once: ctx.initial_shield_synced,
-    };
-    while signal.wait_interval(ctx.interval) {
-        if let Ok(reply) = ctx.controller.discover(&DiscoverRequest {
-            since_revision: last_revision,
-            wait_timeout_ms: 0,
-        }) && (reply.revision > last_revision || ctx.tree_state.live_node_count() == 0)
-        {
-            last_revision = reply.revision;
-            ctx.tree_state.sync_from_agents(&reply.agents);
-        }
-
-        if signal.is_stopped() {
-            break;
-        }
-        if let Ok(status) = ctx.admin.status() {
-            let req = ctx.admin.build_heartbeat_request(status);
-            match ctx.tree_state.select_heartbeat_target() {
-                HeartbeatTarget::DirectController => {
-                    sync_heartbeat_reply(&ctx, &req, &mut sync_state);
+impl HeartbeatClient for LiveHeartbeatClient {
+    fn send_heartbeat(&self, signal: &ShutdownSignal) -> Option<HeartbeatReply> {
+        let status = self.admin.status().ok()?;
+        let req = self.admin.build_heartbeat_request(status);
+        match self.tree_state.select_heartbeat_target() {
+            HeartbeatTarget::DirectController => {}
+            HeartbeatTarget::TreeParent { node_id, rpc_addr }
+            | HeartbeatTarget::FallbackParent { node_id, rpc_addr } => {
+                if !probe_parent_reachable(&rpc_addr) {
+                    self.tree_state.mark_parent_failed(&node_id);
                 }
-                HeartbeatTarget::TreeParent { node_id, rpc_addr } => {
-                    if !probe_parent_reachable(&rpc_addr) {
-                        ctx.tree_state.mark_parent_failed(&node_id);
-                    }
-                    if signal.is_stopped() {
-                        break;
-                    }
-                    sync_heartbeat_reply(&ctx, &req, &mut sync_state);
-                }
-                HeartbeatTarget::FallbackParent { node_id, rpc_addr } => {
-                    if !probe_parent_reachable(&rpc_addr) {
-                        ctx.tree_state.mark_parent_failed(&node_id);
-                    }
-                    if signal.is_stopped() {
-                        break;
-                    }
-                    sync_heartbeat_reply(&ctx, &req, &mut sync_state);
+                if signal.is_stopped() {
+                    return None;
                 }
             }
         }
+        self.controller.heartbeat(&req).ok()
+    }
+
+    fn apply_desired_state(&self, desired: NodeState) {
+        self.admin.sync_desired_state(desired);
     }
 }
 
-fn sync_heartbeat_reply(
-    ctx: &HeartbeatLoopContext,
-    req: &contracts::controller::HeartbeatRequest,
-    state: &mut HeartbeatSyncState,
-) {
-    let Ok(reply) = ctx.controller.heartbeat(req) else {
-        return;
-    };
-    if let Some(desired) = reply.desired_state {
-        ctx.admin.sync_desired_state(desired);
-    }
-    if reply.revision > state.last_limits_revision
-        && let Ok(limits) = ctx.controller.get_runtime_limits()
-    {
-        state.last_limits_revision = reply.revision;
-        let scrub_limit = limits
-            .scrub_iops_limits
-            .iter()
-            .find(|r| r.target_node_id == ctx.admin.node_id())
-            .map(|r| r.iops_limit);
-        ctx.admin.set_scrub_iops_limit(scrub_limit);
-
-        let throttle_mbps =
-            resolve_rebalance_throttle_mbps(&limits.rebalance_throttles, ctx.admin.node_id());
-        ctx.admin.set_rebalance_throttle_mbps(throttle_mbps);
-    }
-    if reply.revision > state.last_policy_revision
-        && sync_placement_policy(&ctx.controller, &ctx.admin)
-    {
-        state.last_policy_revision = reply.revision;
-    }
-    if (reply.revision > state.last_quota_revision || !state.quota_synced_once)
-        && ctx.quota.sync_from_controller(&ctx.controller)
-    {
-        state.last_quota_revision = reply.revision;
-        state.quota_synced_once = true;
-    }
-    if (reply.revision > state.last_shield_revision || !state.shield_synced_once)
-        && ctx.shield.sync_from_controller(&ctx.controller)
-    {
-        state.last_shield_revision = reply.revision;
-        state.shield_synced_once = true;
-    }
+struct HeartbeatLoopContext<C: HeartbeatClient> {
+    client: C,
+    mailbox: Arc<ControlSyncMailbox>,
+    sync_signal: ShutdownSignal,
+    interval: Duration,
 }
 
-fn resolve_rebalance_throttle_mbps(
-    throttles: &[transport::control::RebalanceThrottleRecord],
-    node_id: &str,
-) -> Option<u32> {
-    throttles
-        .iter()
-        .find(|r| r.target == node_id)
-        .or_else(|| throttles.iter().find(|r| r.target == "cluster"))
-        .map(|r| r.mbps)
-}
-
-fn sync_placement_policy(controller: &ControllerClient, admin: &AgentAdminService) -> bool {
-    let Ok(record) = controller.get_placement_policy(Some("default")) else {
-        return false;
-    };
-    match replication::placement_policy_from_record(&record) {
-        Ok(policy) => {
-            admin.set_placement_policy(policy);
-            true
+/// Pure-liveness heartbeat loop: sends heartbeats, applies in-memory `desired_state`,
+/// and publishes domain revisions to `ControlSyncMailbox` without ever blocking on sync RPCs.
+fn heartbeat_loop<C: HeartbeatClient>(ctx: HeartbeatLoopContext<C>, signal: ShutdownSignal) {
+    while signal.wait_interval(ctx.interval) {
+        if signal.is_stopped() {
+            break;
         }
-        Err(err) => {
-            model::log::warn(
-                "gamja-agent",
-                "ignoring invalid controller placement policy record; preserving last-known-good",
-                &[
-                    model::log::Field::str("policy_id", &record.policy_id),
-                    model::log::Field::display("error", &err),
-                ],
-            );
-            false
+        let Some(reply) = ctx.client.send_heartbeat(&signal) else {
+            continue;
+        };
+        if let Some(desired) = reply.desired_state {
+            ctx.client.apply_desired_state(desired);
+        }
+        if ctx.mailbox.publish(reply.domain_revisions) {
+            ctx.sync_signal.wake();
         }
     }
 }
@@ -413,21 +331,39 @@ pub(super) fn spawn_controller_loops(ctx: ControllerLoopContext<'_>) -> Result<(
     let hb_quota = ctx.quota.clone();
     let hb_shield = ctx.shield.clone();
     let interval = Duration::from_millis(ctx.config.network.heartbeat_interval_ms);
-    if let Ok(reply) = ctx.controller.discover(&DiscoverRequest {
-        since_revision: 0,
-        wait_timeout_ms: 0,
-    }) {
-        hb_tree.sync_from_agents(&reply.agents);
-    }
-    if let Ok(status) = hb_admin.status() {
+
+    let (initial_topology_synced, initial_discover_revision) =
+        match ctx.controller.discover(&DiscoverRequest {
+            since_revision: 0,
+            wait_timeout_ms: 0,
+        }) {
+            Ok(reply) => {
+                hb_tree.sync_from_agents(&reply.agents);
+                (true, reply.revision)
+            }
+            Err(_) => (false, 0),
+        };
+    let initial_revs = if let Ok(status) = hb_admin.status() {
         let req = hb_admin.build_heartbeat_request(status);
-        let _ = ctx.controller.heartbeat(&req);
-    }
+        match ctx.controller.heartbeat(&req) {
+            Ok(reply) => {
+                if let Some(desired) = reply.desired_state {
+                    hb_admin.sync_desired_state(desired);
+                }
+                reply.domain_revisions
+            }
+            Err(_) => ControlDomainRevisions::default(),
+        }
+    } else {
+        ControlDomainRevisions::default()
+    };
     let initial_quota_synced = hb_quota.sync_from_controller(&ctx.controller);
     let initial_shield_synced = hb_shield.sync_from_controller(&ctx.controller);
-    let _ = sync_placement_policy(&ctx.controller, &hb_admin);
+    let initial_policy_synced = sync_placement_policy(&ctx.controller, &hb_admin);
+    let initial_limits_synced = sync_runtime_limits(&ctx.controller, &hb_admin);
     let _ = ctx.ilm.sync_from_controller(&ctx.controller);
     let _ = ctx.snapshot_scheduler.sync_from_controller(&ctx.controller);
+
     let epoch_ctrl = ctx.controller.clone();
     let epoch_admin = ctx.admin.clone();
     let epoch_tree = ctx.tree_state.clone();
@@ -454,15 +390,77 @@ pub(super) fn spawn_controller_loops(ctx: ControllerLoopContext<'_>) -> Result<(
             Ok(())
         })?;
     }
+
+    let sync_init = ControlSyncInit {
+        topology: initial_topology_synced,
+        limits: initial_limits_synced,
+        policy: initial_policy_synced,
+        quota: initial_quota_synced,
+        shield: initial_shield_synced,
+    };
+    let initial_applied = ControlDomainRevisions {
+        topology: if initial_topology_synced {
+            initial_revs.topology
+        } else {
+            0
+        },
+        limits: if initial_limits_synced {
+            initial_revs.limits
+        } else {
+            0
+        },
+        policy: if initial_policy_synced {
+            initial_revs.policy
+        } else {
+            0
+        },
+        quota: if initial_quota_synced {
+            initial_revs.quota
+        } else {
+            0
+        },
+        shield: if initial_shield_synced {
+            initial_revs.shield
+        } else {
+            0
+        },
+        hooks: 0,
+    };
+    let mailbox = Arc::new(ControlSyncMailbox::new(initial_revs, sync_init));
+    let sync_signal = ShutdownSignal::new();
+
+    let sync_ctx = ControlSyncLoopContext {
+        backend: LiveControlSyncBackend {
+            controller: ctx.controller.clone(),
+            admin: hb_admin.clone(),
+            tree_state: hb_tree.clone(),
+            quota: hb_quota,
+            shield: hb_shield,
+            last_discover_revision: initial_discover_revision,
+        },
+        mailbox: Arc::clone(&mailbox),
+        initial_applied,
+        retry_interval: interval,
+        fallback_interval: interval.max(Duration::from_secs(5)),
+    };
+    ctx.workers.spawn_with_signal(
+        "gamja-agent-ctrl-sync",
+        sync_signal.clone(),
+        move |signal| {
+            control_sync_loop(sync_ctx, signal);
+            Ok(())
+        },
+    )?;
+
     let hb_ctx = HeartbeatLoopContext {
-        controller: ctx.controller,
-        admin: hb_admin,
-        tree_state: hb_tree,
-        quota: hb_quota,
-        shield: hb_shield,
+        client: LiveHeartbeatClient {
+            controller: ctx.controller,
+            admin: hb_admin,
+            tree_state: hb_tree,
+        },
+        mailbox,
+        sync_signal,
         interval,
-        initial_quota_synced,
-        initial_shield_synced,
     };
     ctx.workers
         .spawn_with_signal("gamja-agent-hb", ctx.heartbeat_wake, move |signal| {
@@ -470,35 +468,4 @@ pub(super) fn spawn_controller_loops(ctx: ControllerLoopContext<'_>) -> Result<(
             Ok(())
         })?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::resolve_rebalance_throttle_mbps;
-    use transport::control::RebalanceThrottleRecord;
-
-    #[test]
-    fn resolve_rebalance_throttle_prefers_node_over_cluster_fallback() {
-        let records = vec![
-            RebalanceThrottleRecord {
-                target: "cluster".to_owned(),
-                mbps: 50,
-                updated_at_ms: 1,
-            },
-            RebalanceThrottleRecord {
-                target: "node-a".to_owned(),
-                mbps: 12,
-                updated_at_ms: 2,
-            },
-        ];
-        assert_eq!(
-            resolve_rebalance_throttle_mbps(&records, "node-a"),
-            Some(12)
-        );
-        assert_eq!(
-            resolve_rebalance_throttle_mbps(&records, "node-b"),
-            Some(50)
-        );
-        assert_eq!(resolve_rebalance_throttle_mbps(&[], "node-a"), None);
-    }
 }

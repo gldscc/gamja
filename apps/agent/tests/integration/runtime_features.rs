@@ -1174,6 +1174,7 @@ fn agent_controller_console_gateway_3way_ssot_mtls_e2e() -> Result<()> {
                         revision: 1,
                         server_time_ms: 1_700_000_000_000,
                         desired_state: None,
+                        domain_revisions: contracts::controller::ControlDomainRevisions::default(),
                     })
                     .unwrap(),
                 ),

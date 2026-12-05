@@ -2,7 +2,7 @@ use crate::audit::AuditInput;
 use contracts::{
     SecretString,
     agent::NodeState,
-    controller::AuditEntry,
+    controller::{AuditEntry, ControlDomainRevisions},
     events::mask_secret,
     ops::{
         ExternalAuthConfig, ExternalAuthRuntimeConfig, ExternalAuthUpsertReq,
@@ -247,6 +247,8 @@ pub struct RaftMeta {
     pub outbox_head_seq: u64,
     #[serde(default)]
     pub outbox_dispatch_cursor: u64,
+    #[serde(default)]
+    pub domain_revisions: ControlDomainRevisions,
 }
 
 impl Default for RaftMeta {
@@ -265,6 +267,7 @@ impl Default for RaftMeta {
             cluster_epoch: default_cluster_epoch(),
             outbox_head_seq: 0,
             outbox_dispatch_cursor: 0,
+            domain_revisions: ControlDomainRevisions::default(),
         }
     }
 }

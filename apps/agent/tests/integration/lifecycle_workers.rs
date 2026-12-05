@@ -5,7 +5,7 @@
 use super::{base_cfg, env_cfg, sign_leaf};
 use contracts::{
     ObjectService,
-    controller::{DiscoverReply, HeartbeatReply},
+    controller::{ControlDomainRevisions, DiscoverReply, HeartbeatReply},
     object_meta::{self, ObjectMeta, S3_METADATA_VERSION},
     ops::{IlmAction, IlmPolicy, IlmRule, QuotaRule, SnapshotSchedule, TenantQuota},
     replication::ReplicaId,
@@ -655,6 +655,7 @@ fn live_controller_mtls_background_ilm_and_snapshot_workers_and_outage_resilienc
                         revision: rev,
                         server_time_ms: now * 1000,
                         desired_state: None,
+                        domain_revisions: ControlDomainRevisions::default(),
                     })
                     .unwrap(),
                 ),
