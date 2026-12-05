@@ -211,6 +211,17 @@ impl StateStore for StateClient {
         }
     }
 
+    fn load_batch(&self, keys: &[&str]) -> Result<Vec<Option<StateValue>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(MAX_STATE_BATCH) {
+            out.extend(self.read_inline_batch(chunk)?);
+        }
+        Ok(out)
+    }
+
     fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()> {
         visit(&|key| {
             let mut batch = self.read_inline_batch(&[key])?;
@@ -252,5 +263,151 @@ impl StateStore for StateClient {
             .connection
             .post_bytes(state_wire::PATH, &body, Some(len))?;
         self.connection.decode(response, |_| Ok(()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AgentEndpoint, AgentPool, AgentPoolConfig, MultiplexServices, ServerConfig, StateServices,
+        start_multiplex,
+    };
+    use contracts::replication::ReplicaId;
+    use parking_lot::Mutex;
+    use std::{
+        collections::BTreeMap,
+        net::{Ipv4Addr, SocketAddr},
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    const TEST_TOKEN: &str = "state-load-batch-chunk-test-token";
+
+    #[derive(Default)]
+    struct CountingBatchState {
+        rows: Mutex<BTreeMap<String, Vec<u8>>>,
+        load_calls: AtomicUsize,
+        read_inline_sizes: Mutex<Vec<usize>>,
+    }
+
+    impl CountingBatchState {
+        fn reset_counts(&self) {
+            self.load_calls.store(0, Ordering::SeqCst);
+            self.read_inline_sizes.lock().clear();
+        }
+    }
+
+    impl StateStore for CountingBatchState {
+        fn load(&self, key: &str) -> Result<Option<StateValue>> {
+            self.load_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.rows.lock().get(key).cloned().map(Bytes::from))
+        }
+
+        fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()> {
+            let count = AtomicUsize::new(0);
+            visit(&|key| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(self.rows.lock().get(key).cloned().map(Bytes::from))
+            })?;
+            self.read_inline_sizes
+                .lock()
+                .push(count.load(Ordering::SeqCst));
+            Ok(())
+        }
+
+        fn save(&self, key: &str, bytes: &[u8]) -> Result<()> {
+            self.rows.lock().insert(key.to_owned(), bytes.to_vec());
+            Ok(())
+        }
+
+        fn remove(&self, key: &str) -> Result<()> {
+            self.rows.lock().remove(key);
+            Ok(())
+        }
+
+        fn list(&self, _prefix: &str, _after: Option<&str>, _limit: usize) -> Result<StatePage> {
+            Ok(StatePage {
+                keys: Vec::new(),
+                next_cursor: None,
+            })
+        }
+
+        fn apply(&self, _changes: &[StateMutation]) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn state_client_and_pooled_state_client_load_batch_chunks_and_handles_empty() -> Result<()> {
+        let store = Arc::new(CountingBatchState::default());
+        let total_keys = MAX_STATE_BATCH * 2 + 5;
+        let mut keys = Vec::with_capacity(total_keys);
+        let mut expected = Vec::with_capacity(total_keys);
+        for i in 0..total_keys {
+            let key = format!("k/{i:04}");
+            if i % 11 == 0 {
+                expected.push(None);
+            } else {
+                let value = format!("val-{i:04}").into_bytes();
+                store.save(&key, &value)?;
+                expected.push(Some(Bytes::from(value)));
+            }
+            keys.push(key);
+        }
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+
+        let server = start_multiplex(
+            ServerConfig::loopback(0, TEST_TOKEN),
+            MultiplexServices::default()
+                .with_state(StateServices::new().with_namespace("batch-ns", store.clone())),
+        )?;
+        let addr = server.address();
+
+        // 1. Direct StateClient (via concrete type and trait object).
+        let client = StateClient::with_config(ClientConfig::new(addr, TEST_TOKEN), "batch-ns")?;
+        assert!(client.load_batch(&[])?.is_empty());
+        assert_eq!(store.load_calls.load(Ordering::SeqCst), 0);
+        assert!(store.read_inline_sizes.lock().is_empty());
+
+        let direct_dyn: Arc<dyn StateStore> = Arc::new(client);
+        let got_direct = direct_dyn.load_batch(&key_refs)?;
+        assert_eq!(got_direct, expected);
+        assert_eq!(store.load_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *store.read_inline_sizes.lock(),
+            vec![MAX_STATE_BATCH, MAX_STATE_BATCH, 5]
+        );
+
+        // 2. PooledStateClient (via AgentPool).
+        store.reset_counts();
+        let pool = AgentPool::direct(
+            AgentEndpoint {
+                node_id: "agent-batch".into(),
+                replica_id: Some(ReplicaId([1; 16])),
+                address: SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port())),
+                is_primary: true,
+                ready: true,
+            },
+            AgentPoolConfig::loopback(TEST_TOKEN),
+        )?;
+        let pooled = pool.pooled_state("batch-ns")?;
+        assert!(pooled.load_batch(&[])?.is_empty());
+        assert_eq!(store.load_calls.load(Ordering::SeqCst), 0);
+        assert!(store.read_inline_sizes.lock().is_empty());
+
+        let pooled_dyn: Arc<dyn StateStore> = Arc::new(pooled);
+        let got_pooled = pooled_dyn.load_batch(&key_refs)?;
+        assert_eq!(got_pooled, expected);
+        assert_eq!(store.load_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *store.read_inline_sizes.lock(),
+            vec![MAX_STATE_BATCH, MAX_STATE_BATCH, 5]
+        );
+
+        server.shutdown()?;
+        Ok(())
     }
 }

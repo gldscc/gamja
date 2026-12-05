@@ -41,6 +41,7 @@ impl PooledStateClient {
 impl StateStore for PooledStateClient {
     delegate_pooled! {
         fn load(&self, key: &str) -> Result<Option<StateValue>>;
+        fn load_batch(&self, keys: &[&str]) -> Result<Vec<Option<StateValue>>>;
         fn read_inline(&self, visit: &mut RecordVisit<'_>) -> Result<()>;
         fn save(&self, key: &str, bytes: &[u8]) -> Result<()>;
         fn remove(&self, key: &str) -> Result<()>;
