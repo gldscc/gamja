@@ -136,6 +136,8 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketsView/
       />,
     );
 
+    expect(screen.queryByText('proj-s3-ml-data')).not.toBeInTheDocument();
+    await user.click(await screen.findByRole('tab', { name: 'Projections' }));
     expect(await screen.findByText('proj-s3-ml-data')).toBeInTheDocument();
     expect(container.querySelector('[data-testid="pilot-widget"]')).toBeNull();
 

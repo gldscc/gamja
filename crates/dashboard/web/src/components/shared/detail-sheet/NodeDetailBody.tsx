@@ -13,7 +13,7 @@ function MaintenanceList({ items }: { items?: MaintenanceKind[] }) {
         <span>{t('detail.maintenance')}</span>
       </div>
       {active.length > 0 ? (
-        <p className="font-mono-gamja text-xs text-warn-strong">{active.join(', ')}</p>
+        <p className="font-code text-xs text-warn-strong">{active.join(', ')}</p>
       ) : (
         <p className="text-xs text-subtle">{t('detail.none')}</p>
       )}
@@ -44,7 +44,7 @@ export function NodeDetailBody({ agent }: { agent: AgentCardView }) {
           {latencyTiles.map((tile) => (
             <div key={tile.label} className="rounded-md border border-line-soft bg-surface p-2">
               <div className="text-2xs text-muted">{tile.label}</div>
-              <div className="font-mono-gamja text-sm font-semibold text-ink">
+              <div className="tabular-nums text-sm font-semibold text-ink">
                 {tile.value != null ? `${latency(tile.value)} ms` : '-'}
               </div>
             </div>

@@ -12,7 +12,7 @@ export function EvidenceHashBox({ hash, locale }: EvidenceHashBoxProps) {
       <div className="font-semibold text-ink">
         {t('decision_ai.evidence_hash', undefined, locale)}
       </div>
-      <div className="mt-1 font-mono-gamja text-2xs text-ink-2 break-all">{hash}</div>
+      <div className="mt-1 font-code text-2xs text-ink-2 break-all">{hash}</div>
     </div>
   );
 }

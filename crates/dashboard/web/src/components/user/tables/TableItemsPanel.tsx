@@ -93,14 +93,14 @@ export function TableItemsPanel({
                   value={queryPk}
                   onChange={(e) => onQueryPkChange(e.target.value)}
                   placeholder={`${activeTable.partition_key.name} value`}
-                  className="w-36 font-mono-gamja text-xs"
+                  className="w-36 font-code text-xs"
                 />
                 {activeTable.sort_key && (
                   <Input
                     value={querySk}
                     onChange={(e) => onQuerySkChange(e.target.value)}
                     placeholder={`${activeTable.sort_key.name} (optional)`}
-                    className="w-36 font-mono-gamja text-xs"
+                    className="w-36 font-code text-xs"
                   />
                 )}
               </>
@@ -156,10 +156,10 @@ export function TableItemsPanel({
                 const keyObj = extractItemKey(item, activeTable);
                 return (
                   <TableRow key={`${pagedItems.window.start + idx}`}>
-                    <TableCell className="font-mono-gamja text-xs font-medium">
+                    <TableCell className="font-code text-xs font-medium">
                       {formatTableKey(keyObj, USER_TABLE_KEY_FORMAT)}
                     </TableCell>
-                    <TableCell className="max-w-lg truncate font-mono-gamja text-xs text-muted">
+                    <TableCell className="max-w-lg truncate font-code text-xs text-muted">
                       {JSON.stringify(item)}
                     </TableCell>
                     <TableCell className="text-right">

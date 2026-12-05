@@ -63,7 +63,7 @@ export function DetailSheet({
                   : target.table.name}
             </SheetTitle>
           </div>
-          <SheetDescription className="flex items-center gap-2 font-mono-gamja">
+          <SheetDescription className="flex items-center gap-2 font-code">
             {target.kind === 'node' && (
               <>
                 <StatusLabel state={target.agent.node_state} />

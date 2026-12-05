@@ -122,7 +122,7 @@ export function PresignObjectDialog({
                 max={604800}
                 value={ttlSecs}
                 onChange={(e) => setTtlSecs(e.target.value)}
-                className="font-mono-gamja tabular-nums"
+                className="font-code tabular-nums"
               />
             </div>
           </div>
@@ -147,7 +147,7 @@ export function PresignObjectDialog({
                   <span>Copy URL</span>
                 </Button>
               </div>
-              <pre className="max-h-28 overflow-auto break-all whitespace-pre-wrap font-mono-gamja text-2xs text-ink">
+              <pre className="max-h-28 overflow-auto break-all whitespace-pre-wrap font-code text-2xs text-ink">
                 {result.url}
               </pre>
             </div>

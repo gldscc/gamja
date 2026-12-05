@@ -187,7 +187,7 @@ export function UserTablesView({
             {t('user.tables', undefined, locale)}
           </Button>
           <span className="text-muted">/</span>
-          <span className="font-mono-gamja font-semibold text-ink">{activeTable.name}</span>
+          <span className="font-code font-semibold text-ink">{activeTable.name}</span>
         </div>
 
         <Button

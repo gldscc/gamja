@@ -60,7 +60,7 @@ export function PilotWidget(props: PilotWidgetProps) {
           />
           <span>Pilot</span>
           {session.pendingCount > 0 && (
-            <span className="font-mono-gamja text-rail-muted tabular-nums">{session.pendingCount}</span>
+            <span className="text-rail-muted tabular-nums">{session.pendingCount}</span>
           )}
         </button>
       </div>

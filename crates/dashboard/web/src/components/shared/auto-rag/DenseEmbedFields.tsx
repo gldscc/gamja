@@ -26,7 +26,7 @@ export function DenseEmbedFields({
           value={form.embedUrl}
           onChange={(e) => onPatch({ embedUrl: e.target.value })}
           placeholder="https://api.example.com/v1/embeddings"
-          className="font-mono-gamja text-xs"
+          className="font-code text-xs"
         />
       </div>
       <div className="grid grid-cols-2 gap-3">
@@ -39,7 +39,7 @@ export function DenseEmbedFields({
             value={form.embedModel}
             onChange={(e) => onPatch({ embedModel: e.target.value })}
             placeholder="text-embedding-3-small"
-            className="font-mono-gamja text-xs"
+            className="font-code text-xs"
           />
         </div>
         <div className="space-y-1">
@@ -52,7 +52,7 @@ export function DenseEmbedFields({
             max={16384}
             value={form.embedDims}
             onChange={(e) => onPatch({ embedDims: e.target.value })}
-            className="font-mono-gamja text-xs tabular-nums"
+            className="font-code text-xs tabular-nums"
           />
         </div>
       </div>
@@ -66,7 +66,7 @@ export function DenseEmbedFields({
           onChange={(e) => onPatch({ embedKey: e.target.value })}
           placeholder="sk-..."
           autoComplete="off"
-          className="font-mono-gamja text-xs"
+          className="font-code text-xs"
         />
       </div>
       <div className="flex items-center justify-between">

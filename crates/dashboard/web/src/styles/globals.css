@@ -144,7 +144,12 @@
   font-variant-numeric: tabular-nums;
 }
 
-.font-mono-gamja {
+/*
+ * Monospace is reserved for machine strings people copy or compare character by
+ * character: IDs, keys, paths, hashes, addresses and code. Numbers stay in the
+ * sans face with `tabular-nums` so columns align without the terminal look.
+ */
+.font-code {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
 }

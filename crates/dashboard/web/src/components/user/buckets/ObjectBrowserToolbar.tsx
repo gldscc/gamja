@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { FolderPlus, Layers, RefreshCw, Upload } from 'lucide-react';
+import { FolderPlus, RefreshCw, Upload } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { t } from '@/lib/i18n';
@@ -14,9 +14,7 @@ export interface ObjectBrowserToolbarProps {
   uploadProgress: number | null;
   uploadStatusText: string;
   locale: Locale;
-  onBackToBuckets: () => void;
   onNavigatePrefix: (nextPrefix: string) => void;
-  onMountBucket: () => void;
   onOpenMkdir: () => void;
   onUploadFile: (file: File, resumeSession?: UploadSession) => Promise<void>;
   onCancelUpload: () => void;
@@ -32,9 +30,7 @@ export function ObjectBrowserToolbar({
   uploadProgress,
   uploadStatusText,
   locale,
-  onBackToBuckets,
   onNavigatePrefix,
-  onMountBucket,
   onOpenMkdir,
   onUploadFile,
   onCancelUpload,
@@ -47,14 +43,10 @@ export function ObjectBrowserToolbar({
     <>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
-          <Button variant="secondary" size="sm" onClick={onBackToBuckets}>
-            {t('user.buckets', undefined, locale)}
-          </Button>
-          <span className="text-muted">/</span>
           <button
             type="button"
             onClick={() => onNavigatePrefix('')}
-            className="rounded px-1.5 py-0.5 font-mono-gamja font-semibold text-ink hover:bg-soft"
+            className="rounded px-1.5 py-0.5 font-code font-semibold text-ink hover:bg-soft"
           >
             {selectedBucket}
           </button>
@@ -66,7 +58,7 @@ export function ObjectBrowserToolbar({
                 <button
                   type="button"
                   onClick={() => onNavigatePrefix(partPath)}
-                  className="rounded px-1.5 py-0.5 font-mono-gamja text-ink hover:bg-soft"
+                  className="rounded px-1.5 py-0.5 font-code text-ink hover:bg-soft"
                 >
                   {part}
                 </button>
@@ -76,10 +68,6 @@ export function ObjectBrowserToolbar({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" size="sm" onClick={onMountBucket}>
-            <Layers className="h-3.5 w-3.5" />
-            <span>{t('projections.mount_action', undefined, locale)}</span>
-          </Button>
           {canMkdir && (
             <Button variant="secondary" size="sm" onClick={onOpenMkdir}>
               <FolderPlus className="h-3.5 w-3.5" />
@@ -127,7 +115,7 @@ export function ObjectBrowserToolbar({
             <div className="flex items-center justify-between gap-2 text-xs">
               <span className="font-medium text-ink">{uploadStatusText}</span>
               <div className="flex items-center gap-2">
-                <span className="font-mono-gamja tabular-nums text-muted">
+                <span className="tabular-nums text-muted">
                   {uploadProgress}%
                 </span>
                 <Button variant="ghost" size="sm" onClick={onCancelUpload}>

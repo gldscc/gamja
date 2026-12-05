@@ -110,14 +110,14 @@ export function TenantQuotaCard({
               ) : (
                 pagedQuotas.rows.map((q) => (
                   <TableRow key={q.tenant_id}>
-                    <TableCell className="font-mono-gamja font-medium">{q.tenant_id}</TableCell>
-                    <TableCell className="font-mono-gamja tabular-nums text-xs">
+                    <TableCell className="font-code font-medium">{q.tenant_id}</TableCell>
+                    <TableCell className="tabular-nums text-xs">
                       {byteText(q.soft_bytes)} / {byteText(q.hard_bytes)}
                     </TableCell>
-                    <TableCell className="font-mono-gamja tabular-nums">
+                    <TableCell className="tabular-nums">
                       {number(q.max_iops)}
                     </TableCell>
-                    <TableCell className="font-mono-gamja tabular-nums">
+                    <TableCell className="tabular-nums">
                       {byteText(q.max_bandwidth_bps, true)}/s
                     </TableCell>
                   </TableRow>
@@ -151,7 +151,7 @@ export function TenantQuotaCard({
                   value={qTenant}
                   onChange={(e) => setQTenant(e.target.value)}
                   placeholder="acme-prod"
-                  className="font-mono-gamja"
+                  className="font-code"
                 />
               </div>
               <div className="grid grid-cols-2 gap-3">
@@ -162,7 +162,7 @@ export function TenantQuotaCard({
                     min={0}
                     value={qSoftGiB}
                     onChange={(e) => setQSoftGiB(e.target.value)}
-                    className="font-mono-gamja tabular-nums"
+                    className="font-code tabular-nums"
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -172,7 +172,7 @@ export function TenantQuotaCard({
                     min={0}
                     value={qHardGiB}
                     onChange={(e) => setQHardGiB(e.target.value)}
-                    className="font-mono-gamja tabular-nums"
+                    className="font-code tabular-nums"
                   />
                 </div>
               </div>
@@ -184,7 +184,7 @@ export function TenantQuotaCard({
                     min={0}
                     value={qMaxIops}
                     onChange={(e) => setQMaxIops(e.target.value)}
-                    className="font-mono-gamja tabular-nums"
+                    className="font-code tabular-nums"
                   />
                 </div>
                 <div className="space-y-1.5">
@@ -194,7 +194,7 @@ export function TenantQuotaCard({
                     min={0}
                     value={qMaxBwMBs}
                     onChange={(e) => setQMaxBwMBs(e.target.value)}
-                    className="font-mono-gamja tabular-nums"
+                    className="font-code tabular-nums"
                   />
                 </div>
               </div>

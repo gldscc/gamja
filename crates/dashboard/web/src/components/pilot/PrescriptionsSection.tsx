@@ -47,7 +47,7 @@ export function PrescriptionsSection({
       >
         <span className="flex items-center gap-1.5">
           <span>{t('autopilot.prescriptions', undefined, locale)}</span>
-          <span className="font-mono-gamja font-normal text-muted tabular-nums">{totalCount}</span>
+          <span className="font-normal text-muted tabular-nums">{totalCount}</span>
         </span>
         {open ? (
           <ChevronUp className="h-3.5 w-3.5 text-muted" />
@@ -80,7 +80,7 @@ export function PrescriptionsSection({
                   <article key={rx.prescription_id} className="py-2 first:pt-0.5">
                     <div className="flex items-baseline justify-between gap-2">
                       <span className="min-w-0 truncate text-xs font-medium text-ink">{rx.title}</span>
-                      <span className="shrink-0 font-mono-gamja text-2xs text-muted tabular-nums">
+                      <span className="shrink-0 text-2xs text-muted tabular-nums">
                         {rx.confidence_pct}%
                       </span>
                     </div>

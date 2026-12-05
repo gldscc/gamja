@@ -39,27 +39,27 @@ export function DossierPanel({ dossier, locale }: DossierPanelProps) {
         <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5">
           <div>
             <dt className="text-2xs text-muted">Cluster</dt>
-            <dd className="font-mono-gamja text-ink">{cs.cluster_id || '-'}</dd>
+            <dd className="font-code text-ink">{cs.cluster_id || '-'}</dd>
           </div>
           <div>
             <dt className="text-2xs text-muted">Term / Rev / Quorum</dt>
-            <dd className="font-mono-gamja text-ink tabular-nums">
+            <dd className="text-ink tabular-nums">
               {`T${cs.term} / R${cs.revision} / Q${cs.quorum_size}`}
             </dd>
           </div>
           <div>
             <dt className="text-2xs text-muted">Nodes</dt>
-            <dd className="font-mono-gamja text-ink tabular-nums">
+            <dd className="text-ink tabular-nums">
               {`${cs.healthy_nodes}/${cs.total_nodes} healthy (${cs.degraded_nodes} degraded)`}
             </dd>
           </div>
           <div>
             <dt className="text-2xs text-muted">Groups</dt>
-            <dd className="font-mono-gamja text-ink">{cs.groups_summary || '-'}</dd>
+            <dd className="text-ink">{cs.groups_summary || '-'}</dd>
           </div>
         </dl>
         {cs.agents_summary && (
-          <div className="mt-2 border-t border-line-soft pt-1.5 font-mono-gamja text-2xs text-muted">
+          <div className="mt-2 border-t border-line-soft pt-1.5 text-2xs text-muted">
             {cs.agents_summary}
           </div>
         )}
@@ -70,9 +70,9 @@ export function DossierPanel({ dossier, locale }: DossierPanelProps) {
           <span className="font-semibold text-ink">
             {t('decision_ai.target_metrics', undefined, locale)}
           </span>
-          <span className="font-mono-gamja text-2xs text-muted">{tm.target_id}</span>
+          <span className="font-code text-2xs text-muted">{tm.target_id}</span>
         </div>
-        <div className="grid grid-cols-3 gap-2 font-mono-gamja text-2xs tabular-nums">
+        <div className="grid grid-cols-3 gap-2 font-code text-2xs tabular-nums">
           {targetMetricTiles.map((tile) => (
             <div key={tile.label} className="rounded border border-line-soft bg-canvas px-2 py-1">
               <div className="text-2xs text-muted">{tile.label}</div>
@@ -106,7 +106,7 @@ export function DossierPanel({ dossier, locale }: DossierPanelProps) {
           </span>
         </div>
         {dossier.maintenance.in_flight.length > 0 && (
-          <p className="pt-1 font-mono-gamja text-2xs text-ink-2">
+          <p className="pt-1 font-code text-2xs text-ink-2">
             {dossier.maintenance.in_flight.join(', ')}
           </p>
         )}
@@ -133,7 +133,7 @@ export function DossierPanel({ dossier, locale }: DossierPanelProps) {
             <div className="text-2xs font-semibold text-ink">
               {t('decision_ai.preflight', undefined, locale)}
             </div>
-            <ul className="mt-1 space-y-1 font-mono-gamja text-2xs text-ink-2">
+            <ul className="mt-1 space-y-1 font-code text-2xs text-ink-2">
               {dossier.preflight_results.map((item, idx) => (
                 <li
                   key={`${idx}-${item.slice(0, 24)}`}
@@ -158,7 +158,7 @@ export function DossierPanel({ dossier, locale }: DossierPanelProps) {
                 key={`${ev.time_ms}-${idx}`}
                 className="rounded border border-line-soft bg-canvas px-2.5 py-1.5"
               >
-                <div className="flex items-center justify-between gap-2 font-mono-gamja text-2xs text-muted">
+                <div className="flex items-center justify-between gap-2 font-code text-2xs text-muted">
                   <span>{`${ev.event_type} (${ev.subject})`}</span>
                   <span>{utcTimestamp(ev.time_ms)}</span>
                 </div>

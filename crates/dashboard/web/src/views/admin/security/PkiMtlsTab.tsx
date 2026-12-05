@@ -28,7 +28,7 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
         <Card>
           <CardContent className="p-4">
             <div className="text-xs text-muted">P-256 CA SHA-256 Pin</div>
-            <div className="mt-1 truncate font-mono-gamja text-sm font-semibold text-ink">
+            <div className="mt-1 truncate font-code text-sm font-semibold text-ink">
               {snapshot.ca_sha256_pin || '-'}
             </div>
           </CardContent>
@@ -36,7 +36,7 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
         <Card>
           <CardContent className="p-4">
             <div className="text-xs text-muted">Issued mTLS Certs</div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-ink">
+            <div className="mt-1 text-xl font-semibold tabular-nums text-ink">
               {number(snapshot.issued_certs_count)}
             </div>
           </CardContent>
@@ -44,7 +44,7 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
         <Card>
           <CardContent className="p-4">
             <div className="text-xs text-muted">Active Join Tokens</div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-ink">
+            <div className="mt-1 text-xl font-semibold tabular-nums text-ink">
               {number(snapshot.active_join_tokens)}
             </div>
           </CardContent>
@@ -76,12 +76,12 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
               ) : (
                 pagedPeers.rows.map((peer) => (
                   <TableRow key={peer.node_id}>
-                    <TableCell className="font-mono-gamja font-medium">{peer.node_id}</TableCell>
-                    <TableCell className="font-mono-gamja text-xs">{peer.addr}</TableCell>
-                    <TableCell className="font-mono-gamja text-xs">
+                    <TableCell className="font-code font-medium">{peer.node_id}</TableCell>
+                    <TableCell className="font-code text-xs">{peer.addr}</TableCell>
+                    <TableCell className="text-xs">
                       {peer.is_leader ? 'Leader' : 'Follower'}
                     </TableCell>
-                    <TableCell className="font-mono-gamja tabular-nums">
+                    <TableCell className="tabular-nums">
                       {number(peer.durable_order)}
                     </TableCell>
                     <TableCell>
@@ -128,12 +128,12 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
               ) : (
                 pagedSpiffe.rows.map((agent) => (
                   <TableRow key={agent.node_id}>
-                    <TableCell className="font-mono-gamja font-medium">{agent.node_id}</TableCell>
-                    <TableCell className="font-mono-gamja text-xs">
+                    <TableCell className="font-code font-medium">{agent.node_id}</TableCell>
+                    <TableCell className="font-code text-xs">
                       spiffe://gamja.cluster/{agent.role || 'agent'}/{agent.node_id}
                     </TableCell>
-                    <TableCell className="font-mono-gamja text-xs">{agent.role}</TableCell>
-                    <TableCell className="font-mono-gamja text-xs">
+                    <TableCell className="font-code text-xs">{agent.role}</TableCell>
+                    <TableCell className="tabular-nums text-xs">
                       {utcTimestamp(agent.last_heartbeat_ms)}
                     </TableCell>
                     <TableCell>

@@ -23,7 +23,7 @@ export function BucketMetricsCards({
       <Card>
         <CardContent className="p-3.5">
           <div className="text-2xs font-medium text-muted">Bucket Usage</div>
-          <div className="mt-1 font-mono-gamja text-base font-semibold tabular-nums">
+          <div className="mt-1 text-base font-semibold tabular-nums">
             {formatUsageBytes(effectiveUsedBytes, bucketSpace?.truncated)}
           </div>
         </CardContent>
@@ -31,7 +31,7 @@ export function BucketMetricsCards({
       <Card>
         <CardContent className="p-3.5">
           <div className="text-2xs font-medium text-muted">Objects</div>
-          <div className="mt-1 font-mono-gamja text-base font-semibold tabular-nums">
+          <div className="mt-1 text-base font-semibold tabular-nums">
             {effectiveObjCount != null ? number(effectiveObjCount) : '-'}
           </div>
         </CardContent>
@@ -39,7 +39,7 @@ export function BucketMetricsCards({
       <Card>
         <CardContent className="p-3.5">
           <div className="text-2xs font-medium text-muted">Quota (Soft / Hard)</div>
-          <div className="mt-1 font-mono-gamja text-xs font-semibold tabular-nums">
+          <div className="mt-1 text-xs font-semibold tabular-nums">
             {bucketSummary?.soft_bytes != null || bucketSummary?.hard_bytes != null
               ? `${byteText(bucketSummary?.soft_bytes)} / ${byteText(bucketSummary?.hard_bytes)}`
               : 'Default'}
@@ -49,7 +49,7 @@ export function BucketMetricsCards({
       <Card>
         <CardContent className="p-3.5">
           <div className="text-2xs font-medium text-muted">ILM Lifecycle</div>
-          <div className="mt-1 font-mono-gamja text-xs font-semibold tabular-nums">
+          <div className="mt-1 text-xs font-semibold tabular-nums">
             {ilmRules.length > 0
               ? `${ilmRules.filter((r) => r.enabled).length}/${ilmRules.length} active`
               : 'No rules'}

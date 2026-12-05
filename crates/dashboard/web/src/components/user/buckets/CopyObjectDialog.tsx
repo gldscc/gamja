@@ -110,7 +110,7 @@ export function CopyObjectDialog({
             <Input
               value={destKey}
               onChange={(e) => setDestKey(e.target.value)}
-              className="font-mono-gamja text-xs"
+              className="font-code text-xs"
               required
             />
           </div>

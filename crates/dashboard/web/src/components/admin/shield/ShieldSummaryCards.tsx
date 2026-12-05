@@ -44,7 +44,7 @@ export function ShieldSummaryCards({
               {stat.icon}
               <span>{stat.label}</span>
             </div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-ink">
+            <div className="mt-1 text-xl font-semibold tabular-nums text-ink">
               {number(stat.value)}
             </div>
           </CardContent>

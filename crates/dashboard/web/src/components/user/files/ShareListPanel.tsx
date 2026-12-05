@@ -154,13 +154,13 @@ export function ShareListPanel({
                         <ChevronRight className="h-3.5 w-3.5 text-muted" />
                       </button>
                     </TableCell>
-                    <TableCell className="font-mono-gamja text-xs text-muted">
+                    <TableCell className="font-code text-xs text-muted">
                       {share.host}:{share.port}
                     </TableCell>
                     <TableCell>
                       <span className="text-xs text-ink-2">{share.read_only ? 'Read-only' : 'Read/Write'}</span>
                     </TableCell>
-                    <TableCell className="font-mono-gamja text-xs tabular-nums">
+                    <TableCell className="text-xs tabular-nums">
                       {formatUsageBytes(sp?.logical_bytes ?? null, sp?.truncated)}
                     </TableCell>
                     <TableCell className="text-right">

@@ -123,7 +123,7 @@ export function QuickOpenDialog({
                         <Icon className="h-3.5 w-3.5 text-muted" />
                         <span>{view.label}</span>
                       </span>
-                      <span className="font-mono-gamja text-2xs text-subtle">Admin</span>
+                      <span className="font-code text-2xs text-subtle">Admin</span>
                     </CommandItem>
                   );
                 })}
@@ -143,7 +143,7 @@ export function QuickOpenDialog({
                       <Icon className="h-3.5 w-3.5 text-muted" />
                       <span>{view.label}</span>
                     </span>
-                    <span className="font-mono-gamja text-2xs text-subtle">User</span>
+                    <span className="font-code text-2xs text-subtle">User</span>
                   </CommandItem>
                 );
               })}
@@ -161,14 +161,14 @@ export function QuickOpenDialog({
                       <Stethoscope className="h-3.5 w-3.5 text-muted" />
                       <span>Doctor Diagnostics</span>
                     </span>
-                    <span className="font-mono-gamja text-2xs text-subtle">Ops</span>
+                    <span className="font-code text-2xs text-subtle">Ops</span>
                   </CommandItem>
                   <CommandItem value="refresh reload state" onSelect={() => runAndClose(onRefresh)}>
                     <span className="flex items-center gap-2">
                       <RefreshCw className="h-3.5 w-3.5 text-muted" />
                       <span>Refresh Telemetry</span>
                     </span>
-                    <span className="font-mono-gamja text-2xs text-subtle">Action</span>
+                    <span className="font-code text-2xs text-subtle">Action</span>
                   </CommandItem>
                 </CommandGroup>
               </>
@@ -186,9 +186,9 @@ export function QuickOpenDialog({
                     >
                       <span className="flex items-center gap-2">
                         <Cpu className="h-3.5 w-3.5 text-muted" />
-                        <span className="font-mono-gamja">{agent.node_id}</span>
+                        <span className="font-code">{agent.node_id}</span>
                       </span>
-                      <span className="font-mono-gamja text-2xs text-subtle">
+                      <span className="font-code text-2xs text-subtle">
                         {agent.node_state}
                       </span>
                     </CommandItem>
@@ -209,9 +209,9 @@ export function QuickOpenDialog({
                     >
                       <span className="flex items-center gap-2">
                         <Layers className="h-3.5 w-3.5 text-muted" />
-                        <span className="font-mono-gamja">{table.name}</span>
+                        <span className="font-code">{table.name}</span>
                       </span>
-                      <span className="font-mono-gamja text-2xs text-subtle">
+                      <span className="tabular-nums text-2xs text-subtle">
                         {table.partition_count} parts
                       </span>
                     </CommandItem>
@@ -232,9 +232,9 @@ export function QuickOpenDialog({
                     >
                       <span className="flex items-center gap-2">
                         <HardDrive className="h-3.5 w-3.5 text-muted" />
-                        <span className="font-mono-gamja">{bucket}</span>
+                        <span className="font-code">{bucket}</span>
                       </span>
-                      <span className="font-mono-gamja text-2xs text-subtle">S3</span>
+                      <span className="font-code text-2xs text-subtle">S3</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
@@ -255,7 +255,7 @@ export function QuickOpenDialog({
                         <FolderOpen className="h-3.5 w-3.5 text-muted" />
                         <span>{share.name}</span>
                       </span>
-                      <span className="font-mono-gamja text-2xs text-subtle">NFS</span>
+                      <span className="font-code text-2xs text-subtle">NFS</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
@@ -274,9 +274,9 @@ export function QuickOpenDialog({
                     >
                       <span className="flex items-center gap-2">
                         <Package className="h-3.5 w-3.5 text-muted" />
-                        <span className="font-mono-gamja">{repo}</span>
+                        <span className="font-code">{repo}</span>
                       </span>
-                      <span className="font-mono-gamja text-2xs text-subtle">OCI</span>
+                      <span className="font-code text-2xs text-subtle">OCI</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
@@ -295,9 +295,9 @@ export function QuickOpenDialog({
                     >
                       <span className="flex items-center gap-2">
                         <Database className="h-3.5 w-3.5 text-muted" />
-                        <span className="font-mono-gamja">{tbl.name}</span>
+                        <span className="font-code">{tbl.name}</span>
                       </span>
-                      <span className="font-mono-gamja text-2xs text-subtle">Table</span>
+                      <span className="font-code text-2xs text-subtle">Table</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
@@ -316,9 +316,9 @@ export function QuickOpenDialog({
                     >
                       <span className="flex items-center gap-2">
                         <Disc className="h-3.5 w-3.5 text-muted" />
-                        <span className="font-mono-gamja">{vol.pvc_name || vol.id}</span>
+                        <span className="font-code">{vol.pvc_name || vol.id}</span>
                       </span>
-                      <span className="font-mono-gamja text-2xs text-subtle">CSI</span>
+                      <span className="font-code text-2xs text-subtle">CSI</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>

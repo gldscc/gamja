@@ -49,7 +49,7 @@ export function ScimProvisioningCard({
               <Input
                 readOnly
                 value={scim.scim_endpoint}
-                className="bg-canvas font-mono-gamja"
+                className="bg-canvas font-code"
               />
               <Button
                 type="button"
@@ -73,7 +73,7 @@ export function ScimProvisioningCard({
               <Input
                 readOnly
                 value={scim.token_masked || 'No active token'}
-                className="bg-canvas font-mono-gamja"
+                className="bg-canvas font-code"
               />
               <Button
                 type="button"
@@ -93,7 +93,7 @@ export function ScimProvisioningCard({
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warn-line bg-warn-bg px-3 py-2 text-xs text-warn-strong">
             <div className="min-w-0 flex-1">
               <div className="font-semibold">One-time SCIM Bearer Token (copy now):</div>
-              <div className="truncate font-mono-gamja">{rotatedToken}</div>
+              <div className="truncate font-code">{rotatedToken}</div>
             </div>
             <Button
               type="button"

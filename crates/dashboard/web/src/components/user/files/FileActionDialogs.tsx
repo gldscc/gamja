@@ -166,7 +166,7 @@ export function FileActionDialogs({
             <Input
               value={renameValue}
               onChange={(e) => setRenameValue(e.target.value)}
-              className="font-mono-gamja text-xs"
+              className="font-code text-xs"
               required
               autoComplete="off"
             />

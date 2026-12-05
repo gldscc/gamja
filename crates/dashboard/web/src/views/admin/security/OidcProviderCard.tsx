@@ -79,7 +79,7 @@ export function OidcProviderCard({
               value={oidc.client_id}
               onChange={(e) => onChange((prev) => ({ ...prev, client_id: e.target.value }))}
               placeholder="gamja-console"
-              className="font-mono-gamja"
+              className="font-code"
             />
           </div>
         </div>
@@ -91,7 +91,7 @@ export function OidcProviderCard({
             value={oidc.issuer_url}
             onChange={(e) => onChange((prev) => ({ ...prev, issuer_url: e.target.value }))}
             placeholder="https://idp.example.com/realms/gamja"
-            className="font-mono-gamja"
+            className="font-code"
           />
         </div>
 
@@ -103,7 +103,7 @@ export function OidcProviderCard({
             value={secretInput}
             onChange={(e) => onSecretInputChange(e.target.value)}
             placeholder={oidc.client_secret_masked || 'Enter client secret'}
-            className="font-mono-gamja"
+            className="font-code"
           />
         </div>
 
@@ -114,7 +114,7 @@ export function OidcProviderCard({
               value={oidc.admin_claim}
               onChange={(e) => onChange((prev) => ({ ...prev, admin_claim: e.target.value }))}
               placeholder="groups"
-              className="font-mono-gamja"
+              className="font-code"
             />
           </div>
           <div className="space-y-1">
@@ -123,7 +123,7 @@ export function OidcProviderCard({
               value={oidc.admin_value}
               onChange={(e) => onChange((prev) => ({ ...prev, admin_value: e.target.value }))}
               placeholder="gamja-admins"
-              className="font-mono-gamja"
+              className="font-code"
             />
           </div>
         </div>
@@ -137,7 +137,7 @@ export function OidcProviderCard({
             }
           >
             {discoveryResult.ok ? (
-              <div className="space-y-0.5 font-mono-gamja">
+              <div className="space-y-0.5 font-code">
                 <div>Issuer: {discoveryResult.issuer}</div>
                 <div>JWKS: {discoveryResult.jwks_uri || '-'}</div>
               </div>

@@ -149,7 +149,7 @@ export function BucketListPanel({
             <div className="text-2xs font-medium text-muted">
               {t('user.buckets', undefined, locale)}
             </div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums">
+            <div className="mt-1 text-xl font-semibold tabular-nums">
               {number(buckets.length)}
             </div>
           </CardContent>
@@ -159,7 +159,7 @@ export function BucketListPanel({
             <div className="text-2xs font-medium text-muted">
               {t('usage.buckets_logical', undefined, locale)}
             </div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums">
+            <div className="mt-1 text-xl font-semibold tabular-nums">
               {formatUsageBytes(summary?.bucket_logical_bytes ?? null, summary?.truncated)}
             </div>
           </CardContent>
@@ -167,7 +167,7 @@ export function BucketListPanel({
         <Card>
           <CardContent className="p-4">
             <div className="text-2xs font-medium text-muted">S3 Endpoint</div>
-            <div className="mt-1 truncate font-mono-gamja text-xs font-medium text-ink">
+            <div className="mt-1 truncate font-code text-xs font-medium text-ink">
               {s3Endpoint || '-'}
             </div>
           </CardContent>
@@ -257,17 +257,17 @@ export function BucketListPanel({
                       <button
                         type="button"
                         onClick={() => onSelectBucket(name)}
-                        className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-ink hover:underline"
+                        className="inline-flex items-center gap-2 font-code text-xs font-medium text-ink hover:underline"
                       >
                         <HardDrive className="h-3.5 w-3.5 text-muted" />
                         <span>{name}</span>
                         <ChevronRight className="h-3.5 w-3.5 text-muted" />
                       </button>
                     </TableCell>
-                    <TableCell className="font-mono-gamja text-xs tabular-nums">
+                    <TableCell className="text-xs tabular-nums">
                       {formatUsageBytes(sp?.logical_bytes ?? null, sp?.truncated)}
                     </TableCell>
-                    <TableCell className="font-mono-gamja text-xs tabular-nums">
+                    <TableCell className="text-xs tabular-nums">
                       {sp?.item_count != null ? number(sp.item_count) : '-'}
                     </TableCell>
                     <TableCell className="text-right">

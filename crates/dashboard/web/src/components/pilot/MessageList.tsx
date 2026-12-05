@@ -42,7 +42,7 @@ export function MessageList({
             </div>
             {msg.role === 'assistant' &&
               (msg.model || msg.auditSeq != null || msg.decisionStatus) && (
-                <span className="px-1 font-mono-gamja text-2xs text-subtle">
+                <span className="px-1 font-code text-2xs text-subtle">
                   {[
                     msg.model || null,
                     msg.escalated ? 'deep' : null,

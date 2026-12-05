@@ -32,16 +32,16 @@ export function LatencyHistogramSvg({
     <div className="space-y-2.5">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-3">
-          <span className="inline-flex items-center gap-1.5 font-mono-gamja tabular-nums text-ink">
+          <span className="inline-flex items-center gap-1.5 tabular-nums text-ink">
             <span className="h-2.5 w-0.5 bg-accent" />
             p50 {latency(p50Ms)} ms
           </span>
-          <span className="inline-flex items-center gap-1.5 font-mono-gamja tabular-nums text-ink">
+          <span className="inline-flex items-center gap-1.5 tabular-nums text-ink">
             <span className="h-2.5 w-0.5 bg-danger" />
             p99 {latency(p99Ms)} ms
           </span>
         </div>
-        <span className="font-mono-gamja tabular-nums text-muted">
+        <span className="tabular-nums text-muted">
           {compact(totalSamples)} samples / 64 buckets
         </span>
       </div>
@@ -76,7 +76,7 @@ export function LatencyHistogramSvg({
                 />
               </TooltipTrigger>
               <TooltipContent>
-                <div className="font-mono-gamja tabular-nums">
+                <div className="font-code tabular-nums">
                   <div>
                     Bucket #{idx} ({formatBucketEdge(idx)} - {formatBucketEdge(idx + 1)})
                   </div>
@@ -101,7 +101,7 @@ export function LatencyHistogramSvg({
             <text
               x={Math.min(w - 24, p50X + 3)}
               y={11}
-              className="fill-accent font-mono-gamja text-2xs font-semibold"
+              className="fill-accent tabular-nums text-2xs font-semibold"
             >
               p50
             </text>
@@ -121,20 +121,20 @@ export function LatencyHistogramSvg({
             <text
               x={Math.min(w - 24, p99X + 3)}
               y={11}
-              className="fill-danger font-mono-gamja text-2xs font-semibold"
+              className="fill-danger tabular-nums text-2xs font-semibold"
             >
               p99
             </text>
           </>
         )}
 
-        <text x="2" y={h - 5} className="fill-subtle font-mono-gamja text-2xs">
+        <text x="2" y={h - 5} className="fill-subtle tabular-nums text-2xs">
           1ns
         </text>
-        <text x={w / 2} y={h - 5} textAnchor="middle" className="fill-subtle font-mono-gamja text-2xs">
+        <text x={w / 2} y={h - 5} textAnchor="middle" className="fill-subtle tabular-nums text-2xs">
           1ms
         </text>
-        <text x={w - 2} y={h - 5} textAnchor="end" className="fill-subtle font-mono-gamja text-2xs">
+        <text x={w - 2} y={h - 5} textAnchor="end" className="fill-subtle font-code text-2xs">
           64-bucket log2(ns)
         </text>
       </svg>

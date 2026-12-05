@@ -54,13 +54,13 @@ export function ErasureAndTiersSection({
           <div className="grid grid-cols-2 gap-3">
             <div className="rounded-lg border border-line-soft bg-canvas p-3">
               <div className="text-muted">Parity Layout</div>
-              <div className="mt-1 font-mono-gamja text-sm font-semibold text-ink">
+              <div className="mt-1 font-code text-sm font-semibold text-ink">
                 {resolvedErasure.parity_layout}
               </div>
             </div>
             <div className="rounded-lg border border-line-soft bg-canvas p-3">
               <div className="text-muted">Fault Tolerance</div>
-              <div className="mt-1 font-mono-gamja text-sm font-semibold tabular-nums text-ink">
+              <div className="mt-1 text-sm font-semibold tabular-nums text-ink">
                 {number(resolvedErasure.node_tolerance)} node(s) · Tier 1{' '}
                 {number(resolvedErasure.resolution.tier1_replicas)}x
               </div>
@@ -118,18 +118,18 @@ export function ErasureAndTiersSection({
           <div className="grid grid-cols-2 gap-3">
             <div className="rounded-lg border border-line-soft bg-canvas p-3">
               <div className="text-muted">Hot Tier (Quorum)</div>
-              <div className="mt-1 font-mono-gamja text-sm font-semibold tabular-nums text-ink">
+              <div className="mt-1 text-sm font-semibold tabular-nums text-ink">
                 {byteText(hotTotalBytes)} ({number(hotPct, 1)}%)
               </div>
             </div>
             <div className="rounded-lg border border-line-soft bg-canvas p-3">
               <div className="text-muted">Cold Tier (EC / LRC)</div>
-              <div className="mt-1 font-mono-gamja text-sm font-semibold tabular-nums text-ink">
+              <div className="mt-1 text-sm font-semibold tabular-nums text-ink">
                 {byteText(coldTotalBytes)} ({number(coldPct, 1)}%)
               </div>
             </div>
           </div>
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-soft pt-2.5 font-mono-gamja tabular-nums">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-soft pt-2.5 tabular-nums">
             <span className="inline-flex items-center gap-1.5 text-ink">
               <ShieldCheck className="h-3.5 w-3.5 text-accent" />
               Healthy {number(totalStripesHealthy)} · Repaired {number(totalStripesRepaired)} ·

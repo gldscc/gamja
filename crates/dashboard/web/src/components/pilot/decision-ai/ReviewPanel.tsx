@@ -32,7 +32,7 @@ export function ReviewPanel({ review, card, locale }: ReviewPanelProps) {
             {card.decided_by && (
               <div>
                 <span className="text-muted">{t('decision_ai.actor', undefined, locale)}: </span>
-                <span className="font-mono-gamja text-ink">{card.decided_by}</span>
+                <span className="font-code text-ink">{card.decided_by}</span>
               </div>
             )}
             {card.decision_reason && (
@@ -72,20 +72,20 @@ export function ReviewPanel({ review, card, locale }: ReviewPanelProps) {
             <dt className="text-2xs text-muted">
               {t('decision_ai.actor', undefined, locale)}
             </dt>
-            <dd className="font-mono-gamja text-2xs text-ink break-all">{review.actor}</dd>
+            <dd className="font-code text-2xs text-ink break-all">{review.actor}</dd>
           </div>
           <div>
             <dt className="text-2xs text-muted">
               {t('decision_ai.model', undefined, locale)}
             </dt>
-            <dd className="font-mono-gamja text-2xs text-ink">{review.model}</dd>
+            <dd className="font-code text-2xs text-ink">{review.model}</dd>
           </div>
           {review.fallback_reason && (
             <div>
               <dt className="text-2xs text-warn-strong">
                 {t('decision_ai.fallback_reason', undefined, locale)}
               </dt>
-              <dd className="mt-0.5 font-mono-gamja text-2xs text-warn-strong">
+              <dd className="mt-0.5 text-2xs text-warn-strong">
                 {review.fallback_reason}
               </dd>
             </div>

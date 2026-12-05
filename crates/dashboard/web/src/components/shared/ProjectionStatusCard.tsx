@@ -27,6 +27,8 @@ export interface ProjectionStatusCardProps {
   onPageSizeChange: (size: number) => void;
   onCopyExportPath: (projection: ProjectionRef) => void;
   onUnmount: (projectionId: string) => void;
+  /** Shown when the host page mounts its own target from this card. */
+  onMount?: () => void;
 }
 
 export function ProjectionStatusCard({
@@ -40,6 +42,7 @@ export function ProjectionStatusCard({
   onPageSizeChange,
   onCopyExportPath,
   onUnmount,
+  onMount,
 }: ProjectionStatusCardProps) {
   const paged = paginateSlice(projections, page, pageSize);
 
@@ -50,9 +53,17 @@ export function ProjectionStatusCard({
           <Layers className="h-4 w-4 text-muted" />
           <span>{t('projections.title', undefined, locale)}</span>
         </CardTitle>
-        <div className="flex items-center gap-2 text-2xs font-mono-gamja text-muted">
-          {endpoints?.nfs && <span>NFS: {endpoints.nfs}</span>}
-          {endpoints?.webdav && <span>WebDAV: {endpoints.webdav}</span>}
+        <div className="flex items-center gap-3">
+          <span className="flex items-center gap-2 font-code text-2xs text-muted">
+            {endpoints?.nfs && <span>NFS: {endpoints.nfs}</span>}
+            {endpoints?.webdav && <span>WebDAV: {endpoints.webdav}</span>}
+          </span>
+          {onMount && (
+            <Button variant="outline" size="sm" onClick={onMount} disabled={busy}>
+              <Layers className="h-3.5 w-3.5" />
+              <span>{t('projections.mount_action', undefined, locale)}</span>
+            </Button>
+          )}
         </div>
       </CardHeader>
 
@@ -77,14 +88,14 @@ export function ProjectionStatusCard({
           ) : (
             paged.rows.map((p) => (
               <TableRow key={p.projection_id}>
-                <TableCell className="font-mono-gamja text-xs font-semibold">
+                <TableCell className="font-code text-xs font-semibold">
                   {p.projection_id}
                 </TableCell>
-                <TableCell className="font-mono-gamja text-xs text-muted">
+                <TableCell className="font-code text-xs text-muted">
                   {formatProjectionSource(p.source)}
                 </TableCell>
                 <TableCell>
-                  <div className="inline-flex items-center gap-1.5 font-mono-gamja text-xs text-ink">
+                  <div className="inline-flex items-center gap-1.5 font-code text-xs text-ink">
                     <FolderTree className="h-3.5 w-3.5 text-muted" />
                     <span>{p.export_path}</span>
                     <Button
@@ -106,7 +117,7 @@ export function ProjectionStatusCard({
                     }
                   />
                 </TableCell>
-                <TableCell className="font-mono-gamja text-xs tabular-nums">
+                <TableCell className="text-xs tabular-nums">
                   {byteText(p.copied_bytes)}
                 </TableCell>
                 <TableCell className="text-right">

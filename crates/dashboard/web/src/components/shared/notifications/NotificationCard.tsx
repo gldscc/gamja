@@ -72,7 +72,7 @@ export function NotificationCard({ item, onDismiss }: NotificationCardProps) {
               {item.title}
             </span>
             {item.count > 1 && (
-              <span className="shrink-0 font-mono-gamja text-2xs tabular-nums opacity-70">×{item.count}</span>
+              <span className="shrink-0 text-2xs tabular-nums opacity-70">×{item.count}</span>
             )}
           </div>
           {item.detail && (

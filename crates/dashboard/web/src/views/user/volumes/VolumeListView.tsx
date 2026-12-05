@@ -54,7 +54,7 @@ export function VolumeListView({
         <Card>
           <CardContent className="p-4">
             <div className="text-2xs font-medium text-muted">CSI Volumes</div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums">
+            <div className="mt-1 text-xl font-semibold tabular-nums">
               {number(volumes.length)}
             </div>
           </CardContent>
@@ -62,7 +62,7 @@ export function VolumeListView({
         <Card>
           <CardContent className="p-4">
             <div className="text-2xs font-medium text-muted">Total Provisioned</div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums">
+            <div className="mt-1 text-xl font-semibold tabular-nums">
               {byteText(volumes.reduce((acc, v) => acc + (v.capacity_bytes || 0), 0))}
             </div>
           </CardContent>
@@ -70,7 +70,7 @@ export function VolumeListView({
         <Card>
           <CardContent className="p-4">
             <div className="text-2xs font-medium text-muted">Mounted</div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums">
+            <div className="mt-1 text-xl font-semibold tabular-nums">
               {number(mountedCount)}
             </div>
           </CardContent>
@@ -125,23 +125,23 @@ export function VolumeListView({
                     <button
                       type="button"
                       onClick={() => onSelectVolumeId(vol.id)}
-                      className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-ink hover:underline"
+                      className="inline-flex items-center gap-2 font-code text-xs font-medium text-ink hover:underline"
                     >
                       <Disc className="h-3.5 w-3.5 text-muted" />
                       <span>{vol.pvc_name || vol.id}</span>
                       <ChevronRight className="h-3.5 w-3.5 text-muted" />
                     </button>
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs tabular-nums">
+                  <TableCell className="text-xs tabular-nums">
                     {byteText(vol.capacity_bytes)}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs uppercase text-muted">
+                  <TableCell className="font-code text-xs uppercase text-muted">
                     {vol.tier || '-'}
                   </TableCell>
                   <TableCell>
                     <StatusLabel state={(vol.mount_state ?? '').toLowerCase()} label={vol.mount_state || '-'} />
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs text-muted">
+                  <TableCell className="font-code text-xs text-muted">
                     {vol.attached_node || '-'}
                   </TableCell>
                 </TableRow>

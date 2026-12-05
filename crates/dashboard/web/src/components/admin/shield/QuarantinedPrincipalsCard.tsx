@@ -51,9 +51,9 @@ export function QuarantinedPrincipalsCard({
             ) : (
               paged.rows.map((q) => (
                 <TableRow key={q.principal_id}>
-                  <TableCell className="font-mono-gamja font-medium">{q.principal_id}</TableCell>
-                  <TableCell className="font-mono-gamja text-xs">{q.incident_id}</TableCell>
-                  <TableCell className="font-mono-gamja text-xs">
+                  <TableCell className="font-code font-medium">{q.principal_id}</TableCell>
+                  <TableCell className="font-code text-xs">{q.incident_id}</TableCell>
+                  <TableCell className="font-code text-xs">
                     {q.worm_lock_id || '-'}
                   </TableCell>
                   <TableCell className="text-xs">{q.reason}</TableCell>

@@ -82,7 +82,7 @@ export function ScheduleCreateSheet({
                 value={schedId}
                 onChange={(e) => setSchedId(e.target.value)}
                 placeholder="hourly-prod-datasets"
-                className="font-mono-gamja"
+                className="font-code"
               />
             </div>
             <div className="space-y-1.5">
@@ -92,7 +92,7 @@ export function ScheduleCreateSheet({
                 value={schedDataset}
                 onChange={(e) => setSchedDataset(e.target.value)}
                 placeholder="prod-tables"
-                className="font-mono-gamja"
+                className="font-code"
               />
             </div>
             <div className="grid grid-cols-3 gap-3">
@@ -103,7 +103,7 @@ export function ScheduleCreateSheet({
                   min={60}
                   value={schedIntervalSecs}
                   onChange={(e) => setSchedIntervalSecs(e.target.value)}
-                  className="font-mono-gamja tabular-nums"
+                  className="font-code tabular-nums"
                 />
               </div>
               <div className="space-y-1.5">
@@ -113,7 +113,7 @@ export function ScheduleCreateSheet({
                   min={1}
                   value={schedKeepLast}
                   onChange={(e) => setSchedKeepLast(e.target.value)}
-                  className="font-mono-gamja tabular-nums"
+                  className="font-code tabular-nums"
                 />
               </div>
               <div className="space-y-1.5">
@@ -123,7 +123,7 @@ export function ScheduleCreateSheet({
                   min={60}
                   value={schedMaxAgeSecs}
                   onChange={(e) => setSchedMaxAgeSecs(e.target.value)}
-                  className="font-mono-gamja tabular-nums"
+                  className="font-code tabular-nums"
                 />
               </div>
             </div>

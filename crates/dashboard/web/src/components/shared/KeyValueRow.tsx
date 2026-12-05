@@ -23,7 +23,7 @@ export function KeyValueRow({
       )}
     >
       <span className="text-muted">{label}</span>
-      <span className={cn('text-right text-ink', mono && 'font-mono-gamja', valueClassName)}>
+      <span className={cn('text-right text-ink', mono && 'font-code', valueClassName)}>
         {value}
       </span>
     </div>

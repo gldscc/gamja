@@ -54,7 +54,7 @@ export function CreateTableSheet({
                 value={form.newName}
                 onChange={(e) => form.setNewName(e.target.value)}
                 placeholder="docs_rag"
-                className="font-mono-gamja"
+                className="font-code"
               />
             </div>
 
@@ -65,7 +65,7 @@ export function CreateTableSheet({
                   required
                   value={form.pkName}
                   onChange={(e) => form.setPkName(e.target.value)}
-                  className="font-mono-gamja"
+                  className="font-code"
                 />
               </div>
               <div className="space-y-1">
@@ -91,7 +91,7 @@ export function CreateTableSheet({
                 <Input
                   value={form.skName}
                   onChange={(e) => form.setSkName(e.target.value)}
-                  className="font-mono-gamja"
+                  className="font-code"
                 />
               </div>
               <div className="space-y-1">

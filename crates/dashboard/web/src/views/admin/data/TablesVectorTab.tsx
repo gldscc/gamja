@@ -47,7 +47,7 @@ export function TablesVectorTab({
         <Card>
           <CardContent className="p-4">
             <div className="text-xs text-muted">Tables</div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-ink">
+            <div className="mt-1 text-xl font-semibold tabular-nums text-ink">
               {number(snapshot.tables.length)}
             </div>
           </CardContent>
@@ -55,7 +55,7 @@ export function TablesVectorTab({
         <Card>
           <CardContent className="p-4">
             <div className="text-xs text-muted">Vector Segments</div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-ink">
+            <div className="mt-1 text-xl font-semibold tabular-nums text-ink">
               {number(tm?.vector_segments)}
             </div>
           </CardContent>
@@ -63,7 +63,7 @@ export function TablesVectorTab({
         <Card>
           <CardContent className="p-4">
             <div className="text-xs text-muted">Recall R@10</div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-ink">
+            <div className="mt-1 text-xl font-semibold tabular-nums text-ink">
               {tm?.vector_recall_ratio != null
                 ? `${number(tm.vector_recall_ratio * 100, 1)}%`
                 : '-'}
@@ -73,7 +73,7 @@ export function TablesVectorTab({
         <Card>
           <CardContent className="p-4">
             <div className="text-xs text-muted">CDC Pending</div>
-            <div className="mt-1 font-mono-gamja text-xl font-semibold tabular-nums text-ink">
+            <div className="mt-1 text-xl font-semibold tabular-nums text-ink">
               {compact(tm?.cdc_events_pending)}
             </div>
           </CardContent>
@@ -124,18 +124,18 @@ export function TablesVectorTab({
                     className="cursor-pointer"
                     onClick={() => onOpenDetail({ kind: 'table', table: tbl })}
                   >
-                    <TableCell className="font-mono-gamja font-semibold">{tbl.name}</TableCell>
-                    <TableCell className="font-mono-gamja text-xs">
+                    <TableCell className="font-code font-semibold">{tbl.name}</TableCell>
+                    <TableCell className="font-code text-xs">
                       {tbl.partition_key.name} ({tbl.partition_key.kind})
                       {tbl.sort_key ? ` / ${tbl.sort_key.name}` : ''}
                     </TableCell>
-                    <TableCell className="font-mono-gamja tabular-nums">
+                    <TableCell className="tabular-nums">
                       {number(tbl.partition_count)} (e{number(tbl.directory_epoch)})
                     </TableCell>
-                    <TableCell className="font-mono-gamja tabular-nums text-xs">
+                    <TableCell className="tabular-nums text-xs">
                       {tbl.vector_indexes.length} vec · {tbl.gsi_count} gsi · {tbl.payload_indexes.length} payload
                     </TableCell>
-                    <TableCell className="font-mono-gamja tabular-nums text-xs">
+                    <TableCell className="tabular-nums text-xs">
                       {compact(tbl.metrics.item_count)} / {byteText(tbl.metrics.total_bytes)}
                     </TableCell>
                     <TableCell className="text-right">

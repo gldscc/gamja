@@ -112,7 +112,7 @@ export function CreateSheet({
                 value={hookId}
                 onChange={(e) => setHookId(e.target.value)}
                 placeholder="rag-ingest-hook"
-                className="font-mono-gamja"
+                className="font-code"
               />
             </FormField>
 
@@ -145,7 +145,7 @@ export function CreateSheet({
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
                 placeholder="https://hooks.example.com/events"
-                className="font-mono-gamja"
+                className="font-code"
               />
             </FormField>
 
@@ -160,7 +160,7 @@ export function CreateSheet({
                       size="sm"
                       variant={active ? 'primary' : 'secondary'}
                       onClick={() => toggleEventToken(evName)}
-                      className="font-mono-gamja text-2xs"
+                      className="font-code text-2xs"
                     >
                       {evName}
                     </Button>
@@ -171,7 +171,7 @@ export function CreateSheet({
                 value={eventFilter}
                 onChange={(e) => setEventFilter(e.target.value)}
                 placeholder="object.created, table.item.*"
-                className="font-mono-gamja text-xs"
+                className="font-code text-xs"
               />
             </FormField>
 
@@ -183,7 +183,7 @@ export function CreateSheet({
                   max={86400}
                   value={dedupSecs}
                   onChange={(e) => setDedupSecs(e.target.value)}
-                  className="font-mono-gamja tabular-nums"
+                  className="font-code tabular-nums"
                 />
               </FormField>
               <div className="flex items-end justify-between rounded-lg border border-line px-3 py-2">

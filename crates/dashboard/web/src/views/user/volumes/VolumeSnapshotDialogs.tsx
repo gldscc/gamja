@@ -63,7 +63,7 @@ export function VolumeSnapshotDialogs({
               value={snapName}
               onChange={(e) => onSnapNameChange(e.target.value)}
               placeholder="snap-pre-upgrade"
-              className="font-mono-gamja"
+              className="font-code"
             />
             <DialogFooter>
               <Button variant="secondary" onClick={() => onCreateOpenChange(false)}>

@@ -49,13 +49,13 @@ export function WormLocksTableCard({ locks, onRequestRestore }: WormLocksTableCa
             ) : (
               paged.rows.map((lock) => (
                 <TableRow key={lock.lock_id}>
-                  <TableCell className="font-mono-gamja font-medium">{lock.lock_id}</TableCell>
-                  <TableCell className="font-mono-gamja text-xs">{lock.scope}</TableCell>
-                  <TableCell className="font-mono-gamja text-xs">
+                  <TableCell className="font-code font-medium">{lock.lock_id}</TableCell>
+                  <TableCell className="font-code text-xs">{lock.scope}</TableCell>
+                  <TableCell className="font-code text-xs">
                     {lock.snapshot_id} (gen {lock.base_generation})
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs">{lock.principal_id}</TableCell>
-                  <TableCell className="font-mono-gamja text-xs">
+                  <TableCell className="font-code text-xs">{lock.principal_id}</TableCell>
+                  <TableCell className="tabular-nums text-xs">
                     {utcTimestamp(lock.retain_until_ms)}
                   </TableCell>
                   <TableCell className="text-right">

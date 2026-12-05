@@ -49,7 +49,7 @@ export function ObjectBrowserRows({
               <button
                 type="button"
                 onClick={() => onNavigatePrefix(row.fullPrefix)}
-                className="inline-flex items-center gap-2 font-mono-gamja text-xs font-medium text-ink hover:underline"
+                className="inline-flex items-center gap-2 font-code text-xs font-medium text-ink hover:underline"
               >
                 <Folder className="h-3.5 w-3.5 text-muted" />
                 <span>{row.name}</span>
@@ -59,11 +59,11 @@ export function ObjectBrowserRows({
           </TableRow>
         ) : (
           <TableRow key={`o-${row.obj.key}`}>
-            <TableCell className="font-mono-gamja text-xs">{row.name}</TableCell>
-            <TableCell className="font-mono-gamja text-xs tabular-nums">
+            <TableCell className="font-code text-xs">{row.name}</TableCell>
+            <TableCell className="text-xs tabular-nums">
               {byteText(row.obj.size)}
             </TableCell>
-            <TableCell className="font-mono-gamja text-xs tabular-nums text-muted">
+            <TableCell className="text-xs tabular-nums text-muted">
               {formatUnixUtc(row.obj.modified_unix_seconds)}
             </TableCell>
             <TableCell className="text-right">

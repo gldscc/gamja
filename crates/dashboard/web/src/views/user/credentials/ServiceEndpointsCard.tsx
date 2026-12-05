@@ -33,7 +33,7 @@ export function ServiceEndpointsCard({ endpoints }: ServiceEndpointsCardProps) {
         {endpointRows.map((ep) => (
           <div key={ep.key} className="flex items-center justify-between gap-3 py-2">
             <span className="w-20 shrink-0 font-medium text-muted">{ep.key}</span>
-            <span className="min-w-0 flex-1 truncate font-mono-gamja text-ink">
+            <span className="min-w-0 flex-1 truncate font-code text-ink">
               {ep.value}
             </span>
             <Button

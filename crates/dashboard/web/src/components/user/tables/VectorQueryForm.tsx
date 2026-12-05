@@ -119,7 +119,7 @@ export function VectorQueryForm({
             max={1024}
             value={topK}
             onChange={(e) => onTopKChange(e.target.value)}
-            className="font-mono-gamja tabular-nums"
+            className="font-code tabular-nums"
           />
         </div>
 
@@ -155,7 +155,7 @@ export function VectorQueryForm({
           <Input
             value={mvRaw}
             onChange={(e) => onMvRawChange(e.target.value)}
-            className="font-mono-gamja"
+            className="font-code"
           />
         </div>
       ) : (
@@ -165,7 +165,7 @@ export function VectorQueryForm({
             <Input
               value={denseVecRaw}
               onChange={(e) => onDenseVecRawChange(e.target.value)}
-              className="font-mono-gamja"
+              className="font-code"
             />
           </div>
           {vecMode === 'bm25_rrf' ? (
@@ -182,7 +182,7 @@ export function VectorQueryForm({
                 value={payloadAttr}
                 onChange={(e) => onPayloadAttrChange(e.target.value)}
                 placeholder="tenant"
-                className="font-mono-gamja"
+                className="font-code"
               />
             </div>
           )}
@@ -195,7 +195,7 @@ export function VectorQueryForm({
             value={payloadAttr}
             onChange={(e) => onPayloadAttrChange(e.target.value)}
             placeholder="Payload attribute"
-            className="font-mono-gamja text-xs"
+            className="font-code text-xs"
           />
           <Input
             value={payloadVal}

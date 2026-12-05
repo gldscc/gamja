@@ -55,7 +55,7 @@ export function ReadWriteDualChart({
               <line x1="0" y1="3" x2="18" y2="3" className="stroke-ink" strokeWidth="2" />
             </svg>
             <span>Read</span>
-            <span className="font-mono-gamja tabular-nums text-muted">
+            <span className="tabular-nums text-muted">
               {latest ? (useIops ? `${compact(latest.read_iops)} ops/s` : `${byteText(latest.read_bps, true)}/s`) : '-'}
             </span>
           </span>
@@ -72,7 +72,7 @@ export function ReadWriteDualChart({
               />
             </svg>
             <span>Write</span>
-            <span className="font-mono-gamja tabular-nums text-muted">
+            <span className="tabular-nums text-muted">
               {latest ? (useIops ? `${compact(latest.write_iops)} ops/s` : `${byteText(latest.write_bps, true)}/s`) : '-'}
             </span>
           </span>
@@ -113,7 +113,7 @@ export function ReadWriteDualChart({
                 x={padL - 6}
                 y={tick.y + 3}
                 textAnchor="end"
-                className="fill-subtle font-mono-gamja text-2xs"
+                className="fill-subtle font-code text-2xs"
               >
                 {tick.label}
               </text>
@@ -133,7 +133,7 @@ export function ReadWriteDualChart({
                 x={x}
                 y={h - 6}
                 textAnchor={anchor}
-                className="fill-subtle font-mono-gamja text-2xs"
+                className="fill-subtle tabular-nums text-2xs"
               >
                 {timeLabel(pt.ts_ms)}
               </text>

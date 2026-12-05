@@ -93,7 +93,7 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
             max={1024}
             value={state.topK}
             onChange={(e) => state.setTopK(e.target.value)}
-            className="font-mono-gamja tabular-nums"
+            className="font-code tabular-nums"
           />
         </div>
 
@@ -119,7 +119,7 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
             value={state.multiVecRaw}
             onChange={(e) => state.setMultiVecRaw(e.target.value)}
             placeholder="[[0.1, 0.2], [0.3, 0.4]]"
-            className="font-mono-gamja"
+            className="font-code"
           />
         </div>
       ) : (
@@ -130,7 +130,7 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
               value={state.denseVecRaw}
               onChange={(e) => state.setDenseVecRaw(e.target.value)}
               placeholder="0.1, 0.2, 0.3, 0.4"
-              className="font-mono-gamja"
+              className="font-code"
             />
           </div>
 

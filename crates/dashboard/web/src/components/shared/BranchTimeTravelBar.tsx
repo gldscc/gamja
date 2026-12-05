@@ -122,7 +122,7 @@ export function BranchTimeTravelBar({
         <Select value={selectedBranch || 'main'} onValueChange={onSelectBranch}>
           <SelectTrigger
             size="sm"
-            className="w-[170px] bg-white font-mono-gamja text-xs"
+            className="w-[170px] bg-white font-code text-xs"
             aria-label="Select branch"
           >
             <SelectValue />
@@ -143,7 +143,7 @@ export function BranchTimeTravelBar({
             onChange={(e) => onAsOfInputChange(e.target.value)}
             placeholder={t('branches.as_of_placeholder', undefined, locale)}
             aria-label="As-Of timestamp ms"
-            className="h-8 w-40 bg-white font-mono-gamja text-xs tabular-nums"
+            className="h-8 w-40 bg-white font-code text-xs tabular-nums"
           />
           {asOfInput.trim() && (
             <Button
@@ -182,7 +182,7 @@ export function BranchTimeTravelBar({
                 value={newBranchId}
                 onChange={(e) => setNewBranchId(e.target.value)}
                 placeholder="exp/feature-1"
-                className="font-mono-gamja text-xs"
+                className="font-code text-xs"
               />
             </div>
             <div className="space-y-1">
@@ -190,7 +190,7 @@ export function BranchTimeTravelBar({
                 {t('branches.parent', undefined, locale)}
               </label>
               <Select value={parentBranch} onValueChange={setParentBranch}>
-                <SelectTrigger aria-label="Parent branch" className="font-mono-gamja text-xs">
+                <SelectTrigger aria-label="Parent branch" className="font-code text-xs">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -210,7 +210,7 @@ export function BranchTimeTravelBar({
                 value={createAsOf}
                 onChange={(e) => setCreateAsOf(e.target.value)}
                 placeholder={t('branches.as_of_placeholder', undefined, locale)}
-                className="font-mono-gamja text-xs tabular-nums"
+                className="font-code text-xs tabular-nums"
               />
             </div>
             <DialogFooter>

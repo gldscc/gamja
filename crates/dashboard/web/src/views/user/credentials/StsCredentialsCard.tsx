@@ -105,7 +105,7 @@ export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProp
           value={stsSessionName}
           onChange={(e) => setStsSessionName(e.target.value)}
           placeholder="Optional role session name (e.g. ci-runner)"
-          className="font-mono-gamja text-xs"
+          className="font-code text-xs"
         />
 
         {stsCreds && (
@@ -126,7 +126,7 @@ export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProp
                 <span>Copy Env</span>
               </Button>
             </div>
-            <div className="space-y-1 font-mono-gamja text-2xs">
+            <div className="space-y-1 font-code text-2xs">
               <div className="truncate">AccessKeyId: {stsCreds.access_key_id}</div>
               <div className="truncate">SecretAccessKey: {stsCreds.secret_access_key}</div>
               <div className="truncate">SessionToken: {stsCreds.session_token}</div>

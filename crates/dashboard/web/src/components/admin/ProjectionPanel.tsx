@@ -126,12 +126,12 @@ export function ProjectionPanel({
             ) : (
               paged.rows.map((p) => (
                 <TableRow key={p.projection_id}>
-                  <TableCell className="font-mono-gamja font-semibold">{p.projection_id}</TableCell>
-                  <TableCell className="font-mono-gamja text-xs">
+                  <TableCell className="font-code font-semibold">{p.projection_id}</TableCell>
+                  <TableCell className="font-code text-xs">
                     {formatProjectionSource(p.source)}
                   </TableCell>
                   <TableCell>
-                    <div className="inline-flex items-center gap-1.5 font-mono-gamja text-xs">
+                    <div className="inline-flex items-center gap-1.5 font-code text-xs">
                       <span>{p.export_path}</span>
                       <Button
                         size="icon"
@@ -158,10 +158,10 @@ export function ProjectionPanel({
                       }
                     />
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs text-muted">
+                  <TableCell className="font-code text-xs text-muted">
                     {p.rbac.owner_principal}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs tabular-nums">
+                  <TableCell className="text-xs tabular-nums">
                     {byteText(p.copied_bytes)}
                   </TableCell>
                   <TableCell className="text-right">

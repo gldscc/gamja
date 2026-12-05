@@ -81,7 +81,7 @@ export function VolumeDetailView({
             {t('user.volumes', undefined, locale)}
           </Button>
           <span className="text-muted">/</span>
-          <span className="font-mono-gamja font-semibold text-ink">{pvcName}</span>
+          <span className="font-code font-semibold text-ink">{pvcName}</span>
         </div>
 
         <div className="flex items-center gap-2">
@@ -112,7 +112,7 @@ export function VolumeDetailView({
         <Card>
           <CardContent className="p-3.5">
             <div className="text-2xs font-medium text-muted">Capacity</div>
-            <div className="mt-1 font-mono-gamja text-base font-semibold tabular-nums">
+            <div className="mt-1 text-base font-semibold tabular-nums">
               {byteText(volume.capacity_bytes)}
             </div>
           </CardContent>
@@ -120,7 +120,7 @@ export function VolumeDetailView({
         <Card>
           <CardContent className="p-3.5">
             <div className="text-2xs font-medium text-muted">Tier</div>
-            <div className="mt-1 font-mono-gamja text-base font-semibold uppercase">
+            <div className="mt-1 font-code text-base font-semibold uppercase">
               {volume.tier || '-'}
             </div>
           </CardContent>
@@ -136,7 +136,7 @@ export function VolumeDetailView({
         <Card>
           <CardContent className="p-3.5">
             <div className="text-2xs font-medium text-muted">Attached Node</div>
-            <div className="mt-1 truncate font-mono-gamja text-xs font-medium">
+            <div className="mt-1 truncate font-code text-xs font-medium">
               {volume.attached_node || '-'}
             </div>
           </CardContent>
@@ -170,14 +170,14 @@ export function VolumeDetailView({
             ) : (
               pagedSnaps.rows.map((snap) => (
                 <TableRow key={snap.snap_id}>
-                  <TableCell className="font-mono-gamja text-xs font-medium">
+                  <TableCell className="font-code text-xs font-medium">
                     {snap.snap_id}
                   </TableCell>
                   <TableCell className="text-xs">{snap.name || '-'}</TableCell>
-                  <TableCell className="font-mono-gamja text-xs tabular-nums">
+                  <TableCell className="text-xs tabular-nums">
                     {byteText(snap.size_bytes)}
                   </TableCell>
-                  <TableCell className="font-mono-gamja text-xs text-muted">
+                  <TableCell className="tabular-nums text-xs text-muted">
                     {utcTimestamp(snap.created_at_ms)}
                   </TableCell>
                   <TableCell className="text-right">
