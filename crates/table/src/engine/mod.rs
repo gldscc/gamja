@@ -42,8 +42,8 @@ use contracts::table::{
     TransactWriteResp, UpdateItemReq, UpdateItemResp, VectorQueryReq, VectorQueryResp,
     VectorSearchPort,
 };
-use model::{CachePadded, Result};
-use parking_lot::{Mutex, MutexGuard};
+use model::Result;
+use parking_lot::Mutex;
 use std::{sync::Arc, time::Duration};
 use volume::Store;
 
@@ -51,9 +51,9 @@ pub use bridge::{
     DurabilityBridge, NoopDurabilityBridge, StagedMutation, WriteContext, WriteOpKind,
 };
 pub(crate) use metrics::AtomicTableOps;
+pub(crate) use registry::CowMap;
 #[cfg(test)]
-use registry::SpfreshIndexCache;
-pub(crate) use registry::{CowMap, WriteLockShards, write_lock_shard_index};
+use registry::{SpfreshIndexCache, write_lock_shard_index};
 
 /// Embedded DynamoDB-compatible ordered NoSQL + SPFresh vector engine backed by `volume::Store`.
 ///
@@ -69,7 +69,7 @@ pub struct TableEngine {
     pub(crate) write_timeout: Duration,
     pub(crate) now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) tx_lock_ttl_ms: u64,
-    pub(crate) write_locks: Arc<WriteLockShards>,
+    pub(crate) write_coordinator: Arc<write_tx::combiner::TableWriteCoordinator>,
     ops: Arc<CowMap<TableId, Arc<AtomicTableOps>>>,
     schema_catalog: SchemaCatalog,
     vector_registry: VectorIndexRegistry,
@@ -104,7 +104,7 @@ impl TableEngine {
             write_timeout: Duration::from_secs(10),
             now_ms: Arc::new(model::time::now_ms),
             tx_lock_ttl_ms: tx_2pc::DEFAULT_2PC_LOCK_TTL_MS,
-            write_locks: Arc::new(std::array::from_fn(|_| CachePadded::new(Mutex::new(())))),
+            write_coordinator: Arc::new(write_tx::combiner::TableWriteCoordinator::new()),
             ops: Arc::new(CowMap::new()),
             schema_catalog,
             vector_registry,
@@ -162,21 +162,18 @@ impl TableEngine {
         &self.bridge
     }
 
-    pub(crate) fn lock_write_shard(&self, table_id: TableId) -> MutexGuard<'_, ()> {
-        self.write_locks[write_lock_shard_index(table_id)].lock()
+    pub(crate) fn lock_write_shard(
+        &self,
+        table_id: TableId,
+    ) -> write_tx::combiner::ShardExclusiveGuard<'_> {
+        self.write_coordinator.lock_shard(table_id)
     }
 
-    pub(crate) fn lock_write_shards(&self, table_ids: &[TableId]) -> Vec<MutexGuard<'_, ()>> {
-        let mut indices: Vec<usize> = table_ids
-            .iter()
-            .map(|&tid| write_lock_shard_index(tid))
-            .collect();
-        indices.sort_unstable();
-        indices.dedup();
-        indices
-            .into_iter()
-            .map(|idx| self.write_locks[idx].lock())
-            .collect()
+    pub(crate) fn lock_write_shards(
+        &self,
+        table_ids: &[TableId],
+    ) -> Vec<write_tx::combiner::ShardExclusiveGuard<'_>> {
+        self.write_coordinator.lock_shards(table_ids)
     }
 
     pub(crate) fn spfresh_gen_state(
@@ -293,7 +290,7 @@ mod tests {
     use super::*;
     use crate::test_support::{get, put, simple_schema, temp_engine, tkey};
     use contracts::table::{AttributeValue, ReturnValues, UpdateExpr, UpdateItemReq};
-    use model::Error;
+    use model::{CachePadded, Error};
     use std::{
         collections::BTreeMap,
         sync::{
@@ -410,7 +407,7 @@ mod tests {
     #[test]
     fn write_lock_shards_ddl_serialization_and_sharded_ops_counters() -> Result<()> {
         assert_eq!(
-            std::mem::align_of::<CachePadded<Mutex<()>>>(),
+            std::mem::align_of::<CachePadded<write_tx::combiner::ShardCombiner>>(),
             model::CACHE_LINE_ALIGN
         );
         assert_eq!(
