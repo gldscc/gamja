@@ -21,10 +21,30 @@ pub(super) struct PendingProposal {
     pub(super) tx: ProposalWaiterTx,
 }
 
+pub(super) const GROUP_COMMIT_CONCURRENCY_HOT_WINDOW: Duration = Duration::from_millis(2);
+
 #[derive(Default)]
 pub(super) struct ProposeQueue {
     pub(super) pending: VecDeque<PendingProposal>,
     pub(super) flushing: bool,
+    pub(super) last_multi_batch_at: Option<Instant>,
+}
+
+impl ProposeQueue {
+    /// Linger briefly for additional coalescing only when a single proposal is pending AND
+    /// recent concurrency was observed (another caller arrived during the previous flush or a
+    /// multi-command batch ran within [`GROUP_COMMIT_CONCURRENCY_HOT_WINDOW`]).
+    pub(super) fn should_linger(&self, now: Instant, arrived_during_prev_flush: bool) -> bool {
+        if self.pending.len() != 1 {
+            return false;
+        }
+        if arrived_during_prev_flush {
+            return true;
+        }
+        self.last_multi_batch_at.is_some_and(|at| {
+            now.saturating_duration_since(at) <= GROUP_COMMIT_CONCURRENCY_HOT_WINDOW
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

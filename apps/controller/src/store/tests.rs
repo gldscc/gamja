@@ -642,3 +642,168 @@ fn external_auth_masking_scim_rotate_reopen_and_delta_merge_equivalence() {
             && combined.ops.rebalance_throttles.len() == 1
     );
 }
+
+#[test]
+fn domain_revisions_advance_only_for_owning_domain_and_persist_across_reopen() {
+    use contracts::{
+        controller::{ControlDomainRevisions, PlacementPolicyRecord},
+        events::{CloudEvent, EventSeverity, HookEventFilter, HookTargetPreset, HookUpsertRequest},
+        ops::{QuotaRule, TenantQuota},
+    };
+    use transport::control::{RebalanceThrottleRecord, ScrubIopsLimitRecord};
+
+    let dir = tempdir().unwrap();
+    let gid = ReplicaGroupId([21; 16]);
+    let rid = ReplicaId([1; 16]);
+    let store = ControllerStore::open(dir.path(), gid, rid).unwrap();
+    store.set_allow_loopback_hooks(true);
+
+    let commit = |store: &ControllerStore, cmd: &Cmd| {
+        let batch = store.stage_leader_batch(AuthorityTerm(1), cmd).unwrap();
+        let outcomes = store.apply_committed_up_to(batch.last_order()).unwrap();
+        assert!(matches!(outcomes[0].1, super::ApplyOutcome::Ok { .. }));
+    };
+
+    let mut expected = ControlDomainRevisions::default();
+    assert_eq!(store.raft_meta().domain_revisions, expected);
+
+    // 1. Unrelated outbox event advances global revision ONLY, touching zero domain_revisions.
+    let rev0 = store.raft_meta().revision;
+    commit(
+        &store,
+        &Cmd::RecordOutboxEvent {
+            event: Box::new(CloudEvent::new(
+                "evt-unrelated",
+                "ctrl",
+                "io.gamja.test",
+                100,
+                "subj",
+                EventSeverity::Info,
+                serde_json::json!({}),
+            )),
+            created_at_ms: 100,
+        },
+    );
+    assert!(store.raft_meta().revision > rev0);
+    assert_eq!(store.raft_meta().domain_revisions, expected);
+
+    // 2. UpsertHook advances ONLY `hooks`.
+    commit(
+        &store,
+        &Cmd::UpsertHook {
+            hook: Box::new(HookUpsertRequest {
+                id: "hook-1".into(),
+                name: "Primary Hook".into(),
+                url: "http://127.0.0.1:9999/hook".into(),
+                preset: HookTargetPreset::Webhook,
+                secret: None,
+                dedup_window_secs: 0,
+                filter: HookEventFilter::default(),
+                enabled: true,
+            }),
+            audit: Box::new(de(AUD)),
+        },
+    );
+    expected.hooks += 1;
+    assert_eq!(store.raft_meta().domain_revisions, expected);
+
+    // 3. Limits commands advance ONLY `limits`.
+    commit(
+        &store,
+        &Cmd::SetScrubIops {
+            config: ScrubIopsLimitRecord {
+                target_node_id: "node-1".into(),
+                iops_limit: 500,
+                updated_at_ms: 100,
+            },
+            audit: Box::new(de(AUD)),
+        },
+    );
+    expected.limits += 1;
+    assert_eq!(store.raft_meta().domain_revisions, expected);
+
+    commit(
+        &store,
+        &Cmd::SetRebalanceThrottle {
+            config: RebalanceThrottleRecord {
+                target: "cluster".into(),
+                mbps: 100,
+                updated_at_ms: 101,
+            },
+            audit: Box::new(de(AUD)),
+        },
+    );
+    expected.limits += 1;
+    assert_eq!(store.raft_meta().domain_revisions, expected);
+
+    // 4. PlacementPolicy advances ONLY `policy`.
+    commit(
+        &store,
+        &Cmd::UpsertPlacementPolicy {
+            policy: Box::new(PlacementPolicyRecord {
+                policy_id: "default".into(),
+                ..Default::default()
+            }),
+            audit: Box::new(de(AUD)),
+        },
+    );
+    expected.policy += 1;
+    assert_eq!(store.raft_meta().domain_revisions, expected);
+
+    // 5. TenantQuota advances ONLY `quota`.
+    commit(
+        &store,
+        &Cmd::UpsertTenantQuota {
+            quota: Box::new(TenantQuota {
+                tenant_id: "tenant-a".into(),
+                limits: QuotaRule {
+                    soft_bytes: 1_000,
+                    hard_bytes: 2_000,
+                    max_iops: 100,
+                    max_bandwidth_bps: 10_000,
+                    warn_at_pct: 80,
+                },
+            }),
+            audit: Box::new(de(AUD)),
+        },
+    );
+    expected.quota += 1;
+    assert_eq!(store.raft_meta().domain_revisions, expected);
+
+    // 6. ShieldPolicy advances ONLY `shield`.
+    commit(
+        &store,
+        &Cmd::UpsertShieldPolicy {
+            policy: Box::new(ShieldPolicy::default()),
+            audit: Box::new(de(AUD)),
+        },
+    );
+    expected.shield += 1;
+    assert_eq!(store.raft_meta().domain_revisions, expected);
+
+    // 7. Agent registration advances ONLY `topology`.
+    commit(
+        &store,
+        &Cmd::UpsertAgent {
+            record: Box::new(de::<AgentRecord>(&agent_json(1, "standalone", None))),
+        },
+    );
+    expected.topology += 1;
+    assert_eq!(store.raft_meta().domain_revisions, expected);
+
+    // 8. DeleteHook advances ONLY `hooks`.
+    commit(
+        &store,
+        &Cmd::DeleteHook {
+            hook_id: "hook-1".into(),
+            audit: Box::new(de(AUD)),
+        },
+    );
+    expected.hooks += 1;
+    assert_eq!(store.raft_meta().domain_revisions, expected);
+
+    // 9. Reopen store from disk and confirm `domain_revisions` survived durably.
+    drop(store);
+    let reopened = ControllerStore::open(dir.path(), gid, rid).unwrap();
+    assert_eq!(reopened.raft_meta().domain_revisions, expected);
+}

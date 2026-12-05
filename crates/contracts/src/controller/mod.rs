@@ -26,10 +26,10 @@ pub use pki::{
     RenewRequest, RevokeJoinTokenRequest,
 };
 pub use topology::{
-    AgentRecord, AggregatedLivenessReport, ClusterMapEpoch, ClusterSnapshot, ControllerPeerStatus,
-    DiscoverReply, DiscoverRequest, DrainNodeReply, DrainNodeRequest, HeartbeatReply,
-    HeartbeatRequest, MAX_LIVENESS_NODES, PlacementPolicyRecord, ReplicaGroupRecord, TopologyDelta,
-    WatchTopologyDeltaReply, WatchTopologyDeltaRequest,
+    AgentRecord, AggregatedLivenessReport, ClusterMapEpoch, ClusterSnapshot,
+    ControlDomainRevisions, ControllerPeerStatus, DiscoverReply, DiscoverRequest, DrainNodeReply,
+    DrainNodeRequest, HeartbeatReply, HeartbeatRequest, MAX_LIVENESS_NODES, PlacementPolicyRecord,
+    ReplicaGroupRecord, TopologyDelta, WatchTopologyDeltaReply, WatchTopologyDeltaRequest,
 };
 pub use tree::{TREE_FANOUT, TreePosition, compute_tree_position};
 

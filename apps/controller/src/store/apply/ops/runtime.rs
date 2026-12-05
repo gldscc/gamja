@@ -103,6 +103,7 @@ pub(super) fn apply_set_scrub_iops(
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
 
+    meta.domain_revisions.limits = meta.domain_revisions.limits.saturating_add(1);
     finish_audited_op(tx, meta, audit, delta)
 }
 
@@ -144,5 +145,6 @@ pub(super) fn apply_set_rebalance_throttle(
     );
     let _ = append_outbox_event_in_tx(tx, meta, &mut delta, evt, audit.timestamp_ms)?;
 
+    meta.domain_revisions.limits = meta.domain_revisions.limits.saturating_add(1);
     finish_audited_op(tx, meta, audit, delta)
 }

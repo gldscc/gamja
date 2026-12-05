@@ -136,6 +136,7 @@ pub(super) fn apply_advance_cluster_epoch(
         audit,
     )?;
     meta.revision = meta.revision.saturating_add(1);
+    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
     Ok((
         ApplyOutcome::Ok {
             revision: meta.revision,
@@ -260,6 +261,7 @@ pub(super) fn apply_record_promotion_audit(
         audit,
     )?;
     meta.revision = meta.revision.saturating_add(1);
+    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
     Ok((
         ApplyOutcome::Ok {
             revision: meta.revision,
@@ -286,6 +288,7 @@ pub(super) fn apply_upsert_placement_policy(
         audit,
     )?;
     meta.revision = meta.revision.saturating_add(1);
+    meta.domain_revisions.policy = meta.domain_revisions.policy.saturating_add(1);
     let delta = SnapshotDelta {
         topology: TopologySnapshotDelta {
             upsert_policies: vec![policy],
@@ -375,6 +378,9 @@ pub(super) fn apply_set_agents_state(
         None
     };
 
+    if !delta.topology.agents.is_empty() {
+        meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
+    }
     if !delta.topology.agents.is_empty() || entry.is_some() {
         meta.revision = meta.revision.saturating_add(1);
     }
@@ -493,6 +499,9 @@ pub(super) fn apply_admin_audit_and_state(
         &mut meta.audit_head_hash,
         audit,
     )?;
+    if !delta.topology.agents.is_empty() || !delta.topology.replica_groups.is_empty() {
+        meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
+    }
     meta.revision = meta.revision.saturating_add(1);
     Ok((
         ApplyOutcome::Ok {

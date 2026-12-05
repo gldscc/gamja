@@ -331,3 +331,31 @@ fn admin_op_kind_decision_ai_control_variants_validate_and_roundtrip() -> Result
     }
     Ok(())
 }
+
+#[test]
+fn heartbeat_reply_domain_revisions_roundtrip_default_and_deny_unknown() {
+    let reply = HeartbeatReply {
+        revision: 42,
+        server_time_ms: 1_700_000_000_000,
+        desired_state: Some(NodeState::Active),
+        domain_revisions: ControlDomainRevisions {
+            topology: 5,
+            limits: 2,
+            policy: 1,
+            quota: 3,
+            shield: 4,
+            hooks: 6,
+        },
+    };
+    json_roundtrip(&reply);
+
+    // Missing domain_revisions defaults cleanly to all zeros.
+    let legacy: HeartbeatReply =
+        serde_json::from_str(r#"{"revision":7,"server_time_ms":123}"#).unwrap();
+    assert_eq!(legacy.domain_revisions, ControlDomainRevisions::default());
+
+    // Unknown field inside domain_revisions fails closed.
+    assert!(
+        serde_json::from_str::<ControlDomainRevisions>(r#"{"topology":1,"unknown":9}"#).is_err()
+    );
+}

@@ -74,11 +74,12 @@ pub(super) fn handle_agent_heartbeat(
         agent_durable_fields_changed(existing.as_deref(), &req, expected_role, effective_state);
 
     if !durable_changed && !group_needs_upsert {
-        let revision = store.raft_meta().revision;
+        let meta = store.raft_meta();
         return ok_json(&HeartbeatReply {
-            revision,
+            revision: meta.revision,
             server_time_ms: now_ms,
             desired_state: desired_state.map(|_| effective_state),
+            domain_revisions: meta.domain_revisions,
         });
     }
 
@@ -107,10 +108,12 @@ pub(super) fn handle_agent_heartbeat(
         Ok(v) => v,
         Err(err) => return error_response(err),
     };
+    let domain_revisions = store.raft_meta().domain_revisions;
     ok_json(&HeartbeatReply {
         revision,
         server_time_ms: now_ms,
         desired_state: desired_state.map(|_| effective_state),
+        domain_revisions,
     })
 }
 

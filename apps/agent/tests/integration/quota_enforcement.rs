@@ -8,7 +8,7 @@ use super::{base_cfg, sign_leaf};
 use contracts::{
     ObjectPublication, ObjectService,
     containers::{Create, Directory, Kind as ContainerKind},
-    controller::{DiscoverReply, HeartbeatReply},
+    controller::{ControlDomainRevisions, DiscoverReply, HeartbeatReply},
     files::{
         EntryCondition, FileKind, FileSetAttributes, FilesError, FilesIoPort, FilesMetaPort,
         WriteGroupError, WriteOp,
@@ -371,6 +371,10 @@ fn controller_quota_sync_updates_lifts_and_survives_transient_outage() -> Result
                         revision: rev,
                         server_time_ms: 1_700_000_000_000,
                         desired_state: None,
+                        domain_revisions: ControlDomainRevisions {
+                            quota: rev,
+                            ..Default::default()
+                        },
                     })
                     .unwrap(),
                 ),

@@ -44,6 +44,7 @@ pub(super) fn apply_upsert_agent(
 
     delta.topology.agents.push(*record);
     meta.revision = meta.revision.saturating_add(1);
+    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
     Ok((
         ApplyOutcome::Ok {
             revision: meta.revision,
@@ -74,6 +75,7 @@ pub(super) fn apply_commit_failover_update(
         })
         .transpose()?;
     meta.revision = meta.revision.saturating_add(1);
+    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
     Ok((
         ApplyOutcome::Ok {
             revision: meta.revision,

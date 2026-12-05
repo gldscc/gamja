@@ -603,3 +603,86 @@ fn batch_waiters_fail_closed_on_outcome_count_mismatch() {
         ));
     }
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn adaptive_group_commit_linger_skips_idle_and_batches_under_concurrency() {
+    use super::types::{GROUP_COMMIT_CONCURRENCY_HOT_WINDOW, PendingProposal, ProposeQueue};
+
+    let make_pending = || {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        PendingProposal {
+            command: ControllerCommand::Noop,
+            tx,
+        }
+    };
+
+    // 1. Pure queue policy checks: idle skips linger; recent concurrency or overlap lingers; >=2 flushes immediately.
+    let now = Instant::now();
+    let mut q = ProposeQueue::default();
+    q.pending.push_back(make_pending());
+    assert!(!q.should_linger(now, false));
+    assert!(q.should_linger(now, true));
+
+    q.last_multi_batch_at = Some(now);
+    assert!(q.should_linger(now + Duration::from_millis(1), false));
+    assert!(!q.should_linger(
+        now + GROUP_COMMIT_CONCURRENCY_HOT_WINDOW + Duration::from_millis(1),
+        false
+    ));
+
+    q.pending.push_back(make_pending());
+    assert!(!q.should_linger(now, true));
+
+    // 2. Live ConsensusEngine: idle single writer never marks multi-batch; concurrent burst coalesces into batches.
+    let dir = tempdir().unwrap();
+    let (gid, rid) = (ReplicaGroupId([14; 16]), ReplicaId([1; 16]));
+    let store = Arc::new(ControllerStore::open(dir.path(), gid, rid).unwrap());
+    let eng = Arc::new(
+        ConsensusEngine::new(
+            test_config(dir.path(), gid, rid, vec![]),
+            store,
+            vec![],
+            vec![],
+            Zeroizing::new(vec![]),
+        )
+        .unwrap(),
+    );
+
+    eng.propose(ControllerCommand::Noop).unwrap();
+    assert!(
+        eng.propose_queue.lock().last_multi_batch_at.is_none(),
+        "uncontended single writer should commit immediately without triggering concurrency mode"
+    );
+
+    let order_before = eng.store().raft_meta().committed_order;
+    let workers = 16usize;
+    let per_worker = 4usize;
+    let total_proposals = (workers * per_worker) as u64;
+    let barrier = Arc::new(std::sync::Barrier::new(workers));
+    let mut handles = Vec::with_capacity(workers);
+    for _ in 0..workers {
+        let eng_c = Arc::clone(&eng);
+        let bar_c = Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            bar_c.wait();
+            for _ in 0..per_worker {
+                let outcome = eng_c.propose(ControllerCommand::Noop).unwrap();
+                assert!(matches!(outcome, ApplyOutcome::Ok { .. }));
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let committed_batches = eng.store().raft_meta().committed_order - order_before;
+    assert!(
+        eng.propose_queue.lock().last_multi_batch_at.is_some(),
+        "concurrent proposals should activate group-commit batching"
+    );
+    assert!(
+        committed_batches < total_proposals,
+        "expected concurrent proposals ({total_proposals}) to coalesce into fewer Raft batches ({committed_batches})"
+    );
+    eng.shutdown();
+}

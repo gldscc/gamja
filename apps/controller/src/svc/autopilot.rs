@@ -327,30 +327,17 @@ pub(crate) fn handle_drain(
         }
     }
 
-    // Plan leadership evacuation for multi-replica groups led by target_agent.
+    // Plan leadership evacuation for multi-replica groups led by target_agent (fail-closed on term overflow).
     let now_ms = now_ms();
-    let mut cmds = Vec::new();
-    let mut evacuated = 0u64;
-    for grp in &affected_groups {
-        if grp.leader_replica != target_agent.replica_id || grp.members.len() <= 1 {
-            continue;
-        }
-        if let Some(&successor) = grp
-            .members
-            .iter()
-            .find(|id| **id != target_agent.replica_id && healthy_ids.contains(id))
-        {
-            let mut next_grp = (*grp).clone();
-            next_grp.leader_replica = successor;
-            next_grp.term = next_grp.term.next().unwrap_or(next_grp.term);
-            next_grp.last_promotion_ms = now_ms;
-            next_grp.sub_quorum_fail_closed = false;
-            cmds.push(ControllerCommand::UpsertReplicaGroup {
-                record: Box::new(next_grp),
-            });
-            evacuated += 1;
-        }
-    }
+    let (mut cmds, evacuated) = match plan_drain_evacuations(
+        &affected_groups,
+        target_agent.replica_id,
+        &healthy_ids,
+        now_ms,
+    ) {
+        Ok(planned) => planned,
+        Err(err) => return error_response(err),
+    };
 
     let audit = AuditInput {
         timestamp_ms: now_ms,
@@ -407,6 +394,46 @@ pub(crate) fn handle_drain(
         remaining_groups: 0,
         detail: format!("node transitioned to maintenance; evacuated {evacuated} leader group(s)"),
     })
+}
+
+fn plan_drain_evacuations(
+    affected_groups: &[&ReplicaGroupRecord],
+    target_replica_id: ReplicaId,
+    healthy_ids: &BTreeSet<ReplicaId>,
+    now_ms: u64,
+) -> Result<(Vec<ControllerCommand>, u64)> {
+    let mut cmds = Vec::new();
+    let mut evacuated = 0u64;
+    for grp in affected_groups {
+        if grp.leader_replica != target_replica_id || grp.members.len() <= 1 {
+            continue;
+        }
+        if let Some(&successor) = grp
+            .members
+            .iter()
+            .find(|id| **id != target_replica_id && healthy_ids.contains(id))
+        {
+            let next_term = grp.term.next().map_err(|_| {
+                Error::ResourceExhausted(
+                    format!(
+                        "replica group {} authority term exhausted (u64::MAX); refusing unsafe drain",
+                        grp.group_id
+                    )
+                    .into(),
+                )
+            })?;
+            let mut next_grp = (*grp).clone();
+            next_grp.leader_replica = successor;
+            next_grp.term = next_term;
+            next_grp.last_promotion_ms = now_ms;
+            next_grp.sub_quorum_fail_closed = false;
+            cmds.push(ControllerCommand::UpsertReplicaGroup {
+                record: Box::new(next_grp),
+            });
+            evacuated += 1;
+        }
+    }
+    Ok((cmds, evacuated))
 }
 
 /// Serve `POST /v1/ctrl/placement-policy` persisting a `PlacementPolicyRecord`.
@@ -527,4 +554,136 @@ pub(crate) fn handle_list_events(consensus: &ConsensusEngine) -> ControllerHttpR
         return propose_error_response(err);
     }
     ok_json(&consensus.ephemeral().list_events())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        config::{
+            ControllerConfig, DEFAULT_ELECTION_TIMEOUT_MAX_MS, DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+            DEFAULT_FAILOVER_CHECK_INTERVAL_MS, DEFAULT_FAILOVER_GRACE_MS,
+            DEFAULT_HEARTBEAT_INTERVAL_MS, DEFAULT_STATE_CAPACITY_BYTES,
+        },
+        store::ControllerStore,
+    };
+    use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaRole};
+    use std::net::{Ipv4Addr, SocketAddr};
+    use tempfile::tempdir;
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn drain_node_fails_closed_on_authority_term_overflow_without_mutating_state() {
+        let dir = tempdir().unwrap();
+        let ctrl_gid = ReplicaGroupId([31; 16]);
+        let ctrl_rid = ReplicaId([1; 16]);
+        let store = Arc::new(ControllerStore::open(dir.path(), ctrl_gid, ctrl_rid).unwrap());
+        let cfg = ControllerConfig {
+            cluster_id: "drain-overflow-test".into(),
+            group_id: ctrl_gid,
+            replica_id: ctrl_rid,
+            node_id: "ctrl-1".into(),
+            bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 7443)),
+            advertise_addr: "https://127.0.0.1:7443".into(),
+            metrics_bind: None,
+            state_dir: dir.path().to_path_buf(),
+            peers: vec![],
+            cert_dns_names: vec![],
+            cert_ip_addrs: vec![],
+            heartbeat_interval_ms: DEFAULT_HEARTBEAT_INTERVAL_MS,
+            election_timeout_min_ms: DEFAULT_ELECTION_TIMEOUT_MIN_MS,
+            election_timeout_max_ms: DEFAULT_ELECTION_TIMEOUT_MAX_MS,
+            failover_grace_ms: DEFAULT_FAILOVER_GRACE_MS,
+            failover_check_interval_ms: DEFAULT_FAILOVER_CHECK_INTERVAL_MS,
+            state_capacity_bytes: DEFAULT_STATE_CAPACITY_BYTES,
+            allow_loopback_hooks: false,
+        };
+        let consensus =
+            ConsensusEngine::new(cfg, store, vec![], vec![], Zeroizing::new(vec![])).unwrap();
+
+        let r1 = ReplicaId([0x11; 16]);
+        let r2 = ReplicaId([0x22; 16]);
+        let r3 = ReplicaId([0x33; 16]);
+        let data_gid = ReplicaGroupId([0xaa; 16]);
+        for (rid, node_id, role, port) in [
+            (r1, "agent-1", ReplicaRole::Primary, 7001),
+            (r2, "agent-2", ReplicaRole::Follower, 7002),
+            (r3, "agent-3", ReplicaRole::Follower, 7003),
+        ] {
+            consensus
+                .propose(ControllerCommand::UpsertAgent {
+                    record: Box::new(AgentRecord {
+                        replica_id: rid,
+                        pool_id: "pool-a".into(),
+                        node_id: node_id.into(),
+                        rack: "rack-1".into(),
+                        rpc_addr: format!("127.0.0.1:{port}"),
+                        metrics_addr: None,
+                        role,
+                        node_state: NodeState::Active,
+                        last_heartbeat_ms: 100,
+                        last_status: None,
+                        zone: None,
+                        media_class: None,
+                        tier_role: None,
+                        labels: Default::default(),
+                        primary_affinity: None,
+                    }),
+                })
+                .unwrap();
+        }
+        consensus
+            .propose(ControllerCommand::UpsertReplicaGroup {
+                record: Box::new(ReplicaGroupRecord {
+                    group_id: data_gid,
+                    leader_replica: r1,
+                    term: AuthorityTerm(u64::MAX),
+                    members: vec![r1, r2, r3],
+                    erasure: None,
+                    last_promotion_ms: 100,
+                    sub_quorum_fail_closed: false,
+                }),
+            })
+            .unwrap();
+
+        let peer = PeerPrincipal {
+            fingerprint: [0xaa; 16],
+            role: PeerRole::CliAdmin,
+            node_id: "admin-1".into(),
+        };
+        let resp = handle_drain(
+            &consensus,
+            &peer,
+            DrainNodeRequest {
+                target_node_id: "agent-1".into(),
+                timeout_ms: 1_000,
+                reason: "planned maintenance".into(),
+                force: false,
+            },
+        );
+        let decoded = transport::http_json::decode_domain_reply(resp.status, &resp.body);
+        assert!(decoded.typed);
+        assert!(
+            matches!(decoded.error, Error::ResourceExhausted(ref msg) if msg.contains("u64::MAX")),
+            "expected ResourceExhausted term overflow error, got {:?}",
+            decoded.error
+        );
+
+        // Verify fail-closed: group leadership/term and agent state remain completely untouched.
+        let grp = consensus
+            .store()
+            .find_replica_group(data_gid)
+            .unwrap()
+            .expect("group still exists");
+        assert_eq!(grp.leader_replica, r1);
+        assert_eq!(grp.term, AuthorityTerm(u64::MAX));
+        let agent = consensus
+            .store()
+            .find_agent_by_node_id("agent-1")
+            .unwrap()
+            .expect("agent still exists");
+        assert_eq!(agent.node_state, NodeState::Active);
+
+        consensus.shutdown();
+    }
 }

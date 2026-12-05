@@ -82,6 +82,7 @@ pub(super) fn apply_create_table(
 
     advance_table_counters(meta, Some(schema.id), &directory);
     meta.revision = meta.revision.saturating_add(1);
+    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
 
     let delta = SnapshotDelta {
         topology: TopologySnapshotDelta {
@@ -135,6 +136,7 @@ pub(super) fn apply_delete_table(
     };
 
     meta.revision = meta.revision.saturating_add(1);
+    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
     let delta = SnapshotDelta {
         catalog: CatalogSnapshotDelta {
             delete_tables: vec![(schema.id, schema.name)],
@@ -231,6 +233,7 @@ pub(super) fn apply_flip_partition_directory(
 
     advance_table_counters(meta, None, &directory);
     meta.revision = meta.revision.saturating_add(1);
+    meta.domain_revisions.topology = meta.domain_revisions.topology.saturating_add(1);
 
     let delta = SnapshotDelta {
         topology: TopologySnapshotDelta {
