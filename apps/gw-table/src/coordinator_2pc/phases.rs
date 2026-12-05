@@ -1,9 +1,7 @@
 //! Parallel 2PC Prepare, Commit, Abort phases and transaction cancellation error classification.
 
 use super::executor::ResolvedAction;
-use crate::error::{
-    CancellationCode, CancellationReason, DynamoError, DynamoErrorCode, DynamoErrorMapper,
-};
+use crate::error::{CancellationCode, DynamoError, DynamoErrorCode, DynamoErrorMapper};
 use contracts::table::{
     AbortTransactReq, CommitTransactReq, PartitionId, PrepareTransactReq, TableId, TablePort,
     TransactId, TransactWriteAction, TransactWriteReq,
@@ -455,35 +453,7 @@ fn build_multi_canceled_error(
     total_items: usize,
     failures: &[(usize, CancellationCode, String)],
 ) -> DynamoError {
-    let mut reasons = vec![
-        CancellationReason {
-            code: CancellationCode::None.as_str().to_owned(),
-            message: None,
-        };
-        total_items
-    ];
-    for (idx, code, msg) in failures {
-        if let Some(slot) = reasons.get_mut(*idx) {
-            *slot = CancellationReason {
-                code: code.as_str().to_owned(),
-                message: Some(msg.to_string()),
-            };
-        }
-    }
-    let (first_code, first_msg) = failures.first().map_or(
-        (
-            CancellationCode::TransactionConflict,
-            "unknown cancellation",
-        ),
-        |(_, c, m)| (*c, m.as_str()),
-    );
-    DynamoError::transaction_canceled(
-        format!(
-            "Transaction cancelled, please refer cancellation reasons for specific reasons [{}: {first_msg}]",
-            first_code.as_str()
-        ),
-        reasons,
-    )
+    DynamoError::transaction_canceled_for_reasons(total_items, failures)
 }
 
 fn build_canceled_error(

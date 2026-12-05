@@ -173,6 +173,43 @@ impl DynamoError {
             cancellation_reasons: reasons,
         }
     }
+
+    /// Build a `TransactionCanceledException` with index-aligned `CancellationReasons`
+    /// (`None` for non-failing slots and the reported code/message for each failing index).
+    pub fn transaction_canceled_for_reasons(
+        total_items: usize,
+        failures: &[(usize, CancellationCode, String)],
+    ) -> Self {
+        let mut reasons = vec![
+            CancellationReason {
+                code: CancellationCode::None.as_str().to_owned(),
+                message: None,
+            };
+            total_items
+        ];
+        for (idx, code, msg) in failures {
+            if let Some(slot) = reasons.get_mut(*idx) {
+                *slot = CancellationReason {
+                    code: code.as_str().to_owned(),
+                    message: Some(msg.clone()),
+                };
+            }
+        }
+        let (first_code, first_msg) = failures.first().map_or(
+            (
+                CancellationCode::TransactionConflict,
+                "unknown cancellation",
+            ),
+            |(_, c, m)| (*c, m.as_str()),
+        );
+        Self::transaction_canceled(
+            format!(
+                "Transaction cancelled, please refer cancellation reasons for specific reasons [{}: {first_msg}]",
+                first_code.as_str()
+            ),
+            reasons,
+        )
+    }
 }
 
 #[derive(Serialize)]
