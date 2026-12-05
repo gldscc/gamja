@@ -2,6 +2,7 @@ import { Copy, FolderTree, Layers, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
+import { IconButton } from '@/components/ui/icon-button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {
   Table,
@@ -59,9 +60,8 @@ export function ProjectionStatusCard({
             {endpoints?.webdav && <span>WebDAV: {endpoints.webdav}</span>}
           </span>
           {onMount && (
-            <Button variant="outline" size="sm" onClick={onMount} disabled={busy}>
-              <Layers className="h-3.5 w-3.5" />
-              <span>{t('projections.mount_action', undefined, locale)}</span>
+            <Button variant="outline" size="sm" onClick={onMount} disabled={busy} icon={Layers}>
+              {t('projections.mount_action', undefined, locale)}
             </Button>
           )}
         </div>
@@ -98,15 +98,12 @@ export function ProjectionStatusCard({
                   <div className="inline-flex items-center gap-1.5 font-code text-xs text-ink">
                     <FolderTree className="h-3.5 w-3.5 text-muted" />
                     <span>{p.export_path}</span>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-6 w-6 text-muted hover:text-ink"
-                      onClick={() => onCopyExportPath(p)}
+                    <IconButton
+                      icon={Copy}
+                      label={t('projections.copy_export', undefined, locale)}
                       aria-label={`${t('projections.copy_export', undefined, locale)} ${p.projection_id}`}
-                    >
-                      <Copy className="h-3 w-3" />
-                    </Button>
+                      onClick={() => onCopyExportPath(p)}
+                    />
                   </div>
                 </TableCell>
                 <TableCell>
@@ -128,9 +125,9 @@ export function ProjectionStatusCard({
                     onClick={() => onUnmount(p.projection_id)}
                     disabled={busy}
                     aria-label={`${t('projections.unmount', undefined, locale)} ${p.projection_id}`}
+                    icon={Trash2}
                   >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    <span>{t('projections.unmount', undefined, locale)}</span>
+                    {t('projections.unmount', undefined, locale)}
                   </Button>
                 </TableCell>
               </TableRow>

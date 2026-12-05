@@ -5,6 +5,7 @@ import { formatProjectionSource } from '@/components/shared/ProjectionMountSecti
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
+import { IconButton } from '@/components/ui/icon-button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {
   Select,
@@ -133,19 +134,16 @@ export function ProjectionPanel({
                   <TableCell>
                     <div className="inline-flex items-center gap-1.5 font-code text-xs">
                       <span>{p.export_path}</span>
-                      <Button
-                        size="icon"
-                        variant="ghost"
-                        className="h-6 w-6 text-muted hover:text-ink"
+                      <IconButton
+                        icon={Copy}
+                        label={t('projections.copy_export')}
+                        aria-label={`Copy export path ${p.projection_id}`}
                         onClick={() =>
                           void copy(p.export_path, {
                             onSuccess: () => toast(`Copied ${p.export_path}`),
                           })
                         }
-                        aria-label={`Copy export path ${p.projection_id}`}
-                      >
-                        <Copy className="h-3 w-3" />
-                      </Button>
+                      />
                     </div>
                   </TableCell>
                   <TableCell>
@@ -172,9 +170,9 @@ export function ProjectionPanel({
                       onClick={() => void handleUnmount(p.projection_id)}
                       disabled={busy}
                       aria-label={`Unmount ${p.projection_id}`}
+                      icon={Trash2}
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      <span>{t('projections.unmount')}</span>
+                      {t('projections.unmount')}
                     </Button>
                   </TableCell>
                 </TableRow>

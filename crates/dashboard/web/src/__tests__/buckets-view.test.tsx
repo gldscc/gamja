@@ -208,14 +208,16 @@ describe('BucketsView interactive flows, validation, pagination, and error banne
       />,
     );
 
-    await user.click(await screen.findByRole('button', { name: 'Delete bucket temp-data' }));
+    await user.click(await screen.findByRole('button', { name: 'More actions: temp-data' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Delete bucket temp-data' }));
     const alertDlg = await screen.findByRole('alertdialog');
     await user.click(within(alertDlg).getByRole('button', { name: 'Delete' }));
     expect(
       await screen.findByText('Bucket is not empty or has unfinished uploads.'),
     ).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: 'Delete bucket temp-data' }));
+    await user.click(await screen.findByRole('button', { name: 'More actions: temp-data' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Delete bucket temp-data' }));
     const secondAlert = await screen.findByRole('alertdialog');
     await user.click(within(secondAlert).getByRole('button', { name: 'Delete' }));
     await waitFor(() =>

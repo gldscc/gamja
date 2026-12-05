@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { CornerDownRight, Send } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { IconButton } from '@/components/ui/icon-button';
 import { Input } from '@/components/ui/input';
 import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
@@ -53,15 +53,14 @@ export function InputBar({
           disabled={disabled}
           className="min-w-0 flex-1 text-xs"
         />
-        <Button
+        <IconButton
+          icon={Send}
+          label={t('autopilot.ask_submit', undefined, locale)}
           type="submit"
           variant="primary"
-          size="icon"
+          size="md"
           disabled={disabled || !input.trim()}
-          aria-label={t('autopilot.ask_submit', undefined, locale)}
-        >
-          <Send className="h-3.5 w-3.5" />
-        </Button>
+        />
       </form>
     </div>
   );

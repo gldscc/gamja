@@ -137,8 +137,8 @@ export function TableItemDialogs({
               <Button variant="secondary" onClick={() => onEditorOpenChange(false)}>
                 {t('op.cancel', undefined, locale)}
               </Button>
-              <Button type="submit" variant="primary" disabled={busy}>
-                {busy ? 'Saving...' : 'Save Item'}
+              <Button type="submit" variant="primary" loading={busy}>
+                Save Item
               </Button>
             </DialogFooter>
           </form>

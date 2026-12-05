@@ -80,10 +80,11 @@ export const AlertDialogAction = React.forwardRef<
   React.ElementRef<typeof AlertDialogPrimitive.Action>,
   React.ComponentPropsWithoutRef<typeof AlertDialogPrimitive.Action> & {
     variant?: 'primary' | 'danger';
+    loading?: boolean;
   }
->(({ className, variant = 'primary', ...props }, ref) => (
+>(({ className, variant = 'primary', loading, ...props }, ref) => (
   <AlertDialogPrimitive.Action ref={ref} asChild>
-    <Button variant={variant} className={className} {...props} />
+    <Button variant={variant} loading={loading} className={className} {...props} />
   </AlertDialogPrimitive.Action>
 ));
 AlertDialogAction.displayName = AlertDialogPrimitive.Action.displayName;

@@ -136,15 +136,14 @@ export function RepositoryListView({
                   className="pl-8 text-xs"
                 />
               </div>
-              <Button type="submit" variant="secondary" size="sm">
+              <Button type="submit" variant="secondary" size="sm" icon={Search}>
                 {repoData?.can_catalog === false ? 'Open' : 'Search'}
               </Button>
             </form>
 
             {repoData?.can_create && (
-              <Button variant="primary" size="sm" onClick={() => onCreateRepoOpenChange(true)}>
-                <Plus className="h-3.5 w-3.5" />
-                <span>{t('user.new_repo', undefined, locale)}</span>
+              <Button variant="primary" size="sm" onClick={() => onCreateRepoOpenChange(true)} icon={Plus}>
+                {t('user.new_repo', undefined, locale)}
               </Button>
             )}
             <Button
@@ -152,9 +151,9 @@ export function RepositoryListView({
               size="sm"
               onClick={() => void refreshWithReset(prefixInput)}
               disabled={loadingRepos}
+              icon={RefreshCw}
             >
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span>{t('nav.refresh', undefined, locale)}</span>
+              {t('nav.refresh', undefined, locale)}
             </Button>
           </div>
         </CardHeader>
@@ -212,9 +211,9 @@ export function RepositoryListView({
                         size="sm"
                         onClick={() => onOpenMount(repo)}
                         aria-label={`Mount repository ${repo}`}
+                        icon={Layers}
                       >
-                        <Layers className="h-3.5 w-3.5" />
-                        <span>{t('projections.mount_action', undefined, locale)}</span>
+                        {t('projections.mount_action', undefined, locale)}
                       </Button>
                     </TableCell>
                   </TableRow>

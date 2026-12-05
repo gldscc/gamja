@@ -1,3 +1,4 @@
+import { RefreshCw } from 'lucide-react';
 import * as React from 'react';
 import { LoginView } from '@/components/auth/LoginView';
 import { ConsoleShell, type NavPage, type WorkspaceKind } from '@/components/layout/ConsoleShell';
@@ -28,7 +29,7 @@ function BootStatusCard({ title, onRetry }: { title: string; onRetry?: () => voi
           <img src="/console/assets/brand/mark.svg" alt="Gamja" className="h-8 w-8" />
           <div className="text-sm font-semibold">{title}</div>
           {onRetry && (
-            <Button variant="primary" size="md" onClick={onRetry}>
+            <Button variant="primary" size="md" onClick={onRetry} icon={RefreshCw}>
               Try again
             </Button>
           )}

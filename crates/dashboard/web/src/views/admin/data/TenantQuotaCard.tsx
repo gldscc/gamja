@@ -85,9 +85,8 @@ export function TenantQuotaCard({
       <Card>
         <CardHeader>
           <CardTitle>Tenant Quotas</CardTitle>
-          <Button size="sm" variant="primary" onClick={() => setQuotaSheetOpen(true)}>
-            <Plus className="h-3.5 w-3.5" />
-            <span>Set Quota</span>
+          <Button size="sm" variant="primary" onClick={() => setQuotaSheetOpen(true)} icon={Plus}>
+            Set Quota
           </Button>
         </CardHeader>
         <div className="overflow-hidden">
@@ -203,8 +202,8 @@ export function TenantQuotaCard({
               <Button type="button" variant="ghost" onClick={() => setQuotaSheetOpen(false)}>
                 Cancel
               </Button>
-              <Button type="submit" variant="primary" disabled={qBusy}>
-                {qBusy ? 'Saving...' : 'Save Quota'}
+              <Button type="submit" variant="primary" loading={qBusy}>
+                Save Quota
               </Button>
             </SheetFooter>
           </form>

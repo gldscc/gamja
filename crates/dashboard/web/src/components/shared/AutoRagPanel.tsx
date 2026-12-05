@@ -102,9 +102,8 @@ export function AutoRagPanel({
                 <SelectItem value="hybrid">{t('autorag.mode_hybrid', undefined, locale)}</SelectItem>
               </SelectContent>
             </Select>
-            <Button size="sm" variant="primary" onClick={openNewSheet}>
-              <Plus className="h-3.5 w-3.5" />
-              <span>{t('autorag.new_policy', undefined, locale)}</span>
+            <Button size="sm" variant="primary" onClick={openNewSheet} icon={Plus}>
+              {t('autorag.new_policy', undefined, locale)}
             </Button>
           </div>
         </CardHeader>

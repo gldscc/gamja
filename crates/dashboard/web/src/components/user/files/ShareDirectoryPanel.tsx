@@ -1,17 +1,8 @@
 import * as React from 'react';
-import {
-  ChevronRight,
-  Download,
-  FileText,
-  Folder,
-  FolderPlus,
-  Pencil,
-  RefreshCw,
-  Trash2,
-  Upload,
-} from 'lucide-react';
+import { ArrowLeft, ChevronRight, Download, FileText, Folder, FolderOpen, FolderPlus, Pencil, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
+import { IconButton } from '@/components/ui/icon-button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import {
@@ -82,7 +73,7 @@ export function ShareDirectoryPanel({
     <>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
-          <Button variant="secondary" size="sm" onClick={onBackToShares}>
+          <Button variant="secondary" size="sm" onClick={onBackToShares} icon={ArrowLeft}>
             {t('user.shares', undefined, locale)}
           </Button>
           <span className="text-muted">/</span>
@@ -112,9 +103,8 @@ export function ShareDirectoryPanel({
 
         <div className="flex flex-wrap items-center gap-2">
           {fileList?.can_mkdir && (
-            <Button variant="secondary" size="sm" onClick={onOpenMkdir}>
-              <FolderPlus className="h-3.5 w-3.5" />
-              <span>{t('user.new_folder', undefined, locale)}</span>
+            <Button variant="secondary" size="sm" onClick={onOpenMkdir} icon={FolderPlus}>
+              {t('user.new_folder', undefined, locale)}
             </Button>
           )}
           {fileList?.can_upload && (
@@ -134,9 +124,9 @@ export function ShareDirectoryPanel({
                 size="sm"
                 onClick={() => fileInputRef.current?.click()}
                 disabled={uploadProgress !== null}
+                icon={Upload}
               >
-                <Upload className="h-3.5 w-3.5" />
-                <span>{t('user.upload', undefined, locale)}</span>
+                {t('user.upload', undefined, locale)}
               </Button>
             </>
           )}
@@ -145,9 +135,9 @@ export function ShareDirectoryPanel({
             size="sm"
             onClick={() => void onRefresh()}
             disabled={loadingEntries}
+            icon={RefreshCw}
           >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>{t('nav.refresh', undefined, locale)}</span>
+            {t('nav.refresh', undefined, locale)}
           </Button>
         </div>
       </div>
@@ -192,7 +182,7 @@ export function ShareDirectoryPanel({
               aria-label="Directory path"
               className="w-56 font-code text-xs"
             />
-            <Button type="submit" variant="secondary" size="sm">
+            <Button type="submit" variant="secondary" size="sm" icon={FolderOpen}>
               Open
             </Button>
           </form>
@@ -264,27 +254,21 @@ export function ShareDirectoryPanel({
                           </a>
                         )}
                         {!fileList?.read_only && (entry.can_move ?? entry.can_delete) && (
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-7 w-7 text-muted hover:text-ink"
-                            onClick={() => onRenameEntry(entry)}
+                          <IconButton
+                            icon={Pencil}
+                            label={t('user.rename', undefined, locale)}
                             aria-label={`Rename ${entry.name}`}
-                            title={t('user.rename', undefined, locale)}
-                          >
-                            <Pencil className="h-3.5 w-3.5" />
-                          </Button>
+                            onClick={() => onRenameEntry(entry)}
+                          />
                         )}
                         {entry.can_delete && (
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-7 w-7 text-muted hover:text-danger-strong"
-                            onClick={() => onDeleteEntry(entry)}
+                          <IconButton
+                            icon={Trash2}
+                            label={t('user.delete', undefined, locale)}
                             aria-label={`Delete ${entry.name}`}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
+                            onClick={() => onDeleteEntry(entry)}
+                            className="hover:bg-danger-bg hover:text-danger-strong"
+                          />
                         )}
                       </div>
                     </TableCell>

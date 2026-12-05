@@ -64,9 +64,9 @@ export function WormLocksTableCard({ locks, onRequestRestore }: WormLocksTableCa
                       variant="secondary"
                       size="sm"
                       onClick={() => onRequestRestore(lock)}
+                      icon={RotateCcw}
                     >
-                      <RotateCcw className="h-3.5 w-3.5" />
-                      <span>{t('shield.restore')}</span>
+                      {t('shield.restore')}
                     </Button>
                   </TableCell>
                 </TableRow>

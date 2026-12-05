@@ -206,8 +206,8 @@ export function CreateSheet({
             <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
               {t('op.cancel', undefined, locale)}
             </Button>
-            <Button type="submit" variant="primary" disabled={saving}>
-              {saving ? 'Saving...' : 'Save Webhook'}
+            <Button type="submit" variant="primary" loading={saving}>
+              Save Webhook
             </Button>
           </SheetFooter>
         </form>

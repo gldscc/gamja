@@ -141,9 +141,9 @@ hits = client.hybrid_search("${activeTable.name}", dense_vector=[0.1, 0.2, 0.3],
                 onSuccess: () => toast('boto3 snippet copied.'),
               })
             }
+            icon={Copy}
           >
-            <Copy className="h-3.5 w-3.5" />
-            <span>Copy</span>
+            Copy
           </Button>
         </CardHeader>
         <CardContent>
@@ -164,9 +164,9 @@ hits = client.hybrid_search("${activeTable.name}", dense_vector=[0.1, 0.2, 0.3],
                 onSuccess: () => toast('gamja_rag snippet copied.'),
               })
             }
+            icon={Copy}
           >
-            <Copy className="h-3.5 w-3.5" />
-            <span>Copy</span>
+            Copy
           </Button>
         </CardHeader>
         <CardContent>

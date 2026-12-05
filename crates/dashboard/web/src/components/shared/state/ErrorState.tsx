@@ -35,8 +35,7 @@ export function ErrorState({ error, subject, onRetry, retrying, className }: Err
         )}
       </div>
       {onRetry && (
-        <Button size="sm" variant="secondary" onClick={onRetry} disabled={retrying} className="mt-1">
-          <RotateCw className={cn('h-3.5 w-3.5', retrying && 'animate-spin')} />
+        <Button size="sm" variant="secondary" onClick={onRetry} disabled={retrying} className="mt-1" icon={RotateCw} loading={retrying}>
           {t('state.try_again')}
         </Button>
       )}

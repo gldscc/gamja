@@ -100,9 +100,8 @@ export function IlmPolicyCard({
       <Card>
         <CardHeader>
           <CardTitle>ILM Lifecycle Policies</CardTitle>
-          <Button size="sm" variant="primary" onClick={() => setIlmSheetOpen(true)}>
-            <Plus className="h-3.5 w-3.5" />
-            <span>Add ILM Policy</span>
+          <Button size="sm" variant="primary" onClick={() => setIlmSheetOpen(true)} icon={Plus}>
+            Add ILM Policy
           </Button>
         </CardHeader>
         <div className="overflow-hidden">
@@ -232,8 +231,8 @@ export function IlmPolicyCard({
               <Button type="button" variant="ghost" onClick={() => setIlmSheetOpen(false)}>
                 Cancel
               </Button>
-              <Button type="submit" variant="primary" disabled={ilmBusy}>
-                {ilmBusy ? 'Saving...' : 'Save Policy'}
+              <Button type="submit" variant="primary" loading={ilmBusy}>
+                Save Policy
               </Button>
             </SheetFooter>
           </form>

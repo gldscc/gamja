@@ -1,5 +1,5 @@
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from 'lucide-react';
-import { Button } from '@/components/ui/button';
+import { IconButton } from '@/components/ui/icon-button';
 import {
   Select,
   SelectContent,
@@ -109,49 +109,37 @@ export function PaginationBar({
       </div>
 
       <div className="flex items-center gap-1.5">
-        <Button
+        <IconButton
+          icon={ChevronsLeft}
+          label={t('pagination.first')}
           variant="secondary"
-          size="icon"
-          className="h-7 w-7"
           disabled={win.page <= 1}
           onClick={() => onPageChange(1)}
-          aria-label={t('pagination.first')}
-        >
-          <ChevronsLeft className="h-3.5 w-3.5" />
-        </Button>
-        <Button
+        />
+        <IconButton
+          icon={ChevronLeft}
+          label={t('pagination.prev')}
           variant="secondary"
-          size="sm"
           disabled={win.page <= 1}
           onClick={() => onPageChange(Math.max(1, win.page - 1))}
-          aria-label={t('pagination.prev')}
-        >
-          <ChevronLeft className="h-3.5 w-3.5" />
-          <span>Prev</span>
-        </Button>
+        />
         <span className="px-2 tabular-nums text-ink">
           {t('pagination.page_of', { page: win.page, pages: win.pages })}
         </span>
-        <Button
+        <IconButton
+          icon={ChevronRight}
+          label={t('pagination.next')}
           variant="secondary"
-          size="sm"
           disabled={win.page >= win.pages}
           onClick={() => onPageChange(Math.min(win.pages, win.page + 1))}
-          aria-label={t('pagination.next')}
-        >
-          <span>Next</span>
-          <ChevronRight className="h-3.5 w-3.5" />
-        </Button>
-        <Button
+        />
+        <IconButton
+          icon={ChevronsRight}
+          label={t('pagination.last')}
           variant="secondary"
-          size="icon"
-          className="h-7 w-7"
           disabled={win.page >= win.pages}
           onClick={() => onPageChange(win.pages)}
-          aria-label={t('pagination.last')}
-        >
-          <ChevronsRight className="h-3.5 w-3.5" />
-        </Button>
+        />
       </div>
     </nav>
   );

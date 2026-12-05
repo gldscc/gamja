@@ -176,8 +176,8 @@ export function ShieldPolicyCard({
         </div>
 
         <div className="flex justify-end">
-          <Button variant="primary" size="sm" disabled={savingPolicy} onClick={onSavePolicy}>
-            <span>{savingPolicy ? 'Saving...' : t('shield.save_policy')}</span>
+          <Button variant="primary" size="sm" onClick={onSavePolicy} loading={savingPolicy}>
+            {t('shield.save_policy')}
           </Button>
         </div>
       </CardContent>

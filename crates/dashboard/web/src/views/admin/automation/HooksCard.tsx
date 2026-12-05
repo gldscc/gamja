@@ -1,3 +1,5 @@
+import { t } from '@/lib/i18n';
+import { RowActions } from '@/components/shared/RowActions';
 import * as React from 'react';
 import { Play, Plus, Trash2 } from 'lucide-react';
 import { HookCreateSheet } from '@/components/admin/HookCreateSheet';
@@ -96,9 +98,8 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
       <Card>
         <CardHeader className="flex-wrap">
           <CardTitle>Alert & Event Hooks</CardTitle>
-          <Button size="sm" variant="primary" onClick={() => setHookSheetOpen(true)}>
-            <Plus className="h-3.5 w-3.5" />
-            <span>Add hook</span>
+          <Button size="sm" variant="primary" onClick={() => setHookSheetOpen(true)} icon={Plus}>
+            Add hook
           </Button>
         </CardHeader>
         <div className="overflow-hidden">
@@ -143,27 +144,27 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
                       />
                     </TableCell>
                     <TableCell className="text-right">
-                      <div className="inline-flex items-center gap-1.5">
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          disabled={busyHookId === h.id}
-                          onClick={() => void handleTestHook(h)}
-                        >
-                          <Play className="h-3 w-3" />
-                          <span>Test</span>
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={busyHookId === h.id}
-                          onClick={() => void handleDeleteHook(h)}
-                          aria-label={`Delete ${h.name}`}
-                        >
-                          <Trash2 className="h-3 w-3" />
-                          <span>Delete</span>
-                        </Button>
-                      </div>
+                      <RowActions
+                        rowLabel={h.name}
+                        inline={[
+                          {
+                            label: t('op.test'),
+                            icon: Play,
+                            disabled: busyHookId === h.id,
+                            onClick: () => void handleTestHook(h),
+                          },
+                        ]}
+                        menu={[
+                          {
+                            label: t('user.delete'),
+                            ariaLabel: `Delete ${h.name}`,
+                            icon: Trash2,
+                            danger: true,
+                            disabled: busyHookId === h.id,
+                            onClick: () => void handleDeleteHook(h),
+                          },
+                        ]}
+                      />
                     </TableCell>
                   </TableRow>
                 ))

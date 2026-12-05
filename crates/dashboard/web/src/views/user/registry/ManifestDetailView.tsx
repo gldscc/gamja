@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Trash2 } from 'lucide-react';
+import { ArrowLeft, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -54,7 +54,7 @@ export function ManifestDetailView({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-xs">
-          <Button variant="secondary" size="sm" onClick={() => onSelectRepo(null)}>
+          <Button variant="secondary" size="sm" onClick={() => onSelectRepo(null)} icon={ArrowLeft}>
             {t('user.registry', undefined, locale)}
           </Button>
           <span className="text-muted">/</span>
@@ -69,9 +69,9 @@ export function ManifestDetailView({
             variant="danger"
             size="sm"
             onClick={() => onSetDeleteTarget(m.image)}
+            icon={Trash2}
           >
-            <Trash2 className="h-3.5 w-3.5" />
-            <span>Delete</span>
+            Delete
           </Button>
         )}
       </div>

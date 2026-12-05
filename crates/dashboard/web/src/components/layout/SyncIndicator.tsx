@@ -52,8 +52,9 @@ export function SyncIndicator({ sync, onRetry }: SyncIndicatorProps) {
           }}
           className="h-6 px-1.5 text-warn-strong hover:bg-warn-bg hover:text-warn-strong"
           aria-label={t('state.try_again')}
+          icon={RotateCw}
+          loading={retrying}
         >
-          <RotateCw className={cn('h-3 w-3', retrying && 'animate-spin')} />
           <span className="sm:hidden">{t('state.try_again')}</span>
         </Button>
       </div>

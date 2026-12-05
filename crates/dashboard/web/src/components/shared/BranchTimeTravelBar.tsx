@@ -152,15 +152,15 @@ export function BranchTimeTravelBar({
               size="sm"
               onClick={() => onAsOfInputChange('')}
               aria-label="Clear As-Of"
+              icon={X}
             >
-              <X className="h-3.5 w-3.5" />
+              
             </Button>
           )}
         </div>
 
-        <Button type="button" variant="secondary" size="sm" onClick={() => setCreateOpen(true)}>
-          <Plus className="h-3.5 w-3.5" />
-          <span>{t('branches.new', undefined, locale)}</span>
+        <Button type="button" variant="secondary" size="sm" onClick={() => setCreateOpen(true)} icon={Plus}>
+          {t('branches.new', undefined, locale)}
         </Button>
       </div>
 

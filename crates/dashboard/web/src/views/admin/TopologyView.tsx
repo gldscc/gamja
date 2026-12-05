@@ -53,9 +53,9 @@ export function TopologyView({
               max_uses: 1,
             })
           }
+          icon={KeyRound}
         >
-          <KeyRound className="h-3.5 w-3.5" />
-          <span>Join Token</span>
+          Join Token
         </Button>
       </div>
 

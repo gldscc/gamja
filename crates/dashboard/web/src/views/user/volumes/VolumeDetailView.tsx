@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Camera, Plus, RefreshCw, RotateCcw } from 'lucide-react';
+import { ArrowLeft, Camera, Plus, RefreshCw, RotateCcw } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -77,7 +77,7 @@ export function VolumeDetailView({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-xs">
-          <Button variant="secondary" size="sm" onClick={onBack}>
+          <Button variant="secondary" size="sm" onClick={onBack} icon={ArrowLeft}>
             {t('user.volumes', undefined, locale)}
           </Button>
           <span className="text-muted">/</span>
@@ -92,18 +92,18 @@ export function VolumeDetailView({
               setSnapName(`snap-${Date.now()}`);
               setCreateSnapOpen(true);
             }}
+            icon={Plus}
           >
-            <Plus className="h-3.5 w-3.5" />
-            <span>Create COW Snapshot</span>
+            Create COW Snapshot
           </Button>
           <Button
             variant="secondary"
             size="sm"
             onClick={onRefreshSnapshots}
             disabled={snapLoading}
+            icon={RefreshCw}
           >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>{t('nav.refresh', undefined, locale)}</span>
+            {t('nav.refresh', undefined, locale)}
           </Button>
         </div>
       </div>
@@ -186,9 +186,9 @@ export function VolumeDetailView({
                       size="sm"
                       onClick={() => setRestoreTarget(snap)}
                       disabled={busy}
+                      icon={RotateCcw}
                     >
-                      <RotateCcw className="h-3.5 w-3.5" />
-                      <span>{t('user.restore', undefined, locale)}</span>
+                      {t('user.restore', undefined, locale)}
                     </Button>
                   </TableCell>
                 </TableRow>

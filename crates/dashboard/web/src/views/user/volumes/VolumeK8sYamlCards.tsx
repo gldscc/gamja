@@ -52,9 +52,9 @@ spec:
                 onSuccess: () => toast('StorageClass YAML copied.'),
               })
             }
+            icon={Copy}
           >
-            <Copy className="h-3.5 w-3.5" />
-            <span>Copy</span>
+            Copy
           </Button>
         </CardHeader>
         <CardContent>
@@ -73,9 +73,9 @@ spec:
             onClick={() =>
               void copy(pvcYaml, { onSuccess: () => toast('PVC YAML copied.') })
             }
+            icon={Copy}
           >
-            <Copy className="h-3.5 w-3.5" />
-            <span>Copy</span>
+            Copy
           </Button>
         </CardHeader>
         <CardContent>

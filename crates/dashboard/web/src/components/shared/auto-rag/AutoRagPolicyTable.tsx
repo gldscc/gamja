@@ -113,9 +113,9 @@ export function AutoRagPolicyTable({
                           onClick={() => onReplay(policy.policy_id)}
                           disabled={busy}
                           aria-label={`${t('autorag.replay', undefined, locale)} ${policy.policy_id}`}
+                          icon={RotateCcw}
                         >
-                          <RotateCcw className="h-3 w-3" />
-                          <span>{t('autorag.replay', undefined, locale)}</span>
+                          {t('autorag.replay', undefined, locale)}
                         </Button>
                       )}
                     </div>
@@ -128,9 +128,9 @@ export function AutoRagPolicyTable({
                       onClick={() => onDelete(policy.policy_id)}
                       disabled={busy}
                       aria-label={`${t('autorag.delete', undefined, locale)} ${policy.policy_id}`}
+                      icon={Trash2}
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      <span>{t('autorag.delete', undefined, locale)}</span>
+                      {t('autorag.delete', undefined, locale)}
                     </Button>
                   </TableCell>
                 </TableRow>

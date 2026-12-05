@@ -38,9 +38,9 @@ export function OutboxStreamCard({
           size="sm"
           variant={streaming ? 'primary' : 'secondary'}
           onClick={onToggleStreaming}
+          icon={Radio}
         >
-          <Radio className="h-3.5 w-3.5" />
-          <span>{streaming ? 'SSE Live' : 'SSE Paused'}</span>
+          {streaming ? 'SSE Live' : 'SSE Paused'}
         </Button>
       </CardHeader>
       <div className="overflow-hidden">

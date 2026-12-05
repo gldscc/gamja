@@ -69,9 +69,8 @@ export function ObjectBrowserToolbar({
 
         <div className="flex flex-wrap items-center gap-2">
           {canMkdir && (
-            <Button variant="secondary" size="sm" onClick={onOpenMkdir}>
-              <FolderPlus className="h-3.5 w-3.5" />
-              <span>{t('user.new_folder', undefined, locale)}</span>
+            <Button variant="secondary" size="sm" onClick={onOpenMkdir} icon={FolderPlus}>
+              {t('user.new_folder', undefined, locale)}
             </Button>
           )}
           {canUpload && (
@@ -91,9 +90,9 @@ export function ObjectBrowserToolbar({
                 size="sm"
                 onClick={() => fileInputRef.current?.click()}
                 disabled={uploadProgress !== null}
+                icon={Upload}
               >
-                <Upload className="h-3.5 w-3.5" />
-                <span>{t('user.upload', undefined, locale)}</span>
+                {t('user.upload', undefined, locale)}
               </Button>
             </>
           )}
@@ -102,9 +101,9 @@ export function ObjectBrowserToolbar({
             size="sm"
             onClick={() => void onRefresh()}
             disabled={loadingObjects}
+            icon={RefreshCw}
           >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>{t('nav.refresh', undefined, locale)}</span>
+            {t('nav.refresh', undefined, locale)}
           </Button>
         </div>
       </div>

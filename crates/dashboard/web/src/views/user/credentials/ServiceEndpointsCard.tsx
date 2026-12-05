@@ -43,9 +43,9 @@ export function ServiceEndpointsCard({ endpoints }: ServiceEndpointsCardProps) {
               onClick={() =>
                 void copy(ep.value, { onSuccess: () => toast(`${ep.key} endpoint copied.`) })
               }
+              icon={Copy}
             >
-              <Copy className="h-3.5 w-3.5" />
-              <span>Copy</span>
+              Copy
             </Button>
           </div>
         ))}

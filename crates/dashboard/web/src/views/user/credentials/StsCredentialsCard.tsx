@@ -96,8 +96,8 @@ export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProp
             </SelectContent>
           </Select>
 
-          <Button type="submit" variant="primary" disabled={stsBusy}>
-            {stsBusy ? 'Issuing...' : t('user.issue_sts', undefined, locale)}
+          <Button type="submit" variant="primary" loading={stsBusy}>
+            {t('user.issue_sts', undefined, locale)}
           </Button>
         </form>
 
@@ -121,9 +121,9 @@ export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProp
                     onSuccess: () => toast('Export snippet copied.', 'success'),
                   })
                 }
+                icon={Copy}
               >
-                <Copy className="h-3.5 w-3.5" />
-                <span>Copy Env</span>
+                Copy Env
               </Button>
             </div>
             <div className="space-y-1 font-code text-2xs">

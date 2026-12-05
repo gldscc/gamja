@@ -115,8 +115,8 @@ export function CreateTableSheet({
             <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
               {t('op.cancel', undefined, locale)}
             </Button>
-            <Button type="submit" variant="primary" disabled={form.busy || !form.newName.trim()}>
-              {form.busy ? 'Creating...' : t('user.create', undefined, locale)}
+            <Button type="submit" variant="primary" disabled={form.busy || !form.newName.trim()} loading={form.busy}>
+              {t('user.create', undefined, locale)}
             </Button>
           </SheetFooter>
         </form>

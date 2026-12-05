@@ -103,9 +103,10 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
             variant="primary"
             className="w-full"
             disabled={!activeTable || state.busy}
+            icon={Play}
+            loading={state.busy}
           >
-            <Play className="h-3.5 w-3.5" />
-            <span>{state.busy ? 'Running...' : 'Run Search'}</span>
+            Run Search
           </Button>
         </div>
       </div>

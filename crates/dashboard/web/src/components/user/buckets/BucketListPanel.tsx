@@ -1,3 +1,4 @@
+import { RowActions } from '@/components/shared/RowActions';
 import * as React from 'react';
 import { ChevronRight, HardDrive, Layers, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -211,9 +212,8 @@ export function BucketListPanel({
               />
             </div>
             {canCreateBucket && (
-              <Button variant="primary" size="sm" onClick={() => setCreateBucketOpen(true)}>
-                <Plus className="h-3.5 w-3.5" />
-                <span>{t('user.new_bucket', undefined, locale)}</span>
+              <Button variant="primary" size="sm" onClick={() => setCreateBucketOpen(true)} icon={Plus}>
+                {t('user.new_bucket', undefined, locale)}
               </Button>
             )}
             <Button
@@ -221,9 +221,9 @@ export function BucketListPanel({
               size="sm"
               onClick={() => void onRefresh()}
               disabled={loadingBuckets}
+              icon={RefreshCw}
             >
-              <RefreshCw className="h-3.5 w-3.5" />
-              <span>{t('nav.refresh', undefined, locale)}</span>
+              {t('nav.refresh', undefined, locale)}
             </Button>
           </div>
         </CardHeader>
@@ -271,28 +271,30 @@ export function BucketListPanel({
                       {sp?.item_count != null ? number(sp.item_count) : '-'}
                     </TableCell>
                     <TableCell className="text-right">
-                      <div className="inline-flex items-center gap-1">
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          onClick={() => onMountBucket(name)}
-                          aria-label={`Mount bucket ${name}`}
-                        >
-                          <Layers className="h-3.5 w-3.5" />
-                          <span>{t('projections.mount_action', undefined, locale)}</span>
-                        </Button>
-                        {rec?.can_delete && (
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-7 w-7 text-muted hover:text-danger-strong"
-                            onClick={() => setDeleteBucketTarget(rec)}
-                            aria-label={`Delete bucket ${name}`}
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                          </Button>
-                        )}
-                      </div>
+                      <RowActions
+                        rowLabel={name}
+                        inline={[
+                          {
+                            label: t('projections.mount_action', undefined, locale),
+                            ariaLabel: `Mount bucket ${name}`,
+                            icon: Layers,
+                            onClick: () => onMountBucket(name),
+                          },
+                        ]}
+                        menu={
+                          rec?.can_delete
+                            ? [
+                                {
+                                  label: t('user.delete', undefined, locale),
+                                  ariaLabel: `Delete bucket ${name}`,
+                                  icon: Trash2,
+                                  danger: true,
+                                  onClick: () => setDeleteBucketTarget(rec),
+                                },
+                              ]
+                            : []
+                        }
+                      />
                     </TableCell>
                   </TableRow>
                 );

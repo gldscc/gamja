@@ -494,7 +494,8 @@ describe('AutomationView (Hooks + DLQ, zero Autopilot UI)', () => {
     await user.click(screen.getByRole('button', { name: 'Test' }));
     await waitFor(() => expect(api.testHook).toHaveBeenCalledWith({ hook_id: 'hook-ops' }, 'csrf-admin'));
 
-    await user.click(screen.getByRole('button', { name: 'Delete Ops Slack' }));
+    await user.click(await screen.findByRole('button', { name: 'More actions: Ops Slack' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Delete Ops Slack' }));
     await waitFor(() => expect(api.deleteHook).toHaveBeenCalledWith('hook-ops', 'csrf-admin'));
 
     // DLQ tab -> replay

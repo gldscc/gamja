@@ -1,3 +1,4 @@
+import { Unlock } from 'lucide-react';
 import * as React from 'react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -66,7 +67,7 @@ export function QuarantinedPrincipalsCard({
                       variant="secondary"
                       size="sm"
                       onClick={() => onRequestRelease(q)}
-                    >
+                     icon={Unlock}>
                       <span>{t('shield.release')}</span>
                     </Button>
                   </TableCell>

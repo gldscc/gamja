@@ -1,6 +1,8 @@
 import * as React from 'react';
 import { Menu, Search, Stethoscope } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { IconButton } from '@/components/ui/icon-button';
+import { t } from '@/lib/i18n';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import type { SyncState } from '@/hooks/useConsolePolling';
 import type { Locale, Session } from '@/lib/types';
@@ -115,15 +117,15 @@ export function ConsoleShell({
       <div className="flex min-h-screen flex-col lg:pl-[248px]">
         <header className="sticky top-0 z-20 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-line bg-surface px-4 lg:px-6">
           <div className="flex min-w-0 items-center gap-2.5">
-            <Button
-              variant="secondary"
-              size="icon"
-              className="lg:hidden"
-              onClick={() => setMobileOpen(true)}
+            <IconButton
+              icon={Menu}
+              label={t('nav.open_menu', undefined, locale)}
+              size="md"
               aria-label="Open navigation menu"
-            >
-              <Menu className="h-4 w-4" />
-            </Button>
+              variant="secondary"
+              onClick={() => setMobileOpen(true)}
+              className="lg:hidden"
+            />
             <h1 className="truncate text-base font-semibold tracking-tight text-ink">
               {pageTitle}
             </h1>
@@ -139,8 +141,8 @@ export function ConsoleShell({
               onClick={onOpenQuickOpen}
               aria-label="Quick Open"
               className="gap-2"
+              icon={Search}
             >
-              <Search className="h-3.5 w-3.5 text-muted" />
               <span className="hidden sm:inline">Quick Open</span>
               <kbd className="rounded border border-line bg-canvas px-1.5 py-0.5 font-code text-2xs text-muted">
                 ⌘K
@@ -153,9 +155,9 @@ export function ConsoleShell({
                 size="sm"
                 onClick={onOpenDoctor}
                 aria-label="Doctor diagnostics"
+                icon={Stethoscope}
               >
-                <Stethoscope className="h-3.5 w-3.5 text-muted" />
-                <span>Doctor</span>
+                Doctor
               </Button>
             )}
           </div>

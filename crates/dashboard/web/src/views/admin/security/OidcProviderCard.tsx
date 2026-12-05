@@ -151,19 +151,19 @@ export function OidcProviderCard({
           <Button
             variant="secondary"
             size="sm"
-            disabled={discoveryBusy}
             onClick={onTestDiscovery}
+            icon={RefreshCw}
+            loading={discoveryBusy}
           >
-            <RefreshCw className="h-3.5 w-3.5" />
-            <span>{discoveryBusy ? 'Testing...' : 'Test Discovery'}</span>
+            Test Discovery
           </Button>
           <Button
             variant="primary"
             size="sm"
-            disabled={saving}
             onClick={onSave}
+            loading={saving}
           >
-            <span>{saving ? 'Saving...' : 'Save'}</span>
+            Save
           </Button>
         </div>
       </CardContent>

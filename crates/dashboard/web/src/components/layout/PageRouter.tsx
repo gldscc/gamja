@@ -125,9 +125,8 @@ export class ViewErrorBoundary extends React.Component<
               </div>
             </div>
             <div className="flex items-center gap-2">
-              <Button variant="secondary" size="sm" onClick={this.handleReset}>
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>Retry</span>
+              <Button variant="secondary" size="sm" onClick={this.handleReset} icon={RefreshCw}>
+                Retry
               </Button>
             </div>
           </CardContent>
@@ -209,9 +208,8 @@ export function PageRouter({
               <CardContent className="flex items-start gap-4 p-6">
                 <SkeletonLines lines={4} className="flex-1" />
                 {/* A first request can hang without failing; keep a manual refresh. */}
-                <Button variant="secondary" size="sm" onClick={onRefreshAdmin}>
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  <span>Refresh</span>
+                <Button variant="secondary" size="sm" onClick={onRefreshAdmin} icon={RefreshCw}>
+                  Refresh
                 </Button>
               </CardContent>
             </Card>

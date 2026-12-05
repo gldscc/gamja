@@ -82,14 +82,10 @@ export function SamlProviderCard({
               variant="secondary"
               size="sm"
               onClick={() => onCopy('acs', saml.acs_url)}
-            >
-              {copiedKey === 'acs' ? (
-                <Check className="h-3.5 w-3.5" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
-              )}
-              <span>Copy</span>
-            </Button>
+                icon={copiedKey === 'acs' ? Check : Copy}
+              >
+                Copy
+              </Button>
           </div>
         </div>
 
@@ -97,10 +93,10 @@ export function SamlProviderCard({
           <Button
             variant="primary"
             size="sm"
-            disabled={saving}
             onClick={onSave}
+            loading={saving}
           >
-            <span>{saving ? 'Saving...' : 'Save'}</span>
+            Save
           </Button>
         </div>
       </CardContent>
