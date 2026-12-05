@@ -3,6 +3,7 @@ use crate::identity::Identity;
 use contracts::iam_policy::{CompiledIamPolicy, PolicyLimits, PolicyScope};
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -104,17 +105,20 @@ pub(crate) fn valid_role(role: &str) -> bool {
 }
 
 #[derive(Clone, Debug)]
-pub struct Policy(CompiledIamPolicy);
+pub struct Policy(Arc<CompiledIamPolicy>);
 
 impl Policy {
     /// Parse a mapping policy supporting multi-service IAM actions and resources.
     pub fn parse(json: &str) -> Result<Self> {
-        CompiledIamPolicy::from_json(json, PolicyLimits::AUTH, PolicyScope::MultiService).map(Self)
+        CompiledIamPolicy::from_json(json, PolicyLimits::AUTH, PolicyScope::MultiService)
+            .map(Arc::new)
+            .map(Self)
     }
 
     /// Parse an inline STS session policy bounded by `PolicyLimits::SESSION` (2048 B).
     pub fn parse_session_policy(json: &str) -> Result<Self> {
         CompiledIamPolicy::from_json(json, PolicyLimits::SESSION, PolicyScope::MultiService)
+            .map(Arc::new)
             .map(Self)
     }
 
@@ -126,6 +130,11 @@ impl Policy {
     /// across every object in `bucket` (never treating `?` wildcards as whole-bucket coverage).
     pub(crate) fn covers_bucket_objects(&self, bucket: &str) -> bool {
         self.0.covers_s3_bucket_objects(bucket)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_compiled(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 

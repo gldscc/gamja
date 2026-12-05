@@ -5,6 +5,23 @@ use crate::{
     rbac::range::ViewerRange,
 };
 use model::{Error, Result};
+use std::sync::{Arc, OnceLock};
+
+fn registry_deny_policy() -> Result<&'static Arc<crate::policy::Policy>> {
+    static REGISTRY_DENY_POLICY: OnceLock<Arc<crate::policy::Policy>> = OnceLock::new();
+    if let Some(policy) = REGISTRY_DENY_POLICY.get() {
+        return Ok(policy);
+    }
+    let json = format!(
+        r#"{{"Statement":[{{"Effect":"Deny","Action":"{}","Resource":"*"}}]}}"#,
+        contracts::iam_actions::s3::ALL
+    );
+    let parsed = Arc::new(crate::policy::Policy::parse(&json)?);
+    let _ = REGISTRY_DENY_POLICY.set(parsed);
+    REGISTRY_DENY_POLICY
+        .get()
+        .ok_or_else(|| Error::backend_message("registry deny policy cache uninitialized"))
+}
 
 impl Authority {
     pub(crate) async fn require_admin(&self, cookie: &str, csrf: Option<&str>) -> Result<()> {
@@ -208,10 +225,7 @@ impl Authority {
             principal: effective.subject.clone(),
             upload_owner: effective.principal("web-upload"),
             role: Some("Registry".into()),
-            policy: Some(crate::policy::Policy::parse(&format!(
-                r#"{{"Statement":[{{"Effect":"Deny","Action":"{}","Resource":"*"}}]}}"#,
-                contracts::iam_actions::s3::ALL
-            ))?),
+            policy: Some((**registry_deny_policy()?).clone()),
             rbac: None,
             revision: Some(port.policy_revision().into()),
         };
@@ -235,7 +249,7 @@ impl Authority {
             principal: effective.subject.clone(),
             upload_owner: effective.principal("web-upload"),
             role: Some(role_arn.to_owned()),
-            policy: Some(crate::policy::Policy::parse(&mapping.policy_json)?),
+            policy: Some((*self.compiled_policy(&mapping.policy_json)?).clone()),
             rbac: None,
             revision: None,
         };
@@ -403,4 +417,209 @@ fn enrich_identity_with_scim(
         }
     }
     effective
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        test_support::{MemState, loopback_cfg, make_mapping},
+        user::registry::{Grants, Registry as UserRegistry},
+    };
+    use contracts::{
+        StateStore,
+        registry::{Image, Manifest, Page, Registry},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct StubRegistry {
+        any_access: bool,
+    }
+
+    impl Registry for StubRegistry {
+        fn repositories(&self, _: &str, _: Option<&str>, _: usize) -> Result<Page<String>> {
+            Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            })
+        }
+        fn images(&self, _: &str, _: bool, _: Option<&str>, _: usize) -> Result<Page<Image>> {
+            Ok(Page {
+                items: Vec::new(),
+                next_cursor: None,
+            })
+        }
+        fn manifest(&self, _: &str, _: &str) -> Result<Manifest> {
+            Err(Error::NotFound)
+        }
+        fn create_repository(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn delete(&self, _: &str, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl UserRegistry for StubRegistry {
+        fn endpoint(&self) -> &str {
+            "https://registry.example.test"
+        }
+        fn policy_revision(&self) -> &str {
+            "rev-1"
+        }
+        fn grants(&self, _: &Identity, _: Option<&str>) -> Grants {
+            Grants {
+                any_access: self.any_access,
+                ..Default::default()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compiled_policy_hits_cache_and_rejects_invalid_without_poisoning() {
+        let store = Arc::new(MemState::default());
+        let auth = Authority::new(store, loopback_cfg()).await.unwrap();
+        let policy_json = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::bucket-a/*"}]}"#;
+        let parse_count = AtomicUsize::new(0);
+
+        let first = auth
+            .compiled_policy_with(policy_json, |raw| {
+                parse_count.fetch_add(1, Ordering::Relaxed);
+                crate::policy::Policy::parse(raw)
+            })
+            .unwrap();
+        for _ in 0..49 {
+            let hit = auth
+                .compiled_policy_with(policy_json, |raw| {
+                    parse_count.fetch_add(1, Ordering::Relaxed);
+                    crate::policy::Policy::parse(raw)
+                })
+                .unwrap();
+            assert!(Arc::ptr_eq(&first, &hit));
+            assert!(first.shares_compiled(&hit));
+        }
+        assert_eq!(parse_count.load(Ordering::Relaxed), 1);
+        assert_eq!(auth.policy_cache.len(), 1);
+
+        let direct_hit = auth.compiled_policy(policy_json).unwrap();
+        assert!(Arc::ptr_eq(&first, &direct_hit));
+
+        let invalid = "{not-valid-policy-json";
+        assert!(auth.compiled_policy(invalid).is_err());
+        assert!(auth.compiled_policy(invalid).is_err());
+        assert_eq!(auth.policy_cache.len(), 1);
+
+        // Distinct policies beyond capacity (256) remain bounded without poisoning existing hits.
+        assert_eq!(auth.policy_cache.capacity(), 256);
+        for i in 0..300 {
+            let distinct = format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::b-{i}/*"}}]}}"#
+            );
+            let compiled = auth.compiled_policy(&distinct).unwrap();
+            assert!(compiled.allows("s3:GetObject", &format!("arn:aws:s3:::b-{i}/k")));
+            assert!(!compiled.allows("s3:GetObject", &format!("arn:aws:s3:::b-{}/k", i + 1)));
+        }
+        assert!(auth.policy_cache.len() <= 256);
+    }
+
+    #[tokio::test]
+    async fn registry_access_context_reuses_constant_deny_policy_with_exact_parity() {
+        let store = Arc::new(MemState::default());
+        let mut cfg = loopback_cfg();
+        cfg.ports.user_registry = Some(Arc::new(StubRegistry { any_access: true }));
+        let auth = Authority::new(store, cfg).await.unwrap();
+
+        let id = Identity {
+            provider: IdentityProvider::Oidc,
+            issuer: "https://idp.example".into(),
+            subject: "alice".into(),
+            ..Default::default()
+        };
+        let (first_access, _, _) = auth.registry_access_context(id.clone(), None).unwrap();
+        let (second_access, _, _) = auth.registry_access_context(id, None).unwrap();
+
+        let first_policy = first_access.policy.as_ref().unwrap();
+        let second_policy = second_access.policy.as_ref().unwrap();
+        assert!(first_policy.shares_compiled(second_policy));
+        assert!(!first_access.is_admin);
+        assert_eq!(first_access.role.as_deref(), Some("Registry"));
+        assert_eq!(first_access.revision.as_deref(), Some("rev-1"));
+
+        let expected = crate::policy::Policy::parse(&format!(
+            r#"{{"Statement":[{{"Effect":"Deny","Action":"{}","Resource":"*"}}]}}"#,
+            contracts::iam_actions::s3::ALL
+        ))
+        .unwrap();
+        for (action, resource) in [
+            ("s3:GetObject", "arn:aws:s3:::bucket/key"),
+            ("s3:PutObject", "arn:aws:s3:::bucket/key"),
+            ("s3:ListBucket", "arn:aws:s3:::bucket"),
+            ("dynamodb:GetItem", "arn:aws:dynamodb:us-east-1:0:table/t"),
+        ] {
+            assert_eq!(
+                first_access.allows(action, resource),
+                expected.allows(action, resource)
+            );
+            assert!(!first_access.allows(action, resource));
+        }
+    }
+
+    #[tokio::test]
+    async fn mapped_role_access_context_reuses_cached_policy_with_exact_parity() {
+        let store = Arc::new(MemState::default());
+        let role_arn = "arn:aws:iam::123456789012:role/reader";
+        let policy_json = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/*"},{"Effect":"Deny","Action":"s3:GetObject","Resource":"arn:aws:s3:::shared/secret/*"}]}"#;
+        let mut cfg = loopback_cfg();
+        cfg.providers.oidc = Some(crate::OidcConfig::new("https://idp.example", "console"));
+        cfg.providers.initial_mappings = vec![make_mapping(role_arn, policy_json)];
+        let auth = Authority::new(store.clone(), cfg).await.unwrap();
+
+        let id = Identity {
+            provider: IdentityProvider::Oidc,
+            issuer: "https://idp.example".into(),
+            subject: "bob".into(),
+            ..Default::default()
+        };
+        let (first_access, _, _) = auth
+            .mapped_role_access_context(role_arn, id.clone(), None)
+            .await
+            .unwrap();
+        let (second_access, _, _) = auth
+            .mapped_role_access_context(role_arn, id.clone(), None)
+            .await
+            .unwrap();
+
+        let first_policy = first_access.policy.as_ref().unwrap();
+        let second_policy = second_access.policy.as_ref().unwrap();
+        assert!(first_policy.shares_compiled(second_policy));
+        assert_eq!(auth.policy_cache.len(), 1);
+
+        let expected = crate::policy::Policy::parse(policy_json).unwrap();
+        for (action, resource) in [
+            ("s3:GetObject", "arn:aws:s3:::shared/public.txt"),
+            ("s3:GetObject", "arn:aws:s3:::shared/secret/key.txt"),
+            ("s3:PutObject", "arn:aws:s3:::shared/public.txt"),
+            ("s3:GetObject", "arn:aws:s3:::other/public.txt"),
+        ] {
+            assert_eq!(
+                first_access.allows(action, resource),
+                expected.allows(action, resource)
+            );
+        }
+
+        // Corrupted stored mapping JSON must fail closed without poisoning the cache.
+        let bad_role = "arn:aws:iam::123456789012:role/broken";
+        let mut bad = make_mapping(bad_role, "{bad");
+        let raw_bad = serde_json::to_vec(&bad).unwrap();
+        bad.policy_json.clear();
+        store
+            .save(&super::super::mapping_key(bad_role), &raw_bad)
+            .unwrap();
+        assert!(
+            auth.mapped_role_access_context(bad_role, id, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(auth.policy_cache.len(), 1);
+    }
 }
