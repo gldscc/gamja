@@ -264,11 +264,31 @@ fn run_batch_get_once(task: BatchGetTask) -> Result<BatchGetAttempt, DynamoError
     }
 }
 
+struct DecodedBatchWrite {
+    req: BatchWriteReq,
+    schemas: BTreeMap<TableId, Arc<TableSchema>>,
+    id_to_name: BTreeMap<TableId, String>,
+}
+
 pub(super) fn handle_batch_write(
     body: &Value,
     executor: &dyn PartitionExecutor,
     admission: &TableAdmissionController,
 ) -> Result<Value, DynamoError> {
+    let decoded = decode_batch_write_request(body, executor, admission)?;
+    let unprocessed = execute_batch_write(decoded.req, &decoded.schemas, executor)?;
+    Ok(encode_unprocessed_writes(
+        &unprocessed,
+        &decoded.id_to_name,
+        &decoded.schemas,
+    ))
+}
+
+fn decode_batch_write_request(
+    body: &Value,
+    executor: &dyn PartitionExecutor,
+    admission: &TableAdmissionController,
+) -> Result<DecodedBatchWrite, DynamoError> {
     let obj = as_obj(body, "BatchWriteItem")?;
     let req_items = obj
         .get("RequestItems")
@@ -281,38 +301,7 @@ pub(super) fn handle_batch_write(
 
     for (table_name, ops_val) in req_items {
         let schema = executor.resolve_schema(table_name)?;
-        let ops_arr = ops_val
-            .as_array()
-            .ok_or_else(|| DynamoError::validation("BatchWrite entry must be an array"))?;
-        let mut ops = Vec::with_capacity(ops_arr.len());
-        let mut total_bytes = 0usize;
-
-        for raw_op in ops_arr {
-            let op_obj = raw_op
-                .as_object()
-                .ok_or_else(|| DynamoError::validation("BatchWrite op must be an object"))?;
-            if let Some(put) = op_obj.get("PutRequest").and_then(Value::as_object) {
-                let item_val = put
-                    .get("Item")
-                    .ok_or_else(|| DynamoError::validation("PutRequest requires Item"))?;
-                let item = decode_item(item_val)?;
-                let _ = TableKey::from_item(&item, &schema.key_schema)
-                    .map_err(|e| DynamoError::validation(e.to_string()))?;
-                total_bytes = total_bytes.saturating_add(estimate_item_bytes(&item));
-                ops.push(BatchWriteOp::Put(item));
-            } else if let Some(del) = op_obj.get("DeleteRequest").and_then(Value::as_object) {
-                let key_val = del
-                    .get("Key")
-                    .ok_or_else(|| DynamoError::validation("DeleteRequest requires Key"))?;
-                let key = decode_key(key_val, &schema.key_schema)?;
-                total_bytes = total_bytes.saturating_add(1024);
-                ops.push(BatchWriteOp::Delete(key));
-            } else {
-                return Err(DynamoError::validation(
-                    "BatchWrite op must contain PutRequest or DeleteRequest",
-                ));
-            }
-        }
+        let (ops, total_bytes) = decode_batch_write_table_ops(ops_val, &schema)?;
         let table_id = schema.id;
         admission.admit_write(table_id, schema.throughput, write_cost_wcu(total_bytes))?;
         id_to_name.insert(table_id, table_name.clone());
@@ -323,7 +312,57 @@ pub(super) fn handle_batch_write(
     let req = BatchWriteReq { tables };
     req.validate()
         .map_err(|e| DynamoError::validation(e.to_string()))?;
+    Ok(DecodedBatchWrite {
+        req,
+        schemas,
+        id_to_name,
+    })
+}
 
+fn decode_batch_write_table_ops(
+    ops_val: &Value,
+    schema: &TableSchema,
+) -> Result<(Vec<BatchWriteOp>, usize), DynamoError> {
+    let ops_arr = ops_val
+        .as_array()
+        .ok_or_else(|| DynamoError::validation("BatchWrite entry must be an array"))?;
+    let mut ops = Vec::with_capacity(ops_arr.len());
+    let mut total_bytes = 0usize;
+
+    for raw_op in ops_arr {
+        let op_obj = raw_op
+            .as_object()
+            .ok_or_else(|| DynamoError::validation("BatchWrite op must be an object"))?;
+        if let Some(put) = op_obj.get("PutRequest").and_then(Value::as_object) {
+            let item_val = put
+                .get("Item")
+                .ok_or_else(|| DynamoError::validation("PutRequest requires Item"))?;
+            let item = decode_item(item_val)?;
+            let _ = TableKey::from_item(&item, &schema.key_schema)
+                .map_err(|e| DynamoError::validation(e.to_string()))?;
+            total_bytes = total_bytes.saturating_add(estimate_item_bytes(&item));
+            ops.push(BatchWriteOp::Put(item));
+        } else if let Some(del) = op_obj.get("DeleteRequest").and_then(Value::as_object) {
+            let key_val = del
+                .get("Key")
+                .ok_or_else(|| DynamoError::validation("DeleteRequest requires Key"))?;
+            let key = decode_key(key_val, &schema.key_schema)?;
+            total_bytes = total_bytes.saturating_add(1024);
+            ops.push(BatchWriteOp::Delete(key));
+        } else {
+            return Err(DynamoError::validation(
+                "BatchWrite op must contain PutRequest or DeleteRequest",
+            ));
+        }
+    }
+    Ok((ops, total_bytes))
+}
+
+fn execute_batch_write(
+    req: BatchWriteReq,
+    schemas: &BTreeMap<TableId, Arc<TableSchema>>,
+    executor: &dyn PartitionExecutor,
+) -> Result<Vec<BatchWriteTableOps>, DynamoError> {
     if req.tables.len() == 1 {
         let tid = req.tables[0].table_id;
         let dir = executor.directory(tid)?;
@@ -335,16 +374,33 @@ pub(super) fn handle_batch_write(
             let resp = port
                 .batch_write(&req)
                 .map_err(DynamoErrorMapper::from_model_error)?;
-            return Ok(encode_unprocessed_writes(
-                &resp.unprocessed,
-                &id_to_name,
-                &schemas,
-            ));
+            return Ok(resp.unprocessed);
         }
     }
 
+    let tasks = build_batch_write_tasks(req.tables, schemas, executor)?;
+    let per_part_unprocessed = fan_out_pool(tasks, "batch_write worker panicked", |task| {
+        let sub_req = BatchWriteReq {
+            tables: vec![BatchWriteTableOps {
+                table_id: task.table_id,
+                ops: task.ops,
+            }],
+        };
+        task.port
+            .batch_write(&sub_req)
+            .map(|r| r.unprocessed)
+            .map_err(DynamoErrorMapper::from_model_error)
+    })?;
+    Ok(per_part_unprocessed.into_iter().flatten().collect())
+}
+
+fn build_batch_write_tasks(
+    tables: Vec<BatchWriteTableOps>,
+    schemas: &BTreeMap<TableId, Arc<TableSchema>>,
+    executor: &dyn PartitionExecutor,
+) -> Result<Vec<BatchWriteTask>, DynamoError> {
     let mut grouped: BTreeMap<(TableId, PartitionId), Vec<BatchWriteOp>> = BTreeMap::new();
-    for table_ops in req.tables {
+    for table_ops in tables {
         let schema = &schemas[&table_ops.table_id];
         for op in table_ops.ops {
             let pk_bytes = match &op {
@@ -373,26 +429,7 @@ pub(super) fn handle_batch_write(
             ops,
         });
     }
-
-    let per_part_unprocessed = fan_out_pool(tasks, "batch_write worker panicked", |task| {
-        let sub_req = BatchWriteReq {
-            tables: vec![BatchWriteTableOps {
-                table_id: task.table_id,
-                ops: task.ops,
-            }],
-        };
-        task.port
-            .batch_write(&sub_req)
-            .map(|r| r.unprocessed)
-            .map_err(DynamoErrorMapper::from_model_error)
-    })?;
-
-    let unprocessed: Vec<BatchWriteTableOps> = per_part_unprocessed.into_iter().flatten().collect();
-    Ok(encode_unprocessed_writes(
-        &unprocessed,
-        &id_to_name,
-        &schemas,
-    ))
+    Ok(tasks)
 }
 
 fn fan_out_pool<T, R, F>(

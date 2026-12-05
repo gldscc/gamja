@@ -322,15 +322,8 @@ impl ConsoleAdminOp {
                 node_hint,
                 ttl_secs,
                 max_uses,
-            } => AdminOpKind::IssueJoinToken(JoinTokenSpec {
-                role: *role,
-                node_hint: node_hint.clone(),
-                ttl_secs: *ttl_secs,
-                max_uses: *max_uses,
-            }),
-            Self::JoinTokenRevoke { token_id } => AdminOpKind::RevokeJoinToken {
-                token_id: decode_hex::<16>(token_id, "token_id must be 32 lowercase hex digits")?,
-            },
+            } => join_token_issue_op(*role, node_hint, *ttl_secs, *max_uses),
+            Self::JoinTokenRevoke { token_id } => join_token_revoke_op(token_id)?,
             Self::NodeCordon {
                 target_node_id,
                 reason,
@@ -352,36 +345,14 @@ impl ConsoleAdminOp {
                 group,
                 expected_term,
                 drain_timeout_ms,
-            } => AdminOpKind::PlannedStepDown {
-                target_node_id: target_node_id.clone(),
-                request: StepDownRequest {
-                    group: ReplicaGroupId(decode_hex::<16>(
-                        group,
-                        "group must be 32 lowercase hex digits",
-                    )?),
-                    expected_term: AuthorityTerm(*expected_term),
-                    drain_timeout_ms: *drain_timeout_ms,
-                },
-            },
+            } => repl_step_down_op(target_node_id, group, *expected_term, *drain_timeout_ms)?,
             Self::ReplPromote {
                 target_node_id,
                 group,
                 new_term,
                 min_required_order,
                 peers,
-            } => AdminOpKind::PromoteTerm {
-                target_node_id: target_node_id.clone(),
-                request: PromoteTermRequest {
-                    group: ReplicaGroupId(decode_hex::<16>(
-                        group,
-                        "group must be 32 lowercase hex digits",
-                    )?),
-                    new_term: AuthorityTerm(*new_term),
-                    min_required_order: *min_required_order,
-                    peers: peers.clone(),
-                    force_subquorum: false,
-                },
-            },
+            } => repl_promote_op(target_node_id, group, *new_term, *min_required_order, peers)?,
             Self::ReplReconcile { target_node_id } => AdminOpKind::TriggerReconcile {
                 target_node_id: target_node_id.clone(),
             },
@@ -389,40 +360,16 @@ impl ConsoleAdminOp {
                 target_node_id,
                 mark_timeout_ms,
                 dry_run,
-            } => AdminOpKind::TriggerOnlineGc {
-                target_node_id: target_node_id.clone(),
-                request: OnlineGcRequest {
-                    mark_timeout_ms: *mark_timeout_ms,
-                    dry_run: *dry_run,
-                },
-            },
+            } => gc_trigger_op(target_node_id, *mark_timeout_ms, *dry_run),
             Self::SealSegment {
                 target_node_id,
                 segment,
                 dry_run,
-            } => AdminOpKind::SealSegment {
-                target_node_id: target_node_id.clone(),
-                request: SealSegmentRequest {
-                    segment: segment
-                        .as_deref()
-                        .map(|s| {
-                            Ok::<_, Error>(SegmentId(decode_hex::<16>(
-                                s,
-                                "segment must be 32 lowercase hex digits",
-                            )?))
-                        })
-                        .transpose()?,
-                    scheme: None,
-                    dry_run: *dry_run,
-                },
-            },
+            } => seal_segment_op(target_node_id, segment.as_deref(), *dry_run)?,
             Self::DeviceOp {
                 target_node_id,
                 request,
-            } => AdminOpKind::DeviceOp {
-                target_node_id: target_node_id.clone(),
-                request: request.clone(),
-            },
+            } => device_admin_op(target_node_id, request),
             Self::ScrubIopsSet {
                 target_node_id,
                 iops_limit,
@@ -430,14 +377,8 @@ impl ConsoleAdminOp {
                 target_node_id: target_node_id.clone(),
                 iops_limit: *iops_limit,
             },
-            Self::RebalanceThrottleSet { target, mbps } => AdminOpKind::SetRebalanceThrottle {
-                target: target.clone(),
-                mbps: *mbps,
-            },
-            Self::RackDrain { rack_id, reason } => AdminOpKind::DrainRack {
-                rack_id: rack_id.clone(),
-                reason: reason.clone(),
-            },
+            Self::RebalanceThrottleSet { target, mbps } => rebalance_throttle_op(target, *mbps),
+            Self::RackDrain { rack_id, reason } => rack_drain_op(rack_id, reason),
             Self::TableSplitPartition { .. } | Self::TableCompactVectors { .. } => {
                 return Err(Error::InvalidArgument(
                     "table operations dispatch directly via controller table API".into(),
@@ -455,6 +396,47 @@ impl ConsoleAdminOp {
     }
 }
 
+fn join_token_issue_op(
+    role: PeerRole,
+    node_hint: &Option<String>,
+    ttl_secs: u64,
+    max_uses: u32,
+) -> AdminOpKind {
+    AdminOpKind::IssueJoinToken(JoinTokenSpec {
+        role,
+        node_hint: node_hint.clone(),
+        ttl_secs,
+        max_uses,
+    })
+}
+
+fn join_token_revoke_op(token_id: &str) -> Result<AdminOpKind> {
+    Ok(AdminOpKind::RevokeJoinToken {
+        token_id: decode_hex::<16>(token_id, "token_id must be 32 lowercase hex digits")?,
+    })
+}
+
+fn device_admin_op(target_node_id: &str, request: &DeviceOpRequest) -> AdminOpKind {
+    AdminOpKind::DeviceOp {
+        target_node_id: target_node_id.to_owned(),
+        request: request.clone(),
+    }
+}
+
+fn rebalance_throttle_op(target: &str, mbps: u32) -> AdminOpKind {
+    AdminOpKind::SetRebalanceThrottle {
+        target: target.to_owned(),
+        mbps,
+    }
+}
+
+fn rack_drain_op(rack_id: &str, reason: &str) -> AdminOpKind {
+    AdminOpKind::DrainRack {
+        rack_id: rack_id.to_owned(),
+        reason: reason.to_owned(),
+    }
+}
+
 fn node_state_op(target_node_id: &str, state: NodeState, reason: &str) -> AdminOpKind {
     AdminOpKind::SetNodeState {
         target_node_id: target_node_id.to_owned(),
@@ -463,6 +445,81 @@ fn node_state_op(target_node_id: &str, state: NodeState, reason: &str) -> AdminO
             reason: reason.to_owned(),
         },
     }
+}
+
+fn decode_group_id(group: &str) -> Result<ReplicaGroupId> {
+    Ok(ReplicaGroupId(decode_hex::<16>(
+        group,
+        "group must be 32 lowercase hex digits",
+    )?))
+}
+
+fn repl_step_down_op(
+    target_node_id: &str,
+    group: &str,
+    expected_term: u64,
+    drain_timeout_ms: u64,
+) -> Result<AdminOpKind> {
+    Ok(AdminOpKind::PlannedStepDown {
+        target_node_id: target_node_id.to_owned(),
+        request: StepDownRequest {
+            group: decode_group_id(group)?,
+            expected_term: AuthorityTerm(expected_term),
+            drain_timeout_ms,
+        },
+    })
+}
+
+fn repl_promote_op(
+    target_node_id: &str,
+    group: &str,
+    new_term: u64,
+    min_required_order: u64,
+    peers: &[PromotePeer],
+) -> Result<AdminOpKind> {
+    Ok(AdminOpKind::PromoteTerm {
+        target_node_id: target_node_id.to_owned(),
+        request: PromoteTermRequest {
+            group: decode_group_id(group)?,
+            new_term: AuthorityTerm(new_term),
+            min_required_order,
+            peers: peers.to_vec(),
+            force_subquorum: false,
+        },
+    })
+}
+
+fn gc_trigger_op(target_node_id: &str, mark_timeout_ms: u64, dry_run: bool) -> AdminOpKind {
+    AdminOpKind::TriggerOnlineGc {
+        target_node_id: target_node_id.to_owned(),
+        request: OnlineGcRequest {
+            mark_timeout_ms,
+            dry_run,
+        },
+    }
+}
+
+fn seal_segment_op(
+    target_node_id: &str,
+    segment: Option<&str>,
+    dry_run: bool,
+) -> Result<AdminOpKind> {
+    let segment = segment
+        .map(|s| {
+            Ok::<_, Error>(SegmentId(decode_hex::<16>(
+                s,
+                "segment must be 32 lowercase hex digits",
+            )?))
+        })
+        .transpose()?;
+    Ok(AdminOpKind::SealSegment {
+        target_node_id: target_node_id.to_owned(),
+        request: SealSegmentRequest {
+            segment,
+            scheme: None,
+            dry_run,
+        },
+    })
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

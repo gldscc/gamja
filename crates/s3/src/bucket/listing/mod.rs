@@ -180,130 +180,207 @@ fn has_keys_after_group(
     }
 }
 
+struct ListPageAcc {
+    cursor: Cursor,
+    contents: Vec<Object>,
+    common_prefixes: Vec<CommonPrefix>,
+    scanned: usize,
+    more: bool,
+}
+
 fn collect_list_page(
     query: &ListQuery<'_>,
-    mut cursor: Cursor,
+    cursor: Cursor,
 ) -> S3Result<(Vec<Object>, Vec<CommonPrefix>, Option<String>)> {
-    let mut contents = Vec::new();
-    let mut common_prefixes = Vec::new();
+    let mut acc = ListPageAcc {
+        cursor,
+        contents: Vec::new(),
+        common_prefixes: Vec::new(),
+        scanned: 0,
+        more: false,
+    };
     if query.limit == 0 {
-        return Ok((contents, common_prefixes, None));
+        return Ok((acc.contents, acc.common_prefixes, None));
     }
-    let mut scanned = 0usize;
-    let mut more = false;
-    'pages: loop {
-        let batch_limit = if query.delimiter.is_none() && cursor.skip_prefix.is_none() {
-            let remaining = query.limit - (contents.len() + common_prefixes.len());
-            remaining.clamp(1, contracts::MAX_OBJECT_BATCH)
-        } else {
-            contracts::MAX_OBJECT_BATCH
-        };
-        let page = query
-            .state
-            .storage
-            .list_objects(
-                query.dataset,
-                query.prefix,
-                (!cursor.after.is_empty()).then_some(cursor.after.as_str()),
-                batch_limit,
-            )
-            .map_err(storage_error)?;
-        if page.objects.len() > batch_limit {
-            return Err(s3s::s3_error!(InternalError));
-        }
+    loop {
+        let page = fetch_list_batch(
+            query,
+            &acc.cursor,
+            acc.contents.len() + acc.common_prefixes.len(),
+        )?;
         if page.objects.is_empty() {
             break;
         }
-        let mut objects = page.objects.into_iter();
-        while let Some(object) = objects.next() {
-            if object.key <= cursor.after || !object.key.starts_with(query.prefix) {
-                return Err(s3s::s3_error!(InternalError));
-            }
-            cursor.after = object.key.clone();
-            scanned += 1;
-            if cursor
-                .skip_prefix
-                .as_ref()
-                .is_some_and(|skip| object.key.starts_with(skip))
-            {
-                continue;
-            }
-            cursor.skip_prefix = None;
-            let group = query.delimiter.and_then(|delim| {
-                object.key[query.prefix.len()..]
-                    .find(delim)
-                    .map(|pos| object.key[..query.prefix.len() + pos + delim.len()].to_owned())
-            });
-            if let Some(group) = group {
-                if query.start_after.is_none_or(|after| group.as_str() > after) {
-                    common_prefixes.push(CommonPrefix {
-                        prefix: Some(group.clone()),
-                    });
-                }
-                cursor.skip_prefix = Some(group.clone());
-                let has_non_group_in_page = objects
-                    .as_slice()
-                    .iter()
-                    .any(|next| !next.key.starts_with(&group));
-                if contents.len() + common_prefixes.len() >= query.limit {
-                    try_jump_cursor(&mut cursor, &group);
-                    more = if has_non_group_in_page {
-                        true
-                    } else if page.next_cursor.is_none() {
-                        false
-                    } else {
-                        has_keys_after_group(query, &mut cursor, &group, &mut scanned)?
-                    };
-                    break 'pages;
-                }
-                if scanned >= MAX_LIST_SCANNED {
-                    try_jump_cursor(&mut cursor, &group);
-                    more = has_non_group_in_page || page.next_cursor.is_some();
-                    break 'pages;
-                }
-                if !has_non_group_in_page {
-                    if page.next_cursor.is_none() {
-                        more = false;
-                        break 'pages;
-                    }
-                    if try_jump_cursor(&mut cursor, &group) {
-                        break;
-                    }
-                }
-            } else {
-                let metadata = read_meta(&object)?;
-                contents.push(Object {
-                    key: Some(object.key),
-                    size: Some(object.size as i64),
-                    e_tag: Some(ETag::Strong(metadata.etag)),
-                    last_modified: Some(timestamp(metadata.modified)),
-                    ..Default::default()
-                });
-                if contents.len() + common_prefixes.len() >= query.limit
-                    || scanned >= MAX_LIST_SCANNED
-                {
-                    more = !objects.as_slice().is_empty() || page.next_cursor.is_some();
-                    break 'pages;
-                }
-            }
-        }
-        if page.next_cursor.is_none() {
+        let has_next = page.next_cursor.is_some();
+        if process_list_batch(query, &mut acc, page.objects, has_next)? {
             break;
         }
-        if scanned >= MAX_LIST_SCANNED {
-            more = true;
+        if !has_next {
+            break;
+        }
+        if acc.scanned >= MAX_LIST_SCANNED {
+            acc.more = true;
             break;
         }
     }
-    let next = if more {
-        Some(
-            base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .encode(serde_json::to_vec(&cursor).map_err(|_| s3s::s3_error!(InternalError))?),
-        )
+    let next = if acc.more {
+        Some(encode_list_cursor(&acc.cursor)?)
     } else {
         None
     };
-    Ok((contents, common_prefixes, next))
+    Ok((acc.contents, acc.common_prefixes, next))
+}
+
+fn fetch_list_batch(
+    query: &ListQuery<'_>,
+    cursor: &Cursor,
+    collected_len: usize,
+) -> S3Result<model::object::ObjectPage> {
+    let batch_limit = if query.delimiter.is_none() && cursor.skip_prefix.is_none() {
+        let remaining = query.limit - collected_len;
+        remaining.clamp(1, contracts::MAX_OBJECT_BATCH)
+    } else {
+        contracts::MAX_OBJECT_BATCH
+    };
+    let page = query
+        .state
+        .storage
+        .list_objects(
+            query.dataset,
+            query.prefix,
+            (!cursor.after.is_empty()).then_some(cursor.after.as_str()),
+            batch_limit,
+        )
+        .map_err(storage_error)?;
+    if page.objects.len() > batch_limit {
+        return Err(s3s::s3_error!(InternalError));
+    }
+    Ok(page)
+}
+
+fn process_list_batch(
+    query: &ListQuery<'_>,
+    acc: &mut ListPageAcc,
+    objects: Vec<model::object::ObjectInfo>,
+    has_next_cursor: bool,
+) -> S3Result<bool> {
+    let mut objects = objects.into_iter();
+    while let Some(object) = objects.next() {
+        if object.key <= acc.cursor.after || !object.key.starts_with(query.prefix) {
+            return Err(s3s::s3_error!(InternalError));
+        }
+        acc.cursor.after = object.key.clone();
+        acc.scanned += 1;
+        if acc
+            .cursor
+            .skip_prefix
+            .as_ref()
+            .is_some_and(|skip| object.key.starts_with(skip))
+        {
+            continue;
+        }
+        acc.cursor.skip_prefix = None;
+        let group = query.delimiter.and_then(|delim| {
+            object.key[query.prefix.len()..]
+                .find(delim)
+                .map(|pos| object.key[..query.prefix.len() + pos + delim.len()].to_owned())
+        });
+        if let Some(group) = group {
+            let has_non_group_in_page = objects
+                .as_slice()
+                .iter()
+                .any(|next| !next.key.starts_with(&group));
+            match handle_delimited_group(query, acc, group, has_non_group_in_page, has_next_cursor)?
+            {
+                BatchStep::Stop => return Ok(true),
+                BatchStep::JumpPage => break,
+                BatchStep::Continue => {}
+            }
+        } else if push_listed_object(
+            query,
+            acc,
+            object,
+            !objects.as_slice().is_empty() || has_next_cursor,
+        )? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+enum BatchStep {
+    Continue,
+    JumpPage,
+    Stop,
+}
+
+fn handle_delimited_group(
+    query: &ListQuery<'_>,
+    acc: &mut ListPageAcc,
+    group: String,
+    has_non_group_in_page: bool,
+    has_next_cursor: bool,
+) -> S3Result<BatchStep> {
+    if query.start_after.is_none_or(|after| group.as_str() > after) {
+        acc.common_prefixes.push(CommonPrefix {
+            prefix: Some(group.clone()),
+        });
+    }
+    acc.cursor.skip_prefix = Some(group.clone());
+    if acc.contents.len() + acc.common_prefixes.len() >= query.limit {
+        try_jump_cursor(&mut acc.cursor, &group);
+        acc.more = if has_non_group_in_page {
+            true
+        } else if !has_next_cursor {
+            false
+        } else {
+            has_keys_after_group(query, &mut acc.cursor, &group, &mut acc.scanned)?
+        };
+        return Ok(BatchStep::Stop);
+    }
+    if acc.scanned >= MAX_LIST_SCANNED {
+        try_jump_cursor(&mut acc.cursor, &group);
+        acc.more = has_non_group_in_page || has_next_cursor;
+        return Ok(BatchStep::Stop);
+    }
+    if !has_non_group_in_page {
+        if !has_next_cursor {
+            acc.more = false;
+            return Ok(BatchStep::Stop);
+        }
+        if try_jump_cursor(&mut acc.cursor, &group) {
+            return Ok(BatchStep::JumpPage);
+        }
+    }
+    Ok(BatchStep::Continue)
+}
+
+fn push_listed_object(
+    query: &ListQuery<'_>,
+    acc: &mut ListPageAcc,
+    object: model::object::ObjectInfo,
+    has_more_items: bool,
+) -> S3Result<bool> {
+    let metadata = read_meta(&object)?;
+    acc.contents.push(Object {
+        key: Some(object.key),
+        size: Some(object.size as i64),
+        e_tag: Some(ETag::Strong(metadata.etag)),
+        last_modified: Some(timestamp(metadata.modified)),
+        ..Default::default()
+    });
+    if acc.contents.len() + acc.common_prefixes.len() >= query.limit
+        || acc.scanned >= MAX_LIST_SCANNED
+    {
+        acc.more = has_more_items;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn encode_list_cursor(cursor: &Cursor) -> S3Result<String> {
+    Ok(base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(serde_json::to_vec(cursor).map_err(|_| s3s::s3_error!(InternalError))?))
 }
 
 fn apply_url_encoding(output: &mut ListObjectsV2Output) {

@@ -262,6 +262,12 @@ pub fn isolate_gray_failure_candidates(
     Ok(decision)
 }
 
+struct DrainSnapshot {
+    target_agent: Arc<AgentRecord>,
+    groups: Vec<Arc<ReplicaGroupRecord>>,
+    healthy_ids: BTreeSet<ReplicaId>,
+}
+
 /// Serve `POST /v1/ctrl/drain`: validate quorum safety, transition node to `NodeState::Maintenance`,
 /// and plan/commit leadership evacuations for affected replica groups.
 pub(crate) fn handle_drain(
@@ -275,59 +281,34 @@ pub(crate) fn handle_drain(
     if let Err(err) = req.validate() {
         return error_response(err);
     }
-    let store = consensus.store();
-    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
-    let Some(target_agent) = agents
-        .iter()
-        .find(|a| a.node_id == req.target_node_id)
-        .cloned()
-    else {
-        return error_response(Error::NotFound);
+    let DrainSnapshot {
+        target_agent,
+        groups,
+        healthy_ids,
+    } = match load_drain_snapshot(consensus, &req.target_node_id) {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
-    let groups = match store.list_replica_groups_arc() {
-        Ok(g) => g,
-        Err(err) => return error_response(err),
-    };
-
-    let healthy_ids: BTreeSet<ReplicaId> = agents
-        .iter()
-        .filter(|a| matches!(a.node_state, NodeState::Active | NodeState::Cordoned))
-        .map(|a| a.replica_id)
-        .collect();
-
     let affected_groups: Vec<&ReplicaGroupRecord> = groups
         .iter()
         .map(Arc::as_ref)
         .filter(|g| g.members.contains(&target_agent.replica_id))
         .collect();
 
-    if !req.force {
-        for grp in &affected_groups {
-            let quorum = quorum_size(grp.members.len());
-            let remaining = grp
-                .members
-                .iter()
-                .filter(|id| **id != target_agent.replica_id && healthy_ids.contains(id))
-                .count();
-            if remaining < quorum {
-                return ok_json(&DrainNodeReply {
-                    target_node_id: req.target_node_id,
-                    accepted: false,
-                    node_state: target_agent.node_state,
-                    evacuated_groups: 0,
-                    remaining_groups: affected_groups.len() as u64,
-                    detail: format!(
-                        "drain blocked: draining {} would leave group {} with {remaining}/{quorum} quorum",
-                        target_agent.node_id, grp.group_id
-                    ),
-                });
-            }
-        }
+    if !req.force
+        && let Some(blocked) = check_drain_quorum(
+            &affected_groups,
+            &target_agent,
+            &healthy_ids,
+            &req.target_node_id,
+        )
+    {
+        return ok_json(&blocked);
     }
 
     // Plan leadership evacuation for multi-replica groups led by target_agent (fail-closed on term overflow).
     let now_ms = now_ms();
-    let (mut cmds, evacuated) = match plan_drain_evacuations(
+    let (cmds, evacuated) = match plan_drain_evacuations(
         &affected_groups,
         target_agent.replica_id,
         &healthy_ids,
@@ -337,44 +318,14 @@ pub(crate) fn handle_drain(
         Err(err) => return error_response(err),
     };
 
-    let audit = AuditInput {
-        timestamp_ms: now_ms,
-        actor: peer.node_id.clone(),
-        actor_role: peer.role,
-        action: "node_drain".into(),
-        target: req.target_node_id.clone(),
-        confirmation_digest: None,
-        outcome: "ok".into(),
-        detail: format!(
-            "state=maintenance evacuated_groups={evacuated} reason={}",
-            req.reason
-        ),
-    };
-    let set_state_cmd = ControllerCommand::SetAgentsState {
-        updates: vec![(target_agent.replica_id, NodeState::Maintenance)],
-        audit: Some(Box::new(audit)),
-    };
+    let proposal = build_drain_proposal(peer, &target_agent, &req.reason, cmds, evacuated, now_ms);
+    notify_agent_maintenance(
+        consensus,
+        &target_agent.rpc_addr,
+        req.timeout_ms,
+        &req.reason,
+    );
 
-    // Best-effort notify live agent over mTLS :7000 if reachable.
-    if let Ok(addr) = parse_agent_addr(&target_agent.rpc_addr)
-        && let Ok(client) = build_agent_client_with_timeout(
-            consensus,
-            addr,
-            Duration::from_millis(req.timeout_ms.min(2_000)),
-        )
-    {
-        let _ = client.set_node_state(NodeStateRequest {
-            state: NodeState::Maintenance,
-            reason: req.reason.clone(),
-        });
-    }
-
-    let proposal = if cmds.is_empty() {
-        set_state_cmd
-    } else {
-        cmds.push(set_state_cmd);
-        ControllerCommand::Batch { commands: cmds }
-    };
     match consensus.propose(proposal) {
         Ok(outcome) => {
             if let Err(err) = outcome.into_result() {
@@ -392,6 +343,109 @@ pub(crate) fn handle_drain(
         remaining_groups: 0,
         detail: format!("node transitioned to maintenance; evacuated {evacuated} leader group(s)"),
     })
+}
+
+fn load_drain_snapshot(
+    consensus: &ConsensusEngine,
+    target_node_id: &str,
+) -> std::result::Result<DrainSnapshot, ControllerHttpResponse> {
+    let store = consensus.store();
+    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
+    let Some(target_agent) = agents.iter().find(|a| a.node_id == target_node_id).cloned() else {
+        return Err(error_response(Error::NotFound));
+    };
+    let groups = store.list_replica_groups_arc().map_err(error_response)?;
+    let healthy_ids = agents
+        .iter()
+        .filter(|a| matches!(a.node_state, NodeState::Active | NodeState::Cordoned))
+        .map(|a| a.replica_id)
+        .collect();
+    Ok(DrainSnapshot {
+        target_agent,
+        groups,
+        healthy_ids,
+    })
+}
+
+fn check_drain_quorum(
+    affected_groups: &[&ReplicaGroupRecord],
+    target_agent: &AgentRecord,
+    healthy_ids: &BTreeSet<ReplicaId>,
+    target_node_id: &str,
+) -> Option<DrainNodeReply> {
+    for grp in affected_groups {
+        let quorum = quorum_size(grp.members.len());
+        let remaining = grp
+            .members
+            .iter()
+            .filter(|id| **id != target_agent.replica_id && healthy_ids.contains(id))
+            .count();
+        if remaining < quorum {
+            return Some(DrainNodeReply {
+                target_node_id: target_node_id.to_owned(),
+                accepted: false,
+                node_state: target_agent.node_state,
+                evacuated_groups: 0,
+                remaining_groups: affected_groups.len() as u64,
+                detail: format!(
+                    "drain blocked: draining {} would leave group {} with {remaining}/{quorum} quorum",
+                    target_agent.node_id, grp.group_id
+                ),
+            });
+        }
+    }
+    None
+}
+
+fn build_drain_proposal(
+    peer: &PeerPrincipal,
+    target_agent: &AgentRecord,
+    reason: &str,
+    mut cmds: Vec<ControllerCommand>,
+    evacuated: u64,
+    now_ms: u64,
+) -> ControllerCommand {
+    let audit = AuditInput {
+        timestamp_ms: now_ms,
+        actor: peer.node_id.clone(),
+        actor_role: peer.role,
+        action: "node_drain".into(),
+        target: target_agent.node_id.clone(),
+        confirmation_digest: None,
+        outcome: "ok".into(),
+        detail: format!("state=maintenance evacuated_groups={evacuated} reason={reason}"),
+    };
+    let set_state_cmd = ControllerCommand::SetAgentsState {
+        updates: vec![(target_agent.replica_id, NodeState::Maintenance)],
+        audit: Some(Box::new(audit)),
+    };
+    if cmds.is_empty() {
+        set_state_cmd
+    } else {
+        cmds.push(set_state_cmd);
+        ControllerCommand::Batch { commands: cmds }
+    }
+}
+
+fn notify_agent_maintenance(
+    consensus: &ConsensusEngine,
+    rpc_addr: &str,
+    timeout_ms: u64,
+    reason: &str,
+) {
+    // Best-effort notify live agent over mTLS :7000 if reachable.
+    if let Ok(addr) = parse_agent_addr(rpc_addr)
+        && let Ok(client) = build_agent_client_with_timeout(
+            consensus,
+            addr,
+            Duration::from_millis(timeout_ms.min(2_000)),
+        )
+    {
+        let _ = client.set_node_state(NodeStateRequest {
+            state: NodeState::Maintenance,
+            reason: reason.to_owned(),
+        });
+    }
 }
 
 fn plan_drain_evacuations(

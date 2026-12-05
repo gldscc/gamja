@@ -147,132 +147,195 @@ fn comparison_bytes(chunk: &Chunk, location: Locator) -> usize {
     }
 }
 
+struct PlanCtx<'a, 'r, 'tx> {
+    tx: &'a mut Transaction<'tx>,
+    sources: &'a [(DatasetId, &'a [Chunk])],
+    projection: Option<&'a mut ProjectionReader<'r>>,
+    reuse_canonical: bool,
+    unique: Vec<Unique>,
+    counters: Vec<(DatasetId, u64)>,
+    verify: Vec<(usize, usize, Locator)>,
+    canonical: Option<(Locator, Vec<u8>)>,
+}
+
+impl<'a, 'r, 'tx> PlanCtx<'a, 'r, 'tx> {
+    fn plan_chunk(
+        &mut self,
+        dataset: DatasetId,
+        source_index: usize,
+        chunk_index: usize,
+        chunk: &Chunk,
+    ) -> Result<usize> {
+        if let Some(index) = self
+            .unique
+            .iter()
+            .position(|entry| entry.dataset == dataset && entry.hash == chunk.hash)
+        {
+            self.verify_duplicate_in_batch(index, source_index, chunk_index, chunk)?;
+            return Ok(index);
+        }
+
+        let stored = self.tx.get(&keys::index(dataset, chunk.hash))?;
+        let (location, handle) = if let Some(stored) = stored {
+            let handle = format::handle(stored.as_ref())?;
+            drop(stored);
+            self.load_stored_locator(dataset, source_index, chunk_index, chunk, handle)?
+        } else {
+            let handle = self.allocate_new_handle(dataset, chunk)?;
+            (None, handle)
+        };
+
+        let index = self.unique.len();
+        self.unique.push(Unique {
+            dataset,
+            hash: chunk.hash,
+            handle,
+            location,
+            existing: location.is_some(),
+            source: source_index,
+            chunk: chunk_index,
+        });
+        Ok(index)
+    }
+
+    fn verify_duplicate_in_batch(
+        &mut self,
+        index: usize,
+        source_index: usize,
+        chunk_index: usize,
+        chunk: &Chunk,
+    ) -> Result<()> {
+        let previous = &self.unique[index];
+        if let Some(location) = previous.location {
+            if location.logical_bytes != chunk.logical {
+                return Err(Error::corruption("deduplication candidate length differs"));
+            }
+            if needs_verification(
+                self.tx,
+                chunk,
+                location,
+                self.projection.as_deref_mut(),
+                self.reuse_canonical.then_some(&mut self.canonical),
+            )? {
+                self.verify.push((source_index, chunk_index, location));
+            }
+            return Ok(());
+        }
+
+        let other = &self.sources[previous.source].1[previous.chunk];
+        let equal = if let Some(reader) = self.projection.as_deref_mut() {
+            // Published frames use the read budget even when a writer protects them.
+            reader.with_bytes(self.tx, 2 * volume::PAGE_BYTES, |read| {
+                chunk.same_payload(other, read)
+            })?
+        } else {
+            chunk.same_payload(other, |address, output| self.tx.read_bytes(address, output))?
+        };
+        if !equal {
+            return Err(Error::corruption("hash collision inside native batch"));
+        }
+        Ok(())
+    }
+
+    fn load_stored_locator(
+        &mut self,
+        dataset: DatasetId,
+        source_index: usize,
+        chunk_index: usize,
+        chunk: &Chunk,
+        handle: u64,
+    ) -> Result<(Option<Locator>, u64)> {
+        let value = self
+            .tx
+            .get(&keys::locator(dataset, handle))?
+            .ok_or_else(|| Error::corruption("hash index references missing native locator"))?;
+        let location = Locator::decode(dataset, handle, value.as_ref())?;
+        if location.hash != chunk.hash || location.logical_bytes != chunk.logical {
+            return Err(Error::corruption(
+                "native hash index and encoded chunk disagree",
+            ));
+        }
+        if needs_verification(
+            self.tx,
+            chunk,
+            location,
+            self.projection.as_deref_mut(),
+            self.reuse_canonical.then_some(&mut self.canonical),
+        )? {
+            self.verify.push((source_index, chunk_index, location));
+        }
+        Ok((Some(location), handle))
+    }
+
+    fn allocate_new_handle(&mut self, dataset: DatasetId, chunk: &Chunk) -> Result<u64> {
+        if self.projection.is_some() && chunk.payload.is_none() && chunk.journal.is_none() {
+            return Err(Error::corruption(
+                "approved deduplication frame lost its source",
+            ));
+        }
+        if chunk.verified.is_some() || (chunk.payload.is_none() && chunk.journal.is_none()) {
+            return Err(super::gc::ChunkRetired::EncodeAgain.into());
+        }
+        let index = if let Some(index) = self.counters.iter().position(|(id, _)| *id == dataset) {
+            index
+        } else {
+            let next = match self.tx.get(&keys::handle_counter(dataset))? {
+                Some(value) => format::handle(value.as_ref())?,
+                None => 1,
+            };
+            self.counters.push((dataset, next));
+            self.counters.len() - 1
+        };
+        let handle = self.counters[index].1;
+        self.counters[index].1 = handle
+            .checked_add(1)
+            .ok_or_else(|| Error::ResourceExhausted("native chunk handles exhausted".into()))?;
+        if self.tx.get(&keys::locator(dataset, handle))?.is_some() {
+            return Err(Error::corruption(
+                "native chunk handle counter would collide",
+            ));
+        }
+        Ok(handle)
+    }
+
+    fn into_check(self, assignments: Vec<Vec<usize>>) -> Result<Check> {
+        if self.verify.is_empty() {
+            Ok(Check::Ready(Plan {
+                unique: self.unique,
+                assignments,
+                counters: self.counters,
+            }))
+        } else {
+            Ok(Check::Verify(self.verify))
+        }
+    }
+}
+
 fn plan_sources(
     tx: &mut Transaction<'_>,
     sources: &[(DatasetId, &[Chunk])],
-    mut projection: Option<&mut ProjectionReader<'_>>,
+    projection: Option<&mut ProjectionReader<'_>>,
     reuse_canonical: bool,
 ) -> Result<Check> {
-    let mut unique = Vec::<Unique>::new();
+    let mut ctx = PlanCtx {
+        tx,
+        sources,
+        projection,
+        reuse_canonical,
+        unique: Vec::new(),
+        counters: Vec::new(),
+        verify: Vec::new(),
+        canonical: None,
+    };
     let mut assignments = Vec::with_capacity(sources.len());
-    let mut counters = Vec::<(DatasetId, u64)>::new();
-    let mut verify = Vec::new();
-    let mut canonical = None;
     for (source_index, (dataset, chunks)) in sources.iter().enumerate() {
         let mut row = Vec::with_capacity(chunks.len());
         for (chunk_index, chunk) in chunks.iter().enumerate() {
-            if let Some(index) = unique
-                .iter()
-                .position(|entry| entry.dataset == *dataset && entry.hash == chunk.hash)
-            {
-                let previous = &unique[index];
-                if let Some(location) = previous.location {
-                    if location.logical_bytes != chunk.logical {
-                        return Err(Error::corruption("deduplication candidate length differs"));
-                    }
-                    if needs_verification(
-                        tx,
-                        chunk,
-                        location,
-                        projection.as_deref_mut(),
-                        reuse_canonical.then_some(&mut canonical),
-                    )? {
-                        verify.push((source_index, chunk_index, location));
-                    }
-                } else {
-                    let other = &sources[previous.source].1[previous.chunk];
-                    let equal = if let Some(reader) = projection.as_deref_mut() {
-                        // Published frames use the read budget even when a writer protects them.
-                        reader.with_bytes(tx, 2 * volume::PAGE_BYTES, |read| {
-                            chunk.same_payload(other, read)
-                        })?
-                    } else {
-                        chunk
-                            .same_payload(other, |address, output| tx.read_bytes(address, output))?
-                    };
-                    if !equal {
-                        return Err(Error::corruption("hash collision inside native batch"));
-                    }
-                }
-                row.push(index);
-                continue;
-            }
-            let stored = tx.get(&keys::index(*dataset, chunk.hash))?;
-            let (location, handle) = if let Some(stored) = stored {
-                let handle = format::handle(stored.as_ref())?;
-                drop(stored);
-                let value = tx.get(&keys::locator(*dataset, handle))?.ok_or_else(|| {
-                    Error::corruption("hash index references missing native locator")
-                })?;
-                let location = Locator::decode(*dataset, handle, value.as_ref())?;
-                if location.hash != chunk.hash || location.logical_bytes != chunk.logical {
-                    return Err(Error::corruption(
-                        "native hash index and encoded chunk disagree",
-                    ));
-                }
-                if needs_verification(
-                    tx,
-                    chunk,
-                    location,
-                    projection.as_deref_mut(),
-                    reuse_canonical.then_some(&mut canonical),
-                )? {
-                    verify.push((source_index, chunk_index, location));
-                }
-                (Some(location), handle)
-            } else {
-                if projection.is_some() && chunk.payload.is_none() && chunk.journal.is_none() {
-                    return Err(Error::corruption(
-                        "approved deduplication frame lost its source",
-                    ));
-                }
-                if chunk.verified.is_some() || (chunk.payload.is_none() && chunk.journal.is_none())
-                {
-                    return Err(super::gc::ChunkRetired::EncodeAgain.into());
-                }
-                let index = if let Some(index) = counters.iter().position(|(id, _)| id == dataset) {
-                    index
-                } else {
-                    let next = match tx.get(&keys::handle_counter(*dataset))? {
-                        Some(value) => format::handle(value.as_ref())?,
-                        None => 1,
-                    };
-                    counters.push((*dataset, next));
-                    counters.len() - 1
-                };
-                let handle = counters[index].1;
-                counters[index].1 = handle.checked_add(1).ok_or_else(|| {
-                    Error::ResourceExhausted("native chunk handles exhausted".into())
-                })?;
-                if tx.get(&keys::locator(*dataset, handle))?.is_some() {
-                    return Err(Error::corruption(
-                        "native chunk handle counter would collide",
-                    ));
-                }
-                (None, handle)
-            };
-            row.push(unique.len());
-            unique.push(Unique {
-                dataset: *dataset,
-                hash: chunk.hash,
-                handle,
-                location,
-                existing: location.is_some(),
-                source: source_index,
-                chunk: chunk_index,
-            });
+            row.push(ctx.plan_chunk(*dataset, source_index, chunk_index, chunk)?);
         }
         assignments.push(row);
     }
-    if verify.is_empty() {
-        Ok(Check::Ready(Plan {
-            unique,
-            assignments,
-            counters,
-        }))
-    } else {
-        Ok(Check::Verify(verify))
-    }
+    ctx.into_check(assignments)
 }
 
 pub(crate) fn append_and_publish(
