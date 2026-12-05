@@ -1,5 +1,5 @@
 use super::*;
-use contracts::replication::{ShardDigest, ShardPlacement, StripeState};
+use contracts::replication::{ShardDigest, ShardPlacement, StripeManifest, StripeState};
 
 fn b16(n: u8) -> [u8; 16] {
     let mut b = [0u8; 16];

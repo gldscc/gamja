@@ -1,7 +1,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 use super::*;
 use contracts::block::BlockImport;
-use std::path::Path;
+use std::{path::Path, time::Duration};
 use volume::{Limits, device::Group};
 
 const LIVE_ACCESS: Access = Access {

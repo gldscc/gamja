@@ -1,8 +1,8 @@
 #![allow(clippy::disallowed_types)]
 use super::*;
 use crate::{Pool, test_support::create_image};
-use contracts::block::VolumeLayout;
-use std::path::Path;
+use contracts::block::{BufferedSectorWrite, ReadySectorPairing, VolumeLayout};
+use std::{path::Path, time::Duration};
 use volume::Limits;
 
 const VOLUME: VolumeId = VolumeId([5; 16]);
