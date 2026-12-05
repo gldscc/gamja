@@ -1,7 +1,8 @@
 //! Tokio runtime construction, OS shutdown signal handling, and async/sync gateway runners.
 
 use model::{Error, Result, env};
-use std::{future::Future, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
+use tokio::{sync::watch, task::JoinHandle};
 
 pub(crate) const DEFAULT_IO_WORKER_MIN: usize = 2;
 pub(crate) const DEFAULT_IO_WORKER_MAX: usize = 16;
@@ -211,4 +212,186 @@ where
     runtime.shutdown_timeout(Duration::from_secs(5));
     let shutdown_result = shutdown(node);
     signal_result.and(shutdown_result)
+}
+
+/// Spawn a periodic background task that runs `tick` on Tokio's blocking thread pool,
+/// logs transient errors via structured [`model::log::warn`] while preserving last-known state,
+/// and exits cooperatively as soon as `stopping` becomes `true` (or its sender is dropped).
+pub fn spawn_periodic_blocking_task<F>(
+    component: &'static str,
+    task_name: &'static str,
+    interval: Duration,
+    mut stopping: watch::Receiver<bool>,
+    tick: F,
+) -> JoinHandle<()>
+where
+    F: Fn() -> Result<()> + Send + Sync + 'static,
+{
+    let tick = Arc::new(tick);
+    tokio::spawn(async move {
+        loop {
+            if *stopping.borrow() {
+                break;
+            }
+            let tick_fn = Arc::clone(&tick);
+            match tokio::task::spawn_blocking(move || tick_fn()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    model::log::warn(
+                        component,
+                        "periodic background sync failed; preserving last-known state",
+                        &[
+                            model::log::Field::display("task", &task_name),
+                            model::log::Field::display("error", &err),
+                        ],
+                    );
+                }
+                Err(join_err) => {
+                    model::log::warn(
+                        component,
+                        "periodic background sync worker failed; preserving last-known state",
+                        &[
+                            model::log::Field::display("task", &task_name),
+                            model::log::Field::display("error", &join_err),
+                        ],
+                    );
+                }
+            }
+            if *stopping.borrow() {
+                break;
+            }
+            tokio::select! {
+                biased;
+                changed = stopping.changed() => {
+                    if changed.is_err() || *stopping.borrow() {
+                        break;
+                    }
+                }
+                () = tokio::time::sleep(interval) => {}
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Instant,
+    };
+
+    #[tokio::test]
+    async fn spawn_periodic_blocking_task_runs_recovers_from_errors_and_stops_immediately() {
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let ticks_bg = Arc::clone(&ticks);
+        let handle = spawn_periodic_blocking_task(
+            "test-gw",
+            "security-sync",
+            Duration::from_millis(15),
+            stop_rx,
+            move || {
+                let n = ticks_bg.fetch_add(1, Ordering::AcqRel) + 1;
+                let _ = done_tx.send(n);
+                if n == 2 {
+                    return Err(Error::backend_message("transient sync failure"));
+                }
+                Ok(())
+            },
+        );
+
+        // Wait for at least 3 ticks: tick #2 errors, tick #3 proves loop continued resiliently.
+        for expected in 1..=3 {
+            let observed = tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
+                .await
+                .expect("periodic task should tick promptly")
+                .expect("channel open");
+            assert_eq!(observed, expected);
+        }
+
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("periodic task must exit promptly on shutdown")
+            .expect("task join");
+        assert!(ticks.load(Ordering::Acquire) >= 3);
+
+        // Long sleep interval still wakes immediately on cooperative shutdown.
+        let (long_stop_tx, long_stop_rx) = watch::channel(false);
+        let (first_tx, first_rx) = tokio::sync::oneshot::channel::<()>();
+        let first_tx = parking_lot::Mutex::new(Some(first_tx));
+        let long_handle = spawn_periodic_blocking_task(
+            "test-gw",
+            "long-interval-sync",
+            Duration::from_secs(60),
+            long_stop_rx,
+            move || {
+                if let Some(tx) = first_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                Ok(())
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(1), first_rx)
+            .await
+            .expect("initial tick should execute")
+            .expect("oneshot");
+
+        let started = Instant::now();
+        let _ = long_stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(1), long_handle)
+            .await
+            .expect("long-interval task must stop immediately")
+            .expect("task join");
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // Already-stopped receiver exits immediately with zero ticks.
+        let zero_ticks = Arc::new(AtomicUsize::new(0));
+        let zero_ticks_bg = Arc::clone(&zero_ticks);
+        let (_pre_tx, pre_rx) = watch::channel(true);
+        let pre_handle = spawn_periodic_blocking_task(
+            "test-gw",
+            "pre-stopped",
+            Duration::from_secs(60),
+            pre_rx,
+            move || {
+                zero_ticks_bg.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(1), pre_handle)
+            .await
+            .expect("pre-stopped task must exit immediately")
+            .expect("task join");
+        assert_eq!(zero_ticks.load(Ordering::Acquire), 0);
+
+        // Dropping the sender cleanly terminates the loop.
+        let (drop_tx, drop_rx) = watch::channel(false);
+        let (ticked_tx, ticked_rx) = tokio::sync::oneshot::channel::<()>();
+        let ticked_tx = parking_lot::Mutex::new(Some(ticked_tx));
+        let drop_handle = spawn_periodic_blocking_task(
+            "test-gw",
+            "sender-dropped",
+            Duration::from_secs(60),
+            drop_rx,
+            move || {
+                if let Some(tx) = ticked_tx.lock().take() {
+                    let _ = tx.send(());
+                }
+                Ok(())
+            },
+        );
+        tokio::time::timeout(Duration::from_secs(1), ticked_rx)
+            .await
+            .expect("initial tick")
+            .expect("oneshot");
+        drop(drop_tx);
+        tokio::time::timeout(Duration::from_secs(1), drop_handle)
+            .await
+            .expect("task must exit when watch sender drops")
+            .expect("task join");
+    }
 }

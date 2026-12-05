@@ -22,6 +22,9 @@ use tokio::{
 };
 use transport::{BootstrapHandle, MetricsServerHandle};
 
+const COMPONENT: &str = "gamja-gw-registry";
+const SECURITY_SYNC_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Running stateless `gamja-gw-registry` server handle.
 pub struct RegistryGatewayNode {
     registry_addr: SocketAddr,
@@ -79,8 +82,15 @@ impl RegistryGatewayNode {
 
         let (stop, mut stopping) = watch::channel(false);
         let (exited_tx, exited) = oneshot::channel();
-        let sync_task =
-            spawn_quarantine_sync_task(pool.clone(), Arc::clone(&authority), stop.subscribe());
+        let sync_pool = pool.clone();
+        let sync_auth = Arc::clone(&authority);
+        let sync_task = gateway_kit::runtime::spawn_periodic_blocking_task(
+            COMPONENT,
+            "security-sync",
+            SECURITY_SYNC_INTERVAL,
+            stop.subscribe(),
+            move || sync_authority_security(&sync_pool, &sync_auth),
+        );
         let gw_clone = gateway.clone();
         let task = tokio::spawn(async move {
             let res = gw_clone
@@ -207,35 +217,10 @@ impl RegistryGatewayNode {
     }
 }
 
-fn spawn_quarantine_sync_task(
-    pool: transport::AgentPool,
-    authority: Arc<auth::Authority>,
-    mut stopping: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            let p = pool.clone();
-            let a = Arc::clone(&authority);
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(err) = sync_authority_quarantine(&p, &a) {
-                    model::log::warn(
-                        "gamja-gw-registry",
-                        "quarantine sync failed; preserving last-known list",
-                        &[model::log::Field::display("error", &err)],
-                    );
-                }
-            })
-            .await;
-            tokio::select! {
-                _ = stopping.changed() => {
-                    if *stopping.borrow() {
-                        break;
-                    }
-                }
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-            }
-        }
-    })
+fn sync_authority_security(pool: &transport::AgentPool, authority: &auth::Authority) -> Result<()> {
+    let quarantine_res = sync_authority_quarantine(pool, authority);
+    let revocation_res = authority.sync_revocation_epoch().map(|_| ());
+    quarantine_res.and(revocation_res)
 }
 
 fn sync_authority_quarantine(

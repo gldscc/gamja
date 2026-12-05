@@ -34,7 +34,7 @@ pub use lifecycle::{
 };
 pub use runtime::{
     GatewayRuntime, default_io_worker_threads, run_async, run_async_gateway, run_sync_gateway,
-    wait_shutdown_signal,
+    spawn_periodic_blocking_task, wait_shutdown_signal,
 };
 pub use supervisor::{
     BackgroundWorker, ShutdownSignal, SupervisedWorker, TaskSupervisor, WaitOutcome,

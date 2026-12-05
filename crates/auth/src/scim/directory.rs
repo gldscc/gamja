@@ -252,7 +252,7 @@ impl Authority {
             value: Some(records::encode(&record)?),
         }])
         .await?;
-        self.sts_cache.invalidate_all();
+        self.bump_revocation_epoch_async().await?;
         Ok(())
     }
 
@@ -280,7 +280,7 @@ impl Authority {
             value: Some(records::encode(&record)?),
         }])
         .await?;
-        self.sts_cache.invalidate_all();
+        self.bump_revocation_epoch_async().await?;
         Ok(())
     }
 }
