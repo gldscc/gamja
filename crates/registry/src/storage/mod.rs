@@ -36,13 +36,9 @@ pub(crate) fn encoded(value: &impl Serialize) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-pub(crate) fn load_from<T: DeserializeOwned>(
-    records: &dyn contracts::StateStore,
-    key: &str,
-) -> Result<Option<(T, contracts::StateValue)>> {
-    let Some(raw) = records.load(key)? else {
-        return Ok(None);
-    };
+pub(crate) fn decode<T: DeserializeOwned>(
+    raw: contracts::StateValue,
+) -> Result<(T, contracts::StateValue)> {
     if raw.len() > 60 * 1024 {
         return Err(Error::new(
             500,
@@ -52,7 +48,13 @@ pub(crate) fn load_from<T: DeserializeOwned>(
     }
     let value = serde_json::from_slice(&raw)
         .map_err(|_| Error::new(500, "UNKNOWN", "invalid registry state record"))?;
-    Ok(Some((value, raw)))
+    Ok((value, raw))
+}
+pub(crate) fn load_from<T: DeserializeOwned>(
+    records: &dyn contracts::StateStore,
+    key: &str,
+) -> Result<Option<(T, contracts::StateValue)>> {
+    records.load(key)?.map(decode).transpose()
 }
 pub(crate) fn load<T: DeserializeOwned>(
     state: &State,
