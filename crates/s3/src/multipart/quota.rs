@@ -45,6 +45,22 @@ pub(super) fn update(
     ))
 }
 
+pub(super) fn available_creates(state: &crate::server::State) -> S3Result<usize> {
+    let control = control(state)?;
+    let avail_slots = state
+        .config
+        .multipart
+        .max_multipart_uploads
+        .saturating_sub(control.value.slots as usize);
+    let avail_bytes = state
+        .config
+        .limits
+        .max_spool_bytes
+        .saturating_sub(control.value.bytes);
+    let avail_by_bytes = usize::try_from(avail_bytes / SESSION_CHARGE).unwrap_or(usize::MAX);
+    Ok(avail_slots.min(avail_by_bytes))
+}
+
 fn delete_data(
     state: &crate::server::State,
     dataset: u64,

@@ -83,7 +83,7 @@ pub(crate) struct State {
     md5_queue: md5_batch::Queue,
     closing: AtomicBool,
     upload_locks: Vec<Arc<Mutex<CachePadded<()>>>>,
-    create_lock: Arc<Mutex<()>>,
+    pub(crate) create_combiner: crate::multipart::MultipartCreateCombiner,
     cleanup_cursors: parking_lot::Mutex<CleanupCursors>,
     _workspace_lock: std::fs::File,
 }
@@ -117,10 +117,6 @@ impl State {
         self.upload_locks[Self::upload_stripe(upload_id)]
             .try_lock()
             .ok()
-    }
-
-    pub(crate) async fn lock_upload_creation(&self) -> MutexGuard<'_, ()> {
-        self.create_lock.lock().await
     }
 
     pub(crate) fn cleanup_cursors(&self) -> CleanupCursors {
@@ -201,7 +197,7 @@ impl Gateway {
                 upload_locks: (0..64)
                     .map(|_| Arc::new(Mutex::new(CachePadded::new(()))))
                     .collect(),
-                create_lock: Arc::new(Mutex::new(())),
+                create_combiner: crate::multipart::MultipartCreateCombiner::new(),
                 cleanup_cursors: parking_lot::Mutex::new(CleanupCursors::default()),
                 _workspace_lock: lock,
             }),

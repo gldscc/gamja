@@ -1,8 +1,9 @@
 use s3s::{S3Request, S3Response, S3Result, dto::*};
 
-use super::common::{NewSessionParams, create_output, new_session, validate_create_request};
+use super::combiner::CreateParams;
+use super::common::{create_output, validate_create_request};
 use super::{records::*, *};
-use crate::{Gateway, authentication::authorize, object::now, server::random_id};
+use crate::{Gateway, authentication::authorize, object::now};
 
 pub(crate) async fn create(
     gateway: &Gateway,
@@ -23,48 +24,21 @@ pub(crate) async fn create(
         req.input.content_encoding.as_deref(),
         &metadata,
     )?;
-    let _lock = gateway.state.lock_upload_creation().await;
-    let state = gateway.state.clone();
-    let bucket = req.input.bucket;
-    let key = req.input.key;
-    let content_type = req.input.content_type;
-    let checksum_algorithm = req.input.checksum_algorithm;
+    let params = CreateParams {
+        bucket: req.input.bucket,
+        key: req.input.key,
+        principal,
+        dataset,
+        web,
+        content_type: req.input.content_type,
+        content_encoding,
+        metadata,
+        checksum_algorithm: req.input.checksum_algorithm,
+    };
     let (bucket, key, id) = gateway
-        .blocking(move || {
-            let _request_lease = request_lease;
-            let id = random_id()?;
-            let session = new_session(NewSessionParams {
-                bucket: bucket.clone(),
-                key: key.clone(),
-                owner: principal,
-                created: now(),
-                content_type,
-                content_encoding,
-                metadata,
-                checksum_algorithm,
-            });
-            let upload = Upload {
-                id: id.clone(),
-                web,
-                dataset: dataset.0,
-                sequence: 0,
-                session,
-                phase: Phase::Open,
-                inflight: None,
-            };
-            let changes = vec![
-                missing(upload_key(&id), encode(&upload)?),
-                missing(index_key(&upload), id.as_bytes().to_vec()),
-                missing(dataset_key(&upload), id.as_bytes().to_vec()),
-                missing(ttl_key(&upload), id.as_bytes().to_vec()),
-            ];
-            state.quota.reserve(SESSION_CHARGE)?;
-            if let Err(failure) = quota::update(&state, 1, SESSION_CHARGE as i128, &changes) {
-                state.quota.release(SESSION_CHARGE);
-                return Err(failure);
-            }
-            Ok((bucket, key, id))
-        })
+        .state
+        .create_combiner
+        .execute(gateway, params, request_lease)
         .await?;
     Ok(create_output(bucket, key, id))
 }
