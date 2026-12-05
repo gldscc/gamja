@@ -4,7 +4,9 @@ mod multivec;
 mod payload;
 mod sparse;
 
-pub use multivec::{decode_mv_doc_tokens, encode_mv_doc_tokens, to_mv_compression};
+pub use multivec::{
+    FlatMultiVec, decode_mv_doc_tokens, encode_mv_doc_flat, encode_mv_doc_tokens, to_mv_compression,
+};
 pub use payload::{decode_payload_doc, encode_payload_doc, extract_payload_attrs};
 pub use sparse::{
     ColdSparseExtent, ColdSparseManifest, SparseDocRecord, SparseIndexMeta, decode_sparse_bucket,

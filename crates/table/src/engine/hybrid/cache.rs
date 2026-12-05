@@ -346,7 +346,8 @@ impl TableEngine {
             let doc_id = keys::decode_mv_extent_doc_id(table_id, mv_id, k)?;
             let (_ext, bytes) = load_extent_snap(snap, k)?;
             let tokens = decode_mv_doc_tokens(&bytes)?;
-            index.upsert_doc_vecs(u64::from(doc_id), &tokens)?;
+            let tok_refs: Vec<&[f32]> = tokens.tokens().collect();
+            index.upsert_doc(u64::from(doc_id), &tok_refs)?;
             Ok(true)
         })?;
 
