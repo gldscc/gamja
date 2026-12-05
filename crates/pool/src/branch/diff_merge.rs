@@ -2,8 +2,8 @@
 //! `O(|delta|)` branch diff and atomic multi-strategy branch merge.
 
 use super::catalog::{
-    get_branch_in_tx, read_internal_state_tx, read_main_last_write_gen_tx,
-    record_main_preimage_if_pinned,
+    BranchPinPresenceCache, get_branch_in_tx, read_internal_state_tx, read_main_last_write_gen_tx,
+    record_main_preimage,
 };
 use crate::{SCAN_PAGE, WRITE_WAIT};
 use branch::{
@@ -216,6 +216,7 @@ fn classify_diff(
 /// Atomically merge `source_branch` into `target_branch` via `volume::Store` transaction.
 pub(super) fn merge_branch(
     store: &Arc<Store>,
+    pin_cache: &BranchPinPresenceCache,
     req: &MergeBranchReq,
     now_ms: u64,
 ) -> Result<MergeReport> {
@@ -280,8 +281,11 @@ pub(super) fn merge_branch(
         let overwritten_keys = conflicts.len() as u64;
 
         if req.target_branch.is_main() {
+            let pinned = pin_cache.has_any_pins_tx(tx)?;
             for (uk, val_opt) in &source_entries {
-                record_main_preimage_if_pinned(tx, uk, write_gen)?;
+                if pinned {
+                    record_main_preimage(tx, uk, write_gen)?;
+                }
                 match val_opt {
                     Some(val) => {
                         tx.put(uk, val)?;

@@ -170,7 +170,7 @@ pub fn restore_volume_cow_branch(
                         "cannot restore snapshot onto an attached or non-detached block volume; detach volume first".into(),
                     ));
                 }
-                let pinned = crate::branch::has_any_branch_pins_tx(tx)?;
+                let pinned = branch_store.pin_cache().has_any_pins_tx(tx)?;
                 let write_gen = tx.generation().saturating_add(1);
                 let mut r = 0u64;
                 let mut d = 0u64;

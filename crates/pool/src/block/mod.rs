@@ -53,6 +53,7 @@ pub struct NativeBlockShard {
     store: Arc<Store>,
     shard: ShardId,
     scope_cache: scope::ScopeCache,
+    pin_cache: Arc<crate::branch::BranchPinPresenceCache>,
     pairs: Option<pair::Lane>,
     cold: Option<cold::Runtime>,
     standalone_attachment_recovery: CachePadded<AtomicBool>,
@@ -60,14 +61,21 @@ pub struct NativeBlockShard {
 
 impl NativeBlockShard {
     pub fn new(store: Arc<Store>, shard: ShardId) -> Self {
+        let pin_cache = crate::branch::pin_cache_for_store(store.id());
         Self {
             store,
             shard,
             scope_cache: scope::ScopeCache::default(),
+            pin_cache,
             pairs: None,
             cold: None,
             standalone_attachment_recovery: CachePadded::new(AtomicBool::new(false)),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pin_cache(&self) -> &Arc<crate::branch::BranchPinPresenceCache> {
+        &self.pin_cache
     }
 
     pub fn with_cold_storage(mut self, config: ColdConfig) -> Result<Self> {

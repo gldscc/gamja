@@ -3,10 +3,7 @@
 
 use super::{
     BranchStore,
-    query::{
-        get_branch_in_tx, has_any_branch_pins_tx, read_internal_state_tx,
-        read_main_last_write_gen_tx,
-    },
+    query::{get_branch_in_tx, read_internal_state_tx, read_main_last_write_gen_tx},
 };
 use crate::{SCAN_PAGE, WRITE_WAIT, branch::diff_merge};
 use branch::{
@@ -89,7 +86,8 @@ impl BranchStore {
             Some(AsOfPoint::Latest) | None => None,
         };
 
-        self.store.transaction_wait(WRITE_WAIT, |tx| {
+        let mut pin_marked = false;
+        let result = self.store.transaction_wait(WRITE_WAIT, |tx| {
             let meta_key = keys::branch_meta_key(&req.branch_id);
             if tx.get(&meta_key)?.is_some() {
                 return Err(Error::Conflict(
@@ -133,8 +131,18 @@ impl BranchStore {
                 &keys::branch_ts_key(now_ms, base_generation),
                 &base_generation.to_be_bytes(),
             )?;
+            // Write-through fail-closed transition BEFORE committing the pin transaction so no
+            // concurrent or subsequent block write can ever observe stale `ABSENT`.
+            pin_marked = true;
+            self.pin_cache.note_pin_created();
             Ok(branch_ref)
-        })
+        });
+        if result.is_err() && pin_marked {
+            // Commit aborted after pre-marking `PRESENT`; invalidate to `UNKNOWN` so the next
+            // write re-verifies once and avoids staying stuck in `PRESENT`.
+            self.pin_cache.note_pin_deleted();
+        }
+        result
     }
 
     /// Delete a branch, removing its pin and all `\x82br/<id>\0*` overlay keys.
@@ -210,7 +218,9 @@ impl BranchStore {
             tx.delete(&meta_key)?;
             tx.delete(&keys::branch_state_key(&req.branch_id))?;
             Ok(())
-        })
+        })?;
+        self.pin_cache.note_pin_deleted();
+        Ok(())
     }
 
     /// Compute `O(|delta|)` key differences between `source_branch` and `target_branch`.
@@ -222,19 +232,8 @@ impl BranchStore {
     /// Atomically merge `source_branch` into `target_branch` under the requested [`contracts::branch::MergeStrategy`].
     pub fn merge_branch(&self, req: &MergeBranchReq) -> Result<MergeReport> {
         req.validate()?;
-        diff_merge::merge_branch(&self.store, req, self.now_ms())
+        diff_merge::merge_branch(&self.store, &self.pin_cache, req, self.now_ms())
     }
-}
-
-pub(in crate::branch) fn record_main_preimage_if_pinned(
-    tx: &mut Transaction<'_>,
-    user_key: &[u8],
-    write_gen: u64,
-) -> Result<()> {
-    if !has_any_branch_pins_tx(tx)? {
-        return Ok(());
-    }
-    record_main_preimage(tx, user_key, write_gen)
 }
 
 pub(crate) fn record_main_preimage(

@@ -224,6 +224,7 @@ impl Mutation {
 pub struct View {
     entries: SlotWindow<Arc<Published>>,
     store: Arc<Store>,
+    _pin_cache: Arc<crate::branch::BranchPinPresenceCache>,
 }
 
 struct Published {
@@ -251,7 +252,12 @@ struct Projected {
 impl View {
     pub fn new(store: Arc<Store>) -> Result<Self> {
         let entries = SlotWindow::new(store.clone(), "Block approval projection")?;
-        Ok(Self { entries, store })
+        let pin_cache = crate::branch::pin_cache_for_store(store.id());
+        Ok(Self {
+            entries,
+            store,
+            _pin_cache: pin_cache,
+        })
     }
 
     fn check_owner(&self, owner: &NativeBlockShard) -> Result<()> {
@@ -390,7 +396,7 @@ pub fn checkpoint<'store>(
     decision: Decision<'_>,
 ) -> Result<(Transaction<'store>, bool)> {
     let entry = Entry::decode(&payload, record, decision)?;
-    let pinned = crate::branch::has_any_branch_pins_tx(&mut tx)?;
+    let pinned = crate::branch::has_any_branch_pins_cached_tx(&mut tx)?;
     let cost = if pinned {
         WriteCost {
             operations: entry.span.count * 2 + 3,
