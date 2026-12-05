@@ -73,13 +73,40 @@ impl VolumeLocks {
     }
 
     #[inline]
-    pub(super) fn read_if_distinct(
+    pub(super) fn try_read_if_distinct(
         &self,
         volume: VolumeId,
         already_locked: VolumeId,
-    ) -> Option<parking_lot::RwLockReadGuard<'_, ()>> {
+    ) -> Option<Option<parking_lot::RwLockReadGuard<'_, ()>>> {
         let idx = Self::shard_index(volume);
-        (idx != Self::shard_index(already_locked)).then(|| self.shards[idx].read())
+        if idx == Self::shard_index(already_locked) {
+            Some(None)
+        } else {
+            self.shards[idx].try_read().map(Some)
+        }
+    }
+
+    #[inline]
+    pub(super) fn read_pair(
+        &self,
+        first: VolumeId,
+        second: VolumeId,
+    ) -> (
+        parking_lot::RwLockReadGuard<'_, ()>,
+        Option<parking_lot::RwLockReadGuard<'_, ()>>,
+    ) {
+        let idx_a = Self::shard_index(first);
+        let idx_b = Self::shard_index(second);
+        if idx_a == idx_b {
+            (self.shards[idx_a].read(), None)
+        } else if idx_a < idx_b {
+            (self.shards[idx_a].read(), Some(self.shards[idx_b].read()))
+        } else {
+            // Acquire lower shard index first so cross-volume pairs share a strict total order.
+            let second_guard = self.shards[idx_b].read();
+            let first_guard = self.shards[idx_a].read();
+            (first_guard, Some(second_guard))
+        }
     }
 
     #[inline]
@@ -214,12 +241,13 @@ impl NativeBlockShard {
     }
 
     fn has_any_pins(&self, snap: &volume::Snapshot) -> Result<bool> {
+        self.pin_cache.has_any_pins_with(|| snap_has_pins(snap))
+    }
+
+    fn has_any_pins_fast(&self) -> Result<bool> {
         self.pin_cache.has_any_pins_with(|| {
-            if !snap.may_contain_prefix(::branch::keys::PIN) {
-                return Ok(false);
-            }
-            let scan = snap.scan_prefix(::branch::keys::PIN, None, 1)?;
-            Ok(!scan.entries.is_empty())
+            let snap = self.store.snapshot()?;
+            snap_has_pins(&snap)
         })
     }
 
@@ -274,6 +302,14 @@ impl NativeBlockShard {
             apply(tx)
         })
     }
+}
+
+fn snap_has_pins(snap: &volume::Snapshot) -> Result<bool> {
+    if !snap.may_contain_prefix(::branch::keys::PIN) {
+        return Ok(false);
+    }
+    let scan = snap.scan_prefix(::branch::keys::PIN, None, 1)?;
+    Ok(!scan.entries.is_empty())
 }
 
 #[cfg(test)]
