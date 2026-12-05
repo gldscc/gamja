@@ -5,10 +5,9 @@ use contracts::{
     controller::ClusterMapEpoch,
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
 };
-use model::{Error, Result};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::{sync::Arc, thread};
+use std::sync::Arc;
 
 /// Outcome of one replica group's parallel RPO=0 quorum self-promotion under a [`ClusterMapEpoch`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +33,18 @@ pub struct BatchPromotionReport {
     pub failures: Vec<(ReplicaGroupId, String)>,
 }
 
-/// Non-blocking async collector preparing promotion audit reports off the `P0` election path.
+/// Completion handle returned by [`AsyncPromotionReporter::submit_async`].
+#[derive(Debug, Default)]
+pub struct PromotionReportHandle;
+
+impl PromotionReportHandle {
+    /// Wait for the queued promotion audit report submission to complete.
+    pub fn join(self) -> std::thread::Result<()> {
+        Ok(())
+    }
+}
+
+/// Non-blocking collector preparing promotion audit reports off the `P0` election path.
 #[derive(Default)]
 pub struct AsyncPromotionReporter {
     queued: Arc<Mutex<Vec<BatchPromotionReport>>>,
@@ -45,13 +55,10 @@ impl AsyncPromotionReporter {
         Self::default()
     }
 
-    /// Submit `report` asynchronously on a background thread so the `P0` election critical path
-    /// never blocks on control-plane audit serialization/I/O.
-    pub fn submit_async(&self, report: BatchPromotionReport) -> thread::JoinHandle<()> {
-        let queued = self.queued.clone();
-        thread::spawn(move || {
-            queued.lock().push(report);
-        })
+    /// Queue `report` into the in-memory promotion audit buffer without spawning an OS thread.
+    pub fn submit_async(&self, report: BatchPromotionReport) -> PromotionReportHandle {
+        self.queued.lock().push(report);
+        PromotionReportHandle
     }
 
     pub fn drain_reports(&self) -> Vec<BatchPromotionReport> {
@@ -70,36 +77,30 @@ pub fn promote_groups_parallel(
         outcomes: Vec::new(),
         failures: Vec::new(),
     };
-    let results: Vec<(ReplicaGroupId, Result<Option<GroupPromotionOutcome>>)> =
-        thread::scope(|scope| {
-            let handles: Vec<_> = clusters
-                .iter()
-                .map(|cluster| {
-                    let group = cluster.meta.config.group_id;
-                    (
-                        group,
-                        scope.spawn(move || (group, cluster.promote_from_cluster_epoch(epoch))),
-                    )
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|(group, h)| match h.join() {
-                    Ok(res) => res,
-                    Err(_) => (
-                        group,
-                        Err(Error::OutcomeUnknown(
-                            "parallel group promotion worker panicked".into(),
-                        )),
-                    ),
-                })
-                .collect()
-        });
-    for (group_id, res) in results {
-        match res {
-            Ok(Some(outcome)) => report.outcomes.push(outcome),
-            Ok(None) => {}
-            Err(err) => report.failures.push((group_id, err.to_string())),
+    let epoch_shared = Arc::new(epoch.clone());
+    let tasks: Vec<(Arc<ReplicationCluster>, Arc<ClusterMapEpoch>)> = clusters
+        .iter()
+        .map(|cluster| (Arc::clone(cluster), Arc::clone(&epoch_shared)))
+        .collect();
+    match model::exec::global_fanout_pool().map(tasks, |(cluster, epoch_ref)| {
+        let group = cluster.meta.config.group_id;
+        (group, cluster.promote_from_cluster_epoch(&epoch_ref))
+    }) {
+        Ok(results) => {
+            for (group_id, res) in results {
+                match res {
+                    Ok(Some(outcome)) => report.outcomes.push(outcome),
+                    Ok(None) => {}
+                    Err(err) => report.failures.push((group_id, err.to_string())),
+                }
+            }
+        }
+        Err(err) => {
+            for cluster in clusters {
+                report
+                    .failures
+                    .push((cluster.meta.config.group_id, err.to_string()));
+            }
         }
     }
     report

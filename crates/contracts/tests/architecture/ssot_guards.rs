@@ -20,15 +20,23 @@ const BOUNDED_FANOUT_PREFIXES: &[&str] = &[
     "crates/replication/src/sealer/",
     "crates/vector/src/spfresh/",
     "crates/erasure/src/",
+    "apps/agent/src/lifecycle/",
+    "apps/controller/src/failover/",
 ];
+
+/// Long-lived named daemon worker loops (`gamja-apv-*`) under a guarded lifecycle prefix that
+/// intentionally own dedicated OS threads (`thread::Builder::new().name(...)`), while still
+/// forbidding ad-hoc `thread::scope` / `thread::spawn`.
+const LONG_LIVED_DAEMON_BUILDER_ALLOWLIST: &[&str] = &["apps/agent/src/lifecycle/approval.rs"];
 
 const CONTROLLER_SRC_PREFIX: &str = "apps/controller/src/";
 
-fn line_uses_raw_hot_path_thread(masked: &str) -> bool {
-    if masked.contains("thread::scope")
-        || masked.contains("thread::spawn")
-        || masked.contains("thread::Builder::new")
-    {
+fn line_uses_raw_hot_path_thread(rel: &str, masked: &str) -> bool {
+    if masked.contains("thread::scope") || masked.contains("thread::spawn") {
+        return true;
+    }
+    let builder_allowed = LONG_LIVED_DAEMON_BUILDER_ALLOWLIST.contains(&rel);
+    if masked.contains("thread::Builder::new") && !builder_allowed {
         return true;
     }
     let trimmed = masked.trim();
@@ -37,7 +45,10 @@ fn line_uses_raw_hot_path_thread(masked: &str) -> bool {
         && let Some((_, tail)) = trimmed.split_once("thread::")
     {
         let idents = rust_identifiers(tail);
-        if idents.contains(&"scope") || idents.contains(&"spawn") || idents.contains(&"Builder") {
+        if idents.contains(&"scope")
+            || idents.contains(&"spawn")
+            || (idents.contains(&"Builder") && !builder_allowed)
+        {
             return true;
         }
     }
@@ -52,7 +63,7 @@ fn scan_hot_path_raw_threads(rel: &str, cleaned_lines: &[(usize, String)]) -> Ve
         if trimmed.is_empty() {
             continue;
         }
-        if line_uses_raw_hot_path_thread(trimmed) {
+        if line_uses_raw_hot_path_thread(rel, trimmed) {
             violations.push(format!(
                 "{rel}:{line_no}: forbidden raw thread spawn/scope on hot path (use model::exec::FanoutPool): {trimmed}"
             ));
@@ -252,6 +263,8 @@ fn ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests
         "apps/gw-table/src/vector/pushdown.rs",
         "crates/vector/src/spfresh/search/parallel.rs",
         "crates/erasure/src/rs.rs",
+        "apps/agent/src/lifecycle/promote/quorum.rs",
+        "apps/controller/src/failover/force_recover.rs",
     ] {
         let hot_hits = scan_hot_path_raw_threads(rel, &hot_cleaned);
         assert_eq!(

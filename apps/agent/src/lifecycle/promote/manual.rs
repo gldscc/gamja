@@ -9,7 +9,6 @@ use replication::{QuorumConfig, QuorumCoordinator, QuorumPeer};
 use std::{
     net::{SocketAddr, ToSocketAddrs},
     sync::Arc,
-    thread,
     time::Duration,
 };
 
@@ -216,36 +215,30 @@ pub(in crate::lifecycle) fn probe_higher_peer_term(
     peers: &[PeerEndpoint],
     read_order: u64,
 ) -> Option<AuthorityTerm> {
-    let quorum_peers: Vec<&PeerEndpoint> = peers.iter().filter(|p| p.config.quorum).collect();
-    if quorum_peers.is_empty() {
+    let clients: Vec<_> = peers
+        .iter()
+        .filter(|p| p.config.quorum)
+        .map(|p| p.client.clone())
+        .collect();
+    if clients.is_empty() {
         return None;
     }
+    let current_term_bound = AuthorityTerm(config.term);
     let req = ReadFenceRequest {
         group: config.group_id,
-        term: AuthorityTerm(config.term),
+        term: current_term_bound,
         leader: config.replica_id,
         read_order,
     };
-    thread::scope(|scope| {
-        let handles: Vec<_> = quorum_peers
-            .iter()
-            .map(|peer| {
-                let client = peer.client.clone();
-                scope.spawn(move || match client.read_fence(req) {
-                    Ok(ReadFenceReply::StaleTerm { current_term })
-                        if current_term > AuthorityTerm(config.term) =>
-                    {
-                        Some(current_term)
-                    }
-                    _ => None,
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok().flatten())
-            .max()
-    })
+    model::exec::global_fanout_pool()
+        .map(clients, move |client| match client.read_fence(req) {
+            Ok(ReadFenceReply::StaleTerm { current_term }) if current_term > current_term_bound => {
+                Some(current_term)
+            }
+            _ => None,
+        })
+        .ok()
+        .and_then(|results| results.into_iter().flatten().max())
 }
 
 fn parse_promote_peer_addr(peer: &PromotePeer) -> Result<SocketAddr> {

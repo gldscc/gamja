@@ -13,11 +13,11 @@ use contracts::{
 };
 use model::{ChunkId, Error};
 use pki::{PeerPrincipal, now_ms};
-use std::{collections::BTreeMap, sync::Arc, thread, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use transport::DirectPeerPool;
 
 const LIVE_PROBE_TIMEOUT: Duration = Duration::from_millis(1_500);
 const PROMOTE_RPC_TIMEOUT: Duration = Duration::from_secs(10);
-const MAX_CONCURRENT_PEER_PROBES: usize = 8;
 
 struct ProbedMember {
     replica_id: ReplicaId,
@@ -262,6 +262,34 @@ fn build_force_recover_agent_updates(
     agent_updates
 }
 
+fn probe_single_recover_peer(
+    member_id: ReplicaId,
+    agent: Option<Arc<AgentRecord>>,
+    peer_pool: &DirectPeerPool,
+) -> Option<ProbedMember> {
+    let agent = agent?;
+    if matches!(agent.node_state, NodeState::Maintenance) {
+        return None;
+    }
+    let addr = parse_agent_addr(&agent.rpc_addr).ok()?;
+    let client = peer_pool.agent_client(addr, LIVE_PROBE_TIMEOUT).ok()?;
+    match client.status() {
+        Ok(status)
+            if !matches!(
+                status.node_state,
+                NodeState::Fenced | NodeState::Maintenance
+            ) && !status.replication.as_ref().is_some_and(|r| r.fenced) =>
+        {
+            Some(ProbedMember {
+                replica_id: member_id,
+                agent,
+                status,
+            })
+        }
+        _ => None,
+    }
+}
+
 fn probe_manual_recover_peers(
     consensus: &ConsensusEngine,
     group: &ReplicaGroupRecord,
@@ -274,55 +302,24 @@ fn probe_manual_recover_peers(
         .copied()
         .filter(|member_id| *member_id != target_replica)
         .collect();
+    let probe_targets: Vec<(ReplicaId, Option<Arc<AgentRecord>>, DirectPeerPool)> = peers
+        .iter()
+        .copied()
+        .map(|member_id| {
+            (
+                member_id,
+                agents.get(&member_id).cloned(),
+                consensus.peer_pool().clone(),
+            )
+        })
+        .collect();
     let run_probes = || {
-        let mut results = Vec::with_capacity(peers.len());
-        for chunk in peers.chunks(MAX_CONCURRENT_PEER_PROBES) {
-            thread::scope(|scope| {
-                let handles: Vec<_> = chunk
-                    .iter()
-                    .copied()
-                    .map(|member_id| {
-                        let agent = agents.get(&member_id).cloned();
-                        let handle = scope.spawn(move || {
-                            let agent = agent?;
-                            if matches!(agent.node_state, NodeState::Maintenance) {
-                                return None;
-                            }
-                            let addr = parse_agent_addr(&agent.rpc_addr).ok()?;
-                            let client = build_agent_client_with_timeout(
-                                consensus,
-                                addr,
-                                LIVE_PROBE_TIMEOUT,
-                            )
-                            .ok()?;
-                            match client.status() {
-                                Ok(status)
-                                    if !matches!(
-                                        status.node_state,
-                                        NodeState::Fenced | NodeState::Maintenance
-                                    ) && !status
-                                        .replication
-                                        .as_ref()
-                                        .is_some_and(|r| r.fenced) =>
-                                {
-                                    Some(ProbedMember {
-                                        replica_id: member_id,
-                                        agent,
-                                        status,
-                                    })
-                                }
-                                _ => None,
-                            }
-                        });
-                        (member_id, handle)
-                    })
-                    .collect();
-                for (member_id, handle) in handles {
-                    results.push((member_id, handle.join().unwrap_or(None)));
-                }
-            });
-        }
-        results
+        model::exec::global_fanout_pool()
+            .map(probe_targets, |(member_id, agent, peer_pool)| {
+                let probed = probe_single_recover_peer(member_id, agent, &peer_pool);
+                (member_id, probed)
+            })
+            .unwrap_or_else(|_| peers.iter().copied().map(|id| (id, None)).collect())
     };
     let results = match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
