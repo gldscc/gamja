@@ -1,4 +1,4 @@
-import { ChevronsUpDown, KeyRound, Languages, LogOut } from 'lucide-react';
+import { ChevronsUpDown, KeyRound, Languages, LayoutGrid, LogOut } from 'lucide-react';
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -37,55 +37,6 @@ const LOCALES: Array<{ value: Locale; label: string }> = [
   { value: 'ko', label: '한국어' },
 ];
 
-/** Two-option segmented switch with a sliding thumb. */
-function WorkspaceSwitch({
-  value,
-  locale,
-  onChange,
-}: {
-  value: WorkspaceKind;
-  locale: Locale;
-  onChange: (next: WorkspaceKind) => void;
-}) {
-  const options: Array<{ value: WorkspaceKind; label: string }> = [
-    { value: 'admin', label: t('space.admin_short', undefined, locale) },
-    { value: 'user', label: t('space.user_short', undefined, locale) },
-  ];
-  return (
-    <div
-      role="radiogroup"
-      aria-label={t('space.workspace', undefined, locale)}
-      className="relative grid grid-cols-2 rounded-lg bg-rail-surface p-0.5"
-    >
-      <span
-        aria-hidden
-        className={cn(
-          'absolute inset-y-0.5 left-0.5 w-[calc(50%-0.125rem)] rounded-md bg-rail-hover shadow-sm transition-gamja-slow',
-          value === 'user' && 'translate-x-full',
-        )}
-      />
-      {options.map((option) => {
-        const checked = option.value === value;
-        return (
-          <button
-            key={option.value}
-            type="button"
-            role="radio"
-            aria-checked={checked}
-            onClick={() => !checked && onChange(option.value)}
-            className={cn(
-              'relative z-10 h-7 rounded-md text-xs font-medium transition-gamja-fast focus-visible:outline-rail-ink',
-              checked ? 'text-rail-ink' : 'text-rail-muted hover:text-rail-secondary',
-            )}
-          >
-            {option.label}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
 export function ConsoleSidebar({
   session,
   workspace,
@@ -101,9 +52,12 @@ export function ConsoleSidebar({
   const navItems = workspace === 'admin' && session.is_admin ? ADMIN_NAV_ITEMS : USER_NAV_ITEMS;
   const displayName = session.viewer_range?.display_name || session.principal || t('login.account', undefined, locale);
   const avatarChar = (displayName.trim()[0] || 'A').toUpperCase();
-  const roleLabel = session.role || (session.is_admin ? t('space.admin_short', undefined, locale) : t('space.user_short', undefined, locale));
-
   const isAdminWorkspace = workspace === 'admin' && session.is_admin;
+  // Admins see which space they are in (the switch lives in this menu); everyone else sees
+  // their role, since they have only one space.
+  const subLabel = session.is_admin
+    ? t(isAdminWorkspace ? 'space.admin' : 'space.user', undefined, locale)
+    : session.role || t('space.user_short', undefined, locale);
   return (
     <div className="flex h-full flex-col bg-rail text-rail-ink">
       <div className="flex h-14 shrink-0 items-center px-4">
@@ -116,12 +70,6 @@ export function ConsoleSidebar({
           <img src={brandSrc} alt="Gamja" className="h-6 w-auto" onError={onBrandError} />
         </button>
       </div>
-
-      {session.is_admin && (
-        <div className="shrink-0 px-3 pb-2">
-          <WorkspaceSwitch value={isAdminWorkspace ? 'admin' : 'user'} locale={locale} onChange={onWorkspaceChange} />
-        </div>
-      )}
 
       <nav aria-label={t('nav.primary', undefined, locale)} className="flex-1 overflow-y-auto px-3 py-2">
         <ul className="space-y-0.5">
@@ -163,7 +111,7 @@ export function ConsoleSidebar({
             </span>
             <span className="min-w-0 flex-1">
               <span className="block truncate text-xs font-medium text-rail-ink">{displayName}</span>
-              <span className="block truncate text-2xs text-rail-muted">{roleLabel}</span>
+              <span className="block truncate text-2xs text-rail-muted">{subLabel}</span>
             </span>
             <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-rail-muted" />
           </DropdownMenuTrigger>
@@ -173,6 +121,25 @@ export function ConsoleSidebar({
             align="start"
             className="w-[var(--radix-dropdown-menu-trigger-width)]"
           >
+            {session.is_admin && (
+              <>
+                <DropdownMenuLabel className="flex items-center gap-1.5">
+                  <LayoutGrid className="h-3 w-3" />
+                  {t('space.workspace', undefined, locale)}
+                </DropdownMenuLabel>
+                <DropdownMenuRadioGroup
+                  value={isAdminWorkspace ? 'admin' : 'user'}
+                  onValueChange={(value) => {
+                    const next: WorkspaceKind = value === 'user' ? 'user' : 'admin';
+                    if (next !== (isAdminWorkspace ? 'admin' : 'user')) onWorkspaceChange(next);
+                  }}
+                >
+                  <DropdownMenuRadioItem value="admin">{t('space.admin', undefined, locale)}</DropdownMenuRadioItem>
+                  <DropdownMenuRadioItem value="user">{t('space.user', undefined, locale)}</DropdownMenuRadioItem>
+                </DropdownMenuRadioGroup>
+                <DropdownMenuSeparator />
+              </>
+            )}
             <DropdownMenuItem
               onSelect={() => {
                 if (workspace === 'admin') onWorkspaceChange('user');

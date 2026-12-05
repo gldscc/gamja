@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { ConsoleSidebar, type ConsoleSidebarProps } from '@/components/layout/ConsoleSidebar';
@@ -23,20 +23,29 @@ function renderSidebar(overrides: Partial<ConsoleSidebarProps> = {}) {
 }
 
 describe('ConsoleSidebar', () => {
-  it('switches workspace with the segmented control', async () => {
+  it('switches workspace from the account menu and shows the current space', async () => {
     const user = userEvent.setup();
     const props = renderSidebar();
-    const group = screen.getByRole('radiogroup', { name: 'Workspace' });
+    expect(screen.queryByRole('radiogroup')).not.toBeInTheDocument();
+    expect(screen.getByText('Admin console')).toBeInTheDocument();
 
-    await user.click(within(group).getByRole('radio', { name: 'Admin' }));
+    await user.click(screen.getByRole('button', { name: 'Account menu' }));
+    expect(await screen.findByRole('menuitemradio', { name: 'Admin console' })).toHaveAttribute('aria-checked', 'true');
+    await user.click(screen.getByRole('menuitemradio', { name: 'Admin console' }));
     expect(props.onWorkspaceChange).not.toHaveBeenCalled();
-    await user.click(within(group).getByRole('radio', { name: 'User' }));
+
+    await user.click(screen.getByRole('button', { name: 'Account menu' }));
+    await user.click(await screen.findByRole('menuitemradio', { name: 'User space' }));
     expect(props.onWorkspaceChange).toHaveBeenCalledWith('user');
   });
 
-  it('hides the workspace switch for non-admins', () => {
+  it('offers no workspace choice to non-admins', async () => {
+    const user = userEvent.setup();
     renderSidebar({ session: { ...ADMIN_SESSION, is_admin: false }, workspace: 'user', activePage: 'buckets' });
-    expect(screen.queryByRole('radiogroup', { name: 'Workspace' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Account menu' }));
+    expect(await screen.findByRole('menuitem', { name: 'Sign out' })).toBeInTheDocument();
+    expect(screen.queryByRole('menuitemradio', { name: 'Admin console' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('menuitemradio', { name: 'User space' })).not.toBeInTheDocument();
   });
 
   it('changes language and signs out from the account menu', async () => {
