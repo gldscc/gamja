@@ -8,6 +8,10 @@ use crate::{
     object::{read_meta, storage_error, timestamp},
 };
 
+const MAX_LIST_KEYS: usize = 1000;
+const MAX_LIST_SCANNED: usize = 4096;
+const MAX_CURSOR_BYTES: usize = 4096;
+
 #[derive(Serialize, Deserialize)]
 struct Cursor {
     bucket: String,
@@ -28,16 +32,44 @@ struct ParsedListRequest {
     cursor: Cursor,
 }
 
+struct ListQuery<'a> {
+    state: &'a crate::server::State,
+    dataset: model::DatasetId,
+    prefix: &'a str,
+    delimiter: Option<&'a str>,
+    start_after: Option<&'a str>,
+    limit: usize,
+}
+
+/// Returns a valid UTF-8 seek cursor strictly greater than every normal key
+/// under `group` and strictly less than any sibling key outside `group`
+/// (e.g. `"logs/\u{10FFFF}" < "logs0/"`).
+fn jump_cursor_past_prefix(group: &str) -> String {
+    format!("{group}\u{10FFFF}")
+}
+
+/// Advances `cursor.after` to the prefix-jump boundary when doing so stays
+/// within cursor length bounds and moves strictly forward.
+fn try_jump_cursor(cursor: &mut Cursor, group: &str) -> bool {
+    let jumped = jump_cursor_past_prefix(group);
+    if jumped.len() <= MAX_CURSOR_BYTES && jumped > cursor.after {
+        cursor.after = jumped;
+        true
+    } else {
+        false
+    }
+}
+
 fn parse_list_request(input: ListObjectsV2Input) -> S3Result<ParsedListRequest> {
-    let limit = input.max_keys.unwrap_or(1000);
-    if !(0..=1000).contains(&limit) {
+    let limit = input.max_keys.unwrap_or(MAX_LIST_KEYS as i32);
+    if !(0..=MAX_LIST_KEYS as i32).contains(&limit) {
         return Err(s3s::s3_error!(InvalidArgument, "max-keys must be 0..=1000"));
     }
-    let limit = (limit as usize).min(128);
+    let limit = limit as usize;
     let bucket = input.bucket;
     let prefix = input.prefix.unwrap_or_default();
     let delimiter = input.delimiter.filter(|d| !d.is_empty());
-    if prefix.len() > 4096 || delimiter.as_ref().is_some_and(|d| d.len() > 1024) {
+    if prefix.len() > MAX_CURSOR_BYTES || delimiter.as_ref().is_some_and(|d| d.len() > 1024) {
         return Err(s3s::s3_error!(InvalidArgument));
     }
     let encoding = input.encoding_type;
@@ -89,49 +121,102 @@ fn decode_list_cursor(
     if cursor.bucket != bucket
         || cursor.prefix != prefix
         || cursor.delimiter != *delimiter
-        || cursor.after.len() > 4096
-        || cursor.skip_prefix.as_ref().is_some_and(|p| p.len() > 4096)
+        || cursor.after.len() > MAX_CURSOR_BYTES
+        || cursor
+            .skip_prefix
+            .as_ref()
+            .is_some_and(|p| p.len() > MAX_CURSOR_BYTES)
     {
         return Err(s3s::s3_error!(InvalidArgument));
     }
     Ok(cursor)
 }
 
+fn has_keys_after_group(
+    query: &ListQuery<'_>,
+    cursor: &mut Cursor,
+    group: &str,
+    scanned: &mut usize,
+) -> S3Result<bool> {
+    let mut probe_limit = 1usize;
+    loop {
+        if *scanned >= MAX_LIST_SCANNED {
+            return Ok(true);
+        }
+        let page = query
+            .state
+            .storage
+            .list_objects(
+                query.dataset,
+                query.prefix,
+                (!cursor.after.is_empty()).then_some(cursor.after.as_str()),
+                probe_limit,
+            )
+            .map_err(storage_error)?;
+        if page.objects.len() > probe_limit {
+            return Err(s3s::s3_error!(InternalError));
+        }
+        if page.objects.is_empty() {
+            return Ok(false);
+        }
+        let page_len = page.objects.len();
+        for (idx, object) in page.objects.into_iter().enumerate() {
+            if object.key <= cursor.after || !object.key.starts_with(query.prefix) {
+                return Err(s3s::s3_error!(InternalError));
+            }
+            *scanned += 1;
+            if !object.key.starts_with(group) {
+                return Ok(true);
+            }
+            cursor.after = object.key;
+            if *scanned >= MAX_LIST_SCANNED {
+                return Ok(idx + 1 < page_len || page.next_cursor.is_some());
+            }
+        }
+        if page.next_cursor.is_none() {
+            return Ok(false);
+        }
+        probe_limit = contracts::MAX_OBJECT_BATCH;
+    }
+}
+
 fn collect_list_page(
-    state: &crate::server::State,
-    dataset: model::DatasetId,
-    prefix: &str,
-    delimiter: Option<&str>,
-    start_after: Option<&str>,
-    limit: usize,
+    query: &ListQuery<'_>,
     mut cursor: Cursor,
 ) -> S3Result<(Vec<Object>, Vec<CommonPrefix>, Option<String>)> {
     let mut contents = Vec::new();
     let mut common_prefixes = Vec::new();
-    if limit == 0 {
+    if query.limit == 0 {
         return Ok((contents, common_prefixes, None));
     }
     let mut scanned = 0usize;
     let mut more = false;
     'pages: loop {
-        let page = state
+        let batch_limit = if query.delimiter.is_none() && cursor.skip_prefix.is_none() {
+            let remaining = query.limit - (contents.len() + common_prefixes.len());
+            remaining.clamp(1, contracts::MAX_OBJECT_BATCH)
+        } else {
+            contracts::MAX_OBJECT_BATCH
+        };
+        let page = query
+            .state
             .storage
             .list_objects(
-                dataset,
-                prefix,
+                query.dataset,
+                query.prefix,
                 (!cursor.after.is_empty()).then_some(cursor.after.as_str()),
-                128,
+                batch_limit,
             )
             .map_err(storage_error)?;
-        if page.objects.len() > 128 {
+        if page.objects.len() > batch_limit {
             return Err(s3s::s3_error!(InternalError));
         }
         if page.objects.is_empty() {
             break;
         }
-        let page_len = page.objects.len();
-        for (index, object) in page.objects.into_iter().enumerate() {
-            if object.key <= cursor.after || !object.key.starts_with(prefix) {
+        let mut objects = page.objects.into_iter();
+        while let Some(object) = objects.next() {
+            if object.key <= cursor.after || !object.key.starts_with(query.prefix) {
                 return Err(s3s::s3_error!(InternalError));
             }
             cursor.after = object.key.clone();
@@ -144,18 +229,47 @@ fn collect_list_page(
                 continue;
             }
             cursor.skip_prefix = None;
-            let group = delimiter.and_then(|delim| {
-                object.key[prefix.len()..]
+            let group = query.delimiter.and_then(|delim| {
+                object.key[query.prefix.len()..]
                     .find(delim)
-                    .map(|pos| object.key[..prefix.len() + pos + delim.len()].to_owned())
+                    .map(|pos| object.key[..query.prefix.len() + pos + delim.len()].to_owned())
             });
             if let Some(group) = group {
-                if start_after.is_none_or(|after| group.as_str() > after) {
+                if query.start_after.is_none_or(|after| group.as_str() > after) {
                     common_prefixes.push(CommonPrefix {
                         prefix: Some(group.clone()),
                     });
                 }
-                cursor.skip_prefix = Some(group);
+                cursor.skip_prefix = Some(group.clone());
+                let has_non_group_in_page = objects
+                    .as_slice()
+                    .iter()
+                    .any(|next| !next.key.starts_with(&group));
+                if contents.len() + common_prefixes.len() >= query.limit {
+                    try_jump_cursor(&mut cursor, &group);
+                    more = if has_non_group_in_page {
+                        true
+                    } else if page.next_cursor.is_none() {
+                        false
+                    } else {
+                        has_keys_after_group(query, &mut cursor, &group, &mut scanned)?
+                    };
+                    break 'pages;
+                }
+                if scanned >= MAX_LIST_SCANNED {
+                    try_jump_cursor(&mut cursor, &group);
+                    more = has_non_group_in_page || page.next_cursor.is_some();
+                    break 'pages;
+                }
+                if !has_non_group_in_page {
+                    if page.next_cursor.is_none() {
+                        more = false;
+                        break 'pages;
+                    }
+                    if try_jump_cursor(&mut cursor, &group) {
+                        break;
+                    }
+                }
             } else {
                 let metadata = read_meta(&object)?;
                 contents.push(Object {
@@ -165,16 +279,18 @@ fn collect_list_page(
                     last_modified: Some(timestamp(metadata.modified)),
                     ..Default::default()
                 });
-            }
-            if contents.len() + common_prefixes.len() >= limit || scanned >= 1024 {
-                more = index + 1 < page_len || page.next_cursor.is_some();
-                break 'pages;
+                if contents.len() + common_prefixes.len() >= query.limit
+                    || scanned >= MAX_LIST_SCANNED
+                {
+                    more = !objects.as_slice().is_empty() || page.next_cursor.is_some();
+                    break 'pages;
+                }
             }
         }
         if page.next_cursor.is_none() {
             break;
         }
-        if scanned >= 1024 {
+        if scanned >= MAX_LIST_SCANNED {
             more = true;
             break;
         }
@@ -240,15 +356,15 @@ pub(crate) async fn list(
     );
     let (contents, common_prefixes, next) = gateway
         .blocking(move || {
-            collect_list_page(
-                &state,
+            let query = ListQuery {
+                state: &state,
                 dataset,
-                &prefix,
-                delimiter.as_deref(),
-                start_after.as_deref(),
+                prefix: &prefix,
+                delimiter: delimiter.as_deref(),
+                start_after: start_after.as_deref(),
                 limit,
-                cursor,
-            )
+            };
+            collect_list_page(&query, cursor)
         })
         .await?;
     let mut output = ListObjectsV2Output {
@@ -338,3 +454,6 @@ pub(crate) async fn buckets(
         ..Default::default()
     }))
 }
+
+#[cfg(test)]
+mod tests;
