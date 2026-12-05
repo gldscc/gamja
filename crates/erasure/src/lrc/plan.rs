@@ -64,6 +64,24 @@ impl LrcDecodePlan {
             && self.missing_local_steps.is_empty()
             && self.missing_global.is_empty()
     }
+
+    pub(super) fn write_indices(&self) -> Vec<usize> {
+        let matrix_len = self.matrix_step.as_ref().map_or(0, |s| s.targets.len());
+        let mut out = Vec::with_capacity(
+            self.local_data_steps.len()
+                + matrix_len
+                + self.missing_local_steps.len()
+                + self.missing_global.len(),
+        );
+        out.extend(self.local_data_steps.iter().map(|s| s.target));
+        if let Some(step) = &self.matrix_step {
+            out.extend_from_slice(&step.targets);
+        }
+        out.extend(self.missing_local_steps.iter().map(|s| s.target));
+        let global_base = self.data_shards + self.local_parities;
+        out.extend(self.missing_global.iter().map(|&g| global_base + g));
+        out
+    }
 }
 
 struct ParityCandidates {

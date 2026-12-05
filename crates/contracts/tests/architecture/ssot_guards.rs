@@ -18,6 +18,8 @@ const BOUNDED_FANOUT_PREFIXES: &[&str] = &[
     "crates/table/src/engine/hybrid_search/",
     "crates/replication/src/reader/",
     "crates/replication/src/sealer/",
+    "crates/vector/src/spfresh/",
+    "crates/erasure/src/",
 ];
 
 const CONTROLLER_SRC_PREFIX: &str = "apps/controller/src/";
@@ -244,8 +246,18 @@ fn ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests
         }
     "#;
     let hot_cleaned = strip_rust_comments(&extract_production_lines(hot_path_sample));
-    let hot_hits = scan_hot_path_raw_threads("apps/gw-table/src/mapper/scan.rs", &hot_cleaned);
-    assert_eq!(hot_hits.len(), 4, "unexpected hot-path hits: {hot_hits:?}");
+    for rel in [
+        "apps/gw-table/src/mapper/scan.rs",
+        "crates/vector/src/spfresh/search/parallel.rs",
+        "crates/erasure/src/rs.rs",
+    ] {
+        let hot_hits = scan_hot_path_raw_threads(rel, &hot_cleaned);
+        assert_eq!(
+            hot_hits.len(),
+            4,
+            "unexpected hot-path hits for {rel}: {hot_hits:?}"
+        );
+    }
 
     // Guard B: direct AgentClient::with_tls* / StateClient::with_tls* in controller
     let ctrl_sample = r#"

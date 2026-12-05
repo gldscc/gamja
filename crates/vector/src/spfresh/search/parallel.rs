@@ -1,10 +1,11 @@
-//! Multi-threaded Stage 1 + Stage 2 RaBitQ4 list scoring for high-nprobe SPFresh queries.
+//! Multi-threaded Stage 1 + Stage 2 RaBitQ4 list scoring for high-nprobe SPFresh queries
+//! using the shared bounded [`model::exec::global_fanout_pool`].
 
 #![forbid(unsafe_code)]
 
 use std::sync::Arc;
 
-use model::{IntHashMap, int_hash_map_with_capacity};
+use model::{IntHashMap, exec::global_fanout_pool, int_hash_map_with_capacity};
 
 use super::super::{
     PostingListId, VectorRecordId,
@@ -17,7 +18,7 @@ use super::super::{
 };
 use super::scratch::SearchScratch;
 use crate::{
-    DistanceMetric, Error, PreparedQuery, Quantizer, RaBitQ4Quantizer, Result,
+    DistanceMetric, PreparedQuery, Quantizer, RaBitQ4Quantizer, Result,
     fastscan::FASTSCAN_BLOCK_LANES, simd,
 };
 
@@ -74,62 +75,74 @@ pub(super) struct ParallelScoreCtx<'a> {
     pub(super) query: &'a [f32],
     pub(super) query_norm_sq: f32,
     pub(super) candidate_cap: usize,
-    pub(super) rq: &'a RaBitQ4Quantizer,
+    pub(super) rq: &'a Arc<RaBitQ4Quantizer>,
     pub(super) lists: &'a [(PostingListId, Arc<PostingList>)],
     pub(super) workers: usize,
 }
 
-#[derive(Clone, Copy)]
-struct Stage1ChunkCtx<'a> {
+struct Stage1Shared {
     metric: DistanceMetric,
-    query: &'a [f32],
+    query: Vec<f32>,
     query_norm_sq: f32,
-    rq: &'a RaBitQ4Quantizer,
-    shared_prepared: &'a PreparedQuery,
-    cos_table: &'a [f32],
+    rq: Arc<RaBitQ4Quantizer>,
+    shared_prepared: Arc<PreparedQuery>,
+    cos_table: Vec<f32>,
 }
 
-fn run_stage1_chunk(
-    ctx: Stage1ChunkCtx<'_>,
-    lists: &[(PostingListId, Arc<PostingList>)],
-    allow_masks: &[Vec<u32>],
-) -> Result<Vec<ParallelListStage1>> {
-    let mut out = Vec::with_capacity(lists.len());
-    let mut query_residual = if ctx.metric == DistanceMetric::L2 {
-        Vec::with_capacity(ctx.query.len())
+struct Stage1Task {
+    shared: Arc<Stage1Shared>,
+    lists: Vec<(PostingListId, Arc<PostingList>)>,
+    allow_masks: Vec<Vec<u32>>,
+}
+
+struct Stage1ChunkOut {
+    lists: Vec<(PostingListId, Arc<PostingList>)>,
+    entries: Vec<ParallelListStage1>,
+}
+
+fn run_stage1_task(task: Stage1Task) -> Result<Stage1ChunkOut> {
+    let Stage1Task {
+        shared,
+        lists,
+        allow_masks,
+    } = task;
+    let mut entries = Vec::with_capacity(lists.len());
+    let mut query_residual = if shared.metric == DistanceMetric::L2 {
+        Vec::with_capacity(shared.query.len())
     } else {
         Vec::new()
     };
 
-    for ((_, list), allow_mask) in lists.iter().zip(allow_masks.iter()) {
-        let prepared = if ctx.metric == DistanceMetric::L2 {
+    for ((_, list), allow_mask) in lists.iter().zip(allow_masks) {
+        let prepared = if shared.metric == DistanceMetric::L2 {
             query_residual.clear();
-            for (&q, &c) in ctx.query.iter().zip(list.centroid.iter()) {
+            for (&q, &c) in shared.query.iter().zip(list.centroid.iter()) {
                 query_residual.push(q - c);
             }
             let mut local_prep = PreparedQuery::default();
-            ctx.rq
+            shared
+                .rq
                 .prepare_query_into(&query_residual, &mut local_prep)?;
             Some(local_prep)
         } else {
             None
         };
-        let active_prepared = prepared.as_ref().unwrap_or(ctx.shared_prepared);
-        let centroid_dot_q = simd::dot_f32(ctx.query, &list.centroid);
+        let active_prepared = prepared.as_ref().unwrap_or(shared.shared_prepared.as_ref());
+        let centroid_dot_q = simd::dot_f32(&shared.query, &list.centroid);
         let s1_ran = list.len() >= STAGE1_MIN_LIST_LEN && !list.rabitq1_codes.is_empty();
         if s1_ran {
             let mut s1_candidates = Vec::with_capacity(list.len());
             let mut s1_uppers = Vec::with_capacity(list.len());
             let list_query = CascadeListQuery {
                 prepared: active_prepared,
-                metric: ctx.metric,
-                query_norm_sq: ctx.query_norm_sq,
+                metric: shared.metric,
+                query_norm_sq: shared.query_norm_sq,
                 centroid_dot_q,
             };
             let screened = stage1_score_candidates(
                 list,
                 list_query,
-                ctx.cos_table,
+                &shared.cos_table,
                 |slot, _| {
                     (allow_mask[slot / FASTSCAN_BLOCK_LANES] >> (slot % FASTSCAN_BLOCK_LANES)) & 1
                         != 0
@@ -137,7 +150,7 @@ fn run_stage1_chunk(
                 &mut s1_candidates,
                 |u| s1_uppers.push(u),
             );
-            out.push(ParallelListStage1 {
+            entries.push(ParallelListStage1 {
                 prepared,
                 centroid_dot_q,
                 s1_ran: true,
@@ -147,41 +160,50 @@ fn run_stage1_chunk(
                 block_masks: Vec::new(),
             });
         } else {
-            out.push(ParallelListStage1 {
+            entries.push(ParallelListStage1 {
                 prepared,
                 centroid_dot_q,
                 s1_ran: false,
                 screened: 0,
                 s1_uppers: Vec::new(),
                 s1_candidates: Vec::new(),
-                block_masks: allow_mask.clone(),
+                block_masks: allow_mask,
             });
         }
     }
-    Ok(out)
+    Ok(Stage1ChunkOut { lists, entries })
 }
 
 type DedupMap = IntHashMap<VectorRecordId, (u64, f32, PostingListId, usize)>;
+
+struct Stage2Task {
+    metric: DistanceMetric,
+    query_norm_sq: f32,
+    shared_prepared: Arc<PreparedQuery>,
+    lists: Vec<(PostingListId, Arc<PostingList>)>,
+    stage1: Vec<ParallelListStage1>,
+}
 
 struct Stage2WorkerOut {
     scored: usize,
     dedup_map: DedupMap,
 }
 
-fn run_stage2_chunk(
-    metric: DistanceMetric,
-    query_norm_sq: f32,
-    shared_prepared: &PreparedQuery,
-    lists: &[(PostingListId, Arc<PostingList>)],
-    stage1: &[ParallelListStage1],
-) -> Stage2WorkerOut {
+fn run_stage2_task(task: Stage2Task) -> Stage2WorkerOut {
+    let Stage2Task {
+        metric,
+        query_norm_sq,
+        shared_prepared,
+        lists,
+        stage1,
+    } = task;
     let total_cap: usize = lists.iter().map(|(_, l)| l.len()).sum();
     let mut dedup_map = int_hash_map_with_capacity(total_cap.min(4096));
     let mut scored = 0usize;
     let mut no_filter: Option<&mut fn(u64) -> bool> = None;
 
     for ((list_id, list), s1) in lists.iter().zip(stage1.iter()) {
-        let active_prepared = s1.prepared.as_ref().unwrap_or(shared_prepared);
+        let active_prepared = s1.prepared.as_ref().unwrap_or(shared_prepared.as_ref());
         let list_query = CascadeListQuery {
             prepared: active_prepared,
             metric,
@@ -198,6 +220,12 @@ fn run_stage2_chunk(
         });
     }
     Stage2WorkerOut { scored, dedup_map }
+}
+
+fn restore_prepared(shared_prepared: Arc<PreparedQuery>, scratch: &mut SearchScratch) {
+    if let Ok(prepared) = Arc::try_unwrap(shared_prepared) {
+        scratch.query.prepared = prepared;
+    }
 }
 
 pub(super) fn score_rabitq4_lists_parallel<F>(
@@ -224,47 +252,61 @@ where
         .collect();
 
     let ranges = partition_lists_by_vecs(ctx.lists, ctx.workers);
-    let shared_prepared = &scratch.query.prepared;
-    let s1_ctx = Stage1ChunkCtx {
+    if ranges.is_empty() {
+        return Ok(());
+    }
+
+    let shared_prepared = Arc::new(std::mem::take(&mut scratch.query.prepared));
+    let cos_table = std::mem::take(&mut scratch.stage1.cos_table);
+    let s1_shared = Arc::new(Stage1Shared {
         metric: ctx.metric,
-        query: ctx.query,
+        query: ctx.query.to_vec(),
         query_norm_sq: ctx.query_norm_sq,
-        rq: ctx.rq,
-        shared_prepared,
-        cos_table: &scratch.stage1.cos_table,
+        rq: Arc::clone(ctx.rq),
+        shared_prepared: Arc::clone(&shared_prepared),
+        cos_table,
+    });
+
+    let mut masks_iter = allow_masks.into_iter();
+    let stage1_tasks: Vec<Stage1Task> = ranges
+        .iter()
+        .map(|range| {
+            let len = range.len();
+            Stage1Task {
+                shared: Arc::clone(&s1_shared),
+                lists: ctx.lists[range.clone()].to_vec(),
+                allow_masks: masks_iter.by_ref().take(len).collect(),
+            }
+        })
+        .collect();
+
+    let stage1_map_res = global_fanout_pool().map(stage1_tasks, run_stage1_task);
+    if let Ok(owned) = Arc::try_unwrap(s1_shared) {
+        scratch.stage1.cos_table = owned.cos_table;
+    }
+    let stage1_raw = match stage1_map_res {
+        Ok(raw) => raw,
+        Err(err) => {
+            restore_prepared(shared_prepared, scratch);
+            return Err(err);
+        }
     };
 
-    let mut stage1_chunks = std::thread::scope(|s| -> Result<Vec<Vec<ParallelListStage1>>> {
-        let mut handles = Vec::with_capacity(ranges.len().saturating_sub(1));
-        for range in &ranges[1..] {
-            let list_slice = &ctx.lists[range.clone()];
-            let mask_slice = &allow_masks[range.clone()];
-            handles.push(s.spawn(move || run_stage1_chunk(s1_ctx, list_slice, mask_slice)));
+    let mut stage1_chunks = Vec::with_capacity(stage1_raw.len());
+    for res in stage1_raw {
+        match res {
+            Ok(chunk) => stage1_chunks.push(chunk),
+            Err(err) => {
+                restore_prepared(shared_prepared, scratch);
+                return Err(err);
+            }
         }
-        let first_res = run_stage1_chunk(
-            s1_ctx,
-            &ctx.lists[ranges[0].clone()],
-            &allow_masks[ranges[0].clone()],
-        );
-        let mut joined = Vec::with_capacity(ranges.len());
-        joined.push(first_res);
-        for h in handles {
-            let res = h
-                .join()
-                .map_err(|_| Error::Corruption("parallel SPFresh stage1 worker panicked".into()))?;
-            joined.push(res);
-        }
-        let mut out = Vec::with_capacity(ranges.len());
-        for res in joined {
-            out.push(res?);
-        }
-        Ok(out)
-    })?;
+    }
 
     // Replay Stage 1 upper-bound heap in exact list order so `s1_tau` and `block_masks`
     // match the single-threaded path bit-for-bit.
-    for (range, chunk) in ranges.iter().zip(stage1_chunks.iter_mut()) {
-        for ((_, list), list_s1) in ctx.lists[range.clone()].iter().zip(chunk.iter_mut()) {
+    for chunk in &mut stage1_chunks {
+        for ((_, list), list_s1) in chunk.lists.iter().zip(chunk.entries.iter_mut()) {
             if !list_s1.s1_ran {
                 continue;
             }
@@ -292,33 +334,20 @@ where
         }
     }
 
-    let stage2_chunks = std::thread::scope(|s| -> Result<Vec<_>> {
-        let mut handles = Vec::with_capacity(ranges.len().saturating_sub(1));
-        for (range, s1_chunk) in ranges[1..].iter().zip(stage1_chunks[1..].iter()) {
-            let list_slice = &ctx.lists[range.clone()];
-            let metric = ctx.metric;
-            let query_norm_sq = ctx.query_norm_sq;
-            handles.push(s.spawn(move || {
-                run_stage2_chunk(metric, query_norm_sq, shared_prepared, list_slice, s1_chunk)
-            }));
-        }
-        let first = run_stage2_chunk(
-            ctx.metric,
-            ctx.query_norm_sq,
-            shared_prepared,
-            &ctx.lists[ranges[0].clone()],
-            &stage1_chunks[0],
-        );
-        let mut out = Vec::with_capacity(ranges.len());
-        out.push(first);
-        for h in handles {
-            let res = h
-                .join()
-                .map_err(|_| Error::Corruption("parallel SPFresh stage2 worker panicked".into()))?;
-            out.push(res);
-        }
-        Ok(out)
-    })?;
+    let stage2_tasks: Vec<Stage2Task> = stage1_chunks
+        .into_iter()
+        .map(|chunk| Stage2Task {
+            metric: ctx.metric,
+            query_norm_sq: ctx.query_norm_sq,
+            shared_prepared: Arc::clone(&shared_prepared),
+            lists: chunk.lists,
+            stage1: chunk.entries,
+        })
+        .collect();
+
+    let stage2_res = global_fanout_pool().map(stage2_tasks, run_stage2_task);
+    restore_prepared(shared_prepared, scratch);
+    let stage2_chunks = stage2_res?;
 
     for Stage2WorkerOut {
         scored,

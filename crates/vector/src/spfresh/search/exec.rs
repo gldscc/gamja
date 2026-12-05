@@ -205,7 +205,8 @@ where
     }
 
     let is_rabitq4 = dir.config.quantizer_kind == QuantizerKind::RaBitQ4;
-    let rabitq4 = is_rabitq4.then(|| RaBitQ4Quantizer::with_seed(dim, dir.config.rotation_seed));
+    let rabitq4 =
+        is_rabitq4.then(|| Arc::new(RaBitQ4Quantizer::with_seed(dim, dir.config.rotation_seed)));
     let std_quantizer: Option<Box<dyn Quantizer>> =
         (!is_rabitq4).then(|| make_quantizer(dir.config.quantizer_kind, dim));
 
@@ -277,7 +278,7 @@ where
                 query,
                 query_norm_sq,
                 candidate_cap,
-                rq,
+                rq: rq.as_ref(),
             };
             for (list_id, list) in loaded {
                 score_rabitq4_list_serial(
@@ -291,7 +292,7 @@ where
             }
         }
     } else {
-        let list_ctx = rabitq4.as_ref().map(|rq| Rabitq4SerialCtx {
+        let list_ctx = rabitq4.as_deref().map(|rq| Rabitq4SerialCtx {
             metric: dir.config.metric,
             query,
             query_norm_sq,
@@ -339,7 +340,7 @@ where
         query_norm_sq,
         k: params.k,
         candidate_cap,
-        rabitq4: rabitq4.as_ref(),
+        rabitq4: rabitq4.as_deref(),
         shared_prepared: &scratch.query.prepared,
         loaded_lists: &scratch.rerank.loaded_lists,
     };

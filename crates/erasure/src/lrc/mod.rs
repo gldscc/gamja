@@ -18,17 +18,19 @@ mod plan;
 
 pub use plan::LrcDecodePlan;
 
+use std::ops::Range;
+
 use model::{ChunkId, Error, Result, STRIPE_CHUNK_BYTES};
 use plan::LocalXorStep;
 
 use crate::{
     RecoveryReport,
     galois::{GF_EXP, gf_pow},
-    rs::{
-        borrow_dst_src, for_each_stripe_partition, gf_mul_acc_indexed, gf_mul_acc_parity,
-        gf_mul_acc_slices, stripe_worker_ranges,
-    },
     simd,
+    stripe::{
+        StripeReconstructSpec, borrow_dst_src, gf_mul_acc_indexed, gf_mul_acc_parity,
+        gf_mul_acc_slices, run_stripe_encode, run_stripe_reconstruct, stripe_worker_ranges,
+    },
 };
 
 /// Local Reconstruction Code `LRC(k, l, r)`.
@@ -224,62 +226,52 @@ impl LocalReconstructionCode {
             Vec::new()
         };
         if ranges.is_empty() {
-            for offset in (0..shard_len).step_by(STRIPE_CHUNK_BYTES) {
-                let end = (offset + STRIPE_CHUNK_BYTES).min(shard_len);
-
-                for (grp, local_parity) in parity[..self.local_parities].iter_mut().enumerate() {
-                    let start = grp * self.group_size;
-                    let dst = &mut local_parity.as_mut()[offset..end];
-                    dst.copy_from_slice(&data[start].as_ref()[offset..end]);
-                    for data_shard in &data[start + 1..start + self.group_size] {
-                        simd::xor_slices(dst, &data_shard.as_ref()[offset..end]);
-                    }
-                }
-
-                for (i, global_parity) in parity[self.local_parities..].iter_mut().enumerate() {
-                    let row = self.global_row(i);
-                    gf_mul_acc_slices(
-                        &mut global_parity.as_mut()[offset..end],
-                        data,
-                        row,
-                        offset..end,
-                    );
-                }
-            }
+            self.encode_range(data, parity, 0..shard_len);
             return Ok(());
         }
 
-        let data_slices: Vec<&[u8]> = data.iter().map(AsRef::as_ref).collect();
-        let parity_slices: Vec<&mut [u8]> = parity.iter_mut().map(AsMut::as_mut).collect();
-        for_each_stripe_partition(parity_slices, &ranges, |base_offset, parity_part| {
-            let local_len = parity_part[0].len();
-            for local_offset in (0..local_len).step_by(STRIPE_CHUNK_BYTES) {
-                let local_end = (local_offset + STRIPE_CHUNK_BYTES).min(local_len);
-                let g_start = base_offset + local_offset;
-                let g_end = base_offset + local_end;
+        let codec = self.clone();
+        run_stripe_encode(
+            data,
+            parity,
+            &ranges,
+            |first_range, d, p| self.encode_range(d, p, first_range),
+            move |data_part, len| {
+                let mut parity_part = vec![vec![0u8; len]; codec.parity_shards()];
+                codec.encode_range(&data_part, &mut parity_part, 0..len);
+                parity_part
+            },
+        )
+    }
 
-                for (grp, local_parity) in parity_part[..self.local_parities].iter_mut().enumerate()
-                {
-                    let start = grp * self.group_size;
-                    let dst = &mut local_parity[local_offset..local_end];
-                    dst.copy_from_slice(&data_slices[start][g_start..g_end]);
-                    for data_shard in &data_slices[start + 1..start + self.group_size] {
-                        simd::xor_slices(dst, &data_shard[g_start..g_end]);
-                    }
-                }
+    fn encode_range<D: AsRef<[u8]>, P: AsMut<[u8]>>(
+        &self,
+        data: &[D],
+        parity: &mut [P],
+        range: Range<usize>,
+    ) {
+        for offset in (range.start..range.end).step_by(STRIPE_CHUNK_BYTES) {
+            let end = (offset + STRIPE_CHUNK_BYTES).min(range.end);
 
-                for (i, global_parity) in parity_part[self.local_parities..].iter_mut().enumerate()
-                {
-                    let row = self.global_row(i);
-                    gf_mul_acc_slices(
-                        &mut global_parity[local_offset..local_end],
-                        &data_slices,
-                        row,
-                        g_start..g_end,
-                    );
+            for (grp, local_parity) in parity[..self.local_parities].iter_mut().enumerate() {
+                let start = grp * self.group_size;
+                let dst = &mut local_parity.as_mut()[offset..end];
+                dst.copy_from_slice(&data[start].as_ref()[offset..end]);
+                for data_shard in &data[start + 1..start + self.group_size] {
+                    simd::xor_slices(dst, &data_shard.as_ref()[offset..end]);
                 }
             }
-        })
+
+            for (i, global_parity) in parity[self.local_parities..].iter_mut().enumerate() {
+                let row = self.global_row(i);
+                gf_mul_acc_slices(
+                    &mut global_parity.as_mut()[offset..end],
+                    data,
+                    row,
+                    offset..end,
+                );
+            }
+        }
     }
 
     /// Pure-XOR local recovery of a single missing data or local-parity shard
@@ -336,32 +328,22 @@ impl LocalReconstructionCode {
             Vec::new()
         };
         if ranges.is_empty() {
-            for offset in (0..shard_len).step_by(STRIPE_CHUNK_BYTES) {
-                let end = (offset + STRIPE_CHUNK_BYTES).min(shard_len);
-                let out = &mut dst[offset..end];
-                out.copy_from_slice(&peer_shards[0].as_ref()[offset..end]);
-                for peer in &peer_shards[1..] {
-                    simd::xor_slices(out, &peer.as_ref()[offset..end]);
-                }
-            }
+            xor_peers_range(peer_shards, dst, 0..shard_len);
             return Ok(());
         }
 
-        let peer_slices: Vec<&[u8]> = peer_shards.iter().map(AsRef::as_ref).collect();
-        for_each_stripe_partition(vec![dst], &ranges, |base_offset, dst_part| {
-            let out_buf = &mut dst_part[0];
-            let local_len = out_buf.len();
-            for local_offset in (0..local_len).step_by(STRIPE_CHUNK_BYTES) {
-                let local_end = (local_offset + STRIPE_CHUNK_BYTES).min(local_len);
-                let g_start = base_offset + local_offset;
-                let g_end = base_offset + local_end;
-                let out = &mut out_buf[local_offset..local_end];
-                out.copy_from_slice(&peer_slices[0][g_start..g_end]);
-                for peer in &peer_slices[1..] {
-                    simd::xor_slices(out, &peer[g_start..g_end]);
-                }
-            }
-        })
+        let mut dst_slice = [dst];
+        run_stripe_encode(
+            peer_shards,
+            &mut dst_slice,
+            &ranges,
+            |first_range, peers, out| xor_peers_range(peers, out[0], first_range),
+            |peer_chunks, len| {
+                let mut out = vec![0u8; len];
+                xor_peers_range(&peer_chunks, &mut out, 0..len);
+                vec![out]
+            },
+        )
     }
 
     /// BLAKE3-verified local single-shard repair reading and hashing ONLY the
@@ -471,25 +453,37 @@ impl LocalReconstructionCode {
             Vec::new()
         };
         if ranges.is_empty() {
-            self.reconstruct_chunk_range(plan, shards, shard_len);
+            self.reconstruct_chunk_range(plan, shards, 0..shard_len);
             return Ok(());
         }
 
-        let shard_slices: Vec<&mut [u8]> = shards.iter_mut().map(AsMut::as_mut).collect();
-        for_each_stripe_partition(shard_slices, &ranges, |_base_offset, shard_part| {
-            let local_len = shard_part[0].len();
-            self.reconstruct_chunk_range(plan, shard_part, local_len);
-        })
+        let write_indices = plan.write_indices();
+        let codec = self.clone();
+        let plan_owned = plan.clone();
+        run_stripe_reconstruct(
+            shards,
+            StripeReconstructSpec {
+                read_indices: plan.shards_read(),
+                write_indices: &write_indices,
+                ranges: &ranges,
+            },
+            |first_range, local_shards| {
+                self.reconstruct_chunk_range(plan, local_shards, first_range);
+            },
+            move |remote_shards, len| {
+                codec.reconstruct_chunk_range(&plan_owned, remote_shards, 0..len);
+            },
+        )
     }
 
     fn reconstruct_chunk_range<S: AsMut<[u8]>>(
         &self,
         plan: &LrcDecodePlan,
         shards: &mut [S],
-        len: usize,
+        range: Range<usize>,
     ) {
-        for offset in (0..len).step_by(STRIPE_CHUNK_BYTES) {
-            let end = (offset + STRIPE_CHUNK_BYTES).min(len);
+        for offset in (range.start..range.end).step_by(STRIPE_CHUNK_BYTES) {
+            let end = (offset + STRIPE_CHUNK_BYTES).min(range.end);
 
             // Pass 1: Local-peel XOR data shards.
             for step in &plan.local_data_steps {
@@ -528,6 +522,17 @@ impl LocalReconstructionCode {
         let plan = self.plan_reconstruct(present)?;
         self.reconstruct_with_plan(&plan, shards)?;
         Ok(plan.shards_read().to_vec())
+    }
+}
+
+fn xor_peers_range<S: AsRef<[u8]>>(peer_shards: &[S], dst: &mut [u8], range: Range<usize>) {
+    for offset in (range.start..range.end).step_by(STRIPE_CHUNK_BYTES) {
+        let end = (offset + STRIPE_CHUNK_BYTES).min(range.end);
+        let out = &mut dst[offset..end];
+        out.copy_from_slice(&peer_shards[0].as_ref()[offset..end]);
+        for peer in &peer_shards[1..] {
+            simd::xor_slices(out, &peer.as_ref()[offset..end]);
+        }
     }
 }
 

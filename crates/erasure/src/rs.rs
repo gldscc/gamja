@@ -7,15 +7,17 @@
 
 #![forbid(unsafe_code)]
 
+use std::ops::Range;
+
 use model::{Error, Result, STRIPE_CHUNK_BYTES};
 
 use crate::{
     galois::{GF_INV, gf_mul, invert_square},
-    simd,
+    stripe::{
+        StripeReconstructSpec, gf_mul_acc_indexed, gf_mul_acc_parity, gf_mul_acc_slices,
+        run_stripe_encode, run_stripe_reconstruct, stripe_worker_ranges,
+    },
 };
-
-pub(crate) const PARALLEL_STRIPE_MIN_BYTES: usize = 256 * 1024;
-pub(crate) const MAX_STRIPE_WORKERS: usize = 4;
 
 /// Systematic Reed-Solomon `RS(k, m)` codec backed by a column-scaled Cauchy matrix.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,13 @@ impl RsDecodePlan {
     /// coefficients (`0` or `1`, no general GF multiplication).
     pub fn is_pure_xor(&self) -> bool {
         self.decode_matrix.iter().all(|&c| c <= 1) && self.missing_parity.iter().all(|&p| p == 0)
+    }
+
+    fn write_indices(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.missing_data.len() + self.missing_parity.len());
+        out.extend_from_slice(&self.missing_data);
+        out.extend(self.missing_parity.iter().map(|&p| self.data_shards + p));
+        out
     }
 }
 
@@ -174,40 +183,42 @@ impl ReedSolomon {
             Vec::new()
         };
         if ranges.is_empty() {
-            for offset in (0..shard_len).step_by(STRIPE_CHUNK_BYTES) {
-                let end = (offset + STRIPE_CHUNK_BYTES).min(shard_len);
-                for (p_idx, parity_shard) in parity.iter_mut().enumerate() {
-                    let row = self.parity_row(p_idx);
-                    gf_mul_acc_slices(
-                        &mut parity_shard.as_mut()[offset..end],
-                        data,
-                        row,
-                        offset..end,
-                    );
-                }
-            }
+            self.encode_range(data, parity, 0..shard_len);
             return Ok(());
         }
 
-        let data_slices: Vec<&[u8]> = data.iter().map(AsRef::as_ref).collect();
-        let parity_slices: Vec<&mut [u8]> = parity.iter_mut().map(AsMut::as_mut).collect();
-        for_each_stripe_partition(parity_slices, &ranges, |base_offset, parity_part| {
-            let local_len = parity_part[0].len();
-            for local_offset in (0..local_len).step_by(STRIPE_CHUNK_BYTES) {
-                let local_end = (local_offset + STRIPE_CHUNK_BYTES).min(local_len);
-                let g_start = base_offset + local_offset;
-                let g_end = base_offset + local_end;
-                for (p_idx, parity_shard) in parity_part.iter_mut().enumerate() {
-                    let row = self.parity_row(p_idx);
-                    gf_mul_acc_slices(
-                        &mut parity_shard[local_offset..local_end],
-                        &data_slices,
-                        row,
-                        g_start..g_end,
-                    );
-                }
+        let codec = self.clone();
+        run_stripe_encode(
+            data,
+            parity,
+            &ranges,
+            |first_range, d, p| self.encode_range(d, p, first_range),
+            move |data_part, len| {
+                let mut parity_part = vec![vec![0u8; len]; codec.parity_shards];
+                codec.encode_range(&data_part, &mut parity_part, 0..len);
+                parity_part
+            },
+        )
+    }
+
+    fn encode_range<D: AsRef<[u8]>, P: AsMut<[u8]>>(
+        &self,
+        data: &[D],
+        parity: &mut [P],
+        range: Range<usize>,
+    ) {
+        for offset in (range.start..range.end).step_by(STRIPE_CHUNK_BYTES) {
+            let end = (offset + STRIPE_CHUNK_BYTES).min(range.end);
+            for (p_idx, parity_shard) in parity.iter_mut().enumerate() {
+                let row = self.parity_row(p_idx);
+                gf_mul_acc_slices(
+                    &mut parity_shard.as_mut()[offset..end],
+                    data,
+                    row,
+                    offset..end,
+                );
             }
-        })
+        }
     }
 
     /// Computes a reusable decode plan for the given `present` bitmap (`k + m` entries).
@@ -400,26 +411,38 @@ impl ReedSolomon {
             Vec::new()
         };
         if ranges.is_empty() {
-            self.reconstruct_chunk_range(plan, shards, shard_len);
+            self.reconstruct_chunk_range(plan, shards, 0..shard_len);
             return Ok(());
         }
 
-        let shard_slices: Vec<&mut [u8]> = shards.iter_mut().map(AsMut::as_mut).collect();
-        for_each_stripe_partition(shard_slices, &ranges, |_base_offset, shard_part| {
-            let local_len = shard_part[0].len();
-            self.reconstruct_chunk_range(plan, shard_part, local_len);
-        })
+        let write_indices = plan.write_indices();
+        let codec = self.clone();
+        let plan_owned = plan.clone();
+        run_stripe_reconstruct(
+            shards,
+            StripeReconstructSpec {
+                read_indices: plan.shards_read(),
+                write_indices: &write_indices,
+                ranges: &ranges,
+            },
+            |first_range, local_shards| {
+                self.reconstruct_chunk_range(plan, local_shards, first_range);
+            },
+            move |remote_shards, len| {
+                codec.reconstruct_chunk_range(&plan_owned, remote_shards, 0..len);
+            },
+        )
     }
 
     fn reconstruct_chunk_range<S: AsMut<[u8]>>(
         &self,
         plan: &RsDecodePlan,
         shards: &mut [S],
-        len: usize,
+        range: Range<usize>,
     ) {
         let src_count = plan.source_shards.len();
-        for offset in (0..len).step_by(STRIPE_CHUNK_BYTES) {
-            let end = (offset + STRIPE_CHUNK_BYTES).min(len);
+        for offset in (range.start..range.end).step_by(STRIPE_CHUNK_BYTES) {
+            let end = (offset + STRIPE_CHUNK_BYTES).min(range.end);
 
             for (a, &dst_idx) in plan.missing_data.iter().enumerate() {
                 let row = &plan.decode_matrix[a * src_count..(a + 1) * src_count];
@@ -446,138 +469,6 @@ impl ReedSolomon {
     }
 }
 
-pub(crate) fn stripe_worker_ranges(shard_len: usize) -> Vec<std::ops::Range<usize>> {
-    if shard_len < PARALLEL_STRIPE_MIN_BYTES {
-        return Vec::new();
-    }
-    let num_chunks = shard_len.div_ceil(STRIPE_CHUNK_BYTES);
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(MAX_STRIPE_WORKERS)
-        .min(num_chunks);
-    if workers <= 1 {
-        return Vec::new();
-    }
-    let chunks_per_worker = num_chunks / workers;
-    let extra = num_chunks % workers;
-    let mut ranges = Vec::with_capacity(workers);
-    let mut offset = 0usize;
-    for w in 0..workers {
-        let count = chunks_per_worker + usize::from(w < extra);
-        let end = (offset + count * STRIPE_CHUNK_BYTES).min(shard_len);
-        ranges.push(offset..end);
-        offset = end;
-    }
-    ranges
-}
-
-pub(crate) fn for_each_stripe_partition<F>(
-    mut shards: Vec<&mut [u8]>,
-    ranges: &[std::ops::Range<usize>],
-    f: F,
-) -> Result<()>
-where
-    F: Fn(usize, &mut [&mut [u8]]) + Sync,
-{
-    let mut partitions: Vec<Vec<&mut [u8]>> = (0..ranges.len())
-        .map(|_| Vec::with_capacity(shards.len()))
-        .collect();
-    for mut slice in shards.drain(..) {
-        for (p_idx, range) in ranges.iter().enumerate() {
-            let (head, tail) = slice.split_at_mut(range.len());
-            partitions[p_idx].push(head);
-            slice = tail;
-        }
-    }
-
-    let Some((first_part, rest_parts)) = partitions.split_first_mut() else {
-        return Ok(());
-    };
-    let rest_ranges = &ranges[1..];
-    let f_ref = &f;
-    std::thread::scope(|s| -> Result<()> {
-        let mut handles = Vec::with_capacity(rest_parts.len());
-        for (range, part) in rest_ranges.iter().zip(rest_parts.iter_mut()) {
-            let base = range.start;
-            handles.push(s.spawn(move || f_ref(base, part.as_mut_slice())));
-        }
-        f_ref(ranges[0].start, first_part.as_mut_slice());
-        for h in handles {
-            h.join()
-                .map_err(|_| Error::Corruption("erasure stripe worker panicked".into()))?;
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn gf_mul_acc_slices<D: AsRef<[u8]>>(
-    dst: &mut [u8],
-    sources: &[D],
-    row: &[u8],
-    range: std::ops::Range<usize>,
-) {
-    simd::gf_mul_slice(dst, &sources[0].as_ref()[range.clone()], row[0]);
-    for (j, src) in sources.iter().enumerate().skip(1) {
-        simd::gf_mul_add(dst, &src.as_ref()[range.clone()], row[j]);
-    }
-}
-
-pub(crate) fn gf_mul_acc_indexed<S: AsMut<[u8]>>(
-    shards: &mut [S],
-    dst_idx: usize,
-    source_indices: &[usize],
-    coeffs: &[u8],
-    offset: usize,
-    end: usize,
-) {
-    let mut initialized = false;
-    for (&src_idx, &coeff) in source_indices.iter().zip(coeffs.iter()) {
-        if coeff == 0 {
-            continue;
-        }
-        let (dst, src) = borrow_dst_src(shards, dst_idx, src_idx);
-        if !initialized {
-            simd::gf_mul_slice(&mut dst[offset..end], &src[offset..end], coeff);
-            initialized = true;
-        } else {
-            simd::gf_mul_add(&mut dst[offset..end], &src[offset..end], coeff);
-        }
-    }
-    if !initialized {
-        shards[dst_idx].as_mut()[offset..end].fill(0);
-    }
-}
-
-pub(crate) fn gf_mul_acc_parity<S: AsMut<[u8]>>(
-    shards: &mut [S],
-    dst_idx: usize,
-    row: &[u8],
-    offset: usize,
-    end: usize,
-) {
-    let (dst, src) = borrow_dst_src(shards, dst_idx, 0);
-    simd::gf_mul_slice(&mut dst[offset..end], &src[offset..end], row[0]);
-    for (j, &coeff) in row.iter().enumerate().skip(1) {
-        let (dst, src) = borrow_dst_src(shards, dst_idx, j);
-        simd::gf_mul_add(&mut dst[offset..end], &src[offset..end], coeff);
-    }
-}
-
-pub(crate) fn borrow_dst_src<S: AsMut<[u8]>>(
-    shards: &mut [S],
-    dst_idx: usize,
-    src_idx: usize,
-) -> (&mut [u8], &[u8]) {
-    debug_assert_ne!(dst_idx, src_idx);
-    if dst_idx < src_idx {
-        let (left, right) = shards.split_at_mut(src_idx);
-        (left[dst_idx].as_mut(), right[0].as_mut())
-    } else {
-        let (left, right) = shards.split_at_mut(dst_idx);
-        (right[0].as_mut(), left[src_idx].as_mut())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -597,35 +488,100 @@ mod tests {
 
     #[test]
     fn rs_parallel_encode_and_reconstruct_match_serial_bit_exact() {
-        let rs = ReedSolomon::new(6, 3).unwrap();
-        for &shard_len in &[256 * 1024, 300 * 1024 + 137] {
-            let data: Vec<Vec<u8>> = (0..rs.data_shards())
-                .map(|i| test_bytes(0x5253_0000 + i as u64, shard_len))
-                .collect();
-            let mut par_parity = vec![vec![0u8; shard_len]; rs.parity_shards()];
-            let mut ser_parity = vec![vec![0u8; shard_len]; rs.parity_shards()];
-            rs.encode(&data, &mut par_parity).unwrap();
-            rs.encode_serial(&data, &mut ser_parity).unwrap();
-            assert_eq!(par_parity, ser_parity);
+        for &(k, m) in &[(2, 1), (4, 2), (6, 3), (10, 4)] {
+            let rs = ReedSolomon::new(k, m).unwrap();
+            for &shard_len in &[256 * 1024, 300 * 1024 + 137] {
+                let data: Vec<Vec<u8>> = (0..rs.data_shards())
+                    .map(|i| test_bytes(0x5253_0000 + (k as u64) * 100 + i as u64, shard_len))
+                    .collect();
+                let mut par_parity = vec![vec![0u8; shard_len]; rs.parity_shards()];
+                let mut ser_parity = vec![vec![0u8; shard_len]; rs.parity_shards()];
+                rs.encode(&data, &mut par_parity).unwrap();
+                rs.encode_serial(&data, &mut ser_parity).unwrap();
+                assert_eq!(par_parity, ser_parity);
 
-            let mut present = vec![true; rs.total_shards()];
-            present[1] = false;
-            present[4] = false;
-            present[7] = false;
-            let plan = rs.plan_reconstruct(&present).unwrap();
+                let mut missing = Vec::with_capacity(m);
+                missing.push(0);
+                if m >= 2 {
+                    missing.push(k);
+                }
+                for extra in 2..m {
+                    missing.push(extra.min(k - 1));
+                }
+                missing.sort_unstable();
+                missing.dedup();
 
-            let mut par_shards = data.clone();
-            par_shards.extend(par_parity.clone());
-            let mut ser_shards = data;
-            ser_shards.extend(ser_parity);
-            for &idx in &[1usize, 4, 7] {
-                par_shards[idx].fill(0x5A);
-                ser_shards[idx].fill(0x5A);
+                let mut present = vec![true; rs.total_shards()];
+                for &idx in &missing {
+                    present[idx] = false;
+                }
+                let plan = rs.plan_reconstruct(&present).unwrap();
+
+                let mut par_shards = data.clone();
+                par_shards.extend(par_parity.clone());
+                let mut ser_shards = data;
+                ser_shards.extend(ser_parity);
+                for &idx in &missing {
+                    par_shards[idx].fill(0x5A);
+                    ser_shards[idx].fill(0x5A);
+                }
+                rs.reconstruct_with_plan(&plan, &mut par_shards).unwrap();
+                rs.reconstruct_with_plan_serial(&plan, &mut ser_shards)
+                    .unwrap();
+                assert_eq!(par_shards, ser_shards);
             }
-            rs.reconstruct_with_plan(&plan, &mut par_shards).unwrap();
-            rs.reconstruct_with_plan_serial(&plan, &mut ser_shards)
-                .unwrap();
-            assert_eq!(par_shards, ser_shards);
         }
+    }
+
+    #[test]
+    fn rs_concurrent_stripes_on_bounded_fanout_pool_match_serial() {
+        use std::sync::{Arc, Barrier};
+
+        let rs = Arc::new(ReedSolomon::new(6, 3).unwrap());
+        let shard_len = 256 * 1024 + 137;
+        let data: Arc<Vec<Vec<u8>>> = Arc::new(
+            (0..rs.data_shards())
+                .map(|i| test_bytes(0xEC00_5253 + i as u64, shard_len))
+                .collect(),
+        );
+        let mut expected_parity = vec![vec![0u8; shard_len]; rs.parity_shards()];
+        rs.encode_serial(&data, &mut expected_parity).unwrap();
+        let expected_parity = Arc::new(expected_parity);
+
+        let callers = 8usize;
+        let barrier = Arc::new(Barrier::new(callers));
+        let handles: Vec<_> = (0..callers)
+            .map(|cid| {
+                let rs = Arc::clone(&rs);
+                let data = Arc::clone(&data);
+                let expected_parity = Arc::clone(&expected_parity);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut parity = vec![vec![0u8; shard_len]; rs.parity_shards()];
+                    rs.encode(&data, &mut parity).unwrap();
+                    assert_eq!(parity, *expected_parity);
+
+                    let mut shards = (*data).clone();
+                    shards.extend(parity);
+                    let mut present = vec![true; rs.total_shards()];
+                    let d_miss = cid % rs.data_shards();
+                    let p_miss = rs.data_shards() + (cid % rs.parity_shards());
+                    present[d_miss] = false;
+                    present[p_miss] = false;
+                    shards[d_miss].fill(0xA5);
+                    shards[p_miss].fill(0xA5);
+                    rs.reconstruct(&mut shards, &present).unwrap();
+                    assert_eq!(shards[d_miss], data[d_miss]);
+                    assert_eq!(shards[p_miss], expected_parity[p_miss - rs.data_shards()]);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("concurrent RS stripe worker panicked");
+        }
+
+        let pool = model::exec::global_fanout_pool();
+        assert!(pool.active_workers() >= 1 && pool.active_workers() <= pool.max_workers());
     }
 }
