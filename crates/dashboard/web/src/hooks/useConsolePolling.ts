@@ -30,6 +30,17 @@ export interface UseConsolePollingOptions {
   onSessionExpired: () => void;
 }
 
+export function reportPreloadError(
+  resource: string,
+  err: unknown,
+  signal: AbortSignal,
+): void {
+  if (signal.aborted || isAbortError(err)) {
+    return;
+  }
+  console.warn(`[console] Quick Open preload failed for ${resource}:`, err);
+}
+
 export function useConsolePolling({
   phase,
   session,
@@ -125,34 +136,36 @@ export function useConsolePolling({
     let active = true;
     const isCurrent = () => active && !signal.aborted;
 
+    const preload = <T,>(
+      resource: string,
+      request: Promise<T>,
+      onSuccess: (value: T) => void,
+    ): Promise<void> =>
+      request
+        .then((value) => {
+          if (isCurrent()) onSuccess(value);
+        })
+        .catch((err: unknown) => {
+          if (!active) return;
+          reportPreloadError(resource, err, signal);
+        });
+
     void Promise.all([
-      getCatalog({}, { signal })
-        .then((r) => {
-          if (isCurrent()) setUserBuckets(r.buckets ?? []);
-        })
-        .catch(() => {}),
-      getUserTables({ signal })
-        .then((r) => {
-          if (isCurrent()) setUserTables(r.tables ?? []);
-        })
-        .catch(() => {}),
-      getShares({ signal })
-        .then((r) => {
-          if (isCurrent()) setUserShares(r.shares ?? []);
-        })
-        .catch(() => {}),
-      getRegistry({}, { csrf: session.csrf_token, signal })
-        .then((r) => {
-          if (isCurrent()) {
-            setUserRepos((r.items ?? []).filter((x): x is string => typeof x === 'string'));
-          }
-        })
-        .catch(() => {}),
-      getUserVolumes({ signal })
-        .then((r) => {
-          if (isCurrent()) setUserVolumes(r.volumes ?? []);
-        })
-        .catch(() => {}),
+      preload('buckets', getCatalog({}, { signal }), (r) => {
+        setUserBuckets(r.buckets ?? []);
+      }),
+      preload('tables', getUserTables({ signal }), (r) => {
+        setUserTables(r.tables ?? []);
+      }),
+      preload('shares', getShares({ signal }), (r) => {
+        setUserShares(r.shares ?? []);
+      }),
+      preload('registry', getRegistry({}, { csrf: session.csrf_token, signal }), (r) => {
+        setUserRepos((r.items ?? []).filter((x): x is string => typeof x === 'string'));
+      }),
+      preload('volumes', getUserVolumes({ signal }), (r) => {
+        setUserVolumes(r.volumes ?? []);
+      }),
     ]);
 
     return () => {

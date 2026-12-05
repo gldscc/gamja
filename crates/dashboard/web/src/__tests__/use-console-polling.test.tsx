@@ -228,8 +228,11 @@ describe('hooks/useConsolePolling', () => {
   });
 
   it('preloads user inventory, filters non-string registry items, and tolerates partial failures', async () => {
-    vi.mocked(api.getUserTables).mockRejectedValueOnce(new Error('tables unavailable'));
-    vi.mocked(api.getUserVolumes).mockRejectedValueOnce(new api.ApiError(403));
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const tablesErr = new Error('tables unavailable');
+    const volumesErr = new api.ApiError(403);
+    vi.mocked(api.getUserTables).mockRejectedValueOnce(tablesErr);
+    vi.mocked(api.getUserVolumes).mockRejectedValueOnce(volumesErr);
 
     const { result } = renderHook(() =>
       useConsolePolling({
@@ -247,6 +250,15 @@ describe('hooks/useConsolePolling', () => {
     });
     expect(result.current.inventory.tables).toEqual([]);
     expect(result.current.inventory.volumes).toEqual([]);
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[console] Quick Open preload failed for tables:',
+      tablesErr,
+    );
+    expect(warnSpy).toHaveBeenCalledWith(
+      '[console] Quick Open preload failed for volumes:',
+      volumesErr,
+    );
+    warnSpy.mockRestore();
   });
 
   it('supports disposeAdminPolling and clearAdminData lifecycle helpers', async () => {

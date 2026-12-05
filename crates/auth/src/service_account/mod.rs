@@ -1,7 +1,9 @@
 //! Managed Workload Service Accounts (`GJSA...`) with per-record salted secret derivation.
 
 mod routes;
+mod scim_link;
 mod store;
+mod verify;
 
 use crate::{
     identity::{Identity, IdentityProvider},
