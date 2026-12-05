@@ -1,5 +1,4 @@
 use super::MAX_CATCHUP_LOG_BYTES;
-use bytes::Bytes;
 use contracts::replication::{
     AuthorityTerm, ReplicatedBatch,
     codec::{decode_batch, encode_batch},
@@ -29,7 +28,7 @@ const FRAME_HEADER_BYTES: usize = frame::header_len(FRAME_MAGIC.len());
 /// 16 MiB) to defend against corrupted or externally bloated log files causing unbounded OOM.
 pub(super) const MAX_CATCHUP_LOG_FILE_BYTES: usize = MAX_CATCHUP_LOG_BYTES * 4;
 
-type BatchMap = BTreeMap<u64, (ReplicatedBatch, Bytes)>;
+type BatchMap = BTreeMap<u64, (ReplicatedBatch, Arc<[u8]>)>;
 
 #[cfg(test)]
 pub(super) type SyncHook = Arc<dyn Fn() + Send + Sync>;
@@ -53,7 +52,7 @@ pub(super) fn batch_entry_term(batch: &ReplicatedBatch) -> AuthorityTerm {
         .map_or(batch.term, |e| AuthorityTerm(e.epoch))
 }
 
-fn encode_frame(batch: &ReplicatedBatch) -> Result<Bytes> {
+fn encode_frame(batch: &ReplicatedBatch) -> Result<Arc<[u8]>> {
     let body = encode_batch(batch)?;
     let max_body_bytes = MAX_CATCHUP_LOG_BYTES.saturating_sub(FRAME_HEADER_BYTES);
     if body.len() > max_body_bytes {
@@ -62,7 +61,7 @@ fn encode_frame(batch: &ReplicatedBatch) -> Result<Bytes> {
         ));
     }
     let frame = frame::encode(FRAME_MAGIC, &body, max_body_bytes, "catchup_batch")?;
-    Ok(Bytes::from(frame))
+    Ok(Arc::from(frame))
 }
 
 fn replay_log_file(path: &Path) -> Result<(BatchMap, usize)> {
@@ -108,7 +107,7 @@ fn replay_log_file_bounded(path: &Path, max_bytes: usize) -> Result<(BatchMap, u
                     .map_err(|_| Error::Corruption("catchup.log frame offset overflow".into()))?;
                 let batch = decode_batch(body)?;
                 let order = batch.last_order();
-                let frame = Bytes::copy_from_slice(&raw[pos..next_pos]);
+                let frame: Arc<[u8]> = Arc::from(&raw[pos..next_pos]);
                 approx_bytes += next_pos - pos;
                 batches.insert(order, (batch, frame));
                 pos = next_pos;
@@ -201,7 +200,7 @@ impl CatchupLog {
         let frame = encode_frame(&batch)?;
         let frame_len = frame.len();
         let order = batch.last_order();
-        if let Some((_, prev)) = self.batches.insert(order, (batch, frame.clone())) {
+        if let Some((_, prev)) = self.batches.insert(order, (batch, Arc::clone(&frame))) {
             self.approx_bytes = self.approx_bytes.saturating_sub(prev.len());
         }
         self.approx_bytes = self.approx_bytes.saturating_add(frame_len);
@@ -217,7 +216,7 @@ impl CatchupLog {
             if let Some(hook) = sync_hook {
                 hook();
             }
-            file.sync_all()?;
+            file.sync_data()?;
             self.wal_syncs.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
@@ -287,6 +286,7 @@ impl CatchupLog {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
     use contracts::replication::{ReplicaGroupId, ReplicaId, ReplicatedEntry};
     use model::ChunkId;
     use std::fs;
@@ -401,5 +401,39 @@ mod tests {
             CatchupLog::open(mid_corrupt_path),
             Err(Error::Corruption(_))
         ));
+    }
+
+    #[test]
+    fn append_stores_shared_arc_frame_and_recovers_consistently() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("arc-frame.log");
+        let syncs = Arc::new(AtomicU64::new(0));
+        let mut log = CatchupLog::open_with_counter(path.clone(), Arc::clone(&syncs)).unwrap();
+
+        let b1 = sample_batch(1);
+        let b2 = sample_batch(2);
+        log.append(b1.clone(), 0).unwrap();
+        log.append(b2.clone(), 1).unwrap();
+        assert_eq!(syncs.load(Ordering::Relaxed), 2);
+
+        let (_, frame1) = log.batches.get(&1).unwrap();
+        let (_, frame2) = log.batches.get(&2).unwrap();
+        assert_eq!(Arc::strong_count(frame1), 1);
+        assert_eq!(Arc::strong_count(frame2), 1);
+        assert_eq!(
+            frame1.as_ref(),
+            encode_frame(&b1).unwrap().as_ref(),
+            "stored Arc<[u8]> frame must match encoded wire frame"
+        );
+        assert_eq!(log.approx_bytes, frame1.len() + frame2.len());
+        assert_eq!(
+            fs::metadata(&path).unwrap().len() as usize,
+            log.approx_bytes
+        );
+
+        let reopened = CatchupLog::open(path).unwrap();
+        assert_eq!(reopened.batches.len(), 2);
+        assert_eq!(reopened.get(1).unwrap().term, b1.term);
+        assert_eq!(reopened.get(2).unwrap().last_order(), 2);
     }
 }

@@ -75,10 +75,7 @@ pub fn get_branch_from_snapshot(snap: &Snapshot, branch_id: &BranchId) -> Result
         });
     }
     let key = keys::branch_meta_key(branch_id);
-    let Some(raw) = snap.get(&key)? else {
-        return Err(Error::NotFound);
-    };
-    decode_ref(&raw)
+    snap.get_with(&key, decode_ref)?.ok_or(Error::NotFound)
 }
 
 /// Read a base-layer key as of `as_of_gen`, using `base_snapshot` if pinned or `\x82branch_hist/`.
@@ -275,7 +272,7 @@ impl<'a> BranchView<'a> {
     /// Point lookup across fast path or branch overlay + time-travel base.
     pub fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         match self {
-            Self::MainFast(snap) => Ok(snap.get(key)?.map(|v| v.as_slice().to_vec())),
+            Self::MainFast(snap) => snap.get_with(key, |bytes| Ok(bytes.to_vec())),
             Self::Overlay(view) => view.get(key),
         }
     }
@@ -399,5 +396,87 @@ impl OverlayView {
             },
         )?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::codec::encode_ref;
+    use std::time::Duration;
+    use volume::{KvOp, Limits, device::Group};
+
+    #[test]
+    fn main_fast_get_and_branch_meta_lookup_use_get_with_over_unflushed_delta_overlay() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let group = Group::create_image(dir.path().join("branch-zc.img"), 16 << 20).expect("image");
+        let store = Arc::new(Store::new(group, Limits::default()).expect("store"));
+
+        // Persist base entries in the B+Tree first.
+        store
+            .transaction_wait(Duration::from_secs(5), |tx| {
+                tx.put(b"k/base", b"base-value")?;
+                tx.put(b"k/to-delete", b"will-be-deleted")?;
+                Ok(())
+            })
+            .expect("base tx");
+
+        // Write pure-KV updates + branch catalog metadata into the unflushed WAL delta_overlay.
+        let bid = BranchId::parse("exp/overlay-meta").expect("branch id");
+        let meta = BranchRef {
+            branch_id: bid.clone(),
+            parent_branch: None,
+            scope: BranchScope::Table("events".into()),
+            base_generation: store.generation().expect("gen"),
+            base_timestamp_ms: 1_234,
+            created_at_ms: 1_234,
+            overlay_key_count: 0,
+            status: BranchStatus::Active,
+        };
+        let encoded_meta = encode_ref(&meta).expect("encode meta");
+        let meta_key = keys::branch_meta_key(&bid);
+        let corrupt_bid = BranchId::parse("exp/corrupt-meta").expect("corrupt branch id");
+        let corrupt_meta_key = keys::branch_meta_key(&corrupt_bid);
+
+        store
+            .commit_kv_ops(
+                &[
+                    KvOp::Put(b"k/overlay-put", b"wal-value"),
+                    KvOp::Put(b"k/base", b"wal-overwritten"),
+                    KvOp::Delete(b"k/to-delete"),
+                    KvOp::Put(&meta_key, &encoded_meta),
+                    KvOp::Put(&corrupt_meta_key, b"not-gjbr01"),
+                ],
+                Duration::from_secs(5),
+            )
+            .expect("commit_kv_ops");
+
+        let snap = store.snapshot().expect("snapshot");
+        let view = BranchView::open(&store, &snap, None, None).expect("open MainFast");
+        assert!(matches!(view, BranchView::MainFast(_)));
+
+        assert_eq!(
+            view.get(b"k/overlay-put").expect("overlay get"),
+            Some(b"wal-value".to_vec())
+        );
+        assert_eq!(
+            view.get(b"k/base").expect("overwritten get"),
+            Some(b"wal-overwritten".to_vec())
+        );
+        assert_eq!(view.get(b"k/to-delete").expect("deleted get"), None);
+        assert_eq!(view.get(b"k/missing").expect("missing get"), None);
+
+        assert_eq!(
+            get_branch_from_snapshot(&snap, &bid).expect("get_branch_from_snapshot"),
+            meta
+        );
+        assert!(matches!(
+            get_branch_from_snapshot(&snap, &BranchId::parse("exp/missing").unwrap()),
+            Err(Error::NotFound)
+        ));
+        assert!(matches!(
+            get_branch_from_snapshot(&snap, &corrupt_bid),
+            Err(Error::Corruption(_))
+        ));
     }
 }
