@@ -336,6 +336,16 @@ impl<'db> RawWriter<'db> {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static SOURCE_SCAN_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn source_scan_calls() -> usize {
+    SOURCE_SCAN_CALLS.with(std::cell::Cell::get)
+}
+
 pub(crate) enum Source<'table, 'db> {
     Read(Arc<ReadContext>),
     Write(&'table RawWriter<'db>),
@@ -349,20 +359,22 @@ impl Source<'_, '_> {
         }
     }
 
-    pub fn scan(&self, cursor: &[u8], reverse: bool) -> Result<volume::Scan> {
+    pub fn scan(&self, cursor: &[u8], reverse: bool, limit: usize) -> Result<volume::Scan> {
+        #[cfg(test)]
+        SOURCE_SCAN_CALLS.with(|calls| calls.set(calls.get() + 1));
         match self {
             Self::Read(context) => {
                 if reverse {
-                    context.snapshot.scan_reverse(Some(cursor), 1)
+                    context.snapshot.scan_reverse(Some(cursor), limit)
                 } else {
-                    context.snapshot.scan(Some(cursor), 1)
+                    context.snapshot.scan(Some(cursor), limit)
                 }
             }
             Self::Write(writer) => {
                 if reverse {
-                    writer.transaction_ref()?.scan_reverse(Some(cursor), 1)
+                    writer.transaction_ref()?.scan_reverse(Some(cursor), limit)
                 } else {
-                    writer.transaction_ref()?.scan(Some(cursor), 1)
+                    writer.transaction_ref()?.scan(Some(cursor), limit)
                 }
             }
         }
