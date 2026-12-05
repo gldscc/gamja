@@ -1,4 +1,5 @@
 mod auto_rag;
+mod batch_get;
 mod branch;
 mod hybrid;
 

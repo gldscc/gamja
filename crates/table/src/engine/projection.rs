@@ -35,7 +35,19 @@ pub fn load_split_state_tx(tx: &TableWriteTx, table_id: TableId) -> Result<Split
         .unwrap_or_default())
 }
 
-fn check_split_range(fence: &SplitFenceState, table_id: TableId, pk: &KeyScalar) -> Result<()> {
+/// Loads `SplitFenceState` from `snap`, defaulting to unbounded epoch 1 if unset.
+pub fn load_split_state_snapshot(
+    snap: &volume::Snapshot,
+    table_id: TableId,
+) -> Result<SplitFenceState> {
+    let key = keys::meta_key(table_id, b"split_state")?;
+    Ok(snap
+        .get_with(&key, SplitFenceState::decode)?
+        .unwrap_or_default())
+}
+
+/// Verifies that `pk` falls inside `fence`'s active non-sealed split range for `table_id`.
+pub fn check_split_range(fence: &SplitFenceState, table_id: TableId, pk: &KeyScalar) -> Result<()> {
     let pk_ord = pk.encode_order_key()?;
     if fence.sealed || !fence.contains(&pk_ord) {
         return Err(contracts::table::partition_out_of_split_range(
@@ -58,10 +70,7 @@ pub fn enforce_split_range_snapshot(
     table_id: TableId,
     pk: &KeyScalar,
 ) -> Result<()> {
-    let key = keys::meta_key(table_id, b"split_state")?;
-    let fence = snap
-        .get_with(&key, SplitFenceState::decode)?
-        .unwrap_or_default();
+    let fence = load_split_state_snapshot(snap, table_id)?;
     check_split_range(&fence, table_id, pk)
 }
 
