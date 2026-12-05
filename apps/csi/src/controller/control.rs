@@ -12,6 +12,7 @@ use contracts::{
     routing::{OwnerEpoch, ShardId},
 };
 use model::{ChunkId, Error};
+use parking_lot::Mutex;
 use std::{collections::BTreeMap, sync::Arc};
 use transport::ControllerClient;
 
@@ -28,7 +29,7 @@ pub(super) trait DetachAuthority: Send + Sync {
 }
 
 pub(super) struct Control {
-    ledger: Ledger,
+    ledger: Mutex<Ledger>,
     cluster: [u8; 16],
     targets: BTreeMap<String, Target>,
     failover: Option<Arc<dyn DetachAuthority>>,
@@ -61,14 +62,14 @@ impl Control {
         rendezvous: bool,
     ) -> model::Result<Self> {
         let control = Self {
-            ledger,
+            ledger: Mutex::new(ledger),
             cluster,
             targets,
             failover,
             control_plane,
             rendezvous,
         };
-        control.ledger.visit(|volume| {
+        control.ledger.lock().visit(|volume| {
             if volume.phase != Phase::Deleted {
                 control.verify(&volume)?;
             }
@@ -115,7 +116,7 @@ impl Control {
         Ok(layout)
     }
 
-    fn volume_id(&self, name: &str) -> String {
+    pub(super) fn volume_id(&self, name: &str) -> String {
         let mut body = self.cluster.to_vec();
         body.extend_from_slice(name.as_bytes());
         let hash = ChunkId::from_bytes(&body);
@@ -124,9 +125,9 @@ impl Control {
         config::hex(prefix)
     }
 
-    fn reserved(&self) -> model::Result<(usize, BTreeMap<String, u64>)> {
+    fn reserved_locked(&self, ledger: &Ledger) -> model::Result<(usize, BTreeMap<String, u64>)> {
         let mut used = BTreeMap::<String, u64>::new();
-        let count = self.ledger.visit(|volume| {
+        let count = ledger.visit(|volume| {
             if volume.phase != Phase::Deleted {
                 let layout = Self::layout(&volume)?;
                 let staging = match &volume.attachment {
@@ -215,6 +216,22 @@ impl Control {
         ))
     }
 
+    fn validate_existing_create(
+        record: &Volume,
+        name: &str,
+        size: u64,
+        limit: u64,
+    ) -> Result<(), Rejection> {
+        if record.name != name
+            || record.bytes < size
+            || (limit > 0 && record.bytes > limit)
+            || matches!(record.phase, Phase::Deleting | Phase::Deleted)
+        {
+            return Err(Rejection::ReservationConflict);
+        }
+        Ok(())
+    }
+
     pub(super) fn create(
         &self,
         name: String,
@@ -222,15 +239,10 @@ impl Control {
         limit: u64,
     ) -> Result<(String, u64), Rejection> {
         let id = self.volume_id(&name);
-        let mut record = match self.ledger.find(&id)? {
+        let existing = self.ledger.lock().find(&id)?;
+        let mut record = match existing {
             Some(record) => {
-                if record.name != name
-                    || record.bytes < size
-                    || (limit > 0 && record.bytes > limit)
-                    || matches!(record.phase, Phase::Deleting | Phase::Deleted)
-                {
-                    return Err(Rejection::ReservationConflict);
-                }
+                Self::validate_existing_create(&record, &name, size, limit)?;
                 if record.phase == Phase::Creating {
                     self.admit_mutation()?;
                 }
@@ -238,24 +250,30 @@ impl Control {
             }
             None => {
                 self.admit_mutation()?;
-                let (count, used) = self.reserved()?;
-                if count >= MAX_VOLUMES {
-                    return Err(Rejection::Limit(
-                        "CSI reservation ledger has reached its record limit",
-                    ));
+                let ledger = self.ledger.lock();
+                if let Some(record) = ledger.find(&id)? {
+                    Self::validate_existing_create(&record, &name, size, limit)?;
+                    record
+                } else {
+                    let (count, used) = self.reserved_locked(&ledger)?;
+                    if count >= MAX_VOLUMES {
+                        return Err(Rejection::Limit(
+                            "CSI reservation ledger has reached its record limit",
+                        ));
+                    }
+                    let routes = self.select(config::identity(&id)?, size, &used)?;
+                    let record = Volume {
+                        name,
+                        id,
+                        bytes: size,
+                        routes,
+                        phase: Phase::Creating,
+                        generation: 0,
+                        attachment: Attachment::Detached,
+                    };
+                    ledger.save(&record)?;
+                    record
                 }
-                let routes = self.select(config::identity(&id)?, size, &used)?;
-                let record = Volume {
-                    name,
-                    id,
-                    bytes: size,
-                    routes,
-                    phase: Phase::Creating,
-                    generation: 0,
-                    attachment: Attachment::Detached,
-                };
-                self.ledger.save(&record)?;
-                record
             }
         };
         if record.phase == Phase::Creating {
@@ -266,7 +284,7 @@ impl Control {
                 owner.create(layout.volume(), OwnerEpoch(route.epoch), shard_bytes)
             })?;
             record.phase = Phase::Ready;
-            self.ledger.save(&record)?;
+            self.ledger.lock().save(&record)?;
         }
         Ok((record.id, record.bytes))
     }
@@ -301,12 +319,12 @@ impl Control {
         }
         self.admit_mutation()?;
         record.phase = Phase::Deleting;
-        self.ledger.save(&record)?;
+        self.ledger.lock().save(&record)?;
         self.each(&record, |route, owner, layout| {
             owner.delete(layout.volume(), OwnerEpoch(route.epoch))
         })?;
         record.phase = Phase::Deleted;
-        self.ledger.save(&record).map_err(Into::into)
+        self.ledger.lock().save(&record).map_err(Into::into)
     }
 
     pub(super) fn is_ready(&self, id: &str) -> Result<bool, Rejection> {
@@ -317,7 +335,7 @@ impl Control {
 
     fn find(&self, id: &str) -> Result<Option<Volume>, Rejection> {
         config::identity(id)?;
-        self.ledger.find(id).map_err(Into::into)
+        self.ledger.lock().find(id).map_err(Into::into)
     }
 
     pub(super) fn publish(&self, id: &str, node: String) -> Result<PublishGrant, Rejection> {
@@ -334,7 +352,7 @@ impl Control {
                     .checked_add(1)
                     .ok_or_else(|| Rejection::Limit("writer generations exhausted"))?;
                 record.attachment = Attachment::Attaching(node.clone());
-                self.ledger.save(&record)?;
+                self.ledger.lock().save(&record)?;
             }
             Attachment::Attaching(previous) if previous == &node => self.admit_mutation()?,
             Attachment::Active(previous) if previous == &node => {}
@@ -359,7 +377,7 @@ impl Control {
             owner.grant(layout.volume(), OwnerEpoch(route.epoch), attachment)
         })?;
         record.attachment = Attachment::Active(node);
-        self.ledger.save(record)?;
+        self.ledger.lock().save(record)?;
         model::log::info(
             "csi_writer",
             "granted",
@@ -387,7 +405,7 @@ impl Control {
             Attachment::Detached => return Ok(()),
             Attachment::Attaching(attached)
             | Attachment::Active(attached)
-            | Attachment::Revoking(attached) => attached,
+            | Attachment::Revoking(attached) => attached.clone(),
             Attachment::Relocating { .. } | Attachment::MovingLane { .. } => {
                 return Err(Rejection::Precondition(
                     "finish the Block relocation before detaching",
@@ -397,7 +415,7 @@ impl Control {
         if !node.is_empty() && attached != node {
             return Ok(());
         }
-        let writer = WriterIdentity::parse(attached)?;
+        let writer = WriterIdentity::parse(&attached)?;
         if let Some(failover) = &self.failover {
             failover.authorize_revoke(writer.name)?;
         }
@@ -406,11 +424,11 @@ impl Control {
             generation: record.generation,
         };
         self.admit_mutation()?;
-        record.attachment = Attachment::Revoking(attached.clone());
-        self.ledger.save(&record)?;
+        record.attachment = Attachment::Revoking(attached);
+        self.ledger.lock().save(&record)?;
         self.revoke(&record, attachment)?;
         record.attachment = Attachment::Detached;
-        self.ledger.save(&record)?;
+        self.ledger.lock().save(&record)?;
         model::log::info(
             "csi_writer",
             "detached",

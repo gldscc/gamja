@@ -82,8 +82,9 @@ impl LaneRelocation {
 }
 
 impl Control {
-    fn requested_lane(
+    fn requested_lane_locked(
         &self,
+        ledger: &Ledger,
         request: &LaneRelocation,
     ) -> Result<(Volume, usize, RelocationRequest)> {
         request.validate()?;
@@ -91,7 +92,7 @@ impl Control {
         let change = &intent.change;
         let id = config::identity(&request.id)?;
         let writer = WriterIdentity::parse(&intent.node)?.writer;
-        let record = self.ledger.find(&change.volume)?.ok_or(Error::NotFound)?;
+        let record = ledger.find(&change.volume)?.ok_or(Error::NotFound)?;
         if record.phase != Phase::Ready || record.generation != intent.generation {
             return Err(Error::Conflict(
                 "Block attachment changed before lane relocation".into(),
@@ -123,37 +124,51 @@ impl Control {
             ))
     }
 
+    fn validate_prepare_state(
+        record: &Volume,
+        request: &LaneRelocation,
+        catch_up: bool,
+    ) -> Result<bool> {
+        match &record.attachment {
+            Attachment::Active(node) if node == &request.intent.node && !catch_up => Ok(true),
+            Attachment::MovingLane {
+                request: current,
+                phase: LanePhase::Prepared,
+            } if current == request => Ok(false),
+            Attachment::MovingLane {
+                request: current,
+                phase: LanePhase::Preparing,
+            } if current == request && !catch_up => Ok(false),
+            _ => Err(Error::Conflict(
+                "Block lane relocation is not ready to copy".into(),
+            )),
+        }
+    }
+
     pub(in crate::controller) fn prepare_lane(
         &self,
         request: LaneRelocation,
         catch_up: bool,
     ) -> Result<()> {
-        let (mut record, index, operation) = self.requested_lane(&request)?;
         let change = &request.intent.change;
+        let (mut record, index, operation, needs_stage) = {
+            let ledger = self.ledger.lock();
+            let (record, index, operation) = self.requested_lane_locked(&ledger, &request)?;
+            self.lane_source(change)?;
+            self.move_target_locked(&ledger, &record, index, change)?;
+            let needs_stage = Self::validate_prepare_state(&record, &request, catch_up)?;
+            (record, index, operation, needs_stage)
+        };
         let source = self.lane_source(change)?;
-        self.move_target(&record, index, change)?;
         self.admit_mutation()?;
-        match &record.attachment {
-            Attachment::Active(node) if node == &request.intent.node && !catch_up => {
-                record.attachment = Attachment::MovingLane {
-                    request: request.clone(),
-                    phase: LanePhase::Preparing,
-                };
-                self.ledger.save(&record)?;
-            }
-            Attachment::MovingLane {
-                request: current,
-                phase: LanePhase::Prepared,
-            } if current == &request => {}
-            Attachment::MovingLane {
-                request: current,
+        if needs_stage {
+            let ledger = self.ledger.lock();
+            self.move_target_locked(&ledger, &record, index, change)?;
+            record.attachment = Attachment::MovingLane {
+                request: request.clone(),
                 phase: LanePhase::Preparing,
-            } if current == &request && !catch_up => {}
-            _ => {
-                return Err(Error::Conflict(
-                    "Block lane relocation is not ready to copy".into(),
-                ));
-            }
+            };
+            ledger.save(&record)?;
         }
         let action = if catch_up {
             RelocationAction::CatchUp
@@ -169,43 +184,49 @@ impl Control {
             request,
             phase: LanePhase::Prepared,
         };
-        self.ledger.save(&record)
+        self.ledger.lock().save(&record)
     }
 
     pub(in crate::controller) fn cut_over_lane(&self, held: HeldLane) -> Result<PublishGrant> {
         let request = held.request;
-        let (mut record, index, operation) = self.requested_lane(&request)?;
         let change = &request.intent.change;
-        if held.lane != index {
-            return Err(Error::InvalidArgument(
-                "held Block lane differs from the relocation".into(),
-            ));
-        }
-        match &record.attachment {
-            Attachment::MovingLane {
-                request: current,
-                phase: LanePhase::Published,
-            } if current == &request && record.routes.get(index) == Some(&change.destination) => {
-                return Ok(Self::grant(record));
-            }
-            Attachment::MovingLane {
-                request: current,
-                phase: LanePhase::Prepared | LanePhase::Cutover,
-            } if current == &request => {}
-            _ => {
-                return Err(Error::Conflict(
-                    "Block lane relocation is not prepared".into(),
+        let (mut record, index, operation, target, bytes) = {
+            let ledger = self.ledger.lock();
+            let (record, index, operation) = self.requested_lane_locked(&ledger, &request)?;
+            if held.lane != index {
+                return Err(Error::InvalidArgument(
+                    "held Block lane differs from the relocation".into(),
                 ));
             }
-        }
+            match &record.attachment {
+                Attachment::MovingLane {
+                    request: current,
+                    phase: LanePhase::Published,
+                } if current == &request
+                    && record.routes.get(index) == Some(&change.destination) =>
+                {
+                    return Ok(Self::grant(record));
+                }
+                Attachment::MovingLane {
+                    request: current,
+                    phase: LanePhase::Prepared | LanePhase::Cutover,
+                } if current == &request => {}
+                _ => {
+                    return Err(Error::Conflict(
+                        "Block lane relocation is not prepared".into(),
+                    ));
+                }
+            }
+            let (target, bytes) = self.move_target_locked(&ledger, &record, index, change)?;
+            (record, index, operation, target, bytes)
+        };
         let source = self.lane_source(change)?;
-        let (target, bytes) = self.move_target(&record, index, change)?;
         self.admit_mutation()?;
         record.attachment = Attachment::MovingLane {
             request: request.clone(),
             phase: LanePhase::Cutover,
         };
-        self.ledger.save(&record)?;
+        self.ledger.lock().save(&record)?;
         let epoch = OwnerEpoch(change.destination.epoch);
         let mut state = source.admin.relocate(operation, RelocationAction::Status)?;
         if state == RelocationState::Idle {
@@ -235,52 +256,64 @@ impl Control {
             request: request.clone(),
             phase: LanePhase::Published,
         };
-        self.publish_move(&mut record, index, change)?;
+        let ledger = self.ledger.lock();
+        Self::publish_move_locked(&ledger, &mut record, index, change)?;
         Ok(Self::grant(record))
     }
 
     pub(in crate::controller) fn complete_lane(&self, resumed: ResumedLane) -> Result<()> {
-        let (mut record, index, _) = self.requested_lane(&resumed.request)?;
-        if record.routes.get(index) != Some(&resumed.request.intent.change.destination)
-            || resumed.grant.generation != record.generation
-            || resumed.grant.bytes != record.bytes
-            || resumed.grant.routes != record.routes
-        {
-            return Err(Error::Conflict(
-                "resumed Block grant differs from the published grant".into(),
-            ));
-        }
-        match &record.attachment {
-            Attachment::Active(node) if node == &resumed.request.intent.node => return Ok(()),
-            Attachment::MovingLane {
-                request,
-                phase: LanePhase::Published,
-            } if request == &resumed.request => {}
-            _ => {
+        let mut record = {
+            let ledger = self.ledger.lock();
+            let (record, index, _) = self.requested_lane_locked(&ledger, &resumed.request)?;
+            if record.routes.get(index) != Some(&resumed.request.intent.change.destination)
+                || resumed.grant.generation != record.generation
+                || resumed.grant.bytes != record.bytes
+                || resumed.grant.routes != record.routes
+            {
                 return Err(Error::Conflict(
-                    "Block lane is not ready to complete".into(),
+                    "resumed Block grant differs from the published grant".into(),
                 ));
             }
-        }
+            match &record.attachment {
+                Attachment::Active(node) if node == &resumed.request.intent.node => return Ok(()),
+                Attachment::MovingLane {
+                    request,
+                    phase: LanePhase::Published,
+                } if request == &resumed.request => {}
+                _ => {
+                    return Err(Error::Conflict(
+                        "Block lane is not ready to complete".into(),
+                    ));
+                }
+            }
+            record
+        };
         self.admit_mutation()?;
         record.attachment = Attachment::Active(resumed.request.intent.node);
-        self.ledger.save(&record)
+        self.ledger.lock().save(&record)
     }
 
     pub(in crate::controller) fn rebind(&self, change: RouteChange) -> Result<()> {
-        let mut record = self.ledger.find(&change.volume)?.ok_or(Error::NotFound)?;
-        if record.phase != Phase::Ready || record.attachment != Attachment::Detached {
-            return Err(Error::Conflict(
-                "detach the CSI volume before publishing a relocation".into(),
-            ));
-        }
-        let index = change.index(&record)?;
-        if record.routes.get(index) == Some(&change.destination) {
-            return Ok(());
-        }
-        self.verify_move(&record, index, &change)?;
+        let (mut record, index, target, bytes) = {
+            let ledger = self.ledger.lock();
+            let record = ledger.find(&change.volume)?.ok_or(Error::NotFound)?;
+            if record.phase != Phase::Ready || record.attachment != Attachment::Detached {
+                return Err(Error::Conflict(
+                    "detach the CSI volume before publishing a relocation".into(),
+                ));
+            }
+            let index = change.index(&record)?;
+            if record.routes.get(index) == Some(&change.destination) {
+                return Ok(());
+            }
+            let (target, bytes) = self.move_target_locked(&ledger, &record, index, &change)?;
+            (record, index, target, bytes)
+        };
+        Self::verify_relocation_target(target, &record, bytes, &change)?;
         self.admit_mutation()?;
-        self.publish_move(&mut record, index, &change)
+        let ledger = self.ledger.lock();
+        self.move_target_locked(&ledger, &record, index, &change)?;
+        Self::publish_move_locked(&ledger, &mut record, index, &change)
     }
 
     pub(in crate::controller) fn fence_live(&self, intent: LiveRelocation) -> Result<()> {
@@ -290,39 +323,40 @@ impl Control {
                 "writer generations exhausted".into(),
             ));
         }
-        let mut record = self
-            .ledger
-            .find(&intent.change.volume)?
-            .ok_or(Error::NotFound)?;
-        if record.phase != Phase::Ready || record.generation != intent.generation {
-            return Err(Error::Conflict(
-                "Block attachment changed before relocation".into(),
-            ));
-        }
-        let index = intent.change.index(&record)?;
-        self.move_target(&record, index, &intent.change)?;
-        match &record.attachment {
-            Attachment::Relocating {
-                intent: stored,
-                fenced: true,
-            } if stored == &intent => return Ok(()),
-            Attachment::Relocating {
-                intent: stored,
-                fenced: false,
-            } if stored == &intent => {}
-            Attachment::Active(node) if node == &intent.node => {}
-            _ => {
+        let mut record = {
+            let ledger = self.ledger.lock();
+            let record = ledger.find(&intent.change.volume)?.ok_or(Error::NotFound)?;
+            if record.phase != Phase::Ready || record.generation != intent.generation {
                 return Err(Error::Conflict(
-                    "Block relocation does not match the active writer or intent".into(),
+                    "Block attachment changed before relocation".into(),
                 ));
             }
-        }
+            let index = intent.change.index(&record)?;
+            self.move_target_locked(&ledger, &record, index, &intent.change)?;
+            match &record.attachment {
+                Attachment::Relocating {
+                    intent: stored,
+                    fenced: true,
+                } if stored == &intent => return Ok(()),
+                Attachment::Relocating {
+                    intent: stored,
+                    fenced: false,
+                } if stored == &intent => {}
+                Attachment::Active(node) if node == &intent.node => {}
+                _ => {
+                    return Err(Error::Conflict(
+                        "Block relocation does not match the active writer or intent".into(),
+                    ));
+                }
+            }
+            record
+        };
         self.admit_mutation()?;
         record.attachment = Attachment::Relocating {
             intent: intent.clone(),
             fenced: false,
         };
-        self.ledger.save(&record)?;
+        self.ledger.lock().save(&record)?;
         self.revoke(
             &record,
             Grant {
@@ -334,7 +368,7 @@ impl Control {
             intent,
             fenced: true,
         };
-        self.ledger.save(&record)
+        self.ledger.lock().save(&record)
     }
 
     pub(in crate::controller) fn finish_live(
@@ -342,40 +376,49 @@ impl Control {
         intent: LiveRelocation,
     ) -> Result<PublishGrant> {
         let writer = WriterIdentity::parse(&intent.node)?.writer;
-        let mut record = self
-            .ledger
-            .find(&intent.change.volume)?
-            .ok_or(Error::NotFound)?;
         let generation = intent
             .generation
             .checked_add(1)
             .ok_or(Error::InvalidArgument(
                 "writer generations exhausted".into(),
             ))?;
-        if record.phase != Phase::Ready {
-            return Err(Error::Conflict("Block volume is not ready".into()));
-        }
-        let index = intent.change.index(&record)?;
-        match &record.attachment {
-            Attachment::Relocating {
-                intent: stored,
-                fenced: true,
-            } if stored == &intent && record.generation == intent.generation => {
-                self.verify_move(&record, index, &intent.change)?;
-                self.admit_mutation()?;
-                record.generation = generation;
-                record.attachment = Attachment::Attaching(intent.node.clone());
-                self.publish_move(&mut record, index, &intent.change)?;
+        let (mut record, index, pending_publish) = {
+            let ledger = self.ledger.lock();
+            let record = ledger.find(&intent.change.volume)?.ok_or(Error::NotFound)?;
+            if record.phase != Phase::Ready {
+                return Err(Error::Conflict("Block volume is not ready".into()));
             }
-            Attachment::Attaching(node) | Attachment::Active(node)
-                if node == &intent.node
-                    && record.generation == generation
-                    && record.routes.get(index) == Some(&intent.change.destination) => {}
-            _ => {
-                return Err(Error::Conflict(
-                    "Block relocation is not fenced or already superseded".into(),
-                ));
-            }
+            let index = intent.change.index(&record)?;
+            let pending_publish = match &record.attachment {
+                Attachment::Relocating {
+                    intent: stored,
+                    fenced: true,
+                } if stored == &intent && record.generation == intent.generation => {
+                    Some(self.move_target_locked(&ledger, &record, index, &intent.change)?)
+                }
+                Attachment::Attaching(node) | Attachment::Active(node)
+                    if node == &intent.node
+                        && record.generation == generation
+                        && record.routes.get(index) == Some(&intent.change.destination) =>
+                {
+                    None
+                }
+                _ => {
+                    return Err(Error::Conflict(
+                        "Block relocation is not fenced or already superseded".into(),
+                    ));
+                }
+            };
+            (record, index, pending_publish)
+        };
+        if let Some((target, bytes)) = pending_publish {
+            Self::verify_relocation_target(target, &record, bytes, &intent.change)?;
+            self.admit_mutation()?;
+            let ledger = self.ledger.lock();
+            self.move_target_locked(&ledger, &record, index, &intent.change)?;
+            record.generation = generation;
+            record.attachment = Attachment::Attaching(intent.node.clone());
+            Self::publish_move_locked(&ledger, &mut record, index, &intent.change)?;
         }
         if matches!(record.attachment, Attachment::Attaching(_)) {
             self.admit_mutation()?;
@@ -384,8 +427,9 @@ impl Control {
         Ok(Self::grant(record))
     }
 
-    fn move_target(
+    fn move_target_locked(
         &self,
+        ledger: &Ledger,
         record: &Volume,
         index: usize,
         change: &RouteChange,
@@ -423,7 +467,7 @@ impl Control {
             .ok_or(Error::InvalidArgument(
                 "relocated stripe has no data range".into(),
             ))?;
-        let (_, reserved) = self.reserved()?;
+        let (_, reserved) = self.reserved_locked(ledger)?;
         let mut destination_used = reserved.get(&target.route.pool).copied().unwrap_or(0);
         if matches!(&record.attachment, Attachment::MovingLane { request, phase }
             if *phase != LanePhase::Published && request.intent.change == *change)
@@ -440,8 +484,12 @@ impl Control {
         Ok((target, bytes))
     }
 
-    fn verify_move(&self, record: &Volume, index: usize, change: &RouteChange) -> Result<()> {
-        let (target, bytes) = self.move_target(record, index, change)?;
+    fn verify_relocation_target(
+        target: &Target,
+        record: &Volume,
+        bytes: u64,
+        change: &RouteChange,
+    ) -> Result<()> {
         target.admin.verify_relocation(
             VolumeId(config::identity(&record.id)?),
             OwnerEpoch(change.destination.epoch),
@@ -453,7 +501,12 @@ impl Control {
         )
     }
 
-    fn publish_move(&self, record: &mut Volume, index: usize, change: &RouteChange) -> Result<()> {
+    fn publish_move_locked(
+        ledger: &Ledger,
+        record: &mut Volume,
+        index: usize,
+        change: &RouteChange,
+    ) -> Result<()> {
         let publication = placement::PublishedOwner::new(
             config::identity(&change.source.pool)?,
             change.source.epoch,
@@ -463,6 +516,6 @@ impl Control {
             "relocated shard is absent from the CSI volume".into(),
         ))?;
         *slot = change.destination.clone();
-        self.ledger.publish_relocation(record, index, publication)
+        ledger.publish_relocation(record, index, publication)
     }
 }
