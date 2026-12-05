@@ -25,28 +25,26 @@ impl AgentPool {
         epoch: Option<NonZeroU64>,
         scope: Option<&str>,
     ) -> Result<ObjectClient> {
-        let (addr, cfg) = self.primary_target()?;
-        ObjectClient::with_tls_config(cfg.client_config(addr), epoch, scope, cfg.tls)
+        ObjectClient::from_connection(self.primary_connection()?, epoch, scope)
     }
 
     pub fn state_client(&self, namespace: &str) -> Result<StateClient> {
-        let (addr, cfg) = self.primary_target()?;
-        StateClient::with_tls_config(cfg.client_config(addr), namespace, cfg.tls)
+        StateClient::from_connection(self.primary_connection()?, namespace)
     }
 
     pub fn files_client(&self, dataset: Option<DatasetId>) -> Result<FilesClient> {
-        let (addr, cfg) = self.primary_target()?;
-        FilesClient::with_tls_config(cfg.client_config(addr), dataset, cfg.tls)
+        Ok(FilesClient::from_connection(
+            self.primary_connection()?,
+            dataset,
+        ))
     }
 
     pub fn catalog_client(&self) -> Result<CatalogClient> {
-        let (addr, cfg) = self.primary_target()?;
-        CatalogClient::with_tls_config(cfg.client_config(addr), cfg.tls)
+        Ok(CatalogClient::from_connection(self.primary_connection()?))
     }
 
     pub fn agent_client(&self) -> Result<AgentClient> {
-        let (addr, cfg) = self.primary_target()?;
-        AgentClient::with_tls_config(cfg.client_config(addr), cfg.tls)
+        Ok(AgentClient::from_connection(self.primary_connection()?))
     }
 
     pub fn agent_client_for(&self, node_id: &str) -> Result<AgentClient> {
@@ -55,8 +53,7 @@ impl AgentPool {
     }
 
     pub fn table_client(&self) -> Result<TableClient> {
-        let (addr, cfg) = self.primary_target()?;
-        TableClient::with_tls_config(cfg.client_config(addr), cfg.tls)
+        Ok(TableClient::from_connection(self.primary_connection()?))
     }
 
     pub fn table_client_for_group(&self, group_id: ReplicaGroupId) -> Result<TableClient> {

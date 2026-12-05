@@ -38,9 +38,15 @@ impl FilesClient {
         dataset: Option<DatasetId>,
         tls: Option<pki::tls::ClientTlsConfig>,
     ) -> Result<Self> {
-        let mut connection = Connection::peer(config, tls)?;
+        Ok(Self::from_connection(
+            Connection::peer(config, tls)?,
+            dataset,
+        ))
+    }
+
+    pub(crate) fn from_connection(mut connection: Connection, dataset: Option<DatasetId>) -> Self {
         connection.files_dataset = dataset.map(|d| d.0.into());
-        Ok(Self { connection })
+        Self { connection }
     }
 
     /// Return a lightweight cloned client scoped to `dataset` (`x-gamja-dataset`).

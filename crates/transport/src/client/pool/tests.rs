@@ -273,6 +273,12 @@ fn shield_state_client_reuses_cached_connection_and_rebuilds_on_topology_and_tls
     assert_eq!(slot_gen1_hit.0, 1);
     assert!(Arc::ptr_eq(&slot_gen1.1, &slot_gen1_hit.1));
     assert!(slot_gen1.1.shares_connection(&slot_gen1_hit.1));
+    // Other primary clients on the same pool generation multiplex over the shared primary transport.
+    assert!(
+        slot_gen1
+            .1
+            .shares_connection(&pool.state_client("identity")?)
+    );
 
     // Revision-only update with unchanged endpoints keeps generation and cached client intact.
     pool.replace_endpoints(1, vec![ep_a])?;

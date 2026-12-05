@@ -125,6 +125,7 @@ struct PoolInner {
     // Paired with std::sync::Condvar for generation change notifications.
     changed_lock: Mutex<u64>,
     changed: Condvar,
+    primary_connection: CachedClient<super::Connection>,
     shield_state: CachedClient<crate::client::StateClient>,
 }
 
@@ -156,6 +157,7 @@ impl AgentPool {
                 #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar for generation change notifications.
                 changed_lock: Mutex::new(1),
                 changed: Condvar::new(),
+                primary_connection: Arc::new(ArcSwapOption::empty()),
                 shield_state: Arc::new(ArcSwapOption::empty()),
             }),
         })
@@ -240,7 +242,7 @@ impl AgentPool {
             }
         };
         if let Some(generation) = next_gen {
-            self.evict_stale_shield_state(generation);
+            self.evict_stale_primary_clients(generation);
             self.notify_generation(generation);
         }
         Ok(())
@@ -263,12 +265,18 @@ impl AgentPool {
             self.inner.state.store(Arc::new(next));
             generation
         };
-        self.evict_stale_shield_state(next_gen);
+        self.evict_stale_primary_clients(next_gen);
         self.notify_generation(next_gen);
         Ok(())
     }
 
-    fn evict_stale_shield_state(&self, generation: u64) {
+    fn evict_stale_primary_clients(&self, generation: u64) {
+        self.inner.primary_connection.rcu(|current| {
+            current
+                .as_ref()
+                .filter(|entry| entry.0 >= generation)
+                .cloned()
+        });
         self.inner.shield_state.rcu(|current| {
             current
                 .as_ref()
@@ -342,6 +350,14 @@ impl AgentPool {
 
     pub(super) fn pool_config(&self) -> AgentPoolConfig {
         self.inner.state.load().config.clone()
+    }
+
+    pub(super) fn primary_connection(&self) -> Result<super::Connection> {
+        let base = resolve_cached(self, &self.inner.primary_connection, || {
+            let (addr, cfg) = self.primary_target()?;
+            super::Connection::peer(cfg.client_config(addr), cfg.tls)
+        })?;
+        Ok((*base).clone())
     }
 
     pub(super) fn primary_target(&self) -> Result<(SocketAddr, AgentPoolConfig)> {
