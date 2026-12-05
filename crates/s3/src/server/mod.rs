@@ -34,6 +34,7 @@ use model::{
 use s3s::S3Result;
 use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard, Semaphore};
 
+pub(crate) use middleware::capture_request_scope;
 pub(crate) use request::{hold as hold_request, trace as request_trace};
 pub(crate) use staging::{Quota, StagedBody};
 pub(crate) use util::{internal, random_id, safe_id};

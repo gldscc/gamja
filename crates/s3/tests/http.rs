@@ -4,6 +4,8 @@
 mod admission;
 #[path = "http/authentication.rs"]
 mod authentication;
+#[path = "http/batch_delete.rs"]
+mod batch_delete;
 #[path = "http/preflight.rs"]
 mod preflight;
 

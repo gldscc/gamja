@@ -38,6 +38,12 @@ impl S3 for Gateway {
     ) -> S3Result<S3Response<DeleteObjectOutput>> {
         crate::object::write::delete(self, req).await
     }
+    async fn delete_objects(
+        &self,
+        req: S3Request<DeleteObjectsInput>,
+    ) -> S3Result<S3Response<DeleteObjectsOutput>> {
+        crate::object::write::delete_objects(self, req).await
+    }
     async fn copy_object(
         &self,
         req: S3Request<CopyObjectInput>,
