@@ -18,7 +18,7 @@ impl ApprovalJournal {
     pub fn apply_replicated_batch(
         &self,
         records: &[ReplicatedRecord<'_>],
-        mut project: impl FnMut(usize, Payload<'_>, &Record, Decision<'_>) -> Result<()>,
+        project: impl FnMut(usize, Payload<'_>, &Record, Decision<'_>) -> Result<()>,
     ) -> Result<Vec<PublishedRecord>> {
         self.healthy()?;
         let count = records.len();
@@ -41,46 +41,32 @@ impl ApprovalJournal {
 
         let current_order = self.order.load(Ordering::Acquire);
         let current_term = self.term.load(Ordering::Acquire);
-        let mut prev_term = current_term;
-        let mut total_encoded = 0usize;
-        for (idx, record) in records.iter().enumerate() {
-            let expected_order = current_order
-                .checked_add(1 + idx as u64)
-                .ok_or_else(|| Error::ResourceExhausted("Store approval order exhausted".into()))?;
-            if record.order != expected_order {
-                return Err(Error::Conflict(
-                    "replicated approval batch does not continue local order".into(),
-                ));
-            }
-            if record.term == 0 || record.term < prev_term {
-                return Err(Error::Conflict(
-                    "replicated approval batch term regressed".into(),
-                ));
-            }
-            prev_term = record.term;
-            if record.origin_incarnation == [0; 16] || record.origin_sequence == 0 {
-                return Err(Error::InvalidArgument(
-                    "replicated approval origin identity must be nonzero".into(),
-                ));
-            }
-            let encoded_len = REPLICATED_HEADER
-                .checked_add(record.mutation.len())
-                .filter(|&len| len > REPLICATED_HEADER && len <= MAX_MUTATION_BYTES)
-                .ok_or(Error::InvalidArgument(
-                    "replicated approval mutation outside proof size bound".into(),
-                ))?;
-            total_encoded =
-                total_encoded
-                    .checked_add(encoded_len)
-                    .ok_or(Error::InvalidArgument(
-                        "replicated batch size overflow".into(),
-                    ))?;
-        }
+        let (total_encoded, final_order, final_term) =
+            validate_replicated_batch(records, current_order, current_term)?;
 
         let _scratch = self.store().reserve_memory(total_encoded)?;
         let mut buf = vec![0u8; total_encoded];
+        let published = self.publish_replicated_batch(records, &mut buf)?;
+        self.project_replicated_batch(&published, project)?;
+
+        let last_seq = published
+            .last()
+            .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))?
+            .sequence();
+        self.visible[0].store(last_seq, Ordering::SeqCst);
+        self.term.store(final_term, Ordering::Release);
+        self.order.store(final_order, Ordering::Release);
+        Ok(published)
+    }
+
+    fn publish_replicated_batch(
+        &self,
+        records: &[ReplicatedRecord<'_>],
+        buf: &mut [u8],
+    ) -> Result<Vec<PublishedRecord>> {
+        let count = records.len();
         let mut slices: Vec<&mut [u8]> = Vec::with_capacity(count);
-        let mut rest = buf.as_mut_slice();
+        let mut rest = buf;
         for record in records {
             let encoded_len = REPLICATED_HEADER + record.mutation.len();
             let (slot, tail) = rest.split_at_mut(encoded_len);
@@ -117,20 +103,21 @@ impl ApprovalJournal {
             });
         }
 
-        let last_record = records.last().ok_or(Error::InvalidArgument(
-            "replicated approval batch size outside lane bound".into(),
-        ))?;
-        let final_order = last_record.order;
-        let final_term = last_record.term;
-        let shard = &self.lanes[0];
-        let published = shard
+        self.lanes[0]
             .publish_batch(&mut payloads, |_| self.healthy())
             .inspect_err(|error| {
                 if must_fence(error, WritePhase::Staged) {
                     self.fence();
                 }
-            })?;
+            })
+    }
 
+    fn project_replicated_batch(
+        &self,
+        published: &[PublishedRecord],
+        mut project: impl FnMut(usize, Payload<'_>, &Record, Decision<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let shard = &self.lanes[0];
         for (idx, record) in published.iter().enumerate() {
             let decision = Decision::decode(record).map_err(|error| {
                 self.fence();
@@ -157,14 +144,7 @@ impl ApprovalJournal {
                 )
             })?;
         }
-        let last_seq = published
-            .last()
-            .ok_or_else(|| Error::OutcomeUnknown("published approval batch empty".into()))?
-            .sequence();
-        self.visible[0].store(last_seq, Ordering::SeqCst);
-        self.term.store(final_term, Ordering::Release);
-        self.order.store(final_order, Ordering::Release);
-        Ok(published)
+        Ok(())
     }
 
     fn claim_lane_zero(&self) -> Result<(Lane<'_>, usize)> {
@@ -462,4 +442,49 @@ impl Lane<'_> {
         self.journal.order.store(final_order, Ordering::Release);
         Ok((self.index, published))
     }
+}
+
+fn validate_replicated_batch(
+    records: &[ReplicatedRecord<'_>],
+    current_order: u64,
+    current_term: u64,
+) -> Result<(usize, u64, u64)> {
+    let mut prev_term = current_term;
+    let mut total_encoded = 0usize;
+    for (idx, record) in records.iter().enumerate() {
+        let expected_order = current_order
+            .checked_add(1 + idx as u64)
+            .ok_or_else(|| Error::ResourceExhausted("Store approval order exhausted".into()))?;
+        if record.order != expected_order {
+            return Err(Error::Conflict(
+                "replicated approval batch does not continue local order".into(),
+            ));
+        }
+        if record.term == 0 || record.term < prev_term {
+            return Err(Error::Conflict(
+                "replicated approval batch term regressed".into(),
+            ));
+        }
+        prev_term = record.term;
+        if record.origin_incarnation == [0; 16] || record.origin_sequence == 0 {
+            return Err(Error::InvalidArgument(
+                "replicated approval origin identity must be nonzero".into(),
+            ));
+        }
+        let encoded_len = REPLICATED_HEADER
+            .checked_add(record.mutation.len())
+            .filter(|&len| len > REPLICATED_HEADER && len <= MAX_MUTATION_BYTES)
+            .ok_or(Error::InvalidArgument(
+                "replicated approval mutation outside proof size bound".into(),
+            ))?;
+        total_encoded = total_encoded
+            .checked_add(encoded_len)
+            .ok_or(Error::InvalidArgument(
+                "replicated batch size overflow".into(),
+            ))?;
+    }
+    let last_record = records.last().ok_or(Error::InvalidArgument(
+        "replicated approval batch size outside lane bound".into(),
+    ))?;
+    Ok((total_encoded, last_record.order, last_record.term))
 }

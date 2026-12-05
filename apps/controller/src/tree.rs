@@ -116,13 +116,45 @@ pub(crate) fn handle_liveness_delta(
         .map(|rec| (rec.node_id.as_str(), rec.as_ref()))
         .collect();
 
+    let (accepted_alive, recover_to_active) =
+        record_alive_reports(consensus, &by_node, &req, now_ms);
+    let mut transitions_committed = 0usize;
+
+    match recover_degraded_nodes(consensus, &req.reporter_node_id, recover_to_active, now_ms) {
+        Ok(n) => transitions_committed += n,
+        Err(resp) => return resp,
+    }
+    match isolate_degraded_reports(consensus, &by_node, &req) {
+        Ok(n) => transitions_committed += n,
+        Err(resp) => return resp,
+    }
+    match advance_epoch_for_dead_nodes(consensus, &by_node, &req, now_ms) {
+        Ok(n) => transitions_committed += n,
+        Err(resp) => return resp,
+    }
+
+    let meta = store.raft_meta();
+    ok_json(&LivenessDeltaReply {
+        revision: meta.revision,
+        epoch: meta.cluster_epoch.max(1),
+        accepted_alive,
+        transitions_committed,
+    })
+}
+
+fn record_alive_reports(
+    consensus: &ConsensusEngine,
+    by_node: &BTreeMap<&str, &AgentRecord>,
+    req: &AggregatedLivenessReport,
+    now_ms: u64,
+) -> (usize, Vec<(ReplicaId, NodeState)>) {
     // Refresh reporter & alive nodes purely in RAM (0 Raft commits, 0 revision bumps).
-    let mut accepted_alive = 0usize;
     if let Some(reporter) = by_node.get(req.reporter_node_id.as_str()) {
         consensus
             .ephemeral()
             .record_alive(reporter.replica_id, &reporter.node_id, now_ms);
     }
+    let mut accepted_alive = 0usize;
     let mut recover_to_active = Vec::new();
     for node_id in &req.alive_nodes {
         if let Some(agent) = by_node.get(node_id.as_str()) {
@@ -135,37 +167,44 @@ pub(crate) fn handle_liveness_delta(
             }
         }
     }
+    (accepted_alive, recover_to_active)
+}
 
-    let mut transitions_committed = 0usize;
-
-    // Recover previously Degraded nodes that are now reported Alive.
-    if !recover_to_active.is_empty() {
-        let count = recover_to_active.len();
-        let audit = AuditInput {
-            timestamp_ms: now_ms,
-            actor: req.reporter_node_id.clone(),
-            actor_role: PeerRole::Agent,
-            action: "liveness_recover_active".into(),
-            target: req.reporter_node_id.clone(),
-            confirmation_digest: None,
-            outcome: "ok".into(),
-            detail: format!("recovered {count} degraded node(s) to active"),
-        };
-        match consensus.propose(ControllerCommand::SetAgentsState {
+fn recover_degraded_nodes(
+    consensus: &ConsensusEngine,
+    reporter_node_id: &str,
+    recover_to_active: Vec<(ReplicaId, NodeState)>,
+    now_ms: u64,
+) -> std::result::Result<usize, ControllerHttpResponse> {
+    if recover_to_active.is_empty() {
+        return Ok(0);
+    }
+    let count = recover_to_active.len();
+    let audit = AuditInput {
+        timestamp_ms: now_ms,
+        actor: reporter_node_id.to_owned(),
+        actor_role: PeerRole::Agent,
+        action: "liveness_recover_active".into(),
+        target: reporter_node_id.to_owned(),
+        confirmation_digest: None,
+        outcome: "ok".into(),
+        detail: format!("recovered {count} degraded node(s) to active"),
+    };
+    let outcome = consensus
+        .propose(ControllerCommand::SetAgentsState {
             updates: recover_to_active,
             audit: Some(Box::new(audit)),
-        }) {
-            Ok(outcome) => {
-                if let Err(err) = outcome.into_result() {
-                    return error_response(err);
-                }
-                transitions_committed += count;
-            }
-            Err(err) => return propose_error_response(err),
-        }
-    }
+        })
+        .map_err(propose_error_response)?;
+    outcome.into_result().map_err(error_response)?;
+    Ok(count)
+}
 
-    // Evaluate genuine Active -> Degraded reports through Hard Cascading Isolation Brake.
+fn isolate_degraded_reports(
+    consensus: &ConsensusEngine,
+    by_node: &BTreeMap<&str, &AgentRecord>,
+    req: &AggregatedLivenessReport,
+) -> std::result::Result<usize, ControllerHttpResponse> {
     let degraded_candidates: Vec<ReplicaId> = req
         .degraded_nodes
         .iter()
@@ -173,72 +212,66 @@ pub(crate) fn handle_liveness_delta(
         .filter(|agent| agent.node_state == NodeState::Active)
         .map(|agent| agent.replica_id)
         .collect();
-    if !degraded_candidates.is_empty() {
-        match autopilot::isolate_gray_failure_candidates(
-            consensus,
-            &degraded_candidates,
-            &format!(
-                "tree liveness-delta degraded report from {}",
-                req.reporter_node_id
-            ),
-        ) {
-            Ok(decision) => {
-                transitions_committed += decision.allowed.len();
-            }
-            Err(err) => return error_response(err),
-        }
+    if degraded_candidates.is_empty() {
+        return Ok(0);
     }
+    let decision = autopilot::isolate_gray_failure_candidates(
+        consensus,
+        &degraded_candidates,
+        &format!(
+            "tree liveness-delta degraded report from {}",
+            req.reporter_node_id
+        ),
+    )
+    .map_err(error_response)?;
+    Ok(decision.allowed.len())
+}
 
-    // Evaluate genuine Alive -> Dead reports via 1-commit AdvanceClusterEpoch (skipping during leader_grace_window).
-    if !consensus.ephemeral().in_leader_grace_window() {
-        let mut dead_replicas: Vec<ReplicaId> = req
-            .dead_nodes
-            .iter()
-            .filter_map(|node_id| by_node.get(node_id.as_str()))
-            .filter(|agent| !matches!(agent.node_state, NodeState::Fenced | NodeState::Maintenance))
-            .map(|agent| agent.replica_id)
-            .collect();
-        dead_replicas.sort();
-        dead_replicas.dedup();
-        if !dead_replicas.is_empty() {
-            let dead_count = dead_replicas.len();
-            let audit = AuditInput {
-                timestamp_ms: now_ms,
-                actor: req.reporter_node_id.clone(),
-                actor_role: PeerRole::Agent,
-                action: "cluster_epoch_advance".into(),
-                target: format!("failed_agents={dead_count}"),
-                confirmation_digest: None,
-                outcome: "ok".into(),
-                detail: format!(
-                    "tree liveness-delta dead report from {} ({dead_count} node(s))",
-                    req.reporter_node_id
-                ),
-            };
-            match consensus.propose(ControllerCommand::AdvanceClusterEpoch(Box::new(
-                AdvanceClusterEpochCmd {
-                    failed_agents: dead_replicas,
-                    reason: format!("tree liveness-delta from {}", req.reporter_node_id),
-                    now_ms,
-                    audit,
-                },
-            ))) {
-                Ok(outcome) => {
-                    if let Err(err) = outcome.into_result() {
-                        return error_response(err);
-                    }
-                    transitions_committed += dead_count;
-                }
-                Err(err) => return propose_error_response(err),
-            }
-        }
+fn advance_epoch_for_dead_nodes(
+    consensus: &ConsensusEngine,
+    by_node: &BTreeMap<&str, &AgentRecord>,
+    req: &AggregatedLivenessReport,
+    now_ms: u64,
+) -> std::result::Result<usize, ControllerHttpResponse> {
+    if consensus.ephemeral().in_leader_grace_window() {
+        return Ok(0);
     }
-
-    let meta = store.raft_meta();
-    ok_json(&LivenessDeltaReply {
-        revision: meta.revision,
-        epoch: meta.cluster_epoch.max(1),
-        accepted_alive,
-        transitions_committed,
-    })
+    let mut dead_replicas: Vec<ReplicaId> = req
+        .dead_nodes
+        .iter()
+        .filter_map(|node_id| by_node.get(node_id.as_str()))
+        .filter(|agent| !matches!(agent.node_state, NodeState::Fenced | NodeState::Maintenance))
+        .map(|agent| agent.replica_id)
+        .collect();
+    dead_replicas.sort();
+    dead_replicas.dedup();
+    if dead_replicas.is_empty() {
+        return Ok(0);
+    }
+    let dead_count = dead_replicas.len();
+    let audit = AuditInput {
+        timestamp_ms: now_ms,
+        actor: req.reporter_node_id.clone(),
+        actor_role: PeerRole::Agent,
+        action: "cluster_epoch_advance".into(),
+        target: format!("failed_agents={dead_count}"),
+        confirmation_digest: None,
+        outcome: "ok".into(),
+        detail: format!(
+            "tree liveness-delta dead report from {} ({dead_count} node(s))",
+            req.reporter_node_id
+        ),
+    };
+    let outcome = consensus
+        .propose(ControllerCommand::AdvanceClusterEpoch(Box::new(
+            AdvanceClusterEpochCmd {
+                failed_agents: dead_replicas,
+                reason: format!("tree liveness-delta from {}", req.reporter_node_id),
+                now_ms,
+                audit,
+            },
+        )))
+        .map_err(propose_error_response)?;
+    outcome.into_result().map_err(error_response)?;
+    Ok(dead_count)
 }

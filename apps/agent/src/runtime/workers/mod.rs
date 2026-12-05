@@ -1,8 +1,10 @@
 mod control_sync;
+mod controller_bootstrap;
 
-use self::control_sync::{
-    ControlSyncInit, ControlSyncLoopContext, ControlSyncMailbox, LiveControlSyncBackend,
-    control_sync_loop, sync_placement_policy, sync_runtime_limits,
+use self::control_sync::ControlSyncMailbox;
+use self::controller_bootstrap::{
+    perform_initial_controller_sync, spawn_control_sync_and_heartbeat_workers,
+    spawn_epoch_and_lifecycle_workers,
 };
 use super::{
     admin::AgentAdminService,
@@ -15,17 +17,12 @@ use super::{
 use crate::{
     AgentConfig,
     catalog::Catalog,
-    lifecycle::{
-        AgentIlmRuntime, AgentSnapshotRuntime, ReplicationCluster, ilm_worker_loop,
-        snapshot_worker_loop,
-    },
+    lifecycle::{AgentIlmRuntime, AgentSnapshotRuntime, ReplicationCluster},
 };
 use contracts::{
     agent::{AgentAdmin, MaintenanceKind, NodeState, OnlineGcRequest},
     containers::{Directory, Kind as ContainerKind},
-    controller::{
-        ControlDomainRevisions, DiscoverRequest, HeartbeatReply, WatchTopologyDeltaRequest,
-    },
+    controller::{HeartbeatReply, WatchTopologyDeltaRequest},
 };
 use gateway_kit::{ShutdownSignal, TaskSupervisor};
 use model::{DatasetId, Result};
@@ -326,146 +323,8 @@ pub(super) struct ControllerLoopContext<'a> {
 }
 
 pub(super) fn spawn_controller_loops(ctx: ControllerLoopContext<'_>) -> Result<()> {
-    let hb_admin = ctx.admin.clone();
-    let hb_tree = ctx.tree_state.clone();
-    let hb_quota = ctx.quota.clone();
-    let hb_shield = ctx.shield.clone();
     let interval = Duration::from_millis(ctx.config.network.heartbeat_interval_ms);
-
-    let (initial_topology_synced, initial_discover_revision) =
-        match ctx.controller.discover(&DiscoverRequest {
-            since_revision: 0,
-            wait_timeout_ms: 0,
-        }) {
-            Ok(reply) => {
-                hb_tree.sync_from_agents(&reply.agents);
-                (true, reply.revision)
-            }
-            Err(_) => (false, 0),
-        };
-    let initial_revs = if let Ok(status) = hb_admin.status() {
-        let req = hb_admin.build_heartbeat_request(status);
-        match ctx.controller.heartbeat(&req) {
-            Ok(reply) => {
-                if let Some(desired) = reply.desired_state {
-                    hb_admin.sync_desired_state(desired);
-                }
-                reply.domain_revisions
-            }
-            Err(_) => ControlDomainRevisions::default(),
-        }
-    } else {
-        ControlDomainRevisions::default()
-    };
-    let initial_quota_synced = hb_quota.sync_from_controller(&ctx.controller);
-    let initial_shield_synced = hb_shield.sync_from_controller(&ctx.controller);
-    let initial_policy_synced = sync_placement_policy(&ctx.controller, &hb_admin);
-    let initial_limits_synced = sync_runtime_limits(&ctx.controller, &hb_admin);
-    let _ = ctx.ilm.sync_from_controller(&ctx.controller);
-    let _ = ctx.snapshot_scheduler.sync_from_controller(&ctx.controller);
-
-    let epoch_ctrl = ctx.controller.clone();
-    let epoch_admin = ctx.admin.clone();
-    let epoch_tree = ctx.tree_state.clone();
-    let epoch_repl = ctx.replication.clone();
-    ctx.workers.spawn("gamja-agent-epoch", move |signal| {
-        epoch_watch_loop(epoch_ctrl, epoch_admin, epoch_tree, epoch_repl, signal);
-        Ok(())
-    })?;
-    if ctx.config.lifecycle.ilm_interval_secs > 0 {
-        let ilm_ctrl = ctx.controller.clone();
-        let ilm_rt = ctx.ilm.clone();
-        let ilm_interval = Duration::from_secs(ctx.config.lifecycle.ilm_interval_secs);
-        ctx.workers.spawn("gamja-ilm-worker", move |signal| {
-            ilm_worker_loop(ilm_ctrl, ilm_rt, ilm_interval, signal);
-            Ok(())
-        })?;
-    }
-    if ctx.config.lifecycle.snapshot_interval_secs > 0 {
-        let snap_ctrl = ctx.controller.clone();
-        let snap_rt = ctx.snapshot_scheduler.clone();
-        let snap_interval = Duration::from_secs(ctx.config.lifecycle.snapshot_interval_secs);
-        ctx.workers.spawn("gamja-snapshot-worker", move |signal| {
-            snapshot_worker_loop(snap_ctrl, snap_rt, snap_interval, signal);
-            Ok(())
-        })?;
-    }
-
-    let sync_init = ControlSyncInit {
-        topology: initial_topology_synced,
-        limits: initial_limits_synced,
-        policy: initial_policy_synced,
-        quota: initial_quota_synced,
-        shield: initial_shield_synced,
-    };
-    let initial_applied = ControlDomainRevisions {
-        topology: if initial_topology_synced {
-            initial_revs.topology
-        } else {
-            0
-        },
-        limits: if initial_limits_synced {
-            initial_revs.limits
-        } else {
-            0
-        },
-        policy: if initial_policy_synced {
-            initial_revs.policy
-        } else {
-            0
-        },
-        quota: if initial_quota_synced {
-            initial_revs.quota
-        } else {
-            0
-        },
-        shield: if initial_shield_synced {
-            initial_revs.shield
-        } else {
-            0
-        },
-        hooks: 0,
-    };
-    let mailbox = Arc::new(ControlSyncMailbox::new(initial_revs, sync_init));
-    let sync_signal = ShutdownSignal::new();
-
-    let sync_ctx = ControlSyncLoopContext {
-        backend: LiveControlSyncBackend {
-            controller: ctx.controller.clone(),
-            admin: hb_admin.clone(),
-            tree_state: hb_tree.clone(),
-            quota: hb_quota,
-            shield: hb_shield,
-            last_discover_revision: initial_discover_revision,
-        },
-        mailbox: Arc::clone(&mailbox),
-        initial_applied,
-        retry_interval: interval,
-        fallback_interval: interval.max(Duration::from_secs(5)),
-    };
-    ctx.workers.spawn_with_signal(
-        "gamja-agent-ctrl-sync",
-        sync_signal.clone(),
-        move |signal| {
-            control_sync_loop(sync_ctx, signal);
-            Ok(())
-        },
-    )?;
-
-    let hb_ctx = HeartbeatLoopContext {
-        client: LiveHeartbeatClient {
-            controller: ctx.controller,
-            admin: hb_admin,
-            tree_state: hb_tree,
-        },
-        mailbox,
-        sync_signal,
-        interval,
-    };
-    ctx.workers
-        .spawn_with_signal("gamja-agent-hb", ctx.heartbeat_wake, move |signal| {
-            heartbeat_loop(hb_ctx, signal);
-            Ok(())
-        })?;
-    Ok(())
+    let initial = perform_initial_controller_sync(&ctx);
+    spawn_epoch_and_lifecycle_workers(&ctx)?;
+    spawn_control_sync_and_heartbeat_workers(ctx, initial, interval)
 }
