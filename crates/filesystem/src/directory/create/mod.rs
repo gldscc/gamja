@@ -27,7 +27,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         if kind != FileKind::File && attributes.size.unwrap_or(0) != 0 {
             return Err(Error::Invalid);
         }
-        let _namespace = self.locks.namespace.lock().map_err(|_| Error::Resource)?;
+        let _dir = self.locks.lock_directory_exclusive(parent)?;
         let tx = self.begin_write()?;
         let mut parent_node = directory(&tx, parent)?;
         if let Some((inode, _)) = entry(&tx, parent, name)? {

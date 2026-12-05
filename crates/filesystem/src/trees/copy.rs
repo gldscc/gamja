@@ -92,7 +92,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let target = edit.target.name;
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
             let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
-            let _ns = self.locks.namespace.lock().map_err(|_| Error::Resource)?;
+            let _ns = self.locks.lock_namespace_exclusive()?;
             let tx = self.begin_write()?;
             if epoch_in(&tx)? != edit.epoch {
                 return Err(Error::Conflict);
@@ -325,7 +325,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         let target = edit.target.name;
         self.with_cow_barrier(crate::CowBarrierScope::Dataset, || {
             let _recovery = self.locks.recovery.read().map_err(|_| Error::Resource)?;
-            let _ns = self.locks.namespace.lock().map_err(|_| Error::Resource)?;
+            let _ns = self.locks.lock_namespace_exclusive()?;
             let tx = self.begin_write()?;
             if epoch_in(&tx)? != edit.epoch || cancel.load(Ordering::Acquire) {
                 return Err(Error::Conflict);
