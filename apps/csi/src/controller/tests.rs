@@ -7,7 +7,6 @@ use super::{
     rpc::MIN_VOLUME,
 };
 use crate::{
-    blocking::Serial,
     config::{self, Route, STRIPE_BYTES},
     csi,
 };
@@ -375,9 +374,7 @@ async fn durable_attach_retry_fences_an_interrupted_writer_on_both_pools()
             Some(cli),
             false,
         )?;
-        Ok::<_, model::Error>(Controller {
-            operations: Serial::new(ctrl),
-        })
+        Ok::<_, model::Error>(Controller::from_control(ctrl))
     };
 
     let cap = csi::VolumeCapability {
@@ -958,5 +955,294 @@ fn lane_publication_replays_both_owner_boundaries_with_the_same_writer() -> mode
     ctrl.complete_lane(resumed.clone())?;
     ctrl.complete_lane(resumed)?;
     assert_eq!(ctrl.publish(&vid, node).unwrap(), published);
+    Ok(())
+}
+
+fn block_capability() -> csi::VolumeCapability {
+    csi::VolumeCapability {
+        access_type: Some(csi::volume_capability::AccessType::Block(
+            csi::volume_capability::BlockVolume {},
+        )),
+        access_mode: Some(csi::volume_capability::AccessMode {
+            mode: csi::volume_capability::access_mode::Mode::SingleNodeWriter as i32,
+        }),
+    }
+}
+
+fn create_request(name: &str) -> Request<csi::CreateVolumeRequest> {
+    Request::new(csi::CreateVolumeRequest {
+        name: name.into(),
+        volume_capabilities: vec![block_capability()],
+        ..Default::default()
+    })
+}
+
+struct GatedCreateAdmin {
+    owner: Arc<NativeBlockShard>,
+    on_create: Arc<dyn Fn(VolumeId) + Send + Sync>,
+}
+
+impl BlockAdmin for GatedCreateAdmin {
+    fn shard(&self) -> ShardId {
+        self.owner.shard()
+    }
+    fn pool_id(&self) -> [u8; 16] {
+        self.owner.pool_id()
+    }
+    fn create(&self, v: VolumeId, e: OwnerEpoch, b: u64) -> model::Result<()> {
+        (self.on_create)(v);
+        self.owner.create(v, e, b)
+    }
+    fn grant(&self, v: VolumeId, e: OwnerEpoch, g: Grant) -> model::Result<()> {
+        self.owner.grant(v, e, g)
+    }
+    fn revoke(&self, v: VolumeId, e: OwnerEpoch, g: Grant) -> model::Result<()> {
+        self.owner.revoke(v, e, g)
+    }
+    fn delete(&self, v: VolumeId, e: OwnerEpoch) -> model::Result<()> {
+        self.owner.delete(v, e)
+    }
+}
+
+#[tokio::test]
+async fn concurrent_create_volume_overlaps_distinct_volumes_and_rejects_same_volume()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let a = open_owner(&dir, "pool-a", 1, 16 << 20)?;
+    let b = open_owner(&dir, "pool-b", 2, 16 << 20)?;
+    let cluster = [11; 16];
+    let state = dir.path().join("concurrent.img");
+
+    let active = Arc::new(AtomicUsize::new(0));
+    let peak = Arc::new(AtomicUsize::new(0));
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+
+    // Only shard 1 gates so each CreateVolume hits the barrier once.
+    let active_hook = active.clone();
+    let peak_hook = peak.clone();
+    let barrier_hook = barrier.clone();
+    let entered_hook = entered_tx.clone();
+    let release_hook = release_rx.clone();
+    let gated_a: Arc<dyn BlockAdmin> = Arc::new(GatedCreateAdmin {
+        owner: a.clone(),
+        on_create: Arc::new(move |_| {
+            let now = active_hook.fetch_add(1, Ordering::AcqRel) + 1;
+            peak_hook.fetch_max(now, Ordering::AcqRel);
+            let is_first = entered_hook.lock().unwrap().take().is_some_and(|tx| {
+                let _ = tx.send(());
+                true
+            });
+            barrier_hook.wait();
+            if is_first {
+                release_hook.lock().unwrap().recv().unwrap();
+            }
+            active_hook.fetch_sub(1, Ordering::AcqRel);
+        }),
+    });
+
+    let ctrl = Control::new(
+        Ledger::open(&state, &cluster)?,
+        cluster,
+        mk_targets(
+            MIN_VOLUME * 4,
+            [
+                (mk_route(&a, 1, 9501), gated_a),
+                (mk_route(&b, 1, 9502), b.clone() as Arc<dyn BlockAdmin>),
+            ],
+        ),
+        None,
+        None,
+        false,
+    )?;
+    let controller = Arc::new(Controller::from_control(ctrl));
+
+    let c1 = controller.clone();
+    let task_a = tokio::spawn(async move { c1.create_volume(create_request("vol-a")).await });
+    entered_rx.await?;
+
+    // Same volume (both CreateVolume and DeleteVolume) must be rejected while in-flight.
+    let dup_create = controller.create_volume(create_request("vol-a")).await;
+    assert_eq!(dup_create.unwrap_err().code(), tonic::Code::Aborted);
+    let vol_a_id = controller.control.volume_id("vol-a");
+    let concurrent_delete = controller
+        .delete_volume(Request::new(csi::DeleteVolumeRequest {
+            volume_id: vol_a_id.clone(),
+            ..Default::default()
+        }))
+        .await;
+    assert_eq!(concurrent_delete.unwrap_err().code(), tonic::Code::Aborted);
+
+    // Unrelated Volume B must enter BlockAdmin::create concurrently and release the 2-party barrier.
+    let c2 = controller.clone();
+    let task_b = tokio::spawn(async move { c2.create_volume(create_request("vol-b")).await });
+    let id_b = task_b.await??.into_inner().volume.unwrap().volume_id;
+    release_tx.send(())?;
+    let id_a = task_a.await??.into_inner().volume.unwrap().volume_id;
+
+    assert_eq!(id_a, vol_a_id);
+    assert_ne!(id_a, id_b);
+    assert_eq!(peak.load(Ordering::Acquire), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrent_create_volume_enforces_capacity_budget_atomically()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let a = open_owner(&dir, "cap-a", 1, 16 << 20)?;
+    let b = open_owner(&dir, "cap-b", 2, 16 << 20)?;
+    let cluster = [12; 16];
+    let state = dir.path().join("capacity.img");
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+
+    let entered_hook = entered_tx.clone();
+    let release_hook = release_rx.clone();
+    let slow_a: Arc<dyn BlockAdmin> = Arc::new(GatedCreateAdmin {
+        owner: a.clone(),
+        on_create: Arc::new(move |_| {
+            if let Some(tx) = entered_hook.lock().unwrap().take() {
+                let _ = tx.send(());
+                release_hook.lock().unwrap().recv().unwrap();
+            }
+        }),
+    });
+
+    // Pool capacity fits exactly ONE MIN_VOLUME across the two owners.
+    let ctrl = Control::new(
+        Ledger::open(&state, &cluster)?,
+        cluster,
+        mk_targets(
+            MIN_VOLUME / 2,
+            [
+                (mk_route(&a, 1, 9511), slow_a),
+                (mk_route(&b, 1, 9512), b.clone() as Arc<dyn BlockAdmin>),
+            ],
+        ),
+        None,
+        None,
+        false,
+    )?;
+    let controller = Arc::new(Controller::from_control(ctrl));
+
+    let c1 = controller.clone();
+    let task_a = tokio::spawn(async move { c1.create_volume(create_request("cap-a")).await });
+    entered_rx.await?;
+
+    // Volume A has reserved capacity atomically before releasing the ledger lock;
+    // Volume B runs concurrently on the KeyedGate and must observe ResourceExhausted.
+    let second = controller.create_volume(create_request("cap-b")).await;
+    assert_eq!(second.unwrap_err().code(), tonic::Code::ResourceExhausted);
+
+    release_tx.send(())?;
+    task_a.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_create_volume_keeps_per_volume_gate_until_blocking_io_completes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let a = open_owner(&dir, "cancel-a", 1, 16 << 20)?;
+    let b = open_owner(&dir, "cancel-b", 2, 16 << 20)?;
+    let cluster = [13; 16];
+    let state = dir.path().join("cancel.img");
+
+    let target_vol_id = {
+        let mut body = cluster.to_vec();
+        body.extend_from_slice(b"cancel-a");
+        let hash = model::ChunkId::from_bytes(&body);
+        let mut prefix = [0u8; 16];
+        prefix.copy_from_slice(&hash.0[..16]);
+        VolumeId(prefix)
+    };
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+    let finished_tx = Arc::new(Mutex::new(Some(finished_tx)));
+
+    let entered_hook = entered_tx.clone();
+    let release_hook = release_rx.clone();
+    let finished_hook = finished_tx.clone();
+    let gated_a: Arc<dyn BlockAdmin> = Arc::new(GatedCreateAdmin {
+        owner: a.clone(),
+        on_create: Arc::new(move |vol| {
+            if vol == target_vol_id
+                && let Some(tx) = entered_hook.lock().unwrap().take()
+            {
+                let _ = tx.send(());
+                release_hook.lock().unwrap().recv().unwrap();
+                if let Some(done) = finished_hook.lock().unwrap().take() {
+                    let _ = done.send(());
+                }
+            }
+        }),
+    });
+
+    let ctrl = Control::new(
+        Ledger::open(&state, &cluster)?,
+        cluster,
+        mk_targets(
+            MIN_VOLUME * 4,
+            [
+                (mk_route(&a, 1, 9521), gated_a),
+                (mk_route(&b, 1, 9522), b.clone() as Arc<dyn BlockAdmin>),
+            ],
+        ),
+        None,
+        None,
+        false,
+    )?;
+    let controller = Arc::new(Controller::from_control(ctrl));
+
+    let c1 = controller.clone();
+    let caller = tokio::spawn(async move { c1.create_volume(create_request("cancel-a")).await });
+    entered_rx.await?;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+
+    // Cancelled client RPC must still keep cancel-a gated until blocking create finishes.
+    let retry_while_busy = controller.create_volume(create_request("cancel-a")).await;
+    assert_eq!(retry_while_busy.unwrap_err().code(), tonic::Code::Aborted);
+
+    // Unrelated Volume B succeeds concurrently while cancel-a is still finishing.
+    let other_id = controller
+        .create_volume(create_request("cancel-b"))
+        .await?
+        .into_inner()
+        .volume
+        .unwrap()
+        .volume_id;
+    assert_ne!(other_id, config::hex(target_vol_id.0));
+
+    release_tx.send(())?;
+    finished_rx.await?;
+
+    // Once the cancelled blocking operation drains, idempotent retry succeeds.
+    loop {
+        match controller.create_volume(create_request("cancel-a")).await {
+            Ok(resp) => {
+                assert_eq!(
+                    resp.into_inner().volume.unwrap().volume_id,
+                    config::hex(target_vol_id.0)
+                );
+                break;
+            }
+            Err(status) if status.code() == tonic::Code::Aborted => {
+                tokio::task::yield_now().await;
+            }
+            Err(status) => return Err(status.into()),
+        }
+    }
     Ok(())
 }

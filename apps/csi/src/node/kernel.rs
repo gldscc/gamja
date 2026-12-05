@@ -16,6 +16,127 @@ const MAX_IO_BYTES: u32 = 128 * 1024;
 
 pub(super) struct Device {
     path: PathBuf,
+    rdev: u64,
+}
+
+pub(super) struct RebindGrants<'a> {
+    pub previous: &'a PublishGrant,
+    pub next: &'a PublishGrant,
+    pub lane: Option<usize>,
+}
+
+pub(super) trait KernelBackend: Send + Sync {
+    fn open(
+        &self,
+        root: &Path,
+        volume: VolumeId,
+        grant: &PublishGrant,
+        writer: [u8; 16],
+        credentials: &Credentials,
+    ) -> io::Result<Device>;
+
+    fn adopt(
+        &self,
+        root: &Path,
+        volume: VolumeId,
+        grant: &PublishGrant,
+        writer: [u8; 16],
+        rdev: u64,
+    ) -> io::Result<Option<Device>>;
+
+    fn detach(
+        &self,
+        root: &Path,
+        volume: VolumeId,
+        grant: &PublishGrant,
+        writer: [u8; 16],
+    ) -> io::Result<()>;
+
+    fn queue(
+        &self,
+        action: &str,
+        root: &Path,
+        volume: VolumeId,
+        grant: &PublishGrant,
+        writer: [u8; 16],
+        lane: Option<usize>,
+    ) -> io::Result<()>;
+
+    fn rebind(
+        &self,
+        root: &Path,
+        volume: VolumeId,
+        writer: [u8; 16],
+        credentials: &Credentials,
+        grants: RebindGrants<'_>,
+    ) -> io::Result<()>;
+}
+
+pub(super) struct HostKernel;
+
+impl KernelBackend for HostKernel {
+    fn open(
+        &self,
+        root: &Path,
+        volume: VolumeId,
+        grant: &PublishGrant,
+        writer: [u8; 16],
+        credentials: &Credentials,
+    ) -> io::Result<Device> {
+        Device::open(root, volume, grant, writer, credentials)
+    }
+
+    fn adopt(
+        &self,
+        root: &Path,
+        volume: VolumeId,
+        grant: &PublishGrant,
+        writer: [u8; 16],
+        rdev: u64,
+    ) -> io::Result<Option<Device>> {
+        Device::adopt(root, volume, grant, writer, rdev)
+    }
+
+    fn detach(
+        &self,
+        root: &Path,
+        volume: VolumeId,
+        grant: &PublishGrant,
+        writer: [u8; 16],
+    ) -> io::Result<()> {
+        detach(root, volume, grant, writer)
+    }
+
+    fn queue(
+        &self,
+        action: &str,
+        root: &Path,
+        volume: VolumeId,
+        grant: &PublishGrant,
+        writer: [u8; 16],
+        lane: Option<usize>,
+    ) -> io::Result<()> {
+        queue(action, root, volume, grant, writer, lane)
+    }
+
+    fn rebind(
+        &self,
+        root: &Path,
+        volume: VolumeId,
+        writer: [u8; 16],
+        credentials: &Credentials,
+        grants: RebindGrants<'_>,
+    ) -> io::Result<()> {
+        rebind(
+            root,
+            volume,
+            grants.previous,
+            grants.next,
+            writer,
+            credentials,
+            grants.lane,
+        )
+    }
 }
 
 pub(super) fn configure() -> io::Result<()> {
@@ -61,7 +182,7 @@ fn helper_error(operation: &str, output: &Output) -> io::Error {
 const DEVICE_READY_BACKOFF: ExponentialBackoff = ExponentialBackoff::from_millis(2, 20);
 
 fn sleep_device_ready(delay: Duration) {
-    // Runs inside `Serial::run`'s `spawn_blocking` pool; wrap in `block_in_place`
+    // Runs inside `KeyedGate::run`'s `spawn_blocking` pool; wrap in `block_in_place`
     // if ever invoked on a multi-thread Tokio worker so async tasks never stall.
     let do_sleep = || {
         // Blocking device-ready poll backoff inside spawn_blocking/block_in_place.
@@ -99,19 +220,22 @@ where
     }
 }
 
+fn device_path_from_output(operation: &str, output: Output) -> io::Result<PathBuf> {
+    if !output.status.success() {
+        return Err(helper_error(operation, &output));
+    }
+    let minor = std::str::from_utf8(&output.stdout)
+        .ok()
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .filter(|minor| *minor < super::MAX_VOLUMES as u32)
+        .ok_or_else(|| io::Error::other("invalid kernel Block minor"))?;
+    Ok(PathBuf::from(format!("/dev/gamja{minor}")))
+}
+
 impl Device {
-    fn from_output(operation: &str, output: Output) -> io::Result<Self> {
-        if !output.status.success() {
-            return Err(helper_error(operation, &output));
-        }
-        let minor = std::str::from_utf8(&output.stdout)
-            .ok()
-            .and_then(|text| text.trim().parse::<u32>().ok())
-            .filter(|minor| *minor < super::MAX_VOLUMES as u32)
-            .ok_or_else(|| io::Error::other("invalid kernel Block minor"))?;
-        Ok(Self {
-            path: PathBuf::from(format!("/dev/gamja{minor}")),
-        })
+    #[cfg(test)]
+    pub(super) fn for_test(path: PathBuf, rdev: u64) -> Self {
+        Self { path, rdev }
     }
 
     pub(super) fn open(
@@ -133,12 +257,19 @@ impl Device {
                 &credentials.key,
             ])
             .output()?;
-        let device = Self::from_output("open", output)?;
+        let path = device_path_from_output("open", output)?;
         let deadline = Instant::now() + Duration::from_secs(3);
+        let mut rdev = 0;
         wait_for_device_ready_with(deadline, || {
-            fs::metadata(&device.path).map(|metadata| metadata.file_type().is_block_device())
+            let metadata = fs::metadata(&path)?;
+            if metadata.file_type().is_block_device() {
+                rdev = metadata.rdev();
+                Ok(true)
+            } else {
+                Ok(false)
+            }
         })?;
-        Ok(device)
+        Ok(Self { path, rdev })
     }
 
     pub(super) fn adopt(
@@ -153,18 +284,22 @@ impl Device {
         if output.status.code() == Some(3) {
             return Ok(None);
         }
-        let device = Self::from_output("find", output)?;
-        let metadata = fs::metadata(&device.path)?;
+        let path = device_path_from_output("find", output)?;
+        let metadata = fs::metadata(&path)?;
         if !metadata.file_type().is_block_device() || metadata.rdev() != rdev {
             return Err(io::Error::other(
                 "kernel Block grant does not own the staged block device",
             ));
         }
-        Ok(Some(device))
+        Ok(Some(Self { path, rdev }))
     }
 
     pub(super) fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub(super) fn rdev(&self) -> u64 {
+        self.rdev
     }
 }
 

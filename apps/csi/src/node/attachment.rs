@@ -5,13 +5,55 @@ use super::{
 };
 use crate::{config, protocol::PublishGrant};
 use contracts::block::VolumeId;
+use parking_lot::Mutex;
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io,
-    os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
 };
 use tonic::Status;
+
+struct DeviceReservation<'a> {
+    devices: &'a Mutex<BTreeMap<String, Option<kernel::Device>>>,
+    volume_id: Option<String>,
+}
+
+impl<'a> DeviceReservation<'a> {
+    fn reserve(
+        devices: &'a Mutex<BTreeMap<String, Option<kernel::Device>>>,
+        volume_id: String,
+    ) -> Result<Self, Status> {
+        let mut map = devices.lock();
+        if !map.contains_key(&volume_id) && map.len() >= MAX_VOLUMES {
+            return Err(Status::resource_exhausted(
+                "worker Block device budget reached",
+            ));
+        }
+        map.insert(volume_id.clone(), None);
+        Ok(Self {
+            devices,
+            volume_id: Some(volume_id),
+        })
+    }
+
+    fn commit(mut self, device: kernel::Device) {
+        if let Some(volume_id) = self.volume_id.take() {
+            self.devices.lock().insert(volume_id, Some(device));
+        }
+    }
+}
+
+impl Drop for DeviceReservation<'_> {
+    fn drop(&mut self) {
+        if let Some(volume_id) = self.volume_id.take() {
+            let mut map = self.devices.lock();
+            if matches!(map.get(&volume_id), Some(None)) {
+                map.remove(&volume_id);
+            }
+        }
+    }
+}
 
 impl State {
     pub(super) fn record(&self, id: &str) -> Result<PathBuf, Status> {
@@ -19,12 +61,7 @@ impl State {
         Ok(self.directory.join(format!("{id}.json")))
     }
 
-    pub(super) fn stage(
-        &mut self,
-        id: String,
-        path: &str,
-        grant: PublishGrant,
-    ) -> Result<(), Status> {
+    pub(super) fn stage(&self, id: String, path: &str, grant: PublishGrant) -> Result<(), Status> {
         let stage = target::resolve(&self.kubelet, path)?;
         let path = self.record(&id)?;
         let volume = VolumeId(
@@ -40,16 +77,18 @@ impl State {
                     "a different generation is still staged",
                 ));
             }
-            if let Some(device) = kernel::Device::adopt(
-                &self.directory,
-                volume,
-                &grant,
-                record.kernel_writer,
-                record.device,
-            )
-            .map_err(status)?
+            if let Some(device) = self
+                .kernel
+                .adopt(
+                    &self.directory,
+                    volume,
+                    &grant,
+                    record.kernel_writer,
+                    record.device,
+                )
+                .map_err(status)?
             {
-                self.devices.insert(id, device);
+                self.devices.lock().insert(id, Some(device));
                 return Ok(());
             }
             if !record.targets.is_empty() {
@@ -58,42 +97,33 @@ impl State {
                 ));
             }
         }
-        if self.devices.len() >= MAX_VOLUMES && !self.devices.contains_key(&id) {
-            return Err(Status::resource_exhausted(
-                "worker Block device budget reached",
-            ));
-        }
-        self.devices.remove(&id);
-        let device = kernel::Device::open(
-            &self.directory,
-            volume,
-            &grant,
-            self.writer,
-            &self.credentials,
-        )
-        .map_err(status)?;
-        let identity = fs::metadata(device.path()).map_err(status)?;
-        if !identity.file_type().is_block_device() {
-            return Err(Status::failed_precondition(
-                "Block path is not a block device",
-            ));
-        }
+        let reservation = DeviceReservation::reserve(&self.devices, id)?;
+        let device = self
+            .kernel
+            .open(
+                &self.directory,
+                volume,
+                &grant,
+                self.writer,
+                &self.credentials,
+            )
+            .map_err(status)?;
         Record {
             grant,
             stage,
-            device: identity.rdev(),
+            device: device.rdev(),
             kernel_writer: self.writer,
             relocation: None,
             targets: Vec::new(),
         }
         .save(&path)
         .map_err(status)?;
-        self.devices.insert(id, device);
+        reservation.commit(device);
         Ok(())
     }
 
     pub(super) fn publish(
-        &mut self,
+        &self,
         id: &str,
         target_path: &str,
         stage_path: &str,
@@ -115,17 +145,19 @@ impl State {
             config::identity(id)
                 .map_err(|_| Status::invalid_argument("invalid Block volume ID"))?,
         );
-        let device = kernel::Device::adopt(
-            &self.directory,
-            volume,
-            &grant,
-            record.kernel_writer,
-            record.device,
-        )
-        .map_err(status)?
-        .ok_or_else(|| Status::failed_precondition("staged kernel Block device is missing"))?;
+        let device = self
+            .kernel
+            .adopt(
+                &self.directory,
+                volume,
+                &grant,
+                record.kernel_writer,
+                record.device,
+            )
+            .map_err(status)?
+            .ok_or_else(|| Status::failed_precondition("staged kernel Block device is missing"))?;
         let device_path = device.path().to_owned();
-        self.devices.insert(id.to_owned(), device);
+        self.devices.lock().insert(id.to_owned(), Some(device));
         let owned = record.targets.contains(&target);
         match Target::inspect(&target).map_err(status)? {
             Target::Block(number) => {
@@ -159,7 +191,7 @@ impl State {
         rustix::mount::mount_bind(&device_path, &target).map_err(|error| status(error.into()))
     }
 
-    pub(super) fn unpublish(&mut self, id: &str, target: &str) -> Result<(), Status> {
+    pub(super) fn unpublish(&self, id: &str, target: &str) -> Result<(), Status> {
         let path = self.record(id)?;
         let mut record = Record::load(&path).map_err(status)?;
         if let Some(record) = &record {
@@ -219,7 +251,7 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn unstage(&mut self, id: &str, stage: &str) -> Result<(), Status> {
+    pub(super) fn unstage(&self, id: &str, stage: &str) -> Result<(), Status> {
         let path = self.record(id)?;
         let Some(record) = Record::load(&path).map_err(status)? else {
             return Ok(());
@@ -234,9 +266,10 @@ impl State {
             config::identity(id)
                 .map_err(|_| Status::invalid_argument("invalid Block volume ID"))?,
         );
-        kernel::detach(&self.directory, volume, &record.grant, record.kernel_writer)
+        self.kernel
+            .detach(&self.directory, volume, &record.grant, record.kernel_writer)
             .map_err(status)?;
-        self.devices.remove(id);
+        self.devices.lock().remove(id);
         Record::remove(&path).map_err(status)
     }
 }

@@ -4,7 +4,7 @@ mod ledger;
 mod rpc;
 
 use crate::{
-    blocking::Serial,
+    blocking::{KeyedGate, volume_key},
     config::{self, ControllerConfig},
     credentials::OwnerTls,
     failover::Failover,
@@ -23,17 +23,23 @@ pub use crate::protocol::{PublishGrant, check_capabilities, parse_node_id};
 pub use control::{HeldLane, LaneRelocation, LiveRelocation, ResumedLane, RouteChange};
 
 pub struct Controller {
-    operations: Serial<Control>,
+    control: Arc<Control>,
+    gate: KeyedGate<String>,
 }
 
 impl Controller {
+    fn from_control(control: Control) -> Self {
+        Self {
+            control: Arc::new(control),
+            gate: KeyedGate::default_bounded(),
+        }
+    }
+
     pub fn open(
         config: &ControllerConfig,
         failover: Option<Arc<crate::failover::Failover>>,
     ) -> model::Result<Self> {
-        Ok(Self {
-            operations: Serial::new(Self::open_control(config, failover)?),
-        })
+        Ok(Self::from_control(Self::open_control(config, failover)?))
     }
 
     pub fn rebind(config: &ControllerConfig, change: RouteChange) -> model::Result<()> {
@@ -54,37 +60,44 @@ impl Controller {
         Self::open_control(config, None)?.finish_live(intent)
     }
 
+    async fn run_lane<U: Send + 'static>(
+        &self,
+        volume_id: &str,
+        call: impl FnOnce(&Control) -> model::Result<U> + Send + 'static,
+    ) -> Result<U, tonic::Status> {
+        let control = self.control.clone();
+        self.gate
+            .run(
+                volume_key(volume_id),
+                "a CSI operation is in progress",
+                move || call(&control).map_err(rpc::backend_status),
+            )
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
     pub async fn prepare_lane(
         &self,
         request: LaneRelocation,
         catch_up: bool,
     ) -> Result<(), tonic::Status> {
-        self.operations
-            .run("a CSI operation is in progress", move |control| {
-                control
-                    .prepare_lane(request, catch_up)
-                    .map_err(rpc::backend_status)
-            })
-            .await
-            .map(tonic::Response::into_inner)
+        let volume_id = request.intent.change.volume.clone();
+        self.run_lane(&volume_id, move |control| {
+            control.prepare_lane(request, catch_up)
+        })
+        .await
     }
 
     pub async fn cut_over_lane(&self, held: HeldLane) -> Result<PublishGrant, tonic::Status> {
-        self.operations
-            .run("a CSI operation is in progress", move |control| {
-                control.cut_over_lane(held).map_err(rpc::backend_status)
-            })
+        let volume_id = held.request.intent.change.volume.clone();
+        self.run_lane(&volume_id, move |control| control.cut_over_lane(held))
             .await
-            .map(tonic::Response::into_inner)
     }
 
     pub async fn complete_lane(&self, resumed: ResumedLane) -> Result<(), tonic::Status> {
-        self.operations
-            .run("a CSI operation is in progress", move |control| {
-                control.complete_lane(resumed).map_err(rpc::backend_status)
-            })
+        let volume_id = resumed.request.intent.change.volume.clone();
+        self.run_lane(&volume_id, move |control| control.complete_lane(resumed))
             .await
-            .map(tonic::Response::into_inner)
     }
 
     fn open_control(

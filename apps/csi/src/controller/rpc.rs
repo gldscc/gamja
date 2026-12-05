@@ -3,7 +3,12 @@ use super::{
     Controller,
     control::{Control, Rejection},
 };
-use crate::{blocking::Reply, config::STRIPE_BYTES, csi, protocol::check_capabilities};
+use crate::{
+    blocking::{Reply, volume_key},
+    config::STRIPE_BYTES,
+    csi,
+    protocol::check_capabilities,
+};
 use contracts::block::SECTOR_BYTES;
 use model::Error;
 use tonic::{Request, Response, Status};
@@ -13,12 +18,16 @@ pub(super) const MIN_VOLUME: u64 = STRIPE_BYTES * 2;
 impl Controller {
     async fn run<T: Send + 'static>(
         &self,
+        key: String,
         call: impl FnOnce(&Control) -> Result<T, Status> + Send + 'static,
     ) -> Reply<T> {
-        self.operations
-            .run("another CSI owner operation is in progress", move |state| {
-                call(state)
-            })
+        let control = self.control.clone();
+        self.gate
+            .run(
+                key,
+                "another CSI owner operation is in progress",
+                move || call(&control),
+            )
             .await
     }
 }
@@ -78,23 +87,24 @@ impl csi::controller_server::Controller for Controller {
         &self,
         request: Request<csi::CreateVolumeRequest>,
     ) -> Reply<csi::CreateVolumeResponse> {
-        self.run(move |state| {
-            let request = request.into_inner();
-            if request.name.is_empty()
-                || request.name.len() > 256
-                || request.volume_content_source.is_some()
-                || !request.parameters.is_empty()
-                || !request.secrets.is_empty()
-            {
-                return Err(Status::invalid_argument(
-                    "expected a named, empty raw Block volume with no per-request credentials",
-                ));
-            }
-            check_capabilities(&request.volume_capabilities)?;
-            let size = capacity(request.capacity_range.as_ref())?;
-            let limit = request
-                .capacity_range
-                .map_or(0, |range| range.limit_bytes as u64);
+        let request = request.into_inner();
+        if request.name.is_empty()
+            || request.name.len() > 256
+            || request.volume_content_source.is_some()
+            || !request.parameters.is_empty()
+            || !request.secrets.is_empty()
+        {
+            return Err(Status::invalid_argument(
+                "expected a named, empty raw Block volume with no per-request credentials",
+            ));
+        }
+        check_capabilities(&request.volume_capabilities)?;
+        let size = capacity(request.capacity_range.as_ref())?;
+        let limit = request
+            .capacity_range
+            .map_or(0, |range| range.limit_bytes as u64);
+        let key = self.control.volume_id(&request.name);
+        self.run(key, move |state| {
             let (id, bytes) = state.create(request.name, size, limit)?;
             Ok(csi::CreateVolumeResponse {
                 volume: Some(csi::Volume {
@@ -111,8 +121,10 @@ impl csi::controller_server::Controller for Controller {
         &self,
         request: Request<csi::DeleteVolumeRequest>,
     ) -> Reply<csi::DeleteVolumeResponse> {
-        self.run(move |state| {
-            state.delete(&request.into_inner().volume_id)?;
+        let volume_id = request.into_inner().volume_id;
+        let key = volume_key(&volume_id);
+        self.run(key, move |state| {
+            state.delete(&volume_id)?;
             Ok(csi::DeleteVolumeResponse {})
         })
         .await
@@ -122,14 +134,15 @@ impl csi::controller_server::Controller for Controller {
         &self,
         request: Request<csi::ControllerPublishVolumeRequest>,
     ) -> Reply<csi::ControllerPublishVolumeResponse> {
-        self.run(move |state| {
-            let request = request.into_inner();
-            if request.readonly || !request.secrets.is_empty() {
-                return Err(Status::invalid_argument(
-                    "expected a writable single-node block attachment",
-                ));
-            }
-            check_capabilities(request.volume_capability.as_slice())?;
+        let request = request.into_inner();
+        if request.readonly || !request.secrets.is_empty() {
+            return Err(Status::invalid_argument(
+                "expected a writable single-node block attachment",
+            ));
+        }
+        check_capabilities(request.volume_capability.as_slice())?;
+        let key = volume_key(&request.volume_id);
+        self.run(key, move |state| {
             let grant = state.publish(&request.volume_id, request.node_id)?;
             Ok(csi::ControllerPublishVolumeResponse {
                 publish_context: grant.into_context()?,
@@ -142,8 +155,9 @@ impl csi::controller_server::Controller for Controller {
         &self,
         request: Request<csi::ControllerUnpublishVolumeRequest>,
     ) -> Reply<csi::ControllerUnpublishVolumeResponse> {
-        self.run(move |state| {
-            let request = request.into_inner();
+        let request = request.into_inner();
+        let key = volume_key(&request.volume_id);
+        self.run(key, move |state| {
             state.unpublish(&request.volume_id, &request.node_id)?;
             Ok(csi::ControllerUnpublishVolumeResponse {})
         })
@@ -154,8 +168,9 @@ impl csi::controller_server::Controller for Controller {
         &self,
         request: Request<csi::ValidateVolumeCapabilitiesRequest>,
     ) -> Reply<csi::ValidateVolumeCapabilitiesResponse> {
-        self.run(move |state| {
-            let request = request.into_inner();
+        let request = request.into_inner();
+        let key = volume_key(&request.volume_id);
+        self.run(key, move |state| {
             if !state.is_ready(&request.volume_id)? {
                 return Err(Status::not_found("unknown Block volume"));
             }
