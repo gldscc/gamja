@@ -54,7 +54,7 @@ struct State {
 }
 
 impl Node {
-    pub(super) async fn run<U: Send + 'static>(
+    async fn run<U: Send + 'static>(
         &self,
         key: String,
         call: impl FnOnce(&State) -> Result<U, Status> + Send + 'static,
