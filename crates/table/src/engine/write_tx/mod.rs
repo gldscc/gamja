@@ -1,6 +1,8 @@
 //! Staged key-value write overlay (`TKV1`) for atomic `TableEngine` mutations.
 
+mod child;
 mod codec;
+pub(crate) mod combiner;
 mod exec;
 
 #[cfg(test)]
@@ -79,6 +81,7 @@ pub struct TableWriteTx {
     hybrid_extent_added: u64,
     hybrid_extent_removed: u64,
     touched_vec_deltas: Vec<(TableId, u32)>,
+    savepoints: Vec<child::SavepointUndo>,
 }
 
 impl TableWriteTx {
@@ -92,6 +95,7 @@ impl TableWriteTx {
             hybrid_extent_added: 0,
             hybrid_extent_removed: 0,
             touched_vec_deltas: Vec::new(),
+            savepoints: Vec::new(),
         }
     }
 
@@ -305,10 +309,16 @@ impl TableWriteTx {
         if let Some(old) = self.staged.get_mut(key) {
             let prev_cost = entry_wire_len(key, old);
             let prev_ops = old.tx_ops();
-            *old = next;
+            let prev = std::mem::replace(old, next);
+            if let Some(sp) = self.savepoints.last_mut() {
+                sp.record(key.to_vec(), Some(prev));
+            }
             self.estimated_bytes = self.estimated_bytes - prev_cost + next_cost;
             self.tx_ops = self.tx_ops - prev_ops + next_ops;
         } else {
+            if let Some(sp) = self.savepoints.last_mut() {
+                sp.record(key.to_vec(), None);
+            }
             self.staged.insert(key.to_vec(), next);
             self.estimated_bytes += next_cost;
             self.tx_ops += next_ops;
@@ -319,9 +329,16 @@ impl TableWriteTx {
         let key_len = key.len();
         let next_cost = entry_wire_len_parts(key_len, &next);
         let next_ops = next.tx_ops();
-        let (prev_cost, prev_ops) = self.staged.insert(key, next).map_or((0, 0), |old| {
-            (entry_wire_len_parts(key_len, &old), old.tx_ops())
+        let undo_key = (!self.savepoints.is_empty()).then(|| key.clone());
+        let prev = self.staged.insert(key, next);
+        let (prev_cost, prev_ops) = prev.as_ref().map_or((0, 0), |old| {
+            (entry_wire_len_parts(key_len, old), old.tx_ops())
         });
+        if let Some(uk) = undo_key
+            && let Some(sp) = self.savepoints.last_mut()
+        {
+            sp.record(uk, prev);
+        }
         self.estimated_bytes = self.estimated_bytes - prev_cost + next_cost;
         self.tx_ops = self.tx_ops - prev_ops + next_ops;
     }

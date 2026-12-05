@@ -7,7 +7,6 @@ use crate::engine::{
 };
 use arc_swap::{ArcSwap, Guard};
 use contracts::table::TableId;
-use model::CachePadded;
 use parking_lot::{Mutex, MutexGuard};
 use std::{borrow::Borrow, collections::BTreeMap, sync::Arc};
 
@@ -127,7 +126,6 @@ pub(crate) type VecDeltaTrackerMap =
     Arc<CowMap<(TableId, u32), Arc<vector_search::VecDeltaTracker>>>;
 
 pub(crate) const WRITE_LOCK_SHARDS: usize = 64;
-pub(crate) type WriteLockShards = [CachePadded<Mutex<()>>; WRITE_LOCK_SHARDS];
 
 #[inline]
 pub(crate) fn write_lock_shard_index(table_id: TableId) -> usize {

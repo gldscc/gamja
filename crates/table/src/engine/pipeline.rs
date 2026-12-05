@@ -9,7 +9,7 @@ use crate::{
             enforce_split_range_tx, load_row_tx, validate_key_against_schema,
         },
         tx_2pc::enforce_no_active_2pc_lock,
-        write_tx::TableWriteTx,
+        write_tx::{TableWriteTx, combiner::CombinableOpResult},
     },
     expr::{CompiledCondition, CompiledProjection, CompiledUpdate, compute_put_delete_return},
     keys,
@@ -171,34 +171,60 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
-        let returned = self.execute_write_tx(req.table_id, &ctx, |tx| {
-            let now_ms = (self.now_ms)();
-            let schema = self.get_table_schema_for_write(tx, req.table_id)?;
-            enforce_split_range_tx(tx, req.table_id, &key.pk)?;
-            let r_key = keys::row_key(req.table_id, &key)?;
-            enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
-            let (old_item, old_bytes) = load_existing_row(tx, req.table_id, &key)?;
-            check_condition(cond.as_ref(), old_item.as_ref(), ConditionCheck::Put)?;
-            apply_item_transition(
-                tx,
-                ItemTransition {
-                    schema: &schema,
-                    partition_id: self.default_partition_id,
-                    key: &key,
-                    old_item: old_item.as_ref(),
-                    old_logical_bytes: old_bytes,
-                    new_item: Some(&req.item),
-                    timestamp_ms: now_ms,
-                    emit_cdc: true,
-                },
-            )?;
-            compute_put_delete_return(req.return_values, old_item.as_ref(), Some(&req.item))
-        })?;
+        let returned = self.execute_write_tx_combinable(
+            req.table_id,
+            &ctx,
+            |tx| self.apply_put_item_tx(tx, req, &key, cond.as_ref()),
+            || {
+                let owned_req = req.clone();
+                let owned_key = key.clone();
+                Box::new(move |eng, tx| {
+                    let owned_cond = owned_req
+                        .condition
+                        .as_ref()
+                        .map(CompiledCondition::compile)
+                        .transpose()?;
+                    eng.apply_put_item_tx(tx, &owned_req, &owned_key, owned_cond.as_ref())
+                        .map(CombinableOpResult::Attributes)
+                })
+            },
+            CombinableOpResult::into_attributes,
+        )?;
         self.bridge.after_commit(&ctx, self.store.generation()?)?;
         self.record_write(req.table_id);
         Ok(PutItemResp {
             attributes: returned,
         })
+    }
+
+    fn apply_put_item_tx(
+        &self,
+        tx: &mut TableWriteTx,
+        req: &PutItemReq,
+        key: &TableKey,
+        cond: Option<&CompiledCondition<'_>>,
+    ) -> Result<Option<Item>> {
+        let now_ms = (self.now_ms)();
+        let schema = self.get_table_schema_for_write(tx, req.table_id)?;
+        enforce_split_range_tx(tx, req.table_id, &key.pk)?;
+        let r_key = keys::row_key(req.table_id, key)?;
+        enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
+        let (old_item, old_bytes) = load_existing_row(tx, req.table_id, key)?;
+        check_condition(cond, old_item.as_ref(), ConditionCheck::Put)?;
+        apply_item_transition(
+            tx,
+            ItemTransition {
+                schema: &schema,
+                partition_id: self.default_partition_id,
+                key,
+                old_item: old_item.as_ref(),
+                old_logical_bytes: old_bytes,
+                new_item: Some(&req.item),
+                timestamp_ms: now_ms,
+                emit_cdc: true,
+            },
+        )?;
+        compute_put_delete_return(req.return_values, old_item.as_ref(), Some(&req.item))
     }
 
     pub(crate) fn get_item_impl(&self, req: &GetItemReq) -> Result<GetItemResp> {
@@ -224,40 +250,66 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
-        let returned = self.execute_write_tx(req.table_id, &ctx, |tx| {
-            let now_ms = (self.now_ms)();
-            let schema = self.get_table_schema_for_write(tx, req.table_id)?;
-            enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
-            let r_key = keys::row_key(req.table_id, &req.key)?;
-            enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
-            let (old_item, old_bytes) = load_existing_row(tx, req.table_id, &req.key)?;
-            check_condition(cond.as_ref(), old_item.as_ref(), ConditionCheck::Update)?;
-            let (new_item, returned) = compiled_update.apply(
-                old_item.as_ref(),
-                &req.key,
-                &schema.key_schema,
-                req.return_values,
-            )?;
-            apply_item_transition(
-                tx,
-                ItemTransition {
-                    schema: &schema,
-                    partition_id: self.default_partition_id,
-                    key: &req.key,
-                    old_item: old_item.as_ref(),
-                    old_logical_bytes: old_bytes,
-                    new_item: Some(&new_item),
-                    timestamp_ms: now_ms,
-                    emit_cdc: true,
-                },
-            )?;
-            Ok(returned)
-        })?;
+        let returned = self.execute_write_tx_combinable(
+            req.table_id,
+            &ctx,
+            |tx| self.apply_update_item_tx(tx, req, &compiled_update, cond.as_ref()),
+            || {
+                let owned_req = req.clone();
+                Box::new(move |eng, tx| {
+                    let owned_update = CompiledUpdate::compile(&owned_req.update)?;
+                    let owned_cond = owned_req
+                        .condition
+                        .as_ref()
+                        .map(CompiledCondition::compile)
+                        .transpose()?;
+                    eng.apply_update_item_tx(tx, &owned_req, &owned_update, owned_cond.as_ref())
+                        .map(CombinableOpResult::Attributes)
+                })
+            },
+            CombinableOpResult::into_attributes,
+        )?;
         self.bridge.after_commit(&ctx, self.store.generation()?)?;
         self.record_write(req.table_id);
         Ok(UpdateItemResp {
             attributes: returned,
         })
+    }
+
+    fn apply_update_item_tx(
+        &self,
+        tx: &mut TableWriteTx,
+        req: &UpdateItemReq,
+        compiled_update: &CompiledUpdate<'_>,
+        cond: Option<&CompiledCondition<'_>>,
+    ) -> Result<Option<Item>> {
+        let now_ms = (self.now_ms)();
+        let schema = self.get_table_schema_for_write(tx, req.table_id)?;
+        enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
+        let r_key = keys::row_key(req.table_id, &req.key)?;
+        enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
+        let (old_item, old_bytes) = load_existing_row(tx, req.table_id, &req.key)?;
+        check_condition(cond, old_item.as_ref(), ConditionCheck::Update)?;
+        let (new_item, returned) = compiled_update.apply(
+            old_item.as_ref(),
+            &req.key,
+            &schema.key_schema,
+            req.return_values,
+        )?;
+        apply_item_transition(
+            tx,
+            ItemTransition {
+                schema: &schema,
+                partition_id: self.default_partition_id,
+                key: &req.key,
+                old_item: old_item.as_ref(),
+                old_logical_bytes: old_bytes,
+                new_item: Some(&new_item),
+                timestamp_ms: now_ms,
+                emit_cdc: true,
+            },
+        )?;
+        Ok(returned)
     }
 
     pub(crate) fn delete_item_impl(&self, req: &DeleteItemReq) -> Result<DeleteItemResp> {
@@ -269,36 +321,60 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
-        let returned = self.execute_write_tx(req.table_id, &ctx, |tx| {
-            let now_ms = (self.now_ms)();
-            let schema = self.get_table_schema_for_write(tx, req.table_id)?;
-            enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
-            let r_key = keys::row_key(req.table_id, &req.key)?;
-            enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
-            let (old_item, old_bytes) = load_existing_row(tx, req.table_id, &req.key)?;
-            check_condition(cond.as_ref(), old_item.as_ref(), ConditionCheck::Delete)?;
-            if old_item.is_some() {
-                apply_item_transition(
-                    tx,
-                    ItemTransition {
-                        schema: &schema,
-                        partition_id: self.default_partition_id,
-                        key: &req.key,
-                        old_item: old_item.as_ref(),
-                        old_logical_bytes: old_bytes,
-                        new_item: None,
-                        timestamp_ms: now_ms,
-                        emit_cdc: true,
-                    },
-                )?;
-            }
-            compute_put_delete_return(req.return_values, old_item.as_ref(), None)
-        })?;
+        let returned = self.execute_write_tx_combinable(
+            req.table_id,
+            &ctx,
+            |tx| self.apply_delete_item_tx(tx, req, cond.as_ref()),
+            || {
+                let owned_req = req.clone();
+                Box::new(move |eng, tx| {
+                    let owned_cond = owned_req
+                        .condition
+                        .as_ref()
+                        .map(CompiledCondition::compile)
+                        .transpose()?;
+                    eng.apply_delete_item_tx(tx, &owned_req, owned_cond.as_ref())
+                        .map(CombinableOpResult::Attributes)
+                })
+            },
+            CombinableOpResult::into_attributes,
+        )?;
         self.bridge.after_commit(&ctx, self.store.generation()?)?;
         self.record_write(req.table_id);
         Ok(DeleteItemResp {
             attributes: returned,
         })
+    }
+
+    fn apply_delete_item_tx(
+        &self,
+        tx: &mut TableWriteTx,
+        req: &DeleteItemReq,
+        cond: Option<&CompiledCondition<'_>>,
+    ) -> Result<Option<Item>> {
+        let now_ms = (self.now_ms)();
+        let schema = self.get_table_schema_for_write(tx, req.table_id)?;
+        enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
+        let r_key = keys::row_key(req.table_id, &req.key)?;
+        enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
+        let (old_item, old_bytes) = load_existing_row(tx, req.table_id, &req.key)?;
+        check_condition(cond, old_item.as_ref(), ConditionCheck::Delete)?;
+        if old_item.is_some() {
+            apply_item_transition(
+                tx,
+                ItemTransition {
+                    schema: &schema,
+                    partition_id: self.default_partition_id,
+                    key: &req.key,
+                    old_item: old_item.as_ref(),
+                    old_logical_bytes: old_bytes,
+                    new_item: None,
+                    timestamp_ms: now_ms,
+                    emit_cdc: true,
+                },
+            )?;
+        }
+        compute_put_delete_return(req.return_values, old_item.as_ref(), None)
     }
 
     pub(crate) fn batch_get_impl(&self, req: &BatchGetReq) -> Result<BatchGetResp> {

@@ -1,6 +1,9 @@
 //! Sharded write-transaction execution and commit orchestration for [`TableEngine`].
 
-use super::TableWriteTx;
+use super::{
+    TableWriteTx,
+    combiner::{CombinableOpResult, QueuedWriteTask},
+};
 use crate::engine::{TableEngine, WriteContext};
 use contracts::table::TableId;
 use model::Result;
@@ -15,6 +18,18 @@ impl TableEngine {
     ) -> Result<T> {
         let _guard = self.lock_write_shard(table_id);
         self.run_write_tx_locked(table_id, ctx, f)
+    }
+
+    pub(crate) fn execute_write_tx_combinable<T>(
+        &self,
+        table_id: TableId,
+        ctx: &WriteContext,
+        inline: impl FnOnce(&mut TableWriteTx) -> Result<T>,
+        into_queued: impl FnOnce() -> QueuedWriteTask,
+        extract: fn(CombinableOpResult) -> T,
+    ) -> Result<T> {
+        self.write_coordinator
+            .execute_combinable(self, table_id, ctx, inline, into_queued, extract)
     }
 
     pub(crate) fn execute_write_tx_multi<T>(

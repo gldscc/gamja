@@ -1,0 +1,378 @@
+//! Flat-combining group-commit coordinator (`TableWriteCoordinator`) for sharded table writes.
+//!
+//! Replaces raw per-shard `Mutex<()>` serialization with a two-mode shard coordinator:
+//! - **Exclusive mode** (`lock_shard` / `lock_shards`): serializes DDL, `BatchWrite`,
+//!   `TransactWrite`, split fencing, and branch writes using sorted, deduplicated shard order.
+//! - **Combinable OLTP mode** (`execute_combinable`): uncontended callers execute inline as
+//!   shard leader with zero boxing or condvar overhead; contended callers enqueue into a
+//!   bounded per-shard queue (`MAX_COMBINED_BATCH = 64`), and the active leader coalesces
+//!   same-table ops into one `TableWriteTx` + one `commit_write_tx_locked` using
+//!   `TableWriteTx::with_savepoint` for per-item ACID isolation.
+
+use super::TableWriteTx;
+use crate::engine::{
+    TableEngine, WriteContext,
+    registry::{WRITE_LOCK_SHARDS, write_lock_shard_index},
+};
+use contracts::table::{Item, TableId};
+use model::{CachePadded, Error, Result};
+use parking_lot::{Condvar, Mutex};
+use std::{collections::VecDeque, sync::Arc};
+
+/// Maximum number of queued combinable operations coalesced into a single leader batch.
+pub(crate) const MAX_COMBINED_BATCH: usize = 64;
+
+/// Typed result returned by combinable OLTP write operations (`PutItem`, `UpdateItem`, `DeleteItem`).
+pub(crate) enum CombinableOpResult {
+    Attributes(Option<Item>),
+}
+
+impl CombinableOpResult {
+    pub(crate) fn into_attributes(self) -> Option<Item> {
+        match self {
+            Self::Attributes(attrs) => attrs,
+        }
+    }
+}
+
+pub(crate) type QueuedWriteTask =
+    Box<dyn FnOnce(&TableEngine, &mut TableWriteTx) -> Result<CombinableOpResult> + Send>;
+
+struct OpSlot {
+    outcome: Mutex<Option<Result<CombinableOpResult>>>,
+}
+
+impl OpSlot {
+    fn new() -> Self {
+        Self {
+            outcome: Mutex::new(None),
+        }
+    }
+
+    fn set_once(&self, res: Result<CombinableOpResult>) {
+        let mut guard = self.outcome.lock();
+        if guard.is_none() {
+            *guard = Some(res);
+        }
+    }
+
+    fn try_take(&self) -> Option<Result<CombinableOpResult>> {
+        self.outcome.lock().take()
+    }
+}
+
+struct PendingCombinableOp {
+    table_id: TableId,
+    ctx: WriteContext,
+    task: QueuedWriteTask,
+    slot: Arc<OpSlot>,
+}
+
+struct ShardState {
+    leader_active: bool,
+    exclusive: bool,
+    exclusive_waiters: usize,
+    queue: VecDeque<PendingCombinableOp>,
+}
+
+/// Per-shard flat-combining + exclusive-barrier coordinator.
+pub(crate) struct ShardCombiner {
+    state: Mutex<ShardState>,
+    queue_cv: Condvar,
+    exclusive_cv: Condvar,
+    space_cv: Condvar,
+}
+
+impl Default for ShardCombiner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShardCombiner {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(ShardState {
+                leader_active: false,
+                exclusive: false,
+                exclusive_waiters: 0,
+                queue: VecDeque::new(),
+            }),
+            queue_cv: Condvar::new(),
+            exclusive_cv: Condvar::new(),
+            space_cv: Condvar::new(),
+        }
+    }
+
+    /// Acquires exclusive access to this shard, waiting until any active leader finishes.
+    pub(crate) fn lock_exclusive(&self) -> ShardExclusiveGuard<'_> {
+        let mut state = self.state.lock();
+        state.exclusive_waiters += 1;
+        while state.leader_active || state.exclusive {
+            self.exclusive_cv.wait(&mut state);
+        }
+        state.exclusive_waiters -= 1;
+        state.exclusive = true;
+        ShardExclusiveGuard { shard: self }
+    }
+
+    fn drain_as_leader(&self, engine: &TableEngine) {
+        let mut notify_waiters = false;
+        loop {
+            let batch = {
+                let mut state = self.state.lock();
+                if notify_waiters {
+                    // Notify waiters while holding `state` so no waiter between `try_take`
+                    // and `queue_cv.wait` can miss the wakeup.
+                    self.queue_cv.notify_all();
+                }
+                if state.exclusive || state.exclusive_waiters > 0 || state.queue.is_empty() {
+                    break;
+                }
+                let batch = pop_same_table_batch(&mut state.queue);
+                self.space_cv.notify_all();
+                batch
+            };
+            execute_combined_batch(engine, batch);
+            notify_waiters = true;
+        }
+    }
+}
+
+/// RAII exclusive lock guard on a single [`ShardCombiner`].
+pub(crate) struct ShardExclusiveGuard<'a> {
+    shard: &'a ShardCombiner,
+}
+
+impl Drop for ShardExclusiveGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.shard.state.lock();
+        state.exclusive = false;
+        if state.exclusive_waiters > 0 {
+            self.shard.exclusive_cv.notify_one();
+        } else {
+            self.shard.queue_cv.notify_all();
+            self.shard.space_cv.notify_all();
+        }
+    }
+}
+
+/// RAII leader guard ensuring `leader_active` is always cleared and waiters/exclusive callers
+/// are woken even if the leader unwinds due to a panic.
+struct LeaderGuard<'a> {
+    shard: &'a ShardCombiner,
+}
+
+impl Drop for LeaderGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.shard.state.lock();
+        state.leader_active = false;
+        // Always wake `queue_cv` so waiters whose OpSlots were already populated can return
+        // immediately even while an exclusive waiter is pending; `exclusive_waiters > 0`
+        // prevents unfinished waiters from stealing leadership ahead of the exclusive writer.
+        self.shard.queue_cv.notify_all();
+        if state.exclusive_waiters > 0 {
+            self.shard.exclusive_cv.notify_one();
+        } else {
+            self.shard.space_cv.notify_all();
+        }
+    }
+}
+
+/// Panic-safe guard ensuring every waiter slot in an in-flight batch receives an error on unwind.
+struct BatchSlotGuard {
+    pending_slots: Vec<Arc<OpSlot>>,
+}
+
+impl BatchSlotGuard {
+    fn new(batch: &[PendingCombinableOp]) -> Self {
+        Self {
+            pending_slots: batch.iter().map(|op| Arc::clone(&op.slot)).collect(),
+        }
+    }
+
+    fn mark_all_notified(&mut self) {
+        self.pending_slots.clear();
+    }
+}
+
+impl Drop for BatchSlotGuard {
+    fn drop(&mut self) {
+        for slot in self.pending_slots.drain(..) {
+            slot.set_once(Err(Error::outcome_unknown(
+                "table group combiner leader panicked",
+            )));
+        }
+    }
+}
+
+fn pop_same_table_batch(queue: &mut VecDeque<PendingCombinableOp>) -> Vec<PendingCombinableOp> {
+    let Some(target_tid) = queue.front().map(|op| op.table_id) else {
+        return Vec::new();
+    };
+    let mut batch = Vec::with_capacity(queue.len().min(MAX_COMBINED_BATCH));
+    let mut remaining = VecDeque::with_capacity(queue.len());
+    while let Some(op) = queue.pop_front() {
+        if op.table_id == target_tid && batch.len() < MAX_COMBINED_BATCH {
+            batch.push(op);
+        } else {
+            remaining.push_back(op);
+        }
+    }
+    *queue = remaining;
+    batch
+}
+
+fn execute_combined_batch(engine: &TableEngine, batch: Vec<PendingCombinableOp>) {
+    if batch.is_empty() {
+        return;
+    }
+    let mut slot_guard = BatchSlotGuard::new(&batch);
+    let target_tid = batch[0].table_id;
+
+    let snap = match engine.store.snapshot() {
+        Ok(snap) => snap,
+        Err(err) => {
+            for op in batch {
+                op.slot.set_once(Err(err.duplicate()));
+            }
+            slot_guard.mark_all_notified();
+            return;
+        }
+    };
+
+    let mut wtx = TableWriteTx::new(snap).with_cold_tier(engine.cold_runtime.cold_tier_cloned());
+    let mut results = Vec::with_capacity(batch.len());
+    let mut commit_ctx: Option<WriteContext> = None;
+
+    for op in batch {
+        let PendingCombinableOp {
+            ctx, task, slot, ..
+        } = op;
+        let op_res = wtx.with_savepoint(|tx| task(engine, tx));
+        if op_res.is_ok() && commit_ctx.is_none() {
+            commit_ctx = Some(ctx);
+        }
+        results.push((slot, op_res));
+    }
+
+    let commit_err = match commit_ctx {
+        Some(ctx) => engine.commit_write_tx_locked(target_tid, &ctx, wtx).err(),
+        None => None,
+    };
+
+    for (slot, op_res) in results {
+        let final_res = match (&op_res, &commit_err) {
+            (Ok(_), Some(err)) => Err(err.duplicate()),
+            _ => op_res,
+        };
+        slot.set_once(final_res);
+    }
+    slot_guard.mark_all_notified();
+}
+
+/// 64-shard write coordinator combining concurrent single-table OLTP operations while
+/// preserving deadlock-free multi-shard exclusive locking for DDL and multi-item transactions.
+pub(crate) struct TableWriteCoordinator {
+    shards: [CachePadded<ShardCombiner>; WRITE_LOCK_SHARDS],
+}
+
+impl TableWriteCoordinator {
+    pub(crate) fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| CachePadded::new(ShardCombiner::new())),
+        }
+    }
+
+    pub(crate) fn lock_shard(&self, table_id: TableId) -> ShardExclusiveGuard<'_> {
+        self.shards[write_lock_shard_index(table_id)].lock_exclusive()
+    }
+
+    pub(crate) fn lock_shards(&self, table_ids: &[TableId]) -> Vec<ShardExclusiveGuard<'_>> {
+        let mut indices: Vec<usize> = table_ids
+            .iter()
+            .map(|&tid| write_lock_shard_index(tid))
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+            .into_iter()
+            .map(|idx| self.shards[idx].lock_exclusive())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shard_queued_len(&self, table_id: TableId) -> usize {
+        self.shards[write_lock_shard_index(table_id)]
+            .state
+            .lock()
+            .queue
+            .len()
+    }
+
+    pub(crate) fn execute_combinable<T>(
+        &self,
+        engine: &TableEngine,
+        table_id: TableId,
+        ctx: &WriteContext,
+        inline: impl FnOnce(&mut TableWriteTx) -> Result<T>,
+        into_queued: impl FnOnce() -> QueuedWriteTask,
+        extract: fn(CombinableOpResult) -> T,
+    ) -> Result<T> {
+        let shard = &self.shards[write_lock_shard_index(table_id)];
+        let mut state = shard.state.lock();
+
+        if !state.exclusive
+            && state.exclusive_waiters == 0
+            && !state.leader_active
+            && state.queue.is_empty()
+        {
+            state.leader_active = true;
+            drop(state);
+
+            let _leader_guard = LeaderGuard { shard };
+            let own_res = engine.run_write_tx_locked(table_id, ctx, inline);
+            shard.drain_as_leader(engine);
+            return own_res;
+        }
+
+        drop(state);
+        let task = into_queued();
+        let mut state = shard.state.lock();
+        while state.queue.len() >= MAX_COMBINED_BATCH {
+            shard.space_cv.wait(&mut state);
+        }
+
+        let slot = Arc::new(OpSlot::new());
+        state.queue.push_back(PendingCombinableOp {
+            table_id,
+            ctx: ctx.clone(),
+            task,
+            slot: Arc::clone(&slot),
+        });
+
+        loop {
+            if let Some(res) = slot.try_take() {
+                return res.map(extract);
+            }
+            if !state.leader_active && !state.exclusive && state.exclusive_waiters == 0 {
+                state.leader_active = true;
+                let batch = pop_same_table_batch(&mut state.queue);
+                shard.space_cv.notify_all();
+                drop(state);
+
+                let _leader_guard = LeaderGuard { shard };
+                execute_combined_batch(engine, batch);
+                shard.drain_as_leader(engine);
+                drop(_leader_guard);
+
+                if let Some(res) = slot.try_take() {
+                    return res.map(extract);
+                }
+                state = shard.state.lock();
+                continue;
+            }
+            shard.queue_cv.wait(&mut state);
+        }
+    }
+}
