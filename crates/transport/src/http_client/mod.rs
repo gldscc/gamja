@@ -132,6 +132,7 @@ impl HttpClient {
             Err(err) => return Err(runtime_error(err)),
         };
 
+        // Bounded sync streaming bridge feeding hyper response frames to synchronous Read callers.
         #[allow(clippy::disallowed_methods)]
         let (tx, rx) = mpsc::sync_channel(8);
         rt.spawn(async move {

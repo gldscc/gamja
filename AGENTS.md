@@ -24,6 +24,7 @@ Gamja's Clean Architecture boundaries, dependency rules, and hygiene invariants 
 | Crash-safe file I/O & bounded reads | `model::fs::{atomic_write, atomic_rename, sync_dir, read_bounded, read_text}` | Enforced by `clippy.toml`; never call raw `std::fs::{read, read_to_string, write}` |
 | Wall clock, `Clock` port & UTC dates | `model::time::{Clock, SystemClock, now_ms, now_secs, format_rfc3339_utc, parse_rfc3339_utc}` | Enforced by `clippy.toml`; never call `std::time::SystemTime::now()` directly |
 | Bounded caches | `model::cache::{ClockCache, ShardedCache, ShardedTtlClockCache, ShardedWeightedClockCache}` | O(1) bounded caches; never build unbounded `HashMap` caches |
+| Bounded deadlock-free fan-out executor | `model::exec::{FanoutPool, global_fanout_pool}` | Work-helping scoped fan-out pool; never spawn unbounded `std::thread::scope`/`std::thread::spawn` on hot paths (enforced by `architecture.rs`) |
 | `GAMJA_*` environment variable keys | `model::env` | Shared cross-service env var constants |
 | XML escaping & RFC 3986 percent-encoding | `model::encoding` | Banned `percent-encoding` crate via `deny.toml` |
 | Hex encoding & validated decoding | `model::hex` | Zero-panic lowercase hex encode/decode helpers |
@@ -31,5 +32,7 @@ Gamja's Clean Architecture boundaries, dependency rules, and hygiene invariants 
 | Shared HTTP headers, secrets & config cap | `contracts::{headers, SecretString, validation::MAX_CONFIG_BYTES}` | Canonical `x-gamja-*`/`x-amz-*` headers, redacted secrets, and 256 KiB config bound |
 | COW branch keyspace, codec & `as_of` views | `crates/branch` (`branch::{codec, keys, iter, view}`) | Single authority for `GJBR01` catalog encoding and time-travel overlay reads |
 | Unified HTTP/1.1 + TLS client | `transport::http_client::HttpClient` | `hyper` + `rustls` client; `reqwest` is banned in `deny.toml` |
+| Pooled mTLS peer client cache | `transport::DirectPeerPool` | Flyweight `ClientTlsConfig` + bounded keep-alive `AgentClient`/`StateClient` pool; controller must never call `AgentClient::with_tls`/`StateClient::with_tls` directly (enforced by `architecture.rs`) |
 | MSA gateway CLI, config & lifecycle harness | `crates/gateway-kit` (`gateway_kit::{cli, config, defaults, lifecycle, runtime, supervisor}`) | Shared daemon config, env parsing, runtime, metrics, and graceful drain |
+| Unified periodic blocking sync task | `gateway_kit::runtime::spawn_periodic_blocking_task` | DIP-clean periodic `spawn_blocking` sync loop with graceful shutdown for stateless gateways (quarantine + auth revocation epoch) |
 | Console Web async & clipboard hooks | `crates/dashboard/web/src/hooks/{useLatestRequest.ts, useCopyToClipboard.ts}` | Stale-response-safe async state updates and unified clipboard access |
