@@ -5,7 +5,11 @@ use crate::PoolStorageAccess;
 use contracts::replication::{
     ReplicaId, ShardDigest, ShardKey, ShardStore, StripeManifest, StripeState,
 };
-use model::{Error, Result, STRIPE_CHUNK_BYTES, io::Blake3Sink};
+use model::{
+    Error, Result, STRIPE_CHUNK_BYTES,
+    exec::global_fanout_pool,
+    io::{self, Blake3Sink},
+};
 use replication::{ErasureReader, ManifestStore};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -72,29 +76,16 @@ impl BitRotScrubber {
         let mut corrupt_indices = Vec::new();
         let mut bad_shards = BTreeSet::new();
 
-        for placement in &manifest.shards {
+        for (shard_index, health) in verify_stripe_shards(manifest, stores)? {
             report.shards_checked += 1;
-            let Some(shard_store) = stores.get(&placement.replica) else {
-                bad_shards.insert(placement.shard_index);
-                continue;
-            };
-            let key = ShardKey {
-                segment: manifest.segment,
-                shard_index: placement.shard_index,
-            };
-            match verify_shard_integrity(
-                shard_store.as_ref(),
-                key,
-                manifest.shard_bytes,
-                placement.digest,
-            ) {
+            match health {
                 ShardHealthCheck::Healthy => {}
                 ShardHealthCheck::Corrupt => {
-                    corrupt_indices.push(placement.shard_index);
-                    bad_shards.insert(placement.shard_index);
+                    corrupt_indices.push(shard_index);
+                    bad_shards.insert(shard_index);
                 }
                 ShardHealthCheck::Unavailable => {
-                    bad_shards.insert(placement.shard_index);
+                    bad_shards.insert(shard_index);
                 }
             }
         }
@@ -168,6 +159,52 @@ enum ShardHealthCheck {
     Healthy,
     Corrupt,
     Unavailable,
+}
+
+struct ShardCheckJob {
+    shard_index: u8,
+    store: Option<Arc<dyn ShardStore>>,
+    key: ShardKey,
+    shard_bytes: u64,
+    digest: ShardDigest,
+    io_class: io::Class,
+}
+
+fn run_shard_check_job(job: ShardCheckJob) -> (u8, ShardHealthCheck) {
+    let Some(shard_store) = job.store else {
+        return (job.shard_index, ShardHealthCheck::Unavailable);
+    };
+    let health = io::with_class(job.io_class, || {
+        verify_shard_integrity(shard_store.as_ref(), job.key, job.shard_bytes, job.digest)
+    });
+    (job.shard_index, health)
+}
+
+fn verify_stripe_shards(
+    manifest: &StripeManifest,
+    stores: &BTreeMap<ReplicaId, Arc<dyn ShardStore>>,
+) -> Result<Vec<(u8, ShardHealthCheck)>> {
+    let io_class = io::current();
+    let jobs: Vec<ShardCheckJob> = manifest
+        .shards
+        .iter()
+        .map(|placement| ShardCheckJob {
+            shard_index: placement.shard_index,
+            store: stores.get(&placement.replica).cloned(),
+            key: ShardKey {
+                segment: manifest.segment,
+                shard_index: placement.shard_index,
+            },
+            shard_bytes: manifest.shard_bytes,
+            digest: placement.digest,
+            io_class,
+        })
+        .collect();
+
+    if jobs.len() <= 1 {
+        return Ok(jobs.into_iter().map(run_shard_check_job).collect());
+    }
+    global_fanout_pool().map(jobs, run_shard_check_job)
 }
 
 fn verify_shard_integrity(
