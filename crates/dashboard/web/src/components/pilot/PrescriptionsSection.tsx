@@ -100,7 +100,7 @@ export function PrescriptionsSection({
                     <div className="mt-1 flex flex-wrap items-center gap-3">
                       <TextAction
                         disabled={disabled}
-                        aria-label={`Explain ${rx.prescription_id}`}
+                        aria-label={t('pilot.explain_aria', { id: rx.prescription_id }, locale)}
                         onClick={() => onSendPrompt(`Explain ${rx.prescription_id}`)}
                       >
                         {t('autopilot.explain', undefined, locale)}

@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import * as React from 'react';
 import {
   loadExternalAuthState,
@@ -48,8 +49,8 @@ export function useExternalAuth(csrfToken: string) {
   const [rotatedToken, setRotatedToken] = React.useState<string | null>(null);
   const [rotateBusy, setRotateBusy] = React.useState(false);
   const { copiedKey, copy } = useCopyToClipboard({
-    onSuccess: () => toast('Copied to clipboard', 'success'),
-    onError: () => toast('Clipboard unavailable', 'error'),
+    onSuccess: () => toast(t('security.toast_copied'), 'success'),
+    onError: () => toast(t('security.toast_clipboard_unavailable'), 'error'),
   });
 
   React.useEffect(() => {
@@ -68,7 +69,7 @@ export function useExternalAuth(csrfToken: string) {
 
   async function handleTestDiscovery() {
     if (!authState.oidc.issuer_url.trim()) {
-      toast('Enter an Issuer URL before testing discovery', 'warning');
+      toast(t('security.toast_enter_issuer'), 'warning');
       return;
     }
     setDiscoveryBusy(true);
@@ -77,21 +78,23 @@ export function useExternalAuth(csrfToken: string) {
       const resp = await testOidcDiscovery(authState.oidc.issuer_url, csrfToken);
       setDiscoveryResult(resp);
       toast(
-        resp.ok ? 'OIDC discovery verified' : `Discovery failed: ${resp.error || 'unknown error'}`,
+        resp.ok
+          ? t('security.toast_discovery_verified')
+          : t('security.toast_discovery_failed', { error: resp.error || t('security.unknown_error') }),
         resp.ok ? 'success' : 'error',
       );
     } catch (err) {
       setDiscoveryResult({
         ok: false,
-        error: err instanceof ApiError ? `HTTP ${err.status}` : 'Discovery request failed',
+        error: err instanceof ApiError ? `HTTP ${err.status}` : t('security.discovery_request_failed'),
       });
-      toast('OIDC discovery request failed', 'error');
+      toast(t('security.toast_oidc_discovery_request_failed'), 'error');
     } finally {
       setDiscoveryBusy(false);
     }
   }
 
-  async function handleSaveSection(section: 'oidc' | 'saml' | 'scim') {
+  async function handleSaveSection(section: 'oidc' | 'saml' | 'scim'): Promise<boolean> {
     setSavingSection(section);
     try {
       const updated = await saveExternalAuthState(
@@ -102,12 +105,16 @@ export function useExternalAuth(csrfToken: string) {
       );
       setAuthState(updated);
       if (section === 'oidc') setOidcSecretInput('');
-      toast(`Saved ${section.toUpperCase()} configuration`, 'success');
+      toast(t('security.toast_saved_section', { section: section.toUpperCase() }), 'success');
+      return true;
     } catch (err) {
       toast(
-        err instanceof ApiError ? `Save failed (${err.status})` : `Failed to save ${section.toUpperCase()}`,
+        err instanceof ApiError
+          ? t('common.save_failed_status', { status: err.status })
+          : t('security.toast_save_section_failed', { section: section.toUpperCase() }),
         'error',
       );
+      return false;
     } finally {
       setSavingSection(null);
     }
@@ -122,9 +129,14 @@ export function useExternalAuth(csrfToken: string) {
         ...prev,
         scim: { ...prev.scim, token_masked: resp.token_masked },
       }));
-      toast('Rotated SCIM bearer token', 'success');
+      toast(t('security.toast_rotated'), 'success');
     } catch (err) {
-      toast(err instanceof ApiError ? `Rotate failed (${err.status})` : 'Token rotation failed', 'error');
+      toast(
+        err instanceof ApiError
+          ? t('security.toast_rotate_failed_status', { status: err.status })
+          : t('security.toast_rotate_failed'),
+        'error',
+      );
     } finally {
       setRotateBusy(false);
     }

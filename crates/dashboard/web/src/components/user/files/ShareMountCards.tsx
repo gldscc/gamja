@@ -6,6 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import { createDavCredentials } from '@/lib/api';
 import type { DavCredentialsResponse, ShareInfo } from '@/lib/types';
+import { t } from '@/lib/i18n';
 
 export interface ShareMountCardsProps {
   share: ShareInfo;
@@ -27,7 +28,7 @@ export function ShareMountCards({ share, davEndpoint, csrfToken }: ShareMountCar
       const creds = await createDavCredentials(csrfToken);
       setDavCreds(creds);
     } catch {
-      toast('Failed to generate WebDAV credentials.', 'error');
+      toast(t('files.dav_failed'), 'error');
     }
   }
 
@@ -45,16 +46,16 @@ export function ShareMountCards({ share, davEndpoint, csrfToken }: ShareMountCar
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
       <Card>
         <CardHeader>
-          <CardTitle>NFSv4.0 Mount</CardTitle>
+          <CardTitle>{t('files.nfs_mount')}</CardTitle>
           <Button
             variant="secondary"
             size="sm"
             onClick={() =>
-              void copy(mountCmd, { onSuccess: () => toast('Mount command copied.') })
+              void copy(mountCmd, { onSuccess: () => toast(t('files.mount_copied')) })
             }
             icon={Copy}
           >
-            Copy
+            {t('user.copy')}
           </Button>
         </CardHeader>
         <CardContent>
@@ -66,7 +67,7 @@ export function ShareMountCards({ share, davEndpoint, csrfToken }: ShareMountCar
 
       <Card>
         <CardHeader>
-          <CardTitle>WebDAV Mount</CardTitle>
+          <CardTitle>{t('files.webdav_mount')}</CardTitle>
           <div className="flex items-center gap-2">
             <Button
               variant="secondary"
@@ -77,15 +78,15 @@ export function ShareMountCards({ share, davEndpoint, csrfToken }: ShareMountCar
                   : `${window.location.origin}/dav/${encodeURIComponent(share.id)}/`;
                 const cmd = `sudo mount -t davfs '${baseUrl}' '/mnt/${share.id}'`;
                 void copy(cmd, {
-                  onSuccess: () => toast('WebDAV mount snippet copied.', 'success'),
+                  onSuccess: () => toast(t('files.webdav_copied'), 'success'),
                 });
               }}
               icon={Copy}
             >
-              Copy Mount
+              {t('files.copy_mount')}
             </Button>
             <Button variant="secondary" size="sm" onClick={() => void handleIssueDavCredentials()} icon={KeyRound}>
-              Issue Password
+              {t('files.issue_password')}
             </Button>
           </div>
         </CardHeader>
@@ -95,19 +96,21 @@ export function ShareMountCards({ share, davEndpoint, csrfToken }: ShareMountCar
           </pre>
           {davCreds && (
             <div className="rounded-lg border border-line bg-canvas p-3 text-xs">
-              <div className="font-code">User: {davCreds.username}</div>
+              <div className="font-code">{t('files.dav_user', { name: davCreds.username })}</div>
               <div className="mt-1 flex items-center justify-between gap-2 font-code">
-                <span className="truncate">Pass: {davCreds.password}</span>
+                <span className="truncate">
+                  {t('files.dav_pass', { password: davCreds.password })}
+                </span>
                 <Button
                   variant="secondary"
                   size="sm"
                   onClick={() =>
                     void copy(davCreds.password, {
-                      onSuccess: () => toast('Password copied.'),
+                      onSuccess: () => toast(t('files.password_copied')),
                     })
                   }
                  icon={Copy}>
-                  Copy
+                  {t('user.copy')}
                 </Button>
               </div>
             </div>

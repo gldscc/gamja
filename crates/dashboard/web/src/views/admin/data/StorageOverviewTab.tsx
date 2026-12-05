@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import type { IlmPolicy, TenantQuota } from '@/components/admin/types';
 import { StaleNotice } from '@/components/shared/state';
 import type { Resource } from '@/hooks/useResource';
@@ -24,9 +25,9 @@ export function StorageOverviewTab({
   onRefreshOps,
 }: StorageOverviewTabProps) {
   const sources = [
-    { subject: 'Node storage spaces', resource: nodeSnap },
-    { subject: 'Tenant quotas', resource: quotas },
-    { subject: 'ILM policies', resource: ilmPolicies },
+    { subject: t('data.subject_node_spaces'), resource: nodeSnap },
+    { subject: t('data.subject_quotas'), resource: quotas },
+    { subject: t('data.subject_ilm'), resource: ilmPolicies },
   ] as const;
 
   return (

@@ -66,7 +66,7 @@ export function BranchCreateDialog({
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t('branches.create_title')}</DialogTitle>
-          <DialogDescription>Create an isolated zero-copy COW branch.</DialogDescription>
+          <DialogDescription>{t('branches.create_desc')}</DialogDescription>
         </DialogHeader>
         <form onSubmit={handleSubmit} className="space-y-3">
           <FormField label={t('branches.branch_id')} className="space-y-1">
@@ -82,14 +82,14 @@ export function BranchCreateDialog({
           <div className="grid grid-cols-2 gap-3">
             <FormField label={t('branches.scope_kind')} className="space-y-1">
               <Select value={scopeKind} onValueChange={(v) => setScopeKind(v as BranchScopeKind)}>
-                <SelectTrigger aria-label="New branch scope kind">
+                <SelectTrigger aria-label={t('branches.scope_kind_label')}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="table">Table</SelectItem>
-                  <SelectItem value="bucket">Bucket</SelectItem>
-                  <SelectItem value="volume">Volume</SelectItem>
-                  <SelectItem value="namespace">Namespace</SelectItem>
+                  <SelectItem value="table">{t('branches.scope_table')}</SelectItem>
+                  <SelectItem value="bucket">{t('branches.scope_bucket')}</SelectItem>
+                  <SelectItem value="volume">{t('branches.scope_volume')}</SelectItem>
+                  <SelectItem value="namespace">{t('branches.scope_namespace')}</SelectItem>
                 </SelectContent>
               </Select>
             </FormField>
@@ -107,7 +107,7 @@ export function BranchCreateDialog({
           <div className="grid grid-cols-2 gap-3">
             <FormField label={t('branches.parent')} className="space-y-1">
               <Select value={parentBranch} onValueChange={setParentBranch}>
-                <SelectTrigger aria-label="New branch parent">
+                <SelectTrigger aria-label={t('branches.parent_label')}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>

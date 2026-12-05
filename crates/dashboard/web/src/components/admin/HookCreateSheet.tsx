@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import * as React from 'react';
 import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
@@ -71,7 +72,7 @@ export function HookCreateSheet({
         },
         csrfToken,
       );
-      toast(`Saved hook ${name.trim()}`, 'success');
+      toast(t('hooks.toast_saved', { name: name.trim() }), 'success');
       setId('');
       setName('');
       setUrl('');
@@ -80,7 +81,12 @@ export function HookCreateSheet({
       onOpenChange(false);
       onSaved();
     } catch (err) {
-      toast(err instanceof ApiError ? `Save failed (${err.status})` : 'Failed to save hook', 'error');
+      toast(
+        err instanceof ApiError
+          ? t('common.save_failed_status', { status: err.status })
+          : t('hooks.toast_save_failed'),
+        'error',
+      );
     } finally {
       setBusy(false);
     }
@@ -90,17 +96,15 @@ export function HookCreateSheet({
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" size="master-detail">
         <SheetHeader>
-          <SheetTitle>Add Alert Hook</SheetTitle>
-          <SheetDescription>
-            Configure CloudEvents webhook or messaging sink with HMAC signing and deduplication.
-          </SheetDescription>
+          <SheetTitle>{t('hooks.add_title')}</SheetTitle>
+          <SheetDescription>{t('hooks.add_desc')}</SheetDescription>
         </SheetHeader>
 
         <form onSubmit={handleSubmit} className="flex flex-1 flex-col overflow-hidden">
           <SheetBody className="space-y-4">
             <div className="space-y-1.5">
               <label htmlFor="hook-sheet-id" className="block text-xs font-medium text-ink">
-                Hook ID
+                {t('hooks.hook_id')}
               </label>
               <Input
                 id="hook-sheet-id"
@@ -115,7 +119,7 @@ export function HookCreateSheet({
 
             <div className="space-y-1.5">
               <label htmlFor="hook-sheet-name" className="block text-xs font-medium text-ink">
-                Display Name
+                {t('hooks.display_name')}
               </label>
               <Input
                 id="hook-sheet-name"
@@ -129,9 +133,9 @@ export function HookCreateSheet({
 
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-ink">Provider Preset</label>
+                <label className="block text-xs font-medium text-ink">{t('hooks.provider_preset')}</label>
                 <Select value={preset} onValueChange={(v) => setPreset(v as HookPreset)}>
-                  <SelectTrigger aria-label="Hook preset">
+                  <SelectTrigger aria-label={t('hooks.preset_label')}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
@@ -146,15 +150,15 @@ export function HookCreateSheet({
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-ink">Minimum Severity</label>
+                <label className="block text-xs font-medium text-ink">{t('hooks.min_severity')}</label>
                 <Select value={severity} onValueChange={(v) => setSeverity(v as HookSeverity)}>
-                  <SelectTrigger aria-label="Minimum severity">
+                  <SelectTrigger aria-label={t('hooks.min_severity_label')}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="info">Info</SelectItem>
-                    <SelectItem value="warning">Warning</SelectItem>
-                    <SelectItem value="critical">Critical</SelectItem>
+                    <SelectItem value="info">{t('hooks.severity_info')}</SelectItem>
+                    <SelectItem value="warning">{t('hooks.severity_warning')}</SelectItem>
+                    <SelectItem value="critical">{t('hooks.severity_critical')}</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -162,7 +166,7 @@ export function HookCreateSheet({
 
             <div className="space-y-1.5">
               <label htmlFor="hook-sheet-url" className="block text-xs font-medium text-ink">
-                Destination URL
+                {t('hooks.destination_url')}
               </label>
               <Input
                 id="hook-sheet-url"
@@ -178,7 +182,7 @@ export function HookCreateSheet({
 
             <div className="space-y-1.5">
               <label htmlFor="hook-sheet-events" className="block text-xs font-medium text-ink">
-                Event Filter (comma-separated, empty = all)
+                {t('hooks.event_filter')}
               </label>
               <Input
                 id="hook-sheet-events"
@@ -192,7 +196,7 @@ export function HookCreateSheet({
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
                 <label htmlFor="hook-sheet-dedup" className="block text-xs font-medium text-ink">
-                  Dedup Window (secs)
+                  {t('hooks.dedup_window')}
                 </label>
                 <Input
                   id="hook-sheet-dedup"
@@ -206,14 +210,14 @@ export function HookCreateSheet({
               </div>
 
               <div className="flex items-end justify-between rounded-lg border border-line px-3 py-2">
-                <span className="text-xs font-medium text-ink">Enabled</span>
-                <Switch checked={enabled} onCheckedChange={setEnabled} aria-label="Hook enabled" />
+                <span className="text-xs font-medium text-ink">{t('hooks.enabled')}</span>
+                <Switch checked={enabled} onCheckedChange={setEnabled} aria-label={t('hooks.enabled_label')} />
               </div>
             </div>
 
             <div className="space-y-1.5">
               <label htmlFor="hook-sheet-secret" className="block text-xs font-medium text-ink">
-                HMAC Secret
+                {t('hooks.hmac_secret')}
               </label>
               <Input
                 id="hook-sheet-secret"
@@ -222,17 +226,17 @@ export function HookCreateSheet({
                 maxLength={1024}
                 value={secret}
                 onChange={(e) => setSecret(e.target.value)}
-                placeholder="Optional signing secret"
+                placeholder={t('hooks.secret_placeholder')}
               />
             </div>
           </SheetBody>
 
           <SheetFooter>
             <Button type="button" variant="ghost" onClick={() => onOpenChange(false)} disabled={busy}>
-              Cancel
+              {t('op.cancel')}
             </Button>
             <Button type="submit" variant="primary" loading={busy}>
-              Save Hook
+              {t('hooks.save_hook')}
             </Button>
           </SheetFooter>
         </form>

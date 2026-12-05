@@ -149,7 +149,11 @@ export function usePilotSession({
         {
           id: makePilotMessageId('e'),
           role: 'assistant',
-          text: formatPilotApiError(err, 'Pilot request failed', 'Pilot request unavailable.'),
+          text: formatPilotApiError(
+            err,
+            t('pilot.request_failed', undefined, locale),
+            t('pilot.request_unavailable', undefined, locale),
+          ),
         },
       ]);
     } finally {
@@ -194,7 +198,11 @@ export function usePilotSession({
         {
           id: makePilotMessageId('de'),
           role: 'assistant',
-          text: formatPilotApiError(err, 'Native decision failed', 'Native decision unavailable.'),
+          text: formatPilotApiError(
+            err,
+            t('pilot.native_failed', undefined, locale),
+            t('pilot.native_unavailable', undefined, locale),
+          ),
         },
       ]);
     } finally {

@@ -93,11 +93,11 @@ export function AutoRagPanel({
                 setPage(1);
               }}
             >
-              <SelectTrigger size="sm" className="w-[170px]" aria-label="Auto-RAG mode filter">
+              <SelectTrigger size="sm" className="w-[170px]" aria-label={t('autorag.mode_filter', undefined, locale)}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="all">All Modes</SelectItem>
+                <SelectItem value="all">{t('autorag.all_modes', undefined, locale)}</SelectItem>
                 <SelectItem value="bm25">{t('autorag.mode_bm25', undefined, locale)}</SelectItem>
                 <SelectItem value="hybrid">{t('autorag.mode_hybrid', undefined, locale)}</SelectItem>
               </SelectContent>

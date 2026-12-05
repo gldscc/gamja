@@ -78,8 +78,11 @@ export function DetailSheet({
             )}
             {target.kind === 'table' && (
               <span>
-                #{number(target.table.table_id)} / {number(target.table.partition_count)} partitions
-                / epoch {number(target.table.directory_epoch)}
+                {t('detail.table_summary', {
+                  id: number(target.table.table_id),
+                  partitions: number(target.table.partition_count),
+                  epoch: number(target.table.directory_epoch),
+                })}
               </span>
             )}
           </SheetDescription>

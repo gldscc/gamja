@@ -2,7 +2,8 @@ import * as React from 'react';
 import { loadBackupSchedules } from '@/components/admin/adminApi';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import { StaleNotice } from '@/components/shared/state';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { PageTabs } from '@/components/layout/PageTabs';
+import { TabsContent } from '@/components/ui/tabs';
 import { type Resource, useResource } from '@/hooks/useResource';
 import {
   getHookDlq,
@@ -79,22 +80,26 @@ export function AutomationView({ snapshot, csrfToken }: AdminViewsSharedProps) {
   }, [streaming, eventsLoaded]);
 
   return (
-    <Tabs value={tab} onValueChange={(v) => setTab(v as 'hooks' | 'dlq' | 'dr')}>
-      <TabsList>
-        <TabsTrigger value="hooks">Hooks</TabsTrigger>
-        <TabsTrigger value="dlq">DLQ</TabsTrigger>
-        <TabsTrigger value="dr">Snapshots & DR</TabsTrigger>
-      </TabsList>
+    <PageTabs
+      value={tab}
+      onValueChange={setTab}
+      label={t('automation.sections')}
+      tabs={[
+        { value: 'hooks', label: t('automation.tab_hooks') },
+        { value: 'dlq', label: t('automation.tab_dlq') },
+        { value: 'dr', label: t('automation.tab_dr') },
+      ]}
+    >
 
       <TabsContent value="hooks" className="space-y-4">
-        <ResourceNotice subject="Hooks" resource={hooks} />
+        <ResourceNotice subject={t('automation.subject_hooks')} resource={hooks} />
         <HooksCard
           hooks={hooks.data ?? []}
           csrfToken={csrfToken}
           onHooksChange={setHooks}
           onReload={reloadAll}
         />
-        <ResourceNotice subject="Outbox events" resource={events} />
+        <ResourceNotice subject={t('automation.subject_outbox')} resource={events} />
         {streaming && streamDown && (
           <div
             role="status"
@@ -111,12 +116,12 @@ export function AutomationView({ snapshot, csrfToken }: AdminViewsSharedProps) {
       </TabsContent>
 
       <TabsContent value="dlq" className="space-y-4">
-        <ResourceNotice subject="Dead-letter queue" resource={dlq} />
+        <ResourceNotice subject={t('automation.subject_dlq')} resource={dlq} />
         <DlqTab dlq={dlq.data ?? []} csrfToken={csrfToken} onReload={reloadAll} />
       </TabsContent>
 
       <TabsContent value="dr" className="space-y-4">
-        <ResourceNotice subject="Backup schedules" resource={schedules} />
+        <ResourceNotice subject={t('automation.subject_schedules')} resource={schedules} />
         <SnapshotsDrTab
           schedules={schedules.data ?? []}
           oldestPinTtlSecs={snapshot.agents[0]?.snapshot_pin_ttl_secs ?? null}
@@ -124,6 +129,6 @@ export function AutomationView({ snapshot, csrfToken }: AdminViewsSharedProps) {
           onReload={reloadAll}
         />
       </TabsContent>
-    </Tabs>
+    </PageTabs>
   );
 }

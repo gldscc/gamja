@@ -45,10 +45,12 @@ export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProp
         csrfToken,
       );
       setStsCreds(res);
-      toast('Temporary STS credentials issued.', 'success');
+      toast(t('credentials.sts_issued', undefined, locale), 'success');
     } catch (err) {
       toast(
-        err instanceof ApiError ? `STS issuance failed (${err.status}).` : 'STS issuance failed.',
+        err instanceof ApiError
+          ? t('credentials.sts_failed_status', { status: err.status }, locale)
+          : t('credentials.sts_failed', undefined, locale),
         'error',
       );
     } finally {
@@ -65,7 +67,7 @@ export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProp
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           <KeyRound className="h-4 w-4 text-muted" />
-          <span>STS Temporary Credentials (S3 / DynamoDB)</span>
+          <span>{t('credentials.sts_title', undefined, locale)}</span>
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-3">
@@ -74,25 +76,25 @@ export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProp
             value={stsScope}
             onValueChange={(v) => setStsScope(v as 'all' | 's3' | 'dynamodb')}
           >
-            <SelectTrigger aria-label="STS scope">
+            <SelectTrigger aria-label={t('credentials.sts_scope_aria', undefined, locale)}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">S3 + DynamoDB</SelectItem>
-              <SelectItem value="s3">S3 Only</SelectItem>
-              <SelectItem value="dynamodb">DynamoDB / Table</SelectItem>
+              <SelectItem value="s3">{t('credentials.s3_only', undefined, locale)}</SelectItem>
+              <SelectItem value="dynamodb">{t('credentials.dynamodb_table', undefined, locale)}</SelectItem>
             </SelectContent>
           </Select>
 
           <Select value={stsDuration} onValueChange={setStsDuration}>
-            <SelectTrigger aria-label="STS duration">
+            <SelectTrigger aria-label={t('credentials.sts_duration_aria', undefined, locale)}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="900">15 minutes</SelectItem>
-              <SelectItem value="3600">1 hour</SelectItem>
-              <SelectItem value="14400">4 hours</SelectItem>
-              <SelectItem value="43200">12 hours</SelectItem>
+              <SelectItem value="900">{t('credentials.dur_15m', undefined, locale)}</SelectItem>
+              <SelectItem value="3600">{t('credentials.dur_1h', undefined, locale)}</SelectItem>
+              <SelectItem value="14400">{t('credentials.dur_4h', undefined, locale)}</SelectItem>
+              <SelectItem value="43200">{t('credentials.dur_12h', undefined, locale)}</SelectItem>
             </SelectContent>
           </Select>
 
@@ -104,26 +106,26 @@ export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProp
         <Input
           value={stsSessionName}
           onChange={(e) => setStsSessionName(e.target.value)}
-          placeholder="Optional role session name (e.g. ci-runner)"
+          placeholder={t('credentials.session_name_ph', undefined, locale)}
           className="font-code text-xs"
         />
 
         {stsCreds && (
           <div className="space-y-2 rounded-lg border border-line bg-canvas p-3 text-xs">
             <div className="flex items-center justify-between">
-              <span className="font-medium text-ink">Issued Credentials</span>
+              <span className="font-medium text-ink">{t('credentials.issued', undefined, locale)}</span>
               <Button
                 type="button"
                 variant="secondary"
                 size="sm"
                 onClick={() =>
                   void copy(stsExportSnippet, {
-                    onSuccess: () => toast('Export snippet copied.', 'success'),
+                    onSuccess: () => toast(t('credentials.export_copied', undefined, locale), 'success'),
                   })
                 }
                 icon={Copy}
               >
-                Copy Env
+                {t('credentials.copy_env', undefined, locale)}
               </Button>
             </div>
             <div className="space-y-1 font-code text-2xs">
@@ -131,7 +133,7 @@ export function StsCredentialsCard({ csrfToken, locale }: StsCredentialsCardProp
               <div className="truncate">SecretAccessKey: {stsCreds.secret_access_key}</div>
               <div className="truncate">SessionToken: {stsCreds.session_token}</div>
               <div className="text-muted">
-                Expires:{' '}
+                {t('credentials.expires', undefined, locale)}{' '}
                 {typeof stsCreds.expiration === 'number'
                   ? utcTimestamp(stsCreds.expiration * 1000)
                   : stsCreds.expiration}

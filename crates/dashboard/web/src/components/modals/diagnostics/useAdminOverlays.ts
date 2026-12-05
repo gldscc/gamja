@@ -2,6 +2,7 @@ import * as React from 'react';
 import type { DetailNodeAction, DetailTarget } from '@/components/shared/DetailSheet';
 import type { ToastTone } from '@/components/shared/notifications';
 import { ApiError, previewAdminOp } from '@/lib/api';
+import { t } from '@/lib/i18n';
 import type {
   AdminOpPreviewReply,
   AutopilotContext,
@@ -68,8 +69,8 @@ export function useAdminOverlays({
       } catch (err) {
         onToast(
           err instanceof ApiError && (err.status === 401 || err.status === 403)
-            ? 'Administrator authorization required.'
-            : 'Failed to prepare operation preview.',
+            ? t('admin_op.auth_required')
+            : t('admin_op.preview_failed'),
           'error',
         );
       }

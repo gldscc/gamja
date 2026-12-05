@@ -53,7 +53,7 @@ export function Header({
             <button
               type="button"
               onClick={onClearAttachedTarget}
-              aria-label="Detach target"
+              aria-label={t('pilot.detach_target', undefined, locale)}
               className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-rail-muted hover:text-rail-ink"
             >
               <X className="h-2.5 w-2.5" />
@@ -80,7 +80,7 @@ export function Header({
         <button
           type="button"
           onClick={onClose}
-          aria-label="Close Pilot"
+          aria-label={t('pilot.close', undefined, locale)}
           className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-rail-muted transition-gamja-fast hover:bg-rail-surface hover:text-rail-ink"
         >
           <X className="h-4 w-4" />

@@ -67,11 +67,16 @@ export function CopyObjectDialog({
         },
         csrfToken,
       );
-      toast(`Copied to ${destBucket}/${destKey.trim()}.`, 'success');
+      toast(t('buckets.copied', { dest: `${destBucket}/${destKey.trim()}` }, locale), 'success');
       onTargetChange(null);
       await onReloadObjects();
     } catch (err) {
-      toast(err instanceof ApiError ? `Copy failed (${err.status}).` : 'Copy failed.', 'error');
+      toast(
+        err instanceof ApiError
+          ? t('buckets.copy_failed_status', { status: err.status }, locale)
+          : t('buckets.copy_failed', undefined, locale),
+        'error',
+      );
     } finally {
       setBusy(false);
     }
@@ -87,13 +92,15 @@ export function CopyObjectDialog({
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t('user.copy', undefined, locale)}</DialogTitle>
-          <DialogDescription>Copy {target?.key} to another key or bucket.</DialogDescription>
+          <DialogDescription>
+            {t('buckets.copy_desc', { key: target?.key ?? '' }, locale)}
+          </DialogDescription>
         </DialogHeader>
         <form onSubmit={handleCopyObject} className="space-y-3">
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-ink">Destination Bucket</label>
+            <label className="block text-xs font-medium text-ink">{t('buckets.dest_bucket_label', undefined, locale)}</label>
             <Select value={destBucket} onValueChange={setDestBucket}>
-              <SelectTrigger aria-label="Destination bucket">
+              <SelectTrigger aria-label={t('buckets.dest_bucket_aria', undefined, locale)}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -106,7 +113,7 @@ export function CopyObjectDialog({
             </Select>
           </div>
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-ink">Destination Key</label>
+            <label className="block text-xs font-medium text-ink">{t('buckets.dest_key_label', undefined, locale)}</label>
             <Input
               value={destKey}
               onChange={(e) => setDestKey(e.target.value)}

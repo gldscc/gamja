@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { AlertCircle, ExternalLink, Lock, LogIn } from 'lucide-react';
+import { AlertCircle, ChevronDown, ExternalLink, Lock, LogIn } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -35,11 +35,11 @@ export function LoginView({
     initialError: initialError || null,
     mapError: (err) => {
       if (err instanceof ApiError) {
-        if (err.status === 429) return 'Too many attempts. Retry later.';
-        if (err.status === 0 || err.status >= 500) return 'Authentication unavailable.';
-        return 'Invalid credentials or access denied.';
+        if (err.status === 429) return t('login.err_rate_limited', undefined, locale);
+        if (err.status === 0 || err.status >= 500) return t('login.err_unavailable', undefined, locale);
+        return t('login.err_invalid', undefined, locale);
       }
-      return 'Authentication unavailable.';
+      return t('login.err_unavailable', undefined, locale);
     },
   });
   const { setError: setLoginError } = loginAction;
@@ -59,6 +59,14 @@ export function LoginView({
     (authStatus.local_admin_initialized && !authStatus.local_admin_disabled);
   const ssoEnabled = oidcEnabled || samlEnabled;
   const anyEnabled = localEnabled || ssoEnabled;
+  // With SSO configured the local admin form sits behind a disclosure link; without SSO it
+  // is the only way in and renders directly.
+  const [localExpanded, setLocalExpanded] = React.useState(false);
+  const showLocalForm = localEnabled && (!ssoEnabled || localExpanded);
+
+  React.useEffect(() => {
+    if (localExpanded) passwordInputRef.current?.focus();
+  }, [localExpanded]);
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -95,7 +103,7 @@ export function LoginView({
             value={locale}
             onValueChange={(value) => onLocaleChange(value === 'ko' ? 'ko' : 'en')}
           >
-            <SelectTrigger size="sm" aria-label="Language" className="w-[104px]">
+            <SelectTrigger size="sm" aria-label={t('nav.language', undefined, locale)} className="w-[104px]">
               <SelectValue />
             </SelectTrigger>
             <SelectContent tone="light">
@@ -129,7 +137,7 @@ export function LoginView({
                   >
                     <span>
                       {authStatus?.saml_label
-                        ? `Sign in with ${authStatus.saml_label}`
+                        ? t('login.sign_in_with', { provider: authStatus.saml_label }, locale)
                         : t('login.saml', undefined, locale)}
                     </span>
                     <ExternalLink className="h-3.5 w-3.5 text-muted" />
@@ -139,33 +147,25 @@ export function LoginView({
             )}
 
             {localEnabled && ssoEnabled && (
-              <div className="relative flex items-center py-1">
-                <div className="h-px flex-1 bg-line-soft" />
-                <span className="px-2.5 text-2xs font-medium text-subtle uppercase">
-                  {t('login.local', undefined, locale)}
-                </span>
-                <div className="h-px flex-1 bg-line-soft" />
-              </div>
+              <button
+                type="button"
+                aria-expanded={localExpanded}
+                aria-controls="login-local-form"
+                onClick={() => setLocalExpanded((v) => !v)}
+                className="inline-flex items-center gap-1 text-xs font-medium text-muted transition-gamja-fast hover:text-ink"
+              >
+                {t('login.local', undefined, locale)}
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-gamja-fast ${localExpanded ? 'rotate-180' : ''}`}
+                />
+              </button>
             )}
 
-            {localEnabled && (
-              <form onSubmit={handleSubmit} className="space-y-3">
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="login-username"
-                    className="block text-xs font-medium text-ink"
-                  >
-                    {t('login.account', undefined, locale)}
-                  </label>
-                  <Input
-                    id="login-username"
-                    name="username"
-                    value="admin"
-                    readOnly
-                    autoComplete="username"
-                    className="bg-canvas font-code text-muted"
-                  />
-                </div>
+            {showLocalForm && (
+              <form id="login-local-form" onSubmit={handleSubmit} className="space-y-3">
+                {/* The local account is always `admin`; password managers still need the pair. */}
+                <input type="hidden" name="username" value="admin" autoComplete="username" />
+                <p className="text-xs text-muted">{t('login.admin_account', undefined, locale)}</p>
 
                 <div className="space-y-1.5">
                   <label
@@ -181,7 +181,6 @@ export function LoginView({
                     type="password"
                     required
                     autoComplete="current-password"
-                    placeholder={t('login.password', undefined, locale)}
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     disabled={busy}

@@ -13,6 +13,7 @@ import { IdentityAndRbacCards } from './credentials/IdentityAndRbacCards';
 import { ServiceEndpointsCard } from './credentials/ServiceEndpointsCard';
 import { StsCredentialsCard } from './credentials/StsCredentialsCard';
 import { UsageBreakdownSection } from './credentials/UsageBreakdownSection';
+import { t } from '@/lib/i18n';
 
 export interface CredentialsViewProps {
   session: Session;
@@ -34,7 +35,7 @@ export function CredentialsView({ session, locale }: CredentialsViewProps) {
         if (usageRes.status === 'fulfilled') {
           setUsage(usageRes.value);
         } else {
-          toast('Usage summary unavailable.', 'warning');
+          toast(t('credentials.usage_unavailable', undefined, locale), 'warning');
         }
         if (epRes.status === 'fulfilled') {
           setEndpoints(epRes.value);
@@ -43,7 +44,7 @@ export function CredentialsView({ session, locale }: CredentialsViewProps) {
       undefined,
       () => setLoading(false),
     );
-  }, [loadReq, toast]);
+  }, [loadReq, toast, locale]);
 
   React.useEffect(() => {
     void loadData();

@@ -1,3 +1,4 @@
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { ArrowLeft, ChevronRight, Copy, Layers, RefreshCw, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -122,8 +123,8 @@ export function RepositoryImagesView({
         <CardHeader className="flex-wrap">
           <Tabs value={mode} onValueChange={(v) => onModeChange(v === 'manifests' ? 'manifests' : 'tags')}>
             <TabsList>
-              <TabsTrigger value="tags">Tags</TabsTrigger>
-              <TabsTrigger value="manifests">Manifests</TabsTrigger>
+              <TabsTrigger value="tags">{t('registry.tab_tags', undefined, locale)}</TabsTrigger>
+              <TabsTrigger value="manifests">{t('registry.tab_manifests', undefined, locale)}</TabsTrigger>
             </TabsList>
           </Tabs>
         </CardHeader>
@@ -131,20 +132,16 @@ export function RepositoryImagesView({
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Reference</TableHead>
-              <TableHead>Digest</TableHead>
-              <TableHead>Media Type</TableHead>
-              <TableHead>Manifest Size</TableHead>
-              <TableHead className="text-right">Actions</TableHead>
+              <TableHead>{t('registry.col_reference', undefined, locale)}</TableHead>
+              <TableHead>{t('registry.digest', undefined, locale)}</TableHead>
+              <TableHead>{t('registry.media_type', undefined, locale)}</TableHead>
+              <TableHead>{t('registry.col_manifest_size', undefined, locale)}</TableHead>
+              <TableHead className="text-right">{t('detail.actions', undefined, locale)}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {pagedImages.rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={5} className="py-8 text-center text-xs text-muted">
-                  {loadingImages ? 'Loading images...' : 'No tags or manifests found.'}
-                </TableCell>
-              </TableRow>
+              <TableEmptyRow colSpan={5} message={t('empty.images', undefined, locale)} loading={loadingImages} />
             ) : (
               pagedImages.rows.map((img) => (
                 <TableRow key={`${img.reference}-${img.digest}`}>
@@ -172,7 +169,7 @@ export function RepositoryImagesView({
                       <IconButton
                         icon={Trash2}
                         label={t('user.delete', undefined, locale)}
-                        aria-label={`Delete ${img.reference}`}
+                        aria-label={t('registry.delete_ref_aria', { ref: img.reference }, locale)}
                         onClick={() => onSetDeleteTarget(img)}
                         className="hover:bg-danger-bg hover:text-danger-strong"
                       />
@@ -190,7 +187,7 @@ export function RepositoryImagesView({
           pageSize={imagePageSize}
           onPageChange={setImagePage}
           onPageSizeChange={setImagePageSize}
-          ariaLabel="Registry images pagination"
+          ariaLabel={t('registry.images_pagination', undefined, locale)}
         />
       </Card>
 
@@ -209,16 +206,16 @@ export function RepositoryImagesView({
 
       <Card>
         <CardHeader>
-          <CardTitle>Docker CLI Snippets</CardTitle>
+          <CardTitle>{t('registry.docker_snippets', undefined, locale)}</CardTitle>
         </CardHeader>
         <CardContent className="grid grid-cols-1 gap-3 lg:grid-cols-3">
           {[
-            { label: 'Login', cmd: dockerLoginCmd },
-            { label: 'Pull', cmd: dockerPullCmd },
-            { label: 'Push', cmd: dockerPushCmd },
+            { id: 'login', label: t('registry.docker_login', undefined, locale), cmd: dockerLoginCmd },
+            { id: 'pull', label: t('registry.docker_pull', undefined, locale), cmd: dockerPullCmd },
+            { id: 'push', label: t('registry.docker_push', undefined, locale), cmd: dockerPushCmd },
           ].map((item) => (
             <div
-              key={item.label}
+              key={item.id}
               className="flex flex-col justify-between gap-2 rounded-lg border border-line-soft bg-canvas p-3"
             >
               <div className="flex items-center justify-between">
@@ -229,12 +226,12 @@ export function RepositoryImagesView({
                   onClick={() =>
                     void copy(item.cmd, {
                       onSuccess: () =>
-                        toast(`Copied docker ${(item.label ?? '').toLowerCase()} command.`),
+                        toast(t('registry.docker_copied', { cmd: item.id }, locale)),
                     })
                   }
                   icon={Copy}
                 >
-                  Copy
+                  {t('user.copy', undefined, locale)}
                 </Button>
               </div>
               <pre className="overflow-x-auto font-code text-2xs text-ink">

@@ -1,13 +1,23 @@
 import * as React from 'react';
 import { ShieldSection } from '@/components/admin/ShieldSection';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { PageTabs } from '@/components/layout/PageTabs';
+import {
+  Sheet,
+  SheetBody,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from '@/components/ui/sheet';
+import { TabsContent } from '@/components/ui/tabs';
 import { t } from '@/lib/i18n';
 import { AuditChainTab } from './security/AuditChainTab';
-import { OidcProviderCard } from './security/OidcProviderCard';
+import { OidcProviderForm } from './security/OidcProviderForm';
 import { PkiMtlsTab } from './security/PkiMtlsTab';
-import { SamlProviderCard } from './security/SamlProviderCard';
-import { ScimProvisioningCard } from './security/ScimProvisioningCard';
+import { SamlProviderForm } from './security/SamlProviderForm';
+import { ScimProvisioningForm } from './security/ScimProvisioningForm';
+import { type SsoProvider, SsoProvidersCard } from './security/SsoProvidersCard';
 import { useExternalAuth } from './security/useExternalAuth';
 
 export function SecurityView({
@@ -15,6 +25,7 @@ export function SecurityView({
   csrfToken,
 }: AdminViewsSharedProps) {
   const [tab, setTab] = React.useState<'sso' | 'pki' | 'audit' | 'shield'>('sso');
+  const [editing, setEditing] = React.useState<SsoProvider | null>(null);
   const {
     authState,
     setAuthState,
@@ -32,56 +43,76 @@ export function SecurityView({
     handleRotateScim,
   } = useExternalAuth(csrfToken);
 
+  async function saveAndClose(section: SsoProvider) {
+    if (await handleSaveSection(section)) setEditing(null);
+  }
+
   return (
-    <Tabs value={tab} onValueChange={(v) => setTab(v as 'sso' | 'pki' | 'audit' | 'shield')}>
-      <TabsList>
-        <TabsTrigger value="sso">External Auth (SSO)</TabsTrigger>
-        <TabsTrigger value="pki">PKI & mTLS</TabsTrigger>
-        <TabsTrigger value="audit">BLAKE3 Audit</TabsTrigger>
-        <TabsTrigger value="shield">{t('shield.tab')}</TabsTrigger>
-      </TabsList>
-
+    <PageTabs
+      value={tab}
+      onValueChange={setTab}
+      label={t('security.sections')}
+      tabs={[
+        { value: 'sso', label: t('security.tab_sso') },
+        { value: 'pki', label: t('security.tab_pki') },
+        { value: 'audit', label: t('security.tab_audit') },
+        { value: 'shield', label: t('shield.tab') },
+      ]}
+    >
       <TabsContent value="sso" className="space-y-4">
-        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
-          <OidcProviderCard
-            oidc={authState.oidc}
-            secretInput={oidcSecretInput}
-            discoveryResult={discoveryResult}
-            discoveryBusy={discoveryBusy}
-            saving={savingSection === 'oidc'}
-            onChange={(updater) =>
-              setAuthState((prev) => ({ ...prev, oidc: updater(prev.oidc) }))
-            }
-            onSecretInputChange={setOidcSecretInput}
-            onTestDiscovery={() => void handleTestDiscovery()}
-            onSave={() => void handleSaveSection('oidc')}
-          />
-
-          <SamlProviderCard
-            saml={authState.saml}
-            copiedKey={copiedKey}
-            saving={savingSection === 'saml'}
-            onChange={(updater) =>
-              setAuthState((prev) => ({ ...prev, saml: updater(prev.saml) }))
-            }
-            onCopy={(key, val) => void handleCopy(key, val)}
-            onSave={() => void handleSaveSection('saml')}
-          />
-        </div>
-
-        <ScimProvisioningCard
-          scim={authState.scim}
-          rotatedToken={rotatedToken}
-          rotateBusy={rotateBusy}
-          copiedKey={copiedKey}
-          saving={savingSection === 'scim'}
-          onChange={(updater) =>
-            setAuthState((prev) => ({ ...prev, scim: updater(prev.scim) }))
-          }
-          onCopy={(key, val) => void handleCopy(key, val)}
-          onRotate={() => void handleRotateScim()}
-          onSave={() => void handleSaveSection('scim')}
-        />
+        <SsoProvidersCard state={authState} onEdit={setEditing} />
+        <Sheet open={editing !== null} onOpenChange={(open) => !open && setEditing(null)}>
+          <SheetContent size="master-detail">
+            <SheetHeader>
+              <SheetTitle>{editing ? t(`security.${editing}_title`) : ''}</SheetTitle>
+              <SheetDescription>{t('security.provider_sheet_description')}</SheetDescription>
+            </SheetHeader>
+            <SheetBody>
+              {editing === 'oidc' && (
+                <OidcProviderForm
+                  oidc={authState.oidc}
+                  secretInput={oidcSecretInput}
+                  discoveryResult={discoveryResult}
+                  discoveryBusy={discoveryBusy}
+                  saving={savingSection === 'oidc'}
+                  onChange={(updater) =>
+                    setAuthState((prev) => ({ ...prev, oidc: updater(prev.oidc) }))
+                  }
+                  onSecretInputChange={setOidcSecretInput}
+                  onTestDiscovery={() => void handleTestDiscovery()}
+                  onSave={() => void saveAndClose('oidc')}
+                />
+              )}
+              {editing === 'saml' && (
+                <SamlProviderForm
+                  saml={authState.saml}
+                  copiedKey={copiedKey}
+                  saving={savingSection === 'saml'}
+                  onChange={(updater) =>
+                    setAuthState((prev) => ({ ...prev, saml: updater(prev.saml) }))
+                  }
+                  onCopy={(key, val) => void handleCopy(key, val)}
+                  onSave={() => void saveAndClose('saml')}
+                />
+              )}
+              {editing === 'scim' && (
+                <ScimProvisioningForm
+                  scim={authState.scim}
+                  rotatedToken={rotatedToken}
+                  rotateBusy={rotateBusy}
+                  copiedKey={copiedKey}
+                  saving={savingSection === 'scim'}
+                  onChange={(updater) =>
+                    setAuthState((prev) => ({ ...prev, scim: updater(prev.scim) }))
+                  }
+                  onCopy={(key, val) => void handleCopy(key, val)}
+                  onRotate={() => void handleRotateScim()}
+                  onSave={() => void saveAndClose('scim')}
+                />
+              )}
+            </SheetBody>
+          </SheetContent>
+        </Sheet>
       </TabsContent>
 
       <TabsContent value="pki" className="space-y-4">
@@ -95,6 +126,6 @@ export function SecurityView({
       <TabsContent value="shield" className="space-y-4">
         <ShieldSection csrfToken={csrfToken} />
       </TabsContent>
-    </Tabs>
+    </PageTabs>
   );
 }

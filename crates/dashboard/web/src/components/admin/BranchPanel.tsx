@@ -94,15 +94,15 @@ export function BranchPanel({
               setPage(1);
             }}
           >
-            <SelectTrigger size="sm" className="w-[150px]" aria-label="Branch scope filter">
+            <SelectTrigger size="sm" className="w-[150px]" aria-label={t('branches.scope_filter')}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All Scopes</SelectItem>
-              <SelectItem value="table">Table</SelectItem>
-              <SelectItem value="bucket">Bucket</SelectItem>
-              <SelectItem value="volume">Volume</SelectItem>
-              <SelectItem value="namespace">Namespace</SelectItem>
+              <SelectItem value="all">{t('branches.all_scopes')}</SelectItem>
+              <SelectItem value="table">{t('branches.scope_table')}</SelectItem>
+              <SelectItem value="bucket">{t('branches.scope_bucket')}</SelectItem>
+              <SelectItem value="volume">{t('branches.scope_volume')}</SelectItem>
+              <SelectItem value="namespace">{t('branches.scope_namespace')}</SelectItem>
             </SelectContent>
           </Select>
           <Button size="sm" variant="primary" onClick={() => setCreateOpen(true)} icon={Plus}>
@@ -169,7 +169,7 @@ export function BranchPanel({
           <AlertDialogHeader>
             <AlertDialogTitle>{t('branches.delete')}</AlertDialogTitle>
             <AlertDialogDescription>
-              Delete branch {deleteTarget?.branch_id} and release its COW overlay pins?
+              {t('branches.delete_confirm', { id: deleteTarget?.branch_id ?? '' })}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

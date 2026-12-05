@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import * as React from 'react';
 import {
   buildPayloadFilter,
@@ -85,9 +86,9 @@ export function useWorkbenchState({
   const [explain, setExplain] = React.useState<boolean>(true);
   const queryAction = useAsyncAction({
     mapError: (err) => {
-      if (err instanceof ApiError) return `Query failed (${err.status})`;
+      if (err instanceof ApiError) return t('vector.query_failed_status', { status: err.status });
       if (err instanceof Error) return err.message;
-      return 'Query failed';
+      return t('vector.query_failed');
     },
   });
   const busy = queryAction.loading;
@@ -150,7 +151,7 @@ export function useWorkbenchState({
       if (mode === 'colbert_maxsim') {
         const parsedMulti = parseMultiVectorInput(
           multiVecRaw,
-          'Multi-vector query must be a non-empty JSON array of vectors',
+          t('vector.multi_vector_invalid'),
         );
         return multiVecSearchTable(
           activeTable.name,

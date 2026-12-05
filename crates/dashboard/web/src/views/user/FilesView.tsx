@@ -25,6 +25,7 @@ import type {
   UserUsageResponse,
 } from '@/lib/types';
 import { resumableUpload, SourceMismatchError } from '@/lib/upload';
+import { t } from '@/lib/i18n';
 
 export interface FilesViewProps {
   csrfToken: string;
@@ -119,16 +120,16 @@ export function FilesView({
         },
         (err) => {
           if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-            toast('Access denied for share.', 'error');
+            toast(t('files.access_denied', undefined, locale), 'error');
           } else {
-            toast('Failed to list directory.', 'error');
+            toast(t('files.list_failed', undefined, locale), 'error');
           }
           setFileList(null);
         },
         () => setLoadingEntries(false),
       );
     },
-    [csrfToken, dirReq, toast],
+    [csrfToken, dirReq, toast, locale],
   );
 
   React.useEffect(() => {
@@ -151,14 +152,14 @@ export function FilesView({
     if (!selectedShareId) return;
     const maxBytes = fileList?.max_upload_bytes ?? 0;
     if (maxBytes > 0 && file.size > maxBytes) {
-      toast(`${file.name} exceeds limit (${byteText(maxBytes)}).`, 'error');
+      toast(t('files.upload_too_large', { name: file.name, max: byteText(maxBytes) }, locale), 'error');
       return;
     }
     const targetPath = dirPath ? `${dirPath}/${file.name}` : file.name;
     const controller = new AbortController();
     uploadAbortRef.current = controller;
     setUploadProgress(0);
-    setUploadStatusText(`Uploading ${file.name}`);
+    setUploadStatusText(t('user.upload_uploading', { name: file.name }, locale));
 
     try {
       if (fileList?.resumable && file.size > 8 * 1024 * 1024) {
@@ -179,19 +180,19 @@ export function FilesView({
           signal: controller.signal,
           onProgress: (ratio) => {
             setUploadProgress(Math.round(ratio * 100));
-            setUploadStatusText(`Uploading ${file.name}`);
+            setUploadStatusText(t('user.upload_uploading', { name: file.name }, locale));
           },
         });
       }
-      toast(`${file.name} uploaded.`, 'success');
+      toast(t('user.upload_done', { name: file.name }, locale), 'success');
       await loadDirectory(selectedShareId, dirPath);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        toast('Upload canceled.', 'warning');
+        toast(t('files.upload_canceled', undefined, locale), 'warning');
       } else if (err instanceof SourceMismatchError) {
         toast(err.message, 'error');
       } else {
-        toast(`Failed to upload ${file.name}.`, 'error');
+        toast(t('files.upload_failed', { name: file.name }, locale), 'error');
       }
     } finally {
       uploadAbortRef.current = null;

@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import type { AgentCardView, ClusterSnapshot } from '@/lib/types';
 
 export type HealthSeverity = 'critical' | 'warning' | 'info';
@@ -44,8 +45,12 @@ function controllerIssues(snapshot: ClusterSnapshot): HealthIssue[] {
     issues.push({
       id: 'controllers:quorum',
       severity: 'critical',
-      title: 'Controller quorum lost',
-      detail: `${reachable} of ${controllers.length} controllers reachable; quorum needs ${snapshot.quorum_size}.`,
+      title: t('overview.issue.quorum_lost'),
+      detail: t('overview.issue.quorum_lost_detail', {
+        reachable,
+        total: controllers.length,
+        quorum: snapshot.quorum_size,
+      }),
       target: topology,
     });
   } else if (reachable < controllers.length) {
@@ -53,8 +58,8 @@ function controllerIssues(snapshot: ClusterSnapshot): HealthIssue[] {
       issues.push({
         id: `controller:${c.node_id}`,
         severity: 'warning',
-        title: `Controller ${c.node_id} unreachable`,
-        detail: `${c.addr} is not responding; quorum is still held.`,
+        title: t('overview.issue.controller_unreachable', { node: c.node_id }),
+        detail: t('overview.issue.controller_unreachable_detail', { addr: c.addr }),
         target: topology,
       });
     }
@@ -63,8 +68,8 @@ function controllerIssues(snapshot: ClusterSnapshot): HealthIssue[] {
     issues.push({
       id: 'controllers:leader',
       severity: 'critical',
-      title: 'No controller leader',
-      detail: 'Control-plane writes are blocked until a leader is elected.',
+      title: t('overview.issue.no_leader'),
+      detail: t('overview.issue.no_leader_detail'),
       target: topology,
     });
   }
@@ -76,17 +81,29 @@ function nodeStateIssue(agent: AgentCardView): HealthIssue | null {
   const id = `node:${agent.node_id}:state`;
   switch (agent.node_state) {
     case 'fenced':
-      return { id, severity: 'critical', title: `Node ${agent.node_id} fenced`, detail: 'The node is isolated and serves no I/O.', target };
+      return {
+        id,
+        severity: 'critical',
+        title: t('overview.issue.node_fenced', { node: agent.node_id }),
+        detail: t('overview.issue.node_fenced_detail'),
+        target,
+      };
     case 'degraded':
-      return { id, severity: 'warning', title: `Node ${agent.node_id} degraded`, detail: 'The node reports reduced health.', target };
+      return {
+        id,
+        severity: 'warning',
+        title: t('overview.issue.node_degraded', { node: agent.node_id }),
+        detail: t('overview.issue.node_degraded_detail'),
+        target,
+      };
     case 'cordoned':
     case 'draining':
     case 'maintenance':
       return {
         id,
         severity: 'info',
-        title: `Node ${agent.node_id} ${agent.node_state}`,
-        detail: 'Taken out of placement by an operator.',
+        title: t('overview.issue.node_state', { node: agent.node_id, state: agent.node_state }),
+        detail: t('overview.issue.node_state_detail'),
         target,
       };
     default:
@@ -106,8 +123,8 @@ function nodeIssues(snapshot: ClusterSnapshot): HealthIssue[] {
       issues.push({
         id: `node:${agent.node_id}:heartbeat`,
         severity: 'warning',
-        title: `Node ${agent.node_id} heartbeat stale`,
-        detail: `No heartbeat for ${Math.round(lagMs / 1000)}s.`,
+        title: t('overview.issue.heartbeat_stale', { node: agent.node_id }),
+        detail: t('overview.issue.heartbeat_stale_detail', { secs: Math.round(lagMs / 1000) }),
         target,
       });
     }
@@ -118,8 +135,10 @@ function nodeIssues(snapshot: ClusterSnapshot): HealthIssue[] {
       issues.push({
         id: `node:${agent.node_id}:replica-fenced`,
         severity: 'critical',
-        title: `Replica on ${agent.node_id} fenced`,
-        detail: `Writer fenced at term ${repl.term}${repl.group ? ` in group ${repl.group}` : ''}.`,
+        title: t('overview.issue.replica_fenced', { node: agent.node_id }),
+        detail: repl.group
+          ? t('overview.issue.replica_fenced_group_detail', { term: repl.term, group: repl.group })
+          : t('overview.issue.replica_fenced_detail', { term: repl.term }),
         target,
       });
     }
@@ -128,8 +147,8 @@ function nodeIssues(snapshot: ClusterSnapshot): HealthIssue[] {
       issues.push({
         id: `node:${agent.node_id}:unrecoverable`,
         severity: 'critical',
-        title: `Unrecoverable stripes on ${agent.node_id}`,
-        detail: `${reconcile.stripes_unrecoverable} stripes cannot be rebuilt from surviving shards.`,
+        title: t('overview.issue.unrecoverable', { node: agent.node_id }),
+        detail: t('overview.issue.unrecoverable_detail', { n: reconcile.stripes_unrecoverable }),
         target,
       });
     }
@@ -137,8 +156,8 @@ function nodeIssues(snapshot: ClusterSnapshot): HealthIssue[] {
       issues.push({
         id: `node:${agent.node_id}:degraded-stripes`,
         severity: 'warning',
-        title: `Degraded stripes on ${agent.node_id}`,
-        detail: `${reconcile.stripes_degraded} stripes are below full redundancy.`,
+        title: t('overview.issue.degraded_stripes', { node: agent.node_id }),
+        detail: t('overview.issue.degraded_stripes_detail', { n: reconcile.stripes_degraded }),
         target,
       });
     }
@@ -147,7 +166,7 @@ function nodeIssues(snapshot: ClusterSnapshot): HealthIssue[] {
       issues.push({
         id: `node:${agent.node_id}:brake`,
         severity: 'warning',
-        title: `Self-healing throttled on ${agent.node_id}`,
+        title: t('overview.issue.self_heal_throttled', { node: agent.node_id }),
         detail: typeof brake === 'string' ? brake : brake.reason,
         target,
       });
@@ -162,8 +181,8 @@ function replicaGroupIssues(snapshot: ClusterSnapshot): HealthIssue[] {
     .map((g) => ({
       id: `group:${g.group_id}:sub-quorum`,
       severity: 'critical' as const,
-      title: `Replica group ${g.group_id} below quorum`,
-      detail: 'Writes to this group are refused (fail-closed).',
+      title: t('overview.issue.group_below_quorum', { group: g.group_id }),
+      detail: t('overview.issue.group_below_quorum_detail'),
       target: { kind: 'topology' } as const,
     }));
 }

@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { useCopyToClipboard } from '@/hooks/useCopyToClipboard';
 import type { UserVolume } from '@/lib/types';
+import { t } from '@/lib/i18n';
 
 export interface VolumeK8sYamlCardsProps {
   volume: UserVolume;
@@ -43,18 +44,18 @@ spec:
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
       <Card>
         <CardHeader>
-          <CardTitle>Kubernetes StorageClass YAML</CardTitle>
+          <CardTitle>{t('volumes.sc_yaml')}</CardTitle>
           <Button
             variant="secondary"
             size="sm"
             onClick={() =>
               void copy(storageClassYaml, {
-                onSuccess: () => toast('StorageClass YAML copied.'),
+                onSuccess: () => toast(t('volumes.sc_copied')),
               })
             }
             icon={Copy}
           >
-            Copy
+            {t('user.copy')}
           </Button>
         </CardHeader>
         <CardContent>
@@ -66,16 +67,16 @@ spec:
 
       <Card>
         <CardHeader>
-          <CardTitle>Kubernetes PVC YAML</CardTitle>
+          <CardTitle>{t('volumes.pvc_yaml')}</CardTitle>
           <Button
             variant="secondary"
             size="sm"
             onClick={() =>
-              void copy(pvcYaml, { onSuccess: () => toast('PVC YAML copied.') })
+              void copy(pvcYaml, { onSuccess: () => toast(t('volumes.pvc_copied')) })
             }
             icon={Copy}
           >
-            Copy
+            {t('user.copy')}
           </Button>
         </CardHeader>
         <CardContent>

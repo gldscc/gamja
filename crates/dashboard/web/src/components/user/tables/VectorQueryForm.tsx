@@ -11,6 +11,7 @@ import {
 } from '@/components/ui/select';
 import type { TableOverviewView } from '@/lib/types';
 import type { PayloadOpKind, VectorMode } from './tableUtils';
+import { t } from '@/lib/i18n';
 
 export interface VectorQueryFormProps {
   activeTable: TableOverviewView;
@@ -72,7 +73,7 @@ export function VectorQueryForm({
       <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
         <div className="space-y-1">
           <label className="block text-xs font-medium text-muted">
-            {vecMode === 'colbert_maxsim' ? 'Multi-Vector Index' : 'Dense Index'}
+            {vecMode === 'colbert_maxsim' ? t('tables.mv_index') : t('tables.dense_index')}
           </label>
           {vecMode === 'colbert_maxsim' ? (
             <Select
@@ -80,8 +81,8 @@ export function VectorQueryForm({
               onValueChange={onMvIndexChange}
               disabled={activeTable.multi_vector_indexes.length === 0}
             >
-              <SelectTrigger aria-label="Multi-vector index">
-                <SelectValue placeholder="None" />
+              <SelectTrigger aria-label={t('tables.mv_index_aria')}>
+                <SelectValue placeholder={t('detail.none')} />
               </SelectTrigger>
               <SelectContent>
                 {activeTable.multi_vector_indexes.map((mv) => (
@@ -97,8 +98,8 @@ export function VectorQueryForm({
               onValueChange={onDenseIndexChange}
               disabled={activeTable.vector_indexes.length === 0}
             >
-              <SelectTrigger aria-label="Dense index">
-                <SelectValue placeholder="None" />
+              <SelectTrigger aria-label={t('tables.dense_index_aria')}>
+                <SelectValue placeholder={t('detail.none')} />
               </SelectTrigger>
               <SelectContent>
                 {activeTable.vector_indexes.map((vec) => (
@@ -112,7 +113,7 @@ export function VectorQueryForm({
         </div>
 
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-muted">Top K</label>
+          <label className="block text-xs font-medium text-muted">{t('tables.top_k')}</label>
           <Input
             type="number"
             min={1}
@@ -124,15 +125,15 @@ export function VectorQueryForm({
         </div>
 
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-muted">Payload Filter</label>
+          <label className="block text-xs font-medium text-muted">{t('tables.payload_filter')}</label>
           <Select value={payloadOp} onValueChange={(v) => onPayloadOpChange(v as PayloadOpKind)}>
-            <SelectTrigger aria-label="Payload filter operator">
+            <SelectTrigger aria-label={t('tables.payload_op_aria')}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="none">No filter</SelectItem>
+              <SelectItem value="none">{t('tables.no_filter')}</SelectItem>
               <SelectItem value="eq">Eq</SelectItem>
-              <SelectItem value="range">Range</SelectItem>
+              <SelectItem value="range">{t('tables.op_range')}</SelectItem>
               <SelectItem value="booleq">BoolEq</SelectItem>
               <SelectItem value="tag">TagContainsAny</SelectItem>
             </SelectContent>
@@ -141,7 +142,7 @@ export function VectorQueryForm({
 
         <div className="flex items-end">
           <Button type="submit" variant="primary" className="w-full" icon={Play} loading={vecBusy}>
-            Run Search
+            {t('tables.run_search')}
           </Button>
         </div>
       </div>
@@ -149,7 +150,7 @@ export function VectorQueryForm({
       {vecMode === 'colbert_maxsim' ? (
         <div className="space-y-1">
           <label className="block text-xs font-medium text-muted">
-            Query Token Vectors (JSON)
+            {t('tables.mv_query_label')}
           </label>
           <Input
             value={mvRaw}
@@ -160,7 +161,7 @@ export function VectorQueryForm({
       ) : (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
           <div className="space-y-1 md:col-span-2">
-            <label className="block text-xs font-medium text-muted">Dense Vector</label>
+            <label className="block text-xs font-medium text-muted">{t('tables.dense_vector')}</label>
             <Input
               value={denseVecRaw}
               onChange={(e) => onDenseVecRawChange(e.target.value)}
@@ -170,13 +171,13 @@ export function VectorQueryForm({
           {vecMode === 'bm25_rrf' ? (
             <div className="space-y-1">
               <label className="block text-xs font-medium text-muted">
-                Sparse / BM25 ({sparseIndex || 'none'})
+                {t('tables.sparse_bm25', { index: sparseIndex || t('tables.none_lower') })}
               </label>
               <Input value={textQuery} onChange={(e) => onTextQueryChange(e.target.value)} />
             </div>
           ) : (
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-muted">Payload Attribute</label>
+              <label className="block text-xs font-medium text-muted">{t('tables.payload_attribute')}</label>
               <Input
                 value={payloadAttr}
                 onChange={(e) => onPayloadAttrChange(e.target.value)}
@@ -193,19 +194,19 @@ export function VectorQueryForm({
           <Input
             value={payloadAttr}
             onChange={(e) => onPayloadAttrChange(e.target.value)}
-            placeholder="Payload attribute"
+            placeholder={t('tables.payload_attribute_ph')}
             className="font-code text-xs"
           />
           <Input
             value={payloadVal}
             onChange={(e) => onPayloadValChange(e.target.value)}
-            placeholder={payloadOp === 'range' ? 'Min value' : 'Value'}
+            placeholder={payloadOp === 'range' ? t('tables.min_value') : t('tables.value')}
             className="text-xs"
           />
           <Input
             value={payloadMax}
             onChange={(e) => onPayloadMaxChange(e.target.value)}
-            placeholder="Max value"
+            placeholder={t('tables.max_value')}
             disabled={payloadOp !== 'range'}
             className="text-xs"
           />

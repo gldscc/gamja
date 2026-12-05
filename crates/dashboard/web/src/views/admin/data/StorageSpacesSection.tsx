@@ -1,3 +1,5 @@
+import { t } from '@/lib/i18n';
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -47,7 +49,7 @@ export function StorageSpacesSection({
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-6">
         <Card>
           <CardContent className="p-3.5">
-            <div className="text-xs text-muted">S3 Buckets</div>
+            <div className="text-xs text-muted">{t('data.s3_buckets')}</div>
             <div className="mt-1 text-base font-semibold tabular-nums">
               {byteText(usageSummary?.bucket_logical_bytes)}
             </div>
@@ -55,7 +57,7 @@ export function StorageSpacesSection({
         </Card>
         <Card>
           <CardContent className="p-3.5">
-            <div className="text-xs text-muted">Tables</div>
+            <div className="text-xs text-muted">{t('data.tables')}</div>
             <div className="mt-1 text-base font-semibold tabular-nums">
               {byteText(tm?.total_bytes)}
             </div>
@@ -63,7 +65,7 @@ export function StorageSpacesSection({
         </Card>
         <Card>
           <CardContent className="p-3.5">
-            <div className="text-xs text-muted">CSI Volumes</div>
+            <div className="text-xs text-muted">{t('data.csi_volumes')}</div>
             <div className="mt-1 text-base font-semibold tabular-nums">
               {byteText(nodeSnap?.volume.committed_bytes)}
             </div>
@@ -71,7 +73,7 @@ export function StorageSpacesSection({
         </Card>
         <Card>
           <CardContent className="p-3.5">
-            <div className="text-xs text-muted">OCI Registry</div>
+            <div className="text-xs text-muted">{t('data.oci_registry')}</div>
             <div className="mt-1 text-base font-semibold tabular-nums">
               {byteText(usageSummary?.registry_logical_bytes)}
             </div>
@@ -79,7 +81,7 @@ export function StorageSpacesSection({
         </Card>
         <Card>
           <CardContent className="p-3.5">
-            <div className="text-xs text-muted">NFS / WebDAV</div>
+            <div className="text-xs text-muted">{t('data.nfs_webdav')}</div>
             <div className="mt-1 text-base font-semibold tabular-nums">
               {byteText(usageSummary?.share_logical_bytes)}
             </div>
@@ -87,7 +89,7 @@ export function StorageSpacesSection({
         </Card>
         <Card>
           <CardContent className="p-3.5">
-            <div className="text-xs text-muted">Total Logical</div>
+            <div className="text-xs text-muted">{t('data.total_logical')}</div>
             <div className="mt-1 text-base font-semibold tabular-nums">
               {byteText(usageSummary?.total_logical_bytes)}
             </div>
@@ -97,7 +99,7 @@ export function StorageSpacesSection({
 
       <Card>
         <CardHeader className="flex-wrap">
-          <CardTitle>6-in-1 Storage Spaces</CardTitle>
+          <CardTitle>{t('data.spaces_title')}</CardTitle>
           <Select
             value={spaceKind}
             onValueChange={(v) => {
@@ -105,14 +107,14 @@ export function StorageSpacesSection({
               setSpacePage(1);
             }}
           >
-            <SelectTrigger className="w-[160px]" aria-label="Space kind filter">
+            <SelectTrigger className="w-[160px]" aria-label={t('data.space_kind_filter')}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All Kinds</SelectItem>
-              <SelectItem value="bucket">S3 Buckets</SelectItem>
-              <SelectItem value="share">File Shares</SelectItem>
-              <SelectItem value="registry">OCI Registry</SelectItem>
+              <SelectItem value="all">{t('data.all_kinds')}</SelectItem>
+              <SelectItem value="bucket">{t('data.s3_buckets')}</SelectItem>
+              <SelectItem value="share">{t('data.file_shares')}</SelectItem>
+              <SelectItem value="registry">{t('data.oci_registry')}</SelectItem>
             </SelectContent>
           </Select>
         </CardHeader>
@@ -120,21 +122,17 @@ export function StorageSpacesSection({
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Name</TableHead>
-                <TableHead>Kind</TableHead>
-                <TableHead>Logical</TableHead>
-                <TableHead>Stored</TableHead>
-                <TableHead>Items</TableHead>
-                <TableHead>Mode</TableHead>
+                <TableHead>{t('data.col_name')}</TableHead>
+                <TableHead>{t('data.col_kind')}</TableHead>
+                <TableHead>{t('data.col_logical')}</TableHead>
+                <TableHead>{t('data.col_stored')}</TableHead>
+                <TableHead>{t('data.col_items')}</TableHead>
+                <TableHead>{t('data.col_mode')}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {pagedSpaces.rows.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={6} className="py-6 text-center text-xs text-subtle">
-                    No storage spaces provisioned.
-                  </TableCell>
-                </TableRow>
+                <TableEmptyRow colSpan={6} message={t('empty.spaces')} />
               ) : (
                 pagedSpaces.rows.map((sp) => (
                   <TableRow key={`${sp.kind}-${sp.id}`}>
@@ -152,7 +150,7 @@ export function StorageSpacesSection({
                     <TableCell>
                       <StatusLabel
                         state={sp.read_only ? 'cordoned' : 'active'}
-                        label={sp.read_only ? 'Read-Only' : 'Read/Write'}
+                        label={sp.read_only ? t('data.read_only') : t('data.read_write')}
                       />
                     </TableCell>
                   </TableRow>
@@ -166,7 +164,7 @@ export function StorageSpacesSection({
             pageSize={spacePageSize}
             onPageChange={setSpacePage}
             onPageSizeChange={setSpacePageSize}
-            ariaLabel="Storage spaces pagination"
+            ariaLabel={t('data.spaces_pagination')}
           />
         </div>
       </Card>

@@ -59,7 +59,7 @@ export function PaginationBar({
   onPageChange,
   onPageSizeChange,
   pageSizeOptions = DEFAULT_PAGE_SIZE_OPTIONS,
-  ariaLabel = 'Table pagination',
+  ariaLabel = t('pagination.table'),
   className,
 }: PaginationBarProps) {
   const win = computePageWindow(total, page, pageSize);

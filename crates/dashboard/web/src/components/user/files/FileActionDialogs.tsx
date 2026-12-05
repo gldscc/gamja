@@ -65,7 +65,7 @@ export function FileActionDialogs({
     if (!folderName.trim() || busy) return;
     const clean = folderName.trim().replace(/^\/+|\/+$/g, '');
     if (!clean || clean.includes('/')) {
-      toast('Enter a single folder name.', 'error');
+      toast(t('files.folder_invalid', undefined, locale), 'error');
       return;
     }
     const targetPath = dirPath ? `${dirPath}/${clean}` : clean;
@@ -74,10 +74,10 @@ export function FileActionDialogs({
       await mkdir(selectedShareId, targetPath, csrfToken, 'files');
       onMkdirOpenChange(false);
       setFolderName('');
-      toast('Folder created.', 'success');
+      toast(t('files.folder_created', undefined, locale), 'success');
       await onReloadDirectory();
     } catch {
-      toast('Failed to create folder.', 'error');
+      toast(t('files.folder_create_failed', undefined, locale), 'error');
     } finally {
       setBusy(false);
     }
@@ -108,11 +108,16 @@ export function FileActionDialogs({
         },
         csrfToken,
       );
-      toast(`Renamed ${renameTarget.name} to ${rawTarget}.`, 'success');
+      toast(t('files.renamed', { from: renameTarget.name, to: rawTarget }, locale), 'success');
       onRenameTargetChange(null);
       await onReloadDirectory();
     } catch (err) {
-      toast(err instanceof ApiError ? `Rename failed (${err.status}).` : 'Rename failed.', 'error');
+      toast(
+        err instanceof ApiError
+          ? t('files.rename_failed_status', { status: err.status }, locale)
+          : t('files.rename_failed', undefined, locale),
+        'error',
+      );
     } finally {
       setBusy(false);
     }
@@ -133,14 +138,14 @@ export function FileActionDialogs({
         csrfToken,
         'files',
       );
-      toast(`Deleted ${deleteEntryTarget.name}.`, 'success');
+      toast(t('files.deleted', { name: deleteEntryTarget.name }, locale), 'success');
       onDeleteEntryTargetChange(null);
       await onReloadDirectory();
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        toast('Directory is not empty or item changed.', 'error');
+        toast(t('files.delete_conflict', undefined, locale), 'error');
       } else {
-        toast('Failed to delete entry.', 'error');
+        toast(t('files.delete_failed', undefined, locale), 'error');
       }
     } finally {
       setBusy(false);
@@ -159,7 +164,7 @@ export function FileActionDialogs({
           <DialogHeader>
             <DialogTitle>{t('user.rename', undefined, locale)}</DialogTitle>
             <DialogDescription>
-              Enter a new name or relative path for {renameTarget?.name}.
+              {t('files.rename_desc', { name: renameTarget?.name ?? '' }, locale)}
             </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleRenameEntry} className="space-y-3">
@@ -186,7 +191,9 @@ export function FileActionDialogs({
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{t('user.new_folder', undefined, locale)}</DialogTitle>
-            <DialogDescription>Create a folder in {dirPath || '/'}.</DialogDescription>
+            <DialogDescription>
+              {t('files.folder_desc', { path: dirPath || '/' }, locale)}
+            </DialogDescription>
           </DialogHeader>
           <form onSubmit={handleCreateFolder} className="space-y-3">
             <Input
@@ -216,9 +223,9 @@ export function FileActionDialogs({
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete item</AlertDialogTitle>
+            <AlertDialogTitle>{t('files.delete_item_title', undefined, locale)}</AlertDialogTitle>
             <AlertDialogDescription>
-              Permanently delete {deleteEntryTarget?.name}?
+              {t('files.delete_item_confirm', { name: deleteEntryTarget?.name ?? '' }, locale)}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

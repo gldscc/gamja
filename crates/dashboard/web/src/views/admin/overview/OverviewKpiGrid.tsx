@@ -73,39 +73,42 @@ export function OverviewKpiGrid({ metrics }: { metrics: OverviewMetrics }) {
   return (
     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-3">
       <OverviewKpiCard
-        title="Capacity used"
+        title={t('overview.kpi.capacity_used')}
         value={m.usedCap !== null ? byteText(m.usedCap) : null}
         subtitle={joinParts([
-          m.capPct !== null && m.totalCap !== null && `${number(m.capPct, 0)}% of ${byteText(m.totalCap)}`,
-          ratioText(m.dedupRatio, 'dedup'),
-          ratioText(m.compRatio, 'compression'),
+          m.capPct !== null && m.totalCap !== null && t('overview.kpi.pct_of', { pct: number(m.capPct, 0), total: byteText(m.totalCap) }),
+          ratioText(m.dedupRatio, t('overview.kpi.dedup')),
+          ratioText(m.compRatio, t('overview.kpi.compression')),
         ])}
       />
 
       <OverviewKpiCard
-        title="IOPS"
+        title={t('overview.kpi.iops')}
         value={
           m.totalIops !== null ? (
             <>
-              {compact(m.totalIops)} <span className="text-xs font-normal text-muted">ops/s</span>
+              {compact(m.totalIops)} <span className="text-xs font-normal text-muted">{t('overview.kpi.ops_per_sec')}</span>
             </>
           ) : null
         }
-        subtitle={`${compact(m.readIops)} read · ${compact(m.writeIops)} write`}
+        subtitle={t('overview.kpi.read_write', { read: compact(m.readIops), write: compact(m.writeIops) })}
         sparkValues={m.iopsSpark}
-        sparkAriaLabel="IOPS trend"
+        sparkAriaLabel={t('overview.kpi.iops_trend')}
       />
 
       <OverviewKpiCard
-        title="Throughput"
+        title={t('overview.kpi.throughput')}
         value={m.totalBps !== null ? `${byteText(m.totalBps, true)}/s` : null}
-        subtitle={`${byteText(m.readBps, true)}/s read · ${byteText(m.writeBps, true)}/s write`}
+        subtitle={t('overview.kpi.read_write', {
+          read: `${byteText(m.readBps, true)}/s`,
+          write: `${byteText(m.writeBps, true)}/s`,
+        })}
         sparkValues={m.bwSpark}
-        sparkAriaLabel="Throughput trend"
+        sparkAriaLabel={t('overview.kpi.throughput_trend')}
       />
 
       <OverviewKpiCard
-        title="p99 latency"
+        title={t('overview.kpi.p99_latency')}
         value={
           m.p99Ms !== null ? (
             <>
@@ -120,20 +123,20 @@ export function OverviewKpiGrid({ metrics }: { metrics: OverviewMetrics }) {
         sparkValues={m.latSpark}
         strokeClass="stroke-accent"
         fillClass="fill-accent/10"
-        sparkAriaLabel="p99 latency trend"
+        sparkAriaLabel={t('overview.kpi.p99_latency_trend')}
       />
 
       <OverviewKpiCard
-        title="Cache hit rate"
+        title={t('overview.kpi.cache_hit_rate')}
         value={m.s3HitRate !== null ? `${number(m.s3HitRate, 1)}%` : null}
-        subtitle={m.memBudget !== null ? `${byteText(m.memBudget)} memory budget` : undefined}
+        subtitle={m.memBudget !== null ? t('overview.kpi.memory_budget', { size: byteText(m.memBudget) }) : undefined}
       />
 
       <OverviewKpiCard
-        title="Vector queries"
+        title={t('overview.kpi.vector_queries')}
         value={compact(m.vecQueries)}
         subtitle={joinParts([
-          'total served',
+          t('overview.kpi.total_served'),
           m.vecRecall !== null && `recall@10 ${number(m.vecRecall * 100, 1)}%`,
         ])}
       />

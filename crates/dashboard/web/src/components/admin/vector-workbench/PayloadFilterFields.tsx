@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import type { PayloadOpKind } from '@/components/shared/vectorQuery';
 import { Input } from '@/components/ui/input';
 import {
@@ -28,13 +29,13 @@ export function PayloadFilterFields({
   return (
     <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
       <div className="space-y-1">
-        <label className="block text-xs font-medium text-muted">Payload Filter</label>
+        <label className="block text-xs font-medium text-muted">{t('vector.payload_filter')}</label>
         <Select value={payloadOp} onValueChange={(v) => onChangeOp(v as PayloadOpKind)}>
-          <SelectTrigger aria-label="Payload filter operator">
+          <SelectTrigger aria-label={t('vector.payload_filter_op')}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="none">No filter</SelectItem>
+            <SelectItem value="none">{t('vector.no_filter')}</SelectItem>
             <SelectItem value="eq">Eq</SelectItem>
             <SelectItem value="range">Range</SelectItem>
             <SelectItem value="booleq">BoolEq</SelectItem>
@@ -45,7 +46,7 @@ export function PayloadFilterFields({
 
       <div className="space-y-1">
         <label className="block text-xs font-medium text-muted">
-          {payloadOp === 'range' ? 'Min Value' : 'Filter Value'}
+          {payloadOp === 'range' ? t('vector.min_value') : t('vector.filter_value')}
         </label>
         <Input
           value={payloadVal}
@@ -56,7 +57,7 @@ export function PayloadFilterFields({
       </div>
 
       <div className="space-y-1">
-        <label className="block text-xs font-medium text-muted">Max Value</label>
+        <label className="block text-xs font-medium text-muted">{t('vector.max_value')}</label>
         <Input
           value={payloadMax}
           onChange={(e) => onChangeMax(e.target.value)}

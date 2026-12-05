@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { useToast } from '@/components/shared/notifications';
 import { ApiError, createUserTable } from '@/lib/api';
+import { t } from '@/lib/i18n';
 
 export type KeyKind = 'S' | 'N' | 'B';
 export type DenseMetric = 'cosine' | 'l2' | 'dot';
@@ -98,13 +99,15 @@ export function useCreateTableForm({
         },
         csrfToken,
       );
-      toast(`Table ${newName.trim()} created.`, 'success');
+      toast(t('tables.created', { name: newName.trim() }), 'success');
       onOpenChange(false);
       setNewName('');
       await onCreated();
     } catch (err) {
       toast(
-        err instanceof ApiError ? `Create failed (${err.status}).` : 'Failed to create table.',
+        err instanceof ApiError
+          ? t('tables.create_failed_status', { status: err.status })
+          : t('tables.create_failed'),
         'error',
       );
     } finally {

@@ -33,7 +33,7 @@ export function PendingUploadsCard({
   return (
     <Card className="overflow-hidden">
       <CardHeader>
-        <CardTitle>Unfinished Uploads</CardTitle>
+        <CardTitle>{t('buckets.unfinished_uploads')}</CardTitle>
       </CardHeader>
       <input
         ref={resumeInputRef}
@@ -52,9 +52,9 @@ export function PendingUploadsCard({
       <Table>
         <TableHeader>
           <TableRow>
-            <TableHead>Destination</TableHead>
-            <TableHead>Size</TableHead>
-            <TableHead className="text-right">Actions</TableHead>
+            <TableHead>{t('buckets.col_destination')}</TableHead>
+            <TableHead>{t('user.col_size')}</TableHead>
+            <TableHead className="text-right">{t('detail.actions')}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -70,7 +70,7 @@ export function PendingUploadsCard({
                   inline={[
                     {
                       label: t('op.resume'),
-                      ariaLabel: `Resume upload ${sess.path}`,
+                      ariaLabel: t('buckets.resume_upload_aria', { path: sess.path }),
                       icon: UploadCloud,
                       onClick: () => {
                         setResumeSessionTarget(sess);
@@ -79,7 +79,7 @@ export function PendingUploadsCard({
                     },
                     {
                       label: t('op.discard'),
-                      ariaLabel: `Discard upload ${sess.path}`,
+                      ariaLabel: t('buckets.discard_upload_aria', { path: sess.path }),
                       icon: Trash2,
                       danger: true,
                       onClick: () => void onDiscardUpload(sess),

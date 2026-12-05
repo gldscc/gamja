@@ -1,3 +1,5 @@
+import { t } from '@/lib/i18n';
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { CircleX } from 'lucide-react';
 import * as React from 'react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
@@ -28,27 +30,23 @@ export function JoinTokensCard({ tokens, onTriggerAdminOp }: JoinTokensCardProps
   return (
     <Card>
       <CardHeader>
-        <CardTitle>Active Join Tokens</CardTitle>
+        <CardTitle>{t('topology.active_join_tokens')}</CardTitle>
       </CardHeader>
       <div className="overflow-hidden">
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Token ID</TableHead>
-              <TableHead>Role</TableHead>
-              <TableHead>Uses</TableHead>
-              <TableHead>Expires</TableHead>
-              <TableHead>Status</TableHead>
-              <TableHead className="text-right">Action</TableHead>
+              <TableHead>{t('topology.token_id')}</TableHead>
+              <TableHead>{t('common.role')}</TableHead>
+              <TableHead>{t('topology.uses')}</TableHead>
+              <TableHead>{t('topology.expires')}</TableHead>
+              <TableHead>{t('common.status')}</TableHead>
+              <TableHead className="text-right">{t('common.action')}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {paged.rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={6} className="py-6 text-center text-xs text-subtle">
-                  No join tokens issued.
-                </TableCell>
-              </TableRow>
+              <TableEmptyRow colSpan={6} message={t('empty.join_tokens')} />
             ) : (
               paged.rows.map((tok) => (
                 <TableRow key={tok.token_id}>
@@ -75,7 +73,7 @@ export function JoinTokensCard({ tokens, onTriggerAdminOp }: JoinTokensCardProps
                         })
                       }
                      icon={CircleX}>
-                      Revoke
+                      {t('common.revoke')}
                     </Button>
                   </TableCell>
                 </TableRow>
@@ -89,7 +87,7 @@ export function JoinTokensCard({ tokens, onTriggerAdminOp }: JoinTokensCardProps
           pageSize={pageSize}
           onPageChange={setPage}
           onPageSizeChange={setPageSize}
-          ariaLabel="Join tokens pagination"
+          ariaLabel={t('topology.join_tokens_pagination')}
         />
       </div>
     </Card>

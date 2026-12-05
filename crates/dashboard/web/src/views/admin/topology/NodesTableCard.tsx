@@ -1,3 +1,4 @@
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { t } from '@/lib/i18n';
 import { RowActions } from '@/components/shared/RowActions';
 import * as React from 'react';
@@ -67,7 +68,7 @@ export function NodesTableCard({
   return (
     <Card>
       <CardHeader className="flex-wrap">
-        <CardTitle>Storage & Compute Nodes</CardTitle>
+        <CardTitle>{t('topology.nodes_title')}</CardTitle>
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative w-52">
             <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-subtle" />
@@ -77,9 +78,9 @@ export function NodesTableCard({
                 setQuery(e.target.value);
                 setPage(1);
               }}
-              placeholder="Search nodes..."
+              placeholder={t('topology.search_nodes_placeholder')}
               className="pl-8"
-              aria-label="Search nodes"
+              aria-label={t('topology.search_nodes')}
             />
           </div>
 
@@ -90,11 +91,11 @@ export function NodesTableCard({
               setPage(1);
             }}
           >
-            <SelectTrigger className="w-[140px]" aria-label="Zone filter">
-              <SelectValue placeholder="All Zones" />
+            <SelectTrigger className="w-[140px]" aria-label={t('topology.zone_filter')}>
+              <SelectValue placeholder={t('topology.all_zones')} />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All Zones</SelectItem>
+              <SelectItem value="all">{t('topology.all_zones')}</SelectItem>
               {zones.map((z) => (
                 <SelectItem key={z} value={z}>
                   {z}
@@ -110,17 +111,17 @@ export function NodesTableCard({
               setPage(1);
             }}
           >
-            <SelectTrigger className="w-[140px]" aria-label="State filter">
-              <SelectValue placeholder="All States" />
+            <SelectTrigger className="w-[140px]" aria-label={t('topology.state_filter')}>
+              <SelectValue placeholder={t('topology.all_states')} />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All States</SelectItem>
-              <SelectItem value="active">Active</SelectItem>
-              <SelectItem value="degraded">Degraded</SelectItem>
-              <SelectItem value="cordoned">Cordoned</SelectItem>
-              <SelectItem value="draining">Draining</SelectItem>
-              <SelectItem value="maintenance">Maintenance</SelectItem>
-              <SelectItem value="fenced">Fenced</SelectItem>
+              <SelectItem value="all">{t('topology.all_states')}</SelectItem>
+              <SelectItem value="active">{t('cluster.state.active')}</SelectItem>
+              <SelectItem value="degraded">{t('cluster.state.degraded')}</SelectItem>
+              <SelectItem value="cordoned">{t('cluster.state.cordoned')}</SelectItem>
+              <SelectItem value="draining">{t('cluster.state.draining')}</SelectItem>
+              <SelectItem value="maintenance">{t('cluster.state.maintenance')}</SelectItem>
+              <SelectItem value="fenced">{t('cluster.state.fenced')}</SelectItem>
             </SelectContent>
           </Select>
         </div>
@@ -130,22 +131,18 @@ export function NodesTableCard({
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Node</TableHead>
-              <TableHead>Zone / Pool</TableHead>
-              <TableHead>State</TableHead>
-              <TableHead>Disk Used</TableHead>
-              <TableHead>RAM Lease</TableHead>
+              <TableHead>{t('topology.col_node')}</TableHead>
+              <TableHead>{t('topology.col_zone_pool')}</TableHead>
+              <TableHead>{t('topology.col_state')}</TableHead>
+              <TableHead>{t('topology.col_disk_used')}</TableHead>
+              <TableHead>{t('topology.col_ram_lease')}</TableHead>
               <TableHead>p99</TableHead>
-              <TableHead className="text-right">Actions</TableHead>
+              <TableHead className="text-right">{t('common.actions')}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {paged.rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={7} className="py-8 text-center text-xs text-subtle">
-                  No matching nodes found.
-                </TableCell>
-              </TableRow>
+              <TableEmptyRow colSpan={7} message={t('empty.nodes')} />
             ) : (
               paged.rows.map((agent) => {
                 const diskPct = percent(agent.disk.committed_bytes, agent.disk.capacity_bytes);
@@ -225,7 +222,7 @@ export function NodesTableCard({
           pageSize={pageSize}
           onPageChange={setPage}
           onPageSizeChange={setPageSize}
-          ariaLabel="Nodes pagination"
+          ariaLabel={t('topology.nodes_pagination')}
         />
       </div>
     </Card>

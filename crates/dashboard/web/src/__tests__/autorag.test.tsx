@@ -243,6 +243,7 @@ describe('Auto-RAG Policy UI (User BucketsView + Admin DataView)', () => {
       />,
     );
 
+    await user.click(await screen.findByRole('tab', { name: 'Auto-RAG' }));
     expect(await screen.findByText('Auto-RAG Pipelines')).toBeInTheDocument();
     expect(await screen.findByText('docs-bm25')).toBeInTheDocument();
     expect(await screen.findByText('kb-hybrid')).toBeInTheDocument();

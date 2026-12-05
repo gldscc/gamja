@@ -39,8 +39,8 @@ export function GuardedAdminDialog({
   const action = useAsyncAction({
     mapError: (err) =>
       err instanceof ApiError && (err.status === 401 || err.status === 403)
-        ? 'Permission denied or confirmation token expired.'
-        : 'Operation rejected. Verify the exact target ID.',
+        ? t('op.err_permission')
+        : t('op.err_rejected'),
   });
   const { reset: resetAction } = action;
   const [remainingSecs, setRemainingSecs] = React.useState(0);
@@ -114,11 +114,11 @@ export function GuardedAdminDialog({
         <div className="space-y-3">
           <div className="rounded-lg border border-line bg-canvas px-3.5 py-2.5 text-xs">
             <div className="flex items-center justify-between border-b border-line-soft py-1.5">
-              <span className="text-muted">Target</span>
+              <span className="text-muted">{t('op.target')}</span>
               <span className="font-code font-semibold text-ink">{preview.target}</span>
             </div>
             <div className="flex items-center justify-between border-b border-line-soft py-1.5">
-              <span className="text-muted">Digest</span>
+              <span className="text-muted">{t('op.digest')}</span>
               <span className="font-code text-ink">
                 {preview.confirmation_digest.slice(0, 16)}...
               </span>

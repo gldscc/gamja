@@ -42,13 +42,13 @@ export function CreateTableSheet({
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" size="master-detail">
         <SheetHeader>
-          <SheetTitle>Create Table</SheetTitle>
-          <SheetDescription>Define primary key and optional vector or sparse specs.</SheetDescription>
+          <SheetTitle>{t('tables.create_title', undefined, locale)}</SheetTitle>
+          <SheetDescription>{t('tables.create_desc', undefined, locale)}</SheetDescription>
         </SheetHeader>
         <form onSubmit={form.handleCreateTable} className="flex flex-1 flex-col overflow-hidden">
           <SheetBody className="space-y-4">
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-ink">Table Name</label>
+              <label className="block text-xs font-medium text-ink">{t('tables.table_name', undefined, locale)}</label>
               <Input
                 required
                 value={form.newName}
@@ -60,7 +60,7 @@ export function CreateTableSheet({
 
             <div className="grid grid-cols-3 gap-2">
               <div className="col-span-2 space-y-1">
-                <label className="block text-xs font-medium text-ink">Partition Key</label>
+                <label className="block text-xs font-medium text-ink">{t('tables.partition_key', undefined, locale)}</label>
                 <Input
                   required
                   value={form.pkName}
@@ -69,15 +69,15 @@ export function CreateTableSheet({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block text-xs font-medium text-ink">Type</label>
+                <label className="block text-xs font-medium text-ink">{t('tables.key_type', undefined, locale)}</label>
                 <Select value={form.pkKind} onValueChange={(v) => form.setPkKind(v as KeyKind)}>
-                  <SelectTrigger aria-label="PK type">
+                  <SelectTrigger aria-label={t('tables.pk_type_aria', undefined, locale)}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="S">String (S)</SelectItem>
-                    <SelectItem value="N">Number (N)</SelectItem>
-                    <SelectItem value="B">Binary (B)</SelectItem>
+                    <SelectItem value="S">{t('tables.type_string', undefined, locale)}</SelectItem>
+                    <SelectItem value="N">{t('tables.type_number', undefined, locale)}</SelectItem>
+                    <SelectItem value="B">{t('tables.type_binary', undefined, locale)}</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -86,7 +86,7 @@ export function CreateTableSheet({
             <div className="grid grid-cols-3 gap-2">
               <div className="col-span-2 space-y-1">
                 <label className="block text-xs font-medium text-ink">
-                  Sort Key (Optional)
+                  {t('tables.sort_key_optional', undefined, locale)}
                 </label>
                 <Input
                   value={form.skName}
@@ -95,15 +95,15 @@ export function CreateTableSheet({
                 />
               </div>
               <div className="space-y-1">
-                <label className="block text-xs font-medium text-ink">Type</label>
+                <label className="block text-xs font-medium text-ink">{t('tables.key_type', undefined, locale)}</label>
                 <Select value={form.skKind} onValueChange={(v) => form.setSkKind(v as KeyKind)}>
-                  <SelectTrigger aria-label="SK type">
+                  <SelectTrigger aria-label={t('tables.sk_type_aria', undefined, locale)}>
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="S">String (S)</SelectItem>
-                    <SelectItem value="N">Number (N)</SelectItem>
-                    <SelectItem value="B">Binary (B)</SelectItem>
+                    <SelectItem value="S">{t('tables.type_string', undefined, locale)}</SelectItem>
+                    <SelectItem value="N">{t('tables.type_number', undefined, locale)}</SelectItem>
+                    <SelectItem value="B">{t('tables.type_binary', undefined, locale)}</SelectItem>
                   </SelectContent>
                 </Select>
               </div>

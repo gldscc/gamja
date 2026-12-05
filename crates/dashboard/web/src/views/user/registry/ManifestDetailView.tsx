@@ -1,3 +1,4 @@
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { ArrowLeft, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -71,32 +72,32 @@ export function ManifestDetailView({
             onClick={() => onSetDeleteTarget(m.image)}
             icon={Trash2}
           >
-            Delete
+            {t('user.delete', undefined, locale)}
           </Button>
         )}
       </div>
 
       <Card>
         <CardHeader>
-          <CardTitle>Image Manifest</CardTitle>
+          <CardTitle>{t('registry.image_manifest', undefined, locale)}</CardTitle>
         </CardHeader>
         <CardContent className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
           <div>
-            <div className="text-muted">Digest</div>
+            <div className="text-muted">{t('registry.digest', undefined, locale)}</div>
             <div className="mt-0.5 break-all font-code text-ink">{m.image.digest}</div>
           </div>
           <div>
-            <div className="text-muted">Media Type</div>
+            <div className="text-muted">{t('registry.media_type', undefined, locale)}</div>
             <div className="mt-0.5 font-code text-ink">{m.image.media_type}</div>
           </div>
           <div>
-            <div className="text-muted">Image Size / Manifest Size</div>
+            <div className="text-muted">{t('registry.image_manifest_size', undefined, locale)}</div>
             <div className="mt-0.5 tabular-nums text-ink">
               {m.image_bytes != null ? byteText(m.image_bytes) : '-'} / {byteText(m.image.manifest_bytes)}
             </div>
           </div>
           <div>
-            <div className="text-muted">Created</div>
+            <div className="text-muted">{t('user.col_created', undefined, locale)}</div>
             <div className="mt-0.5 tabular-nums text-ink">{m.created || '-'}</div>
           </div>
         </CardContent>
@@ -104,23 +105,19 @@ export function ManifestDetailView({
 
       <Card className="overflow-hidden">
         <CardHeader>
-          <CardTitle>Layers ({m.layers.length})</CardTitle>
+          <CardTitle>{t('registry.layers_count', { count: m.layers.length }, locale)}</CardTitle>
         </CardHeader>
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Digest</TableHead>
-              <TableHead>Size</TableHead>
-              <TableHead>Media Type</TableHead>
+              <TableHead>{t('registry.digest', undefined, locale)}</TableHead>
+              <TableHead>{t('user.col_size', undefined, locale)}</TableHead>
+              <TableHead>{t('registry.media_type', undefined, locale)}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {pagedLayers.rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={3} className="py-6 text-center text-xs text-muted">
-                  No layers listed.
-                </TableCell>
-              </TableRow>
+              <TableEmptyRow colSpan={3} message={t('empty.layers', undefined, locale)} />
             ) : (
               pagedLayers.rows.map((layer) => (
                 <TableRow key={layer.digest}>
@@ -142,7 +139,7 @@ export function ManifestDetailView({
           pageSize={layerPageSize}
           onPageChange={setLayerPage}
           onPageSizeChange={setLayerPageSize}
-          ariaLabel="Layers pagination"
+          ariaLabel={t('registry.layers_pagination', undefined, locale)}
         />
       </Card>
 

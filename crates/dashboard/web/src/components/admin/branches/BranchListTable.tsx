@@ -48,7 +48,7 @@ export function BranchListTable({
             <TableHead>{t('branches.base_gen')}</TableHead>
             <TableHead>{t('branches.overlay_keys')}</TableHead>
             <TableHead>{t('branches.status')}</TableHead>
-            <TableHead className="text-right">Action</TableHead>
+            <TableHead className="text-right">{t('common.action')}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -85,7 +85,7 @@ export function BranchListTable({
                     menu={[
                       {
                         label: t('user.delete'),
-                        ariaLabel: `Delete branch ${b.branch_id}`,
+                        ariaLabel: t('branches.delete_branch_label', { id: b.branch_id }),
                         icon: Trash2,
                         danger: true,
                         onClick: () => onDelete(b),
@@ -104,7 +104,7 @@ export function BranchListTable({
         pageSize={pageSize}
         onPageChange={onPageChange}
         onPageSizeChange={onPageSizeChange}
-        ariaLabel="Branches pagination"
+        ariaLabel={t('branches.pagination')}
       />
     </div>
   );

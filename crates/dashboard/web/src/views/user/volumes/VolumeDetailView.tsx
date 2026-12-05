@@ -1,3 +1,4 @@
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { ArrowLeft, Camera, Plus, RefreshCw, RotateCcw } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -94,7 +95,7 @@ export function VolumeDetailView({
             }}
             icon={Plus}
           >
-            Create COW Snapshot
+            {t('volumes.create_snapshot', undefined, locale)}
           </Button>
           <Button
             variant="secondary"
@@ -111,7 +112,7 @@ export function VolumeDetailView({
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <Card>
           <CardContent className="p-3.5">
-            <div className="text-2xs font-medium text-muted">Capacity</div>
+            <div className="text-2xs font-medium text-muted">{t('volumes.capacity', undefined, locale)}</div>
             <div className="mt-1 text-base font-semibold tabular-nums">
               {byteText(volume.capacity_bytes)}
             </div>
@@ -119,7 +120,7 @@ export function VolumeDetailView({
         </Card>
         <Card>
           <CardContent className="p-3.5">
-            <div className="text-2xs font-medium text-muted">Tier</div>
+            <div className="text-2xs font-medium text-muted">{t('volumes.tier', undefined, locale)}</div>
             <div className="mt-1 font-code text-base font-semibold uppercase">
               {volume.tier || '-'}
             </div>
@@ -127,7 +128,7 @@ export function VolumeDetailView({
         </Card>
         <Card>
           <CardContent className="p-3.5">
-            <div className="text-2xs font-medium text-muted">Mount State</div>
+            <div className="text-2xs font-medium text-muted">{t('volumes.mount_state', undefined, locale)}</div>
             <div className="mt-1">
               <StatusLabel state={(volume.mount_state ?? '').toLowerCase()} label={volume.mount_state || '-'} />
             </div>
@@ -135,7 +136,7 @@ export function VolumeDetailView({
         </Card>
         <Card>
           <CardContent className="p-3.5">
-            <div className="text-2xs font-medium text-muted">Attached Node</div>
+            <div className="text-2xs font-medium text-muted">{t('volumes.attached_node', undefined, locale)}</div>
             <div className="mt-1 truncate font-code text-xs font-medium">
               {volume.attached_node || '-'}
             </div>
@@ -153,20 +154,16 @@ export function VolumeDetailView({
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Snapshot ID</TableHead>
-              <TableHead>Name</TableHead>
-              <TableHead>Size</TableHead>
-              <TableHead>Created</TableHead>
-              <TableHead className="text-right">Action</TableHead>
+              <TableHead>{t('volumes.col_snapshot_id', undefined, locale)}</TableHead>
+              <TableHead>{t('user.col_name', undefined, locale)}</TableHead>
+              <TableHead>{t('user.col_size', undefined, locale)}</TableHead>
+              <TableHead>{t('user.col_created', undefined, locale)}</TableHead>
+              <TableHead className="text-right">{t('common.action', undefined, locale)}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {pagedSnaps.rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={5} className="py-8 text-center text-xs text-muted">
-                  {snapLoading ? 'Loading snapshots...' : 'No COW snapshots created.'}
-                </TableCell>
-              </TableRow>
+              <TableEmptyRow colSpan={5} message={t('empty.snapshots', undefined, locale)} loading={snapLoading} />
             ) : (
               pagedSnaps.rows.map((snap) => (
                 <TableRow key={snap.snap_id}>
@@ -202,7 +199,7 @@ export function VolumeDetailView({
           pageSize={snapPageSize}
           onPageChange={setSnapPage}
           onPageSizeChange={setSnapPageSize}
-          ariaLabel="Volume snapshots pagination"
+          ariaLabel={t('volumes.snapshots_pagination', undefined, locale)}
         />
       </Card>
 

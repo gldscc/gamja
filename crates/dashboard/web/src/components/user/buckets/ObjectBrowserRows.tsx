@@ -1,3 +1,4 @@
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { ChevronRight, Download, Files, Folder, Link2, Trash2 } from 'lucide-react';
 import { IconButton } from '@/components/ui/icon-button';
 import { TableCell, TableRow } from '@/components/ui/table';
@@ -32,11 +33,7 @@ export function ObjectBrowserRows({
 }: ObjectBrowserRowsProps) {
   if (rows.length === 0) {
     return (
-      <TableRow>
-        <TableCell colSpan={4} className="py-8 text-center text-xs text-muted">
-          {loadingObjects ? 'Loading objects...' : 'No objects in this prefix.'}
-        </TableCell>
-      </TableRow>
+      <TableEmptyRow colSpan={4} message={t('empty.objects', undefined, locale)} loading={loadingObjects} />
     );
   }
 
@@ -76,7 +73,7 @@ export function ObjectBrowserRows({
                       version: row.obj.version,
                     }).toString()}`}
                     download
-                    aria-label={`Download ${row.obj.key}`}
+                    aria-label={t('buckets.download_aria', { key: row.obj.key }, locale)}
                     className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted transition-gamja-fast hover:bg-soft hover:text-ink"
                   >
                     <Download className="h-3.5 w-3.5" />
@@ -85,20 +82,20 @@ export function ObjectBrowserRows({
                 <IconButton
                   icon={Files}
                   label={t('user.copy', undefined, locale)}
-                  aria-label={`Copy ${row.obj.key}`}
+                  aria-label={t('buckets.copy_aria', { key: row.obj.key }, locale)}
                   onClick={() => onCopyObject(row.obj)}
                 />
                 <IconButton
                   icon={Link2}
                   label={t('user.presign', undefined, locale)}
-                  aria-label={`Presign ${row.obj.key}`}
+                  aria-label={t('buckets.presign_aria', { key: row.obj.key }, locale)}
                   onClick={() => onPresignObject(row.obj)}
                 />
                 {row.obj.can_delete && (
                   <IconButton
                     icon={Trash2}
                     label={t('user.delete', undefined, locale)}
-                    aria-label={`Delete ${row.obj.key}`}
+                    aria-label={t('buckets.delete_key_aria', { key: row.obj.key }, locale)}
                     onClick={() => onDeleteObject(row.obj)}
                     className="hover:bg-danger-bg hover:text-danger-strong"
                   />

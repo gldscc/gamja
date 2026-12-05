@@ -67,7 +67,7 @@ export function TableListCard({
     setBusy(true);
     try {
       await deleteUserTable(deleteTableTarget.name, csrfToken);
-      toast(`Deleted table ${deleteTableTarget.name}.`, 'success');
+      toast(t('tables.deleted', { name: deleteTableTarget.name }, locale), 'success');
       if (selectedTableName === deleteTableTarget.name) {
         onSelectTableName(null);
       }
@@ -75,7 +75,9 @@ export function TableListCard({
       await onRefresh();
     } catch (err) {
       toast(
-        err instanceof ApiError ? `Delete failed (${err.status}).` : 'Failed to delete table.',
+        err instanceof ApiError
+          ? t('tables.delete_failed_status', { status: err.status }, locale)
+          : t('tables.delete_table_failed', undefined, locale),
         'error',
       );
     } finally {
@@ -93,7 +95,7 @@ export function TableListCard({
       {tables.length > 0 && loadError && (
         <StaleNotice
           error={loadError}
-          subject="Tables"
+          subject={t('tables.subject', undefined, locale)}
           updatedAt={loadedAt}
           onRetry={() => void onRefresh()}
           retrying={loading}
@@ -112,12 +114,12 @@ export function TableListCard({
                   setTablePage(1);
                 }}
                 placeholder={t('filter.search', undefined, locale)}
-                aria-label="Filter tables"
+                aria-label={t('tables.filter_aria', undefined, locale)}
                 className="pl-8 text-xs"
               />
             </div>
             <Button variant="primary" size="sm" onClick={onOpenCreate} icon={Plus}>
-              New table
+              {t('tables.new_table', undefined, locale)}
             </Button>
             <Button variant="secondary" size="sm" onClick={() => void onRefresh()} disabled={loading} icon={RefreshCw}>
               {t('nav.refresh', undefined, locale)}
@@ -128,21 +130,21 @@ export function TableListCard({
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Table</TableHead>
-              <TableHead>Primary Key</TableHead>
-              <TableHead>Vector / Sparse / MV</TableHead>
-              <TableHead>Items / Size</TableHead>
-              <TableHead className="text-right">Actions</TableHead>
+              <TableHead>{t('tables.col_table', undefined, locale)}</TableHead>
+              <TableHead>{t('tables.col_primary_key', undefined, locale)}</TableHead>
+              <TableHead>{t('tables.col_indexes', undefined, locale)}</TableHead>
+              <TableHead>{t('tables.col_items_size', undefined, locale)}</TableHead>
+              <TableHead className="text-right">{t('detail.actions', undefined, locale)}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {paged.rows.length === 0 ? (
               <TableStateRow
                 colSpan={5}
-                subject="Tables"
+                subject={t('tables.subject', undefined, locale)}
                 loading={loading}
                 error={tables.length === 0 ? loadError : null}
-                emptyMessage="No tables found in this scope."
+                emptyMessage={t('tables.empty', undefined, locale)}
                 onRetry={() => void onRefresh()}
               />
             ) : (
@@ -164,8 +166,15 @@ export function TableListCard({
                     {tbl.sort_key ? ` / ${tbl.sort_key.name} (${tbl.sort_key.kind})` : ''}
                   </TableCell>
                   <TableCell className="text-xs tabular-nums text-muted">
-                    {tbl.vector_indexes.length} dense · {tbl.sparse_indexes.length} sparse ·{' '}
-                    {tbl.multi_vector_indexes.length} mv
+                    {t(
+                      'tables.index_counts',
+                      {
+                        dense: tbl.vector_indexes.length,
+                        sparse: tbl.sparse_indexes.length,
+                        mv: tbl.multi_vector_indexes.length,
+                      },
+                      locale,
+                    )}
                   </TableCell>
                   <TableCell className="text-xs tabular-nums">
                     {compact(tbl.metrics.item_count)} / {byteText(tbl.metrics.total_bytes)}
@@ -174,7 +183,7 @@ export function TableListCard({
                     <IconButton
                       icon={Trash2}
                       label={t('user.delete', undefined, locale)}
-                      aria-label={`Delete table ${tbl.name}`}
+                      aria-label={t('tables.delete_table_aria', { name: tbl.name }, locale)}
                       onClick={() => setDeleteTableTarget(tbl)}
                       className="hover:bg-danger-bg hover:text-danger-strong"
                     />
@@ -191,7 +200,7 @@ export function TableListCard({
           pageSize={tablePageSize}
           onPageChange={setTablePage}
           onPageSizeChange={setTablePageSize}
-          ariaLabel="User tables pagination"
+          ariaLabel={t('tables.pagination', undefined, locale)}
         />
       </Card>
 
@@ -203,9 +212,9 @@ export function TableListCard({
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete table</AlertDialogTitle>
+            <AlertDialogTitle>{t('tables.delete_table_title', undefined, locale)}</AlertDialogTitle>
             <AlertDialogDescription>
-              Permanently delete table {deleteTableTarget?.name}?
+              {t('tables.delete_table_confirm', { name: deleteTableTarget?.name ?? '' }, locale)}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

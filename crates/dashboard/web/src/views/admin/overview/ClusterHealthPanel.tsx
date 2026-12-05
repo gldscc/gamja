@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import { AlertOctagon, AlertTriangle, CheckCircle2, ChevronRight, Info } from 'lucide-react';
 import type { AdminPage } from '@/components/layout/consoleNav';
 import type { DetailTarget } from '@/components/shared/DetailSheet';
@@ -11,17 +12,17 @@ const LEVEL_STYLE: Record<HealthLevel, { icon: typeof CheckCircle2; className: s
   healthy: {
     icon: CheckCircle2,
     className: 'text-success-strong',
-    label: () => 'Healthy',
+    label: () => t('overview.health.healthy'),
   },
   warning: {
     icon: AlertTriangle,
     className: 'text-warn-strong',
-    label: (n) => `${n} ${n === 1 ? 'issue needs' : 'issues need'} attention`,
+    label: (n) => t(n === 1 ? 'overview.health.issues_one' : 'overview.health.issues_many', { n }),
   },
   critical: {
     icon: AlertOctagon,
     className: 'text-danger-strong',
-    label: (n) => `${n} ${n === 1 ? 'issue needs' : 'issues need'} attention`,
+    label: (n) => t(n === 1 ? 'overview.health.issues_one' : 'overview.health.issues_many', { n }),
   },
 };
 
@@ -89,7 +90,7 @@ export function ClusterHealthPanel({ health, onOpenDetail, onNavigate }: Cluster
   };
 
   return (
-    <Card className={cn('border', PANEL_TONE[level])} aria-label="Cluster health">
+    <Card className={cn('border', PANEL_TONE[level])} aria-label={t('overview.cluster_health')}>
       <CardContent className="flex flex-col gap-4 p-4 lg:flex-row lg:items-start">
         <div className="flex shrink-0 flex-col gap-3 lg:w-72">
           <div className={cn('flex items-center gap-2 text-base font-semibold', style.className)}>
@@ -98,30 +99,32 @@ export function ClusterHealthPanel({ health, onOpenDetail, onNavigate }: Cluster
           </div>
           <div className="grid grid-cols-3 gap-3">
             <Stat
-              label="Nodes active"
+              label={t('overview.health.nodes_active')}
               value={`${counts.nodesActive}/${counts.nodesTotal}`}
               bad={counts.nodesTotal > 0 && counts.nodesActive === 0}
             />
             {counts.controllersTotal > 0 && (
               <Stat
-                label="Controllers"
+                label={t('overview.health.controllers')}
                 value={`${counts.controllersReachable}/${counts.controllersTotal}`}
                 bad={counts.controllersReachable < counts.quorumSize}
               />
             )}
             {counts.controllersTotal > 0 && (
-              <Stat label="Leader" value={counts.hasLeader ? 'Elected' : 'None'} bad={!counts.hasLeader} />
+              <Stat
+                label={t('overview.health.leader')}
+                value={counts.hasLeader ? t('overview.health.elected') : t('overview.health.none')}
+                bad={!counts.hasLeader}
+              />
             )}
           </div>
         </div>
 
         <div className="min-w-0 flex-1">
           {issues.length === 0 ? (
-            <p className="py-1 text-xs text-muted">
-              All controllers and nodes report healthy; no degraded or fenced replicas.
-            </p>
+            <p className="py-1 text-xs text-muted">{t('overview.health.all_healthy')}</p>
           ) : (
-            <ul className="space-y-0.5" aria-label="Health issues">
+            <ul className="space-y-0.5" aria-label={t('overview.health.issues_label')}>
               {visible.map((issue) => (
                 <IssueRow key={issue.id} issue={issue} onSelect={() => select(issue)} />
               ))}
@@ -132,7 +135,7 @@ export function ClusterHealthPanel({ health, onOpenDetail, onNavigate }: Cluster
                     onClick={() => onNavigate('topology')}
                     className="px-2 py-1 text-xs font-medium text-muted hover:text-ink"
                   >
-                    +{hidden} more in Topology
+                    {t('overview.health.more_in_topology', { n: hidden })}
                   </button>
                 </li>
               )}

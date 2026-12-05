@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import { Play } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -24,14 +25,14 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
     <form onSubmit={(event) => void state.handleRun(event)} className="space-y-3">
       <div className="grid grid-cols-1 gap-3 md:grid-cols-4">
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-muted">Table</label>
+          <label className="block text-xs font-medium text-muted">{t('vector.table')}</label>
           <Select
             value={activeTable?.name ?? ''}
             onValueChange={state.setTableName}
             disabled={tables.length === 0}
           >
-            <SelectTrigger aria-label="Target table">
-              <SelectValue placeholder="Select table" />
+            <SelectTrigger aria-label={t('vector.target_table')}>
+              <SelectValue placeholder={t('vector.select_table')} />
             </SelectTrigger>
             <SelectContent>
               {tables.map((tbl) => (
@@ -45,14 +46,14 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
 
         {mode === 'colbert_maxsim' ? (
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-muted">Multi-Vector Index</label>
+            <label className="block text-xs font-medium text-muted">{t('vector.multi_vector_index')}</label>
             <Select
               value={state.multiVecIndex}
               onValueChange={state.setMultiVecIndex}
               disabled={!activeTable || activeTable.multi_vector_indexes.length === 0}
             >
-              <SelectTrigger aria-label="Multi-vector index">
-                <SelectValue placeholder="None" />
+              <SelectTrigger aria-label={t('vector.multi_vector_index_label')}>
+                <SelectValue placeholder={t('vector.none')} />
               </SelectTrigger>
               <SelectContent>
                 {(activeTable?.multi_vector_indexes ?? []).map((mv) => (
@@ -65,14 +66,14 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
           </div>
         ) : (
           <div className="space-y-1">
-            <label className="block text-xs font-medium text-muted">Dense Index</label>
+            <label className="block text-xs font-medium text-muted">{t('vector.dense_index')}</label>
             <Select
               value={state.denseIndex}
               onValueChange={state.setDenseIndex}
               disabled={!activeTable || activeTable.vector_indexes.length === 0}
             >
-              <SelectTrigger aria-label="Dense index">
-                <SelectValue placeholder="None" />
+              <SelectTrigger aria-label={t('vector.dense_index_label')}>
+                <SelectValue placeholder={t('vector.none')} />
               </SelectTrigger>
               <SelectContent>
                 {(activeTable?.vector_indexes ?? []).map((vec) => (
@@ -86,7 +87,7 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
         )}
 
         <div className="space-y-1">
-          <label className="block text-xs font-medium text-muted">Top K</label>
+          <label className="block text-xs font-medium text-muted">{t('vector.top_k')}</label>
           <Input
             type="number"
             min={1}
@@ -106,7 +107,7 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
             icon={Play}
             loading={state.busy}
           >
-            Run Search
+            {t('vector.run_search')}
           </Button>
         </div>
       </div>
@@ -114,7 +115,7 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
       {mode === 'colbert_maxsim' ? (
         <div className="space-y-1">
           <label className="block text-xs font-medium text-muted">
-            Query Token Vectors (JSON)
+            {t('vector.query_token_vectors')}
           </label>
           <Input
             value={state.multiVecRaw}
@@ -126,7 +127,7 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
       ) : (
         <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
           <div className="space-y-1 md:col-span-2">
-            <label className="block text-xs font-medium text-muted">Dense Vector</label>
+            <label className="block text-xs font-medium text-muted">{t('vector.dense_vector')}</label>
             <Input
               value={state.denseVecRaw}
               onChange={(e) => state.setDenseVecRaw(e.target.value)}
@@ -138,7 +139,7 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
           {mode === 'bm25_rrf' ? (
             <div className="space-y-1">
               <label className="block text-xs font-medium text-muted">
-                Sparse / BM25 Text ({state.sparseIndex || 'none'})
+                {t('vector.sparse_text', { index: state.sparseIndex || t('vector.none_lower') })}
               </label>
               <Input
                 value={state.textQuery}
@@ -148,14 +149,14 @@ export function VectorQueryForm({ tables, state }: VectorQueryFormProps) {
             </div>
           ) : (
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-muted">Payload Attribute</label>
+              <label className="block text-xs font-medium text-muted">{t('vector.payload_attribute')}</label>
               <Select
                 value={state.payloadAttr}
                 onValueChange={state.setPayloadAttr}
                 disabled={!activeTable || activeTable.payload_indexes.length === 0}
               >
-                <SelectTrigger aria-label="Payload attribute">
-                  <SelectValue placeholder="None" />
+                <SelectTrigger aria-label={t('vector.payload_attribute_label')}>
+                  <SelectValue placeholder={t('vector.none')} />
                 </SelectTrigger>
                 <SelectContent>
                   {(activeTable?.payload_indexes ?? []).map((p) => (

@@ -55,8 +55,8 @@ export function ShareActionDialogs({
   const createShareAction = useAsyncAction({
     mapError: (err) =>
       err instanceof ApiError && err.status === 409
-        ? 'Share already exists.'
-        : 'Check share name and POSIX parameters.',
+        ? t('files.share_exists', undefined, locale)
+        : t('files.share_invalid', undefined, locale),
   });
   const deleteShareAction = useAsyncAction();
   const shareBusy = createShareAction.loading || deleteShareAction.loading;
@@ -81,7 +81,7 @@ export function ShareActionDialogs({
       );
       onCreateOpenChange(false);
       setNewShareName('');
-      toast(`File share ${trimmed} created.`, 'success');
+      toast(t('files.share_created', { name: trimmed }, locale), 'success');
       await onRefresh();
     });
   }
@@ -100,13 +100,13 @@ export function ShareActionDialogs({
           },
           csrfToken,
         );
-        toast(`Deleted share ${target.name}.`, 'success');
+        toast(t('files.share_deleted', { name: target.name }, locale), 'success');
         onDeleteTargetChange(null);
         await onRefresh();
       },
       {
         onError: () => {
-          toast('Share must be empty before deleting.', 'error');
+          toast(t('files.share_not_empty', undefined, locale), 'error');
         },
       },
     );
@@ -118,11 +118,11 @@ export function ShareActionDialogs({
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{t('user.new_share', undefined, locale)}</DialogTitle>
-            <DialogDescription>Configure NFSv4 / WebDAV share settings.</DialogDescription>
+            <DialogDescription>{t('files.share_create_desc', undefined, locale)}</DialogDescription>
           </DialogHeader>
           <form onSubmit={handleCreateShare} className="space-y-3">
             <div className="space-y-1">
-              <label className="text-xs font-medium text-ink">Name</label>
+              <label className="text-xs font-medium text-ink">{t('user.col_name', undefined, locale)}</label>
               <Input
                 value={newShareName}
                 onChange={(e) => setNewShareName(e.target.value)}
@@ -150,7 +150,7 @@ export function ShareActionDialogs({
                 />
               </div>
               <div className="space-y-1">
-                <label className="text-xs font-medium text-ink">Mode</label>
+                <label className="text-xs font-medium text-ink">{t('files.mode', undefined, locale)}</label>
                 <Input
                   value={newShareMode}
                   onChange={(e) => setNewShareMode(e.target.value)}
@@ -159,7 +159,7 @@ export function ShareActionDialogs({
               </div>
             </div>
             <div className="flex items-center justify-between rounded-lg border border-line-soft px-3 py-2">
-              <span className="text-xs font-medium text-ink">Read-only</span>
+              <span className="text-xs font-medium text-ink">{t('files.read_only', undefined, locale)}</span>
               <Switch checked={newShareReadOnly} onCheckedChange={setNewShareReadOnly} />
             </div>
             {shareError && (
@@ -187,9 +187,9 @@ export function ShareActionDialogs({
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete file share</AlertDialogTitle>
+            <AlertDialogTitle>{t('files.delete_share_title', undefined, locale)}</AlertDialogTitle>
             <AlertDialogDescription>
-              Delete empty share {deleteTarget?.name}?
+              {t('files.delete_share_confirm', { name: deleteTarget?.name ?? '' }, locale)}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

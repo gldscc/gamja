@@ -1,3 +1,5 @@
+import { t } from '@/lib/i18n';
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { Radio } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
@@ -33,35 +35,31 @@ export function OutboxStreamCard({
   return (
     <Card>
       <CardHeader className="flex-wrap">
-        <CardTitle>Live CloudEvents Outbox Stream</CardTitle>
+        <CardTitle>{t('outbox.title')}</CardTitle>
         <Button
           size="sm"
           variant={streaming ? 'primary' : 'secondary'}
           onClick={onToggleStreaming}
           icon={Radio}
         >
-          {streaming ? 'SSE Live' : 'SSE Paused'}
+          {streaming ? t('outbox.sse_live') : t('outbox.sse_paused')}
         </Button>
       </CardHeader>
       <div className="overflow-hidden">
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Seq</TableHead>
-              <TableHead>Timestamp</TableHead>
-              <TableHead>Type</TableHead>
-              <TableHead>Subject</TableHead>
-              <TableHead>Severity</TableHead>
-              <TableHead>Summary</TableHead>
+              <TableHead>{t('outbox.col_seq')}</TableHead>
+              <TableHead>{t('outbox.col_timestamp')}</TableHead>
+              <TableHead>{t('outbox.col_type')}</TableHead>
+              <TableHead>{t('outbox.col_subject')}</TableHead>
+              <TableHead>{t('outbox.col_severity')}</TableHead>
+              <TableHead>{t('outbox.col_summary')}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {paged.rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={6} className="py-6 text-center text-xs text-subtle">
-                  No outbox events recorded yet.
-                </TableCell>
-              </TableRow>
+              <TableEmptyRow colSpan={6} message={t('empty.outbox')} />
             ) : (
               paged.rows.map((rec) => {
                 const ev = rec.event ?? rec;
@@ -100,7 +98,7 @@ export function OutboxStreamCard({
           pageSize={pageSize}
           onPageChange={setPage}
           onPageSizeChange={setPageSize}
-          ariaLabel="CloudEvents outbox pagination"
+          ariaLabel={t('outbox.pagination')}
         />
       </div>
     </Card>

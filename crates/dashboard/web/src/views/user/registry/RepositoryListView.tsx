@@ -1,3 +1,4 @@
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { ChevronRight, Layers, Package, Plus, RefreshCw, Search } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -93,7 +94,7 @@ export function RepositoryListView({
       {repoData && reposError && (
         <StaleNotice
           error={reposError}
-          subject="OCI repositories"
+          subject={t('registry.repos_subject', undefined, locale)}
           updatedAt={reposUpdatedAt}
           onRetry={() => void onLoadRepos(prefixInput)}
           retrying={loadingRepos}
@@ -102,7 +103,7 @@ export function RepositoryListView({
       {usageError && !reposError && (
         <StaleNotice
           error={usageError}
-          subject="Registry usage"
+          subject={t('registry.usage_subject', undefined, locale)}
           updatedAt={null}
           onRetry={() => void onLoadRepos(prefixInput)}
           retrying={loadingRepos}
@@ -110,7 +111,7 @@ export function RepositoryListView({
       )}
       <Card className="overflow-hidden">
         <CardHeader className="flex-wrap">
-          <CardTitle>OCI Repositories</CardTitle>
+          <CardTitle>{t('registry.oci_repositories', undefined, locale)}</CardTitle>
           <div className="flex flex-wrap items-center gap-2">
             <form
               onSubmit={(e) => {
@@ -130,14 +131,16 @@ export function RepositoryListView({
                   onChange={(e) => onPrefixInputChange(e.target.value)}
                   placeholder={
                     repoData?.can_catalog === false
-                      ? 'Open repository by name...'
-                      : 'Filter by prefix...'
+                      ? t('registry.open_by_name', undefined, locale)
+                      : t('registry.filter_prefix', undefined, locale)
                   }
                   className="pl-8 text-xs"
                 />
               </div>
               <Button type="submit" variant="secondary" size="sm" icon={Search}>
-                {repoData?.can_catalog === false ? 'Open' : 'Search'}
+                {repoData?.can_catalog === false
+                  ? t('files.open', undefined, locale)
+                  : t('user.search', undefined, locale)}
               </Button>
             </form>
 
@@ -161,26 +164,22 @@ export function RepositoryListView({
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Repository</TableHead>
-              <TableHead>Logical Usage</TableHead>
-              <TableHead>Endpoint</TableHead>
-              <TableHead className="text-right">Actions</TableHead>
+              <TableHead>{t('registry.col_repository', undefined, locale)}</TableHead>
+              <TableHead>{t('user.col_logical_usage', undefined, locale)}</TableHead>
+              <TableHead>{t('registry.col_endpoint', undefined, locale)}</TableHead>
+              <TableHead className="text-right">{t('detail.actions', undefined, locale)}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {repoData && !repoData.configured ? (
-              <TableRow>
-                <TableCell colSpan={4} className="py-8 text-center text-xs text-muted">
-                  OCI Registry is not configured on this cluster.
-                </TableCell>
-              </TableRow>
+              <TableEmptyRow colSpan={4} message={t('empty.registry_unconfigured', undefined, locale)} />
             ) : pagedRepos.rows.length === 0 ? (
               <TableStateRow
                 colSpan={4}
-                subject="OCI repositories"
+                subject={t('registry.repos_subject', undefined, locale)}
                 loading={loadingRepos}
                 error={repoData ? null : reposError}
-                emptyMessage="No accessible repositories."
+                emptyMessage={t('registry.empty', undefined, locale)}
                 onRetry={() => void onLoadRepos(prefixInput)}
               />
             ) : (
@@ -210,7 +209,7 @@ export function RepositoryListView({
                         variant="outline"
                         size="sm"
                         onClick={() => onOpenMount(repo)}
-                        aria-label={`Mount repository ${repo}`}
+                        aria-label={t('registry.mount_aria', { name: repo }, locale)}
                         icon={Layers}
                       >
                         {t('projections.mount_action', undefined, locale)}
@@ -229,7 +228,7 @@ export function RepositoryListView({
           pageSize={repoPageSize}
           onPageChange={setRepoPage}
           onPageSizeChange={setRepoPageSize}
-          ariaLabel="Repositories pagination"
+          ariaLabel={t('registry.repos_pagination', undefined, locale)}
         />
       </Card>
 
@@ -250,7 +249,7 @@ export function RepositoryListView({
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{t('user.new_repo', undefined, locale)}</DialogTitle>
-            <DialogDescription>Enter a repository name.</DialogDescription>
+            <DialogDescription>{t('registry.create_desc', undefined, locale)}</DialogDescription>
           </DialogHeader>
           <form onSubmit={onCreateRepo} className="space-y-3">
             <Input

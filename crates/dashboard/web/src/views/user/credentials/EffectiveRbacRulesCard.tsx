@@ -10,6 +10,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import type { ViewerRule } from '@/lib/types';
+import { t } from '@/lib/i18n';
 
 export interface EffectiveRbacRulesCardProps {
   rules: ViewerRule[];
@@ -26,16 +27,16 @@ export function EffectiveRbacRulesCard({ rules }: EffectiveRbacRulesCardProps) {
   return (
     <Card className="overflow-hidden">
       <CardHeader>
-        <CardTitle>Effective RBAC Rules ({rules.length})</CardTitle>
+        <CardTitle>{t('credentials.rbac_rules', { count: rules.length })}</CardTitle>
       </CardHeader>
       <Table>
         <TableHeader>
           <TableRow>
-            <TableHead>Resource</TableHead>
-            <TableHead>Action</TableHead>
-            <TableHead>Object</TableHead>
-            <TableHead>Effect</TableHead>
-            <TableHead>Source</TableHead>
+            <TableHead>{t('credentials.col_resource')}</TableHead>
+            <TableHead>{t('common.action')}</TableHead>
+            <TableHead>{t('credentials.col_object')}</TableHead>
+            <TableHead>{t('credentials.col_effect')}</TableHead>
+            <TableHead>{t('credentials.col_source')}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -58,7 +59,7 @@ export function EffectiveRbacRulesCard({ rules }: EffectiveRbacRulesCardProps) {
         pageSize={rulePageSize}
         onPageChange={setRulePage}
         onPageSizeChange={setRulePageSize}
-        ariaLabel="RBAC rules pagination"
+        ariaLabel={t('credentials.rules_pagination')}
       />
     </Card>
   );

@@ -14,6 +14,7 @@ import {
 } from '@/components/ui/table';
 import { number } from '@/lib/format';
 import type { HookDlqEntry } from '@/lib/types';
+import { t } from '@/lib/i18n';
 
 export interface DlqCardProps {
   dlq: HookDlqEntry[];
@@ -37,7 +38,7 @@ export function DlqCard({
   return (
     <Card className="overflow-hidden">
       <CardHeader className="flex-wrap">
-        <CardTitle>Dead-Letter Queue</CardTitle>
+        <CardTitle>{t('webhooks.dlq_title')}</CardTitle>
         <Button
           variant="primary"
           size="sm"
@@ -45,27 +46,26 @@ export function DlqCard({
           onClick={onReplayAll}
           icon={RotateCcw}
         >
-          {replayingAll ? 'Replaying All...' : 'Replay All'}
+          {replayingAll ? t('webhooks.replaying_all') : t('webhooks.replay_all')}
         </Button>
       </CardHeader>
 
       <Table>
         <TableHeader>
           <TableRow>
-            <TableHead>Entry ID</TableHead>
-            <TableHead>Hook ID</TableHead>
-            <TableHead>Event Type</TableHead>
-            <TableHead>Attempts</TableHead>
-            <TableHead>Last Error</TableHead>
-            <TableHead className="text-right">Action</TableHead>
+            <TableHead>{t('webhooks.col_entry_id')}</TableHead>
+            <TableHead>{t('webhooks.col_hook_id')}</TableHead>
+            <TableHead>{t('webhooks.col_event_type')}</TableHead>
+            <TableHead>{t('webhooks.col_attempts')}</TableHead>
+            <TableHead>{t('webhooks.col_last_error')}</TableHead>
+            <TableHead className="text-right">{t('common.action')}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {pagedDlq.rows.length === 0 ? (
             <TableEmptyRow
               colSpan={6}
-              message="Dead-letter queue is empty."
-              className="py-8 text-muted"
+              message={t('empty.dlq')}
             />
           ) : (
             pagedDlq.rows.map((entry) => (
@@ -88,7 +88,7 @@ export function DlqCard({
                     disabled={busyDlqId === entry.entry_id || replayingAll}
                     onClick={() => onReplayOne(entry.entry_id)}
                    icon={RotateCcw}>
-                    Replay
+                    {t('webhooks.replay')}
                   </Button>
                 </TableCell>
               </TableRow>
@@ -103,7 +103,7 @@ export function DlqCard({
         pageSize={pageSize}
         onPageChange={setPage}
         onPageSizeChange={setPageSize}
-        ariaLabel="User webhook DLQ pagination"
+        ariaLabel={t('webhooks.dlq_pagination')}
       />
     </Card>
   );

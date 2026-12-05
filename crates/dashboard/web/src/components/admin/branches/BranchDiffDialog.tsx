@@ -51,12 +51,12 @@ export function BranchDiffDialog({
           <DialogTitle>
             {t('branches.diff')}: {source?.branch_id} vs {target}
           </DialogTitle>
-          <DialogDescription>O(|delta|) key differences against target branch.</DialogDescription>
+          <DialogDescription>{t('branches.diff_desc')}</DialogDescription>
         </DialogHeader>
         <div className="space-y-3">
           <div className="flex items-center gap-2">
             <Select value={target} onValueChange={onTargetChange}>
-              <SelectTrigger className="w-56 font-code text-xs" aria-label="Diff target branch">
+              <SelectTrigger className="w-56 font-code text-xs" aria-label={t('branches.diff_target')}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -73,16 +73,16 @@ export function BranchDiffDialog({
           </div>
           <div className="max-h-64 overflow-y-auto rounded-lg border border-line">
             {loading ? (
-              <div className="p-4 text-center text-xs text-muted">Computing diff...</div>
+              <div className="p-4 text-center text-xs text-muted">{t('branches.computing_diff')}</div>
             ) : entries.length === 0 ? (
               <div className="p-4 text-center text-xs text-muted">{t('branches.no_diffs')}</div>
             ) : (
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead>Key (hex)</TableHead>
-                    <TableHead>Change</TableHead>
-                    <TableHead>Sizes</TableHead>
+                    <TableHead>{t('branches.col_key_hex')}</TableHead>
+                    <TableHead>{t('branches.col_change')}</TableHead>
+                    <TableHead>{t('branches.col_sizes')}</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
@@ -102,7 +102,7 @@ export function BranchDiffDialog({
         </div>
         <DialogFooter>
           <Button variant="primary" onClick={onClose}>
-            Close
+            {t('common.close')}
           </Button>
         </DialogFooter>
       </DialogContent>

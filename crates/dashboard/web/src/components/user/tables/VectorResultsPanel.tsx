@@ -21,6 +21,7 @@ import type {
   TableOverviewView,
 } from '@/lib/types';
 import { USER_TABLE_KEY_FORMAT } from './tableUtils';
+import { t } from '@/lib/i18n';
 
 export interface VectorResultsPanelProps {
   vecError: string | null;
@@ -57,19 +58,18 @@ export function VectorResultsPanel({
           <TableHeader>
             <TableRow>
               <TableHead>#</TableHead>
-              <TableHead>Key</TableHead>
-              <TableHead>Score</TableHead>
-              <TableHead>Dense / Sparse</TableHead>
-              <TableHead>Item</TableHead>
+              <TableHead>{t('tables.col_key')}</TableHead>
+              <TableHead>{t('tables.col_score')}</TableHead>
+              <TableHead>{t('tables.col_dense_sparse')}</TableHead>
+              <TableHead>{t('tables.col_item')}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {pagedVecHits.rows.length === 0 ? (
               <TableEmptyRow
                 colSpan={5}
-                className="text-muted"
                 message={
-                  vecResult ? 'No hits.' : 'Run a vector or hybrid query to inspect results.'
+                  vecResult ? t('tables.no_hits') : t('tables.run_hint')
                 }
               />
             ) : (
@@ -102,7 +102,7 @@ export function VectorResultsPanel({
           pageSize={vecPageSize}
           onPageChange={onVecPageChange}
           onPageSizeChange={onVecPageSizeChange}
-          ariaLabel="User vector hits pagination"
+          ariaLabel={t('tables.hits_pagination')}
         />
       </div>
     </>
@@ -132,18 +132,18 @@ hits = client.hybrid_search("${activeTable.name}", dense_vector=[0.1, 0.2, 0.3],
     <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
       <Card>
         <CardHeader>
-          <CardTitle>boto3 SDK Snippet</CardTitle>
+          <CardTitle>{t('tables.boto3_snippet')}</CardTitle>
           <Button
             variant="secondary"
             size="sm"
             onClick={() =>
               void copy(boto3Snippet, {
-                onSuccess: () => toast('boto3 snippet copied.'),
+                onSuccess: () => toast(t('tables.boto3_copied')),
               })
             }
             icon={Copy}
           >
-            Copy
+            {t('user.copy')}
           </Button>
         </CardHeader>
         <CardContent>
@@ -155,18 +155,18 @@ hits = client.hybrid_search("${activeTable.name}", dense_vector=[0.1, 0.2, 0.3],
 
       <Card>
         <CardHeader>
-          <CardTitle>gamja_rag SDK Snippet</CardTitle>
+          <CardTitle>{t('tables.rag_snippet')}</CardTitle>
           <Button
             variant="secondary"
             size="sm"
             onClick={() =>
               void copy(ragSnippet, {
-                onSuccess: () => toast('gamja_rag snippet copied.'),
+                onSuccess: () => toast(t('tables.rag_copied')),
               })
             }
             icon={Copy}
           >
-            Copy
+            {t('user.copy')}
           </Button>
         </CardHeader>
         <CardContent>

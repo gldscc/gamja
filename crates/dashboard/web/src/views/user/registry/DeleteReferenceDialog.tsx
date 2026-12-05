@@ -37,9 +37,13 @@ export function DeleteReferenceDialog({
     >
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>Delete reference</AlertDialogTitle>
+          <AlertDialogTitle>{t('registry.delete_ref_title', undefined, locale)}</AlertDialogTitle>
           <AlertDialogDescription>
-            Delete {selectedRepo}{separator}{deleteTarget?.reference}?
+            {t(
+              'registry.delete_ref_confirm',
+              { ref: `${selectedRepo}${separator}${deleteTarget?.reference ?? ''}` },
+              locale,
+            )}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>

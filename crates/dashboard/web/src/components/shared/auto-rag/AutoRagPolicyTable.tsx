@@ -52,7 +52,7 @@ export function AutoRagPolicyTable({
             <TableHead>{t('autorag.indexed', undefined, locale)}</TableHead>
             <TableHead>{t('autorag.cache_hits', undefined, locale)}</TableHead>
             <TableHead>{t('autorag.dlq', undefined, locale)}</TableHead>
-            <TableHead className="text-right">Action</TableHead>
+            <TableHead className="text-right">{t('autorag.col_action', undefined, locale)}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -71,7 +71,7 @@ export function AutoRagPolicyTable({
                     </div>
                     {policy.prefix_filter && (
                       <div className="font-code text-2xs text-muted">
-                        prefix: {policy.prefix_filter}
+                        {t('autorag.prefix_value', { prefix: policy.prefix_filter }, locale)}
                       </div>
                     )}
                   </TableCell>
@@ -95,10 +95,14 @@ export function AutoRagPolicyTable({
                     />
                   </TableCell>
                   <TableCell className="text-xs tabular-nums">
-                    {number(stats.indexed_objects)} obj / {number(stats.indexed_chunks)} chunks
+                    {t(
+                      'autorag.indexed_value',
+                      { objects: number(stats.indexed_objects), chunks: number(stats.indexed_chunks) },
+                      locale,
+                    )}
                   </TableCell>
                   <TableCell className="text-xs tabular-nums text-muted">
-                    {number(stats.skipped_unchanged_chunks)} cached
+                    {t('autorag.cached_value', { n: number(stats.skipped_unchanged_chunks) }, locale)}
                   </TableCell>
                   <TableCell>
                     <div className="inline-flex items-center gap-1.5">
@@ -146,7 +150,7 @@ export function AutoRagPolicyTable({
         pageSize={pageSize}
         onPageChange={onPageChange}
         onPageSizeChange={onPageSizeChange}
-        ariaLabel="Auto-RAG pagination"
+        ariaLabel={t('autorag.pagination', undefined, locale)}
       />
     </>
   );

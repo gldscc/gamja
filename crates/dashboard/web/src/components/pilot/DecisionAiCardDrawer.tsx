@@ -50,13 +50,15 @@ export function DecisionAiCardDrawer({
   const cardId = card?.card_id ?? prescription?.approval_card_id ?? null;
   const status = card?.status ?? prescription?.status ?? 'pending_approval';
   const isPending = status === 'pending' || status === 'pending_approval';
-  const titleText = prescription?.title ?? card?.action_name ?? 'Decision AI Tier-2 Card';
+  const titleText = prescription?.title ?? card?.action_name ?? t('decision_ai.card_fallback_title', undefined, locale);
 
   async function handleApprove() {
     if (!cardId || busy) return;
     const res = await decisionAction.run(() => approveAutopilotCard(cardId, csrfToken), {
       mapError: (err) =>
-        err instanceof ApiError ? `Approve failed (${err.status})` : 'Approve failed',
+        err instanceof ApiError
+          ? t('decision_ai.approve_failed_status', { status: err.status }, locale)
+          : t('decision_ai.approve_failed', undefined, locale),
     });
     if (res.ok) {
       onAfterDecision?.();
@@ -75,7 +77,9 @@ export function DecisionAiCardDrawer({
         ),
       {
         mapError: (err) =>
-          err instanceof ApiError ? `Reject failed (${err.status})` : 'Reject failed',
+          err instanceof ApiError
+            ? t('decision_ai.reject_failed_status', { status: err.status }, locale)
+            : t('decision_ai.reject_failed', undefined, locale),
       },
     );
     if (res.ok) {

@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { latency, number, percent } from '@/lib/format';
 import type { AgentCardView, DeviceInfo } from '@/lib/types';
@@ -102,22 +103,22 @@ export function MicroStoreHeatmap({
     <div className="space-y-2.5">
       <div className="flex items-center justify-between text-xs">
         <span className="tabular-nums text-muted">
-          {activeCount} / 64 Micro-Stores active
+          {t('telemetry.micro_stores_active', { active: activeCount })}
         </span>
         <div className="flex items-center gap-2.5 text-2xs text-muted">
           <span className="inline-flex items-center gap-1">
-            <span className="h-2.5 w-2.5 rounded-xs bg-ink" /> Normal
+            <span className="h-2.5 w-2.5 rounded-xs bg-ink" /> {t('telemetry.normal')}
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="h-2.5 w-2.5 rounded-xs bg-warn" /> Warm
+            <span className="h-2.5 w-2.5 rounded-xs bg-warn" /> {t('telemetry.warm')}
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="h-2.5 w-2.5 rounded-xs bg-danger" /> Hot
+            <span className="h-2.5 w-2.5 rounded-xs bg-danger" /> {t('telemetry.hot')}
           </span>
         </div>
       </div>
 
-      <div className="grid grid-cols-8 gap-1.5" role="grid" aria-label="64-cell Micro-Store heatmap">
+      <div className="grid grid-cols-8 gap-1.5" role="grid" aria-label={t('telemetry.heatmap')}>
         {slots.map((slot) => {
           if (!slot.cell || !slot.device) {
             return (
@@ -136,7 +137,7 @@ export function MicroStoreHeatmap({
                 <button
                   type="button"
                   onClick={() => onSelectSlot(device, slot.nodeId)}
-                  aria-label={`Inspect ${cell.id}`}
+                  aria-label={t('telemetry.inspect', { id: cell.id })}
                   className={cn(
                     'aspect-square w-full rounded-md border transition-gamja-fast hover:scale-105 focus-visible:outline-2 focus-visible:outline-ink',
                     cellColorClass(cell),
@@ -146,10 +147,10 @@ export function MicroStoreHeatmap({
               <TooltipContent>
                 <div className="space-y-0.5 font-code tabular-nums">
                   <div className="font-semibold">{cell.id}</div>
-                  <div>Latency: {latency(cell.latency_ms)} ms</div>
-                  <div>Pressure: {number(cell.pressure_pct, 1)}%</div>
+                  <div>{t('telemetry.latency_ms', { value: latency(cell.latency_ms) })}</div>
+                  <div>{t('telemetry.pressure_pct', { value: number(cell.pressure_pct, 1) })}</div>
                   {cell.in_flight_maintenance.length > 0 && (
-                    <div>Maint: {cell.in_flight_maintenance.join(', ')}</div>
+                    <div>{t('telemetry.maint', { value: cell.in_flight_maintenance.join(', ') })}</div>
                   )}
                 </div>
               </TooltipContent>

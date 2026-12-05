@@ -1,3 +1,5 @@
+import { t } from '@/lib/i18n';
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { Plus } from 'lucide-react';
 import { saveQuota } from '@/components/admin/adminApi';
@@ -69,12 +71,17 @@ export function TenantQuotaCard({
         },
         csrfToken,
       );
-      toast(`Saved quota for ${qTenant.trim()}`, 'success');
+      toast(t('quota.toast_saved', { tenant: qTenant.trim() }), 'success');
       setQuotaSheetOpen(false);
       setQTenant('');
       await onSaved();
     } catch (err) {
-      toast(err instanceof ApiError ? `Quota save failed (${err.status})` : 'Quota save failed', 'error');
+      toast(
+        err instanceof ApiError
+          ? t('quota.toast_save_failed_status', { status: err.status })
+          : t('quota.toast_save_failed'),
+        'error',
+      );
     } finally {
       setQBusy(false);
     }
@@ -84,28 +91,24 @@ export function TenantQuotaCard({
     <>
       <Card>
         <CardHeader>
-          <CardTitle>Tenant Quotas</CardTitle>
+          <CardTitle>{t('quota.title')}</CardTitle>
           <Button size="sm" variant="primary" onClick={() => setQuotaSheetOpen(true)} icon={Plus}>
-            Set Quota
+            {t('quota.set')}
           </Button>
         </CardHeader>
         <div className="overflow-hidden">
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Tenant</TableHead>
-                <TableHead>Soft / Hard</TableHead>
-                <TableHead>Max IOPS</TableHead>
-                <TableHead>Max BW</TableHead>
+                <TableHead>{t('quota.col_tenant')}</TableHead>
+                <TableHead>{t('quota.col_soft_hard')}</TableHead>
+                <TableHead>{t('quota.col_max_iops')}</TableHead>
+                <TableHead>{t('quota.col_max_bw')}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {pagedQuotas.rows.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={4} className="py-6 text-center text-xs text-subtle">
-                    No tenant quotas configured.
-                  </TableCell>
-                </TableRow>
+                <TableEmptyRow colSpan={4} message={t('empty.quotas')} />
               ) : (
                 pagedQuotas.rows.map((q) => (
                   <TableRow key={q.tenant_id}>
@@ -130,7 +133,7 @@ export function TenantQuotaCard({
             pageSize={quotaPageSize}
             onPageChange={setQuotaPage}
             onPageSizeChange={setQuotaPageSize}
-            ariaLabel="Tenant quotas pagination"
+            ariaLabel={t('quota.pagination')}
           />
         </div>
       </Card>
@@ -138,13 +141,13 @@ export function TenantQuotaCard({
       <Sheet open={quotaSheetOpen} onOpenChange={setQuotaSheetOpen}>
         <SheetContent side="right" size="master-detail">
           <SheetHeader>
-            <SheetTitle>Set Tenant Quota</SheetTitle>
-            <SheetDescription>Enforce Soft/Hard byte caps, IOPS, and bandwidth limits.</SheetDescription>
+            <SheetTitle>{t('quota.sheet_title')}</SheetTitle>
+            <SheetDescription>{t('quota.sheet_desc')}</SheetDescription>
           </SheetHeader>
           <form onSubmit={handleSaveQuota} className="flex flex-1 flex-col overflow-hidden">
             <SheetBody className="space-y-4">
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-ink">Tenant ID</label>
+                <label className="block text-xs font-medium text-ink">{t('quota.tenant_id')}</label>
                 <Input
                   required
                   value={qTenant}
@@ -155,7 +158,7 @@ export function TenantQuotaCard({
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-ink">Soft Limit (GiB)</label>
+                  <label className="block text-xs font-medium text-ink">{t('quota.soft_limit')}</label>
                   <Input
                     type="number"
                     min={0}
@@ -165,7 +168,7 @@ export function TenantQuotaCard({
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-ink">Hard Limit (GiB)</label>
+                  <label className="block text-xs font-medium text-ink">{t('quota.hard_limit')}</label>
                   <Input
                     type="number"
                     min={0}
@@ -177,7 +180,7 @@ export function TenantQuotaCard({
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-ink">Max IOPS</label>
+                  <label className="block text-xs font-medium text-ink">{t('quota.col_max_iops')}</label>
                   <Input
                     type="number"
                     min={0}
@@ -187,7 +190,7 @@ export function TenantQuotaCard({
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-ink">Max BW (MB/s)</label>
+                  <label className="block text-xs font-medium text-ink">{t('quota.max_bw_mbs')}</label>
                   <Input
                     type="number"
                     min={0}
@@ -200,10 +203,10 @@ export function TenantQuotaCard({
             </SheetBody>
             <SheetFooter>
               <Button type="button" variant="ghost" onClick={() => setQuotaSheetOpen(false)}>
-                Cancel
+                {t('op.cancel')}
               </Button>
               <Button type="submit" variant="primary" loading={qBusy}>
-                Save Quota
+                {t('quota.save')}
               </Button>
             </SheetFooter>
           </form>

@@ -22,12 +22,12 @@ export function DossierPanel({ dossier, locale }: DossierPanelProps) {
   const cs = dossier.cluster_summary;
   const tm = dossier.target_metrics;
   const targetMetricTiles = [
-    { label: 'Disk', value: `${tm.disk_pressure_pct}%` },
-    { label: 'Mem', value: `${tm.mem_pressure_pct}%` },
-    { label: 'p99', value: `${tm.p99_ms} ms` },
-    { label: 'Repl Lag', value: String(tm.repl_lag) },
-    { label: 'Scrub', value: `${tm.scrub_pct}%` },
-    { label: 'Sub-Quorum', value: String(tm.features?.sub_quorum_groups ?? 0) },
+    { id: 'disk', label: t('decision_ai.tile_disk', undefined, locale), value: `${tm.disk_pressure_pct}%` },
+    { id: 'mem', label: t('decision_ai.tile_mem', undefined, locale), value: `${tm.mem_pressure_pct}%` },
+    { id: 'p99', label: 'p99', value: `${tm.p99_ms} ms` },
+    { id: 'repl_lag', label: t('decision_ai.tile_repl_lag', undefined, locale), value: String(tm.repl_lag) },
+    { id: 'scrub', label: t('decision_ai.tile_scrub', undefined, locale), value: `${tm.scrub_pct}%` },
+    { id: 'sub_quorum', label: t('decision_ai.tile_sub_quorum', undefined, locale), value: String(tm.features?.sub_quorum_groups ?? 0) },
   ];
 
   return (
@@ -38,23 +38,27 @@ export function DossierPanel({ dossier, locale }: DossierPanelProps) {
         </div>
         <dl className="grid grid-cols-2 gap-x-3 gap-y-1.5">
           <div>
-            <dt className="text-2xs text-muted">Cluster</dt>
+            <dt className="text-2xs text-muted">{t('decision_ai.cluster', undefined, locale)}</dt>
             <dd className="font-code text-ink">{cs.cluster_id || '-'}</dd>
           </div>
           <div>
-            <dt className="text-2xs text-muted">Term / Rev / Quorum</dt>
+            <dt className="text-2xs text-muted">{t('decision_ai.term_rev_quorum', undefined, locale)}</dt>
             <dd className="text-ink tabular-nums">
               {`T${cs.term} / R${cs.revision} / Q${cs.quorum_size}`}
             </dd>
           </div>
           <div>
-            <dt className="text-2xs text-muted">Nodes</dt>
+            <dt className="text-2xs text-muted">{t('decision_ai.nodes', undefined, locale)}</dt>
             <dd className="text-ink tabular-nums">
-              {`${cs.healthy_nodes}/${cs.total_nodes} healthy (${cs.degraded_nodes} degraded)`}
+              {t(
+                'decision_ai.nodes_health',
+                { healthy: cs.healthy_nodes, total: cs.total_nodes, degraded: cs.degraded_nodes },
+                locale,
+              )}
             </dd>
           </div>
           <div>
-            <dt className="text-2xs text-muted">Groups</dt>
+            <dt className="text-2xs text-muted">{t('decision_ai.groups', undefined, locale)}</dt>
             <dd className="text-ink">{cs.groups_summary || '-'}</dd>
           </div>
         </dl>
@@ -74,7 +78,7 @@ export function DossierPanel({ dossier, locale }: DossierPanelProps) {
         </div>
         <div className="grid grid-cols-3 gap-2 font-code text-2xs tabular-nums">
           {targetMetricTiles.map((tile) => (
-            <div key={tile.label} className="rounded border border-line-soft bg-canvas px-2 py-1">
+            <div key={tile.id} className="rounded border border-line-soft bg-canvas px-2 py-1">
               <div className="text-2xs text-muted">{tile.label}</div>
               <div className="font-semibold text-ink">{tile.value}</div>
             </div>

@@ -1,3 +1,4 @@
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { ArrowLeft, ChevronRight, Download, FileText, Folder, FolderOpen, FolderPlus, Pencil, RefreshCw, Trash2, Upload } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -152,7 +153,7 @@ export function ShareDirectoryPanel({
                   {uploadProgress}%
                 </span>
                 <Button variant="ghost" size="sm" onClick={onCancelUpload}>
-                  Cancel
+                  {t('op.cancel', undefined, locale)}
                 </Button>
               </div>
             </div>
@@ -178,12 +179,12 @@ export function ShareDirectoryPanel({
             <Input
               value={pathInput}
               onChange={(e) => onPathInputChange(e.target.value)}
-              placeholder="Directory path..."
-              aria-label="Directory path"
+              placeholder={t('files.path_placeholder', undefined, locale)}
+              aria-label={t('files.path_aria', undefined, locale)}
               className="w-56 font-code text-xs"
             />
             <Button type="submit" variant="secondary" size="sm" icon={FolderOpen}>
-              Open
+              {t('files.open', undefined, locale)}
             </Button>
           </form>
         </CardHeader>
@@ -191,20 +192,16 @@ export function ShareDirectoryPanel({
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Name</TableHead>
-              <TableHead>Size</TableHead>
-              <TableHead>Modified (UTC)</TableHead>
-              <TableHead>Mode / UID / GID</TableHead>
-              <TableHead className="text-right">Actions</TableHead>
+              <TableHead>{t('user.col_name', undefined, locale)}</TableHead>
+              <TableHead>{t('user.col_size', undefined, locale)}</TableHead>
+              <TableHead>{t('user.col_modified_utc', undefined, locale)}</TableHead>
+              <TableHead>{t('files.col_mode_uid_gid', undefined, locale)}</TableHead>
+              <TableHead className="text-right">{t('detail.actions', undefined, locale)}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {pagedEntries.rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={5} className="py-8 text-center text-xs text-muted">
-                  {loadingEntries ? 'Loading directory...' : 'This directory is empty.'}
-                </TableCell>
-              </TableRow>
+              <TableEmptyRow colSpan={5} message={t('empty.directory', undefined, locale)} loading={loadingEntries} />
             ) : (
               pagedEntries.rows.map((entry) => {
                 const fullPath = dirPath ? `${dirPath}/${entry.name}` : entry.name;
@@ -247,7 +244,7 @@ export function ShareDirectoryPanel({
                               version: entry.version,
                             }).toString()}`}
                             download
-                            aria-label={`Download ${entry.name}`}
+                            aria-label={t('files.download_aria', { name: entry.name }, locale)}
                             className="inline-flex h-7 w-7 items-center justify-center rounded-md text-muted transition-gamja-fast hover:bg-soft hover:text-ink"
                           >
                             <Download className="h-3.5 w-3.5" />
@@ -257,7 +254,7 @@ export function ShareDirectoryPanel({
                           <IconButton
                             icon={Pencil}
                             label={t('user.rename', undefined, locale)}
-                            aria-label={`Rename ${entry.name}`}
+                            aria-label={t('files.rename_aria', { name: entry.name }, locale)}
                             onClick={() => onRenameEntry(entry)}
                           />
                         )}
@@ -265,7 +262,7 @@ export function ShareDirectoryPanel({
                           <IconButton
                             icon={Trash2}
                             label={t('user.delete', undefined, locale)}
-                            aria-label={`Delete ${entry.name}`}
+                            aria-label={t('files.delete_aria', { name: entry.name }, locale)}
                             onClick={() => onDeleteEntry(entry)}
                             className="hover:bg-danger-bg hover:text-danger-strong"
                           />
@@ -285,7 +282,7 @@ export function ShareDirectoryPanel({
           pageSize={entryPageSize}
           onPageChange={onEntryPageChange}
           onPageSizeChange={setEntryPageSize}
-          ariaLabel="Files pagination"
+          ariaLabel={t('files.pagination', undefined, locale)}
         />
       </Card>
     </>

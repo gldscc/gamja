@@ -1,3 +1,5 @@
+import { t } from '@/lib/i18n';
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { RotateCcw } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -33,10 +35,15 @@ export function DlqTab({ dlq, csrfToken, onReload }: DlqTabProps) {
     setBusyDlqId(entryId);
     try {
       await replayHookDlq(entryId, csrfToken);
-      toast(`Replayed DLQ entry ${entryId}`, 'success');
+      toast(t('dlq.toast_replayed', { id: entryId }), 'success');
       await onReload();
     } catch (err) {
-      toast(err instanceof ApiError ? `Replay failed (${err.status})` : 'Replay failed', 'error');
+      toast(
+        err instanceof ApiError
+          ? t('dlq.toast_replay_failed_status', { status: err.status })
+          : t('dlq.toast_replay_failed'),
+        'error',
+      );
     } finally {
       setBusyDlqId(null);
     }
@@ -56,7 +63,7 @@ export function DlqTab({ dlq, csrfToken, onReload }: DlqTabProps) {
       }
     }
     toast(
-      `Replay All finished: ${succeeded} succeeded, ${failed} failed`,
+      t('dlq.toast_replay_all', { succeeded, failed }),
       failed > 0 ? 'warning' : 'success',
     );
     await onReload();
@@ -68,7 +75,7 @@ export function DlqTab({ dlq, csrfToken, onReload }: DlqTabProps) {
   return (
     <Card>
       <CardHeader className="flex-wrap">
-        <CardTitle>Dead-Letter Deliveries</CardTitle>
+        <CardTitle>{t('dlq.title')}</CardTitle>
         <Button
           size="sm"
           variant="primary"
@@ -76,28 +83,24 @@ export function DlqTab({ dlq, csrfToken, onReload }: DlqTabProps) {
           onClick={() => void handleReplayAll()}
           icon={RotateCcw}
         >
-          {replayingAll ? 'Replaying All...' : 'Replay All'}
+          {replayingAll ? t('dlq.replaying_all') : t('dlq.replay_all')}
         </Button>
       </CardHeader>
       <div className="overflow-hidden">
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Entry ID</TableHead>
-              <TableHead>Hook ID</TableHead>
-              <TableHead>Event Type</TableHead>
-              <TableHead>Attempts</TableHead>
-              <TableHead>Last Error</TableHead>
-              <TableHead className="text-right">Action</TableHead>
+              <TableHead>{t('dlq.col_entry_id')}</TableHead>
+              <TableHead>{t('hooks.hook_id')}</TableHead>
+              <TableHead>{t('dlq.col_event_type')}</TableHead>
+              <TableHead>{t('dlq.col_attempts')}</TableHead>
+              <TableHead>{t('dlq.col_last_error')}</TableHead>
+              <TableHead className="text-right">{t('common.action')}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {paged.rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={6} className="py-8 text-center text-xs text-subtle">
-                  Dead-letter queue is empty.
-                </TableCell>
-              </TableRow>
+              <TableEmptyRow colSpan={6} message={t('empty.dlq')} />
             ) : (
               paged.rows.map((entry) => (
                 <TableRow key={entry.entry_id}>
@@ -119,7 +122,7 @@ export function DlqTab({ dlq, csrfToken, onReload }: DlqTabProps) {
                       disabled={busyDlqId === entry.entry_id || replayingAll}
                       onClick={() => void handleReplayOne(entry.entry_id)}
                      icon={RotateCcw}>
-                      Replay
+                      {t('ops.hooks.replay')}
                     </Button>
                   </TableCell>
                 </TableRow>
@@ -133,7 +136,7 @@ export function DlqTab({ dlq, csrfToken, onReload }: DlqTabProps) {
           pageSize={pageSize}
           onPageChange={setPage}
           onPageSizeChange={setPageSize}
-          ariaLabel="DLQ pagination"
+          ariaLabel={t('dlq.pagination')}
         />
       </div>
     </Card>

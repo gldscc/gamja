@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import { QueryPlanBanner } from '@/components/shared/QueryPlanBanner';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -31,21 +32,21 @@ export function VectorWorkbench({
   return (
     <Card>
       <CardHeader className="flex-wrap">
-        <CardTitle>Hybrid Vector Query Workbench</CardTitle>
+        <CardTitle>{t('vector.wb_title')}</CardTitle>
         <div className="flex items-center gap-3">
           <div className="flex items-center gap-2 text-xs text-muted">
-            <span>Explain</span>
+            <span>{t('vector.explain')}</span>
             <Switch
               checked={state.explain}
               onCheckedChange={state.setExplain}
-              aria-label="Explain plan"
+              aria-label={t('vector.explain_plan')}
             />
           </div>
           <Select
             value={state.mode}
             onValueChange={(v) => state.setMode(v as WorkbenchPresetMode)}
           >
-            <SelectTrigger size="sm" className="w-[210px]" aria-label="Vector query mode">
+            <SelectTrigger size="sm" className="w-[210px]" aria-label={t('vector.query_mode')}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>

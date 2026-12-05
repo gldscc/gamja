@@ -3,7 +3,9 @@ import { KeyRound } from 'lucide-react';
 import { loadTopologyExtras } from '@/components/admin/adminApi';
 import type { AdminViewsSharedProps, ExtendedErasureStatus } from '@/components/admin/types';
 import { Button } from '@/components/ui/button';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { PageTabs } from '@/components/layout/PageTabs';
+import { TabsContent } from '@/components/ui/tabs';
+import { t } from '@/lib/i18n';
 import type { PreflightReport } from '@/lib/types';
 import { ErasureAndTiersSection } from './topology/ErasureAndTiersSection';
 import { JoinTokensCard } from './topology/JoinTokensCard';
@@ -35,13 +37,15 @@ export function TopologyView({
   const resolvedErasure = erasure ?? deriveFallbackErasure(snapshot.agents);
 
   return (
-    <Tabs value={tab} onValueChange={(v) => setTab(v as 'nodes' | 'tiers')}>
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <TabsList>
-          <TabsTrigger value="nodes">Nodes</TabsTrigger>
-          <TabsTrigger value="tiers">Tiers & Placement</TabsTrigger>
-        </TabsList>
-
+    <PageTabs
+      value={tab}
+      onValueChange={setTab}
+      label={t('topology.sections')}
+      tabs={[
+        { value: 'nodes', label: t('topology.tab_nodes') },
+        { value: 'tiers', label: t('topology.tab_tiers') },
+      ]}
+      actions={
         <Button
           variant="primary"
           size="sm"
@@ -55,9 +59,10 @@ export function TopologyView({
           }
           icon={KeyRound}
         >
-          Join Token
+          {t('topology.join_token')}
         </Button>
-      </div>
+      }
+    >
 
       <TabsContent value="nodes" className="space-y-4">
         <NodesTableCard
@@ -84,6 +89,6 @@ export function TopologyView({
           onTriggerAdminOp={onTriggerAdminOp}
         />
       </TabsContent>
-    </Tabs>
+    </PageTabs>
   );
 }

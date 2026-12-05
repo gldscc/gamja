@@ -70,11 +70,11 @@ export function DenseEmbedFields({
         />
       </div>
       <div className="flex items-center justify-between">
-        <span className="text-xs text-muted">Allow local loopback</span>
+        <span className="text-xs text-muted">{t('autorag.allow_loopback', undefined, locale)}</span>
         <Switch
           checked={form.allowLoopback}
           onCheckedChange={(allowLoopback) => onPatch({ allowLoopback })}
-          aria-label="Allow local loopback"
+          aria-label={t('autorag.allow_loopback', undefined, locale)}
         />
       </div>
     </div>

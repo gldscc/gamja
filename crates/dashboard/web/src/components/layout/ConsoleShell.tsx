@@ -76,7 +76,7 @@ export function ConsoleShell({
   return (
     <div className="min-h-screen bg-canvas text-ink">
       <aside
-        aria-label="Sidebar navigation"
+        aria-label={t('nav.sidebar', undefined, locale)}
         className="hidden lg:fixed lg:inset-y-0 lg:left-0 lg:z-30 lg:flex lg:w-[248px] lg:flex-col lg:border-r lg:border-rail-hover lg:bg-rail"
       >
         <ConsoleSidebar
@@ -98,7 +98,7 @@ export function ConsoleShell({
           side="left"
           className="w-[248px] max-w-[248px] border-r border-rail-hover bg-rail p-0 text-rail-ink [&>button]:top-3.5 [&>button]:right-3 [&>button]:text-rail-muted [&>button:hover]:bg-rail-surface [&>button:hover]:text-rail-ink"
         >
-          <SheetTitle className="sr-only">Navigation</SheetTitle>
+          <SheetTitle className="sr-only">{t('nav.navigation', undefined, locale)}</SheetTitle>
           <ConsoleSidebar
             session={session}
             workspace={workspace}
@@ -121,7 +121,7 @@ export function ConsoleShell({
               icon={Menu}
               label={t('nav.open_menu', undefined, locale)}
               size="md"
-              aria-label="Open navigation menu"
+              aria-label={t('nav.open_menu', undefined, locale)}
               variant="secondary"
               onClick={() => setMobileOpen(true)}
               className="lg:hidden"
@@ -139,11 +139,11 @@ export function ConsoleShell({
               variant="secondary"
               size="sm"
               onClick={onOpenQuickOpen}
-              aria-label="Quick Open"
+              aria-label={t('quick_open.title', undefined, locale)}
               className="gap-2"
               icon={Search}
             >
-              <span className="hidden sm:inline">Quick Open</span>
+              <span className="hidden sm:inline">{t('quick_open.title', undefined, locale)}</span>
               <kbd className="rounded border border-line bg-canvas px-1.5 py-0.5 font-code text-2xs text-muted">
                 ⌘K
               </kbd>
@@ -154,10 +154,10 @@ export function ConsoleShell({
                 variant="secondary"
                 size="sm"
                 onClick={onOpenDoctor}
-                aria-label="Doctor diagnostics"
+                aria-label={t('doctor.aria', undefined, locale)}
                 icon={Stethoscope}
               >
-                Doctor
+                {t('doctor.button', undefined, locale)}
               </Button>
             )}
           </div>

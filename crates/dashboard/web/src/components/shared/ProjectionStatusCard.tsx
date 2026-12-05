@@ -1,3 +1,4 @@
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Copy, FolderTree, Layers, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -75,16 +76,12 @@ export function ProjectionStatusCard({
             <TableHead>{t('projections.export_path', undefined, locale)}</TableHead>
             <TableHead>{t('projections.mode', undefined, locale)}</TableHead>
             <TableHead>{t('projections.copied_bytes', undefined, locale)}</TableHead>
-            <TableHead className="text-right">Actions</TableHead>
+            <TableHead className="text-right">{t('detail.actions', undefined, locale)}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {paged.rows.length === 0 ? (
-            <TableRow>
-              <TableCell colSpan={6} className="py-6 text-center text-xs text-muted">
-                {t('projections.empty', undefined, locale)}
-              </TableCell>
-            </TableRow>
+            <TableEmptyRow colSpan={6} message={t('projections.empty', undefined, locale)} />
           ) : (
             paged.rows.map((p) => (
               <TableRow key={p.projection_id}>
@@ -142,7 +139,7 @@ export function ProjectionStatusCard({
         pageSize={pageSize}
         onPageChange={onPageChange}
         onPageSizeChange={onPageSizeChange}
-        ariaLabel="Projections pagination"
+        ariaLabel={t('projections.pagination', undefined, locale)}
       />
     </Card>
   );

@@ -101,12 +101,12 @@ export function CreateSheet({
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" size="master-detail">
         <SheetHeader>
-          <SheetTitle>Add Webhook</SheetTitle>
-          <SheetDescription>Subscribe to S3, Table CDC, or OCI Registry events.</SheetDescription>
+          <SheetTitle>{t('webhooks.add_title', undefined, locale)}</SheetTitle>
+          <SheetDescription>{t('webhooks.add_desc', undefined, locale)}</SheetDescription>
         </SheetHeader>
         <form onSubmit={handleSubmit} className="flex flex-1 flex-col overflow-hidden">
           <SheetBody className="space-y-4">
-            <FormField label="Webhook ID">
+            <FormField label={t('webhooks.field_id', undefined, locale)}>
               <Input
                 required
                 value={hookId}
@@ -116,7 +116,7 @@ export function CreateSheet({
               />
             </FormField>
 
-            <FormField label="Display Name">
+            <FormField label={t('webhooks.field_name', undefined, locale)}>
               <Input
                 required
                 value={hookName}
@@ -125,20 +125,20 @@ export function CreateSheet({
               />
             </FormField>
 
-            <FormField label="Provider Preset">
+            <FormField label={t('webhooks.field_preset', undefined, locale)}>
               <Select value={preset} onValueChange={(v) => setPreset(v as HookPreset)}>
-                <SelectTrigger aria-label="Webhook provider preset">
+                <SelectTrigger aria-label={t('webhooks.preset_aria', undefined, locale)}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="webhook">Webhook (HMAC)</SelectItem>
+                  <SelectItem value="webhook">{t('webhooks.preset_webhook', undefined, locale)}</SelectItem>
                   <SelectItem value="slack">Slack</SelectItem>
                   <SelectItem value="discord">Discord</SelectItem>
                 </SelectContent>
               </Select>
             </FormField>
 
-            <FormField label="Destination URL">
+            <FormField label={t('webhooks.field_url', undefined, locale)}>
               <Input
                 type="url"
                 required
@@ -149,7 +149,7 @@ export function CreateSheet({
               />
             </FormField>
 
-            <FormField label="Event Filter" className="space-y-2">
+            <FormField label={t('webhooks.field_filter', undefined, locale)} className="space-y-2">
               <div className="flex flex-wrap gap-1.5">
                 {PRESET_EVENTS.map((evName) => {
                   const active = activeTokens.has(evName);
@@ -176,7 +176,7 @@ export function CreateSheet({
             </FormField>
 
             <div className="grid grid-cols-2 gap-3">
-              <FormField label="Dedup (secs)">
+              <FormField label={t('webhooks.field_dedup', undefined, locale)}>
                 <Input
                   type="number"
                   min={0}
@@ -187,18 +187,18 @@ export function CreateSheet({
                 />
               </FormField>
               <div className="flex items-end justify-between rounded-lg border border-line px-3 py-2">
-                <span className="text-xs font-medium text-ink">Enabled</span>
-                <Switch checked={enabled} onCheckedChange={setEnabled} aria-label="Webhook enabled" />
+                <span className="text-xs font-medium text-ink">{t('webhooks.enabled', undefined, locale)}</span>
+                <Switch checked={enabled} onCheckedChange={setEnabled} aria-label={t('webhooks.enabled_aria', undefined, locale)} />
               </div>
             </div>
 
-            <FormField label="HMAC Secret">
+            <FormField label={t('webhooks.field_secret', undefined, locale)}>
               <Input
                 type="password"
                 autoComplete="new-password"
                 value={secret}
                 onChange={(e) => setSecret(e.target.value)}
-                placeholder="Optional signing secret"
+                placeholder={t('webhooks.secret_ph', undefined, locale)}
               />
             </FormField>
           </SheetBody>
@@ -207,7 +207,7 @@ export function CreateSheet({
               {t('op.cancel', undefined, locale)}
             </Button>
             <Button type="submit" variant="primary" loading={saving}>
-              Save Webhook
+              {t('webhooks.save', undefined, locale)}
             </Button>
           </SheetFooter>
         </form>
