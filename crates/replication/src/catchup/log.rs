@@ -1,14 +1,19 @@
 //! Durable `.clog` segment I/O, recovery, and BLAKE3-verified frame operations.
 
-use super::{FRAME_HEADER_BYTES, codec::parse_frame_header};
+use super::{
+    FRAME_HEADER_BYTES,
+    codec::parse_frame_header,
+    retention::{evict_excess_segments, unlink_evicted_segments},
+};
 use contracts::replication::{AuthorityTerm, ReplicatedBatch, codec::decode_batch};
 use model::binary::frame::{self, FrameScanStep, TailPolicy};
 pub(super) use model::fs::sync_dir;
 use model::{ChunkId, Error, Result};
+use parking_lot::Mutex;
 use std::{
     collections::VecDeque,
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::{IoSlice, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use volume::Store;
@@ -39,13 +44,38 @@ pub(super) struct Inner {
     pub last_order: u64,
 }
 
-/// Directory and rotation budget used when appending frames to the active segment.
+/// Directory, rotation budget, and retention limit used when appending frames.
+#[derive(Clone, Copy)]
 pub(super) struct SegmentAppendTarget<'a> {
     pub dir: &'a Path,
     pub segment_target_bytes: u64,
+    pub max_bytes: u64,
 }
 
-/// BLAKE3-sealed frame payload and metadata ready to append to a `.clog` segment.
+/// Owned BLAKE3-sealed frame payload and metadata queued for group commit.
+pub(super) struct OwnedEncodedFrame {
+    pub first_order: u64,
+    pub last_order: u64,
+    pub term: AuthorityTerm,
+    pub digest: ChunkId,
+    pub header: [u8; FRAME_HEADER_BYTES],
+    pub body: Vec<u8>,
+}
+
+impl OwnedEncodedFrame {
+    pub(super) fn as_borrowed(&self) -> EncodedFrame<'_> {
+        EncodedFrame {
+            first_order: self.first_order,
+            last_order: self.last_order,
+            term: self.term,
+            digest: self.digest,
+            header: &self.header,
+            body: &self.body,
+        }
+    }
+}
+
+/// Borrowed BLAKE3-sealed frame payload and metadata ready to append to a `.clog` segment.
 pub(super) struct EncodedFrame<'a> {
     pub first_order: u64,
     pub last_order: u64,
@@ -59,6 +89,16 @@ impl EncodedFrame<'_> {
     pub(super) fn frame_len(&self) -> usize {
         FRAME_HEADER_BYTES + self.body.len()
     }
+}
+
+pub(super) enum FrameCheck {
+    Duplicate,
+    Append,
+}
+
+pub(super) struct BatchWriteOutcome {
+    pub committed_count: usize,
+    pub error: Option<Error>,
 }
 
 pub(super) fn ensure_dir(dir: &Path) -> Result<()> {
@@ -118,67 +158,299 @@ pub(super) fn load_segments_from_dir(
     Ok((segments, total_bytes, active_file))
 }
 
-pub(super) fn append_frame_to_active_segment(
-    target: SegmentAppendTarget<'_>,
-    inner: &mut Inner,
-    frame: EncodedFrame<'_>,
-) -> Result<()> {
-    let frame_len = frame.frame_len();
-    let (seg_idx, offset) = match inner.segments.back() {
-        Some(last) if last.file_len < target.segment_target_bytes => {
-            (inner.segments.len() - 1, last.file_len)
+pub(super) fn classify_against_inner(
+    inner: &Inner,
+    first_order: u64,
+    last_order: u64,
+    digest: ChunkId,
+) -> Result<FrameCheck> {
+    if inner.last_order != 0 && last_order <= inner.last_order {
+        for seg in inner.segments.iter().rev() {
+            if last_order < seg.first_order || first_order > seg.last_order {
+                continue;
+            }
+            if let Ok(pos) = seg
+                .frames
+                .binary_search_by_key(&first_order, |f| f.first_order)
+            {
+                let existing = &seg.frames[pos];
+                if existing.last_order == last_order && existing.digest == digest {
+                    return Ok(FrameCheck::Duplicate);
+                }
+                return Err(Error::Corruption(
+                    "catchup log append conflicts with existing batch digest".into(),
+                ));
+            }
         }
-        _ => {
-            let path = target
-                .dir
-                .join(format!("seg-{:020}.clog", frame.first_order));
-            let file = OpenOptions::new()
-                .create_new(true)
-                .read(true)
-                .write(true)
-                .open(&path)?;
-            sync_dir(target.dir)?;
-            inner.active_file = Some(file);
-            inner.segments.push_back(Segment {
-                path,
-                file_len: 0,
-                first_order: frame.first_order,
-                last_order: frame.last_order,
-                frames: Vec::new(),
-            });
-            (inner.segments.len() - 1, 0)
-        }
-    };
+        return Ok(FrameCheck::Duplicate);
+    }
 
-    let file = match inner.active_file.as_mut() {
+    if inner.last_order != 0 && first_order != inner.last_order + 1 {
+        return Err(Error::Conflict(
+            format!(
+                "catchup log gap: expected order {}, got {first_order}",
+                inner.last_order + 1
+            )
+            .into(),
+        ));
+    }
+
+    Ok(FrameCheck::Append)
+}
+
+pub(super) fn write_all_vectored<W: Write>(
+    writer: &mut W,
+    mut bufs: &mut [IoSlice<'_>],
+) -> Result<()> {
+    IoSlice::advance_slices(&mut bufs, 0);
+    while !bufs.is_empty() {
+        match writer.write_vectored(bufs) {
+            Ok(0) => {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "write_vectored returned 0 bytes written",
+                )));
+            }
+            Ok(written) => IoSlice::advance_slices(&mut bufs, written),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(Error::Io(err)),
+        }
+    }
+    Ok(())
+}
+
+fn write_and_sync_frames(
+    file: &mut File,
+    start_offset: u64,
+    frames: &[EncodedFrame<'_>],
+) -> Result<()> {
+    file.seek(SeekFrom::Start(start_offset))?;
+    let mut slices = Vec::with_capacity(frames.len() * 2);
+    for frame in frames {
+        slices.push(IoSlice::new(frame.header));
+        slices.push(IoSlice::new(frame.body));
+    }
+    if let Err(err) = write_all_vectored(file, &mut slices) {
+        let _ = file.set_len(start_offset);
+        return Err(err);
+    }
+    if let Err(err) = file.sync_data() {
+        let _ = file.set_len(start_offset);
+        return Err(Error::Io(err));
+    }
+    Ok(())
+}
+
+fn build_frame_indices(
+    frames: &[EncodedFrame<'_>],
+    start_offset: u64,
+) -> Result<(Vec<FrameIndex>, u64)> {
+    let mut indices = Vec::with_capacity(frames.len());
+    let mut offset = start_offset;
+    for frame in frames {
+        let body_len = model::binary::checked_u32_len(frame.body.len(), "catchup log frame body")?;
+        indices.push(FrameIndex {
+            first_order: frame.first_order,
+            last_order: frame.last_order,
+            term: frame.term,
+            digest: frame.digest,
+            offset,
+            body_len,
+        });
+        offset += frame.frame_len() as u64;
+    }
+    Ok((indices, offset))
+}
+
+fn next_segment_chunk_end(
+    frames: &[EncodedFrame<'_>],
+    cursor: usize,
+    start_offset: u64,
+    segment_target_bytes: u64,
+) -> usize {
+    let mut end = cursor;
+    let mut projected = start_offset;
+    while end < frames.len() {
+        projected = projected.saturating_add(frames[end].frame_len() as u64);
+        end += 1;
+        if projected >= segment_target_bytes {
+            break;
+        }
+    }
+    end
+}
+
+fn commit_existing_segment_chunk(
+    inner_mutex: &Mutex<Inner>,
+    path: &Path,
+    start_offset: u64,
+    active_file: &mut Option<File>,
+    chunk: &[EncodedFrame<'_>],
+) -> Result<u64> {
+    let (indices, new_len) = build_frame_indices(chunk, start_offset)?;
+    let file = match active_file.as_mut() {
         Some(file) => file,
         None => {
-            let path = &inner.segments[seg_idx].path;
-            let file = OpenOptions::new().read(true).write(true).open(path)?;
-            inner.active_file.insert(file)
+            let opened = OpenOptions::new().read(true).write(true).open(path)?;
+            active_file.insert(opened)
         }
     };
-    file.seek(SeekFrom::Start(offset))?;
-    file.write_all(frame.header)?;
-    file.write_all(frame.body)?;
-    file.sync_data()?;
+    write_and_sync_frames(file, start_offset, chunk)?;
 
-    let seg = &mut inner.segments[seg_idx];
-    seg.file_len = offset + frame_len as u64;
-    seg.last_order = frame.last_order;
-    let body_len = model::binary::checked_u32_len(frame.body.len(), "catchup log frame body")?;
-    seg.frames.push(FrameIndex {
-        first_order: frame.first_order,
-        last_order: frame.last_order,
-        term: frame.term,
-        digest: frame.digest,
-        offset,
-        body_len,
-    });
-    inner.total_bytes = inner.total_bytes.saturating_add(frame_len as u64);
-    inner.last_order = frame.last_order;
+    let added_bytes = new_len - start_offset;
+    let first_order = chunk[0].first_order;
+    let last_order = chunk[chunk.len() - 1].last_order;
+    let mut inner = inner_mutex.lock();
+    let seg = inner
+        .segments
+        .back_mut()
+        .ok_or_else(|| Error::Corruption("missing active catchup segment".into()))?;
+    seg.file_len = new_len;
+    seg.last_order = last_order;
+    seg.frames.extend(indices);
+    inner.total_bytes = inner.total_bytes.saturating_add(added_bytes);
+    inner.last_order = last_order;
     if inner.earliest_retained_order == 0 {
-        inner.earliest_retained_order = frame.first_order;
+        inner.earliest_retained_order = first_order;
+    }
+    Ok(new_len)
+}
+
+fn commit_new_segment_chunk(
+    target: SegmentAppendTarget<'_>,
+    inner_mutex: &Mutex<Inner>,
+    active_file: &mut Option<File>,
+    chunk: &[EncodedFrame<'_>],
+) -> Result<u64> {
+    *active_file = None;
+    let first_order = chunk[0].first_order;
+    let last_order = chunk[chunk.len() - 1].last_order;
+    let (indices, file_len) = build_frame_indices(chunk, 0)?;
+    let path = target.dir.join(format!("seg-{first_order:020}.clog"));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .read(true)
+        .write(true)
+        .open(&path)?;
+    if let Err(err) = sync_dir(target.dir) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(err);
+    }
+    if let Err(err) = write_and_sync_frames(&mut file, 0, chunk) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(err);
+    }
+
+    let mut inner = inner_mutex.lock();
+    inner.segments.push_back(Segment {
+        path,
+        file_len,
+        first_order,
+        last_order,
+        frames: indices,
+    });
+    inner.total_bytes = inner.total_bytes.saturating_add(file_len);
+    inner.last_order = last_order;
+    if inner.earliest_retained_order == 0 {
+        inner.earliest_retained_order = first_order;
+    }
+    *active_file = Some(file);
+    Ok(file_len)
+}
+
+pub(super) fn commit_frames_to_segments(
+    target: SegmentAppendTarget<'_>,
+    inner_mutex: &Mutex<Inner>,
+    mut active_file: Option<File>,
+    mut active_tail: Option<(PathBuf, u64)>,
+    frames: &[EncodedFrame<'_>],
+) -> BatchWriteOutcome {
+    let mut cursor = 0usize;
+    let mut failure: Option<Error> = None;
+
+    while cursor < frames.len() {
+        let (chunk_end, res) = if let Some((path, start_offset)) = active_tail.take() {
+            let end =
+                next_segment_chunk_end(frames, cursor, start_offset, target.segment_target_bytes);
+            let res = commit_existing_segment_chunk(
+                inner_mutex,
+                &path,
+                start_offset,
+                &mut active_file,
+                &frames[cursor..end],
+            );
+            (end, res)
+        } else {
+            let end = next_segment_chunk_end(frames, cursor, 0, target.segment_target_bytes);
+            let res = commit_new_segment_chunk(
+                target,
+                inner_mutex,
+                &mut active_file,
+                &frames[cursor..end],
+            );
+            (end, res)
+        };
+
+        match res {
+            Ok(new_len) => {
+                cursor = chunk_end;
+                if new_len >= target.segment_target_bytes {
+                    active_file = None;
+                }
+            }
+            Err(err) => {
+                failure = Some(err);
+                break;
+            }
+        }
+    }
+
+    let evicted_paths = {
+        let mut inner = inner_mutex.lock();
+        if active_file.is_some() {
+            inner.active_file = active_file;
+        }
+        evict_excess_segments(&mut inner, target.max_bytes)
+    };
+    unlink_evicted_segments(target.dir, evicted_paths);
+
+    BatchWriteOutcome {
+        committed_count: cursor,
+        error: failure,
+    }
+}
+
+pub(super) fn append_single_frame(
+    target: SegmentAppendTarget<'_>,
+    inner_mutex: &Mutex<Inner>,
+    frame: EncodedFrame<'_>,
+) -> Result<()> {
+    let (active_file, active_tail) = {
+        let mut inner = inner_mutex.lock();
+        match classify_against_inner(&inner, frame.first_order, frame.last_order, frame.digest)? {
+            FrameCheck::Duplicate => return Ok(()),
+            FrameCheck::Append => {}
+        }
+        let active_file = inner.active_file.take();
+        let active_tail = inner
+            .segments
+            .back()
+            .filter(|seg| seg.file_len < target.segment_target_bytes)
+            .map(|seg| (seg.path.clone(), seg.file_len));
+        (active_file, active_tail)
+    };
+
+    let outcome = commit_frames_to_segments(
+        target,
+        inner_mutex,
+        active_file,
+        active_tail,
+        std::slice::from_ref(&frame),
+    );
+    if let Some(err) = outcome.error {
+        return Err(err);
     }
     Ok(())
 }
@@ -327,4 +599,89 @@ pub(super) fn read_verified_frame_from_file(
         ));
     }
     decode_batch(&body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    struct PartialVectoredWriter {
+        max_per_call: usize,
+        interrupt_every: usize,
+        calls: usize,
+        out: Vec<u8>,
+        fail_zero_after: Option<usize>,
+    }
+
+    impl Write for PartialVectoredWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.max_per_call);
+            self.out.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.interrupt_every > 0 && self.calls.is_multiple_of(self.interrupt_every) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "eintr"));
+            }
+            if self
+                .fail_zero_after
+                .is_some_and(|limit| self.out.len() >= limit)
+            {
+                return Ok(0);
+            }
+            let mut budget = self.max_per_call;
+            let mut written = 0usize;
+            for slice in bufs {
+                if budget == 0 {
+                    break;
+                }
+                let take = slice.len().min(budget);
+                self.out.extend_from_slice(&slice[..take]);
+                written += take;
+                budget -= take;
+                if take < slice.len() {
+                    break;
+                }
+            }
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_all_vectored_handles_partial_writes_eintr_and_write_zero() -> Result<()> {
+        let mut writer = PartialVectoredWriter {
+            max_per_call: 3,
+            interrupt_every: 2,
+            calls: 0,
+            out: Vec::new(),
+            fail_zero_after: None,
+        };
+        let mut slices = [
+            IoSlice::new(b""),
+            IoSlice::new(b"HEADER-123"),
+            IoSlice::new(b""),
+            IoSlice::new(b"BODY-PAYLOAD-XYZ"),
+        ];
+        write_all_vectored(&mut writer, &mut slices)?;
+        assert_eq!(writer.out, b"HEADER-123BODY-PAYLOAD-XYZ");
+
+        let mut zero_writer = PartialVectoredWriter {
+            max_per_call: 4,
+            interrupt_every: 0,
+            calls: 0,
+            out: Vec::new(),
+            fail_zero_after: Some(4),
+        };
+        let mut slices = [IoSlice::new(b"ABCDEF"), IoSlice::new(b"GHIJ")];
+        let err = write_all_vectored(&mut zero_writer, &mut slices).unwrap_err();
+        assert!(matches!(err, Error::Io(_)));
+        Ok(())
+    }
 }

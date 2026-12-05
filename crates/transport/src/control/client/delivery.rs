@@ -15,7 +15,6 @@ use crate::{
         http_json::{DomainErrorReply, decode_domain_reply},
     },
 };
-use contracts::controller::LeaderRedirect;
 use model::{Error, ErrorKind, Result};
 
 /// Whether a controller request may be sent again after an attempt whose
@@ -38,11 +37,6 @@ pub(super) enum SeedEvent<'a> {
     /// A redirect named `target` as the current leader.
     Redirected(&'a str),
 }
-
-/// Text of the `421` redirect that controllers predating typed envelopes sent
-/// after stepping down on a higher term *after* appending the proposal. Kept
-/// byte-identical so new clients never follow such a redirect.
-const LEGACY_POST_APPEND_STEP_DOWN: &str = "stepped down on higher controller term";
 
 /// What one attempt means for the remaining seeds.
 enum Step {
@@ -116,9 +110,6 @@ fn classify_reply(resp: HttpCtrlResponse) -> Step {
         200 => Step::Done(resp.body),
         421 => {
             let DomainErrorReply { error, .. } = decode_domain_reply(421, &resp.body);
-            if is_legacy_post_append_redirect(&resp.body) {
-                return Step::Ambiguous(error);
-            }
             Step::Next {
                 error,
                 redirect: extract_redirect_target(resp.leader_hint, &resp.body),
@@ -162,16 +153,11 @@ fn classify_failure(err: HttpClientError) -> Step {
     }
 }
 
-fn is_legacy_post_append_redirect(body: &[u8]) -> bool {
-    serde_json::from_slice::<LeaderRedirect>(body)
-        .is_ok_and(|redirect| redirect.message == LEGACY_POST_APPEND_STEP_DOWN)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::rpc::http_json::{encode_domain_error, encode_status_error_body};
-    use contracts::replication::AuthorityTerm;
+    use contracts::{controller::LeaderRedirect, replication::AuthorityTerm};
     use std::cell::RefCell;
 
     fn reply(status: u16, body: Vec<u8>) -> HttpCtrlResponse {
@@ -306,10 +292,6 @@ mod tests {
             Ok(reply(
                 503,
                 redirect_body(None, "controller quorum unavailable (1/2)"),
-            )),
-            Ok(reply(
-                421,
-                redirect_body(Some(B), LEGACY_POST_APPEND_STEP_DOWN),
             )),
         ];
         for attempt in ambiguous {

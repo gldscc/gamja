@@ -7,22 +7,19 @@
 
 mod backfill;
 mod codec;
+mod combiner;
 mod log;
 mod retention;
 
 pub use backfill::FetchSlice;
 
 use codec::encode_frame_header;
+use combiner::GroupCommitter;
 use contracts::replication::{MAX_BATCH_BYTES, ReplicatedBatch, codec::encode_batch};
-use log::{
-    EncodedFrame, Inner, SegmentAppendTarget, append_frame_to_active_segment, ensure_dir,
-    load_segments_from_dir,
-};
+use log::{Inner, OwnedEncodedFrame, SegmentAppendTarget, ensure_dir, load_segments_from_dir};
 use model::{ChunkId, Error, Result};
 use parking_lot::Mutex;
-use retention::{
-    evict_excess_segments, segment_target_bytes, unlink_evicted_segments, validate_max_bytes,
-};
+use retention::{segment_target_bytes, validate_max_bytes};
 use std::{path::PathBuf, sync::Arc};
 use volume::Store;
 
@@ -39,6 +36,7 @@ pub struct CatchupLog {
     max_bytes: u64,
     segment_target_bytes: u64,
     inner: Mutex<Inner>,
+    combiner: GroupCommitter,
 }
 
 impl CatchupLog {
@@ -110,7 +108,16 @@ impl CatchupLog {
                 earliest_retained_order,
                 last_order,
             }),
+            combiner: GroupCommitter::new(),
         })
+    }
+
+    fn append_target(&self) -> SegmentAppendTarget<'_> {
+        SegmentAppendTarget {
+            dir: &self.dir,
+            segment_target_bytes: self.segment_target_bytes,
+            max_bytes: self.max_bytes,
+        }
     }
 
     pub fn earliest_retained_order(&self) -> u64 {
@@ -163,61 +170,17 @@ impl CatchupLog {
         let _memory = self.store.reserve_memory(frame_len)?;
         let header = encode_frame_header(first_order, last_order, batch.term, digest, &body)?;
 
-        let mut inner = self.inner.lock();
-
-        // Idempotency / duplicate check.
-        if inner.last_order != 0 && last_order <= inner.last_order {
-            for seg in inner.segments.iter().rev() {
-                if last_order < seg.first_order || first_order > seg.last_order {
-                    continue;
-                }
-                if let Ok(pos) = seg
-                    .frames
-                    .binary_search_by_key(&first_order, |f| f.first_order)
-                {
-                    let existing = &seg.frames[pos];
-                    if existing.last_order == last_order && existing.digest == digest {
-                        return Ok(());
-                    }
-                    return Err(Error::Corruption(
-                        "catchup log append conflicts with existing batch digest".into(),
-                    ));
-                }
-            }
-            // Already pruned or covered by a different batch boundary.
-            return Ok(());
-        }
-
-        if inner.last_order != 0 && first_order != inner.last_order + 1 {
-            return Err(Error::Conflict(
-                format!(
-                    "catchup log gap: expected order {}, got {first_order}",
-                    inner.last_order + 1
-                )
-                .into(),
-            ));
-        }
-
-        append_frame_to_active_segment(
-            SegmentAppendTarget {
-                dir: &self.dir,
-                segment_target_bytes: self.segment_target_bytes,
-            },
-            &mut inner,
-            EncodedFrame {
+        self.combiner.submit(
+            self,
+            OwnedEncodedFrame {
                 first_order,
                 last_order,
                 term: batch.term,
                 digest,
-                header: &header,
-                body: &body,
+                header,
+                body,
             },
-        )?;
-
-        let evicted_paths = evict_excess_segments(&mut inner, self.max_bytes);
-        drop(inner);
-        unlink_evicted_segments(&self.dir, evicted_paths);
-        Ok(())
+        )
     }
 
     /// Fetch committed batches strictly after `after_order` within `max_entries` and `max_bytes`.
@@ -451,6 +414,176 @@ mod tests {
         assert_eq!(recovered.frames.len(), 1);
         assert_eq!(recovered.first_order, 1);
         assert_eq!(recovered.last_order, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_group_commit_preserves_order_rollover_and_reopen_recovery() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
+        let clog_dir = dir.path().join("clog-group-commit");
+        let max_bytes = 256 * 1024;
+        let log = Arc::new(CatchupLog::open(
+            clog_dir.clone(),
+            store.clone(),
+            max_bytes,
+        )?);
+
+        let batch_1 = test_batch(1, 8 * 1024);
+        let mut expected = vec![(1u64, batch_1.batch_digest())];
+        log.append(&batch_1)?;
+
+        // 48 concurrent writers exceed `MAX_GROUP_COMMIT_BATCHES = 32` to exercise both
+        // bounded queue backpressure (`space_cv`) and multi-segment rollover.
+        let total_batches = 49u64;
+        let batches: Vec<(u64, ReplicatedBatch)> = (2..=total_batches)
+            .map(|order| {
+                let b = test_batch(order, 12 * 1024);
+                expected.push((order, b.batch_digest()));
+                (order, b)
+            })
+            .collect();
+
+        let barrier = Arc::new(std::sync::Barrier::new(batches.len()));
+        thread::scope(|scope| -> Result<()> {
+            let handles: Vec<_> = batches
+                .into_iter()
+                .map(|(order, batch)| {
+                    let log = Arc::clone(&log);
+                    let barrier = Arc::clone(&barrier);
+                    scope.spawn(move || -> Result<()> {
+                        barrier.wait();
+                        loop {
+                            match log.append(&batch) {
+                                Ok(()) => return Ok(()),
+                                Err(Error::Conflict(_)) => {
+                                    // Another out-of-order thread beat an earlier order as leader;
+                                    // wait briefly for earlier orders to commit and retry.
+                                    while log.last_order() + 1 < order {
+                                        thread::yield_now();
+                                    }
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                handle.join().expect("group-commit worker panicked")?;
+            }
+            Ok(())
+        })?;
+
+        let earliest = log.earliest_retained_order();
+        assert!(
+            earliest > 1,
+            "expected rollover + eviction under concurrency"
+        );
+        assert_eq!(log.last_order(), total_batches);
+        assert!(log.total_bytes() <= max_bytes);
+
+        let segs_on_disk = segment_orders_on_disk(&clog_dir)?;
+        assert!(segs_on_disk.len() >= 2);
+        assert_eq!(segs_on_disk[0], earliest);
+
+        for (order, digest) in &expected {
+            assert_eq!(
+                log.lookup_digest(*order, *order),
+                (*order >= earliest).then_some(*digest)
+            );
+        }
+
+        // Verify contiguous replay via fetch and after reopen with torn tail bytes.
+        let slice = log.fetch(earliest - 1, 128, 4 << 20)?;
+        let fetched_orders: Vec<u64> = slice.batches.iter().map(|b| b.first_order()).collect();
+        assert_eq!(
+            fetched_orders,
+            (earliest..=total_batches).collect::<Vec<_>>()
+        );
+
+        let last_seg = clog_dir.join(format!("seg-{:020}.clog", segs_on_disk.last().unwrap()));
+        drop(log);
+        use std::io::Write;
+        let mut f = fs::OpenOptions::new().append(true).open(&last_seg)?;
+        f.write_all(&[0xaa, 0xbb, 0xcc, 0xdd])?;
+        f.sync_data()?;
+        drop(f);
+
+        let reopened = CatchupLog::open(clog_dir, store, max_bytes)?;
+        assert_eq!(reopened.earliest_retained_order(), earliest);
+        assert_eq!(reopened.last_order(), total_batches);
+        let replayed = reopened.fetch(earliest - 1, 128, 4 << 20)?;
+        assert_eq!(
+            replayed
+                .batches
+                .iter()
+                .map(|b| (b.first_order(), b.batch_digest()))
+                .collect::<Vec<_>>(),
+            expected
+                .into_iter()
+                .filter(|(o, _)| *o >= earliest)
+                .collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn leader_panic_releases_combiner_and_wakes_waiters_with_outcome_unknown() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = create_store(dir.path(), "store.img", 64 << 20, Limits::default())?;
+        let clog_dir = dir.path().join("clog-panic");
+        let log = Arc::new(CatchupLog::open(
+            clog_dir.clone(),
+            store.clone(),
+            MIN_CATCHUP_BYTES,
+        )?);
+
+        log.append(&test_batch(1, 1024))?;
+
+        // Hold `inner` briefly while one worker occupies fast-path leadership? Even simpler:
+        // hold `log.inner` on main thread while worker 1 enters fast path (blocked on `inner`),
+        // worker 2 & 3 queue into the combiner, then arm panic for the coalesced leader!
+        let inner_hold = log.inner.lock();
+        let w1_log = Arc::clone(&log);
+        let w1 = thread::spawn(move || w1_log.append(&test_batch(2, 1024)));
+        while !log.combiner.is_leader_active() {
+            thread::yield_now();
+        }
+
+        log.combiner.inject_next_coalesced_leader_panic();
+        let w2_log = Arc::clone(&log);
+        let w2 = thread::spawn(move || w2_log.append(&test_batch(3, 1024)));
+        let w3_log = Arc::clone(&log);
+        let w3 = thread::spawn(move || w3_log.append(&test_batch(4, 1024)));
+        while log.combiner.queued_len() < 2 {
+            thread::yield_now();
+        }
+        drop(inner_hold);
+
+        w1.join().expect("fast-path worker must not panic")?;
+
+        // Exactly one of w2/w3 became coalesced leader and panicked; the other waited
+        // and must wake cleanly with `Error::OutcomeUnknown` rather than wedging!
+        let r2 = w2.join();
+        let r3 = w3.join();
+        let (panic_count, err_res) = match (r2, r3) {
+            (Err(_), Ok(res)) => (1, res),
+            (Ok(res), Err(_)) => (1, res),
+            (other2, other3) => {
+                panic!("expected 1 panic and 1 OutcomeUnknown, got {other2:?} / {other3:?}")
+            }
+        };
+        assert_eq!(panic_count, 1);
+        assert!(matches!(err_res, Err(Error::OutcomeUnknown(_))));
+        assert!(!log.combiner.is_leader_active());
+
+        // Subsequent append succeeds cleanly after leader panic recovery.
+        log.append(&test_batch(3, 1024))?;
+        assert_eq!(log.last_order(), 3);
+        let reopened = CatchupLog::open(clog_dir, store, MIN_CATCHUP_BYTES)?;
+        assert_eq!(reopened.last_order(), 3);
         Ok(())
     }
 }
