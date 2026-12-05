@@ -1,6 +1,10 @@
 //! `Store` write-admission, WAL epoch commit, and watermark-triggered flush orchestration.
 
-use std::{path::PathBuf, sync::atomic::Ordering, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 use model::OrderedMutexGuard;
 
@@ -12,44 +16,90 @@ use crate::{
     Error, Limits, Result,
     device::Group,
     fault::{WritePhase, must_fence},
-    transaction::{Inner, LOCK_LEVEL_DELTA_OVERLAY, Store, fenced, overlay_wal},
+    transaction::{
+        LOCK_LEVEL_DELTA_OVERLAY, OverlayWriteGuard, Store, Transaction, fenced, lock_error,
+        overlay_wal,
+    },
 };
 
-struct OverlayWriterGuard<'a> {
-    inner: &'a Inner,
-    active: bool,
+fn apply_kv_ops_to_transaction(tx: &mut Transaction<'_>, ops: &[KvOp<'_>]) -> Result<()> {
+    for &op in ops {
+        match op {
+            KvOp::Put(key, value) => tx.put(key, value)?,
+            KvOp::Delete(key) => tx.delete(key)?,
+        }
+    }
+    Ok(())
 }
 
-impl<'a> OverlayWriterGuard<'a> {
-    fn enter(inner: &'a Inner) -> Result<Self> {
-        let mut admission = inner.lock_admission()?;
-        if inner.fenced.load(Ordering::Acquire) {
+fn validate_and_measure_ops(ops: &[KvOp<'_>]) -> Result<(usize, Option<usize>)> {
+    let mut added_bytes = Some(0usize);
+    let mut wal_bytes = Some(0usize);
+    for &op in ops {
+        op.validate()?;
+        added_bytes = added_bytes
+            .and_then(|total| total.checked_add(entry_charge(op.key().len(), op.value())));
+        wal_bytes = wal_bytes.and_then(|total| {
+            overlay_wal::wal_op_bytes(op).and_then(|op_len| total.checked_add(op_len))
+        });
+    }
+    let added_bytes = added_bytes.ok_or_else(crate::budget::exhausted)?;
+    let wal_bytes = wal_bytes.filter(|&bytes| bytes <= overlay_wal::MAX_WAL_FRAME_BODY);
+    Ok((added_bytes, wal_bytes))
+}
+
+impl<'a> OverlayWriteGuard<'a> {
+    /// Commits staged KV operations using this active overlay session guard (without re-waiting
+    /// on CoW writers), transparently upgrading to an exclusive CoW `Transaction` when the batch
+    /// exceeds [`overlay_wal::MAX_WAL_FRAME_BODY`].
+    pub fn commit_kv_ops(mut self, ops: &[KvOp<'_>], timeout: Duration) -> Result<()> {
+        if self.store.is_fenced() {
             return Err(fenced());
         }
-        if admission.is_closed() {
-            return Err(Error::ResourceExhausted("raw store is draining".into()));
+        if ops.is_empty() {
+            return Ok(());
         }
-        admission.overlay_writers += 1;
-        Ok(Self {
-            inner,
-            active: true,
-        })
+        let (added_bytes, wal_bytes) = validate_and_measure_ops(ops)?;
+        if let Some(wal_bytes) = wal_bytes {
+            return self.store.inner.delta_overlay.group_committer.submit(
+                self.store,
+                ops,
+                added_bytes,
+                wal_bytes,
+            );
+        }
+        self.upgrade_and_commit_oversized(ops, timeout)
     }
-}
 
-impl Drop for OverlayWriterGuard<'_> {
-    fn drop(&mut self) {
-        if !self.active {
-            return;
-        }
-        if let Ok(mut admission) = self.inner.lock_admission() {
-            admission.overlay_writers -= 1;
-            if admission.draining && admission.overlay_writers == 0 {
-                self.inner.changed.notify_all();
-            }
-        } else {
-            self.inner.changed.notify_all();
-        }
+    fn upgrade_and_commit_oversized(&mut self, ops: &[KvOp<'_>], timeout: Duration) -> Result<()> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(Error::InvalidArgument("writer timeout overflow".into()))?;
+        let tx = {
+            let _pause = self
+                .store
+                .inner
+                .delta_overlay
+                .bg_flush
+                .pause_and_wait(&self.store.inner)?;
+            let Some(permit) = self
+                .store
+                .wait_cow_writer_for_overlay_upgrade(&mut self.active, deadline)?
+            else {
+                drop(_pause);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                return self
+                    .store
+                    .transaction_wait(remaining, |tx| apply_kv_ops_to_transaction(tx, ops));
+            };
+            self.store.flush_delta_overlay_under_writer(false)?;
+            self.store.write_with_permit(permit)?
+        };
+        Store::finish_transaction(
+            tx,
+            |tx| apply_kv_ops_to_transaction(tx, ops),
+            Transaction::commit,
+        )
     }
 }
 
@@ -112,6 +162,105 @@ impl Store {
         self.commit_kv_ops(&[KvOp::Delete(key)], DEFAULT_KV_COMMIT_TIMEOUT)
     }
 
+    /// Acquires a shared WAL overlay session guard, waiting while an exclusive CoW
+    /// `Transaction` writer is active or waiting so WAL overlay sessions never starve CoW
+    /// writers or race with them.
+    pub fn begin_overlay_write_wait(&self, timeout: Duration) -> Result<OverlayWriteGuard<'_>> {
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(Error::InvalidArgument(
+                "overlay writer timeout overflow".into(),
+            ))?;
+        let mut admission = self.inner.lock_admission()?;
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        if admission.is_closed() {
+            return Err(Error::ResourceExhausted("raw store is draining".into()));
+        }
+        if !admission.exclusive_cow_writer && admission.cow_waiters == 0 {
+            admission.overlay_writers += 1;
+            return Ok(OverlayWriteGuard {
+                store: self,
+                active: true,
+            });
+        }
+        admission.overlay_waiters += 1;
+        loop {
+            let error = if admission.is_closed() {
+                Some(Error::ResourceExhausted("raw store is draining".into()))
+            } else if self.is_fenced() {
+                Some(fenced())
+            } else {
+                None
+            };
+            if let Some(error) = error {
+                admission.overlay_waiters -= 1;
+                if admission.draining {
+                    self.inner.changed.notify_all();
+                }
+                return Err(error);
+            }
+            if !admission.exclusive_cow_writer && admission.cow_waiters == 0 {
+                admission.overlay_waiters -= 1;
+                admission.overlay_writers += 1;
+                return Ok(OverlayWriteGuard {
+                    store: self,
+                    active: true,
+                });
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                admission.overlay_waiters -= 1;
+                if admission.draining {
+                    self.inner.changed.notify_all();
+                }
+                return Err(Self::raw_writer_contention(Self::RAW_WRITER_WAIT_TIMED_OUT));
+            }
+            let waited = admission
+                .wait_timeout(&self.inner.changed, remaining)
+                .map_err(|_| {
+                    self.inner.fenced.store(true, Ordering::Release);
+                    lock_error()
+                })?;
+            admission = waited.0;
+        }
+    }
+
+    /// Commits pure KV mutations under a caller-held [`OverlayWriteGuard`] without re-waiting
+    /// on queued CoW writers.
+    pub fn commit_kv_ops_with_guard(
+        &self,
+        guard: &OverlayWriteGuard<'_>,
+        ops: &[KvOp<'_>],
+        _timeout: Duration,
+    ) -> Result<()> {
+        if !guard.active || !std::ptr::eq(guard.store.inner.as_ref(), self.inner.as_ref()) {
+            return Err(Error::InvalidArgument(
+                "overlay write guard belongs to another owner or is inactive".into(),
+            ));
+        }
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let (added_bytes, wal_bytes) = validate_and_measure_ops(ops)?;
+        let Some(wal_bytes) = wal_bytes else {
+            return Err(Error::InvalidArgument(
+                "oversized WAL batch requires OverlayWriteGuard::commit_kv_ops".into(),
+            ));
+        };
+        self.inner
+            .delta_overlay
+            .group_committer
+            .submit(self, ops, added_bytes, wal_bytes)
+    }
+
     /// Canonical SSOT commit entry point for pure KV mutations.
     ///
     /// Batches within [`overlay_wal::MAX_WAL_FRAME_BODY`] commit via the RPO=0 delta overlay WAL
@@ -124,30 +273,11 @@ impl Store {
         if ops.is_empty() {
             return Ok(());
         }
-        let mut added_bytes = Some(0usize);
-        let mut wal_bytes = Some(0usize);
-        for &op in ops {
-            op.validate()?;
-            added_bytes = added_bytes
-                .and_then(|total| total.checked_add(entry_charge(op.key().len(), op.value())));
-            wal_bytes = wal_bytes.and_then(|total| {
-                overlay_wal::wal_op_bytes(op).and_then(|op_len| total.checked_add(op_len))
-            });
-        }
-        let Some(wal_bytes) = wal_bytes.filter(|&bytes| bytes <= overlay_wal::MAX_WAL_FRAME_BODY)
-        else {
-            return self.transaction_wait(timeout, |tx| {
-                for &op in ops {
-                    match op {
-                        KvOp::Put(key, value) => tx.put(key, value)?,
-                        KvOp::Delete(key) => tx.delete(key)?,
-                    }
-                }
-                Ok(())
-            });
+        let (added_bytes, wal_bytes) = validate_and_measure_ops(ops)?;
+        let Some(wal_bytes) = wal_bytes else {
+            return self.transaction_wait(timeout, |tx| apply_kv_ops_to_transaction(tx, ops));
         };
-        let added_bytes = added_bytes.ok_or_else(crate::budget::exhausted)?;
-        let _guard = OverlayWriterGuard::enter(&self.inner)?;
+        let _guard = self.begin_overlay_write_wait(timeout)?;
         self.inner
             .delta_overlay
             .group_committer
@@ -159,14 +289,16 @@ impl Store {
             .delta_overlay
             .published
             .store(state.rebuild_snapshot());
-        self.inner
-            .delta_overlay
-            .pending_count
-            .store(state.pending_ops(), Ordering::Release);
+        // Publish pending_bytes before pending_count so readers observing pending_ops == 0
+        // (Acquire) are guaranteed to observe pending_bytes == 0.
         self.inner
             .delta_overlay
             .pending_bytes
             .store(state.charged(), Ordering::Release);
+        self.inner
+            .delta_overlay
+            .pending_count
+            .store(state.pending_ops(), Ordering::Release);
     }
 
     pub(super) fn commit_overlay_epoch(&self, ops: &[KvOp<'_>], added_bytes: usize) -> Result<()> {

@@ -536,3 +536,131 @@ fn concurrent_multi_namespace_wal_group_commit() {
         }
     }
 }
+
+fn run_concurrent_overlay_vs_adopted_cow_phase(
+    store: &Arc<Store>,
+    db: &Database,
+    phase: &str,
+    iters: usize,
+) {
+    let barrier = std::sync::Barrier::new(3);
+    let wait = std::time::Duration::from_secs(10);
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            for i in 0..iters {
+                let tx = db.begin_write().unwrap();
+                {
+                    let mut tbl = tx.open_table(TABLE).unwrap();
+                    tbl.insert(format!("{phase}-wal-{i}").as_str(), i as u64)
+                        .unwrap();
+                    if i >= 2 && i % 3 == 0 {
+                        let del_idx = i - 2;
+                        let removed = tbl
+                            .remove(format!("{phase}-wal-{del_idx}").as_str())
+                            .unwrap();
+                        assert!(removed.is_some());
+                    }
+                }
+                tx.commit().unwrap();
+            }
+        });
+
+        scope.spawn(|| {
+            barrier.wait();
+            for i in 0..iters {
+                let raw = store.begin_write_wait(wait).unwrap();
+                let tx = db.adopt_native_write(raw).unwrap();
+                {
+                    let mut tbl = tx.open_table(TABLE).unwrap();
+                    tbl.insert(format!("{phase}-cow-{i}").as_str(), (i as u64) + 10_000)
+                        .unwrap();
+                    if i >= 2 && i % 3 == 0 {
+                        let del_idx = i - 2;
+                        let removed = tbl
+                            .remove(format!("{phase}-cow-{del_idx}").as_str())
+                            .unwrap();
+                        assert!(removed.is_some());
+                    }
+                }
+                tx.commit().unwrap();
+            }
+        });
+
+        scope.spawn(|| {
+            barrier.wait();
+            for i in 0..(iters / 2) {
+                let mut bg_key = b"\x80bg/".to_vec();
+                bg_key.extend_from_slice(format!("{phase}/{i:04}").as_bytes());
+                store
+                    .commit_kv_ops(&[volume::KvOp::Put(&bg_key, &[0xAB; 256])], wait)
+                    .unwrap();
+                if i % 7 == 0 {
+                    store.flush_delta_overlay().unwrap();
+                }
+            }
+        });
+    });
+
+    let mut expected = std::collections::BTreeMap::new();
+    for i in 0..iters {
+        expected.insert(format!("{phase}-wal-{i}"), i as u64);
+        expected.insert(format!("{phase}-cow-{i}"), (i as u64) + 10_000);
+        if i >= 2 && i % 3 == 0 {
+            let del_idx = i - 2;
+            expected.remove(&format!("{phase}-wal-{del_idx}"));
+            expected.remove(&format!("{phase}-cow-{del_idx}"));
+        }
+    }
+
+    let rd = db.begin_read().unwrap();
+    let tbl = rd.open_table(TABLE).unwrap();
+    assert_eq!(tbl.len().unwrap(), expected.len() as u64);
+    for (k, v) in &expected {
+        assert_eq!(tbl.get(k.as_str()).unwrap().unwrap().value(), *v);
+    }
+    drop(tbl);
+    drop(rd);
+
+    // Delete every remaining row via WAL `begin_write()` to verify zero row-count underflow.
+    let tx = db.begin_write().unwrap();
+    {
+        let mut tbl = tx.open_table(TABLE).unwrap();
+        for k in expected.keys() {
+            assert!(tbl.remove(k.as_str()).unwrap().is_some());
+        }
+        assert_eq!(tbl.len().unwrap(), 0);
+    }
+    tx.commit().unwrap();
+    assert_eq!(
+        db.begin_read()
+            .unwrap()
+            .open_table(TABLE)
+            .unwrap()
+            .len()
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn concurrent_overlay_begin_write_and_adopted_native_write_serialize_row_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, store) = raw(&dir.path().join("serialize-row-counts.img"));
+    // Trigger frequent bg_flush and hard-threshold flushes during concurrent WAL + CoW writes.
+    store.set_overlay_flush_threshold_bytes(4 * 1024).unwrap();
+
+    // Seed table registry once so both threads immediately contend on row count updates.
+    {
+        let tx = db.begin_write().unwrap();
+        let _ = tx.open_table(TABLE).unwrap();
+        tx.commit().unwrap();
+    }
+
+    run_concurrent_overlay_vs_adopted_cow_phase(&store, &db, "p1", 120);
+
+    // Repeat with the fair CommitQueue enabled to exercise queued CoW + FlushWriter exclusion.
+    store.enable_commit_queue().unwrap();
+    run_concurrent_overlay_vs_adopted_cow_phase(&store, &db, "p2", 60);
+}
