@@ -1,0 +1,235 @@
+//! Prefix and full-range scan execution merging persisted B-tree cursors with delta overlays.
+
+use super::{
+    ALLOCATION_OVERHEAD, Scan,
+    cursor::{
+        PrefixScanState, finalize_scan, next_row, next_row_where, prefix_overlay_iter,
+        push_scan_row, reserve_scan_lease, retain_row,
+    },
+};
+use crate::{
+    Error, Result,
+    budget::Class,
+    page::PageRead,
+    transaction::{Inner, Row, delta_overlay::OverlaySnapshot, read::Snapshot},
+    tree::{self, Tree},
+};
+
+pub(in crate::transaction) fn collect_scan_prefix(
+    snapshot: &Snapshot,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    limit: usize,
+) -> Result<Scan> {
+    let filter = &snapshot.filter;
+    let overlay = &snapshot.overlay;
+    let inner = &snapshot.inner;
+    if limit == 0
+        || limit > tree::MAX_SCAN
+        || prefix.len() > tree::MAX_KEY_BYTES
+        || after.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
+    {
+        return Err(Error::InvalidArgument(
+            "raw scan must contain 1..=128 entries".into(),
+        ));
+    }
+    if after.is_some_and(|a| a >= prefix && !a.starts_with(prefix))
+        || (!overlay.has_live_prefix(prefix) && !filter.may_contain_prefix(prefix))
+    {
+        let lease = inner.reserve(ALLOCATION_OVERHEAD, Class::General)?;
+        return Ok(Scan {
+            page: tree::ScanPage {
+                entries: Vec::new(),
+                next_cursor: None,
+            },
+            _lease: lease,
+        });
+    }
+
+    let mut lease = reserve_scan_lease(inner, limit)?;
+    let mut entries = Vec::with_capacity(limit);
+    let max_result_bytes = inner.budget.limits().max_result_bytes;
+    let tree_may_have = filter.may_contain_prefix(prefix);
+    let mut state = PrefixScanState {
+        prefix,
+        after,
+        limit,
+        max_result_bytes,
+        lease: &mut lease,
+        entries: &mut entries,
+    };
+
+    let more = if !tree_may_have {
+        scan_prefix_overlay_only(inner, overlay, &mut state)?
+    } else if overlay.is_empty() {
+        scan_prefix_tree_only(snapshot, &mut state)?
+    } else {
+        scan_prefix_merged(snapshot, &mut state)?
+    };
+
+    finalize_scan(lease, entries, more, max_result_bytes)
+}
+
+fn scan_prefix_overlay_only(
+    inner: &Inner,
+    overlay: &OverlaySnapshot,
+    state: &mut PrefixScanState<'_>,
+) -> Result<bool> {
+    let mut overlay_iter = prefix_overlay_iter(overlay, state.prefix, state.after);
+    let mut next_overlay = || -> Option<(&[u8], &[u8])> {
+        overlay_iter
+            .next()
+            .filter(|(key, _)| key.starts_with(state.prefix))
+    };
+    while state.entries.len() < state.limit {
+        let Some((key, value)) = next_overlay() else {
+            break;
+        };
+        let row = retain_row(inner, key, value)?;
+        push_scan_row(state.lease, state.entries, row, state.max_result_bytes)?;
+    }
+    Ok(state.entries.len() == state.limit && next_overlay().is_some())
+}
+
+fn scan_prefix_tree_only(snapshot: &Snapshot, state: &mut PrefixScanState<'_>) -> Result<bool> {
+    let mut cursor = snapshot.tree.cursor_prefix(state.prefix, state.after)?;
+    while state.entries.len() < state.limit {
+        let Some((key, value)) = cursor.next_prefix_where(snapshot, state.prefix, |_| true)? else {
+            break;
+        };
+        let row = retain_row(&snapshot.inner, &key, &value)?;
+        push_scan_row(state.lease, state.entries, row, state.max_result_bytes)?;
+    }
+    Ok(state.entries.len() == state.limit
+        && cursor
+            .next_prefix_where(snapshot, state.prefix, |_| true)?
+            .is_some())
+}
+
+fn scan_prefix_merged(snapshot: &Snapshot, state: &mut PrefixScanState<'_>) -> Result<bool> {
+    let overlay = &snapshot.overlay;
+    let inner = &snapshot.inner;
+    let mut cursor = snapshot.tree.cursor_prefix(state.prefix, state.after)?;
+    let mut overlay_iter = prefix_overlay_iter(overlay, state.prefix, state.after);
+    let mut next_overlay = || -> Option<(&[u8], &[u8])> {
+        overlay_iter
+            .next()
+            .filter(|(key, _)| key.starts_with(state.prefix))
+    };
+    let mut overlay_next = next_overlay();
+    let mut stored: Option<Row> = None;
+    let next_stored = |cur: &mut tree::Cursor| -> Result<Option<Row>> {
+        cur.next_prefix_where(snapshot, state.prefix, |key| !overlay.contains_key(key))?
+            .map(|(k, v)| retain_row(inner, &k, &v))
+            .transpose()
+    };
+
+    while state.entries.len() < state.limit {
+        if stored.is_none() {
+            stored = next_stored(&mut cursor)?;
+        }
+        let row = match (overlay_next, stored.take()) {
+            (Some((key, value)), Some(stored_row)) => {
+                if key < stored_row.key.as_slice() {
+                    stored = Some(stored_row);
+                    let row = retain_row(inner, key, value)?;
+                    overlay_next = next_overlay();
+                    row
+                } else {
+                    stored_row
+                }
+            }
+            (Some((key, value)), None) => {
+                let row = retain_row(inner, key, value)?;
+                overlay_next = next_overlay();
+                row
+            }
+            (None, Some(stored_row)) => stored_row,
+            (None, None) => break,
+        };
+        push_scan_row(state.lease, state.entries, row, state.max_result_bytes)?;
+    }
+    Ok(state.entries.len() == state.limit
+        && (overlay_next.is_some()
+            || stored.is_some()
+            || cursor
+                .next_prefix_where(snapshot, state.prefix, |key| !overlay.contains_key(key))?
+                .is_some()))
+}
+
+pub(in crate::transaction) fn collect_scan(
+    tree: &Tree,
+    overlay: &OverlaySnapshot,
+    reader: &impl PageRead,
+    inner: &Inner,
+    after: Option<&[u8]>,
+    limit: usize,
+    reverse: bool,
+) -> Result<Scan> {
+    if limit == 0
+        || limit > tree::MAX_SCAN
+        || after.is_some_and(|key| key.len() > tree::MAX_KEY_BYTES)
+    {
+        return Err(Error::InvalidArgument(
+            "raw scan must contain 1..=128 entries".into(),
+        ));
+    }
+    let max_result_bytes = inner.budget.limits().max_result_bytes;
+    let mut lease = reserve_scan_lease(inner, limit)?;
+    let mut entries = Vec::with_capacity(limit);
+    let mut cursor = if reverse {
+        tree.cursor_reverse(after)?
+    } else {
+        tree.cursor(after)?
+    };
+    let more = if overlay.is_empty() {
+        while entries.len() < limit {
+            let Some(row) = next_row(reader, inner, &mut cursor)? else {
+                break;
+            };
+            push_scan_row(&mut lease, &mut entries, row, max_result_bytes)?;
+        }
+        entries.len() == limit && next_row(reader, inner, &mut cursor)?.is_some()
+    } else {
+        let mut overlay_iter = overlay.range_scan(after, reverse);
+        let mut overlay_next = overlay_iter.next();
+        let mut stored = None;
+        while entries.len() < limit {
+            if stored.is_none() {
+                stored =
+                    next_row_where(reader, inner, &mut cursor, |key| !overlay.contains_key(key))?;
+            }
+            let row = match (overlay_next, stored.take()) {
+                (Some((key, value)), Some(stored_row)) => {
+                    let take_overlay = if reverse {
+                        key > stored_row.key.as_slice()
+                    } else {
+                        key < stored_row.key.as_slice()
+                    };
+                    if take_overlay {
+                        stored = Some(stored_row);
+                        let row = retain_row(inner, key, value)?;
+                        overlay_next = overlay_iter.next();
+                        row
+                    } else {
+                        stored_row
+                    }
+                }
+                (Some((key, value)), None) => {
+                    let row = retain_row(inner, key, value)?;
+                    overlay_next = overlay_iter.next();
+                    row
+                }
+                (None, Some(stored_row)) => stored_row,
+                (None, None) => break,
+            };
+            push_scan_row(&mut lease, &mut entries, row, max_result_bytes)?;
+        }
+        entries.len() == limit
+            && (overlay_next.is_some()
+                || stored.is_some()
+                || next_row_where(reader, inner, &mut cursor, |key| !overlay.contains_key(key))?
+                    .is_some())
+    };
+    finalize_scan(lease, entries, more, max_result_bytes)
+}
