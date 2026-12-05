@@ -203,7 +203,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
             && target.input_len == BLOCK_BYTES
             && target.offset.is_multiple_of(BLOCK_BYTES as u64))
         .then(trace::monotonic_ns);
-        let transaction = self.begin_write()?;
+        let transaction = self.begin_native_write()?;
         let writer_ns = ready.map(|_| trace::monotonic_ns());
         let receipts = plan.publish(&transaction)?;
         verify_atomic_receipts(self.dataset, numbers.len(), hashes, &receipts)?;

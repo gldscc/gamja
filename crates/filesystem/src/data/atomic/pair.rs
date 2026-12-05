@@ -125,7 +125,7 @@ mod tests {
             let change = u64::MAX - count as u64 + 1;
             let mut node = files.raw_node(ov).unwrap();
             node.attrs.change = change;
-            let tx = files.database.begin_write().unwrap();
+            let tx = files.database.begin_native_write().unwrap();
             tx.open_table(NODES)
                 .unwrap()
                 .insert(ov, encode_node(&node).unwrap().as_slice())
@@ -185,7 +185,7 @@ mod tests {
                 FileKind::File,
             );
             let p = files.prepare_batch(i, &writes).unwrap().unwrap();
-            let tx = files.database.begin_write().unwrap();
+            let tx = files.database.begin_native_write().unwrap();
             if private_stage {
                 tx.open_table(STAGES)
                     .unwrap()
@@ -255,6 +255,7 @@ mod tests {
         changing.join().unwrap();
         ch_res.unwrap().unwrap();
         let prepared = preparing.join().unwrap().unwrap().unwrap();
+        store.flush_delta_overlay().unwrap();
         let g = store.generation().unwrap();
         assert!(matches!(
             gated.publish_prepared_checked(prepared, |a| if a.mode & 0o200 == 0 {

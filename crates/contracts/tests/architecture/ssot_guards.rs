@@ -40,6 +40,10 @@ const LEGACY_OVERLAY_WRITE_ALIASES: &[&str] = &[
     "apply_overlay_batch",
     "OverlayOp",
 ];
+const LEGACY_PROACTIVE_AND_REDIRECT_SHIMS: &[&str] = &[
+    "try_flush_delta_overlay_proactive",
+    "LEGACY_POST_APPEND_STEP_DOWN",
+];
 const KV_COMMIT_SSOT_TARGETS: &[(&str, &str)] = &[
     (
         "crates/table/src/engine/write_tx/codec.rs",
@@ -346,7 +350,12 @@ fn ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests
     assert_eq!(allow_hits.len(), 2, "unexpected allow hits: {allow_hits:?}");
 }
 
-fn scan_legacy_overlay_write_aliases(rel: &str, content: &str) -> Vec<String> {
+fn scan_forbidden_identifiers(
+    rel: &str,
+    content: &str,
+    forbidden: &[&str],
+    guidance: &str,
+) -> Vec<String> {
     let all_lines: Vec<(usize, &str)> = content
         .lines()
         .enumerate()
@@ -360,14 +369,30 @@ fn scan_legacy_overlay_write_aliases(rel: &str, content: &str) -> Vec<String> {
             continue;
         }
         for ident in rust_identifiers(&masked) {
-            if LEGACY_OVERLAY_WRITE_ALIASES.contains(&ident) {
-                violations.push(format!(
-                    "{rel}:{line_no}: forbidden legacy overlay write alias `{ident}` (use canonical `Store::commit_kv_ops` / `KvOp`)"
-                ));
+            if forbidden.contains(&ident) {
+                violations.push(format!("{rel}:{line_no}: forbidden `{ident}` ({guidance})"));
             }
         }
     }
     violations
+}
+
+fn scan_legacy_overlay_write_aliases(rel: &str, content: &str) -> Vec<String> {
+    scan_forbidden_identifiers(
+        rel,
+        content,
+        LEGACY_OVERLAY_WRITE_ALIASES,
+        "use canonical `Store::commit_kv_ops` / `KvOp`",
+    )
+}
+
+fn scan_legacy_proactive_and_redirect_shims(rel: &str, content: &str) -> Vec<String> {
+    scan_forbidden_identifiers(
+        rel,
+        content,
+        LEGACY_PROACTIVE_AND_REDIRECT_SHIMS,
+        "legacy proactive flush and pre-typed-envelope redirect shims are hard-cut",
+    )
 }
 
 fn extract_fn_body_from_prod(cleaned_lines: &[(usize, String)], fn_name: &str) -> Option<String> {
@@ -528,5 +553,74 @@ fn legacy_overlay_and_kv_commit_ssot_detectors() {
             bad_codec_comment_only
         )
         .is_some()
+    );
+}
+
+#[test]
+fn no_legacy_proactive_flush_or_redirect_shims() {
+    let root = workspace_root();
+    let mut rs_files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut rs_files);
+    collect_rs_files(&root.join("apps"), &mut rs_files);
+    rs_files.sort();
+    assert!(
+        rs_files.len() > 100,
+        "expected >100 Rust files under crates/ and apps/, found {}",
+        rs_files.len()
+    );
+
+    let mut violations = Vec::new();
+    for path in &rs_files {
+        let rel_path = path.strip_prefix(&root).unwrap_or(path);
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_legacy_proactive_and_redirect_shims(&rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Legacy proactive flush / redirect shim violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+
+    let sample = r#"
+        // try_flush_delta_overlay_proactive and LEGACY_POST_APPEND_STEP_DOWN in comments are ignored.
+        fn legacy() {
+            let _ = store.try_flush_delta_overlay_proactive();
+            let _ = LEGACY_POST_APPEND_STEP_DOWN;
+            let _ = "LEGACY_POST_APPEND_STEP_DOWN";
+        }
+    "#;
+    let hits = scan_legacy_proactive_and_redirect_shims("crates/demo/src/lib.rs", sample);
+    assert_eq!(hits.len(), 2, "unexpected legacy shim hits: {hits:?}");
+}
+
+#[test]
+fn kv_database_begin_write_uses_commit_kv_ops() {
+    let root = workspace_root();
+    let overlay_rel = "crates/kv/src/transaction/overlay_tx.rs";
+    let overlay_content = model::fs::read_text(&root.join(overlay_rel), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {overlay_rel}: {e}"));
+    assert_eq!(
+        check_commit_kv_ops_ssot(overlay_rel, "commit", &overlay_content),
+        None
+    );
+
+    let tx_rel = "crates/kv/src/transaction/mod.rs";
+    let tx_content = model::fs::read_text(&root.join(tx_rel), MAX_SOURCE_BYTES)
+        .unwrap_or_else(|e| panic!("failed to read {tx_rel}: {e}"));
+    let tx_cleaned = strip_rust_comments(&extract_production_lines(&tx_content));
+    let begin_write_body = extract_fn_body_from_prod(&tx_cleaned, "begin_write")
+        .unwrap_or_else(|| panic!("{tx_rel}: missing `fn begin_write`"));
+    assert!(
+        !begin_write_body.contains("begin_write_wait(")
+            && begin_write_body.contains("OverlayWriter::new(")
+            && begin_write_body.contains("WriterBackend::Overlay("),
+        "{tx_rel}: `Database::begin_write` must use WAL-backed `OverlayWriter` instead of `begin_write_wait(`"
     );
 }

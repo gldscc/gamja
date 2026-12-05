@@ -142,7 +142,7 @@ impl<M: NamespacePort, B: BlobPort> FileSystem<M, B> {
         hashes: &[model::ChunkId],
         plan: &dyn AtomicBlockPlan,
     ) -> Result<()> {
-        let transaction = self.begin_write()?;
+        let transaction = self.begin_native_write()?;
         self.install_atomic_blocks(
             &transaction,
             plan,

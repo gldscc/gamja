@@ -1,4 +1,4 @@
-use crate::{Error, Result, Value, encoding::Kind};
+use crate::{Error, Result, Value, encoding::Kind, transaction::ScanBatch};
 use std::{marker::PhantomData, sync::Arc};
 
 pub struct AccessGuard<V: Value + 'static> {
@@ -9,7 +9,7 @@ pub struct AccessGuard<V: Value + 'static> {
 enum Cell {
     Value(volume::Value),
     Row {
-        scan: Arc<volume::Scan>,
+        scan: ScanBatch,
         index: usize,
     },
     Key {
@@ -25,17 +25,14 @@ enum Cell {
 
 enum KeyBacking {
     Value(Arc<volume::Value>),
-    Scan {
-        scan: Arc<volume::Scan>,
-        index: usize,
-    },
+    Scan { scan: ScanBatch, index: usize },
 }
 
 impl KeyBacking {
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::Value(value) => value.as_slice(),
-            Self::Scan { scan, index } => &scan.entries[*index].0,
+            Self::Scan { scan, index } => &scan.entries()[*index].0,
         }
     }
 }
@@ -50,9 +47,9 @@ impl<V: Value + 'static> AccessGuard<V> {
         })
     }
 
-    pub(crate) fn raw_row(scan: Arc<volume::Scan>, index: usize, kind: Kind) -> Result<Self> {
+    pub(crate) fn raw_row(scan: ScanBatch, index: usize, kind: Kind) -> Result<Self> {
         let (_, value) = scan
-            .entries
+            .entries()
             .get(index)
             .ok_or_else(|| Error::corruption("native range returned invalid row index"))?;
         kind.validate(value)?;
@@ -68,12 +65,12 @@ impl<V: Value + 'static> AccessGuard<V> {
     }
 
     pub(crate) fn raw_scan_key(
-        scan: Arc<volume::Scan>,
+        scan: ScanBatch,
         index: usize,
         prefix: usize,
         kind: Kind,
     ) -> Result<Self> {
-        if index >= scan.entries.len() {
+        if index >= scan.entries().len() {
             return Err(Error::corruption("native range returned invalid key index"));
         }
         Self::raw_key_from_backing(KeyBacking::Scan { scan, index }, prefix, kind)
@@ -112,7 +109,7 @@ impl<V: Value + 'static> AccessGuard<V> {
     pub fn try_value(&self) -> Result<V::SelfType<'_>> {
         match &self.inner {
             Cell::Value(value) => V::try_from_bytes(value.as_slice()),
-            Cell::Row { scan, index } => V::try_from_bytes(&scan.entries[*index].1),
+            Cell::Row { scan, index } => V::try_from_bytes(&scan.entries()[*index].1),
             Cell::Key { backing, prefix } => V::try_from_bytes(&backing.as_slice()[*prefix..]),
             Cell::Number { bytes, length, .. } => V::try_from_bytes(&bytes[..*length]),
         }
@@ -179,8 +176,8 @@ mod tests {
         tx.commit().unwrap();
 
         let snap2 = store.snapshot().unwrap();
-        let scan = Arc::new(snap2.scan(None, 8).unwrap());
-        assert_eq!(scan.entries.len(), 2);
+        let scan = ScanBatch::Volume(Arc::new(snap2.scan(None, 8).unwrap()));
+        assert_eq!(scan.entries().len(), 2);
         let gk0 = AccessGuard::<u64>::raw_scan_key(scan.clone(), 0, 1, Kind::U64).unwrap();
         let gv0 = AccessGuard::<&str>::raw_row(scan.clone(), 0, Kind::String).unwrap();
         let gk1 = AccessGuard::<u64>::raw_scan_key(scan.clone(), 1, 1, Kind::U64).unwrap();

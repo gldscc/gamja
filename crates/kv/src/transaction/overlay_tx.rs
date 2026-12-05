@@ -1,0 +1,391 @@
+//! Bounded WAL-backed write overlay over an immutable `volume::Snapshot`.
+
+use crate::{Error, Result};
+use std::{collections::BTreeMap, ops::Bound, sync::Arc, time::Duration};
+use volume::{
+    KvOp, Snapshot, Store, Value,
+    budget::{MemoryLease, WriteCost},
+    tree,
+};
+
+const COMMIT_TIMEOUT: Duration = Duration::from_secs(2);
+const MIN_SCAN_LEASE_BYTES: usize = 128;
+
+/// Retained page of merged `staged + snapshot` scan entries.
+pub(crate) struct OverlayScan {
+    pub entries: Vec<(Vec<u8>, Vec<u8>)>,
+    pub has_more: bool,
+    pub _lease: MemoryLease,
+}
+
+/// Shared scan page backing `Range` and `AccessGuard` across both read and write backends.
+#[derive(Clone)]
+pub(crate) enum ScanBatch {
+    Volume(Arc<volume::Scan>),
+    Overlay(Arc<OverlayScan>),
+}
+
+impl ScanBatch {
+    pub fn entries(&self) -> &[(Vec<u8>, Vec<u8>)] {
+        match self {
+            Self::Volume(scan) => &scan.entries,
+            Self::Overlay(scan) => &scan.entries,
+        }
+    }
+
+    pub fn is_exhausted(&self, batch_limit: usize) -> bool {
+        match self {
+            Self::Volume(scan) => scan.entries.len() < batch_limit || scan.next_cursor.is_none(),
+            Self::Overlay(scan) => scan.entries.len() < batch_limit || !scan.has_more,
+        }
+    }
+}
+
+/// Bounded local write overlay committed atomically via `Store::commit_kv_ops`.
+pub(crate) struct OverlayWriter {
+    store: Arc<Store>,
+    snapshot: Snapshot,
+    staged: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    operations: usize,
+    logical_bytes: usize,
+    write_limit: WriteCost,
+    max_result_bytes: usize,
+    failed: bool,
+}
+
+impl OverlayWriter {
+    pub fn new(store: Arc<Store>, snapshot: Snapshot) -> Self {
+        let limits = store.limits();
+        let write_limit = limits.write_limit();
+        let max_result_bytes = limits.max_result_bytes;
+        Self {
+            store,
+            snapshot,
+            staged: BTreeMap::new(),
+            operations: 0,
+            logical_bytes: 0,
+            write_limit,
+            max_result_bytes,
+            failed: false,
+        }
+    }
+
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    pub fn write_cost(&self) -> WriteCost {
+        WriteCost {
+            operations: self.operations,
+            bytes: self.logical_bytes,
+        }
+    }
+
+    pub fn write_limit(&self) -> WriteCost {
+        self.write_limit
+    }
+
+    pub fn has_pending_prefix(&self, prefix: &[u8]) -> bool {
+        self.staged
+            .range::<[u8], _>((Bound::Included(prefix), Bound::Unbounded))
+            .next()
+            .is_some_and(|(key, _)| key.starts_with(prefix))
+    }
+
+    pub fn retain_bytes(&self, bytes: &[u8]) -> Result<Value> {
+        self.snapshot.retain_bytes(bytes)
+    }
+
+    pub fn get(&mut self, key: &[u8]) -> Result<Option<Value>> {
+        self.run(key.len(), |writer| {
+            if key.len() > tree::MAX_KEY_BYTES {
+                return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
+            }
+            match writer.staged.get(key) {
+                Some(Some(value)) => Ok(Some(writer.snapshot.retain_bytes(value)?)),
+                Some(None) => Ok(None),
+                None => writer.snapshot.get(key),
+            }
+        })
+    }
+
+    pub fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        let bytes = key
+            .len()
+            .checked_add(value.len())
+            .ok_or_else(|| Error::InvalidArgument("raw mutation length overflow".into()))?;
+        self.run(bytes, |writer| {
+            validate_kv_bounds(key, Some(value))?;
+            writer.staged.insert(key.to_vec(), Some(value.to_vec()));
+            Ok(())
+        })
+    }
+
+    pub fn delete(&mut self, key: &[u8]) -> Result<()> {
+        self.run(key.len(), |writer| {
+            validate_kv_bounds(key, None)?;
+            writer.staged.insert(key.to_vec(), None);
+            Ok(())
+        })
+    }
+
+    pub fn scan(&mut self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch> {
+        self.run(cursor.len(), |writer| {
+            if writer.staged.is_empty() {
+                let scan = if reverse {
+                    writer.snapshot.scan_reverse(Some(cursor), limit)?
+                } else {
+                    writer.snapshot.scan(Some(cursor), limit)?
+                };
+                return Ok(ScanBatch::Volume(Arc::new(scan)));
+            }
+            writer.scan_merged(cursor, reverse, limit)
+        })
+    }
+
+    /// Commit staged KV mutations atomically via `Store::commit_kv_ops`.
+    /// Returns `Ok(true)` if at least one mutation was committed.
+    pub fn commit(self) -> Result<bool> {
+        let Self {
+            store,
+            snapshot,
+            staged,
+            failed,
+            ..
+        } = self;
+        // Release the read view pin and memory lease before acquiring WAL commit resources.
+        drop(snapshot);
+        if failed {
+            return Err(Error::Conflict("native facade transaction failed".into()));
+        }
+        if staged.is_empty() {
+            return Ok(false);
+        }
+        let ops: Vec<KvOp<'_>> = staged
+            .iter()
+            .map(|(key, value)| match value {
+                Some(bytes) => KvOp::Put(key.as_slice(), bytes.as_slice()),
+                None => KvOp::Delete(key.as_slice()),
+            })
+            .collect();
+        store.commit_kv_ops(&ops, COMMIT_TIMEOUT)?;
+        Ok(true)
+    }
+
+    fn run<T>(
+        &mut self,
+        bytes: usize,
+        operation: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if self.failed {
+            return Err(Error::Conflict("raw transaction is already failed".into()));
+        }
+        let next_ops = self.operations.checked_add(1).ok_or_else(|| {
+            self.failed = true;
+            Error::ResourceExhausted("overlay write batch exceeds operation limit".into())
+        })?;
+        let next_bytes = self.logical_bytes.checked_add(bytes).ok_or_else(|| {
+            self.failed = true;
+            Error::ResourceExhausted("overlay write batch exceeds byte limit".into())
+        })?;
+        if next_ops > self.write_limit.operations {
+            self.failed = true;
+            return Err(Error::ResourceExhausted(
+                "overlay write batch exceeds operation limit".into(),
+            ));
+        }
+        if next_bytes > self.write_limit.bytes {
+            self.failed = true;
+            return Err(Error::ResourceExhausted(
+                "overlay write batch exceeds byte limit".into(),
+            ));
+        }
+        self.operations = next_ops;
+        self.logical_bytes = next_bytes;
+        let result = operation(self);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn scan_merged(&self, cursor: &[u8], reverse: bool, limit: usize) -> Result<ScanBatch> {
+        if limit == 0 || cursor.len() > tree::MAX_KEY_BYTES {
+            return Err(Error::InvalidArgument(
+                "invalid overlay scan bound/limit".into(),
+            ));
+        }
+        let mut staged_iter = StagedLiveIter::new(&self.staged, cursor, reverse);
+        let mut snap_cursor =
+            SnapshotCursor::new(&self.snapshot, &self.staged, cursor, reverse, limit);
+        let mut staged_next = staged_iter.next();
+        let mut snap_next = snap_cursor.next_entry()?;
+        let mut entries = Vec::with_capacity(limit);
+        let mut accounted_bytes = 0usize;
+
+        while entries.len() < limit {
+            let entry = match (staged_next, snap_next.take()) {
+                (Some((sk, sv)), Some((bk, bv))) => {
+                    let take_staged = if reverse {
+                        sk > bk.as_slice()
+                    } else {
+                        sk < bk.as_slice()
+                    };
+                    if take_staged {
+                        snap_next = Some((bk, bv));
+                        staged_next = staged_iter.next();
+                        (sk.to_vec(), sv.to_vec())
+                    } else {
+                        snap_next = snap_cursor.next_entry()?;
+                        (bk, bv)
+                    }
+                }
+                (Some((sk, sv)), None) => {
+                    staged_next = staged_iter.next();
+                    (sk.to_vec(), sv.to_vec())
+                }
+                (None, Some(entry)) => {
+                    snap_next = snap_cursor.next_entry()?;
+                    entry
+                }
+                (None, None) => break,
+            };
+            let entry_bytes = entry
+                .0
+                .capacity()
+                .saturating_add(entry.1.capacity())
+                .saturating_add(std::mem::size_of::<(Vec<u8>, Vec<u8>)>());
+            accounted_bytes = accounted_bytes.saturating_add(entry_bytes);
+            if accounted_bytes > self.max_result_bytes {
+                return Err(Error::ResourceExhausted(
+                    "overlay scan result exceeds limit".into(),
+                ));
+            }
+            entries.push(entry);
+        }
+
+        let has_more = entries.len() == limit && (staged_next.is_some() || snap_next.is_some());
+        let lease = self
+            .snapshot
+            .reserve_memory(accounted_bytes.max(MIN_SCAN_LEASE_BYTES))?;
+        Ok(ScanBatch::Overlay(Arc::new(OverlayScan {
+            entries,
+            has_more,
+            _lease: lease,
+        })))
+    }
+}
+
+fn validate_kv_bounds(key: &[u8], value: Option<&[u8]>) -> Result<()> {
+    if key.len() > tree::MAX_KEY_BYTES {
+        return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
+    }
+    if value.is_some_and(|v| v.len() > tree::MAX_VALUE_BYTES) {
+        return Err(Error::InvalidArgument(
+            "raw value exceeds tree limit".into(),
+        ));
+    }
+    Ok(())
+}
+
+struct StagedLiveIter<'a> {
+    iter: std::collections::btree_map::Range<'a, Vec<u8>, Option<Vec<u8>>>,
+    reverse: bool,
+}
+
+impl<'a> StagedLiveIter<'a> {
+    fn new(staged: &'a BTreeMap<Vec<u8>, Option<Vec<u8>>>, cursor: &[u8], reverse: bool) -> Self {
+        let bounds = if reverse {
+            (Bound::Unbounded, Bound::Excluded(cursor))
+        } else {
+            (Bound::Excluded(cursor), Bound::Unbounded)
+        };
+        Self {
+            iter: staged.range::<[u8], _>(bounds),
+            reverse,
+        }
+    }
+
+    fn next(&mut self) -> Option<(&'a [u8], &'a [u8])> {
+        loop {
+            let entry = if self.reverse {
+                self.iter.next_back()
+            } else {
+                self.iter.next()
+            };
+            match entry {
+                Some((key, Some(value))) => return Some((key.as_slice(), value.as_slice())),
+                Some((_, None)) => continue,
+                None => return None,
+            }
+        }
+    }
+}
+
+struct SnapshotCursor<'a> {
+    snapshot: &'a Snapshot,
+    staged: &'a BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    reverse: bool,
+    limit: usize,
+    cursor: Vec<u8>,
+    page: Option<volume::Scan>,
+    index: usize,
+    exhausted: bool,
+}
+
+impl<'a> SnapshotCursor<'a> {
+    fn new(
+        snapshot: &'a Snapshot,
+        staged: &'a BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+        cursor: &[u8],
+        reverse: bool,
+        limit: usize,
+    ) -> Self {
+        Self {
+            snapshot,
+            staged,
+            reverse,
+            limit,
+            cursor: cursor.to_vec(),
+            page: None,
+            index: 0,
+            exhausted: false,
+        }
+    }
+
+    fn next_entry(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        loop {
+            if self.page.is_none() {
+                if self.exhausted {
+                    return Ok(None);
+                }
+                let scan = if self.reverse {
+                    self.snapshot.scan_reverse(Some(&self.cursor), self.limit)?
+                } else {
+                    self.snapshot.scan(Some(&self.cursor), self.limit)?
+                };
+                if scan.entries.len() < self.limit || scan.next_cursor.is_none() {
+                    self.exhausted = true;
+                }
+                let Some((last_key, _)) = scan.entries.last() else {
+                    self.exhausted = true;
+                    return Ok(None);
+                };
+                self.cursor = last_key.clone();
+                self.page = Some(scan);
+                self.index = 0;
+            }
+            let Some(page) = self.page.as_ref() else {
+                return Ok(None);
+            };
+            while self.index < page.entries.len() {
+                let (key, value) = &page.entries[self.index];
+                self.index += 1;
+                if !self.staged.contains_key(key.as_slice()) {
+                    return Ok(Some((key.clone(), value.clone())));
+                }
+            }
+            self.page = None;
+        }
+    }
+}

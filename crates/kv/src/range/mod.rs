@@ -1,7 +1,7 @@
 use crate::{
     AccessGuard, Error, Key, Result, Value,
     encoding::{self, Kind},
-    transaction::Source,
+    transaction::{ScanBatch, Source},
 };
 use std::{
     borrow::Borrow,
@@ -18,24 +18,21 @@ pub struct Range<'range, 'db, K: Key + 'static, V: Value + 'static> {
 }
 
 struct ScanPageBuf {
-    scan: Arc<volume::Scan>,
+    scan: ScanBatch,
     next_idx: usize,
 }
 
 #[derive(Clone)]
 enum CursorKey {
     Retained(Arc<volume::Value>),
-    ScanEntry {
-        scan: Arc<volume::Scan>,
-        index: usize,
-    },
+    ScanEntry { scan: ScanBatch, index: usize },
 }
 
 impl CursorKey {
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::Retained(value) => value.as_slice(),
-            Self::ScanEntry { scan, index } => &scan.entries[*index].0,
+            Self::ScanEntry { scan, index } => &scan.entries()[*index].0,
         }
     }
 }
@@ -67,7 +64,7 @@ enum RowSource {
         value: volume::Value,
     },
     Scan {
-        scan: Arc<volume::Scan>,
+        scan: ScanBatch,
         index: usize,
     },
 }
@@ -133,7 +130,7 @@ impl<'range, 'db, K: Key + 'static, V: Value + 'static> Range<'range, 'db, K, V>
                 AccessGuard::raw_value(value, row.value_kind)?,
             )),
             RowSource::Scan { scan, index } => Ok((
-                AccessGuard::raw_scan_key(Arc::clone(&scan), index, row.prefix, row.key_kind)?,
+                AccessGuard::raw_scan_key(scan.clone(), index, row.prefix, row.key_kind)?,
                 AccessGuard::raw_row(scan, index, row.value_kind)?,
             )),
         }
@@ -267,14 +264,14 @@ impl RawRange<'_, '_> {
         let Some((scan, index)) = self.next_buffered_entry(reverse, cursor.as_slice())? else {
             return Ok(None);
         };
-        let entry_key = &scan.entries[index].0;
+        let entry_key = &scan.entries()[index].0;
         if !self.in_range(entry_key) {
             return Ok(None);
         }
         self.set_bound(
             reverse,
             Bound::Excluded(CursorKey::ScanEntry {
-                scan: Arc::clone(&scan),
+                scan: scan.clone(),
                 index,
             }),
         );
@@ -290,7 +287,7 @@ impl RawRange<'_, '_> {
         &mut self,
         reverse: bool,
         cursor: &[u8],
-    ) -> Result<Option<(Arc<volume::Scan>, usize)>> {
+    ) -> Result<Option<(ScanBatch, usize)>> {
         let (buf_slot, exhausted) = if reverse {
             (&mut self.back_buf, &mut self.back_exhausted)
         } else {
@@ -300,8 +297,8 @@ impl RawRange<'_, '_> {
             if *exhausted {
                 return Ok(None);
             }
-            let scan = Arc::new(self.source.scan(cursor, reverse, RANGE_PREFETCH_BATCH)?);
-            if scan.entries.is_empty() {
+            let scan = self.source.scan(cursor, reverse, RANGE_PREFETCH_BATCH)?;
+            if scan.entries().is_empty() {
                 *exhausted = true;
                 return Ok(None);
             }
@@ -311,10 +308,10 @@ impl RawRange<'_, '_> {
             .as_mut()
             .ok_or_else(|| Error::corruption("missing scan prefetch buffer"))?;
         let index = buf.next_idx;
-        let scan = Arc::clone(&buf.scan);
+        let scan = buf.scan.clone();
         buf.next_idx += 1;
-        if buf.next_idx >= buf.scan.entries.len() {
-            if buf.scan.entries.len() < RANGE_PREFETCH_BATCH || buf.scan.next_cursor.is_none() {
+        if buf.next_idx >= buf.scan.entries().len() {
+            if buf.scan.is_exhausted(RANGE_PREFETCH_BATCH) {
                 *exhausted = true;
             }
             *buf_slot = None;
