@@ -6,6 +6,8 @@ import type { UserSelectionState } from '@/components/modals/DiagnosticsModals';
 import type { DetailTarget } from '@/components/shared/DetailSheet';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
+import { ErrorState, SkeletonLines } from '@/components/shared/state';
+import type { SyncState } from '@/hooks/useConsolePolling';
 import type {
   ClusterSnapshot,
   ClusterTelemetrySummary,
@@ -151,9 +153,12 @@ export interface PageRouterProps {
   locale: Locale;
   clusterSnapshot: ClusterSnapshot | null;
   telemetry: ClusterTelemetrySummary | null;
+  adminSync: SyncState;
+  telemetrySync: SyncState;
   onOpenDetail: (target: DetailTarget) => void;
   onTriggerAdminOp: (op: ConsoleAdminOp) => void;
   onRefreshAdmin: () => void;
+  onNavigateAdmin: (page: AdminPage) => void;
   selection: UserSelectionState;
   onUpdateSelection: (patch: Partial<UserSelectionState>) => void;
   inventorySetters: UserInventoryCallbacks;
@@ -166,9 +171,12 @@ export function PageRouter({
   locale,
   clusterSnapshot,
   telemetry,
+  adminSync,
+  telemetrySync,
   onOpenDetail,
   onTriggerAdminOp,
   onRefreshAdmin,
+  onNavigateAdmin,
   selection,
   onUpdateSelection,
   inventorySetters,
@@ -187,15 +195,20 @@ export function PageRouter({
             <ActiveAdminView
               snapshot={clusterSnapshot}
               telemetry={telemetry}
+              telemetrySync={telemetrySync}
               csrfToken={session.csrf_token}
               onOpenDetail={onOpenDetail}
               onTriggerAdminOp={onTriggerAdminOp}
               onRefresh={onRefreshAdmin}
+              onNavigate={onNavigateAdmin}
             />
+          ) : adminSync.status === 'error' && adminSync.error ? (
+            <ErrorState error={adminSync.error} subject="the cluster snapshot" onRetry={onRefreshAdmin} />
           ) : (
             <Card>
-              <CardContent className="flex items-center justify-between p-6 text-xs text-muted">
-                <span>Loading cluster snapshot...</span>
+              <CardContent className="flex items-start gap-4 p-6">
+                <SkeletonLines lines={4} className="flex-1" />
+                {/* A first request can hang without failing; keep a manual refresh. */}
                 <Button variant="secondary" size="sm" onClick={onRefreshAdmin}>
                   <RefreshCw className="h-3.5 w-3.5" />
                   <span>Refresh</span>

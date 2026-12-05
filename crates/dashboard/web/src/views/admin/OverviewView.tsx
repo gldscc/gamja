@@ -3,6 +3,8 @@ import type { AdminViewsSharedProps } from '@/components/admin/types';
 import { StaleNotice } from '@/components/shared/state';
 import { useResource } from '@/hooks/useResource';
 import { getSnapshot } from '@/lib/api';
+import { ClusterHealthPanel } from './overview/ClusterHealthPanel';
+import { computeClusterHealth } from './overview/clusterHealth';
 import { OverviewChartsGrid } from './overview/OverviewChartsGrid';
 import { OverviewKpiGrid } from './overview/OverviewKpiGrid';
 import { computeOverviewMetrics } from './overview/overviewMetrics';
@@ -10,7 +12,10 @@ import { computeOverviewMetrics } from './overview/overviewMetrics';
 export function OverviewView({
   snapshot,
   telemetry,
+  telemetrySync,
   onOpenDetail,
+  onNavigate,
+  onRefresh,
 }: AdminViewsSharedProps) {
   const nodeSnap = useResource(() => getSnapshot(), [snapshot.captured_at_ms]);
 
@@ -19,8 +24,19 @@ export function OverviewView({
     [snapshot, telemetry, nodeSnap.data],
   );
 
+  const health = React.useMemo(() => computeClusterHealth(snapshot), [snapshot]);
+
   return (
     <div className="space-y-4">
+      <ClusterHealthPanel health={health} onOpenDetail={onOpenDetail} onNavigate={onNavigate} />
+      {telemetrySync.error && (
+        <StaleNotice
+          error={telemetrySync.error}
+          subject="Cluster telemetry"
+          updatedAt={telemetrySync.updatedAt}
+          onRetry={onRefresh}
+        />
+      )}
       {nodeSnap.error && (
         <StaleNotice
           error={nodeSnap.error}

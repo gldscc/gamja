@@ -1,3 +1,4 @@
+import type { SyncState } from '@/hooks/useConsolePolling';
 import type {
   AgentCardView,
   AutopilotStatus,
@@ -286,7 +287,8 @@ export const FULL_CLUSTER_SNAPSHOT: ClusterSnapshot = {
   committed_order: 1000,
   applied_order: 1000,
   leader_addr: '127.0.0.1:7001',
-  quorum_size: 3,
+  // Controller consensus quorum: majority of `controllers` (one controller → 1).
+  quorum_size: 1,
   ca_sha256_pin: 'abcdef1234567890abcdef1234567890',
   active_join_tokens: 1,
   issued_certs_count: 6,
@@ -557,3 +559,6 @@ export const NATIVE_ONLY_AUTOPILOT_STATUS: AutopilotStatus = {
     SAMPLE_PRESCRIPTIONS[1],
   ],
 };
+
+/** Sync state of a source that loaded successfully just now. */
+export const LIVE_SYNC: SyncState = { status: 'live', updatedAt: Date.now(), error: null };

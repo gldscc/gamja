@@ -9,8 +9,9 @@ export function LatencyHistogramSvg({
   p99Ms,
 }: {
   histogram: number[];
-  p50Ms: number;
-  p99Ms: number;
+  /** Percentile markers are drawn only when reported. */
+  p50Ms: number | null;
+  p99Ms: number | null;
 }) {
   const buckets = Array.from({ length: 64 }, (_, i) => histogram[i] ?? 0);
   const maxCount = Math.max(1, ...buckets);
@@ -23,8 +24,9 @@ export function LatencyHistogramSvg({
   const plotH = h - padT - padB;
   const barSlot = w / 64;
 
-  const p50X = msToBucketIndex(p50Ms) * barSlot + barSlot / 2;
-  const p99X = msToBucketIndex(p99Ms) * barSlot + barSlot / 2;
+  const p50X = p50Ms !== null ? msToBucketIndex(p50Ms) * barSlot + barSlot / 2 : null;
+  const p99Idx = p99Ms !== null ? msToBucketIndex(p99Ms) : null;
+  const p99X = p99Idx !== null ? p99Idx * barSlot + barSlot / 2 : null;
 
   return (
     <div className="space-y-2.5">
@@ -56,7 +58,7 @@ export function LatencyHistogramSvg({
           const x = idx * barSlot + 1;
           const y = padT + plotH - barH;
           const fillClass =
-            idx >= msToBucketIndex(p99Ms) && count > 0
+            p99Idx !== null && idx >= p99Idx && count > 0
               ? 'fill-danger'
               : count > 0
                 ? 'fill-ink'
@@ -85,7 +87,7 @@ export function LatencyHistogramSvg({
           );
         })}
 
-        {totalSamples > 0 && (
+        {totalSamples > 0 && p50X !== null && (
           <>
             <line
               x1={p50X}
@@ -103,7 +105,10 @@ export function LatencyHistogramSvg({
             >
               p50
             </text>
-
+          </>
+        )}
+        {totalSamples > 0 && p99X !== null && (
+          <>
             <line
               x1={p99X}
               y1={padT - 4}

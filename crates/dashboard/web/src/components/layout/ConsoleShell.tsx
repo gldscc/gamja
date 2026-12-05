@@ -2,9 +2,11 @@ import * as React from 'react';
 import { Menu, Search, Stethoscope } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
+import type { SyncState } from '@/hooks/useConsolePolling';
 import type { Locale, Session } from '@/lib/types';
 import type { AdminPage, NavPage, UserPage, WorkspaceKind } from './consoleNav';
 import { ConsoleSidebar } from './ConsoleSidebar';
+import { SyncIndicator } from './SyncIndicator';
 
 export type { AdminPage, NavPage, UserPage, WorkspaceKind };
 
@@ -20,6 +22,9 @@ export interface ConsoleShellProps {
   onSignOut: () => void;
   onOpenQuickOpen: () => void;
   onOpenDoctor?: () => void;
+  /** Freshness of polled admin data; shown in the header for the admin workspace. */
+  adminSync?: SyncState;
+  onRetrySync?: () => Promise<void> | void;
   children: React.ReactNode;
 }
 
@@ -35,6 +40,8 @@ export function ConsoleShell({
   onSignOut,
   onOpenQuickOpen,
   onOpenDoctor,
+  adminSync,
+  onRetrySync,
   children,
 }: ConsoleShellProps) {
   const [mobileOpen, setMobileOpen] = React.useState(false);
@@ -123,6 +130,9 @@ export function ConsoleShell({
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            {workspace === 'admin' && session.is_admin && adminSync && onRetrySync && (
+              <SyncIndicator sync={adminSync} onRetry={onRetrySync} />
+            )}
             <Button
               variant="secondary"
               size="sm"

@@ -14,8 +14,7 @@ import {
   FULL_CLUSTER_SNAPSHOT,
   FULL_TELEMETRY,
   SAMPLE_AGENT,
-  SAMPLE_TABLE,
-} from './fixtures';
+  SAMPLE_TABLE, LIVE_SYNC } from './fixtures';
 
 vi.mock('@/components/admin/adminApi', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/components/admin/adminApi')>();
@@ -140,6 +139,8 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
             }}
             onTriggerAdminOp={vi.fn()}
             onRefresh={vi.fn()}
+            telemetrySync={LIVE_SYNC}
+            onNavigate={vi.fn()}
           />
           <DetailSheet
             target={detailTarget}
@@ -155,12 +156,12 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
     const { container } = render(<OverviewWithDetail />);
 
     // 6 KPI cards
-    expect(screen.getByText('Physical / Logical Capacity')).toBeInTheDocument();
-    expect(screen.getByText('Cluster IOPS')).toBeInTheDocument();
-    expect(screen.getByText('Cluster Bandwidth')).toBeInTheDocument();
-    expect(screen.getByText('GJRPC01 p99 Latency')).toBeInTheDocument();
-    expect(screen.getByText('S3-FIFO Hit Rate')).toBeInTheDocument();
-    expect(screen.getByText('Vector / Table QPS')).toBeInTheDocument();
+    expect(screen.getByText('Capacity used')).toBeInTheDocument();
+    expect(screen.getByText('IOPS')).toBeInTheDocument();
+    expect(screen.getByText('Throughput', { selector: 'div' })).toBeInTheDocument();
+    expect(screen.getByText('p99 latency')).toBeInTheDocument();
+    expect(screen.getByText('Cache hit rate')).toBeInTheDocument();
+    expect(screen.getByText('Vector queries')).toBeInTheDocument();
 
     // Dual Line chart 15m -> 1h -> 6h switchable
     expect(screen.getByText(/12k ops\/s/)).toBeInTheDocument();
@@ -181,9 +182,9 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
     // Capacity waterfall, 3 donut rings & workload mix (check before opening modal DetailSheet)
     expect(screen.getByText('Data Reduction Pipeline')).toBeInTheDocument();
     expect(screen.getByText('LRC(12,2,2) Physical')).toBeInTheDocument();
-    expect(screen.getByRole('img', { name: 'Elastic Memory' })).toBeInTheDocument();
-    expect(screen.getByRole('img', { name: 'Delta Overlay' })).toBeInTheDocument();
-    expect(screen.getByRole('img', { name: 'Durability & Scrub' })).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: 'Memory used' })).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: 'Overlay pressure' })).toBeInTheDocument();
+    expect(screen.getByRole('img', { name: 'Scrub progress' })).toBeInTheDocument();
     expect(screen.getByRole('img', { name: 'Workload mix stacked bar' })).toBeInTheDocument();
 
     // Clicking a cell opens the 452px right DetailSheet
@@ -194,7 +195,7 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
     expect(within(dialog).getByText('Ask Pilot')).toBeInTheDocument();
   });
 
-  it('falls back to latest read_write_series point for Cluster Bandwidth when node throughput is 0', () => {
+  it('falls back to latest read_write_series point for Throughput when node throughput is 0', () => {
     const zeroNodeTelemetry = {
       ...FULL_TELEMETRY,
       total_bandwidth_bps: 0,
@@ -214,13 +215,15 @@ describe('OverviewView 3-band visuals & DetailSheet', () => {
           onOpenDetail={vi.fn()}
           onTriggerAdminOp={vi.fn()}
           onRefresh={vi.fn()}
+          telemetrySync={LIVE_SYNC}
+          onNavigate={vi.fn()}
         />
       </TooltipProvider>,
     );
 
     expect(screen.getByText('450 MB/s')).toBeInTheDocument();
-    expect(screen.getByText('300 MB/s R · 150 MB/s W')).toBeInTheDocument();
-    expect(screen.queryByText('0 B/s R · 0 B/s W')).toBeNull();
+    expect(screen.getByText('300 MB/s read · 150 MB/s write')).toBeInTheDocument();
+    expect(screen.queryByText('0 B/s read · 0 B/s write')).toBeNull();
   });
 });
 

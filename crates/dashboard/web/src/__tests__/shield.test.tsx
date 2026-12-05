@@ -5,7 +5,7 @@ import { ToastProvider } from '@/components/shared/ToastProvider';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import { SecurityView } from '@/views/admin/SecurityView';
-import { FULL_CLUSTER_SNAPSHOT } from './fixtures';
+import { FULL_CLUSTER_SNAPSHOT, LIVE_SYNC } from './fixtures';
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>();
@@ -135,6 +135,8 @@ describe('SecurityView Ransomware Shield & WORM Locks', () => {
             onOpenDetail={vi.fn()}
             onTriggerAdminOp={vi.fn()}
             onRefresh={vi.fn()}
+            telemetrySync={LIVE_SYNC}
+            onNavigate={vi.fn()}
           />
         </ToastProvider>
       </TooltipProvider>,

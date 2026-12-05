@@ -1,3 +1,5 @@
+import type { AdminPage } from '@/components/layout/consoleNav';
+import type { SyncState } from '@/hooks/useConsolePolling';
 import type { DetailTarget } from '@/components/shared/DetailSheet';
 import type {
   CapacityWaterfall,
@@ -31,10 +33,13 @@ export type {
 export interface AdminViewsSharedProps {
   snapshot: ClusterSnapshot;
   telemetry: ClusterTelemetrySummary | null;
+  /** Freshness of `telemetry`; on error the last good telemetry is kept as stale. */
+  telemetrySync: SyncState;
   csrfToken: string;
   onOpenDetail: (target: DetailTarget) => void;
   onTriggerAdminOp: (op: ConsoleAdminOp) => void;
   onRefresh: () => void;
+  onNavigate: (page: AdminPage) => void;
 }
 
 export type ExtendedTelemetrySummary = ClusterTelemetrySummary & Partial<OverviewTelemetryBands>;
