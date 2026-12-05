@@ -86,7 +86,7 @@ export function LoginView({
     : t('login.subtitle_local', undefined, locale);
 
   return (
-    <div className="grid min-h-screen bg-canvas text-ink lg:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
+    <div className="grid min-h-screen bg-canvas text-ink lg:grid-cols-[26rem_minmax(0,1fr)]">
       <LoginBrandPanel locale={locale} />
 
       <div className="login-backdrop flex min-h-screen flex-col items-center px-4">
