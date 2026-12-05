@@ -10,7 +10,7 @@ use super::{OverlayEntry, OverlayMap};
 ///
 /// Uses a two-tier sorted representation (`base` shared via `Arc` + amortized `delta` bounded by
 /// `max(base.len(), DELTA_COMPACT_LIMIT)` entries) with `Arc<[u8]>` keys and values so repeated
-/// single-key `put_overlay` calls amortize map cloning without copying payload bytes.
+/// single-key `put_kv` calls amortize map cloning without copying payload bytes.
 #[derive(Debug, Clone)]
 pub(crate) struct OverlaySnapshot {
     base: Arc<OverlayMap>,

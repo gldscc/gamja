@@ -136,6 +136,30 @@ pub(in crate::transaction) fn get_value(
     }
 }
 
+pub(in crate::transaction) fn get_value_with<R>(
+    tree: &Tree,
+    reader: &impl PageRead,
+    inner: &Inner,
+    key: &[u8],
+    visit: impl FnOnce(&[u8]) -> Result<R>,
+) -> Result<Option<R>> {
+    if key.len() > tree::MAX_KEY_BYTES {
+        return Err(Error::InvalidArgument("raw key exceeds tree limit".into()));
+    }
+    let budget = &inner.budget;
+    let mut _reserved = None;
+    tree.get_with_reserved(
+        reader,
+        key,
+        |length| {
+            let charged = value_charge(length, budget.limits().max_result_bytes)?;
+            _reserved = Some(inner.reserve(charged, Class::General)?);
+            Ok(())
+        },
+        visit,
+    )
+}
+
 fn value_charge(length: usize, limit: usize) -> Result<usize> {
     length
         .checked_add(ALLOCATION_OVERHEAD)

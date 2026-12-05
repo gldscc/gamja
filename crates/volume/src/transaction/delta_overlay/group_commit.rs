@@ -4,35 +4,35 @@
 // Paired with std::sync::Condvar + fail-closed poison fence for group commit.
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, atomic::Ordering};
 
-use super::OverlayOp;
+use super::KvOp;
 use crate::{
     Error, Limits, Result,
     transaction::{Inner, Store, fenced, lock_error, overlay_wal::MAX_WAL_FRAME_BODY},
 };
 
-pub(super) struct OwnedOverlayOp {
+pub(super) struct OwnedKvOp {
     pub(super) key: Arc<[u8]>,
     pub(super) value: Option<Arc<[u8]>>,
 }
 
-impl OwnedOverlayOp {
-    pub(super) fn from_op(op: OverlayOp<'_>) -> Self {
+impl OwnedKvOp {
+    pub(super) fn from_op(op: KvOp<'_>) -> Self {
         match op {
-            OverlayOp::Put(key, value) => Self {
+            KvOp::Put(key, value) => Self {
                 key: Arc::from(key),
                 value: Some(Arc::from(value)),
             },
-            OverlayOp::Delete(key) => Self {
+            KvOp::Delete(key) => Self {
                 key: Arc::from(key),
                 value: None,
             },
         }
     }
 
-    pub(super) fn as_op(&self) -> OverlayOp<'_> {
+    pub(super) fn as_op(&self) -> KvOp<'_> {
         match &self.value {
-            Some(value) => OverlayOp::Put(&self.key, value),
-            None => OverlayOp::Delete(&self.key),
+            Some(value) => KvOp::Put(&self.key, value),
+            None => KvOp::Delete(&self.key),
         }
     }
 }
@@ -70,7 +70,7 @@ impl EpochSignal {
 }
 
 struct PendingBatch {
-    ops: Vec<OwnedOverlayOp>,
+    ops: Vec<OwnedKvOp>,
 }
 
 struct GroupQueue {
@@ -81,7 +81,7 @@ struct GroupQueue {
     pending_signal: Arc<EpochSignal>,
 }
 
-/// Leaf-locked group commit queue that coalesces concurrent `OverlayOp` writers into
+/// Leaf-locked group commit queue that coalesces concurrent `KvOp` writers into
 /// a single contiguous `OverlayWal` frame and single durable `sync_data` per epoch.
 pub(super) struct GroupCommitter {
     #[allow(clippy::disallowed_types)]
@@ -120,7 +120,7 @@ impl GroupCommitter {
     pub(super) fn submit(
         &self,
         store: &Store,
-        ops: &[OverlayOp<'_>],
+        ops: &[KvOp<'_>],
         added_bytes: usize,
         wal_bytes: usize,
     ) -> Result<()> {
@@ -144,8 +144,7 @@ impl GroupCommitter {
         }
         drop(queue);
 
-        let owned_ops: Vec<OwnedOverlayOp> =
-            ops.iter().copied().map(OwnedOverlayOp::from_op).collect();
+        let owned_ops: Vec<OwnedKvOp> = ops.iter().copied().map(OwnedKvOp::from_op).collect();
         let mut queue = self.lock_queue(&store.inner)?;
         while !queue.pending.is_empty()
             && (queue.pending_wal_bytes.saturating_add(wal_bytes) > MAX_WAL_FRAME_BODY

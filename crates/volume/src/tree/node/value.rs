@@ -177,7 +177,7 @@ impl<T: AsRef<[u8]>> ValueData<T> {
     }
 }
 
-fn read_packed<R: PageRead + ?Sized>(
+pub(in crate::tree) fn read_packed<R: PageRead + ?Sized>(
     reader: &R,
     page: Address,
     digest: &[u8; 32],

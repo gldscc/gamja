@@ -30,10 +30,10 @@ pub use budget::{BudgetTelemetry, Limits, MIN_AUTO_MEMORY_BYTES, SystemMemory};
 pub use device::{OnlineReclaimStats, SegmentRef};
 pub use model::{Error, Result};
 pub use transaction::{
-    CacheTelemetry, DEFAULT_HIGH_PRESSURE_PIN_TTL, DEFAULT_SNAPSHOT_PIN_TTL, Export,
-    HIGH_PRESSURE_DISK_USAGE_PCT, Maintenance, MemoryTelemetry, NodeJournalAdmission,
-    OverlayFlushStats, OverlayOp, Row, Scan, Snapshot, SnapshotPinPolicy, Store, Transaction,
-    Value,
+    CacheTelemetry, DEFAULT_HIGH_PRESSURE_PIN_TTL, DEFAULT_KV_COMMIT_TIMEOUT,
+    DEFAULT_SNAPSHOT_PIN_TTL, Export, HIGH_PRESSURE_DISK_USAGE_PCT, KvOp, Maintenance,
+    MemoryTelemetry, NodeJournalAdmission, OverlayFlushStats, Row, Scan, Snapshot,
+    SnapshotPinPolicy, Store, Transaction, Value,
 };
 pub const PAGE_BYTES: usize = 4096;
 pub const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;

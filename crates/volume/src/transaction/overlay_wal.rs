@@ -12,7 +12,7 @@ use model::binary::{
     read_bytes, read_u32_le, read_u64_le,
 };
 
-use super::delta_overlay::OverlayOp;
+use super::delta_overlay::KvOp;
 use crate::{
     Error, PAGE_BYTES, Result,
     device::{AlignedBuf, AlignedPage, IoFile, direct_io},
@@ -26,14 +26,14 @@ const FRAME_HEADER_BYTES: usize = 60;
 pub(super) const MAX_WAL_FRAME_BODY: usize = 64 * 1024 * 1024;
 const RETAINED_BUF_LIMIT: usize = 256 * 1024;
 
-pub(super) fn wal_op_bytes(op: OverlayOp<'_>) -> Option<usize> {
+pub(super) fn wal_op_bytes(op: KvOp<'_>) -> Option<usize> {
     match op {
-        OverlayOp::Put(key, value) => 1usize
+        KvOp::Put(key, value) => 1usize
             .checked_add(4)?
             .checked_add(key.len())?
             .checked_add(4)?
             .checked_add(value.len()),
-        OverlayOp::Delete(key) => 1usize.checked_add(4)?.checked_add(key.len()),
+        KvOp::Delete(key) => 1usize.checked_add(4)?.checked_add(key.len()),
     }
 }
 
@@ -236,12 +236,12 @@ impl OverlayWal {
         Ok(buf)
     }
 
-    pub(super) fn append_batch(&mut self, ops: &[OverlayOp<'_>]) -> Result<()> {
+    pub(super) fn append_batch(&mut self, ops: &[KvOp<'_>]) -> Result<()> {
         let mut body_len = 0usize;
         for &op in ops {
             let op_bytes = match op {
-                OverlayOp::Put(key, value) => 1 + 4 + key.len() + 4 + value.len(),
-                OverlayOp::Delete(key) => 1 + 4 + key.len(),
+                KvOp::Put(key, value) => 1 + 4 + key.len() + 4 + value.len(),
+                KvOp::Delete(key) => 1 + 4 + key.len(),
             };
             body_len = body_len
                 .checked_add(op_bytes)
@@ -282,7 +282,7 @@ impl OverlayWal {
             let mut pos = FRAME_HEADER_BYTES;
             for &op in ops {
                 match op {
-                    OverlayOp::Put(key, value) => {
+                    KvOp::Put(key, value) => {
                         let key_len = checked_u32_len(key.len(), "overlay_wal_key")?;
                         let val_len = checked_u32_len(value.len(), "overlay_wal_value")?;
                         frame[pos] = 1;
@@ -296,7 +296,7 @@ impl OverlayWal {
                         frame[pos..pos + value.len()].copy_from_slice(value);
                         pos += value.len();
                     }
-                    OverlayOp::Delete(key) => {
+                    KvOp::Delete(key) => {
                         let key_len = checked_u32_len(key.len(), "overlay_wal_key")?;
                         frame[pos] = 0;
                         pos += 1;
@@ -487,6 +487,7 @@ mod tests {
     use crate::{
         Limits, Store,
         test_support::{create_store, open_store},
+        transaction::delta_overlay::DEFAULT_KV_COMMIT_TIMEOUT,
     };
     use std::fs;
 
@@ -495,8 +496,11 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let limits = Limits::default();
         let store = create_store(dir.path(), "wal-unit.img", 32 << 20, limits.clone());
-        store.apply_overlay_batch(&[OverlayOp::Put(b"k1", b"v1"), OverlayOp::Put(b"k2", b"v2")])?;
-        store.put_overlay(b"k3", b"v3")?;
+        store.commit_kv_ops(
+            &[KvOp::Put(b"k1", b"v1"), KvOp::Put(b"k2", b"v2")],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )?;
+        store.put_kv(b"k3", b"v3")?;
         let wal_path = store.overlay_wal_path()?;
         drop(store);
 
@@ -576,13 +580,16 @@ mod tests {
                         let key = format!("gc/{tid:02}/{step:03}");
                         if step % 5 == 4 {
                             let victim = format!("gc/{tid:02}/{:03}", step - 1);
-                            s.apply_overlay_batch(&[
-                                OverlayOp::Put(key.as_bytes(), b"live"),
-                                OverlayOp::Delete(victim.as_bytes()),
-                            ])
+                            s.commit_kv_ops(
+                                &[
+                                    KvOp::Put(key.as_bytes(), b"live"),
+                                    KvOp::Delete(victim.as_bytes()),
+                                ],
+                                DEFAULT_KV_COMMIT_TIMEOUT,
+                            )
                             .unwrap();
                         } else {
-                            s.put_overlay(
+                            s.put_kv(
                                 key.as_bytes(),
                                 &vec![(tid * 13 + step) as u8; 128 + (step % 3) * 2048],
                             )
@@ -626,7 +633,7 @@ mod tests {
                 let (s, b) = (reopened.clone(), barrier2.clone());
                 std::thread::spawn(move || {
                     b.wait();
-                    s.put_overlay(format!("gc2/{tid:02}").as_bytes(), b"epoch2-ok")
+                    s.put_kv(format!("gc2/{tid:02}").as_bytes(), b"epoch2-ok")
                         .unwrap();
                 })
             })

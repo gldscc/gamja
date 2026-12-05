@@ -45,6 +45,16 @@ impl Metrics {
         }
     }
     pub(crate) fn observe(&self, write: bool, bytes: u64, elapsed: Duration, failed: bool) {
+        self.observe_optional(write, bytes, Some(elapsed), failed);
+    }
+
+    pub(crate) fn observe_optional(
+        &self,
+        write: bool,
+        bytes: u64,
+        elapsed: Option<Duration>,
+        failed: bool,
+    ) {
         let (count, transfer) = if write {
             (&self.writes, &self.write_bytes)
         } else {
@@ -55,9 +65,11 @@ impl Metrics {
         if failed {
             self.errors.inc();
         }
-        let nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
-        let bucket = (64 - nanos.saturating_sub(1).leading_zeros() as usize).min(63);
-        self.latency[bucket].fetch_add(1, Ordering::Relaxed);
+        if let Some(elapsed) = elapsed {
+            let nanos = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+            let bucket = (64 - nanos.saturating_sub(1).leading_zeros() as usize).min(63);
+            self.latency[bucket].fetch_add(1, Ordering::Relaxed);
+        }
     }
     pub fn counters(&self) -> Counters {
         Counters {

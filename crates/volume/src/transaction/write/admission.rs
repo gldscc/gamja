@@ -26,6 +26,11 @@ impl Store {
         self.begin_write_direct()
     }
 
+    /// Waits for bounded writer admission on the physical CoW `Transaction` path.
+    ///
+    /// Pure KV mutations MUST use [`Store::commit_kv_ops`], reserving `begin_write_wait` /
+    /// [`Store::transaction_wait`] for physical extent appends (`append_bytes`), DDL, and atomic
+    /// read-modify-write CoW transactions.
     pub fn begin_write_wait(&self, timeout: Duration) -> Result<Transaction<'_>> {
         self.flush_delta_overlay_if_pending(false)?;
         self.begin_write_wait_direct(timeout)
@@ -242,6 +247,10 @@ impl Store {
 
     /// Waits for bounded writer admission, then runs the callback exactly once.
     /// Commit errors, including uncertain publication, are never retried.
+    ///
+    /// Pure KV mutations MUST use [`Store::commit_kv_ops`], reserving `transaction_wait` for
+    /// physical extent appends (`append_bytes`), DDL, and atomic read-modify-write CoW
+    /// transactions.
     pub fn transaction_wait<T>(
         &self,
         timeout: Duration,
