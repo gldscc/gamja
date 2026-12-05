@@ -3,6 +3,7 @@ import { KeyValueRow } from '@/components/shared/KeyValueRow';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { utcTimestamp } from '@/lib/format';
 import type { Session } from '@/lib/types';
+import { t } from '@/lib/i18n';
 
 export interface IdentityAndRbacCardsProps {
   session: Session;
@@ -12,26 +13,36 @@ export function IdentityAndRbacCards({ session }: IdentityAndRbacCardsProps) {
   const vr = session.viewer_range;
   const roles =
     session.role ||
-    (vr?.roles?.length ? vr.roles.join(', ') : session.is_admin ? 'Admin' : 'User');
+    (vr?.roles?.length
+      ? vr.roles.join(', ')
+      : session.is_admin
+        ? t('credentials.role_admin')
+        : t('credentials.role_user'));
   const groups = vr?.groups?.length ? vr.groups.join(', ') : '-';
   const directoryState = vr?.scim_managed
     ? vr.scim_active
-      ? 'SCIM Active'
-      : 'SCIM Suspended'
-    : 'Direct / Local';
+      ? t('credentials.scim_active')
+      : t('credentials.scim_suspended')
+    : t('credentials.direct_local');
 
   const bucketsScope = vr?.spaces?.buckets
-    ? `${vr.spaces.buckets.count} (${vr.spaces.buckets.accessible ? 'accessible' : 'none'})`
+    ? t('credentials.scope_count', {
+        count: vr.spaces.buckets.count,
+        state: vr.spaces.buckets.accessible ? t('credentials.accessible') : t('credentials.none'),
+      })
     : '-';
   const filesScope = vr?.spaces?.files
-    ? `${vr.spaces.files.count} (${vr.spaces.files.accessible ? 'accessible' : 'none'})`
+    ? t('credentials.scope_count', {
+        count: vr.spaces.files.count,
+        state: vr.spaces.files.accessible ? t('credentials.accessible') : t('credentials.none'),
+      })
     : '-';
   const registryScope = vr?.spaces?.registry
     ? vr.spaces.registry.accessible
       ? vr.spaces.registry.can_push
-        ? 'pull & push'
-        : 'pull only'
-      : 'none'
+        ? t('credentials.pull_push')
+        : t('credentials.pull_only')
+      : t('credentials.none')
     : '-';
 
   return (
@@ -40,12 +51,12 @@ export function IdentityAndRbacCards({ session }: IdentityAndRbacCardsProps) {
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
             <UserCheck className="h-4 w-4 text-muted" />
-            <span>Principal Identity</span>
+            <span>{t('credentials.principal_identity')}</span>
           </CardTitle>
         </CardHeader>
         <CardContent className="py-2">
           <KeyValueRow
-            label="Principal ID"
+            label={t('credentials.principal_id')}
             value={session.principal || '-'}
             mono
             valueClassName="font-semibold"
@@ -53,33 +64,33 @@ export function IdentityAndRbacCards({ session }: IdentityAndRbacCardsProps) {
           />
           {vr?.display_name && (
             <KeyValueRow
-              label="Display Name"
+              label={t('credentials.display_name')}
               value={vr.display_name}
               className="items-center py-2.5"
             />
           )}
           {vr?.email && (
             <KeyValueRow
-              label="Email"
+              label={t('credentials.email')}
               value={vr.email}
               mono
               className="items-center py-2.5"
             />
           )}
           <KeyValueRow
-            label="Provider"
+            label={t('credentials.provider')}
             value={vr?.provider || session.provider || 'local'}
             mono
             valueClassName="uppercase"
             className="items-center py-2.5"
           />
           <KeyValueRow
-            label="Directory"
+            label={t('credentials.directory')}
             value={directoryState}
             className="items-center py-2.5"
           />
           <KeyValueRow
-            label="Session Expires"
+            label={t('credentials.session_expires')}
             value={utcTimestamp(session.expires_at * 1000)}
             mono
             className="items-center py-2.5"
@@ -91,33 +102,33 @@ export function IdentityAndRbacCards({ session }: IdentityAndRbacCardsProps) {
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
             <Shield className="h-4 w-4 text-muted" />
-            <span>RBAC Scopes & Permissions</span>
+            <span>{t('credentials.rbac_scopes')}</span>
           </CardTitle>
         </CardHeader>
         <CardContent className="py-2">
           <KeyValueRow
-            label="Access Level"
+            label={t('credentials.access_level')}
             value={vr?.access_level || (session.is_admin ? 'full_admin' : 'user')}
             mono
             valueClassName="font-semibold"
             className="items-center py-2.5"
           />
-          <KeyValueRow label="Roles" value={roles} mono className="items-center py-2.5" />
-          <KeyValueRow label="Groups" value={groups} mono className="items-center py-2.5" />
+          <KeyValueRow label={t('credentials.roles')} value={roles} mono className="items-center py-2.5" />
+          <KeyValueRow label={t('credentials.groups')} value={groups} mono className="items-center py-2.5" />
           <KeyValueRow
-            label="Buckets Scope"
+            label={t('credentials.buckets_scope')}
             value={bucketsScope}
             mono
             className="items-center py-2.5"
           />
           <KeyValueRow
-            label="File Shares Scope"
+            label={t('credentials.shares_scope')}
             value={filesScope}
             mono
             className="items-center py-2.5"
           />
           <KeyValueRow
-            label="Registry Scope"
+            label={t('credentials.registry_scope')}
             value={registryScope}
             mono
             className="items-center py-2.5"

@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import * as React from 'react';
 import { parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
 import { useToast } from '@/components/shared/notifications';
@@ -61,12 +62,14 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
           },
           csrfToken,
         );
-        toast(`Created branch ${input.branchId.trim()}`, 'success');
+        toast(t('branches.toast_admin_created', { id: input.branchId.trim() }), 'success');
         await loadBranches();
         return true;
       } catch (err) {
         toast(
-          err instanceof ApiError ? `Branch create failed (${err.status})` : 'Branch create failed',
+          err instanceof ApiError
+            ? t('branches.toast_admin_create_failed_status', { status: err.status })
+            : t('branches.toast_admin_create_failed'),
           'error',
         );
         return false;
@@ -84,7 +87,12 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
         () => diffAdminBranches({ source_branch: source, target_branch: target }, csrfToken),
         (res) => setDiffEntries(res.entries ?? []),
         (err) => {
-          toast(err instanceof ApiError ? `Diff failed (${err.status})` : 'Diff failed', 'error');
+          toast(
+            err instanceof ApiError
+              ? t('branches.toast_diff_failed_status', { status: err.status })
+              : t('branches.toast_diff_failed'),
+            'error',
+          );
           setDiffEntries([]);
         },
         () => setDiffLoading(false),
@@ -106,11 +114,19 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
           },
           csrfToken,
         );
-        toast(`Merged ${report.source_branch} into ${report.target_branch}`, 'success');
+        toast(
+          t('branches.toast_merged', { source: report.source_branch, target: report.target_branch }),
+          'success',
+        );
         await loadBranches();
         return true;
       } catch (err) {
-        toast(err instanceof ApiError ? `Merge failed (${err.status})` : 'Merge failed', 'error');
+        toast(
+          err instanceof ApiError
+            ? t('branches.toast_merge_failed_status', { status: err.status })
+            : t('branches.toast_merge_failed'),
+          'error',
+        );
         return false;
       } finally {
         setBusy(false);
@@ -125,11 +141,16 @@ export function useAdminBranches(csrfToken: string, refreshSignal = 0) {
       setBusy(true);
       try {
         await deleteAdminBranch(branchId, csrfToken);
-        toast(`Deleted branch ${branchId}`, 'success');
+        toast(t('branches.toast_deleted', { id: branchId }), 'success');
         await loadBranches();
         return true;
       } catch (err) {
-        toast(err instanceof ApiError ? `Delete failed (${err.status})` : 'Delete failed', 'error');
+        toast(
+          err instanceof ApiError
+            ? t('common.delete_failed_status', { status: err.status })
+            : t('common.delete_failed'),
+          'error',
+        );
         return false;
       } finally {
         setBusy(false);

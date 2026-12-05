@@ -11,6 +11,7 @@ import {
   upsertUserWebhook,
 } from '@/lib/api';
 import type { HookConfig, HookDlqEntry, HookPreset } from '@/lib/types';
+import { t } from '@/lib/i18n';
 
 export interface CreateUserWebhookInput {
   id: string;
@@ -42,7 +43,7 @@ export function useUserWebhooks(csrfToken: string) {
         if (hooksRes.status === 'fulfilled') {
           setHooks(hooksRes.value.hooks ?? []);
         } else if (!(hooksRes.reason instanceof ApiError && hooksRes.reason.status === 404)) {
-          toast('Failed to load webhooks.', 'error');
+          toast(t('webhooks.load_failed'), 'error');
         }
         if (dlqRes.status === 'fulfilled') {
           setDlq(dlqRes.value.entries ?? []);
@@ -83,12 +84,14 @@ export function useUserWebhooks(csrfToken: string) {
           },
           csrfToken,
         );
-        toast(`Saved webhook ${input.name.trim()}.`, 'success');
+        toast(t('webhooks.saved', { name: input.name.trim() }), 'success');
         await loadAll();
         return true;
       } catch (err) {
         toast(
-          err instanceof ApiError ? `Save failed (${err.status}).` : 'Failed to save webhook.',
+          err instanceof ApiError
+            ? t('webhooks.save_failed_status', { status: err.status })
+            : t('webhooks.save_failed'),
           'error',
         );
         return false;
@@ -116,9 +119,17 @@ export function useUserWebhooks(csrfToken: string) {
           csrfToken,
         );
         setHooks((prev) => prev.map((h) => (h.id === hook.id ? { ...h, enabled: nextEnabled } : h)));
-        toast(`${nextEnabled ? 'Enabled' : 'Disabled'} ${hook.name}.`, 'success');
+        toast(
+          t(nextEnabled ? 'webhooks.toggled_on' : 'webhooks.toggled_off', { name: hook.name }),
+          'success',
+        );
       } catch (err) {
-        toast(err instanceof ApiError ? `Update failed (${err.status}).` : 'Update failed.', 'error');
+        toast(
+          err instanceof ApiError
+            ? t('webhooks.update_failed_status', { status: err.status })
+            : t('webhooks.update_failed'),
+          'error',
+        );
       } finally {
         setBusyHookId(null);
       }
@@ -132,12 +143,19 @@ export function useUserWebhooks(csrfToken: string) {
       try {
         const res = await testUserWebhook(hook.id, csrfToken);
         toast(
-          res.ok ? `Delivered test event to ${hook.name}.` : `Test queued/failed for ${hook.name}.`,
+          res.ok
+            ? t('webhooks.test_delivered', { name: hook.name })
+            : t('webhooks.test_queued', { name: hook.name }),
           res.ok ? 'success' : 'warning',
         );
         await loadAll();
       } catch (err) {
-        toast(err instanceof ApiError ? `Test failed (${err.status}).` : 'Test failed.', 'error');
+        toast(
+          err instanceof ApiError
+            ? t('webhooks.test_failed_status', { status: err.status })
+            : t('webhooks.test_failed'),
+          'error',
+        );
       } finally {
         setBusyHookId(null);
       }
@@ -150,10 +168,15 @@ export function useUserWebhooks(csrfToken: string) {
       setBusyHookId(hook.id);
       try {
         await deleteUserWebhook(hook.id, csrfToken);
-        toast(`Deleted ${hook.name}.`, 'success');
+        toast(t('webhooks.deleted', { name: hook.name }), 'success');
         await loadAll();
       } catch (err) {
-        toast(err instanceof ApiError ? `Delete failed (${err.status}).` : 'Delete failed.', 'error');
+        toast(
+          err instanceof ApiError
+            ? t('webhooks.delete_failed_status', { status: err.status })
+            : t('webhooks.delete_failed'),
+          'error',
+        );
       } finally {
         setBusyHookId(null);
       }
@@ -166,10 +189,15 @@ export function useUserWebhooks(csrfToken: string) {
       setBusyDlqId(entryId);
       try {
         await replayUserWebhookDlq(entryId, csrfToken);
-        toast(`Replayed DLQ entry ${entryId}.`, 'success');
+        toast(t('webhooks.replayed', { id: entryId }), 'success');
         await loadAll();
       } catch (err) {
-        toast(err instanceof ApiError ? `Replay failed (${err.status}).` : 'Replay failed.', 'error');
+        toast(
+          err instanceof ApiError
+            ? t('webhooks.replay_failed_status', { status: err.status })
+            : t('webhooks.replay_failed'),
+          'error',
+        );
       } finally {
         setBusyDlqId(null);
       }
@@ -191,7 +219,7 @@ export function useUserWebhooks(csrfToken: string) {
       }
     }
     toast(
-      `Replay finished: ${okCount} succeeded, ${errCount} failed.`,
+      t('webhooks.replay_finished', { ok: okCount, failed: errCount }),
       errCount > 0 ? 'warning' : 'success',
     );
     await loadAll();

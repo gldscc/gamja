@@ -54,8 +54,8 @@ export function VolumeSnapshotDialogs({
       <Dialog open={createOpen} onOpenChange={onCreateOpenChange}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Create COW Snapshot</DialogTitle>
-            <DialogDescription>Volume: {volumeId}</DialogDescription>
+            <DialogTitle>{t('volumes.create_snapshot', undefined, locale)}</DialogTitle>
+            <DialogDescription>{t('volumes.snapshot_volume', { id: volumeId }, locale)}</DialogDescription>
           </DialogHeader>
           <form onSubmit={onCreateSubmit} className="space-y-3">
             <Input
@@ -85,9 +85,13 @@ export function VolumeSnapshotDialogs({
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Restore COW snapshot</AlertDialogTitle>
+            <AlertDialogTitle>{t('volumes.restore_title', undefined, locale)}</AlertDialogTitle>
             <AlertDialogDescription>
-              Restore volume {volumeId} to snapshot {restoreTarget?.snap_id}?
+              {t(
+                'volumes.restore_confirm',
+                { volume: volumeId, snap: restoreTarget?.snap_id ?? '' },
+                locale,
+              )}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import * as React from 'react';
 import { saveBackupSchedule } from '@/components/admin/adminApi';
 import { useToast } from '@/components/shared/notifications';
@@ -51,14 +52,16 @@ export function ScheduleCreateSheet({
         },
         csrfToken,
       );
-      toast(`Saved schedule ${schedId.trim()}`, 'success');
+      toast(t('schedules.toast_saved', { id: schedId.trim() }), 'success');
       onOpenChange(false);
       setSchedId('');
       setSchedDataset('');
       await onSaved();
     } catch (err) {
       toast(
-        err instanceof ApiError ? `Save failed (${err.status})` : 'Failed to save schedule',
+        err instanceof ApiError
+          ? t('common.save_failed_status', { status: err.status })
+          : t('schedules.toast_save_failed'),
         'error',
       );
     } finally {
@@ -70,13 +73,13 @@ export function ScheduleCreateSheet({
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="right" size="master-detail">
         <SheetHeader>
-          <SheetTitle>Add Snapshot Schedule</SheetTitle>
-          <SheetDescription>Configure automated dataset snapshots and retention TTL.</SheetDescription>
+          <SheetTitle>{t('schedules.add_title')}</SheetTitle>
+          <SheetDescription>{t('schedules.add_desc')}</SheetDescription>
         </SheetHeader>
         <form onSubmit={handleSubmit} className="flex flex-1 flex-col overflow-hidden">
           <SheetBody className="space-y-4">
             <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-ink">Schedule ID</label>
+              <label className="block text-xs font-medium text-ink">{t('schedules.schedule_id')}</label>
               <Input
                 required
                 value={schedId}
@@ -86,7 +89,7 @@ export function ScheduleCreateSheet({
               />
             </div>
             <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-ink">Dataset</label>
+              <label className="block text-xs font-medium text-ink">{t('schedules.dataset')}</label>
               <Input
                 required
                 value={schedDataset}
@@ -97,7 +100,7 @@ export function ScheduleCreateSheet({
             </div>
             <div className="grid grid-cols-3 gap-3">
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-ink">Interval (s)</label>
+                <label className="block text-xs font-medium text-ink">{t('schedules.interval_s')}</label>
                 <Input
                   type="number"
                   min={60}
@@ -107,7 +110,7 @@ export function ScheduleCreateSheet({
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-ink">Keep Last</label>
+                <label className="block text-xs font-medium text-ink">{t('schedules.keep_last')}</label>
                 <Input
                   type="number"
                   min={1}
@@ -117,7 +120,7 @@ export function ScheduleCreateSheet({
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-ink">Max Age (s)</label>
+                <label className="block text-xs font-medium text-ink">{t('schedules.max_age_s')}</label>
                 <Input
                   type="number"
                   min={60}
@@ -130,10 +133,10 @@ export function ScheduleCreateSheet({
           </SheetBody>
           <SheetFooter>
             <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
-              Cancel
+              {t('op.cancel')}
             </Button>
             <Button type="submit" variant="primary" loading={busy}>
-              Save Schedule
+              {t('schedules.save')}
             </Button>
           </SheetFooter>
         </form>

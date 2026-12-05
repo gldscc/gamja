@@ -112,12 +112,12 @@ export function ObjectBrowserPanel({
             <Input
               value={prefixInput}
               onChange={(e) => onPrefixInputChange(e.target.value)}
-              placeholder="Filter by key prefix..."
-              aria-label="Key prefix"
+              placeholder={t('buckets.prefix_placeholder', undefined, locale)}
+              aria-label={t('buckets.prefix_aria', undefined, locale)}
               className="w-56 font-code text-xs"
             />
             <Button type="submit" variant="secondary" size="sm" icon={Search}>
-              Search
+              {t('user.search', undefined, locale)}
             </Button>
           </form>
         </CardHeader>
@@ -125,10 +125,10 @@ export function ObjectBrowserPanel({
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Name</TableHead>
-              <TableHead>Size</TableHead>
-              <TableHead>Modified (UTC)</TableHead>
-              <TableHead className="text-right">Actions</TableHead>
+              <TableHead>{t('user.col_name', undefined, locale)}</TableHead>
+              <TableHead>{t('user.col_size', undefined, locale)}</TableHead>
+              <TableHead>{t('user.col_modified_utc', undefined, locale)}</TableHead>
+              <TableHead className="text-right">{t('detail.actions', undefined, locale)}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -151,7 +151,7 @@ export function ObjectBrowserPanel({
           pageSize={objectPageSize}
           onPageChange={onObjectPageChange}
           onPageSizeChange={setObjectPageSize}
-          ariaLabel="Objects pagination"
+          ariaLabel={t('buckets.objects_pagination', undefined, locale)}
         />
       </Card>
 
@@ -164,17 +164,17 @@ export function ObjectBrowserPanel({
       {s3Endpoint && (
         <Card>
           <CardHeader>
-            <CardTitle>S3 CLI Connection</CardTitle>
+            <CardTitle>{t('buckets.s3_cli', undefined, locale)}</CardTitle>
             <Button
               variant="secondary"
               size="sm"
               onClick={() => {
                 const cmd = `aws --endpoint-url '${s3Endpoint}' s3 ls 's3://${selectedBucket}/'`;
-                void copy(cmd, { onSuccess: () => toast('Copied AWS CLI command.') });
+                void copy(cmd, { onSuccess: () => toast(t('buckets.cli_copied', undefined, locale)) });
               }}
               icon={Copy}
             >
-              Copy
+              {t('user.copy', undefined, locale)}
             </Button>
           </CardHeader>
           <CardContent>

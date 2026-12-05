@@ -15,6 +15,7 @@ import type {
   RegistryQueryResponse,
   UserUsageResponse,
 } from '@/lib/types';
+import { t } from '@/lib/i18n';
 
 export function useRegistryState({
   csrfToken,
@@ -92,9 +93,9 @@ export function useRegistryState({
         (res) => setRepoImagesData(res),
         (err) => {
           if (err instanceof ApiError && err.status === 404) {
-            toast(`Repository ${repo} not found.`, 'error');
+            toast(t('registry.repo_not_found', { name: repo }), 'error');
           } else {
-            toast('Failed to load repository images.', 'error');
+            toast(t('registry.images_load_failed'), 'error');
           }
           setRepoImagesData(null);
         },
@@ -111,7 +112,7 @@ export function useRegistryState({
         () => getRegistry({ repository: repo, reference }, { csrf: csrfToken }),
         (res) => setManifestData(res),
         () => {
-          toast('Failed to load manifest details.', 'error');
+          toast(t('registry.manifest_load_failed'), 'error');
           setManifestData(null);
         },
         () => setLoadingImages(false),
@@ -154,10 +155,10 @@ export function useRegistryState({
       await createUserRepository(trimmed, csrfToken);
       setCreateRepoOpen(false);
       setNewRepoName('');
-      toast(`Repository ${trimmed} created.`, 'success');
+      toast(t('registry.repo_created', { name: trimmed }), 'success');
       await loadRepos(prefixInput);
     } catch {
-      toast('Failed to create repository.', 'error');
+      toast(t('registry.repo_create_failed'), 'error');
     } finally {
       setBusy(false);
     }
@@ -176,14 +177,14 @@ export function useRegistryState({
         },
         csrfToken,
       );
-      toast(`Deleted ${deleteTarget.reference}.`, 'success');
+      toast(t('registry.ref_deleted', { ref: deleteTarget.reference }), 'success');
       setDeleteTarget(null);
       if (selectedRef) {
         setSelectedRef(null);
       }
       await loadRepoImages(selectedRepo, mode);
     } catch {
-      toast('Failed to delete image reference.', 'error');
+      toast(t('registry.ref_delete_failed'), 'error');
     } finally {
       setBusy(false);
     }

@@ -15,6 +15,7 @@ import {
   type PayloadOpKind,
   type VectorMode,
 } from './tableUtils';
+import { t } from '@/lib/i18n';
 
 export interface UseVectorHybridWorkbenchParams {
   activeTable: TableOverviewView;
@@ -46,10 +47,10 @@ export function useVectorHybridWorkbench({
   const vecAction = useAsyncAction({
     mapError: (err) =>
       err instanceof ApiError
-        ? `Search failed (${err.status})`
+        ? t('tables.search_failed_status', { status: err.status })
         : err instanceof Error
           ? err.message
-          : 'Search failed',
+          : t('tables.search_failed'),
   });
   const { reset: resetVecAction } = vecAction;
   const [vecResult, setVecResult] = React.useState<
@@ -77,7 +78,7 @@ export function useVectorHybridWorkbench({
       if (vecMode === 'colbert_maxsim') {
         const parsedMulti = parseMultiVectorInput(
           mvRaw,
-          'Multi-vector query must be a non-empty JSON array.',
+          t('tables.mv_query_invalid'),
         );
         return userMultiVecSearchTable(
           activeTable.name,

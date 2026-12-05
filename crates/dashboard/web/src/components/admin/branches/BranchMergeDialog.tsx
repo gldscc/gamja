@@ -49,12 +49,12 @@ export function BranchMergeDialog({
           <DialogTitle>
             {t('branches.merge')}: {source?.branch_id}
           </DialogTitle>
-          <DialogDescription>Atomically merge overlay deltas into target branch.</DialogDescription>
+          <DialogDescription>{t('branches.merge_desc')}</DialogDescription>
         </DialogHeader>
         <form onSubmit={onSubmit} className="space-y-3">
           <FormField label={t('branches.target')} className="space-y-1">
             <Select value={target} onValueChange={onTargetChange}>
-              <SelectTrigger aria-label="Merge target branch">
+              <SelectTrigger aria-label={t('branches.merge_target')}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -72,7 +72,7 @@ export function BranchMergeDialog({
 
           <FormField label={t('branches.strategy')} className="space-y-1">
             <Select value={strategy} onValueChange={(v) => onStrategyChange(v as MergeStrategy)}>
-              <SelectTrigger aria-label="Merge strategy">
+              <SelectTrigger aria-label={t('branches.strategy')}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>

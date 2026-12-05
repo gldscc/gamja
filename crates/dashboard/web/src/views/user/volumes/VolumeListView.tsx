@@ -1,3 +1,4 @@
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { ChevronRight, Disc, RefreshCw, Search } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -53,7 +54,7 @@ export function VolumeListView({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <Card>
           <CardContent className="p-4">
-            <div className="text-2xs font-medium text-muted">CSI Volumes</div>
+            <div className="text-2xs font-medium text-muted">{t('volumes.csi_volumes', undefined, locale)}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums">
               {number(volumes.length)}
             </div>
@@ -61,7 +62,7 @@ export function VolumeListView({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-2xs font-medium text-muted">Total Provisioned</div>
+            <div className="text-2xs font-medium text-muted">{t('volumes.total_provisioned', undefined, locale)}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums">
               {byteText(volumes.reduce((acc, v) => acc + (v.capacity_bytes || 0), 0))}
             </div>
@@ -69,7 +70,7 @@ export function VolumeListView({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-2xs font-medium text-muted">Mounted</div>
+            <div className="text-2xs font-medium text-muted">{t('volumes.mounted', undefined, locale)}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums">
               {number(mountedCount)}
             </div>
@@ -90,7 +91,7 @@ export function VolumeListView({
                   setPage(1);
                 }}
                 placeholder={t('filter.search', undefined, locale)}
-                aria-label="Filter block volumes"
+                aria-label={t('volumes.filter_aria', undefined, locale)}
                 className="pl-8 text-xs"
               />
             </div>
@@ -103,20 +104,16 @@ export function VolumeListView({
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Volume / PVC</TableHead>
-              <TableHead>Capacity</TableHead>
-              <TableHead>Tier</TableHead>
-              <TableHead>Mount State</TableHead>
-              <TableHead>Node</TableHead>
+              <TableHead>{t('volumes.col_volume_pvc', undefined, locale)}</TableHead>
+              <TableHead>{t('volumes.capacity', undefined, locale)}</TableHead>
+              <TableHead>{t('volumes.tier', undefined, locale)}</TableHead>
+              <TableHead>{t('volumes.mount_state', undefined, locale)}</TableHead>
+              <TableHead>{t('volumes.col_node', undefined, locale)}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {paged.rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={5} className="py-8 text-center text-xs text-muted">
-                  {loading ? 'Loading volumes...' : 'No CSI volumes found in this scope.'}
-                </TableCell>
-              </TableRow>
+              <TableEmptyRow colSpan={5} message={t('empty.volumes', undefined, locale)} loading={loading} />
             ) : (
               paged.rows.map((vol) => (
                 <TableRow key={vol.id}>
@@ -155,7 +152,7 @@ export function VolumeListView({
           pageSize={pageSize}
           onPageChange={setPage}
           onPageSizeChange={setPageSize}
-          ariaLabel="Block volumes pagination"
+          ariaLabel={t('volumes.pagination', undefined, locale)}
         />
       </Card>
     </div>

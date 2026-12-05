@@ -26,6 +26,7 @@ import {
   CommandList,
   CommandSeparator,
 } from '@/components/ui/command';
+import { t, type TranslationKey } from '@/lib/i18n';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import type { AgentCardView, ShareInfo, TableOverviewView, UserVolume } from '@/lib/types';
 
@@ -52,22 +53,22 @@ export interface QuickOpenDialogProps {
   onRefresh: () => void;
 }
 
-const ADMIN_VIEWS: readonly { id: AdminPage; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
-  { id: 'overview', label: 'Overview', icon: LayoutGrid },
-  { id: 'topology', label: 'Topology', icon: Network },
-  { id: 'data', label: 'Data', icon: Database },
-  { id: 'automation', label: 'Automation', icon: Workflow },
-  { id: 'security', label: 'Security', icon: ShieldCheck },
+const ADMIN_VIEWS: readonly { id: AdminPage; label: string; labelKey: TranslationKey; icon: React.ComponentType<{ className?: string }> }[] = [
+  { id: 'overview', labelKey: 'nav.overview', label: 'Overview', icon: LayoutGrid },
+  { id: 'topology', labelKey: 'nav.topology', label: 'Topology', icon: Network },
+  { id: 'data', labelKey: 'nav.data', label: 'Data', icon: Database },
+  { id: 'automation', labelKey: 'nav.automation', label: 'Automation', icon: Workflow },
+  { id: 'security', labelKey: 'nav.security', label: 'Security', icon: ShieldCheck },
 ];
 
-const USER_VIEWS: readonly { id: UserPage; label: string; keywords: string; icon: React.ComponentType<{ className?: string }> }[] = [
-  { id: 'buckets', label: 'Buckets', keywords: 's3 object storage presign copy', icon: HardDrive },
-  { id: 'tables', label: 'Tables & Vector', keywords: 'dynamodb vector rag hybrid colbert', icon: Database },
-  { id: 'files', label: 'File shares', keywords: 'nfs webdav directory mount', icon: FolderOpen },
-  { id: 'registry', label: 'Registry', keywords: 'oci docker images tags manifests', icon: Package },
-  { id: 'volumes', label: 'Block volumes', keywords: 'csi pvc snapshots storageclass', icon: Disc },
-  { id: 'webhooks', label: 'Webhooks & CDC', keywords: 'events dlq slack discord hmac', icon: Webhook },
-  { id: 'credentials', label: 'Credentials', keywords: 'sts rbac endpoints tokens account', icon: KeyRound },
+const USER_VIEWS: readonly { id: UserPage; label: string; labelKey: TranslationKey; keywords: string; icon: React.ComponentType<{ className?: string }> }[] = [
+  { id: 'buckets', labelKey: 'nav.buckets', label: 'Buckets', keywords: 's3 object storage presign copy', icon: HardDrive },
+  { id: 'tables', labelKey: 'nav.tables', label: 'Tables & Vector', keywords: 'dynamodb vector rag hybrid colbert', icon: Database },
+  { id: 'files', labelKey: 'nav.files', label: 'File shares', keywords: 'nfs webdav directory mount', icon: FolderOpen },
+  { id: 'registry', labelKey: 'nav.registry', label: 'Registry', keywords: 'oci docker images tags manifests', icon: Package },
+  { id: 'volumes', labelKey: 'nav.block_volumes', label: 'Block volumes', keywords: 'csi pvc snapshots storageclass', icon: Disc },
+  { id: 'webhooks', labelKey: 'nav.webhooks', label: 'Webhooks & CDC', keywords: 'events dlq slack discord hmac', icon: Webhook },
+  { id: 'credentials', labelKey: 'nav.credentials', label: 'Credentials', keywords: 'sts rbac endpoints tokens account', icon: KeyRound },
 ];
 
 export function QuickOpenDialog({
@@ -103,47 +104,47 @@ export function QuickOpenDialog({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-lg overflow-hidden p-0 [&>button]:hidden">
-        <DialogTitle className="sr-only">Quick Open</DialogTitle>
+        <DialogTitle className="sr-only">{t('quick_open.title')}</DialogTitle>
         <Command className="border-0">
-          <CommandInput placeholder="Jump to views, nodes, tables, buckets, shares, or Doctor..." />
+          <CommandInput placeholder={t('quick_open.placeholder')} />
           <CommandList>
-            <CommandEmpty>No matching targets found.</CommandEmpty>
+            <CommandEmpty>{t('quick_open.empty')}</CommandEmpty>
 
             {isAdmin && (
-              <CommandGroup heading="Admin Views">
+              <CommandGroup heading={t('quick_open.group_admin_views')}>
                 {ADMIN_VIEWS.map((view) => {
                   const Icon = view.icon;
                   return (
                     <CommandItem
                       key={`admin-${view.id}`}
-                      value={`admin ${view.label}`}
+                      value={`admin ${view.label} ${t(view.labelKey)}`}
                       onSelect={() => runAndClose(() => onSelectNav('admin', view.id))}
                     >
                       <span className="flex items-center gap-2">
                         <Icon className="h-3.5 w-3.5 text-muted" />
                         <span>{view.label}</span>
                       </span>
-                      <span className="font-code text-2xs text-subtle">Admin</span>
+                      <span className="font-code text-2xs text-subtle">{t('space.admin_short')}</span>
                     </CommandItem>
                   );
                 })}
               </CommandGroup>
             )}
 
-            <CommandGroup heading="User Space">
+            <CommandGroup heading={t('quick_open.group_user_space')}>
               {USER_VIEWS.map((view) => {
                 const Icon = view.icon;
                 return (
                   <CommandItem
                     key={`user-${view.id}`}
-                    value={`user ${view.label} ${view.keywords}`}
+                    value={`user ${view.label} ${t(view.labelKey)} ${view.keywords}`}
                     onSelect={() => runAndClose(() => onSelectNav('user', view.id))}
                   >
                     <span className="flex items-center gap-2">
                       <Icon className="h-3.5 w-3.5 text-muted" />
                       <span>{view.label}</span>
                     </span>
-                    <span className="font-code text-2xs text-subtle">User</span>
+                    <span className="font-code text-2xs text-subtle">{t('space.user_short')}</span>
                   </CommandItem>
                 );
               })}
@@ -152,23 +153,23 @@ export function QuickOpenDialog({
             {isAdmin && (
               <>
                 <CommandSeparator />
-                <CommandGroup heading="Diagnostics & Actions">
+                <CommandGroup heading={t('quick_open.group_diagnostics')}>
                   <CommandItem
                     value="doctor preflight diagnostics health check"
                     onSelect={() => runAndClose(onOpenDoctor)}
                   >
                     <span className="flex items-center gap-2">
                       <Stethoscope className="h-3.5 w-3.5 text-muted" />
-                      <span>Doctor Diagnostics</span>
+                      <span>{t('quick_open.doctor')}</span>
                     </span>
-                    <span className="font-code text-2xs text-subtle">Ops</span>
+                    <span className="font-code text-2xs text-subtle">{t('quick_open.tag_ops')}</span>
                   </CommandItem>
                   <CommandItem value="refresh reload state" onSelect={() => runAndClose(onRefresh)}>
                     <span className="flex items-center gap-2">
                       <RefreshCw className="h-3.5 w-3.5 text-muted" />
-                      <span>Refresh Telemetry</span>
+                      <span>{t('quick_open.refresh')}</span>
                     </span>
-                    <span className="font-code text-2xs text-subtle">Action</span>
+                    <span className="font-code text-2xs text-subtle">{t('quick_open.tag_action')}</span>
                   </CommandItem>
                 </CommandGroup>
               </>
@@ -177,7 +178,7 @@ export function QuickOpenDialog({
             {isAdmin && nodes.length > 0 && (
               <>
                 <CommandSeparator />
-                <CommandGroup heading="Cluster Nodes">
+                <CommandGroup heading={t('quick_open.group_nodes')}>
                   {nodes.map((agent) => (
                     <CommandItem
                       key={agent.node_id}
@@ -200,7 +201,7 @@ export function QuickOpenDialog({
             {isAdmin && tables.length > 0 && (
               <>
                 <CommandSeparator />
-                <CommandGroup heading="Tables">
+                <CommandGroup heading={t('quick_open.group_tables')}>
                   {tables.map((table) => (
                     <CommandItem
                       key={table.name}
@@ -212,7 +213,7 @@ export function QuickOpenDialog({
                         <span className="font-code">{table.name}</span>
                       </span>
                       <span className="tabular-nums text-2xs text-subtle">
-                        {table.partition_count} parts
+                        {t('quick_open.parts', { n: table.partition_count })}
                       </span>
                     </CommandItem>
                   ))}
@@ -223,7 +224,7 @@ export function QuickOpenDialog({
             {buckets.length > 0 && (
               <>
                 <CommandSeparator />
-                <CommandGroup heading="S3 Buckets">
+                <CommandGroup heading={t('quick_open.group_buckets')}>
                   {buckets.map((bucket) => (
                     <CommandItem
                       key={bucket}
@@ -244,7 +245,7 @@ export function QuickOpenDialog({
             {shares.length > 0 && (
               <>
                 <CommandSeparator />
-                <CommandGroup heading="File Shares">
+                <CommandGroup heading={t('quick_open.group_shares')}>
                   {shares.map((share) => (
                     <CommandItem
                       key={share.id}
@@ -265,7 +266,7 @@ export function QuickOpenDialog({
             {repos.length > 0 && (
               <>
                 <CommandSeparator />
-                <CommandGroup heading="OCI Repositories">
+                <CommandGroup heading={t('quick_open.group_repos')}>
                   {repos.map((repo) => (
                     <CommandItem
                       key={repo}
@@ -286,7 +287,7 @@ export function QuickOpenDialog({
             {userTables.length > 0 && onSelectUserTable && (
               <>
                 <CommandSeparator />
-                <CommandGroup heading="User Tables">
+                <CommandGroup heading={t('quick_open.group_user_tables')}>
                   {userTables.map((tbl) => (
                     <CommandItem
                       key={`utbl-${tbl.name}`}
@@ -297,7 +298,7 @@ export function QuickOpenDialog({
                         <Database className="h-3.5 w-3.5 text-muted" />
                         <span className="font-code">{tbl.name}</span>
                       </span>
-                      <span className="font-code text-2xs text-subtle">Table</span>
+                      <span className="font-code text-2xs text-subtle">{t('quick_open.tag_table')}</span>
                     </CommandItem>
                   ))}
                 </CommandGroup>
@@ -307,7 +308,7 @@ export function QuickOpenDialog({
             {volumes.length > 0 && onSelectVolume && (
               <>
                 <CommandSeparator />
-                <CommandGroup heading="Block Volumes">
+                <CommandGroup heading={t('quick_open.group_volumes')}>
                   {volumes.map((vol) => (
                     <CommandItem
                       key={`vol-${vol.id}`}

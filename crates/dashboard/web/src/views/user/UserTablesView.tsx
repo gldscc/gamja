@@ -127,14 +127,14 @@ export function UserTablesView({
         },
         (err) => {
           if (!(err instanceof ApiError && err.status === 404)) {
-            toast('Failed to query table items.', 'error');
+            toast(t('tables.query_failed', undefined, locale), 'error');
           }
           setItems([]);
         },
         () => setItemsLoading(false),
       );
     },
-    [branchRequestOptions, csrfToken, itemsReq, toast],
+    [branchRequestOptions, csrfToken, itemsReq, toast, locale],
   );
 
   React.useEffect(() => {
@@ -213,8 +213,8 @@ export function UserTablesView({
 
       <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as 'items' | 'vector')}>
         <TabsList>
-          <TabsTrigger value="items">Items</TabsTrigger>
-          <TabsTrigger value="vector">Vector & Hybrid</TabsTrigger>
+          <TabsTrigger value="items">{t('tables.tab_items', undefined, locale)}</TabsTrigger>
+          <TabsTrigger value="vector">{t('tables.tab_vector', undefined, locale)}</TabsTrigger>
         </TabsList>
 
         <TabsContent value="items" className="space-y-4">

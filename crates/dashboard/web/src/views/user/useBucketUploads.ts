@@ -4,6 +4,7 @@ import { uploadCommand, uploadFile } from '@/lib/api';
 import { byteText } from '@/lib/format';
 import type { UploadSession, UserCatalogResponse } from '@/lib/types';
 import { resumableUpload, SourceMismatchError } from '@/lib/upload';
+import { t } from '@/lib/i18n';
 
 export interface UseBucketUploadsParams {
   csrfToken: string;
@@ -29,7 +30,7 @@ export function useBucketUploads({
     if (!selectedBucket) return;
     const maxBytes = catalogPage?.max_upload_bytes ?? 0;
     if (maxBytes > 0 && file.size > maxBytes) {
-      toast(`${file.name} exceeds max upload size (${byteText(maxBytes)}).`, 'error');
+      toast(t('user.upload_too_large', { name: file.name, max: byteText(maxBytes) }), 'error');
       return;
     }
 
@@ -37,7 +38,7 @@ export function useBucketUploads({
     const controller = new AbortController();
     uploadAbortRef.current = controller;
     setUploadProgress(0);
-    setUploadStatusText(`Preparing ${file.name}`);
+    setUploadStatusText(t('user.upload_preparing', { name: file.name }));
 
     try {
       const useResumable =
@@ -61,19 +62,19 @@ export function useBucketUploads({
           signal: controller.signal,
           onProgress: (ratio) => {
             setUploadProgress(Math.round(ratio * 100));
-            setUploadStatusText(`Uploading ${file.name}`);
+            setUploadStatusText(t('user.upload_uploading', { name: file.name }));
           },
         });
       }
-      toast(`${file.name} uploaded.`, 'success');
+      toast(t('user.upload_done', { name: file.name }), 'success');
       await onReloadObjects(selectedBucket, prefix);
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
-        toast('Upload paused or canceled.', 'warning');
+        toast(t('user.upload_aborted'), 'warning');
       } else if (err instanceof SourceMismatchError) {
         toast(err.message, 'error');
       } else {
-        toast(`Upload failed for ${file.name}.`, 'error');
+        toast(t('user.upload_failed', { name: file.name }), 'error');
       }
     } finally {
       uploadAbortRef.current = null;
@@ -90,10 +91,10 @@ export function useBucketUploads({
         'abort',
         { id: session.id },
       );
-      toast('Discarded unfinished upload.', 'success');
+      toast(t('user.upload_discarded'), 'success');
       await onReloadObjects(selectedBucket, prefix);
     } catch {
-      toast('Failed to discard upload.', 'error');
+      toast(t('user.upload_discard_failed'), 'error');
     }
   }
 

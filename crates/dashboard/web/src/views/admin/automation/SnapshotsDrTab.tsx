@@ -1,3 +1,5 @@
+import { t } from '@/lib/i18n';
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { Plus } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
@@ -39,7 +41,7 @@ export function SnapshotsDrTab({
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-muted">Snapshot Schedules</div>
+            <div className="text-xs text-muted">{t('schedules.kpi_count')}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums">
               {number(schedules.length)}
             </div>
@@ -47,7 +49,7 @@ export function SnapshotsDrTab({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-muted">Incremental Chain Mode</div>
+            <div className="text-xs text-muted">{t('schedules.kpi_chain_mode')}</div>
             <div className="mt-1 text-sm font-semibold text-ink">
               BLAKE3 Chunk Delta + PITR
             </div>
@@ -55,7 +57,7 @@ export function SnapshotsDrTab({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-muted">Oldest Snapshot Pin TTL</div>
+            <div className="text-xs text-muted">{t('schedules.kpi_pin_ttl')}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums">
               {oldestPinTtlSecs != null ? duration(oldestPinTtlSecs) : '-'}
             </div>
@@ -65,30 +67,26 @@ export function SnapshotsDrTab({
 
       <Card>
         <CardHeader className="flex-wrap">
-          <CardTitle>Snapshot Schedules & Incremental DR</CardTitle>
+          <CardTitle>{t('schedules.card_title')}</CardTitle>
           <Button size="sm" variant="primary" onClick={() => setSheetOpen(true)} icon={Plus}>
-            Add Schedule
+            {t('schedules.add')}
           </Button>
         </CardHeader>
         <div className="overflow-hidden">
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Schedule ID</TableHead>
-                <TableHead>Dataset</TableHead>
-                <TableHead>Cadence</TableHead>
-                <TableHead>Retention</TableHead>
-                <TableHead>Last Run</TableHead>
-                <TableHead>Status</TableHead>
+                <TableHead>{t('schedules.schedule_id')}</TableHead>
+                <TableHead>{t('schedules.dataset')}</TableHead>
+                <TableHead>{t('schedules.col_cadence')}</TableHead>
+                <TableHead>{t('schedules.col_retention')}</TableHead>
+                <TableHead>{t('schedules.col_last_run')}</TableHead>
+                <TableHead>{t('common.status')}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {paged.rows.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={6} className="py-8 text-center text-xs text-subtle">
-                    No backup schedules configured.
-                  </TableCell>
-                </TableRow>
+                <TableEmptyRow colSpan={6} message={t('empty.backup_schedules')} />
               ) : (
                 paged.rows.map((s) => (
                   <TableRow key={s.schedule_id}>
@@ -97,10 +95,13 @@ export function SnapshotsDrTab({
                     </TableCell>
                     <TableCell className="font-code text-xs">{s.dataset}</TableCell>
                     <TableCell className="tabular-nums text-xs">
-                      Every {duration(s.interval_secs)}
+                      {t('schedules.every', { interval: duration(s.interval_secs) })}
                     </TableCell>
                     <TableCell className="tabular-nums text-xs">
-                      Keep {number(s.keep_last)} / Max {duration(s.max_age_secs)}
+                      {t('schedules.retention_value', {
+                        keep: number(s.keep_last),
+                        max: duration(s.max_age_secs),
+                      })}
                     </TableCell>
                     <TableCell className="tabular-nums text-xs">
                       {utcTimestamp(s.last_run_ms)}
@@ -119,7 +120,7 @@ export function SnapshotsDrTab({
             pageSize={pageSize}
             onPageChange={setPage}
             onPageSizeChange={setPageSize}
-            ariaLabel="Snapshot schedules pagination"
+            ariaLabel={t('schedules.pagination')}
           />
         </div>
       </Card>

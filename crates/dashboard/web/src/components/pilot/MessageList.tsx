@@ -60,7 +60,7 @@ export function MessageList({
       {loading && (
         <div className="flex items-start">
           <div className="rounded-xl border border-line bg-surface px-3 py-2 text-xs text-muted">
-            Analyzing cluster state...
+            {t('pilot.analyzing_cluster', undefined, locale)}
           </div>
         </div>
       )}

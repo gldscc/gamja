@@ -11,6 +11,7 @@ import {
 import type { Locale, UserVolume, VolumeSnapshot } from '@/lib/types';
 import { VolumeDetailView } from './volumes/VolumeDetailView';
 import { VolumeListView } from './volumes/VolumeListView';
+import { t } from '@/lib/i18n';
 
 export interface UserVolumesViewProps {
   csrfToken: string;
@@ -47,13 +48,13 @@ export function UserVolumesView({
       },
       (err) => {
         if (!(err instanceof ApiError && err.status === 404)) {
-          toast('Failed to load block volumes.', 'error');
+          toast(t('volumes.load_failed', undefined, locale), 'error');
         }
         setVolumes([]);
       },
       () => setLoading(false),
     );
-  }, [onVolumesLoaded, toast, volumesReq]);
+  }, [onVolumesLoaded, toast, volumesReq, locale]);
 
   const loadSnapshots = React.useCallback(
     async (volumeId: string) => {
@@ -63,14 +64,14 @@ export function UserVolumesView({
         (res) => setSnapshots(res.snapshots ?? []),
         (err) => {
           if (!(err instanceof ApiError && err.status === 404)) {
-            toast('Failed to load COW snapshots.', 'error');
+            toast(t('volumes.snapshots_load_failed', undefined, locale), 'error');
           }
           setSnapshots([]);
         },
         () => setSnapLoading(false),
       );
     },
-    [snapshotsReq, toast],
+    [snapshotsReq, toast, locale],
   );
 
   React.useEffect(() => {
@@ -97,12 +98,14 @@ export function UserVolumesView({
     setBusy(true);
     try {
       await createUserVolumeSnapshot(selectedVolumeId, name, csrfToken);
-      toast(`Snapshot ${name} created.`, 'success');
+      toast(t('volumes.snapshot_created', { name }, locale), 'success');
       await loadSnapshots(selectedVolumeId);
       return true;
     } catch (err) {
       toast(
-        err instanceof ApiError ? `Snapshot failed (${err.status}).` : 'Snapshot failed.',
+        err instanceof ApiError
+          ? t('volumes.snapshot_failed_status', { status: err.status }, locale)
+          : t('volumes.snapshot_failed', undefined, locale),
         'error',
       );
       return false;
@@ -116,13 +119,15 @@ export function UserVolumesView({
     setBusy(true);
     try {
       await restoreUserVolumeSnapshot(selectedVolumeId, target.snap_id, csrfToken);
-      toast(`Restored snapshot ${target.snap_id}.`, 'success');
+      toast(t('volumes.restored', { id: target.snap_id }, locale), 'success');
       await loadSnapshots(selectedVolumeId);
       await loadVolumes();
       return true;
     } catch (err) {
       toast(
-        err instanceof ApiError ? `Restore failed (${err.status}).` : 'Restore failed.',
+        err instanceof ApiError
+          ? t('volumes.restore_failed_status', { status: err.status }, locale)
+          : t('volumes.restore_failed', undefined, locale),
         'error',
       );
       return false;

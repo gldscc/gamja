@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { formatItemPreview } from '@/components/shared/vectorQuery';
@@ -37,11 +38,11 @@ export function VectorResultsTable({
         <TableHeader>
           <TableRow>
             <TableHead>#</TableHead>
-            <TableHead>Key</TableHead>
-            <TableHead>Score</TableHead>
-            <TableHead>Dense Rank</TableHead>
-            <TableHead>Sparse Rank</TableHead>
-            <TableHead>Attributes</TableHead>
+            <TableHead>{t('vector.col_key')}</TableHead>
+            <TableHead>{t('vector.col_score')}</TableHead>
+            <TableHead>{t('vector.col_dense_rank')}</TableHead>
+            <TableHead>{t('vector.col_sparse_rank')}</TableHead>
+            <TableHead>{t('vector.col_attributes')}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -50,8 +51,8 @@ export function VectorResultsTable({
               colSpan={6}
               message={
                 hasResult
-                  ? 'No matching items returned.'
-                  : 'Select a table and run a query to inspect execution plan and scored hits.'
+                  ? t('vector.no_matches')
+                  : t('vector.select_and_run')
               }
             />
           ) : (
@@ -84,7 +85,7 @@ export function VectorResultsTable({
         pageSize={pageSize}
         onPageChange={onPageChange}
         onPageSizeChange={onPageSizeChange}
-        ariaLabel="Vector search results pagination"
+        ariaLabel={t('vector.results_pagination')}
       />
     </div>
   );

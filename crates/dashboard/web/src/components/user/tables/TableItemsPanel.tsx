@@ -1,3 +1,4 @@
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { RowActions } from '@/components/shared/RowActions';
 import * as React from 'react';
 import { FileJson, Play, Plus, Trash2 } from 'lucide-react';
@@ -74,13 +75,13 @@ export function TableItemsPanel({
     <>
       <Card className="overflow-hidden">
         <CardHeader className="flex-wrap">
-          <CardTitle>Items Explorer</CardTitle>
+          <CardTitle>{t('tables.items_explorer', undefined, locale)}</CardTitle>
           <div className="flex flex-wrap items-center gap-2">
             <Select
               value={itemMode}
               onValueChange={(v) => onItemModeChange(v as 'scan' | 'query' | 'get')}
             >
-              <SelectTrigger size="sm" className="w-[110px]" aria-label="Item query mode">
+              <SelectTrigger size="sm" className="w-[110px]" aria-label={t('tables.item_mode_aria', undefined, locale)}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -94,14 +95,14 @@ export function TableItemsPanel({
                 <Input
                   value={queryPk}
                   onChange={(e) => onQueryPkChange(e.target.value)}
-                  placeholder={`${activeTable.partition_key.name} value`}
+                  placeholder={t('tables.pk_value', { name: activeTable.partition_key.name }, locale)}
                   className="w-36 font-code text-xs"
                 />
                 {activeTable.sort_key && (
                   <Input
                     value={querySk}
                     onChange={(e) => onQuerySkChange(e.target.value)}
-                    placeholder={`${activeTable.sort_key.name} (optional)`}
+                    placeholder={t('tables.sk_optional', { name: activeTable.sort_key.name }, locale)}
                     className="w-36 font-code text-xs"
                   />
                 )}
@@ -114,7 +115,7 @@ export function TableItemsPanel({
               disabled={itemsLoading}
               icon={Play}
             >
-              Run
+              {t('tables.run', undefined, locale)}
             </Button>
             <Button
               variant="primary"
@@ -141,18 +142,14 @@ export function TableItemsPanel({
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Key</TableHead>
-              <TableHead>Payload JSON</TableHead>
-              <TableHead className="text-right">Actions</TableHead>
+              <TableHead>{t('tables.col_key', undefined, locale)}</TableHead>
+              <TableHead>{t('tables.col_payload_json', undefined, locale)}</TableHead>
+              <TableHead className="text-right">{t('detail.actions', undefined, locale)}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {pagedItems.rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={3} className="py-8 text-center text-xs text-muted">
-                  {itemsLoading ? 'Loading items...' : 'No items returned.'}
-                </TableCell>
-              </TableRow>
+              <TableEmptyRow colSpan={3} message={t('empty.items', undefined, locale)} loading={itemsLoading} />
             ) : (
               pagedItems.rows.map((item, idx) => {
                 const keyObj = extractItemKey(item, activeTable);
@@ -170,7 +167,7 @@ export function TableItemsPanel({
                         inline={[
                           {
                             label: t('op.edit', undefined, locale),
-                            ariaLabel: 'Edit item',
+                            ariaLabel: t('tables.edit_item_aria', undefined, locale),
                             icon: FileJson,
                             onClick: () => {
                               setItemEditorMode('update');
@@ -181,7 +178,7 @@ export function TableItemsPanel({
                           },
                           {
                             label: t('user.delete', undefined, locale),
-                            ariaLabel: 'Delete item',
+                            ariaLabel: t('tables.delete_item_title', undefined, locale),
                             icon: Trash2,
                             danger: true,
                             onClick: () => setDeleteItemTarget(item),
@@ -202,7 +199,7 @@ export function TableItemsPanel({
           pageSize={itemPageSize}
           onPageChange={onItemPageChange}
           onPageSizeChange={setItemPageSize}
-          ariaLabel="Table items pagination"
+          ariaLabel={t('tables.items_pagination', undefined, locale)}
         />
       </Card>
 

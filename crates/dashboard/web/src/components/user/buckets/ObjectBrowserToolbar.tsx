@@ -118,7 +118,7 @@ export function ObjectBrowserToolbar({
                   {uploadProgress}%
                 </span>
                 <Button variant="ghost" size="sm" onClick={onCancelUpload}>
-                  Cancel
+                  {t('op.cancel', undefined, locale)}
                 </Button>
               </div>
             </div>

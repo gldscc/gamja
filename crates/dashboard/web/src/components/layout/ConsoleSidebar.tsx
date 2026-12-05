@@ -99,9 +99,9 @@ export function ConsoleSidebar({
   onSignOut,
 }: ConsoleSidebarProps) {
   const navItems = workspace === 'admin' && session.is_admin ? ADMIN_NAV_ITEMS : USER_NAV_ITEMS;
-  const displayName = session.viewer_range?.display_name || session.principal || 'Account';
+  const displayName = session.viewer_range?.display_name || session.principal || t('login.account', undefined, locale);
   const avatarChar = (displayName.trim()[0] || 'A').toUpperCase();
-  const roleLabel = session.role || (session.is_admin ? 'Admin' : 'User');
+  const roleLabel = session.role || (session.is_admin ? t('space.admin_short', undefined, locale) : t('space.user_short', undefined, locale));
 
   const isAdminWorkspace = workspace === 'admin' && session.is_admin;
   return (
@@ -110,7 +110,7 @@ export function ConsoleSidebar({
         <button
           type="button"
           onClick={() => onNavigate(isAdminWorkspace ? 'overview' : 'buckets')}
-          aria-label="Gamja home"
+          aria-label={t('nav.home', undefined, locale)}
           className="inline-flex items-center rounded-md focus-visible:outline-rail-ink"
         >
           <img src={brandSrc} alt="Gamja" className="h-6 w-auto" onError={onBrandError} />
@@ -123,7 +123,7 @@ export function ConsoleSidebar({
         </div>
       )}
 
-      <nav aria-label="Primary navigation" className="flex-1 overflow-y-auto px-3 py-2">
+      <nav aria-label={t('nav.primary', undefined, locale)} className="flex-1 overflow-y-auto px-3 py-2">
         <ul className="space-y-0.5">
           {navItems.map((item) => {
             const Icon = item.icon;

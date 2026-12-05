@@ -1,3 +1,5 @@
+import { t } from '@/lib/i18n';
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { Search, ShieldCheck } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
@@ -66,9 +68,12 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
       <CardHeader className="flex-wrap">
         <div className="flex items-center gap-2.5">
           <ShieldCheck className="h-4 w-4 text-accent" />
-          <CardTitle>BLAKE3 Tamper-Evident Audit Chain</CardTitle>
+          <CardTitle>{t('audit.title')}</CardTitle>
           <span className="font-code text-xs text-muted">
-            Head #{number(auditHeadSeq)} · {auditHeadHash ? `${auditHeadHash.slice(0, 16)}...` : '-'}
+            {t('audit.head', {
+              seq: number(auditHeadSeq),
+              hash: auditHeadHash ? `${auditHeadHash.slice(0, 16)}...` : '-',
+            })}
           </span>
         </div>
 
@@ -81,9 +86,9 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
                 setAuditQuery(e.target.value);
                 setAuditPage(1);
               }}
-              placeholder="Filter audit log..."
+              placeholder={t('audit.filter_placeholder')}
               className="pl-8"
-              aria-label="Filter audit log"
+              aria-label={t('audit.filter_label')}
             />
           </div>
 
@@ -94,13 +99,13 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
               setAuditPage(1);
             }}
           >
-            <SelectTrigger className="w-[140px]" aria-label="Audit outcome filter">
+            <SelectTrigger className="w-[140px]" aria-label={t('audit.outcome_filter')}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="all">All Outcomes</SelectItem>
-              <SelectItem value="ok">OK</SelectItem>
-              <SelectItem value="error">Error</SelectItem>
+              <SelectItem value="all">{t('audit.all_outcomes')}</SelectItem>
+              <SelectItem value="ok">{t('audit.outcome_ok')}</SelectItem>
+              <SelectItem value="error">{t('audit.outcome_error')}</SelectItem>
             </SelectContent>
           </Select>
         </div>
@@ -109,7 +114,7 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
       {audit.error && (
         <StaleNotice
           error={audit.error}
-          subject="Audit log"
+          subject={t('audit.subject')}
           updatedAt={audit.updatedAt}
           onRetry={() => void audit.reload()}
           retrying={audit.refreshing}
@@ -121,22 +126,18 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Seq</TableHead>
-              <TableHead>Timestamp</TableHead>
-              <TableHead>Actor</TableHead>
-              <TableHead>Action</TableHead>
-              <TableHead>Target</TableHead>
-              <TableHead>Outcome</TableHead>
-              <TableHead>Entry Hash</TableHead>
+              <TableHead>{t('outbox.col_seq')}</TableHead>
+              <TableHead>{t('outbox.col_timestamp')}</TableHead>
+              <TableHead>{t('audit.col_actor')}</TableHead>
+              <TableHead>{t('common.action')}</TableHead>
+              <TableHead>{t('audit.col_target')}</TableHead>
+              <TableHead>{t('audit.col_outcome')}</TableHead>
+              <TableHead>{t('audit.col_entry_hash')}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {pagedAudit.rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={7} className="py-8 text-center text-xs text-subtle">
-                  No audit entries match the current filter.
-                </TableCell>
-              </TableRow>
+              <TableEmptyRow colSpan={7} message={t('empty.audit')} />
             ) : (
               pagedAudit.rows.map((entry) => (
                 <TableRow key={entry.seq}>
@@ -166,7 +167,7 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
           pageSize={auditPageSize}
           onPageChange={setAuditPage}
           onPageSizeChange={setAuditPageSize}
-          ariaLabel="Audit log pagination"
+          ariaLabel={t('audit.pagination')}
         />
       </div>
     </Card>

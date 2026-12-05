@@ -69,12 +69,12 @@ export function PresignObjectDialog({
         csrfToken,
       );
       setResult(res);
-      toast('Presigned URL generated.', 'success');
+      toast(t('buckets.presign_generated', undefined, locale), 'success');
     } catch (err) {
       toast(
         err instanceof ApiError
-          ? `Presign unavailable (${err.status}).`
-          : 'Failed to generate presigned URL.',
+          ? t('buckets.presign_unavailable', { status: err.status }, locale)
+          : t('buckets.presign_failed', undefined, locale),
         'error',
       );
     } finally {
@@ -100,22 +100,22 @@ export function PresignObjectDialog({
         <form onSubmit={handlePresignObject} className="space-y-3">
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-ink">Method</label>
+              <label className="block text-xs font-medium text-ink">{t('buckets.presign_method', undefined, locale)}</label>
               <Select
                 value={method}
                 onValueChange={(v) => setMethod(v === 'PUT' ? 'PUT' : 'GET')}
               >
-                <SelectTrigger aria-label="Presign HTTP method">
+                <SelectTrigger aria-label={t('buckets.presign_method_aria', undefined, locale)}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="GET">GET (Download)</SelectItem>
-                  <SelectItem value="PUT">PUT (Upload)</SelectItem>
+                  <SelectItem value="GET">{t('buckets.presign_get', undefined, locale)}</SelectItem>
+                  <SelectItem value="PUT">{t('buckets.presign_put', undefined, locale)}</SelectItem>
                 </SelectContent>
               </Select>
             </div>
             <div className="space-y-1">
-              <label className="block text-xs font-medium text-ink">TTL (seconds)</label>
+              <label className="block text-xs font-medium text-ink">{t('buckets.presign_ttl', undefined, locale)}</label>
               <Input
                 type="number"
                 min={60}
@@ -139,12 +139,12 @@ export function PresignObjectDialog({
                   size="sm"
                   onClick={() =>
                     void copy(result.url, {
-                      onSuccess: () => toast('Presigned URL copied.', 'success'),
+                      onSuccess: () => toast(t('buckets.presign_copied', undefined, locale), 'success'),
                     })
                   }
                   icon={Copy}
                 >
-                  Copy URL
+                  {t('buckets.copy_url', undefined, locale)}
                 </Button>
               </div>
               <pre className="max-h-28 overflow-auto break-all whitespace-pre-wrap font-code text-2xs text-ink">
@@ -158,7 +158,7 @@ export function PresignObjectDialog({
               {t('op.cancel', undefined, locale)}
             </Button>
             <Button type="submit" variant="primary" loading={busy}>
-              Generate URL
+              {t('buckets.generate_url', undefined, locale)}
             </Button>
           </DialogFooter>
         </form>

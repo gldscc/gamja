@@ -50,7 +50,7 @@ export function TableCard({
         <CardTitle>{t('user.webhooks', undefined, locale)}</CardTitle>
         <div className="flex items-center gap-2">
           <Button variant="primary" size="sm" onClick={onAddClick} icon={Plus}>
-            Add webhook
+            {t('webhooks.add', undefined, locale)}
           </Button>
           <Button variant="secondary" size="sm" onClick={onRefresh} disabled={loading} icon={RefreshCw}>
             {t('nav.refresh', undefined, locale)}
@@ -61,20 +61,23 @@ export function TableCard({
       <Table>
         <TableHeader>
           <TableRow>
-            <TableHead>Name</TableHead>
-            <TableHead>Preset</TableHead>
+            <TableHead>{t('user.col_name', undefined, locale)}</TableHead>
+            <TableHead>{t('webhooks.col_preset', undefined, locale)}</TableHead>
             <TableHead>URL</TableHead>
-            <TableHead>Events</TableHead>
-            <TableHead>Enabled</TableHead>
-            <TableHead className="text-right">Actions</TableHead>
+            <TableHead>{t('webhooks.col_events', undefined, locale)}</TableHead>
+            <TableHead>{t('webhooks.enabled', undefined, locale)}</TableHead>
+            <TableHead className="text-right">{t('detail.actions', undefined, locale)}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {pagedHooks.rows.length === 0 ? (
             <TableEmptyRow
               colSpan={6}
-              message={loading ? 'Loading webhooks...' : 'No resource webhooks configured.'}
-              className="py-8 text-muted"
+              message={
+                loading
+                  ? t('webhooks.loading', undefined, locale)
+                  : t('webhooks.empty', undefined, locale)
+              }
             />
           ) : (
             pagedHooks.rows.map((h) => (
@@ -93,7 +96,7 @@ export function TableCard({
                     checked={h.enabled}
                     disabled={busyHookId === h.id}
                     onCheckedChange={(checked) => onToggle(h, checked)}
-                    aria-label={`Toggle ${h.name}`}
+                    aria-label={t('webhooks.toggle_aria', { name: h.name }, locale)}
                   />
                 </TableCell>
                 <TableCell className="text-right">
@@ -110,7 +113,7 @@ export function TableCard({
                     menu={[
                       {
                         label: t('user.delete', undefined, locale),
-                        ariaLabel: `Delete ${h.name}`,
+                        ariaLabel: t('webhooks.delete_aria', { name: h.name }, locale),
                         icon: Trash2,
                         danger: true,
                         disabled: busyHookId === h.id,
@@ -131,7 +134,7 @@ export function TableCard({
         pageSize={pageSize}
         onPageChange={setPage}
         onPageSizeChange={setPageSize}
-        ariaLabel="User webhooks pagination"
+        ariaLabel={t('webhooks.pagination', undefined, locale)}
       />
     </Card>
   );

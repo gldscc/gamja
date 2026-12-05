@@ -236,6 +236,7 @@ describe('Unified Projections Mount UI (Admin DataView + User Space BucketsView/
       />,
     );
 
+    await user.click(await screen.findByRole('tab', { name: 'Projections' }));
     expect(await screen.findByText('Unified Projections')).toBeInTheDocument();
     expect(await screen.findByText('proj-s3-ml-data')).toBeInTheDocument();
     expect(await screen.findByText('proj-oci-team-a-app')).toBeInTheDocument();

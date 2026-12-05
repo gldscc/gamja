@@ -1,8 +1,8 @@
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { t } from '@/lib/i18n';
 import { RowActions } from '@/components/shared/RowActions';
 import * as React from 'react';
 import { Search, Shrink, Split } from 'lucide-react';
-import { VectorWorkbench } from '@/components/admin/VectorWorkbench';
 import type { DetailTarget } from '@/components/shared/DetailSheet';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -20,14 +20,12 @@ import type { ClusterSnapshot, ConsoleAdminOp } from '@/lib/types';
 
 interface TablesVectorTabProps {
   snapshot: ClusterSnapshot;
-  csrfToken: string;
   onOpenDetail: (target: DetailTarget) => void;
   onTriggerAdminOp: (op: ConsoleAdminOp) => void;
 }
 
 export function TablesVectorTab({
   snapshot,
-  csrfToken,
   onOpenDetail,
   onTriggerAdminOp,
 }: TablesVectorTabProps) {
@@ -47,7 +45,7 @@ export function TablesVectorTab({
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-muted">Tables</div>
+            <div className="text-xs text-muted">{t('data.tables')}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums text-ink">
               {number(snapshot.tables.length)}
             </div>
@@ -55,7 +53,7 @@ export function TablesVectorTab({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-muted">Vector Segments</div>
+            <div className="text-xs text-muted">{t('data.vector_segments')}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums text-ink">
               {number(tm?.vector_segments)}
             </div>
@@ -63,7 +61,7 @@ export function TablesVectorTab({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-muted">Recall R@10</div>
+            <div className="text-xs text-muted">{t('data.recall_r10')}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums text-ink">
               {tm?.vector_recall_ratio != null
                 ? `${number(tm.vector_recall_ratio * 100, 1)}%`
@@ -73,7 +71,7 @@ export function TablesVectorTab({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-muted">CDC Pending</div>
+            <div className="text-xs text-muted">{t('data.cdc_pending')}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums text-ink">
               {compact(tm?.cdc_events_pending)}
             </div>
@@ -83,7 +81,7 @@ export function TablesVectorTab({
 
       <Card>
         <CardHeader className="flex-wrap">
-          <CardTitle>Tables Inventory</CardTitle>
+          <CardTitle>{t('data.tables_inventory')}</CardTitle>
           <div className="relative w-56">
             <Search className="pointer-events-none absolute top-2 left-2.5 h-3.5 w-3.5 text-subtle" />
             <Input
@@ -92,9 +90,9 @@ export function TablesVectorTab({
                 setTableQuery(e.target.value);
                 setTablePage(1);
               }}
-              placeholder="Search tables..."
+              placeholder={t('data.search_tables_placeholder')}
               className="pl-8"
-              aria-label="Search tables"
+              aria-label={t('data.search_tables')}
             />
           </div>
         </CardHeader>
@@ -103,21 +101,17 @@ export function TablesVectorTab({
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Table</TableHead>
-                <TableHead>Primary Key</TableHead>
-                <TableHead>Partitions</TableHead>
-                <TableHead>Indexes (Vec/GSI)</TableHead>
-                <TableHead>Items / Size</TableHead>
-                <TableHead className="text-right">Action</TableHead>
+                <TableHead>{t('data.col_table')}</TableHead>
+                <TableHead>{t('data.col_primary_key')}</TableHead>
+                <TableHead>{t('data.col_partitions')}</TableHead>
+                <TableHead>{t('data.col_indexes')}</TableHead>
+                <TableHead>{t('data.col_items_size')}</TableHead>
+                <TableHead className="text-right">{t('common.action')}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {pagedTables.rows.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={6} className="py-6 text-center text-xs text-subtle">
-                    No tables registered.
-                  </TableCell>
-                </TableRow>
+                <TableEmptyRow colSpan={6} message={t('empty.tables')} />
               ) : (
                 pagedTables.rows.map((tbl) => (
                   <TableRow
@@ -134,7 +128,11 @@ export function TablesVectorTab({
                       {number(tbl.partition_count)} (e{number(tbl.directory_epoch)})
                     </TableCell>
                     <TableCell className="tabular-nums text-xs">
-                      {tbl.vector_indexes.length} vec · {tbl.gsi_count} gsi · {tbl.payload_indexes.length} payload
+                      {t('data.index_counts', {
+                        vec: tbl.vector_indexes.length,
+                        gsi: tbl.gsi_count,
+                        payload: tbl.payload_indexes.length,
+                      })}
                     </TableCell>
                     <TableCell className="tabular-nums text-xs">
                       {compact(tbl.metrics.item_count)} / {byteText(tbl.metrics.total_bytes)}
@@ -187,12 +185,10 @@ export function TablesVectorTab({
             pageSize={tablePageSize}
             onPageChange={setTablePage}
             onPageSizeChange={setTablePageSize}
-            ariaLabel="Tables pagination"
+            ariaLabel={t('data.tables_pagination')}
           />
         </div>
       </Card>
-
-      <VectorWorkbench tables={snapshot.tables} csrfToken={csrfToken} />
     </div>
   );
 }

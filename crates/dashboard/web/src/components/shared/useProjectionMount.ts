@@ -10,6 +10,7 @@ import {
   listUserProjections,
   settle,
 } from '@/lib/api';
+import { t } from '@/lib/i18n';
 import type {
   ProjectionMode,
   ProjectionRef,
@@ -151,16 +152,19 @@ export function useProjectionMount({
         },
         csrfToken,
       );
-      toast(`Mounted ${projectionId.trim()} at ${exportPath.trim()}`, 'success');
+      toast(
+        t('projections.toast_mounted', { id: projectionId.trim(), path: exportPath.trim() }),
+        'success',
+      );
       onMountOpenChange(false);
       await loadProjections();
     } catch (err) {
       if (err instanceof ApiError && err.status === 403) {
-        toast('Access denied for projection source.', 'error');
+        toast(t('projections.toast_source_denied'), 'error');
       } else if (err instanceof ApiError && err.status === 409) {
-        toast('Projection ID already exists.', 'error');
+        toast(t('projections.toast_exists'), 'error');
       } else {
-        toast('Failed to mount unified projection.', 'error');
+        toast(t('projections.toast_mount_failed'), 'error');
       }
     } finally {
       setBusy(false);
@@ -172,13 +176,13 @@ export function useProjectionMount({
     setBusy(true);
     try {
       await deleteUserProjection(id, csrfToken);
-      toast(`Unmounted ${id}`, 'success');
+      toast(t('projections.toast_unmounted', { id }), 'success');
       await loadProjections();
     } catch (err) {
       toast(
         err instanceof ApiError && err.status === 403
-          ? 'Access denied for unmount.'
-          : 'Failed to unmount projection.',
+          ? t('projections.toast_unmount_denied')
+          : t('projections.toast_unmount_projection_failed'),
         'error',
       );
     } finally {
@@ -189,7 +193,7 @@ export function useProjectionMount({
   function copyExportPath(p: ProjectionRef) {
     const nfsPrefix = endpoints?.nfs ? `${endpoints.nfs.replace(/\/+$/, '')}:` : '';
     const text = nfsPrefix ? `${nfsPrefix}${p.export_path}` : p.export_path;
-    void copy(text, { onSuccess: () => toast(`Copied ${text}`) });
+    void copy(text, { onSuccess: () => toast(t('projections.toast_copied', { text })) });
   }
 
   return {

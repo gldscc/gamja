@@ -35,12 +35,12 @@ export function WormLocksTableCard({ locks, onRequestRestore }: WormLocksTableCa
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Lock ID</TableHead>
-              <TableHead>Scope</TableHead>
-              <TableHead>Snapshot / Gen</TableHead>
-              <TableHead>Principal</TableHead>
-              <TableHead>Retain Until</TableHead>
-              <TableHead className="text-right">Action</TableHead>
+              <TableHead>{t('shield.col_lock_id')}</TableHead>
+              <TableHead>{t('shield.col_scope')}</TableHead>
+              <TableHead>{t('shield.col_snapshot_gen')}</TableHead>
+              <TableHead>{t('shield.col_principal')}</TableHead>
+              <TableHead>{t('shield.col_retain_until')}</TableHead>
+              <TableHead className="text-right">{t('common.action')}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -52,7 +52,7 @@ export function WormLocksTableCard({ locks, onRequestRestore }: WormLocksTableCa
                   <TableCell className="font-code font-medium">{lock.lock_id}</TableCell>
                   <TableCell className="font-code text-xs">{lock.scope}</TableCell>
                   <TableCell className="font-code text-xs">
-                    {lock.snapshot_id} (gen {lock.base_generation})
+                    {t('shield.snapshot_gen', { snapshot: lock.snapshot_id, gen: lock.base_generation })}
                   </TableCell>
                   <TableCell className="font-code text-xs">{lock.principal_id}</TableCell>
                   <TableCell className="tabular-nums text-xs">
@@ -80,7 +80,7 @@ export function WormLocksTableCard({ locks, onRequestRestore }: WormLocksTableCa
           pageSize={pageSize}
           onPageChange={setPage}
           onPageSizeChange={setPageSize}
-          ariaLabel="WORM snapshots pagination"
+          ariaLabel={t('shield.worm_pagination')}
         />
       </div>
     </Card>

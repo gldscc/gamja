@@ -21,6 +21,7 @@ import type {
   UserUsageResponse,
 } from '@/lib/types';
 import { useBucketUploads } from './useBucketUploads';
+import { t } from '@/lib/i18n';
 
 export interface UseBucketsViewParams {
   csrfToken: string;
@@ -147,9 +148,9 @@ export function useBucketsView({
       } catch (err) {
         if (!objectsReq.isCurrent(token)) return;
         if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-          toast('Access denied for bucket.', 'error');
+          toast(t('buckets.access_denied'), 'error');
         } else {
-          toast('Failed to load bucket objects.', 'error');
+          toast(t('buckets.objects_load_failed'), 'error');
         }
         setCatalogPage(null);
       } finally {

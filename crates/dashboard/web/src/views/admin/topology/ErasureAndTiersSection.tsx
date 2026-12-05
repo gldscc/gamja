@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import { Recycle, RefreshCw, ShieldCheck } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import type { ExtendedErasureStatus } from '@/components/admin/types';
@@ -53,27 +54,29 @@ export function ErasureAndTiersSection({
         <CardContent className="space-y-3 text-xs">
           <div className="grid grid-cols-2 gap-3">
             <div className="rounded-lg border border-line-soft bg-canvas p-3">
-              <div className="text-muted">Parity Layout</div>
+              <div className="text-muted">{t('topology.parity_layout')}</div>
               <div className="mt-1 font-code text-sm font-semibold text-ink">
                 {resolvedErasure.parity_layout}
               </div>
             </div>
             <div className="rounded-lg border border-line-soft bg-canvas p-3">
-              <div className="text-muted">Fault Tolerance</div>
+              <div className="text-muted">{t('topology.fault_tolerance')}</div>
               <div className="mt-1 text-sm font-semibold tabular-nums text-ink">
-                {number(resolvedErasure.node_tolerance)} node(s) · Tier 1{' '}
-                {number(resolvedErasure.resolution.tier1_replicas)}x
+                {t('topology.fault_tolerance_value', {
+                  nodes: number(resolvedErasure.node_tolerance),
+                  replicas: number(resolvedErasure.resolution.tier1_replicas),
+                })}
               </div>
             </div>
           </div>
           <div className="rounded-lg border border-line bg-surface px-3 py-2 text-muted">
             {resolvedErasure.resolution.upgrade_blocked_reason ||
               resolvedErasure.resolution.next_upgrade_hint ||
-              'Zero-knob placement adapts stripe width automatically as healthy failure domains scale.'}
+              t('topology.zero_knob_default')}
           </div>
           {preflight && (
             <div className="flex items-center justify-between border-t border-line-soft pt-2.5">
-              <span className="text-muted">Zero-Knob Preflight</span>
+              <span className="text-muted">{t('topology.zero_knob_preflight')}</span>
               <StatusLabel state={preflight.ready ? 'ready' : 'warn'} />
             </div>
           )}
@@ -82,7 +85,7 @@ export function ErasureAndTiersSection({
 
       <Card>
         <CardHeader>
-          <CardTitle>Hot / Cold Tiers & Bit-Rot Scrub</CardTitle>
+          <CardTitle>{t('topology.tiers_title')}</CardTitle>
           <Button
             size="sm"
             variant="secondary"
@@ -95,7 +98,7 @@ export function ErasureAndTiersSection({
             }
             icon={RefreshCw}
           >
-            Trigger Scrub & Reconcile
+            {t('topology.trigger_scrub')}
           </Button>
         </CardHeader>
         <CardContent className="space-y-3 text-xs">
@@ -103,7 +106,7 @@ export function ErasureAndTiersSection({
             viewBox="0 0 320 14"
             className="h-3.5 w-full rounded"
             role="img"
-            aria-label="Hot and cold tier split"
+            aria-label={t('topology.tier_split')}
           >
             <rect x="0" y="0" width="320" height="14" rx="4" className="fill-soft" />
             <rect x="0" y="0" width={(hotPct / 100) * 320} height="14" className="fill-ink" />
@@ -117,13 +120,13 @@ export function ErasureAndTiersSection({
           </svg>
           <div className="grid grid-cols-2 gap-3">
             <div className="rounded-lg border border-line-soft bg-canvas p-3">
-              <div className="text-muted">Hot Tier (Quorum)</div>
+              <div className="text-muted">{t('topology.hot_tier')}</div>
               <div className="mt-1 text-sm font-semibold tabular-nums text-ink">
                 {byteText(hotTotalBytes)} ({number(hotPct, 1)}%)
               </div>
             </div>
             <div className="rounded-lg border border-line-soft bg-canvas p-3">
-              <div className="text-muted">Cold Tier (EC / LRC)</div>
+              <div className="text-muted">{t('topology.cold_tier')}</div>
               <div className="mt-1 text-sm font-semibold tabular-nums text-ink">
                 {byteText(coldTotalBytes)} ({number(coldPct, 1)}%)
               </div>
@@ -132,8 +135,11 @@ export function ErasureAndTiersSection({
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-line-soft pt-2.5 tabular-nums">
             <span className="inline-flex items-center gap-1.5 text-ink">
               <ShieldCheck className="h-3.5 w-3.5 text-accent" />
-              Healthy {number(totalStripesHealthy)} · Repaired {number(totalStripesRepaired)} ·
-              Degraded {number(totalStripesDegraded)}
+              {t('topology.stripe_summary', {
+                healthy: number(totalStripesHealthy),
+                repaired: number(totalStripesRepaired),
+                degraded: number(totalStripesDegraded),
+              })}
             </span>
             <Button
               size="sm"
@@ -147,7 +153,7 @@ export function ErasureAndTiersSection({
                 })
               }
              icon={Recycle}>
-              Trigger GC
+              {t('cluster.gc')}
             </Button>
           </div>
         </CardContent>

@@ -81,11 +81,11 @@ export function BucketListPanel({
   const [newBucketName, setNewBucketName] = React.useState('');
   const createBucketAction = useAsyncAction({
     mapError: (err) => {
-      if (err instanceof ApiError && err.status === 409) return 'Bucket already exists.';
+      if (err instanceof ApiError && err.status === 409) return t('buckets.exists', undefined, locale);
       if (err instanceof ApiError && err.status === 403) {
-        return 'Access denied for this bucket name.';
+        return t('buckets.name_denied', undefined, locale);
       }
-      return 'Check bucket name (3-63 lowercase alphanumeric or hyphen).';
+      return t('buckets.name_invalid', undefined, locale);
     },
   });
   const deleteBucketAction = useAsyncAction();
@@ -101,7 +101,7 @@ export function BucketListPanel({
       await containerCommand({ operation: 'create', kind: 'bucket', name: trimmed }, csrfToken);
       setCreateBucketOpen(false);
       setNewBucketName('');
-      toast(`Bucket ${trimmed} created.`, 'success');
+      toast(t('buckets.created', { name: trimmed }, locale), 'success');
       await onRefresh();
     });
   }
@@ -120,16 +120,16 @@ export function BucketListPanel({
           },
           csrfToken,
         );
-        toast(`Bucket ${target.name} deleted.`, 'success');
+        toast(t('buckets.deleted', { name: target.name }, locale), 'success');
         setDeleteBucketTarget(null);
         await onRefresh();
       },
       {
         onError: (err) => {
           if (err instanceof ApiError && err.status === 409) {
-            toast('Bucket is not empty or has unfinished uploads.', 'error');
+            toast(t('buckets.not_empty', undefined, locale), 'error');
           } else {
-            toast('Failed to delete bucket.', 'error');
+            toast(t('buckets.delete_failed', undefined, locale), 'error');
           }
         },
       },
@@ -167,7 +167,7 @@ export function BucketListPanel({
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-2xs font-medium text-muted">S3 Endpoint</div>
+            <div className="text-2xs font-medium text-muted">{t('buckets.s3_endpoint', undefined, locale)}</div>
             <div className="mt-1 truncate font-code text-xs font-medium text-ink">
               {s3Endpoint || '-'}
             </div>
@@ -178,7 +178,7 @@ export function BucketListPanel({
       {buckets.length > 0 && bucketsError && (
         <StaleNotice
           error={bucketsError}
-          subject="Buckets"
+          subject={t('user.buckets', undefined, locale)}
           updatedAt={bucketsUpdatedAt}
           onRetry={() => void onRefresh()}
           retrying={loadingBuckets}
@@ -187,7 +187,7 @@ export function BucketListPanel({
       {usageError && !bucketsError && (
         <StaleNotice
           error={usageError}
-          subject="Bucket usage"
+          subject={t('buckets.usage_subject', undefined, locale)}
           updatedAt={null}
           onRetry={() => void onRefresh()}
           retrying={loadingBuckets}
@@ -207,7 +207,7 @@ export function BucketListPanel({
                   setBucketPage(1);
                 }}
                 placeholder={t('filter.search', undefined, locale)}
-                aria-label="Filter buckets"
+                aria-label={t('buckets.filter_aria', undefined, locale)}
                 className="pl-8 text-xs"
               />
             </div>
@@ -231,20 +231,20 @@ export function BucketListPanel({
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Bucket</TableHead>
-              <TableHead>Logical Usage</TableHead>
-              <TableHead>Objects</TableHead>
-              <TableHead className="text-right">Actions</TableHead>
+              <TableHead>{t('buckets.col_bucket', undefined, locale)}</TableHead>
+              <TableHead>{t('user.col_logical_usage', undefined, locale)}</TableHead>
+              <TableHead>{t('user.objects', undefined, locale)}</TableHead>
+              <TableHead className="text-right">{t('detail.actions', undefined, locale)}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {pagedBuckets.rows.length === 0 ? (
               <TableStateRow
                 colSpan={4}
-                subject="Buckets"
+                subject={t('user.buckets', undefined, locale)}
                 loading={loadingBuckets}
                 error={buckets.length === 0 ? bucketsError : null}
-                emptyMessage="No accessible buckets found."
+                emptyMessage={t('buckets.empty', undefined, locale)}
                 onRetry={() => void onRefresh()}
               />
             ) : (
@@ -276,7 +276,7 @@ export function BucketListPanel({
                         inline={[
                           {
                             label: t('projections.mount_action', undefined, locale),
-                            ariaLabel: `Mount bucket ${name}`,
+                            ariaLabel: t('buckets.mount_aria', { name }, locale),
                             icon: Layers,
                             onClick: () => onMountBucket(name),
                           },
@@ -286,7 +286,7 @@ export function BucketListPanel({
                             ? [
                                 {
                                   label: t('user.delete', undefined, locale),
-                                  ariaLabel: `Delete bucket ${name}`,
+                                  ariaLabel: t('buckets.delete_aria', { name }, locale),
                                   icon: Trash2,
                                   danger: true,
                                   onClick: () => setDeleteBucketTarget(rec),
@@ -309,7 +309,7 @@ export function BucketListPanel({
           pageSize={bucketPageSize}
           onPageChange={setBucketPage}
           onPageSizeChange={setBucketPageSize}
-          ariaLabel="Buckets pagination"
+          ariaLabel={t('buckets.pagination', undefined, locale)}
         />
       </Card>
 
@@ -317,7 +317,7 @@ export function BucketListPanel({
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{t('user.new_bucket', undefined, locale)}</DialogTitle>
-            <DialogDescription>Enter a lowercase S3 bucket name.</DialogDescription>
+            <DialogDescription>{t('buckets.create_desc', undefined, locale)}</DialogDescription>
           </DialogHeader>
           <form onSubmit={handleCreateBucket} className="space-y-3">
             <Input
@@ -354,9 +354,9 @@ export function BucketListPanel({
       >
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Delete bucket</AlertDialogTitle>
+            <AlertDialogTitle>{t('buckets.delete_title', undefined, locale)}</AlertDialogTitle>
             <AlertDialogDescription>
-              Delete empty bucket {deleteBucketTarget?.name}?
+              {t('buckets.delete_confirm', { name: deleteBucketTarget?.name ?? '' }, locale)}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

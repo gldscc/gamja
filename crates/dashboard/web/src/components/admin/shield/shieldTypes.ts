@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import type {
   AdminOpPreviewReply,
   QuarantinedPrincipal,
@@ -53,7 +54,12 @@ export function buildShieldGuardedPreview(
     return {
       action: 'RestoreWormSnapshot',
       target: lock.lock_id,
-      impact: `Restore '${lock.scope}' to verified immutable WORM lock '${lock.lock_id}' (snapshot '${lock.snapshot_id}', gen ${lock.base_generation}).`,
+      impact: t('shield.impact_restore', {
+        scope: lock.scope,
+        lock: lock.lock_id,
+        snapshot: lock.snapshot_id,
+        gen: lock.base_generation,
+      }),
       confirmation_digest: `${lock.lock_id}:${lock.base_generation}`,
       confirmation_token: `shield-restore-${lock.lock_id}`,
       expected_confirmation: lock.lock_id,
@@ -65,7 +71,10 @@ export function buildShieldGuardedPreview(
   return {
     action: 'UnquarantinePrincipal',
     target: principal.principal_id,
-    impact: `Release quarantined principal '${principal.principal_id}' (incident '${principal.incident_id}') across Console and gateway auth gates.`,
+    impact: t('shield.impact_release', {
+      principal: principal.principal_id,
+      incident: principal.incident_id,
+    }),
     confirmation_digest: `${principal.principal_id}:${principal.incident_id}`,
     confirmation_token: `shield-release-${principal.principal_id}`,
     expected_confirmation: principal.principal_id,

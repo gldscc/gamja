@@ -64,7 +64,7 @@ export function ShareListPanel({
       {shares.length > 0 && sharesError && (
         <StaleNotice
           error={sharesError}
-          subject="File shares"
+          subject={t('files.shares_subject', undefined, locale)}
           updatedAt={sharesUpdatedAt}
           onRetry={() => void onRefresh()}
           retrying={loadingShares}
@@ -73,7 +73,7 @@ export function ShareListPanel({
       {usageError && !sharesError && (
         <StaleNotice
           error={usageError}
-          subject="Share usage"
+          subject={t('files.usage_subject', undefined, locale)}
           updatedAt={null}
           onRetry={() => void onRefresh()}
           retrying={loadingShares}
@@ -92,7 +92,7 @@ export function ShareListPanel({
                   setSharePage(1);
                 }}
                 placeholder={t('filter.search', undefined, locale)}
-                aria-label="Filter file shares"
+                aria-label={t('files.filter_aria', undefined, locale)}
                 className="pl-8 text-xs"
               />
             </div>
@@ -116,21 +116,21 @@ export function ShareListPanel({
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Share</TableHead>
-              <TableHead>NFSv4 Endpoint</TableHead>
-              <TableHead>Mode</TableHead>
-              <TableHead>Usage</TableHead>
-              <TableHead className="text-right">Actions</TableHead>
+              <TableHead>{t('files.col_share', undefined, locale)}</TableHead>
+              <TableHead>{t('files.col_nfs_endpoint', undefined, locale)}</TableHead>
+              <TableHead>{t('files.mode', undefined, locale)}</TableHead>
+              <TableHead>{t('files.col_usage', undefined, locale)}</TableHead>
+              <TableHead className="text-right">{t('detail.actions', undefined, locale)}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {paged.rows.length === 0 ? (
               <TableStateRow
                 colSpan={5}
-                subject="File shares"
+                subject={t('files.shares_subject', undefined, locale)}
                 loading={loadingShares}
                 error={shares.length === 0 ? sharesError : null}
-                emptyMessage="No file shares available."
+                emptyMessage={t('files.empty', undefined, locale)}
                 onRetry={() => void onRefresh()}
               />
             ) : (
@@ -158,7 +158,9 @@ export function ShareListPanel({
                       {share.host}:{share.port}
                     </TableCell>
                     <TableCell>
-                      <span className="text-xs text-ink-2">{share.read_only ? 'Read-only' : 'Read/Write'}</span>
+                      <span className="text-xs text-ink-2">{share.read_only
+                          ? t('files.read_only', undefined, locale)
+                          : t('files.read_write', undefined, locale)}</span>
                     </TableCell>
                     <TableCell className="text-xs tabular-nums">
                       {formatUsageBytes(sp?.logical_bytes ?? null, sp?.truncated)}
@@ -168,7 +170,7 @@ export function ShareListPanel({
                         <IconButton
                           icon={Trash2}
                           label={t('user.delete', undefined, locale)}
-                          aria-label={`Delete share ${share.name}`}
+                          aria-label={t('files.delete_share_aria', { name: share.name }, locale)}
                           onClick={() => setDeleteShareTarget(rec)}
                           className="hover:bg-danger-bg hover:text-danger-strong"
                         />
@@ -187,7 +189,7 @@ export function ShareListPanel({
           pageSize={sharePageSize}
           onPageChange={setSharePage}
           onPageSizeChange={setSharePageSize}
-          ariaLabel="File shares pagination"
+          ariaLabel={t('files.shares_pagination', undefined, locale)}
         />
       </Card>
 

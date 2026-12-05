@@ -42,7 +42,7 @@ export function CreateFolderDialog({
     if (!folderName.trim() || busy) return;
     const clean = folderName.trim().replace(/^\/+|\/+$/g, '');
     if (!clean || clean.includes('/')) {
-      toast('Enter a single folder name without slashes.', 'error');
+      toast(t('buckets.folder_invalid', undefined, locale), 'error');
       return;
     }
     setBusy(true);
@@ -50,10 +50,10 @@ export function CreateFolderDialog({
       await mkdir(selectedBucket, `${prefix}${clean}`, csrfToken, 'objects');
       onOpenChange(false);
       setFolderName('');
-      toast('Folder created.', 'success');
+      toast(t('buckets.folder_created', undefined, locale), 'success');
       await onReloadObjects();
     } catch {
-      toast('Failed to create folder.', 'error');
+      toast(t('buckets.folder_create_failed', undefined, locale), 'error');
     } finally {
       setBusy(false);
     }
@@ -64,7 +64,9 @@ export function CreateFolderDialog({
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t('user.new_folder', undefined, locale)}</DialogTitle>
-          <DialogDescription>Create a folder under {prefix || '/'}.</DialogDescription>
+          <DialogDescription>
+            {t('buckets.folder_desc', { prefix: prefix || '/' }, locale)}
+          </DialogDescription>
         </DialogHeader>
         <form onSubmit={handleCreateFolder} className="space-y-3">
           <Input

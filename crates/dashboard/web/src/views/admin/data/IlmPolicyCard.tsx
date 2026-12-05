@@ -1,3 +1,5 @@
+import { t } from '@/lib/i18n';
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { Plus } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
@@ -83,13 +85,18 @@ export function IlmPolicyCard({
         },
         csrfToken,
       );
-      toast(`Saved ILM policy ${ilmPolicyId.trim()}`, 'success');
+      toast(t('ilm.toast_saved', { id: ilmPolicyId.trim() }), 'success');
       setIlmSheetOpen(false);
       setIlmPolicyId('');
       setIlmDataset('');
       await onSaved();
     } catch (err) {
-      toast(err instanceof ApiError ? `ILM save failed (${err.status})` : 'ILM save failed', 'error');
+      toast(
+        err instanceof ApiError
+          ? t('ilm.toast_save_failed_status', { status: err.status })
+          : t('ilm.toast_save_failed'),
+        'error',
+      );
     } finally {
       setIlmBusy(false);
     }
@@ -99,28 +106,24 @@ export function IlmPolicyCard({
     <>
       <Card>
         <CardHeader>
-          <CardTitle>ILM Lifecycle Policies</CardTitle>
+          <CardTitle>{t('ilm.title')}</CardTitle>
           <Button size="sm" variant="primary" onClick={() => setIlmSheetOpen(true)} icon={Plus}>
-            Add ILM Policy
+            {t('ilm.add')}
           </Button>
         </CardHeader>
         <div className="overflow-hidden">
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Policy</TableHead>
-                <TableHead>Dataset</TableHead>
-                <TableHead>Rules</TableHead>
-                <TableHead>Status</TableHead>
+                <TableHead>{t('ilm.col_policy')}</TableHead>
+                <TableHead>{t('schedules.dataset')}</TableHead>
+                <TableHead>{t('ilm.col_rules')}</TableHead>
+                <TableHead>{t('common.status')}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {pagedIlm.rows.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={4} className="py-6 text-center text-xs text-subtle">
-                    No ILM policies defined.
-                  </TableCell>
-                </TableRow>
+                <TableEmptyRow colSpan={4} message={t('empty.ilm')} />
               ) : (
                 pagedIlm.rows.map((pol) => {
                   const rules = pol.rules ?? [];
@@ -157,7 +160,7 @@ export function IlmPolicyCard({
             pageSize={ilmPageSize}
             onPageChange={setIlmPage}
             onPageSizeChange={setIlmPageSize}
-            ariaLabel="ILM policies pagination"
+            ariaLabel={t('ilm.pagination')}
           />
         </div>
       </Card>
@@ -165,13 +168,13 @@ export function IlmPolicyCard({
       <Sheet open={ilmSheetOpen} onOpenChange={setIlmSheetOpen}>
         <SheetContent side="right" size="master-detail">
           <SheetHeader>
-            <SheetTitle>Add ILM Policy</SheetTitle>
-            <SheetDescription>Configure TransitionCold or Expire lifecycle rules.</SheetDescription>
+            <SheetTitle>{t('ilm.add')}</SheetTitle>
+            <SheetDescription>{t('ilm.add_desc')}</SheetDescription>
           </SheetHeader>
           <form onSubmit={handleSaveIlm} className="flex flex-1 flex-col overflow-hidden">
             <SheetBody className="space-y-4">
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-ink">Policy ID</label>
+                <label className="block text-xs font-medium text-ink">{t('ilm.policy_id')}</label>
                 <Input
                   required
                   value={ilmPolicyId}
@@ -181,7 +184,7 @@ export function IlmPolicyCard({
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-ink">Dataset / Bucket</label>
+                <label className="block text-xs font-medium text-ink">{t('ilm.dataset_bucket')}</label>
                 <Input
                   required
                   value={ilmDataset}
@@ -191,7 +194,7 @@ export function IlmPolicyCard({
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-ink">Prefix</label>
+                <label className="block text-xs font-medium text-ink">{t('ilm.prefix')}</label>
                 <Input
                   value={ilmPrefix}
                   onChange={(e) => setIlmPrefix(e.target.value)}
@@ -201,12 +204,12 @@ export function IlmPolicyCard({
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-ink">Action</label>
+                  <label className="block text-xs font-medium text-ink">{t('common.action')}</label>
                   <Select
                     value={ilmAction}
                     onValueChange={(v) => setIlmAction(v as 'transition_cold' | 'expire')}
                   >
-                    <SelectTrigger aria-label="ILM action">
+                    <SelectTrigger aria-label={t('ilm.action_label')}>
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
@@ -216,7 +219,7 @@ export function IlmPolicyCard({
                   </Select>
                 </div>
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-ink">After Days</label>
+                  <label className="block text-xs font-medium text-ink">{t('ilm.after_days')}</label>
                   <Input
                     type="number"
                     min={1}
@@ -229,10 +232,10 @@ export function IlmPolicyCard({
             </SheetBody>
             <SheetFooter>
               <Button type="button" variant="ghost" onClick={() => setIlmSheetOpen(false)}>
-                Cancel
+                {t('op.cancel')}
               </Button>
               <Button type="submit" variant="primary" loading={ilmBusy}>
-                Save Policy
+                {t('ilm.save')}
               </Button>
             </SheetFooter>
           </form>

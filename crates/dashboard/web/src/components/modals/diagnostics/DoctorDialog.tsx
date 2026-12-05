@@ -10,6 +10,7 @@ import {
 } from '@/components/ui/dialog';
 import { useAsyncAction } from '@/hooks/useAsyncAction';
 import { getOpsDoctor, getOpsPreflight } from '@/lib/api';
+import { t } from '@/lib/i18n';
 import { isAbortError } from '@/lib/polling';
 import type { DoctorCheckItem, DoctorReport, PreflightReport } from '@/lib/types';
 
@@ -40,7 +41,7 @@ export function DoctorDialog({
   const [doctor, setDoctor] = React.useState<DoctorReport | null>(null);
   const [preflight, setPreflight] = React.useState<PreflightReport | null>(null);
   const diagAction = useAsyncAction({
-    mapError: () => 'Diagnostics unavailable.',
+    mapError: () => t('doctor.unavailable'),
   });
   const { run: runDiagAction, reset: resetDiagAction } = diagAction;
   const loading = diagAction.loading;
@@ -80,7 +81,7 @@ export function DoctorDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Stethoscope className="h-4 w-4 text-muted" />
-            <span>Cluster Doctor & Preflight</span>
+            <span>{t('doctor.title')}</span>
           </DialogTitle>
         </DialogHeader>
 
@@ -88,22 +89,22 @@ export function DoctorDialog({
           {doctor && (
             <div className="grid grid-cols-4 gap-2 text-center text-xs">
               <DoctorSummaryTile
-                label="Overall"
+                label={t('doctor.overall')}
                 value={doctor.overall}
                 valueClassName="uppercase text-ink"
               />
               <DoctorSummaryTile
-                label="Pass"
+                label={t('doctor.pass')}
                 value={doctor.passed}
                 valueClassName="tabular-nums text-ink"
               />
               <DoctorSummaryTile
-                label="Warn"
+                label={t('doctor.warn')}
                 value={doctor.warned}
                 valueClassName="tabular-nums text-warn-strong"
               />
               <DoctorSummaryTile
-                label="Fail"
+                label={t('doctor.fail')}
                 value={doctor.failed}
                 valueClassName="tabular-nums text-danger-strong"
               />
@@ -118,9 +119,9 @@ export function DoctorDialog({
 
           <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
             {loading && checks.length === 0 ? (
-              <div className="py-6 text-center text-xs text-muted">Running diagnostics...</div>
+              <div className="py-6 text-center text-xs text-muted">{t('doctor.running')}</div>
             ) : checks.length === 0 ? (
-              <div className="py-6 text-center text-xs text-muted">No checks returned.</div>
+              <div className="py-6 text-center text-xs text-muted">{t('doctor.no_checks')}</div>
             ) : (
               checks.map((item) => (
                 <div
@@ -158,10 +159,10 @@ export function DoctorDialog({
 
         <DialogFooter>
           <Button variant="secondary" size="sm" onClick={() => void runDiagnostics()} disabled={loading} icon={RefreshCw}>
-            Re-run
+            {t('doctor.rerun')}
           </Button>
           <Button variant="primary" size="sm" onClick={() => onOpenChange(false)}>
-            Close
+            {t('common.close')}
           </Button>
         </DialogFooter>
       </DialogContent>

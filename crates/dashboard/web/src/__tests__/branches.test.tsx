@@ -97,6 +97,7 @@ describe('Console Branch & Time-Travel UI (Admin DataView + User Space)', () => 
       />,
     );
 
+    await user.click(await screen.findByRole('tab', { name: 'Branches' }));
     expect(await screen.findByText('Data Branches (COW)')).toBeInTheDocument();
     expect(await screen.findByText('exp/rag-v2')).toBeInTheDocument();
 

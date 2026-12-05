@@ -7,6 +7,7 @@ import type { DetailTarget } from '@/components/shared/DetailSheet';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { ErrorState, SkeletonLines } from '@/components/shared/state';
+import { t } from '@/lib/i18n';
 import type { SyncState } from '@/hooks/useConsolePolling';
 import type {
   ClusterSnapshot,
@@ -73,7 +74,7 @@ function ViewLoadingFallback() {
     <Card aria-busy="true">
       <CardContent className="flex items-center gap-2.5 p-6 text-xs text-muted">
         <RefreshCw className="h-3.5 w-3.5 animate-spin text-muted" />
-        <span>Loading view...</span>
+        <span>{t('view.loading')}</span>
       </CardContent>
     </Card>
   );
@@ -118,15 +119,15 @@ export class ViewErrorBoundary extends React.Component<
             <div className="flex items-start gap-3">
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger" />
               <div className="space-y-1">
-                <div className="text-sm font-semibold text-ink">View failed to render</div>
+                <div className="text-sm font-semibold text-ink">{t('view.render_failed')}</div>
                 <div className="font-code text-xs text-muted">
-                  {this.state.error.message || 'An unexpected error occurred while rendering this view.'}
+                  {this.state.error.message || t('view.render_failed_desc')}
                 </div>
               </div>
             </div>
             <div className="flex items-center gap-2">
               <Button variant="secondary" size="sm" onClick={this.handleReset} icon={RefreshCw}>
-                Retry
+                {t('state.retry')}
               </Button>
             </div>
           </CardContent>
@@ -202,14 +203,14 @@ export function PageRouter({
               onNavigate={onNavigateAdmin}
             />
           ) : adminSync.status === 'error' && adminSync.error ? (
-            <ErrorState error={adminSync.error} subject="the cluster snapshot" onRetry={onRefreshAdmin} />
+            <ErrorState error={adminSync.error} subject={t('state.subject.cluster_snapshot', undefined, locale)} onRetry={onRefreshAdmin} />
           ) : (
             <Card>
               <CardContent className="flex items-start gap-4 p-6">
                 <SkeletonLines lines={4} className="flex-1" />
                 {/* A first request can hang without failing; keep a manual refresh. */}
                 <Button variant="secondary" size="sm" onClick={onRefreshAdmin} icon={RefreshCw}>
-                  Refresh
+                  {t('nav.refresh', undefined, locale)}
                 </Button>
               </CardContent>
             </Card>

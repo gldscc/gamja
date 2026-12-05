@@ -187,6 +187,10 @@ const RAW_MONO_FONT_RE = /\bfont-mono(?:-gamja)?\b/;
 const BUSY_LABEL_RE = /['"`][A-Z][a-z]+ing\.\.\.['"`]/;
 const ICON_SIZE_BUTTON_RE = /<Button\b[^<]*?\bsize="icon/;
 const CHILD_ICON_BUTTON_RE = /<Button\b[^<]*?>\s*<[A-Z]\w*\s+className="(?:h-|size-)/;
+// Empty and loading table bodies render through `TableEmptyRow` / `TableStateRow`, so every
+// table shows the same EmptyState instead of a hand-rolled centered cell.
+const AD_HOC_EMPTY_ROW_RE = /<TableCell\b[^<>]*?\bcolSpan=\{[^}]*\}[^<>]*?\btext-center\b/;
+const EMPTY_ROW_OWNERS = ['components/shared/TableEmptyRow.tsx', 'components/shared/state/'];
 const BOTTOM_DOCK_OWNERS = ['components/shared/notifications/', 'components/pilot/'];
 const UNGUARDED_THEN_SET_RE =
   /\.then\s*\(\s*(?:set[A-Z]\w*|\(\s*[A-Za-z_$][\w$]*\s*\)\s*=>\s*set[A-Z]\w*\s*\()/;
@@ -318,6 +322,19 @@ describe('Frontend Architecture Hygiene Guard', () => {
     expect(violations).toEqual([]);
   });
 
+  it('renders empty table bodies through TableEmptyRow / TableStateRow', () => {
+    const violations: string[] = [];
+    for (const file of productionFiles) {
+      const rel = toPosixRelative(file);
+      if (!rel.endsWith('.tsx') || EMPTY_ROW_OWNERS.some((owner) => rel.startsWith(owner))) continue;
+      const source = readFileSync(file, 'utf8');
+      for (const hit of findLineMatches(source, AD_HOC_EMPTY_ROW_RE)) {
+        violations.push(`${rel}:${hit.line}: ${hit.text}`);
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
   it('keeps fixed bottom overlays inside the notification dock owners', () => {
     const violations: string[] = [];
     for (const file of productionFiles) {
@@ -406,6 +423,10 @@ describe('Frontend Architecture Hygiene Guard', () => {
       findLineMatches('<Button onClick={() => go()}>\n  <Plus className="h-3.5 w-3.5" />\n  New\n</Button>', CHILD_ICON_BUTTON_RE),
     ).toHaveLength(1);
     expect(findLineMatches('<Button icon={Plus}>New</Button>', CHILD_ICON_BUTTON_RE)).toHaveLength(0);
+    expect(
+      findLineMatches('<TableCell\n  colSpan={4}\n  className="py-8 text-center text-xs text-muted"\n>', AD_HOC_EMPTY_ROW_RE),
+    ).toHaveLength(1);
+    expect(findLineMatches('<TableCell colSpan={4}>', AD_HOC_EMPTY_ROW_RE)).toHaveLength(0);
 
     expect(
       findLineMatches(

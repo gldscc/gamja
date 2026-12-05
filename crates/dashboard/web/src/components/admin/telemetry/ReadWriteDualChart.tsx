@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import * as React from 'react';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { byteText, compact, timeLabel } from '@/lib/format';
@@ -54,9 +55,9 @@ export function ReadWriteDualChart({
             <svg viewBox="0 0 18 6" className="h-1.5 w-4" aria-hidden="true">
               <line x1="0" y1="3" x2="18" y2="3" className="stroke-ink" strokeWidth="2" />
             </svg>
-            <span>Read</span>
+            <span>{t('overview.read')}</span>
             <span className="tabular-nums text-muted">
-              {latest ? (useIops ? `${compact(latest.read_iops)} ops/s` : `${byteText(latest.read_bps, true)}/s`) : '-'}
+              {latest ? (useIops ? `${compact(latest.read_iops)} ${t('overview.kpi.ops_per_sec')}` : `${byteText(latest.read_bps, true)}/s`) : '-'}
             </span>
           </span>
           <span className="inline-flex items-center gap-1.5 font-medium text-muted">
@@ -71,9 +72,9 @@ export function ReadWriteDualChart({
                 strokeDasharray="4 3"
               />
             </svg>
-            <span>Write</span>
+            <span>{t('overview.write')}</span>
             <span className="tabular-nums text-muted">
-              {latest ? (useIops ? `${compact(latest.write_iops)} ops/s` : `${byteText(latest.write_bps, true)}/s`) : '-'}
+              {latest ? (useIops ? `${compact(latest.write_iops)} ${t('overview.kpi.ops_per_sec')}` : `${byteText(latest.write_bps, true)}/s`) : '-'}
             </span>
           </span>
         </div>
@@ -95,10 +96,10 @@ export function ReadWriteDualChart({
 
       {points.length === 0 ? (
         <div className="flex h-44 items-center justify-center rounded-lg border border-dashed border-line bg-canvas text-xs text-subtle">
-          No telemetry samples in {range} window
+          {t('telemetry.no_samples', { range })}
         </div>
       ) : (
-        <svg viewBox={`0 0 ${w} ${h}`} className="h-44 w-full" role="img" aria-label="Read and Write throughput chart">
+        <svg viewBox={`0 0 ${w} ${h}`} className="h-44 w-full" role="img" aria-label={t('telemetry.rw_chart')}>
           {yTicks.map((tick, idx) => (
             <g key={idx}>
               <line

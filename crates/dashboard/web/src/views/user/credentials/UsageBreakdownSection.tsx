@@ -73,7 +73,7 @@ export function UsageBreakdownSection({
 
       <Card className="overflow-hidden">
         <CardHeader>
-          <CardTitle>Quota & Storage Usage Breakdown</CardTitle>
+          <CardTitle>{t('credentials.usage_breakdown', undefined, locale)}</CardTitle>
           <Button variant="secondary" size="sm" onClick={onRefresh} disabled={loading} icon={RefreshCw}>
             {t('nav.refresh', undefined, locale)}
           </Button>
@@ -81,19 +81,22 @@ export function UsageBreakdownSection({
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Space</TableHead>
-              <TableHead>Kind</TableHead>
-              <TableHead>Logical Bytes</TableHead>
-              <TableHead>Items</TableHead>
-              <TableHead>Share</TableHead>
+              <TableHead>{t('credentials.col_space', undefined, locale)}</TableHead>
+              <TableHead>{t('credentials.col_kind', undefined, locale)}</TableHead>
+              <TableHead>{t('credentials.col_logical_bytes', undefined, locale)}</TableHead>
+              <TableHead>{t('credentials.col_items', undefined, locale)}</TableHead>
+              <TableHead>{t('credentials.col_share', undefined, locale)}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {pagedSpaces.rows.length === 0 ? (
               <TableEmptyRow
                 colSpan={5}
-                message={loading ? 'Loading usage...' : 'No storage spaces recorded.'}
-                className="py-8 text-muted"
+                message={
+                  loading
+                    ? t('credentials.loading_usage', undefined, locale)
+                    : t('credentials.no_spaces', undefined, locale)
+                }
               />
             ) : (
               pagedSpaces.rows.map((sp) => {
@@ -128,7 +131,7 @@ export function UsageBreakdownSection({
           pageSize={usagePageSize}
           onPageChange={setUsagePage}
           onPageSizeChange={setUsagePageSize}
-          ariaLabel="Credentials usage pagination"
+          ariaLabel={t('credentials.usage_pagination', undefined, locale)}
         />
       </Card>
     </>

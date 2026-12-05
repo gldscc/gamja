@@ -59,27 +59,27 @@ export function NodeDetailBody({ agent }: { agent: AgentCardView }) {
           {t('detail.memory_lease')}
         </div>
         <KeyValueRow
-          label="Granted / Budget"
+          label={t('detail.granted_budget')}
           value={`${byteText(leaseGranted)} / ${byteText(leaseBudget)} (${number(leasePct, 1)}%)`}
           mono
         />
-        <KeyValueRow label="Page cache" value={byteText(agent.memory.cache_bytes)} mono />
+        <KeyValueRow label={t('detail.page_cache')} value={byteText(agent.memory.cache_bytes)} mono />
         <KeyValueRow
-          label="Elastic reclaims / Denials"
+          label={t('detail.elastic_reclaims')}
           value={`${number(agent.memory_lease?.reclaim_count ?? agent.memory.elastic_reclaims_total)} / ${number(agent.memory_lease?.denials ?? agent.memory.memory_denials_total)}`}
           mono
         />
         <KeyValueRow
-          label="Disk utilization"
+          label={t('detail.disk_utilization')}
           value={`${byteText(agent.disk.committed_bytes)} / ${byteText(agent.disk.capacity_bytes)} (${number(diskPct, 1)}%)`}
           mono
         />
         <KeyValueRow
-          label="Pending free segments"
+          label={t('detail.pending_free_segments')}
           value={number(agent.disk.pending_free_segments)}
           mono
         />
-        <KeyValueRow label="Last heartbeat" value={utcTimestamp(agent.last_heartbeat_ms)} mono />
+        <KeyValueRow label={t('detail.last_heartbeat')} value={utcTimestamp(agent.last_heartbeat_ms)} mono />
       </div>
     </>
   );

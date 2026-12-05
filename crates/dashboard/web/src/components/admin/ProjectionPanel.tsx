@@ -1,3 +1,4 @@
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { Copy, Layers, Trash2 } from 'lucide-react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
@@ -70,10 +71,15 @@ export function ProjectionPanel({
     setBusy(true);
     try {
       await deleteAdminProjection(id, csrfToken);
-      toast(`Unmounted ${id}`, 'success');
+      toast(t('projections.toast_unmounted', { id }), 'success');
       await loadProjections();
     } catch (err) {
-      toast(err instanceof ApiError ? `Unmount failed (${err.status})` : 'Unmount failed', 'error');
+      toast(
+        err instanceof ApiError
+          ? t('projections.toast_unmount_failed_status', { status: err.status })
+          : t('projections.toast_unmount_failed'),
+        'error',
+      );
     } finally {
       setBusy(false);
     }
@@ -93,13 +99,13 @@ export function ProjectionPanel({
             setPage(1);
           }}
         >
-          <SelectTrigger size="sm" className="w-[160px]" aria-label="Projection source filter">
+          <SelectTrigger size="sm" className="w-[160px]" aria-label={t('projections.source_filter')}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="all">All Sources</SelectItem>
-            <SelectItem value="s3_bucket">S3 Buckets</SelectItem>
-            <SelectItem value="oci_repository_tag">OCI Registry</SelectItem>
+            <SelectItem value="all">{t('projections.all_sources')}</SelectItem>
+            <SelectItem value="s3_bucket">{t('projections.s3_buckets')}</SelectItem>
+            <SelectItem value="oci_repository_tag">{t('projections.oci_registry')}</SelectItem>
           </SelectContent>
         </Select>
       </CardHeader>
@@ -112,18 +118,14 @@ export function ProjectionPanel({
               <TableHead>{t('projections.source')}</TableHead>
               <TableHead>{t('projections.export_path')}</TableHead>
               <TableHead>{t('projections.mode')}</TableHead>
-              <TableHead>Owner</TableHead>
+              <TableHead>{t('projections.owner')}</TableHead>
               <TableHead>{t('projections.copied_bytes')}</TableHead>
-              <TableHead className="text-right">Action</TableHead>
+              <TableHead className="text-right">{t('common.action')}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {paged.rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={7} className="py-6 text-center text-xs text-subtle">
-                  {t('projections.empty')}
-                </TableCell>
-              </TableRow>
+              <TableEmptyRow colSpan={7} message={t('projections.empty')} />
             ) : (
               paged.rows.map((p) => (
                 <TableRow key={p.projection_id}>
@@ -137,10 +139,10 @@ export function ProjectionPanel({
                       <IconButton
                         icon={Copy}
                         label={t('projections.copy_export')}
-                        aria-label={`Copy export path ${p.projection_id}`}
+                        aria-label={t('projections.copy_export_label', { id: p.projection_id })}
                         onClick={() =>
                           void copy(p.export_path, {
-                            onSuccess: () => toast(`Copied ${p.export_path}`),
+                            onSuccess: () => toast(t('common.copied', { value: p.export_path })),
                           })
                         }
                       />
@@ -169,7 +171,7 @@ export function ProjectionPanel({
                       className="text-muted hover:text-danger-strong"
                       onClick={() => void handleUnmount(p.projection_id)}
                       disabled={busy}
-                      aria-label={`Unmount ${p.projection_id}`}
+                      aria-label={t('projections.unmount_label', { id: p.projection_id })}
                       icon={Trash2}
                     >
                       {t('projections.unmount')}
@@ -186,7 +188,7 @@ export function ProjectionPanel({
           pageSize={pageSize}
           onPageChange={setPage}
           onPageSizeChange={setPageSize}
-          ariaLabel="Admin projections pagination"
+          ariaLabel={t('projections.admin_pagination')}
         />
       </div>
     </Card>

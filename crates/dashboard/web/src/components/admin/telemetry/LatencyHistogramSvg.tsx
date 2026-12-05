@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { compact, latency, number } from '@/lib/format';
 import { cn } from '@/lib/utils';
@@ -50,7 +51,7 @@ export function LatencyHistogramSvg({
         viewBox={`0 0 ${w} ${h}`}
         className="h-40 w-full"
         role="img"
-        aria-label="64-bucket latency distribution histogram"
+        aria-label={t('telemetry.histogram')}
       >
         <line x1="0" y1={padT + plotH} x2={w} y2={padT + plotH} className="stroke-line" strokeWidth="1" />
         {buckets.map((count, idx) => {
@@ -78,9 +79,13 @@ export function LatencyHistogramSvg({
               <TooltipContent>
                 <div className="font-code tabular-nums">
                   <div>
-                    Bucket #{idx} ({formatBucketEdge(idx)} - {formatBucketEdge(idx + 1)})
+                    {t('telemetry.bucket_range', {
+                      idx,
+                      from: formatBucketEdge(idx),
+                      to: formatBucketEdge(idx + 1),
+                    })}
                   </div>
-                  <div>{number(count)} ops</div>
+                  <div>{t('telemetry.ops_count', { n: number(count) })}</div>
                 </div>
               </TooltipContent>
             </Tooltip>

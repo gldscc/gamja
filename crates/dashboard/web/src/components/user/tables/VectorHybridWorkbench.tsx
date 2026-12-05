@@ -12,6 +12,7 @@ import type { VectorMode } from './tableUtils';
 import { useVectorHybridWorkbench } from './useVectorHybridWorkbench';
 import { VectorQueryForm } from './VectorQueryForm';
 import { VectorResultsPanel, VectorSdkSnippets } from './VectorResultsPanel';
+import { t } from '@/lib/i18n';
 
 export interface VectorHybridWorkbenchProps {
   activeTable: TableOverviewView;
@@ -32,26 +33,26 @@ export function VectorHybridWorkbench({
     <div className="space-y-4">
       <Card>
         <CardHeader className="flex-wrap">
-          <CardTitle>Vector & Hybrid Workbench</CardTitle>
+          <CardTitle>{t('tables.workbench')}</CardTitle>
           <div className="flex items-center gap-3">
             <div className="flex items-center gap-2 text-xs text-muted">
-              <span>Explain</span>
+              <span>{t('tables.explain')}</span>
               <Switch
                 checked={state.explain}
                 onCheckedChange={state.setExplain}
-                aria-label="Explain plan"
+                aria-label={t('tables.explain_aria')}
               />
             </div>
             <Select
               value={state.vecMode}
               onValueChange={(v) => state.setVecMode(v as VectorMode)}
             >
-              <SelectTrigger size="sm" className="w-[190px]" aria-label="Vector query mode">
+              <SelectTrigger size="sm" className="w-[190px]" aria-label={t('tables.vec_mode_aria')}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="dense_rabitq4">Dense RaBitQ4</SelectItem>
-                <SelectItem value="bm25_rrf">Hybrid BM25 + RRF</SelectItem>
+                <SelectItem value="dense_rabitq4">{t('tables.mode_dense')}</SelectItem>
+                <SelectItem value="bm25_rrf">{t('tables.mode_hybrid')}</SelectItem>
                 <SelectItem value="colbert_maxsim">ColBERT MaxSim</SelectItem>
               </SelectContent>
             </Select>

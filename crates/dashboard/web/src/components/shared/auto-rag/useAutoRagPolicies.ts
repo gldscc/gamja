@@ -12,6 +12,7 @@ import {
   upsertAdminAutoRag,
   upsertUserAutoRag,
 } from '@/lib/api';
+import { t } from '@/lib/i18n';
 import type { AutoRagStatusReply, CreateAutoRagPolicyRequest } from '@/lib/types';
 
 export function useAutoRagPolicies({
@@ -57,17 +58,17 @@ export function useAutoRagPolicies({
         } else {
           await upsertUserAutoRag(payload, csrfToken);
         }
-        toast(`Saved Auto-RAG policy ${payload.policy_id}`, 'success');
+        toast(t('autorag.toast_saved', { id: payload.policy_id }), 'success');
         await loadPolicies();
         return true;
       } catch (err) {
         if (err instanceof ApiError && err.status === 403) {
-          toast('Access denied for bucket or target table.', 'error');
+          toast(t('autorag.toast_save_denied'), 'error');
         } else {
           toast(
             err instanceof ApiError
-              ? `Auto-RAG policy save failed (${err.status})`
-              : 'Auto-RAG policy save failed',
+              ? t('autorag.toast_save_failed_status', { status: err.status })
+              : t('autorag.toast_save_failed'),
             'error',
           );
         }
@@ -89,13 +90,13 @@ export function useAutoRagPolicies({
         } else {
           await deleteUserAutoRag(id, csrfToken);
         }
-        toast(`Deleted Auto-RAG policy ${id}`, 'success');
+        toast(t('autorag.toast_deleted', { id }), 'success');
         await loadPolicies();
       } catch (err) {
         toast(
           err instanceof ApiError && err.status === 403
-            ? 'Access denied for Auto-RAG policy delete.'
-            : 'Failed to delete Auto-RAG policy.',
+            ? t('autorag.toast_delete_denied')
+            : t('autorag.toast_delete_failed'),
           'error',
         );
       } finally {
@@ -114,11 +115,13 @@ export function useAutoRagPolicies({
           scope === 'admin'
             ? await replayAdminAutoRagDlq(id, csrfToken)
             : await replayUserAutoRagDlq(id, csrfToken);
-        toast(`Replayed ${res.recovered} DLQ item(s) for ${id}`, 'success');
+        toast(t('autorag.toast_replayed', { n: res.recovered, id }), 'success');
         await loadPolicies();
       } catch (err) {
         toast(
-          err instanceof ApiError ? `DLQ replay failed (${err.status})` : 'DLQ replay failed',
+          err instanceof ApiError
+            ? t('autorag.toast_replay_failed_status', { status: err.status })
+            : t('autorag.toast_replay_failed'),
           'error',
         );
       } finally {

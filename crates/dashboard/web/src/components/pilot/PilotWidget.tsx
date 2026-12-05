@@ -50,7 +50,7 @@ export function PilotWidget(props: PilotWidgetProps) {
         <button
           type="button"
           onClick={() => onOpenChange(true)}
-          aria-label="Open Pilot"
+          aria-label={t('pilot.open', undefined, locale)}
           className="inline-flex h-10 items-center gap-2 rounded-full border border-rail-border bg-rail px-4 text-xs font-medium text-rail-ink shadow-lg transition-gamja hover:-translate-y-px hover:bg-rail-surface active:scale-95"
         >
           <img

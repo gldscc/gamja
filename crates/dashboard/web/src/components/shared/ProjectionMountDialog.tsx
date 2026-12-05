@@ -86,7 +86,9 @@ export function ProjectionMountDialog({
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div className="space-y-1">
               <label className="block text-xs font-medium text-ink">
-                {sourceKind === 's3_bucket' ? 'Bucket' : 'Repository'}
+                {sourceKind === 's3_bucket'
+                  ? t('projections.bucket', undefined, locale)
+                  : t('projections.repository', undefined, locale)}
               </label>
               <Input
                 value={targetName}
@@ -98,7 +100,9 @@ export function ProjectionMountDialog({
             </div>
             <div className="space-y-1">
               <label className="block text-xs font-medium text-ink">
-                {sourceKind === 's3_bucket' ? 'Prefix' : 'Tag / Reference'}
+                {sourceKind === 's3_bucket'
+                  ? t('projections.prefix', undefined, locale)
+                  : t('projections.tag_ref', undefined, locale)}
               </label>
               <Input
                 value={prefixOrRef}

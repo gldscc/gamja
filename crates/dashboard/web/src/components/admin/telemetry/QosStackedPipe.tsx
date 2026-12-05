@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import { compact, number, percent } from '@/lib/format';
 import { cn } from '@/lib/utils';
 import type { QosPipeStats } from '../types';
@@ -9,14 +10,14 @@ export function QosStackedPipe({ qos }: { qos: QosPipeStats }) {
   const p2W = Math.max(0, 320 - p0W - p1W);
 
   const lanes = [
-    { label: 'P0 Control', value: qos.p0, pct: percent(qos.p0, total), dotClass: 'bg-ink' },
-    { label: 'P1 Data', value: qos.p1, pct: percent(qos.p1, total), dotClass: 'bg-series-3' },
-    { label: 'P2 Bulk', value: qos.p2, pct: percent(qos.p2, total), dotClass: 'bg-series-5' },
+    { label: t('telemetry.p0_control'), value: qos.p0, pct: percent(qos.p0, total), dotClass: 'bg-ink' },
+    { label: t('telemetry.p1_data'), value: qos.p1, pct: percent(qos.p1, total), dotClass: 'bg-series-3' },
+    { label: t('telemetry.p2_bulk'), value: qos.p2, pct: percent(qos.p2, total), dotClass: 'bg-series-5' },
   ];
 
   return (
     <div className="space-y-3">
-      <svg viewBox="0 0 320 22" className="h-5.5 w-full rounded-md" role="img" aria-label="GJRPC01 3-tier QoS pipe">
+      <svg viewBox="0 0 320 22" className="h-5.5 w-full rounded-md" role="img" aria-label={t('telemetry.qos_pipe')}>
         <rect x="0" y="2" width="320" height="18" rx="4" className="fill-soft" />
         <rect x="0" y="2" width={p0W} height="18" rx="4" className="fill-ink" />
         <rect x={p0W} y="2" width={p1W} height="18" className="fill-series-3" />
@@ -38,13 +39,13 @@ export function QosStackedPipe({ qos }: { qos: QosPipeStats }) {
       </div>
 
       <div className="flex items-center justify-between border-t border-line-soft pt-2.5 text-xs">
-        <span className="text-muted">QUIC Transport Share</span>
+        <span className="text-muted">{t('telemetry.quic_share')}</span>
         <span className="font-semibold tabular-nums text-ink">
           {number(qos.quic_pct, 1)}%
         </span>
       </div>
       <div className="flex items-center justify-between text-xs">
-        <span className="text-muted">Credit Stalls</span>
+        <span className="text-muted">{t('telemetry.credit_stalls')}</span>
         <span
           className={cn(
             'font-semibold tabular-nums',

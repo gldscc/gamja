@@ -48,11 +48,11 @@ export function DeleteObjectDialog({
         csrfToken,
         'objects',
       );
-      toast(`Deleted ${target.key}.`, 'success');
+      toast(t('buckets.object_deleted', { key: target.key }, locale), 'success');
       onTargetChange(null);
       await onReloadObjects();
     } catch {
-      toast('Failed to delete object.', 'error');
+      toast(t('buckets.object_delete_failed', undefined, locale), 'error');
     } finally {
       setBusy(false);
     }
@@ -67,8 +67,10 @@ export function DeleteObjectDialog({
     >
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>Delete object</AlertDialogTitle>
-          <AlertDialogDescription>Permanently delete {target?.key}?</AlertDialogDescription>
+          <AlertDialogTitle>{t('buckets.delete_object_title', undefined, locale)}</AlertDialogTitle>
+          <AlertDialogDescription>
+            {t('buckets.delete_object_confirm', { key: target?.key ?? '' }, locale)}
+          </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>{t('op.cancel', undefined, locale)}</AlertDialogCancel>

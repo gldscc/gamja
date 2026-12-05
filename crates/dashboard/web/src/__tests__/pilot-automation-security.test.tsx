@@ -153,7 +153,7 @@ describe('Admin-only pure conversational PilotWidget', () => {
     }
 
     render(<PilotHarness />);
-    await user.click(screen.getByRole('button', { name: 'Open Pilot' }));
+    await user.click(screen.getByRole('button', { name: 'Pilot 열기' }));
 
     const panel = await screen.findByRole('region', { name: 'AI Ops 파일럿' });
     expect(panel.className).toContain('w-[min(392px,calc(100vw-1.5rem))]');
@@ -597,6 +597,9 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
       </TooltipProvider>,
     );
 
+    // Providers render as summary rows; each edits in its own sheet.
+    expect(await screen.findByText('https://idp.example.com/oauth2/default')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Edit OIDC identity provider' }));
     expect(await screen.findByDisplayValue('https://idp.example.com/oauth2/default')).toBeInTheDocument();
 
     // Test OIDC discovery
@@ -610,8 +613,7 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
     expect(await screen.findByText(/JWKS: https:\/\/idp\.example\.com/)).toBeInTheDocument();
 
     // Save OIDC config (PUT /console/api/admin/auth/config)
-    const saveButtons = screen.getAllByRole('button', { name: 'Save' });
-    await user.click(saveButtons[0]);
+    await user.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() =>
       expect(api.saveAdminExternalAuth).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -625,7 +627,11 @@ describe('SecurityView (Live OIDC / SAML / SCIM)', () => {
       ),
     );
 
+    // A successful save closes the sheet.
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
     // Rotate SCIM token
+    await user.click(screen.getByRole('button', { name: 'Edit SCIM 2.0 provisioning' }));
     await user.click(screen.getByRole('button', { name: 'Rotate Token' }));
     await waitFor(() => expect(api.rotateAdminScimToken).toHaveBeenCalledWith('csrf-admin'));
     expect(await screen.findByText('scim_new_one_time_secret_token')).toBeInTheDocument();

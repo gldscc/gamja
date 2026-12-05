@@ -87,7 +87,7 @@ export function BranchTimeTravelBar({
         },
         csrfToken,
       );
-      toast(`Branch ${created.branch_id} created.`, 'success');
+      toast(t('branches.toast_created', { id: created.branch_id }, locale), 'success');
       setCreateOpen(false);
       setNewBranchId('');
       setCreateAsOf('');
@@ -95,7 +95,9 @@ export function BranchTimeTravelBar({
       onSelectBranch(created.branch_id);
     } catch (err) {
       toast(
-        err instanceof ApiError ? `Branch creation failed (${err.status}).` : 'Branch creation failed.',
+        err instanceof ApiError
+          ? t('branches.toast_create_failed_status', { status: err.status }, locale)
+          : t('branches.toast_create_failed', undefined, locale),
         'error',
       );
     } finally {
@@ -123,7 +125,7 @@ export function BranchTimeTravelBar({
           <SelectTrigger
             size="sm"
             className="w-[170px] bg-white font-code text-xs"
-            aria-label="Select branch"
+            aria-label={t('branches.select', undefined, locale)}
           >
             <SelectValue />
           </SelectTrigger>
@@ -142,7 +144,7 @@ export function BranchTimeTravelBar({
             value={asOfInput}
             onChange={(e) => onAsOfInputChange(e.target.value)}
             placeholder={t('branches.as_of_placeholder', undefined, locale)}
-            aria-label="As-Of timestamp ms"
+            aria-label={t('branches.as_of_aria', undefined, locale)}
             className="h-8 w-40 bg-white font-code text-xs tabular-nums"
           />
           {asOfInput.trim() && (
@@ -151,7 +153,7 @@ export function BranchTimeTravelBar({
               variant="ghost"
               size="sm"
               onClick={() => onAsOfInputChange('')}
-              aria-label="Clear As-Of"
+              aria-label={t('branches.clear_as_of_aria', undefined, locale)}
               icon={X}
             >
               
@@ -190,7 +192,7 @@ export function BranchTimeTravelBar({
                 {t('branches.parent', undefined, locale)}
               </label>
               <Select value={parentBranch} onValueChange={setParentBranch}>
-                <SelectTrigger aria-label="Parent branch" className="font-code text-xs">
+                <SelectTrigger aria-label={t('branches.parent', undefined, locale)} className="font-code text-xs">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>

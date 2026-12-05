@@ -1,3 +1,4 @@
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { t } from '@/lib/i18n';
 import { RowActions } from '@/components/shared/RowActions';
 import * as React from 'react';
@@ -52,9 +53,17 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
       onHooksChange((prev) =>
         prev.map((h) => (h.id === hook.id ? { ...h, enabled: nextEnabled } : h)),
       );
-      toast(`${nextEnabled ? 'Enabled' : 'Disabled'} ${hook.name}`, 'success');
+      toast(
+        t(nextEnabled ? 'hooks.toast_enabled' : 'hooks.toast_disabled', { name: hook.name }),
+        'success',
+      );
     } catch (err) {
-      toast(err instanceof ApiError ? `Toggle failed (${err.status})` : 'Toggle failed', 'error');
+      toast(
+        err instanceof ApiError
+          ? t('hooks.toast_toggle_failed_status', { status: err.status })
+          : t('hooks.toast_toggle_failed'),
+        'error',
+      );
     } finally {
       setBusyHookId(null);
     }
@@ -66,13 +75,18 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
       const res = await testHook({ hook_id: hook.id }, csrfToken);
       toast(
         res.ok
-          ? `Delivered test event to ${hook.name}`
-          : `Test delivery queued/failed for ${hook.name}`,
+          ? t('hooks.toast_test_delivered', { name: hook.name })
+          : t('hooks.toast_test_queued', { name: hook.name }),
         res.ok ? 'success' : 'warning',
       );
       await onReload();
     } catch (err) {
-      toast(err instanceof ApiError ? `Test failed (${err.status})` : 'Test failed', 'error');
+      toast(
+        err instanceof ApiError
+          ? t('hooks.toast_test_failed_status', { status: err.status })
+          : t('hooks.toast_test_failed'),
+        'error',
+      );
     } finally {
       setBusyHookId(null);
     }
@@ -82,10 +96,15 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
     setBusyHookId(hook.id);
     try {
       await deleteHook(hook.id, csrfToken);
-      toast(`Deleted hook ${hook.name}`, 'success');
+      toast(t('hooks.toast_deleted', { name: hook.name }), 'success');
       await onReload();
     } catch (err) {
-      toast(err instanceof ApiError ? `Delete failed (${err.status})` : 'Delete failed', 'error');
+      toast(
+        err instanceof ApiError
+          ? t('common.delete_failed_status', { status: err.status })
+          : t('common.delete_failed'),
+        'error',
+      );
     } finally {
       setBusyHookId(null);
     }
@@ -97,30 +116,26 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
     <>
       <Card>
         <CardHeader className="flex-wrap">
-          <CardTitle>Alert & Event Hooks</CardTitle>
+          <CardTitle>{t('hooks.card_title')}</CardTitle>
           <Button size="sm" variant="primary" onClick={() => setHookSheetOpen(true)} icon={Plus}>
-            Add hook
+            {t('hooks.add_hook')}
           </Button>
         </CardHeader>
         <div className="overflow-hidden">
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Name</TableHead>
-                <TableHead>Preset</TableHead>
-                <TableHead>URL</TableHead>
-                <TableHead>Min Severity</TableHead>
-                <TableHead>Enabled</TableHead>
-                <TableHead className="text-right">Actions</TableHead>
+                <TableHead>{t('hooks.col_name')}</TableHead>
+                <TableHead>{t('hooks.col_preset')}</TableHead>
+                <TableHead>{t('hooks.col_url')}</TableHead>
+                <TableHead>{t('hooks.col_min_severity')}</TableHead>
+                <TableHead>{t('hooks.enabled')}</TableHead>
+                <TableHead className="text-right">{t('common.actions')}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {paged.rows.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={6} className="py-6 text-center text-xs text-subtle">
-                    No hooks configured.
-                  </TableCell>
-                </TableRow>
+                <TableEmptyRow colSpan={6} message={t('empty.hooks')} />
               ) : (
                 paged.rows.map((h) => (
                   <TableRow key={h.id}>
@@ -140,7 +155,7 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
                         checked={h.enabled}
                         disabled={busyHookId === h.id}
                         onCheckedChange={(checked) => void handleToggleHook(h, checked)}
-                        aria-label={`Toggle ${h.name}`}
+                        aria-label={t('hooks.toggle_label', { name: h.name })}
                       />
                     </TableCell>
                     <TableCell className="text-right">
@@ -157,7 +172,7 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
                         menu={[
                           {
                             label: t('user.delete'),
-                            ariaLabel: `Delete ${h.name}`,
+                            ariaLabel: t('hooks.delete_label', { name: h.name }),
                             icon: Trash2,
                             danger: true,
                             disabled: busyHookId === h.id,
@@ -177,7 +192,7 @@ export function HooksCard({ hooks, csrfToken, onHooksChange, onReload }: HooksCa
             pageSize={pageSize}
             onPageChange={setPage}
             onPageSizeChange={setPageSize}
-            ariaLabel="Hooks pagination"
+            ariaLabel={t('hooks.pagination')}
           />
         </div>
       </Card>

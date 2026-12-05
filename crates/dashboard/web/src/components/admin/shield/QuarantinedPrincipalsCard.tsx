@@ -38,12 +38,12 @@ export function QuarantinedPrincipalsCard({
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Principal</TableHead>
-              <TableHead>Incident</TableHead>
-              <TableHead>WORM Lock</TableHead>
-              <TableHead>Reason</TableHead>
-              <TableHead>Status</TableHead>
-              <TableHead className="text-right">Action</TableHead>
+              <TableHead>{t('shield.col_principal')}</TableHead>
+              <TableHead>{t('shield.col_incident')}</TableHead>
+              <TableHead>{t('shield.col_worm_lock')}</TableHead>
+              <TableHead>{t('shield.col_reason')}</TableHead>
+              <TableHead>{t('common.status')}</TableHead>
+              <TableHead className="text-right">{t('common.action')}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -82,7 +82,7 @@ export function QuarantinedPrincipalsCard({
           pageSize={pageSize}
           onPageChange={setPage}
           onPageSizeChange={setPageSize}
-          ariaLabel="Quarantined principals pagination"
+          ariaLabel={t('shield.quarantine_pagination')}
         />
       </div>
     </Card>

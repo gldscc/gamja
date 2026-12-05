@@ -1,3 +1,5 @@
+import { t } from '@/lib/i18n';
+import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import * as React from 'react';
 import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
@@ -27,7 +29,7 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-muted">P-256 CA SHA-256 Pin</div>
+            <div className="text-xs text-muted">{t('pki.ca_pin')}</div>
             <div className="mt-1 truncate font-code text-sm font-semibold text-ink">
               {snapshot.ca_sha256_pin || '-'}
             </div>
@@ -35,7 +37,7 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-muted">Issued mTLS Certs</div>
+            <div className="text-xs text-muted">{t('pki.issued_certs')}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums text-ink">
               {number(snapshot.issued_certs_count)}
             </div>
@@ -43,7 +45,7 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
         </Card>
         <Card>
           <CardContent className="p-4">
-            <div className="text-xs text-muted">Active Join Tokens</div>
+            <div className="text-xs text-muted">{t('topology.active_join_tokens')}</div>
             <div className="mt-1 text-xl font-semibold tabular-nums text-ink">
               {number(snapshot.active_join_tokens)}
             </div>
@@ -53,33 +55,29 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
 
       <Card>
         <CardHeader>
-          <CardTitle>Controller Quorum & mTLS Peers</CardTitle>
+          <CardTitle>{t('pki.peers_title')}</CardTitle>
         </CardHeader>
         <div className="overflow-hidden">
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Node ID</TableHead>
-                <TableHead>Endpoint</TableHead>
-                <TableHead>Role</TableHead>
-                <TableHead>Durable Order</TableHead>
-                <TableHead>Status</TableHead>
+                <TableHead>{t('pki.col_node_id')}</TableHead>
+                <TableHead>{t('pki.col_endpoint')}</TableHead>
+                <TableHead>{t('common.role')}</TableHead>
+                <TableHead>{t('pki.col_durable_order')}</TableHead>
+                <TableHead>{t('common.status')}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {pagedPeers.rows.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={5} className="py-6 text-center text-xs text-subtle">
-                    No controller peers reported.
-                  </TableCell>
-                </TableRow>
+                <TableEmptyRow colSpan={5} message={t('empty.controller_peers')} />
               ) : (
                 pagedPeers.rows.map((peer) => (
                   <TableRow key={peer.node_id}>
                     <TableCell className="font-code font-medium">{peer.node_id}</TableCell>
                     <TableCell className="font-code text-xs">{peer.addr}</TableCell>
                     <TableCell className="text-xs">
-                      {peer.is_leader ? 'Leader' : 'Follower'}
+                      {peer.is_leader ? t('pki.leader') : t('pki.follower')}
                     </TableCell>
                     <TableCell className="tabular-nums">
                       {number(peer.durable_order)}
@@ -98,33 +96,29 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
             pageSize={peerPageSize}
             onPageChange={setPeerPage}
             onPageSizeChange={setPeerPageSize}
-            ariaLabel="Controller mTLS peers pagination"
+            ariaLabel={t('pki.peers_pagination')}
           />
         </div>
       </Card>
 
       <Card>
         <CardHeader>
-          <CardTitle>SPIFFE Workload Identities & Node Cert Status</CardTitle>
+          <CardTitle>{t('pki.spiffe_title')}</CardTitle>
         </CardHeader>
         <div className="overflow-hidden">
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Node</TableHead>
-                <TableHead>SPIFFE Identity</TableHead>
-                <TableHead>Role</TableHead>
-                <TableHead>Last Heartbeat</TableHead>
-                <TableHead>State</TableHead>
+                <TableHead>{t('topology.col_node')}</TableHead>
+                <TableHead>{t('pki.col_spiffe_identity')}</TableHead>
+                <TableHead>{t('common.role')}</TableHead>
+                <TableHead>{t('pki.col_last_heartbeat')}</TableHead>
+                <TableHead>{t('topology.col_state')}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
               {pagedSpiffe.rows.length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={5} className="py-6 text-center text-xs text-subtle">
-                    No node identities registered.
-                  </TableCell>
-                </TableRow>
+                <TableEmptyRow colSpan={5} message={t('empty.node_identities')} />
               ) : (
                 pagedSpiffe.rows.map((agent) => (
                   <TableRow key={agent.node_id}>
@@ -150,7 +144,7 @@ export function PkiMtlsTab({ snapshot }: { snapshot: ClusterSnapshot }) {
             pageSize={spiffePageSize}
             onPageChange={setSpiffePage}
             onPageSizeChange={setSpiffePageSize}
-            ariaLabel="SPIFFE identities pagination"
+            ariaLabel={t('pki.spiffe_pagination')}
           />
         </div>
       </Card>

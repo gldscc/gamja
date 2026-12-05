@@ -1,5 +1,7 @@
 import * as React from 'react';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { PageTabs } from '@/components/layout/PageTabs';
+import { TabsContent } from '@/components/ui/tabs';
+import { t } from '@/lib/i18n';
 import type { Locale } from '@/lib/types';
 import { CreateSheet } from './webhooks/CreateSheet';
 import { DlqCard } from './webhooks/DlqCard';
@@ -33,11 +35,15 @@ export function UserWebhooksView({ csrfToken, locale }: UserWebhooksViewProps) {
   } = useUserWebhooks(csrfToken);
 
   return (
-    <Tabs value={tab} onValueChange={(v) => setTab(v === 'dlq' ? 'dlq' : 'hooks')}>
-      <TabsList>
-        <TabsTrigger value="hooks">Webhooks</TabsTrigger>
-        <TabsTrigger value="dlq">DLQ</TabsTrigger>
-      </TabsList>
+    <PageTabs
+      value={tab}
+      onValueChange={setTab}
+      label={t('webhooks.sections', undefined, locale)}
+      tabs={[
+        { value: 'hooks', label: t('webhooks.tab_hooks', undefined, locale) },
+        { value: 'dlq', label: t('webhooks.tab_dlq', undefined, locale) },
+      ]}
+    >
 
       <TabsContent value="hooks" className="space-y-4">
         <TableCard
@@ -70,6 +76,6 @@ export function UserWebhooksView({ csrfToken, locale }: UserWebhooksViewProps) {
         locale={locale}
         onSubmit={saveHook}
       />
-    </Tabs>
+    </PageTabs>
   );
 }

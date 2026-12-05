@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import * as React from 'react';
 import { useToast } from '@/components/shared/notifications';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
@@ -80,10 +81,12 @@ export function useShieldState(csrfToken: string) {
       const saved = normalizeShieldPolicy(await updateShieldPolicy(nextPolicy, csrfToken));
       syncPolicyDraft(saved);
       setStatus((prev) => ({ ...prev, policy: saved }));
-      toast('Saved Ransomware Shield policy', 'success');
+      toast(t('shield.toast_saved'), 'success');
     } catch (err) {
       toast(
-        err instanceof ApiError ? `Save failed (${err.status})` : 'Failed to save shield policy',
+        err instanceof ApiError
+          ? t('shield.toast_save_failed_status', { status: err.status })
+          : t('shield.toast_save_failed'),
         'error',
       );
     } finally {
@@ -104,11 +107,11 @@ export function useShieldState(csrfToken: string) {
           },
           csrfToken,
         );
-        toast(`Restored WORM snapshot ${lock.lock_id}`, 'success');
+        toast(t('shield.toast_restored', { lock: lock.lock_id }), 'success');
       } else {
         const { principal } = action;
         await unquarantineShieldPrincipal(principal.principal_id, csrfToken);
-        toast(`Released principal ${principal.principal_id}`, 'success');
+        toast(t('shield.toast_released', { principal: principal.principal_id }), 'success');
       }
       await refreshStatus();
     },

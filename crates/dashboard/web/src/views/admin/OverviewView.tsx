@@ -1,3 +1,4 @@
+import { t } from '@/lib/i18n';
 import * as React from 'react';
 import type { AdminViewsSharedProps } from '@/components/admin/types';
 import { StaleNotice } from '@/components/shared/state';
@@ -32,7 +33,7 @@ export function OverviewView({
       {telemetrySync.error && (
         <StaleNotice
           error={telemetrySync.error}
-          subject="Cluster telemetry"
+          subject={t('overview.cluster_telemetry')}
           updatedAt={telemetrySync.updatedAt}
           onRetry={onRefresh}
         />
@@ -40,7 +41,7 @@ export function OverviewView({
       {nodeSnap.error && (
         <StaleNotice
           error={nodeSnap.error}
-          subject="Node telemetry"
+          subject={t('overview.node_telemetry')}
           updatedAt={nodeSnap.updatedAt}
           onRetry={() => void nodeSnap.reload()}
           retrying={nodeSnap.refreshing}
