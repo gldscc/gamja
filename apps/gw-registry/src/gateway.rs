@@ -89,7 +89,13 @@ impl RegistryGatewayNode {
             "security-sync",
             SECURITY_SYNC_INTERVAL,
             stop.subscribe(),
-            move || sync_authority_security(&sync_pool, &sync_auth),
+            move || {
+                gateway_kit::security::sync_quarantine_and_revocation(
+                    &sync_pool,
+                    |records| sync_auth.replace_quarantine_list(records),
+                    || sync_auth.sync_revocation_epoch().map(|_| ()),
+                )
+            },
         );
         let gw_clone = gateway.clone();
         let task = tokio::spawn(async move {
@@ -144,7 +150,9 @@ impl RegistryGatewayNode {
         let (Some(boot), Some(auth)) = (&self.bootstrap, &self.authority) else {
             return Ok(());
         };
-        sync_authority_quarantine(boot.agent_pool(), auth)
+        gateway_kit::security::sync_quarantine_with(boot.agent_pool(), |records| {
+            auth.replace_quarantine_list(records)
+        })
     }
 
     pub(crate) fn exit_future(
@@ -215,20 +223,4 @@ impl RegistryGatewayNode {
         shutdown_runtime_async(self.bootstrap.take(), self.metrics.take(), &mut failure).await;
         failure.map_or(Ok(()), Err)
     }
-}
-
-fn sync_authority_security(pool: &transport::AgentPool, authority: &auth::Authority) -> Result<()> {
-    let quarantine_res = sync_authority_quarantine(pool, authority);
-    let revocation_res = authority.sync_revocation_epoch().map(|_| ());
-    quarantine_res.and(revocation_res)
-}
-
-fn sync_authority_quarantine(
-    pool: &transport::AgentPool,
-    authority: &auth::Authority,
-) -> Result<()> {
-    if let Some(records) = pool.load_quarantine_list()? {
-        authority.replace_quarantine_list(records)?;
-    }
-    Ok(())
 }

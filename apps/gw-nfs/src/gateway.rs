@@ -189,7 +189,7 @@ impl NfsGatewayNode {
         let Some(boot) = &self.bootstrap else {
             return Ok(());
         };
-        sync_nfs_quarantine(boot.agent_pool(), &self.quarantine)
+        gateway_kit::security::sync_quarantine(boot.agent_pool(), &self.quarantine)
     }
 
     /// Graceful drain without handoff freeze.
@@ -252,7 +252,7 @@ fn spawn_security_sync_worker(
             if signal.is_stopped() {
                 break;
             }
-            if let Err(err) = sync_nfs_quarantine(&pool, &quarantine) {
+            if let Err(err) = gateway_kit::security::sync_quarantine(&pool, &quarantine) {
                 model::log::warn(
                     COMPONENT,
                     "periodic background sync failed; preserving last-known state",
@@ -268,11 +268,6 @@ fn spawn_security_sync_worker(
         }
         Ok(())
     })
-}
-
-fn sync_nfs_quarantine(pool: &transport::AgentPool, quarantine: &QuarantineSet) -> Result<()> {
-    let _ = pool.sync_quarantine_set(quarantine)?;
-    Ok(())
 }
 
 fn lookup_share_name(catalog: &dyn Directory, dataset: DatasetId) -> Option<String> {

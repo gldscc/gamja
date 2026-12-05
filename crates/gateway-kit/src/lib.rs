@@ -8,6 +8,7 @@ pub mod config;
 pub mod defaults;
 pub mod lifecycle;
 pub mod runtime;
+pub mod security;
 pub mod supervisor;
 
 #[cfg(test)]
@@ -36,6 +37,7 @@ pub use runtime::{
     GatewayRuntime, default_io_worker_threads, run_async, run_async_gateway, run_sync_gateway,
     spawn_periodic_blocking_task, wait_shutdown_signal,
 };
+pub use security::{sync_quarantine, sync_quarantine_and_revocation, sync_quarantine_with};
 pub use supervisor::{
     BackgroundWorker, ShutdownSignal, SupervisedWorker, TaskSupervisor, WaitOutcome,
 };

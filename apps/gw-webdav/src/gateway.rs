@@ -91,7 +91,13 @@ impl WebdavGatewayNode {
             "security-sync",
             SECURITY_SYNC_INTERVAL,
             stopping,
-            move || sync_authority_security(&sync_pool, &sync_auth),
+            move || {
+                gateway_kit::security::sync_quarantine_and_revocation(
+                    &sync_pool,
+                    |records| sync_auth.replace_quarantine_list(records),
+                    || sync_auth.sync_revocation_epoch().map(|_| ()),
+                )
+            },
         );
 
         let ready = Arc::new(AtomicBool::new(true));
@@ -128,7 +134,9 @@ impl WebdavGatewayNode {
         let (Some(boot), Some(auth)) = (&self.bootstrap, &self.authority) else {
             return Ok(());
         };
-        sync_authority_quarantine(boot.agent_pool(), auth)
+        gateway_kit::security::sync_quarantine_with(boot.agent_pool(), |records| {
+            auth.replace_quarantine_list(records)
+        })
     }
 
     /// Graceful SIGTERM shutdown: fail `/readyz`, drain HTTP listener & `webdav::Gateway` + `Authority`.
@@ -159,22 +167,6 @@ impl WebdavGatewayNode {
         shutdown_runtime_async(self.bootstrap.take(), self.metrics.take(), &mut failure).await;
         failure.map_or(Ok(()), Err)
     }
-}
-
-fn sync_authority_security(pool: &transport::AgentPool, authority: &auth::Authority) -> Result<()> {
-    let quarantine_res = sync_authority_quarantine(pool, authority);
-    let revocation_res = authority.sync_revocation_epoch().map(|_| ());
-    quarantine_res.and(revocation_res)
-}
-
-fn sync_authority_quarantine(
-    pool: &transport::AgentPool,
-    authority: &auth::Authority,
-) -> Result<()> {
-    if let Some(records) = pool.load_quarantine_list()? {
-        authority.replace_quarantine_list(records)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -267,8 +259,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sync_authority_security_updates_quarantine_and_revocation_epoch_resiliently()
-    -> Result<()> {
+    async fn sync_quarantine_and_revocation_updates_resiliently() -> Result<()> {
         let identity_state = Arc::new(ToggleState::default());
         let shield_state = Arc::new(ToggleState::default());
         let agent = start_multiplex(
@@ -311,9 +302,15 @@ mod tests {
 
         let sync_pool = pool.clone();
         let sync_auth = Arc::clone(&authority);
-        tokio::task::spawn_blocking(move || sync_authority_security(&sync_pool, &sync_auth))
-            .await
-            .expect("join")?;
+        tokio::task::spawn_blocking(move || {
+            gateway_kit::security::sync_quarantine_and_revocation(
+                &sync_pool,
+                |records| sync_auth.replace_quarantine_list(records),
+                || sync_auth.sync_revocation_epoch().map(|_| ()),
+            )
+        })
+        .await
+        .expect("join")?;
         assert!(authority.is_quarantined("alice"));
         assert_eq!(authority.local_revocation_epoch(), 3);
 
@@ -324,10 +321,15 @@ mod tests {
 
         let sync_pool2 = pool.clone();
         let sync_auth2 = Arc::clone(&authority);
-        let err =
-            tokio::task::spawn_blocking(move || sync_authority_security(&sync_pool2, &sync_auth2))
-                .await
-                .expect("join");
+        let err = tokio::task::spawn_blocking(move || {
+            gateway_kit::security::sync_quarantine_and_revocation(
+                &sync_pool2,
+                |records| sync_auth2.replace_quarantine_list(records),
+                || sync_auth2.sync_revocation_epoch().map(|_| ()),
+            )
+        })
+        .await
+        .expect("join");
         assert!(err.is_err());
         assert!(authority.is_quarantined("alice"));
         assert_eq!(authority.local_revocation_epoch(), 5);
@@ -345,7 +347,13 @@ mod tests {
             "security-sync",
             Duration::from_millis(20),
             stop_rx,
-            move || sync_authority_security(&bg_pool, &bg_auth),
+            move || {
+                gateway_kit::security::sync_quarantine_and_revocation(
+                    &bg_pool,
+                    |records| bg_auth.replace_quarantine_list(records),
+                    || bg_auth.sync_revocation_epoch().map(|_| ()),
+                )
+            },
         );
 
         let deadline = Instant::now() + Duration::from_secs(2);
