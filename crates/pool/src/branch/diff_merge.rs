@@ -222,128 +222,177 @@ pub(super) fn merge_branch(
 ) -> Result<MergeReport> {
     let source_entries = collect_branch_overlay(store, &req.source_branch)?;
     store.transaction_wait(WRITE_WAIT, |tx| {
-        let mut source_ref = get_branch_in_tx(tx, &req.source_branch)?;
-        if source_ref.status != BranchStatus::Active {
-            return Err(Error::Conflict(
-                format!("source branch '{}' is not active", req.source_branch).into(),
-            ));
-        }
-        let source_state =
-            read_internal_state_tx(tx, &req.source_branch, source_ref.base_generation)?;
+        merge_branch_in_tx(tx, pin_cache, req, &source_entries, now_ms)
+    })
+}
 
-        let mut target_branch_state = if req.target_branch.is_main() {
-            None
-        } else {
-            let tref = get_branch_in_tx(tx, &req.target_branch)?;
-            if tref.status != BranchStatus::Active {
-                return Err(Error::Conflict(
-                    format!("target branch '{}' is not active", req.target_branch).into(),
-                ));
-            }
-            let tstate = read_internal_state_tx(tx, &req.target_branch, tref.base_generation)?;
-            Some((tref, tstate))
-        };
+fn merge_branch_in_tx(
+    tx: &mut Transaction<'_>,
+    pin_cache: &BranchPinPresenceCache,
+    req: &MergeBranchReq,
+    source_entries: &[OverlayRow],
+    now_ms: u64,
+) -> Result<MergeReport> {
+    let (mut source_ref, source_state) =
+        load_active_branch_in_tx(tx, &req.source_branch, "source")?;
+    let mut target_branch_state = if req.target_branch.is_main() {
+        None
+    } else {
+        Some(load_active_branch_in_tx(tx, &req.target_branch, "target")?)
+    };
 
-        if req.strategy == MergeStrategy::FastForward {
-            check_fast_forward_precondition(
-                tx,
-                &req.target_branch,
-                &source_ref,
-                source_state,
-                target_branch_state.as_ref(),
-            )?;
-        }
-
-        let conflicts = detect_conflicts_in_tx(
+    if req.strategy == MergeStrategy::FastForward {
+        check_fast_forward_precondition(
             tx,
             &req.target_branch,
-            source_ref.base_generation,
-            &source_entries,
+            &source_ref,
+            source_state,
+            target_branch_state.as_ref(),
         )?;
+    }
 
-        if req.strategy == MergeStrategy::FailOnConflict && !conflicts.is_empty() {
-            return Ok(MergeReport {
-                source_branch: req.source_branch.clone(),
-                target_branch: req.target_branch.clone(),
-                strategy: req.strategy,
-                merged_keys: 0,
-                deleted_keys: 0,
-                overwritten_keys: 0,
-                conflicts,
-                committed_generation: None,
-                merged_at_ms: now_ms,
-            });
-        }
+    let conflicts = detect_conflicts_in_tx(
+        tx,
+        &req.target_branch,
+        source_ref.base_generation,
+        source_entries,
+    )?;
 
-        let write_gen = tx.generation().saturating_add(1);
-        let mut merged_keys = 0u64;
-        let mut deleted_keys = 0u64;
-        let overwritten_keys = conflicts.len() as u64;
+    if req.strategy == MergeStrategy::FailOnConflict && !conflicts.is_empty() {
+        return Ok(conflict_report(req, conflicts, now_ms));
+    }
 
-        if req.target_branch.is_main() {
-            let pinned = pin_cache.has_any_pins_tx(tx)?;
-            for (uk, val_opt) in &source_entries {
-                if pinned {
-                    record_main_preimage(tx, uk, write_gen)?;
-                }
-                match val_opt {
-                    Some(val) => {
-                        tx.put(uk, val)?;
-                        merged_keys = merged_keys.saturating_add(1);
-                    }
-                    None => {
-                        tx.delete(uk)?;
-                        deleted_keys = deleted_keys.saturating_add(1);
-                    }
-                }
-            }
-            tx.put(keys::MAIN_LAST_GEN, &write_gen.to_be_bytes())?;
-            tx.put(
-                &keys::branch_ts_key(now_ms, write_gen),
-                &write_gen.to_be_bytes(),
-            )?;
-        } else if let Some((mut tref, mut tstate)) = target_branch_state.take() {
-            for (uk, val_opt) in &source_entries {
-                let okey = keys::branch_overlay_key(&req.target_branch, uk)?;
-                if tx.get(&okey)?.is_none() {
-                    tref.overlay_key_count = tref.overlay_key_count.saturating_add(1);
-                }
-                match val_opt {
-                    Some(val) => {
-                        tx.put(&okey, &keys::encode_live_value(val)?)?;
-                        merged_keys = merged_keys.saturating_add(1);
-                    }
-                    None => {
-                        tx.put(&okey, &keys::encode_tombstone())?;
-                        deleted_keys = deleted_keys.saturating_add(1);
-                    }
-                }
-            }
-            tstate.last_overlay_gen = write_gen;
-            let encoded_tref = encode_ref(&tref)?;
-            tx.put(&keys::branch_meta_key(&req.target_branch), &encoded_tref)?;
-            tx.put(
-                &keys::branch_state_key(&req.target_branch),
-                &tstate.encode(),
-            )?;
-        }
+    let write_gen = tx.generation().saturating_add(1);
+    let overwritten_keys = conflicts.len() as u64;
+    let (merged_keys, deleted_keys) = if req.target_branch.is_main() {
+        apply_merge_to_main_tx(tx, pin_cache, source_entries, write_gen, now_ms)?
+    } else if let Some((mut tref, mut tstate)) = target_branch_state.take() {
+        apply_merge_to_branch_tx(
+            tx,
+            &req.target_branch,
+            &mut tref,
+            &mut tstate,
+            source_entries,
+            write_gen,
+        )?
+    } else {
+        (0, 0)
+    };
 
-        source_ref.status = BranchStatus::Merged;
-        let encoded_src = encode_ref(&source_ref)?;
-        tx.put(&keys::branch_meta_key(&req.source_branch), &encoded_src)?;
+    source_ref.status = BranchStatus::Merged;
+    let encoded_src = encode_ref(&source_ref)?;
+    tx.put(&keys::branch_meta_key(&req.source_branch), &encoded_src)?;
 
-        Ok(MergeReport {
-            source_branch: req.source_branch.clone(),
-            target_branch: req.target_branch.clone(),
-            strategy: req.strategy,
-            merged_keys,
-            deleted_keys,
-            overwritten_keys,
-            conflicts: Vec::new(),
-            committed_generation: Some(write_gen),
-            merged_at_ms: now_ms,
-        })
+    Ok(MergeReport {
+        source_branch: req.source_branch.clone(),
+        target_branch: req.target_branch.clone(),
+        strategy: req.strategy,
+        merged_keys,
+        deleted_keys,
+        overwritten_keys,
+        conflicts: Vec::new(),
+        committed_generation: Some(write_gen),
+        merged_at_ms: now_ms,
     })
+}
+
+fn conflict_report(
+    req: &MergeBranchReq,
+    conflicts: Vec<MergeConflict>,
+    now_ms: u64,
+) -> MergeReport {
+    MergeReport {
+        source_branch: req.source_branch.clone(),
+        target_branch: req.target_branch.clone(),
+        strategy: req.strategy,
+        merged_keys: 0,
+        deleted_keys: 0,
+        overwritten_keys: 0,
+        conflicts,
+        committed_generation: None,
+        merged_at_ms: now_ms,
+    }
+}
+
+fn load_active_branch_in_tx(
+    tx: &mut Transaction<'_>,
+    branch_id: &BranchId,
+    role: &str,
+) -> Result<(BranchRef, State)> {
+    let branch_ref = get_branch_in_tx(tx, branch_id)?;
+    if branch_ref.status != BranchStatus::Active {
+        return Err(Error::Conflict(
+            format!("{role} branch '{branch_id}' is not active").into(),
+        ));
+    }
+    let state = read_internal_state_tx(tx, branch_id, branch_ref.base_generation)?;
+    Ok((branch_ref, state))
+}
+
+fn apply_merge_to_main_tx(
+    tx: &mut Transaction<'_>,
+    pin_cache: &BranchPinPresenceCache,
+    source_entries: &[OverlayRow],
+    write_gen: u64,
+    now_ms: u64,
+) -> Result<(u64, u64)> {
+    let mut merged_keys = 0u64;
+    let mut deleted_keys = 0u64;
+    let pinned = pin_cache.has_any_pins_tx(tx)?;
+    for (uk, val_opt) in source_entries {
+        if pinned {
+            record_main_preimage(tx, uk, write_gen)?;
+        }
+        match val_opt {
+            Some(val) => {
+                tx.put(uk, val)?;
+                merged_keys = merged_keys.saturating_add(1);
+            }
+            None => {
+                tx.delete(uk)?;
+                deleted_keys = deleted_keys.saturating_add(1);
+            }
+        }
+    }
+    tx.put(keys::MAIN_LAST_GEN, &write_gen.to_be_bytes())?;
+    tx.put(
+        &keys::branch_ts_key(now_ms, write_gen),
+        &write_gen.to_be_bytes(),
+    )?;
+    Ok((merged_keys, deleted_keys))
+}
+
+fn apply_merge_to_branch_tx(
+    tx: &mut Transaction<'_>,
+    target_branch: &BranchId,
+    tref: &mut BranchRef,
+    tstate: &mut State,
+    source_entries: &[OverlayRow],
+    write_gen: u64,
+) -> Result<(u64, u64)> {
+    let mut merged_keys = 0u64;
+    let mut deleted_keys = 0u64;
+    for (uk, val_opt) in source_entries {
+        let okey = keys::branch_overlay_key(target_branch, uk)?;
+        if tx.get(&okey)?.is_none() {
+            tref.overlay_key_count = tref.overlay_key_count.saturating_add(1);
+        }
+        match val_opt {
+            Some(val) => {
+                tx.put(&okey, &keys::encode_live_value(val)?)?;
+                merged_keys = merged_keys.saturating_add(1);
+            }
+            None => {
+                tx.put(&okey, &keys::encode_tombstone())?;
+                deleted_keys = deleted_keys.saturating_add(1);
+            }
+        }
+    }
+    tstate.last_overlay_gen = write_gen;
+    let encoded_tref = encode_ref(tref)?;
+    tx.put(&keys::branch_meta_key(target_branch), &encoded_tref)?;
+    tx.put(&keys::branch_state_key(target_branch), &tstate.encode())?;
+    Ok((merged_keys, deleted_keys))
 }
 
 fn check_fast_forward_precondition(

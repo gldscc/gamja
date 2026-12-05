@@ -108,8 +108,26 @@ fn der_tlv(input: &[u8], expected_tag: u8) -> Result<(&[u8], &[u8])> {
     Ok((&input[end..], &input[offset..end]))
 }
 
+struct SignatureNodes<'a> {
+    signature: &'a Element,
+    signed_info: &'a Element,
+    reference: &'a Element,
+    sig_method: &'a str,
+}
+
 /// Verify enveloped XMLDSig signature on either an Assertion or an enclosing Response.
 pub(crate) fn verify_signed_element(target: &Element, cert_key: &CertPublicKey) -> Result<()> {
+    let nodes = locate_signature_nodes(target)?;
+    verify_reference_digest(target, nodes.reference)?;
+    verify_signature_value(
+        nodes.signature,
+        nodes.signed_info,
+        nodes.sig_method,
+        cert_key,
+    )
+}
+
+fn locate_signature_nodes(target: &Element) -> Result<SignatureNodes<'_>> {
     if target.local == "Signature" || target.count_descendants_local("Signature") != 1 {
         return Err(Error::Unauthorized);
     }
@@ -138,7 +156,15 @@ pub(crate) fn verify_signed_element(target: &Element, cert_key: &CertPublicKey) 
     if target_id.is_empty() || uri != format!("#{target_id}") {
         return Err(Error::Unauthorized);
     }
+    Ok(SignatureNodes {
+        signature,
+        signed_info,
+        reference,
+        sig_method,
+    })
+}
 
+fn verify_reference_digest(target: &Element, reference: &Element) -> Result<()> {
     let mut inclusive_prefixes = BTreeSet::new();
     let mut enveloped_ok = false;
     if let Some(transforms) = reference.find_local("Transforms") {
@@ -147,17 +173,8 @@ pub(crate) fn verify_signed_element(target: &Element, cert_key: &CertPublicKey) 
                 let alg = t.attr("Algorithm").unwrap_or("");
                 if alg == "http://www.w3.org/2000/09/xmldsig#enveloped-signature" {
                     enveloped_ok = true;
-                } else if alg == "http://www.w3.org/2001/10/xml-exc-c14n#"
-                    && let Some(inc) = t.find_local("InclusiveNamespaces")
-                    && let Some(list) = inc.attr("PrefixList")
-                {
-                    for p in list.split_whitespace() {
-                        inclusive_prefixes.insert(if p == "#default" {
-                            String::new()
-                        } else {
-                            p.to_owned()
-                        });
-                    }
+                } else if alg == "http://www.w3.org/2001/10/xml-exc-c14n#" {
+                    collect_inclusive_prefixes(t, &mut inclusive_prefixes);
                 }
             }
         }
@@ -178,16 +195,10 @@ pub(crate) fn verify_signed_element(target: &Element, cert_key: &CertPublicKey) 
     if digest_alg != "http://www.w3.org/2001/04/xmlenc#sha256" {
         return Err(Error::Unauthorized);
     }
-    let expected_digest_b64: String = reference
+    let digest_el = reference
         .find_local("DigestValue")
-        .ok_or(Error::Unauthorized)?
-        .text()
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    let expected_digest = STANDARD
-        .decode(expected_digest_b64)
-        .map_err(|_| Error::Unauthorized)?;
+        .ok_or(Error::Unauthorized)?;
+    let expected_digest = decode_xml_base64(digest_el)?;
 
     let c14n_target = canonicalize_exc_c14n(target, true, &inclusive_prefixes);
     let actual_digest = Sha256::digest(c14n_target.as_bytes());
@@ -196,33 +207,28 @@ pub(crate) fn verify_signed_element(target: &Element, cert_key: &CertPublicKey) 
     {
         return Err(Error::Unauthorized);
     }
+    Ok(())
+}
 
+fn verify_signature_value(
+    signature: &Element,
+    signed_info: &Element,
+    sig_method: &str,
+    cert_key: &CertPublicKey,
+) -> Result<()> {
     let mut si_prefixes = BTreeSet::new();
-    if let Some(c14n) = signed_info.find_local("CanonicalizationMethod")
-        && let Some(inc) = c14n.find_local("InclusiveNamespaces")
-        && let Some(list) = inc.attr("PrefixList")
-    {
-        for p in list.split_whitespace() {
-            si_prefixes.insert(if p == "#default" {
-                String::new()
-            } else {
-                p.to_owned()
-            });
-        }
+    if let Some(c14n) = signed_info.find_local("CanonicalizationMethod") {
+        collect_inclusive_prefixes(c14n, &mut si_prefixes);
     }
     let c14n_signed_info = canonicalize_exc_c14n(signed_info, false, &si_prefixes);
 
     if signature.count_children_local("SignatureValue") != 1 {
         return Err(Error::Unauthorized);
     }
-    let sig_b64: String = signature
+    let sig_el = signature
         .find_local("SignatureValue")
-        .ok_or(Error::Unauthorized)?
-        .text()
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    let sig_bytes = STANDARD.decode(sig_b64).map_err(|_| Error::Unauthorized)?;
+        .ok_or(Error::Unauthorized)?;
+    let sig_bytes = decode_xml_base64(sig_el)?;
 
     let verifier_alg: &dyn ring::signature::VerificationAlgorithm =
         match (&cert_key.alg, sig_method) {
@@ -240,6 +246,29 @@ pub(crate) fn verify_signed_element(target: &Element, cert_key: &CertPublicKey) 
     pub_key
         .verify(c14n_signed_info.as_bytes(), &sig_bytes)
         .map_err(|_| Error::Unauthorized)
+}
+
+fn collect_inclusive_prefixes(el: &Element, out: &mut BTreeSet<String>) {
+    if let Some(inc) = el.find_local("InclusiveNamespaces")
+        && let Some(list) = inc.attr("PrefixList")
+    {
+        for p in list.split_whitespace() {
+            out.insert(if p == "#default" {
+                String::new()
+            } else {
+                p.to_owned()
+            });
+        }
+    }
+}
+
+fn decode_xml_base64(el: &Element) -> Result<Vec<u8>> {
+    let b64: String = el
+        .text()
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    STANDARD.decode(b64).map_err(|_| Error::Unauthorized)
 }
 
 #[cfg(test)]

@@ -81,131 +81,147 @@ impl BootstrapConfig {
         let controller_raw = get(env::CONTROLLER).filter(|v| !v.trim().is_empty());
         let agent_raw = get(env::AGENT).filter(|v| !v.trim().is_empty());
 
-        match (controller_raw, agent_raw) {
-            (Some(_), Some(_)) => Err(Error::InvalidArgument(
-                "GAMJA_CONTROLLER and GAMJA_AGENT are mutually exclusive; set only one".into(),
-            )),
-            (None, None) => Err(Error::InvalidArgument(
-                "must set either GAMJA_CONTROLLER (cluster mode) or GAMJA_AGENT (direct mode)"
-                    .into(),
-            )),
-            (Some(seeds_raw), None) => {
-                let controller_seeds: Vec<String> = seeds_raw
-                    .split(',')
-                    .map(|s| s.trim().trim_end_matches('/').to_owned())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if controller_seeds.is_empty() {
-                    return Err(Error::InvalidArgument(
-                        "GAMJA_CONTROLLER contains no valid URLs".into(),
-                    ));
-                }
-                for seed in &controller_seeds {
-                    parse_https_origin(seed)?;
-                }
-                let join_token = get(env::JOIN_TOKEN)
-                    .filter(|v| !v.trim().is_empty())
-                    .map(|v| Zeroizing::new(v.trim().to_owned()));
-                let pki_dir = PathBuf::from(
-                    get(env::PKI_DIR)
-                        .filter(|v| !v.trim().is_empty())
-                        .unwrap_or_else(|| DEFAULT_PKI_DIR.to_owned()),
-                );
-                if !pki_dir.is_absolute() {
-                    return Err(Error::InvalidArgument(
-                        "GAMJA_PKI_DIR must be an absolute path".into(),
-                    ));
-                }
-                let node_id = get(env::NODE_ID)
-                    .or_else(|| get("HOSTNAME"))
-                    .filter(|v| !v.trim().is_empty())
-                    .unwrap_or_else(|| "gamja-node".to_owned());
-                pki::validate_node_id(&node_id)?;
-                let dns_names = split_csv(get(env::CERT_DNS));
-                let ip_addrs = split_csv(get(env::CERT_IPS));
-                for ip in &ip_addrs {
-                    ip.parse::<IpAddr>()
-                        .map_err(|e| Error::invalid_input("invalid IP in GAMJA_CERT_IPS", e))?;
-                }
-                let renew_before_secs = match get(env::RENEW_BEFORE_SECS) {
-                    Some(v) if !v.trim().is_empty() => v
-                        .trim()
-                        .parse::<u64>()
-                        .map_err(|e| Error::invalid_input("invalid GAMJA_RENEW_BEFORE_SECS", e))?,
-                    _ => DEFAULT_RENEW_BEFORE_SECS,
-                };
-                let discover_wait_ms = match get(env::DISCOVER_WAIT_MS) {
-                    Some(v) if !v.trim().is_empty() => {
-                        let ms = v.trim().parse::<u64>().map_err(|e| {
-                            Error::invalid_input("invalid GAMJA_DISCOVER_WAIT_MS", e)
-                        })?;
-                        if ms > MAX_DISCOVER_WAIT_MS {
-                            return Err(Error::InvalidArgument(
-                                "invalid GAMJA_DISCOVER_WAIT_MS".into(),
-                            ));
-                        }
-                        ms
-                    }
-                    _ => 10_000,
-                };
-                Ok(Self {
-                    mode: BootstrapMode::Cluster {
-                        controller_seeds,
-                        join_token,
-                        pki_dir,
-                        node_id,
-                        dns_names,
-                        ip_addrs,
-                        renew_before_secs,
-                        discover_wait_ms,
-                        background_poll_interval: Duration::from_secs(5),
-                    },
-                })
+        let mode = match (controller_raw, agent_raw) {
+            (Some(_), Some(_)) => {
+                return Err(Error::InvalidArgument(
+                    "GAMJA_CONTROLLER and GAMJA_AGENT are mutually exclusive; set only one".into(),
+                ));
             }
-            (None, Some(agent_str)) => {
-                let target = agent_str.trim();
-                let (host, port) = parse_direct_agent_endpoint(target)?;
-                let is_loopback =
-                    host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
-                let tls_dir = get(env::TLS_DIR)
-                    .filter(|v| !v.trim().is_empty())
-                    .map(PathBuf::from);
-                if let Some(dir) = &tls_dir
-                    && !dir.is_absolute()
-                {
-                    return Err(Error::InvalidArgument(
-                        "GAMJA_TLS_DIR must be an absolute path".into(),
-                    ));
-                }
-                if tls_dir.is_none() && !is_loopback {
-                    return Err(Error::InvalidArgument(
-                        "non-loopback GAMJA_AGENT requires GAMJA_TLS_DIR".into(),
-                    ));
-                }
-                let bearer_token =
-                    if let Some(tok) = get(env::AGENT_TOKEN).filter(|v| !v.trim().is_empty()) {
-                        Some(Zeroizing::new(tok.trim().to_owned()))
-                    } else if let Some(file) =
-                        get(env::AGENT_TOKEN_FILE).filter(|v| !v.trim().is_empty())
-                    {
-                        Some(Zeroizing::new(read_token(Path::new(file.trim()))?))
-                    } else {
-                        None
-                    };
-                let normalized = if host.contains(':') {
-                    format!("[{host}]:{port}")
-                } else {
-                    format!("{host}:{port}")
-                };
-                Ok(Self {
-                    mode: BootstrapMode::DirectAgent {
-                        agent_addr: normalized,
-                        tls_dir,
-                        bearer_token,
-                    },
-                })
+            (None, None) => {
+                return Err(Error::InvalidArgument(
+                    "must set either GAMJA_CONTROLLER (cluster mode) or GAMJA_AGENT (direct mode)"
+                        .into(),
+                ));
             }
-        }
+            (Some(seeds_raw), None) => cluster_mode_from_env(&seeds_raw, &get)?,
+            (None, Some(agent_str)) => direct_agent_mode_from_env(&agent_str, &get)?,
+        };
+        Ok(Self { mode })
+    }
+}
+
+fn cluster_mode_from_env(
+    seeds_raw: &str,
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<BootstrapMode> {
+    let controller_seeds = parse_controller_seeds(seeds_raw)?;
+    let join_token = get(env::JOIN_TOKEN)
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| Zeroizing::new(v.trim().to_owned()));
+    let pki_dir = PathBuf::from(
+        get(env::PKI_DIR)
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_PKI_DIR.to_owned()),
+    );
+    if !pki_dir.is_absolute() {
+        return Err(Error::InvalidArgument(
+            "GAMJA_PKI_DIR must be an absolute path".into(),
+        ));
+    }
+    let node_id = get(env::NODE_ID)
+        .or_else(|| get("HOSTNAME"))
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "gamja-node".to_owned());
+    pki::validate_node_id(&node_id)?;
+    let dns_names = split_csv(get(env::CERT_DNS));
+    let ip_addrs = split_csv(get(env::CERT_IPS));
+    for ip in &ip_addrs {
+        ip.parse::<IpAddr>()
+            .map_err(|e| Error::invalid_input("invalid IP in GAMJA_CERT_IPS", e))?;
+    }
+    let renew_before_secs = parse_u64_env(
+        get(env::RENEW_BEFORE_SECS),
+        DEFAULT_RENEW_BEFORE_SECS,
+        "invalid GAMJA_RENEW_BEFORE_SECS",
+    )?;
+    let discover_wait_ms = parse_u64_env(
+        get(env::DISCOVER_WAIT_MS),
+        10_000,
+        "invalid GAMJA_DISCOVER_WAIT_MS",
+    )?;
+    if discover_wait_ms > MAX_DISCOVER_WAIT_MS {
+        return Err(Error::InvalidArgument(
+            "invalid GAMJA_DISCOVER_WAIT_MS".into(),
+        ));
+    }
+    Ok(BootstrapMode::Cluster {
+        controller_seeds,
+        join_token,
+        pki_dir,
+        node_id,
+        dns_names,
+        ip_addrs,
+        renew_before_secs,
+        discover_wait_ms,
+        background_poll_interval: Duration::from_secs(5),
+    })
+}
+
+fn direct_agent_mode_from_env(
+    agent_str: &str,
+    get: &impl Fn(&str) -> Option<String>,
+) -> Result<BootstrapMode> {
+    let (host, port) = parse_direct_agent_endpoint(agent_str.trim())?;
+    let is_loopback =
+        host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    let tls_dir = get(env::TLS_DIR)
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from);
+    if let Some(dir) = &tls_dir
+        && !dir.is_absolute()
+    {
+        return Err(Error::InvalidArgument(
+            "GAMJA_TLS_DIR must be an absolute path".into(),
+        ));
+    }
+    if tls_dir.is_none() && !is_loopback {
+        return Err(Error::InvalidArgument(
+            "non-loopback GAMJA_AGENT requires GAMJA_TLS_DIR".into(),
+        ));
+    }
+    let bearer_token = if let Some(tok) = get(env::AGENT_TOKEN).filter(|v| !v.trim().is_empty()) {
+        Some(Zeroizing::new(tok.trim().to_owned()))
+    } else if let Some(file) = get(env::AGENT_TOKEN_FILE).filter(|v| !v.trim().is_empty()) {
+        Some(Zeroizing::new(read_token(Path::new(file.trim()))?))
+    } else {
+        None
+    };
+    let normalized = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    Ok(BootstrapMode::DirectAgent {
+        agent_addr: normalized,
+        tls_dir,
+        bearer_token,
+    })
+}
+
+fn parse_controller_seeds(seeds_raw: &str) -> Result<Vec<String>> {
+    let controller_seeds: Vec<String> = seeds_raw
+        .split(',')
+        .map(|s| s.trim().trim_end_matches('/').to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if controller_seeds.is_empty() {
+        return Err(Error::InvalidArgument(
+            "GAMJA_CONTROLLER contains no valid URLs".into(),
+        ));
+    }
+    for seed in &controller_seeds {
+        parse_https_origin(seed)?;
+    }
+    Ok(controller_seeds)
+}
+
+fn parse_u64_env(raw: Option<String>, default: u64, err_msg: &'static str) -> Result<u64> {
+    match raw {
+        Some(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| Error::invalid_input(err_msg, e)),
+        _ => Ok(default),
     }
 }
 
