@@ -85,8 +85,7 @@ impl Group {
                 capacity,
                 tail: format::DATA_START,
                 needs_flush: false,
-                #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for segment header cache.
-            cache: Mutex::new(HeaderEntries::default()),
+                cache: SegmentHeaderCache::new(),
                 bank: 0,
                 bank_digest: [1; 32],
                 free_cursor: 0,
@@ -303,8 +302,7 @@ fn open_member_devices(paths: &[PathBuf], repair: Repair) -> Result<Vec<Device>>
             needs_flush: false,
             physical,
             header,
-            #[allow(clippy::disallowed_types)] // Deliberate fail-closed panic fence for segment header cache.
-            cache: Mutex::new(HeaderEntries::default()),
+            cache: SegmentHeaderCache::new(),
             bank: 0,
             bank_digest: [0; 32],
             free_cursor: 0,
