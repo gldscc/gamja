@@ -48,6 +48,38 @@ impl FilesMetaPort for MemFiles {
                 cookie: *child,
                 name: name.clone(),
                 inode: *child,
+                attrs: None,
+            })
+            .collect();
+        children.sort_by_key(|e| e.cookie);
+        let eof = children.len() <= limit;
+        children.truncate(limit);
+        Ok(DirPage {
+            entries: children,
+            eof,
+        })
+    }
+
+    fn readdir_plus(
+        &self,
+        directory: u64,
+        after_cookie: u64,
+        limit: usize,
+    ) -> FilesResult<DirPage> {
+        if limit == 0 {
+            return Err(FilesError::invalid("readdir limit must be positive"));
+        }
+        let state = self.lock();
+        state.ensure_dir(directory)?;
+        let mut children: Vec<DirEntry> = state
+            .entries
+            .iter()
+            .filter(|((parent, _), child)| *parent == directory && **child > after_cookie)
+            .map(|((_, name), child)| DirEntry {
+                cookie: *child,
+                name: name.clone(),
+                inode: *child,
+                attrs: state.inodes.get(child).map(|entry| entry.attrs.clone()),
             })
             .collect();
         children.sort_by_key(|e| e.cookie);
@@ -80,6 +112,7 @@ impl FilesMetaPort for MemFiles {
                 cookie: *child,
                 name: name.clone(),
                 inode: *child,
+                attrs: None,
             })
             .collect();
         let eof = children.len() <= limit;

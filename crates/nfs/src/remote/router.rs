@@ -114,6 +114,48 @@ impl RemoteMountRouter {
         self.exports.store(Arc::new(next));
         Ok(export)
     }
+
+    fn root_readdir_inner(&self, after: u64, limit: usize, plus: bool) -> Result<DirPage> {
+        let mut page = DirPage {
+            entries: Vec::new(),
+            eof: true,
+        };
+        if after < VIRTUAL_COOKIE && self.root_export.is_some() {
+            page = self.with_owner(ShardId(0), Access::Observe, |owner, _lease| {
+                if plus {
+                    owner.readdir_plus(EXPORT_ROOT, after, limit)
+                } else {
+                    owner.readdir(EXPORT_ROOT, after, limit)
+                }
+            })?;
+            if !page.eof || page.entries.len() == limit {
+                page.eof = false;
+                return Ok(page);
+            }
+        }
+        let mut shares = self
+            .directory
+            .containers(ContainerKind::Share)
+            .map_err(NfsError::for_handle)?;
+        shares.sort_unstable_by_key(|c| c.slot);
+        for share in shares
+            .into_iter()
+            .filter(|c| c.slot != 0 && VIRTUAL_COOKIE + u64::from(c.slot) > after)
+        {
+            if page.entries.len() == limit {
+                page.eof = false;
+                break;
+            }
+            let export = self.export_for_dataset(DatasetId(share.dataset))?;
+            page.entries.push(DirEntry {
+                cookie: VIRTUAL_COOKIE + u64::from(share.slot),
+                name: share.name,
+                inode: InodeAddress::encode(ShardId(share.slot), export.root())?,
+                attrs: None,
+            });
+        }
+        Ok(page)
+    }
 }
 
 impl MountRouter for RemoteMountRouter {
@@ -167,40 +209,11 @@ impl MountRouter for RemoteMountRouter {
     }
 
     fn root_readdir(&self, after: u64, limit: usize) -> Result<DirPage> {
-        let mut page = DirPage {
-            entries: Vec::new(),
-            eof: true,
-        };
-        if after < VIRTUAL_COOKIE && self.root_export.is_some() {
-            page = self.with_owner(ShardId(0), Access::Observe, |owner, _lease| {
-                owner.readdir(EXPORT_ROOT, after, limit)
-            })?;
-            if !page.eof || page.entries.len() == limit {
-                page.eof = false;
-                return Ok(page);
-            }
-        }
-        let mut shares = self
-            .directory
-            .containers(ContainerKind::Share)
-            .map_err(NfsError::for_handle)?;
-        shares.sort_unstable_by_key(|c| c.slot);
-        for share in shares
-            .into_iter()
-            .filter(|c| c.slot != 0 && VIRTUAL_COOKIE + u64::from(c.slot) > after)
-        {
-            if page.entries.len() == limit {
-                page.eof = false;
-                break;
-            }
-            let export = self.export_for_dataset(DatasetId(share.dataset))?;
-            page.entries.push(DirEntry {
-                cookie: VIRTUAL_COOKIE + u64::from(share.slot),
-                name: share.name,
-                inode: InodeAddress::encode(ShardId(share.slot), export.root())?,
-            });
-        }
-        Ok(page)
+        self.root_readdir_inner(after, limit, false)
+    }
+
+    fn root_readdir_plus(&self, after: u64, limit: usize) -> Result<DirPage> {
+        self.root_readdir_inner(after, limit, true)
     }
 
     fn with_owner<T>(

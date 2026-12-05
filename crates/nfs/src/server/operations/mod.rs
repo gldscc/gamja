@@ -225,7 +225,7 @@ fn op_readdir(input: &mut Decoder<'_>, current: Option<Handle>, context: &Contex
     if maxcount < 32 {
         return Err(TOOSMALL.into());
     }
-    let page = context.fs.readdir(parent.inode, cookie, 128)?;
+    let page = context.fs.readdir_plus(parent.inode, cookie, 128)?;
     if page.entries.len() > 128 {
         return Err(SERVERFAULT.into());
     }
@@ -239,7 +239,11 @@ fn op_readdir(input: &mut Decoder<'_>, current: Option<Handle>, context: &Contex
         }
         component(&entry.name)?;
         previous = entry.cookie;
-        let attrs = context.fs.getattr(entry.inode)?;
+        let attrs = match entry.attrs {
+            Some(attrs) if attrs.inode == entry.inode => attrs,
+            Some(_) => return Err(SERVERFAULT.into()),
+            None => context.fs.getattr(entry.inode)?,
+        };
         let encoded =
             getattr::encode_known(requested, attrs, context.fs, context.state, context.config)?;
         let mut item = Encoder::default();
@@ -286,4 +290,304 @@ fn op_setclientid(input: &mut Decoder<'_>, context: &mut Context<'_>) -> OpResul
     out.u64(id);
     out.fixed(&confirm);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        filesystem::routing::{EXPORT_ROOT, InodeAddress},
+        remote::{RemoteExport, RemoteMountRouter},
+    };
+    use contracts::{
+        containers::{Container, Create, Directory, Kind as ContainerKind},
+        files::{
+            DirPage, FileAttributes, FileKind, FileSetAttributes, FilesIoPort, FilesMetaPort,
+            FilesPort, FilesPropertyPort, FilesResult, FilesTreePort,
+        },
+        routing::ShardId,
+        test_support::MemFiles,
+    };
+    use model::DatasetId;
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+
+    struct CountingFilesPort {
+        inner: MemFiles,
+        dir_inode: u64,
+        populate_attrs: AtomicBool,
+        readdir_calls: AtomicUsize,
+        readdir_plus_calls: AtomicUsize,
+        getattr_calls: AtomicUsize,
+        child_getattr_calls: AtomicUsize,
+    }
+
+    impl CountingFilesPort {
+        fn new(dataset: u64, export_byte: u8, dir_inode: u64) -> Self {
+            Self {
+                inner: MemFiles::new(dataset).with_export_id([export_byte; 16]),
+                dir_inode,
+                populate_attrs: AtomicBool::new(true),
+                readdir_calls: AtomicUsize::new(0),
+                readdir_plus_calls: AtomicUsize::new(0),
+                getattr_calls: AtomicUsize::new(0),
+                child_getattr_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn reset_counts(&self) {
+            self.readdir_calls.store(0, Ordering::Relaxed);
+            self.readdir_plus_calls.store(0, Ordering::Relaxed);
+            self.getattr_calls.store(0, Ordering::Relaxed);
+            self.child_getattr_calls.store(0, Ordering::Relaxed);
+        }
+    }
+
+    impl FilesMetaPort for CountingFilesPort {
+        contracts::delegate_files_meta_port!(
+            self => self.inner;
+            export_info, lookup, parent, readdir_names, readlink,
+            namespace_write, handle
+        );
+
+        fn getattr(&self, inode: u64) -> FilesResult<FileAttributes> {
+            self.getattr_calls.fetch_add(1, Ordering::Relaxed);
+            if inode != self.dir_inode {
+                self.child_getattr_calls.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.getattr(inode)
+        }
+
+        fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage> {
+            self.readdir_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.readdir(directory, after_cookie, limit)
+        }
+
+        fn readdir_plus(
+            &self,
+            directory: u64,
+            after_cookie: u64,
+            limit: usize,
+        ) -> FilesResult<DirPage> {
+            self.readdir_plus_calls.fetch_add(1, Ordering::Relaxed);
+            if self.populate_attrs.load(Ordering::Relaxed) {
+                self.inner.readdir_plus(directory, after_cookie, limit)
+            } else {
+                self.inner.readdir(directory, after_cookie, limit)
+            }
+        }
+    }
+
+    impl FilesIoPort for CountingFilesPort {
+        contracts::delegate_files_io_port!(self => self.inner; all);
+    }
+
+    impl FilesPropertyPort for CountingFilesPort {
+        contracts::delegate_files_property_port!(self => self.inner; all);
+    }
+
+    impl FilesTreePort for CountingFilesPort {
+        contracts::delegate_files_tree_port!(self => self.inner; all);
+    }
+
+    struct SingleShareDir(Container);
+
+    impl Directory for SingleShareDir {
+        fn containers(&self, kind: ContainerKind) -> model::Result<Vec<Container>> {
+            Ok(if kind == self.0.kind {
+                vec![self.0.clone()]
+            } else {
+                Vec::new()
+            })
+        }
+        fn create(&self, _: Create) -> model::Result<Container> {
+            Err(model::Error::Unauthorized)
+        }
+        fn delete(&self, _: ContainerKind, _: &str, _: u64) -> model::Result<()> {
+            Err(model::Error::Unauthorized)
+        }
+        fn enter(&self, _: DatasetId) -> model::Result<Box<dyn Send + Sync>> {
+            Ok(Box::new(()))
+        }
+    }
+
+    fn decode_readdir_entries(reply: &[u8]) -> (Vec<(u64, String, u64)>, bool) {
+        let mut d = Decoder::new(reply);
+        let _verf = d.array::<8>().unwrap();
+        let mut entries = Vec::new();
+        while d.bool().unwrap() {
+            let cookie = d.u64().unwrap();
+            let name = d.string(255).unwrap();
+            let bitmap = d.bitmap().unwrap();
+            assert_eq!(bitmap, (1 << 4) | (1 << 20));
+            let attr_bytes = d.opaque(4096).unwrap();
+            let mut ad = Decoder::new(attr_bytes);
+            let _size = ad.u64().unwrap();
+            let fileid = ad.u64().unwrap();
+            ad.finish().unwrap();
+            entries.push((cookie, name, fileid));
+        }
+        let eof = d.bool().unwrap();
+        d.finish().unwrap();
+        (entries, eof)
+    }
+
+    fn encode_readdir_args(bitmap: u64) -> Vec<u8> {
+        let mut req = Encoder::default();
+        req.u64(0);
+        req.fixed(&[0; 8]);
+        req.u32(65_536);
+        req.u32(65_536);
+        req.bitmap(bitmap);
+        req.bytes
+    }
+
+    #[test]
+    fn op_readdir_uses_single_readdir_plus_rpc_and_falls_back_when_attrs_none() {
+        let port = Arc::new(CountingFilesPort::new(10, 0x55, 1));
+        for i in 0..50usize {
+            let ino = port
+                .create(
+                    1,
+                    &format!("entry-{i:02}.dat"),
+                    FileKind::File,
+                    &FileSetAttributes::default(),
+                    None,
+                )
+                .unwrap();
+            let payload = vec![b'x'; i * 17];
+            if !payload.is_empty() {
+                port.write(ino, 0, &payload).unwrap();
+            }
+        }
+        let export = RemoteExport::new(port.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::load(
+            dir.path(),
+            export.export_id(),
+            64,
+            64,
+            Duration::from_secs(90),
+        )
+        .unwrap();
+        let mut config = Config::new(dir.path().join("state"));
+        config.max_io_bytes = 65_536;
+        let principal = Principal {
+            uid: 0,
+            gid: 0,
+            groups: vec![],
+        };
+        let requested = (1u64 << 4) | (1u64 << 20); // size + fileid
+        let args = encode_readdir_args(requested);
+
+        // Fast path: 50 entries -> 1 readdir_plus RPC, 0 child getattr RPCs, 1 parent getattr.
+        port.reset_counts();
+        let out = execute(
+            26,
+            &mut Decoder::new(&args),
+            &mut Some((1, 1)),
+            &mut None,
+            &mut Context {
+                principal: &principal,
+                state: &mut state,
+                fs: &export,
+                config: &config,
+                trace: None,
+            },
+        )
+        .map_err(|e| e.status)
+        .unwrap();
+        let (entries, eof) = decode_readdir_entries(&out.bytes);
+        assert!(eof && entries.len() == 50);
+        assert_eq!(port.readdir_plus_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(port.readdir_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(port.child_getattr_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(port.getattr_calls.load(Ordering::Relaxed), 1);
+
+        // Fallback path: when entry.attrs is None, op_readdir cleanly falls back to getattr.
+        port.populate_attrs.store(false, Ordering::Relaxed);
+        port.reset_counts();
+        let out_fallback = execute(
+            26,
+            &mut Decoder::new(&args),
+            &mut Some((1, 1)),
+            &mut None,
+            &mut Context {
+                principal: &principal,
+                state: &mut state,
+                fs: &export,
+                config: &config,
+                trace: None,
+            },
+        )
+        .map_err(|e| e.status)
+        .unwrap();
+        let (fallback_entries, fallback_eof) = decode_readdir_entries(&out_fallback.bytes);
+        assert!(fallback_eof && fallback_entries == entries);
+        assert_eq!(port.readdir_plus_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(port.child_getattr_calls.load(Ordering::Relaxed), 50);
+        assert_eq!(port.getattr_calls.load(Ordering::Relaxed), 51);
+
+        // Routed multi-share export qualifies entry.attrs.inode with shard ID and still avoids N+1 getattr.
+        port.populate_attrs.store(true, Ordering::Relaxed);
+        let share_dir = Arc::new(SingleShareDir(Container {
+            kind: ContainerKind::Share,
+            name: "share-a".into(),
+            id: "share-a".into(),
+            dataset: 10,
+            revision: 1,
+            slot: 1,
+            read_only: false,
+        }));
+        let port_for_router = port.clone();
+        let routed = RemoteMountRouter::into_routed(
+            [0x77; 16],
+            share_dir,
+            None,
+            Arc::new(move |_| Ok(port_for_router.clone() as Arc<dyn FilesPort>)),
+        )
+        .unwrap();
+        let share_root = routed.lookup(EXPORT_ROOT, "share-a").unwrap();
+        let share_attrs = routed.getattr(share_root).unwrap();
+        let routed_dir = tempfile::tempdir().unwrap();
+        let mut routed_state = State::load(
+            routed_dir.path(),
+            routed.export_id(),
+            64,
+            64,
+            Duration::from_secs(90),
+        )
+        .unwrap();
+        port.reset_counts();
+        let out_routed = execute(
+            26,
+            &mut Decoder::new(&args),
+            &mut Some((share_root, share_attrs.generation)),
+            &mut None,
+            &mut Context {
+                principal: &principal,
+                state: &mut routed_state,
+                fs: &routed,
+                config: &config,
+                trace: None,
+            },
+        )
+        .map_err(|e| e.status)
+        .unwrap();
+        let (routed_entries, routed_eof) = decode_readdir_entries(&out_routed.bytes);
+        assert!(routed_eof && routed_entries.len() == 50);
+        assert_eq!(port.readdir_plus_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(port.child_getattr_calls.load(Ordering::Relaxed), 0);
+        for ((_, _, local_id), (_, _, qualified_id)) in entries.iter().zip(routed_entries.iter()) {
+            assert_eq!(
+                *qualified_id,
+                InodeAddress::encode(ShardId(1), *local_id).unwrap()
+            );
+        }
+    }
 }

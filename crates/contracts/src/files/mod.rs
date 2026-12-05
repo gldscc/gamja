@@ -35,6 +35,15 @@ pub trait FilesMetaPort: Send + Sync {
     fn parent(&self, inode: u64) -> FilesResult<u64>;
     /// Cookies are nonzero and stable for an unchanged directory; bounded by `limit`.
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage>;
+    /// Single-snapshot directory listing that populates `DirEntry::attrs` when available.
+    fn readdir_plus(
+        &self,
+        directory: u64,
+        after_cookie: u64,
+        limit: usize,
+    ) -> FilesResult<DirPage> {
+        self.readdir(directory, after_cookie, limit)
+    }
     /// Lexicographic directory listing for WebDAV / Console pagination.
     fn readdir_names(
         &self,

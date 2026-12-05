@@ -38,6 +38,25 @@ impl FilesMetaPort for FilesClient {
                 after_cookie: Some(after_cookie),
                 after_name: None,
                 limit: limit.clamp(1, MAX_DIR_PAGE_LIMIT),
+                include_attrs: false,
+            },
+        )
+    }
+
+    fn readdir_plus(
+        &self,
+        directory: u64,
+        after_cookie: u64,
+        limit: usize,
+    ) -> FilesResult<DirPage> {
+        self.call_json(
+            files_wire::CMD_READDIR,
+            &files_wire::ReaddirReq {
+                directory,
+                after_cookie: Some(after_cookie),
+                after_name: None,
+                limit: limit.clamp(1, MAX_DIR_PAGE_LIMIT),
+                include_attrs: true,
             },
         )
     }
@@ -55,6 +74,7 @@ impl FilesMetaPort for FilesClient {
                 after_cookie: None,
                 after_name: after_name.map(str::to_owned),
                 limit: limit.clamp(1, MAX_DIR_PAGE_LIMIT),
+                include_attrs: false,
             },
         )
     }

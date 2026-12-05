@@ -68,6 +68,20 @@ fn local_write_group<'a>(
     Ok(Some(address))
 }
 
+fn qualify_dir_page(shard: ShardId, mut page: DirPage, limit: usize) -> Result<DirPage> {
+    if page.entries.len() > limit {
+        return Err(NfsError(SERVERFAULT));
+    }
+    for entry in &mut page.entries {
+        let local = entry.inode;
+        entry.inode = InodeAddress::encode(shard, local)?;
+        if let Some(attrs) = entry.attrs.take() {
+            entry.attrs = Some(InodeAddress { shard, local }.attributes(attrs)?);
+        }
+    }
+    Ok(page)
+}
+
 fn group_error(shard: ShardId, failure: WriteGroupError<NfsError>) -> WriteGroupError<NfsError> {
     match failure {
         WriteGroupError::Rejected { inode, error } => match InodeAddress::encode(shard, inode) {
@@ -92,6 +106,9 @@ pub trait MountRouter: Send + Sync + 'static {
     fn root_attributes(&self) -> Result<FileAttributes>;
     fn root_lookup(&self, name: &str) -> Result<Option<u64>>;
     fn root_readdir(&self, after: u64, limit: usize) -> Result<DirPage>;
+    fn root_readdir_plus(&self, after: u64, limit: usize) -> Result<DirPage> {
+        self.root_readdir(after, limit)
+    }
     fn with_owner<T>(
         &self,
         shard: ShardId,
@@ -278,14 +295,27 @@ impl<R: MountRouter> FileSystem for RoutedFileSystem<R> {
             return self.router.root_readdir(after, limit);
         }
         self.run(directory, Access::Observe, |owner, address| {
-            let mut page = owner.readdir(address.local, after, limit)?;
-            if page.entries.len() > limit {
-                return Err(NfsError(SERVERFAULT));
-            }
-            for entry in &mut page.entries {
-                entry.inode = InodeAddress::encode(address.shard, entry.inode)?;
-            }
-            Ok(page)
+            qualify_dir_page(
+                address.shard,
+                owner.readdir(address.local, after, limit)?,
+                limit,
+            )
+        })
+    }
+
+    fn readdir_plus(&self, directory: u64, after: u64, limit: usize) -> Result<DirPage> {
+        if limit == 0 || limit > DIRECTORY_PAGE_MAX {
+            return Err(NfsError(INVAL));
+        }
+        if directory == EXPORT_ROOT {
+            return self.router.root_readdir_plus(after, limit);
+        }
+        self.run(directory, Access::Observe, |owner, address| {
+            qualify_dir_page(
+                address.shard,
+                owner.readdir_plus(address.local, after, limit)?,
+                limit,
+            )
         })
     }
 

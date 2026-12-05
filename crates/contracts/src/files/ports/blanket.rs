@@ -27,6 +27,14 @@ impl<T: FilesMetaPort + ?Sized> FilesNamespaceReadPort for T {
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage> {
         FilesMetaPort::readdir(self, directory, after_cookie, limit)
     }
+    fn readdir_plus(
+        &self,
+        directory: u64,
+        after_cookie: u64,
+        limit: usize,
+    ) -> FilesResult<DirPage> {
+        FilesMetaPort::readdir_plus(self, directory, after_cookie, limit)
+    }
     fn readdir_names(
         &self,
         directory: u64,

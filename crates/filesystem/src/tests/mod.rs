@@ -407,6 +407,69 @@ fn unclassified_filesystem_error_defaults_to_failed_write_group() {
     assert_eq!(rejected, WriteGroupError::rejected(4, FilesError::Stale));
 }
 
+#[test]
+fn readdir_plus_populates_attributes_in_single_snapshot_and_paginates() {
+    use contracts::files::FilesMetaPort;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fs = setup(dir.path());
+    let parent = mk(&fs, 1, "batch-dir", FileKind::Directory);
+    for i in 0..10u64 {
+        let ino = mk(&fs, parent, &format!("file-{i:02}.bin"), FileKind::File);
+        let payload = vec![i as u8; (i as usize + 1) * 32];
+        fs.write(ino, 0, &payload).unwrap();
+    }
+    let _sub = mk(&fs, parent, "nested-dir", FileKind::Directory);
+    let _sym = fs
+        .create_node(
+            parent,
+            "link-entry",
+            FileKind::Symlink,
+            &FileSetAttributes {
+                symlink_target: Some("/target/path".into()),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+    // Plain readdir omits entry attrs.
+    let plain = fs.readdir(parent, 0, 128).unwrap();
+    assert!(plain.eof && plain.entries.len() == 12);
+    assert!(plain.entries.iter().all(|e| e.attrs.is_none()));
+
+    // Single-snapshot readdir_plus populates exact attrs for every entry.
+    let plus = FilesMetaPort::readdir_plus(&fs, parent, 0, 128).unwrap();
+    assert!(plus.eof && plus.entries.len() == 12);
+    for entry in &plus.entries {
+        let expected = fs.getattr(entry.inode).unwrap();
+        assert_eq!(entry.attrs.as_ref(), Some(&expected));
+    }
+
+    // Paginated readdir_plus walks all 12 entries across 3 pages of size 4.
+    let mut collected = Vec::new();
+    let mut cookie = 0u64;
+    let mut pages = 0usize;
+    loop {
+        let page = fs.readdir_plus(parent, cookie, 4).unwrap();
+        pages += 1;
+        assert!(page.entries.len() <= 4);
+        for entry in &page.entries {
+            assert_eq!(
+                entry.attrs.as_ref(),
+                Some(&fs.getattr(entry.inode).unwrap())
+            );
+            cookie = entry.cookie;
+        }
+        collected.extend(page.entries);
+        if page.eof {
+            break;
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(collected, plus.entries);
+}
+
 mod approval;
 mod projection;
 mod properties_trees;

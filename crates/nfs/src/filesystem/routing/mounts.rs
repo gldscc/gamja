@@ -159,6 +159,7 @@ impl MountRouter for MountTable {
                 cookie: entry.cookie,
                 name: entry.name.to_string(),
                 inode: entry.inode,
+                attrs: None,
             })
             .collect::<Vec<_>>();
         let eof = start + entries.len() == self.root.len();

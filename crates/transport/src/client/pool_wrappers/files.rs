@@ -41,6 +41,12 @@ impl FilesMetaPort for PooledFilesClient {
         fn lookup(&self, directory: u64, name: &str) -> FilesResult<u64>;
         fn parent(&self, inode: u64) -> FilesResult<u64>;
         fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> FilesResult<DirPage>;
+        fn readdir_plus(
+            &self,
+            directory: u64,
+            after_cookie: u64,
+            limit: usize,
+        ) -> FilesResult<DirPage>;
         fn readdir_names(
             &self,
             directory: u64,

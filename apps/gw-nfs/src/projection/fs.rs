@@ -11,7 +11,7 @@ use nfs::{
     FileSystem, PreparedWriteBatch,
     filesystem::routing::{DIRECTORY_PAGE_MAX, EXPORT_ROOT, InodeAddress},
     remote::RemoteExports,
-    wire::{EXIST, INVAL, NOENT, NfsError, ROFS, Result as NfsResult, STALE, XDEV},
+    wire::{EXIST, INVAL, NOENT, NfsError, ROFS, Result as NfsResult, SERVERFAULT, STALE, XDEV},
 };
 use std::sync::Arc;
 
@@ -66,6 +66,98 @@ impl UnifiedExports {
         }
         let export = state.export_for_shard(addr.shard)?;
         run(addr.shard, addr.local, &export).map(Some)
+    }
+
+    fn readdir_inner(
+        &self,
+        directory: u64,
+        after_cookie: u64,
+        limit: usize,
+        plus: bool,
+    ) -> NfsResult<DirPage> {
+        if limit == 0 || limit > DIRECTORY_PAGE_MAX {
+            return Err(NfsError(INVAL));
+        }
+        if directory == EXPORT_ROOT {
+            if after_cookie >= PROJ_ROOT_COOKIE {
+                return Ok(DirPage {
+                    entries: Vec::new(),
+                    eof: true,
+                });
+            }
+            let mut page = if plus {
+                self.base.readdir_plus(EXPORT_ROOT, after_cookie, limit)?
+            } else {
+                self.base.readdir(EXPORT_ROOT, after_cookie, limit)?
+            };
+            if self.projections.is_some() && page.eof {
+                if page.entries.len() < limit {
+                    page.entries.push(DirEntry {
+                        cookie: PROJ_ROOT_COOKIE,
+                        name: "proj".to_owned(),
+                        inode: self.proj_dir_inode,
+                        attrs: None,
+                    });
+                } else {
+                    page.eof = false;
+                }
+            }
+            return Ok(page);
+        }
+        if directory == self.proj_dir_inode {
+            let state = self.proj_state()?;
+            let accessible = state.list_accessible()?;
+            let mut entries = Vec::new();
+            for (id, shard, export) in accessible {
+                let cookie = u64::from(shard.0);
+                if cookie <= after_cookie {
+                    continue;
+                }
+                if entries.len() == limit {
+                    return Ok(DirPage {
+                        entries,
+                        eof: false,
+                    });
+                }
+                entries.push(DirEntry {
+                    cookie,
+                    name: id.as_str().to_owned(),
+                    inode: InodeAddress::encode(shard, export.root())?,
+                    attrs: None,
+                });
+            }
+            return Ok(DirPage { entries, eof: true });
+        }
+        if let Some(mut page) = self.with_projection(directory, false, |shard, local, e| {
+            let mut page = if plus {
+                e.readdir_plus(local, after_cookie, limit)?
+            } else {
+                e.readdir(local, after_cookie, limit)?
+            };
+            for entry in &mut page.entries {
+                let local_inode = entry.inode;
+                let qualified = InodeAddress::encode(shard, local_inode)?;
+                entry.inode = qualified;
+                if let Some(attrs) = entry.attrs.as_mut() {
+                    if attrs.inode != local_inode {
+                        return Err(NfsError(SERVERFAULT));
+                    }
+                    attrs.inode = qualified;
+                }
+            }
+            Ok(page)
+        })? {
+            if page.entries.len() > limit {
+                page.entries.truncate(limit);
+                page.eof = false;
+            }
+            return Ok(page);
+        }
+        if plus {
+            self.base.readdir_plus(directory, after_cookie, limit)
+        } else {
+            self.base.readdir(directory, after_cookie, limit)
+        }
     }
 }
 
@@ -196,67 +288,11 @@ impl FileSystem for UnifiedExports {
     }
 
     fn readdir(&self, directory: u64, after_cookie: u64, limit: usize) -> NfsResult<DirPage> {
-        if limit == 0 || limit > DIRECTORY_PAGE_MAX {
-            return Err(NfsError(INVAL));
-        }
-        if directory == EXPORT_ROOT {
-            if after_cookie >= PROJ_ROOT_COOKIE {
-                return Ok(DirPage {
-                    entries: Vec::new(),
-                    eof: true,
-                });
-            }
-            let mut page = self.base.readdir(EXPORT_ROOT, after_cookie, limit)?;
-            if self.projections.is_some() && page.eof {
-                if page.entries.len() < limit {
-                    page.entries.push(DirEntry {
-                        cookie: PROJ_ROOT_COOKIE,
-                        name: "proj".to_owned(),
-                        inode: self.proj_dir_inode,
-                    });
-                } else {
-                    page.eof = false;
-                }
-            }
-            return Ok(page);
-        }
-        if directory == self.proj_dir_inode {
-            let state = self.proj_state()?;
-            let accessible = state.list_accessible()?;
-            let mut entries = Vec::new();
-            for (id, shard, export) in accessible {
-                let cookie = u64::from(shard.0);
-                if cookie <= after_cookie {
-                    continue;
-                }
-                if entries.len() == limit {
-                    return Ok(DirPage {
-                        entries,
-                        eof: false,
-                    });
-                }
-                entries.push(DirEntry {
-                    cookie,
-                    name: id.as_str().to_owned(),
-                    inode: InodeAddress::encode(shard, export.root())?,
-                });
-            }
-            return Ok(DirPage { entries, eof: true });
-        }
-        if let Some(mut page) = self.with_projection(directory, false, |shard, local, e| {
-            let mut page = e.readdir(local, after_cookie, limit)?;
-            for entry in &mut page.entries {
-                entry.inode = InodeAddress::encode(shard, entry.inode)?;
-            }
-            Ok(page)
-        })? {
-            if page.entries.len() > limit {
-                page.entries.truncate(limit);
-                page.eof = false;
-            }
-            return Ok(page);
-        }
-        self.base.readdir(directory, after_cookie, limit)
+        self.readdir_inner(directory, after_cookie, limit, false)
+    }
+
+    fn readdir_plus(&self, directory: u64, after_cookie: u64, limit: usize) -> NfsResult<DirPage> {
+        self.readdir_inner(directory, after_cookie, limit, true)
     }
 
     fn create(
