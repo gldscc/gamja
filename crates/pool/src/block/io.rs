@@ -113,7 +113,7 @@ impl BlockOwner for NativeBlockShard {
 
     fn write(&self, access: Access, offset: u64, input: &[u8]) -> Result<()> {
         self.mutate(access, offset, input.len(), |scope, tx| {
-            let pinned = crate::branch::has_any_branch_pins_tx(tx)?;
+            let pinned = self.pin_cache.has_any_pins_tx(tx)?;
             let write_gen = tx.generation().saturating_add(1);
             for (index, sector) in input.as_chunks::<SECTOR_BYTES>().0.iter().enumerate() {
                 let key = scope.sector(offset / SECTOR_BYTES as u64 + index as u64);
@@ -128,7 +128,7 @@ impl BlockOwner for NativeBlockShard {
 
     fn discard(&self, access: Access, offset: u64, bytes: usize) -> Result<()> {
         self.mutate(access, offset, bytes, |scope, tx| {
-            let pinned = crate::branch::has_any_branch_pins_tx(tx)?;
+            let pinned = self.pin_cache.has_any_pins_tx(tx)?;
             let write_gen = tx.generation().saturating_add(1);
             let first = offset / SECTOR_BYTES as u64;
             for sector in first..first + (bytes / SECTOR_BYTES) as u64 {

@@ -743,3 +743,234 @@ fn branch_ref_binary_frame_hardcut_rejects_corrupt_bad_magic_and_legacy_json() -
     ));
     Ok(())
 }
+
+#[test]
+fn block_writes_hit_absent_fast_path_and_track_branch_pin_lifecycle() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("block-pin-cache.img");
+    let store = open_test_store(&img, 128 << 20);
+    let shard = crate::block::NativeBlockShard::new(Arc::clone(&store), ShardId(7));
+    let branches = BranchStore::new(Arc::clone(&store));
+    assert!(Arc::ptr_eq(shard.pin_cache(), branches.pin_cache()));
+
+    let access = contracts::block::Access {
+        volume: VolumeId([0x55; 16]),
+        shard: ShardId(7),
+        owner_epoch: OwnerEpoch(1),
+        attachment: Attachment {
+            generation: 1,
+            writer: [0x33; 16],
+        },
+    };
+    shard.create_volume(
+        access.volume,
+        access.owner_epoch,
+        (SECTOR_BYTES * 32) as u64,
+    )?;
+    shard.attach(access.volume, access.owner_epoch, access.attachment)?;
+
+    // Starts conservatively UNKNOWN with 0 scans.
+    assert_eq!(shard.pin_cache().state(), super::STATE_UNKNOWN);
+    assert_eq!(shard.pin_cache().scan_count(), 0);
+
+    // 1. First write performs 1 warmup scan and settles to ABSENT.
+    shard.write(access, 0, &vec![0x11u8; SECTOR_BYTES])?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_ABSENT);
+    assert_eq!(shard.pin_cache().scan_count(), 1);
+
+    // Repeated block writes & discards hit O(1) ABSENT fast path (0 additional pin scans!).
+    for idx in 1..16u64 {
+        shard.write(
+            access,
+            idx * SECTOR_BYTES as u64,
+            &vec![(idx as u8) + 0x20; SECTOR_BYTES],
+        )?;
+    }
+    shard.discard(access, 15 * SECTOR_BYTES as u64, SECTOR_BYTES)?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_ABSENT);
+    assert_eq!(
+        shard.pin_cache().scan_count(),
+        1,
+        "repeated writes/discards with zero pins must incur 0 scans after warmup"
+    );
+
+    // 2. Creating a branch/snapshot immediately flips shared cache to PRESENT before commit.
+    let snap_a = BranchId::parse("snap-pin-a")?;
+    let branch_a = shard.clone_volume_cow_branch(access.volume, snap_a.clone(), None)?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_PRESENT);
+
+    // Very next block write MUST see PRESENT and record accurate COW preimage for snap_a.
+    shard.write(access, 0, &vec![0xAAu8; SECTOR_BYTES])?;
+    let scans_after_present_write = shard.pin_cache().scan_count();
+    assert_eq!(scans_after_present_write, 2);
+    let mut snap_a_s0 = vec![0u8; SECTOR_BYTES];
+    branch_a.read(0, &mut snap_a_s0)?;
+    assert_eq!(
+        snap_a_s0,
+        vec![0x11u8; SECTOR_BYTES],
+        "snap_a must see pre-mutation sector 0 via recorded COW preimage"
+    );
+
+    // Create a second branch while sector 0 is 0xAA.
+    let snap_b = BranchId::parse("snap-pin-b")?;
+    let branch_b = shard.clone_volume_cow_branch(access.volume, snap_b.clone(), None)?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_PRESENT);
+
+    // Deleting snap_a transitions to UNKNOWN; next write re-verifies once, sees snap_b still
+    // pinned, settles back to PRESENT, and preserves snap_b's preimage (0xAA).
+    branch_a.delete()?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_UNKNOWN);
+    shard.write(access, 0, &vec![0xBBu8; SECTOR_BYTES])?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_PRESENT);
+    assert_eq!(shard.pin_cache().scan_count(), 3);
+    let mut snap_b_s0 = vec![0u8; SECTOR_BYTES];
+    branch_b.read(0, &mut snap_b_s0)?;
+    assert_eq!(
+        snap_b_s0,
+        vec![0xAAu8; SECTOR_BYTES],
+        "snap_b must still receive COW preimages after snap_a is deleted"
+    );
+
+    // 3. Deleting the last branch transitions to UNKNOWN; next write re-verifies once and
+    // settles cleanly back to ABSENT, resuming 0-scan fast path on subsequent writes!
+    branch_b.delete()?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_UNKNOWN);
+    shard.write(access, 0, &vec![0xCCu8; SECTOR_BYTES])?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_ABSENT);
+    assert_eq!(shard.pin_cache().scan_count(), 4);
+
+    for idx in 1..12u64 {
+        shard.write(
+            access,
+            idx * SECTOR_BYTES as u64,
+            &vec![0xDDu8; SECTOR_BYTES],
+        )?;
+    }
+    shard.discard(access, 11 * SECTOR_BYTES as u64, SECTOR_BYTES)?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_ABSENT);
+    assert_eq!(
+        shard.pin_cache().scan_count(),
+        4,
+        "writes/discards after deleting last branch must resume 0-scan ABSENT fast path"
+    );
+    Ok(())
+}
+
+#[test]
+fn block_approval_checkpoint_shares_pin_cache_and_records_preimages_when_pinned()
+-> model::Result<()> {
+    use crate::block::approval::{Mutation, Request, View, checkpoint};
+    use bytes::Bytes;
+    use volume::journal::{
+        Shard,
+        approval::{ApprovalJournal, BatchOutcomes, BatchRecord, Executor, Work},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let store = open_test_store(&dir.path().join("approval-pin-cache.img"), 64 << 20);
+    let shard = crate::block::NativeBlockShard::new(Arc::clone(&store), ShardId(4));
+    let access = contracts::block::Access {
+        volume: VolumeId([0x66; 16]),
+        shard: ShardId(4),
+        owner_epoch: OwnerEpoch(2),
+        attachment: Attachment {
+            generation: 1,
+            writer: [0x44; 16],
+        },
+    };
+    shard.create_volume(access.volume, access.owner_epoch, (SECTOR_BYTES * 8) as u64)?;
+    shard.attach(access.volume, access.owner_epoch, access.attachment)?;
+
+    let journal = ApprovalJournal::recover(
+        [
+            Shard::create_segmented(&dir.path().join("j0"), Arc::clone(&store), 0)?,
+            Shard::create_segmented(&dir.path().join("j1"), Arc::clone(&store), 1)?,
+        ],
+        |_, _, _| unreachable!("fresh journal"),
+    )?;
+    let executor = Executor::<_, _, 4>::new(journal)?;
+    let view = View::new(Arc::clone(&store))?;
+
+    let submit_and_checkpoint = |offset: u64, fill: u8| -> model::Result<()> {
+        let req = Request::new(access, offset, SECTOR_BYTES)?;
+        let receipt = executor.register(req.footprint())?;
+        executor.prepared(
+            receipt,
+            req.prepare(&shard, Some(Bytes::from(vec![fill; SECTOR_BYTES])))?,
+        )?;
+        let outcomes = executor
+            .dispatch_batch(
+                std::time::Duration::ZERO,
+                |work: Work<'_, Mutation>| match work {
+                    Work::Mutations(items, publication) => {
+                        let (r, m) = items.into_iter().next().unwrap();
+                        let outcome = m.prepare_batch(&shard, &view, &publication).and_then(
+                            |(mut stage, ctx)| {
+                                let (epoch, encoded, body) = stage.batch_parts();
+                                let frames = std::slice::from_ref(&body);
+                                let mut records = [BatchRecord {
+                                    batch_index: 0,
+                                    epoch,
+                                    encoded,
+                                    descriptor: &[],
+                                    frames,
+                                }];
+                                publication.commit_batch(&mut records, |_, payload, record| {
+                                    ctx.project(&view, payload, record)
+                                })?;
+                                ctx.record_access(&shard);
+                                Ok(())
+                            },
+                        );
+                        BatchOutcomes::single((r, outcome))
+                    }
+                    Work::Barrier(..) => unreachable!("no barriers"),
+                },
+            )?
+            .expect("ready Block command");
+        assert_eq!(outcomes.len(), 1);
+        let (actual, outcome) = outcomes.into_iter().next().unwrap();
+        assert_eq!(actual, receipt);
+        outcome?;
+        let cut = executor.checkpoint_prepared(
+            4,
+            |_| Ok(()),
+            |_, tx, payload, record, decision| checkpoint(tx, payload, record, decision),
+            |cut| view.retire(cut),
+        )?;
+        assert_eq!(cut.count(), 1);
+        Ok(())
+    };
+
+    // First approval checkpoint warms cache (1 scan -> ABSENT).
+    submit_and_checkpoint(0, 0x21)?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_ABSENT);
+    assert_eq!(shard.pin_cache().scan_count(), 1);
+
+    // Subsequent approval checkpoints hit O(1) ABSENT fast path (0 additional scans!).
+    submit_and_checkpoint(SECTOR_BYTES as u64, 0x22)?;
+    submit_and_checkpoint((2 * SECTOR_BYTES) as u64, 0x23)?;
+    assert_eq!(shard.pin_cache().scan_count(), 1);
+
+    // Create a COW snapshot; next approval checkpoint MUST flip to PRESENT and preserve 0x21!
+    let snap_id = BranchId::parse("snap-approval-1")?;
+    let snap = shard.clone_volume_cow_branch(access.volume, snap_id, None)?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_PRESENT);
+
+    submit_and_checkpoint(0, 0x99)?;
+    assert_eq!(shard.pin_cache().scan_count(), 2);
+
+    let mut snap_s0 = vec![0u8; SECTOR_BYTES];
+    snap.read(0, &mut snap_s0)?;
+    assert_eq!(snap_s0, vec![0x21u8; SECTOR_BYTES]);
+
+    // Deleting snapshot returns approval checkpoints to O(1) ABSENT fast path after 1 verify scan.
+    snap.delete()?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_UNKNOWN);
+    submit_and_checkpoint(0, 0x77)?;
+    assert_eq!(shard.pin_cache().state(), super::STATE_ABSENT);
+    assert_eq!(shard.pin_cache().scan_count(), 3);
+    submit_and_checkpoint(SECTOR_BYTES as u64, 0x88)?;
+    assert_eq!(shard.pin_cache().scan_count(), 3);
+    Ok(())
+}

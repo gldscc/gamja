@@ -2,11 +2,16 @@
 //! O(1) COW Branch Catalog backed by `volume::Store`.
 
 mod mutate;
+mod pin_cache;
 mod query;
 
 pub(crate) use mutate::record_main_preimage;
-pub(super) use mutate::record_main_preimage_if_pinned;
-pub(crate) use query::has_any_branch_pins_tx;
+pub(crate) use pin_cache::{
+    BranchPinPresenceCache, for_store as pin_cache_for_store,
+    has_any_pins_cached_tx as has_any_branch_pins_cached_tx,
+};
+#[cfg(test)]
+pub(crate) use pin_cache::{STATE_ABSENT, STATE_PRESENT, STATE_UNKNOWN};
 pub(super) use query::{get_branch_in_tx, read_internal_state_tx, read_main_last_write_gen_tx};
 
 use super::overlay::BranchOverlayView;
@@ -22,26 +27,39 @@ use volume::Store;
 #[derive(Clone)]
 pub struct BranchStore {
     store: Arc<Store>,
+    pin_cache: Arc<BranchPinPresenceCache>,
     clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 impl BranchStore {
     /// Open a branch store over an existing `volume::Store` using system wall-clock milliseconds.
     pub fn new(store: Arc<Store>) -> Self {
+        let pin_cache = pin_cache::for_store(store.id());
         Self {
             store,
+            pin_cache,
             clock_ms: Arc::new(now_ms),
         }
     }
 
     /// Open a branch store with an explicit deterministic millisecond clock (useful for tests).
     pub fn with_clock(store: Arc<Store>, clock_ms: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
-        Self { store, clock_ms }
+        let pin_cache = pin_cache::for_store(store.id());
+        Self {
+            store,
+            pin_cache,
+            clock_ms,
+        }
     }
 
     /// Borrow the underlying `volume::Store`.
     pub fn store(&self) -> &Arc<Store> {
         &self.store
+    }
+
+    /// Borrow the store-scoped atomic branch-pin presence cache.
+    pub(crate) fn pin_cache(&self) -> &Arc<BranchPinPresenceCache> {
+        &self.pin_cache
     }
 
     /// Current timestamp in milliseconds from this store's clock.
