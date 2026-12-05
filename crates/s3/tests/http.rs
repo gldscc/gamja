@@ -8,6 +8,8 @@ mod authentication;
 mod batch_delete;
 #[path = "http/preflight.rs"]
 mod preflight;
+#[path = "http/upload_part_copy.rs"]
+mod upload_part_copy;
 
 use std::{
     collections::BTreeMap,
