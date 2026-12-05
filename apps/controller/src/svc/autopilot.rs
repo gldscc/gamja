@@ -94,8 +94,8 @@ pub struct GrayFailureDecision {
 /// `node.gray_failure_brake_triggered`.
 pub fn evaluate_gray_failure_brake(
     consensus: &ConsensusEngine,
-    agents: &[AgentRecord],
-    groups: &[ReplicaGroupRecord],
+    agents: &[Arc<AgentRecord>],
+    groups: &[Arc<ReplicaGroupRecord>],
     candidates: &[ReplicaId],
     reason: &str,
 ) -> GrayFailureDecision {
@@ -223,8 +223,8 @@ pub fn isolate_gray_failure_candidates(
     reason: &str,
 ) -> Result<GrayFailureDecision> {
     let store = consensus.store();
-    let agents = consensus.ephemeral().merge_agents(store.list_agents()?);
-    let groups = store.list_replica_groups()?;
+    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
+    let groups = store.list_replica_groups_arc()?;
     let decision = evaluate_gray_failure_brake(consensus, &agents, &groups, candidates, reason);
 
     if !decision.allowed.is_empty() {
@@ -276,10 +276,7 @@ pub(crate) fn handle_drain(
         return error_response(err);
     }
     let store = consensus.store();
-    let agents = match store.list_agents() {
-        Ok(a) => consensus.ephemeral().merge_agents(a),
-        Err(err) => return error_response(err),
-    };
+    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
     let Some(target_agent) = agents
         .iter()
         .find(|a| a.node_id == req.target_node_id)
@@ -287,7 +284,7 @@ pub(crate) fn handle_drain(
     else {
         return error_response(Error::NotFound);
     };
-    let groups = match store.list_replica_groups() {
+    let groups = match store.list_replica_groups_arc() {
         Ok(g) => g,
         Err(err) => return error_response(err),
     };
@@ -300,6 +297,7 @@ pub(crate) fn handle_drain(
 
     let affected_groups: Vec<&ReplicaGroupRecord> = groups
         .iter()
+        .map(Arc::as_ref)
         .filter(|g| g.members.contains(&target_agent.replica_id))
         .collect();
 
@@ -495,10 +493,7 @@ pub(crate) fn handle_erasure_status(consensus: &ConsensusEngine) -> ControllerHt
         return propose_error_response(err);
     }
     let store = consensus.store();
-    let agents = match store.list_agents() {
-        Ok(a) => consensus.ephemeral().merge_agents(a),
-        Err(err) => return error_response(err),
-    };
+    let agents = consensus.ephemeral().merge_agents(&store.list_agents_arc());
     let groups = match store.list_replica_groups_arc() {
         Ok(g) => g,
         Err(err) => return error_response(err),

@@ -38,22 +38,26 @@ pub struct AutoRagDlqReplayReport {
 
 /// Storage-plane Auto-RAG execution port invoked by [`AutoRagService`] against online agents.
 pub trait AutoRagStorageExecutor: Send + Sync {
-    fn list_policies(&self, agents: &[AgentRecord]) -> Result<Vec<AutoRagPolicy>>;
-    fn get_status(&self, agents: &[AgentRecord], policy_id: &str) -> Result<AutoRagStatusReply>;
+    fn list_policies(&self, agents: &[Arc<AgentRecord>]) -> Result<Vec<AutoRagPolicy>>;
+    fn get_status(
+        &self,
+        agents: &[Arc<AgentRecord>],
+        policy_id: &str,
+    ) -> Result<AutoRagStatusReply>;
     fn list_dlq(
         &self,
-        agents: &[AgentRecord],
+        agents: &[Arc<AgentRecord>],
         policy_id: Option<&str>,
     ) -> Result<Vec<AutoRagDlqEntry>>;
     fn upsert_policy(
         &self,
-        agents: &[AgentRecord],
+        agents: &[Arc<AgentRecord>],
         policy: &AutoRagPolicy,
     ) -> Result<AutoRagStatusReply>;
-    fn delete_policy(&self, agents: &[AgentRecord], policy_id: &str) -> Result<()>;
+    fn delete_policy(&self, agents: &[Arc<AgentRecord>], policy_id: &str) -> Result<()>;
     fn replay_dlq(
         &self,
-        agents: &[AgentRecord],
+        agents: &[Arc<AgentRecord>],
         policy_id: Option<&str>,
         entry_id: Option<&str>,
         limit: usize,
@@ -69,7 +73,7 @@ impl<'a> MtlsAutoRagExecutor<'a> {
         Self { consensus }
     }
 
-    fn autorag_client(&self, agents: &[AgentRecord]) -> Result<transport::StateClient> {
+    fn autorag_client(&self, agents: &[Arc<AgentRecord>]) -> Result<transport::StateClient> {
         let agent = agents.first().ok_or_else(|| {
             Error::resource_exhausted("no online storage agents available for autorag operation")
         })?;
@@ -176,21 +180,25 @@ fn build_replay_report(
 }
 
 impl AutoRagStorageExecutor for MtlsAutoRagExecutor<'_> {
-    fn list_policies(&self, agents: &[AgentRecord]) -> Result<Vec<AutoRagPolicy>> {
+    fn list_policies(&self, agents: &[Arc<AgentRecord>]) -> Result<Vec<AutoRagPolicy>> {
         let client = self.autorag_client(agents)?;
         let policies: Vec<AutoRagPolicy> =
             Self::load_json_vec(&client, AUTO_RAG_KEY_LIST_POLICIES, "list_policies")?;
         Ok(policies.into_iter().map(|p| p.masked()).collect())
     }
 
-    fn get_status(&self, agents: &[AgentRecord], policy_id: &str) -> Result<AutoRagStatusReply> {
+    fn get_status(
+        &self,
+        agents: &[Arc<AgentRecord>],
+        policy_id: &str,
+    ) -> Result<AutoRagStatusReply> {
         let client = self.autorag_client(agents)?;
         Self::get_status_with_client(&client, policy_id)
     }
 
     fn list_dlq(
         &self,
-        agents: &[AgentRecord],
+        agents: &[Arc<AgentRecord>],
         policy_id: Option<&str>,
     ) -> Result<Vec<AutoRagDlqEntry>> {
         let client = self.autorag_client(agents)?;
@@ -199,7 +207,7 @@ impl AutoRagStorageExecutor for MtlsAutoRagExecutor<'_> {
 
     fn upsert_policy(
         &self,
-        agents: &[AgentRecord],
+        agents: &[Arc<AgentRecord>],
         policy: &AutoRagPolicy,
     ) -> Result<AutoRagStatusReply> {
         let client = self.autorag_client(agents)?;
@@ -211,14 +219,14 @@ impl AutoRagStorageExecutor for MtlsAutoRagExecutor<'_> {
         Self::get_status_with_client(&client, &policy.policy_id)
     }
 
-    fn delete_policy(&self, agents: &[AgentRecord], policy_id: &str) -> Result<()> {
+    fn delete_policy(&self, agents: &[Arc<AgentRecord>], policy_id: &str) -> Result<()> {
         self.autorag_client(agents)?
             .remove(&format!("{AUTO_RAG_KEY_POLICY_PREFIX}{policy_id}"))
     }
 
     fn replay_dlq(
         &self,
-        agents: &[AgentRecord],
+        agents: &[Arc<AgentRecord>],
         policy_id: Option<&str>,
         entry_id: Option<&str>,
         limit: usize,
@@ -281,7 +289,7 @@ impl<'a> AutoRagService<'a> {
         }
     }
 
-    fn online_agents(&self, op: &str) -> Result<Vec<AgentRecord>> {
+    fn online_agents(&self, op: &str) -> Result<Vec<Arc<AgentRecord>>> {
         super::online_storage_agents(self.consensus, "autorag", op)
     }
 
@@ -525,7 +533,7 @@ mod tests {
     }
 
     impl AutoRagStorageExecutor for MockAutoRagExecutor {
-        fn list_policies(&self, agents: &[AgentRecord]) -> Result<Vec<AutoRagPolicy>> {
+        fn list_policies(&self, agents: &[Arc<AgentRecord>]) -> Result<Vec<AutoRagPolicy>> {
             self.calls
                 .lock()
                 .push(format!("list_policies:{}", agents.len()));
@@ -540,7 +548,7 @@ mod tests {
 
         fn get_status(
             &self,
-            agents: &[AgentRecord],
+            agents: &[Arc<AgentRecord>],
             policy_id: &str,
         ) -> Result<AutoRagStatusReply> {
             self.calls
@@ -556,7 +564,7 @@ mod tests {
 
         fn list_dlq(
             &self,
-            agents: &[AgentRecord],
+            agents: &[Arc<AgentRecord>],
             policy_id: Option<&str>,
         ) -> Result<Vec<AutoRagDlqEntry>> {
             self.calls.lock().push(format!(
@@ -575,7 +583,7 @@ mod tests {
 
         fn upsert_policy(
             &self,
-            agents: &[AgentRecord],
+            agents: &[Arc<AgentRecord>],
             policy: &AutoRagPolicy,
         ) -> Result<AutoRagStatusReply> {
             self.calls
@@ -607,7 +615,7 @@ mod tests {
             Ok(reply)
         }
 
-        fn delete_policy(&self, agents: &[AgentRecord], policy_id: &str) -> Result<()> {
+        fn delete_policy(&self, agents: &[Arc<AgentRecord>], policy_id: &str) -> Result<()> {
             self.calls
                 .lock()
                 .push(format!("delete:{policy_id}:{}", agents.len()));
@@ -621,7 +629,7 @@ mod tests {
 
         fn replay_dlq(
             &self,
-            agents: &[AgentRecord],
+            agents: &[Arc<AgentRecord>],
             policy_id: Option<&str>,
             entry_id: Option<&str>,
             limit: usize,

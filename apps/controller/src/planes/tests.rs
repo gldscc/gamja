@@ -311,8 +311,8 @@ impl EphemeralControlPlane for SpyEphemeralPlane {
         durable_last_heartbeat_ms
     }
 
-    fn merge_agents(&self, agents: Vec<AgentRecord>) -> Vec<AgentRecord> {
-        agents
+    fn merge_agents(&self, agents: &[Arc<AgentRecord>]) -> Vec<Arc<AgentRecord>> {
+        agents.to_vec()
     }
 
     fn merge_agent(&self, agent: AgentRecord) -> AgentRecord {
@@ -355,7 +355,7 @@ impl EphemeralControlPlane for SpyEphemeralPlane {
         since_revision: u64,
         max_delta_entries: Option<usize>,
     ) -> Result<(u64, u64, Option<TopologyDelta>, Option<ClusterMapEpoch>)> {
-        let agents = durable.store().list_agents()?;
+        let agents = durable.store().list_agents_arc();
         Ok(durable
             .store()
             .watch_topology_delta(since_revision, max_delta_entries, &agents))
@@ -414,5 +414,119 @@ fn consensus_engine_delegates_lifecycle_and_peer_health_strictly_through_ephemer
 
     engine.step_down_to_term(5, Some(peer), None)?;
     assert_eq!(spy.step_down_calls.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[test]
+fn merge_agents_shares_unchanged_arcs_and_overlays_ephemeral_changes() -> Result<()> {
+    let dir = tempdir()?;
+    let (gid, rid) = (ReplicaGroupId([12; 16]), mk_rep(1));
+    let store = Arc::new(ControllerStore::open(dir.path(), gid, rid)?);
+    let runtime = EphemeralRuntime::new(5_000, &[], &store)?;
+    let plane: &dyn EphemeralControlPlane = &runtime;
+
+    let status_for =
+        |rep: ReplicaId, node: &str, order: u64, maint: Vec<MaintenanceKind>| AgentStatus {
+            replica_id: rep,
+            pool_id: "11".repeat(16),
+            node_id: node.to_owned(),
+            rack: "rack-a".into(),
+            node_state: NodeState::Active,
+            role: ReplicaRole::Standalone,
+            group_id: None,
+            last_term: AuthorityTerm(1),
+            last_order: order,
+            committed_order: order,
+            applied_order: order,
+            generation: 1,
+            uptime_secs: 60,
+            version: "0.5.0".into(),
+            disk: DiskGcStats::default(),
+            memory: ElasticMemoryStats::default(),
+            replication: None,
+            activity: StoreActivity::default(),
+            rpc_addr: "10.0.0.1:7000".into(),
+            metrics_addr: None,
+            in_flight_maintenance: maint,
+        };
+
+    let (r_none, r_same, r_hb, r_status) = (mk_rep(10), mk_rep(11), mk_rep(12), mk_rep(13));
+    let a_none = Arc::new(mk_agent(r_none, "agent-none"));
+    let mut same_rec = mk_agent(r_same, "agent-same");
+    same_rec.last_heartbeat_ms = 5_000;
+    same_rec.last_status = Some(status_for(r_same, "agent-same", 7, vec![]));
+    let a_same = Arc::new(same_rec);
+    let a_hb = Arc::new(mk_agent(r_hb, "agent-hb"));
+    let mut fenced_rec = mk_agent(r_status, "agent-status");
+    fenced_rec.node_state = NodeState::Fenced;
+    fenced_rec.role = ReplicaRole::Follower;
+    let a_status = Arc::new(fenced_rec);
+
+    let inputs = vec![
+        Arc::clone(&a_none),
+        Arc::clone(&a_same),
+        Arc::clone(&a_hb),
+        Arc::clone(&a_status),
+    ];
+
+    // 1. Empty ephemeral lease table: every Arc handle is shared untouched.
+    let empty_merged = plane.merge_agents(&inputs);
+    for (orig, out) in inputs.iter().zip(&empty_merged) {
+        assert!(Arc::ptr_eq(orig, out));
+    }
+
+    // 2. Populate ephemeral entries:
+    // - r_none: no ephemeral entry
+    // - r_same: stale heartbeat + identical status -> must NOT clone
+    // - r_hb: newer heartbeat timestamp only -> must clone & update timestamp
+    // - r_status: newer status + maintenance while durable record is Fenced Follower ->
+    //   must clone, overlay live status + maintenance, and keep durable node_state/role authoritative.
+    plane.record_heartbeat(
+        r_same,
+        "agent-same",
+        4_000,
+        vec![],
+        Some(status_for(r_same, "agent-same", 7, vec![])),
+        false,
+    );
+    plane.record_alive(r_hb, "agent-hb", 9_999);
+    let mut live_status = status_for(r_status, "agent-status", 42, vec![]);
+    live_status.node_state = NodeState::Active;
+    live_status.role = ReplicaRole::Primary;
+    plane.record_heartbeat(
+        r_status,
+        "agent-status",
+        12_345,
+        vec![MaintenanceKind::Scrub],
+        Some(live_status),
+        false,
+    );
+
+    let merged = plane.merge_agents(&inputs);
+    assert_eq!(merged.len(), 4);
+    assert!(
+        Arc::ptr_eq(&inputs[0], &merged[0]),
+        "agent without ephemeral entry must preserve Arc::ptr_eq"
+    );
+    assert!(
+        Arc::ptr_eq(&inputs[1], &merged[1]),
+        "agent whose ephemeral lease has no diff must preserve Arc::ptr_eq"
+    );
+    assert!(
+        !Arc::ptr_eq(&inputs[2], &merged[2]),
+        "agent with newer heartbeat must clone and overlay"
+    );
+    assert_eq!(merged[2].last_heartbeat_ms, 9_999);
+    assert!(
+        !Arc::ptr_eq(&inputs[3], &merged[3]),
+        "agent with updated status must clone and overlay"
+    );
+    assert_eq!(merged[3].last_heartbeat_ms, 12_345);
+    let overlaid = merged[3].last_status.as_ref().expect("status overlaid");
+    assert_eq!(overlaid.last_order, 42);
+    assert_eq!(overlaid.node_state, NodeState::Fenced);
+    assert_eq!(overlaid.role, ReplicaRole::Follower);
+    assert_eq!(overlaid.in_flight_maintenance, vec![MaintenanceKind::Scrub]);
+
     Ok(())
 }

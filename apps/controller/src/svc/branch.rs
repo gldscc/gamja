@@ -25,21 +25,29 @@ const BRANCH_AGENT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Storage-plane COW branch execution port invoked by [`BranchService`] against online agents.
 pub trait BranchStorageExecutor: Send + Sync {
-    fn create_branch(&self, agents: &[AgentRecord], req: &CreateBranchReq) -> Result<BranchRef>;
-    fn get_branch(&self, agents: &[AgentRecord], branch_id: &BranchId) -> Result<BranchRef>;
+    fn create_branch(
+        &self,
+        agents: &[Arc<AgentRecord>],
+        req: &CreateBranchReq,
+    ) -> Result<BranchRef>;
+    fn get_branch(&self, agents: &[Arc<AgentRecord>], branch_id: &BranchId) -> Result<BranchRef>;
     fn list_branches(
         &self,
-        agents: &[AgentRecord],
+        agents: &[Arc<AgentRecord>],
         scope: Option<&BranchScope>,
     ) -> Result<Vec<BranchRef>>;
-    fn delete_branch(&self, agents: &[AgentRecord], req: &DeleteBranchReq) -> Result<()>;
+    fn delete_branch(&self, agents: &[Arc<AgentRecord>], req: &DeleteBranchReq) -> Result<()>;
     fn diff_branches(
         &self,
-        agents: &[AgentRecord],
+        agents: &[Arc<AgentRecord>],
         req: &DiffBranchReq,
     ) -> Result<Vec<BranchDiffEntry>>;
-    fn merge_branch(&self, agents: &[AgentRecord], req: &MergeBranchReq) -> Result<MergeReport>;
-    fn resolve_as_of(&self, agents: &[AgentRecord], as_of: AsOfPoint) -> Result<u64>;
+    fn merge_branch(
+        &self,
+        agents: &[Arc<AgentRecord>],
+        req: &MergeBranchReq,
+    ) -> Result<MergeReport>;
+    fn resolve_as_of(&self, agents: &[Arc<AgentRecord>], as_of: AsOfPoint) -> Result<u64>;
 }
 
 struct MtlsBranchExecutor<'a> {
@@ -51,7 +59,7 @@ impl<'a> MtlsBranchExecutor<'a> {
         Self { consensus }
     }
 
-    fn branch_client(&self, agents: &[AgentRecord]) -> Result<transport::StateClient> {
+    fn branch_client(&self, agents: &[Arc<AgentRecord>]) -> Result<transport::StateClient> {
         let agent = agents.first().ok_or_else(|| {
             Error::resource_exhausted("no online storage agents available for branch operation")
         })?;
@@ -66,7 +74,7 @@ impl<'a> MtlsBranchExecutor<'a> {
 
     fn load_json<T: DeserializeOwned>(
         &self,
-        agents: &[AgentRecord],
+        agents: &[Arc<AgentRecord>],
         key: &str,
         label: &str,
     ) -> Result<T> {
@@ -79,7 +87,11 @@ impl<'a> MtlsBranchExecutor<'a> {
 }
 
 impl BranchStorageExecutor for MtlsBranchExecutor<'_> {
-    fn create_branch(&self, agents: &[AgentRecord], req: &CreateBranchReq) -> Result<BranchRef> {
+    fn create_branch(
+        &self,
+        agents: &[Arc<AgentRecord>],
+        req: &CreateBranchReq,
+    ) -> Result<BranchRef> {
         let payload = serde_json::to_string(req).map_err(Error::backend)?;
         self.load_json(
             agents,
@@ -88,7 +100,7 @@ impl BranchStorageExecutor for MtlsBranchExecutor<'_> {
         )
     }
 
-    fn get_branch(&self, agents: &[AgentRecord], branch_id: &BranchId) -> Result<BranchRef> {
+    fn get_branch(&self, agents: &[Arc<AgentRecord>], branch_id: &BranchId) -> Result<BranchRef> {
         let Some(raw) = self
             .branch_client(agents)?
             .load(&format!("{BRANCH_KEY_GET_PREFIX}{branch_id}"))?
@@ -101,7 +113,7 @@ impl BranchStorageExecutor for MtlsBranchExecutor<'_> {
 
     fn list_branches(
         &self,
-        agents: &[AgentRecord],
+        agents: &[Arc<AgentRecord>],
         scope: Option<&BranchScope>,
     ) -> Result<Vec<BranchRef>> {
         let key = match scope {
@@ -114,14 +126,14 @@ impl BranchStorageExecutor for MtlsBranchExecutor<'_> {
         self.load_json(agents, &key, "list")
     }
 
-    fn delete_branch(&self, agents: &[AgentRecord], req: &DeleteBranchReq) -> Result<()> {
+    fn delete_branch(&self, agents: &[Arc<AgentRecord>], req: &DeleteBranchReq) -> Result<()> {
         self.branch_client(agents)?
             .remove(&format!("{BRANCH_KEY_DELETE_ID_PREFIX}{}", req.branch_id))
     }
 
     fn diff_branches(
         &self,
-        agents: &[AgentRecord],
+        agents: &[Arc<AgentRecord>],
         req: &DiffBranchReq,
     ) -> Result<Vec<BranchDiffEntry>> {
         let payload = serde_json::to_string(req).map_err(Error::backend)?;
@@ -132,7 +144,11 @@ impl BranchStorageExecutor for MtlsBranchExecutor<'_> {
         )
     }
 
-    fn merge_branch(&self, agents: &[AgentRecord], req: &MergeBranchReq) -> Result<MergeReport> {
+    fn merge_branch(
+        &self,
+        agents: &[Arc<AgentRecord>],
+        req: &MergeBranchReq,
+    ) -> Result<MergeReport> {
         let payload = serde_json::to_string(req).map_err(Error::backend)?;
         self.load_json(
             agents,
@@ -141,7 +157,7 @@ impl BranchStorageExecutor for MtlsBranchExecutor<'_> {
         )
     }
 
-    fn resolve_as_of(&self, agents: &[AgentRecord], as_of: AsOfPoint) -> Result<u64> {
+    fn resolve_as_of(&self, agents: &[Arc<AgentRecord>], as_of: AsOfPoint) -> Result<u64> {
         let payload = serde_json::to_string(&as_of).map_err(Error::backend)?;
         self.load_json(
             agents,
@@ -185,7 +201,7 @@ impl<'a> BranchService<'a> {
         }
     }
 
-    fn online_agents(&self, op: &str) -> Result<Vec<AgentRecord>> {
+    fn online_agents(&self, op: &str) -> Result<Vec<Arc<AgentRecord>>> {
         super::online_storage_agents(self.consensus, "branch", op)
     }
 
@@ -367,7 +383,7 @@ mod tests {
     impl BranchStorageExecutor for MockBranchExecutor {
         fn create_branch(
             &self,
-            agents: &[AgentRecord],
+            agents: &[Arc<AgentRecord>],
             req: &CreateBranchReq,
         ) -> Result<BranchRef> {
             self.calls
@@ -386,7 +402,11 @@ mod tests {
             })
         }
 
-        fn get_branch(&self, agents: &[AgentRecord], branch_id: &BranchId) -> Result<BranchRef> {
+        fn get_branch(
+            &self,
+            agents: &[Arc<AgentRecord>],
+            branch_id: &BranchId,
+        ) -> Result<BranchRef> {
             self.calls
                 .lock()
                 .push(format!("get:{branch_id}:{}", agents.len()));
@@ -405,7 +425,7 @@ mod tests {
 
         fn list_branches(
             &self,
-            agents: &[AgentRecord],
+            agents: &[Arc<AgentRecord>],
             scope: Option<&BranchScope>,
         ) -> Result<Vec<BranchRef>> {
             self.calls.lock().push(format!(
@@ -417,7 +437,7 @@ mod tests {
             Ok(vec![self.get_branch(agents, &BranchId::parse("exp/a")?)?])
         }
 
-        fn delete_branch(&self, agents: &[AgentRecord], req: &DeleteBranchReq) -> Result<()> {
+        fn delete_branch(&self, agents: &[Arc<AgentRecord>], req: &DeleteBranchReq) -> Result<()> {
             self.calls
                 .lock()
                 .push(format!("delete:{}:{}", req.branch_id, agents.len()));
@@ -426,7 +446,7 @@ mod tests {
 
         fn diff_branches(
             &self,
-            agents: &[AgentRecord],
+            agents: &[Arc<AgentRecord>],
             req: &DiffBranchReq,
         ) -> Result<Vec<BranchDiffEntry>> {
             self.calls.lock().push(format!(
@@ -441,7 +461,7 @@ mod tests {
 
         fn merge_branch(
             &self,
-            agents: &[AgentRecord],
+            agents: &[Arc<AgentRecord>],
             req: &MergeBranchReq,
         ) -> Result<MergeReport> {
             self.calls.lock().push(format!(
@@ -464,7 +484,7 @@ mod tests {
             })
         }
 
-        fn resolve_as_of(&self, agents: &[AgentRecord], as_of: AsOfPoint) -> Result<u64> {
+        fn resolve_as_of(&self, agents: &[Arc<AgentRecord>], as_of: AsOfPoint) -> Result<u64> {
             self.calls
                 .lock()
                 .push(format!("as_of:{as_of:?}:{}", agents.len()));

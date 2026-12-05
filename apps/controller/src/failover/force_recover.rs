@@ -21,7 +21,7 @@ const MAX_CONCURRENT_PEER_PROBES: usize = 8;
 
 struct ProbedMember {
     replica_id: ReplicaId,
-    agent: AgentRecord,
+    agent: Arc<AgentRecord>,
     status: AgentStatus,
 }
 
@@ -136,8 +136,8 @@ pub fn execute_force_recover(
 
 struct ForceRecoverTarget {
     group: Arc<ReplicaGroupRecord>,
-    agents: BTreeMap<ReplicaId, AgentRecord>,
-    target_agent: AgentRecord,
+    agents: BTreeMap<ReplicaId, Arc<AgentRecord>>,
+    target_agent: Arc<AgentRecord>,
 }
 
 fn load_force_recover_target(
@@ -154,11 +154,11 @@ fn load_force_recover_target(
         )
         .into());
     }
-    let agents: BTreeMap<ReplicaId, AgentRecord> = consensus
+    let agents: BTreeMap<ReplicaId, Arc<AgentRecord>> = consensus
         .store()
-        .list_agents()?
-        .into_iter()
-        .map(|rec| (rec.replica_id, rec))
+        .list_agents_arc()
+        .iter()
+        .map(|rec| (rec.replica_id, Arc::clone(rec)))
         .collect();
     let target_agent = agents
         .get(&req.target_replica)
@@ -265,7 +265,7 @@ fn build_force_recover_agent_updates(
 fn probe_manual_recover_peers(
     consensus: &ConsensusEngine,
     group: &ReplicaGroupRecord,
-    agents: &BTreeMap<ReplicaId, AgentRecord>,
+    agents: &BTreeMap<ReplicaId, Arc<AgentRecord>>,
     target_replica: ReplicaId,
 ) -> (Vec<ProbedMember>, Vec<ReplicaId>) {
     let peers: Vec<ReplicaId> = group

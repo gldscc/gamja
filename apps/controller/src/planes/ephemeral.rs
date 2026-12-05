@@ -181,8 +181,9 @@ pub trait EphemeralControlPlane: Send + Sync {
     /// Effective last-heartbeat timestamp clamped by `leader_elected_at_ms`.
     fn effective_heartbeat_ms(&self, replica_id: ReplicaId, durable_last_heartbeat_ms: u64) -> u64;
 
-    /// Overlay volatile heartbeat timestamps and live agent status onto durable `AgentRecord`s.
-    fn merge_agents(&self, agents: Vec<AgentRecord>) -> Vec<AgentRecord>;
+    /// Overlay volatile heartbeat timestamps and live agent status onto durable `AgentRecord`s,
+    /// sharing unchanged `Arc<AgentRecord>` handles without cloning.
+    fn merge_agents(&self, agents: &[Arc<AgentRecord>]) -> Vec<Arc<AgentRecord>>;
 
     /// Overlay volatile heartbeat timestamp and live status onto one durable `AgentRecord`.
     fn merge_agent(&self, agent: AgentRecord) -> AgentRecord;
@@ -332,7 +333,7 @@ impl EphemeralControlPlane for EphemeralRuntime {
             .effective_heartbeat_ms(replica_id, durable_last_heartbeat_ms)
     }
 
-    fn merge_agents(&self, agents: Vec<AgentRecord>) -> Vec<AgentRecord> {
+    fn merge_agents(&self, agents: &[Arc<AgentRecord>]) -> Vec<Arc<AgentRecord>> {
         self.liveness.merge_agents(agents)
     }
 
@@ -379,7 +380,7 @@ impl EphemeralControlPlane for EphemeralRuntime {
         max_delta_entries: Option<usize>,
     ) -> Result<(u64, u64, Option<TopologyDelta>, Option<ClusterMapEpoch>)> {
         let store = durable.store();
-        let agents = self.merge_agents(store.list_agents()?);
+        let agents = self.merge_agents(&store.list_agents_arc());
         Ok(store.watch_topology_delta(since_revision, max_delta_entries, &agents))
     }
 

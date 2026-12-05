@@ -409,8 +409,8 @@ fn watch_delta_tree_liveness_gray_failure_brake_and_220_agent_heartbeat_storm() 
     seed_agents(&node, 11..=21, "rack-1", 26_000, false)?;
     let qb = evaluate_gray_failure_brake(
         node.consensus(),
-        &node.store().list_agents()?,
-        &node.store().list_replica_groups()?,
+        &node.store().list_agents_arc(),
+        &node.store().list_replica_groups_arc()?,
         &[r2],
         "quorum",
     );

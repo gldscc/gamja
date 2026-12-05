@@ -48,6 +48,7 @@ impl ControllerStore {
             .collect())
     }
 
+    #[cfg(test)]
     pub fn list_agents(&self) -> Result<Vec<AgentRecord>> {
         Ok(self
             .snapshot
@@ -99,6 +100,7 @@ impl ControllerStore {
             .cloned())
     }
 
+    #[cfg(test)]
     pub fn list_replica_groups(&self) -> Result<Vec<ReplicaGroupRecord>> {
         Ok(self
             .snapshot
@@ -351,7 +353,7 @@ impl ControllerStore {
         &self,
         since_revision: u64,
         max_delta_entries: Option<usize>,
-        merged_agents: &[AgentRecord],
+        merged_agents: &[Arc<AgentRecord>],
     ) -> (u64, u64, Option<TopologyDelta>, Option<ClusterMapEpoch>) {
         let snap = self.snapshot.load();
         let current_rev = snap.topology.meta.revision;
@@ -386,8 +388,10 @@ impl ControllerStore {
             let mut last_epoch = epoch;
             let mut taken = 0usize;
 
-            let merged_map: BTreeMap<ReplicaId, &AgentRecord> =
-                merged_agents.iter().map(|a| (a.replica_id, a)).collect();
+            let merged_map: BTreeMap<ReplicaId, &AgentRecord> = merged_agents
+                .iter()
+                .map(|a| (a.replica_id, a.as_ref()))
+                .collect();
 
             for d in snap.topology.delta_ring.entries.iter() {
                 if d.to_revision <= since_revision {
@@ -447,7 +451,7 @@ impl ControllerStore {
             epoch,
             revision: current_rev,
             min_term: epoch,
-            agents: merged_agents.to_vec(),
+            agents: merged_agents.iter().map(|a| (**a).clone()).collect(),
             unavailable_replicas,
         };
         let overflow_delta = TopologyDelta {
