@@ -3,7 +3,7 @@
 use super::TableRuntime;
 use contracts::{
     agent::MaintenanceKind,
-    table::{TableConflict, TableSchema, TableStreamRecord},
+    table::{TableConflict, TableId, TableSchema, TableStreamRecord},
 };
 use gateway_kit::{ShutdownSignal, SupervisedWorker, TaskSupervisor};
 use model::{Error, ErrorKind, Result};
@@ -21,11 +21,18 @@ const TABLE_WORKER_STATE_BYTES: usize = 4096;
 
 /// Sink invoked by the background `GsiApplier` worker for tables defining GSIs.
 pub trait GsiRecordSink: Send + Sync {
-    fn apply(&self, schema: &TableSchema, record: &TableStreamRecord) -> Result<()>;
+    /// Applies a chronological batch of CDC stream records for `schema`.
+    fn apply_batch(&self, schema: &TableSchema, records: &[TableStreamRecord]) -> Result<()>;
+
+    /// Optional fast path for sinks co-located with `TableEngine` to collapse GSI
+    /// materialization and CDC acknowledgement into a single atomic write transaction.
+    fn try_apply_local_batch(&self, _table_id: TableId, _limit: usize) -> Option<Result<usize>> {
+        None
+    }
 }
 
 /// Storage-backed [`GsiRecordSink`] that materializes GSI index entries into `volume::Store`
-/// atomically through [`TableEngine`] on every CDC `Insert`/`Modify`/`Remove` record.
+/// atomically through [`TableEngine`] across a polled CDC batch.
 pub struct LocalGsiRecordSink {
     engine: TableEngine,
 }
@@ -37,8 +44,12 @@ impl LocalGsiRecordSink {
 }
 
 impl GsiRecordSink for LocalGsiRecordSink {
-    fn apply(&self, schema: &TableSchema, record: &TableStreamRecord) -> Result<()> {
-        GsiApplier::new(&self.engine).apply_gsi_record(schema, record)
+    fn apply_batch(&self, schema: &TableSchema, records: &[TableStreamRecord]) -> Result<()> {
+        GsiApplier::new(&self.engine).apply_gsi_batch(schema, records)
+    }
+
+    fn try_apply_local_batch(&self, table_id: TableId, limit: usize) -> Option<Result<usize>> {
+        Some(GsiApplier::new(&self.engine).apply_local_gsi_batch(table_id, limit))
     }
 }
 
@@ -49,7 +60,7 @@ pub struct NoopGsiRecordSink;
 
 #[cfg(test)]
 impl GsiRecordSink for NoopGsiRecordSink {
-    fn apply(&self, _schema: &TableSchema, _record: &TableStreamRecord) -> Result<()> {
+    fn apply_batch(&self, _schema: &TableSchema, _records: &[TableStreamRecord]) -> Result<()> {
         Ok(())
     }
 }
@@ -202,9 +213,18 @@ impl TableRuntime {
             if schema.gsis.is_empty() {
                 continue;
             }
-            match applier.apply_cdc_batch(schema.id, self.config.gsi_batch_limit, |rec| {
-                self.gsi_sink.apply(&schema, rec)
-            }) {
+            let res = match self
+                .gsi_sink
+                .try_apply_local_batch(schema.id, self.config.gsi_batch_limit)
+            {
+                Some(res) => res,
+                None => {
+                    applier.apply_cdc_batch(schema.id, self.config.gsi_batch_limit, |records| {
+                        self.gsi_sink.apply_batch(&schema, records)
+                    })
+                }
+            };
+            match res {
                 Ok(n) => applied_total = applied_total.saturating_add(n),
                 Err(err) if is_skippable_worker_err(&err) => continue,
                 Err(err) => return Err(err),
@@ -270,7 +290,69 @@ fn is_skippable_worker_err(err: &Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use volume::journal::approval::ApprovalJournal;
+    use crate::table_runtime::TableRuntimeConfig;
+    use contracts::{
+        replication::ReplicaGroupId,
+        table::{
+            AttributeType, AttributeValue, GlobalSecondaryIndex, KeyAttribute, KeyCondition,
+            KeySchema, PartitionId, Projection, ProvisionedThroughput, PutItemReq, QueryReq,
+            TableId, TablePort,
+        },
+    };
+    use parking_lot::Mutex;
+    use pool::approval::Owner;
+    use std::collections::BTreeMap;
+    use volume::{Limits, journal::approval::ApprovalJournal};
+
+    fn gsi_test_schema(tid: TableId) -> TableSchema {
+        TableSchema {
+            id: tid,
+            name: format!("gsi-worker-{}", tid.0),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "pk".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: Some(KeyAttribute {
+                    name: "sk".into(),
+                    kind: AttributeType::Number,
+                }),
+            },
+            lsis: Vec::new(),
+            gsis: vec![GlobalSecondaryIndex {
+                name: "by_tag".into(),
+                key_schema: KeySchema {
+                    partition_key: KeyAttribute {
+                        name: "tag".into(),
+                        kind: AttributeType::String,
+                    },
+                    sort_key: None,
+                },
+                projection: Projection::All,
+            }],
+            vector_indexes: Vec::new(),
+            sparse_indexes: Vec::new(),
+            payload_indexes: Vec::new(),
+            multi_vector_indexes: Vec::new(),
+            ttl: None,
+            throughput: ProvisionedThroughput::default(),
+            created_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    fn put_test_item(tr: &TableRuntime, tid: TableId, pk: &str, sk: i64, tag: &str) -> Result<()> {
+        tr.put_item(&PutItemReq {
+            table_id: tid,
+            item: BTreeMap::from([
+                ("pk".into(), AttributeValue::S(pk.into())),
+                ("sk".into(), AttributeValue::N(sk.to_string())),
+                ("tag".into(), AttributeValue::S(tag.into())),
+            ]),
+            condition: None,
+            return_values: contracts::table::ReturnValues::None,
+        })?;
+        Ok(())
+    }
 
     #[test]
     fn skippable_worker_errors_follow_the_store_retry_authority() {
@@ -294,5 +376,100 @@ mod tests {
         for error in &logged {
             assert!(!is_skippable_worker_err(error), "{error}");
         }
+    }
+
+    #[test]
+    fn gsi_apply_step_local_sink_commits_batch_in_single_bridge_tx() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("gsi-worker-local.img");
+        drop(pool::Pool::create_image(&img, 32 << 20, Limits::default())?);
+        let owner = Arc::new(Owner::open_for_serving(&[img], None, Limits::default())?);
+        let cfg = TableRuntimeConfig {
+            partition_id: PartitionId(1),
+            group_id: ReplicaGroupId([7; 16]),
+            gsi_batch_limit: 32,
+            ..TableRuntimeConfig::default()
+        };
+        let tr = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
+        let tid = TableId(951);
+        tr.create_table(&gsi_test_schema(tid))?;
+
+        for i in 1..=6i64 {
+            put_test_item(&tr, tid, &format!("p{i}"), i, "batch")?;
+        }
+        let admitted_before = tr.bridge.writes_admitted_total();
+        let committed_before = tr.bridge.writes_committed_total();
+
+        assert_eq!(tr.gsi_apply_step()?, 6);
+        assert_eq!(tr.bridge.writes_admitted_total() - admitted_before, 1);
+        assert_eq!(tr.bridge.writes_committed_total() - committed_before, 1);
+        assert_eq!(tr.table_metrics(tid)?.cdc_events_pending, 0);
+
+        let q = tr.query(&QueryReq {
+            table_id: tid,
+            index_name: Some("by_tag".into()),
+            key_condition: KeyCondition {
+                expression: "tag = :t".into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(
+                    ":t".into(),
+                    AttributeValue::S("batch".into()),
+                )]),
+            },
+            filter: None,
+            projection_expr: None,
+            expr_attr_names: BTreeMap::new(),
+            consistent_read: false,
+            scan_index_forward: true,
+            limit: 16,
+            exclusive_start_key: None,
+        })?;
+        assert_eq!(q.items.len(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn gsi_apply_step_custom_sink_receives_entire_batch_in_single_call() -> Result<()> {
+        struct RecordingSink(Mutex<Vec<Vec<u64>>>);
+        impl GsiRecordSink for RecordingSink {
+            fn apply_batch(
+                &self,
+                _schema: &TableSchema,
+                records: &[TableStreamRecord],
+            ) -> Result<()> {
+                self.0
+                    .lock()
+                    .push(records.iter().map(|r| r.sequence).collect());
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir()?;
+        let img = dir.path().join("gsi-worker-custom.img");
+        drop(pool::Pool::create_image(&img, 32 << 20, Limits::default())?);
+        let owner = Arc::new(Owner::open_for_serving(&[img], None, Limits::default())?);
+        let sink = Arc::new(RecordingSink(Mutex::new(Vec::new())));
+        let cfg = TableRuntimeConfig {
+            partition_id: PartitionId(1),
+            group_id: ReplicaGroupId([8; 16]),
+            gsi_batch_limit: 32,
+            ..TableRuntimeConfig::default()
+        };
+        let tr = TableRuntime::open_with_gsi_sink(
+            owner.raw_store(),
+            owner.runtime().clone(),
+            cfg,
+            sink.clone(),
+        )?;
+        let tid = TableId(952);
+        tr.create_table(&gsi_test_schema(tid))?;
+
+        for i in 1..=5i64 {
+            put_test_item(&tr, tid, &format!("p{i}"), i, "custom")?;
+        }
+        assert_eq!(tr.gsi_apply_step()?, 5);
+        assert_eq!(&*sink.0.lock(), &[vec![1, 2, 3, 4, 5]]);
+        assert_eq!(tr.table_metrics(tid)?.cdc_events_pending, 0);
+        Ok(())
     }
 }

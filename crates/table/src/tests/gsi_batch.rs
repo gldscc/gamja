@@ -1,0 +1,364 @@
+use crate::{
+    engine::{DurabilityBridge, StagedMutation, TableEngine, WriteContext, store_io},
+    keys,
+    test_support::{del, open_store, put, simple_schema, tkey},
+    workers::GsiApplier,
+};
+use contracts::table::{
+    AttributeType, AttributeValue, GlobalSecondaryIndex, KeyAttribute, KeyCondition, KeySchema,
+    PartitionId, PollCdcReq, Projection, QueryReq, ReturnValues, StreamConsumerPort, TableId,
+    TablePort, UpdateExpr, UpdateItemReq,
+};
+use model::Result;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+
+#[derive(Default)]
+struct TxCountBridge {
+    before_writes: AtomicU64,
+    staged_txs: AtomicU64,
+    after_commits: AtomicU64,
+}
+
+impl TxCountBridge {
+    fn reset(&self) {
+        self.before_writes.store(0, Ordering::Relaxed);
+        self.staged_txs.store(0, Ordering::Relaxed);
+        self.after_commits.store(0, Ordering::Relaxed);
+    }
+
+    fn counts(&self) -> (u64, u64, u64) {
+        (
+            self.before_writes.load(Ordering::Relaxed),
+            self.staged_txs.load(Ordering::Relaxed),
+            self.after_commits.load(Ordering::Relaxed),
+        )
+    }
+}
+
+impl DurabilityBridge for TxCountBridge {
+    fn before_write(&self, _ctx: &WriteContext) -> Result<()> {
+        self.before_writes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn on_tx_staged(&self, _ctx: &WriteContext, _mutations: &[StagedMutation<'_>]) -> Result<()> {
+        self.staged_txs.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn after_commit(&self, _ctx: &WriteContext, _generation: u64) -> Result<()> {
+        self.after_commits.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+fn gsi_schema(tid: TableId) -> contracts::table::TableSchema {
+    let mut schema = simple_schema(tid, "gsi-batch-tbl", "pk", true);
+    schema.gsis = vec![
+        GlobalSecondaryIndex {
+            name: "gsi_all".into(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "tag".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: Some(KeyAttribute {
+                    name: "score".into(),
+                    kind: AttributeType::Number,
+                }),
+            },
+            projection: Projection::All,
+        },
+        GlobalSecondaryIndex {
+            name: "gsi_inc".into(),
+            key_schema: KeySchema {
+                partition_key: KeyAttribute {
+                    name: "cat".into(),
+                    kind: AttributeType::String,
+                },
+                sort_key: None,
+            },
+            projection: Projection::Include(vec!["title".into()]),
+        },
+    ];
+    schema
+}
+
+fn gsi_item(
+    pk: &str,
+    sk: i64,
+    tag: &str,
+    score: i64,
+    cat: &str,
+    title: &str,
+) -> BTreeMap<String, AttributeValue> {
+    BTreeMap::from([
+        ("pk".into(), AttributeValue::S(pk.into())),
+        ("sk".into(), AttributeValue::N(sk.to_string())),
+        ("tag".into(), AttributeValue::S(tag.into())),
+        ("score".into(), AttributeValue::N(score.to_string())),
+        ("cat".into(), AttributeValue::S(cat.into())),
+        ("title".into(), AttributeValue::S(title.into())),
+    ])
+}
+
+fn query_gsi(
+    engine: &TableEngine,
+    tid: TableId,
+    idx: &str,
+    attr: &str,
+    val: &str,
+) -> Result<Vec<BTreeMap<String, AttributeValue>>> {
+    let resp = engine.query(&QueryReq {
+        table_id: tid,
+        index_name: Some(idx.into()),
+        key_condition: KeyCondition {
+            expression: format!("{attr} = :v"),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([(":v".into(), AttributeValue::S(val.into()))]),
+        },
+        filter: None,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+        consistent_read: false,
+        scan_index_forward: true,
+        limit: 32,
+        exclusive_start_key: None,
+    })?;
+    Ok(resp.items)
+}
+
+fn count_raw_gsi_keys(store: &volume::Store, tid: TableId, idx_name: &str) -> Result<usize> {
+    let snap = store.snapshot()?;
+    let gsi_id = keys::deterministic_index_id(idx_name);
+    let mut count = 0usize;
+    store_io::scan_snapshot_prefix(
+        &snap,
+        &keys::gsi_index_prefix(tid, gsi_id)?,
+        None,
+        true,
+        |_, _| {
+            count += 1;
+            Ok(true)
+        },
+    )?;
+    Ok(count)
+}
+
+#[test]
+fn gsi_batch_collapses_insert_overwrite_delete_chronologically() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_store(&dir.path().join("gsi-collapse.img"));
+    let bridge = Arc::new(TxCountBridge::default());
+    let engine = TableEngine::with_bridge(store.clone(), bridge.clone());
+    let tid = TableId(910);
+    let schema = gsi_schema(tid);
+    engine.create_table(&schema)?;
+
+    // u1: insert -> overwrite same GSI key -> move GSI key -> move back -> delete.
+    put(&engine, tid, gsi_item("u1", 1, "alpha", 10, "c1", "v1"))?;
+    put(&engine, tid, gsi_item("u1", 1, "alpha", 10, "c1", "v2"))?;
+    engine.update_item(&UpdateItemReq {
+        table_id: tid,
+        key: tkey("u1", Some(1)),
+        update: UpdateExpr {
+            expression: "SET tag = :t, score = :s, cat = :c, title = :ti".into(),
+            expr_attr_names: BTreeMap::new(),
+            expr_attr_values: BTreeMap::from([
+                (":t".into(), AttributeValue::S("beta".into())),
+                (":s".into(), AttributeValue::N("20".into())),
+                (":c".into(), AttributeValue::S("c2".into())),
+                (":ti".into(), AttributeValue::S("v3".into())),
+            ]),
+        },
+        condition: None,
+        return_values: ReturnValues::None,
+    })?;
+    put(&engine, tid, gsi_item("u1", 1, "alpha", 10, "c1", "v4"))?;
+    del(&engine, tid, tkey("u1", Some(1)))?;
+
+    // u2: insert -> overwrite score twice under same GSI partition key.
+    put(&engine, tid, gsi_item("u2", 2, "beta", 30, "c2", "u2-v1"))?;
+    put(&engine, tid, gsi_item("u2", 2, "beta", 40, "c2", "u2-v2"))?;
+    put(
+        &engine,
+        tid,
+        gsi_item("u2", 2, "beta", 50, "c2", "u2-final"),
+    )?;
+
+    // u3: insert -> delete -> re-insert under new tag.
+    put(&engine, tid, gsi_item("u3", 3, "alpha", 5, "c1", "u3-old"))?;
+    del(&engine, tid, tkey("u3", Some(3)))?;
+    put(&engine, tid, gsi_item("u3", 3, "gamma", 99, "c3", "u3-new"))?;
+
+    let polled = engine.poll_cdc(&PollCdcReq {
+        table_id: tid,
+        partition_id: PartitionId(1),
+        after_sequence: 0,
+        limit: 64,
+    })?;
+    assert_eq!(polled.records.len(), 11);
+
+    let applier = GsiApplier::new(&engine);
+    bridge.reset();
+    applier.apply_gsi_batch(&schema, &polled.records)?;
+    assert_eq!(bridge.counts(), (1, 1, 1));
+
+    // u1 must be completely absent; u2 and u3 must reflect only their final states.
+    assert!(query_gsi(&engine, tid, "gsi_all", "tag", "alpha")?.is_empty());
+    assert!(query_gsi(&engine, tid, "gsi_inc", "cat", "c1")?.is_empty());
+
+    let beta = query_gsi(&engine, tid, "gsi_all", "tag", "beta")?;
+    assert_eq!(beta.len(), 1);
+    assert_eq!(beta[0].get("pk"), Some(&AttributeValue::S("u2".into())));
+    assert_eq!(beta[0].get("score"), Some(&AttributeValue::N("50".into())));
+    assert_eq!(
+        beta[0].get("title"),
+        Some(&AttributeValue::S("u2-final".into()))
+    );
+
+    let gamma = query_gsi(&engine, tid, "gsi_all", "tag", "gamma")?;
+    assert_eq!(gamma.len(), 1);
+    assert_eq!(gamma[0].get("pk"), Some(&AttributeValue::S("u3".into())));
+
+    assert_eq!(count_raw_gsi_keys(&store, tid, "gsi_all")?, 2);
+    assert_eq!(count_raw_gsi_keys(&store, tid, "gsi_inc")?, 2);
+
+    // Sparse records with no GSI attributes execute zero write transactions.
+    put(
+        &engine,
+        tid,
+        BTreeMap::from([
+            ("pk".into(), AttributeValue::S("sparse".into())),
+            ("sk".into(), AttributeValue::N("99".into())),
+        ]),
+    )?;
+    let sparse_cdc = engine.poll_cdc(&PollCdcReq {
+        table_id: tid,
+        partition_id: PartitionId(1),
+        after_sequence: 11,
+        limit: 16,
+    })?;
+    assert_eq!(sparse_cdc.records.len(), 1);
+    bridge.reset();
+    applier.apply_gsi_batch(&schema, &sparse_cdc.records)?;
+    assert_eq!(bridge.counts(), (0, 0, 0));
+    Ok(())
+}
+
+#[test]
+fn apply_local_gsi_batch_commits_10_records_in_single_tx_and_drains_cdc_atomically() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_store(&dir.path().join("gsi-single-tx.img"));
+    let bridge = Arc::new(TxCountBridge::default());
+    let engine = TableEngine::with_bridge(store.clone(), bridge.clone());
+    let tid = TableId(911);
+    engine.create_table(&gsi_schema(tid))?;
+
+    for i in 1..=10i64 {
+        put(
+            &engine,
+            tid,
+            gsi_item(
+                &format!("k-{i:02}"),
+                i,
+                "hot",
+                i * 10,
+                "books",
+                &format!("t-{i}"),
+            ),
+        )?;
+    }
+    assert_eq!(engine.table_metrics(tid)?.cdc_events_pending, 10);
+
+    let applier = GsiApplier::new(&engine);
+    bridge.reset();
+    let applied = applier.apply_local_gsi_batch(tid, 32)?;
+    assert_eq!(applied, 10);
+    // Physical-cost proof: 1 single execute_write_tx instead of N + 1 (11).
+    assert_eq!(bridge.counts(), (1, 1, 1));
+
+    // Watermark advanced, CDC outbox drained, and pending counter decremented atomically.
+    let snap = store.snapshot()?;
+    let raw_ack = snap.get(&keys::meta_key(tid, b"cdc_ack")?)?;
+    assert_eq!(raw_ack.as_deref(), Some(10u64.to_be_bytes().as_slice()));
+    assert_eq!(engine.table_metrics(tid)?.cdc_events_pending, 0);
+    let remaining = engine.poll_cdc(&PollCdcReq {
+        table_id: tid,
+        partition_id: PartitionId(1),
+        after_sequence: 0,
+        limit: 32,
+    })?;
+    assert!(remaining.records.is_empty());
+
+    assert_eq!(query_gsi(&engine, tid, "gsi_all", "tag", "hot")?.len(), 10);
+    assert_eq!(count_raw_gsi_keys(&store, tid, "gsi_all")?, 10);
+
+    // Subsequent poll is a zero-commit no-op.
+    bridge.reset();
+    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 0);
+    assert_eq!(bridge.counts(), (0, 0, 0));
+    Ok(())
+}
+
+#[test]
+fn gsi_batch_replay_and_crash_recovery_idempotency() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("gsi-replay.img");
+    let tid = TableId(912);
+    let schema = gsi_schema(tid);
+
+    {
+        let store = open_store(&img);
+        let engine = TableEngine::new(store.clone());
+        engine.create_table(&schema)?;
+
+        put(&engine, tid, gsi_item("r1", 1, "live", 10, "c1", "one"))?;
+        put(&engine, tid, gsi_item("r2", 2, "live", 20, "c1", "two"))?;
+        put(&engine, tid, gsi_item("r1", 1, "done", 30, "c2", "one-v2"))?;
+        del(&engine, tid, tkey("r2", Some(2)))?;
+        put(&engine, tid, gsi_item("r3", 3, "live", 40, "c1", "three"))?;
+
+        let polled = engine.poll_cdc(&PollCdcReq {
+            table_id: tid,
+            partition_id: PartitionId(1),
+            after_sequence: 0,
+            limit: 32,
+        })?;
+        assert_eq!(polled.records.len(), 5);
+
+        // Simulate crash after GSI write (before cdc_ack) and duplicate replay of apply_gsi_batch.
+        let applier = GsiApplier::new(&engine);
+        applier.apply_gsi_batch(&schema, &polled.records)?;
+        applier.apply_gsi_batch(&schema, &polled.records)?;
+
+        // Recovery drain picks up from cdc_ack = 0, converges idempotently, and advances cdc_ack.
+        assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 5);
+    }
+
+    // Reopen Store from disk to verify WAL/B+Tree durability across restart.
+    let reopened_store = open_store(&img);
+    let reopened_engine = TableEngine::new(reopened_store.clone());
+    let reopened_applier = GsiApplier::new(&reopened_engine);
+
+    assert_eq!(reopened_engine.table_metrics(tid)?.cdc_events_pending, 0);
+    assert_eq!(reopened_applier.apply_local_gsi_batch(tid, 32)?, 0);
+
+    let live = query_gsi(&reopened_engine, tid, "gsi_all", "tag", "live")?;
+    assert_eq!(live.len(), 1);
+    assert_eq!(live[0].get("pk"), Some(&AttributeValue::S("r3".into())));
+
+    let done = query_gsi(&reopened_engine, tid, "gsi_all", "tag", "done")?;
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].get("pk"), Some(&AttributeValue::S("r1".into())));
+
+    assert_eq!(count_raw_gsi_keys(&reopened_store, tid, "gsi_all")?, 2);
+    assert_eq!(count_raw_gsi_keys(&reopened_store, tid, "gsi_inc")?, 2);
+    Ok(())
+}

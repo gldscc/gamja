@@ -422,8 +422,8 @@ fn durable_table_hybrid_vector_rpcs_restart_and_metrics() -> Result<()> {
 
 struct GsiSink(Mutex<Vec<u64>>);
 impl GsiRecordSink for GsiSink {
-    fn apply(&self, _: &TableSchema, r: &TableStreamRecord) -> Result<()> {
-        self.0.lock().push(r.sequence);
+    fn apply_batch(&self, _: &TableSchema, records: &[TableStreamRecord]) -> Result<()> {
+        self.0.lock().extend(records.iter().map(|r| r.sequence));
         Ok(())
     }
 }
