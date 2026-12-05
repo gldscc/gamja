@@ -1,27 +1,8 @@
 import * as React from 'react';
 import { FileJson, Play, Plus, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
-import { useToast } from '@/components/shared/ToastProvider';
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-} from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import {
   Select,
@@ -38,10 +19,9 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { ApiError, deleteUserTableItem, putUserTableItem, updateUserTableItem } from '@/lib/api';
 import { formatTableKey } from '@/lib/format';
-import { t } from '@/lib/i18n';
 import type { BranchRequestOptions, Locale, TableItemRecord, TableOverviewView } from '@/lib/types';
+import { TableItemDialogs } from './TableItemDialogs';
 import { USER_TABLE_KEY_FORMAT, extractItemKey } from './tableUtils';
 
 export interface TableItemsPanelProps {
@@ -79,72 +59,12 @@ export function TableItemsPanel({
   onItemPageChange,
   onRunQuery,
 }: TableItemsPanelProps) {
-  const { toast } = useToast();
   const [itemPageSize, setItemPageSize] = React.useState(10);
   const [itemEditorOpen, setItemEditorOpen] = React.useState(false);
   const [itemEditorMode, setItemEditorMode] = React.useState<'put' | 'update'>('put');
   const [editingKey, setEditingKey] = React.useState<Record<string, unknown> | null>(null);
   const [itemJson, setItemJson] = React.useState('{\n  "pk": "doc#1",\n  "sk": "v1"\n}');
   const [deleteItemTarget, setDeleteItemTarget] = React.useState<TableItemRecord | null>(null);
-  const [busy, setBusy] = React.useState(false);
-
-  async function handleSaveItem(e: React.FormEvent) {
-    e.preventDefault();
-    if (busy) return;
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(itemJson) as Record<string, unknown>;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('Item JSON must be an object.');
-      }
-    } catch (err) {
-      toast(err instanceof Error ? err.message : 'Invalid JSON.', 'error');
-      return;
-    }
-
-    setBusy(true);
-    try {
-      if (itemEditorMode === 'put') {
-        await putUserTableItem(activeTable.name, parsed, csrfToken, branchRequestOptions);
-        toast('Item saved.', 'success');
-      } else {
-        await updateUserTableItem(
-          activeTable.name,
-          editingKey ?? extractItemKey(parsed, activeTable),
-          parsed,
-          csrfToken,
-          branchRequestOptions,
-        );
-        toast('Item updated.', 'success');
-      }
-      setItemEditorOpen(false);
-      await onRunQuery();
-    } catch (err) {
-      toast(err instanceof ApiError ? `Save failed (${err.status}).` : 'Save failed.', 'error');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleDeleteItem() {
-    if (!deleteItemTarget || busy) return;
-    setBusy(true);
-    try {
-      await deleteUserTableItem(
-        activeTable.name,
-        extractItemKey(deleteItemTarget, activeTable),
-        csrfToken,
-        branchRequestOptions,
-      );
-      toast('Item deleted.', 'success');
-      setDeleteItemTarget(null);
-      await onRunQuery();
-    } catch (err) {
-      toast(err instanceof ApiError ? `Delete failed (${err.status}).` : 'Delete failed.', 'error');
-    } finally {
-      setBusy(false);
-    }
-  }
 
   const pagedItems = paginateSlice(items, itemPage, itemPageSize);
 
@@ -285,57 +205,21 @@ export function TableItemsPanel({
         />
       </Card>
 
-      <Dialog open={itemEditorOpen} onOpenChange={setItemEditorOpen}>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>{itemEditorMode === 'put' ? 'PutItem' : 'UpdateItem'}</DialogTitle>
-            <DialogDescription>Edit item JSON for {activeTable.name}.</DialogDescription>
-          </DialogHeader>
-          <form onSubmit={handleSaveItem} className="space-y-3">
-            <textarea
-              rows={10}
-              value={itemJson}
-              onChange={(e) => setItemJson(e.target.value)}
-              aria-label="Item JSON"
-              className="w-full rounded-lg border border-[#e7e7e7] bg-[#fafafa] p-3 font-mono-gamja text-xs text-[#161616] focus:border-[#161616] focus:outline-none"
-            />
-            <DialogFooter>
-              <Button variant="secondary" onClick={() => setItemEditorOpen(false)}>
-                {t('op.cancel', undefined, locale)}
-              </Button>
-              <Button type="submit" variant="primary" disabled={busy}>
-                {busy ? 'Saving...' : 'Save Item'}
-              </Button>
-            </DialogFooter>
-          </form>
-        </DialogContent>
-      </Dialog>
-
-      <AlertDialog
-        open={Boolean(deleteItemTarget)}
-        onOpenChange={(open) => {
-          if (!open) setDeleteItemTarget(null);
-        }}
-      >
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete item</AlertDialogTitle>
-            <AlertDialogDescription>
-              Delete item{' '}
-              {deleteItemTarget
-                ? formatTableKey(extractItemKey(deleteItemTarget, activeTable), USER_TABLE_KEY_FORMAT)
-                : ''}
-              ?
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>{t('op.cancel', undefined, locale)}</AlertDialogCancel>
-            <AlertDialogAction variant="danger" onClick={() => void handleDeleteItem()}>
-              {t('user.delete', undefined, locale)}
-            </AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
-      </AlertDialog>
+      <TableItemDialogs
+        activeTable={activeTable}
+        csrfToken={csrfToken}
+        locale={locale}
+        branchRequestOptions={branchRequestOptions}
+        editorOpen={itemEditorOpen}
+        onEditorOpenChange={setItemEditorOpen}
+        editorMode={itemEditorMode}
+        editingKey={editingKey}
+        itemJson={itemJson}
+        onItemJsonChange={setItemJson}
+        deleteTarget={deleteItemTarget}
+        onDeleteTargetChange={setDeleteItemTarget}
+        onRunQuery={onRunQuery}
+      />
     </>
   );
 }
