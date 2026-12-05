@@ -10,8 +10,9 @@ use contracts::auto_rag::{
     },
 };
 use model::{Error, Result};
+use std::time::Duration;
 use volume::{
-    Snapshot, Transaction,
+    Snapshot, Store,
     extent::{EXTENT_REF_PREFIX, ExtentRef},
     tree::MAX_VALUE_BYTES,
 };
@@ -20,7 +21,7 @@ const EXT_IDX_TAG: &[u8] = b"rag_idx/";
 const EXT_DLQ_TAG: &[u8] = b"rag_dlq/";
 const INLINE_TAG: u8 = 0;
 const EXTENT_TAG: u8 = 1;
-const INLINE_THRESHOLD_BYTES: usize = 48 * 1024;
+pub(crate) const INLINE_THRESHOLD_BYTES: usize = 48 * 1024;
 const EXTENT_FLAG_AUTO_RAG: u32 = 0x5241;
 
 pub(crate) fn policy_key(policy_id: &str) -> Vec<u8> {
@@ -100,38 +101,46 @@ pub(crate) fn encode_stats_inline(stats: &AutoRagStats) -> Result<Vec<u8>> {
     check_inline_bound(encode_stats(stats)?)
 }
 
-pub(crate) fn write_tagged_bytes_tx(
-    tx: &mut Transaction<'_>,
-    key: &[u8],
-    ext_key: &[u8],
-    payload: &[u8],
-) -> Result<()> {
-    if payload.len() < INLINE_THRESHOLD_BYTES {
-        let mut out = Vec::with_capacity(payload.len() + 1);
-        out.push(INLINE_TAG);
-        out.extend_from_slice(payload);
-        tx.put(key, &out)?;
-        tx.delete(ext_key)?;
-        return Ok(());
-    }
-    let addr = tx.append_bytes(payload)?;
-    let ext = ExtentRef {
-        address: addr,
-        byte_len: u32::try_from(payload.len()).map_err(|_| {
-            Error::InvalidArgument("Auto-RAG record exceeds u32 extent size".into())
-        })?,
-        flags: EXTENT_FLAG_AUTO_RAG,
-    };
-    tx.put(ext_key, &ext.encode())?;
-    let mut ptr = Vec::with_capacity(1 + ext_key.len());
-    ptr.push(EXTENT_TAG);
-    ptr.extend_from_slice(ext_key);
-    tx.put(key, &ptr)
+pub(crate) fn encode_tagged_inline(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len() + 1);
+    out.push(INLINE_TAG);
+    out.extend_from_slice(payload);
+    out
 }
 
-pub(crate) fn delete_tagged_tx(tx: &mut Transaction<'_>, key: &[u8], ext_key: &[u8]) -> Result<()> {
-    tx.delete(key)?;
-    tx.delete(ext_key)
+pub(crate) struct ExtentTaggedUpdate<'a> {
+    pub(crate) key: &'a [u8],
+    pub(crate) ext_key: &'a [u8],
+    pub(crate) payload: &'a [u8],
+    pub(crate) extra_deletes: &'a [&'a [u8]],
+    pub(crate) stats_key: &'a [u8],
+    pub(crate) encoded_stats: &'a [u8],
+}
+
+pub(crate) fn commit_extent_tagged_update(
+    store: &Store,
+    timeout: Duration,
+    update: ExtentTaggedUpdate<'_>,
+) -> Result<()> {
+    let byte_len = u32::try_from(update.payload.len())
+        .map_err(|_| Error::InvalidArgument("Auto-RAG record exceeds u32 extent size".into()))?;
+    store.transaction_wait(timeout, |tx| {
+        let addr = tx.append_bytes(update.payload)?;
+        let ext = ExtentRef {
+            address: addr,
+            byte_len,
+            flags: EXTENT_FLAG_AUTO_RAG,
+        };
+        tx.put(update.ext_key, &ext.encode())?;
+        let mut ptr = Vec::with_capacity(1 + update.ext_key.len());
+        ptr.push(EXTENT_TAG);
+        ptr.extend_from_slice(update.ext_key);
+        tx.put(update.key, &ptr)?;
+        for del_key in update.extra_deletes {
+            tx.delete(del_key)?;
+        }
+        tx.put(update.stats_key, update.encoded_stats)
+    })
 }
 
 fn read_tagged_bytes_snap<T>(
@@ -145,8 +154,9 @@ fn read_tagged_bytes_snap<T>(
     match tag {
         INLINE_TAG => decode(rest),
         EXTENT_TAG => {
-            let ext_raw = snap.get(rest)?.ok_or(Error::NotFound)?;
-            let ext = ExtentRef::decode(&ext_raw)?;
+            let ext = snap
+                .get_with(rest, ExtentRef::decode)?
+                .ok_or(Error::NotFound)?;
             let mut buf = vec![0u8; ext.byte_len as usize];
             snap.read_bytes(ext.address, &mut buf)?;
             decode(&buf)
@@ -166,44 +176,20 @@ pub(crate) fn load_idx_snap(
     object_key: &str,
 ) -> Result<Option<DocChunkIndexRecord>> {
     let key = idx_key(policy_id, bucket, object_key);
-    match snap.get(&key)? {
-        Some(raw) => Ok(Some(read_tagged_bytes_snap(
-            snap,
-            &raw,
-            decode_chunk_index,
-        )?)),
-        None => Ok(None),
-    }
+    snap.get_with(&key, |raw| {
+        read_tagged_bytes_snap(snap, raw, decode_chunk_index)
+    })
 }
 
 pub(crate) fn load_stats_snap(snap: &Snapshot, policy_id: &str) -> Result<AutoRagStats> {
-    match snap.get(&stats_key(policy_id))? {
-        Some(raw) => decode_stats(&raw),
-        None => Ok(AutoRagStats {
+    Ok(snap
+        .get_with(&stats_key(policy_id), decode_stats)?
+        .unwrap_or_else(|| AutoRagStats {
             policy_id: policy_id.to_owned(),
             ..AutoRagStats::default()
-        }),
-    }
-}
-
-pub(crate) fn load_stats_tx(tx: &mut Transaction<'_>, policy_id: &str) -> Result<AutoRagStats> {
-    match tx.get(&stats_key(policy_id))? {
-        Some(raw) => decode_stats(&raw),
-        None => Ok(AutoRagStats {
-            policy_id: policy_id.to_owned(),
-            ..AutoRagStats::default()
-        }),
-    }
-}
-
-pub(crate) fn save_stats_tx(tx: &mut Transaction<'_>, stats: &AutoRagStats) -> Result<()> {
-    let encoded = encode_stats_inline(stats)?;
-    tx.put(&stats_key(&stats.policy_id), &encoded)
+        }))
 }
 
 pub(crate) fn load_policy_snap(snap: &Snapshot, policy_id: &str) -> Result<Option<AutoRagPolicy>> {
-    match snap.get(&policy_key(policy_id))? {
-        Some(raw) => Ok(Some(decode_policy(&raw)?)),
-        None => Ok(None),
-    }
+    snap.get_with(&policy_key(policy_id), decode_policy)
 }

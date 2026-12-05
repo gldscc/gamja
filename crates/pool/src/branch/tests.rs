@@ -975,3 +975,90 @@ fn block_approval_checkpoint_shares_pin_cache_and_records_preimages_when_pinned(
     assert_eq!(shard.pin_cache().scan_count(), 3);
     Ok(())
 }
+
+#[test]
+fn branch_overlay_write_batch_zero_cow_gen_bump_and_wal_crash_recovery() -> model::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let img = dir.path().join("branch-wal.img");
+    let parent_id = BranchId::parse("exp/wal-parent")?;
+    let child_id = BranchId::parse("exp/wal-child")?;
+    let gen_after_setup;
+    {
+        let store = open_test_store(&img, 128 << 20);
+        let branches = BranchStore::new(Arc::clone(&store));
+        branches.put_main(b"k/base", b"base-v1")?;
+        branches.put_main(b"k/del", b"del-v1")?;
+        create_branch(
+            &branches,
+            &parent_id,
+            None,
+            BranchScope::Namespace("ns-wal".into()),
+        )?;
+        let parent_view = branches.open_view(&parent_id, None)?;
+        parent_view.put(b"k/seed", b"seed-v1")?;
+
+        create_branch(
+            &branches,
+            &child_id,
+            Some(&parent_id),
+            BranchScope::Namespace("ns-wal".into()),
+        )?;
+
+        store.flush_delta_overlay()?;
+        gen_after_setup = store.generation()?;
+
+        // Batch with new keys, duplicate key in same batch, overwrite of existing key, and tombstone.
+        parent_view.write_batch(&[
+            (b"k/a", Some(b"val-a1")),
+            (b"k/a", Some(b"val-a2")),
+            (b"k/seed", Some(b"seed-v2")),
+            (b"k/del", None),
+        ])?;
+        assert_eq!(store.generation()?, gen_after_setup);
+        assert!(store.overlay_pending_ops() > 0);
+        assert_eq!(branches.get_branch(&parent_id)?.overlay_key_count, 3);
+
+        // Concurrent per-branch overlay writes stay race-free on overlay_key_count and zero CoW bumps.
+        std::thread::scope(|scope| {
+            for t in 0..4usize {
+                let b_view = branches.open_view(&parent_id, None).unwrap();
+                scope.spawn(move || {
+                    for i in 0..5usize {
+                        let k = format!("k/conc-{t}-{i}");
+                        let v = format!("v-{t}-{i}");
+                        b_view.put(k.as_bytes(), v.as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(store.generation()?, gen_after_setup);
+        assert!(store.overlay_pending_ops() > 0);
+        assert_eq!(branches.get_branch(&parent_id)?.overlay_key_count, 23);
+    }
+
+    // Reopen via Store::open without manual flush -> RPO=0 WAL recovery preserves all overlay state.
+    let reopened = Arc::new(Store::open(std::slice::from_ref(&img), Limits::default())?);
+    assert_eq!(reopened.generation()?, gen_after_setup);
+    let branches = BranchStore::new(Arc::clone(&reopened));
+    assert_eq!(branches.get_branch(&parent_id)?.overlay_key_count, 23);
+    let view = branches.open_view(&parent_id, None)?;
+    assert_eq!(view.get(b"k/a")?.as_deref(), Some(b"val-a2".as_slice()));
+    assert_eq!(view.get(b"k/seed")?.as_deref(), Some(b"seed-v2".as_slice()));
+    assert_eq!(view.get(b"k/del")?, None);
+    assert_eq!(
+        view.get(b"k/conc-3-4")?.as_deref(),
+        Some(b"v-3-4".as_slice())
+    );
+    assert_eq!(view.get(b"k/base")?.as_deref(), Some(b"base-v1".as_slice()));
+
+    // Fast-forward merge from child into parent MUST still detect parent's WAL overlay mutation after reopen.
+    let ff_err = branches
+        .merge_branch(&MergeBranchReq {
+            source_branch: child_id,
+            target_branch: parent_id,
+            strategy: MergeStrategy::FastForward,
+        })
+        .unwrap_err();
+    assert!(matches!(ff_err, model::Error::Conflict(_)));
+    Ok(())
+}

@@ -12,8 +12,23 @@ use contracts::{
         CreateProjectionReq, DeleteProjectionReq, ProjectionId, ProjectionMode, ProjectionRef,
     },
 };
-use model::{Error, Result};
+use model::{CachePadded, Error, Result};
+use parking_lot::Mutex;
 use std::sync::Arc;
+use volume::KvOp;
+
+const CATALOG_LOCK_SHARDS: usize = 64;
+static PROJECTION_CATALOG_LOCKS: [CachePadded<Mutex<()>>; CATALOG_LOCK_SHARDS] =
+    [const { CachePadded::new(Mutex::new(())) }; CATALOG_LOCK_SHARDS];
+
+fn catalog_lock_shard(projection_id: &ProjectionId) -> usize {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in projection_id.as_str().as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash as usize) & (CATALOG_LOCK_SHARDS - 1)
+}
 
 impl ProjectionStore {
     /// Mount a projection in `O(1)` data copy (`copied_bytes == 0`), building virtual POSIX
@@ -21,6 +36,8 @@ impl ProjectionStore {
     pub fn create_projection(&self, req: &CreateProjectionReq) -> Result<ProjectionRef> {
         req.validate()?;
         let spec = &req.spec;
+        let _catalog_guard =
+            PROJECTION_CATALOG_LOCKS[catalog_lock_shard(&spec.projection_id)].lock();
         let now_ms = self.now_ms();
         let now_secs = now_ms / 1000;
         let built = build_virtual_tree(spec, now_secs)?;
@@ -39,7 +56,12 @@ impl ProjectionStore {
         };
 
         let meta_key = keys::proj_meta_key(&spec.projection_id);
-        if self.store.snapshot()?.get(&meta_key)?.is_some() {
+        if self
+            .store
+            .snapshot()?
+            .get_with(&meta_key, |_| Ok(()))?
+            .is_some()
+        {
             return Err(Error::Conflict(
                 format!("projection '{}' already exists", spec.projection_id).into(),
             ));
@@ -55,35 +77,44 @@ impl ProjectionStore {
             .saturating_sub(2)
             .max(1);
         if kv_entries.len() < max_ops {
-            self.store.transaction_wait(WRITE_WAIT, |tx| {
-                if tx.get(&meta_key)?.is_some() {
-                    return Err(Error::Conflict(
-                        format!("projection '{}' already exists", spec.projection_id).into(),
-                    ));
-                }
-                for (k, v) in &kv_entries {
-                    tx.put(k, v.as_slice())?;
-                }
-                tx.put(&meta_key, &encoded_ref)?;
-                Ok(())
-            })?;
+            let overlay_guard = self.store.begin_overlay_write_wait(WRITE_WAIT)?;
+            let snap = self.store.snapshot()?;
+            if snap.get_with(&meta_key, |_| Ok(()))?.is_some() {
+                return Err(Error::Conflict(
+                    format!("projection '{}' already exists", spec.projection_id).into(),
+                ));
+            }
+            drop(snap);
+            let mut ops = Vec::with_capacity(kv_entries.len() + 1);
+            for (k, v) in &kv_entries {
+                ops.push(KvOp::Put(k.as_slice(), v.as_slice()));
+            }
+            ops.push(KvOp::Put(meta_key.as_slice(), encoded_ref.as_slice()));
+            overlay_guard.commit_kv_ops(&ops, WRITE_WAIT)?;
         } else {
             for chunk in kv_entries.chunks(max_ops) {
-                self.store.transaction_wait(WRITE_WAIT, |tx| {
-                    for (k, v) in chunk {
-                        tx.put(k, v.as_slice())?;
-                    }
-                    Ok(())
-                })?;
+                let overlay_guard = self.store.begin_overlay_write_wait(WRITE_WAIT)?;
+                let ops: Vec<KvOp<'_>> = chunk
+                    .iter()
+                    .map(|(k, v)| KvOp::Put(k.as_slice(), v.as_slice()))
+                    .collect();
+                overlay_guard.commit_kv_ops(&ops, WRITE_WAIT)?;
             }
-            if let Err(err) = self.store.transaction_wait(WRITE_WAIT, |tx| {
-                if tx.get(&meta_key)?.is_some() {
+            let meta_commit = (|| -> Result<()> {
+                let overlay_guard = self.store.begin_overlay_write_wait(WRITE_WAIT)?;
+                let snap = self.store.snapshot()?;
+                if snap.get_with(&meta_key, |_| Ok(()))?.is_some() {
                     return Err(Error::Conflict(
                         format!("projection '{}' already exists", spec.projection_id).into(),
                     ));
                 }
-                tx.put(&meta_key, &encoded_ref)
-            }) {
+                drop(snap);
+                overlay_guard.commit_kv_ops(
+                    &[KvOp::Put(meta_key.as_slice(), encoded_ref.as_slice())],
+                    WRITE_WAIT,
+                )
+            })();
+            if let Err(err) = meta_commit {
                 if let Err(cleanup_err) = self.delete_inode_keys(&spec.projection_id) {
                     model::log::warn(
                         "gamja-pool",
@@ -132,18 +163,29 @@ impl ProjectionStore {
     /// Unmount and delete a projection catalog and its `\x82proj_inode/` records.
     pub fn delete_projection(&self, req: &DeleteProjectionReq) -> Result<()> {
         req.validate()?;
+        let _catalog_guard =
+            PROJECTION_CATALOG_LOCKS[catalog_lock_shard(&req.projection_id)].lock();
+        self.delete_projection_locked(req)
+    }
+
+    fn delete_projection_locked(&self, req: &DeleteProjectionReq) -> Result<()> {
         let meta_key = keys::proj_meta_key(&req.projection_id);
-        if self.store.snapshot()?.get(&meta_key)?.is_none() {
+        if self
+            .store
+            .snapshot()?
+            .get_with(&meta_key, |_| Ok(()))?
+            .is_none()
+        {
             return Err(Error::NotFound);
         }
         self.delete_inode_keys(&req.projection_id)?;
-        self.store
-            .transaction_wait(WRITE_WAIT, |tx| tx.delete(&meta_key))?;
+        let overlay_guard = self.store.begin_overlay_write_wait(WRITE_WAIT)?;
+        overlay_guard.commit_kv_ops(&[KvOp::Delete(meta_key.as_slice())], WRITE_WAIT)?;
         Ok(())
     }
 
     pub(crate) fn rollback_projection(&self, projection_id: &ProjectionId, cause: Error) -> Error {
-        match self.delete_projection(&DeleteProjectionReq {
+        match self.delete_projection_locked(&DeleteProjectionReq {
             projection_id: projection_id.clone(),
         }) {
             Ok(()) => cause,
@@ -177,6 +219,7 @@ impl ProjectionStore {
             .clamp(1, SCAN_PAGE);
         let mut cursor: Option<Vec<u8>> = None;
         loop {
+            let overlay_guard = self.store.begin_overlay_write_wait(WRITE_WAIT)?;
             let snap = self.store.snapshot()?;
             let page = snap.scan_prefix(&prefix, cursor.as_deref(), batch_limit)?;
             if page.entries.is_empty() {
@@ -195,12 +238,12 @@ impl ProjectionStore {
             if let Some(last) = batch_keys.last() {
                 cursor = Some(last.clone());
             }
-            self.store.transaction_wait(WRITE_WAIT, |tx| {
-                for key in &batch_keys {
-                    tx.delete(key)?;
-                }
-                Ok(())
-            })?;
+            drop(snap);
+            let ops: Vec<KvOp<'_>> = batch_keys
+                .iter()
+                .map(|key| KvOp::Delete(key.as_slice()))
+                .collect();
+            overlay_guard.commit_kv_ops(&ops, WRITE_WAIT)?;
             if page.next_cursor.is_none() || batch_keys.len() < page.entries.len() {
                 break;
             }
