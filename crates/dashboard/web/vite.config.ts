@@ -1,11 +1,44 @@
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
-import { defineConfig } from 'vite';
+import { type Connect, defineConfig, type Plugin } from 'vite';
+
+/**
+ * Static console assets the Rust server embeds from `../ui` (crates/dashboard/src/assets).
+ * The dev server mirrors the same routes so `vite` shows the brand marks; builds are untouched.
+ */
+const UI_STATIC_ASSETS: Record<string, string> = {
+  '/console/assets/favicon.svg': 'favicon.svg',
+  '/console/assets/brand/logo.svg': 'brand/logo.svg',
+  '/console/assets/brand/logo-inverse.svg': 'brand/logo-inverse.svg',
+  '/console/assets/brand/mark.svg': 'brand/mark.svg',
+  '/console/assets/brand/mark-inverse.svg': 'brand/mark-inverse.svg',
+};
+
+function serveUiStaticAssets(): Plugin {
+  return {
+    name: 'gamja-ui-static-assets',
+    apply: 'serve',
+    configureServer(server) {
+      // The web package ships without @types/node, so connect's request/response types are
+      // empty here; describe the two members this handler uses and adapt at the boundary.
+      type DevRequest = { url?: string };
+      type DevResponse = { setHeader(name: string, value: string): void; end(body: string): void };
+      const handler = (req: DevRequest, res: DevResponse, next: () => void) => {
+        const file = UI_STATIC_ASSETS[(req.url ?? '').split('?')[0]];
+        if (!file) return next();
+        res.setHeader('content-type', 'image/svg+xml');
+        res.end(readFileSync(resolve(__dirname, '../ui', file), 'utf8'));
+      };
+      server.middlewares.use(handler as unknown as Connect.NextHandleFunction);
+    },
+  };
+}
 
 export default defineConfig({
   base: '/console/',
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), serveUiStaticAssets()],
   resolve: {
     alias: {
       '@': new URL('./src', import.meta.url).pathname,
