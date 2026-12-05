@@ -64,7 +64,7 @@ fn every_combined_final_batch_write_flush_and_torn_publication_recovers_intact_c
         let prepared = receipt(&f.blob, 1, &source)?;
         assert_eq!(
             f.store.generation()? - before,
-            if length == 0 { 2 } else { 1 + batches as u64 }
+            if batches <= 1 { 1 } else { 1 + batches as u64 }
         );
         assert_eq!(
             (prepared.content_hash, read(&f.blob, &prepared)?),
@@ -79,6 +79,19 @@ fn every_combined_final_batch_write_flush_and_torn_publication_recovers_intact_c
     for length in [0, 65536] {
         let f = Fixture::new()?;
         let bytes = vec![7; length];
+        assert!(matches!(
+            f.blob
+                .prepare(DatasetId(7), OperationId(1), &mut ErrorAtEof(&bytes)),
+            Err(Error::Io(_))
+        ));
+        let stage = f.blob.scan_stages(None, 1)?;
+        assert!(stage.stages.is_empty());
+        drop(stage);
+        assert_eq!(read(&f.blob, &receipt(&f.blob, 1, &bytes)?)?, bytes);
+    }
+    {
+        let f = Fixture::new()?;
+        let bytes = vec![7; 2 * 1048576];
         assert!(matches!(
             f.blob
                 .prepare(DatasetId(7), OperationId(1), &mut ErrorAtEof(&bytes)),
@@ -126,10 +139,7 @@ fn every_combined_final_batch_write_flush_and_torn_publication_recovers_intact_c
             )?);
             let blob = NativeBlob::open(store.clone())?;
             let stage = blob.scan_stages(None, 1)?;
-            assert!(matches!(
-                stage.stages[0].kind,
-                StageKind::Pending | StageKind::Prepared
-            ));
+            assert!(stage.stages.is_empty() || stage.stages[0].kind == StageKind::Prepared);
             drop(stage);
             let prepared = receipt(&blob, 1, &bytes)?;
             assert_eq!(

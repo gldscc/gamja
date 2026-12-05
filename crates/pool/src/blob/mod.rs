@@ -11,9 +11,12 @@ pub(crate) mod gc;
 mod identity;
 pub(crate) mod journal;
 pub(crate) mod keys;
+mod oneshot;
 mod read;
 pub(crate) mod references;
 mod stage;
+#[cfg(test)]
+mod stage_tests;
 mod stats;
 
 pub use atomic::EncodedBlob;
