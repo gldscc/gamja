@@ -3,9 +3,13 @@
 
 pub mod snapshot;
 pub mod telemetry_bands;
+mod telemetry_cache;
+#[cfg(test)]
+mod tests;
 pub mod usage;
 pub mod views;
 
+pub(crate) use telemetry_cache::TelemetryPeerReloader;
 pub use usage::ConsoleUsageProvider;
 pub use views::{AgentCardView, ClusterView};
 
@@ -24,7 +28,8 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
-use transport::{AgentPool, ControllerClient};
+use telemetry_cache::{CLUSTER_VIEW_CACHE_TTL_MS, ClusterViewCache, TelemetryClientResolver};
+use transport::{AgentPool, ControllerClient, DirectPeerPool};
 
 pub(super) const DEFAULT_SNAPSHOT_PIN_TTL_SECS: u64 = 1_800;
 const USAGE_CACHE_TTL: Duration = Duration::from_secs(15);
@@ -37,6 +42,8 @@ pub(super) fn map_devices(mut raw: Vec<DeviceTelemetry>) -> Vec<DeviceTelemetry>
 pub struct ClusterProvider {
     pub(super) pool: AgentPool,
     pub(super) controller: Option<ControllerClient>,
+    telemetry_resolver: TelemetryClientResolver,
+    cluster_view_cache: ClusterViewCache,
     pub(super) performance: Mutex<Option<PerformanceWindow>>,
     pub(super) analysis: Mutex<Option<CapacityAnalysisDto>>,
     usage: Option<Arc<dyn StorageUsageProvider>>,
@@ -52,9 +59,12 @@ impl ClusterProvider {
         controller: Option<ControllerClient>,
         allow_direct_admin: bool,
     ) -> Self {
+        let telemetry_resolver = TelemetryClientResolver::new(pool.clone(), None);
         Self {
             pool,
             controller,
+            telemetry_resolver,
+            cluster_view_cache: ClusterViewCache::new(CLUSTER_VIEW_CACHE_TTL_MS),
             performance: Mutex::new(None),
             analysis: Mutex::new(None),
             usage: None,
@@ -65,8 +75,31 @@ impl ClusterProvider {
         }
     }
 
+    /// Attach a dedicated [`DirectPeerPool`] for short-timeout, keep-alive parallel telemetry fan-out.
+    pub fn with_telemetry_peers(mut self, peers: DirectPeerPool) -> Self {
+        self.telemetry_resolver = self.telemetry_resolver.with_direct_peers(peers);
+        self
+    }
+
     pub fn with_usage(mut self, usage: Arc<dyn StorageUsageProvider>) -> Self {
         self.usage = Some(usage);
+        self
+    }
+
+    /// Drop any cached [`ClusterView`] so the next caller observes fresh cluster state immediately.
+    pub fn invalidate_cluster_view_cache(&self) {
+        self.cluster_view_cache.invalidate();
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_telemetry_timeout(mut self, timeout: Duration) -> Self {
+        self.telemetry_resolver = self.telemetry_resolver.with_timeout(timeout);
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_cluster_view_ttl_ms(mut self, ttl_ms: u64) -> Self {
+        self.cluster_view_cache = ClusterViewCache::new(ttl_ms);
         self
     }
 
@@ -96,7 +129,7 @@ impl ClusterProvider {
 
 impl Provider for ClusterProvider {
     fn snapshot(&self) -> Result<Snapshot> {
-        let telemetry = self.pool.agent_client()?.telemetry()?;
+        let telemetry = self.telemetry_resolver.primary_telemetry()?;
         self.map_snapshot(telemetry)
     }
 
@@ -107,7 +140,7 @@ impl Provider for ClusterProvider {
 
     fn execute(&self, command: Command, _cancelled: &AtomicBool) -> Result<Outcome> {
         let client = self.pool.agent_client()?;
-        match command {
+        let outcome = match command {
             Command::Analyze => {
                 let analysis = client.analyze_capacity()?;
                 *self.analysis.lock() = Some(analysis);
@@ -149,7 +182,9 @@ impl Provider for ClusterProvider {
             Command::Handoff | Command::Restart => Err(Error::InvalidArgument(
                 "use guarded cluster admin ops for rolling restart or handoff".into(),
             )),
-        }
+        }?;
+        self.invalidate_cluster_view_cache();
+        Ok(outcome)
     }
 }
 

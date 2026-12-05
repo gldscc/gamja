@@ -3,6 +3,7 @@
 use super::{
     ClusterProvider, DEFAULT_SNAPSHOT_PIN_TTL_SECS, map_devices,
     telemetry_bands::{TelemetryInputs, build_overview_telemetry_bands},
+    telemetry_cache::parse_agent_addr,
 };
 use crate::{
     encode_hex,
@@ -15,9 +16,9 @@ use contracts::{
     replication::{ReplicaId, ReplicationStatus, quorum_size},
 };
 use dashboard::provider::now_ms;
-use model::Result;
+use model::{Result, exec::global_fanout_pool};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, net::SocketAddr};
 
 /// Per-member Tier 1 replication health and lag view inside [`ReplicaGroupView`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -102,6 +103,11 @@ pub struct AgentCardView {
 
 impl ClusterProvider {
     pub fn cluster_view(&self) -> Result<ClusterView> {
+        self.cluster_view_cache
+            .get_or_load(|| self.collect_cluster_view())
+    }
+
+    fn collect_cluster_view(&self) -> Result<ClusterView> {
         let now = now_ms();
         if let Some(controller) = &self.controller {
             return self.cluster_view_from_controller(controller);
@@ -115,16 +121,35 @@ impl ClusterProvider {
     ) -> Result<ClusterView> {
         let snap = controller.cluster_snapshot()?;
         let join_tokens = controller.list_join_tokens().unwrap_or_default();
-        let mut agents = Vec::with_capacity(snap.agents.len());
+        let endpoint_addrs: BTreeMap<String, SocketAddr> = self
+            .pool
+            .endpoints()
+            .into_iter()
+            .map(|ep| (ep.node_id, ep.address))
+            .collect();
+        let targets: Vec<(AgentRecord, Option<SocketAddr>)> = snap
+            .agents
+            .into_iter()
+            .map(|rec| {
+                let addr = endpoint_addrs.get(&rec.node_id).copied();
+                (rec, addr)
+            })
+            .collect();
+
+        let resolver = self.telemetry_resolver.clone();
+        let collected = global_fanout_pool().map(targets, move |(rec, known_addr)| {
+            let addr = known_addr.or_else(|| parse_agent_addr(&rec.rpc_addr));
+            let live = resolver
+                .agent_client_for(&rec.node_id, addr)
+                .and_then(|client| client.telemetry().ok());
+            (rec, live)
+        })?;
+
+        let mut agents = Vec::with_capacity(collected.len());
         let mut live_io = Vec::new();
         let mut by_replica: BTreeMap<ReplicaId, (AgentCardView, bool)> = BTreeMap::new();
 
-        for rec in snap.agents {
-            let live = self
-                .pool
-                .agent_client_for(&rec.node_id)
-                .ok()
-                .and_then(|c| c.telemetry().ok());
+        for (rec, live) in collected {
             if let Some(tel) = &live {
                 live_io.push(tel.clone());
             }
@@ -191,7 +216,7 @@ impl ClusterProvider {
     }
 
     fn cluster_view_direct(&self, now: u64) -> Result<ClusterView> {
-        let telemetry = self.pool.agent_client()?.telemetry()?;
+        let telemetry = self.telemetry_resolver.primary_telemetry()?;
         let live_io = [telemetry.clone()];
         let s = telemetry.status;
         let replica_groups = s
