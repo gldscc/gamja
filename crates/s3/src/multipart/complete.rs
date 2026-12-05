@@ -4,15 +4,16 @@ use s3s::{S3Request, S3Response, S3Result, dto::*};
 use sha2::Digest;
 
 use super::common::{
-    CompositeEtag, RequestChecksums, complete_output, completion_signature,
-    extract_completed_parts, needs_full_checksums,
+    CompositeEtag, RequestChecksums, checksum_selection, complete_output, completion_signature,
+    extract_completed_parts,
 };
 use super::{reader::PartsReader, records::*, *};
 use crate::{
     Gateway,
     authentication::authorize,
     object::{
-        condition_matches, encode_meta, full_checksums, now, read_meta, reject_unsupported_headers,
+        condition_matches, encode_meta, full_checksums_for, now, read_meta,
+        reject_unsupported_headers,
     },
 };
 
@@ -222,18 +223,17 @@ fn verify_full_checksums(
     parts: &Arc<Vec<CompletedPart>>,
     request_checksums: &RequestChecksums,
 ) -> S3Result<()> {
-    if !needs_full_checksums(
+    let selection = checksum_selection(
         upload.session.checksum_algorithm.as_deref(),
         request_checksums,
-    ) {
+    );
+    if selection.is_empty() {
         return Ok(());
     }
-    upload.session.metadata.checksums = full_checksums(&mut PartsReader::new(
-        state.clone(),
-        id.to_owned(),
-        upload.dataset,
-        parts.clone(),
-    ))?;
+    upload.session.metadata.checksums = full_checksums_for(
+        &mut PartsReader::new(state.clone(), id.to_owned(), upload.dataset, parts.clone()),
+        selection,
+    )?;
     request_checksums.verify_full(&upload.session.metadata.checksums)
 }
 
@@ -369,4 +369,551 @@ fn publication_request(
         condition: condition.condition(),
         application_metadata: encode_meta(&upload.session.metadata)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::BTreeMap,
+        io::{Read, Write},
+        sync::{
+            Arc,
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+        },
+    };
+
+    use base64::Engine;
+    use bytes::Bytes;
+    use contracts::{ObjectPublication, ObjectService};
+    use md5::{Digest as _, Md5};
+    use model::{
+        ChunkId, CommittedObject, DatasetId, Error, ObjectCondition, ObjectInfo, ObjectPage,
+        OperationId, PreparedReceipt, PublicationRequest, Result,
+    };
+    use parking_lot::Mutex;
+    use s3s::{S3ErrorCode, S3Request, auth::Credentials, dto::*};
+    use sha2::Sha256;
+
+    use crate::{
+        Config, Credential, Gateway, PersistentState, multipart, object::read_meta,
+        test_support::MemStateStore,
+    };
+
+    type ObjectMap = BTreeMap<(u64, String), (ObjectInfo, Vec<u8>)>;
+    type PublicationMap = BTreeMap<(u64, [u8; 32]), (ChunkId, ObjectInfo)>;
+
+    #[derive(Default)]
+    struct CountingObjectStore {
+        objects: Mutex<ObjectMap>,
+        publications: Mutex<PublicationMap>,
+        next_op: AtomicU64,
+        get_range_calls: AtomicUsize,
+        get_range_bytes: AtomicU64,
+    }
+
+    impl CountingObjectStore {
+        fn reset_read_counts(&self) {
+            self.get_range_calls.store(0, Ordering::SeqCst);
+            self.get_range_bytes.store(0, Ordering::SeqCst);
+        }
+
+        fn insert_object(
+            &self,
+            dataset: DatasetId,
+            key: &str,
+            reader: &mut dyn Read,
+            condition: ObjectCondition,
+            metadata: &[u8],
+        ) -> Result<ObjectInfo> {
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes)?;
+            let mut map = self.objects.lock();
+            let prev = map.get(&(dataset.0, key.to_owned())).map(|(info, _)| info);
+            let allowed = match condition {
+                ObjectCondition::Any => true,
+                ObjectCondition::Missing => prev.is_none(),
+                ObjectCondition::Version(version) => {
+                    prev.is_some_and(|info| info.version == version)
+                }
+            };
+            if !allowed {
+                return Err(Error::Conflict("version".into()));
+            }
+            let generation = prev.map_or(0, |info| info.generation) + 1;
+            let op = OperationId(self.next_op.fetch_add(1, Ordering::Relaxed) as u128 + 1);
+            let receipt = PreparedReceipt {
+                dataset_id: dataset,
+                operation_id: op,
+                content_hash: ChunkId::from_bytes(&bytes),
+                logical_bytes: bytes.len() as u64,
+            };
+            let info = ObjectInfo::from_blob(
+                CommittedObject {
+                    dataset_id: dataset,
+                    key: key.to_owned(),
+                    generation,
+                    receipt,
+                },
+                metadata.to_vec(),
+            )?;
+            map.insert((dataset.0, key.to_owned()), (info.clone(), bytes));
+            Ok(info)
+        }
+    }
+
+    impl ObjectService for CountingObjectStore {
+        fn publication(&self) -> Option<&dyn ObjectPublication> {
+            Some(self)
+        }
+
+        fn head_object(&self, dataset: DatasetId, key: &str) -> Result<ObjectInfo> {
+            self.objects
+                .lock()
+                .get(&(dataset.0, key.to_owned()))
+                .map(|(info, _)| info.clone())
+                .ok_or(Error::NotFound)
+        }
+
+        fn put_object(
+            &self,
+            dataset: DatasetId,
+            key: &str,
+            reader: &mut dyn Read,
+            condition: ObjectCondition,
+            metadata: &[u8],
+        ) -> Result<ObjectInfo> {
+            self.insert_object(dataset, key, reader, condition, metadata)
+        }
+
+        fn get_range(
+            &self,
+            object: &ObjectInfo,
+            offset: u64,
+            length: u64,
+            output: &mut dyn Write,
+        ) -> Result<()> {
+            self.get_range_calls.fetch_add(1, Ordering::SeqCst);
+            self.get_range_bytes.fetch_add(length, Ordering::SeqCst);
+            let map = self.objects.lock();
+            let (_, bytes) = map
+                .get(&(object.dataset_id.0, object.key.clone()))
+                .ok_or(Error::NotFound)?;
+            let end = offset
+                .checked_add(length)
+                .ok_or(Error::InvalidArgument("range".into()))?;
+            let slice = bytes
+                .get(offset as usize..end as usize)
+                .ok_or(Error::InvalidArgument("range".into()))?;
+            output.write_all(slice)?;
+            Ok(())
+        }
+
+        fn delete_object(
+            &self,
+            dataset: DatasetId,
+            key: &str,
+            condition: ObjectCondition,
+        ) -> Result<()> {
+            let mut map = self.objects.lock();
+            let prev = map.get(&(dataset.0, key.to_owned())).map(|(info, _)| info);
+            let allowed = match condition {
+                ObjectCondition::Any => true,
+                ObjectCondition::Missing => prev.is_none(),
+                ObjectCondition::Version(version) => {
+                    prev.is_some_and(|info| info.version == version)
+                }
+            };
+            if !allowed {
+                return Err(Error::Conflict("version".into()));
+            }
+            map.remove(&(dataset.0, key.to_owned()));
+            Ok(())
+        }
+
+        fn list_objects(
+            &self,
+            dataset: DatasetId,
+            prefix: &str,
+            after: Option<&str>,
+            limit: usize,
+        ) -> Result<ObjectPage> {
+            let map = self.objects.lock();
+            let mut objects: Vec<ObjectInfo> = map
+                .iter()
+                .filter(|((ds, key), _)| {
+                    *ds == dataset.0
+                        && key.starts_with(prefix)
+                        && after.is_none_or(|cursor| key.as_str() > cursor)
+                })
+                .take(limit + 1)
+                .map(|(_, (info, _))| info.clone())
+                .collect();
+            let has_more = objects.len() > limit;
+            objects.truncate(limit);
+            let next_cursor = has_more
+                .then(|| objects.last().map(|info| info.key.clone()))
+                .flatten();
+            Ok(ObjectPage {
+                objects,
+                next_cursor,
+            })
+        }
+
+        fn rename_object(&self, dataset: DatasetId, src: &str, dst: &str) -> Result<()> {
+            let mut map = self.objects.lock();
+            let (mut info, bytes) = map
+                .remove(&(dataset.0, src.to_owned()))
+                .ok_or(Error::NotFound)?;
+            info.key = dst.to_owned();
+            map.insert((dataset.0, dst.to_owned()), (info, bytes));
+            Ok(())
+        }
+    }
+
+    impl ObjectPublication for CountingObjectStore {
+        fn lookup_publication(&self, request: &PublicationRequest) -> Result<Option<ObjectInfo>> {
+            let map = self.publications.lock();
+            let Some((signature, info)) = map.get(&(request.dataset_id.0, request.request_id.0))
+            else {
+                return Ok(None);
+            };
+            if *signature != request.signature {
+                return Err(Error::Conflict("publication signature mismatch".into()));
+            }
+            Ok(Some(info.clone()))
+        }
+
+        fn put_object_once(
+            &self,
+            request: &PublicationRequest,
+            input: &mut dyn Read,
+        ) -> Result<ObjectInfo> {
+            if let Some(existing) = self.lookup_publication(request)? {
+                return Ok(existing);
+            }
+            let info = self.insert_object(
+                request.dataset_id,
+                &request.key,
+                input,
+                request.condition,
+                &request.application_metadata,
+            )?;
+            self.publications.lock().insert(
+                (request.dataset_id.0, request.request_id.0),
+                (request.signature, info.clone()),
+            );
+            Ok(info)
+        }
+    }
+
+    fn build_test_gateway(
+        dir: &std::path::Path,
+        storage: Arc<CountingObjectStore>,
+        parts: Arc<CountingObjectStore>,
+    ) -> Gateway {
+        let persistent = PersistentState {
+            records: Arc::new(MemStateStore::default()),
+            parts,
+        };
+        let mut cfg = Config::new(dir.join("spool"), persistent);
+        cfg.security.buckets.insert("bucket".into(), DatasetId(1));
+        cfg.security.credentials.push(Credential {
+            access_key: "key".into(),
+            secret_key: "secret".into(),
+            buckets: vec!["bucket".into()],
+            read: true,
+            write: true,
+        });
+        Gateway::build(storage, cfg, false).unwrap()
+    }
+
+    fn s3_req<T>(input: T, headers: http::HeaderMap) -> S3Request<T> {
+        S3Request {
+            input,
+            method: http::Method::POST,
+            uri: http::Uri::from_static("/bucket/obj"),
+            headers,
+            extensions: http::Extensions::new(),
+            credentials: Some(Credentials {
+                access_key: "key".into(),
+                secret_key: "secret".into(),
+            }),
+            region: None,
+            service: None,
+            trailing_headers: None,
+        }
+    }
+
+    fn expected_checksum(algorithm: &str, data: &[u8]) -> String {
+        use s3s::crypto::Checksum as _;
+        match algorithm {
+            "CRC32" => base64::engine::general_purpose::STANDARD
+                .encode(crc32fast::hash(data).to_be_bytes()),
+            "CRC32C" => {
+                let mut h = s3s::checksum::ChecksumHasher {
+                    crc32c: Some(s3s::crypto::Crc32c::new()),
+                    ..Default::default()
+                };
+                h.update(data);
+                h.finalize().checksum_crc32c.unwrap()
+            }
+            "CRC64NVME" => {
+                let mut h = s3s::checksum::ChecksumHasher {
+                    crc64nvme: Some(s3s::crypto::Crc64Nvme::new()),
+                    ..Default::default()
+                };
+                h.update(data);
+                h.finalize().checksum_crc64nvme.unwrap()
+            }
+            "MD5" => base64::engine::general_purpose::STANDARD.encode(Md5::digest(data)),
+            "SHA256" => base64::engine::general_purpose::STANDARD.encode(Sha256::digest(data)),
+            other => panic!("unexpected algorithm: {other}"),
+        }
+    }
+
+    fn apply_request_checksum(
+        input: &mut CompleteMultipartUploadInput,
+        algorithm: &str,
+        val: String,
+    ) {
+        match algorithm {
+            "CRC32" => input.checksum_crc32 = Some(val),
+            "CRC32C" => input.checksum_crc32c = Some(val),
+            "CRC64NVME" => input.checksum_crc64nvme = Some(val),
+            "MD5" => input.checksum_md5 = Some(val),
+            "SHA256" => input.checksum_sha256 = Some(val),
+            other => panic!("unexpected algorithm: {other}"),
+        }
+    }
+
+    fn output_checksums(out: &CompleteMultipartUploadOutput) -> [(&'static str, Option<&str>); 5] {
+        [
+            ("crc32", out.checksum_crc32.as_deref()),
+            ("crc32c", out.checksum_crc32c.as_deref()),
+            ("crc64nvme", out.checksum_crc64nvme.as_deref()),
+            ("md5", out.checksum_md5.as_deref()),
+            ("sha256", out.checksum_sha256.as_deref()),
+        ]
+    }
+
+    async fn upload_single_part_session(
+        gateway: &Gateway,
+        key: &str,
+        payload: &[u8],
+        session_algorithm: Option<&str>,
+    ) -> (String, CompletedPart) {
+        let mut headers = http::HeaderMap::new();
+        if let Some(algo) = session_algorithm {
+            headers.insert(
+                contracts::headers::amz::CHECKSUM_ALGORITHM,
+                algo.parse().unwrap(),
+            );
+        }
+        let created = multipart::create(
+            gateway,
+            s3_req(
+                CreateMultipartUploadInput {
+                    bucket: "bucket".into(),
+                    key: key.into(),
+                    checksum_algorithm: session_algorithm
+                        .map(|a| ChecksumAlgorithm::from(a.to_owned())),
+                    ..Default::default()
+                },
+                headers,
+            ),
+        )
+        .await
+        .unwrap();
+        let upload_id = created.output.upload_id.unwrap();
+
+        let uploaded = multipart::upload(
+            gateway,
+            s3_req(
+                UploadPartInput {
+                    bucket: "bucket".into(),
+                    key: key.into(),
+                    upload_id: upload_id.clone(),
+                    part_number: 1,
+                    content_length: Some(payload.len() as i64),
+                    body: Some(StreamingBlob::from_bytes(Bytes::copy_from_slice(payload))),
+                    ..Default::default()
+                },
+                http::HeaderMap::new(),
+            ),
+        )
+        .await
+        .unwrap();
+
+        let completed_part = CompletedPart {
+            part_number: Some(1),
+            e_tag: uploaded.output.e_tag,
+            ..Default::default()
+        };
+        (upload_id, completed_part)
+    }
+
+    #[tokio::test]
+    async fn complete_without_checksums_skips_full_object_re_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(CountingObjectStore::default());
+        let parts = Arc::new(CountingObjectStore::default());
+        let gateway = build_test_gateway(dir.path(), storage.clone(), parts.clone());
+
+        let payload = vec![0x3c; 96 * 1024];
+        let (upload_id, part) =
+            upload_single_part_session(&gateway, "no-cksum", &payload, None).await;
+        parts.reset_read_counts();
+
+        let resp = multipart::complete(
+            &gateway,
+            s3_req(
+                CompleteMultipartUploadInput {
+                    bucket: "bucket".into(),
+                    key: "no-cksum".into(),
+                    upload_id,
+                    multipart_upload: Some(CompletedMultipartUpload {
+                        parts: Some(vec![part]),
+                    }),
+                    ..Default::default()
+                },
+                http::HeaderMap::new(),
+            ),
+        )
+        .await
+        .unwrap();
+
+        // Only the single publication pass reads from `parts`; verification reads 0 bytes.
+        assert_eq!(parts.get_range_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            parts.get_range_bytes.load(Ordering::SeqCst),
+            payload.len() as u64
+        );
+        assert!(resp.output.checksum_type.is_none());
+        assert!(
+            output_checksums(&resp.output)
+                .iter()
+                .all(|(_, v)| v.is_none())
+        );
+
+        let info = storage.head_object(DatasetId(1), "no-cksum").unwrap();
+        let meta = read_meta(&info).unwrap();
+        assert!(meta.checksums.is_empty());
+    }
+
+    #[tokio::test]
+    async fn complete_single_algorithm_returns_only_requested_checksum_and_rejects_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(CountingObjectStore::default());
+        let parts = Arc::new(CountingObjectStore::default());
+        let gateway = build_test_gateway(dir.path(), storage.clone(), parts.clone());
+
+        let payload = b"multipart-selective-checksum-payload-0123456789abcdef".repeat(128);
+        let cases = [
+            ("CRC32", "crc32"),
+            ("CRC32C", "crc32c"),
+            ("CRC64NVME", "crc64nvme"),
+            ("SHA256", "sha256"),
+            ("MD5", "md5"),
+        ];
+
+        for (algo, meta_key) in cases {
+            let expected = expected_checksum(algo, &payload);
+
+            // 1. Session checksum_algorithm without request checksum computes and persists ONLY `algo`.
+            let session_key = format!("session-{meta_key}");
+            let (upload_id, part) =
+                upload_single_part_session(&gateway, &session_key, &payload, Some(algo)).await;
+            parts.reset_read_counts();
+
+            let resp = multipart::complete(
+                &gateway,
+                s3_req(
+                    CompleteMultipartUploadInput {
+                        bucket: "bucket".into(),
+                        key: session_key.clone(),
+                        upload_id,
+                        multipart_upload: Some(CompletedMultipartUpload {
+                            parts: Some(vec![part]),
+                        }),
+                        ..Default::default()
+                    },
+                    http::HeaderMap::new(),
+                ),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(parts.get_range_calls.load(Ordering::SeqCst), 2);
+            assert_eq!(
+                resp.output.checksum_type.as_ref().map(|t| t.as_str()),
+                Some("FULL_OBJECT")
+            );
+            for (field_key, value) in output_checksums(&resp.output) {
+                if field_key == meta_key {
+                    assert_eq!(value, Some(expected.as_str()), "missing {algo}");
+                } else {
+                    assert_eq!(
+                        value, None,
+                        "unexpected {field_key} when only {algo} requested"
+                    );
+                }
+            }
+            let meta =
+                read_meta(&storage.head_object(DatasetId(1), &session_key).unwrap()).unwrap();
+            assert_eq!(meta.checksums.len(), 1);
+            assert_eq!(meta.checksums.get(meta_key), Some(&expected));
+
+            // 2. Request checksum without session algorithm computes ONLY `algo` and verifies match.
+            let req_key = format!("request-{meta_key}");
+            let (upload_id, part) =
+                upload_single_part_session(&gateway, &req_key, &payload, None).await;
+            let mut input = CompleteMultipartUploadInput {
+                bucket: "bucket".into(),
+                key: req_key.clone(),
+                upload_id: upload_id.clone(),
+                multipart_upload: Some(CompletedMultipartUpload {
+                    parts: Some(vec![part.clone()]),
+                }),
+                ..Default::default()
+            };
+            apply_request_checksum(&mut input, algo, expected.clone());
+            let resp = multipart::complete(&gateway, s3_req(input, http::HeaderMap::new()))
+                .await
+                .unwrap();
+            for (field_key, value) in output_checksums(&resp.output) {
+                if field_key == meta_key {
+                    assert_eq!(value, Some(expected.as_str()));
+                } else {
+                    assert_eq!(value, None);
+                }
+            }
+
+            // 3. Mismatched checksum fails closed with BadDigest and publishes nothing.
+            let bad_key = format!("bad-{meta_key}");
+            let (bad_id, bad_part) =
+                upload_single_part_session(&gateway, &bad_key, &payload, Some(algo)).await;
+            let mut bad_input = CompleteMultipartUploadInput {
+                bucket: "bucket".into(),
+                key: bad_key.clone(),
+                upload_id: bad_id,
+                multipart_upload: Some(CompletedMultipartUpload {
+                    parts: Some(vec![bad_part]),
+                }),
+                ..Default::default()
+            };
+            apply_request_checksum(
+                &mut bad_input,
+                algo,
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            );
+            let err = multipart::complete(&gateway, s3_req(bad_input, http::HeaderMap::new()))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), &S3ErrorCode::BadDigest);
+            assert!(matches!(
+                storage.head_object(DatasetId(1), &bad_key),
+                Err(Error::NotFound)
+            ));
+        }
+    }
 }

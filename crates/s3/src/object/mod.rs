@@ -8,7 +8,8 @@ mod validation;
 pub(crate) mod write;
 pub(crate) use metadata::{encode_meta, now, publish_object, read_meta, storage_error, timestamp};
 pub(crate) use validation::{
-    condition_matches, full_checksums, reject_unsupported_headers, validate_body, validate_metadata,
+    ChecksumSelection, condition_matches, full_checksums_for, reject_unsupported_headers,
+    validate_body, validate_metadata,
 };
 
 use contracts::object_meta::ObjectMeta;
