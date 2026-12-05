@@ -45,6 +45,14 @@ Before writing new helper code, check the canonical SSOT in `AGENTS.md`:
   - **Bounded Fan-Out Executor**: Use `model::exec::{FanoutPool, global_fanout_pool}` instead of raw `std::thread::scope` / `std::thread::spawn` / `thread::Builder::new` on hot paths (`apps/gw-table/src/mapper/`, `crates/table/src/engine/hybrid_search/`, `crates/replication/src/{reader,sealer}/`).
   - **Pooled mTLS Peer Client Cache**: Use `transport::DirectPeerPool` in `apps/controller/src/` instead of direct `AgentClient::with_tls` / `StateClient::with_tls` construction.
   - **Unified Periodic Blocking Sync Task**: Use `gateway_kit::runtime::spawn_periodic_blocking_task` for stateless gateway background security/revocation sync loops.
+- **Storage Engine KV Commit & Flat-Combining SSOT Locks (`ssot_guards.rs`)**:
+  - **Pure KV WAL Commits & Zero-Copy Point Reads**: Use `volume::Store::commit_kv_ops` (with `volume::KvOp`) for all pure KV writes and `volume::Snapshot::get_with` for zero-copy overlay/inline point reads; legacy aliases (`put_overlay`, `delete_overlay`, `apply_overlay_batch`, `OverlayOp`) are permanently banned across `crates/` and `apps/`.
+  - **Single-Table Flat-Combining Write Batching**: Use `table::engine::write_tx::combiner::TableWriteCoordinator` (with `TableWriteTx::with_savepoint` ACID isolation) for concurrent single-table OLTP writes and deadlock-free exclusive barriers.
+
+| Storage SSOT Domain | Canonical SSOT | Enforced Invariant |
+| --- | --- | --- |
+| Pure KV atomic WAL commits & zero-copy point reads | `volume::Store::commit_kv_ops`, `volume::Snapshot::get_with` | `crates/table/src/engine/write_tx/codec.rs` and `crates/pool/src/approval/table_kv.rs` route pure KV commits through `commit_kv_ops(`; legacy overlay aliases banned (`ssot_guards.rs`) |
+| Single-table flat-combining write batching & savepoint isolation | `table::engine::write_tx::combiner::TableWriteCoordinator` | 64-shard flat-combining OLTP coalescing + `TableWriteTx::with_savepoint` rollback + deadlock-free exclusive shard barriers |
 - **Unsafe & Hygiene**:
   - `#![forbid(unsafe_code)]` everywhere except documented SIMD kernels in `crates/vector/src/simd/`.
   - Zero production `#[allow(dead_code)]` or `#[allow(clippy::too_many_arguments)]`.

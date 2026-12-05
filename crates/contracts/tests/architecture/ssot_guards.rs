@@ -3,12 +3,15 @@
 //!    / `thread::Builder::new` in hot-path fan-out directories (permanently locks `model::exec::FanoutPool`).
 //! B. `controller_uses_direct_peer_pool`: forbids direct `AgentClient::with_tls*` / `StateClient::with_tls*`
 //!    construction under `apps/controller/src/` (permanently locks `transport::DirectPeerPool`).
-//! C. `disallowed_allow_attributes_require_rationale`: requires every production
-//!    `#[allow(clippy::disallowed_types)]` / `#[allow(clippy::disallowed_methods)]` to carry a
-//!    rationale comment (`//` or `/*`) on the same, immediately preceding, or immediately following line.
+//! D. `no_legacy_overlay_write_aliases`: scans all `.rs` files under `crates/` and `apps/`
+//!    (skipping `ssot_guards.rs` itself) to guarantee `put_overlay`, `delete_overlay`,
+//!    `apply_overlay_batch`, and `OverlayOp` can never be reintroduced.
+//! E. `table_and_pool_kv_commits_use_commit_kv_ops_ssot`: verifies both
+//!    `crates/table/src/engine/write_tx/codec.rs` and `crates/pool/src/approval/table_kv.rs`
+//!    route pure KV commits through `commit_kv_ops(`.
 
 use super::{
-    MAX_SOURCE_BYTES, collect_production_rs_files, extract_production_lines,
+    MAX_SOURCE_BYTES, collect_production_rs_files, collect_rs_files, extract_production_lines,
     mask_rust_string_literals, rust_identifiers, strip_rust_comments, workspace_root,
 };
 
@@ -30,6 +33,20 @@ const BOUNDED_FANOUT_PREFIXES: &[&str] = &[
 const LONG_LIVED_DAEMON_BUILDER_ALLOWLIST: &[&str] = &["apps/agent/src/lifecycle/approval.rs"];
 
 const CONTROLLER_SRC_PREFIX: &str = "apps/controller/src/";
+const SSOT_GUARDS_REL: &str = "crates/contracts/tests/architecture/ssot_guards.rs";
+const LEGACY_OVERLAY_WRITE_ALIASES: &[&str] = &[
+    "put_overlay",
+    "delete_overlay",
+    "apply_overlay_batch",
+    "OverlayOp",
+];
+const KV_COMMIT_SSOT_TARGETS: &[(&str, &str)] = &[
+    (
+        "crates/table/src/engine/write_tx/codec.rs",
+        "apply_to_store",
+    ),
+    ("crates/pool/src/approval/table_kv.rs", "apply_ops_to_store"),
+];
 
 fn line_uses_raw_hot_path_thread(rel: &str, masked: &str) -> bool {
     if masked.contains("thread::scope") || masked.contains("thread::spawn") {
@@ -327,4 +344,189 @@ fn ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests
     let allow_hits =
         scan_disallowed_allows_without_rationale("crates/demo/src/lib.rs", allow_sample);
     assert_eq!(allow_hits.len(), 2, "unexpected allow hits: {allow_hits:?}");
+}
+
+fn scan_legacy_overlay_write_aliases(rel: &str, content: &str) -> Vec<String> {
+    let all_lines: Vec<(usize, &str)> = content
+        .lines()
+        .enumerate()
+        .map(|(idx, line)| (idx + 1, line))
+        .collect();
+    let cleaned = strip_rust_comments(&all_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        if masked.trim().is_empty() {
+            continue;
+        }
+        for ident in rust_identifiers(&masked) {
+            if LEGACY_OVERLAY_WRITE_ALIASES.contains(&ident) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden legacy overlay write alias `{ident}` (use canonical `Store::commit_kv_ops` / `KvOp`)"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+fn extract_fn_body_from_prod(cleaned_lines: &[(usize, String)], fn_name: &str) -> Option<String> {
+    let needle = format!("fn {fn_name}");
+    let mut start_idx = None;
+    for (idx, (_, line)) in cleaned_lines.iter().enumerate() {
+        let masked = mask_rust_string_literals(line);
+        if let Some(pos) = masked.find(&needle) {
+            let after = &masked[pos + needle.len()..];
+            if after.starts_with('(') || after.starts_with('<') || after.starts_with(' ') {
+                start_idx = Some(idx);
+                break;
+            }
+        }
+    }
+    let start = start_idx?;
+    let mut body = String::new();
+    let mut depth: i32 = 0;
+    let mut saw_open = false;
+    for (_, line) in &cleaned_lines[start..] {
+        let masked = mask_rust_string_literals(line);
+        body.push_str(&masked);
+        body.push('\n');
+        for ch in masked.chars() {
+            match ch {
+                '{' => {
+                    depth += 1;
+                    saw_open = true;
+                }
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+        if saw_open && depth <= 0 {
+            return Some(body);
+        }
+    }
+    None
+}
+
+fn check_commit_kv_ops_ssot(rel: &str, fn_name: &str, content: &str) -> Option<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let Some(body) = extract_fn_body_from_prod(&cleaned, fn_name) else {
+        return Some(format!(
+            "{rel}: missing expected production function `fn {fn_name}`"
+        ));
+    };
+    if !body.contains("commit_kv_ops(") {
+        return Some(format!(
+            "{rel}: `fn {fn_name}` must route pure KV commits through `commit_kv_ops(`"
+        ));
+    }
+    None
+}
+
+#[test]
+fn no_legacy_overlay_write_aliases() {
+    let root = workspace_root();
+    let mut rs_files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut rs_files);
+    collect_rs_files(&root.join("apps"), &mut rs_files);
+    rs_files.sort();
+    assert!(
+        rs_files.len() > 100,
+        "expected >100 Rust files under crates/ and apps/, found {}",
+        rs_files.len()
+    );
+
+    let mut violations = Vec::new();
+    for path in &rs_files {
+        let rel_path = path.strip_prefix(&root).unwrap_or(path);
+        let rel = rel_path.to_string_lossy().replace('\\', "/");
+        if rel == SSOT_GUARDS_REL {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_legacy_overlay_write_aliases(&rel, &content));
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Legacy overlay write alias violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn table_and_pool_kv_commits_use_commit_kv_ops_ssot() {
+    let root = workspace_root();
+    let mut violations = Vec::new();
+
+    for &(rel, fn_name) in KV_COMMIT_SSOT_TARGETS {
+        let content = model::fs::read_text(&root.join(rel), MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        if let Some(err) = check_commit_kv_ops_ssot(rel, fn_name, &content) {
+            violations.push(err);
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Pure KV commit SSOT violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn legacy_overlay_and_kv_commit_ssot_detectors() {
+    let legacy_sample = r#"
+        // put_overlay and OverlayOp in comments are ignored.
+        use volume::OverlayOp;
+        fn write(store: &Store) {
+            let _ = store.put_overlay(b"k", b"v");
+            let _ = store.delete_overlay(b"k");
+            let _ = store.apply_overlay_batch(&[]);
+            let _ = "apply_overlay_batch in string literal";
+        }
+        #[cfg(test)]
+        fn test_reintroduction(store: &Store) {
+            let _ = store.put_overlay(b"k", b"v");
+        }
+    "#;
+    let legacy_hits = scan_legacy_overlay_write_aliases("crates/demo/src/lib.rs", legacy_sample);
+    assert_eq!(
+        legacy_hits.len(),
+        5,
+        "unexpected legacy overlay alias hits: {legacy_hits:?}"
+    );
+
+    let good_codec = r#"
+        impl TableWriteTx {
+            pub fn apply_to_store(&self, store: &Store, timeout: Duration) -> Result<()> {
+                store.commit_kv_ops(&ops, timeout)
+            }
+        }
+    "#;
+    assert!(
+        check_commit_kv_ops_ssot("crates/demo/codec.rs", "apply_to_store", good_codec).is_none()
+    );
+
+    let bad_codec_comment_only = r#"
+        impl TableWriteTx {
+            pub fn apply_to_store(&self, store: &Store, timeout: Duration) -> Result<()> {
+                // store.commit_kv_ops(&ops, timeout)
+                let _ = "commit_kv_ops(";
+                store.transaction_wait(timeout, |_tx| Ok(()))
+            }
+        }
+    "#;
+    assert!(
+        check_commit_kv_ops_ssot(
+            "crates/demo/codec.rs",
+            "apply_to_store",
+            bad_codec_comment_only
+        )
+        .is_some()
+    );
 }

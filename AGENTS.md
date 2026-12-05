@@ -20,6 +20,8 @@ Gamja's Clean Architecture boundaries, dependency rules, and hygiene invariants 
 | --- | --- | --- |
 | Error classification & HTTP/RPC status | `model::ErrorKind`, `model::Error` | Canonical error taxonomy; never reinvent ad-hoc error status mappings |
 | Write-failure fencing & retry policy | `volume::fault::{WritePhase, must_fence, retry_class}` | Single fail-closed fence/retry authority for store, journal, and WAL writes |
+| Pure KV atomic WAL commits & zero-copy point reads | `volume::Store::commit_kv_ops`, `volume::Snapshot::get_with` | RPO=0 delta-overlay WAL group commit and zero-copy overlay/inline point reads; never reintroduce `put_overlay`/`delete_overlay`/`apply_overlay_batch`/`OverlayOp` or bypass `commit_kv_ops` for pure KV writes (enforced by `ssot_guards.rs`) |
+| Single-table flat-combining write batching & savepoint isolation | `table::engine::write_tx::combiner::TableWriteCoordinator` | 64-shard flat-combining OLTP write coalescing with `TableWriteTx::with_savepoint` isolation and deadlock-free exclusive barriers; never reintroduce raw per-shard `Mutex<()>` serialization |
 | Binary magics, framing & codec proofs | `model::binary::{Magic, BinaryWriter, BinaryReader, frame, contract}` | Compile-time unique 84-entry magic registry; `assert_codec_contract` for binary codecs |
 | Crash-safe file I/O & bounded reads | `model::fs::{atomic_write, atomic_rename, sync_dir, read_bounded, read_text}` | Enforced by `clippy.toml`; never call raw `std::fs::{read, read_to_string, write}` |
 | Wall clock, `Clock` port & UTC dates | `model::time::{Clock, SystemClock, now_ms, now_secs, format_rfc3339_utc, parse_rfc3339_utc}` | Enforced by `clippy.toml`; never call `std::time::SystemTime::now()` directly |

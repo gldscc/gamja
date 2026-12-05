@@ -40,9 +40,12 @@ pub(super) fn run(args: &Args) -> Result<Vec<BenchMetric>> {
     let dir = args.directory.join("storage");
     fs::create_dir(&dir)?;
 
-    let mut out = Vec::with_capacity(5);
+    let mut out = Vec::with_capacity(8);
     out.extend(bench_pool_objects(args, &dir)?);
     out.push(bench_write_approval_coalescing(args, &dir)?);
+    out.extend(super::table_concurrent::table_concurrent_put_get(
+        args, &dir,
+    )?);
     Ok(out)
 }
 
