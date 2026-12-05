@@ -24,6 +24,7 @@ pub use admission::NodeJournalAdmission;
 pub use cache::CacheTelemetry;
 pub use delta_overlay::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, OverlayFlushStats};
 pub use export::{Export, Row};
+pub use inner::OverlayWriteGuard;
 pub use maintenance::Maintenance;
 pub use pins::{
     DEFAULT_HIGH_PRESSURE_PIN_TTL, DEFAULT_SNAPSHOT_PIN_TTL, HIGH_PRESSURE_DISK_USAGE_PCT,

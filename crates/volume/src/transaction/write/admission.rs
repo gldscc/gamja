@@ -1,5 +1,5 @@
 use super::super::{
-    Admission, Kind, LOCK_LEVEL_ADMISSION, Permit, Store, fenced, lock_error, reserve_working,
+    Admission, LOCK_LEVEL_ADMISSION, Permit, Store, fenced, lock_error, reserve_working,
 };
 use super::Transaction;
 use crate::{Error, Result, telemetry::Stage, tree::Tree};
@@ -22,8 +22,15 @@ fn trace_wait(stage: RequestStage) -> Option<trace::Span> {
 }
 impl Store {
     pub fn begin_write(&self) -> Result<Transaction<'_>> {
-        self.flush_delta_overlay_if_pending(true)?;
-        self.begin_write_direct()
+        let trace = trace_wait(RequestStage::CommitQueue);
+        let permit = self
+            .inner
+            .metrics
+            .commit
+            .measure(Stage::WriterAdmission, || self.admit_cow_writer())?;
+        drop(trace);
+        self.flush_delta_overlay_under_writer(true)?;
+        self.write_with_permit(permit)
     }
 
     /// Waits for bounded writer admission on the physical CoW `Transaction` path.
@@ -32,41 +39,135 @@ impl Store {
     /// [`Store::transaction_wait`] for physical extent appends (`append_bytes`), DDL, and atomic
     /// read-modify-write CoW transactions.
     pub fn begin_write_wait(&self, timeout: Duration) -> Result<Transaction<'_>> {
-        self.flush_delta_overlay_if_pending(false)?;
-        self.begin_write_wait_direct(timeout)
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        let permit = self.with_paused_bg_flush(|| {
+            let trace = trace_wait(RequestStage::CommitQueue);
+            let queued = super::super::queue::probe::now();
+            let mut permit = self
+                .inner
+                .metrics
+                .commit
+                .measure(Stage::WriterAdmission, || self.wait_writer_permit(timeout))?;
+            if let Some((probe, queued)) = permit._local.writer.as_mut().zip(queued) {
+                probe.queued_ns = queued;
+            }
+            drop(trace);
+            self.flush_delta_overlay_under_writer(false)?;
+            Ok(permit)
+        })?;
+        self.write_with_permit(permit)
     }
 
     pub(in crate::transaction) fn begin_write_for_overlay_flush(
         &self,
         timeout: Duration,
     ) -> Result<Transaction<'_>> {
-        self.begin_write_wait_direct(timeout)
-    }
-
-    fn begin_write_direct(&self) -> Result<Transaction<'_>> {
         let trace = trace_wait(RequestStage::CommitQueue);
         let permit = self
             .inner
             .metrics
             .commit
-            .measure(Stage::WriterAdmission, || self.admit(Kind::Writer))?;
+            .measure(Stage::WriterAdmission, || {
+                self.wait_flush_writer_permit(timeout)
+            })?;
         drop(trace);
         self.write_with_permit(permit)
     }
 
-    fn begin_write_wait_direct(&self, timeout: Duration) -> Result<Transaction<'_>> {
-        let trace = trace_wait(RequestStage::CommitQueue);
-        let queued = super::super::queue::probe::now();
-        let mut permit = self
-            .inner
-            .metrics
-            .commit
-            .measure(Stage::WriterAdmission, || self.wait_writer_permit(timeout))?;
-        if let Some((probe, queued)) = permit._local.writer.as_mut().zip(queued) {
-            probe.queued_ns = queued;
+    pub(in crate::transaction) fn open_transaction_under_writer(&self) -> Result<Transaction<'_>> {
+        self.write_with_permit(Permit::noop(self.inner.clone()))
+    }
+
+    pub(in crate::transaction) fn admit_cow_writer(&self) -> Result<Permit> {
+        if self.is_fenced() {
+            return Err(fenced());
         }
-        drop(trace);
-        self.write_with_permit(permit)
+        let mut admission = self.inner.lock_admission()?;
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        if admission.is_closed() {
+            return Err(Error::ResourceExhausted("raw store is draining".into()));
+        }
+        // A nonblocking writer must not take a released slot ahead of queued writers
+        // or run concurrently with active WAL overlay sessions.
+        let blocked = admission.writers != 0
+            || admission.overlay_writers != 0
+            || admission.exclusive_cow_writer
+            || (admission.waiters != 0
+                && (admission.queue.is_some()
+                    || model::io::current() == model::io::Class::Background));
+        if let Some(queue) = &mut admission.queue {
+            let class = model::io::current();
+            if blocked {
+                queue.deny(class);
+            } else {
+                queue.start(class);
+            }
+        }
+        if blocked {
+            return Err(Self::raw_writer_contention(Self::RAW_WRITER_BUSY));
+        }
+        admission.writers = 1;
+        admission.exclusive_cow_writer = true;
+        Ok(Permit::new_cow_writer(self.inner.clone()))
+    }
+
+    fn wait_admission_loop<'a>(
+        &'a self,
+        mut admission: OrderedMutexGuard<'a, LOCK_LEVEL_ADMISSION, Admission>,
+        deadline: Instant,
+        track_cow_waiter: bool,
+        ready: impl Fn(&Admission) -> bool,
+    ) -> Result<OrderedMutexGuard<'a, LOCK_LEVEL_ADMISSION, Admission>> {
+        admission.waiters += 1;
+        if track_cow_waiter {
+            admission.cow_waiters += 1;
+        }
+        loop {
+            let error = if admission.is_closed() {
+                Some(Error::ResourceExhausted("raw store is draining".into()))
+            } else if self.is_fenced() {
+                Some(fenced())
+            } else {
+                None
+            };
+            if let Some(error) = error {
+                admission.waiters -= 1;
+                if track_cow_waiter {
+                    admission.cow_waiters -= 1;
+                }
+                self.inner.changed.notify_all();
+                return Err(error);
+            }
+            if ready(&admission) {
+                admission.waiters -= 1;
+                if track_cow_waiter {
+                    admission.cow_waiters -= 1;
+                }
+                return Ok(admission);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                admission.waiters -= 1;
+                if track_cow_waiter {
+                    admission.cow_waiters -= 1;
+                }
+                self.inner.changed.notify_all();
+                return Err(Store::raw_writer_contention(
+                    Store::RAW_WRITER_WAIT_TIMED_OUT,
+                ));
+            }
+            let waited = admission
+                .wait_timeout(&self.inner.changed, remaining)
+                .map_err(|_| {
+                    self.inner.fenced.store(true, Ordering::Release);
+                    lock_error()
+                })?;
+            admission = waited.0;
+        }
     }
 
     pub(in crate::transaction) fn wait_writer_permit(&self, timeout: Duration) -> Result<Permit> {
@@ -84,53 +185,103 @@ impl Store {
         if admission.is_closed() {
             return Err(Error::ResourceExhausted("raw store is draining".into()));
         }
-        if admission.writers == 0 {
+        if admission.writers == 0
+            && admission.overlay_writers == 0
+            && !admission.exclusive_cow_writer
+        {
             admission.writers = 1;
+            admission.exclusive_cow_writer = true;
             drop(admission);
             drop(waiting);
-            return Ok(Permit::new(self.inner.clone(), Kind::Writer));
+            return Ok(Permit::new_cow_writer(self.inner.clone()));
         }
         if admission.waiters + admission.journal_waiters >= self.limits().max_write_waiters {
             return Err(Store::raw_writer_contention(Store::RAW_WRITER_WAITER_LIMIT));
         }
-        admission.waiters += 1;
-        loop {
-            let error = if admission.is_closed() {
-                Some(Error::ResourceExhausted("raw store is draining".into()))
-            } else if self.is_fenced() {
-                Some(fenced())
-            } else {
-                None
-            };
-            if let Some(error) = error {
-                admission.waiters -= 1;
-                self.inner.changed.notify_all();
-                return Err(error);
-            }
-            if admission.writers == 0 {
-                admission.waiters -= 1;
-                admission.writers = 1;
-                self.inner.changed.notify_all();
-                drop(admission);
-                drop(waiting);
-                return Ok(Permit::new(self.inner.clone(), Kind::Writer));
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                admission.waiters -= 1;
-                self.inner.changed.notify_all();
-                return Err(Store::raw_writer_contention(
-                    Store::RAW_WRITER_WAIT_TIMED_OUT,
-                ));
-            }
-            let waited = admission
-                .wait_timeout(&self.inner.changed, remaining)
-                .map_err(|_| {
-                    self.inner.fenced.store(true, Ordering::Release);
-                    lock_error()
-                })?;
-            admission = waited.0;
+        admission = self.wait_admission_loop(admission, deadline, true, |state| {
+            state.writers == 0 && state.overlay_writers == 0 && !state.exclusive_cow_writer
+        })?;
+        admission.writers = 1;
+        admission.exclusive_cow_writer = true;
+        self.inner.changed.notify_all();
+        drop(admission);
+        drop(waiting);
+        Ok(Permit::new_cow_writer(self.inner.clone()))
+    }
+
+    fn wait_flush_writer_permit(&self, timeout: Duration) -> Result<Permit> {
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(Error::InvalidArgument("writer timeout overflow".into()))?;
+        let waiting = self.inner.reserve(1024, crate::budget::Class::General)?;
+        let mut admission = self.inner.lock_admission()?;
+        if self.is_fenced() {
+            return Err(fenced());
         }
+        if admission.is_closed() {
+            return Err(Error::ResourceExhausted("raw store is draining".into()));
+        }
+        if admission.writers == 0 {
+            admission.writers = 1;
+            drop(admission);
+            drop(waiting);
+            return Ok(Permit::new_flush_writer(self.inner.clone()));
+        }
+        if admission.waiters + admission.journal_waiters >= self.limits().max_write_waiters {
+            return Err(Store::raw_writer_contention(Store::RAW_WRITER_WAITER_LIMIT));
+        }
+        admission =
+            self.wait_admission_loop(admission, deadline, false, |state| state.writers == 0)?;
+        admission.writers = 1;
+        self.inner.changed.notify_all();
+        drop(admission);
+        drop(waiting);
+        Ok(Permit::new_flush_writer(self.inner.clone()))
+    }
+
+    pub(in crate::transaction) fn wait_cow_writer_for_overlay_upgrade(
+        &self,
+        guard_active: &mut bool,
+        deadline: Instant,
+    ) -> Result<Option<Permit>> {
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        let waiting = self.inner.reserve(1024, crate::budget::Class::General)?;
+        // Declare before `admission` so `admission` always drops before the upgrade cleanup guard.
+        let mut upgrade_guard = ExclusiveUpgradeGuard {
+            inner: &self.inner,
+            armed: false,
+        };
+        let mut admission = self.inner.lock_admission()?;
+        if self.is_fenced() {
+            return Err(fenced());
+        }
+        if admission.is_closed() {
+            return Err(Error::ResourceExhausted("raw store is draining".into()));
+        }
+        if admission.exclusive_cow_writer {
+            *guard_active = false;
+            admission.overlay_writers -= 1;
+            if admission.overlay_writers == 0 {
+                self.inner.changed.notify_all();
+            }
+            return Ok(None);
+        }
+        *guard_active = false;
+        admission.overlay_writers -= 1;
+        admission.exclusive_cow_writer = true;
+        upgrade_guard.armed = true;
+        if admission.writers != 0 || admission.overlay_writers != 0 {
+            admission = self.wait_admission_loop(admission, deadline, true, |state| {
+                state.writers == 0 && state.overlay_writers == 0
+            })?;
+        }
+        admission.writers = 1;
+        upgrade_guard.armed = false;
+        drop(admission);
+        drop(waiting);
+        Ok(Some(Permit::new_cow_writer(self.inner.clone())))
     }
 
     fn wait_queued_writer(
@@ -144,7 +295,10 @@ impl Store {
             .limits()
             .max_write_waiters
             .saturating_sub(admission.journal_waiters);
-        let immediately = admission.writers == 0 && waiting == 0;
+        let immediately = admission.writers == 0
+            && admission.overlay_writers == 0
+            && !admission.exclusive_cow_writer
+            && waiting == 0;
         let fenced_before_admission = self.is_fenced();
         let draining = admission.is_closed();
         let Some(queue) = admission.queue.as_mut() else {
@@ -161,10 +315,12 @@ impl Store {
         if immediately {
             queue.start(class);
             admission.writers = 1;
+            admission.exclusive_cow_writer = true;
         } else {
             let ticket = queue.push(class, waiting, limit, Store::RAW_WRITER_WAITER_LIMIT)?;
             let began = Instant::now();
             admission.waiters += 1;
+            admission.cow_waiters += 1;
             let result = loop {
                 if admission.is_closed() {
                     break Err(Error::ResourceExhausted("raw store is draining".into()));
@@ -179,6 +335,8 @@ impl Store {
                     ));
                 }
                 if admission.writers == 0
+                    && admission.overlay_writers == 0
+                    && !admission.exclusive_cow_writer
                     && admission
                         .queue
                         .as_ref()
@@ -195,6 +353,7 @@ impl Store {
                     .0;
             };
             admission.waiters -= 1;
+            admission.cow_waiters -= 1;
             if let Some(queue) = admission.queue.as_mut() {
                 queue.finish(ticket, began.elapsed(), result.is_ok());
             }
@@ -203,11 +362,15 @@ impl Store {
                 return Err(error);
             }
             admission.writers = 1;
+            admission.exclusive_cow_writer = true;
         }
-        Ok(Permit::new(self.inner.clone(), Kind::Writer))
+        Ok(Permit::new_cow_writer(self.inner.clone()))
     }
 
-    fn write_with_permit(&self, permit: Permit) -> Result<Transaction<'_>> {
+    pub(in crate::transaction) fn write_with_permit(
+        &self,
+        permit: Permit,
+    ) -> Result<Transaction<'_>> {
         let working = reserve_working(&self.inner)?;
         let group = self
             .inner
@@ -278,7 +441,7 @@ impl Store {
         )
     }
 
-    fn finish_transaction<'a, T>(
+    pub(in crate::transaction) fn finish_transaction<'a, T>(
         mut transaction: Transaction<'a>,
         operation: impl FnOnce(&mut Transaction<'_>) -> Result<T>,
         commit: impl FnOnce(Transaction<'a>) -> Result<u64>,
@@ -296,6 +459,25 @@ impl Store {
                 drop(transaction);
                 resume_unwind(payload)
             }
+        }
+    }
+}
+
+struct ExclusiveUpgradeGuard<'a> {
+    inner: &'a super::super::Inner,
+    armed: bool,
+}
+
+impl Drop for ExclusiveUpgradeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut admission) = self.inner.lock_admission() {
+            admission.exclusive_cow_writer = false;
+            self.inner.changed.notify_all();
+        } else {
+            self.inner.changed.notify_all();
         }
     }
 }
