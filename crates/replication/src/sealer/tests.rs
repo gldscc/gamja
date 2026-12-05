@@ -213,3 +213,170 @@ fn auto_policy_handles_single_node_disk_ec_and_fail_closed_downgrade_guard() {
     assert!(blocked.events[0].data["reason"].is_string());
     assert!(blocked.events[0].data.get("next_upgrade_hint").is_some());
 }
+
+#[test]
+fn plan_stripe_for_request_matches_with_and_without_cluster_map_across_rs_and_lrc() -> Result<()> {
+    use crate::{
+        LocalShardStore, ReplState,
+        test_support::{create_store, grp_id, pattern_bytes, rep_id, seg_id},
+    };
+    use placement::ClusterMap;
+    use volume::Limits;
+
+    let mut targets: Vec<ReplicaTarget> = (1..=22u8)
+        .map(|i| {
+            let tier = if i <= 18 {
+                TierRole::Hot
+            } else {
+                TierRole::Cold
+            };
+            let mut t = make_target_ex(
+                i,
+                &format!("node-{i:02}"),
+                Some(&format!("rack-{}", (i - 1) % 4)),
+                &[&format!("nvme-{i:02}")],
+                MediaClass::Nvme,
+                tier,
+            );
+            t.zone = Some(format!("zone-{}", (i - 1) % 2));
+            t.labels.insert(
+                "region".into(),
+                if i <= 20 { "us-east" } else { "us-west" }.into(),
+            );
+            t
+        })
+        .collect();
+    targets[19].draining = true;
+
+    let dir = tempfile::tempdir()?;
+    let cluster_map = ClusterMap::build(7, targets.clone(), BTreeMap::new())?;
+    let manifests = ReplState::new(create_store(
+        dir.path(),
+        "plan-parity.img",
+        8 << 20,
+        Limits::default(),
+    )?);
+    let stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
+
+    let mut hot_policy = PlacementPolicy {
+        strict_tier: true,
+        target_tier: TierRole::Hot,
+        ..PlacementPolicy::default()
+    };
+    hot_policy
+        .required_labels
+        .insert("region".into(), "us-east".into());
+    hot_policy
+        .preferred_labels
+        .insert("tier".into(), "fast".into());
+
+    let lrc_4_2_1 = ErasureScheme::Lrc {
+        data_shards: 4,
+        local_parities: 2,
+        global_parities: 1,
+    };
+    let schemes = [
+        ErasureScheme::RS_2_1,
+        ErasureScheme::RS_4_2,
+        ErasureScheme::RS_8_2,
+        lrc_4_2_1,
+        ErasureScheme::LRC_12_2_2,
+    ];
+    let policies = [PlacementPolicy::default(), hot_policy];
+    let mut exclude_one = BTreeSet::new();
+    exclude_one.insert(rep_id(2));
+    let excludes = [BTreeSet::new(), exclude_one];
+
+    for scheme in schemes {
+        let shard_bytes = scheme.shard_bytes_for(512 * 1024)?;
+        for policy in &policies {
+            for exclude in &excludes {
+                for seg_num in [1u8, 7, 42] {
+                    let seg = seg_id(seg_num);
+                    let base = || SealRequest {
+                        group: grp_id(1),
+                        segment: seg,
+                        scheme,
+                        targets: &targets,
+                        exclude_replicas: exclude,
+                        stores: &stores,
+                        manifests: &manifests,
+                    };
+                    let with_map = super::pipeline::plan_stripe_for_request(
+                        &base().with_cluster_map(Some(&cluster_map)),
+                        shard_bytes,
+                        policy,
+                    )?;
+                    let without_map = super::pipeline::plan_stripe_for_request(
+                        &base().with_cluster_map(None),
+                        shard_bytes,
+                        policy,
+                    )?;
+                    assert_eq!(with_map, without_map);
+                }
+            }
+        }
+    }
+
+    // End-to-end SegmentSealer parity for RS and LRC with real LocalShardStores.
+    let store = create_store(dir.path(), "sealer-parity.img", 32 << 20, Limits::default())?;
+    let mut real_stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>> = BTreeMap::new();
+    for t in &targets[..8] {
+        real_stores.insert(
+            t.replica,
+            Arc::new(LocalShardStore::open(
+                t.replica,
+                dir.path().join(format!("shard-{}", t.node)),
+                store.clone(),
+            )?),
+        );
+    }
+    let sealer = SegmentSealer::new(store.clone(), dir.path().join("seal-tmp"))?;
+    let small_targets = targets[..8].to_vec();
+    let small_map = ClusterMap::build(1, small_targets.clone(), BTreeMap::new())?;
+    for (idx, scheme) in [ErasureScheme::RS_4_2, lrc_4_2_1].into_iter().enumerate() {
+        let payload = pattern_bytes(256 * 1024, idx as u64 + 1);
+        let seg = seg_id(100 + idx as u8);
+        let m_cached_store = ReplState::new(create_store(
+            dir.path(),
+            &format!("m-cached-{idx}.img"),
+            8 << 20,
+            Limits::default(),
+        )?);
+        let m_rebuilt_store = ReplState::new(create_store(
+            dir.path(),
+            &format!("m-rebuilt-{idx}.img"),
+            8 << 20,
+            Limits::default(),
+        )?);
+        let exclude = BTreeSet::new();
+        let m_cached = sealer.seal_bytes(
+            &payload,
+            SealRequest {
+                group: grp_id(9),
+                segment: seg,
+                scheme,
+                targets: &small_targets,
+                exclude_replicas: &exclude,
+                stores: &real_stores,
+                manifests: &m_cached_store,
+            }
+            .with_cluster_map(Some(&small_map)),
+        )?;
+        let m_rebuilt = sealer.seal_bytes(
+            &payload,
+            SealRequest {
+                group: grp_id(9),
+                segment: seg,
+                scheme,
+                targets: &small_targets,
+                exclude_replicas: &exclude,
+                stores: &real_stores,
+                manifests: &m_rebuilt_store,
+            }
+            .with_cluster_map(None),
+        )?;
+        assert_eq!(m_cached, m_rebuilt);
+    }
+    Ok(())
+}

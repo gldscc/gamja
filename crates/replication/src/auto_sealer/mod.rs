@@ -283,7 +283,9 @@ impl AutoSealer {
             let segment_bytes = meta.len();
             let shard_bytes = self.config.scheme.shard_bytes_for(segment_bytes)?;
             let policy = self.placement_policy.load_full();
-            if !has_sufficient_domains(
+            let mut cluster_map: Option<ClusterMap> = None;
+            if !has_sufficient_domains_with_map(
+                &mut cluster_map,
                 segment,
                 self.config.scheme,
                 shard_bytes,
@@ -308,7 +310,8 @@ impl AutoSealer {
                     exclude_replicas: &exclude,
                     stores: &cluster.stores,
                     manifests,
-                },
+                }
+                .with_cluster_map(cluster_map.as_ref()),
                 policy.as_ref(),
             ) {
                 Ok(manifest) => manifest,

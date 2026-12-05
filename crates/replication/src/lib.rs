@@ -58,7 +58,7 @@ pub use orphan_gc::{
 pub use placement_policy::placement_policy_from_record;
 pub use quorum::{BatchGuard, QuorumConfig, QuorumCoordinator, QuorumPeer};
 pub use reader::{ErasureReader, ReadReport};
-pub use sealer::{AutoSealDecision, SealRequest, SegmentSealer};
+pub use sealer::{AutoSealDecision, SealRequest, SealStripeRequest, SegmentSealer};
 pub use shard_store::{LocalShardEntry, LocalShardStore};
 pub use state::{
     DecodedManifestRecord, MANIFEST_MUTATION_MAGIC, MAX_MANIFEST_SCAN_LIMIT, META_KEY,

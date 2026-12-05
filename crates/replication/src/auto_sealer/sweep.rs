@@ -198,7 +198,8 @@ impl AutoSealer {
                 exclude_replicas: &ctx.exclude,
                 stores: &ctx.cluster.stores,
                 manifests: ctx.manifests,
-            },
+            }
+            .with_cluster_map(cluster_map.as_ref()),
             ctx.policy.as_ref(),
         );
         // Always drop spool temp file immediately once sealing completes or fails.

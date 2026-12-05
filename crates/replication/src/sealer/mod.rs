@@ -25,7 +25,7 @@ use pipeline::{
     StripeGeometry, build_and_commit_manifest, encode_parity_stripes, plan_and_resolve_targets,
     push_shards_parallel,
 };
-use placement::{PlacementPolicy, replication::ReplicaTarget};
+use placement::{ClusterMap, PlacementPolicy, replication::ReplicaTarget};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
@@ -44,6 +44,35 @@ pub struct SealRequest<'a> {
     pub exclude_replicas: &'a BTreeSet<ReplicaId>,
     pub stores: &'a BTreeMap<ReplicaId, Arc<dyn ShardStore>>,
     pub manifests: &'a dyn ManifestStore,
+}
+
+impl<'a> SealRequest<'a> {
+    /// Attach an optional pre-built [`ClusterMap`] so sealing reuses its cached CRUSH tree
+    /// instead of rebuilding `ClusterMap::build` per segment.
+    pub fn with_cluster_map(self, cluster_map: Option<&'a ClusterMap>) -> SealStripeRequest<'a> {
+        SealStripeRequest {
+            request: self,
+            cluster_map,
+        }
+    }
+}
+
+/// Extended Tier 2 sealing request carrying an optional pre-built [`ClusterMap`].
+///
+/// Passing `cluster_map: Some(map)` skips `ClusterMap::build` and `targets` cloning inside the
+/// sealing pipeline while keeping [`SealRequest`] backwards-compatible for standalone callers.
+pub struct SealStripeRequest<'a> {
+    pub request: SealRequest<'a>,
+    pub cluster_map: Option<&'a ClusterMap>,
+}
+
+impl<'a> From<SealRequest<'a>> for SealStripeRequest<'a> {
+    fn from(request: SealRequest<'a>) -> Self {
+        Self {
+            request,
+            cluster_map: None,
+        }
+    }
 }
 
 /// Erasure encoder and publisher for immutable Tier 2 segments (`1..=64 MiB`).
@@ -84,20 +113,20 @@ impl SegmentSealer {
     }
 
     /// Seal an immutable segment file on disk without loading the full segment into RAM.
-    pub fn seal_file(
+    pub fn seal_file<'a>(
         &self,
         source_path: &Path,
-        request: SealRequest<'_>,
+        request: impl Into<SealStripeRequest<'a>>,
     ) -> Result<StripeManifest> {
         let policy = self.placement_policy.load_full();
         self.seal_file_with_policy(source_path, request, policy.as_ref())
     }
 
     /// Seal an immutable segment file on disk under an explicit [`PlacementPolicy`].
-    pub fn seal_file_with_policy(
+    pub fn seal_file_with_policy<'a>(
         &self,
         source_path: &Path,
-        request: SealRequest<'_>,
+        request: impl Into<SealStripeRequest<'a>>,
         policy: &PlacementPolicy,
     ) -> Result<StripeManifest> {
         let meta = fs::metadata(source_path)?;
@@ -107,30 +136,35 @@ impl SegmentSealer {
             ));
         }
         let segment_bytes = meta.len();
-        self.seal_file_with_len(source_path, segment_bytes, request, policy)
+        self.seal_file_with_len(source_path, segment_bytes, &request.into(), policy)
     }
 
     /// Seal an immutable byte slice (`1..=MAX_SEGMENT_BYTES`).
-    pub fn seal_bytes(&self, data: &[u8], request: SealRequest<'_>) -> Result<StripeManifest> {
+    pub fn seal_bytes<'a>(
+        &self,
+        data: &[u8],
+        request: impl Into<SealStripeRequest<'a>>,
+    ) -> Result<StripeManifest> {
         let mut cursor = std::io::Cursor::new(data);
         self.seal_reader(&mut cursor, request)
     }
 
     /// Seal an immutable segment read from a streaming `Read` source (`1..=MAX_SEGMENT_BYTES`).
-    pub fn seal_reader(
+    pub fn seal_reader<'a>(
         &self,
         reader: &mut dyn Read,
-        request: SealRequest<'_>,
+        request: impl Into<SealStripeRequest<'a>>,
     ) -> Result<StripeManifest> {
-        request.group.validate()?;
-        request.segment.validate()?;
-        request.scheme.validate()?;
+        let request = request.into();
+        request.request.group.validate()?;
+        request.request.segment.validate()?;
+        request.request.scheme.validate()?;
 
-        let work = TempDirGuard::create(&self.scratch_root, request.segment)?;
+        let work = TempDirGuard::create(&self.scratch_root, request.request.segment)?;
         let spool_path = work.path().join("source.seg");
         let segment_bytes = self.spool_reader_to_file(reader, &spool_path)?;
         let policy = self.placement_policy.load_full();
-        self.seal_file_with_len(&spool_path, segment_bytes, request, policy.as_ref())
+        self.seal_file_with_len(&spool_path, segment_bytes, &request, policy.as_ref())
     }
 
     fn spool_reader_to_file(&self, reader: &mut dyn Read, spool_path: &Path) -> Result<u64> {
@@ -167,13 +201,14 @@ impl SegmentSealer {
         &self,
         source_path: &Path,
         segment_bytes: u64,
-        request: SealRequest<'_>,
+        request: &SealStripeRequest<'_>,
         policy: &PlacementPolicy,
     ) -> Result<StripeManifest> {
-        request.group.validate()?;
-        request.segment.validate()?;
-        request.scheme.validate()?;
-        let shard_bytes = request.scheme.shard_bytes_for(segment_bytes)?;
+        let base = &request.request;
+        base.group.validate()?;
+        base.segment.validate()?;
+        base.scheme.validate()?;
+        let shard_bytes = base.scheme.shard_bytes_for(segment_bytes)?;
         let geometry = StripeGeometry {
             source_path,
             segment_bytes,
@@ -181,31 +216,25 @@ impl SegmentSealer {
         };
 
         // Plan failure-domain-disjoint placements BEFORE encoding so missing targets fail fast.
-        let (plan, target_stores) = plan_and_resolve_targets(&request, shard_bytes, policy)?;
+        let (plan, target_stores) = plan_and_resolve_targets(request, shard_bytes, policy)?;
 
-        let work = TempDirGuard::create(&self.scratch_root, request.segment)?;
-        let codec = Codec::from_scheme(request.scheme)?;
+        let work = TempDirGuard::create(&self.scratch_root, base.segment)?;
+        let codec = Codec::from_scheme(base.scheme)?;
 
         // Pass 1a: compute whole-segment BLAKE3 sequentially in 64 KiB leased chunks.
         let segment_digest = hash_file_blake3(source_path, segment_bytes, &self.store)?;
 
         // Pass 1b: stream 64 KiB stripe chunks through `crates/erasure`.
         let encoded =
-            encode_parity_stripes(&self.store, &codec, request.scheme, &geometry, work.path())?;
+            encode_parity_stripes(&self.store, &codec, base.scheme, &geometry, work.path())?;
 
         // Pass 2: parallel BLAKE3-verified `PutShard` fan-out across all `total_shards` targets.
-        push_shards_parallel(&request, &plan, &target_stores, &geometry, &encoded)?;
+        push_shards_parallel(base, &plan, &target_stores, &geometry, &encoded)?;
 
         // Remove temp parity files as soon as all shards are durably pushed.
         drop(work);
 
         // Pass 3: atomically commit `StripeManifest` into Tier 1 metadata and mark hot copy releasable.
-        build_and_commit_manifest(
-            &request,
-            plan,
-            &geometry,
-            segment_digest,
-            &encoded.shard_hashes,
-        )
+        build_and_commit_manifest(base, plan, &geometry, segment_digest, &encoded.shard_hashes)
     }
 }

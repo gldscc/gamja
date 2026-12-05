@@ -184,7 +184,8 @@ fn concurrent_reads_do_not_serialize_on_scratch_pool() -> Result<()> {
             exclude_replicas: &BTreeSet::new(),
             stores: &stores,
             manifests: &repl_state,
-        },
+        }
+        .with_cluster_map(None),
     )?;
 
     let reader = ErasureReader::borrowed(store, &stores);
@@ -294,7 +295,8 @@ fn parallel_multi_shard_read_range_and_direct_preserve_order_and_recover_multi_f
             exclude_replicas: &BTreeSet::new(),
             stores: &stores,
             manifests: &repl_state,
-        },
+        }
+        .with_cluster_map(None),
     )?;
 
     let (offset, length) = (1000u64, manifest.segment_bytes - 2000);

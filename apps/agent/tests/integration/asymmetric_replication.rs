@@ -657,15 +657,17 @@ fn tier1_quorum_fault_injection_and_tier2_lrc_12_2_2_over_tcp() -> Result<()> {
             ss.push(Some(s));
         }
         let (seg, data) = (sid(0x55), pat(384 * 1024, 0x91));
+        let exclude = BTreeSet::new();
         let req = SealRequest {
             group: gid(5),
             segment: seg,
             scheme: ErasureScheme::LRC_12_2_2,
             targets: &ts,
-            exclude_replicas: &BTreeSet::new(),
+            exclude_replicas: &exclude,
             stores: &map,
             manifests: rs.as_ref(),
-        };
+        }
+        .with_cluster_map(None);
         let m =
             SegmentSealer::new(store.clone(), dir.path().join("scr"))?.seal_bytes(&data, req)?;
         let s0 = (m.shards[0].replica.0[15] - 1) as usize;

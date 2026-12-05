@@ -5,7 +5,7 @@ use contracts::replication::{
     ErasureScheme, ReplicaGroupId, ReplicaId, SegmentId, ShardStore, StripeManifest,
 };
 use model::Result;
-use placement::replication::ReplicaTarget;
+use placement::{ClusterMap, replication::ReplicaTarget};
 use replication::{ErasureReader, ManifestStore, SealRequest, SegmentSealer};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -93,6 +93,7 @@ pub struct PoolColdVectorTier {
     group: ReplicaGroupId,
     scheme: ErasureScheme,
     targets: Vec<ReplicaTarget>,
+    cluster_map: Option<ClusterMap>,
     stores: BTreeMap<ReplicaId, Arc<dyn ShardStore>>,
     manifests: Arc<dyn ManifestStore>,
 }
@@ -126,12 +127,14 @@ impl PoolColdVectorTier {
         scheme.validate()?;
         let sealer = Arc::new(SegmentSealer::new(args.store.clone(), args.scratch_root)?);
         let reader = ErasureReader::new(args.store, args.stores.clone());
+        let cluster_map = ClusterMap::build(1, args.targets.clone(), BTreeMap::new()).ok();
         Ok(Self {
             sealer,
             reader,
             group: args.group,
             scheme,
             targets: args.targets,
+            cluster_map,
             stores: args.stores,
             manifests: args.manifests,
         })
@@ -174,7 +177,8 @@ impl ColdVectorTierPort for PoolColdVectorTier {
                 exclude_replicas: &BTreeSet::new(),
                 stores: &self.stores,
                 manifests: self.manifests.as_ref(),
-            },
+            }
+            .with_cluster_map(self.cluster_map.as_ref()),
         )
     }
 
