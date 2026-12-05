@@ -43,7 +43,7 @@ pub struct WriteTransaction<'db> {
 }
 
 pub(crate) enum WriterBackend<'db> {
-    Overlay(OverlayWriter),
+    Overlay(OverlayWriter<'db>),
     Native(volume::Transaction<'db>),
 }
 
@@ -188,8 +188,9 @@ impl Database {
             .write_lock
             .lock()
             .map_err(|_| Error::Conflict("native database write lock poisoned".into()))?;
+        let overlay_guard = self.store.begin_overlay_write_wait(NATIVE_WRITE_WAIT)?;
         let snapshot = self.store.snapshot()?;
-        let overlay = OverlayWriter::new(self.store.clone(), snapshot);
+        let overlay = OverlayWriter::new(&self.store, snapshot, overlay_guard);
         Ok(WriteTransaction {
             writer: Box::new(RawWriter::new(
                 WriterBackend::Overlay(overlay),

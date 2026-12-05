@@ -5,6 +5,7 @@ use std::{collections::BTreeMap, ops::Bound, sync::Arc, time::Duration};
 use volume::{
     KvOp, Snapshot, Store, Value,
     budget::{MemoryLease, WriteCost},
+    transaction::OverlayWriteGuard,
     tree,
 };
 
@@ -41,10 +42,10 @@ impl ScanBatch {
     }
 }
 
-/// Bounded local write overlay committed atomically via `Store::commit_kv_ops`.
-pub(crate) struct OverlayWriter {
-    store: Arc<Store>,
+/// Bounded local write overlay committed atomically via `OverlayWriteGuard::commit_kv_ops`.
+pub(crate) struct OverlayWriter<'db> {
     snapshot: Snapshot,
+    overlay_guard: OverlayWriteGuard<'db>,
     staged: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     operations: usize,
     logical_bytes: usize,
@@ -53,14 +54,14 @@ pub(crate) struct OverlayWriter {
     failed: bool,
 }
 
-impl OverlayWriter {
-    pub fn new(store: Arc<Store>, snapshot: Snapshot) -> Self {
+impl<'db> OverlayWriter<'db> {
+    pub fn new(store: &Store, snapshot: Snapshot, overlay_guard: OverlayWriteGuard<'db>) -> Self {
         let limits = store.limits();
         let write_limit = limits.write_limit();
         let max_result_bytes = limits.max_result_bytes;
         Self {
-            store,
             snapshot,
+            overlay_guard,
             staged: BTreeMap::new(),
             operations: 0,
             logical_bytes: 0,
@@ -143,12 +144,12 @@ impl OverlayWriter {
         })
     }
 
-    /// Commit staged KV mutations atomically via `Store::commit_kv_ops`.
+    /// Commit staged KV mutations atomically via `OverlayWriteGuard::commit_kv_ops`.
     /// Returns `Ok(true)` if at least one mutation was committed.
     pub fn commit(self) -> Result<bool> {
         let Self {
-            store,
             snapshot,
+            overlay_guard,
             staged,
             failed,
             ..
@@ -168,7 +169,7 @@ impl OverlayWriter {
                 None => KvOp::Delete(key.as_slice()),
             })
             .collect();
-        store.commit_kv_ops(&ops, COMMIT_TIMEOUT)?;
+        overlay_guard.commit_kv_ops(&ops, COMMIT_TIMEOUT)?;
         Ok(true)
     }
 

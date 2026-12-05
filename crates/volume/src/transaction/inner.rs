@@ -125,6 +125,9 @@ pub(crate) struct Admission {
     pub(super) last_capacity_sweep: Option<u64>,
     pub writers: usize,
     pub overlay_writers: usize,
+    pub exclusive_cow_writer: bool,
+    pub cow_waiters: usize,
+    pub overlay_waiters: usize,
     pub journal_appends: usize,
     pub(super) journal_slots: Option<usize>,
     read_views: Arc<ReadViewRegistry>,
@@ -141,6 +144,9 @@ impl Admission {
             last_capacity_sweep: None,
             writers: 0,
             overlay_writers: 0,
+            exclusive_cow_writer: false,
+            cow_waiters: 0,
+            overlay_waiters: 0,
             journal_appends: 0,
             journal_slots: None,
             read_views,
@@ -182,7 +188,10 @@ impl Admission {
             && self.overlay_writers == 0
             && self.journal_appends == 0
             && self.waiters == 0
+            && self.cow_waiters == 0
+            && self.overlay_waiters == 0
             && self.journal_waiters == 0
+            && !self.exclusive_cow_writer
     }
 
     pub(super) fn is_idle(&self) -> bool {
@@ -198,6 +207,32 @@ pub(crate) enum Kind {
     Collection,
 }
 
+/// RAII session guard for shared WAL overlay writers, mutually exclusive with external CoW
+/// `volume::Transaction` writers (`begin_write` / `begin_write_wait`).
+pub struct OverlayWriteGuard<'a> {
+    pub(super) store: &'a super::Store,
+    pub(super) active: bool,
+}
+
+impl Drop for OverlayWriteGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let inner = &self.store.inner;
+        if let Ok(mut admission) = inner.lock_admission() {
+            admission.overlay_writers -= 1;
+            if admission.overlay_writers == 0
+                && (admission.draining || admission.cow_waiters != 0 || admission.waiters != 0)
+            {
+                inner.changed.notify_all();
+            }
+        } else {
+            inner.changed.notify_all();
+        }
+    }
+}
+
 pub(crate) struct Permit {
     // Return the local slot before waking the next user of the node slot.
     pub(super) _local: AdmissionLease,
@@ -210,10 +245,54 @@ impl Permit {
             _local: AdmissionLease {
                 inner,
                 kind,
+                exclusive_cow_writer: false,
+                noop: false,
                 view_pin: None,
                 writer: matches!(kind, Kind::Writer)
                     .then(queue::probe::WriterProbe::admitted)
                     .flatten(),
+            },
+            shared: None,
+        }
+    }
+
+    pub(super) fn new_cow_writer(inner: Arc<Inner>) -> Self {
+        Self {
+            _local: AdmissionLease {
+                inner,
+                kind: Kind::Writer,
+                exclusive_cow_writer: true,
+                noop: false,
+                view_pin: None,
+                writer: queue::probe::WriterProbe::admitted(),
+            },
+            shared: None,
+        }
+    }
+
+    pub(super) fn new_flush_writer(inner: Arc<Inner>) -> Self {
+        Self {
+            _local: AdmissionLease {
+                inner,
+                kind: Kind::Writer,
+                exclusive_cow_writer: false,
+                noop: false,
+                view_pin: None,
+                writer: None,
+            },
+            shared: None,
+        }
+    }
+
+    pub(super) fn noop(inner: Arc<Inner>) -> Self {
+        Self {
+            _local: AdmissionLease {
+                inner,
+                kind: Kind::Writer,
+                exclusive_cow_writer: false,
+                noop: true,
+                view_pin: None,
+                writer: None,
             },
             shared: None,
         }
@@ -224,6 +303,8 @@ impl Permit {
             _local: AdmissionLease {
                 inner,
                 kind: Kind::View,
+                exclusive_cow_writer: false,
+                noop: false,
                 view_pin: Some(pin),
                 writer: None,
             },
@@ -235,12 +316,17 @@ impl Permit {
 pub(super) struct AdmissionLease {
     inner: Arc<Inner>,
     kind: Kind,
+    exclusive_cow_writer: bool,
+    noop: bool,
     view_pin: Option<PinHandle>,
     pub(super) writer: Option<Box<queue::probe::WriterProbe>>,
 }
 
 impl Drop for AdmissionLease {
     fn drop(&mut self) {
+        if self.noop {
+            return;
+        }
         if matches!(self.kind, Kind::View) {
             if let Some(pin) = self.view_pin.take()
                 && self.inner.reads.views.release_view(&pin)
@@ -261,7 +347,12 @@ impl Drop for AdmissionLease {
             return;
         };
         match self.kind {
-            Kind::Writer => admission.writers -= 1,
+            Kind::Writer => {
+                admission.writers -= 1;
+                if self.exclusive_cow_writer {
+                    admission.exclusive_cow_writer = false;
+                }
+            }
             Kind::Journal => admission.journal_appends -= 1,
             Kind::View => unreachable!("handled by lock-free ReadViewRegistry fast path"),
             Kind::Collection => admission.finish_collection(),
@@ -273,7 +364,10 @@ impl Drop for AdmissionLease {
         // Writers do not wait for views. Drain does, and registers under this same mutex.
         if admission.draining
             || matches!(self.kind, Kind::Collection)
-            || (matches!(self.kind, Kind::Writer) && admission.waiters != 0)
+            || (matches!(self.kind, Kind::Writer)
+                && (admission.waiters != 0
+                    || admission.cow_waiters != 0
+                    || admission.overlay_waiters != 0))
             || (matches!(self.kind, Kind::Journal)
                 && admission.journal_waiters != 0
                 && self.inner.journal.node_admission.get().is_none())

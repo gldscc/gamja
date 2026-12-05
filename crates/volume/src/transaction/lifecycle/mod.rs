@@ -263,8 +263,8 @@ impl Store {
     }
     /// Publish/flush the same root. This never reclaims pages or authorizes device changes.
     pub fn checkpoint(&self) -> Result<u64> {
-        self.flush_delta_overlay_if_pending(true)?;
-        let _permit = self.admit(Kind::Writer)?;
+        let _permit = self.admit_cow_writer()?;
+        self.flush_delta_overlay_under_writer(true)?;
         let mut group = self.inner.lock_group()?;
         let root = group.root();
         let result = group.commit(root);
