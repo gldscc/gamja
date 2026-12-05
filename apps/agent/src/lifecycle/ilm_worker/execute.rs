@@ -1,0 +1,141 @@
+#![forbid(unsafe_code)]
+//! ILM action execution (CAS expiration and cold-tier marker durability) for [`AgentIlmRuntime`].
+
+use super::{AgentIlmRuntime, COLD_MARKER_LEN, IlmTickReport, ilm_cold_marker_key};
+use crate::lifecycle::dataset::{LIFECYCLE_WRITE_WAIT, ResolvedDataset};
+use contracts::ops::IlmPolicy;
+use model::{DatasetId, Error, ObjectCondition, ObjectVersion, Result};
+use pool::quota_ilm::is_internal_system_key;
+use std::collections::BTreeMap;
+
+impl AgentIlmRuntime {
+    pub(super) fn execute_expirations(
+        &self,
+        policy: &IlmPolicy,
+        target: &ResolvedDataset,
+        actions: &[pool::IlmPlannedAction],
+        versions: &BTreeMap<String, ObjectVersion>,
+        report: &mut IlmTickReport,
+    ) {
+        for action in actions {
+            if is_internal_system_key(action.key.as_bytes()) {
+                report.skipped_internal += 1;
+                continue;
+            }
+            let Some(&version) = versions.get(&action.key) else {
+                continue;
+            };
+            match self.objects.delete_object(
+                target.dataset_id,
+                &action.key,
+                ObjectCondition::Version(version),
+            ) {
+                Ok(()) => {
+                    let _ = self.delete_cold_marker(target.dataset_id, &action.key);
+                    report.expired_objects += 1;
+                    report.expired_bytes = report.expired_bytes.saturating_add(action.size_bytes);
+                    model::log::info(
+                        "gamja-agent",
+                        "ilm object expired and deleted",
+                        &[
+                            model::log::Field::str("policy_id", &policy.policy_id),
+                            model::log::Field::str("rule_id", &action.rule_id),
+                            model::log::Field::str("dataset", &target.name),
+                            model::log::Field::u64("dataset_id", target.dataset_id.0),
+                            model::log::Field::str("key", &action.key),
+                            model::log::Field::u64("age_days", action.age_days),
+                            model::log::Field::u64("size_bytes", action.size_bytes),
+                        ],
+                    );
+                }
+                Err(Error::Conflict(_)) | Err(Error::NotFound) => {
+                    report.skipped_conflict += 1;
+                }
+                Err(err) => {
+                    model::log::warn(
+                        "gamja-agent",
+                        "ilm expire deletion skipped due to storage error",
+                        &[
+                            model::log::Field::str("policy_id", &policy.policy_id),
+                            model::log::Field::str("key", &action.key),
+                            model::log::Field::display("error", &err),
+                        ],
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) fn execute_transitions(
+        &self,
+        policy: &IlmPolicy,
+        target: &ResolvedDataset,
+        actions: &[pool::IlmPlannedAction],
+        versions: &BTreeMap<String, ObjectVersion>,
+        now_ms: u64,
+        report: &mut IlmTickReport,
+    ) {
+        for action in actions {
+            if is_internal_system_key(action.key.as_bytes()) {
+                report.skipped_internal += 1;
+                continue;
+            }
+            let Some(&version) = versions.get(&action.key) else {
+                continue;
+            };
+            match self.write_cold_marker(target.dataset_id, &action.key, version, now_ms) {
+                Ok(()) => {
+                    report.transitioned_objects += 1;
+                    report.transitioned_bytes =
+                        report.transitioned_bytes.saturating_add(action.size_bytes);
+                    model::log::info(
+                        "gamja-agent",
+                        "ilm object transitioned to cold storage class",
+                        &[
+                            model::log::Field::str("policy_id", &policy.policy_id),
+                            model::log::Field::str("rule_id", &action.rule_id),
+                            model::log::Field::str("dataset", &target.name),
+                            model::log::Field::u64("dataset_id", target.dataset_id.0),
+                            model::log::Field::str("key", &action.key),
+                            model::log::Field::u64("age_days", action.age_days),
+                            model::log::Field::u64("size_bytes", action.size_bytes),
+                        ],
+                    );
+                }
+                Err(err) => {
+                    model::log::warn(
+                        "gamja-agent",
+                        "ilm cold-tier transition marker write skipped",
+                        &[
+                            model::log::Field::str("policy_id", &policy.policy_id),
+                            model::log::Field::str("key", &action.key),
+                            model::log::Field::display("error", &err),
+                        ],
+                    );
+                }
+            }
+        }
+    }
+
+    fn write_cold_marker(
+        &self,
+        dataset: DatasetId,
+        key: &str,
+        version: ObjectVersion,
+        now_ms: u64,
+    ) -> Result<()> {
+        let marker_key = ilm_cold_marker_key(dataset, key);
+        let mut payload = [0u8; COLD_MARKER_LEN];
+        payload[..32].copy_from_slice(&version.0);
+        payload[32..40].copy_from_slice(&now_ms.to_be_bytes());
+        self.storage.write_tx_wait(LIFECYCLE_WRITE_WAIT, &mut |tx| {
+            tx.put(&marker_key, &payload)
+        })
+    }
+
+    fn delete_cold_marker(&self, dataset: DatasetId, key: &str) -> Result<()> {
+        let marker_key = ilm_cold_marker_key(dataset, key);
+        self.storage
+            .write_tx_wait(LIFECYCLE_WRITE_WAIT, &mut |tx| tx.delete(&marker_key))
+    }
+}

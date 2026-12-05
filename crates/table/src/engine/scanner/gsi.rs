@@ -1,0 +1,180 @@
+#![forbid(unsafe_code)]
+//! Secondary index (`LSI` and `GSI`) cursor start resolution and snapshot query execution.
+
+use super::{PageCollector, PreparedQuery, gsi_sk_bounds, lsi_sk_bounds};
+use crate::{
+    engine::{
+        projection::{
+            resolve_gsi_item_from_snap, resolve_lsi_item_from_snap, validate_key_against_schema,
+        },
+        store_io::scan_snapshot_range,
+    },
+    keys,
+};
+use contracts::table::{
+    GlobalSecondaryIndex, KeyScalar, LocalSecondaryIndex, QueryReq, QueryResp, TableKey,
+};
+use model::{Error, Result};
+use volume::Snapshot;
+
+fn secondary_sk_start_after(
+    prefix: &[u8],
+    sk: &KeyScalar,
+    scan_index_forward: bool,
+) -> Result<Option<Vec<u8>>> {
+    let mut key_prefix = prefix.to_vec();
+    key_prefix.extend_from_slice(&sk.encode_order_key()?);
+    key_prefix.push(b'/');
+    if scan_index_forward {
+        Ok(keys::prefix_end(&key_prefix).map(|_| {
+            key_prefix.extend_from_slice(&[0xFF; 8]);
+            key_prefix
+        }))
+    } else {
+        Ok(Some(key_prefix))
+    }
+}
+
+pub(crate) fn lsi_query_start_after(
+    prefix: &[u8],
+    lsi: &LocalSecondaryIndex,
+    pk: &KeyScalar,
+    exclusive_start_key: Option<&TableKey>,
+    scan_index_forward: bool,
+) -> Result<Option<Vec<u8>>> {
+    let Some(k) = exclusive_start_key else {
+        return Ok(None);
+    };
+    if &k.pk != pk {
+        return Err(Error::InvalidArgument(
+            "exclusive_start_key partition key mismatches KeyCondition".into(),
+        ));
+    }
+    let lsi_sk = k.sk.as_ref().ok_or(Error::InvalidArgument(
+        "exclusive_start_key on LSI query must include sort key".into(),
+    ))?;
+    if lsi_sk.kind() != lsi.sort_key.kind {
+        return Err(Error::InvalidArgument(
+            "exclusive_start_key sort key type mismatches LSI sort key".into(),
+        ));
+    }
+    secondary_sk_start_after(prefix, lsi_sk, scan_index_forward)
+}
+
+pub(crate) fn gsi_query_start_after(
+    prefix: &[u8],
+    gsi: &GlobalSecondaryIndex,
+    pk: &KeyScalar,
+    exclusive_start_key: Option<&TableKey>,
+    scan_index_forward: bool,
+) -> Result<Option<Vec<u8>>> {
+    let Some(k) = exclusive_start_key else {
+        return Ok(None);
+    };
+    validate_key_against_schema(k, &gsi.key_schema)?;
+    if &k.pk != pk {
+        return Err(Error::InvalidArgument(
+            "exclusive_start_key partition key mismatches KeyCondition".into(),
+        ));
+    }
+    match &k.sk {
+        Some(gsi_sk) => secondary_sk_start_after(prefix, gsi_sk, scan_index_forward),
+        None => Ok(None),
+    }
+}
+
+pub(super) fn execute_lsi_query(
+    snap: &Snapshot,
+    req: &QueryReq,
+    prepared: &PreparedQuery<'_>,
+    lsi: &LocalSecondaryIndex,
+) -> Result<QueryResp> {
+    let lsi_id = keys::deterministic_index_id(&lsi.name);
+    let prefix = keys::lsi_pk_prefix(req.table_id, lsi_id, &prepared.parsed.pk)?;
+    let (range_start, range_end) = lsi_sk_bounds(&prefix, prepared.parsed.sk.as_ref())?;
+    let start_after = lsi_query_start_after(
+        &prefix,
+        lsi,
+        &prepared.parsed.pk,
+        req.exclusive_start_key.as_ref(),
+        req.scan_index_forward,
+    )?;
+    let mut page = PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
+
+    scan_snapshot_range(
+        snap,
+        &range_start,
+        range_end.as_deref(),
+        start_after.as_deref(),
+        req.scan_index_forward,
+        |k, v| {
+            if !page.has_budget() {
+                return Ok(false);
+            }
+            let (row_pk, lsi_sk, base_sk) = keys::decode_lsi_key(req.table_id, lsi_id, k)?;
+            let base_key = TableKey {
+                pk: row_pk.clone(),
+                sk: Some(base_sk),
+            };
+            let Some(item) = resolve_lsi_item_from_snap(snap, prepared.schema.id, &base_key, v)?
+            else {
+                return Ok(true);
+            };
+            page.accept(
+                TableKey {
+                    pk: row_pk,
+                    sk: Some(lsi_sk),
+                },
+                item,
+            )
+        },
+    )?;
+
+    Ok(page.into_query_resp())
+}
+
+pub(super) fn execute_gsi_query(
+    snap: &Snapshot,
+    req: &QueryReq,
+    prepared: &PreparedQuery<'_>,
+    gsi: &GlobalSecondaryIndex,
+) -> Result<QueryResp> {
+    let gsi_id = keys::deterministic_index_id(&gsi.name);
+    let prefix = keys::gsi_pk_prefix(req.table_id, gsi_id, &prepared.parsed.pk)?;
+    let (range_start, range_end) = gsi_sk_bounds(&prefix, prepared.parsed.sk.as_ref())?;
+    let start_after = gsi_query_start_after(
+        &prefix,
+        gsi,
+        &prepared.parsed.pk,
+        req.exclusive_start_key.as_ref(),
+        req.scan_index_forward,
+    )?;
+    let mut page = PageCollector::new(req.limit, prepared.filter.as_ref(), prepared.proj.as_ref());
+
+    scan_snapshot_range(
+        snap,
+        &range_start,
+        range_end.as_deref(),
+        start_after.as_deref(),
+        req.scan_index_forward,
+        |k, v| {
+            if !page.has_budget() {
+                return Ok(false);
+            }
+            let (gsi_pk, gsi_sk, base_key) = keys::decode_gsi_key(req.table_id, gsi_id, k)?;
+            let Some(item) = resolve_gsi_item_from_snap(snap, &prepared.schema, gsi, &base_key, v)?
+            else {
+                return Ok(true);
+            };
+            page.accept(
+                TableKey {
+                    pk: gsi_pk,
+                    sk: gsi_sk,
+                },
+                item,
+            )
+        },
+    )?;
+
+    Ok(page.into_query_resp())
+}
