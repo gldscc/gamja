@@ -469,6 +469,36 @@
   background: var(--editorial-ink-2);
 }
 
+/*
+ * Sign-in backdrop: a faint dot grid that fades out from the centre, plus a soft top light,
+ * so the card has depth without competing with it.
+ */
+.login-backdrop {
+  position: relative;
+  isolation: isolate;
+  background-color: var(--color-canvas);
+}
+.login-backdrop::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background-image: radial-gradient(var(--color-line-strong) 0.8px, transparent 0.8px);
+  background-size: 18px 18px;
+  mask-image: radial-gradient(ellipse 60% 55% at 50% 42%, #000 20%, transparent 75%);
+}
+.login-backdrop::after {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  height: 50vh;
+  z-index: -1;
+  background: radial-gradient(ellipse 50% 100% at 50% 0%, var(--color-surface), transparent);
+}
+.login-enter {
+  animation: rise-in 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
