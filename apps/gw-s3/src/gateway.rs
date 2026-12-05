@@ -120,6 +120,8 @@ async fn build_identity_authority(
     Ok(Some(auth::Authority::new(identity_state, auth_cfg).await?))
 }
 
+const COMPONENT: &str = "gamja-gw-s3";
+const SECURITY_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_GATEWAY_BUFFER_RESERVE_BYTES: usize = 64 * 1024 * 1024;
 
 struct GatewayMemoryCharge {
@@ -224,33 +226,6 @@ async fn build_s3_config(
     Ok(s3_cfg)
 }
 
-fn spawn_quarantine_sync_task(
-    pool: transport::AgentPool,
-    quarantine: Arc<contracts::QuarantineSet>,
-    authority: Option<Arc<auth::Authority>>,
-    mut stopping: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            let p = pool.clone();
-            let q = Arc::clone(&quarantine);
-            let a = authority.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = sync_gateway_quarantine(&p, &q, a.as_deref());
-            })
-            .await;
-            tokio::select! {
-                _ = stopping.changed() => {
-                    if *stopping.borrow() {
-                        break;
-                    }
-                }
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-            }
-        }
-    })
-}
-
 fn spawn_s3_listener_task(
     gateway: s3::Gateway,
     listener: TcpListener,
@@ -297,11 +272,15 @@ impl S3GatewayNode {
 
         let (stop, stopping) = watch::channel(false);
         let (exited_tx, exited) = oneshot::channel();
-        let sync_task = spawn_quarantine_sync_task(
-            pool.clone(),
-            Arc::clone(&pipeline.quarantine),
-            authority.clone(),
+        let sync_pool = pool.clone();
+        let sync_quarantine = Arc::clone(&pipeline.quarantine);
+        let sync_authority = authority.clone();
+        let sync_task = gateway_kit::runtime::spawn_periodic_blocking_task(
+            COMPONENT,
+            "security-sync",
+            SECURITY_SYNC_INTERVAL,
             stop.subscribe(),
+            move || sync_gateway_security(&sync_pool, &sync_quarantine, sync_authority.as_deref()),
         );
         let task = spawn_s3_listener_task(gateway.clone(), listener, stopping, exited_tx);
 
@@ -427,8 +406,13 @@ impl S3GatewayNode {
             metrics.set_ready(false);
         }
         let _ = self.stop.send(true);
-        if let Some(mut sync_task) = self.sync_task.take() {
-            let _ = tokio::time::timeout(remaining_drain(deadline), &mut sync_task).await;
+        if let Some(mut sync_task) = self.sync_task.take()
+            && tokio::time::timeout(remaining_drain(deadline), &mut sync_task)
+                .await
+                .is_err()
+        {
+            sync_task.abort();
+            let _ = sync_task.await;
         }
 
         if let Some(mut task) = self.task.take() {
@@ -462,6 +446,16 @@ impl S3GatewayNode {
         shutdown_runtime_async(self.bootstrap.take(), self.metrics.take(), &mut failure).await;
         failure.map_or(Ok(()), Err)
     }
+}
+
+fn sync_gateway_security(
+    pool: &transport::AgentPool,
+    quarantine: &contracts::QuarantineSet,
+    authority: Option<&auth::Authority>,
+) -> Result<()> {
+    let quarantine_res = sync_gateway_quarantine(pool, quarantine, authority);
+    let revocation_res = authority.map_or(Ok(()), |auth| auth.sync_revocation_epoch().map(|_| ()));
+    quarantine_res.and(revocation_res)
 }
 
 fn sync_gateway_quarantine(

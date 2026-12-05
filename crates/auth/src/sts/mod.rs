@@ -337,7 +337,7 @@ impl Authority {
             value: Some(records::encode(&issued)?),
         }])
         .await?;
-        self.sts_cache.invalidate_access(access);
+        self.bump_revocation_epoch_for_access(access).await?;
         Ok(())
     }
 }

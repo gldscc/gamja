@@ -12,6 +12,7 @@ pub mod oidc;
 pub mod policy;
 pub mod rbac;
 mod records;
+pub mod revocation;
 pub mod saml;
 pub mod scim;
 pub mod service_account;
@@ -35,6 +36,7 @@ pub use file_settings::{
 };
 pub use oidc::{OidcConfig, WorkloadOidcConfig};
 pub use policy::Mapping;
+pub use revocation::AUTH_REVOCATION_EPOCH_KEY;
 pub use saml::{SamlConfig, SamlCore};
 pub use scim::ScimConfig;
 pub use session::{ConsoleSession, LoginStart};

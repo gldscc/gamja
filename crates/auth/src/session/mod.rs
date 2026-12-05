@@ -98,12 +98,16 @@ impl Authority {
                 value: Some(records::encode(&mapping)?),
             }])
             .await?;
-            self.sts_cache.invalidate_role(&role_arn);
+            self.bump_revocation_epoch_for_role(&role_arn).await?;
             return Ok(());
         }
         self.create_counted(Kind::Mapping, key, &mapping, 64)
             .await?;
-        self.sts_cache.invalidate_role(&role_arn);
+        if initial {
+            self.sts_cache.invalidate_role(&role_arn);
+        } else {
+            self.bump_revocation_epoch_for_role(&role_arn).await?;
+        }
         Ok(())
     }
     pub async fn upsert_mapping(&self, cookie: &str, csrf: &str, mapping: Mapping) -> Result<()> {
@@ -138,6 +142,7 @@ impl Authority {
         }])
         .await?;
         self.rbac_runtime.store(Some(policy));
+        self.bump_revocation_epoch_async().await?;
         Ok(revision)
     }
     pub(crate) async fn create_session(&self, principal: Principal) -> Result<ConsoleSession> {
@@ -214,7 +219,9 @@ impl Authority {
         ) {
             return Err(Error::Unauthorized);
         }
-        self.delete_counted(Kind::Session, &key, &raw).await
+        self.delete_counted(Kind::Session, &key, &raw).await?;
+        self.bump_revocation_epoch_async().await?;
+        Ok(())
     }
     pub async fn oidc_start(&self) -> Result<LoginStart> {
         let _permit = self.enter()?;

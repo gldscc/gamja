@@ -126,7 +126,9 @@ impl Authority {
             condition: StateCondition::Revision(ChunkId::from_bytes(&raw)),
             value: Some(records::encode(&admin)?),
         }])
-        .await
+        .await?;
+        self.bump_revocation_epoch_async().await?;
+        Ok(())
     }
 }
 fn guard(hash: &str) -> Result<()> {

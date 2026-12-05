@@ -323,7 +323,7 @@ impl Authority {
             value: Some(records::encode(&record)?),
         }])
         .await?;
-        self.sts_cache.invalidate_access(access_key);
+        self.bump_revocation_epoch_for_access(access_key).await?;
         Ok(record.to_summary())
     }
 
@@ -358,7 +358,7 @@ impl Authority {
             }])
             .await?;
         }
-        self.sts_cache.invalidate_access(access_key);
+        self.bump_revocation_epoch_for_access(access_key).await?;
         Ok(())
     }
 
