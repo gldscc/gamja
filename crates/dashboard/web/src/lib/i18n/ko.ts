@@ -1231,6 +1231,8 @@ export const ko = {
   'audit.col_outcome': '결과',
   'audit.col_entry_hash': '항목 해시',
   'audit.pagination': '감사 로그 페이지 이동',
+  'login.brand_headline': '모든 워크로드를 위한 하나의 스토리지.',
+  'login.brand_body': '오브젝트, 파일, 테이블, 벡터를 복제되고 검증 가능한 하나의 클러스터에서 다룹니다.',
   'op.cancel': '취소',
   'op.type_target': '확인을 위해 대상 ID를 입력하세요',
   'op.token_ttl': '확인 토큰 유효시간',

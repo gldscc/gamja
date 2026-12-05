@@ -470,33 +470,110 @@
 }
 
 /*
- * Sign-in backdrop: a faint dot grid that fades out from the centre, plus a soft top light,
- * so the card has depth without competing with it.
+ * Sign-in page. Kept in the components layer so per-element `[animation-delay:…]` utilities
+ * can stagger the shared enter animation. Loops are slow and small; reduced motion stops them.
  */
-.login-backdrop {
-  position: relative;
-  isolation: isolate;
-  background-color: var(--color-canvas);
+@keyframes brand-float {
+  0%,
+  100% {
+    transform: translateY(0) rotate(-3deg);
+  }
+  50% {
+    transform: translateY(-12px) rotate(3deg);
+  }
 }
-.login-backdrop::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: -1;
-  background-image: radial-gradient(var(--color-line-strong) 0.8px, transparent 0.8px);
-  background-size: 18px 18px;
-  mask-image: radial-gradient(ellipse 60% 55% at 50% 42%, #000 20%, transparent 75%);
+
+@keyframes brand-pop {
+  from {
+    opacity: 0;
+    transform: translateY(24px) scale(0.86) rotate(-8deg);
+  }
+  60% {
+    opacity: 1;
+    transform: translateY(-4px) scale(1.02) rotate(1deg);
+  }
 }
-.login-backdrop::after {
-  content: '';
-  position: absolute;
-  inset: 0 0 auto;
-  height: 50vh;
-  z-index: -1;
-  background: radial-gradient(ellipse 50% 100% at 50% 0%, var(--color-surface), transparent);
+
+@keyframes brand-ripple {
+  from {
+    opacity: 0;
+    transform: scale(0.55);
+  }
+  20% {
+    opacity: 0.55;
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.55);
+  }
 }
-.login-enter {
-  animation: rise-in 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+
+@keyframes brand-eye {
+  0%,
+  100% {
+    opacity: 0;
+  }
+  8%,
+  22% {
+    opacity: 1;
+  }
+  36% {
+    opacity: 0;
+  }
+}
+
+@layer components {
+  .login-backdrop {
+    position: relative;
+    isolation: isolate;
+    background-color: var(--color-canvas);
+  }
+  .login-backdrop::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background-image: radial-gradient(var(--color-line-strong) 0.8px, transparent 0.8px);
+    background-size: 18px 18px;
+    mask-image: radial-gradient(ellipse 60% 55% at 50% 42%, #000 20%, transparent 75%);
+  }
+  .login-enter {
+    animation: rise-in 520ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+
+  .login-brand {
+    isolation: isolate;
+  }
+  .login-brand::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background-image: radial-gradient(var(--color-rail-border) 1px, transparent 1px);
+    background-size: 22px 22px;
+    mask-image: radial-gradient(ellipse 70% 60% at 50% 45%, #000 10%, transparent 80%);
+  }
+  .login-brand::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background: radial-gradient(circle at 50% 45%, var(--color-rail-hover), transparent 45%);
+  }
+  .brand-pop {
+    animation: brand-pop 900ms cubic-bezier(0.22, 1, 0.36, 1) 120ms both;
+  }
+  .brand-float {
+    animation: brand-float 7s ease-in-out 1s infinite;
+  }
+  .brand-ripple {
+    opacity: 0;
+    animation: brand-ripple 4.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  }
+  .brand-eye {
+    opacity: 0;
+    animation: brand-eye 4.8s ease-in-out infinite;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -1229,6 +1229,8 @@ export const en = {
   'audit.col_outcome': 'Outcome',
   'audit.col_entry_hash': 'Entry Hash',
   'audit.pagination': 'Audit log pagination',
+  'login.brand_headline': 'One storage fabric for every workload.',
+  'login.brand_body': 'Objects, files, tables, and vectors on one replicated, verifiable cluster.',
   'op.cancel': 'Cancel',
   'op.type_target': 'Type target ID to confirm',
   'op.token_ttl': 'Confirmation token TTL',
