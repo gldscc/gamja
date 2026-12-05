@@ -42,6 +42,11 @@ impl AgentClient {
         })
     }
 
+    /// Returns `true` when `self` and `other` share the same underlying keep-alive transport.
+    pub fn shares_connection(&self, other: &Self) -> bool {
+        self.connection.shares_transport(&other.connection)
+    }
+
     #[cfg(test)]
     pub(crate) fn rpc(&self) -> &crate::rpc::RpcClient {
         self.connection.rpc()

@@ -12,6 +12,7 @@
 
 mod cache;
 mod clients;
+mod direct;
 #[cfg(test)]
 mod tests;
 
@@ -36,6 +37,7 @@ pub use super::pool_wrappers::{
     PooledStateClient,
 };
 pub(super) use cache::{CachedClient, resolve_cached};
+pub use direct::DirectPeerPool;
 
 /// Discovered or statically pinned `gamja-agent:7000` endpoint descriptor.
 #[derive(Clone, Debug, PartialEq, Eq)]

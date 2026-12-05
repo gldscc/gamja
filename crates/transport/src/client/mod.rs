@@ -19,8 +19,8 @@ pub use files::FilesClient;
 pub use metadata::MetadataClient;
 pub use objects::{CloneCapabilities, ObjectClient};
 pub use pool::{
-    AgentEndpoint, AgentPool, AgentPoolConfig, PooledAgentClient, PooledCatalogClient,
-    PooledFilesClient, PooledObjectClient, PooledStateClient,
+    AgentEndpoint, AgentPool, AgentPoolConfig, DirectPeerPool, PooledAgentClient,
+    PooledCatalogClient, PooledFilesClient, PooledObjectClient, PooledStateClient,
 };
 pub use state::StateClient;
 pub use table::TableClient;
@@ -174,6 +174,10 @@ impl Connection {
             state_namespace: None,
             files_dataset: None,
         })
+    }
+
+    pub(crate) fn shares_transport(&self, other: &Self) -> bool {
+        self.rpc.shares_transport(&other.rpc)
     }
 
     #[cfg(test)]

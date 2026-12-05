@@ -18,6 +18,7 @@ use crate::{
     planes::{EphemeralControlPlane, EphemeralRuntime, SelfReplicaView},
     store::ControllerStore,
 };
+use arc_swap::{ArcSwap, Guard};
 use contracts::{
     controller::{ControllerPeerStatus, LeaderRedirect},
     replication::{AuthorityTerm, ReplicaId},
@@ -33,6 +34,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::watch;
+use transport::DirectPeerPool;
 use types::{ConsensusState, ProposeQueue, random_election_timeout};
 use zeroize::Zeroizing;
 
@@ -46,7 +48,8 @@ pub struct ConsensusEngine {
     pub(in crate::consensus) advertise_addr: Arc<str>,
     pub(in crate::consensus) peers: Arc<[Arc<ControllerPeerConfig>]>,
     pub(in crate::consensus) store: Arc<ControllerStore>,
-    pub(in crate::consensus) tls: Arc<ControllerTlsMaterial>,
+    pub(in crate::consensus) tls: Arc<ArcSwap<ControllerTlsMaterial>>,
+    pub(in crate::consensus) peer_pool: DirectPeerPool,
     pub(in crate::consensus) dispatcher: PeerRpcDispatcher,
     pub(in crate::consensus) state: Mutex<ConsensusState>,
     pub(in crate::consensus) propose_lock: Mutex<()>,
@@ -83,11 +86,11 @@ impl ConsensusEngine {
         cert_pem: Vec<u8>,
         key_pem: Zeroizing<Vec<u8>>,
     ) -> Result<Arc<Self>> {
-        let tls = Arc::new(ControllerTlsMaterial {
+        let tls = Arc::new(ArcSwap::from_pointee(ControllerTlsMaterial {
             ca_pem,
             cert_pem,
             key_pem,
-        });
+        }));
         let transport: Arc<dyn PeerRpcTransport> =
             Arc::new(TlsPeerTransport::new(Arc::clone(&tls)));
         Self::build(config, store, ephemeral, tls, transport)
@@ -105,11 +108,11 @@ impl ConsensusEngine {
             &config.peers,
             &store,
         )?);
-        let tls = Arc::new(ControllerTlsMaterial {
+        let tls = Arc::new(ArcSwap::from_pointee(ControllerTlsMaterial {
             ca_pem: Vec::new(),
             cert_pem: Vec::new(),
             key_pem: Zeroizing::new(Vec::new()),
-        });
+        }));
         Self::build(config, store, ephemeral, tls, transport)
     }
 
@@ -117,9 +120,17 @@ impl ConsensusEngine {
         config: ControllerConfig,
         store: Arc<ControllerStore>,
         ephemeral: Arc<dyn EphemeralControlPlane>,
-        tls: Arc<ControllerTlsMaterial>,
+        tls: Arc<ArcSwap<ControllerTlsMaterial>>,
         transport: Arc<dyn PeerRpcTransport>,
     ) -> Result<Arc<Self>> {
+        let peer_pool = {
+            let mat = tls.load();
+            if mat.ca_pem.is_empty() && mat.cert_pem.is_empty() && mat.key_pem.is_empty() {
+                DirectPeerPool::new_plaintext()
+            } else {
+                DirectPeerPool::new_mtls(&mat.ca_pem, &mat.cert_pem, &mat.key_pem)?
+            }
+        };
         let mut meta = store.raft_meta();
         let now = Instant::now();
         let is_single = config.peers.is_empty();
@@ -155,6 +166,7 @@ impl ConsensusEngine {
             peers,
             store,
             tls,
+            peer_pool,
             dispatcher,
             state: Mutex::new(ConsensusState {
                 role: initial_role,
@@ -227,8 +239,29 @@ impl ConsensusEngine {
         &self.ephemeral
     }
 
-    pub(crate) fn tls(&self) -> &ControllerTlsMaterial {
-        &self.tls
+    pub(crate) fn tls(&self) -> Guard<Arc<ControllerTlsMaterial>> {
+        self.tls.load()
+    }
+
+    /// Access the bounded outbound direct-peer client pool (`AgentClient` / `StateClient`).
+    pub fn peer_pool(&self) -> &DirectPeerPool {
+        &self.peer_pool
+    }
+
+    /// Atomically reload controller mTLS credentials and invalidate stale cached peer clients.
+    pub fn reload_tls(
+        &self,
+        ca_pem: Vec<u8>,
+        cert_pem: Vec<u8>,
+        key_pem: Zeroizing<Vec<u8>>,
+    ) -> Result<()> {
+        self.peer_pool.reload_mtls(&ca_pem, &cert_pem, &key_pem)?;
+        self.tls.store(Arc::new(ControllerTlsMaterial {
+            ca_pem,
+            cert_pem,
+            key_pem,
+        }));
+        Ok(())
     }
 
     pub fn subscribe_revision(&self) -> watch::Receiver<u64> {

@@ -20,9 +20,10 @@ pub use bootstrap::{
 };
 pub use client::{
     AgentClient, AgentEndpoint, AgentPool, AgentPoolConfig, BlobClient, BlockAdminClient,
-    BlockClient, CatalogClient, ClientConfig, CloneCapabilities, DirectoryFetcher, FilesClient,
-    MetadataClient, ObjectClient, PooledAgentClient, PooledCatalogClient, PooledFilesClient,
-    PooledObjectClient, PooledStateClient, PooledTableClient, StateClient, TableClient,
+    BlockClient, CatalogClient, ClientConfig, CloneCapabilities, DirectPeerPool, DirectoryFetcher,
+    FilesClient, MetadataClient, ObjectClient, PooledAgentClient, PooledCatalogClient,
+    PooledFilesClient, PooledObjectClient, PooledStateClient, PooledTableClient, StateClient,
+    TableClient,
 };
 pub use control::{
     ControllerClient, CreateTableReply, CreateTableRequest, DeleteTableReply, DeleteTableRequest,
