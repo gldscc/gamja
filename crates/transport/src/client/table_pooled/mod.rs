@@ -12,17 +12,17 @@ mod tests;
 
 pub use self::cache::{DEFAULT_LRU_CAP, DirectoryFetcher};
 
-use self::cache::{ClientCache, PartitionOwnerCache, ShardedBoundedLru};
+use self::cache::{ClientCache, TableDirectoryCache};
 use super::{AgentPool, TableClient};
 use crate::{
     bootstrap::agents_to_endpoints_with_groups,
-    control::{ControllerClient, DescribeTableRequest, TableDirectoryRequest},
+    control::{ControllerClient, DescribeTableReply, DescribeTableRequest, TableDirectoryRequest},
 };
 use contracts::{
     controller::DiscoverRequest,
     table::{
         Item, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionId, PartitionRange,
-        TableId, TableSchema, is_partition_moved_error,
+        TableId, TableName, TableSchema, is_partition_moved_error,
     },
 };
 use model::{Error, Result};
@@ -37,9 +37,7 @@ pub struct PooledTableClient {
     pool: AgentPool,
     controller: Option<ControllerClient>,
     directory_fetcher: Option<Arc<DirectoryFetcher>>,
-    directories: Arc<ShardedBoundedLru<Arc<PartitionDirectorySnapshot>>>,
-    schemas: Arc<ShardedBoundedLru<Arc<TableSchema>>>,
-    partition_owners: Arc<PartitionOwnerCache>,
+    cache: Arc<TableDirectoryCache>,
     clients: Arc<ClientCache>,
 }
 
@@ -58,18 +56,13 @@ impl PooledTableClient {
             pool,
             controller,
             directory_fetcher: None,
-            directories: Arc::new(ShardedBoundedLru::new(cap)),
-            schemas: Arc::new(ShardedBoundedLru::new(cap)),
-            partition_owners: Arc::new(PartitionOwnerCache::new(cap)),
+            cache: Arc::new(TableDirectoryCache::new(cap)),
             clients: Arc::new(ClientCache::new()),
         }
     }
 
     pub fn with_cache_capacity(mut self, lru_capacity: usize) -> Self {
-        let cap = lru_capacity.max(1);
-        self.directories = Arc::new(ShardedBoundedLru::new(cap));
-        self.schemas = Arc::new(ShardedBoundedLru::new(cap));
-        self.partition_owners = Arc::new(PartitionOwnerCache::new(cap));
+        self.cache = Arc::new(TableDirectoryCache::new(lru_capacity.max(1)));
         self
     }
 
@@ -84,46 +77,70 @@ impl PooledTableClient {
     }
 
     pub fn cache_capacity(&self) -> usize {
-        self.directories.capacity()
+        self.cache.capacity()
     }
 
     pub fn directory_cache_len(&self) -> usize {
-        self.directories.len()
+        self.cache.directory_len()
     }
 
     pub fn schema_cache_len(&self) -> usize {
-        self.schemas.len()
+        self.cache.schema_len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn schema_name_cache_len(&self) -> usize {
+        self.cache.schema_name_len()
     }
 
     pub fn cached_directory(&self, table_id: TableId) -> Option<Arc<PartitionDirectorySnapshot>> {
-        self.directories.get_cloned(table_id)
+        self.cache.get_directory(table_id)
     }
 
     pub fn cached_schema(&self, table_id: TableId) -> Option<Arc<TableSchema>> {
-        self.schemas.get_cloned(table_id)
+        self.cache.get_schema(table_id)
+    }
+
+    pub fn cached_schema_by_name(&self, name: &str) -> Option<Arc<TableSchema>> {
+        self.cache.get_schema_by_name(name)
     }
 
     pub fn put_cached_directory(&self, directory: PartitionDirectorySnapshot) -> Result<()> {
         directory.validate()?;
-        self.partition_owners.record_directory(&directory);
-        self.directories
-            .insert(directory.table_id, Arc::new(directory));
+        self.cache.put_directory(directory);
         Ok(())
     }
 
     pub fn put_cached_schema(&self, schema: TableSchema) -> Result<()> {
         schema.validate()?;
-        self.schemas.insert(schema.id, Arc::new(schema));
+        self.cache.put_schema(Arc::new(schema));
+        Ok(())
+    }
+
+    pub fn put_cached_schema_arc(&self, schema: Arc<TableSchema>) -> Result<()> {
+        schema.validate()?;
+        self.cache.put_schema(schema);
         Ok(())
     }
 
     pub fn invalidate_directory(&self, table_id: TableId) {
-        self.directories.remove(table_id);
+        self.cache.invalidate_directory(table_id);
+    }
+
+    pub fn invalidate_schema(&self, table_id: TableId) {
+        self.cache.invalidate_schema(table_id);
+    }
+
+    pub fn invalidate_schema_by_name(&self, name: &str) {
+        self.cache.invalidate_by_name(name);
     }
 
     pub fn invalidate_table(&self, table_id: TableId) {
-        self.directories.remove(table_id);
-        self.schemas.remove(table_id);
+        self.cache.invalidate_table(table_id);
+    }
+
+    pub fn clear_cache(&self) {
+        self.cache.clear();
     }
 
     /// Refresh ONLY `table_id`'s cached [`PartitionDirectorySnapshot`] on demand from the
@@ -150,9 +167,8 @@ impl PooledTableClient {
             self.primary_client()?.get_directory(table_id)?
         };
         fresh.validate()?;
-        self.partition_owners.record_directory(&fresh);
         let arc = Arc::new(fresh);
-        self.directories.insert(table_id, Arc::clone(&arc));
+        self.cache.put_directory((*arc).clone());
         Ok(arc)
     }
 
@@ -166,20 +182,45 @@ impl PooledTableClient {
         self.refresh_directory(table_id)
     }
 
-    pub(super) fn schema_for(&self, table_id: TableId) -> Result<Arc<TableSchema>> {
-        if let Some(cached) = self.cached_schema(table_id) {
-            return Ok(cached);
-        }
+    fn fetch_and_cache_schema(
+        &self,
+        via_ctrl: impl FnOnce(&ControllerClient) -> Result<DescribeTableReply>,
+        via_primary: impl FnOnce(&TableClient) -> Result<TableSchema>,
+    ) -> Result<Arc<TableSchema>> {
         let fetched = if let Some(ctrl) = &self.controller {
-            let desc = ctrl.describe_table(&DescribeTableRequest::by_id(table_id))?;
+            let desc = via_ctrl(ctrl)?;
             let _ = self.put_cached_directory(desc.directory);
             desc.schema
         } else {
-            self.primary_client()?.get_table_schema(table_id)?
+            via_primary(self.primary_client()?.as_ref())?
         };
         let arc = Arc::new(fetched);
-        self.schemas.insert(table_id, Arc::clone(&arc));
+        self.cache.put_schema(Arc::clone(&arc));
         Ok(arc)
+    }
+
+    pub fn schema_by_id(&self, table_id: TableId) -> Result<Arc<TableSchema>> {
+        if let Some(cached) = self.cached_schema(table_id) {
+            return Ok(cached);
+        }
+        self.fetch_and_cache_schema(
+            |ctrl| ctrl.describe_table(&DescribeTableRequest::by_id(table_id)),
+            |primary| primary.get_table_schema(table_id),
+        )
+    }
+
+    pub fn schema_by_name(&self, name: &TableName) -> Result<Arc<TableSchema>> {
+        if let Some(cached) = self.cached_schema_by_name(name.as_str()) {
+            return Ok(cached);
+        }
+        self.fetch_and_cache_schema(
+            |ctrl| ctrl.describe_table(&DescribeTableRequest::by_name(name.as_str())),
+            |primary| primary.get_table_schema_by_name(name),
+        )
+    }
+
+    pub(super) fn schema_for(&self, table_id: TableId) -> Result<Arc<TableSchema>> {
+        self.schema_by_id(table_id)
     }
 
     pub(super) fn partition_key_for_item(&self, table_id: TableId, item: &Item) -> Result<Vec<u8>> {
@@ -232,7 +273,7 @@ impl PooledTableClient {
         partition_id: PartitionId,
         op: impl Fn(&TableClient) -> Result<T>,
     ) -> Result<T> {
-        if let Some((table_id, group_id)) = self.partition_owners.get(partition_id) {
+        if let Some((table_id, group_id)) = self.cache.partition_owner(partition_id) {
             let client = match self.resolve_partition_client(table_id, partition_id) {
                 Ok(c) => c,
                 Err(_) => match self.pool.group_endpoint(group_id) {

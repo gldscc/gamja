@@ -7,13 +7,9 @@ pub use builder::{HybridSearchReq, HybridSearchResp, MultiVecSearchReq, MultiVec
 pub use builder::{parse_fusion_value, parse_payload_predicate};
 
 use builder::{build_hybrid_query_req, build_multivec_query_req};
-use contracts::table::{
-    HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp,
-    PartitionDirectorySnapshot, VectorSearchPort,
-    merge::{merge_hybrid_responses, merge_multivec_responses},
-};
+use contracts::table::{TableSchema, VectorSearchPort};
 use model::Result;
-use transport::{AgentPool, ControllerClient, TableClient};
+use transport::{AgentPool, ControllerClient, PooledTableClient};
 
 pub fn execute_hybrid_search(
     pool: &AgentPool,
@@ -21,14 +17,14 @@ pub fn execute_hybrid_search(
     table_name: &str,
     input: HybridSearchReq,
 ) -> Result<HybridSearchResp> {
-    let (schema, dir) = crate::user_tables_ops::resolve_table(pool, controller, table_name)?;
+    let (schema, pooled) = prepare_table_search(pool, controller, table_name)?;
     let req = build_hybrid_query_req(schema.id, input)?;
     req.validate()?;
-    let resp = dispatch_hybrid(pool, dir.as_ref(), &req)?;
+    let result = pooled.hybrid_query(&req)?;
     Ok(HybridSearchResp {
         table: schema.name,
         table_id: schema.id.get(),
-        result: resp,
+        result,
     })
 }
 
@@ -38,64 +34,30 @@ pub fn execute_multivec_search(
     table_name: &str,
     input: MultiVecSearchReq,
 ) -> Result<MultiVecSearchResp> {
-    let (schema, dir) = crate::user_tables_ops::resolve_table(pool, controller, table_name)?;
+    let (schema, pooled) = prepare_table_search(pool, controller, table_name)?;
     let req = build_multivec_query_req(schema.id, input)?;
     req.validate()?;
-    let resp = dispatch_multivec(pool, dir.as_ref(), &req)?;
+    let result = pooled.multi_vector_query(&req)?;
     Ok(MultiVecSearchResp {
         table: schema.name,
         table_id: schema.id.get(),
-        result: resp,
+        result,
     })
 }
 
-fn scatter_query<Resp>(
+fn prepare_table_search(
     pool: &AgentPool,
-    dir: Option<&PartitionDirectorySnapshot>,
-    mut call: impl FnMut(TableClient) -> Result<Resp>,
-    merge: impl FnOnce(Vec<Resp>) -> Resp,
-) -> Result<Resp> {
-    let Some(snapshot) = dir.filter(|d| !d.partitions.is_empty()) else {
-        return call(pool.table_client()?);
-    };
-    if snapshot.partitions.len() == 1 {
-        let client = pool
-            .table_client_for_group(snapshot.partitions[0].group_id)
-            .or_else(|_| pool.table_client())?;
-        return call(client);
+    controller: Option<&ControllerClient>,
+    table_name: &str,
+) -> Result<(TableSchema, PooledTableClient)> {
+    let (schema, dir) = crate::user_tables_ops::resolve_table(pool, controller, table_name)?;
+    let mut pooled = pool.pooled_table().with_cache_capacity(1);
+    if let Some(ctrl) = controller {
+        pooled = pooled.with_controller(ctrl.clone());
     }
-    let mut responses = Vec::with_capacity(snapshot.partitions.len());
-    for part in &snapshot.partitions {
-        let client = pool
-            .table_client_for_group(part.group_id)
-            .or_else(|_| pool.table_client())?;
-        responses.push(call(client)?);
+    pooled.put_cached_schema(schema.clone())?;
+    if let Some(snapshot) = dir.filter(|d| !d.partitions.is_empty()) {
+        let _ = pooled.put_cached_directory(snapshot);
     }
-    Ok(merge(responses))
-}
-
-fn dispatch_hybrid(
-    pool: &AgentPool,
-    dir: Option<&PartitionDirectorySnapshot>,
-    req: &HybridQueryReq,
-) -> Result<HybridQueryResp> {
-    scatter_query(
-        pool,
-        dir,
-        |client| client.hybrid_query(req),
-        |responses| merge_hybrid_responses(responses, req.fusion, req.top_k),
-    )
-}
-
-fn dispatch_multivec(
-    pool: &AgentPool,
-    dir: Option<&PartitionDirectorySnapshot>,
-    req: &MultiVectorQueryReq,
-) -> Result<MultiVectorQueryResp> {
-    scatter_query(
-        pool,
-        dir,
-        |client| client.multi_vector_query(req),
-        |responses| merge_multivec_responses(responses, req.top_k),
-    )
+    Ok((schema, pooled))
 }
