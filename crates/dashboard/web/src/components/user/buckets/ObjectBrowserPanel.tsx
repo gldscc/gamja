@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { Copy } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
-import { useToast } from '@/components/shared/ToastProvider';
+import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';

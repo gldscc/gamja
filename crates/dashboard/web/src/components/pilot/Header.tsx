@@ -16,9 +16,7 @@ import type {
 import { cn } from '@/lib/utils';
 
 interface HeaderProps {
-  isLlmEnabled: boolean;
-  modePillLabel: string;
-  activeViewLabel: string;
+  modeLabel: string;
   attachedTarget: AutopilotContext | null;
   busy: boolean;
   analyzing: boolean;
@@ -29,9 +27,7 @@ interface HeaderProps {
 }
 
 export function Header({
-  isLlmEnabled,
-  modePillLabel,
-  activeViewLabel,
+  modeLabel,
   attachedTarget,
   busy,
   analyzing,
@@ -49,22 +45,11 @@ export function Header({
           className="h-4 w-4 shrink-0"
         />
         <span className="shrink-0 text-xs font-semibold">Pilot</span>
-        <span
-          className={cn(
-            'shrink-0 rounded-full border px-2 py-0.5 text-2xs font-medium',
-            isLlmEnabled
-              ? 'border-rail-border bg-rail-surface text-rail-ink'
-              : 'border-rail-border bg-rail-hover text-rail-ink',
-          )}
-        >
-          {modePillLabel}
-        </span>
-        <span className="max-w-[84px] truncate rounded-full border border-rail-border bg-rail-surface px-2 py-0.5 text-2xs font-medium text-rail-secondary">
-          {activeViewLabel}
-        </span>
+        <span className="shrink-0 text-2xs text-rail-muted">{modeLabel}</span>
         {attachedTarget && (
-          <span className="inline-flex max-w-[108px] items-center gap-1 rounded-full border border-rail-border bg-rail-hover px-2 py-0.5 font-mono-gamja text-2xs text-rail-ink">
-            <span className="truncate">{attachedTarget.id}</span>
+          <span className="inline-flex min-w-0 items-center gap-1 text-2xs text-rail-secondary">
+            <span aria-hidden className="text-rail-muted">·</span>
+            <span className="truncate font-mono-gamja">{attachedTarget.id}</span>
             <button
               type="button"
               onClick={onClearAttachedTarget}
@@ -159,14 +144,12 @@ export function PilotDecisionBar({
         <span
           aria-label={t('decision_ai.breaker_label', undefined, locale)}
           className={cn(
-            'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono-gamja text-2xs font-medium tabular-nums',
-            breaker.tripped
-              ? 'border-danger-line bg-danger-bg text-danger-strong'
-              : 'border-line bg-surface text-ink-2',
+            'inline-flex items-baseline gap-1.5 text-2xs',
+            breaker.tripped ? 'text-danger-strong' : 'text-muted',
           )}
         >
           <span>{t('decision_ai.breaker_label', undefined, locale)}</span>
-          <span>{`${breaker.count} / ${breaker.limit}`}</span>
+          <span className="font-mono-gamja font-medium tabular-nums text-ink-2">{`${breaker.count} / ${breaker.limit}`}</span>
         </span>
       </div>
       {modeError && (

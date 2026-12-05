@@ -8,8 +8,6 @@ import type { OverviewMetrics } from './overviewMetrics';
 
 interface OverviewKpiCardProps {
   title: string;
-  /** Internal mechanism behind the figure, shown as a muted suffix. */
-  source?: string;
   /** `null` renders the card as "Not reported". */
   value: React.ReactNode | null;
   subtitle?: string;
@@ -21,7 +19,6 @@ interface OverviewKpiCardProps {
 
 function OverviewKpiCard({
   title,
-  source,
   value,
   subtitle,
   sparkValues = [],
@@ -36,7 +33,6 @@ function OverviewKpiCard({
         <div className="min-w-0">
           <div className="truncate text-xs font-medium text-muted">
             {title}
-            {source && <span className="ml-1.5 font-normal text-subtle">{source}</span>}
           </div>
           <div
             className={cn(
@@ -110,7 +106,6 @@ export function OverviewKpiGrid({ metrics }: { metrics: OverviewMetrics }) {
 
       <OverviewKpiCard
         title="p99 latency"
-        source="GJRPC01"
         value={
           m.p99Ms !== null ? (
             <>
@@ -130,7 +125,6 @@ export function OverviewKpiGrid({ metrics }: { metrics: OverviewMetrics }) {
 
       <OverviewKpiCard
         title="Cache hit rate"
-        source="S3-FIFO"
         value={m.s3HitRate !== null ? `${number(m.s3HitRate, 1)}%` : null}
         subtitle={m.memBudget !== null ? `${byteText(m.memBudget)} memory budget` : undefined}
       />

@@ -158,9 +158,7 @@ export function ShareListPanel({
                       {share.host}:{share.port}
                     </TableCell>
                     <TableCell>
-                      <span className="inline-flex rounded-full border border-line bg-canvas px-2 py-0.5 text-2xs font-medium text-ink">
-                        {share.read_only ? 'Read-only' : 'Read/Write'}
-                      </span>
+                      <span className="text-xs text-ink-2">{share.read_only ? 'Read-only' : 'Read/Write'}</span>
                     </TableCell>
                     <TableCell className="font-mono-gamja text-xs tabular-nums">
                       {formatUsageBytes(sp?.logical_bytes ?? null, sp?.truncated)}

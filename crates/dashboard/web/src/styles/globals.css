@@ -150,21 +150,177 @@
 }
 
 .transition-gamja {
-  transition-property: color, background-color, border-color, opacity, transform, box-shadow;
+  transition-property: color, background-color, border-color, opacity, transform, translate, scale, box-shadow;
   transition-duration: 160ms;
   transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .transition-gamja-fast {
-  transition-property: color, background-color, border-color, opacity, transform;
+  transition-property: color, background-color, border-color, opacity, transform, translate, scale;
   transition-duration: 140ms;
   transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .transition-gamja-slow {
-  transition-property: color, background-color, border-color, opacity, transform;
+  transition-property: color, background-color, border-color, opacity, transform, translate, scale;
   transition-duration: 200ms;
   transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/*
+ * Motion. Short, decelerating enters and quicker exits so client-side navigation and
+ * overlays feel immediate. Radix waits for `animationend` on `[data-state=closed]`
+ * before unmounting, so exits play too. Reduced motion collapses durations globally.
+ */
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes fade-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes rise-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+@keyframes pop-out {
+  to {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+
+@keyframes slide-in-right {
+  from {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes slide-out-right {
+  to {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes slide-in-left {
+  from {
+    transform: translateX(-100%);
+  }
+}
+
+@keyframes slide-out-left {
+  to {
+    transform: translateX(-100%);
+  }
+}
+
+.page-enter {
+  animation: rise-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.tab-enter[data-state='active'] {
+  animation: fade-in 160ms ease-out;
+}
+
+.menu-pop {
+  transform-origin: var(
+    --radix-dropdown-menu-content-transform-origin,
+    var(--radix-select-content-transform-origin, var(--radix-tooltip-content-transform-origin, center))
+  );
+}
+.menu-pop[data-state='open'],
+.menu-pop[data-state='delayed-open'],
+.menu-pop[data-state='instant-open'] {
+  animation: pop-in 140ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.menu-pop[data-state='closed'] {
+  animation: pop-out 100ms ease-in forwards;
+}
+
+.overlay-fade[data-state='open'] {
+  animation: fade-in 180ms ease-out;
+}
+.overlay-fade[data-state='closed'] {
+  animation: fade-out 140ms ease-in forwards;
+}
+
+.dialog-pop[data-state='open'] {
+  animation: pop-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.dialog-pop[data-state='closed'] {
+  animation: pop-out 120ms ease-in forwards;
+}
+
+.sheet-from-right[data-state='open'] {
+  animation: slide-in-right 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.sheet-from-right[data-state='closed'] {
+  animation: slide-out-right 180ms ease-in forwards;
+}
+.sheet-from-left[data-state='open'] {
+  animation: slide-in-left 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.sheet-from-left[data-state='closed'] {
+  animation: slide-out-left 180ms ease-in forwards;
+}
+
+.launcher-enter {
+  animation: rise-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.panel-pop {
+  transform-origin: bottom right;
+  animation: pop-in 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/*
+ * Notifications (components/shared/notifications). The progress bar's animation is the
+ * countdown itself: its `animationend` dismisses the card, so hover/focus pausing the
+ * animation pauses the countdown too. The duration comes from `--notify-ms` per tone.
+ */
+@keyframes notify-countdown {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes notify-enter {
+  from {
+    opacity: 0;
+    transform: translateX(1rem);
+  }
+}
+
+.notify-enter {
+  animation: notify-enter 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.notify-timer {
+  transform-origin: left;
+  animation: notify-countdown var(--notify-ms, 4s) linear forwards;
+}
+
+.notify-card:hover .notify-timer,
+.notify-card:focus-within .notify-timer {
+  animation-play-state: paused;
 }
 
 /* Standalone 404 / static system state page styles (used by ui/not-found.html) */
@@ -316,5 +472,11 @@
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+
+  /* The countdown is timing, not motion: keep its duration and hide the bar instead. */
+  .notify-timer {
+    animation-duration: var(--notify-ms, 4s) !important;
+    opacity: 0;
   }
 }

@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { Radio } from 'lucide-react';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -83,7 +83,7 @@ export function OutboxStreamCard({
                       {ev.subject || '-'}
                     </TableCell>
                     <TableCell>
-                      <StatusPill state={ev.severity || 'info'} />
+                      <StatusLabel state={ev.severity || 'info'} />
                     </TableCell>
                     <TableCell className="max-w-xs truncate text-xs text-muted">
                       {summary}

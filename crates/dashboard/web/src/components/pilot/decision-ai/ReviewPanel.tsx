@@ -4,14 +4,10 @@ import type { AutopilotApprovalCard, Locale, Tier2AiReview } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import { EvidenceHashBox } from './EvidenceHashBox';
 
-function verdictPillClass(decision: string): string {
-  if (decision === 'approve') {
-    return 'border-success-line bg-success-bg text-success-strong';
-  }
-  if (decision === 'reject') {
-    return 'border-danger-line bg-danger-bg text-danger-strong';
-  }
-  return 'border-warn-line bg-warn-bg text-warn-strong';
+function verdictTextClass(decision: string): string {
+  if (decision === 'approve') return 'text-success-strong';
+  if (decision === 'reject') return 'text-danger-strong';
+  return 'text-warn-strong';
 }
 
 export interface ReviewPanelProps {
@@ -61,16 +57,11 @@ export function ReviewPanel({ review, card, locale }: ReviewPanelProps) {
             <ShieldCheck className="h-4 w-4 text-ink" />
             <span>{t('decision_ai.verdict', undefined, locale)}</span>
           </div>
-          <div className="flex items-center gap-1.5">
-            <span
-              className={cn(
-                'rounded-full border px-2 py-0.5 font-mono-gamja text-2xs font-semibold',
-                verdictPillClass(review.decision),
-              )}
-            >
+          <div className="flex items-baseline gap-2 text-xs">
+            <span className={cn('font-semibold capitalize', verdictTextClass(review.decision))}>
               {review.decision}
             </span>
-            <span className="rounded-full border border-line bg-canvas px-2 py-0.5 font-mono-gamja text-2xs font-semibold text-ink tabular-nums">
+            <span className="text-muted tabular-nums">
               {`${t('decision_ai.confidence', undefined, locale)} ${review.confidence_pct}%`}
             </span>
           </div>
@@ -94,7 +85,7 @@ export function ReviewPanel({ review, card, locale }: ReviewPanelProps) {
               <dt className="text-2xs text-warn-strong">
                 {t('decision_ai.fallback_reason', undefined, locale)}
               </dt>
-              <dd className="mt-0.5 rounded border border-warn-line bg-warn-bg px-2 py-1 font-mono-gamja text-2xs text-warn-strong">
+              <dd className="mt-0.5 font-mono-gamja text-2xs text-warn-strong">
                 {review.fallback_reason}
               </dd>
             </div>

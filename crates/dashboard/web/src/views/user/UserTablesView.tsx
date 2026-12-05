@@ -1,7 +1,7 @@
 import * as React from 'react';
 import { RefreshCw } from 'lucide-react';
 import { BranchTimeTravelBar, parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
-import { useToast } from '@/components/shared/ToastProvider';
+import { useToast } from '@/components/shared/notifications';
 import { CreateTableSheet } from '@/components/user/tables/CreateTableSheet';
 import { TableItemsPanel } from '@/components/user/tables/TableItemsPanel';
 import { TableListCard } from '@/components/user/tables/TableListCard';

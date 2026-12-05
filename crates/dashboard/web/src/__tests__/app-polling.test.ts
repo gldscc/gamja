@@ -296,6 +296,10 @@ describe('App polling & preload AbortController integration', () => {
 
     await waitFor(() => expect(screen.getByText(/^Connection lost · showing data from/)).toBeInTheDocument());
     expect(screen.getByText('Capacity used')).toBeInTheDocument();
-    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByText('Could not load the cluster snapshot')).not.toBeInTheDocument();
+    // The drop from live raises one persistent notification with a retry action.
+    const notice = screen.getByRole('alert');
+    expect(notice).toHaveTextContent('Lost connection to the cluster');
+    expect(within(notice).getByRole('button', { name: 'Try again' })).toBeInTheDocument();
   });
 });

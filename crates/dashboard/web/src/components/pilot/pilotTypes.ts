@@ -50,20 +50,17 @@ export function normalizeTier2Mode(raw?: string | null): Tier2ApprovalMode {
   return 'auto_approve';
 }
 
+/** Text color for a prescription or approval-card status. */
 export function prescriptionStatusClass(status: string): string {
-  if (status === 'pending_approval') {
-    return 'border-warn-line bg-warn-bg text-warn-strong';
-  }
+  if (status === 'pending_approval') return 'text-warn-strong';
   if (
     status === 'rolled_back' ||
     status === 'failed' ||
     status === 'denied_by_policy' ||
     status === 'rejected'
   ) {
-    return 'border-danger-line bg-danger-bg text-danger-strong';
+    return 'text-danger-strong';
   }
-  if (status === 'executed' || status === 'approved') {
-    return 'border-line-strong bg-soft text-ink';
-  }
-  return 'border-line bg-canvas text-muted';
+  if (status === 'executed' || status === 'approved') return 'text-ink-2';
+  return 'text-muted';
 }

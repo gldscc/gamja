@@ -1,7 +1,7 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { ToastProvider } from '@/components/shared/ToastProvider';
+import { NotificationProvider } from '@/components/shared/notifications';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import * as api from '@/lib/api';
 import { computeSourceFingerprint, hashRange, resumableUpload } from '@/lib/upload';
@@ -53,7 +53,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
 function wrap(ui: React.ReactNode) {
   return render(
     <TooltipProvider>
-      <ToastProvider>{ui}</ToastProvider>
+      <NotificationProvider>{ui}</NotificationProvider>
     </TooltipProvider>,
   );
 }
@@ -245,14 +245,14 @@ describe('User Space 7 menus + SHA-256 upload chunking', () => {
 
     rerender(
       <TooltipProvider>
-        <ToastProvider>
+        <NotificationProvider>
           <RegistryView
             csrfToken="csrf-user"
             locale="en"
             selectedRepo="ml/inference"
             onSelectRepo={vi.fn()}
           />
-        </ToastProvider>
+        </NotificationProvider>
       </TooltipProvider>,
     );
     expect(await screen.findByText(/docker pull 'reg\.gamja\.local\/ml\/inference:v1\.0'/)).toBeInTheDocument();

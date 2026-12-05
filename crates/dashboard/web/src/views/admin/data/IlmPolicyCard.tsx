@@ -1,10 +1,10 @@
 import * as React from 'react';
 import { Plus } from 'lucide-react';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { saveIlmPolicy } from '@/components/admin/adminApi';
 import type { IlmPolicy } from '@/components/admin/types';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
-import { useToast } from '@/components/shared/ToastProvider';
+import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -142,7 +142,7 @@ export function IlmPolicyCard({
                         {actionLabel} ({rules.length})
                       </TableCell>
                       <TableCell>
-                        <StatusPill
+                        <StatusLabel
                           state={rules.some((r) => r.enabled) ? 'enabled' : 'disabled'}
                         />
                       </TableCell>

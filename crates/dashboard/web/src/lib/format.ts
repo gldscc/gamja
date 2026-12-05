@@ -135,7 +135,8 @@ export function formatUsageCount(value: number | null | undefined, truncated = f
   return `${truncated ? '>= ' : ''}${number(value)}`;
 }
 
-export type BadgeTone = 'solid' | 'neutral' | 'outline' | 'danger' | 'warn';
+/** Semantic tone of a lifecycle state; rendered as a colored dot next to the label. */
+export type StatusTone = 'success' | 'neutral' | 'idle' | 'danger' | 'warn';
 
 const STATUS_LABELS: Record<string, string> = {
   ready: 'Ready',
@@ -157,6 +158,10 @@ const STATUS_LABELS: Record<string, string> = {
   fenced: 'Fenced',
   growth_detected: 'Growth detected',
   pending: 'Pending',
+  pending_approval: 'Pending approval',
+  executed: 'Executed',
+  rolled_back: 'Rolled back',
+  denied_by_policy: 'Denied by policy',
   unavailable: 'Unavailable',
   disabled: 'Disabled',
   not_supported: 'Unsupported',
@@ -205,22 +210,24 @@ const WARN_STATES = new Set([
   'pin_warning',
   'warning',
   'pending',
+  'provisioning',
+  'pending_approval',
 ]);
 
-const OUTLINE_STATES = new Set(['unavailable', 'disabled', 'not_supported', 'manual', 'unknown']);
+const SUCCESS_STATES = new Set(['ready', 'active', 'online', 'verified', 'ok', 'mounted', 'attached', 'executed', 'approved']);
+
+const IDLE_STATES = new Set(['unavailable', 'disabled', 'not_supported', 'manual', 'unknown']);
 
 export function statusLabel(state: string | null | undefined): string {
   if (!state) return 'Unknown';
   return STATUS_LABELS[state] ?? state;
 }
 
-export function statusTone(state: string | null | undefined): BadgeTone {
-  if (!state) return 'outline';
+export function statusTone(state: string | null | undefined): StatusTone {
+  if (!state) return 'idle';
   if (DANGER_STATES.has(state)) return 'danger';
   if (WARN_STATES.has(state)) return 'warn';
-  if (OUTLINE_STATES.has(state)) return 'outline';
-  if (state === 'ready' || state === 'active' || state === 'online' || state === 'verified' || state === 'ok') {
-    return 'solid';
-  }
+  if (IDLE_STATES.has(state)) return 'idle';
+  if (SUCCESS_STATES.has(state)) return 'success';
   return 'neutral';
 }

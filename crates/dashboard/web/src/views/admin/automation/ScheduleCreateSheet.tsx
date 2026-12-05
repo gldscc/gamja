@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { saveBackupSchedule } from '@/components/admin/adminApi';
-import { useToast } from '@/components/shared/ToastProvider';
+import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import {

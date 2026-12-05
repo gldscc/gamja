@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { Send } from 'lucide-react';
+import { CornerDownRight, Send } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { t } from '@/lib/i18n';
@@ -29,15 +29,16 @@ export function InputBar({
 
   return (
     <div className="shrink-0 space-y-2 border-t border-line-soft bg-surface p-3">
-      <div className="flex flex-wrap gap-1.5">
-        {suggestedChips.slice(0, 4).map((chip) => (
+      <div className="flex flex-col items-start">
+        {suggestedChips.slice(0, 3).map((chip) => (
           <button
             key={chip}
             type="button"
             disabled={disabled}
             onClick={() => onSendPrompt(chip)}
-            className="rounded-full border border-line bg-canvas px-2.5 py-1 text-2xs font-medium text-ink transition-gamja-fast hover:border-line-strong hover:bg-soft disabled:opacity-50"
+            className="group inline-flex items-center gap-1.5 rounded-md px-1 py-0.5 text-xs text-muted transition-gamja-fast hover:text-ink disabled:opacity-50"
           >
+            <CornerDownRight className="h-3 w-3 text-subtle transition-gamja-fast group-hover:translate-x-0.5 group-hover:text-ink" />
             {chip}
           </button>
         ))}

@@ -175,6 +175,10 @@ const SWALLOWED_CATCH_CALLBACK_RE =
 // intentional ignore and passes; a bare or `return null` block does not.
 const SILENT_CATCH_BLOCK_RE =
   /\bcatch\s*(?:\([^)]*\))?\s*\{\s*(?:return(?:\s+(?:null|undefined|\[\s*\]))?\s*;?\s*)?\}/;
+// The bottom-right corner belongs to the notification stack; other floating widgets report
+// their footprint via `useDockFootprint` instead of adding their own fixed bottom overlay.
+const FIXED_BOTTOM_OVERLAY_RE = /\bfixed\b[^'"`\n]*\bbottom-|\bbottom-[^'"`\n]*\bfixed\b/;
+const BOTTOM_DOCK_OWNERS = ['components/shared/notifications/', 'components/pilot/'];
 const UNGUARDED_THEN_SET_RE =
   /\.then\s*\(\s*(?:set[A-Z]\w*|\(\s*[A-Za-z_$][\w$]*\s*\)\s*=>\s*set[A-Z]\w*\s*\()/;
 
@@ -278,6 +282,19 @@ describe('Frontend Architecture Hygiene Guard', () => {
     expect(violations).toEqual([]);
   });
 
+  it('keeps fixed bottom overlays inside the notification dock owners', () => {
+    const violations: string[] = [];
+    for (const file of productionFiles) {
+      const rel = toPosixRelative(file);
+      if (BOTTOM_DOCK_OWNERS.some((owner) => rel.startsWith(owner))) continue;
+      const source = readFileSync(file, 'utf8');
+      for (const hit of findLineMatches(source, FIXED_BOTTOM_OVERLAY_RE)) {
+        violations.push(`${rel}:${hit.line}: ${hit.text}`);
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
   it('enforces Web <-> Rust x-gamja-* header parity with crates/contracts/src/headers.rs', () => {
     const rustHeadersSrc = readFileSync(RUST_HEADERS_SSOT_PATH, 'utf8');
     const canonicalHeaders = parseCanonicalRustGamjaHeaders(rustHeadersSrc);
@@ -360,6 +377,16 @@ describe('Frontend Architecture Hygiene Guard', () => {
         'try { a(); } catch {\n  // Storage unavailable.\n}\ntry { b(); } catch (e) { setError(e); }',
         SILENT_CATCH_BLOCK_RE,
       ),
+    ).toHaveLength(0);
+
+    expect(
+      findLineMatches(
+        "const a = 'fixed right-4 bottom-4 z-40';\nconst b = 'bottom-3 fixed';",
+        FIXED_BOTTOM_OVERLAY_RE,
+      ),
+    ).toHaveLength(2);
+    expect(
+      findLineMatches("const a = 'fixed inset-0';\nconst b = 'absolute bottom-0';", FIXED_BOTTOM_OVERLAY_RE),
     ).toHaveLength(0);
 
     const parsedHeaders = parseCanonicalRustGamjaHeaders(

@@ -1,5 +1,5 @@
 import { GitCompare, GitMerge, Trash2 } from 'lucide-react';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { TableEmptyRow } from '@/components/shared/TableEmptyRow';
 import { Button } from '@/components/ui/button';
@@ -68,7 +68,7 @@ export function BranchListTable({
                   {number(b.overlay_key_count)}
                 </TableCell>
                 <TableCell>
-                  <StatusPill
+                  <StatusLabel
                     state={b.status === 'active' ? 'active' : 'cordoned'}
                     label={b.status}
                   />

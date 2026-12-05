@@ -162,7 +162,10 @@ export function ConsoleShell({
         </header>
 
         <main id="main-content" className="flex-1 p-4 lg:p-6">
-          <div className="mx-auto w-full max-w-7xl">{children}</div>
+          {/* Keyed by route so each client-side navigation replays the enter transition. */}
+          <div key={`${workspace}:${activePage}`} className="page-enter mx-auto w-full max-w-7xl">
+            {children}
+          </div>
         </main>
       </div>
     </div>

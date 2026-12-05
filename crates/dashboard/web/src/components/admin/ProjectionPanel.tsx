@@ -1,9 +1,9 @@
 import * as React from 'react';
 import { Copy, Layers, Trash2 } from 'lucide-react';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { formatProjectionSource } from '@/components/shared/ProjectionMountSection';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
-import { useToast } from '@/components/shared/ToastProvider';
+import { useToast } from '@/components/shared/notifications';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import {
@@ -149,7 +149,7 @@ export function ProjectionPanel({
                     </div>
                   </TableCell>
                   <TableCell>
-                    <StatusPill
+                    <StatusLabel
                       state={p.mode.kind === 'read_only' ? 'enabled' : 'active'}
                       label={
                         p.mode.kind === 'read_only'

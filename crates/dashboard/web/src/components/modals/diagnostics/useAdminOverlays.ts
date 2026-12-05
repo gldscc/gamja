@@ -1,6 +1,6 @@
 import * as React from 'react';
 import type { DetailNodeAction, DetailTarget } from '@/components/shared/DetailSheet';
-import type { ToastTone } from '@/components/shared/ToastProvider';
+import type { ToastTone } from '@/components/shared/notifications';
 import { ApiError, previewAdminOp } from '@/lib/api';
 import type {
   AdminOpPreviewReply,

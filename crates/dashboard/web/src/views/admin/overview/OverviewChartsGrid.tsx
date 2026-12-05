@@ -23,23 +23,17 @@ export interface OverviewChartsGridProps {
 
 function ChartCard({
   title,
-  source,
   className,
   children,
 }: {
   title: string;
-  /** Internal mechanism behind the chart, shown next to the title. */
-  source?: string;
   className?: string;
   children: React.ReactNode;
 }) {
   return (
     <Card className={className}>
       <CardHeader>
-        <CardTitle>
-          {title}
-          {source && <span className="ml-2 text-xs font-normal text-subtle">{source}</span>}
-        </CardTitle>
+        <CardTitle>{title}</CardTitle>
       </CardHeader>
       <CardContent className="space-y-4">{children}</CardContent>
     </Card>
@@ -55,17 +49,17 @@ export function OverviewChartsGrid({ metrics, quorumSize, onOpenDetail }: Overvi
   return (
     <>
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
-        <ChartCard title="Throughput" source="read vs write" className="lg:col-span-2">
+        <ChartCard title="Throughput" className="lg:col-span-2">
           {hasRwSeries ? <ReadWriteDualChart series={m.rwSeries} /> : <NotReportedChart />}
         </ChartCard>
 
-        <ChartCard title="Request priority" source="GJRPC01 QoS lanes">
+        <ChartCard title="Request priority">
           {m.qos ? <QosStackedPipe qos={m.qos} /> : <NotReportedChart />}
         </ChartCard>
       </div>
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <ChartCard title="Latency distribution" source="64 log-scale buckets">
+        <ChartCard title="Latency distribution">
           {m.histogram ? (
             <LatencyHistogramSvg histogram={m.histogram} p50Ms={m.p50Ms} p99Ms={m.p99Ms} />
           ) : (
@@ -73,7 +67,7 @@ export function OverviewChartsGrid({ metrics, quorumSize, onOpenDetail }: Overvi
           )}
         </ChartCard>
 
-        <ChartCard title="Storage device load" source="micro-store heatmap">
+        <ChartCard title="Storage device load">
           <MicroStoreHeatmap
             slots={m.heatmapSlots}
             onSelectSlot={(device, nodeId) => onOpenDetail({ kind: 'micro_store', device, nodeId })}
@@ -82,7 +76,7 @@ export function OverviewChartsGrid({ metrics, quorumSize, onOpenDetail }: Overvi
       </div>
 
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <ChartCard title="Space savings" source="dedup → compression → erasure coding">
+        <ChartCard title="Space savings">
           {m.waterfall ? <CapacityWaterfallSvg waterfall={m.waterfall} /> : <NotReportedChart />}
           {m.workloadMix && <WorkloadMixBar mix={m.workloadMix} />}
         </ChartCard>

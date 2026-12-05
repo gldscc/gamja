@@ -2,7 +2,7 @@ import * as React from 'react';
 import { ChevronRight, HardDrive, Layers, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { StaleNotice, TableStateRow } from '@/components/shared/state';
-import { useToast } from '@/components/shared/ToastProvider';
+import { useToast } from '@/components/shared/notifications';
 import {
   AlertDialog,
   AlertDialogAction,

@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { useToast } from '@/components/shared/ToastProvider';
+import { useToast } from '@/components/shared/notifications';
 import { uploadCommand, uploadFile } from '@/lib/api';
 import { byteText } from '@/lib/format';
 import type { UploadSession, UserCatalogResponse } from '@/lib/types';

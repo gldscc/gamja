@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { VectorWorkbench } from '@/components/admin/VectorWorkbench';
-import { ToastProvider } from '@/components/shared/ToastProvider';
+import { NotificationProvider } from '@/components/shared/notifications';
 import {
   buildPayloadFilter,
   clampTopK,
@@ -31,7 +31,7 @@ vi.mock('@/lib/api', async (importOriginal) => {
 function wrap(ui: React.ReactNode) {
   return render(
     <TooltipProvider>
-      <ToastProvider>{ui}</ToastProvider>
+      <NotificationProvider>{ui}</NotificationProvider>
     </TooltipProvider>,
   );
 }
@@ -257,9 +257,9 @@ describe('Admin VectorWorkbench interactive modes, validation, pagination, and e
 
     rerender(
       <TooltipProvider>
-        <ToastProvider>
+        <NotificationProvider>
           <VectorWorkbench tables={[]} csrfToken="csrf-admin" />
-        </ToastProvider>
+        </NotificationProvider>
       </TooltipProvider>,
     );
     expect(screen.getByRole('button', { name: 'Run Search' })).toBeDisabled();
@@ -366,13 +366,13 @@ describe('User VectorHybridWorkbench interactive modes, errors, table reset, and
     };
     rerender(
       <TooltipProvider>
-        <ToastProvider>
+        <NotificationProvider>
           <VectorHybridWorkbench
             activeTable={otherTable}
             tableEndpoint="https://table.gamja.local"
             csrfToken="csrf-user"
           />
-        </ToastProvider>
+        </NotificationProvider>
       </TooltipProvider>,
     );
 

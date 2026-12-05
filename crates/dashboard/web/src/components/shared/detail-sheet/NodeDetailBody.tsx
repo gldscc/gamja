@@ -4,7 +4,7 @@ import { byteText, latency, number, percent, utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { AgentCardView, MaintenanceKind } from '@/lib/types';
 
-function MaintenanceBadges({ items }: { items?: MaintenanceKind[] }) {
+function MaintenanceList({ items }: { items?: MaintenanceKind[] }) {
   const active = items ?? [];
   return (
     <div className="rounded-lg border border-line bg-canvas p-3">
@@ -13,16 +13,7 @@ function MaintenanceBadges({ items }: { items?: MaintenanceKind[] }) {
         <span>{t('detail.maintenance')}</span>
       </div>
       {active.length > 0 ? (
-        <div className="flex flex-wrap gap-1.5">
-          {active.map((kind) => (
-            <span
-              key={kind}
-              className="inline-flex items-center rounded-md border border-warn-line bg-warn-bg px-2 py-0.5 font-mono-gamja text-2xs font-medium text-warn-strong"
-            >
-              {kind}
-            </span>
-          ))}
-        </div>
+        <p className="font-mono-gamja text-xs text-warn-strong">{active.join(', ')}</p>
       ) : (
         <p className="text-xs text-subtle">{t('detail.none')}</p>
       )}
@@ -61,7 +52,7 @@ export function NodeDetailBody({ agent }: { agent: AgentCardView }) {
         </div>
       </div>
 
-      <MaintenanceBadges items={agent.in_flight_maintenance} />
+      <MaintenanceList items={agent.in_flight_maintenance} />
 
       <div className="rounded-lg border border-line bg-surface px-3.5 py-2">
         <div className="py-1.5 text-2xs font-semibold tracking-wider text-muted uppercase">

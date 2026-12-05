@@ -1,5 +1,5 @@
 import { RefreshCw, ShieldCheck } from 'lucide-react';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import type { ExtendedErasureStatus } from '@/components/admin/types';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
@@ -48,7 +48,7 @@ export function ErasureAndTiersSection({
       <Card>
         <CardHeader>
           <CardTitle>ErasurePolicy::Auto</CardTitle>
-          <StatusPill state={typeof resolvedErasure.policy === 'string' ? 'auto' : 'manual'} />
+          <StatusLabel state={typeof resolvedErasure.policy === 'string' ? 'auto' : 'manual'} />
         </CardHeader>
         <CardContent className="space-y-3 text-xs">
           <div className="grid grid-cols-2 gap-3">
@@ -74,7 +74,7 @@ export function ErasureAndTiersSection({
           {preflight && (
             <div className="flex items-center justify-between border-t border-line-soft pt-2.5">
               <span className="text-muted">Zero-Knob Preflight</span>
-              <StatusPill state={preflight.ready ? 'ready' : 'warn'} />
+              <StatusLabel state={preflight.ready ? 'ready' : 'warn'} />
             </div>
           )}
         </CardContent>

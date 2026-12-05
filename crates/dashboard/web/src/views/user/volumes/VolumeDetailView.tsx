@@ -14,7 +14,7 @@ import {
 import { byteText, utcTimestamp } from '@/lib/format';
 import { t } from '@/lib/i18n';
 import type { Locale, UserVolume, VolumeSnapshot } from '@/lib/types';
-import { MountBadge } from './MountBadge';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { VolumeK8sYamlCards } from './VolumeK8sYamlCards';
 import { VolumeSnapshotDialogs } from './VolumeSnapshotDialogs';
 
@@ -129,7 +129,7 @@ export function VolumeDetailView({
           <CardContent className="p-3.5">
             <div className="text-2xs font-medium text-muted">Mount State</div>
             <div className="mt-1">
-              <MountBadge state={volume.mount_state} />
+              <StatusLabel state={(volume.mount_state ?? '').toLowerCase()} label={volume.mount_state || '-'} />
             </div>
           </CardContent>
         </Card>

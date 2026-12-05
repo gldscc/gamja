@@ -1,5 +1,5 @@
 import * as React from 'react';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -71,7 +71,7 @@ export function ReplicaGroupsCard({
                     {grp.erasure || defaultErasureLayout}
                   </TableCell>
                   <TableCell>
-                    <StatusPill
+                    <StatusLabel
                       state={grp.sub_quorum_fail_closed ? 'sub_quorum_fail_closed' : 'active'}
                     />
                   </TableCell>

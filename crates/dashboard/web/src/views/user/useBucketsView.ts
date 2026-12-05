@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { parseAsOfMs } from '@/components/shared/BranchTimeTravelBar';
-import { useToast } from '@/components/shared/ToastProvider';
+import { useToast } from '@/components/shared/notifications';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
 import {
   ApiError,

@@ -1,5 +1,5 @@
 import { Copy, FolderTree, Layers, Trash2 } from 'lucide-react';
-import { StatusPill } from '@/components/admin/StatusPill';
+import { StatusLabel } from '@/components/admin/StatusLabel';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
@@ -99,7 +99,7 @@ export function ProjectionStatusCard({
                   </div>
                 </TableCell>
                 <TableCell>
-                  <StatusPill
+                  <StatusLabel
                     state={p.mode.kind === 'read_only' ? 'enabled' : 'active'}
                     label={
                       p.mode.kind === 'read_only' ? 'ReadOnly' : `COW (${p.mode.branch_id})`

@@ -38,7 +38,7 @@ export function SyncIndicator({ sync, onRetry }: SyncIndicatorProps) {
       <div
         role="status"
         title={sync.error ? loadErrorDetail(sync.error) : undefined}
-        className="flex items-center gap-1.5 rounded-md border border-warn-line bg-warn-bg py-0.5 pr-0.5 pl-2 text-xs text-warn-strong"
+        className="flex items-center gap-1.5 px-1 text-xs text-warn-strong"
       >
         <span aria-hidden className="h-2 w-2 shrink-0 rounded-full bg-warn" />
         <span className="hidden truncate sm:inline">{label}</span>
@@ -50,7 +50,7 @@ export function SyncIndicator({ sync, onRetry }: SyncIndicatorProps) {
             setRetrying(true);
             Promise.resolve(onRetry()).finally(() => setRetrying(false));
           }}
-          className="h-6 px-2 text-warn-strong hover:bg-warn-line/40 hover:text-warn-strong"
+          className="h-6 px-1.5 text-warn-strong hover:bg-warn-bg hover:text-warn-strong"
           aria-label={t('state.try_again')}
         >
           <RotateCw className={cn('h-3 w-3', retrying && 'animate-spin')} />
