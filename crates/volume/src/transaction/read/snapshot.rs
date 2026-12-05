@@ -1,6 +1,6 @@
 //! Point lookups, range scans, delta diffing, segment inspection, and `PageRead` on `Snapshot`.
 
-use std::sync::Arc;
+use std::{cmp::Ordering, sync::Arc};
 
 use super::{
     Scan, Snapshot, Value, collect_scan, collect_scan_prefix, get_value, get_value_with,
@@ -153,7 +153,7 @@ impl Snapshot {
         &self,
         previous: &Self,
         prefix: &[u8],
-        visit: impl FnMut(&[u8], Option<&[u8]>) -> Result<()>,
+        mut visit: impl FnMut(&[u8], Option<&[u8]>) -> Result<()>,
     ) -> Result<()> {
         self.check_pin()?;
         previous.check_pin()?;
@@ -162,12 +162,72 @@ impl Snapshot {
                 "delta needs ordered snapshots of the same Store".into(),
             ));
         }
+        if prefix.len() > tree::MAX_KEY_BYTES {
+            return Err(Error::InvalidArgument("tree key exceeds 8192 bytes".into()));
+        }
         let _old_cursor = reserve_cursor(&self.inner)?;
         let _new_cursor = reserve_cursor(&self.inner)?;
         let _row = self.reserve_memory(tree::MAX_VALUE_BYTES)?;
-        previous
-            .tree
-            .visit_prefix_changes(previous, &self.tree, self, prefix, visit)
+        if previous.overlay.is_empty() && self.overlay.is_empty() {
+            return previous
+                .tree
+                .visit_prefix_changes(previous, &self.tree, self, prefix, visit);
+        }
+        self.visit_prefix_changes_with_overlay(previous, prefix, &mut visit)
+    }
+
+    fn visit_prefix_changes_with_overlay(
+        &self,
+        previous: &Self,
+        prefix: &[u8],
+        visit: &mut impl FnMut(&[u8], Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        let mut overlay_deltas = self
+            .overlay
+            .prefix_deltas_after(&previous.overlay, prefix)
+            .peekable();
+        if previous.root() != self.root() {
+            previous.tree.visit_prefix_changes(
+                previous,
+                &self.tree,
+                self,
+                prefix,
+                |tree_key, tree_curr_val| {
+                    while let Some(&(ov_key, _, _)) = overlay_deltas.peek() {
+                        match ov_key.cmp(tree_key) {
+                            Ordering::Less => {
+                                let Some((key, prev_ov, curr_ov)) = overlay_deltas.next() else {
+                                    break;
+                                };
+                                emit_overlay_delta(
+                                    self, previous, None, key, prev_ov, curr_ov, visit,
+                                )?;
+                            }
+                            Ordering::Equal => {
+                                if let Some((key, prev_ov, curr_ov)) = overlay_deltas.next() {
+                                    return emit_overlay_delta(
+                                        self,
+                                        previous,
+                                        Some(tree_curr_val),
+                                        key,
+                                        prev_ov,
+                                        curr_ov,
+                                        visit,
+                                    );
+                                }
+                                break;
+                            }
+                            Ordering::Greater => break,
+                        }
+                    }
+                    visit(tree_key, tree_curr_val)
+                },
+            )?;
+        }
+        for (key, prev_ov, curr_ov) in overlay_deltas {
+            emit_overlay_delta(self, previous, None, key, prev_ov, curr_ov, visit)?;
+        }
+        Ok(())
     }
 
     /// Zero-false-negatives membership check for an exact key in this snapshot.
@@ -299,14 +359,61 @@ impl Snapshot {
             Class::General,
         )?;
         let mut returned = 0;
-        let result = self.tree.visit_inline_sorted(self, keys, |i, value| {
-            returned += value.map_or(0, |bytes| bytes.len() as u64);
-            visit(i, value)
-        });
+        let result = if self.overlay.is_empty() {
+            self.tree.visit_inline_sorted(self, keys, |i, value| {
+                returned += value.map_or(0, |bytes| bytes.len() as u64);
+                visit(i, value)
+            })
+        } else {
+            self.visit_inline_sorted_with_overlay(keys, &mut returned, &mut visit)
+        };
         self.inner
             .metrics
             .observe(false, returned, started.elapsed(), result.is_err());
         result
+    }
+
+    fn visit_inline_sorted_with_overlay(
+        &self,
+        keys: &[&[u8]],
+        returned: &mut u64,
+        visit: &mut impl FnMut(usize, Option<&[u8]>) -> Result<()>,
+    ) -> Result<()> {
+        for key in keys {
+            if key.len() > tree::MAX_KEY_BYTES {
+                return Err(Error::InvalidArgument("tree key exceeds 8192 bytes".into()));
+            }
+        }
+        if keys.windows(2).any(|pair| pair[0] > pair[1]) {
+            return Err(Error::InvalidArgument(
+                "inline lookup keys must be sorted".into(),
+            ));
+        }
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let mut overlay_hits: Vec<(usize, Option<&[u8]>)> = Vec::new();
+        let mut miss_indices: Vec<usize> = Vec::with_capacity(keys.len());
+        let mut tree_keys: Vec<&[u8]> = Vec::with_capacity(keys.len());
+        for (idx, &key) in keys.iter().enumerate() {
+            if let Some(entry) = self.overlay.get(key) {
+                overlay_hits.push((idx, entry));
+            } else {
+                miss_indices.push(idx);
+                tree_keys.push(key);
+            }
+        }
+        let mut hit_pos = 0usize;
+        if !tree_keys.is_empty() {
+            self.tree
+                .visit_inline_sorted(self, &tree_keys, |tree_idx, value| {
+                    let orig_idx = miss_indices[tree_idx];
+                    flush_overlay_hits(&overlay_hits, &mut hit_pos, orig_idx, returned, visit)?;
+                    *returned += value.map_or(0, |bytes| bytes.len() as u64);
+                    visit(orig_idx, value)
+                })?;
+        }
+        flush_overlay_hits(&overlay_hits, &mut hit_pos, usize::MAX, returned, visit)
     }
 
     pub fn scan_prefix(&self, prefix: &[u8], after: Option<&[u8]>, limit: usize) -> Result<Scan> {
@@ -368,4 +475,99 @@ impl PageRead for Snapshot {
             .cache
             .read_verified(&self.reader, &self.inner.budget, address)
     }
+}
+
+fn emit_overlay_delta(
+    curr_snap: &Snapshot,
+    prev_snap: &Snapshot,
+    tree_curr_val: Option<Option<&[u8]>>,
+    key: &[u8],
+    prev_ov: Option<Option<&[u8]>>,
+    curr_ov: Option<Option<&[u8]>>,
+    visit: &mut impl FnMut(&[u8], Option<&[u8]>) -> Result<()>,
+) -> Result<()> {
+    match (prev_ov, curr_ov) {
+        (Some(prev_val), Some(curr_val)) => {
+            if prev_val != curr_val {
+                visit(key, curr_val)?;
+            }
+            Ok(())
+        }
+        (None, Some(curr_val)) => {
+            emit_diff_against_prev_tree(prev_snap, &curr_snap.inner, key, curr_val, visit)
+        }
+        (Some(prev_val), None) => match tree_curr_val {
+            Some(curr_val) => {
+                if prev_val != curr_val {
+                    visit(key, curr_val)?;
+                }
+                Ok(())
+            }
+            None => emit_diff_against_curr_tree(curr_snap, key, prev_val, visit),
+        },
+        (None, None) => Ok(()),
+    }
+}
+
+fn emit_diff_against_prev_tree(
+    prev_snap: &Snapshot,
+    inner: &Inner,
+    key: &[u8],
+    curr_val: Option<&[u8]>,
+    visit: &mut impl FnMut(&[u8], Option<&[u8]>) -> Result<()>,
+) -> Result<()> {
+    let changed = match get_value_with(&prev_snap.tree, prev_snap, inner, key, |prev_bytes| {
+        Ok(curr_val != Some(prev_bytes))
+    })? {
+        Some(differs) => differs,
+        None => curr_val.is_some(),
+    };
+    if changed {
+        visit(key, curr_val)?;
+    }
+    Ok(())
+}
+
+fn emit_diff_against_curr_tree(
+    curr_snap: &Snapshot,
+    key: &[u8],
+    prev_val: Option<&[u8]>,
+    visit: &mut impl FnMut(&[u8], Option<&[u8]>) -> Result<()>,
+) -> Result<()> {
+    let mut found_in_tree = false;
+    get_value_with(
+        &curr_snap.tree,
+        curr_snap,
+        &curr_snap.inner,
+        key,
+        |curr_bytes| {
+            found_in_tree = true;
+            if prev_val != Some(curr_bytes) {
+                visit(key, Some(curr_bytes))?;
+            }
+            Ok(())
+        },
+    )?;
+    if !found_in_tree && prev_val.is_some() {
+        visit(key, None)?;
+    }
+    Ok(())
+}
+
+fn flush_overlay_hits(
+    overlay_hits: &[(usize, Option<&[u8]>)],
+    hit_pos: &mut usize,
+    before_idx: usize,
+    returned: &mut u64,
+    visit: &mut impl FnMut(usize, Option<&[u8]>) -> Result<()>,
+) -> Result<()> {
+    while let Some(&(hit_idx, hit_val)) = overlay_hits.get(*hit_pos) {
+        if hit_idx >= before_idx {
+            break;
+        }
+        *returned += hit_val.map_or(0, |bytes| bytes.len() as u64);
+        visit(hit_idx, hit_val)?;
+        *hit_pos += 1;
+    }
+    Ok(())
 }
