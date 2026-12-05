@@ -10,6 +10,8 @@
 
 mod exec;
 mod retention;
+#[cfg(test)]
+mod tests;
 
 use super::dataset::{
     ResolvedDataset, SCHEDULED_SNAPSHOT_SEALED_BY, resolve_target_datasets, scheduled_principal_id,
@@ -43,6 +45,7 @@ pub(super) struct ScheduleEvalContext<'a> {
 pub struct SnapshotTickReport {
     pub schedules_evaluated: usize,
     pub snapshots_created: usize,
+    pub snapshots_failed: usize,
     pub snapshots_pruned: usize,
     pub skipped_disabled: usize,
     pub skipped_not_due: usize,
@@ -55,6 +58,7 @@ pub struct SnapshotTickReport {
 pub struct SnapshotSchedulerStats {
     pub ticks_total: u64,
     pub snapshots_created_total: u64,
+    pub snapshots_failed_total: u64,
     pub snapshots_pruned_total: u64,
     pub controller_sync_errors_total: u64,
     pub last_sync_ok_ms: u64,
@@ -65,6 +69,7 @@ pub struct SnapshotSchedulerStats {
 struct SnapshotCounters {
     ticks_total: AtomicU64,
     snapshots_created_total: AtomicU64,
+    snapshots_failed_total: AtomicU64,
     snapshots_pruned_total: AtomicU64,
     controller_sync_errors_total: AtomicU64,
     last_sync_ok_ms: AtomicU64,
@@ -76,6 +81,7 @@ impl SnapshotCounters {
         SnapshotSchedulerStats {
             ticks_total: self.ticks_total.load(Ordering::Acquire),
             snapshots_created_total: self.snapshots_created_total.load(Ordering::Acquire),
+            snapshots_failed_total: self.snapshots_failed_total.load(Ordering::Acquire),
             snapshots_pruned_total: self.snapshots_pruned_total.load(Ordering::Acquire),
             controller_sync_errors_total: self.controller_sync_errors_total.load(Ordering::Acquire),
             last_sync_ok_ms: self.last_sync_ok_ms.load(Ordering::Acquire),
@@ -87,6 +93,8 @@ impl SnapshotCounters {
         self.ticks_total.fetch_add(1, Ordering::AcqRel);
         self.snapshots_created_total
             .fetch_add(report.snapshots_created as u64, Ordering::AcqRel);
+        self.snapshots_failed_total
+            .fetch_add(report.snapshots_failed as u64, Ordering::AcqRel);
         self.snapshots_pruned_total
             .fetch_add(report.snapshots_pruned as u64, Ordering::AcqRel);
         self.last_tick_ms.store(now_ms, Ordering::Release);
@@ -208,6 +216,15 @@ impl AgentSnapshotRuntime {
         now_ms: u64,
         signal: Option<&ShutdownSignal>,
     ) -> Result<SnapshotTickReport> {
+        self.tick_at_with_limits(now_ms, signal, exec::DEFAULT_CAPTURE_LIMITS)
+    }
+
+    fn tick_at_with_limits(
+        &self,
+        now_ms: u64,
+        signal: Option<&ShutdownSignal>,
+        limits: exec::SnapshotCaptureLimits,
+    ) -> Result<SnapshotTickReport> {
         let mut report = SnapshotTickReport::default();
         if self.storage.is_fenced() || self.storage.is_draining() || self.pool_runtime.is_follower()
         {
@@ -252,7 +269,7 @@ impl AgentSnapshotRuntime {
                     existing_locks: &existing_locks,
                     now_ms,
                 };
-                self.evaluate_schedule_target(&ctx, &mut report)?;
+                self.evaluate_schedule_target_with_limits(&ctx, &mut report, limits)?;
             }
         }
 

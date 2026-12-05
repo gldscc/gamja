@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 //! Schedule due-window evaluation, durable run-state watermarks, and retention pruning.
 
-use super::{AgentSnapshotRuntime, ScheduleEvalContext, SnapshotTickReport};
+use super::{
+    AgentSnapshotRuntime, ScheduleEvalContext, SnapshotTickReport, exec::SnapshotCaptureLimits,
+};
 use crate::lifecycle::dataset::{
     LIFECYCLE_WRITE_WAIT, SCHEDULED_SNAPSHOT_SEALED_BY, scheduled_principal_id,
     scheduled_snapshot_id, snap_sched_state_key, to_pool_schedule_policy,
@@ -19,10 +21,11 @@ struct ScheduleRunState {
 }
 
 impl AgentSnapshotRuntime {
-    pub(super) fn evaluate_schedule_target(
+    pub(super) fn evaluate_schedule_target_with_limits(
         &self,
         ctx: &ScheduleEvalContext<'_>,
         report: &mut SnapshotTickReport,
+        limits: SnapshotCaptureLimits,
     ) -> Result<()> {
         report.schedules_evaluated += 1;
         let sched_key = if ctx.is_wildcard {
@@ -67,24 +70,42 @@ impl AgentSnapshotRuntime {
             || records.iter().any(|r| r.snapshot_id == snap_id);
 
         if due && !already_ran_window {
-            if let Some(created) = self.create_scheduled_snapshot(ctx, &snap_id, &principal)? {
-                self.save_run_state(
-                    &sched_key,
-                    ScheduleRunState {
-                        last_run_ms: ctx.now_ms,
-                        last_window_id: window_id,
-                    },
-                )?;
-                records.push(SnapshotRecord {
-                    snapshot_id: created.lock_id,
-                    dataset_id: ctx.target.dataset_id.0,
-                    created_at_ms: created.sealed_at_ms,
-                    generation: created.target.base_generation,
-                    size_bytes: 0,
-                });
-                report.snapshots_created += 1;
-            } else {
-                report.skipped_already_ran += 1;
+            match self.create_scheduled_snapshot_with_limits(ctx, &snap_id, &principal, limits) {
+                Ok(Some(created)) => {
+                    self.save_run_state(
+                        &sched_key,
+                        ScheduleRunState {
+                            last_run_ms: ctx.now_ms,
+                            last_window_id: window_id,
+                        },
+                    )?;
+                    records.push(SnapshotRecord {
+                        snapshot_id: created.lock_id,
+                        dataset_id: ctx.target.dataset_id.0,
+                        created_at_ms: created.sealed_at_ms,
+                        generation: created.target.base_generation,
+                        size_bytes: 0,
+                    });
+                    report.snapshots_created += 1;
+                }
+                Ok(None) => {
+                    report.skipped_already_ran += 1;
+                }
+                Err(err) => {
+                    report.snapshots_failed += 1;
+                    model::log::error(
+                        "gamja-agent",
+                        "scheduled WORM snapshot failed; refusing incomplete seal",
+                        &[
+                            model::log::Field::str("schedule_id", &ctx.schedule.schedule_id),
+                            model::log::Field::str("snapshot_id", &snap_id),
+                            model::log::Field::str("dataset", &ctx.target.name),
+                            model::log::Field::u64("dataset_id", ctx.target.dataset_id.0),
+                            model::log::Field::display("error", &err),
+                        ],
+                    );
+                    return Ok(());
+                }
             }
         } else if already_ran_window {
             report.skipped_already_ran += 1;

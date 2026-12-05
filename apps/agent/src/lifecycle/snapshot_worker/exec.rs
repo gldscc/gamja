@@ -12,15 +12,50 @@ const MAX_SNAPSHOT_OBJECTS: usize = 4096;
 const MAX_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
 const LIST_PAGE_LIMIT: usize = contracts::MAX_OBJECT_BATCH;
 
+/// Parameterized dataset capture limits so tests can deterministically exercise exact boundaries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SnapshotCaptureLimits {
+    pub(super) max_objects: usize,
+    pub(super) max_bytes: u64,
+    pub(super) page_limit: usize,
+}
+
+pub(super) const DEFAULT_CAPTURE_LIMITS: SnapshotCaptureLimits = SnapshotCaptureLimits {
+    max_objects: MAX_SNAPSHOT_OBJECTS,
+    max_bytes: MAX_SNAPSHOT_BYTES,
+    page_limit: LIST_PAGE_LIMIT,
+};
+
+fn exceeds_objects_err(dataset: DatasetId, max_objects: usize) -> Error {
+    Error::ResourceExhausted(
+        format!(
+            "scheduled WORM snapshot for dataset {} exceeds MAX_SNAPSHOT_OBJECTS ({})",
+            dataset.0, max_objects
+        )
+        .into(),
+    )
+}
+
+fn exceeds_bytes_err(dataset: DatasetId, max_bytes: u64) -> Error {
+    Error::ResourceExhausted(
+        format!(
+            "scheduled WORM snapshot for dataset {} exceeds MAX_SNAPSHOT_BYTES ({})",
+            dataset.0, max_bytes
+        )
+        .into(),
+    )
+}
+
 impl AgentSnapshotRuntime {
-    pub(super) fn create_scheduled_snapshot(
+    pub(super) fn create_scheduled_snapshot_with_limits(
         &self,
         ctx: &ScheduleEvalContext<'_>,
         snap_id: &str,
         principal: &str,
+        limits: SnapshotCaptureLimits,
     ) -> Result<Option<WormLockRecord>> {
         let base_generation = ctx.worm.capture_baseline_snapshot()?;
-        let objects = self.collect_dataset_objects(ctx.target.dataset_id)?;
+        let objects = self.collect_dataset_objects_with_limits(ctx.target.dataset_id, limits)?;
         let req = SealWormSnapshotReq {
             lock_id: snap_id.to_owned(),
             target: WormLockTarget {
@@ -60,38 +95,46 @@ impl AgentSnapshotRuntime {
         }
     }
 
-    fn collect_dataset_objects(&self, dataset: DatasetId) -> Result<Vec<BackupObjectInput>> {
+    pub(super) fn collect_dataset_objects_with_limits(
+        &self,
+        dataset: DatasetId,
+        limits: SnapshotCaptureLimits,
+    ) -> Result<Vec<BackupObjectInput>> {
         let mut out = Vec::new();
         let mut total_bytes = 0u64;
         let mut after: Option<String> = None;
+        let page_limit = limits.page_limit.clamp(1, LIST_PAGE_LIMIT);
 
-        while out.len() < MAX_SNAPSHOT_OBJECTS {
-            let page =
-                match self
-                    .objects
-                    .list_objects(dataset, "", after.as_deref(), LIST_PAGE_LIMIT)
-                {
-                    Ok(page) => page,
-                    Err(Error::NotFound) => break,
-                    Err(err) => return Err(err),
-                };
+        loop {
+            let page = match self
+                .objects
+                .list_objects(dataset, "", after.as_deref(), page_limit)
+            {
+                Ok(page) => page,
+                Err(Error::NotFound) => break,
+                Err(err) => return Err(err),
+            };
             if page.objects.is_empty() {
                 break;
             }
             for obj in &page.objects {
-                if out.len() >= MAX_SNAPSHOT_OBJECTS {
-                    break;
-                }
                 if is_internal_system_key(obj.key.as_bytes()) {
                     continue;
                 }
-                if total_bytes.saturating_add(obj.size) > MAX_SNAPSHOT_BYTES {
-                    return Ok(out);
+                if out.len() >= limits.max_objects {
+                    return Err(exceeds_objects_err(dataset, limits.max_objects));
+                }
+                if total_bytes.saturating_add(obj.size) > limits.max_bytes {
+                    return Err(exceeds_bytes_err(dataset, limits.max_bytes));
                 }
                 let mut payload = Vec::with_capacity(obj.size as usize);
                 match self.objects.get_range(obj, 0, obj.size, &mut payload) {
                     Ok(()) => {
-                        total_bytes = total_bytes.saturating_add(payload.len() as u64);
+                        let actual_len = payload.len() as u64;
+                        if total_bytes.saturating_add(actual_len) > limits.max_bytes {
+                            return Err(exceeds_bytes_err(dataset, limits.max_bytes));
+                        }
+                        total_bytes = total_bytes.saturating_add(actual_len);
                         out.push(BackupObjectInput {
                             dataset_id: obj.dataset_id.0,
                             key: obj.key.clone(),
