@@ -17,7 +17,9 @@ use contracts::{
     security_shield::{QUARANTINE_LIST_KEY, QuarantinedPrincipal, SHIELD_STATE_NS},
 };
 use model::{DatasetId, Error, Result};
-use std::{net::SocketAddr, num::NonZeroU64, sync::Arc};
+use std::{net::SocketAddr, num::NonZeroU64, sync::Arc, time::Duration};
+
+const SHIELD_SYNC_TIMEOUT: Duration = Duration::from_secs(2);
 
 impl AgentPool {
     pub fn object_client(
@@ -134,9 +136,17 @@ impl AgentPool {
     }
 
     /// Resolve the lazily-initialized, generation-cached [`StateClient`] for `SHIELD_STATE_NS`.
+    ///
+    /// Shares the pool's multiplexed primary transport while capping per-poll RPC latency to
+    /// `SHIELD_SYNC_TIMEOUT` so background security polling never stalls gateway shutdown on a
+    /// silently dead peer.
     pub(super) fn shield_state_client(&self) -> Result<Arc<StateClient>> {
         super::resolve_cached(self, &self.inner.shield_state, || {
-            self.state_client(SHIELD_STATE_NS)
+            let timeout = self.pool_config().timeout.min(SHIELD_SYNC_TIMEOUT);
+            StateClient::from_connection(
+                self.primary_connection()?.with_request_timeout(timeout),
+                SHIELD_STATE_NS,
+            )
         })
     }
 

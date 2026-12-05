@@ -109,6 +109,10 @@ impl TcpMuxClient {
         self.inner.closed.load(Ordering::Acquire) || self.inner.sched.is_closed()
     }
 
+    pub(crate) fn close(&self) {
+        io::fail_all_in_flight(&self.inner, "GJRPC01 TCP mux peer evicted");
+    }
+
     #[cfg(test)]
     pub(crate) fn in_flight_len(&self) -> usize {
         self.inner

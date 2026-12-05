@@ -258,7 +258,13 @@ fn shield_state_client_reuses_cached_connection_and_rebuilds_on_topology_and_tls
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].target.principal_id, "alice");
     let slot_gen1 = pool.inner.shield_state.load_full().expect("cached gen 1");
+    let conn_gen1 = pool
+        .inner
+        .primary_connection
+        .load_full()
+        .expect("cached primary conn gen 1");
     assert_eq!(slot_gen1.0, 1);
+    assert!(conn_gen1.1.rpc().is_tcp_mux_active());
 
     let synced = cloned_pool
         .sync_quarantine_set(&quarantine)?
@@ -287,11 +293,12 @@ fn shield_state_client_reuses_cached_connection_and_rebuilds_on_topology_and_tls
     let slot_gen1_same = pool.inner.shield_state.load_full().expect("still gen 1");
     assert!(Arc::ptr_eq(&slot_gen1.1, &slot_gen1_same.1));
 
-    // Topology failover bumps generation, evicts stale cached client, and transparently rebuilds
-    // against agent-b on the next poll.
+    // Topology failover bumps generation, evicts stale cached client, closes dead primary
+    // sessions immediately, and transparently rebuilds against agent-b on the next poll.
     pool.replace_topology(2, vec![ep_b], &[])?;
     assert_eq!(pool.generation(), 2);
     assert!(pool.inner.shield_state.load().is_none());
+    assert!(!conn_gen1.1.rpc().is_tcp_mux_active());
 
     let second = pool
         .sync_quarantine_set(&quarantine)?
@@ -344,8 +351,14 @@ fn shield_state_client_reuses_cached_connection_and_rebuilds_on_topology_and_tls
     assert_eq!(mtls_first[0].target.principal_id, "carol");
     let mtls_c1 = mtls_pool.shield_state_client()?;
     let mtls_c1_hit = mtls_pool.shield_state_client()?;
+    let mtls_conn1 = mtls_pool
+        .inner
+        .primary_connection
+        .load_full()
+        .expect("cached mtls primary conn");
     assert!(Arc::ptr_eq(&mtls_c1, &mtls_c1_hit));
     assert!(mtls_c1.shares_connection(&mtls_c1_hit));
+    assert!(mtls_conn1.1.rpc().is_quic_active() || mtls_conn1.1.rpc().is_tcp_mux_active());
 
     assert!(mtls_pool.reload_tls(b"bad", b"bad", b"bad").is_err());
     assert_eq!(mtls_pool.generation(), 1);
@@ -355,6 +368,8 @@ fn shield_state_client_reuses_cached_connection_and_rebuilds_on_topology_and_tls
     mtls_pool.reload_tls(&pair2.ca_pem, &pair2.cli_cert, &pair2.cli_key)?;
     assert_eq!(mtls_pool.generation(), 2);
     assert!(mtls_pool.inner.shield_state.load().is_none());
+    // Live TLS rotation evicts cache slots without forcibly aborting healthy in-flight sessions.
+    assert!(mtls_conn1.1.rpc().is_quic_active() || mtls_conn1.1.rpc().is_tcp_mux_active());
 
     let mtls_second = mtls_pool.load_quarantine_list()?.expect("mtls list 2");
     assert_eq!(mtls_second[0].target.principal_id, "carol");
