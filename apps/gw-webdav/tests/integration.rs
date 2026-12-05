@@ -222,7 +222,7 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
         .with_state(
             StateServices::new()
                 .with_namespace("webdav-locks", Arc::new(MemState::default()))
-                .with_namespace("identity", identity_state)
+                .with_namespace("identity", identity_state.clone())
                 .with_namespace(SHIELD_STATE_NS, shield_state.clone()),
         )
         .with_catalog(CatalogServices::new(Arc::new(MemCatalog(vec![share]))));
@@ -326,6 +326,20 @@ async fn webdav_gateway_syncs_quarantine_from_agent_and_rejects_writes_with_403(
     assert_eq!(
         client.send(mkcol("/dav/docs/after")).await.unwrap().status,
         201
+    );
+
+    // 4. Live periodic background security sync propagates cross-gateway revocation epoch bumps.
+    let target_epoch = gw.authority().unwrap().local_revocation_epoch() + 1;
+    identity_state.save(auth::AUTH_REVOCATION_EPOCH_KEY, &target_epoch.to_be_bytes())?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    while std::time::Instant::now() < deadline
+        && gw.authority().unwrap().local_revocation_epoch() < target_epoch
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        gw.authority().unwrap().local_revocation_epoch(),
+        target_epoch
     );
 
     gw.shutdown().await?;

@@ -17,7 +17,7 @@ mod direct;
 mod tests;
 
 use super::ClientConfig;
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use contracts::{
     controller::ReplicaGroupRecord,
     replication::{ReplicaGroupId, ReplicaId},
@@ -125,6 +125,7 @@ struct PoolInner {
     // Paired with std::sync::Condvar for generation change notifications.
     changed_lock: Mutex<u64>,
     changed: Condvar,
+    shield_state: CachedClient<crate::client::StateClient>,
 }
 
 /// Thread-safe, hot-swappable client factory for one or more `gamja-agent:7000` endpoints.
@@ -155,6 +156,7 @@ impl AgentPool {
                 #[allow(clippy::disallowed_types)] // Paired with std::sync::Condvar for generation change notifications.
                 changed_lock: Mutex::new(1),
                 changed: Condvar::new(),
+                shield_state: Arc::new(ArcSwapOption::empty()),
             }),
         })
     }
@@ -238,6 +240,7 @@ impl AgentPool {
             }
         };
         if let Some(generation) = next_gen {
+            self.evict_stale_shield_state(generation);
             self.notify_generation(generation);
         }
         Ok(())
@@ -260,8 +263,18 @@ impl AgentPool {
             self.inner.state.store(Arc::new(next));
             generation
         };
+        self.evict_stale_shield_state(next_gen);
         self.notify_generation(next_gen);
         Ok(())
+    }
+
+    fn evict_stale_shield_state(&self, generation: u64) {
+        self.inner.shield_state.rcu(|current| {
+            current
+                .as_ref()
+                .filter(|entry| entry.0 >= generation)
+                .cloned()
+        });
     }
 
     pub fn revision(&self) -> u64 {

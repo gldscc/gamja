@@ -136,11 +136,20 @@ impl AgentPool {
         PooledTableClient::new(self.clone(), Some(controller))
     }
 
+    /// Resolve the lazily-initialized, generation-cached [`StateClient`] for `SHIELD_STATE_NS`.
+    pub(super) fn shield_state_client(&self) -> Result<Arc<StateClient>> {
+        super::resolve_cached(self, &self.inner.shield_state, || {
+            self.state_client(SHIELD_STATE_NS)
+        })
+    }
+
     /// Load the current quarantined principal list from the agent's `__gamja_shield` state namespace.
     ///
+    /// Reuses the pool's generation-cached [`StateClient`] across polls and rebuilds only when
+    /// the pool generation advances (topology update, failover, or live mTLS reload).
     /// Returns `Ok(None)` if the agent has not published a `quarantine_list` key yet.
     pub fn load_quarantine_list(&self) -> Result<Option<Vec<QuarantinedPrincipal>>> {
-        let store = self.pooled_state(SHIELD_STATE_NS)?;
+        let store = self.shield_state_client()?;
         let Some(bytes) = store.load(QUARANTINE_LIST_KEY)? else {
             return Ok(None);
         };
