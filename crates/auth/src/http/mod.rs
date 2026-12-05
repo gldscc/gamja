@@ -85,11 +85,11 @@ impl Authority {
             let mut tasks = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
-                    _ = stopping.changed() => break,
+                    _ = transport::wait_for_shutdown_signal(&mut stopping) => break,
                     (stream, peer) = streaming::net::accept_resilient(&listener), if tasks.len() < 32 => {
                         let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
                         let authority = self.clone();
-                        let mut connection_stop=stopping.clone();
+                        let mut connection_stop = stopping.clone();
                         tasks.spawn(async move {
                             let _permit = permit;
                             let service = service_fn(move |request| {
@@ -100,13 +100,16 @@ impl Authority {
                                     )
                                 }
                             });
-                            let mut builder = hyper::server::conn::http1::Builder::new();
-                            builder.keep_alive(false).max_buf_size(16*1024).max_headers(32).timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(Duration::from_secs(10));
-                            let connection=builder.serve_connection(TokioIo::new(stream),service);tokio::pin!(connection);
+                            let builder = transport::hardened_http1_api_builder();
+                            let connection = builder.serve_connection(TokioIo::new(stream), service);
+                            tokio::pin!(connection);
                             tokio::select! {
-                                _=tokio::time::sleep(Duration::from_secs(600))=>{},
-                                _=connection.as_mut()=>{},
-                                _=connection_stop.changed()=>{connection.as_mut().graceful_shutdown();let _=tokio::time::timeout(shutdown_timeout,connection.as_mut()).await;},
+                                _ = tokio::time::sleep(Duration::from_secs(600)) => {},
+                                _ = connection.as_mut() => {},
+                                _ = transport::wait_for_shutdown_signal(&mut connection_stop) => {
+                                    connection.as_mut().graceful_shutdown();
+                                    let _ = tokio::time::timeout(shutdown_timeout, connection.as_mut()).await;
+                                },
                             }
                         });
                     },
