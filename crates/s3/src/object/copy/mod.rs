@@ -1,6 +1,78 @@
-use super::{condition_matches, now, reject_unsupported_headers, timestamp, validate_metadata};
+use super::{
+    condition_matches, encode_meta, now, reject_unsupported_headers, storage_error, timestamp,
+    validate_metadata,
+};
 use crate::{Gateway, authentication::authorize};
+use contracts::object_meta::ObjectMeta;
+use model::{DatasetId, ObjectCondition, ObjectInfo, ObjectReference};
 use s3s::{S3Request, S3Response, S3Result, dto::*};
+
+struct CloneCandidate {
+    source_object: ObjectInfo,
+    target_key: String,
+    expected: ObjectCondition,
+    meta: ObjectMeta,
+}
+
+enum CloneOutcome {
+    Cloned { modified: u64 },
+    Fallback(Box<CloneCandidate>),
+}
+
+async fn try_clone_object(
+    gateway: &Gateway,
+    mut candidate: CloneCandidate,
+) -> S3Result<CloneOutcome> {
+    let state = gateway.state.clone();
+    gateway
+        .blocking(move || {
+            let Some(cloner) = state.storage.cloning() else {
+                return Ok(CloneOutcome::Fallback(Box::new(candidate)));
+            };
+            if candidate.source_object.size > cloner.max_bytes() {
+                return Ok(CloneOutcome::Fallback(Box::new(candidate)));
+            }
+            let domain = cloner.domain_id();
+            candidate.meta.modified = now();
+            let modified = candidate.meta.modified;
+            let encoded = encode_meta(&candidate.meta)?;
+            cloner
+                .clone_object(
+                    domain,
+                    &candidate.source_object,
+                    &candidate.target_key,
+                    candidate.expected,
+                    &encoded,
+                )
+                .map_err(storage_error)?;
+            Ok(CloneOutcome::Cloned { modified })
+        })
+        .await
+}
+
+async fn copy_via_staging(
+    gateway: &Gateway,
+    destination: DatasetId,
+    mut candidate: CloneCandidate,
+) -> S3Result<u64> {
+    let size = candidate.source_object.size;
+    let staged = gateway
+        .download_staged(candidate.source_object, 0, size)
+        .await?;
+    candidate.meta.modified = now();
+    let modified = candidate.meta.modified;
+    gateway
+        .put_staged(
+            destination,
+            candidate.target_key,
+            staged,
+            candidate.meta,
+            candidate.expected,
+        )
+        .await?;
+    Ok(modified)
+}
+
 pub(crate) async fn copy(
     gateway: &Gateway,
     req: S3Request<CopyObjectInput>,
@@ -72,14 +144,28 @@ pub(crate) async fn copy(
             .content_type
             .unwrap_or_else(|| "application/octet-stream".to_owned());
     }
-    let size = object.size;
-    let staged = gateway.download_staged(object, 0, size).await?;
-    meta.modified = now();
-    let modified = meta.modified;
     let etag = meta.etag.clone();
-    gateway
-        .put_staged(destination, req.input.key, staged, meta, expected)
-        .await?;
+    let target_key = req.input.key;
+    let clone_eligible = source == destination
+        && object.dataset_id == destination
+        && object.key != target_key
+        && matches!(object.reference, ObjectReference::Blob(_));
+    let candidate = CloneCandidate {
+        source_object: object,
+        target_key,
+        expected,
+        meta,
+    };
+    let modified = if clone_eligible {
+        match try_clone_object(gateway, candidate).await? {
+            CloneOutcome::Cloned { modified } => modified,
+            CloneOutcome::Fallback(candidate) => {
+                copy_via_staging(gateway, destination, *candidate).await?
+            }
+        }
+    } else {
+        copy_via_staging(gateway, destination, candidate).await?
+    };
     Ok(S3Response::new(CopyObjectOutput {
         copy_object_result: Some(CopyObjectResult {
             e_tag: Some(ETag::Strong(etag)),
@@ -89,3 +175,6 @@ pub(crate) async fn copy(
         ..Default::default()
     }))
 }
+
+#[cfg(test)]
+mod tests;
