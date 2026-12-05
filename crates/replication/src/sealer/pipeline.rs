@@ -1,5 +1,5 @@
 use super::{
-    SealRequest,
+    SealRequest, SealStripeRequest,
     codec::{Codec, PaddedShardReader, read_padded_data_slice},
 };
 use contracts::replication::{
@@ -31,23 +31,43 @@ pub(super) struct EncodedStripe {
     pub(super) shard_hashes: Vec<ChunkId>,
 }
 
+pub(super) fn plan_stripe_for_request(
+    request: &SealStripeRequest<'_>,
+    shard_bytes: u64,
+    policy: &PlacementPolicy,
+) -> Result<StripePlan> {
+    let base = &request.request;
+    if let Some(cluster_map) = request.cluster_map {
+        cluster_map.plan_stripe(
+            base.segment,
+            base.scheme,
+            shard_bytes,
+            policy,
+            base.exclude_replicas,
+        )
+    } else {
+        plan_stripe_with_policy(
+            base.segment,
+            base.scheme,
+            shard_bytes,
+            base.targets,
+            base.exclude_replicas,
+            policy,
+        )
+    }
+}
+
 pub(super) fn plan_and_resolve_targets(
-    request: &SealRequest<'_>,
+    request: &SealStripeRequest<'_>,
     shard_bytes: u64,
     policy: &PlacementPolicy,
 ) -> Result<(StripePlan, Vec<Arc<dyn ShardStore>>)> {
-    let total_shards = request.scheme.total_shards();
-    let plan = plan_stripe_with_policy(
-        request.segment,
-        request.scheme,
-        shard_bytes,
-        request.targets,
-        request.exclude_replicas,
-        policy,
-    )?;
+    let base = &request.request;
+    let total_shards = base.scheme.total_shards();
+    let plan = plan_stripe_for_request(request, shard_bytes, policy)?;
     let mut target_stores = Vec::with_capacity(total_shards);
     for planned in &plan.placements {
-        let store = request
+        let store = base
             .stores
             .get(&planned.target.replica)
             .cloned()

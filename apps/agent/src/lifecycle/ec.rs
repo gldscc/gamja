@@ -180,7 +180,8 @@ impl ReplicationCluster {
                 exclude_replicas: &exclude,
                 stores: &snapshot.stores,
                 manifests: self.engines.runtime.as_ref(),
-            },
+            }
+            .with_cluster_map(None),
         )
     }
 

@@ -343,7 +343,8 @@ impl ShardCluster {
                 exclude_replicas: exclude,
                 stores: &self.stores,
                 manifests,
-            },
+            }
+            .with_cluster_map(None),
         )
     }
 }
