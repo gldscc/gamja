@@ -25,7 +25,7 @@ pub(crate) fn transaction_stage(
         .transpose()
 }
 impl NativeBlob {
-    fn claim(&self, dataset: DatasetId, operation: OperationId) -> Result<Stage> {
+    pub(super) fn claim(&self, dataset: DatasetId, operation: OperationId) -> Result<Stage> {
         let mut tx = self.inner.store.begin_write_wait(WRITER_WAIT)?;
         let mut stage = match transaction_stage(&mut tx, dataset, operation)? {
             Some(stage) => stage,
@@ -57,7 +57,7 @@ impl NativeBlob {
         tx.commit()?;
         Ok(stage)
     }
-    fn flush_batch(
+    pub(super) fn flush_batch(
         &self,
         dataset: DatasetId,
         operation: OperationId,
@@ -211,27 +211,39 @@ impl NativeBlob {
             more,
         })
     }
-}
-
-impl BlobPort for NativeBlob {
-    fn supports_coalesced_reads(&self) -> bool {
-        true
+    pub(super) fn finalize_pending_stream(
+        &self,
+        dataset: DatasetId,
+        operation: OperationId,
+        state: &mut Stage,
+        chunks: &mut Vec<Chunk>,
+        position: u64,
+        hash: ChunkId,
+    ) -> Result<PreparedReceipt> {
+        let tail_bytes = chunks
+            .iter()
+            .map(|chunk| u64::from(chunk.logical))
+            .sum::<u64>();
+        if state.logical.checked_add(tail_bytes) != Some(position) {
+            return Err(Error::corruption(
+                "native stream progress does not match input",
+            ));
+        }
+        if chunks.is_empty() {
+            self.finish(dataset, operation, state, hash)
+        } else {
+            // Only clean EOF permits the final payload/Manifest and PREPARED proof in one root.
+            self.flush_batch(dataset, operation, state, chunks, Some(hash))?;
+            state.receipt(dataset, operation)
+        }
     }
 
-    fn verified_frames(&self) -> Option<&dyn contracts::frames::VerifiedBlobSource> {
-        // The owned path pins a second bounded view through the final transport clone.
-        // A one-view profile retains the original Write path before any output.
-        (self.inner.store.limits().max_read_views >= 2).then_some(self)
-    }
-    fn prepare(
+    fn prepare_resume_path(
         &self,
         dataset: DatasetId,
         operation: OperationId,
         input: &mut dyn Read,
     ) -> Result<PreparedReceipt> {
-        let _active = self.enter()?;
-        let _stripe = self.stripe(dataset, operation)?;
-        let _memory = self.inner.store.reserve_memory(BASE_WORK_BYTES)?;
         let mut state = self.claim(dataset, operation)?;
         let snapshot = self.inner.store.snapshot()?;
         if super::gc::retired(&snapshot, dataset, operation)?.is_some() {
@@ -305,23 +317,99 @@ impl BlobPort for NativeBlob {
             }
             return Ok(receipt);
         }
-        let tail_bytes = chunks
-            .iter()
-            .map(|chunk| u64::from(chunk.logical))
-            .sum::<u64>();
-        if state.logical.checked_add(tail_bytes) != Some(position) {
-            return Err(Error::corruption(
-                "native stream progress does not match input",
+        let hash = ChunkId(*hasher.finalize().as_bytes());
+        self.finalize_pending_stream(dataset, operation, &mut state, &mut chunks, position, hash)
+    }
+
+    fn apply_committed(&self, object: &model::CommittedObject) -> Result<()> {
+        let dataset = object.receipt.dataset_id;
+        let operation = object.receipt.operation_id;
+        if object.dataset_id != dataset || object.generation == 0 {
+            return Err(Error::InvalidArgument(
+                "invalid native commit identity".into(),
             ));
         }
-        let hash = ChunkId(*hasher.finalize().as_bytes());
-        if chunks.is_empty() {
-            self.finish(dataset, operation, &state, hash)
-        } else {
-            // Only clean EOF permits the final payload/Manifest and PREPARED proof in one root.
-            self.flush_batch(dataset, operation, &mut state, &mut chunks, Some(hash))?;
-            state.receipt(dataset, operation)
+        let snapshot = self.inner.store.snapshot()?;
+        let Some(stage_bytes) = snapshot.get(&keys::stage(dataset, operation))? else {
+            return Err(Error::NotFound);
+        };
+        let mut stage = Stage::decode(stage_bytes.as_ref())?;
+        validate_commit_stage(&stage, &object.receipt)?;
+        if stage.kind == StageKind::Committed {
+            return Ok(());
         }
+        if super::gc::retired(&snapshot, dataset, operation)?.is_some() {
+            return Err(Error::NotFound);
+        }
+        read::manifest_id(&snapshot, dataset, operation, &stage)?;
+        drop((stage_bytes, snapshot));
+        stage.kind = StageKind::Committed;
+        let stage_key = keys::stage(dataset, operation);
+        let encoded = stage.encode();
+        self.inner
+            .store
+            .commit_kv_ops(&[volume::KvOp::Put(&stage_key, &encoded)], WRITER_WAIT)
+    }
+
+    fn apply_aborted(&self, dataset: DatasetId, operation: OperationId) -> Result<()> {
+        let mut tx = self.inner.store.begin_write_wait(WRITER_WAIT)?;
+        let mut stage =
+            transaction_stage(&mut tx, dataset, operation)?.unwrap_or_else(|| Stage::pending(1));
+        if stage.kind == StageKind::Committed {
+            return Err(Error::Conflict(
+                "cannot abort committed native operation".into(),
+            ));
+        }
+        if stage.kind != StageKind::Aborted {
+            stage.kind = StageKind::Aborted;
+            tx.put(&keys::stage(dataset, operation), &stage.encode())?;
+        }
+        tx.commit()?;
+        self.cleanup(dataset, operation, 16)?;
+        Ok(())
+    }
+}
+
+impl BlobPort for NativeBlob {
+    fn supports_coalesced_reads(&self) -> bool {
+        true
+    }
+
+    fn verified_frames(&self) -> Option<&dyn contracts::frames::VerifiedBlobSource> {
+        // The owned path pins a second bounded view through the final transport clone.
+        // A one-view profile retains the original Write path before any output.
+        (self.inner.store.limits().max_read_views >= 2).then_some(self)
+    }
+    fn prepare(
+        &self,
+        dataset: DatasetId,
+        operation: OperationId,
+        input: &mut dyn Read,
+    ) -> Result<PreparedReceipt> {
+        let _active = self.enter()?;
+        let _stripe = self.stripe(dataset, operation)?;
+        let _memory = self.inner.store.reserve_memory(BASE_WORK_BYTES)?;
+        // Fail closed before reading the stream if the store lacks commit-transaction headroom.
+        drop(
+            self.inner
+                .store
+                .reserve_memory(volume::tree::WORKING_BYTES)?,
+        );
+        let snapshot = self.inner.store.snapshot()?;
+        if super::gc::retired(&snapshot, dataset, operation)?.is_some() {
+            return Err(Error::Conflict(
+                "operation body was garbage collected".into(),
+            ));
+        }
+        let has_stage = snapshot.get(&keys::stage(dataset, operation))?.is_some();
+        let has_shared = snapshot
+            .get(&keys::shared_manifest(dataset, operation.into()))?
+            .is_some();
+        if !has_stage && !has_shared {
+            return self.prepare_fast_path(dataset, operation, snapshot, input);
+        }
+        drop(snapshot);
+        self.prepare_resume_path(dataset, operation, input)
     }
     fn read_range(
         &self,
@@ -345,37 +433,24 @@ impl BlobPort for NativeBlob {
             OperationDecision::Pending(_) => unreachable!(),
         };
         let _stripe = self.stripe(dataset, operation)?;
-        let mut tx = self.inner.store.begin_write_wait(WRITER_WAIT)?;
         match decision {
-            OperationDecision::Committed(object) => {
-                if object.dataset_id != dataset || object.generation == 0 {
-                    return Err(Error::InvalidArgument(
-                        "invalid native commit identity".into(),
-                    ));
-                }
-                Self::commit_receipt_in(&mut tx, &object.receipt)?;
-                tx.commit()?;
-                Ok(())
-            }
-            OperationDecision::Aborted(_) => {
-                let mut stage = transaction_stage(&mut tx, dataset, operation)?
-                    .unwrap_or_else(|| Stage::pending(1));
-                if stage.kind == StageKind::Committed {
-                    return Err(Error::Conflict(
-                        "cannot abort committed native operation".into(),
-                    ));
-                }
-                if stage.kind != StageKind::Aborted {
-                    stage.kind = StageKind::Aborted;
-                    tx.put(&keys::stage(dataset, operation), &stage.encode())?;
-                }
-                tx.commit()?;
-                self.cleanup(dataset, operation, 16)?;
-                Ok(())
-            }
+            OperationDecision::Committed(object) => self.apply_committed(object),
+            OperationDecision::Aborted(_) => self.apply_aborted(dataset, operation),
             OperationDecision::Pending(_) => Ok(()),
         }
     }
+}
+
+fn validate_commit_stage(stage: &Stage, receipt: &PreparedReceipt) -> Result<()> {
+    if matches!(stage.kind, StageKind::Pending | StageKind::Aborted) {
+        return Err(Error::Conflict(
+            "cannot commit an unprepared or aborted native operation".into(),
+        ));
+    }
+    if stage.receipt(receipt.dataset_id, receipt.operation_id)? != *receipt {
+        return Err(Error::Conflict("native committed receipt differs".into()));
+    }
+    Ok(())
 }
 
 impl NativeBlob {
@@ -386,14 +461,7 @@ impl NativeBlob {
         let dataset = receipt.dataset_id;
         let operation = receipt.operation_id;
         let mut stage = transaction_stage(tx, dataset, operation)?.ok_or(Error::NotFound)?;
-        if matches!(stage.kind, StageKind::Pending | StageKind::Aborted) {
-            return Err(Error::Conflict(
-                "cannot commit an unprepared or aborted native operation".into(),
-            ));
-        }
-        if stage.receipt(dataset, operation)? != *receipt {
-            return Err(Error::Conflict("native committed receipt differs".into()));
-        }
+        validate_commit_stage(&stage, receipt)?;
         if stage.kind != StageKind::Committed {
             stage.kind = StageKind::Committed;
             tx.put(&keys::stage(dataset, operation), &stage.encode())?;

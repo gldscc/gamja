@@ -127,7 +127,7 @@ fn protocol_system_and_tenant_scopes_isolate_namespaces_and_enforce_64k_boundary
                     pool.raw_store().generation().unwrap() - before,
                     read(svc.as_ref(), &obj)
                 ),
-                (if size <= 65536 { 1 } else { 7 }, bytes)
+                (if size <= 65536 { 1 } else { 6 }, bytes)
             );
             assert!(matches!(
                 pool.metadata()
