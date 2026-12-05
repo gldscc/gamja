@@ -485,3 +485,106 @@ fn microbatch_bypass_16_thread_gemm_and_parallel_nprobe_bit_exact() {
         }
     }
 }
+
+#[test]
+fn concurrent_parallel_spfresh_queries_stay_bounded_and_bit_exact() {
+    let dim = 64usize;
+    let nq = 8usize;
+    let callers = 16usize;
+    let (vecs, qs) = gen_dataset(dim, 20, 440, nq, true, 0xF00D_CAFE);
+
+    for metric in [DistanceMetric::L2, DistanceMetric::Cosine] {
+        let (dir, st) = build_rq4(&vecs, dim, metric, RawEncoding::Float32, 640);
+        assert!(
+            dir.entries.len() >= 16
+                && dir.entries.iter().map(|e| e.count as usize).sum::<usize>() >= 8_192
+        );
+        let dir = Arc::new(dir);
+        let lmap: Arc<HashMap<PostingListId, Arc<PostingList>>> = Arc::new(
+            dir.entries
+                .iter()
+                .map(|e| (e.list_id, Arc::new(st.get(e.list_id).unwrap().clone())))
+                .collect(),
+        );
+        let params = SearchParams {
+            k: 10,
+            nprobe: dir.entries.len().max(16),
+            oversample: 4,
+        };
+
+        let mut serial_scratch = SearchScratch::new();
+        let expected: Vec<(Vec<SearchHit>, usize, CascadeStats)> = (0..nq)
+            .map(|q| {
+                let query = &qs[q * dim..(q + 1) * dim];
+                let filtered = q % 2 == 1;
+                search_spfresh_with_cascade_serial(
+                    SpfreshSearchCtx::new(&dir, query, params),
+                    |id| !filtered || !id.is_multiple_of(3),
+                    |id| Ok(Arc::clone(lmap.get(&id).ok_or(Error::NotFound)?)),
+                    |targets, out| {
+                        for (i, &(lid, slot, _)) in targets.iter().enumerate() {
+                            lmap[&lid].extract_raw_f32(slot, &mut out[i * dim..(i + 1) * dim])?;
+                        }
+                        Ok(())
+                    },
+                    &mut serial_scratch,
+                )
+                .unwrap()
+            })
+            .collect();
+        let expected = Arc::new(expected);
+        let qs_arc = Arc::new(qs.clone());
+        let barrier = Arc::new(Barrier::new(callers));
+
+        let handles: Vec<_> = (0..callers)
+            .map(|tid| {
+                let dir = Arc::clone(&dir);
+                let lmap = Arc::clone(&lmap);
+                let expected = Arc::clone(&expected);
+                let qs = Arc::clone(&qs_arc);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    let mut scratch = SearchScratch::new();
+                    barrier.wait();
+                    for round in 0..3 {
+                        let q = (tid + round) % nq;
+                        let query = &qs[q * dim..(q + 1) * dim];
+                        let filtered = q % 2 == 1;
+                        let (ph, pp, ps) = search_spfresh_with_cascade(
+                            SpfreshSearchCtx::new(&dir, query, params),
+                            |id| !filtered || !id.is_multiple_of(3),
+                            |id| Ok(Arc::clone(lmap.get(&id).ok_or(Error::NotFound)?)),
+                            |targets, out| {
+                                for (i, &(lid, slot, _)) in targets.iter().enumerate() {
+                                    lmap[&lid]
+                                        .extract_raw_f32(slot, &mut out[i * dim..(i + 1) * dim])?;
+                                }
+                                Ok(())
+                            },
+                            &mut scratch,
+                        )
+                        .unwrap();
+                        let (sh, sp, ss) = &expected[q];
+                        assert_eq!((pp, ps, ph.len()), (*sp, *ss, sh.len()));
+                        for (a, b) in ph.iter().zip(sh) {
+                            assert_eq!((a.id, a.distance.to_bits()), (b.id, b.distance.to_bits()));
+                        }
+                    }
+                    assert!(scratch.reserved_bytes() > 0);
+                })
+            })
+            .collect();
+
+        for h in handles {
+            h.join().expect("concurrent SPFresh query worker panicked");
+        }
+
+        let pool = model::exec::global_fanout_pool();
+        assert!(
+            pool.active_workers() >= 1 && pool.active_workers() <= pool.max_workers(),
+            "fanout pool worker count out of bounds: active={} max={}",
+            pool.active_workers(),
+            pool.max_workers()
+        );
+    }
+}

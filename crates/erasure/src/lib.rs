@@ -11,6 +11,7 @@ pub mod galois;
 pub mod lrc;
 pub mod rs;
 pub mod simd;
+mod stripe;
 
 #[cfg(test)]
 mod tests;
