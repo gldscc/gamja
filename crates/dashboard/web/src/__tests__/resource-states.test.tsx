@@ -1,0 +1,125 @@
+import { fireEvent, render, screen } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { ResourceView, TableStateRow } from '@/components/shared/state';
+import { Table, TableBody } from '@/components/ui/table';
+import type { Resource } from '@/hooks/useResource';
+import { ApiError, classifyLoadError, settle } from '@/lib/api';
+
+function resource<T>(overrides: Partial<Resource<T>>): Resource<T> {
+  return {
+    status: 'ready',
+    data: undefined,
+    error: null,
+    updatedAt: null,
+    refreshing: false,
+    reload: vi.fn().mockResolvedValue(undefined),
+    mutate: vi.fn(),
+    ...overrides,
+  };
+}
+
+function renderView(res: Resource<string[]>) {
+  return render(
+    <ResourceView
+      resource={res}
+      subject="Hooks"
+      isEmpty={(rows) => rows.length === 0}
+      empty={{ title: 'No hooks yet.' }}
+    >
+      {(rows) => <ul>{rows.map((r) => <li key={r}>{r}</li>)}</ul>}
+    </ResourceView>,
+  );
+}
+
+describe('ResourceView', () => {
+  it('shows a skeleton while the first load is in flight', () => {
+    renderView(resource({ status: 'loading', refreshing: true }));
+    expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
+  });
+
+  it('shows a persistent, retryable error panel when the first load fails', () => {
+    const res = resource<string[]>({ status: 'error', error: new ApiError(403) });
+    renderView(res);
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent('Could not load Hooks');
+    expect(alert).toHaveTextContent('Your account does not have permission to view this.');
+    fireEvent.click(screen.getByRole('button', { name: /Try again/ }));
+    expect(res.reload).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the last good data under a stale notice when a refresh fails', () => {
+    renderView(
+      resource({ status: 'error', data: ['hook-a'], error: new ApiError(503), updatedAt: Date.now() }),
+    );
+    expect(screen.getByText('hook-a')).toBeInTheDocument();
+    expect(screen.getByText(/Hooks could not be refreshed/)).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('distinguishes an empty result from a failure', () => {
+    renderView(resource<string[]>({ data: [] }));
+    expect(screen.getByText('No hooks yet.')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('renders the data when ready', () => {
+    renderView(resource({ data: ['hook-a', 'hook-b'] }));
+    expect(screen.getAllByRole('listitem')).toHaveLength(2);
+  });
+});
+
+describe('TableStateRow', () => {
+  function renderRow(props: Partial<React.ComponentProps<typeof TableStateRow>>) {
+    return render(
+      <Table>
+        <TableBody>
+          <TableStateRow
+            colSpan={3}
+            subject="Buckets"
+            loading={false}
+            error={null}
+            emptyMessage="No accessible buckets found."
+            {...props}
+          />
+        </TableBody>
+      </Table>,
+    );
+  }
+
+  it('renders loading, error and empty as distinct states', () => {
+    const { unmount } = renderRow({ loading: true });
+    expect(screen.getByRole('status', { name: 'Loading' })).toBeInTheDocument();
+    unmount();
+
+    const onRetry = vi.fn();
+    const errored = renderRow({ error: new TypeError('Failed to fetch'), onRetry });
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not load Buckets');
+    fireEvent.click(screen.getByRole('button', { name: /Try again/ }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    errored.unmount();
+
+    renderRow({});
+    expect(screen.getByText('No accessible buckets found.')).toBeInTheDocument();
+  });
+});
+
+describe('load error helpers', () => {
+  it('classifies errors by the shared HTTP status taxonomy', () => {
+    expect(classifyLoadError(new ApiError(401))).toBe('unauthorized');
+    expect(classifyLoadError(new ApiError(403))).toBe('forbidden');
+    expect(classifyLoadError(new ApiError(404))).toBe('not_found');
+    expect(classifyLoadError(new ApiError(429))).toBe('unavailable');
+    expect(classifyLoadError(new ApiError(503))).toBe('unavailable');
+    expect(classifyLoadError(new ApiError(500))).toBe('server');
+    expect(classifyLoadError(new TypeError('Failed to fetch'))).toBe('network');
+    expect(classifyLoadError(new Error('x'))).toBe('unknown');
+  });
+
+  it('settle keeps the failure as a value', async () => {
+    await expect(settle(Promise.resolve(1))).resolves.toEqual({ ok: true, value: 1 });
+    const failed = await settle(Promise.reject(new ApiError(500)));
+    expect(failed.ok).toBe(false);
+    expect(!failed.ok && failed.error).toBeInstanceOf(ApiError);
+  });
+});

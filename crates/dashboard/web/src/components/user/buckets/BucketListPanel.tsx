@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { ChevronRight, HardDrive, Layers, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { useToast } from '@/components/shared/ToastProvider';
 import {
   AlertDialog,
@@ -44,6 +45,9 @@ export interface BucketListPanelProps {
   s3Endpoint: string | null;
   usage: UserUsageResponse | null;
   loadingBuckets: boolean;
+  bucketsError: Error | null;
+  bucketsUpdatedAt: number | null;
+  usageError: Error | null;
   csrfToken: string;
   locale: Locale;
   onSelectBucket: (bucket: string) => void;
@@ -58,6 +62,9 @@ export function BucketListPanel({
   s3Endpoint,
   usage,
   loadingBuckets,
+  bucketsError,
+  bucketsUpdatedAt,
+  usageError,
   csrfToken,
   locale,
   onSelectBucket,
@@ -167,6 +174,25 @@ export function BucketListPanel({
         </Card>
       </div>
 
+      {buckets.length > 0 && bucketsError && (
+        <StaleNotice
+          error={bucketsError}
+          subject="Buckets"
+          updatedAt={bucketsUpdatedAt}
+          onRetry={() => void onRefresh()}
+          retrying={loadingBuckets}
+        />
+      )}
+      {usageError && !bucketsError && (
+        <StaleNotice
+          error={usageError}
+          subject="Bucket usage"
+          updatedAt={null}
+          onRetry={() => void onRefresh()}
+          retrying={loadingBuckets}
+        />
+      )}
+
       <Card className="overflow-hidden">
         <CardHeader className="flex-wrap">
           <CardTitle>{t('user.buckets', undefined, locale)}</CardTitle>
@@ -213,11 +239,14 @@ export function BucketListPanel({
           </TableHeader>
           <TableBody>
             {pagedBuckets.rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={4} className="py-8 text-center text-xs text-muted">
-                  {loadingBuckets ? 'Loading buckets...' : 'No accessible buckets found.'}
-                </TableCell>
-              </TableRow>
+              <TableStateRow
+                colSpan={4}
+                subject="Buckets"
+                loading={loadingBuckets}
+                error={buckets.length === 0 ? bucketsError : null}
+                emptyMessage="No accessible buckets found."
+                onRetry={() => void onRefresh()}
+              />
             ) : (
               pagedBuckets.rows.map((name) => {
                 const rec = containers.find((c) => c.kind === 'bucket' && c.name === name);

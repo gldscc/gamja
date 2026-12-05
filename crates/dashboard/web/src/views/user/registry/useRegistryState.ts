@@ -1,7 +1,15 @@
 import * as React from 'react';
 import { useToast } from '@/components/shared/ToastProvider';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
-import { ApiError, createUserRepository, getRegistry, getUserUsage, registryCommand } from '@/lib/api';
+import {
+  ApiError,
+  createUserRepository,
+  getRegistry,
+  getUserUsage,
+  registryCommand,
+  settle,
+  toError,
+} from '@/lib/api';
 import type {
   RegistryImage,
   RegistryQueryResponse,
@@ -23,6 +31,9 @@ export function useRegistryState({
   const [usage, setUsage] = React.useState<UserUsageResponse | null>(null);
   const [prefixInput, setPrefixInput] = React.useState('');
   const [loadingRepos, setLoadingRepos] = React.useState(true);
+  const [reposError, setReposError] = React.useState<Error | null>(null);
+  const [reposUpdatedAt, setReposUpdatedAt] = React.useState<number | null>(null);
+  const [usageError, setUsageError] = React.useState<Error | null>(null);
 
   const [createRepoOpen, setCreateRepoOpen] = React.useState(false);
   const [newRepoName, setNewRepoName] = React.useState('');
@@ -51,21 +62,22 @@ export function useRegistryState({
         () =>
           Promise.all([
             getRegistry({ prefix }, { csrf: csrfToken }),
-            getUserUsage().catch(() => null),
+            settle(getUserUsage()),
           ]),
         ([res, usageRes]) => {
           setRepoData(res);
-          setUsage(usageRes);
+          setReposError(null);
+          setReposUpdatedAt(Date.now());
+          if (usageRes.ok) setUsage(usageRes.value);
+          setUsageError(usageRes.ok ? null : usageRes.error);
           const repos = (res.items ?? []).filter((x): x is string => typeof x === 'string');
           onReposLoaded?.(repos);
         },
-        () => {
-          toast('Failed to load OCI registry.', 'error');
-        },
+        (err) => setReposError(toError(err)),
         () => setLoadingRepos(false),
       );
     },
-    [csrfToken, onReposLoaded, reposReq, toast],
+    [csrfToken, onReposLoaded, reposReq],
   );
 
   const loadRepoImages = React.useCallback(
@@ -186,6 +198,9 @@ export function useRegistryState({
   return {
     repoData,
     usage,
+    usageError,
+    reposError,
+    reposUpdatedAt,
     prefixInput,
     setPrefixInput,
     loadingRepos,

@@ -137,6 +137,16 @@ function stripCommentsPreservingLines(source: string): string {
   return out;
 }
 
+function findRawLineMatches(source: string, pattern: RegExp): Array<{ line: number; text: string }> {
+  const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
+  const hits: Array<{ line: number; text: string }> = [];
+  for (const match of source.matchAll(new RegExp(pattern.source, flags))) {
+    const line = source.slice(0, match.index ?? 0).split('\n').length;
+    hits.push({ line, text: (source.split('\n')[line - 1] ?? '').trim() });
+  }
+  return hits;
+}
+
 function findLineMatches(source: string, pattern: RegExp): Array<{ line: number; text: string }> {
   const cleaned = stripCommentsPreservingLines(source);
   const violations: Array<{ line: number; text: string }> = [];
@@ -158,6 +168,13 @@ const DIRECT_CLIPBOARD_RE = /\bnavigator\s*\.\s*clipboard\b/;
 // Design tokens live only in styles/globals.css `@theme`; TS/TSX must use token utilities.
 const RAW_HEX_COLOR_RE = /#[0-9a-fA-F]{3,8}\b/;
 const ARBITRARY_PX_TEXT_SIZE_RE = /\btext-\[\d+(?:\.\d+)?px\]/;
+// Load failures must stay values (`settle`) or reach an inline state, never be discarded.
+const SWALLOWED_CATCH_CALLBACK_RE =
+  /\.catch\s*\(\s*(?:\(\s*(?:_\w*)?\s*\)|_\w*)\s*=>\s*(?:null|undefined|\[\s*\]|\{\s*\})\s*\)/;
+// Matched against the raw source: a catch block that only holds a comment documents an
+// intentional ignore and passes; a bare or `return null` block does not.
+const SILENT_CATCH_BLOCK_RE =
+  /\bcatch\s*(?:\([^)]*\))?\s*\{\s*(?:return(?:\s+(?:null|undefined|\[\s*\]))?\s*;?\s*)?\}/;
 const UNGUARDED_THEN_SET_RE =
   /\.then\s*\(\s*(?:set[A-Z]\w*|\(\s*[A-Za-z_$][\w$]*\s*\)\s*=>\s*set[A-Z]\w*\s*\()/;
 
@@ -215,6 +232,22 @@ describe('Frontend Architecture Hygiene Guard', () => {
       const rel = toPosixRelative(file);
       const source = readFileSync(file, 'utf8');
       for (const hit of findLineMatches(source, UNGUARDED_THEN_SET_RE)) {
+        violations.push(`${rel}:${hit.line}: ${hit.text}`);
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
+  it('forbids swallowing load failures with `.catch(() => null)` or a silent `catch {}`', () => {
+    const violations: string[] = [];
+    for (const file of productionFiles) {
+      const rel = toPosixRelative(file);
+      const source = readFileSync(file, 'utf8');
+      const hits = [
+        ...findLineMatches(source, SWALLOWED_CATCH_CALLBACK_RE),
+        ...findRawLineMatches(source, SILENT_CATCH_BLOCK_RE),
+      ];
+      for (const hit of hits) {
         violations.push(`${rel}:${hit.line}: ${hit.text}`);
       }
     }
@@ -306,6 +339,28 @@ describe('Frontend Architecture Hygiene Guard', () => {
       findLineMatches("const a = 'text-[11px]';\nconst b = 'text-[10.5px] w-[248px]';", ARBITRARY_PX_TEXT_SIZE_RE),
     ).toHaveLength(2);
     expect(findLineMatches("const a = 'w-[248px] text-2xs';", ARBITRARY_PX_TEXT_SIZE_RE)).toHaveLength(0);
+
+    expect(
+      findLineMatches(
+        'a().catch(() => null);\nb().catch(() => []);\nc().catch((_e) => undefined);\nd().catch(() => {});',
+        SWALLOWED_CATCH_CALLBACK_RE,
+      ),
+    ).toHaveLength(4);
+    expect(
+      findLineMatches('a().catch((err) => setError(err));\nawait settle(b());', SWALLOWED_CATCH_CALLBACK_RE),
+    ).toHaveLength(0);
+    expect(
+      findRawLineMatches(
+        'try { a(); } catch {}\ntry { b(); } catch (e) {\n}\ntry { c(); } catch { return null; }',
+        SILENT_CATCH_BLOCK_RE,
+      ),
+    ).toHaveLength(3);
+    expect(
+      findRawLineMatches(
+        'try { a(); } catch {\n  // Storage unavailable.\n}\ntry { b(); } catch (e) { setError(e); }',
+        SILENT_CATCH_BLOCK_RE,
+      ),
+    ).toHaveLength(0);
 
     const parsedHeaders = parseCanonicalRustGamjaHeaders(
       'pub const BRANCH: &str = "x-gamja-branch";\npub const AS_OF: &str = "x-gamja-as-of";\n',

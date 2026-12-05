@@ -9,7 +9,14 @@ import { VectorHybridWorkbench } from '@/components/user/tables/VectorHybridWork
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
-import { ApiError, getUserEndpoints, getUserTables, queryUserTableItems } from '@/lib/api';
+import {
+  ApiError,
+  getUserEndpoints,
+  getUserTables,
+  queryUserTableItems,
+  settle,
+  toError,
+} from '@/lib/api';
 import { t } from '@/lib/i18n';
 import type { Locale, TableItemRecord, TableOverviewView } from '@/lib/types';
 
@@ -33,6 +40,8 @@ export function UserTablesView({
   const [tables, setTables] = React.useState<TableOverviewView[]>([]);
   const [tableEndpoint, setTableEndpoint] = React.useState<string>('');
   const [loading, setLoading] = React.useState(true);
+  const [tablesError, setTablesError] = React.useState<Error | null>(null);
+  const [tablesUpdatedAt, setTablesUpdatedAt] = React.useState<number | null>(null);
   const [createOpen, setCreateOpen] = React.useState(false);
 
   const [activeTab, setActiveTab] = React.useState<'items' | 'vector'>('items');
@@ -51,24 +60,31 @@ export function UserTablesView({
   const loadTables = React.useCallback(async () => {
     setLoading(true);
     await tablesReq.run(
-      () => Promise.all([getUserTables(), getUserEndpoints().catch(() => null)]),
+      () => Promise.all([getUserTables(), settle(getUserEndpoints())]),
       ([res, epRes]) => {
         const list = res.tables ?? [];
         setTables(list);
+        setTablesError(null);
+        setTablesUpdatedAt(Date.now());
         onTablesLoaded?.(list);
-        if (epRes?.table || epRes?.dynamodb) {
-          setTableEndpoint(epRes.table || epRes.dynamodb || '');
+        // The endpoint is advisory display text: on failure keep the last known value.
+        const ep = epRes.ok ? epRes.value : null;
+        if (ep?.table || ep?.dynamodb) {
+          setTableEndpoint(ep.table || ep.dynamodb || '');
         }
       },
       (err) => {
-        if (!(err instanceof ApiError && err.status === 404)) {
-          toast('Failed to load user tables.', 'error');
+        // 404: the table service is not enabled for this scope, which is an empty result.
+        if (err instanceof ApiError && err.status === 404) {
+          setTables([]);
+          setTablesError(null);
+          return;
         }
-        setTables([]);
+        setTablesError(toError(err));
       },
       () => setLoading(false),
     );
-  }, [onTablesLoaded, tablesReq, toast]);
+  }, [onTablesLoaded, tablesReq]);
 
   React.useEffect(() => {
     void loadTables();
@@ -142,6 +158,8 @@ export function UserTablesView({
         <TableListCard
           tables={tables}
           loading={loading}
+          loadError={tablesError}
+          loadedAt={tablesUpdatedAt}
           locale={locale}
           csrfToken={csrfToken}
           selectedTableName={selectedTableName}

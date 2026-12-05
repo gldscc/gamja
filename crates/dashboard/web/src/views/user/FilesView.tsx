@@ -5,7 +5,16 @@ import { ShareDirectoryPanel } from '@/components/user/files/ShareDirectoryPanel
 import { ShareListPanel } from '@/components/user/files/ShareListPanel';
 import { ShareMountCards } from '@/components/user/files/ShareMountCards';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
-import { ApiError, containerCommand, getShares, getUserUsage, listFiles, uploadFile } from '@/lib/api';
+import {
+  ApiError,
+  containerCommand,
+  getShares,
+  getUserUsage,
+  listFiles,
+  settle,
+  toError,
+  uploadFile,
+} from '@/lib/api';
 import { byteText } from '@/lib/format';
 import type {
   ContainerRecord,
@@ -40,6 +49,9 @@ export function FilesView({
   const [davEndpoint, setDavEndpoint] = React.useState<string | null>(null);
   const [usage, setUsage] = React.useState<UserUsageResponse | null>(null);
   const [loadingShares, setLoadingShares] = React.useState(true);
+  const [sharesError, setSharesError] = React.useState<Error | null>(null);
+  const [sharesUpdatedAt, setSharesUpdatedAt] = React.useState<number | null>(null);
+  const [usageError, setUsageError] = React.useState<Error | null>(null);
 
   const [dirPath, setDirPath] = React.useState('');
   const [pathInput, setPathInput] = React.useState('');
@@ -61,14 +73,14 @@ export function FilesView({
     const token = sharesReq.begin();
     setLoadingShares(true);
     try {
-      const [res, usageRes] = await Promise.all([
-        getShares(),
-        getUserUsage().catch(() => null),
-      ]);
+      const [res, usageRes] = await Promise.all([getShares(), settle(getUserUsage())]);
       if (!sharesReq.isCurrent(token)) return;
       setShares(res.shares ?? []);
+      setSharesError(null);
+      setSharesUpdatedAt(Date.now());
       setDavEndpoint(res.dav_endpoint ?? null);
-      setUsage(usageRes);
+      if (usageRes.ok) setUsage(usageRes.value);
+      setUsageError(usageRes.ok ? null : usageRes.error);
       onSharesLoaded?.(res.shares ?? []);
 
       try {
@@ -86,15 +98,15 @@ export function FilesView({
           setCanCreateShare(false);
         }
       }
-    } catch {
+    } catch (err) {
       if (!sharesReq.isCurrent(token)) return;
-      toast('Failed to load file shares.', 'error');
+      setSharesError(toError(err));
     } finally {
       if (sharesReq.isCurrent(token)) {
         setLoadingShares(false);
       }
     }
-  }, [sharesReq, csrfToken, onSharesLoaded, toast]);
+  }, [sharesReq, csrfToken, onSharesLoaded]);
 
   const loadDirectory = React.useCallback(
     async (shareId: string, path: string) => {
@@ -205,6 +217,9 @@ export function FilesView({
           canCreateShare={canCreateShare}
           usage={usage}
           loadingShares={loadingShares}
+          sharesError={sharesError}
+          sharesUpdatedAt={sharesUpdatedAt}
+          usageError={usageError}
           csrfToken={csrfToken}
           locale={locale}
           onSelectShareId={onSelectShareId}

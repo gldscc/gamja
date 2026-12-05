@@ -35,6 +35,9 @@ export function BucketsView({
           s3Endpoint={state.s3Endpoint}
           usage={state.usage}
           loadingBuckets={state.loadingBuckets}
+          bucketsError={state.bucketsError}
+          bucketsUpdatedAt={state.bucketsUpdatedAt}
+          usageError={state.usageError}
           csrfToken={csrfToken}
           locale={locale}
           onSelectBucket={onSelectBucket}

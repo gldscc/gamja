@@ -1,6 +1,6 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import * as adminApi from '@/components/admin/adminApi';
+import * as api from '@/lib/api';
 import { computePageWindow, paginateSlice } from '@/components/shared/PaginationBar';
 import { TooltipProvider } from '@/components/ui/tooltip';
 import type { ClusterSnapshot, Snapshot } from '@/lib/types';
@@ -8,11 +8,11 @@ import { OverviewView } from '@/views/admin/OverviewView';
 import { computeOverviewMetrics } from '@/views/admin/overview/overviewMetrics';
 import { FULL_CLUSTER_SNAPSHOT, FULL_TELEMETRY, SAMPLE_AGENT } from './fixtures';
 
-vi.mock('@/components/admin/adminApi', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/components/admin/adminApi')>();
+vi.mock('@/lib/api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api')>();
   return {
     ...actual,
-    loadNodeSnapshotSafe: vi.fn().mockResolvedValue(null),
+    getSnapshot: vi.fn(),
   };
 });
 
@@ -69,7 +69,7 @@ function makeNodeSnapshot(): Snapshot {
 describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    vi.mocked(adminApi.loadNodeSnapshotSafe).mockResolvedValue(null);
+    vi.mocked(api.getSnapshot).mockRejectedValue(new api.ApiError(404));
   });
 
   it('computes safe zero defaults when cluster has no agents, no telemetry, and no node snapshot', () => {
@@ -153,8 +153,8 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
   });
 
   it('renders OverviewView cleanly with null telemetry and handles late nodeSnap resolution after unmount', async () => {
-    let resolveNodeSnap!: (v: Snapshot | null) => void;
-    vi.mocked(adminApi.loadNodeSnapshotSafe).mockImplementationOnce(
+    let resolveNodeSnap!: (v: Snapshot) => void;
+    vi.mocked(api.getSnapshot).mockImplementationOnce(
       () =>
         new Promise((res) => {
           resolveNodeSnap = res;
@@ -185,8 +185,8 @@ describe('computeOverviewMetrics & OverviewView fallback/edge paths', () => {
     });
   });
 
-  it('updates OverviewView KPIs when loadNodeSnapshotSafe resolves with node snapshot data', async () => {
-    vi.mocked(adminApi.loadNodeSnapshotSafe).mockResolvedValueOnce(makeNodeSnapshot());
+  it('updates OverviewView KPIs when the node snapshot resolves with node snapshot data', async () => {
+    vi.mocked(api.getSnapshot).mockResolvedValueOnce(makeNodeSnapshot());
 
     render(
       <TooltipProvider>
@@ -249,5 +249,36 @@ describe('PaginationBar computePageWindow & paginateSlice boundary cases', () =>
     const exact = paginateSlice(['a', 'b', 'c', 'd'], 2, 2);
     expect(exact.rows).toEqual(['c', 'd']);
     expect(exact.window.pages).toBe(2);
+  });
+});
+
+describe('OverviewView node snapshot failure visibility', () => {
+  it('keeps cluster KPIs and shows a retryable notice when the node snapshot fails', async () => {
+    vi.mocked(api.getSnapshot).mockRejectedValue(new api.ApiError(503));
+
+    render(
+      <TooltipProvider>
+        <OverviewView
+          snapshot={EMPTY_CLUSTER_SNAPSHOT}
+          telemetry={null}
+          csrfToken="csrf"
+          onOpenDetail={vi.fn()}
+          onTriggerAdminOp={vi.fn()}
+          onRefresh={vi.fn()}
+        />
+      </TooltipProvider>,
+    );
+
+    expect(await screen.findByText('Node telemetry is unavailable.')).toBeInTheDocument();
+    expect(screen.getByText(/temporarily unavailable/)).toBeInTheDocument();
+    expect(screen.getByText('Physical / Logical Capacity')).toBeInTheDocument();
+
+    vi.mocked(api.getSnapshot).mockResolvedValueOnce(makeNodeSnapshot());
+    await act(async () => {
+      screen.getByRole('button', { name: /Try again/ }).click();
+    });
+    await waitFor(() =>
+      expect(screen.queryByText('Node telemetry is unavailable.')).not.toBeInTheDocument(),
+    );
   });
 });

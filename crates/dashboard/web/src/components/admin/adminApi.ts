@@ -4,7 +4,6 @@ import {
   getAuthStatus,
   getErasureStatus,
   getOpsPreflight,
-  getSnapshot,
   jsonPost,
   rotateAdminScimToken,
   saveAdminExternalAuth,
@@ -14,7 +13,6 @@ import type {
   AuthStatus,
   ExternalAuthConfig,
   PreflightReport,
-  Snapshot,
 } from '@/lib/types';
 import type {
   ExtendedErasureStatus,
@@ -127,14 +125,6 @@ export function testOidcDiscovery(
 
 export function rotateScimToken(csrfToken: string): Promise<ScimRotateTokenResp> {
   return rotateAdminScimToken(csrfToken);
-}
-
-export async function loadNodeSnapshotSafe(): Promise<Snapshot | null> {
-  try {
-    return await getSnapshot();
-  } catch {
-    return null;
-  }
 }
 
 export async function loadQuotas(): Promise<TenantQuota[]> {
