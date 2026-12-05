@@ -280,7 +280,23 @@ impl S3GatewayNode {
             "security-sync",
             SECURITY_SYNC_INTERVAL,
             stop.subscribe(),
-            move || sync_gateway_security(&sync_pool, &sync_quarantine, sync_authority.as_deref()),
+            move || {
+                gateway_kit::security::sync_quarantine_and_revocation(
+                    &sync_pool,
+                    |records| {
+                        apply_quarantine_targets(
+                            &sync_quarantine,
+                            sync_authority.as_deref(),
+                            records,
+                        )
+                    },
+                    || {
+                        sync_authority
+                            .as_deref()
+                            .map_or(Ok(()), |auth| auth.sync_revocation_epoch().map(|_| ()))
+                    },
+                )
+            },
         );
         let task = spawn_s3_listener_task(gateway.clone(), listener, stopping, exited_tx);
 
@@ -353,11 +369,7 @@ impl S3GatewayNode {
     }
 
     pub fn replace_quarantine_list(&self, records: Vec<QuarantinedPrincipal>) -> Result<()> {
-        self.quarantine.replace_list(records.clone())?;
-        if let Some(auth) = &self.authority {
-            auth.replace_quarantine_list(records)?;
-        }
-        Ok(())
+        apply_quarantine_targets(&self.quarantine, self.authority.as_deref(), records)
     }
 
     pub fn is_quarantined(&self, principal_id: &str) -> bool {
@@ -372,11 +384,9 @@ impl S3GatewayNode {
         let Some(boot) = &self.bootstrap else {
             return Ok(());
         };
-        sync_gateway_quarantine(
-            boot.agent_pool(),
-            &self.quarantine,
-            self.authority.as_deref(),
-        )
+        gateway_kit::security::sync_quarantine_with(boot.agent_pool(), |records| {
+            self.replace_quarantine_list(records)
+        })
     }
 
     pub(crate) fn exit_future(
@@ -448,24 +458,13 @@ impl S3GatewayNode {
     }
 }
 
-fn sync_gateway_security(
-    pool: &transport::AgentPool,
+fn apply_quarantine_targets(
     quarantine: &contracts::QuarantineSet,
     authority: Option<&auth::Authority>,
+    records: Vec<QuarantinedPrincipal>,
 ) -> Result<()> {
-    let quarantine_res = sync_gateway_quarantine(pool, quarantine, authority);
-    let revocation_res = authority.map_or(Ok(()), |auth| auth.sync_revocation_epoch().map(|_| ()));
-    quarantine_res.and(revocation_res)
-}
-
-fn sync_gateway_quarantine(
-    pool: &transport::AgentPool,
-    quarantine: &contracts::QuarantineSet,
-    authority: Option<&auth::Authority>,
-) -> Result<()> {
-    if let Some(records) = pool.sync_quarantine_set(quarantine)?
-        && let Some(auth) = authority
-    {
+    quarantine.replace_list(records.clone())?;
+    if let Some(auth) = authority {
         auth.replace_quarantine_list(records)?;
     }
     Ok(())

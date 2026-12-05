@@ -1005,3 +1005,326 @@ fn pack14_15_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments
     let bank_hits = scan_legacy_volume_bankcache_mutex(VOLUME_SPACE_MOD_REL, bank_cache_sample);
     assert_eq!(bank_hits.len(), 1, "unexpected bank hits: {bank_hits:?}");
 }
+
+const LEGACY_ONE_SHOT_CONSENSUS_RPCS: &[&str] = &[
+    "request_vote_once",
+    "consensus_heartbeat_once",
+    "replicate_batch_once",
+    "post_single_peer_json",
+];
+const CONTROLLER_CONSENSUS_PEERS_REL: &str = "apps/controller/src/consensus/peers.rs";
+const TRANSPORT_CONTROL_RPC_REL: &str = "crates/transport/src/control/client/rpc.rs";
+const GW_TABLE_BACKEND_REL: &str = "apps/gw-table/src/gateway_backend.rs";
+const CONSOLE_TABLE_QUERY_PREFIX: &str = "apps/console/src/table_view/query/";
+const CONSOLE_TABLE_QUERY_MOD_REL: &str = "apps/console/src/table_view/query/mod.rs";
+const GATEWAY_SECURITY_SYNC_TARGETS: &[&str] = &[
+    "apps/gw-registry/src/gateway.rs",
+    "apps/gw-webdav/src/gateway.rs",
+    "apps/gw-table/src/gateway/mod.rs",
+    "apps/gw-s3/src/gateway.rs",
+    "apps/gw-nfs/src/gateway.rs",
+];
+const LEGACY_GATEWAY_SECURITY_SYNC_FNS: &[&str] = &[
+    "sync_authority_quarantine",
+    "sync_gateway_quarantine",
+    "sync_nfs_quarantine",
+    "sync_authority_security",
+    "sync_gateway_security",
+];
+
+fn scan_one_shot_consensus_rpcs(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        if masked.trim().is_empty() {
+            continue;
+        }
+        for ident in rust_identifiers(&masked) {
+            if LEGACY_ONE_SHOT_CONSENSUS_RPCS.contains(&ident) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden one-shot consensus RPC `{ident}` (use keep-alive `transport::ConsensusPeerClient`)"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+fn scan_gw_table_duplicate_schema_cache(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        if rust_identifiers(&masked).contains(&"schemas_by_name") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden duplicate `schemas_by_name` cache (use `transport::PooledTableClient` single schema/directory cache SSOT)"
+            ));
+        }
+    }
+    violations
+}
+
+fn line_declares_fn(masked: &str, fn_name: &str) -> bool {
+    let needle = format!("fn {fn_name}");
+    let Some(pos) = masked.find(&needle) else {
+        return false;
+    };
+    let before_ok = pos == 0
+        || !masked[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    let after = &masked[pos + needle.len()..];
+    let after_ok =
+        after.starts_with('(') || after.starts_with('<') || after.starts_with(char::is_whitespace);
+    before_ok && after_ok
+}
+
+fn scan_console_serial_scatter_query(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        if line_declares_fn(&masked, "scatter_query") {
+            violations.push(format!(
+                "{rel}:{line_no}: forbidden serial `fn scatter_query` (route via `transport::PooledTableClient` parallel fan-out)"
+            ));
+        }
+    }
+    violations
+}
+
+fn scan_gateway_duplicate_security_sync_fns(rel: &str, content: &str) -> Vec<String> {
+    let prod_lines = extract_production_lines(content);
+    let cleaned = strip_rust_comments(&prod_lines);
+    let mut violations = Vec::new();
+    for (line_no, code) in cleaned {
+        let masked = mask_rust_string_literals(&code);
+        for &fn_name in LEGACY_GATEWAY_SECURITY_SYNC_FNS {
+            if line_declares_fn(&masked, fn_name) {
+                violations.push(format!(
+                    "{rel}:{line_no}: forbidden duplicate `fn {fn_name}` in gateway (use `gateway_kit::security::*` SSOT)"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn no_one_shot_controller_consensus_rpcs() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    assert!(
+        files.len() > 100,
+        "expected >100 production Rust files, found {}",
+        files.len()
+    );
+
+    let mut saw_peers_client = false;
+    let mut saw_rpc_client = false;
+    let mut violations = Vec::new();
+    for (rel, path) in &files {
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_one_shot_consensus_rpcs(rel, &content));
+        if rel == CONTROLLER_CONSENSUS_PEERS_REL && content.contains("ConsensusPeerClient") {
+            saw_peers_client = true;
+        }
+        if rel == TRANSPORT_CONTROL_RPC_REL && content.contains("ConsensusPeerClient") {
+            saw_rpc_client = true;
+        }
+    }
+
+    assert!(
+        saw_peers_client,
+        "{CONTROLLER_CONSENSUS_PEERS_REL}: expected canonical `ConsensusPeerClient`"
+    );
+    assert!(
+        saw_rpc_client,
+        "{TRANSPORT_CONTROL_RPC_REL}: expected canonical `ConsensusPeerClient`"
+    );
+    assert!(
+        violations.is_empty(),
+        "One-shot controller consensus RPC violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn no_duplicate_gw_table_schema_cache_or_console_serial_scatter() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut saw_gw_table = false;
+    let mut console_query_files = 0usize;
+    let mut saw_console_pooled = false;
+    let mut violations = Vec::new();
+
+    for (rel, path) in &files {
+        if rel == GW_TABLE_BACKEND_REL {
+            saw_gw_table = true;
+            let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            assert!(
+                content.contains("PooledTableClient"),
+                "{GW_TABLE_BACKEND_REL}: expected canonical `PooledTableClient`"
+            );
+            violations.extend(scan_gw_table_duplicate_schema_cache(rel, &content));
+        } else if rel.starts_with(CONSOLE_TABLE_QUERY_PREFIX) {
+            console_query_files += 1;
+            let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+                .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+            if rel == CONSOLE_TABLE_QUERY_MOD_REL && content.contains("PooledTableClient") {
+                saw_console_pooled = true;
+            }
+            violations.extend(scan_console_serial_scatter_query(rel, &content));
+        }
+    }
+
+    assert!(saw_gw_table, "missing `{GW_TABLE_BACKEND_REL}`");
+    assert!(
+        console_query_files >= 2,
+        "expected >=2 production files under `{CONSOLE_TABLE_QUERY_PREFIX}`, found {console_query_files}"
+    );
+    assert!(
+        saw_console_pooled,
+        "{CONSOLE_TABLE_QUERY_MOD_REL}: expected canonical `PooledTableClient`"
+    );
+    assert!(
+        violations.is_empty(),
+        "Duplicate gw-table schema cache / Console serial scatter violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn gateways_use_gateway_kit_security_sync_ssot() {
+    let root = workspace_root();
+    let files = collect_production_rs_files(&root);
+    let mut seen_targets = vec![false; GATEWAY_SECURITY_SYNC_TARGETS.len()];
+    let mut violations = Vec::new();
+
+    for (rel, path) in &files {
+        if !(rel.starts_with("apps/gw-") && rel.contains("/src/")) {
+            continue;
+        }
+        let content = model::fs::read_text(path, MAX_SOURCE_BYTES)
+            .unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
+        violations.extend(scan_gateway_duplicate_security_sync_fns(rel, &content));
+        if let Some(idx) = GATEWAY_SECURITY_SYNC_TARGETS
+            .iter()
+            .position(|target| target == rel)
+        {
+            seen_targets[idx] = true;
+            assert!(
+                content.contains("gateway_kit::security::"),
+                "{rel}: expected canonical `gateway_kit::security::*` call"
+            );
+        }
+    }
+
+    for (idx, target) in GATEWAY_SECURITY_SYNC_TARGETS.iter().enumerate() {
+        assert!(
+            seen_targets[idx],
+            "missing expected gateway file `{target}`"
+        );
+    }
+    assert!(
+        violations.is_empty(),
+        "Gateway security sync SSOT violations ({}):\n  - {}",
+        violations.len(),
+        violations.join("\n  - ")
+    );
+}
+
+#[test]
+fn pack16_ssot_guard_detectors_catch_synthetic_violations_and_ignore_comments_and_tests() {
+    let consensus_sample = r#"
+        // request_vote_once, consensus_heartbeat_once, replicate_batch_once, post_single_peer_json in comments are ignored.
+        fn bad_consensus() {
+            let _ = "request_vote_once post_single_peer_json";
+            let _ = request_vote_once();
+            let _ = consensus_heartbeat_once();
+            let _ = replicate_batch_once();
+            let _ = post_single_peer_json();
+        }
+        #[cfg(test)]
+        fn ok_in_test() {
+            let _ = request_vote_once();
+            let _ = post_single_peer_json();
+        }
+    "#;
+    let consensus_hits = scan_one_shot_consensus_rpcs(
+        "crates/transport/src/control/client/rpc.rs",
+        consensus_sample,
+    );
+    assert_eq!(
+        consensus_hits.len(),
+        4,
+        "unexpected consensus hits: {consensus_hits:?}"
+    );
+
+    let gw_table_sample = r#"
+        // schemas_by_name in comment is ignored.
+        struct BadBackend {
+            schemas_by_name: ShardedCache<String, TableSchema>,
+        }
+        fn strings() {
+            let _ = "schemas_by_name";
+        }
+        #[cfg(test)]
+        mod tests {
+            struct TestBackend { schemas_by_name: () }
+        }
+    "#;
+    let gw_table_hits = scan_gw_table_duplicate_schema_cache(GW_TABLE_BACKEND_REL, gw_table_sample);
+    assert_eq!(
+        gw_table_hits.len(),
+        1,
+        "unexpected gw-table hits: {gw_table_hits:?}"
+    );
+
+    let console_sample = r#"
+        // fn scatter_query() in comment is ignored.
+        fn scatter_query<T>() {}
+        fn strings() {
+            let _ = "fn scatter_query(";
+        }
+        #[cfg(test)]
+        fn scatter_query() {}
+    "#;
+    let console_hits =
+        scan_console_serial_scatter_query(CONSOLE_TABLE_QUERY_MOD_REL, console_sample);
+    assert_eq!(
+        console_hits.len(),
+        1,
+        "unexpected console hits: {console_hits:?}"
+    );
+
+    let gateway_sample = r#"
+        // fn sync_authority_quarantine() and fn sync_nfs_quarantine() in comments are ignored.
+        fn sync_authority_quarantine() {}
+        fn sync_gateway_quarantine() {}
+        fn sync_nfs_quarantine() {}
+        fn sync_authority_security() {}
+        fn sync_gateway_security() {}
+        fn strings() {
+            let _ = "fn sync_authority_quarantine(";
+        }
+        #[cfg(test)]
+        fn sync_authority_security() {}
+    "#;
+    let gateway_hits =
+        scan_gateway_duplicate_security_sync_fns("apps/gw-webdav/src/gateway.rs", gateway_sample);
+    assert_eq!(
+        gateway_hits.len(),
+        5,
+        "unexpected gateway hits: {gateway_hits:?}"
+    );
+}
