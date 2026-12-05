@@ -17,7 +17,6 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
-    thread,
 };
 use volume::Store;
 
@@ -142,6 +141,28 @@ pub(super) fn encode_parity_stripes(
     })
 }
 
+struct ShardPushJob {
+    idx: usize,
+    meta: ShardMeta,
+    target_store: Arc<dyn ShardStore>,
+    parity_path: Option<PathBuf>,
+    source_path: Arc<PathBuf>,
+    segment_bytes: u64,
+    shard_bytes: u64,
+}
+
+fn run_shard_push_job(job: ShardPushJob) -> Result<()> {
+    if let Some(p_path) = job.parity_path {
+        let mut file = File::open(p_path)?;
+        job.target_store.put_shard(job.meta, &mut file)
+    } else {
+        let file = File::open(job.source_path.as_ref())?;
+        let mut slice_reader =
+            PaddedShardReader::new(file, job.segment_bytes, job.shard_bytes, job.idx)?;
+        job.target_store.put_shard(job.meta, &mut slice_reader)
+    }
+}
+
 /// Pass 2: parallel BLAKE3-verified `PutShard` fan-out across all `total_shards` targets.
 pub(super) fn push_shards_parallel(
     request: &SealRequest<'_>,
@@ -152,47 +173,34 @@ pub(super) fn push_shards_parallel(
 ) -> Result<()> {
     let k = request.scheme.data_shards();
     let total_shards = request.scheme.total_shards();
-    let source_path = geometry.source_path;
+    let source_path = Arc::new(geometry.source_path.to_path_buf());
     let segment_bytes = geometry.segment_bytes;
     let shard_bytes = geometry.shard_bytes;
-    let push_results: Vec<Result<()>> = thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(total_shards);
-        for (idx, (planned, target_store)) in
-            plan.placements.iter().zip(target_stores.iter()).enumerate()
-        {
-            let meta = ShardMeta {
-                key: ShardKey {
-                    segment: request.segment,
-                    shard_index: planned.shard_index,
-                },
-                len: shard_bytes,
-                digest: ShardDigest(encoded.shard_hashes[idx]),
-                manifest_epoch: 1,
-            };
-            let target_store = target_store.clone();
-            let parity_path = (idx >= k).then(|| encoded.parity_paths[idx - k].clone());
-            handles.push(scope.spawn(move || -> Result<()> {
-                if let Some(p_path) = parity_path {
-                    let mut file = File::open(p_path)?;
-                    target_store.put_shard(meta, &mut file)
-                } else {
-                    let file = File::open(source_path)?;
-                    let mut slice_reader =
-                        PaddedShardReader::new(file, segment_bytes, shard_bytes, idx)?;
-                    target_store.put_shard(meta, &mut slice_reader)
-                }
-            }));
-        }
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join().map_err(|_| {
-                    Error::OutcomeUnknown("Tier 2 shard push worker panicked".into())
-                })?
-            })
-            .collect()
-    });
+    let mut jobs = Vec::with_capacity(total_shards);
+    for (idx, (planned, target_store)) in
+        plan.placements.iter().zip(target_stores.iter()).enumerate()
+    {
+        let meta = ShardMeta {
+            key: ShardKey {
+                segment: request.segment,
+                shard_index: planned.shard_index,
+            },
+            len: shard_bytes,
+            digest: ShardDigest(encoded.shard_hashes[idx]),
+            manifest_epoch: 1,
+        };
+        jobs.push(ShardPushJob {
+            idx,
+            meta,
+            target_store: Arc::clone(target_store),
+            parity_path: (idx >= k).then(|| encoded.parity_paths[idx - k].clone()),
+            source_path: Arc::clone(&source_path),
+            segment_bytes,
+            shard_bytes,
+        });
+    }
 
+    let push_results = model::exec::global_fanout_pool().map(jobs, run_shard_push_job)?;
     for result in push_results {
         result?;
     }

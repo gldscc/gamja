@@ -7,8 +7,11 @@ use crate::{
     dynamo::{decode_attr_names, decode_attr_values, decode_key, encode_item, encode_key},
     error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
 };
-use contracts::table::{FilterExpr, PartitionId, PartitionRange, ScanReq, ScanResp, TableKey};
+use contracts::table::{
+    FilterExpr, PartitionId, PartitionRange, ScanReq, ScanResp, TableKey, TablePort,
+};
 use serde_json::Value;
+use std::sync::Arc;
 
 const PARALLEL_FILTER_SCAN_CHUNK: usize = 4;
 
@@ -111,6 +114,11 @@ fn scan_single_partition(
     port.scan(req).map_err(DynamoErrorMapper::from_model_error)
 }
 
+struct ScanPartitionTask {
+    port: Result<Arc<dyn TablePort>, DynamoError>,
+    req: ScanReq,
+}
+
 fn scan_filtered_chunk(
     base_req: &ScanReq,
     chunk: &[PartitionRange],
@@ -118,8 +126,8 @@ fn scan_filtered_chunk(
     first_start_key: Option<TableKey>,
     executor: &dyn PartitionExecutor,
 ) -> Result<Vec<Result<ScanResp, DynamoError>>, DynamoError> {
-    let mut sub_reqs = Vec::with_capacity(chunk.len());
-    for idx in 0..chunk.len() {
+    let mut tasks = Vec::with_capacity(chunk.len());
+    for (idx, part) in chunk.iter().enumerate() {
         let mut sub_req = base_req.clone();
         sub_req.limit = chunk_limit;
         sub_req.exclusive_start_key = if idx == 0 {
@@ -127,31 +135,22 @@ fn scan_filtered_chunk(
         } else {
             None
         };
-        sub_reqs.push(sub_req);
+        let port = executor.port_for_partition(base_req.table_id, part.id);
+        tasks.push(ScanPartitionTask { port, req: sub_req });
     }
 
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = chunk
-            .iter()
-            .zip(sub_reqs.iter())
-            .map(|(part, sub_req)| {
-                let part_id = part.id;
-                scope.spawn(move || scan_single_partition(sub_req, part_id, executor))
-            })
-            .collect();
-
-        let mut results = Vec::with_capacity(handles.len());
-        for handle in handles {
-            let res = handle.join().map_err(|_| {
-                DynamoError::new(
-                    DynamoErrorCode::InternalServerError,
-                    "parallel scan worker panicked",
-                )
-            })?;
-            results.push(res);
-        }
-        Ok(results)
-    })
+    model::exec::global_fanout_pool()
+        .map(tasks, |task| {
+            let port = task.port?;
+            port.scan(&task.req)
+                .map_err(DynamoErrorMapper::from_model_error)
+        })
+        .map_err(|_| {
+            DynamoError::new(
+                DynamoErrorCode::InternalServerError,
+                "parallel scan worker panicked",
+            )
+        })
 }
 
 fn scan_multi_partition(
