@@ -1,4 +1,4 @@
-//! Bounded direct-address mTLS peer client cache (`AgentClient` / `StateClient`).
+//! Bounded direct-address mTLS peer client cache (`AgentClient` / `StateClient` / `TableClient`).
 //!
 //! Designed for control-plane callers (such as `gamja-controller`) that target
 //! arbitrary peer `SocketAddr`s directly instead of routing through a single
@@ -7,7 +7,7 @@
 //! cache-line-padded [`model::cache::ShardedCache`] tables keyed by TLS
 //! generation, endpoint, namespace, and timeout.
 
-use crate::client::{AgentClient, ClientConfig, StateClient};
+use crate::client::{AgentClient, ClientConfig, StateClient, TableClient};
 use arc_swap::ArcSwap;
 use model::{Error, Result, cache::ShardedCache};
 use parking_lot::Mutex;
@@ -26,10 +26,16 @@ struct TlsGeneration {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct AgentCacheKey {
+struct PeerCacheKey {
     generation: u64,
     addr: SocketAddr,
     timeout_ms: u64,
+}
+
+#[derive(Clone, Copy)]
+enum PeerClientKind {
+    Agent,
+    Table,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -42,21 +48,23 @@ struct StateCacheKey {
 
 #[derive(Default)]
 struct EndpointIndex {
-    agent_keys: HashSet<AgentCacheKey>,
+    agent_keys: HashSet<PeerCacheKey>,
     state_keys: HashSet<StateCacheKey>,
+    table_keys: HashSet<PeerCacheKey>,
 }
 
 struct DirectPeerPoolInner {
     capacity: usize,
     tls: ArcSwap<TlsGeneration>,
     reload_lock: Mutex<()>,
-    agent_cache: ShardedCache<AgentCacheKey, AgentClient>,
+    agent_cache: ShardedCache<PeerCacheKey, AgentClient>,
     state_cache: ShardedCache<StateCacheKey, StateClient>,
+    table_cache: ShardedCache<PeerCacheKey, TableClient>,
     endpoint_keys: ShardedCache<SocketAddr, Arc<Mutex<EndpointIndex>>>,
 }
 
 /// Thread-safe, bounded direct-peer client cache reusing pre-parsed mTLS config
-/// and `Arc`-shared keep-alive [`AgentClient`] / [`StateClient`] connections.
+/// and `Arc`-shared keep-alive [`AgentClient`] / [`StateClient`] / [`TableClient`] connections.
 #[derive(Clone)]
 pub struct DirectPeerPool {
     inner: Arc<DirectPeerPoolInner>,
@@ -89,6 +97,7 @@ impl DirectPeerPool {
                 reload_lock: Mutex::new(()),
                 agent_cache: ShardedCache::new(cap),
                 state_cache: ShardedCache::new(cap),
+                table_cache: ShardedCache::new(cap),
                 endpoint_keys: ShardedCache::new(cap),
             }),
         }
@@ -113,6 +122,7 @@ impl DirectPeerPool {
         }));
         self.inner.agent_cache.clear();
         self.inner.state_cache.clear();
+        self.inner.table_cache.clear();
         self.inner.endpoint_keys.clear();
         Ok(())
     }
@@ -122,27 +132,58 @@ impl DirectPeerPool {
     /// O(1) cache hits clone the existing `Arc`-shared transport without re-parsing PEMs
     /// or opening a new TCP/mTLS connection.
     pub fn agent_client(&self, addr: SocketAddr, timeout: Duration) -> Result<AgentClient> {
+        self.cached_peer_client(
+            PeerClientKind::Agent,
+            &self.inner.agent_cache,
+            addr,
+            timeout,
+            AgentClient::with_tls_config,
+        )
+    }
+
+    /// Return a pooled keep-alive [`TableClient`] for `(addr, timeout)`.
+    ///
+    /// O(1) cache hits clone the existing `Arc`-shared transport without re-parsing PEMs
+    /// or opening a new TCP/mTLS connection.
+    pub fn table_client(&self, addr: SocketAddr, timeout: Duration) -> Result<TableClient> {
+        self.cached_peer_client(
+            PeerClientKind::Table,
+            &self.inner.table_cache,
+            addr,
+            timeout,
+            TableClient::with_tls_config,
+        )
+    }
+
+    fn cached_peer_client<C: Clone>(
+        &self,
+        kind: PeerClientKind,
+        cache: &ShardedCache<PeerCacheKey, C>,
+        addr: SocketAddr,
+        timeout: Duration,
+        build: impl FnOnce(ClientConfig, Option<ClientTlsConfig>) -> Result<C>,
+    ) -> Result<C> {
         let timeout_ms = validated_timeout_ms(timeout)?;
         let tls_gen = self.inner.tls.load();
-        let key = AgentCacheKey {
+        let key = PeerCacheKey {
             generation: tls_gen.generation,
             addr,
             timeout_ms,
         };
-        if let Some(client) = self.inner.agent_cache.get(&key) {
+        if let Some(client) = cache.get(&key) {
             return Ok(client);
         }
         let mut inserted = false;
-        let client = self.inner.agent_cache.get_or_try_insert_with(&key, || {
+        let client = cache.get_or_try_insert_with(&key, || {
             let cfg = client_config_for(addr, timeout, tls_gen.config.is_some());
-            let client = AgentClient::with_tls_config(cfg, tls_gen.config.clone())?;
+            let client = build(cfg, tls_gen.config.clone())?;
             inserted = true;
             Ok::<_, Error>(client)
         })?;
         if self.inner.tls.load().generation != tls_gen.generation {
-            self.inner.agent_cache.remove(&key);
+            cache.remove(&key);
         } else if inserted {
-            self.record_agent_key(key);
+            self.record_peer_key(kind, key);
         }
         Ok(client)
     }
@@ -183,16 +224,17 @@ impl DirectPeerPool {
         Ok(client)
     }
 
-    /// Evict all cached [`AgentClient`] and [`StateClient`] handles associated with `addr`.
+    /// Evict all cached [`AgentClient`], [`StateClient`], and [`TableClient`] handles associated with `addr`.
     pub fn evict_endpoint(&self, addr: SocketAddr) {
         let Some(entry) = self.inner.endpoint_keys.remove(&addr) else {
             return;
         };
-        let (agent_keys, state_keys) = {
+        let (agent_keys, state_keys, table_keys) = {
             let mut guard = entry.lock();
             (
                 std::mem::take(&mut guard.agent_keys),
                 std::mem::take(&mut guard.state_keys),
+                std::mem::take(&mut guard.table_keys),
             )
         };
         for key in agent_keys {
@@ -201,18 +243,25 @@ impl DirectPeerPool {
         for key in state_keys {
             self.inner.state_cache.remove(&key);
         }
+        for key in table_keys {
+            self.inner.table_cache.remove(&key);
+        }
     }
 
-    fn record_agent_key(&self, key: AgentCacheKey) {
+    fn record_peer_key(&self, kind: PeerClientKind, key: PeerCacheKey) {
         let entry = self
             .inner
             .endpoint_keys
             .get_or_insert_with(&key.addr, || Arc::new(Mutex::new(EndpointIndex::default())));
         let mut guard = entry.lock();
-        if guard.agent_keys.len() >= self.inner.capacity {
-            guard.agent_keys.clear();
+        let set = match kind {
+            PeerClientKind::Agent => &mut guard.agent_keys,
+            PeerClientKind::Table => &mut guard.table_keys,
+        };
+        if set.len() >= self.inner.capacity {
+            set.clear();
         }
-        guard.agent_keys.insert(key);
+        set.insert(key);
     }
 
     fn record_state_key(&self, key: StateCacheKey) {
@@ -230,6 +279,11 @@ impl DirectPeerPool {
     #[cfg(test)]
     fn cached_counts(&self) -> (usize, usize) {
         (self.inner.agent_cache.len(), self.inner.state_cache.len())
+    }
+
+    #[cfg(test)]
+    fn table_cache_len(&self) -> usize {
+        self.inner.table_cache.len()
     }
 }
 
@@ -512,6 +566,66 @@ mod tests {
         pool.evict_endpoint(endpoints[0]);
         let post_evict = pool.agent_client(endpoints[0], timeout)?;
         assert!(!post_evict.shares_connection(&post_reload));
+        Ok(())
+    }
+
+    #[test]
+    fn table_client_reuses_cached_connection_reloads_mtls_and_evicts_cleanly() -> Result<()> {
+        let pair1 = mtls_pair("direct-table-1", PeerRole::Agent, PeerRole::Controller)?;
+        let pair2 = mtls_pair("direct-table-2", PeerRole::Agent, PeerRole::Controller)?;
+        let pool = DirectPeerPool::new_mtls(&pair1.ca_pem, &pair1.cli_cert, &pair1.cli_key)?;
+        let addr_a = loopback(19_501);
+        let addr_b = loopback(19_502);
+        let t5 = Duration::from_secs(5);
+        let t15 = Duration::from_secs(15);
+
+        let ta1 = pool.table_client(addr_a, t5)?;
+        let ta2 = pool.table_client(addr_a, t5)?;
+        let ta_diff_timeout = pool.table_client(addr_a, t15)?;
+        let tb1 = pool.table_client(addr_b, t5)?;
+        assert!(ta1.shares_connection(&ta2));
+        assert!(!ta1.shares_connection(&ta_diff_timeout));
+        assert!(!ta1.shares_connection(&tb1));
+        assert_eq!(pool.table_cache_len(), 3);
+
+        // Concurrent table_client lookups converge onto one underlying connection.
+        let barrier = Arc::new(Barrier::new(8));
+        let concurrent: Vec<TableClient> = thread::scope(|scope| {
+            (0..8)
+                .map(|_| {
+                    let (p, b) = (pool.clone(), Arc::clone(&barrier));
+                    scope.spawn(move || {
+                        b.wait();
+                        p.table_client(addr_a, t5).unwrap()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        assert!(concurrent.iter().all(|c| ta1.shares_connection(c)));
+
+        // Evicting addr_a drops only addr_a entries while keeping addr_b cached.
+        pool.evict_endpoint(addr_a);
+        assert_eq!(pool.table_cache_len(), 1);
+        assert!(tb1.shares_connection(&pool.table_client(addr_b, t5)?));
+        let ta_rebuilt = pool.table_client(addr_a, t5)?;
+        assert!(!ta1.shares_connection(&ta_rebuilt));
+
+        // mTLS reload bumps generation, clears table_cache, and rebuilds with new TLS material.
+        pool.reload_mtls(&pair2.ca_pem, &pair2.cli_cert, &pair2.cli_key)?;
+        assert_eq!(pool.generation(), 2);
+        assert_eq!(pool.table_cache_len(), 0);
+        let ta_gen2 = pool.table_client(addr_a, t5)?;
+        assert!(!ta_rebuilt.shares_connection(&ta_gen2));
+        assert!(ta_gen2.shares_connection(&pool.table_client(addr_a, t5)?));
+
+        // Fail-closed validation for zero timeout and non-loopback plaintext.
+        let plain = DirectPeerPool::new_plaintext();
+        let remote = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), 7000);
+        assert!(plain.table_client(addr_a, Duration::ZERO).is_err());
+        assert!(plain.table_client(remote, t5).is_err());
         Ok(())
     }
 }

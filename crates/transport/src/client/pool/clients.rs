@@ -50,8 +50,8 @@ impl AgentPool {
     }
 
     pub fn agent_client_for(&self, node_id: &str) -> Result<AgentClient> {
-        let (addr, cfg) = self.node_target(node_id)?;
-        AgentClient::with_tls_config(cfg.client_config(addr), cfg.tls)
+        let addr = self.node_address(node_id)?;
+        Ok(AgentClient::from_connection(self.peer_connection(addr)?))
     }
 
     pub fn table_client(&self) -> Result<TableClient> {
@@ -64,13 +64,7 @@ impl AgentPool {
     }
 
     pub fn table_client_at(&self, address: SocketAddr) -> Result<TableClient> {
-        let cfg = self.pool_config();
-        if cfg.tls.is_none() && !address.ip().is_loopback() {
-            return Err(Error::InvalidArgument(
-                "non-loopback table client endpoint requires mTLS".into(),
-            ));
-        }
-        TableClient::with_tls_config(cfg.client_config(address), cfg.tls)
+        Ok(TableClient::from_connection(self.peer_connection(address)?))
     }
 
     /// Build a live hot-swapping [`PooledObjectClient`] bound to this pool.

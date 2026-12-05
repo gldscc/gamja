@@ -1174,3 +1174,49 @@ fn pooled_table_client_caches_schema_by_name_zero_rpc_and_invalidates_both_maps(
 
     srv.shutdown()
 }
+
+#[test]
+fn pooled_table_client_evicts_broken_peer_connection_on_rpc_failure() -> Result<()> {
+    let port = Arc::new(MockPort {
+        epoch: AtomicU64::new(1),
+        schema_calls: AtomicUsize::new(0),
+    });
+    let srv = start_multiplex(
+        ServerConfig::loopback(0, TEST_TOKEN),
+        MultiplexServices::default().with_table(
+            TableServices::from_ports(port.clone(), port.clone(), port.clone())
+                .with_directory(port),
+        ),
+    )?;
+    let addr = srv.address();
+    let tid = TableId(7);
+    let pool = AgentPool::direct(
+        AgentEndpoint::direct(addr),
+        AgentPoolConfig::loopback(TEST_TOKEN),
+    )?;
+    let cli = pool.pooled_table();
+    cli.put_cached_schema(sample_schema(tid.0))?;
+    cli.put_cached_directory(sample_dir(tid.0, 1))?;
+
+    let req = GetItemReq {
+        table_id: tid,
+        key: TableKey {
+            pk: KeyScalar::String("k1".into()),
+            sk: None,
+        },
+        consistent_read: true,
+        projection_expr: None,
+        expr_attr_names: BTreeMap::new(),
+    };
+    assert!(cli.get_item(&req)?.item.is_some());
+    let first_conn = pool.table_client_at(addr)?;
+    assert_eq!(pool.peer_connection_cache_len(), 1);
+
+    // Shut down peer server; next RPC fails with a transport error and evicts cached peer conn.
+    srv.shutdown()?;
+    assert!(cli.get_item(&req).is_err());
+    assert_eq!(pool.peer_connection_cache_len(), 0);
+    let rebuilt_conn = pool.table_client_at(addr)?;
+    assert!(!first_conn.shares_connection(&rebuilt_conn));
+    Ok(())
+}

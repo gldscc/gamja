@@ -27,16 +27,6 @@ impl TableClient {
         Self::with_tls_config(config, None)
     }
 
-    pub fn with_tls(
-        config: ClientConfig,
-        server_ca_pem: &[u8],
-        client_certificate_pem: &[u8],
-        client_key_pem: &[u8],
-    ) -> Result<Self> {
-        let tls = pki::tls::client(server_ca_pem, client_certificate_pem, client_key_pem)?;
-        Self::with_tls_config(config, Some(tls))
-    }
-
     pub(crate) fn with_tls_config(
         config: ClientConfig,
         tls: Option<pki::tls::ClientTlsConfig>,
@@ -46,6 +36,11 @@ impl TableClient {
 
     pub(crate) fn from_connection(connection: Connection) -> Self {
         Self { connection }
+    }
+
+    /// Returns `true` when `self` and `other` share the same underlying keep-alive transport.
+    pub fn shares_connection(&self, other: &Self) -> bool {
+        self.connection.shares_transport(&other.connection)
     }
 
     fn call_op(&self, req: &TableRpcRequest) -> Result<TableRpcResponse> {
