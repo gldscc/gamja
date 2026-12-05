@@ -224,3 +224,106 @@ fn existing_pending_stage_hits_resume_path_and_completes() -> Result<()> {
     );
     Ok(())
 }
+
+fn mixed_multichunk_payload(approx_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(approx_bytes);
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    while out.len() < approx_bytes {
+        // Alternate compressible runs with pseudo-random bytes so FastCDC cuts >= 4 varied chunks.
+        let pattern = b"gamja-parallel-zstd-parity-segment-0123456789abcdef\n";
+        for _ in 0..1024 {
+            if out.len() >= approx_bytes {
+                break;
+            }
+            let take = pattern.len().min(approx_bytes - out.len());
+            out.extend_from_slice(&pattern[..take]);
+        }
+        for _ in 0..(48 * 1024) {
+            if out.len() >= approx_bytes {
+                break;
+            }
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            out.push(state as u8);
+        }
+    }
+    out
+}
+
+#[test]
+fn multichunk_parallel_blake3_and_zstd_matches_sequential_encoding_byte_for_byte() -> Result<()> {
+    let data = mixed_multichunk_payload(900 * 1024);
+    assert!(data.len() <= MAX_SMALL_BYTES);
+
+    let dir = tempfile::tempdir()?;
+    let seq_store = Arc::new(Store::new(
+        Group::create_image(dir.path().join("seq.img"), 32 << 20)?,
+        Limits::default(),
+    )?);
+    NativeBlob::initialize(seq_store.clone())?;
+    let ds = DatasetId(17);
+
+    // Sequential per-chunk encoding baseline via Chunk::encode_input.
+    let seq_snap = seq_store.snapshot()?;
+    let mut seq_compressor = None;
+    let mut seq_chunks = Vec::new();
+    super::chunking::slice(&data, |raw| {
+        seq_chunks.push(super::encoded::Chunk::encode_input(
+            &seq_snap,
+            ds,
+            super::encoded::RawInput::Borrowed(raw),
+            &mut seq_compressor,
+            &seq_store,
+        )?);
+        Ok(())
+    })?;
+    drop(seq_compressor);
+    drop(seq_snap);
+    assert!(
+        seq_chunks.len() >= 4 && seq_chunks.len() <= 16,
+        "expected 4..=16 chunks for parallel oneshot parity test, got {}",
+        seq_chunks.len()
+    );
+
+    // Parallel NativeBlob::prepare oneshot encoding on a fresh store.
+    let par_store = Arc::new(Store::new(
+        Group::create_image(dir.path().join("par.img"), 32 << 20)?,
+        Limits::default(),
+    )?);
+    let par_blob = NativeBlob::initialize(par_store.clone())?;
+    let receipt = par_blob.prepare(ds, OperationId(1), &mut &data[..])?;
+    assert_eq!(receipt.logical_bytes, data.len() as u64);
+    assert_eq!(receipt.content_hash, ChunkId::from_bytes(&data));
+    assert_eq!(read_all(&par_blob, &receipt)?, data);
+
+    let par_snap = par_store.snapshot()?;
+    let mut cursor = par_blob.manifest(&receipt)?;
+    let mut index = 0usize;
+    while let Some(entry) = cursor.next_chunk()? {
+        let seq = &seq_chunks[index];
+        let loc = cursor.locator(entry.handle)?;
+        assert_eq!(entry.logical_bytes, seq.logical);
+        assert_eq!(loc.logical_bytes, seq.logical);
+        assert_eq!(loc.hash, seq.hash);
+        let seq_payload = seq.payload.as_ref().expect("fresh sequential payload");
+        assert_eq!(loc.codec, seq_payload.codec());
+        assert_eq!(loc.stored_bytes as usize, seq_payload.as_slice().len());
+        let mut stored = vec![0u8; loc.stored_bytes as usize];
+        par_snap.read_bytes(loc.address, &mut stored)?;
+        assert_eq!(stored.as_slice(), seq_payload.as_slice());
+        index += 1;
+    }
+    assert_eq!(index, seq_chunks.len());
+    drop(cursor);
+    drop(par_snap);
+
+    // Second prepare on the same store must deduplicate all >=4 chunks cleanly.
+    let unique_before = par_blob.stats()?.unique_chunks;
+    let dedup_receipt = par_blob.prepare(ds, OperationId(2), &mut &data[..])?;
+    assert_eq!(dedup_receipt.content_hash, receipt.content_hash);
+    assert_eq!(dedup_receipt.logical_bytes, receipt.logical_bytes);
+    assert_eq!(par_blob.stats()?.unique_chunks, unique_before);
+    assert_eq!(read_all(&par_blob, &dedup_receipt)?, data);
+    Ok(())
+}
