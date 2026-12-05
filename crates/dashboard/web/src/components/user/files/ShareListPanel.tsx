@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { ChevronRight, FolderOpen, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -23,6 +24,9 @@ export interface ShareListPanelProps {
   canCreateShare: boolean;
   usage: UserUsageResponse | null;
   loadingShares: boolean;
+  sharesError: Error | null;
+  sharesUpdatedAt: number | null;
+  usageError: Error | null;
   csrfToken: string;
   locale: Locale;
   onSelectShareId: (shareId: string) => void;
@@ -35,6 +39,9 @@ export function ShareListPanel({
   canCreateShare,
   usage,
   loadingShares,
+  sharesError,
+  sharesUpdatedAt,
+  usageError,
   csrfToken,
   locale,
   onSelectShareId,
@@ -53,6 +60,24 @@ export function ShareListPanel({
 
   return (
     <>
+      {shares.length > 0 && sharesError && (
+        <StaleNotice
+          error={sharesError}
+          subject="File shares"
+          updatedAt={sharesUpdatedAt}
+          onRetry={() => void onRefresh()}
+          retrying={loadingShares}
+        />
+      )}
+      {usageError && !sharesError && (
+        <StaleNotice
+          error={usageError}
+          subject="Share usage"
+          updatedAt={null}
+          onRetry={() => void onRefresh()}
+          retrying={loadingShares}
+        />
+      )}
       <Card className="overflow-hidden">
         <CardHeader className="flex-wrap">
           <CardTitle>{t('user.shares', undefined, locale)}</CardTitle>
@@ -100,11 +125,14 @@ export function ShareListPanel({
           </TableHeader>
           <TableBody>
             {paged.rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={5} className="py-8 text-center text-xs text-muted">
-                  {loadingShares ? 'Loading shares...' : 'No file shares available.'}
-                </TableCell>
-              </TableRow>
+              <TableStateRow
+                colSpan={5}
+                subject="File shares"
+                loading={loadingShares}
+                error={shares.length === 0 ? sharesError : null}
+                emptyMessage="No file shares available."
+                onRetry={() => void onRefresh()}
+              />
             ) : (
               paged.rows.map((share) => {
                 const rec = containers.find(

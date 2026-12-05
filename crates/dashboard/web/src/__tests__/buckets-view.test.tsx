@@ -81,6 +81,35 @@ describe('BucketsView interactive flows, validation, pagination, and error banne
     expect(onSelectBucket).toHaveBeenCalledWith('bucket-05');
   });
 
+  it('shows a persistent, retryable error instead of an empty list when buckets fail to load', async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: false });
+    vi.mocked(api.getCatalog)
+      .mockRejectedValueOnce(new api.ApiError(503))
+      .mockResolvedValueOnce({ buckets: ['ml-data'], prefixes: [], objects: [] });
+
+    wrap(<BucketsView csrfToken="csrf-user" locale="en" selectedBucket={null} onSelectBucket={vi.fn()} />);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Could not load Buckets');
+    expect(screen.queryByText('No accessible buckets found.')).not.toBeInTheDocument();
+
+    await user.click(within(alert).getByRole('button', { name: /Try again/ }));
+    expect(await screen.findByText('ml-data')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('keeps buckets listed and flags usage as unavailable when only usage fails', async () => {
+    vi.mocked(api.containerCommand).mockResolvedValue({ containers: [], can_create: false });
+    vi.mocked(api.getCatalog).mockResolvedValue({ buckets: ['ml-data'], prefixes: [], objects: [] });
+    vi.mocked(api.getUserUsage).mockRejectedValue(new api.ApiError(500));
+
+    wrap(<BucketsView csrfToken="csrf-user" locale="en" selectedBucket={null} onSelectBucket={vi.fn()} />);
+
+    expect(await screen.findByText('ml-data')).toBeInTheDocument();
+    expect(await screen.findByText('Bucket usage is unavailable.')).toBeInTheDocument();
+  });
+
   it('maps create-bucket 409, 403, and generic validation errors to inline banners before succeeding', async () => {
     const user = userEvent.setup();
     vi.mocked(api.getCatalog).mockResolvedValue({

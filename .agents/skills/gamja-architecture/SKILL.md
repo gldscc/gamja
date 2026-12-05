@@ -61,6 +61,7 @@ Before writing new helper code, check the canonical SSOT in `AGENTS.md`:
   - Use `useLatestRequest` for async state updates and `useCopyToClipboard` for clipboard writes.
   - Route all HTTP calls through `src/lib/api`; avoid `: any` / `as any`.
   - Colors and the type scale come only from the `@theme` design tokens in `src/styles/globals.css` (`bg-surface`, `text-ink`, `bg-rail`, `text-2xs`, `fill-series-2`, ...); never use raw hex colors or `text-[Npx]` sizes in TS/TSX (enforced by `architectureHygiene.test.ts`).
+  - Data loads go through `useResource` (or keep an explicit `Error | null` state) and render with `components/shared/state` (`ResourceView`, `ErrorState`, `StaleNotice`, `TableStateRow`, `EmptyState`, `Skeleton`): a failed load is a persistent inline state, never just a toast or an empty list. Secondary requests use `settle()` instead of `.catch(() => null)`; an empty `catch` must carry a comment saying why the error is ignored. Toasts remain for user-action results.
 
 ## 3. Binary Magic Registry & Codec Contract Helper
 

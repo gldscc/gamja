@@ -19,35 +19,28 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
+import { StaleNotice } from '@/components/shared/state';
+import { useResource } from '@/hooks/useResource';
 import { getAuditLog } from '@/lib/api';
 import { number, utcTimestamp } from '@/lib/format';
-import type { AuditEntry, ClusterSnapshot } from '@/lib/types';
+import type { ClusterSnapshot } from '@/lib/types';
 
 export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
-  const [auditEntries, setAuditEntries] = React.useState<AuditEntry[]>([]);
-  const [auditHeadSeq, setAuditHeadSeq] = React.useState<number>(snapshot.audit_head_seq);
-  const [auditHeadHash, setAuditHeadHash] = React.useState<string>(snapshot.audit_head_hash);
+  const audit = useResource(
+    () => getAuditLog({ after_seq: 0, limit: 200 }),
+    [snapshot.captured_at_ms],
+  );
+  const auditEntries = React.useMemo(
+    () => [...(audit.data?.entries ?? [])].reverse(),
+    [audit.data],
+  );
+  // Fall back to the cluster snapshot's audit head while the audit log is unavailable.
+  const auditHeadSeq = audit.data?.head_seq ?? snapshot.audit_head_seq;
+  const auditHeadHash = audit.data?.head_hash || snapshot.audit_head_hash;
   const [auditQuery, setAuditQuery] = React.useState('');
   const [auditOutcome, setAuditOutcome] = React.useState<'all' | 'ok' | 'error'>('all');
   const [auditPage, setAuditPage] = React.useState(1);
   const [auditPageSize, setAuditPageSize] = React.useState(10);
-
-  React.useEffect(() => {
-    let active = true;
-    void getAuditLog({ after_seq: 0, limit: 200 })
-      .then((rep) => {
-        if (!active) return;
-        setAuditEntries([...(rep.entries ?? [])].reverse());
-        setAuditHeadSeq(rep.head_seq);
-        if (rep.head_hash) setAuditHeadHash(rep.head_hash);
-      })
-      .catch(() => {
-        // Keep existing snapshot audit head summary if audit endpoint unavailable.
-      });
-    return () => {
-      active = false;
-    };
-  }, [snapshot.captured_at_ms]);
 
   const filteredAudit = React.useMemo(() => {
     const q = auditQuery.trim().toLowerCase();
@@ -112,6 +105,17 @@ export function AuditChainTab({ snapshot }: { snapshot: ClusterSnapshot }) {
           </Select>
         </div>
       </CardHeader>
+
+      {audit.error && (
+        <StaleNotice
+          error={audit.error}
+          subject="Audit log"
+          updatedAt={audit.updatedAt}
+          onRetry={() => void audit.reload()}
+          retrying={audit.refreshing}
+          className="m-4 mb-0"
+        />
+      )}
 
       <div className="overflow-hidden">
         <Table>

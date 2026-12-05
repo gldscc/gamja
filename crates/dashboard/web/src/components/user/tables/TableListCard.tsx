@@ -1,6 +1,7 @@
 import * as React from 'react';
 import { ChevronRight, Database, Plus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { PaginationBar, paginateSlice } from '@/components/shared/PaginationBar';
+import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { useToast } from '@/components/shared/ToastProvider';
 import {
   AlertDialog,
@@ -31,6 +32,8 @@ import type { Locale, TableOverviewView } from '@/lib/types';
 export interface TableListCardProps {
   tables: TableOverviewView[];
   loading: boolean;
+  loadError: Error | null;
+  loadedAt: number | null;
   locale: Locale;
   csrfToken: string;
   selectedTableName: string | null;
@@ -42,6 +45,8 @@ export interface TableListCardProps {
 export function TableListCard({
   tables,
   loading,
+  loadError,
+  loadedAt,
   locale,
   csrfToken,
   selectedTableName,
@@ -84,6 +89,15 @@ export function TableListCard({
 
   return (
     <>
+      {tables.length > 0 && loadError && (
+        <StaleNotice
+          error={loadError}
+          subject="Tables"
+          updatedAt={loadedAt}
+          onRetry={() => void onRefresh()}
+          retrying={loading}
+        />
+      )}
       <Card className="overflow-hidden">
         <CardHeader className="flex-wrap">
           <CardTitle>{t('user.tables', undefined, locale)}</CardTitle>
@@ -124,11 +138,14 @@ export function TableListCard({
           </TableHeader>
           <TableBody>
             {paged.rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={5} className="py-8 text-center text-xs text-muted">
-                  {loading ? 'Loading tables...' : 'No tables found in this scope.'}
-                </TableCell>
-              </TableRow>
+              <TableStateRow
+                colSpan={5}
+                subject="Tables"
+                loading={loading}
+                error={tables.length === 0 ? loadError : null}
+                emptyMessage="No tables found in this scope."
+                onRetry={() => void onRefresh()}
+              />
             ) : (
               paged.rows.map((tbl) => (
                 <TableRow key={tbl.name}>

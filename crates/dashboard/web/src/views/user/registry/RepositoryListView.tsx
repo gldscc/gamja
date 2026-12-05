@@ -22,6 +22,7 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { formatUsageBytes } from '@/lib/format';
+import { StaleNotice, TableStateRow } from '@/components/shared/state';
 import { t } from '@/lib/i18n';
 import type { Locale, RegistryQueryResponse, UserUsageResponse } from '@/lib/types';
 
@@ -32,6 +33,9 @@ interface RepositoryListViewProps {
   usage: UserUsageResponse | null;
   prefixInput: string;
   loadingRepos: boolean;
+  reposError: Error | null;
+  reposUpdatedAt: number | null;
+  usageError: Error | null;
   createRepoOpen: boolean;
   newRepoName: string;
   busy: boolean;
@@ -55,6 +59,9 @@ export function RepositoryListView({
   usage,
   prefixInput,
   loadingRepos,
+  reposError,
+  reposUpdatedAt,
+  usageError,
   createRepoOpen,
   newRepoName,
   busy,
@@ -83,6 +90,24 @@ export function RepositoryListView({
 
   return (
     <div className="space-y-4">
+      {repoData && reposError && (
+        <StaleNotice
+          error={reposError}
+          subject="OCI repositories"
+          updatedAt={reposUpdatedAt}
+          onRetry={() => void onLoadRepos(prefixInput)}
+          retrying={loadingRepos}
+        />
+      )}
+      {usageError && !reposError && (
+        <StaleNotice
+          error={usageError}
+          subject="Registry usage"
+          updatedAt={null}
+          onRetry={() => void onLoadRepos(prefixInput)}
+          retrying={loadingRepos}
+        />
+      )}
       <Card className="overflow-hidden">
         <CardHeader className="flex-wrap">
           <CardTitle>OCI Repositories</CardTitle>
@@ -151,11 +176,14 @@ export function RepositoryListView({
                 </TableCell>
               </TableRow>
             ) : pagedRepos.rows.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={4} className="py-8 text-center text-xs text-muted">
-                  {loadingRepos ? 'Loading repositories...' : 'No accessible repositories.'}
-                </TableCell>
-              </TableRow>
+              <TableStateRow
+                colSpan={4}
+                subject="OCI repositories"
+                loading={loadingRepos}
+                error={repoData ? null : reposError}
+                emptyMessage="No accessible repositories."
+                onRetry={() => void onLoadRepos(prefixInput)}
+              />
             ) : (
               pagedRepos.rows.map((repo) => {
                 const sp = usage?.spaces.find((u) => u.kind === 'registry' && u.name === repo);

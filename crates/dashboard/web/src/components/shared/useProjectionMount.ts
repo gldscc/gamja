@@ -8,6 +8,7 @@ import {
   deleteUserProjection,
   getUserEndpoints,
   listUserProjections,
+  settle,
 } from '@/lib/api';
 import type {
   ProjectionMode,
@@ -73,11 +74,12 @@ export function useProjectionMount({
       () =>
         Promise.all([
           Promise.resolve(listUserProjections(sourceKind)).then((v) => (Array.isArray(v) ? v : [])),
-          Promise.resolve(getUserEndpoints()).catch(() => null),
+          settle(Promise.resolve(getUserEndpoints())),
         ]),
       ([list, ep]) => {
         setProjections(list);
-        setEndpoints(ep ?? null);
+        // Endpoints are advisory mount hints: keep the last known value if this fetch failed.
+        if (ep.ok) setEndpoints(ep.value ?? null);
       },
       () => setProjections([]),
     );

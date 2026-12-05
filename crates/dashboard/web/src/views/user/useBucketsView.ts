@@ -8,6 +8,8 @@ import {
   getBucketQuotaIlmSummary,
   getCatalog,
   getUserUsage,
+  settle,
+  toError,
   uploadCommand,
 } from '@/lib/api';
 import type {
@@ -39,6 +41,9 @@ export function useBucketsView({
   const [s3Endpoint, setS3Endpoint] = React.useState<string | null>(null);
   const [usage, setUsage] = React.useState<UserUsageResponse | null>(null);
   const [loadingBuckets, setLoadingBuckets] = React.useState(true);
+  const [bucketsError, setBucketsError] = React.useState<Error | null>(null);
+  const [bucketsUpdatedAt, setBucketsUpdatedAt] = React.useState<number | null>(null);
+  const [usageError, setUsageError] = React.useState<Error | null>(null);
 
   const [prefix, setPrefix] = React.useState('');
   const [prefixInput, setPrefixInput] = React.useState('');
@@ -65,15 +70,15 @@ export function useBucketsView({
     const token = bucketsReq.begin();
     setLoadingBuckets(true);
     try {
-      const [cat, usageRes] = await Promise.all([
-        getCatalog(),
-        getUserUsage().catch(() => null),
-      ]);
+      const [cat, usageRes] = await Promise.all([getCatalog(), settle(getUserUsage())]);
       if (!bucketsReq.isCurrent(token)) return;
       const list = cat.buckets ?? [];
       setBuckets(list);
+      setBucketsError(null);
+      setBucketsUpdatedAt(Date.now());
       setS3Endpoint(cat.s3_endpoint ?? null);
-      setUsage(usageRes);
+      if (usageRes.ok) setUsage(usageRes.value);
+      setUsageError(usageRes.ok ? null : usageRes.error);
       onBucketsLoaded?.(list);
 
       try {
@@ -91,9 +96,9 @@ export function useBucketsView({
           setCanCreateBucket(false);
         }
       }
-    } catch {
+    } catch (err) {
       if (!bucketsReq.isCurrent(token)) return;
-      toast('Failed to load buckets.', 'error');
+      setBucketsError(toError(err));
     } finally {
       if (bucketsReq.isCurrent(token)) {
         setLoadingBuckets(false);
@@ -213,7 +218,10 @@ export function useBucketsView({
     canCreateBucket,
     s3Endpoint,
     usage,
+    usageError,
     loadingBuckets,
+    bucketsError,
+    bucketsUpdatedAt,
     prefix,
     prefixInput,
     setPrefixInput,

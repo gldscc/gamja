@@ -30,6 +30,9 @@ export function RegistryView({
         usage={state.usage}
         prefixInput={state.prefixInput}
         loadingRepos={state.loadingRepos}
+        reposError={state.reposError}
+        reposUpdatedAt={state.reposUpdatedAt}
+        usageError={state.usageError}
         createRepoOpen={state.createRepoOpen}
         newRepoName={state.newRepoName}
         busy={state.busy}

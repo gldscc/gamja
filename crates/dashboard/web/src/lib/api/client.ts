@@ -131,3 +131,50 @@ export async function withNotFoundFallback<T>(
     throw err;
   }
 }
+
+/** Outcome of a request whose failure must stay observable instead of collapsing to `null`. */
+export type Settled<T> = { ok: true; value: T } | { ok: false; error: Error };
+
+export function toError(err: unknown): Error {
+  return err instanceof Error ? err : new Error(String(err));
+}
+
+/**
+ * Resolves to a `Settled` value so optional/secondary requests can run alongside a
+ * primary request without hiding failures (use instead of `.catch(() => null)`).
+ */
+export async function settle<T>(promise: Promise<T>): Promise<Settled<T>> {
+  try {
+    return { ok: true, value: await promise };
+  } catch (err) {
+    return { ok: false, error: toError(err) };
+  }
+}
+
+export type LoadErrorKind =
+  | 'unauthorized'
+  | 'forbidden'
+  | 'not_found'
+  | 'unavailable'
+  | 'server'
+  | 'network'
+  | 'unknown';
+
+/**
+ * Classifies a load failure for operator-facing messaging. Status codes follow the
+ * `model::ErrorKind` HTTP mapping (401/404/409/429/500/503).
+ */
+export function classifyLoadError(err: unknown): LoadErrorKind {
+  if (err instanceof ApiError) {
+    if (err.status === 401) return 'unauthorized';
+    if (err.status === 403) return 'forbidden';
+    if (err.status === 404 || err.status === 405) return 'not_found';
+    if (err.status === 429 || err.status === 503) return 'unavailable';
+    if (err.status >= 500) return 'server';
+    return 'unknown';
+  }
+  if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TypeError')) {
+    return 'network';
+  }
+  return 'unknown';
+}

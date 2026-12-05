@@ -1,20 +1,12 @@
 import * as React from 'react';
 import { BranchPanel } from '@/components/admin/BranchPanel';
 import { ProjectionPanel } from '@/components/admin/ProjectionPanel';
-import {
-  loadIlmPolicies,
-  loadNodeSnapshotSafe,
-  loadQuotas,
-} from '@/components/admin/adminApi';
-import type {
-  AdminViewsSharedProps,
-  IlmPolicy,
-  TenantQuota,
-} from '@/components/admin/types';
+import { loadIlmPolicies, loadQuotas } from '@/components/admin/adminApi';
+import type { AdminViewsSharedProps } from '@/components/admin/types';
 import { AutoRagPanel } from '@/components/shared/AutoRagPanel';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
-import { useLatestRequest } from '@/hooks/useLatestRequest';
-import type { Snapshot } from '@/lib/types';
+import { useResource } from '@/hooks/useResource';
+import { getSnapshot } from '@/lib/api';
 import { StorageOverviewTab } from './data/StorageOverviewTab';
 import { TablesVectorTab } from './data/TablesVectorTab';
 
@@ -25,30 +17,14 @@ export function DataView({
   onTriggerAdminOp,
 }: AdminViewsSharedProps) {
   const [tab, setTab] = React.useState<'tables' | 'storage'>('tables');
-  const [nodeSnap, setNodeSnap] = React.useState<Snapshot | null>(null);
-  const [quotas, setQuotas] = React.useState<TenantQuota[]>([]);
-  const [ilmPolicies, setIlmPolicies] = React.useState<IlmPolicy[]>([]);
-  const opsReq = useLatestRequest();
+  const refreshKey = snapshot.captured_at_ms;
+  const nodeSnap = useResource(() => getSnapshot(), [refreshKey]);
+  const quotas = useResource(loadQuotas, [refreshKey]);
+  const ilmPolicies = useResource(loadIlmPolicies, [refreshKey]);
 
   const refreshOps = React.useCallback(async () => {
-    await opsReq.run(
-      () =>
-        Promise.allSettled([
-          loadNodeSnapshotSafe(),
-          loadQuotas(),
-          loadIlmPolicies(),
-        ]),
-      ([snapRes, quotaRes, ilmRes]) => {
-        if (snapRes.status === 'fulfilled' && snapRes.value) setNodeSnap(snapRes.value);
-        if (quotaRes.status === 'fulfilled') setQuotas(quotaRes.value);
-        if (ilmRes.status === 'fulfilled') setIlmPolicies(ilmRes.value);
-      },
-    );
-  }, [opsReq]);
-
-  React.useEffect(() => {
-    void refreshOps();
-  }, [refreshOps, snapshot.captured_at_ms]);
+    await Promise.all([nodeSnap.reload(), quotas.reload(), ilmPolicies.reload()]);
+  }, [nodeSnap.reload, quotas.reload, ilmPolicies.reload]);
 
   return (
     <div className="space-y-4">

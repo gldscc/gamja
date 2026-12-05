@@ -1,6 +1,6 @@
 import * as React from 'react';
 import { useLatestRequest } from '@/hooks/useLatestRequest';
-import { getAutopilotPrescriptions } from '@/lib/api';
+import { getAutopilotPrescriptions, settle } from '@/lib/api';
 import type { AutopilotStatus, DecisionPrescription } from '@/lib/types';
 import type { WorkspaceKind } from '@/components/layout/ConsoleShell';
 
@@ -62,12 +62,13 @@ export function usePilotPrescriptions({
 
   async function refreshPrescriptionsAfterAnalyze(created?: DecisionPrescription | null) {
     const rxToken = prescriptionsReq.begin();
-    const refreshed = await getAutopilotPrescriptions().catch(() => null);
+    const refreshed = await settle(getAutopilotPrescriptions());
     if (!prescriptionsReq.isCurrent(rxToken)) return;
 
-    if (Array.isArray(refreshed?.prescriptions)) {
-      setLivePrescriptions(refreshed.prescriptions);
+    if (refreshed.ok && Array.isArray(refreshed.value?.prescriptions)) {
+      setLivePrescriptions(refreshed.value.prescriptions);
     } else if (created) {
+      // Refresh failed or returned nothing: optimistically merge the prescription just created.
       setLivePrescriptions((prev) => {
         const base = prev ?? autopilotStatus?.prescriptions ?? [];
         const deduped = base.filter((item) => item.prescription_id !== created.prescription_id);
