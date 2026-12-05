@@ -5,8 +5,9 @@ use crate::{
         TableEngine, WriteContext, WriteOpKind,
         codec::decode_row_from_snapshot,
         projection::{
-            ItemTransition, apply_item_transition, enforce_split_range_snapshot,
-            enforce_split_range_tx, load_row_tx, validate_key_against_schema,
+            ItemTransition, apply_item_transition, check_split_range, enforce_split_range_snapshot,
+            enforce_split_range_tx, load_row_tx, load_split_state_snapshot,
+            validate_key_against_schema,
         },
         tx_2pc::enforce_no_active_2pc_lock,
         write_tx::{TableWriteTx, combiner::CombinableOpResult},
@@ -66,6 +67,18 @@ pub(crate) fn check_condition(
     Ok(())
 }
 
+fn decode_and_project_row(
+    snap: &Snapshot,
+    raw: &[u8],
+    proj: Option<&CompiledProjection>,
+) -> Result<Item> {
+    let doc = decode_row_from_snapshot(snap, raw)?;
+    match proj {
+        Some(p) => p.apply(&doc),
+        None => Ok(doc),
+    }
+}
+
 fn load_projected_row(
     snap: &Snapshot,
     table_id: TableId,
@@ -73,13 +86,91 @@ fn load_projected_row(
     proj: Option<&CompiledProjection>,
 ) -> Result<Option<Item>> {
     let r_key = keys::row_key(table_id, key)?;
-    let Some(doc) = snap.get_with(&r_key, |raw| decode_row_from_snapshot(snap, raw))? else {
-        return Ok(None);
-    };
-    match proj {
-        Some(p) => Ok(Some(p.apply(&doc)?)),
-        None => Ok(Some(doc)),
+    snap.get_with(&r_key, |raw| decode_and_project_row(snap, raw, proj))
+}
+
+fn store_projected_item(item: Item, entries: &[(Vec<u8>, usize)], results: &mut [Option<Item>]) {
+    if let Some((last, rest)) = entries.split_last() {
+        for &(_, orig_idx) in rest {
+            results[orig_idx] = Some(item.clone());
+        }
+        results[last.1] = Some(item);
     }
+}
+
+fn prepare_sorted_batch_keys(
+    snap: &Snapshot,
+    entry: &BatchGetTableKeys,
+    key_schema: &KeySchema,
+) -> Result<Vec<(Vec<u8>, usize)>> {
+    let fence = load_split_state_snapshot(snap, entry.table_id)?;
+    let mut keyed = Vec::with_capacity(entry.keys.len());
+    for (idx, key) in entry.keys.iter().enumerate() {
+        validate_key_against_schema(key, key_schema)?;
+        check_split_range(&fence, entry.table_id, &key.pk)?;
+        keyed.push((keys::row_key(entry.table_id, key)?, idx));
+    }
+    keyed.sort_unstable_by(|(a_key, a_idx), (b_key, b_idx)| {
+        a_key.cmp(b_key).then_with(|| a_idx.cmp(b_idx))
+    });
+    Ok(keyed)
+}
+
+fn dedup_sorted_keys(keyed: &[(Vec<u8>, usize)]) -> (Vec<&[u8]>, Vec<std::ops::Range<usize>>) {
+    let mut unique_refs = Vec::with_capacity(keyed.len());
+    let mut spans = Vec::with_capacity(keyed.len());
+    let mut offset = 0usize;
+    for run in keyed.chunk_by(|a, b| a.0 == b.0) {
+        unique_refs.push(run[0].0.as_slice());
+        spans.push(offset..offset + run.len());
+        offset += run.len();
+    }
+    (unique_refs, spans)
+}
+
+fn visit_sorted_batch_chunk(
+    snap: &Snapshot,
+    keys: &[&[u8]],
+    spans: &[std::ops::Range<usize>],
+    keyed: &[(Vec<u8>, usize)],
+    proj: Option<&CompiledProjection>,
+    results: &mut [Option<Item>],
+) -> Result<()> {
+    let mut cursor = 0usize;
+    while cursor < keys.len() {
+        let mut visited = 0usize;
+        let mut cb_err = false;
+        let res = snap.visit_inline_sorted(&keys[cursor..], |rel_idx, opt_raw| {
+            visited = rel_idx + 1;
+            if let Some(raw) = opt_raw {
+                let item =
+                    decode_and_project_row(snap, raw, proj).inspect_err(|_| cb_err = true)?;
+                let span = &spans[cursor + rel_idx];
+                store_projected_item(item, &keyed[span.start..span.end], results);
+            }
+            Ok(())
+        });
+        match res {
+            Ok(()) => break,
+            Err(Error::Corruption(ref msg))
+                if !cb_err && msg.as_ref() == "inline point query found an overflow value" =>
+            {
+                let overflow_idx = cursor + visited;
+                if overflow_idx >= keys.len() {
+                    return res;
+                }
+                if let Some(item) = snap.get_with(keys[overflow_idx], |raw| {
+                    decode_and_project_row(snap, raw, proj)
+                })? {
+                    let span = &spans[overflow_idx];
+                    store_projected_item(item, &keyed[span.start..span.end], results);
+                }
+                cursor = overflow_idx + 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn resolve_batch_op<'a>(
@@ -402,14 +493,26 @@ impl TableEngine {
             .as_deref()
             .map(|p| CompiledProjection::compile(p, &entry.expr_attr_names))
             .transpose()?;
-        let mut items = Vec::new();
-        for key in &entry.keys {
-            validate_key_against_schema(key, &schema.key_schema)?;
-            enforce_split_range_snapshot(snap, entry.table_id, &key.pk)?;
-            if let Some(projected) = load_projected_row(snap, entry.table_id, key, proj.as_ref())? {
-                items.push(projected);
+        let items = if entry.keys.is_empty() {
+            Vec::new()
+        } else {
+            let keyed = prepare_sorted_batch_keys(snap, entry, &schema.key_schema)?;
+            let (unique_refs, spans) = dedup_sorted_keys(&keyed);
+            let mut results = vec![None; entry.keys.len()];
+            let chunk_cap = volume::tree::MAX_INLINE_LOOKUPS;
+            for (chunk_idx, key_chunk) in unique_refs.chunks(chunk_cap).enumerate() {
+                let offset = chunk_idx * chunk_cap;
+                visit_sorted_batch_chunk(
+                    snap,
+                    key_chunk,
+                    &spans[offset..offset + key_chunk.len()],
+                    &keyed,
+                    proj.as_ref(),
+                    &mut results,
+                )?;
             }
-        }
+            results.into_iter().flatten().collect()
+        };
         self.record_read(entry.table_id);
         Ok(BatchGetTableItems {
             table_id: entry.table_id,
