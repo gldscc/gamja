@@ -1,4 +1,4 @@
-//! Multi-seed leader-redirect RPC transport, quorum failover, and single-peer consensus RPCs.
+//! Multi-seed leader-redirect RPC transport, quorum failover, and keep-alive consensus RPCs.
 
 use super::{
     ControllerClient, MAX_CTRL_REPLY_BYTES,
@@ -18,67 +18,74 @@ use model::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
 
-impl ControllerClient {
+/// Flyweight keep-alive mTLS client for direct peer-to-peer `gamja-controller` consensus RPCs.
+///
+/// Parses the mTLS PEM bundle once on construction into a shared [`HttpCtrlClient`] and reuses
+/// its sharded HTTP/1.1 keep-alive connection pool across `request_vote`, `consensus_heartbeat`,
+/// and `replicate_batch` RPCs without per-RPC PEM parsing or TLS handshakes.
+#[derive(Clone)]
+pub struct ConsensusPeerClient {
+    http: HttpCtrlClient,
+}
+
+impl ConsensusPeerClient {
+    /// Construct a keep-alive consensus peer client from `(ca_pem, cert_pem, key_pem)`.
+    pub fn new(ca_pem: &[u8], cert_pem: &[u8], key_pem: &[u8]) -> Result<Self> {
+        let http = build_mtls_http_client(ca_pem, cert_pem, key_pem)?;
+        Ok(Self { http })
+    }
+
     /// Direct single-peer consensus vote RPC used between `gamja-controller` peers.
-    pub fn request_vote_once(
+    pub fn request_vote(
+        &self,
         peer_origin: &str,
-        ca_pem: &[u8],
-        cert_pem: &[u8],
-        key_pem: &[u8],
         req: &VoteRequest,
         timeout: Duration,
     ) -> Result<VoteReply> {
-        post_single_peer_json(
-            peer_origin,
-            "/v1/ctrl/consensus/vote",
-            ca_pem,
-            cert_pem,
-            key_pem,
-            req,
-            timeout,
-        )
+        self.post_json(peer_origin, "/v1/ctrl/consensus/vote", req, timeout)
     }
 
     /// Direct single-peer consensus heartbeat RPC used between `gamja-controller` peers.
-    pub fn consensus_heartbeat_once(
+    pub fn consensus_heartbeat(
+        &self,
         peer_origin: &str,
-        ca_pem: &[u8],
-        cert_pem: &[u8],
-        key_pem: &[u8],
         req: &ConsensusHeartbeat,
         timeout: Duration,
     ) -> Result<ConsensusHeartbeatReply> {
-        post_single_peer_json(
-            peer_origin,
-            "/v1/ctrl/consensus/heartbeat",
-            ca_pem,
-            cert_pem,
-            key_pem,
-            req,
-            timeout,
-        )
+        self.post_json(peer_origin, "/v1/ctrl/consensus/heartbeat", req, timeout)
     }
 
     /// Direct single-peer controller quorum log replication RPC over `:7443` HTTPS mTLS.
-    pub fn replicate_batch_once(
+    pub fn replicate_batch(
+        &self,
         peer_origin: &str,
-        ca_pem: &[u8],
-        cert_pem: &[u8],
-        key_pem: &[u8],
         batch: &ReplicatedBatch,
         timeout: Duration,
     ) -> Result<ReplicateReply> {
-        post_single_peer_json(
-            peer_origin,
-            "/v1/ctrl/consensus/replicate",
-            ca_pem,
-            cert_pem,
-            key_pem,
-            batch,
-            timeout,
-        )
+        self.post_json(peer_origin, "/v1/ctrl/consensus/replicate", batch, timeout)
     }
 
+    fn post_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        peer_origin: &str,
+        path: &str,
+        req: &Req,
+        timeout: Duration,
+    ) -> Result<Resp> {
+        let origin = normalize_origin(peer_origin)?;
+        let payload = serde_json::to_vec(req).map_err(Error::backend)?;
+        let resp = self
+            .http
+            .post_json(&origin, path, payload, MAX_CTRL_REPLY_BYTES, timeout)?;
+        if resp.status != 200 {
+            return Err(decode_domain_error(resp.status, &resp.body));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|_| Error::Corruption("invalid consensus JSON reply".into()))
+    }
+}
+
+impl ControllerClient {
     /// Mutating controller request: replayed on another seed only after a
     /// definite non-delivery ([`Replay::AtMostOnce`]).
     pub(crate) fn post_json<Req: Serialize, Resp: DeserializeOwned>(
@@ -149,26 +156,6 @@ impl ControllerClient {
     }
 }
 
-fn post_single_peer_json<Req: Serialize, Resp: DeserializeOwned>(
-    peer_origin: &str,
-    path: &str,
-    ca_pem: &[u8],
-    cert_pem: &[u8],
-    key_pem: &[u8],
-    req: &Req,
-    timeout: Duration,
-) -> Result<Resp> {
-    let origin = normalize_origin(peer_origin)?;
-    let http = build_mtls_http_client(ca_pem, cert_pem, key_pem)?;
-    let payload = serde_json::to_vec(req).map_err(Error::backend)?;
-    let resp = http.post_json(&origin, path, payload, MAX_CTRL_REPLY_BYTES, timeout)?;
-    if resp.status != 200 {
-        return Err(decode_domain_error(resp.status, &resp.body));
-    }
-    serde_json::from_slice(&resp.body)
-        .map_err(|_| Error::Corruption("invalid consensus JSON reply".into()))
-}
-
 pub(super) fn build_mtls_http_client(
     ca_pem: &[u8],
     cert_pem: &[u8],
@@ -220,4 +207,180 @@ pub(super) fn extract_redirect_target(
         return Some(norm);
     }
     header_leader.and_then(|h| normalize_origin(&h).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId, ReplicatedEntry};
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Request, Response, header::CONTENT_LENGTH, service::service_fn};
+    use hyper_util::rt::TokioIo;
+    use model::ChunkId;
+    use pki::PeerRole;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn consensus_peer_client_reuses_keepalive_mtls_connection_across_rpcs() -> Result<()> {
+        let pair = crate::tests::mtls_pair(
+            "consensus-keepalive-test",
+            PeerRole::Controller,
+            PeerRole::Controller,
+        )?;
+        let acceptor =
+            pki::tls::server_with_client_auth(&pair.srv_cert, &pair.srv_key, &pair.ca_pem, true)?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let rpc_calls = Arc::new(AtomicUsize::new(0));
+        let accepts_c = Arc::clone(&accepts);
+        let calls_c = Arc::clone(&rpc_calls);
+        let port = rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                loop {
+                    let (stream, _) = streaming::net::accept_resilient(&listener).await;
+                    accepts_c.fetch_add(1, Ordering::SeqCst);
+                    let acc = acceptor.clone();
+                    let calls = Arc::clone(&calls_c);
+                    tokio::spawn(async move {
+                        if let Ok(tls) = acc.accept(stream).await {
+                            let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                                let calls = Arc::clone(&calls);
+                                async move {
+                                    let path = req.uri().path().to_owned();
+                                    let _ = req
+                                        .into_body()
+                                        .collect()
+                                        .await
+                                        .map_err(std::io::Error::other)?;
+                                    calls.fetch_add(1, Ordering::SeqCst);
+                                    let (status, body) = match path.as_str() {
+                                        "/v1/ctrl/consensus/vote" => (
+                                            200,
+                                            serde_json::to_vec(&VoteReply {
+                                                term: AuthorityTerm(3),
+                                                granted: true,
+                                            })
+                                            .unwrap(),
+                                        ),
+                                        "/v1/ctrl/consensus/heartbeat" => (
+                                            200,
+                                            serde_json::to_vec(&ConsensusHeartbeatReply {
+                                                term: AuthorityTerm(3),
+                                                durable_order: 42,
+                                            })
+                                            .unwrap(),
+                                        ),
+                                        "/v1/ctrl/consensus/replicate" => (
+                                            200,
+                                            serde_json::to_vec(&ReplicateReply::Accepted {
+                                                term: AuthorityTerm(3),
+                                                durable_order: 43,
+                                            })
+                                            .unwrap(),
+                                        ),
+                                        _ => (404, b"{}".to_vec()),
+                                    };
+                                    Response::builder()
+                                        .status(status)
+                                        .header(CONTENT_LENGTH, body.len().to_string())
+                                        .body(Full::new(Bytes::from(body)))
+                                        .map_err(std::io::Error::other)
+                                }
+                            });
+                            let _ = crate::http_server::hardened_http1_builder()
+                                .keep_alive(true)
+                                .serve_connection(TokioIo::new(tls), svc)
+                                .await;
+                        }
+                    });
+                }
+            });
+            port
+        });
+
+        let origin = format!("https://127.0.0.1:{port}");
+        let timeout = Duration::from_secs(5);
+        let client = ConsensusPeerClient::new(&pair.ca_pem, &pair.cli_cert, &pair.cli_key)?;
+
+        let gid = ReplicaGroupId([7u8; 16]);
+        let rid = ReplicaId([1u8; 16]);
+        let vote = client.request_vote(
+            &origin,
+            &VoteRequest {
+                group: gid,
+                term: AuthorityTerm(3),
+                candidate: rid,
+                last_order: 0,
+                last_term: AuthorityTerm::ZERO,
+            },
+            timeout,
+        )?;
+        assert_eq!(vote.term, AuthorityTerm(3));
+        assert!(vote.granted);
+
+        for _ in 0..4 {
+            let hb = client.consensus_heartbeat(
+                &origin,
+                &ConsensusHeartbeat {
+                    group: gid,
+                    term: AuthorityTerm(3),
+                    leader: rid,
+                    leader_commit: 42,
+                    leader_addr: origin.clone(),
+                },
+                timeout,
+            )?;
+            assert_eq!(hb.durable_order, 42);
+        }
+
+        let payload = Bytes::from_static(b"entry-payload");
+        let rep = client.replicate_batch(
+            &origin,
+            &ReplicatedBatch {
+                group: gid,
+                term: AuthorityTerm(3),
+                leader: rid,
+                prev_order: 42,
+                prev_term: AuthorityTerm(3),
+                leader_commit: 42,
+                entries: vec![ReplicatedEntry {
+                    order: 43,
+                    epoch: 3,
+                    origin_incarnation: [9u8; 16],
+                    origin_sequence: 1,
+                    mutation: vec![1, 2, 3],
+                    payload_hash: ChunkId::from_bytes(&payload),
+                    payload,
+                }],
+            },
+            timeout,
+        )?;
+        assert_eq!(
+            rep,
+            ReplicateReply::Accepted {
+                term: AuthorityTerm(3),
+                durable_order: 43,
+            }
+        );
+
+        assert_eq!(rpc_calls.load(Ordering::SeqCst), 6);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "all 6 sequential consensus RPCs must reuse one keep-alive mTLS connection"
+        );
+        Ok(())
+    }
 }
